@@ -817,6 +817,12 @@ impl<T: TraceSink> X68kBus<T> {
             .schedule(EventX68k::Crtc, self.current_cycle + 1);
     }
 
+    /// Adds CPU cycles that the DMAC takes from the CPU.
+    #[cfg(test)]
+    pub(crate) fn add_test_wait_cycles(&mut self, cycles: i64) {
+        self.wait_cycles += cycles;
+    }
+
     /// Classifies a 24-bit address without performing an access.
     pub const fn decode_region(address: u32) -> X68kRegion {
         let address = address & ADDRESS_MASK;
@@ -994,6 +1000,16 @@ impl<T: TraceSink> X68kBus<T> {
             .set_key_state(value & 0x7F, value & 0x80 == 0, tick);
         self.shuttle_keyboard_serial();
         self.schedule_events();
+    }
+
+    /// Advances the current cycle over idle CPU time to `cycle` and reduces
+    /// the pending wait cycles by the idle time, down to zero. The DMAC holds
+    /// the bus during the idle time without a CPU that waits for it.
+    pub fn advance_idle_to(&mut self, cycle: u64) {
+        let idle_cycles = cycle.saturating_sub(self.current_cycle);
+        let idle_cycles = i64::try_from(idle_cycles).unwrap_or(i64::MAX);
+        self.wait_cycles = self.wait_cycles.max(0).saturating_sub(idle_cycles).max(0);
+        self.current_cycle = self.current_cycle.max(cycle);
     }
 
     /// Returns the next scheduled motherboard event cycle.
@@ -2624,6 +2640,70 @@ mod tests {
         bus.m68000_write(access(0xED4000, M68000AccessSize::Byte, supervisor), 0xFF)
             .unwrap_err();
         assert_eq!(bus.drain_wait_cycles(), 0);
+    }
+
+    /// Cycle at which the idle advance tests start.
+    const IDLE_START_CYCLE: u64 = 1_000;
+
+    /// Pending DMAC wait cycles of the idle advance tests.
+    const PENDING_WAIT_CYCLES: i64 = 40;
+
+    /// Returns the cycle up to which the DMAC holds the bus.
+    fn bus_release_cycle(bus: &X68kBus) -> u64 {
+        bus.current_cycle() + bus.wait_cycles.max(0) as u64
+    }
+
+    #[test]
+    fn idle_advance_reduces_the_pending_wait_cycles() {
+        for (idle_cycles, remaining_wait) in [(0, 40), (15, 25), (40, 0), (100, 0)] {
+            let mut bus = bus(X68kModel::X68000);
+            Bus::set_current_cycle(&mut bus, IDLE_START_CYCLE);
+            bus.add_test_wait_cycles(PENDING_WAIT_CYCLES);
+            let release_before = bus_release_cycle(&bus);
+            bus.advance_idle_to(IDLE_START_CYCLE + idle_cycles);
+            assert!(release_before <= bus_release_cycle(&bus));
+            assert_eq!(bus.current_cycle(), IDLE_START_CYCLE + idle_cycles);
+            assert_eq!(bus.drain_wait_cycles(), remaining_wait);
+        }
+    }
+
+    #[test]
+    fn idle_advance_clears_a_negative_wait_count() {
+        let mut bus = bus(X68kModel::X68000);
+        Bus::set_current_cycle(&mut bus, IDLE_START_CYCLE);
+        bus.add_test_wait_cycles(-5);
+        let release_before = bus_release_cycle(&bus);
+        bus.advance_idle_to(IDLE_START_CYCLE + 10);
+        assert!(release_before <= bus_release_cycle(&bus));
+        assert_eq!(bus.drain_wait_cycles(), 0);
+    }
+
+    #[test]
+    fn idle_advance_never_rewinds_the_current_cycle() {
+        let mut bus = bus(X68kModel::X68000);
+        Bus::set_current_cycle(&mut bus, IDLE_START_CYCLE);
+        bus.add_test_wait_cycles(PENDING_WAIT_CYCLES);
+        bus.advance_idle_to(IDLE_START_CYCLE - 10);
+        assert_eq!(bus.current_cycle(), IDLE_START_CYCLE);
+        assert_eq!(bus.drain_wait_cycles(), PENDING_WAIT_CYCLES);
+    }
+
+    /// A CPU that wakes up drains the wait cycles left after the idle time.
+    /// A wake-up at the start of the DMAC transfer waits for all of it, one in
+    /// the middle for the rest and one after its end for nothing.
+    #[test]
+    fn wake_up_waits_for_the_rest_of_the_transfer() {
+        for (wake_offset, wake_wait) in [
+            (0, PENDING_WAIT_CYCLES),
+            (PENDING_WAIT_CYCLES / 2, PENDING_WAIT_CYCLES / 2),
+            (PENDING_WAIT_CYCLES + 1, 0),
+        ] {
+            let mut bus = bus(X68kModel::X68000);
+            Bus::set_current_cycle(&mut bus, IDLE_START_CYCLE);
+            bus.add_test_wait_cycles(PENDING_WAIT_CYCLES);
+            bus.advance_idle_to(IDLE_START_CYCLE + wake_offset as u64);
+            assert_eq!(bus.drain_wait_cycles(), wake_wait);
+        }
     }
 
     /// The top word of the 12 MiB main-RAM area is ordinary RAM when installed,

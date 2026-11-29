@@ -303,7 +303,7 @@ impl<T: TraceSink> X68kMachine<T> {
                 break;
             }
             if ran_cycles == 0 && self.bus.current_cycle() < slice_end {
-                self.bus.set_current_cycle(slice_end);
+                self.bus.advance_idle_to(slice_end);
             }
             if self.bus.current_cycle() >= slice_end {
                 self.bus.process_due_events();
@@ -797,5 +797,30 @@ mod tests {
             crate::bus::test_support::machine(X68kModel::X68000, CpuMode::High, loaded);
         machine.run_for(200);
         assert_eq!(machine.bus.ram_byte(0x100), Some(0xA5));
+    }
+
+    /// Idle budget of the stopped CPU test.
+    const IDLE_BUDGET: u64 = 1_000;
+
+    #[test]
+    fn idle_time_of_a_stopped_cpu_absorbs_the_pending_wait() {
+        let mut loaded = roms();
+        let program = [0x4E72_u16, 0x2700];
+        for (index, word) in program.into_iter().enumerate() {
+            let offset = 0x10008 + index * 2;
+            loaded.ipl[offset..offset + 2].copy_from_slice(&word.to_be_bytes());
+        }
+        let mut machine: X68kMachine =
+            crate::bus::test_support::machine(X68kModel::X68000, CpuMode::High, loaded);
+        machine.run_for(200);
+        let stopped_pc = machine.cpu.save_state().pc;
+        machine.bus.add_test_wait_cycles(40);
+        let start_cycle = machine.bus.current_cycle();
+
+        assert_eq!(machine.run_for(IDLE_BUDGET), IDLE_BUDGET);
+
+        assert_eq!(machine.bus.current_cycle(), start_cycle + IDLE_BUDGET);
+        assert_eq!(machine.cpu.save_state().pc, stopped_pc);
+        assert_eq!(machine.bus.drain_wait_cycles(), 0);
     }
 }
