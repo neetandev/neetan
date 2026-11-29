@@ -24,22 +24,24 @@ save_state::runtime_state_enum! {
     }
 }
 
-/// Bus cycle state of the CPU in one clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum TState {
-    /// Idle clock without a bus cycle.
-    TIdle = 0,
-    /// Address phase with ALE.
-    T1 = 1,
-    /// Status and write data phase.
-    T2 = 2,
-    /// Data phase, READY sampled.
-    T3 = 3,
-    /// Bus cycle end.
-    T4 = 4,
-    /// Wait state inserted by a deasserted READY.
-    TWait = 5,
+save_state::runtime_state_enum! {
+    /// Bus cycle state of the CPU in one clock.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(u8)]
+    pub enum TState {
+        /// Idle clock without a bus cycle.
+        TIdle = 0,
+        /// Address phase with ALE.
+        T1 = 1,
+        /// Status and write data phase.
+        T2 = 2,
+        /// Data phase, READY sampled.
+        T3 = 3,
+        /// Bus cycle end.
+        T4 = 4,
+        /// Wait state inserted by a deasserted READY.
+        TWait = 5,
+    }
 }
 
 /// Index into the 32-entry register file of the microcode datapath.

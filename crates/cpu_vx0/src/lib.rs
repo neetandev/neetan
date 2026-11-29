@@ -12,5 +12,5 @@ mod necvx0;
 mod types;
 
 pub use host::Host;
-pub use necvx0::{CycleSnapshot, NecVx0, NecVx0Model};
+pub use necvx0::{CycleSnapshot, NecVx0, NecVx0Model, NecVx0State};
 pub use types::{BusStatus, QueueReadState, Register, TState};

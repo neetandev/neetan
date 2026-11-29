@@ -19,6 +19,11 @@ use crate::{BusStatus, Host, TState, bus_bridge::BusBridge};
 /// the yield request: the caller sees a run that ended without reaching an instruction boundary.
 pub(super) const YIELD_OVERRUN_LIMIT: u64 = 1 << 24;
 
+/// Number of real clocks that a halted fast forward runs at most. A halted core with an idle bus
+/// settles within a few clocks. The bound ends the search for every state, and the clocks past
+/// it only add to the clock counter.
+const FAST_FORWARD_CLOCK_LIMIT: u64 = 1024;
+
 /// Host that connects the pins of the core to a `common::Bus` through a bus bridge.
 struct SystemBusHost<'a, B: common::Bus> {
     /// System bus of the machine.
@@ -178,10 +183,10 @@ impl Intel808x {
     /// Runs `clocks` clocks of a halted CPU with an idle bus, INTR low and no hold. Once a clock
     /// changes nothing but the clock counter, every further clock does the same and only adds
     /// to the counter. A clock that leaves the halted state with an idle bus ends the fast
-    /// forward.
+    /// forward. At most `FAST_FORWARD_CLOCK_LIMIT` clocks run, the rest only add to the counter.
     fn fast_forward_halted(&mut self, clocks: u64) {
         let mut remaining = clocks;
-        while remaining != 0 {
+        for _ in 0..clocks.min(FAST_FORWARD_CLOCK_LIMIT) {
             let before = self.clone();
             self.clock(&mut IdleHost);
             remaining -= 1;
@@ -191,10 +196,10 @@ impl Intel808x {
             let mut settled = before;
             settled.cycle_count = self.cycle_count;
             if settled == *self {
-                self.cycle_count = self.cycle_count.wrapping_add(remaining);
-                return;
+                break;
             }
         }
+        self.cycle_count = self.cycle_count.wrapping_add(remaining);
     }
 }
 
