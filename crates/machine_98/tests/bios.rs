@@ -2,7 +2,6 @@ use common::{CpuMode, MachineModel};
 
 macro_rules! boot_to_halt {
     ($machine:expr) => {{
-        use common::Cpu as _;
         let disk = $crate::make_halt_boot_disk();
         $machine.bus.insert_floppy(0, disk, None);
 
@@ -12,7 +11,7 @@ macro_rules! boot_to_halt {
         let mut total_cycles = 0u64;
         loop {
             total_cycles += $machine.run_for(CHECK_INTERVAL);
-            if $machine.cpu.halted() {
+            if common::Cpu::halted(&$machine.cpu) {
                 break;
             }
             assert!(
@@ -27,15 +26,13 @@ macro_rules! boot_to_halt {
 
 macro_rules! boot_to_halt_hdd {
     ($machine:expr) => {{
-        use common::Cpu as _;
-
         const MAX_CYCLES: u64 = 500_000_000;
         const CHECK_INTERVAL: u64 = 1_000_000;
 
         let mut total_cycles = 0u64;
         loop {
             total_cycles += $machine.run_for(CHECK_INTERVAL);
-            if $machine.cpu.halted() {
+            if common::Cpu::halted(&$machine.cpu) {
                 break;
             }
             assert!(
@@ -323,7 +320,7 @@ mod post_bios_state;
 
 fn create_machine_f() -> Pc9801F {
     let mut machine = Pc9801F::new(
-        cpu::I8086::new(),
+        machine_98::pc9801f_cpu(),
         machine_98::Pc9801Bus::new(MachineModel::PC9801F, CpuMode::High, 48000),
     );
     machine.bus.load_font_rom(BUILTIN_FONT_ROM);
@@ -458,17 +455,18 @@ fn run_vm(machine: &mut Pc9801Vm, code: &[u8], budget: u64) -> u64 {
     machine.cpu.run_for(budget, &mut machine.bus)
 }
 
+/// Resets the 8086 and starts it at 0000:`ip` with the stack pointer `sp`. The other
+/// registers and the flags hold their reset values of zero.
+fn start_8086(cpu: &mut impl Cpu, ip: u16, sp: u16) {
+    cpu.reset();
+    cpu.set_cs(0);
+    cpu.set_ip(ip);
+    cpu.set_sp(sp);
+}
+
 fn run_f(machine: &mut Pc9801F, code: &[u8], budget: u64) -> u64 {
     write_bytes(&mut machine.bus, 0x100, code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I8086State {
-            ip: 0x0100,
-            ..Default::default()
-        };
-        s.initialize_cold_frontend();
-        s.set_sp(0x1000);
-        s
-    });
+    start_8086(&mut machine.cpu, 0x0100, 0x1000);
     machine.cpu.run_for(budget, &mut machine.bus)
 }
 
@@ -497,15 +495,7 @@ fn boot_and_run_f(main_code: &[u8], callback: &[u8], budget: u64) -> (Pc9801F, u
     if !callback.is_empty() {
         write_bytes(&mut machine.bus, TEST_CALLBACK, callback);
     }
-    machine.cpu.load_state(&{
-        let mut s = cpu::I8086State {
-            ip: TEST_CODE as u16,
-            ..Default::default()
-        };
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     let cycles = machine.run_for(budget);
     (machine, cycles)
 }
@@ -571,15 +561,7 @@ fn boot_inject_run_f(scancodes: &[u8], code: &[u8], budget: u64) -> Pc9801F {
         machine.bus.push_keyboard_scancode(sc);
     }
     write_bytes(&mut machine.bus, TEST_CODE, code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I8086State {
-            ip: TEST_CODE as u16,
-            ..Default::default()
-        };
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(budget);
     machine
 }
