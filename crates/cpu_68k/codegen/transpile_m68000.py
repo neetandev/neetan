@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 HELPER_METHODS = {
-    'access_to_be_redone', 'set_ftu_const', 'update_user_super', 'update_interrupt',
+    'set_ftu_const', 'update_user_super', 'update_interrupt',
     'start_interrupt_vector_lookup', 'end_interrupt_vector_lookup', 'abort_access',
     'do_post_run', 'step_movem', 'step_movem_predec', 'debugger_exception_hook',
     'debugger_wait_hook',
@@ -80,7 +80,7 @@ def extract_functions(text: str):
 
 
 def extract_table(text: str):
-    marker = 'const m68000_device::handler m68000_device::s_handlers_if[] = {'
+    marker = 'const m68000_device::handler m68000_device::s_handlers_ip[] = {'
     start = text.index(marker) + len(marker)
     end = text.index('};', start)
     table_text = text[start:end]
@@ -236,9 +236,6 @@ def translate_simple_line(raw: str) -> list[str]:
     goto = re.match(r'goto ([A-Za-z_][A-Za-z0-9_]*);$', s)
     if goto:
         return [indent + f'label = {goto.group(1).upper()};', indent + 'continue;']
-    decl = re.match(r'int (rx|ry) = (.*);$', s)
-    if decl:
-        return [indent + f'let {decl.group(1)} = ({translate_expr(decl.group(2))}) as usize;']
     if STATE_ASSIGN_RE.match(s):
         return [indent + 'self.m_inst_state = if self.m_next_state != 0 { self.m_next_state } else { self.m_decode_table[self.m_ird as usize] };']
     # one-line if with statement
@@ -332,16 +329,113 @@ def translate_lines(lines: list[str]) -> list[str]:
         out.extend(translate_simple_line(raw))
     return out
 
-def has_labels(body: list[str]) -> bool:
-    return any(re.match(r'\s*[A-Za-z_][A-Za-z0-9_]*:\s*$', line) for line in body)
+class TranspileError(Exception):
+    """A construct of the generator output that the transpiler does not handle."""
+
+
+REDO_EXIT_RE = re.compile(
+    r'\tif\(m_icount <= 0\) \{\n'
+    r'\t\tif\(access_to_be_redone\(\)\) \{\n'
+    r'\t\t\tm_icount \+= 4;\n'
+    r'\t\t\tm_inst_substate = (?P<redo>\d+);\n'
+    r'\t\t\} else\n'
+    r'\t\t\tm_inst_substate = (?P<resume>\d+);\n'
+    r'\t\treturn;\n'
+    r'\t\}\n')
+REDO_ONLY_EXIT_RE = re.compile(
+    r'\tif\(m_icount <= 0 && access_to_be_redone\(\)\) \{\n'
+    r'\t\tm_icount \+= 4;\n'
+    r'\t\tm_inst_substate = \d+;\n'
+    r'\t\treturn;\n'
+    r'\t\}\n')
+RESUME_CASE_RE = re.compile(r'\t\[\[fallthrough\]\]; case (\d+):$')
+GOTO_LABEL_RE = re.compile(r'\s*([A-Za-z_][A-Za-z0-9_]*):\s*$')
+GOTO_RE = re.compile(r'\bgoto ([A-Za-z_][A-Za-z0-9_]*);')
+
+
+def remove_redo_exits(text: str) -> str:
+    """Drops the access redo paths. The core never redoes an access."""
+    def resume_exit(match: re.Match[str]) -> str:
+        resume = int(match.group('resume'))
+        if resume % 2 != 0:
+            raise TranspileError(f'resume substate {resume} is odd')
+        return f'\tif(m_icount <= 0) {{\n\t\tm_inst_substate = {resume};\n\t\treturn;\n\t}}\n'
+
+    text = REDO_EXIT_RE.sub(resume_exit, text)
+    text = REDO_ONLY_EXIT_RE.sub('', text)
+    if 'access_to_be_redone' in text:
+        index = text.index('access_to_be_redone')
+        line = text.count('\n', 0, index) + 1
+        raise TranspileError(f'access_to_be_redone() outside the known exit patterns at input line {line}')
+    lines = []
+    for line in text.split('\n'):
+        match = RESUME_CASE_RE.match(line)
+        if match and int(match.group(1)) % 2 != 0:
+            continue
+        lines.append(line)
+    return '\n'.join(lines)
+
+
+def strip_substate_switch(name: str, body: list[str]) -> tuple[list[str], list[str]]:
+    """Splits a partial handler into its rx/ry declarations and the body of its substate switch."""
+    declarations = []
+    index = 0
+    while index < len(body) and re.match(r'\tint (rx|ry) = .*;$', body[index]):
+        declarations.append(body[index])
+        index += 1
+    if body[index:index + 2] != ['\tswitch(m_inst_substate) {', '\tcase 0:'] or body[-1] != '\t}':
+        raise TranspileError(f'{name}: the handler does not have the substate switch shape')
+    inner = body[index + 2:-1]
+    for line in inner:
+        if RESUME_CASE_RE.match(line):
+            continue
+        if re.search(r'\bswitch\b|\bcase\b|\[\[fallthrough\]\]|\bint\s+(rx|ry)\b', line):
+            raise TranspileError(f'{name}: unexpected construct in the handler: {line.strip()}')
+    return declarations, inner
+
+
+def check_mapped_register_rule(name: str, declarations: list[str], body: list[str]):
+    """Fails when a stack pointer mapped rx or ry is used after update_user_super().
+
+    A resumed handler recomputes rx and ry at entry. Such a use would then read the other stack pointer.
+    """
+    mapped = [match.group(1) for line in declarations
+              for match in [re.match(r'\tint (rx|ry) = .*map_sp', line)] if match]
+    if not mapped:
+        return
+    updates = [index for index, line in enumerate(body) if 'update_user_super()' in line]
+    if not updates:
+        return
+    first_update = updates[0]
+    use_re = re.compile(r'\b(' + '|'.join(mapped) + r')\b')
+    for line in body[first_update:]:
+        if use_re.search(line):
+            raise TranspileError(f'{name}: {line.strip()} uses a mapped register after update_user_super()')
+    label_lines = {match.group(1): index for index, line in enumerate(body)
+                   for match in [GOTO_LABEL_RE.match(line)] if match}
+    pending = [target for line in body[first_update:] for target in GOTO_RE.findall(line)]
+    visited = set()
+    while pending:
+        target = pending.pop()
+        if target in visited:
+            continue
+        visited.add(target)
+        reachable = body[label_lines[target]:]
+        if any(use_re.search(line) for line in reachable):
+            raise TranspileError(f'{name}: goto {target} reaches a mapped register use after update_user_super()')
+        pending.extend(other for line in reachable for other in GOTO_RE.findall(line))
 
 
 def split_blocks(body: list[str]):
-    blocks: list[tuple[str, list[str]]] = [('ENTRY', [])]
+    """Splits a handler body at its resume points and goto labels."""
+    blocks: list[tuple[str | int, list[str]]] = [(0, [])]
     for line in body:
-        match = re.match(r'\s*([A-Za-z_][A-Za-z0-9_]*):\s*$', line)
-        if match:
-            blocks.append((match.group(1).upper(), []))
+        resume = RESUME_CASE_RE.match(line)
+        label = GOTO_LABEL_RE.match(line)
+        if resume:
+            blocks.append((int(resume.group(1)), []))
+        elif label:
+            blocks.append((label.group(1).upper(), []))
         else:
             blocks[-1][1].append(line)
     return blocks
@@ -356,48 +450,48 @@ def block_ends_control(lines: list[str]) -> bool:
     return False
 
 
-def translate_function(name: str, body: list[str]) -> str:
+def translate_function(name: str, body: list[str]) -> tuple[str, int]:
+    """Translates one partial handler. Returns the Rust code and the largest resume substate."""
+    declarations, inner = strip_substate_switch(name, body)
+    check_mapped_register_rule(name, declarations, inner)
+    blocks = split_blocks(inner)
+    resume_ids = [key for key, _ in blocks if isinstance(key, int)]
+    largest_substate = max(resume_ids)
+    if sorted(resume_ids) != list(range(0, largest_substate + 1, 2)):
+        raise TranspileError(f'{name}: resume substates {resume_ids} are not 0, 2, 4, ...')
     out = [f'    fn {name}<B: Bus>(&mut self, bus: &mut B) {{']
-    if has_labels(body):
-        hoisted = []
-        filtered_body = []
-        for raw_line in body:
-            stripped = raw_line.strip()
-            decl = re.match(r'int (rx|ry) = (.*);$', stripped)
-            if decl:
-                hoisted.append(f'        let {decl.group(1)} = ({translate_expr(decl.group(2))}) as usize;')
-            else:
-                filtered_body.append(raw_line)
-        out.extend(hoisted)
-        blocks = split_blocks(filtered_body)
-        ids = {label: i for i, (label, _) in enumerate(blocks)}
-        for label, value in ids.items():
-            out.append(f'        const {label}: u32 = {value};')
-        out.append('        let mut label = ENTRY;')
-        out.append('        loop {')
-        out.append('            match label {')
-        for idx, (label, lines) in enumerate(blocks):
-            out.append(f'                {label} => {{')
-            translated = translate_lines(lines)
-            # Remove TAS normal else write after callback block: easier cleanup pass below.
-            for t in translated:
-                if t:
-                    out.append('                    ' + t.lstrip())
-            if not block_ends_control(translated):
-                if idx + 1 < len(blocks):
-                    out.append(f'                    label = {blocks[idx + 1][0]};')
-                    out.append('                    continue;')
-                else:
-                    out.append('                    break;')
-            out.append('                }')
-        out.append('                _ => unreachable!(),')
-        out.append('            }')
-        out.append('        }')
-    else:
-        for t in translate_lines(body):
+    for line in declarations:
+        decl = re.match(r'\tint (rx|ry) = (.*);$', line)
+        out.append(f'        let {decl.group(1)} = ({translate_expr(decl.group(2))}) as usize;')
+    if len(blocks) == 1:
+        for t in translate_lines(inner):
             out.append('    ' + t if t else '')
+        out.append('    }')
+        return '\n'.join(out), largest_substate
+    goto_labels = [key for key, _ in blocks if isinstance(key, str)]
+    for offset, label in enumerate(goto_labels):
+        out.append(f'        const {label}: u32 = {largest_substate + 1 + offset};')
+    out.append('        let mut label = self.state.m_inst_substate;')
+    out.append('        loop {')
+    out.append('            match label {')
+    for idx, (label, lines) in enumerate(blocks):
+        out.append(f'                {label} => {{')
+        translated = translate_lines(lines)
+        for t in translated:
+            if t:
+                out.append('                ' + t)
+        if not block_ends_control(translated):
+            if idx + 1 < len(blocks):
+                out.append(f'                    label = {blocks[idx + 1][0]};')
+                out.append('                    continue;')
+            else:
+                out.append('                    break;')
+        out.append('                }')
+    out.append('                _ => unreachable!(),')
+    out.append('            }')
+    out.append('        }')
     out.append('    }')
-    return '\n'.join(out)
+    return '\n'.join(out), largest_substate
 
 
 def cleanup_tas(code: str) -> str:
@@ -411,25 +505,46 @@ def cleanup_tas(code: str) -> str:
     return code
 
 
-def generate(sif: str, decode: str) -> str:
-    text = Path(sif).read_text()
+def handler_name(name: str) -> str:
+    """Returns the Rust name of a partial handler: the generator name without its "_ip" suffix."""
+    if not name.endswith('_ip'):
+        raise TranspileError(f'{name}: the handler name has no "_ip" suffix')
+    return name[:-len('_ip')]
+
+
+def generate(sip: str, decode: str) -> str:
+    text = Path(sip).read_text()
     text = re.sub(r'\n\tif\(!m_tas_write_callback\.isnull\(\)\)\n\t\tm_tas_write_callback\(m_aob, m_dbout\);\n\telse\n\t\tm_mmu->write_data\([^;]+\);', r'\n\twrite_tas_data(m_aob, m_dbout);', text)
+    text = remove_redo_exits(text)
     functions = extract_functions(text)
-    table = extract_table(text)
+    table = [handler_name(name) for name in extract_table(text)]
+    names = [handler_name(name) for name, _ in functions]
+    if len(set(names)) != len(names):
+        raise TranspileError('handler names are not unique without the "_ip" suffix')
+    largest_substates = {}
     out = []
     out.append('// Generated from vendored MAME m68000 tables. See README.md.')
     out.append('#[allow(clippy::all, unused_variables, unused_parens, unreachable_code, non_snake_case)]')
     out.append('impl M68000 {')
     for name, body in functions:
-        out.append(translate_function(name, body))
-    out.append('    fn dispatch_full<B: Bus>(&mut self, bus: &mut B, state: u32) {')
+        code, largest_substate = translate_function(handler_name(name), body)
+        largest_substates[handler_name(name)] = largest_substate
+        out.append(code)
+    out.append('    /// Runs the handler of `state` from the resume point in `m_inst_substate`.')
+    out.append('    fn dispatch<B: Bus>(&mut self, bus: &mut B, state: u32) {')
     out.append('        match state {')
     for idx, name in enumerate(table):
         out.append(f'            {idx} => self.{name}(bus),')
-    out.append('            _ => self.state_illegal_if(bus),')
+    out.append('            _ => self.state_illegal(bus),')
     out.append('        }')
     out.append('    }')
     out.append('}')
+    out.append('')
+    out.append('/// Largest resume substate of the handler of each state. The resume substates are the even values up to it.')
+    out.append(f'const MAX_RESUME_SUBSTATE: [u32; {len(table)}] = [')
+    for name in table:
+        out.append(f'    {largest_substates[name]},')
+    out.append('];')
     out.append('')
     out.append(translate_decode(Path(decode).read_text()))
     return qualify_runtime_fields(cleanup_tas('\n'.join(out)))
