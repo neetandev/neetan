@@ -7,7 +7,7 @@
 //! compose -> framebuffer bytes, for both 8-color digital and 16-color
 //! analog palettes, in 400-line and 200-line modes.
 
-use common::{Bus, Cpu, CpuMode, MachineModel};
+use common::{Bus, CpuMode, MachineModel};
 use machine_98::{BUILTIN_FONT_ROM, Pc9801Bus, Pc9801F};
 
 const DEBUG_GDC_ROM: &[u8] = include_bytes!("../../../utils/debug/debug_gdc.rom");
@@ -21,7 +21,7 @@ const FB_HEIGHT_MAX: u32 = 480;
 fn run_mode(mode: u8) -> (Vec<u8>, u32) {
     let bus = Pc9801Bus::new(MachineModel::PC9801F, CpuMode::High, 48000);
 
-    let mut machine = Pc9801F::new(cpu::I8086::new(), bus);
+    let mut machine = Pc9801F::new(machine_98::pc9801f_cpu(), bus);
     machine.bus.load_font_rom(BUILTIN_FONT_ROM);
     machine.bus.load_bios_rom(DEBUG_GDC_ROM);
     machine.bus.write_byte(MODE_BYTE_ADDR, mode);

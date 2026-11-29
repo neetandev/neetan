@@ -3,7 +3,7 @@ use common::temporary::TemporaryFolder;
 use super::{
     TEST_CODE, boot_and_run_f, boot_and_run_ra, boot_and_run_vm, boot_and_run_vx, create_machine_f,
     create_machine_ra, create_machine_vm, create_machine_vx, read_ivt_vector, read_ram_u16,
-    write_bytes,
+    start_8086, write_bytes,
 };
 const INT1AH_BUDGET: u64 = 2_000_000;
 const RESULT: u32 = 0x0600;
@@ -542,15 +542,7 @@ fn boot_and_run_printer_f(code: &[u8], budget: u64) -> (machine_98::Pc9801F, Tem
     machine.bus.attach_printer(file);
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, TEST_CODE, code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I8086State {
-            ip: TEST_CODE as u16,
-            ..Default::default()
-        };
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(budget);
     (machine, folder)
 }

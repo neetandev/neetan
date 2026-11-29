@@ -1,8 +1,9 @@
-use common::{Bus, Cpu};
+use common::Bus;
 use machine_98::Pc9801F;
 
 use super::{
-    KB_STATUS_START, TEST_CALLBACK, TEST_CODE, create_machine_f, read_ivt_vector, write_bytes,
+    KB_STATUS_START, TEST_CALLBACK, TEST_CODE, create_machine_f, read_ivt_vector, start_8086,
+    write_bytes,
 };
 
 const RESULT_AX: u32 = 0x0600;
@@ -30,16 +31,7 @@ fn int18h_key_code_read_polls_pending_scancode_when_interrupts_disabled() {
     }
 
     machine.bus.push_keyboard_scancode(N_KEY_MAKE);
-    machine.cpu.load_state(&{
-        let mut state = cpu::I8086State {
-            ip: 0x0100,
-            ..Default::default()
-        };
-        state.initialize_cold_frontend();
-        state.set_sp(0x4000);
-        state.set_compressed_flags(0x0002);
-        state
-    });
+    start_8086(&mut machine.cpu, 0x0100, 0x4000);
 
     machine.run_for(100_000);
 
@@ -210,16 +202,7 @@ fn run_key_interrupt(make_code: u8, release_code: Option<u8>, status_bit: u8) ->
         &key_interrupt_program(status_bit, release_code.is_some()),
     );
 
-    machine.cpu.load_state(&{
-        let mut state = cpu::I8086State {
-            ip: TEST_CODE as u16,
-            ..Default::default()
-        };
-        state.initialize_cold_frontend();
-        state.set_sp(INTERRUPTED_STACK_TOP);
-        state.set_compressed_flags(0x0002);
-        state
-    });
+    start_8086(&mut machine.cpu, TEST_CODE as u16, INTERRUPTED_STACK_TOP);
     machine.bus.push_keyboard_scancode(make_code);
     machine.run_for(KEY_INTERRUPT_BUDGET);
     if let Some(release_code) = release_code {

@@ -206,6 +206,7 @@ version = "2026.11.1"
 dependencies = [
  "common",
  "cpu",
+ "cpu_808x",
  "device",
  "dos",
  "resampler",
