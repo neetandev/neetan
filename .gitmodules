@@ -28,3 +28,6 @@
 [submodule "crates/cpu_808x/tests/SingleStepTests/8086"]
 	path = crates/cpu_808x/tests/SingleStepTests/8086
 	url = https://github.com/SingleStepTests/8086
+[submodule "crates/cpu_vx0/tests/SingleStepTests/v20"]
+	path = crates/cpu_vx0/tests/SingleStepTests/v20
+	url = https://github.com/SingleStepTests/v20

@@ -984,6 +984,22 @@ impl NecVx0 {
         self.prefetch_queue[(self.prefetch_head + index) % PREFETCH_QUEUE_STORAGE]
     }
 
+    /// Returns the number of bytes of the completed fetch that have yet to enter the prefetch
+    /// queue.
+    pub const fn pending_fetch_length(&self) -> usize {
+        self.pending_prefetch_bytes as usize
+    }
+
+    /// Returns byte `index` of the completed fetch that has yet to enter the prefetch queue, or
+    /// zero for an index at or past `pending_fetch_length`.
+    pub const fn pending_fetch_byte(&self, index: usize) -> u8 {
+        if index < self.pending_fetch_length() {
+            (self.pending_prefetch_data >> (index * 8)) as u8
+        } else {
+            0
+        }
+    }
+
     /// Returns the prefetch queue size of the model in bytes.
     pub const fn queue_capacity(&self) -> usize {
         match self.model {
