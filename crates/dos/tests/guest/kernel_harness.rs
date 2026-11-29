@@ -300,7 +300,7 @@ pub fn start_dosinit(machine: &mut GuestMachine) {
 /// Runs DOSINIT and returns the registers of its return.
 pub fn run_dosinit(machine: &mut GuestMachine) -> DosInitReturn {
     start_dosinit(machine);
-    assert!(machine.run_steps(5_000_000), "DOSINIT did not return");
+    assert!(machine.run_cycles(100_000_000), "DOSINIT did not return");
     let word = |machine: &mut GuestMachine, offset: u16| {
         machine.read_word(linear(SYSINIT_SEGMENT, offset))
     };

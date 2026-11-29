@@ -1,5 +1,5 @@
 use common::Cpu as _;
-use cpu::{I286, I286State, I386, I386State, SegReg32, V30State, VX0};
+use cpu::{I286, I286State, I386, I386State, SegReg32};
 
 const RAM_SIZE: usize = 1024 * 1024;
 const ADDRESS_MASK: u32 = 0x000F_FFFF;
@@ -202,59 +202,8 @@ trait RepCpuHarness {
     fn cx(cpu: &Self::Cpu) -> u16;
 }
 
-struct V30Harness;
 struct I286Harness;
 struct I386Harness;
-
-impl RepCpuHarness for V30Harness {
-    type Cpu = VX0;
-
-    fn build_cpu() -> Self::Cpu {
-        VX0::new()
-    }
-
-    fn set_state(cpu: &mut Self::Cpu, cs: u16, ip: u16, ds: u16, es: u16, ss: u16, sp: u16) {
-        let mut state = V30State::default();
-        state.set_cs(cs);
-        state.ip = ip;
-        state.set_ds(ds);
-        state.set_es(es);
-        state.set_ss(ss);
-        state.set_sp(sp);
-        // IF=1, MF=1 (V30 native mode).
-        state.set_compressed_flags(0x8202);
-        state.initialize_cold_frontend();
-        cpu.load_state(&state);
-    }
-
-    fn set_si(cpu: &mut Self::Cpu, value: u16) {
-        cpu.state.set_si(value);
-    }
-
-    fn set_di(cpu: &mut Self::Cpu, value: u16) {
-        cpu.state.set_di(value);
-    }
-
-    fn set_cx(cpu: &mut Self::Cpu, value: u16) {
-        cpu.state.set_cx(value);
-    }
-
-    fn ip(cpu: &Self::Cpu) -> u16 {
-        cpu.state.ip
-    }
-
-    fn si(cpu: &Self::Cpu) -> u16 {
-        cpu.state.si()
-    }
-
-    fn di(cpu: &Self::Cpu) -> u16 {
-        cpu.state.di()
-    }
-
-    fn cx(cpu: &Self::Cpu) -> u16 {
-        cpu.state.cx()
-    }
-}
 
 impl RepCpuHarness for I286Harness {
     type Cpu = I286;
@@ -524,11 +473,6 @@ fn i386_protected_rep_movsd_backward_with_irq_resumes_after_iret() {
 }
 
 #[test]
-fn v30_rep_movsb_single_cycle_slice() {
-    assert_rep_movsb_single_cycle_slice::<V30Harness>();
-}
-
-#[test]
 fn i286_rep_movsb_single_cycle_slice() {
     assert_rep_movsb_single_cycle_slice::<I286Harness>();
 }
@@ -536,11 +480,6 @@ fn i286_rep_movsb_single_cycle_slice() {
 #[test]
 fn i386_rep_movsb_single_cycle_slice() {
     assert_rep_movsb_single_cycle_slice::<I386Harness>();
-}
-
-#[test]
-fn v30_rep_movsb_with_irq_resumes_after_iret() {
-    assert_rep_movsb_irq_resume_after_iret::<V30Harness>();
 }
 
 #[test]

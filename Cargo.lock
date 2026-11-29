@@ -128,6 +128,7 @@ dependencies = [
  "blake3",
  "common",
  "cpu",
+ "cpu_808x",
  "device",
  "machine_98",
  "save_state",

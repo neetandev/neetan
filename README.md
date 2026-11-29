@@ -13,7 +13,7 @@ BIOS or OS files to run the vast majority of the games for that system.
 ## Supported systems
 
 | Family                                         | Compatibility              |
-|------------------------------------------------|----------------------------|
+| ---------------------------------------------- | -------------------------- |
 | [NEC PC-9801 / PC-9821](doc/machine-pc98.md)   | [List](doc/games-pc98.md)  |
 | [NEC PC-88VA2](doc/machine-pc88va.md)          | [List](doc/games-88va.md)  |
 | [NEC PC-8001 / PC-8801](doc/machine-pc88.md)   | -                          |
@@ -32,16 +32,16 @@ does not need an operating system, since it ships with an MS-DOS compatible DOS.
 
 ## Features
 
-* Game manager with one library for each system.
-* Built-in MS-DOS compatible DOS with EMS, XMS and MSCDEX drivers for the PC-98.
-* Runtime savestates for fast saving and loading.
-* CRT effect, pixel-art scaling and a choice of 4:3 or square pixel aspect.
-* Yamaha FM synthesis (OPN, OPNA, OPM, OPL, SSG).
-* MIDI Roland MT-32 and SC-55 emulation.
-* User interface in English, Japanese, German, French, Spanish, Simplified Chinese and Traditional Chinese.
-* Copy of on-screen Japanese text to the clipboard on the PC-98, for use with translation tools.
-* Commands to create disk images, convert hard disk images and copy files into FAT-formatted images.
-* A headless frontend, `neetan-auto`, that runs R7RS Scheme scripts against an emulated machine.
+- Game manager with one library for each system.
+- Built-in MS-DOS compatible DOS with EMS, XMS and MSCDEX drivers for the PC-98.
+- Runtime savestates for fast saving and loading.
+- CRT effect, pixel-art scaling and a choice of 4:3 or square pixel aspect.
+- Yamaha FM synthesis (OPN, OPNA, OPM, OPL, SSG).
+- MIDI Roland MT-32 and SC-55 emulation.
+- User interface in English, Japanese, German, French, Spanish, Simplified Chinese and Traditional Chinese.
+- Copy of on-screen Japanese text to the clipboard on the PC-98, for use with translation tools.
+- Commands to create disk images, convert hard disk images and copy files into FAT-formatted images.
+- A headless frontend, `neetan-auto`, that runs R7RS Scheme scripts against an emulated machine.
 
 ## Screenshots
 
@@ -56,17 +56,17 @@ We try to provide the best possible accuracy for CPUs where game software actual
 depended on exact timing behaviour. The older the CPUs are, the more important cycle
 exact timings become.
 
-| CPU     | Systems                        | Timing                                                                         |
-|---------|--------------------------------|--------------------------------------------------------------------------------|
-| Z80     | PC-88, PC-6000, MSX, X1        | Cycle-count accurate                                                           |
-| MC6809  | FM-7                           | Cycle-count accurate against test data of the MAME core                        |
-| MC68000 | X68000                         | Cycle-exact, microcoded. Port the MAME core                                    |
-| 8086    | PC-9801F                       | Cycle-count accurate                                                           |
-| V30     | PC-9801VM, PC-88VA             | Cycle-count accurate                                                           |
-| 80286   | PC-9801VX                      | Calibrated against real 80286 traces, within 1% of the real cycle count        |
-| 80386SX | PC-9801RS, FM Towns            | Calibrated against real 386EX traces, within 1% of the real cycle count        |
-| 80386DX | PC-9801RA, FM Towns II CX      | Datasheet timings                                                              |
-| 80486   | PC-9821, FM Towns II MX, PC/AT | Datasheet timings                                                              |
+| CPU     | Systems                        | Timing                                                                  |
+| ------- | ------------------------------ | ----------------------------------------------------------------------- |
+| Z80     | PC-88, PC-6000, MSX, X1        | Cycle-count accurate                                                    |
+| MC6809  | FM-7                           | Cycle-count accurate against test data of the MAME core                 |
+| MC68000 | X68000                         | Cycle-exact, microcoded. Port of the MAME core                          |
+| 8086    | PC-9801F                       | Cycle-exact, microcoded. Port of the XTCE Blue core                     |
+| V30     | PC-9801VM, PC-88VA             | Cycle-exact, microcoded. Port of the XTCE Blue core                     |
+| 80286   | PC-9801VX                      | Calibrated against real 80286 traces, within 1% of the real cycle count |
+| 80386SX | PC-9801RS, FM Towns            | Calibrated against real 386EX traces, within 1% of the real cycle count |
+| 80386DX | PC-9801RA, FM Towns II CX      | Datasheet timings                                                       |
+| 80486   | PC-9821, FM Towns II MX, PC/AT | Datasheet timings                                                       |
 
 The tests are the [SingleStepTests](https://github.com/SingleStepTests) per-instruction
 suites and [test386.asm](https://github.com/barotto/test386.asm). The 80386 and 80486
@@ -105,7 +105,7 @@ by the emulator.
 
 ## Documentation
 
-* Systems: [PC-9801 / PC-9821](doc/machine-pc98.md),
+- Systems: [PC-9801 / PC-9821](doc/machine-pc98.md),
   [PC-88VA2](doc/machine-pc88va.md),
   [PC-8001 / PC-8801](doc/machine-pc88.md),
   [PC-6001 / PC-6601](doc/machine-pc6000.md),
@@ -115,14 +115,14 @@ by the emulator.
   [X68000](doc/machine-x68k.md),
   [X1](doc/machine-x1.md),
   [PC/AT (DOS/V)](doc/machine-at.md)
-* [ROMs](doc/roms.md): the ROM files of every system
-* [Controls](doc/controls.md): shortcuts, mouse capture and quick save
-* [Command line](doc/command-line.md): options, machine types and commands
-* [Configuration](doc/configuration.md): settings file, folder layout, game files and
+- [ROMs](doc/roms.md): the ROM files of every system
+- [Controls](doc/controls.md): shortcuts, mouse capture and quick save
+- [Command line](doc/command-line.md): options, machine types and commands
+- [Configuration](doc/configuration.md): settings file, folder layout, game files and
   key bindings
-* [Disk images](doc/disk-images.md): image formats and disk image tools
-* [Automation](doc/api.md): `neetan-auto` and its Scheme API
-* [Building](doc/building.md): requirements, build features and binary license
+- [Disk images](doc/disk-images.md): image formats and disk image tools
+- [Automation](doc/api.md): `neetan-auto` and its Scheme API
+- [Building](doc/building.md): requirements, build features and binary license
 
 ## Building
 
@@ -147,21 +147,22 @@ IssueとPull Requestは日本語でも英語でも受け付けています。
 
 These projects provided references and test vectors for the implementation:
 
-* [Common Source Code Project](https://takeda-toshiya.my.coocan.jp/common/index.html)
-* [MAME](https://www.mamedev.org/)
-* [MartyPC](https://github.com/dbalsom/martypc)
-* [NP21W](https://simk98.github.io/np21w/)
-* [openMSX](https://openmsx.org/)
-* [Tsugaru](https://github.com/captainys/TOWNSEMU)
-* [XEiJ](https://stdkmd.net/xeij/)
-* [SingleStepTests](https://github.com/SingleStepTests)
-* [undoc98](https://www.webtech.co.jp/company/doc/undocumented_mem/index.html)
+- [Common Source Code Project](https://takeda-toshiya.my.coocan.jp/common/index.html)
+- [MAME](https://www.mamedev.org/)
+- [MartyPC](https://github.com/dbalsom/martypc)
+- [XTCE-Blue](https://github.com/dbalsom/XTCE-Blue)
+- [NP21W](https://simk98.github.io/np21w/)
+- [openMSX](https://openmsx.org/)
+- [Tsugaru](https://github.com/captainys/TOWNSEMU)
+- [XEiJ](https://stdkmd.net/xeij/)
+- [SingleStepTests](https://github.com/SingleStepTests)
+- [undoc98](https://www.webtech.co.jp/company/doc/undocumented_mem/index.html)
 
 Neetan contains Rust ports of these projects:
 
-* [ymfm](https://github.com/aaronsgiles/ymfm): Yamaha OPM, OPN and OPL emulation
-* [Nuked-SC55](https://github.com/nukeykt/Nuked-SC55): Roland SC-55 emulation
-* [munt](https://github.com/munt/munt): Roland MT-32 emulation
+- [ymfm](https://github.com/aaronsgiles/ymfm): Yamaha OPM, OPN and OPL emulation
+- [Nuked-SC55](https://github.com/nukeykt/Nuked-SC55): Roland SC-55 emulation
+- [munt](https://github.com/munt/munt): Roland MT-32 emulation
 
 ## License
 

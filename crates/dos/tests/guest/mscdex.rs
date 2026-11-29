@@ -472,7 +472,7 @@ fn autoexec_changes_to_the_guest_drive_before_its_volume_loads() {
     code.extend(exec_command_com());
     machine.start_program_at(SYSINIT_SEGMENT, &code);
     assert!(
-        !machine.run_steps(3_000_000),
+        !machine.run_cycles(60_000_000),
         "the permanent shell does not return"
     );
     let output = String::from_utf8_lossy(&console_output(&mut machine)).into_owned();
