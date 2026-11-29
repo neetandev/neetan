@@ -4,6 +4,8 @@
 //! that the access reports become clocks with READY low. The bridge also latches the yield and
 //! reset requests that a device access raises.
 
+use save_state::{StateValidationError, ValidateState};
+
 use crate::BusStatus;
 
 /// Address mask of the 20-bit memory address space.
@@ -15,35 +17,51 @@ const FLOATING_DATA: u16 = 0xFF;
 /// Clocks from the T1 clock of a bus cycle to its first T3 clock.
 const CLOCKS_TO_T3: u8 = 2;
 
-/// State of the bus cycle in progress and the requests latched from device accesses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BusBridge {
-    /// Address of the bus cycle in progress, 16-bit for I/O.
-    address: u32,
-    /// Bus status of the bus cycle in progress.
-    status: BusStatus,
-    /// Width of the bus cycle in bytes.
-    width: u8,
-    /// A bus cycle started and READY has not completed it yet.
-    cycle_active: bool,
-    /// The device access of the bus cycle in progress is done.
-    access_done: bool,
-    /// Clocks since the T1 clock of the bus cycle, saturated at `CLOCKS_TO_T3`.
-    clocks_since_start: u8,
-    /// Clocks with READY low that the bus cycle still has to insert.
-    wait_states: u32,
-    /// Data the core drives for a write cycle.
-    write_data: u16,
-    /// Data of the last completed read, fetch or interrupt acknowledge cycle.
-    read_data: u16,
-    /// The last interrupt acknowledge cycle was the first of its pair.
-    first_acknowledge_done: bool,
-    /// A yield request waits for the next instruction boundary.
-    yield_latched: bool,
-    /// A reset request ends the run.
-    reset_latched: bool,
-    /// Bus cycle at which the last run returned with the CPU halted and the bus idle.
-    halted_return_cycle: Option<u64>,
+save_state::runtime_state! {
+    /// State of the bus cycle in progress and the requests latched from device accesses.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct BusBridge {
+        /// Address of the bus cycle in progress, 16-bit for I/O.
+        address: u32,
+        /// Bus status of the bus cycle in progress.
+        status: BusStatus,
+        /// Width of the bus cycle in bytes.
+        width: u8,
+        /// A bus cycle started and READY has not completed it yet.
+        cycle_active: bool,
+        /// The device access of the bus cycle in progress is done.
+        access_done: bool,
+        /// Clocks since the T1 clock of the bus cycle, saturated at `CLOCKS_TO_T3`.
+        clocks_since_start: u8,
+        /// Clocks with READY low that the bus cycle still has to insert.
+        wait_states: u32,
+        /// Data the core drives for a write cycle.
+        write_data: u16,
+        /// Data of the last completed read, fetch or interrupt acknowledge cycle.
+        read_data: u16,
+        /// The last interrupt acknowledge cycle was the first of its pair.
+        first_acknowledge_done: bool,
+        /// A yield request waits for the next instruction boundary.
+        yield_latched: bool,
+        /// A reset request ends the run.
+        reset_latched: bool,
+        /// Bus cycle at which the last run returned with the CPU halted and the bus idle.
+        halted_return_cycle: Option<u64>,
+    }
+}
+
+impl ValidateState for BusBridge {
+    fn validate_state(&self, _context: &()) -> Result<(), StateValidationError> {
+        if self.width != 1 && self.width != 2 {
+            return Err(StateValidationError::new("bus cycle width is invalid"));
+        }
+        if self.clocks_since_start > CLOCKS_TO_T3 {
+            return Err(StateValidationError::new(
+                "bus cycle clock count is invalid",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for BusBridge {

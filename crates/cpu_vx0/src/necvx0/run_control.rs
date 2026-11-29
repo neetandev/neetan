@@ -187,13 +187,17 @@ impl NecVx0 {
     /// Runs `clocks` clocks of a halted CPU with an idle bus, INTR low and no hold. Once a clock
     /// changes nothing but the clock counter, every further clock does the same and only adds
     /// to the counter. The core reads the clock counter only as the difference to a stored
-    /// clock of an event, which an idle clock never records.
+    /// clock of an event, which an idle clock never records. A clock that leaves the halted
+    /// state with an idle bus ends the fast forward.
     fn fast_forward_halted(&mut self, clocks: u64) {
         let mut remaining = clocks;
         while remaining != 0 {
             let before = self.clone();
             self.clock(&mut IdleHost);
             remaining -= 1;
+            if !self.halted_with_idle_bus() {
+                return;
+            }
             let mut settled = before;
             settled.clocks = self.clocks;
             if settled == *self {
@@ -464,6 +468,22 @@ mod tests {
             assert_eq!(bus.interrupts.nmi_acknowledges, 1, "{model:?}");
             assert_eq!(cpu.cs(), HANDLER_SEGMENT, "{model:?}");
             assert_eq!(cpu.ax(), 0x1234, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn fast_forward_ends_when_a_pending_nmi_wakes_the_cpu() {
+        for model in MODELS {
+            let (mut cpu, mut bus) = setup(model, &[0xF4]);
+            cpu.run_for(1_000, &mut bus);
+            assert!(cpu.halted(), "{model:?}");
+            cpu.bus_bridge.set_halted_return_cycle(0);
+            cpu.nmi_pending = true;
+            bus.cycle = 10_000_000_000;
+            let before = cpu.cycle_count();
+            cpu.run_for(10, &mut bus);
+            assert!(cpu.cycle_count() - before < 100, "{model:?}");
+            assert!(!cpu.halted(), "{model:?}");
         }
     }
 

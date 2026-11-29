@@ -1,43 +1,47 @@
 //! Bus, T-state, register and queue status types shared by the core and its host.
 
-/// Physical S2:S0 bus status encoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum BusStatus {
-    /// Interrupt acknowledge cycle.
-    InterruptAcknowledge = 0,
-    /// I/O read cycle.
-    IoRead = 1,
-    /// I/O write cycle.
-    IoWrite = 2,
-    /// Halt status.
-    Halt = 3,
-    /// Instruction fetch (code read).
-    InstructionFetch = 4,
-    /// Memory read cycle.
-    MemoryRead = 5,
-    /// Memory write cycle.
-    MemoryWrite = 6,
-    /// Passive (no bus cycle).
-    Passive = 7,
+save_state::runtime_state_enum! {
+    /// Physical S2:S0 bus status encoding.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(u8)]
+    pub enum BusStatus {
+        /// Interrupt acknowledge cycle.
+        InterruptAcknowledge = 0,
+        /// I/O read cycle.
+        IoRead = 1,
+        /// I/O write cycle.
+        IoWrite = 2,
+        /// Halt status.
+        Halt = 3,
+        /// Instruction fetch (code read).
+        InstructionFetch = 4,
+        /// Memory read cycle.
+        MemoryRead = 5,
+        /// Memory write cycle.
+        MemoryWrite = 6,
+        /// Passive (no bus cycle).
+        Passive = 7,
+    }
 }
 
-/// Bus cycle state of the CPU in one clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum TState {
-    /// Idle clock without a bus cycle.
-    TIdle = 0,
-    /// Address phase with ALE.
-    T1 = 1,
-    /// Status and write data phase.
-    T2 = 2,
-    /// Data phase, READY sampled.
-    T3 = 3,
-    /// Bus cycle end.
-    T4 = 4,
-    /// Wait state inserted by a deasserted READY.
-    TWait = 5,
+save_state::runtime_state_enum! {
+    /// Bus cycle state of the CPU in one clock.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(u8)]
+    pub enum TState {
+        /// Idle clock without a bus cycle.
+        TIdle = 0,
+        /// Address phase with ALE.
+        T1 = 1,
+        /// Status and write data phase.
+        T2 = 2,
+        /// Data phase, READY sampled.
+        T3 = 3,
+        /// Bus cycle end.
+        T4 = 4,
+        /// Wait state inserted by a deasserted READY.
+        TWait = 5,
+    }
 }
 
 /// Index into the 32-entry register file of the microcode datapath.
@@ -110,16 +114,18 @@ pub enum Register {
     Di = 31,
 }
 
-/// Queue status QS1:QS0 encoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum QueueReadState {
-    /// No queue operation.
-    NoOperation = 0,
-    /// First byte of an instruction taken from the queue.
-    FirstByte = 1,
-    /// Queue flushed.
-    Flush = 2,
-    /// Subsequent byte of an instruction taken from the queue.
-    SubsequentByte = 3,
+save_state::runtime_state_enum! {
+    /// Queue status QS1:QS0 encoding.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(u8)]
+    pub enum QueueReadState {
+        /// No queue operation.
+        NoOperation = 0,
+        /// First byte of an instruction taken from the queue.
+        FirstByte = 1,
+        /// Queue flushed.
+        Flush = 2,
+        /// Subsequent byte of an instruction taken from the queue.
+        SubsequentByte = 3,
+    }
 }

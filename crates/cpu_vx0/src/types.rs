@@ -1,25 +1,27 @@
 //! Bus, T-state, register and queue status types shared by the core and its host.
 
-/// Physical S2:S0 bus status encoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum BusStatus {
-    /// Interrupt acknowledge cycle.
-    InterruptAcknowledge = 0,
-    /// I/O read cycle.
-    IoRead = 1,
-    /// I/O write cycle.
-    IoWrite = 2,
-    /// Halt status.
-    Halt = 3,
-    /// Instruction fetch (code read).
-    InstructionFetch = 4,
-    /// Memory read cycle.
-    MemoryRead = 5,
-    /// Memory write cycle.
-    MemoryWrite = 6,
-    /// Passive (no bus cycle).
-    Passive = 7,
+save_state::runtime_state_enum! {
+    /// Physical S2:S0 bus status encoding.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(u8)]
+    pub enum BusStatus {
+        /// Interrupt acknowledge cycle.
+        InterruptAcknowledge = 0,
+        /// I/O read cycle.
+        IoRead = 1,
+        /// I/O write cycle.
+        IoWrite = 2,
+        /// Halt status.
+        Halt = 3,
+        /// Instruction fetch (code read).
+        InstructionFetch = 4,
+        /// Memory read cycle.
+        MemoryRead = 5,
+        /// Memory write cycle.
+        MemoryWrite = 6,
+        /// Passive (no bus cycle).
+        Passive = 7,
+    }
 }
 
 /// Bus cycle state of the CPU in one clock.

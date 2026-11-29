@@ -3,21 +3,28 @@
 /// Storage capacity of the queue in bytes.
 pub const PREFETCH_QUEUE_CAPACITY: usize = 6;
 
-/// One queued byte with the IP at which the BIU fetched it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PrefetchEntry {
-    /// Fetched byte.
-    pub data: u8,
-    /// IP of the fetch, including wraparound.
-    pub address: u16,
+save_state::runtime_state! {
+    /// One queued byte with the IP at which the BIU fetched it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct PrefetchEntry {
+        /// Fetched byte.
+        pub data: u8,
+        /// IP of the fetch, including wraparound.
+        pub address: u16,
+    }
 }
 
-/// Fixed capacity ring buffer that holds the prefetched instruction bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PrefetchQueue {
-    entries: [PrefetchEntry; PREFETCH_QUEUE_CAPACITY],
-    head: u8,
-    count: u8,
+save_state::runtime_state! {
+    /// Fixed capacity ring buffer that holds the prefetched instruction bytes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct PrefetchQueue {
+        /// Storage slots.
+        entries: [PrefetchEntry; PREFETCH_QUEUE_CAPACITY],
+        /// Storage slot of the front entry.
+        head: u8,
+        /// Number of queued bytes.
+        count: u8,
+    }
 }
 
 impl PrefetchQueue {
@@ -34,6 +41,12 @@ impl PrefetchQueue {
     /// Returns the number of queued bytes.
     pub const fn len(&self) -> usize {
         self.count as usize
+    }
+
+    /// Returns true when the front entry lies in the storage and the queue holds at most
+    /// `capacity` bytes.
+    pub(crate) const fn is_within(&self, capacity: usize) -> bool {
+        (self.head as usize) < PREFETCH_QUEUE_CAPACITY && self.count as usize <= capacity
     }
 
     /// Returns the number of free slots.
