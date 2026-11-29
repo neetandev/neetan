@@ -193,6 +193,7 @@ version = "2026.11.1"
 dependencies = [
  "common",
  "cpu",
+ "cpu_vx0",
  "device",
  "rom_loader",
  "save_state",

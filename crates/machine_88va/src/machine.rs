@@ -13,7 +13,7 @@ save_state::runtime_state! {
 /// Machine-root state for one PC-88VA snapshot.
 #[derive(Clone)]
 struct Pc88VaRuntimeState {
-    main_cpu: cpu::V30State,
+    main_cpu: cpu_vx0::NecVx0State,
     sub_cpu: cpu::Z80State,
     bus: crate::bus::Pc88VaBusState,
 }}
@@ -24,7 +24,7 @@ const RESET_IP: u16 = 0xFFF0;
 /// A PC-88VA2 machine: the V30 main CPU, the Z80 floppy sub-CPU, and the VA bus.
 pub struct Pc88VaMachine<T: TraceSink = NoTrace> {
     /// The V30 main CPU.
-    pub cpu: cpu::V30,
+    pub cpu: cpu_vx0::NecVx0,
     /// The Z80 floppy sub-CPU (PC80S31K).
     pub sub_cpu: cpu::Z80,
     /// The VA system bus, owning memory and devices.
@@ -251,7 +251,7 @@ impl common::MachineInspector for Pc88VaMachine<common::tracing::ApplicationTrac
 
 impl<T: TraceSink> Pc88VaMachine<T> {
     /// Builds a machine around configured CPUs and bus.
-    pub fn new(cpu: cpu::V30, sub_cpu: cpu::Z80, bus: Pc88VaBus<T>) -> Self {
+    pub fn new(cpu: cpu_vx0::NecVx0, sub_cpu: cpu::Z80, bus: Pc88VaBus<T>) -> Self {
         Self { cpu, sub_cpu, bus }
     }
 
@@ -285,20 +285,26 @@ impl<T: TraceSink> Pc88VaMachine<T> {
             let current_cycle = self.bus.current_cycle();
             let resynchronizing = current_cycle < self.bus.resync_until;
 
-            // When the V30 is halted and no handshake is in flight, fast-forward
-            // to the next scheduled event so an IRQ can wake it, instead of
-            // stepping one tiny slice at a time. The sub CPU still runs for the
-            // elapsed time below.
+            // A slice ends at the next scheduled event. The event fires after the
+            // last clock of the slice, and a yield it raises stops the loop before
+            // the V30 runs on. A halted V30 with no handshake in flight
+            // fast-forwards to that event. The sub CPU still runs for the elapsed
+            // time below.
+            let event_slice_cycles = self
+                .bus
+                .next_event_cycle()
+                .unwrap_or(target_cycle)
+                .clamp(current_cycle + 1, target_cycle)
+                - current_cycle;
             let slice_cycles = if self.cpu.halted() && !resynchronizing {
-                let next_event_cycle = self.bus.next_event_cycle().unwrap_or(target_cycle);
-                next_event_cycle.clamp(current_cycle + 1, target_cycle) - current_cycle
+                event_slice_cycles
             } else {
                 let slice_cap = if resynchronizing {
                     SYNC_SLICE
                 } else {
                     TIGHT_SLICE
                 };
-                (target_cycle - current_cycle).min(slice_cap).max(1)
+                event_slice_cycles.min(slice_cap)
             };
             let slice_end = current_cycle + slice_cycles;
 
@@ -432,15 +438,16 @@ impl<T: TraceSink> Pc88VaMachine<T> {
 
 impl Pc88VaMachine<NoTrace> {
     /// Builds a reset V30 for the PC-88VA reset vector.
-    pub fn reset_cpu() -> cpu::V30 {
+    pub fn reset_cpu() -> cpu_vx0::NecVx0 {
         reset_cpu()
     }
 }
 
-/// Builds a reset V30 for the PC-88VA reset vector.
-pub fn reset_cpu() -> cpu::V30 {
-    let mut cpu = cpu::V30::new();
-    cpu.reset();
+/// Builds a reset V30 for the PC-88VA reset vector with the BUSY input held low, as the machine
+/// has no coprocessor on that input.
+pub fn reset_cpu() -> cpu_vx0::NecVx0 {
+    let mut cpu = cpu_vx0::NecVx0::new(cpu_vx0::NecVx0Model::V30);
+    cpu.set_busy_pin(false);
     cpu.set_ip(RESET_IP);
     cpu.set_cs(RESET_CS);
     cpu
