@@ -8,10 +8,15 @@
 
 mod alu;
 mod microcode_generated;
+mod redirect;
+mod register_access;
+mod run_control;
+#[cfg(test)]
+mod test_support;
 
 use microcode_generated::{OPCODE_DECODE_TABLE, XI_BANKS};
 
-use crate::{BusStatus, Host, QueueReadState, Register, TState};
+use crate::{BusStatus, Host, QueueReadState, Register, TState, bus_bridge::BusBridge};
 
 /// Register file slot of ES.
 const ES: usize = 0;
@@ -459,7 +464,7 @@ const fn queue_read_state_from_bits(value: u8) -> QueueReadState {
 }
 
 /// Clocked, microcode based NEC V20 and V30 CPU.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NecVx0 {
     /// Register file, indexed by `Register`.
     registers: [u16; 32],
@@ -736,6 +741,9 @@ pub struct NecVx0 {
     read_head: usize,
     /// Number of read results.
     read_count: usize,
+
+    /// Bus cycle state and latched requests of the `common::Bus` bridge.
+    bus_bridge: BusBridge,
 }
 
 impl NecVx0 {
@@ -890,12 +898,18 @@ impl NecVx0 {
             read_results: [0; READ_RESULT_CAPACITY],
             read_head: 0,
             read_count: 0,
+            bus_bridge: BusBridge::new(),
         }
     }
 
-    /// Returns the CPU to the reset state of its model and run mode.
+    /// Returns the CPU to the reset state of its model and run mode. The levels of the BUSY and
+    /// NMI inputs stay as they are.
     pub fn reset(&mut self) {
+        let busy_pin = self.busy_pin;
+        let nmi_line = self.nmi_line;
         *self = Self::with_mode(self.model, self.single_instruction);
+        self.busy_pin = busy_pin;
+        self.nmi_line = nmi_line;
     }
 
     /// Returns the model of the CPU.
@@ -1534,7 +1548,7 @@ impl NecVx0 {
         host.set_passive_or_halt(self.t_state == TState::TIdle || self.halted);
         let intr = host.interrupt_pending();
         self.intr_line = intr;
-        if !self.single_instruction && !self.instruction_started {
+        if !self.single_instruction && !self.instruction_started && !host.hold_instruction_start() {
             if self.interrupt_delay == 0 {
                 if self.nmi_pending {
                     self.nmi_pending = false;
@@ -1592,7 +1606,8 @@ impl NecVx0 {
         }
 
         if !self.instruction_done && !self.halted {
-            self.tick_eu::<CAPTURE>();
+            let hold = host.hold_instruction_start();
+            self.tick_eu::<CAPTURE>(hold);
         }
 
         if CAPTURE {
@@ -1964,8 +1979,9 @@ impl NecVx0 {
         true
     }
 
-    /// Runs one clock of the loader and the execution unit.
-    fn tick_eu<const CAPTURE: bool>(&mut self) {
+    /// Runs one clock of the loader and the execution unit. With `hold` set the loader takes no
+    /// first byte of an instruction.
+    fn tick_eu<const CAPTURE: bool>(&mut self, hold: bool) {
         if self.execution_unit_suspended {
             return;
         }
@@ -1986,6 +2002,9 @@ impl NecVx0 {
 
         match self.loader {
             Loader::Opcode => {
+                if hold && !self.instruction_started {
+                    return;
+                }
                 if self.prefetch_count == 0 || self.queue_status != 0 {
                     self.execution_unit_suspended = self.prefetch_count == 0;
                     return;
@@ -2179,7 +2198,7 @@ impl NecVx0 {
                     || (self.intr_line && (self.registers[FLAGS] & IF) != 0));
 
             if overlap_decode && !interrupt_boundary {
-                self.tick_eu::<CAPTURE>();
+                self.tick_eu::<CAPTURE>(hold);
             }
         }
     }

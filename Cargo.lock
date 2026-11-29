@@ -91,6 +91,7 @@ dependencies = [
 name = "cpu_808x"
 version = "0.1.0"
 dependencies = [
+ "common",
  "zlib-rs",
 ]
 
@@ -98,6 +99,7 @@ dependencies = [
 name = "cpu_vx0"
 version = "0.1.0"
 dependencies = [
+ "common",
  "zlib-rs",
 ]
 

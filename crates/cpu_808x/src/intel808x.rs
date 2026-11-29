@@ -7,12 +7,19 @@
 
 mod alu;
 mod microcode_generated;
+mod redirect;
+mod register_access;
+mod run_control;
+#[cfg(test)]
+mod test_support;
 
 use microcode_generated::{
     INTERRUPT_GROUP, MC_COLUMNS, MC_EA_TABLE, MC_IMAGES, MC_INSTRUCTION_TABLE,
 };
 
-use crate::{BusStatus, Host, PrefetchQueue, QueueReadState, Register, TState};
+use crate::{
+    BusStatus, Host, PrefetchQueue, QueueReadState, Register, TState, bus_bridge::BusBridge,
+};
 
 /// CPU model selected at construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -348,7 +355,7 @@ const fn queue_read_state_from_bits(value: u8) -> QueueReadState {
 }
 
 /// Clocked, microcode based Intel 8088 and 8086 CPU.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Intel808x {
     registers: [u16; 32],
     group: u32,
@@ -444,6 +451,12 @@ pub struct Intel808x {
     next_opcode: u8,
     next_group: u32,
     pending: u16,
+    /// Bus cycle state and latched requests of the `common::Bus` bridge.
+    bus_bridge: BusBridge,
+    /// IP that the interrupt sequence in progress returns to.
+    interrupt_return_ip: u16,
+    /// The stored INTR sample predates a stop for a yield request.
+    resample_interrupt_line: bool,
 }
 
 impl Intel808x {
@@ -542,6 +555,9 @@ impl Intel808x {
             next_opcode: 0,
             next_group: 0,
             pending: INVALID_METHOD,
+            bus_bridge: BusBridge::new(),
+            interrupt_return_ip: 0,
+            resample_interrupt_line: false,
         };
         cpu.set_sr(1, 0xFFFF);
         cpu.registers[ONES_REGISTER] = 0xFFFF;
@@ -550,9 +566,14 @@ impl Intel808x {
         cpu
     }
 
-    /// Returns the CPU to the reset state of its model.
+    /// Returns the CPU to the reset state of its model. The levels of the TEST and NMI inputs
+    /// stay as they are.
     pub fn reset(&mut self) {
+        let test_pin = self.test_pin;
+        let nmi_line = self.nmi_line;
         *self = Self::new(self.model);
+        self.test_pin = test_pin;
+        self.nmi_line = nmi_line;
     }
 
     /// Returns the model of the CPU.
@@ -697,6 +718,24 @@ impl Intel808x {
     /// Sets the TEST input. WAIT loops while the input is high.
     pub const fn set_test_pin(&mut self, level: bool) {
         self.test_pin = level;
+    }
+
+    /// Returns true between instructions: the last instruction or interrupt sequence has run all
+    /// its microcode and no microcode of the next one has run.
+    pub const fn at_instruction_boundary(&self) -> bool {
+        !self.read_prefix && self.loader <= 1
+    }
+
+    /// Returns true when the execution unit is in one of its halt states.
+    const fn halting(&self) -> bool {
+        matches!(
+            self.execution_unit,
+            ExecutionUnitState::HaltingStart
+                | ExecutionUnitState::Halting3
+                | ExecutionUnitState::Halting2
+                | ExecutionUnitState::Halting1
+                | ExecutionUnitState::Halted
+        )
     }
 
     /// Runs one CPU clock.
@@ -1108,8 +1147,13 @@ impl Intel808x {
         }
     }
 
-    /// Takes the next opcode or a pending interrupt at an instruction boundary.
-    fn read_opcode(&mut self, next_loader: u8) {
+    /// Takes the next opcode or a pending interrupt at an instruction boundary. A hold of the
+    /// host leaves both for a later clock.
+    fn read_opcode<H: Host>(&mut self, next_loader: u8, host: &mut H) {
+        if !self.read_prefix && host.hold_instruction_start() {
+            self.loader = next_loader & 2;
+            return;
+        }
         if !self.read_prefix {
             if !self.boundary_checked {
                 self.inhibit_intr = self.intr_shadow;
@@ -1176,6 +1220,7 @@ impl Intel808x {
 
     /// Starts the microcode sequence of a pending NMI, INTR or trap.
     fn start_interrupt(&mut self) {
+        self.interrupt_return_ip = self.pc().wrapping_sub(self.queue.len() as u16);
         self.segment_override = None;
         self.f1 = false;
         self.repne = false;
@@ -1327,9 +1372,9 @@ impl Intel808x {
         self.execution_unit = ExecutionUnitState::Running;
     }
 
-    /// Runs one clock of the execution unit.
+    /// Runs one clock of the execution unit. With `hold` set a halted CPU stays halted.
     #[inline(always)]
-    fn execute_eu<const CAPTURE: bool>(&mut self, snapshot: &mut CycleSnapshot) {
+    fn execute_eu<const CAPTURE: bool>(&mut self, snapshot: &mut CycleSnapshot, hold: bool) {
         match self.execution_unit {
             ExecutionUnitState::Suspend => {
                 if self.bus_t_state == TState::T4 {
@@ -1457,6 +1502,9 @@ impl Intel808x {
             ExecutionUnitState::Halted => {
                 if CAPTURE {
                     snapshot.logger_status = Some(BusStatus::Passive);
+                }
+                if hold {
+                    return;
                 }
                 if !self.nmi_pending && !(self.intr_line && (self.flags() & FLAG_INTERRUPT) != 0) {
                     return;
@@ -1735,7 +1783,9 @@ impl Intel808x {
         }
 
         if (self.loader & 2) != 0 {
-            self.execute_eu::<CAPTURE>(snapshot);
+            let hold =
+                self.execution_unit == ExecutionUnitState::Halted && host.hold_instruction_start();
+            self.execute_eu::<CAPTURE>(snapshot, hold);
         }
 
         if self.locking {
@@ -1746,7 +1796,7 @@ impl Intel808x {
 
         let previous_lock = self.lock;
         match self.loader {
-            0 => self.read_opcode(0),
+            0 => self.read_opcode(0, host),
             1 | 3 => {
                 if self.interrupt_entry != 0 {
                     self.start_interrupt();
@@ -1765,9 +1815,9 @@ impl Intel808x {
             }
             2 => {
                 if self.rni {
-                    self.read_opcode(0);
+                    self.read_opcode(0, host);
                 } else if self.nx {
-                    self.read_opcode(2);
+                    self.read_opcode(2, host);
                 }
             }
             _ => {}
