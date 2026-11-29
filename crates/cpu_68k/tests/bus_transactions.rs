@@ -40,7 +40,7 @@ const GROUP12_FRAME_SIZE: u32 = 6;
 const NOP: u16 = 0x4E71;
 
 /// One access observed by the scripted bus, including faulted attempts.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RecordedAccess {
     access: M68000BusAccess,
     write: bool,
@@ -63,6 +63,8 @@ struct ScriptedBus {
     polled_wait_cycles: Cell<i64>,
     pending_wait_cycles: i64,
     interrupt_level: u8,
+    /// Bus cycle from which the bus raises `interrupt_level`.
+    interrupt_from_cycle: u64,
     interrupt_vector: u8,
     current_cycle: u64,
 }
@@ -80,6 +82,7 @@ impl ScriptedBus {
             polled_wait_cycles: Cell::new(0),
             pending_wait_cycles: 0,
             interrupt_level: 0,
+            interrupt_from_cycle: 0,
             interrupt_vector: 0,
             current_cycle: 0,
         }
@@ -172,7 +175,11 @@ impl Bus for ScriptedBus {
     fn m68000_interrupt_level(&self) -> u8 {
         self.polled_wait_cycles
             .set(self.polled_wait_cycles.get() + self.poll_wait_cycles);
-        self.interrupt_level
+        if self.current_cycle >= self.interrupt_from_cycle {
+            self.interrupt_level
+        } else {
+            0
+        }
     }
 
     fn m68000_read(&mut self, access: M68000BusAccess) -> Result<u16, M68000BusError> {
@@ -789,7 +796,7 @@ fn step_and_run_for_agree_on_wait_cycles() {
     run_for_bus.set_program(PROGRAM_BASE, &[0x3038, 0x1000, NOP]);
     let mut cpu = M68000::new(10_000_000);
     cpu.load_state(program_state(&run_for_bus, 0x2700));
-    let run_for_cycles = cpu.run_for(1, &mut run_for_bus);
+    let run_for_cycles = cpu.run_for(step_cycles, &mut run_for_bus);
 
     assert_eq!(step_cycles, run_for_cycles);
     assert_eq!(step_bus.current_cycle(), run_for_bus.current_cycle());
@@ -901,4 +908,108 @@ fn wait_outside_a_transfer_is_added_once() {
         INSTRUCTION_START_CYCLE + waiting_cycles
     );
     assert_eq!(waiting_bus.drain_wait_cycles(), 0);
+}
+
+/// BRA.S to itself.
+const BRANCH_TO_SELF: u16 = 0x60FE;
+/// Data address with wait cycles that the sliced program reads.
+const WAITED_ADDRESS: u32 = 0x1100;
+/// Wait cycles of an access to [`WAITED_ADDRESS`].
+const WAITED_ADDRESS_WAIT: i64 = 3;
+/// Bus cycle from which the sliced program sees a level 3 interrupt.
+const SLICED_INTERRUPT_CYCLE: u64 = 200;
+/// Cycle count at which the runs of the sliced program end.
+const SLICED_RUN_END: u64 = 600;
+/// Largest number of `run_for` calls of one run of the sliced program.
+const MAX_RUN_CALLS: usize = 1000;
+/// A loop of register moves, memory moves, two MOVEMs, a read of
+/// [`WAITED_ADDRESS`] and a branch, followed by a branch to itself.
+const SLICED_PROGRAM: [u16; 16] = [
+    // MOVEQ #5,D0
+    0x7005,
+    // MOVE.L D0,D1
+    0x2200,
+    // MOVE.W D0,$1000.W
+    0x31C0,
+    0x1000,
+    // MOVE.W $1000.W,D2
+    0x3438,
+    0x1000,
+    // MOVEM.L D0-D2,-(A7)
+    0x48E7,
+    0xE000,
+    // MOVEM.L (A7)+,D3-D5
+    0x4CDF,
+    0x0038,
+    // MOVE.W $1100.W,D6
+    0x3C38,
+    0x1100,
+    // SUBQ.W #1,D0
+    0x5340,
+    // BNE.S to MOVE.L D0,D1
+    0x66E6,
+    BRANCH_TO_SELF,
+    NOP,
+];
+
+/// Runs the sliced program to [`SLICED_RUN_END`] in `run_for` calls of at
+/// most `slice` cycles. Returns the CPU and the bus.
+fn run_sliced_program(slice: u64) -> (M68000, ScriptedBus) {
+    let mut bus = scripted_bus();
+    bus.set_program(PROGRAM_BASE, &SLICED_PROGRAM);
+    bus.set_program(SCRIPTED_IRQ_HANDLER, &[NOP, BRANCH_TO_SELF]);
+    bus.set_word(WAITED_ADDRESS, 0x1234);
+    bus.address_wait_cycles
+        .insert(WAITED_ADDRESS, WAITED_ADDRESS_WAIT);
+    bus.interrupt_level = 3;
+    bus.interrupt_vector = 0x40;
+    bus.interrupt_from_cycle = SLICED_INTERRUPT_CYCLE;
+    let mut cpu = M68000::new(10_000_000);
+    cpu.load_state(program_state(&bus, 0x2000));
+    bus.access_log.clear();
+    let mut consumed = 0;
+    for _ in 0..MAX_RUN_CALLS {
+        if consumed >= SLICED_RUN_END {
+            break;
+        }
+        consumed += cpu.run_for(slice.min(SLICED_RUN_END - consumed), &mut bus);
+    }
+    assert!(consumed >= SLICED_RUN_END, "slice {slice}: run ended early");
+    assert_eq!(bus.current_cycle(), consumed, "slice {slice}: bus cycle");
+    (cpu, bus)
+}
+
+#[test]
+fn run_result_is_independent_of_the_slice_length() {
+    let (whole_cpu, whole_bus) = run_sliced_program(SLICED_RUN_END);
+    assert!(
+        !whole_cpu.at_instruction_boundary(),
+        "the run ends inside an instruction"
+    );
+    assert!(
+        whole_bus
+            .access_log
+            .iter()
+            .any(|entry| entry.access.function_code == M68000FunctionCode::CpuSpace),
+        "the interrupt is taken"
+    );
+    assert!(!whole_bus.accesses_at(WAITED_ADDRESS).is_empty());
+    for slice in [1, 7] {
+        let (cpu, bus) = run_sliced_program(slice);
+        assert_eq!(
+            bus.access_log, whole_bus.access_log,
+            "slice {slice}: accesses"
+        );
+        assert_eq!(
+            cpu.capture_state(),
+            whole_cpu.capture_state(),
+            "slice {slice}: registers"
+        );
+        assert_eq!(bus.ram, whole_bus.ram, "slice {slice}: memory");
+        assert_eq!(
+            bus.current_cycle(),
+            whole_bus.current_cycle(),
+            "slice {slice}: bus cycle"
+        );
+    }
 }

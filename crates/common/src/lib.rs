@@ -1733,10 +1733,13 @@ pub trait CpuZ80 {
 
 /// Trait representing a Motorola 68000-compatible CPU core.
 pub trait CpuM68000 {
-    /// Executes instructions until approximately `cycles_to_run` cycles have been consumed.
+    /// Runs until `cycles_to_run` cycles have been consumed and returns the
+    /// consumed cycles. The call can end inside an instruction, right after the
+    /// bus cycle that reaches the budget, and the next call resumes there.
     fn run_for(&mut self, cycles_to_run: u64, bus: &mut impl Bus) -> u64;
 
-    /// Executes one instruction and returns its cycle count.
+    /// Runs to the next instruction boundary and returns the consumed cycles.
+    /// From a boundary it executes one instruction.
     fn step(&mut self, bus: &mut impl Bus) -> u64;
 
     /// Resets the CPU to its reset-entry microstate.
