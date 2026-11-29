@@ -6,3 +6,9 @@ authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license-file = "LICENSE"
+
+[features]
+verification = ["zlib-rs"]
+
+[dependencies]
+zlib-rs = { workspace = true, optional = true }
