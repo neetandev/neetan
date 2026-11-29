@@ -151,6 +151,10 @@ codegen-units = 1
 opt-level = 3
 codegen-units = 1
 
+[profile.dev.package.cpu_vx0]
+opt-level = 3
+codegen-units = 1
+
 [profile.dev.package.device]
 opt-level = 3
 codegen-units = 1
