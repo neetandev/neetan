@@ -1,0 +1,8 @@
+[package]
+name = "cpu_808x"
+version = "0.1.0"
+publish = false
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file = "LICENSE"
