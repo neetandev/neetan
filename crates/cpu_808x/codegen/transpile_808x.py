@@ -33,10 +33,26 @@ def fail(location, message):
 
 
 TOKEN = re.compile(
-    r"\s*(?:(?P<comment>//[ -~]*)|(?P<hex>0x[0-9a-fA-F]+[uU]?)|(?P<dec>[0-9]+[uU]?)"
+    r"\s*(?:(?P<comment>//[ -~]*)|(?P<number>[0-9][A-Za-z0-9_]*)"
     r"|(?P<ident>[A-Za-z_][A-Za-z_0-9]*)"
     r"|(?P<op>::|==|!=|<=|>=|&&|\|\||<<|>>|--|\|=|&=|\^=|\+=|-=|[-+*&|^~!<>=?:;,(){}\[\]]))"
 )
+
+
+HEX_LITERAL = re.compile(r"0x[0-9a-fA-F]+[uU]?")
+DECIMAL_LITERAL = re.compile(r"(?:0|[1-9][0-9]*)[uU]?")
+OCTAL_LITERAL = re.compile(r"0[0-9]+[uU]?")
+
+
+def number_kind(location, text):
+    """Returns the token kind of a number literal. Fails on an octal or a malformed literal."""
+    if HEX_LITERAL.fullmatch(text):
+        return "hex"
+    if DECIMAL_LITERAL.fullmatch(text):
+        return "dec"
+    if OCTAL_LITERAL.fullmatch(text):
+        fail(location, "octal literal %r" % text)
+    fail(location, "malformed number literal %r" % text)
 
 
 class Token:
@@ -63,6 +79,9 @@ def tokenize(path, first_line, lines):
                 if not tokens or tokens[-1].line != number:
                     fail("%s:%d" % (path, number), "comment line inside a case body")
                 comments[number] = match.group(kind).rstrip()
+            elif kind == "number":
+                tokens.append(Token(number_kind("%s:%d" % (path, number), match.group(kind)), match.group(kind),
+                                    number))
             else:
                 tokens.append(Token(kind, match.group(kind), number))
             position = match.end()
@@ -281,6 +300,8 @@ class Parser:
 
     def location(self, token=None):
         if token is None:
+            if not self.tokens:
+                return self.path
             token = self.tokens[min(self.index, len(self.tokens) - 1)]
         return "%s:%d" % (self.path, token.line)
 
@@ -328,6 +349,8 @@ class Parser:
         return statements
 
     def statement(self):
+        if self.index >= len(self.tokens):
+            fail(self.location(), "unexpected end of body")
         token = self.tokens[self.index]
         if token.text == "if":
             return self.if_statement()
@@ -408,6 +431,8 @@ class Parser:
             self.take()
             value = self.expression()
             if operator != "=":
+                if value.mutating:
+                    fail(location, "compound assignment %r with a mutating right side" % operator)
                 value = self.binary(target, operator[0], value, location)
             return self.assign(target, value, location)
         if target.kind != "call":
@@ -540,8 +565,16 @@ class Parser:
         if expression.negative or expression.bits > 31:
             fail(location, "sign-sensitive %s on an int operand without a proven sign" % kind)
 
+    @staticmethod
+    def require_sequenced(left, operator, right, location):
+        """Fails when both operands of an unsequenced operator call a method that mutates self."""
+        if left.mutating and right.mutating:
+            fail(location, "both operands of the unsequenced operator %r call a mutating method" % operator)
+
     def binary(self, left, operator, right, location):
         mutating = left.mutating or right.mutating
+        if operator not in ("&&", "||"):
+            self.require_sequenced(left, operator, right, location)
         if operator in ("&&", "||"):
             level = OPERATOR_PRECEDENCE[operator]
             codes = []
@@ -617,6 +650,7 @@ class Parser:
         fail(location, "unsupported operator %r" % operator)
 
     def comparison(self, left, operator, right, location):
+        self.require_sequenced(left, operator, right, location)
         mutating = left.mutating or right.mutating
         level = COMPARE
         if left.ctype == "bool" and right.ctype == "bool":
@@ -887,6 +921,8 @@ class Parser:
             values = self.arguments()
             if len(values) != len(parameters):
                 fail(location, "%s takes %d arguments" % (text, len(parameters)))
+            if sum(value.mutating for value in values) > 1:
+                fail(location, "two arguments call a mutating method in an unspecified order")
             if mutating and any(value.mutating for value in values):
                 fail(location, "mutating call inside the arguments of a mutating call")
             converted = [self.convert(value, parameter, location) for value, parameter in zip(values, parameters)]
@@ -913,10 +949,10 @@ def parse_dispatch(path, statistics):
     def location():
         return "%s:%d" % (path, number + 1)
 
-    if lines[0] != "// Generated from Intel microcode. Do not edit.":
-        fail("%s:1" % path, "unexpected header %r" % lines[0])
-    if lines[1] != "switch (pending_) {":
-        fail("%s:2" % path, "unexpected switch line %r" % lines[1])
+    if lines[:1] != ["// Generated from Intel microcode. Do not edit."]:
+        fail("%s:1" % path, "unexpected header %r" % lines[:1])
+    if lines[1:2] != ["switch (pending_) {"]:
+        fail("%s:2" % path, "unexpected switch line %r" % lines[1:2])
     number = 2
     arms = []
     seen = set()
