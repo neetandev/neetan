@@ -2,34 +2,11 @@
 //! SingleStepTests 8088 suite in cycle mode: registers, the full FLAGS word, final RAM, the
 //! ordered operand and I/O transfers and the pins and queue status of every clock.
 
+#[macro_use]
 mod common;
 
-use common::single_step::{check_suite_listing, run_suite_file};
-use cpu_808x::Intel808xModel;
-
-/// Declares the list of suite files and one test function per file.
-macro_rules! suite_files {
-    ($($name:ident => $stem:literal,)*) => {
-        /// Stems of the suite files that have a test function.
-        const SUITE_FILES: &[&str] = &[$($stem,)*];
-
-        $(
-            #[doc = concat!("Runs the suite file ", $stem, ".MOO.gz on the 8088.")]
-            #[test]
-            fn $name() {
-                run_suite_file(Intel808xModel::I8088, $stem);
-            }
-        )*
-    };
-}
-
-/// Checks that every file of the suite has a test function.
-#[test]
-fn every_suite_file_has_a_test() {
-    check_suite_listing(Intel808xModel::I8088, SUITE_FILES);
-}
-
 suite_files! {
+    I8088, "8088";
     op_00 => "00",
     op_01 => "01",
     op_02 => "02",
