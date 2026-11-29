@@ -18,8 +18,11 @@ use save_state::{StateValidationError, ValidateState};
 pub const M68000_DEFAULT_CLOCK_HZ: u32 = 10_000_000;
 
 const ADDRESS_MASK: u32 = 0x00FF_FFFF;
+/// Largest cycle budget of one run call.
 const RUN_BUDGET: i32 = 1 << 28;
-const MAX_STATE_STEPS: usize = 4096;
+/// Largest number of handler dispatches between two entry points. It ends a
+/// state machine that no longer reaches an instruction boundary.
+const MAX_DISPATCHES_BETWEEN_ENTRY_POINTS: usize = 4096;
 
 const S_RESET: u32 = 0;
 const S_BUS_ERROR: u32 = 1;
@@ -63,6 +66,15 @@ const SPURIOUS_INTERRUPT_VECTOR: u16 = 0x18;
 
 /// Number of reset-vector word reads at addresses 0, 2, 4, and 6.
 const RESET_VECTOR_READ_COUNT: u32 = 4;
+
+/// End condition of one run call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunLimit {
+    /// Stops at the first stop point after the cycle budget is spent.
+    Budget,
+    /// Stops at the next instruction boundary.
+    NextBoundary,
+}
 
 /// Packed 68000 status register flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -291,10 +303,12 @@ pub struct M68000 {
     /// Authoritative microcoded execution state.
     pub state: M68000RuntimeState,
     m_icount: i32,
-    #[allow(dead_code)]
-    m_bcount: i32,
-    m_count_before_instruction_step: i32,
+    /// Bus cycle at the start of the running run call.
+    call_start_cycle: u64,
+    /// Cycle budget of the running run call.
+    call_budget: i32,
     /// Bus cycle at the start of the running instruction.
+    #[cfg(feature = "verification")]
     instruction_start_cycle: u64,
     #[cfg(feature = "verification")]
     bus_cycles: Vec<M68000BusCycle>,
@@ -329,8 +343,9 @@ impl M68000 {
             m_decode_table: [S_ILLEGAL; 0x10000],
             state: M68000RuntimeState::default(),
             m_icount: 0,
-            m_bcount: 0,
-            m_count_before_instruction_step: 0,
+            call_start_cycle: 0,
+            call_budget: 0,
+            #[cfg(feature = "verification")]
             instruction_start_cycle: 0,
             #[cfg(feature = "verification")]
             bus_cycles: Vec::new(),
@@ -352,7 +367,8 @@ impl M68000 {
         self.stopped = false;
     }
 
-    /// Saves the public CPU state.
+    /// Saves the public CPU state. Inside an instruction the program counter
+    /// and the prefetch words show the progress of the running instruction.
     pub fn save_state(&self) -> M68000State {
         let mut data = [0; 8];
         let mut address = [0; 7];
@@ -400,12 +416,19 @@ impl M68000 {
         self.state.m_reset_vector_reads_remaining = 0;
     }
 
-    /// Returns the cycle count consumed by the last `step` call.
+    /// Returns the cycle count consumed by the last `step` or `run_for` call,
+    /// without the wait cycles that `step` drains after the instruction.
     pub const fn cycles_consumed(&self) -> u64 {
         self.last_cycles
     }
 
-    /// Returns bus cycles captured during the last single-instruction run.
+    /// Returns `true` when no instruction or exception is in progress.
+    pub fn at_instruction_boundary(&self) -> bool {
+        self.state.m_inst_substate == 0 && self.state.m_inst_state & 0xFFFF >= S_FIRST_INSTRUCTION
+    }
+
+    /// Returns the bus cycles of the running or last instruction since its
+    /// last instruction boundary, stamped relative to the instruction start.
     #[cfg(feature = "verification")]
     pub fn bus_cycles(&self) -> &[M68000BusCycle] {
         &self.bus_cycles
@@ -428,23 +451,27 @@ impl M68000 {
         }
     }
 
-    fn run_one_instruction(&mut self, bus: &mut impl Bus) -> u64 {
-        #[cfg(feature = "verification")]
-        self.bus_cycles.clear();
+    /// Returns `true` at an entry point. An entry point is the place where a
+    /// new instruction or the reset sequence starts.
+    fn at_entry_point(&self) -> bool {
+        let state = self.state.m_inst_state & 0xFFFF;
+        self.state.m_inst_substate == 0 && (state >= S_FIRST_INSTRUCTION || state == S_RESET)
+    }
 
-        self.instruction_start_cycle = bus.current_cycle();
-        self.poll_interrupts(bus);
-        if self.stopped {
-            if self.state.m_int_next_state == 0 {
-                self.last_cycles = 0;
-                return 0;
-            }
-            self.stopped = false;
+    /// Runs the core from its saved microstate with the given cycle budget
+    /// until `limit` ends the call. Returns the consumed cycles, which exceed
+    /// the budget by the overrun of the last bus cycle.
+    fn execute(&mut self, bus: &mut impl Bus, budget: i32, limit: RunLimit) -> u64 {
+        self.call_start_cycle = bus.current_cycle();
+        self.call_budget = budget;
+        self.m_icount = budget;
+        let resumes = !self.at_entry_point() && self.state.m_inst_state & 0xFFFF != S_DOUBLE_FAULT;
+        if resumes {
+            self.charge_transfer_wait(bus);
         }
-        self.m_icount = RUN_BUDGET;
-        self.charge_transfer_wait(bus);
         let mut boundary_count = 0;
-        for _ in 0..MAX_STATE_STEPS {
+        let mut dispatch_count = 0;
+        loop {
             // The core keeps the state in a 16-bit field: an interrupt dispatch
             // assigns (level << 24) | S_INTERRUPT and relies on truncation,
             // with the level carried separately in the 32-bit m_next_state.
@@ -453,28 +480,69 @@ impl M68000 {
                 self.stopped = true;
                 break;
             }
-            if self.state.m_inst_state >= S_FIRST_INSTRUCTION && self.state.m_inst_substate == 0 {
-                boundary_count += 1;
-                if boundary_count == 2 {
+            if limit == RunLimit::Budget && self.m_icount <= 0 {
+                break;
+            }
+            if self.at_entry_point() {
+                let boundary = self.state.m_inst_state >= S_FIRST_INSTRUCTION;
+                if boundary {
+                    boundary_count += 1;
+                    if limit == RunLimit::NextBoundary && (boundary_count == 2 || resumes) {
+                        break;
+                    }
+                }
+                let cycle = self.call_start_cycle + self.elapsed_cycles();
+                bus.set_current_cycle(cycle);
+                if (boundary_count > 1 || resumes)
+                    && (bus.reset_pending() || bus.cpu_should_yield())
+                {
                     break;
                 }
-                self.state.m_ipc = self.state.m_pc.wrapping_sub(2) & ADDRESS_MASK;
-                self.state.m_irdi = self.state.m_ird;
+                #[cfg(feature = "verification")]
+                {
+                    self.bus_cycles.clear();
+                    self.instruction_start_cycle = cycle;
+                }
+                self.poll_interrupts(bus);
+                if self.stopped {
+                    if self.state.m_int_next_state == 0 {
+                        break;
+                    }
+                    self.stopped = false;
+                }
+                self.charge_transfer_wait(bus);
+                if boundary {
+                    self.state.m_ipc = self.state.m_pc.wrapping_sub(2) & ADDRESS_MASK;
+                    self.state.m_irdi = self.state.m_ird;
+                }
+                dispatch_count = 0;
+            }
+            dispatch_count += 1;
+            if dispatch_count > MAX_DISPATCHES_BETWEEN_ENTRY_POINTS {
+                break;
             }
             let state = self.state.m_inst_state;
             self.dispatch(bus, state);
-            if self.state.m_post_run != PR_NONE {
-                self.do_post_run();
-            } else if self.state.m_inst_state == S_ADDRESS_ERROR
-                && self.state.m_base_ssw & SSW_CRITICAL != 0
-            {
-                self.state.m_inst_state = S_DOUBLE_FAULT;
-                self.state.m_inst_substate = 0;
-            }
+            self.finish_dispatch();
         }
         let consumed = self.elapsed_cycles();
+        bus.set_current_cycle(self.call_start_cycle + consumed);
         self.last_cycles = consumed;
         consumed
+    }
+
+    /// Ends a handler dispatch. It takes a bus error that the dispatch
+    /// raised, and it turns an address error that the dispatch raised inside
+    /// group 0 exception processing into a double fault.
+    fn finish_dispatch(&mut self) {
+        if self.state.m_post_run != PR_NONE {
+            self.do_post_run();
+        } else if self.state.m_inst_state == S_ADDRESS_ERROR
+            && self.state.m_inst_substate == 0
+            && self.state.m_base_ssw & SSW_CRITICAL != 0
+        {
+            self.state.m_inst_state = S_DOUBLE_FAULT;
+        }
     }
 
     fn poll_interrupts(&mut self, bus: &mut impl Bus) {
@@ -566,6 +634,7 @@ impl M68000 {
         let value = match bus.m68000_read(access) {
             Ok(value) => value,
             Err(M68000BusError) => {
+                self.charge_transfer_wait(bus);
                 if !self.address_error_pending(mem_mask) {
                     self.abort_access(PR_BERR);
                 }
@@ -585,9 +654,7 @@ impl M68000 {
             function_code: function_code.bits(),
             status,
         });
-        if !self.address_error_pending(mem_mask) {
-            self.charge_transfer_wait(bus);
-        }
+        self.charge_transfer_wait(bus);
         match mem_mask {
             0xFFFF => u32::from(value),
             0xFF00 => u32::from(value & 0xFF) << 8,
@@ -615,6 +682,7 @@ impl M68000 {
         };
         self.publish_transfer_cycle(bus);
         if bus.m68000_write(access, value).is_err() {
+            self.charge_transfer_wait(bus);
             self.abort_access(PR_BERR);
             return;
         }
@@ -646,6 +714,7 @@ impl M68000 {
         };
         self.publish_transfer_cycle(bus);
         if bus.m68000_write(access, value).is_err() {
+            self.charge_transfer_wait(bus);
             if !self.address_error_pending(mem_mask) {
                 self.abort_access(PR_BERR);
             }
@@ -660,19 +729,17 @@ impl M68000 {
             function_code: function_code.bits(),
             status: *b"-wd-",
         });
-        if !self.address_error_pending(mem_mask) {
-            self.charge_transfer_wait(bus);
-        }
+        self.charge_transfer_wait(bus);
     }
 
-    /// Elapsed cycles of the running instruction, clamped at zero.
+    /// Elapsed cycles of the running run call, clamped at zero.
     fn elapsed_cycles(&self) -> u64 {
-        (RUN_BUDGET - self.m_icount).max(0) as u64
+        (i64::from(self.call_budget) - i64::from(self.m_icount)).max(0) as u64
     }
 
     /// Sets the bus cycle to the start of the bus transfer that follows.
     fn publish_transfer_cycle(&self, bus: &mut impl Bus) {
-        bus.set_current_cycle(self.instruction_start_cycle + self.elapsed_cycles());
+        bus.set_current_cycle(self.call_start_cycle + self.elapsed_cycles());
     }
 
     /// Drains the pending wait cycles of the bus and stretches the running
@@ -682,9 +749,11 @@ impl M68000 {
         self.m_icount = self.m_icount.saturating_sub(wait);
     }
 
+    /// Records a bus cycle stamped relative to the instruction start.
     #[cfg(feature = "verification")]
     fn record_bus_cycle(&mut self, mut cycle: M68000BusCycle) {
-        cycle.cycle = self.elapsed_cycles() as u32;
+        let now = self.call_start_cycle + self.elapsed_cycles();
+        cycle.cycle = now.saturating_sub(self.instruction_start_cycle) as u32;
         cycle.address &= ADDRESS_MASK;
         self.bus_cycles.push(cycle);
     }
@@ -1698,28 +1767,21 @@ impl M68000 {
 }
 
 impl CpuM68000 for M68000 {
+    /// Runs until `cycles_to_run` cycles are consumed and stops right after
+    /// the bus cycle that reaches them, also inside an instruction. The next
+    /// call resumes there. A stopped CPU without a pending interrupt ends the
+    /// call and leaves the pending wait cycles in the bus.
     fn run_for(&mut self, cycles_to_run: u64, bus: &mut impl Bus) -> u64 {
-        let start_cycle = bus.current_cycle();
-        let mut consumed = 0u64;
-        while consumed < cycles_to_run {
-            let cycles = self.run_one_instruction(bus);
-            if cycles == 0 {
-                break;
-            }
-            consumed = consumed.saturating_add(cycles);
-            consumed = consumed.saturating_add(bus.drain_wait_cycles().max(0) as u64);
-            bus.set_current_cycle(start_cycle + consumed);
-            if bus.reset_pending() || bus.cpu_should_yield() {
-                break;
-            }
-        }
-        bus.set_current_cycle(start_cycle + consumed);
-        consumed
+        let budget = cycles_to_run.min(RUN_BUDGET as u64) as i32;
+        self.execute(bus, budget, RunLimit::Budget)
     }
 
+    /// Runs to the next instruction boundary. From a boundary it executes one
+    /// whole instruction, and inside an instruction it finishes it. From the
+    /// reset entry it runs the reset sequence and the first instruction.
     fn step(&mut self, bus: &mut impl Bus) -> u64 {
         let start_cycle = bus.current_cycle();
-        let mut cycles = self.run_one_instruction(bus);
+        let mut cycles = self.execute(bus, RUN_BUDGET, RunLimit::NextBoundary);
         if cycles != 0 {
             cycles = cycles.saturating_add(bus.drain_wait_cycles().max(0) as u64);
         }
@@ -1730,7 +1792,6 @@ impl CpuM68000 for M68000 {
     fn reset(&mut self) {
         self.state.m_inst_state = S_RESET;
         self.state.m_inst_substate = 0;
-        self.m_count_before_instruction_step = 0;
         self.state.m_post_run = PR_NONE;
         self.state.m_post_run_cycles = 0;
         self.state.m_reset_vector_reads_remaining = RESET_VECTOR_READ_COUNT;
@@ -1750,6 +1811,8 @@ impl CpuM68000 for M68000 {
         self.clock_hz = clock_hz;
     }
 
+    /// Returns the address of the instruction that started last. Inside an
+    /// instruction this is the address of the running instruction.
     fn pc(&self) -> u32 {
         self.state.m_ipc & ADDRESS_MASK
     }
@@ -1813,11 +1876,13 @@ impl save_state::AfterRestore for M68000 {
     fn after_restore(&mut self) {
         self.last_cycles = 0;
         self.m_icount = 0;
-        self.m_bcount = 0;
-        self.m_count_before_instruction_step = 0;
-        self.instruction_start_cycle = 0;
+        self.call_start_cycle = 0;
+        self.call_budget = 0;
         #[cfg(feature = "verification")]
-        self.bus_cycles.clear();
+        {
+            self.instruction_start_cycle = 0;
+            self.bus_cycles.clear();
+        }
     }
 }
 
@@ -2025,14 +2090,14 @@ mod tests {
         (cpu, bus)
     }
 
-    /// Runs `run_one_instruction` with a budget of one cycle before each dispatch.
+    /// Runs one instruction with a budget of one cycle before each dispatch.
     /// Returns the consumed cycles and the number of resumed dispatches.
     fn run_one_instruction_cut(cpu: &mut M68000, bus: &mut LogBus) -> (u64, usize) {
         cpu.poll_interrupts(bus);
         let mut consumed = 0;
         let mut resumes = 0;
         let mut boundary_count = 0;
-        for _ in 0..MAX_STATE_STEPS {
+        for _ in 0..MAX_DISPATCHES_BETWEEN_ENTRY_POINTS {
             cpu.state.m_inst_state &= 0xFFFF;
             if cpu.state.m_inst_state >= S_FIRST_INSTRUCTION && cpu.state.m_inst_substate == 0 {
                 boundary_count += 1;
@@ -2048,14 +2113,7 @@ mod tests {
             cpu.m_icount = 1;
             let state = cpu.state.m_inst_state;
             cpu.dispatch(bus, state);
-            if cpu.state.m_post_run != PR_NONE {
-                cpu.do_post_run();
-            } else if cpu.state.m_inst_state == S_ADDRESS_ERROR
-                && cpu.state.m_base_ssw & SSW_CRITICAL != 0
-            {
-                cpu.state.m_inst_state = S_DOUBLE_FAULT;
-                cpu.state.m_inst_substate = 0;
-            }
+            cpu.finish_dispatch();
             consumed += (1 - cpu.m_icount) as u64;
         }
         (consumed, resumes)
@@ -2085,7 +2143,7 @@ mod tests {
         for (name, program, status_register, interrupt_level) in cases {
             let (mut whole, mut whole_bus) = setup(program, status_register, interrupt_level);
             let (mut cut, mut cut_bus) = setup(program, status_register, interrupt_level);
-            let whole_cycles = whole.run_one_instruction(&mut whole_bus);
+            let whole_cycles = whole.step(&mut whole_bus);
             let (cut_cycles, resumes) = run_one_instruction_cut(&mut cut, &mut cut_bus);
             assert!(
                 resumes > 1,

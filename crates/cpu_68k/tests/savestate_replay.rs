@@ -175,3 +175,36 @@ fn m68000_replays_stop_wakeup_and_interrupt_dispatch() {
         assert!(replayed_bus.events.contains(&BusEvent::Interrupt(3)));
     });
 }
+
+#[test]
+fn m68000_replays_from_inside_an_instruction() {
+    /// Cycles after which the MOVEM is cut.
+    const CUT_CYCLES: u64 = 20;
+    let mut bus = TraceBus::new();
+    bus.set_program(&[0x48E7, 0xFF00, 0x7001, 0x4E71]);
+    let mut uncut = M68000::new(10_000_000);
+    uncut.load_state(bus.program_state(0x2700));
+    let mut uncut_bus = bus.clone();
+    uncut.step(&mut uncut_bus);
+    uncut.step(&mut uncut_bus);
+
+    let mut cut = M68000::new(10_000_000);
+    cut.load_state(bus.program_state(0x2700));
+    let mut cut_bus = bus.clone();
+    cut.run_for(CUT_CYCLES, &mut cut_bus);
+    assert!(!cut.at_instruction_boundary());
+    assert_eq!(cut.pc(), PROGRAM_BASE);
+    let encoded = encode_runtime_state(&cut.capture_state());
+    let state = decode_runtime_state(&encoded, 4096).unwrap();
+    let mut restored = M68000::new(cut.clock_hz());
+    restored.restore_state(state).unwrap();
+    restored.step(&mut cut_bus);
+    assert!(restored.at_instruction_boundary());
+    restored.step(&mut cut_bus);
+
+    assert_eq!(restored.save_state().data[0], 1);
+    assert_eq!(restored.capture_state(), uncut.capture_state());
+    assert_eq!(cut_bus.events, uncut_bus.events);
+    assert_eq!(cut_bus.memory, uncut_bus.memory);
+    assert_eq!(cut_bus.current_cycle, uncut_bus.current_cycle);
+}

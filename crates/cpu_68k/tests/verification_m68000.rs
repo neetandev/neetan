@@ -382,84 +382,155 @@ fn push_state_diffs(
     }
 }
 
+/// Way a vector is driven through the core.
+#[derive(Debug, Clone, Copy)]
+enum RunMode {
+    /// One `step` call.
+    Step,
+    /// One-cycle `run_for` calls up to the cycle count of the vector, then a
+    /// `step` call when an instruction or exception is still in progress.
+    Sliced,
+}
+
+/// Largest number of `run_for` calls of a sliced vector run.
+const MAX_SLICE_CALLS: usize = 1000;
+
+/// Runs one vector in the given mode. Returns the CPU, the bus and the
+/// consumed cycles.
+fn run_vector(
+    test: &M68000MooTest,
+    initial_state: M68000State,
+    mode: RunMode,
+) -> (M68000, TestBus, u32) {
+    let mut bus = TestBus::new();
+    for &(address, value) in &test.initial.ram {
+        bus.ram.insert(address, value);
+    }
+    let mut cpu = M68000::new(10_000_000);
+    cpu.load_state(initial_state);
+    let cycles = match mode {
+        RunMode::Step => cpu.step(&mut bus),
+        RunMode::Sliced => {
+            let mut consumed = 0;
+            for call in 0..MAX_SLICE_CALLS {
+                if consumed >= u64::from(test.total_cycles) {
+                    break;
+                }
+                consumed += cpu.run_for(1, &mut bus);
+                if call == 0 && test.cycles.len() > 1 {
+                    assert!(
+                        !cpu.at_instruction_boundary(),
+                        "idx={} {}: the first run_for(1) call ended at an instruction boundary",
+                        test.idx,
+                        test.name
+                    );
+                }
+            }
+            if !cpu.at_instruction_boundary() {
+                consumed += cpu.step(&mut bus);
+            }
+            consumed
+        }
+    };
+    (cpu, bus, cycles as u32)
+}
+
+/// Compares the result of one vector run with the vector and lists every
+/// difference.
+fn vector_diffs(
+    test: &M68000MooTest,
+    initial_state: M68000State,
+    expected_state: M68000State,
+    cpu: &M68000,
+    bus: &TestBus,
+    actual_cycles: u32,
+) -> Vec<String> {
+    let actual_state = cpu.save_state();
+    let mut diffs = Vec::new();
+    push_state_diffs(initial_state, actual_state, expected_state, &mut diffs);
+    if actual_cycles != test.total_cycles {
+        diffs.push(format!(
+            "  cycles: expected {}, got {actual_cycles}",
+            test.total_cycles
+        ));
+    }
+    let actual_bus_cycles = cpu.bus_cycles();
+    if actual_bus_cycles != test.cycles.as_slice() {
+        diffs.push(format!(
+            "  bus cycles: expected {} events, got {} events",
+            test.cycles.len(),
+            actual_bus_cycles.len()
+        ));
+        for (event_index, (expected, actual)) in
+            test.cycles.iter().zip(actual_bus_cycles.iter()).enumerate()
+        {
+            if expected != actual {
+                diffs.push(format!(
+                    "    event {event_index}: expected {expected:?}, got {actual:?}"
+                ));
+                break;
+            }
+        }
+    }
+    for &(address, expected_value) in &test.final_state.ram {
+        let actual_value = bus.ram.get(&address).copied().unwrap_or(0);
+        if actual_value != expected_value {
+            let initial_value = test
+                .initial
+                .ram
+                .iter()
+                .find(|(candidate, _)| *candidate == address)
+                .map(|(_, value)| *value);
+            match initial_value {
+                Some(before) => diffs.push(format!("  ram[0x{address:06X}]: expected 0x{expected_value:02X}, got 0x{actual_value:02X} (was 0x{before:02X})")),
+                None => diffs.push(format!("  ram[0x{address:06X}]: expected 0x{expected_value:02X}, got 0x{actual_value:02X} (not in initial RAM)")),
+            }
+        }
+    }
+    diffs
+}
+
 fn run_test_file(stem: &str) {
     let path = test_dir().join(format!("{stem}.moo.gz"));
     let test_cases = load_tests(&path);
     let mut failures = Vec::new();
     for (index, test) in test_cases.iter().enumerate() {
-        let mut bus = TestBus::new();
-        for &(address, value) in &test.initial.ram {
-            bus.ram.insert(address, value);
-        }
         let initial_regs = resolve_regs(&test.initial.regs, &HashMap::new());
         let final_regs = resolve_regs(&test.initial.regs, &test.final_state.regs);
         let initial_state = build_state(&initial_regs, test.initial.pref.unwrap());
         let expected_state = build_state(&final_regs, test.final_state.pref.unwrap());
-        let mut cpu = M68000::new(10_000_000);
-        cpu.load_state(initial_state);
-        let actual_cycles = cpu.step(&mut bus) as u32;
-        let actual_state = cpu.save_state();
-        let mut diffs = Vec::new();
-        push_state_diffs(initial_state, actual_state, expected_state, &mut diffs);
-        if actual_cycles != test.total_cycles {
-            diffs.push(format!(
-                "  cycles: expected {}, got {actual_cycles}",
-                test.total_cycles
-            ));
-        }
-        let actual_bus_cycles = cpu.bus_cycles();
-        if actual_bus_cycles != test.cycles.as_slice() {
-            diffs.push(format!(
-                "  bus cycles: expected {} events, got {} events",
-                test.cycles.len(),
-                actual_bus_cycles.len()
-            ));
-            for (event_index, (expected, actual)) in
-                test.cycles.iter().zip(actual_bus_cycles.iter()).enumerate()
-            {
-                if expected != actual {
-                    diffs.push(format!(
-                        "    event {event_index}: expected {expected:?}, got {actual:?}"
-                    ));
-                    break;
-                }
-            }
-        }
-        for &(address, expected_value) in &test.final_state.ram {
-            let actual_value = bus.ram.get(&address).copied().unwrap_or(0);
-            if actual_value != expected_value {
-                let initial_value = test
-                    .initial
-                    .ram
+        for mode in [RunMode::Step, RunMode::Sliced] {
+            let (cpu, bus, actual_cycles) = run_vector(test, initial_state, mode);
+            let diffs = vector_diffs(
+                test,
+                initial_state,
+                expected_state,
+                &cpu,
+                &bus,
+                actual_cycles,
+            );
+            if !diffs.is_empty() {
+                let bytes_hex: Vec<String> = test
+                    .bytes
                     .iter()
-                    .find(|(candidate, _)| *candidate == address)
-                    .map(|(_, value)| *value);
-                match initial_value {
-                    Some(before) => diffs.push(format!("  ram[0x{address:06X}]: expected 0x{expected_value:02X}, got 0x{actual_value:02X} (was 0x{before:02X})")),
-                    None => diffs.push(format!("  ram[0x{address:06X}]: expected 0x{expected_value:02X}, got 0x{actual_value:02X} (not in initial RAM)")),
-                }
+                    .map(|byte| format!("{byte:02X}"))
+                    .collect();
+                failures.push(format!(
+                    "[{} #{index} idx={} {mode:?}] {} ({})\n{}",
+                    path.file_name().unwrap().to_string_lossy(),
+                    test.idx,
+                    test.name,
+                    bytes_hex.join(" "),
+                    diffs.join("\n")
+                ));
             }
-        }
-        if !diffs.is_empty() {
-            let bytes_hex: Vec<String> = test
-                .bytes
-                .iter()
-                .map(|byte| format!("{byte:02X}"))
-                .collect();
-            failures.push(format!(
-                "[{} #{index} idx={}] {} ({})\n{}",
-                path.file_name().unwrap().to_string_lossy(),
-                test.idx,
-                test.name,
-                bytes_hex.join(" "),
-                diffs.join("\n")
-            ));
         }
     }
     if !failures.is_empty() {
         let fail_count = failures.len();
         let test_count = test_cases.len();
-        let mut message = format!("{stem}.moo.gz: {fail_count}/{test_count} tests failed\n");
+        let mut message =
+            format!("{stem}.moo.gz: {fail_count} failed runs of {test_count} tests\n");
         for failure in failures.iter().take(5) {
             message.push_str(failure);
             message.push('\n');
