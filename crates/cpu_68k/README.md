@@ -8,8 +8,8 @@ From this directory, regenerate it with Python 3:
 
 ```bash
 python3 codegen/m68000gen.py decode codegen/m68000.lst /tmp/m68000-decode.cpp
-python3 codegen/m68000gen.py sif codegen/m68000.lst /tmp/m68000-sif.cpp
-python3 codegen/transpile_m68000.py /tmp/m68000-sif.cpp /tmp/m68000-decode.cpp src/m68000_generated.rs
+python3 codegen/m68000gen.py sip codegen/m68000.lst /tmp/m68000-sip.cpp
+python3 codegen/transpile_m68000.py /tmp/m68000-sip.cpp /tmp/m68000-decode.cpp src/m68000_generated.rs
 cargo +nightly fmt --all
 ```
 

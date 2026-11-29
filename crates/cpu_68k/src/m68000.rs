@@ -270,6 +270,15 @@ impl ValidateState<()> for M68000RuntimeState {
                 "MC68000 post-run state is invalid",
             ));
         }
+        let largest_substate = MAX_RESUME_SUBSTATE
+            .get((self.m_inst_state & 0xFFFF) as usize)
+            .copied()
+            .unwrap_or(MAX_RESUME_SUBSTATE[S_ILLEGAL as usize]);
+        if !self.m_inst_substate.is_multiple_of(2) || self.m_inst_substate > largest_substate {
+            return Err(StateValidationError::new(
+                "MC68000 instruction substate is invalid",
+            ));
+        }
         Ok(())
     }
 }
@@ -453,7 +462,7 @@ impl M68000 {
                 self.state.m_irdi = self.state.m_ird;
             }
             let state = self.state.m_inst_state;
-            self.dispatch_full(bus, state);
+            self.dispatch(bus, state);
             if self.state.m_post_run != PR_NONE {
                 self.do_post_run();
             } else if self.state.m_inst_state == S_ADDRESS_ERROR
@@ -709,10 +718,6 @@ impl M68000 {
     /// error takes precedence.
     fn address_error_pending(&self, mem_mask: u32) -> bool {
         mem_mask == 0xFFFF && self.state.m_aob & 1 != 0
-    }
-
-    fn access_to_be_redone(&self) -> bool {
-        false
     }
 
     fn abort_access(&mut self, reason: u32) {
@@ -1893,6 +1898,207 @@ mod savestate_tests {
 
         assert!(cpu.restore_state(invalid).is_err());
         assert_eq!(cpu.capture_state(), before);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{vec, vec::Vec};
+
+    use super::*;
+
+    /// Address of the first instruction of each case.
+    const PROGRAM_BASE: u32 = 0x1000;
+    /// Lowest address at which the test bus answers with a bus error.
+    const FAULT_BASE: u32 = 0x00F0_0000;
+
+    /// Flat RAM bus that logs every transfer and faults at `FAULT_BASE` and above.
+    struct LogBus {
+        memory: Vec<u8>,
+        log: Vec<(bool, M68000BusAccess, u16)>,
+        interrupt_level: u8,
+    }
+
+    impl Bus for LogBus {
+        fn read_byte(&mut self, address: u32) -> u8 {
+            self.memory[(address & 0xFFFF) as usize]
+        }
+
+        fn write_byte(&mut self, address: u32, value: u8) {
+            self.memory[(address & 0xFFFF) as usize] = value;
+        }
+
+        fn io_read_byte(&mut self, _port: u16) -> u8 {
+            0
+        }
+
+        fn io_write_byte(&mut self, _port: u16, _value: u8) {}
+
+        fn has_irq(&self) -> bool {
+            false
+        }
+
+        fn acknowledge_irq(&mut self) -> u8 {
+            0
+        }
+
+        fn has_nmi(&self) -> bool {
+            false
+        }
+
+        fn acknowledge_nmi(&mut self) {}
+
+        fn m68000_interrupt_level(&self) -> u8 {
+            self.interrupt_level
+        }
+
+        fn m68000_acknowledge_interrupt(&mut self, level: u8) -> u8 {
+            0x18 + level
+        }
+
+        fn m68000_read(&mut self, access: M68000BusAccess) -> Result<u16, M68000BusError> {
+            if access.address >= FAULT_BASE {
+                return Err(M68000BusError);
+            }
+            let value = if access.function_code == M68000FunctionCode::CpuSpace {
+                u16::from(self.m68000_acknowledge_interrupt(((access.address >> 1) & 7) as u8))
+            } else if access.size == M68000AccessSize::Byte {
+                u16::from(self.read_byte(access.address))
+            } else {
+                u16::from_be_bytes([
+                    self.read_byte(access.address),
+                    self.read_byte(access.address + 1),
+                ])
+            };
+            self.log.push((false, access, value));
+            Ok(value)
+        }
+
+        fn m68000_write(
+            &mut self,
+            access: M68000BusAccess,
+            value: u16,
+        ) -> Result<(), M68000BusError> {
+            self.log.push((true, access, value));
+            if access.size == M68000AccessSize::Byte {
+                self.write_byte(access.address, value as u8);
+            } else {
+                let [high, low] = value.to_be_bytes();
+                self.write_byte(access.address, high);
+                self.write_byte(access.address + 1, low);
+            }
+            Ok(())
+        }
+
+        fn current_cycle(&self) -> u64 {
+            0
+        }
+
+        fn set_current_cycle(&mut self, _cycle: u64) {}
+    }
+
+    /// Builds a CPU and a bus that hold `program` at `PROGRAM_BASE`.
+    fn setup(program: &[u16], status_register: u16, interrupt_level: u8) -> (M68000, LogBus) {
+        let mut bus = LogBus {
+            memory: vec![0; 0x10000],
+            log: Vec::new(),
+            interrupt_level,
+        };
+        for (vector, handler) in [(2, 0x3000), (0x18 + 3, 0x3100), (32, 0x3200)] {
+            bus.memory[vector * 4..vector * 4 + 4].copy_from_slice(&u32::to_be_bytes(handler));
+        }
+        for (index, word) in program.iter().enumerate() {
+            let address = PROGRAM_BASE as usize + 2 * index;
+            bus.memory[address..address + 2].copy_from_slice(&word.to_be_bytes());
+        }
+        let mut cpu = M68000::default();
+        cpu.load_state(M68000State {
+            data: [0x0012_3456, 7, 2, 3, 4, 5, 6, 7],
+            address: [0x2000, 0x2100, 0x2200, 0, 0, 0, 0],
+            usp: 0x7000,
+            ssp: 0x8000,
+            pc: PROGRAM_BASE,
+            sr: status_register,
+            ir: program[0],
+            irc: program.get(1).copied().unwrap_or(0x4E71),
+        });
+        (cpu, bus)
+    }
+
+    /// Runs `run_one_instruction` with a budget of one cycle before each dispatch.
+    /// Returns the consumed cycles and the number of resumed dispatches.
+    fn run_one_instruction_cut(cpu: &mut M68000, bus: &mut LogBus) -> (u64, usize) {
+        cpu.poll_interrupts(bus);
+        let mut consumed = 0;
+        let mut resumes = 0;
+        let mut boundary_count = 0;
+        for _ in 0..MAX_STATE_STEPS {
+            cpu.state.m_inst_state &= 0xFFFF;
+            if cpu.state.m_inst_state >= S_FIRST_INSTRUCTION && cpu.state.m_inst_substate == 0 {
+                boundary_count += 1;
+                if boundary_count == 2 {
+                    break;
+                }
+                cpu.state.m_ipc = cpu.state.m_pc.wrapping_sub(2) & ADDRESS_MASK;
+                cpu.state.m_irdi = cpu.state.m_ird;
+            }
+            if cpu.state.m_inst_substate != 0 {
+                resumes += 1;
+            }
+            cpu.m_icount = 1;
+            let state = cpu.state.m_inst_state;
+            cpu.dispatch(bus, state);
+            if cpu.state.m_post_run != PR_NONE {
+                cpu.do_post_run();
+            } else if cpu.state.m_inst_state == S_ADDRESS_ERROR
+                && cpu.state.m_base_ssw & SSW_CRITICAL != 0
+            {
+                cpu.state.m_inst_state = S_DOUBLE_FAULT;
+                cpu.state.m_inst_substate = 0;
+            }
+            consumed += (1 - cpu.m_icount) as u64;
+        }
+        (consumed, resumes)
+    }
+
+    #[test]
+    fn handler_resumed_after_every_bus_cycle_matches_whole_run() {
+        let cases: [(&str, &[u16], u16, u8); 7] = [
+            ("movem store", &[0x48E7, 0xF0C0], 0x2700, 0),
+            ("movem load", &[0x4CD8, 0x000F], 0x2700, 0),
+            ("divu", &[0x80FC, 0x0007], 0x2700, 0),
+            (
+                "memory to memory move",
+                &[0x33E8, 0x0004, 0x0000, 0x2000],
+                0x2700,
+                0,
+            ),
+            ("interrupt entry", &[0x4E71], 0x2000, 3),
+            ("trap from user mode", &[0x4E40], 0x0000, 0),
+            (
+                "bus error on data access",
+                &[0x2079, 0x00F0, 0x0000],
+                0x2700,
+                0,
+            ),
+        ];
+        for (name, program, status_register, interrupt_level) in cases {
+            let (mut whole, mut whole_bus) = setup(program, status_register, interrupt_level);
+            let (mut cut, mut cut_bus) = setup(program, status_register, interrupt_level);
+            let whole_cycles = whole.run_one_instruction(&mut whole_bus);
+            let (cut_cycles, resumes) = run_one_instruction_cut(&mut cut, &mut cut_bus);
+            assert!(
+                resumes > 1,
+                "{name}: the handlers were resumed {resumes} times"
+            );
+            assert_eq!(cut_bus.log, whole_bus.log, "{name}: bus log");
+            assert_eq!(
+                cut.capture_state(),
+                whole.capture_state(),
+                "{name}: registers"
+            );
+            assert_eq!(cut_cycles, whole_cycles, "{name}: cycles");
+        }
     }
 }
 
