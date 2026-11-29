@@ -5,7 +5,10 @@
 //! address-error precedence, bus errors, double faults, reset vectors,
 //! interrupt acknowledge, and wait cycles.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+};
 
 use common::{
     Bus, CpuM68000, M68000AccessSize, M68000BusAccess, M68000BusError, M68000CycleKind,
@@ -41,6 +44,8 @@ const NOP: u16 = 0x4E71;
 struct RecordedAccess {
     access: M68000BusAccess,
     write: bool,
+    /// Bus cycle the CPU published before the access.
+    cycle: u64,
 }
 
 /// A 68000 bus with scriptable faults, wait cycles, and interrupt vectors.
@@ -50,6 +55,12 @@ struct ScriptedBus {
     fault_reads: HashSet<u32>,
     fault_writes: HashSet<u32>,
     wait_cycles_per_access: i64,
+    /// Extra wait cycles of an access to the given address.
+    address_wait_cycles: HashMap<u32, i64>,
+    /// Wait cycles that arrive at every interrupt level poll.
+    poll_wait_cycles: i64,
+    /// Wait cycles of interrupt level polls that are not drained yet.
+    polled_wait_cycles: Cell<i64>,
     pending_wait_cycles: i64,
     interrupt_level: u8,
     interrupt_vector: u8,
@@ -64,6 +75,9 @@ impl ScriptedBus {
             fault_reads: HashSet::new(),
             fault_writes: HashSet::new(),
             wait_cycles_per_access: 0,
+            address_wait_cycles: HashMap::new(),
+            poll_wait_cycles: 0,
+            polled_wait_cycles: Cell::new(0),
             pending_wait_cycles: 0,
             interrupt_level: 0,
             interrupt_vector: 0,
@@ -156,6 +170,8 @@ impl Bus for ScriptedBus {
     fn acknowledge_nmi(&mut self) {}
 
     fn m68000_interrupt_level(&self) -> u8 {
+        self.polled_wait_cycles
+            .set(self.polled_wait_cycles.get() + self.poll_wait_cycles);
         self.interrupt_level
     }
 
@@ -163,8 +179,14 @@ impl Bus for ScriptedBus {
         self.access_log.push(RecordedAccess {
             access,
             write: false,
+            cycle: self.current_cycle,
         });
-        self.pending_wait_cycles += self.wait_cycles_per_access;
+        self.pending_wait_cycles += self.wait_cycles_per_access
+            + self
+                .address_wait_cycles
+                .get(&access.address)
+                .copied()
+                .unwrap_or(0);
         if self.fault_reads.contains(&access.address) {
             return Err(M68000BusError);
         }
@@ -181,8 +203,14 @@ impl Bus for ScriptedBus {
         self.access_log.push(RecordedAccess {
             access,
             write: true,
+            cycle: self.current_cycle,
         });
-        self.pending_wait_cycles += self.wait_cycles_per_access;
+        self.pending_wait_cycles += self.wait_cycles_per_access
+            + self
+                .address_wait_cycles
+                .get(&access.address)
+                .copied()
+                .unwrap_or(0);
         if self.fault_writes.contains(&access.address) {
             return Err(M68000BusError);
         }
@@ -204,7 +232,7 @@ impl Bus for ScriptedBus {
     }
 
     fn drain_wait_cycles(&mut self) -> i64 {
-        core::mem::take(&mut self.pending_wait_cycles)
+        core::mem::take(&mut self.pending_wait_cycles) + self.polled_wait_cycles.take()
     }
 }
 
@@ -765,4 +793,112 @@ fn step_and_run_for_agree_on_wait_cycles() {
 
     assert_eq!(step_cycles, run_for_cycles);
     assert_eq!(step_bus.current_cycle(), run_for_bus.current_cycle());
+}
+
+/// Bus cycle at which the timed transfer tests start their instruction.
+const INSTRUCTION_START_CYCLE: u64 = 1000;
+/// Source address of the timed memory to memory move.
+const MOVE_SOURCE: u32 = 0x1000;
+/// Destination address of the timed memory to memory move.
+const MOVE_DESTINATION: u32 = 0x2000;
+/// MOVE.W $1000.W,$2000.W followed by NOPs.
+const MOVE_MEMORY_TO_MEMORY: [u16; 5] = [0x31F8, 0x1000, 0x2000, NOP, NOP];
+
+/// Executes the timed memory to memory move from [`INSTRUCTION_START_CYCLE`].
+fn run_timed_move(bus: &mut ScriptedBus) -> (M68000, u64) {
+    bus.set_program(PROGRAM_BASE, &MOVE_MEMORY_TO_MEMORY);
+    let mut cpu = M68000::new(10_000_000);
+    cpu.load_state(program_state(bus, 0x2700));
+    bus.access_log.clear();
+    bus.current_cycle = INSTRUCTION_START_CYCLE;
+    let cycles = cpu.step(bus);
+    (cpu, cycles)
+}
+
+/// Published bus cycle of every access, relative to the instruction start.
+fn transfer_offsets(bus: &ScriptedBus) -> Vec<u64> {
+    bus.access_log
+        .iter()
+        .map(|entry| entry.cycle - INSTRUCTION_START_CYCLE)
+        .collect()
+}
+
+#[test]
+fn transfers_see_the_cycle_of_their_bus_cycle() {
+    let mut bus = scripted_bus();
+    let (cpu, cycles) = run_timed_move(&mut bus);
+    let offsets = transfer_offsets(&bus);
+    assert_eq!(offsets, [0, 4, 8, 12, 16]);
+    assert_eq!(cycles, 20);
+    #[cfg(feature = "verification")]
+    {
+        let stamps: Vec<u64> = cpu
+            .bus_cycles()
+            .iter()
+            .map(|bus_cycle| u64::from(bus_cycle.cycle))
+            .collect();
+        assert_eq!(offsets, stamps);
+    }
+    #[cfg(not(feature = "verification"))]
+    let _ = cpu;
+}
+
+#[test]
+fn transfer_wait_delays_later_transfers() {
+    const WAIT: u64 = 6;
+    let mut plain_bus = scripted_bus();
+    let (_, plain_cycles) = run_timed_move(&mut plain_bus);
+    let plain_offsets = transfer_offsets(&plain_bus);
+
+    let mut waiting_bus = scripted_bus();
+    waiting_bus
+        .address_wait_cycles
+        .insert(MOVE_SOURCE, WAIT as i64);
+    let (_, waiting_cycles) = run_timed_move(&mut waiting_bus);
+    let waiting_offsets = transfer_offsets(&waiting_bus);
+
+    let source_index = waiting_bus
+        .access_log
+        .iter()
+        .position(|entry| entry.access.address == MOVE_SOURCE)
+        .unwrap();
+    let destination_index = waiting_bus
+        .access_log
+        .iter()
+        .position(|entry| entry.access.address == MOVE_DESTINATION)
+        .unwrap();
+    assert!(source_index < destination_index);
+    assert_eq!(waiting_offsets.len(), plain_offsets.len());
+    for (index, (&waiting, &plain)) in waiting_offsets.iter().zip(&plain_offsets).enumerate() {
+        let delay = if index > source_index { WAIT } else { 0 };
+        assert_eq!(waiting, plain + delay);
+    }
+    assert_eq!(waiting_cycles, plain_cycles + WAIT);
+    assert_eq!(
+        waiting_bus.current_cycle(),
+        INSTRUCTION_START_CYCLE + waiting_cycles
+    );
+    assert_eq!(waiting_bus.pending_wait_cycles, 0);
+}
+
+#[test]
+fn wait_outside_a_transfer_is_added_once() {
+    const WAIT: u64 = 5;
+    let mut plain_bus = scripted_bus();
+    let (_, plain_cycles) = run_timed_move(&mut plain_bus);
+    let plain_offsets = transfer_offsets(&plain_bus);
+
+    let mut waiting_bus = scripted_bus();
+    waiting_bus.poll_wait_cycles = WAIT as i64;
+    let (_, waiting_cycles) = run_timed_move(&mut waiting_bus);
+    let waiting_offsets = transfer_offsets(&waiting_bus);
+
+    let shifted_offsets: Vec<u64> = plain_offsets.iter().map(|offset| offset + WAIT).collect();
+    assert_eq!(waiting_offsets, shifted_offsets);
+    assert_eq!(waiting_cycles, plain_cycles + WAIT);
+    assert_eq!(
+        waiting_bus.current_cycle(),
+        INSTRUCTION_START_CYCLE + waiting_cycles
+    );
+    assert_eq!(waiting_bus.drain_wait_cycles(), 0);
 }

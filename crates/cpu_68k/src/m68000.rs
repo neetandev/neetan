@@ -285,6 +285,8 @@ pub struct M68000 {
     #[allow(dead_code)]
     m_bcount: i32,
     m_count_before_instruction_step: i32,
+    /// Bus cycle at the start of the running instruction.
+    instruction_start_cycle: u64,
     #[cfg(feature = "verification")]
     bus_cycles: Vec<M68000BusCycle>,
 }
@@ -320,6 +322,7 @@ impl M68000 {
             m_icount: 0,
             m_bcount: 0,
             m_count_before_instruction_step: 0,
+            instruction_start_cycle: 0,
             #[cfg(feature = "verification")]
             bus_cycles: Vec::new(),
         };
@@ -420,6 +423,7 @@ impl M68000 {
         #[cfg(feature = "verification")]
         self.bus_cycles.clear();
 
+        self.instruction_start_cycle = bus.current_cycle();
         self.poll_interrupts(bus);
         if self.stopped {
             if self.state.m_int_next_state == 0 {
@@ -429,6 +433,7 @@ impl M68000 {
             self.stopped = false;
         }
         self.m_icount = RUN_BUDGET;
+        self.charge_transfer_wait(bus);
         let mut boundary_count = 0;
         for _ in 0..MAX_STATE_STEPS {
             // The core keeps the state in a 16-bit field: an interrupt dispatch
@@ -458,7 +463,7 @@ impl M68000 {
                 self.state.m_inst_substate = 0;
             }
         }
-        let consumed = (RUN_BUDGET - self.m_icount).max(0) as u64;
+        let consumed = self.elapsed_cycles();
         self.last_cycles = consumed;
         consumed
     }
@@ -504,6 +509,7 @@ impl M68000 {
             function_code: M68000FunctionCode::CpuSpace,
             cycle_kind: M68000CycleKind::Normal,
         };
+        self.publish_transfer_cycle(bus);
         let vector = match bus.m68000_read(access) {
             Ok(value) => value & 0xFF,
             Err(M68000BusError) => SPURIOUS_INTERRUPT_VECTOR,
@@ -517,6 +523,7 @@ impl M68000 {
             function_code: M68000FunctionCode::CpuSpace.bits(),
             status: *b"r-c-",
         });
+        self.charge_transfer_wait(bus);
         if mem_mask == 0xFF00 {
             u32::from(vector) << 8
         } else {
@@ -546,6 +553,7 @@ impl M68000 {
             function_code,
             cycle_kind,
         };
+        self.publish_transfer_cycle(bus);
         let value = match bus.m68000_read(access) {
             Ok(value) => value,
             Err(M68000BusError) => {
@@ -568,6 +576,9 @@ impl M68000 {
             function_code: function_code.bits(),
             status,
         });
+        if !self.address_error_pending(mem_mask) {
+            self.charge_transfer_wait(bus);
+        }
         match mem_mask {
             0xFFFF => u32::from(value),
             0xFF00 => u32::from(value & 0xFF) << 8,
@@ -593,6 +604,7 @@ impl M68000 {
             function_code,
             cycle_kind: M68000CycleKind::Normal,
         };
+        self.publish_transfer_cycle(bus);
         if bus.m68000_write(access, value).is_err() {
             self.abort_access(PR_BERR);
             return;
@@ -606,6 +618,7 @@ impl M68000 {
             function_code: function_code.bits(),
             status: *b"-wd-",
         });
+        self.charge_transfer_wait(bus);
     }
 
     fn write_space(&mut self, bus: &mut impl Bus, address: u32, data: u32, mem_mask: u32) {
@@ -622,6 +635,7 @@ impl M68000 {
             function_code,
             cycle_kind: M68000CycleKind::Normal,
         };
+        self.publish_transfer_cycle(bus);
         if bus.m68000_write(access, value).is_err() {
             if !self.address_error_pending(mem_mask) {
                 self.abort_access(PR_BERR);
@@ -637,11 +651,31 @@ impl M68000 {
             function_code: function_code.bits(),
             status: *b"-wd-",
         });
+        if !self.address_error_pending(mem_mask) {
+            self.charge_transfer_wait(bus);
+        }
+    }
+
+    /// Elapsed cycles of the running instruction, clamped at zero.
+    fn elapsed_cycles(&self) -> u64 {
+        (RUN_BUDGET - self.m_icount).max(0) as u64
+    }
+
+    /// Sets the bus cycle to the start of the bus transfer that follows.
+    fn publish_transfer_cycle(&self, bus: &mut impl Bus) {
+        bus.set_current_cycle(self.instruction_start_cycle + self.elapsed_cycles());
+    }
+
+    /// Drains the pending wait cycles of the bus and stretches the running
+    /// instruction by them. A negative wait counts as zero.
+    fn charge_transfer_wait(&mut self, bus: &mut impl Bus) {
+        let wait = bus.drain_wait_cycles().clamp(0, i64::from(i32::MAX)) as i32;
+        self.m_icount = self.m_icount.saturating_sub(wait);
     }
 
     #[cfg(feature = "verification")]
     fn record_bus_cycle(&mut self, mut cycle: M68000BusCycle) {
-        cycle.cycle = (RUN_BUDGET - self.m_icount).max(0) as u32;
+        cycle.cycle = self.elapsed_cycles() as u32;
         cycle.address &= ADDRESS_MASK;
         self.bus_cycles.push(cycle);
     }
@@ -1776,6 +1810,7 @@ impl save_state::AfterRestore for M68000 {
         self.m_icount = 0;
         self.m_bcount = 0;
         self.m_count_before_instruction_step = 0;
+        self.instruction_start_cycle = 0;
         #[cfg(feature = "verification")]
         self.bus_cycles.clear();
     }
