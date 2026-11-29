@@ -4,6 +4,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(test), no_std)]
 
+mod bus_bridge;
 mod host;
 mod necvx0;
 mod types;

@@ -46,4 +46,12 @@ pub trait Host {
     /// Returns the data of an interrupt acknowledge cycle. Called once in the T3 or TWait
     /// clock that samples READY high. The vector is in the low byte.
     fn acknowledge(&mut self) -> u16;
+
+    /// Returns true to keep the loader from starting the next instruction or interrupt, and a
+    /// halted CPU from waking up. Called after `interrupt_pending` in a clock between
+    /// instructions, which includes each clock of a halted CPU, and before each execution unit
+    /// step. The prefetcher keeps running while the hold lasts.
+    fn hold_instruction_start(&mut self) -> bool {
+        false
+    }
 }

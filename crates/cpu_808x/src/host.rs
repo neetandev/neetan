@@ -47,4 +47,12 @@ pub trait Host {
 
     /// Advances the system by one CPU clock. Called last in every clock.
     fn tick(&mut self);
+
+    /// Returns true to keep the loader from starting the next instruction or interrupt, and a
+    /// halted CPU from waking up. Called in each clock in which the loader would take the first
+    /// byte of an instruction or start an interrupt, and in each clock of a halted CPU. The
+    /// prefetcher keeps running while the hold lasts.
+    fn hold_instruction_start(&mut self) -> bool {
+        false
+    }
 }
