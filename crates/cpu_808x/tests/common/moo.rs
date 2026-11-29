@@ -1,12 +1,14 @@
 //! Reader of the gzipped MOO test files of the SingleStepTests suites.
 //!
-//! The chunk layout is documented in the `README.md` of the binary directory of each suite
-//! (`v2_binary` of the 8088 suite, `v1_binary` of the 8086 suite). The reader handles MOO
+//! The 8088 and 8086 suites store their tests in MOO version 1.0. The reader handles MOO
 //! versions 1.0 and 1.1, keeps the whole decompressed file and parses one test at a time.
-//! Every read is bounds-checked against the enclosing chunk.
+//! Every read is bounds-checked against the enclosing chunk. A `TEST` chunk holds the chunks
+//! `NAME`, `BYTS`, `INIT`, `FINA` and `CYCL` and optionally `HASH`. An `INIT` or `FINA` chunk
+//! holds `REGS`, `RAM ` and `QUEU`. A missing, repeated or unknown chunk, a payload with
+//! unread bytes and data after the last test fail with the file, the offset and the cause.
 
 use std::{
-    fs,
+    fs, iter,
     path::{Path, PathBuf},
 };
 
@@ -29,6 +31,9 @@ pub const REGISTER_DI: usize = 11;
 /// Index of FLAGS in the MOO register set.
 pub const REGISTER_FLAGS: usize = 13;
 
+/// `REGS` bitmask with every register present.
+const ALL_REGISTERS: u16 = (1 << REGISTER_COUNT) - 1;
+
 /// Size of one cycle record of the `CYCL` chunk in bytes.
 const CYCLE_RECORD_SIZE: usize = 15;
 
@@ -44,7 +49,7 @@ const DEFLATE_MAXIMUM_RATIO: usize = 1032;
 /// Size of the smallest gzip stream: header and trailer.
 const GZIP_MINIMUM_SIZE: usize = 18;
 
-/// Register values of a `REGS` or `RMSK` chunk.
+/// Register values of a `REGS` chunk.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RegisterSet {
     /// Bit `n` set when register `n` is present.
@@ -65,8 +70,6 @@ impl RegisterSet {
 pub struct MooState {
     /// Registers of the `REGS` chunk.
     pub registers: RegisterSet,
-    /// Register masks of the `RMSK` chunk.
-    pub masks: RegisterSet,
     /// Address and value pairs of the `RAM ` chunk.
     pub ram: Vec<(u32, u8)>,
     /// Instruction queue bytes of the `QUEU` chunk.
@@ -76,7 +79,7 @@ pub struct MooState {
 /// One clock of the `CYCL` chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MooCycle {
-    /// Pin bitfield: bit 0 is ALE.
+    /// Pin bitfield: bit 0 is ALE, bit 1 the INTR input and bit 2 the NMI input.
     pub pins: u8,
     /// Multiplexed address and data bus.
     pub address: u32,
@@ -86,7 +89,7 @@ pub struct MooCycle {
     pub memory: u8,
     /// I/O status: read in bit 2, advanced write in bit 1, write in bit 0.
     pub io: u8,
-    /// Second pin bitfield: bit 0 is the BHE pin level of the 8086.
+    /// Second pin bitfield: bit 0 is the BHE pin level of a CPU with a 16-bit bus.
     pub pins_high: u8,
     /// Data bus.
     pub data: u16,
@@ -106,6 +109,16 @@ impl MooCycle {
         self.pins & 1 != 0
     }
 
+    /// Returns the INTR input.
+    pub fn intr(&self) -> bool {
+        self.pins & 2 != 0
+    }
+
+    /// Returns the NMI input.
+    pub fn nmi(&self) -> bool {
+        self.pins & 4 != 0
+    }
+
     /// Returns the BHE pin level.
     pub fn bhe(&self) -> bool {
         self.pins_high & 1 != 0
@@ -115,6 +128,8 @@ impl MooCycle {
 /// One test of a MOO file.
 #[derive(Debug, Clone, Default)]
 pub struct MooTest {
+    /// Index of the test within its file.
+    pub index: u32,
     /// Disassembly of the instruction.
     pub name: String,
     /// Instruction bytes, prefixes included.
@@ -153,12 +168,15 @@ impl MooTest {
 
 /// Decompressed MOO file with its header.
 pub struct MooFile {
+    /// Path of the file.
     path: PathBuf,
+    /// Decompressed contents.
     data: Vec<u8>,
     /// CPU name of the header, padded with spaces.
     pub cpu_name: String,
     /// Number of tests in the file.
     pub test_count: u32,
+    /// Offset of the first chunk after the header chunk.
     tests_offset: usize,
 }
 
@@ -185,6 +203,7 @@ impl MooFile {
         header.bytes(2);
         let test_count = header.u32();
         let cpu_name = String::from_utf8_lossy(header.bytes(4)).into_owned();
+        header.expect_end("the chunk \"MOO \"");
         let tests_offset = reader.offset;
         Self {
             path: path.to_owned(),
@@ -197,10 +216,25 @@ impl MooFile {
 
     /// Returns an iterator over the tests of the file.
     ///
-    /// The iterator panics with the file, the offset and the cause on malformed input.
+    /// The iterator panics with the file, the offset and the cause on malformed input. After
+    /// the last test the header announces, the data must end.
     pub fn tests(&self) -> impl Iterator<Item = MooTest> + '_ {
         let mut reader = ByteReader::new(&self.path, &self.data, self.tests_offset);
-        (0..self.test_count).map(move |_| read_test(&mut reader))
+        let mut tests_read = 0;
+        iter::from_fn(move || {
+            if tests_read == self.test_count {
+                if !reader.is_empty() {
+                    reader.fail(&format!(
+                        "{} bytes follow the last of the {} tests the header announces",
+                        reader.remaining(),
+                        self.test_count
+                    ));
+                }
+                return None;
+            }
+            tests_read += 1;
+            Some(read_test(&mut reader))
+        })
     }
 }
 
@@ -240,9 +274,13 @@ fn gunzip(path: &Path, compressed: &[u8]) -> Vec<u8> {
 /// file. Every read that crosses the end of the payload panics with the file, the offset and
 /// the cause.
 struct ByteReader<'a> {
+    /// Path of the file for error messages.
     path: &'a Path,
+    /// Decompressed contents of the whole file.
     data: &'a [u8],
+    /// Offset of the next byte to read.
     offset: usize,
+    /// Offset after the last byte of the payload.
     end: usize,
 }
 
@@ -310,6 +348,19 @@ impl<'a> ByteReader<'a> {
         self.u32() as usize
     }
 
+    /// Reads a 32-bit length field and the bytes it counts.
+    fn length_prefixed_bytes(&mut self) -> &'a [u8] {
+        let length = self.length();
+        self.bytes(length)
+    }
+
+    /// Panics when the payload holds unread bytes. `what` names the payload.
+    fn expect_end(&self, what: &str) {
+        if !self.is_empty() {
+            self.fail(&format!("{what} holds {} unread bytes", self.remaining()));
+        }
+    }
+
     /// Reads a chunk header and returns the chunk type and a cursor over its payload. The
     /// cursor of `self` continues after the payload.
     fn chunk(&mut self) -> ([u8; 4], ByteReader<'a>) {
@@ -337,46 +388,103 @@ impl<'a> ByteReader<'a> {
     }
 }
 
-/// Reads the next `TEST` chunk, skipping chunks of other types before it. The index field of
-/// the chunk is skipped. It is zero in every test of the 8086 suite.
-fn read_test(reader: &mut ByteReader) -> MooTest {
-    let mut payload = loop {
-        let (tag, payload) = reader.chunk();
-        if &tag == b"TEST" {
-            break payload;
+/// Returns a chunk tag for messages.
+fn tag_name(tag: &[u8; 4]) -> String {
+    format!("{:?}", String::from_utf8_lossy(tag))
+}
+
+/// Reads the subchunks of `reader` up to its end and passes the tag and the payload of each
+/// one to `read`. Panics on a tag outside `mandatory` and `optional`, on a repeated tag, on a
+/// payload that `read` leaves partly unread and on a missing tag of `mandatory`. `container`
+/// names the enclosing chunk.
+fn read_chunks<'a>(
+    reader: &mut ByteReader<'a>,
+    container: &str,
+    mandatory: &[[u8; 4]],
+    optional: &[[u8; 4]],
+    mut read: impl FnMut(&[u8; 4], &mut ByteReader<'a>),
+) {
+    let start = reader.offset;
+    let mut seen: Vec<[u8; 4]> = Vec::new();
+    while !reader.is_empty() {
+        let chunk_start = reader.offset;
+        let (tag, mut payload) = reader.chunk();
+        if !mandatory.contains(&tag) && !optional.contains(&tag) {
+            reader.fail_at(
+                chunk_start,
+                &format!(
+                    "unexpected chunk {} in the chunk {container:?}",
+                    tag_name(&tag)
+                ),
+            );
         }
-    };
-    payload.u32();
-    let mut test = MooTest::default();
-    while !payload.is_empty() {
-        let (tag, mut chunk) = payload.chunk();
-        match &tag {
-            b"NAME" => {
-                let length = chunk.length();
-                test.name = String::from_utf8_lossy(chunk.bytes(length)).into_owned();
-            }
-            b"BYTS" => {
-                let length = chunk.length();
-                test.bytes = chunk.bytes(length).to_vec();
-            }
-            b"INIT" => test.initial = read_state(&mut chunk),
-            b"FINA" => test.final_state = read_state(&mut chunk),
-            b"CYCL" => test.cycles = read_cycles(&mut chunk),
-            b"HASH" => test.hash = Some(chunk.bytes(20).try_into().unwrap()),
-            _ => {}
+        if seen.contains(&tag) {
+            reader.fail_at(
+                chunk_start,
+                &format!(
+                    "repeated chunk {} in the chunk {container:?}",
+                    tag_name(&tag)
+                ),
+            );
         }
+        seen.push(tag);
+        read(&tag, &mut payload);
+        payload.expect_end(&format!("the chunk {}", tag_name(&tag)));
     }
+    if let Some(tag) = mandatory.iter().find(|tag| !seen.contains(tag)) {
+        reader.fail_at(
+            start,
+            &format!("the chunk {container:?} lacks the chunk {}", tag_name(tag)),
+        );
+    }
+}
+
+/// Reads the next chunk, which must be a `TEST` chunk.
+fn read_test(reader: &mut ByteReader) -> MooTest {
+    let start = reader.offset;
+    let (tag, mut payload) = reader.chunk();
+    if &tag != b"TEST" {
+        reader.fail_at(
+            start,
+            &format!("expected a TEST chunk, found {}", tag_name(&tag)),
+        );
+    }
+    let mut test = MooTest {
+        index: payload.u32(),
+        ..MooTest::default()
+    };
+    read_chunks(
+        &mut payload,
+        "TEST",
+        &[*b"NAME", *b"BYTS", *b"INIT", *b"FINA", *b"CYCL"],
+        &[*b"HASH"],
+        |tag, chunk| match tag {
+            b"NAME" => {
+                test.name = String::from_utf8_lossy(chunk.length_prefixed_bytes()).into_owned();
+            }
+            b"BYTS" => test.bytes = chunk.length_prefixed_bytes().to_vec(),
+            b"INIT" => test.initial = read_state(chunk, "INIT"),
+            b"FINA" => test.final_state = read_state(chunk, "FINA"),
+            b"CYCL" => test.cycles = read_cycles(chunk),
+            b"HASH" => test.hash = Some(chunk.bytes(20).try_into().unwrap()),
+            _ => unreachable!("read_chunks admits only the listed tags"),
+        },
+    );
     test
 }
 
-/// Reads the subchunks of an `INIT` or `FINA` payload.
-fn read_state(reader: &mut ByteReader) -> MooState {
+/// Reads the subchunks of an `INIT` or `FINA` payload. `container` names the chunk. The
+/// `INIT` chunk must hold every register.
+fn read_state(reader: &mut ByteReader, container: &str) -> MooState {
+    let start = reader.offset;
     let mut state = MooState::default();
-    while !reader.is_empty() {
-        let (tag, mut chunk) = reader.chunk();
-        match &tag {
-            b"REGS" => state.registers = read_registers(&mut chunk),
-            b"RMSK" => state.masks = read_registers(&mut chunk),
+    read_chunks(
+        reader,
+        container,
+        &[*b"REGS", *b"RAM ", *b"QUEU"],
+        &[],
+        |tag, chunk| match tag {
+            b"REGS" => state.registers = read_registers(chunk),
             b"RAM " => {
                 let count = chunk.length();
                 if count > chunk.remaining() / RAM_ENTRY_SIZE {
@@ -384,28 +492,38 @@ fn read_state(reader: &mut ByteReader) -> MooState {
                 }
                 state.ram = (0..count).map(|_| (chunk.u32(), chunk.u8())).collect();
             }
-            b"QUEU" => {
-                let length = chunk.length();
-                state.queue = chunk.bytes(length).to_vec();
-            }
-            _ => {}
-        }
+            b"QUEU" => state.queue = chunk.length_prefixed_bytes().to_vec(),
+            _ => unreachable!("read_chunks admits only the listed tags"),
+        },
+    );
+    if container == "INIT" && state.registers.bitmask != ALL_REGISTERS {
+        reader.fail_at(
+            start,
+            &format!(
+                "the registers of the chunk \"INIT\" have the bitmask {:#06X}, expected \
+                 {ALL_REGISTERS:#06X}",
+                state.registers.bitmask
+            ),
+        );
     }
     state
 }
 
-/// Reads a `REGS` or `RMSK` payload.
+/// Reads a `REGS` payload. Panics on a bitmask bit past the last register.
 fn read_registers(reader: &mut ByteReader) -> RegisterSet {
+    let bitmask = reader.u16();
+    if bitmask & !ALL_REGISTERS != 0 {
+        reader.fail(&format!(
+            "REGS bitmask {bitmask:#06X} sets a bit past the {REGISTER_COUNT} registers"
+        ));
+    }
     let mut set = RegisterSet {
-        bitmask: reader.u16(),
+        bitmask,
         values: [0; REGISTER_COUNT],
     };
-    for index in 0..16 {
-        if set.bitmask & (1 << index) != 0 {
-            let value = reader.u16();
-            if index < REGISTER_COUNT {
-                set.values[index] = value;
-            }
+    for (index, value) in set.values.iter_mut().enumerate() {
+        if bitmask & (1 << index) != 0 {
+            *value = reader.u16();
         }
     }
     set

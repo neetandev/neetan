@@ -31,15 +31,25 @@ pub struct BusAccess {
 
 /// Test bus with flat memory, an instruction byte stream and an access log.
 pub struct SingleStepBus {
+    /// Flat 1 MiB memory.
     memory: Box<[u8]>,
+    /// Addresses written since the last reset.
     written: Vec<u32>,
+    /// Address of the current byte access.
     address: u32,
+    /// Bus status of the current byte access.
     status: BusStatus,
+    /// Address of the current transfer.
     transfer_address: u32,
+    /// Width of the current transfer in bytes.
     transfer_width: u8,
+    /// Bus status of the current transfer.
     transfer_status: BusStatus,
+    /// Instruction bytes of the test.
     stream: Vec<u8>,
+    /// Index of the instruction byte the next fetch returns.
     stream_cursor: usize,
+    /// Operand and I/O byte transfers in bus order.
     accesses: Vec<BusAccess>,
 }
 
