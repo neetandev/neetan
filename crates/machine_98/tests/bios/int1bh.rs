@@ -7,7 +7,7 @@ use device::{
 use super::{
     TEST_CODE, boot_and_run_f, boot_and_run_ra, boot_and_run_vm, boot_and_run_vx, build_2hd_d88,
     create_machine_f, create_machine_pc9821as, create_machine_ra, create_machine_vm,
-    create_machine_vx, read_ivt_vector, read_ram_u16, start_8086, write_bytes,
+    create_machine_vx, read_ivt_vector, read_ram_u16, start_cpu, write_bytes, write_vm_test_code,
 };
 
 const RESULT: u32 = 0x0600;
@@ -229,7 +229,7 @@ fn boot_and_run_fdd_f(
         machine.bus.insert_floppy(drive, image, None);
     }
     write_bytes(&mut machine.bus, TEST_CODE, code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(budget);
     machine
 }
@@ -245,14 +245,8 @@ fn boot_and_run_fdd_vm(
     if let Some((drive, image)) = disk {
         machine.bus.insert_floppy(drive, image, None);
     }
-    write_bytes(&mut machine.bus, TEST_CODE, code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(budget);
     machine
 }
@@ -314,7 +308,7 @@ fn boot_and_run_sasi_f(
     }
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, TEST_CODE, code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(budget);
     machine
 }
@@ -329,14 +323,8 @@ fn boot_and_run_sasi_vm(
         machine.bus.insert_hdd(drive, image, None);
     }
     boot_to_halt!(machine);
-    write_bytes(&mut machine.bus, TEST_CODE, code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(budget);
     machine
 }
@@ -2951,7 +2939,7 @@ fn int1bh_fdd_seek_per_drive_isolation_f() {
 
     let code = make_seek_per_drive_code();
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT1BH_BUDGET);
     let state = machine.inspection_state();
 
@@ -2971,14 +2959,8 @@ fn int1bh_fdd_seek_per_drive_isolation_vm() {
     machine.bus.insert_floppy(1, make_seek_test_disk(), None);
 
     let code = make_seek_per_drive_code();
-    write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT1BH_BUDGET);
     let state = machine.inspection_state();
 
@@ -3712,14 +3694,8 @@ fn int1bh_sasi_absent_units_report_not_ready_vm() {
             machine.bus.insert_hdd(0, make_sasi_test_drive(), None);
             machine.bus.insert_hdd(1, make_sasi_test_drive(), None);
             boot_to_halt!(machine);
-            write_bytes(&mut machine.bus, TEST_CODE, &code);
-            machine.cpu.load_state(&{
-                let mut s = cpu::V30State::default();
-                s.ip = TEST_CODE as u16;
-                s.initialize_cold_frontend();
-                s.set_sp(0x4000);
-                s
-            });
+            write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
+            start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
             machine.run_for(INT1BH_BUDGET);
             let state = machine.inspection_state();
             assert_result_ah_and_carry(

@@ -3,7 +3,7 @@ use common::{Bus, HostDateTime, Machine as _};
 use super::{
     CALLBACK_IRET, TEST_CALLBACK, TEST_CODE, boot_and_run_f, boot_and_run_ra, boot_and_run_vm,
     boot_and_run_vx, create_machine_f, create_machine_ra, create_machine_vm, create_machine_vx,
-    read_ivt_vector, start_8086, write_bytes,
+    read_ivt_vector, start_cpu, write_bytes, write_vm_test_code,
 };
 
 const RESULT: u32 = 0x0600;
@@ -172,7 +172,7 @@ fn get_datetime_reads_calendar_f() {
         test_local_time(),
     )));
     write_bytes(&mut machine.bus, TEST_CODE, GET_DATETIME_CODE);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT1CH_BUDGET);
 
     verify_datetime_buffer(&mut machine.bus, RESULT);
@@ -185,14 +185,8 @@ fn get_datetime_reads_calendar_vm() {
     machine.set_host_date_time_source(std::sync::Arc::new(common::FixedHostDateTime(
         test_local_time(),
     )));
-    write_bytes(&mut machine.bus, TEST_CODE, GET_DATETIME_CODE);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, GET_DATETIME_CODE);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT1CH_BUDGET);
 
     verify_datetime_buffer(&mut machine.bus, RESULT);
@@ -309,7 +303,7 @@ fn set_datetime_completes_f() {
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, RESULT, &SET_DATE);
     write_bytes(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT1CH_BUDGET);
 
     assert_eq!(
@@ -324,14 +318,8 @@ fn set_datetime_completes_vm() {
     let mut machine = create_machine_vm();
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, RESULT, &SET_DATE);
-    write_bytes(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT1CH_BUDGET);
 
     assert_eq!(
@@ -555,7 +543,7 @@ fn set_datetime_stores_year_in_msw8_f() {
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, RESULT, &SET_DATE);
     write_bytes(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT1CH_BUDGET);
 
     let state = machine.inspection_state();
@@ -571,14 +559,8 @@ fn set_datetime_stores_year_in_msw8_vm() {
     let mut machine = create_machine_vm();
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, RESULT, &SET_DATE);
-    write_bytes(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT1CH_BUDGET);
 
     let state = machine.inspection_state();
@@ -650,7 +632,7 @@ fn set_datetime_distinct_bytes_completes_f() {
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, RESULT, &SET_DATE_DISTINCT);
     write_bytes(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT1CH_BUDGET);
 
     let state = machine.inspection_state();
@@ -670,14 +652,8 @@ fn set_datetime_distinct_bytes_completes_vm() {
     let mut machine = create_machine_vm();
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, RESULT, &SET_DATE_DISTINCT);
-    write_bytes(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT1CH_BUDGET);
 
     let state = machine.inspection_state();

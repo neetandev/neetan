@@ -46,7 +46,7 @@ fn build_named_d88(disk_name: &[u8], sectors: &[(u8, &[u8])], write_protected: b
 
 fn create_machine_vm() -> machine_98::Pc9801Vm {
     machine_98::Pc9801Vm::new(
-        cpu::V30::new(),
+        machine_98::pc9801vm_cpu(),
         Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000),
     )
 }

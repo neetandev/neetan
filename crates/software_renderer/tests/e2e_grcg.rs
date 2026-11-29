@@ -7,7 +7,7 @@
 //! through CPU -> bus I/O -> GRCG -> compose -> framebuffer bytes,
 //! using the standard 16-color analog palette programmed by the ROM.
 
-use common::{Bus, Cpu, CpuMode, MachineModel};
+use common::{Bus, CpuMode, MachineModel};
 use machine_98::{BUILTIN_FONT_ROM, Pc9801Bus, Pc9801Vm};
 
 const DEBUG_GRCG_ROM: &[u8] = include_bytes!("../../../utils/debug/debug_grcg.rom");
@@ -21,7 +21,7 @@ const FB_HEIGHT_MAX: u32 = 480;
 fn run_mode(mode: u8) -> (Pc9801Vm, Vec<u8>, u32) {
     let bus = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48000);
 
-    let mut machine = Pc9801Vm::new(cpu::V30::new(), bus);
+    let mut machine = Pc9801Vm::new(machine_98::pc9801vm_cpu(), bus);
     machine.bus.load_font_rom(BUILTIN_FONT_ROM);
     machine.bus.load_bios_rom(DEBUG_GRCG_ROM);
     machine.bus.write_byte(MODE_BYTE_ADDR, mode);

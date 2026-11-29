@@ -207,6 +207,7 @@ dependencies = [
  "common",
  "cpu",
  "cpu_808x",
+ "cpu_vx0",
  "device",
  "dos",
  "resampler",

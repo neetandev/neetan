@@ -5,7 +5,7 @@ use super::{
     KB_COUNT, KB_HEAD, KB_TAIL, TEST_CODE, boot_inject_run_f, boot_inject_run_pc9821as,
     boot_inject_run_pc9821as_5mhz_dip_switch, boot_inject_run_ra, boot_inject_run_vm,
     boot_inject_run_vx, create_machine_f, create_machine_ra, create_machine_vm, create_machine_vx,
-    read_ivt_vector, read_ram_u16, start_8086, write_bytes,
+    read_ivt_vector, read_ram_u16, start_cpu, write_bytes, write_vm_test_code,
 };
 
 const RESULT: u32 = 0x0600;
@@ -179,7 +179,7 @@ fn run_draw_test_f(ucw_data: &[u8], draw_ah: u8) -> machine_98::Pc98InspectionSt
     write_bytes(&mut machine.bus, DATA_TABLE, ucw_data);
     let code = make_draw_test_code(draw_ah);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(DRAW_BUDGET);
     machine.inspection_state()
 }
@@ -189,14 +189,8 @@ fn run_draw_test_vm(ucw_data: &[u8], draw_ah: u8) -> machine_98::Pc98InspectionS
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, DATA_TABLE, ucw_data);
     let code = make_draw_test_code(draw_ah);
-    write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(DRAW_BUDGET);
     machine.inspection_state()
 }
@@ -478,15 +472,9 @@ fn buffer_sense_after_chained_int09h_prehandler_vm() {
     );
 
     let code = make_dosshell_chained_int09h_program();
-    write_bytes(&mut machine.bus, TEST_CODE, &code);
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
     machine.bus.push_keyboard_scancode(0x4B);
-    machine.cpu.load_state(&{
-        let mut state = cpu::V30State::default();
-        state.ip = TEST_CODE as u16;
-        state.initialize_cold_frontend();
-        state.set_sp(0x4000);
-        state
-    });
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
 
     machine.run_for(INT18H_BUDGET);
 
@@ -1617,7 +1605,7 @@ fn run_palette_set_f(gbcpc: &[u8; 4]) -> machine_98::Pc98InspectionState {
     write_bytes(&mut machine.bus, DATA_TABLE + 4, gbcpc);
     let code = make_int18h_call_ds_bx(0x43, DATA_TABLE as u16);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT18H_BUDGET);
     machine.inspection_state()
 }
@@ -1627,14 +1615,8 @@ fn run_palette_set_vm(gbcpc: &[u8; 4]) -> machine_98::Pc98InspectionState {
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, DATA_TABLE + 4, gbcpc);
     let code = make_int18h_call_ds_bx(0x43, DATA_TABLE as u16);
-    write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT18H_BUDGET);
     machine.inspection_state()
 }
@@ -2362,7 +2344,7 @@ fn run_multi_display_area_f() -> machine_98::Pc98InspectionState {
     // AH=0Fh: BX=0 (seg), CX=DATA_TABLE (off), DH=0 (start area), DL=2 (count).
     let code = make_int18h_call_bx_cx_dx(0x0F, 0x0000, DATA_TABLE as u16, 0x0002);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT18H_BUDGET);
     machine.inspection_state()
 }
@@ -2379,14 +2361,8 @@ fn run_multi_display_area_vm() -> machine_98::Pc98InspectionState {
     write_bytes(&mut machine.bus, DATA_TABLE, &scroll_data);
     // AH=0Fh: BX=0 (seg), CX=DATA_TABLE (off), DH=0 (start area), DL=2 (count).
     let code = make_int18h_call_bx_cx_dx(0x0F, 0x0000, DATA_TABLE as u16, 0x0002);
-    write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT18H_BUDGET);
     machine.inspection_state()
 }
@@ -2502,7 +2478,7 @@ fn run_user_char_define_f() -> machine_98::Pc98InspectionState {
         0xF4,                                       // HLT
     ];
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(DRAW_BUDGET);
     machine.inspection_state()
 }
@@ -2531,14 +2507,8 @@ fn run_user_char_define_vm() -> machine_98::Pc98InspectionState {
         0xCD, 0x18,                                 // INT 18h (read back)
         0xF4,                                       // HLT
     ];
-    write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(DRAW_BUDGET);
     machine.inspection_state()
 }
@@ -3047,7 +3017,7 @@ fn run_pattern_read_f() -> machine_98::Pc98InspectionState {
         0xF4,                                                          // HLT
     ];
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(DRAW_BUDGET);
     machine.inspection_state()
 }
@@ -3090,14 +3060,8 @@ fn run_pattern_read_vm() -> machine_98::Pc98InspectionState {
         0xCD, 0x18,                                                    // INT 18h
         0xF4,                                                          // HLT
     ];
-    write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(DRAW_BUDGET);
     machine.inspection_state()
 }
@@ -3238,7 +3202,7 @@ fn key_read_blocks_on_empty_buffer_f() {
     // INT 18h AH=00h with no keys - should spin, not halt.
     let code = make_int18h_call(0x00);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT18H_BUDGET);
     // The CPU should still be running (not halted) - it's busy-waiting.
     assert!(
@@ -3249,19 +3213,12 @@ fn key_read_blocks_on_empty_buffer_f() {
 
 #[test]
 fn key_read_blocks_on_empty_buffer_vm() {
-    use common::Cpu as _;
     let mut machine = create_machine_vm();
     boot_to_halt!(machine);
     // INT 18h AH=00h with no keys - should spin, not halt.
     let code = make_int18h_call(0x00);
-    write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT18H_BUDGET);
     // The CPU should still be running (not halted) - it's busy-waiting.
     assert!(
@@ -3392,7 +3349,7 @@ fn single_display_area_does_not_zero_other_partitions_f() {
         0xF4,
     ];
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT18H_BUDGET);
     let state = machine.inspection_state();
     assert_eq!(
@@ -3433,14 +3390,8 @@ fn single_display_area_does_not_zero_other_partitions_vm() {
         0xCD, 0x18,
         0xF4,
     ];
-    write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT18H_BUDGET);
     let state = machine.inspection_state();
     assert_eq!(
@@ -3618,7 +3569,7 @@ fn user_char_define_rejects_invalid_row_f() {
         0xF4,
     ];
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(DRAW_BUDGET);
     let state = machine.inspection_state();
     // The font data should NOT be 0xBB - the define should have been rejected.
@@ -3658,14 +3609,8 @@ fn user_char_define_rejects_invalid_row_vm() {
         0xCD, 0x18,
         0xF4,
     ];
-    write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(DRAW_BUDGET);
     let state = machine.inspection_state();
     // The font data should NOT be 0xBB - the define should have been rejected.
@@ -3715,7 +3660,7 @@ fn user_char_define_skips_header_f() {
         0xF4,
     ];
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(DRAW_BUDGET);
     let state = machine.inspection_state();
     // Output header should be 0x0202 (16x16 kanji).
@@ -3761,14 +3706,8 @@ fn user_char_define_skips_header_vm() {
         0xCD, 0x18,
         0xF4,
     ];
-    write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(DRAW_BUDGET);
     let state = machine.inspection_state();
     // Output header should be 0x0202 (16x16 kanji).
@@ -4439,14 +4378,8 @@ fn run_draw_test_vm_with_ch(
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, DATA_TABLE, ucw_data);
     let code = make_draw_test_code_with_ch(draw_ah, draw_ch);
-    write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(DRAW_BUDGET);
     machine.inspection_state()
 }

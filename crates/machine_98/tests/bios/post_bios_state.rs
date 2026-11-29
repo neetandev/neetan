@@ -1557,7 +1557,6 @@ fn post_bios_state_pc9821as_ide() {
 
 macro_rules! boot_2dd_to_halt {
     ($machine:expr) => {{
-        use common::Cpu as _;
         let disk = $crate::make_halt_boot_disk_2dd();
         $machine.bus.insert_floppy(0, disk, None);
 
@@ -1567,7 +1566,7 @@ macro_rules! boot_2dd_to_halt {
         let mut total_cycles = 0u64;
         loop {
             total_cycles += $machine.run_for(CHECK_INTERVAL);
-            if $machine.cpu.halted() {
+            if common::Cpu::halted(&$machine.cpu) {
                 break;
             }
             assert!(

@@ -16,6 +16,10 @@ const BDA_BOOT_DEVICE: u32 = 0x0584;
 const IPL_SEGMENT: u16 = 0x1FC0;
 /// Segment of the BIOS code in the HLE ROM.
 const BIOS_CODE_SEGMENT: u16 = 0xFD80;
+/// FLAGS trap bit.
+const FLAGS_TRAP: u16 = 0x0100;
+/// Linear address of the offset word of the single step vector INT 01h.
+const SINGLE_STEP_VECTOR: u32 = 0x0004;
 /// FLAGS interrupt enable bit.
 const FLAGS_INTERRUPT: u16 = 0x0200;
 /// Opcode of CALL FAR ptr16:16.
@@ -41,6 +45,13 @@ const CRT_MODE_SIMPLE_GRAPHICS: u8 = 0x04;
 
 /// Text VRAM code of the HLE DOS prompt character `>`.
 const DOS_PROMPT: u16 = 0x003E;
+
+/// Bytes of the BIOS halt loop: HLT and a short JMP back to it.
+const HALT_LOOP_LENGTH: u16 = 3;
+/// Number of checks of CS:IP after the halt of the system disk message.
+const HALT_LOOP_CHECKS: u32 = 1_000;
+/// Cycles between two checks of CS:IP after the halt of the system disk message.
+const HALT_LOOP_CHECK_INTERVAL: u64 = 1_000;
 
 /// Offset after the CLI and HLT of the halt IPL.
 const HALT_IPL_END: usize = 0x0002;
@@ -213,8 +224,28 @@ fn assert_system_disk_message<C: Cpu>(machine: &mut Pc98Machine<C>, label: &str)
         0,
         "{label}: the halt keeps interrupts disabled"
     );
-    machine.run_for(1_000_000);
-    assert!(machine.cpu.halted(), "{label}: the CPU stays halted");
+    // A halted V30 with interrupts disabled leaves the halt on INTR and continues after the
+    // HLT. The JMP of the BIOS halt loop returns it to the HLT. With TF set the JMP also takes
+    // the single step trap, whose BIOS handler is one IRET.
+    let halt_loop_start = machine.cpu.ip() - 1;
+    let halt_loop_end = halt_loop_start + HALT_LOOP_LENGTH;
+    let single_step_handler = read_word(machine, SINGLE_STEP_VECTOR);
+    let trap_set = machine.cpu.flags() & FLAGS_TRAP != 0;
+    for _ in 0..HALT_LOOP_CHECKS {
+        machine.run_for(HALT_LOOP_CHECK_INTERVAL);
+        assert_eq!(
+            machine.cpu.cs(),
+            BIOS_CODE_SEGMENT,
+            "{label}: CS stays in the BIOS halt loop"
+        );
+        let instruction_pointer = machine.cpu.ip();
+        let in_single_step_handler = trap_set && instruction_pointer == single_step_handler;
+        assert!(
+            (halt_loop_start..halt_loop_end).contains(&instruction_pointer)
+                || in_single_step_handler,
+            "{label}: IP {instruction_pointer:#06X} stays in the BIOS halt loop"
+        );
+    }
     assert_eq!(
         machine.cpu.cs(),
         BIOS_CODE_SEGMENT,

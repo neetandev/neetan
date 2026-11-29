@@ -329,7 +329,7 @@ fn create_machine_f() -> Pc9801F {
 
 fn create_machine_vm() -> Pc9801Vm {
     let mut machine = Pc9801Vm::new(
-        cpu::V30::new(),
+        machine_98::pc9801vm_cpu(),
         machine_98::Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48000),
     );
     machine.bus.load_font_rom(BUILTIN_FONT_ROM);
@@ -412,6 +412,21 @@ fn write_bytes(bus: &mut impl Bus, addr: u32, data: &[u8]) {
     }
 }
 
+/// Opcode of HLT.
+const HLT_OPCODE: u8 = 0xF4;
+
+/// JMP short back to the HLT that precedes it.
+const JMP_BACK_TO_HLT: [u8; 2] = [0xEB, 0xFD];
+
+/// Writes V30 test code at `address`. A final HLT gets a JMP back to it: a halted V30 with
+/// interrupts disabled leaves the halt on INTR and continues after the HLT.
+fn write_vm_test_code(bus: &mut impl Bus, address: u32, code: &[u8]) {
+    write_bytes(bus, address, code);
+    if code.last() == Some(&HLT_OPCODE) {
+        write_bytes(bus, address + code.len() as u32, &JMP_BACK_TO_HLT);
+    }
+}
+
 const CALLBACK_IRET: &[u8] = &[
     0xCF, // IRET
 ];
@@ -444,20 +459,14 @@ fn make_sti_hlt_code(num_interrupts: usize) -> Vec<u8> {
 }
 
 fn run_vm(machine: &mut Pc9801Vm, code: &[u8], budget: u64) -> u64 {
-    write_bytes(&mut machine.bus, 0x100, code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = 0x0100;
-        s.initialize_cold_frontend();
-        s.set_sp(0x1000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, 0x100, code);
+    start_cpu(&mut machine.cpu, 0x0100, 0x1000);
     machine.cpu.run_for(budget, &mut machine.bus)
 }
 
-/// Resets the 8086 and starts it at 0000:`ip` with the stack pointer `sp`. The other
-/// registers and the flags hold their reset values of zero.
-fn start_8086(cpu: &mut impl Cpu, ip: u16, sp: u16) {
+/// Resets the CPU and starts it at 0000:`ip` with the stack pointer `sp`. The other
+/// registers and the flags hold their reset values.
+fn start_cpu(cpu: &mut impl Cpu, ip: u16, sp: u16) {
     cpu.reset();
     cpu.set_cs(0);
     cpu.set_ip(ip);
@@ -466,24 +475,18 @@ fn start_8086(cpu: &mut impl Cpu, ip: u16, sp: u16) {
 
 fn run_f(machine: &mut Pc9801F, code: &[u8], budget: u64) -> u64 {
     write_bytes(&mut machine.bus, 0x100, code);
-    start_8086(&mut machine.cpu, 0x0100, 0x1000);
+    start_cpu(&mut machine.cpu, 0x0100, 0x1000);
     machine.cpu.run_for(budget, &mut machine.bus)
 }
 
 fn boot_and_run_vm(main_code: &[u8], callback: &[u8], budget: u64) -> (Pc9801Vm, u64) {
     let mut machine = create_machine_vm();
     boot_to_halt!(machine);
-    write_bytes(&mut machine.bus, TEST_CODE, main_code);
+    write_vm_test_code(&mut machine.bus, TEST_CODE, main_code);
     if !callback.is_empty() {
         write_bytes(&mut machine.bus, TEST_CALLBACK, callback);
     }
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     let cycles = machine.run_for(budget);
     (machine, cycles)
 }
@@ -495,7 +498,7 @@ fn boot_and_run_f(main_code: &[u8], callback: &[u8], budget: u64) -> (Pc9801F, u
     if !callback.is_empty() {
         write_bytes(&mut machine.bus, TEST_CALLBACK, callback);
     }
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     let cycles = machine.run_for(budget);
     (machine, cycles)
 }
@@ -542,14 +545,8 @@ fn boot_inject_run_vm(scancodes: &[u8], code: &[u8], budget: u64) -> Pc9801Vm {
     for &sc in scancodes {
         machine.bus.push_keyboard_scancode(sc);
     }
-    write_bytes(&mut machine.bus, TEST_CODE, code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(budget);
     machine
 }
@@ -561,7 +558,7 @@ fn boot_inject_run_f(scancodes: &[u8], code: &[u8], budget: u64) -> Pc9801F {
         machine.bus.push_keyboard_scancode(sc);
     }
     write_bytes(&mut machine.bus, TEST_CODE, code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(budget);
     machine
 }

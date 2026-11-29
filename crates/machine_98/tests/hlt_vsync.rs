@@ -1,4 +1,4 @@
-use common::{Bus, Cpu, CpuMode, MachineModel, jis_slice_to_string};
+use common::{Bus, CpuMode, MachineModel, jis_slice_to_string};
 use machine_98::{Pc9801Bus, Pc9801Vm};
 
 const VSYNC_COUNTER: u32 = 0x0502;
@@ -135,7 +135,7 @@ fn hlt_wakes_on_vsync_irq() {
     let mut bus = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48000);
     bus.load_bios_rom(&rom);
 
-    let mut machine = Pc9801Vm::new(cpu::V30::new(), bus);
+    let mut machine = Pc9801Vm::new(machine_98::pc9801vm_cpu(), bus);
 
     // At 10 MHz (~9.83 MHz), VSYNC period is ~174,000 cycles.
     // We need at least 3 VSYNCs to complete, so run for ~600,000 cycles.
@@ -284,7 +284,7 @@ fn vsync_port64_is_oneshot_trigger() {
     let mut bus = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48000);
     bus.load_bios_rom(&rom);
 
-    let mut machine = Pc9801Vm::new(cpu::V30::new(), bus);
+    let mut machine = Pc9801Vm::new(machine_98::pc9801vm_cpu(), bus);
 
     // Run for 4 million cycles (~8 VSync periods at ~260k cycles/frame).
     let total_budget: u64 = 4_000_000;

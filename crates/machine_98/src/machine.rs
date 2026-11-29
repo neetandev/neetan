@@ -41,20 +41,18 @@ impl Pc98RuntimeCpu for cpu_808x::Intel808x {
     }
 }
 
-impl Pc98RuntimeCpu for cpu::VX0 {
-    type RuntimeState = cpu::V30State;
+impl Pc98RuntimeCpu for cpu_vx0::NecVx0 {
+    type RuntimeState = cpu_vx0::NecVx0State;
 
     fn capture_runtime_state(&self) -> Self::RuntimeState {
-        self.state.clone()
+        self.capture_state()
     }
 
     fn restore_runtime_state(
         &mut self,
         state: Self::RuntimeState,
     ) -> Result<(), save_state::StateValidationError> {
-        save_state::ValidateState::validate_state(&state, &cpu::V30_BUS)?;
-        self.load_state(&state);
-        Ok(())
+        self.restore_state(state)
     }
 }
 
@@ -95,6 +93,14 @@ pub fn pc9801f_cpu() -> cpu_808x::Intel808x {
     cpu
 }
 
+/// Creates the V30 CPU of the PC-9801VM with the BUSY input held low, as the machine has no
+/// coprocessor on that input.
+pub fn pc9801vm_cpu() -> cpu_vx0::NecVx0 {
+    let mut cpu = cpu_vx0::NecVx0::new(cpu_vx0::NecVx0Model::V30);
+    cpu.set_busy_pin(false);
+    cpu
+}
+
 /// Generic PC-9801 machine: a CPU wired to the shared PC-9801 bus.
 pub struct Pc98Machine<C: Cpu, T: TraceSink = NoTrace> {
     /// The CPU.
@@ -110,7 +116,7 @@ pub fn build_untraced_machine(
 ) -> Box<dyn common::Machine> {
     match model.cpu_type() {
         common::CpuType::I8086 => Box::new(Pc98Machine::new(pc9801f_cpu(), bus)),
-        common::CpuType::V30 => Box::new(Pc98Machine::new(cpu::V30::new(), bus)),
+        common::CpuType::V30 => Box::new(Pc98Machine::new(pc9801vm_cpu(), bus)),
         common::CpuType::I286 => Box::new(Pc98Machine::new(cpu::I286::new(), bus)),
         common::CpuType::I386 => match model {
             common::MachineModel::PC9801RS => Box::new(Pc98Machine::new(
@@ -141,7 +147,7 @@ pub fn build_automated_machine(
 ) -> Box<dyn common::AutomatedMachine> {
     match model.cpu_type() {
         common::CpuType::I8086 => Box::new(Pc98Machine::new(pc9801f_cpu(), bus)),
-        common::CpuType::V30 => Box::new(Pc98Machine::new(cpu::V30::new(), bus)),
+        common::CpuType::V30 => Box::new(Pc98Machine::new(pc9801vm_cpu(), bus)),
         common::CpuType::I286 => Box::new(Pc98Machine::new(cpu::I286::new(), bus)),
         common::CpuType::I386 => match model {
             common::MachineModel::PC9801RS => Box::new(Pc98Machine::new(
@@ -719,7 +725,7 @@ impl<C: Cpu, T: TraceSink> Pc98Machine<C, T> {
 pub type Pc9801F = Pc98Machine<cpu_808x::Intel808x>;
 
 /// PC-9801VM machine type (V30 CPU at 8 / 10 MHz).
-pub type Pc9801Vm = Pc98Machine<cpu::VX0>;
+pub type Pc9801Vm = Pc98Machine<cpu_vx0::NecVx0>;
 
 /// PC-9801VX machine type (80286 CPU at 8 / 10 MHz).
 pub type Pc9801Vx = Pc98Machine<cpu::I286>;
@@ -744,11 +750,11 @@ impl<T: TraceSink> Pc98Machine<cpu_808x::Intel808x, T> {
     }
 }
 
-impl<T: TraceSink> Pc98Machine<cpu::VX0, T> {
+impl<T: TraceSink> Pc98Machine<cpu_vx0::NecVx0, T> {
     /// Captures the read-only compatibility inspection view.
     pub fn inspection_state(&self) -> Pc98InspectionState {
         self.bus
-            .inspection_state(Pc98InspectionCpuState::V30(self.cpu.state.clone()))
+            .inspection_state(Pc98InspectionCpuState::V30(self.cpu.capture_state()))
     }
 }
 
@@ -1183,7 +1189,7 @@ mod save_state_tests {
     #[test]
     fn every_pc98_model_replays_from_the_machine_root() {
         assert_replay(MachineModel::PC9801F, pc9801f_cpu());
-        assert_replay(MachineModel::PC9801VM, cpu::V30::new());
+        assert_replay(MachineModel::PC9801VM, pc9801vm_cpu());
         assert_replay(MachineModel::PC9801VX, cpu::I286::new());
         assert_replay(
             MachineModel::PC9801RS,
@@ -1226,7 +1232,7 @@ mod save_state_tests {
     #[test]
     fn corrupt_machine_payload_does_not_mutate_the_machine() {
         let bus = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
-        let mut machine = Pc98Machine::new(cpu::V30::new(), bus);
+        let mut machine = Pc98Machine::new(pc9801vm_cpu(), bus);
         let valid = machine.capture_state().unwrap();
         let before = valid.payload().to_vec();
         let mut corrupt_payload = before.clone();
@@ -1240,7 +1246,7 @@ mod save_state_tests {
     #[test]
     fn machine_root_restores_directly_from_memory() {
         let bus = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
-        let mut machine = Pc98Machine::new(cpu::V30::new(), bus);
+        let mut machine = Pc98Machine::new(pc9801vm_cpu(), bus);
         let snapshot = machine.capture_state().unwrap();
         machine.run_for(257);
         machine.restore_state(&snapshot).unwrap();
@@ -1298,7 +1304,7 @@ mod save_state_tests {
     fn hle_dos_configuration_replays_from_the_machine_root() {
         let mut bus = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
         bus.enable_neetan_dos();
-        let mut machine = Pc98Machine::new(cpu::V30::new(), bus);
+        let mut machine = Pc98Machine::new(pc9801vm_cpu(), bus);
         let initial = machine.capture_state().unwrap();
         machine.run_for(1);
         let expected = machine.capture_state().unwrap();

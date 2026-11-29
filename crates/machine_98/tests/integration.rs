@@ -1,9 +1,18 @@
 use common::{Bus, Cpu, CpuMode, Machine as _, MachineModel};
 use machine_98::{Pc9801Bus, Pc9801Ra, Pc9801Vm, Pc9801Vx};
 
+/// Resets the CPU and starts it at 0000:`ip` with the stack pointer `sp`. The other
+/// registers and the flags hold their reset values.
+fn start_cpu(cpu: &mut impl Cpu, ip: u16, sp: u16) {
+    cpu.reset();
+    cpu.set_cs(0);
+    cpu.set_ip(ip);
+    cpu.set_sp(sp);
+}
+
 fn halted_timer_machine() -> Pc9801Vm {
     let mut machine = Pc9801Vm::new(
-        cpu::V30::new(),
+        machine_98::pc9801vm_cpu(),
         Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48_000),
     );
 
@@ -42,13 +51,7 @@ fn halted_timer_machine() -> Pc9801Vm {
     machine.bus.io_write_byte(0x71, 0x64);
     machine.bus.io_write_byte(0x71, 0x00);
 
-    machine.cpu.load_state(&{
-        let mut state = cpu::V30State::default();
-        state.set_sp(0x1000);
-        state.ip = 0x0100;
-        state.initialize_cold_frontend();
-        state
-    });
+    start_cpu(&mut machine.cpu, 0x0100, 0x1000);
     machine.run_for(100);
     assert!(machine.cpu.halted());
     machine
@@ -71,7 +74,7 @@ fn event_at_budget_boundary_wakes_cpu_on_next_run() {
 
     machine.run_for(1);
 
-    assert_ne!(machine.cpu.ip(), instruction_pointer);
+    assert!(!machine.cpu.halted());
 }
 
 #[test]
@@ -80,7 +83,7 @@ fn event_before_budget_boundary_resumes_cpu_in_same_run() {
     let start_cycle = machine.bus.current_cycle();
     let event_cycle = machine.bus.next_event_cycle().unwrap();
 
-    machine.run_for(event_cycle - start_cycle + 128);
+    machine.run_for(event_cycle - start_cycle + 256);
 
     assert_eq!(machine.bus.read_byte(0x00500), 1);
     assert_eq!(machine.bus.read_byte(0x00501), 1);
@@ -89,7 +92,7 @@ fn event_before_budget_boundary_resumes_cpu_in_same_run() {
 #[test]
 fn pit_timer_interrupt_fires() {
     let mut machine = Pc9801Vm::new(
-        cpu::V30::new(),
+        machine_98::pc9801vm_cpu(),
         Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48000),
     );
 
@@ -116,13 +119,14 @@ fn pit_timer_interrupt_fires() {
         machine.bus.write_byte(0x01000 + i as u32, b);
     }
 
-    // Main program at 0x0000:0x0100
-    // STI, HLT, CLI, HLT (CLI disables further timer interrupts after IRET)
+    // Main program at 0x0000:0x0100. A halted V30 with interrupts disabled leaves the halt
+    // on INTR and continues after the HLT. The final JMP returns it to the HLT.
     let main_code: &[u8] = &[
         0xFB, // STI
         0xF4, // HLT  (woken by timer interrupt)
         0xFA, // CLI   (disable interrupts after handler returns)
-        0xF4, // HLT  (permanent halt, no more interrupts)
+        0xF4, // HLT  (final halt loop at 0x0103)
+        0xEB, 0xFD, // JMP 0x0103
     ];
     for (i, &b) in main_code.iter().enumerate() {
         machine.bus.write_byte(0x00100 + i as u32, b);
@@ -137,13 +141,7 @@ fn pit_timer_interrupt_fires() {
     machine.bus.io_write_byte(0x71, 0x00); // MSB = 0
 
     // Load CPU state.
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.set_sp(0x1000);
-        s.ip = 0x0100;
-        s.initialize_cold_frontend();
-        s
-    });
+    start_cpu(&mut machine.cpu, 0x0100, 0x1000);
 
     // Run
     // PIT reload=100 at 8MHz/1.9968MHz ≈ 400 CPU cycles per period.
@@ -151,20 +149,22 @@ fn pit_timer_interrupt_fires() {
 
     // Verify
     let counter = machine.bus.read_byte(0x00500);
-    assert!(
-        counter >= 1,
-        "Expected interrupt handler to run at least once, counter={counter}, cycles={cycles}"
+    assert_eq!(
+        counter, 1,
+        "Expected the interrupt handler to run once before the CLI and never after it, cycles={cycles}"
     );
+    assert_eq!(machine.cpu.cs(), 0x0000);
     assert!(
-        machine.cpu.halted(),
-        "CPU should be halted after IRET -> HLT"
+        (0x0103..0x0106).contains(&machine.cpu.ip()),
+        "CPU should stay in the final HLT/JMP loop, IP={:#06X}",
+        machine.cpu.ip()
     );
 }
 
 #[test]
 fn pit_timer_multiple_interrupts() {
     let mut machine = Pc9801Vm::new(
-        cpu::V30::new(),
+        machine_98::pc9801vm_cpu(),
         Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48000),
     );
 
@@ -206,13 +206,7 @@ fn pit_timer_multiple_interrupts() {
     machine.bus.io_write_byte(0x71, 0x32); // 50
     machine.bus.io_write_byte(0x71, 0x00);
 
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.set_sp(0x1000);
-        s.ip = 0x0100;
-        s.initialize_cold_frontend();
-        s
-    });
+    start_cpu(&mut machine.cpu, 0x0100, 0x1000);
 
     // Run for many cycles - should get multiple timer interrupts.
     machine.run_for(10000);
@@ -291,7 +285,7 @@ fn pit_timer_single_interrupt_test<C: Cpu>(
 #[test]
 fn pit_timer_eoi_in_handler_allows_repeated_refire() {
     let mut machine = Pc9801Vm::new(
-        cpu::V30::new(),
+        machine_98::pc9801vm_cpu(),
         Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48000),
     );
     machine.bus.write_word(0x00500, 0x0000);
@@ -307,15 +301,7 @@ fn pit_timer_eoi_in_handler_allows_repeated_refire() {
         handler,
         main_code,
         100,
-        |cpu| {
-            cpu.load_state(&{
-                let mut s = cpu::V30State::default();
-                s.set_sp(0x1000);
-                s.ip = 0x0100;
-                s.initialize_cold_frontend();
-                s
-            })
-        },
+        |cpu| start_cpu(cpu, 0x0100, 0x1000),
         10000,
     );
 
