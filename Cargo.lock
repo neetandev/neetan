@@ -90,6 +90,9 @@ dependencies = [
 [[package]]
 name = "cpu_808x"
 version = "0.1.0"
+dependencies = [
+ "zlib-rs",
+]
 
 [[package]]
 name = "create_font"

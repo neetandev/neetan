@@ -22,3 +22,6 @@
 [submodule "crates/cpu_68k/tests/SingleStepTests/m68000"]
 	path = crates/cpu_68k/tests/SingleStepTests/m68000
 	url = https://github.com/neetandev/m68000
+[submodule "crates/cpu_808x/tests/SingleStepTests/8088"]
+	path = crates/cpu_808x/tests/SingleStepTests/8088
+	url = https://github.com/SingleStepTests/8088
