@@ -1022,8 +1022,9 @@ pub struct M68000BusError;
 ///
 /// # Cycle tracking
 ///
-/// The bus maintains a CPU cycle counter, updated by the CPU after each
-/// instruction via [`set_current_cycle`](Bus::set_current_cycle). Peripheral
+/// The bus maintains a CPU cycle counter. The CPU updates it via
+/// [`set_current_cycle`](Bus::set_current_cycle) at least after each
+/// instruction, and a cycle-exact core before each bus access. Peripheral
 /// handlers use [`current_cycle`](Bus::current_cycle) for lazy state
 /// evaluation - computing elapsed time on access rather than updating on
 /// every cycle.
@@ -1209,10 +1210,9 @@ pub trait Bus {
     /// Returns the current CPU cycle count.
     ///
     /// The value represents the number of CPU cycles elapsed since the
-    /// start of emulation. It is updated by the CPU after each
-    /// instruction via [`set_current_cycle`](Bus::set_current_cycle),
-    /// ensuring that I/O port handlers and other peripheral logic see
-    /// a cycle-accurate timestamp when invoked during execution.
+    /// start of emulation. The CPU updates it via
+    /// [`set_current_cycle`](Bus::set_current_cycle) at least after each
+    /// instruction, and a cycle-exact core before each bus access.
     ///
     /// Peripherals use this for lazy state evaluation: rather than
     /// updating internal state on every cycle, a peripheral records
@@ -1222,20 +1222,20 @@ pub trait Bus {
 
     /// Sets the current CPU cycle count.
     ///
-    /// The CPU calls this after executing each instruction to keep the
-    /// bus's cycle counter synchronized with the CPU's own cycle
-    /// accounting. This ensures that any I/O port access or
-    /// memory-mapped peripheral triggered during instruction execution
-    /// observes the correct timestamp for lazy state evaluation.
+    /// The CPU calls this at least after each instruction to keep the
+    /// counter in step with its own cycle accounting. A cycle-exact core
+    /// also calls it before each bus access, and a peripheral then sees
+    /// the cycle of that access.
     fn set_current_cycle(&mut self, cycle: u64);
 
     /// Drains accumulated memory wait-state cycles.
     ///
     /// Some memory accesses (e.g. GRCG VRAM operations) impose additional
     /// wait-state penalties beyond the instruction's base cycle count.
-    /// The bus accumulates these penalties during memory reads and writes,
-    /// and the CPU drains them after each instruction to include the
-    /// penalty in the cycle accounting.
+    /// The bus accumulates these penalties during memory reads and writes.
+    /// The CPU drains them at least after each instruction, and a
+    /// cycle-exact core after each bus access, to include the penalty in
+    /// the cycle accounting.
     ///
     /// Returns the number of accumulated wait cycles and resets the
     /// internal counter to zero.
