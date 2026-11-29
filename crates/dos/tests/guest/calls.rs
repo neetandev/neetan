@@ -164,7 +164,7 @@ fn pending_guest_call_survives_a_save_state_round_trip() {
     machine.set_driver_word(BUSY_POLLS, 0xFFFF);
     // MOV AH,01h; INT 21h; HLT
     machine.start_program(&[0xB4, 0x01, 0xCD, 0x21, 0xF4]);
-    assert!(!machine.run_steps(5_000));
+    assert!(!machine.run_cycles(100_000));
 
     let mut encoded = Vec::new();
     save_state::StateEncode::encode_state(&machine.dos, &mut encoded);
@@ -174,7 +174,7 @@ fn pending_guest_call_survives_a_save_state_round_trip() {
 
     machine.set_driver_word(BUSY_POLLS, 0);
     machine.type_input(b"s");
-    assert!(machine.run_steps(20_000_000));
+    assert!(machine.run_cycles(400_000_000));
     assert_eq!(machine.cpu.al(), b's');
     assert_eq!(machine.console_output(), b"s");
     assert_eq!(machine.indos(), 0);

@@ -6,7 +6,7 @@ use common::{
     AudioChannelInfo, Bus, CdAudioState, CdAudioStatus, CdromIo, CdromTrackInfo, Cpu,
     CpuRegisterAccess, CursorAccess, DiskIo, HardwareCursorState, MemoryAccess,
 };
-use cpu::{I8086, I8086State};
+use cpu_808x::{Intel808x, Intel808xModel};
 use dos::{DosEntry, DosPlatform, FarPointer, NeetanDos, trace::NoDosTrace};
 
 /// Image of the synthetic drivers.
@@ -64,8 +64,8 @@ pub const OUTPUT_LOG: u16 = 0xC0;
 const INT29_ENTRY: u16 = 0x01C0;
 /// Offset of the INT 28h handler.
 pub const INT28_ENTRY: u16 = 0x01C8;
-/// Instruction budget of one program run.
-const STEP_BUDGET: u64 = 20_000_000;
+/// Clock budget of one program run.
+const CYCLE_BUDGET: u64 = 400_000_000;
 
 /// Flat memory with the trap port.
 pub struct FlatBus {
@@ -319,7 +319,7 @@ impl CursorAccess for NoCursor {
 /// Guest machine with NeetanDos and the synthetic drivers.
 pub struct GuestMachine {
     /// CPU.
-    pub cpu: I8086,
+    pub cpu: Intel808x,
     /// Memory and trap port.
     pub bus: FlatBus,
     /// DOS instance.
@@ -357,8 +357,10 @@ impl GuestMachine {
 
     /// Returns a machine with zeroed RAM and NeetanDos before any entry.
     pub fn bare(platform: DosPlatform, drives: TestDrives) -> Self {
+        let mut cpu = Intel808x::new(Intel808xModel::I8086);
+        cpu.set_test_pin(false);
         Self {
-            cpu: I8086::new(),
+            cpu,
             bus: FlatBus {
                 ram: vec![0; RAM_SIZE],
                 trap: None,
@@ -480,28 +482,36 @@ impl GuestMachine {
     /// segment registers on `segment` and SP at `FFFEh`.
     pub fn start_program_at(&mut self, segment: u16, code: &[u8]) {
         self.write_bytes((u32::from(segment) << 4) + 0x0100, code);
-        let mut state = I8086State::default();
-        state.set_cs(segment);
-        state.set_ds(segment);
-        state.set_es(segment);
-        state.set_ss(segment);
-        state.set_sp(0xFFFE);
-        state.ip = 0x0100;
-        state.initialize_cold_frontend();
-        self.cpu.load_state(&state);
+        self.cpu.reset();
+        self.cpu.set_ax(0);
+        self.cpu.set_bx(0);
+        self.cpu.set_cx(0);
+        self.cpu.set_dx(0);
+        self.cpu.set_si(0);
+        self.cpu.set_di(0);
+        self.cpu.set_bp(0);
+        self.cpu.set_cs(segment);
+        self.cpu.set_ds(segment);
+        self.cpu.set_es(segment);
+        self.cpu.set_ss(segment);
+        self.cpu.set_sp(0xFFFE);
+        self.cpu.set_ip(0x0100);
         self.cpu.set_flags(0x0202);
     }
 
-    /// Runs until the CPU halts, at most `steps` instructions. Returns true
-    /// when the CPU halted.
-    pub fn run_steps(&mut self, steps: u64) -> bool {
-        for _ in 0..steps {
-            if self.cpu.halted() {
-                return true;
-            }
-            self.cpu.step(&mut self.bus);
+    /// Runs until the CPU halts or `cycles` clocks pass and returns true
+    /// when the CPU halted. A trap port write ends a run of the CPU at the
+    /// next instruction boundary, where NeetanDos handles the trap.
+    pub fn run_cycles(&mut self, cycles: u64) -> bool {
+        let mut remaining = cycles;
+        while remaining > 0 && !self.cpu.halted() {
+            let consumed = self.cpu.run_for(remaining, &mut self.bus);
+            remaining = remaining.saturating_sub(consumed);
             if let Some(byte) = self.bus.trap.take() {
                 self.handle_trap(byte);
+            }
+            if consumed == 0 {
+                break;
             }
         }
         self.cpu.halted()
@@ -510,13 +520,13 @@ impl GuestMachine {
     /// Runs `code` to its `HLT`.
     pub fn run_program(&mut self, code: &[u8]) {
         self.start_program(code);
-        assert!(self.run_steps(STEP_BUDGET), "program did not halt");
+        assert!(self.run_cycles(CYCLE_BUDGET), "program did not halt");
     }
 
     /// Runs `code` at `segment:0100h` to its `HLT`.
     pub fn run_program_at(&mut self, segment: u16, code: &[u8]) {
         self.start_program_at(segment, code);
-        assert!(self.run_steps(STEP_BUDGET), "program did not halt");
+        assert!(self.run_cycles(CYCLE_BUDGET), "program did not halt");
     }
 
     /// Hands one trap port byte to NeetanDos.

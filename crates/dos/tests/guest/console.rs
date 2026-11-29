@@ -124,9 +124,9 @@ fn flush_and_read_sends_the_input_flush() {
     machine.type_input(b"old");
     // MOV AX,0C01h; INT 21h; HLT, run with input that arrives after the flush
     machine.start_program(&[0xB8, 0x01, 0x0C, 0xCD, 0x21, 0xF4]);
-    assert!(!machine.run_steps(20_000));
+    assert!(!machine.run_cycles(400_000));
     assert_eq!(machine.driver_word(FLUSH_COUNT), 1);
     machine.type_input(b"n");
-    assert!(machine.run_steps(20_000_000));
+    assert!(machine.run_cycles(400_000_000));
     assert_eq!(machine.cpu.al(), b'n');
 }

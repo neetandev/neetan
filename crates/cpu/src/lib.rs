@@ -21,7 +21,7 @@
 //! Preserving correct total cycle cost is the priority; modeling exactly where a wait lands
 //! between internal clock counts is not.
 //!
-//! Our Z80, 8086 and V30 CPUs should be cycle-count accurate, since they have a complexitly,
+//! Our Z80 and 6809 CPUs should be cycle-count accurate, since they have a complexitly,
 //! that still can be accurately modeled while still beeing performant enough to run on modern
 //! hardware with a single core.
 //!
@@ -55,24 +55,19 @@
 //!
 //! | CPU     | Functionality verified | Cycle-count accurate | Trace based timings | Datasheet timings |
 //! |---------|------------------------|----------------------|---------------------|-------------------|
-//! | 8086    | Yes                    | Yes                  | Yes                 | No                |
-//! | V30     | Yes                    | Yes (1)              | Yes                 | No                |
 //! | 80286   | Yes                    | No                   | Yes                 | No                |
 //! | 80386DX | Yes                    | No                   | No                  | Yes               |
-//! | 80386SX | Yes                    | No                   | Aggregate (3)       | Yes               |
+//! | 80386SX | Yes                    | No                   | Aggregate (2)       | Yes               |
 //! | 80486   | Yes                    | No                   | No                  | Yes               |
 //! | Z80     | Yes                    | Yes                  | Yes                 | No                |
-//! | 6809    | Yes                    | Yes (2)              | Yes                 | No                |
+//! | 6809    | Yes                    | Yes (1)              | Yes                 | No                |
 //!
-//! Note 1: We validated the timings using the V20 testdata and the V20 bus behavior. We then
-//!         added the V30 bus behavior and verified if the cycles adjust accordingly, how we
-//!         would expect them based on the documentation NEC provided. We will use V30 testdata,
-//!         as soon as they are available, but we are very confident, that our current V30 is
-//!         already 99% cycle accurate when beeing compared to an original V30.
-//! Note 2: We validate the cycle-count against test files generated with MAME's m6809 core, which
+//! The 8088, 8086, V20 and V30 are microcode based cores in the crates `cpu_808x` and `cpu_vx0`.
+//!
+//! Note 1: We validate the cycle-count against test files generated with MAME's m6809 core, which
 //!         is believed to be the most accurate emulation of the 6809. Once real hardware traces
 //!         become available, we will use those instead.
-//! Note 3: The 386DX and 486 use their datasheet flat timings. The 386SX shares those flat
+//! Note 2: The 386DX and 486 use their datasheet flat timings. The 386SX shares those flat
 //!         timings but adds a 16-bit bus and prefetch penalty model that is calibrated on
 //!         aggregate against the SingleStepTests 386EX traces (same 16-bit bus). It matches the
 //!         real chip on overall throughput but, unlike the 286, is not tuned per instruction.
@@ -114,9 +109,7 @@ macro_rules! state_enum_codec {
 
 mod i286;
 mod i386;
-mod i8086;
 mod m6809;
-mod vx0;
 mod z80;
 
 pub use i286::{
@@ -128,11 +121,7 @@ pub use i386::{
     ADDRESS_WIDTH_24, ADDRESS_WIDTH_32, CPU_MODEL_386_DX, CPU_MODEL_386_SX, CPU_MODEL_486_DX, I386,
     I386Flags, I386State,
 };
-pub use i8086::{I8086, I8086Flags, I8086State, PC9801F_CPU_CLOCK_5MHZ, PC9801F_CPU_CLOCK_8MHZ};
 pub use m6809::{M6809, M6809Flags, M6809State};
-pub use vx0::{
-    V20, V20_BUS, V30, V30_BUS, V30BusPhase, V30Flags, V30QueueOpTrace, V30State, V30TaCycle, VX0,
-};
 pub use z80::{Z80, Z80Flags, Z80State};
 
 pub(crate) const PENDING_IRQ: u8 = 0x01;

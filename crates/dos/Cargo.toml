@@ -16,4 +16,5 @@ stack_vec.workspace = true
 
 [dev-dependencies]
 cpu.workspace = true
+cpu_808x.workspace = true
 machine_98.workspace = true

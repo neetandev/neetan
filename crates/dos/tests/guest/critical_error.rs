@@ -438,8 +438,8 @@ fn unknown_floppy_medium_ignore_counts_as_fail() {
 fn run_with_round_trips(machine: &mut GuestMachine, code: &[u8]) {
     machine.start_program_at(SYSINIT_SEGMENT, code);
     let mut traps = machine.trap_count;
-    for _ in 0..5_000_000 {
-        if machine.run_steps(1) {
+    for _ in 0..100_000_000 {
+        if machine.run_cycles(1) {
             return;
         }
         if machine.trap_count != traps {

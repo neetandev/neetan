@@ -14,9 +14,9 @@ machine targets:
 | PC-9821AS | `PC9821AS`  | 80486DX  | 33 MHz     | Yes       | 14 MiB       | PEGC     | IDE       | Yes    |
 | PC-9821AP | `PC9821AP`  | 80486DX2 | 66 MHz     | Yes       | 14 MiB       | PEGC     | IDE       | Yes    |
 
-All targets have the full 640 KiB conventional RAM. The 8086 and V30 are cycle-count
-accurately emulated. The emulated 286 is calibrated to run at the same speed as the
-original 286 using trace data. The 386SX shares the 386 timings but adds a 16-bit bus
+All targets have the full 640 KiB conventional RAM. The 8086 and V30 are emulated
+cycle-exact by microcoded cores. The emulated 286 is calibrated to run at the same speed
+as the original 286 using trace data. The 386SX shares the 386 timings but adds a 16-bit bus
 and prefetch penalty model calibrated on aggregate against real traces, so it matches
 the real chip on overall throughput. The 386DX and 486 use their datasheet instruction
 timings, which calibration against test suites shows already track real throughput closely.

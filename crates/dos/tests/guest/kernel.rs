@@ -344,7 +344,7 @@ fn permanent_shell_runs_autoexec_of_the_current_drive() {
     code.extend(exec_command_com());
     machine.start_program_at(SYSINIT_SEGMENT, &code);
     assert!(
-        !machine.run_steps(3_000_000),
+        !machine.run_cycles(60_000_000),
         "the permanent shell does not return"
     );
     let output = String::from_utf8_lossy(&console_output(&mut machine)).into_owned();
@@ -365,7 +365,7 @@ fn batch_line_on_a_guest_drive_shows_its_echo_and_output_once() {
     code.extend(exec_command_com());
     machine.start_program_at(SYSINIT_SEGMENT, &code);
     assert!(
-        !machine.run_steps(3_000_000),
+        !machine.run_cycles(60_000_000),
         "the permanent shell does not return"
     );
     let output = String::from_utf8_lossy(&console_output(&mut machine)).into_owned();
@@ -389,7 +389,7 @@ fn permanent_shell_with_the_nul_device_shows_nothing_on_the_console() {
     code.extend(exec_command_com());
     machine.start_program_at(SYSINIT_SEGMENT, &code);
     assert!(
-        !machine.run_steps(3_000_000),
+        !machine.run_cycles(60_000_000),
         "the permanent shell does not return"
     );
     let output = String::from_utf8_lossy(&console_output(&mut machine)).into_owned();
@@ -504,13 +504,13 @@ fn dosinit_continues_after_a_save_state_round_trip_inside_init() {
     let mut machine = kernel_machine(None, &iso_image(b"MENU", &[]), &ramdisk_image(&[]));
     start_dosinit(&mut machine);
     while machine.trap_count < 4 {
-        assert!(!machine.run_steps(1), "DOSINIT ended early");
+        assert!(!machine.run_cycles(1), "DOSINIT ended early");
     }
     let mut encoded = Vec::new();
     save_state::StateEncode::encode_state(&machine.dos, &mut encoded);
     let mut decoder = save_state::StateDecoder::new(&encoded, 1 << 24);
     machine.dos = save_state::StateDecode::decode_state(&mut decoder).expect("state decodes");
-    assert!(machine.run_steps(5_000_000), "DOSINIT did not return");
+    assert!(machine.run_cycles(100_000_000), "DOSINIT did not return");
     assert_eq!(
         machine.read_word(linear(SYSINIT_SEGMENT, 0x04)),
         FIRST_MCB + 1
