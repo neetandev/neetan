@@ -16,7 +16,8 @@ use cpu_808x::{CycleSnapshot, Intel808x, Intel808xModel, QueueReadState, Registe
 
 use super::{
     moo::{
-        MooCycle, MooFile, MooTest, REGISTER_COUNT, REGISTER_FLAGS, REGISTER_IP, REGISTER_NAMES,
+        MooCycle, MooFile, MooTest, REGISTER_COUNT, REGISTER_DI, REGISTER_FLAGS, REGISTER_IP,
+        REGISTER_NAMES,
     },
     single_step_bus::{BusAccess, SingleStepBus},
 };
@@ -160,14 +161,14 @@ struct FailureCounts {
 
 /// Returns the directory of the suite of `model`.
 fn suite_directory(model: Intel808xModel) -> PathBuf {
-    let suite = match model {
-        Intel808xModel::I8086 => "8086",
-        Intel808xModel::I8088 => "8088",
+    let (suite, version) = match model {
+        Intel808xModel::I8086 => ("8086", "v1_binary"),
+        Intel808xModel::I8088 => ("8088", "v2_binary"),
     };
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/SingleStepTests")
         .join(suite)
-        .join("v2_binary")
+        .join(version)
 }
 
 /// Returns true when the CPU name of a MOO header belongs to `model`.
@@ -231,17 +232,19 @@ pub fn run_suite_file(model: Intel808xModel, stem: &str) {
     let mut counts = FailureCounts::default();
     let mut details = Vec::new();
     let mut total = 0;
-    for test in file.tests() {
+    for (position, test) in file.tests().enumerate() {
         total += 1;
         if let Some(report) = run_test(&mut cpu, &mut bus, &test, &mut counts)
             && details.len() < DETAIL_LIMIT
         {
+            let hash = test
+                .hash_hex()
+                .map(|hash| format!(" hash {hash}"))
+                .unwrap_or_default();
             details.push(format!(
-                "{file_name} test {} \"{}\" bytes [{}] hash {}\n{report}",
-                test.index,
+                "{file_name} test {position} \"{}\" bytes [{}]{hash}\n{report}",
                 test.name,
                 hex_bytes(&test.bytes),
-                test.hash_hex()
             ));
         }
     }
@@ -286,6 +289,7 @@ fn run_test(
     let prefetched = test.bytes.len().min(test.initial.queue.len());
     bus.set_instruction_stream(&test.bytes, prefetched);
     cpu.set_prefetch_queue(&test.initial.queue);
+    let seed_difference = seed_bhe_latch(cpu, test);
 
     let step = run_single_step(cpu, bus, test.bytes.len());
     let word_bus = word_bus(cpu.model());
@@ -307,6 +311,7 @@ fn run_test(
         &comparison.timing,
         &comparison.bus,
         &access_difference,
+        &seed_difference,
         &comparison.queue,
     ]
     .into_iter()
@@ -375,7 +380,8 @@ fn run_test(
         );
     }
 
-    let bus_failed = comparison.bus.is_some() || access_difference.is_some();
+    let bus_failed =
+        comparison.bus.is_some() || access_difference.is_some() || seed_difference.is_some();
     let trace_differs =
         comparison.timing.is_some() || comparison.bus.is_some() || comparison.queue.is_some();
     let failed = !step.completed
@@ -403,6 +409,32 @@ fn run_test(
         report.push_str(&trace_window(&test.cycles, &step.trace, word_bus));
     }
     Some(report)
+}
+
+/// Seeds the BHE latch of an 8086 from bit 0 of the initial DI and returns a report when a
+/// leading idle clock of the test expects another BHE level. The 8088 has no BHE pin and is
+/// not seeded.
+///
+/// The capture shows on the clocks before the first ALE of a test the BHE level that the
+/// setup code of the test generator left. The initial state of a test does not record that
+/// level. In all 1,931,384 such clocks of the 8086 suite it equals bit 0 of the initial DI.
+fn seed_bhe_latch(cpu: &mut Intel808x, test: &MooTest) -> Option<String> {
+    if !word_bus(cpu.model()) {
+        return None;
+    }
+    let level = test.initial_register(REGISTER_DI) & 1 != 0;
+    cpu.set_bhe_pin(level);
+    test.cycles
+        .iter()
+        .take_while(|cycle| !cycle.ale())
+        .position(|cycle| cycle.bhe() != level)
+        .map(|clock| {
+            format!(
+                "BHE seed rule: clock {clock} expects BHE {}, bit 0 of the initial DI is {}",
+                u8::from(!level),
+                u8::from(level)
+            )
+        })
 }
 
 /// Clocks the CPU from the first byte of the test instruction to the first byte of the next

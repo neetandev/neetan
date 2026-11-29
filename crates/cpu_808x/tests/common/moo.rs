@@ -1,8 +1,9 @@
 //! Reader of the gzipped MOO test files of the SingleStepTests suites.
 //!
-//! The chunk layout is documented in `v2_binary/README.md` of the suite. The reader keeps the
-//! whole decompressed file and parses one test at a time. Every read is bounds-checked against
-//! the enclosing chunk.
+//! The chunk layout is documented in the `README.md` of the binary directory of each suite
+//! (`v2_binary` of the 8088 suite, `v1_binary` of the 8086 suite). The reader handles MOO
+//! versions 1.0 and 1.1, keeps the whole decompressed file and parses one test at a time.
+//! Every read is bounds-checked against the enclosing chunk.
 
 use std::{
     fs,
@@ -21,6 +22,9 @@ pub const REGISTER_NAMES: [&str; REGISTER_COUNT] = [
 
 /// Index of IP in the MOO register set.
 pub const REGISTER_IP: usize = 12;
+
+/// Index of DI in the MOO register set.
+pub const REGISTER_DI: usize = 11;
 
 /// Index of FLAGS in the MOO register set.
 pub const REGISTER_FLAGS: usize = 13;
@@ -111,8 +115,6 @@ impl MooCycle {
 /// One test of a MOO file.
 #[derive(Debug, Clone, Default)]
 pub struct MooTest {
-    /// Index of the test in its file.
-    pub index: u32,
     /// Disassembly of the instruction.
     pub name: String,
     /// Instruction bytes, prefixes included.
@@ -142,11 +144,10 @@ impl MooTest {
         }
     }
 
-    /// Returns the hash as a lowercase hex string.
-    pub fn hash_hex(&self) -> String {
+    /// Returns the hash as a lowercase hex string, or `None` when the test has no hash.
+    pub fn hash_hex(&self) -> Option<String> {
         self.hash
             .map(|hash| hash.iter().map(|byte| format!("{byte:02x}")).collect())
-            .unwrap_or_default()
     }
 }
 
@@ -336,7 +337,8 @@ impl<'a> ByteReader<'a> {
     }
 }
 
-/// Reads the next `TEST` chunk, skipping chunks of other types before it.
+/// Reads the next `TEST` chunk, skipping chunks of other types before it. The index field of
+/// the chunk is skipped. It is zero in every test of the 8086 suite.
 fn read_test(reader: &mut ByteReader) -> MooTest {
     let mut payload = loop {
         let (tag, payload) = reader.chunk();
@@ -344,10 +346,8 @@ fn read_test(reader: &mut ByteReader) -> MooTest {
             break payload;
         }
     };
-    let mut test = MooTest {
-        index: payload.u32(),
-        ..MooTest::default()
-    };
+    payload.u32();
+    let mut test = MooTest::default();
     while !payload.is_empty() {
         let (tag, mut chunk) = payload.chunk();
         match &tag {

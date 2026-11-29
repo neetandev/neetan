@@ -611,6 +611,13 @@ impl Intel808x {
         self.queue_filled = self.queue.len() >= self.queue_fill_limit();
     }
 
+    /// Sets the level of the BHE latch. The core writes the latch at T1 of every bus cycle and
+    /// on the idle clock that follows a prefetch aborted for an EU transfer. The pin is active
+    /// low, `true` is the high level, the same polarity as `CycleSnapshot::bhe`.
+    pub const fn set_bhe_pin(&mut self, level: bool) {
+        self.bhe_pin = level;
+    }
+
     /// Returns the prefetch queue.
     pub const fn prefetch_queue(&self) -> &PrefetchQueue {
         &self.queue
