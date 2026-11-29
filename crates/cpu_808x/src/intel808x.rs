@@ -10,32 +10,48 @@ mod microcode_generated;
 mod redirect;
 mod register_access;
 mod run_control;
+mod state;
 #[cfg(test)]
 mod test_support;
 
 use microcode_generated::{
     INTERRUPT_GROUP, MC_COLUMNS, MC_EA_TABLE, MC_IMAGES, MC_INSTRUCTION_TABLE,
 };
+pub use state::Intel808xState;
 
 use crate::{
     BusStatus, Host, PrefetchQueue, QueueReadState, Register, TState, bus_bridge::BusBridge,
 };
 
-/// CPU model selected at construction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum Intel808xModel {
-    /// Intel 8086 with a 16-bit data bus and a 6-byte queue.
-    I8086 = 0,
-    /// Intel 8088 with an 8-bit data bus and a 4-byte queue.
-    I8088 = 1,
+save_state::runtime_state_enum! {
+    /// CPU model selected at construction.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(u8)]
+    pub enum Intel808xModel {
+        /// Intel 8086 with a 16-bit data bus and a 6-byte queue.
+        I8086 = 0,
+        /// Intel 8088 with an 8-bit data bus and a 4-byte queue.
+        I8088 = 1,
+    }
 }
 
-/// ALU operation selected by the microcode. The value is the raw 5-bit operation code,
-/// codes without a named constant leave the flags untouched and yield zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-struct AluOp(u8);
+impl Intel808xModel {
+    /// Returns the prefetch queue size of the model in bytes.
+    const fn queue_size(self) -> usize {
+        match self {
+            Self::I8086 => 6,
+            Self::I8088 => 4,
+        }
+    }
+}
+
+save_state::runtime_state! {
+    /// ALU operation selected by the microcode. The value is the raw 5-bit operation code,
+    /// codes without a named constant leave the flags untouched and yield zero.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(transparent)]
+    struct AluOp(u8);
+}
 
 impl AluOp {
     /// Addition.
@@ -101,23 +117,30 @@ impl AluOp {
     }
 }
 
-/// ALU input register, as an offset from the TMPA slot of the register file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum AluInput {
-    TmpA = 0,
-    TmpB = 1,
-    TmpC = 2,
+save_state::runtime_state_enum! {
+    /// ALU input register, as an offset from the TMPA slot of the register file.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum AluInput {
+        /// Temporary register A.
+        TmpA = 0,
+        /// Temporary register B.
+        TmpB = 1,
+        /// Temporary register C.
+        TmpC = 2,
+    }
 }
 
-/// Segment register selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum Segment {
-    ES = 0,
-    CS = 1,
-    SS = 2,
-    DS = 3,
+save_state::runtime_state_enum! {
+    /// Segment register selector.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum Segment {
+        ES = 0,
+        CS = 1,
+        SS = 2,
+        DS = 3,
+    }
 }
 
 impl Segment {
@@ -132,32 +155,52 @@ impl Segment {
     }
 }
 
-/// Run state of the microcode sequencer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum MicrocodeState {
-    Running,
-    WaitingForQueueData,
-    SingleCycleWait,
+save_state::runtime_state_enum! {
+    /// Run state of the microcode sequencer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum MicrocodeState {
+        /// The sequencer runs one microcode word per clock.
+        Running = 0,
+        /// The pending microcode word waits for a byte in the queue.
+        WaitingForQueueData = 1,
+        /// The sequencer skips one clock.
+        SingleCycleWait = 2,
+    }
 }
 
-/// State of the execution unit with respect to bus transfers and halt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum ExecutionUnitState {
-    Running,
-    IoDelay2,
-    IoDelay1,
-    FirstStart,
-    FirstDone,
-    SecondDone,
-    CorrectPc,
-    Suspend,
-    HaltingStart,
-    Halting3,
-    Halting2,
-    Halting1,
-    Halted,
+save_state::runtime_state_enum! {
+    /// State of the execution unit with respect to bus transfers and halt.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum ExecutionUnitState {
+        /// The execution unit runs microcode.
+        Running = 0,
+        /// A transfer request waits for READY of the bus cycle in progress.
+        IoDelay2 = 1,
+        /// A transfer request waits until the bus leaves T4.
+        IoDelay1 = 2,
+        /// The first bus cycle of the transfer waits for an idle bus to start.
+        FirstStart = 3,
+        /// The first bus cycle of the transfer runs.
+        FirstDone = 4,
+        /// The second bus cycle of an unaligned word transfer runs.
+        SecondDone = 5,
+        /// PC waits for an idle bus to rewind by the queued bytes.
+        CorrectPc = 6,
+        /// The execution unit waits for the next T4 clock.
+        Suspend = 7,
+        /// HLT stops prefetching.
+        HaltingStart = 8,
+        /// The halt sequence waits for the bus cycle in progress to end.
+        Halting3 = 9,
+        /// The halt sequence runs the halt bus status clock.
+        Halting2 = 10,
+        /// Last clock of the halt sequence.
+        Halting1 = 11,
+        /// The CPU is halted and waits for an interrupt.
+        Halted = 12,
+    }
 }
 
 /// Instruction decode entry of one opcode.
@@ -191,14 +234,21 @@ struct Image {
     interrupt_entry: u16,
 }
 
-/// Pending EU bus request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct BusRequest {
-    write: bool,
-    acknowledge: bool,
-    complete: bool,
-    segment: u8,
-    index_update: u8,
+save_state::runtime_state! {
+    /// Pending EU bus request.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    struct BusRequest {
+        /// The transfer writes.
+        write: bool,
+        /// The transfer is an interrupt acknowledge cycle.
+        acknowledge: bool,
+        /// The transfer ends the instruction (RNI).
+        complete: bool,
+        /// Segment selector of the transfer: 0 ES, 1 no segment, 2 SS, 3 the operand segment.
+        segment: u8,
+        /// Update of IND after the transfer.
+        index_update: u8,
+    }
 }
 
 /// Dispatch id of an empty ROM slot.
@@ -623,7 +673,7 @@ impl Intel808x {
             "prefetch initialization requires a reset CPU"
         );
         assert!(
-            bytes.len() <= self.queue_size(),
+            bytes.len() <= self.model.queue_size(),
             "prefetch queue exceeds model capacity"
         );
         self.queue.assign(bytes, self.pc());
@@ -754,11 +804,6 @@ impl Intel808x {
     /// Returns true for the 8086 model.
     fn is_8086(&self) -> bool {
         self.model == Intel808xModel::I8086
-    }
-
-    /// Returns the prefetch queue size of the model in bytes.
-    fn queue_size(&self) -> usize {
-        if self.is_8086() { 6 } else { 4 }
     }
 
     /// Returns the queue level at which the BIU stops prefetching.
