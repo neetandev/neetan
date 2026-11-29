@@ -1,5 +1,5 @@
 use common::{Bus, Cpu, CpuMode, Machine as _, MachineModel};
-use machine_98::{Pc9801Bus, Pc9801Ra, Pc9801Vm, Pc9801Vx};
+use machine_98::{Pc98RuntimeCpu, Pc9801Bus, Pc9801Ra, Pc9801Vm, Pc9801Vx};
 
 /// Resets the CPU and starts it at 0000:`ip` with the stack pointer `sp`. The other
 /// registers and the flags hold their reset values.
@@ -219,7 +219,7 @@ fn pit_timer_multiple_interrupts() {
 }
 
 /// Sets up PIC, IVT, handler, main code, and PIT channel 0, then runs the machine.
-fn run_pit_test<C: Cpu>(
+fn run_pit_test<C: Pc98RuntimeCpu>(
     machine: &mut machine_98::Pc98Machine<C>,
     handler: &[u8],
     main_code: &[u8],
@@ -258,7 +258,7 @@ fn run_pit_test<C: Cpu>(
 }
 
 /// Verifies a single PIT timer interrupt fires and halts the CPU.
-fn pit_timer_single_interrupt_test<C: Cpu>(
+fn pit_timer_single_interrupt_test<C: Pc98RuntimeCpu>(
     mut machine: machine_98::Pc98Machine<C>,
     init_cpu: impl FnOnce(&mut C),
 ) {

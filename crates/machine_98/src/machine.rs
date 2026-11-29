@@ -17,6 +17,9 @@ pub trait Pc98RuntimeCpu: Cpu {
     /// Complete authoritative CPU state type.
     type RuntimeState: save_state::RuntimeState;
 
+    /// True when `run_for` stops exactly at its budget, also inside an instruction.
+    const STOPS_AT_BUDGET: bool;
+
     /// Captures complete CPU state.
     fn capture_runtime_state(&self) -> Self::RuntimeState;
     /// Validates and restores complete CPU state.
@@ -28,6 +31,7 @@ pub trait Pc98RuntimeCpu: Cpu {
 
 impl Pc98RuntimeCpu for cpu_808x::Intel808x {
     type RuntimeState = cpu_808x::Intel808xState;
+    const STOPS_AT_BUDGET: bool = true;
 
     fn capture_runtime_state(&self) -> Self::RuntimeState {
         self.capture_state()
@@ -43,6 +47,7 @@ impl Pc98RuntimeCpu for cpu_808x::Intel808x {
 
 impl Pc98RuntimeCpu for cpu_vx0::NecVx0 {
     type RuntimeState = cpu_vx0::NecVx0State;
+    const STOPS_AT_BUDGET: bool = true;
 
     fn capture_runtime_state(&self) -> Self::RuntimeState {
         self.capture_state()
@@ -58,6 +63,7 @@ impl Pc98RuntimeCpu for cpu_vx0::NecVx0 {
 
 impl Pc98RuntimeCpu for cpu::I286 {
     type RuntimeState = cpu::I286State;
+    const STOPS_AT_BUDGET: bool = false;
 
     fn capture_runtime_state(&self) -> Self::RuntimeState {
         self.capture_state()
@@ -73,6 +79,7 @@ impl Pc98RuntimeCpu for cpu::I286 {
 
 impl<const CPU_MODEL: u8> Pc98RuntimeCpu for cpu::I386<CPU_MODEL> {
     type RuntimeState = cpu::I386State;
+    const STOPS_AT_BUDGET: bool = false;
 
     fn capture_runtime_state(&self) -> Self::RuntimeState {
         self.capture_state()
@@ -645,80 +652,6 @@ impl<C: Cpu, T: TraceSink> Pc98Machine<C, T> {
     pub fn new(cpu: C, bus: Pc9801Bus<T>) -> Self {
         Self { cpu, bus }
     }
-
-    /// Runs the machine for up to `budget` CPU cycles.
-    ///
-    /// When the CPU halts, advances time to the next scheduled event
-    /// so that timer interrupts can fire and wake the CPU.
-    pub fn run_for(&mut self, budget: u64) -> u64 {
-        let start_cycle = self.bus.current_cycle();
-        if T::ENABLED && self.bus.tracer().yield_requested() {
-            return 0;
-        }
-        let target_cycle = start_cycle.saturating_add(budget);
-
-        while self.bus.current_cycle() < target_cycle {
-            let current_cycle = self.bus.current_cycle();
-            let slice_end = if self.cpu.halted() {
-                let next_event_cycle = self.bus.next_event_cycle().unwrap_or(target_cycle);
-                next_event_cycle.clamp(current_cycle + 1, target_cycle)
-            } else {
-                target_cycle
-            };
-
-            let ran_cycles = self.cpu.run_for(slice_end - current_cycle, &mut self.bus);
-
-            if let Some(warm_ctx) = self.bus.take_reset_pending() {
-                std::hint::cold_path();
-                if self.bus.shutdown_requested() {
-                    // System shutdown
-                    break;
-                } else if let Some((ss, sp, cs, ip)) = warm_ctx {
-                    // Warm reset
-                    self.cpu.warm_reset(ss, sp, cs, ip);
-                } else {
-                    // Cold reset
-                    self.bus.select_rom_bank_itf();
-                    self.cpu.reset();
-                }
-                continue;
-            }
-
-            if unlikely(self.bus.sasi_hle_pending()) {
-                self.bus.set_hle_paging(self.cpu.cr0(), self.cpu.cr3());
-                self.bus.execute_sasi_hle(
-                    self.cpu.segment_base(common::SegmentRegister::SS),
-                    self.cpu.sp(),
-                );
-                continue;
-            }
-
-            if unlikely(self.bus.fdd640k_hle_pending()) {
-                self.bus.set_hle_paging(self.cpu.cr0(), self.cpu.cr3());
-                self.bus.execute_fdd640k_hle(
-                    self.cpu.segment_base(common::SegmentRegister::SS),
-                    self.cpu.sp(),
-                );
-                continue;
-            }
-
-            if unlikely(self.bus.bios_hle_pending()) {
-                self.bus.set_hle_paging(self.cpu.cr0(), self.cpu.cr3());
-                self.bus.execute_bios_hle(&mut self.cpu);
-                continue;
-            }
-
-            if unlikely(T::ENABLED && self.bus.tracer().yield_requested()) {
-                break;
-            }
-
-            if ran_cycles == 0 && self.bus.current_cycle() < slice_end {
-                self.bus.set_current_cycle(slice_end);
-            }
-        }
-
-        self.bus.current_cycle() - start_cycle
-    }
 }
 
 /// PC-9801F machine type (8086 CPU at 5 / 8 MHz, basic µPD7220, 20-bit address space).
@@ -834,6 +767,83 @@ fn validate_hdd_for_model(
 }
 
 impl<C: Pc98RuntimeCpu, T: TraceSink> Pc98Machine<C, T> {
+    /// Runs the machine for up to `budget` CPU cycles.
+    ///
+    /// A slice of a halted CPU ends at the next scheduled event, and time advances to that
+    /// event so that timer interrupts can fire and wake the CPU. A CPU that stops exactly at its
+    /// budget also runs in slices that end at the next scheduled event. The event then fires
+    /// after the last clock of the slice, and a yield it raises ends the run before the next
+    /// clock.
+    pub fn run_for(&mut self, budget: u64) -> u64 {
+        let start_cycle = self.bus.current_cycle();
+        if T::ENABLED && self.bus.tracer().yield_requested() {
+            return 0;
+        }
+        let target_cycle = start_cycle.saturating_add(budget);
+
+        while self.bus.current_cycle() < target_cycle {
+            let current_cycle = self.bus.current_cycle();
+            let slice_end = if C::STOPS_AT_BUDGET || self.cpu.halted() {
+                let next_event_cycle = self.bus.next_event_cycle().unwrap_or(target_cycle);
+                next_event_cycle.clamp(current_cycle + 1, target_cycle)
+            } else {
+                target_cycle
+            };
+
+            let ran_cycles = self.cpu.run_for(slice_end - current_cycle, &mut self.bus);
+
+            if let Some(warm_ctx) = self.bus.take_reset_pending() {
+                std::hint::cold_path();
+                if self.bus.shutdown_requested() {
+                    // System shutdown
+                    break;
+                } else if let Some((ss, sp, cs, ip)) = warm_ctx {
+                    // Warm reset
+                    self.cpu.warm_reset(ss, sp, cs, ip);
+                } else {
+                    // Cold reset
+                    self.bus.select_rom_bank_itf();
+                    self.cpu.reset();
+                }
+                continue;
+            }
+
+            if unlikely(self.bus.sasi_hle_pending()) {
+                self.bus.set_hle_paging(self.cpu.cr0(), self.cpu.cr3());
+                self.bus.execute_sasi_hle(
+                    self.cpu.segment_base(common::SegmentRegister::SS),
+                    self.cpu.sp(),
+                );
+                continue;
+            }
+
+            if unlikely(self.bus.fdd640k_hle_pending()) {
+                self.bus.set_hle_paging(self.cpu.cr0(), self.cpu.cr3());
+                self.bus.execute_fdd640k_hle(
+                    self.cpu.segment_base(common::SegmentRegister::SS),
+                    self.cpu.sp(),
+                );
+                continue;
+            }
+
+            if unlikely(self.bus.bios_hle_pending()) {
+                self.bus.set_hle_paging(self.cpu.cr0(), self.cpu.cr3());
+                self.bus.execute_bios_hle(&mut self.cpu);
+                continue;
+            }
+
+            if unlikely(T::ENABLED && self.bus.tracer().yield_requested()) {
+                break;
+            }
+
+            if ran_cycles == 0 && self.bus.current_cycle() < slice_end {
+                self.bus.set_current_cycle(slice_end);
+            }
+        }
+
+        self.bus.current_cycle() - start_cycle
+    }
+
     fn capture_machine_blob(
         &mut self,
     ) -> Result<save_state::MachineStateBlob, save_state::SaveStateError> {
@@ -1313,5 +1323,56 @@ mod save_state_tests {
         machine.run_for(1);
         let replayed = machine.capture_state().unwrap();
         assert_eq!(replayed.payload(), expected.payload());
+    }
+}
+
+#[cfg(test)]
+mod trace_yield_tests {
+    use common::{CpuMode, MachineModel, TraceAccessKind, TraceEvent, TraceSink};
+
+    use super::*;
+
+    /// Trace sink that requests a yield on the first scheduled event and records any later
+    /// fetch.
+    #[derive(Default)]
+    struct YieldOnScheduled {
+        /// A scheduled event was traced.
+        saw_scheduled: bool,
+        /// A fetch was traced after the scheduled event.
+        fetch_after_scheduled: bool,
+    }
+
+    impl TraceSink for YieldOnScheduled {
+        fn trace(&mut self, _context: common::TraceContext, event: TraceEvent<'_>) {
+            match event {
+                TraceEvent::Scheduled { .. } => self.saw_scheduled = true,
+                TraceEvent::Access(access)
+                    if self.saw_scheduled && access.kind == TraceAccessKind::Fetch =>
+                {
+                    self.fetch_after_scheduled = true;
+                }
+                _ => {}
+            }
+        }
+
+        fn yield_requested(&self) -> bool {
+            self.saw_scheduled
+        }
+    }
+
+    #[test]
+    fn scheduled_trace_yield_prevents_a_later_fetch() {
+        let bus = Pc9801Bus::new_with_trace_sink(
+            MachineModel::PC9801VM,
+            CpuMode::High,
+            48_000,
+            YieldOnScheduled::default(),
+        );
+        let mut machine = Pc98Machine::new(pc9801vm_cpu(), bus);
+
+        machine.run_for(200_000);
+
+        assert!(machine.bus.tracer().saw_scheduled);
+        assert!(!machine.bus.tracer().fetch_after_scheduled);
     }
 }
