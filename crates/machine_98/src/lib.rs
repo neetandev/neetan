@@ -28,8 +28,8 @@ use device::{
     upd765a_fdc::Upd765aFdcState, upd7220_gdc::GdcState, upd52611_crtc::Upd52611CrtcState,
 };
 pub use machine::{
-    Pc98Machine, Pc9801F, Pc9801Ra, Pc9801Rs, Pc9801Vm, Pc9801Vx, Pc9821Ap, Pc9821As,
-    build_automated_machine, build_untraced_machine, pc9801f_cpu, pc9801vm_cpu,
+    Pc98Machine, Pc98RuntimeCpu, Pc9801F, Pc9801Ra, Pc9801Rs, Pc9801Vm, Pc9801Vx, Pc9821Ap,
+    Pc9821As, build_automated_machine, build_untraced_machine, pc9801f_cpu, pc9801vm_cpu,
 };
 pub use rom_loader::RomError;
 

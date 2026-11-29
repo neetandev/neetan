@@ -1,9 +1,9 @@
-use common::{Bus, Cpu, JisChar};
+use common::{Bus, JisChar};
 use device::{
     disk::{HddFormat, HddGeometry, HddImage},
     floppy::FloppyImage,
 };
-use machine_98::{BootDevice, Pc98InspectionState, Pc98Machine};
+use machine_98::{BootDevice, Pc98InspectionState, Pc98Machine, Pc98RuntimeCpu};
 
 use super::{
     build_2hd_d88, create_machine_f, create_machine_pc9821as, create_machine_ra, create_machine_vm,
@@ -167,7 +167,7 @@ fn make_ide_hdd(ipl: &[u8]) -> HddImage {
 }
 
 /// Runs the machine until the CPU halts.
-fn run_until_halted<C: Cpu>(machine: &mut Pc98Machine<C>, label: &str) {
+fn run_until_halted<C: Pc98RuntimeCpu>(machine: &mut Pc98Machine<C>, label: &str) {
     const MAX_CYCLES: u64 = 500_000_000;
     const CHECK_INTERVAL: u64 = 1_000_000;
 
@@ -185,12 +185,12 @@ fn run_until_halted<C: Cpu>(machine: &mut Pc98Machine<C>, label: &str) {
 }
 
 /// Reads a little endian word from the bus.
-fn read_word<C: Cpu>(machine: &mut Pc98Machine<C>, address: u32) -> u16 {
+fn read_word<C: Pc98RuntimeCpu>(machine: &mut Pc98Machine<C>, address: u32) -> u16 {
     u16::from(machine.bus.read_byte(address)) | (u16::from(machine.bus.read_byte(address + 1)) << 8)
 }
 
 /// Runs until the halt and checks that the IPL of `boot_device` halted at `halt_offset`.
-fn assert_halted_in_ipl<C: Cpu>(
+fn assert_halted_in_ipl<C: Pc98RuntimeCpu>(
     machine: &mut Pc98Machine<C>,
     halt_offset: usize,
     boot_device: u8,
@@ -212,7 +212,7 @@ fn assert_halted_in_ipl<C: Cpu>(
 
 /// Runs until the halt and checks the halt with IF=0, the CRT mode, the cleared
 /// screen and the system disk message.
-fn assert_system_disk_message<C: Cpu>(machine: &mut Pc98Machine<C>, label: &str) {
+fn assert_system_disk_message<C: Pc98RuntimeCpu>(machine: &mut Pc98Machine<C>, label: &str) {
     run_until_halted(machine, label);
     assert_eq!(
         machine.cpu.cs(),
@@ -302,12 +302,12 @@ fn assert_text_display_on(state: &Pc98InspectionState, label: &str) {
 }
 
 /// Returns `true` when a text cell of the screen holds `code`.
-fn text_screen_holds<C: Cpu>(machine: &mut Pc98Machine<C>, code: u16) -> bool {
+fn text_screen_holds<C: Pc98RuntimeCpu>(machine: &mut Pc98Machine<C>, code: u16) -> bool {
     (0..TEXT_COLUMNS * TEXT_ROWS).any(|cell| read_word(machine, TEXT_VRAM + cell * 2) == code)
 }
 
 /// Runs until the HLE DOS prompt appears.
-fn assert_hle_dos_prompt<C: Cpu>(machine: &mut Pc98Machine<C>, label: &str) {
+fn assert_hle_dos_prompt<C: Pc98RuntimeCpu>(machine: &mut Pc98Machine<C>, label: &str) {
     const MAX_CYCLES: u64 = 500_000_000;
     const CHECK_INTERVAL: u64 = 1_000_000;
 
@@ -322,7 +322,7 @@ fn assert_hle_dos_prompt<C: Cpu>(machine: &mut Pc98Machine<C>, label: &str) {
 }
 
 /// Boots the entry probe IPL and checks IF, SS:SP and the far return address at its entry.
-fn assert_ipl_entry_state<C: Cpu>(mut machine: Pc98Machine<C>, label: &str) {
+fn assert_ipl_entry_state<C: Pc98RuntimeCpu>(mut machine: Pc98Machine<C>, label: &str) {
     machine
         .bus
         .insert_floppy(0, make_boot_disk(ENTRY_PROBE_IPL), None);
