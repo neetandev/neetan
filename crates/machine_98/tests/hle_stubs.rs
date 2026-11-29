@@ -1,6 +1,15 @@
-use common::{Bus, CpuMode, MachineModel};
+use common::{Bus, Cpu, CpuMode, MachineModel};
 use device::floppy::FloppyImage;
 use machine_98::{BUILTIN_FONT_ROM, Pc9801Bus, Pc9801Ra, Pc9801Vm, Pc9801Vx};
+
+/// Resets the CPU and starts it at 0000:`ip` with the stack pointer `sp`. The other
+/// registers and the flags hold their reset values.
+fn start_cpu(cpu: &mut impl Cpu, ip: u16, sp: u16) {
+    cpu.reset();
+    cpu.set_cs(0);
+    cpu.set_ip(ip);
+    cpu.set_sp(sp);
+}
 
 const TEST_CODE: u32 = 0x1000;
 const HOOK_HANDLER: u32 = 0x2000;
@@ -41,7 +50,6 @@ fn make_halt_boot_disk() -> FloppyImage {
 
 macro_rules! boot_to_halt {
     ($machine:expr) => {{
-        use common::Cpu as _;
         let disk = $crate::make_halt_boot_disk();
         $machine.bus.insert_floppy(0, disk, None);
 
@@ -51,7 +59,7 @@ macro_rules! boot_to_halt {
         let mut total_cycles = 0u64;
         loop {
             total_cycles += $machine.run_for(CHECK_INTERVAL);
-            if $machine.cpu.halted() {
+            if common::Cpu::halted(&$machine.cpu) {
                 break;
             }
             assert!(
@@ -66,7 +74,7 @@ macro_rules! boot_to_halt {
 
 fn create_vm() -> Pc9801Vm {
     let mut machine = Pc9801Vm::new(
-        cpu::V30::new(),
+        machine_98::pc9801vm_cpu(),
         Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48000),
     );
     machine.bus.load_font_rom(BUILTIN_FONT_ROM);
@@ -231,15 +239,12 @@ fn hle_int1ah_dos_chain_vm() {
     machine.bus.write_word(0x1A * 4, HOOK_HANDLER as u16);
     machine.bus.write_word(0x1A * 4 + 2, 0x0000);
 
-    let code = make_printer_status_test();
+    // A halted V30 with interrupts disabled leaves the halt on INTR and continues after the
+    // HLT. The JMP returns it to the HLT.
+    let mut code = make_printer_status_test();
+    code.extend_from_slice(&[0xEB, 0xFD]);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(BUDGET);
 
     let ax = machine.bus.read_byte(RESULT) as u16 | (machine.bus.read_byte(RESULT + 1) as u16) << 8;

@@ -29,7 +29,7 @@ use device::{
 };
 pub use machine::{
     Pc98Machine, Pc9801F, Pc9801Ra, Pc9801Rs, Pc9801Vm, Pc9801Vx, Pc9821Ap, Pc9821As,
-    build_automated_machine, build_untraced_machine, pc9801f_cpu,
+    build_automated_machine, build_untraced_machine, pc9801f_cpu, pc9801vm_cpu,
 };
 pub use rom_loader::RomError;
 
@@ -51,7 +51,7 @@ pub enum Pc98InspectionCpuState {
     /// 8086 CPU state.
     I8086(cpu_808x::Intel808xState),
     /// V30 CPU state.
-    V30(cpu::V30State),
+    V30(cpu_vx0::NecVx0State),
     /// 80286 CPU state.
     I286(cpu::I286State),
     /// 80386 CPU state.

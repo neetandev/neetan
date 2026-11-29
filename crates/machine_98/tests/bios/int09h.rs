@@ -2,7 +2,7 @@ use common::Bus;
 use machine_98::Pc9801F;
 
 use super::{
-    KB_STATUS_START, TEST_CALLBACK, TEST_CODE, create_machine_f, read_ivt_vector, start_8086,
+    KB_STATUS_START, TEST_CALLBACK, TEST_CODE, create_machine_f, read_ivt_vector, start_cpu,
     write_bytes,
 };
 
@@ -31,7 +31,7 @@ fn int18h_key_code_read_polls_pending_scancode_when_interrupts_disabled() {
     }
 
     machine.bus.push_keyboard_scancode(N_KEY_MAKE);
-    start_8086(&mut machine.cpu, 0x0100, 0x4000);
+    start_cpu(&mut machine.cpu, 0x0100, 0x4000);
 
     machine.run_for(100_000);
 
@@ -202,7 +202,7 @@ fn run_key_interrupt(make_code: u8, release_code: Option<u8>, status_bit: u8) ->
         &key_interrupt_program(status_bit, release_code.is_some()),
     );
 
-    start_8086(&mut machine.cpu, TEST_CODE as u16, INTERRUPTED_STACK_TOP);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, INTERRUPTED_STACK_TOP);
     machine.bus.push_keyboard_scancode(make_code);
     machine.run_for(KEY_INTERRUPT_BUDGET);
     if let Some(release_code) = release_code {

@@ -132,7 +132,7 @@ fn debug_text_debug_firmware_pages_and_wrap() {
     let mut bus = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
     bus.load_bios_rom(&firmware_data);
 
-    let mut machine = Pc9801Vm::new(cpu::V30::new(), bus);
+    let mut machine = Pc9801Vm::new(machine_98::pc9801vm_cpu(), bus);
 
     // Page 0 (ANK): verify corners of 16x16 table at row 2..17 and columns 0,2,..,30.
     run_steps(&mut machine, STEPS_PER_PAGE);

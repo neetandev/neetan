@@ -19,6 +19,7 @@ common = { path = "crates/common" }
 cpu = { path = "crates/cpu" }
 cpu_68k = { path = "crates/cpu_68k" }
 cpu_808x = { path = "crates/cpu_808x" }
+cpu_vx0 = { path = "crates/cpu_vx0" }
 device = { path = "crates/device" }
 dos = { path = "crates/dos" }
 gui = { path = "crates/gui" }

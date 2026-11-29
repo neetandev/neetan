@@ -1,6 +1,6 @@
 use super::{
     TEST_CODE, create_machine_f, create_machine_ra, create_machine_vm, create_machine_vx,
-    read_ivt_vector, read_ram_u16, start_8086, write_bytes,
+    read_ivt_vector, read_ram_u16, start_cpu, write_bytes, write_vm_test_code,
 };
 
 const INT19H_BUDGET: u64 = 500_000;
@@ -125,11 +125,11 @@ fn boot_serial_receive_then_query_f(serial_bytes: &[u8], query_code: &[u8]) -> m
         machine.bus.push_serial_byte(byte);
     }
     write_bytes(&mut machine.bus, TEST_CODE, &receive_code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT19H_BUDGET);
 
     write_bytes(&mut machine.bus, TEST_CODE, query_code);
-    start_8086(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT19H_BUDGET);
     machine
 }
@@ -147,25 +147,13 @@ fn boot_serial_receive_then_query_vm(
     for &byte in serial_bytes {
         machine.bus.push_serial_byte(byte);
     }
-    write_bytes(&mut machine.bus, TEST_CODE, &receive_code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, &receive_code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT19H_BUDGET);
 
     // Phase 2: run query code.
-    write_bytes(&mut machine.bus, TEST_CODE, query_code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::V30State::default();
-        s.ip = TEST_CODE as u16;
-        s.initialize_cold_frontend();
-        s.set_sp(0x4000);
-        s
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, query_code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(INT19H_BUDGET);
     machine
 }

@@ -1,9 +1,9 @@
 use common::Bus;
 
 use super::{
-    TEST_CODE, boot_and_run_vm, create_machine_pc9821as_hdd, create_machine_vm_hdd,
+    TEST_CODE, boot_and_run_vm, create_machine_pc9821as_hdd, create_machine_vm_hdd, start_cpu,
     v86_monitor::{Register, load_register, make_rom_entry_call},
-    write_bytes,
+    write_bytes, write_vm_test_code,
 };
 
 /// Address of the master IMR that the real mode code stores.
@@ -71,14 +71,8 @@ fn assert_stored_imr(bus: &mut impl Bus, expected: u8, case: &str) {
 fn run_vm_hdd(code: &[u8]) -> machine_98::Pc9801Vm {
     let mut machine = create_machine_vm_hdd();
     boot_to_halt_hdd!(machine);
-    write_bytes(&mut machine.bus, TEST_CODE, code);
-    machine.cpu.load_state(&{
-        let mut state = cpu::V30State::default();
-        state.ip = TEST_CODE as u16;
-        state.initialize_cold_frontend();
-        state.set_sp(0x4000);
-        state
-    });
+    write_vm_test_code(&mut machine.bus, TEST_CODE, code);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
     machine.run_for(DISK_INIT_BUDGET);
     machine
 }
