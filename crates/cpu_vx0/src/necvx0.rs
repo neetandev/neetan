@@ -11,10 +11,12 @@ mod microcode_generated;
 mod redirect;
 mod register_access;
 mod run_control;
+mod state;
 #[cfg(test)]
 mod test_support;
 
 use microcode_generated::{OPCODE_DECODE_TABLE, XI_BANKS};
+pub use state::NecVx0State;
 
 use crate::{BusStatus, Host, QueueReadState, Register, TState, bus_bridge::BusBridge};
 
@@ -127,14 +129,26 @@ const EMULATION_ARITHMETIC: [Alu; 8] = [
 /// ALU operation of each 8080 rotate operation field value: RLC, RRC, RAL and RAR.
 const EMULATION_ROTATIONS: [Alu; 4] = [Alu::Rol, Alu::Ror, Alu::Rcl, Alu::Rcr];
 
-/// CPU model selected at construction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum NecVx0Model {
-    /// NEC V20 with an 8-bit data bus and a 4-byte queue.
-    V20 = 0,
-    /// NEC V30 with a 16-bit data bus and a 6-byte queue.
-    V30 = 1,
+save_state::runtime_state_enum! {
+    /// CPU model selected at construction.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[repr(u8)]
+    pub enum NecVx0Model {
+        /// NEC V20 with an 8-bit data bus and a 4-byte queue.
+        V20 = 0,
+        /// NEC V30 with a 16-bit data bus and a 6-byte queue.
+        V30 = 1,
+    }
+}
+
+impl NecVx0Model {
+    /// Returns the prefetch queue size of the model in bytes.
+    const fn queue_capacity(self) -> usize {
+        match self {
+            NecVx0Model::V20 => 4,
+            NecVx0Model::V30 => 6,
+        }
+    }
 }
 
 /// Bus segment selector of an execution unit transfer.
@@ -151,68 +165,70 @@ enum Segment {
     Default,
 }
 
-/// ALU operation selected by the microcode or the instruction decoder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum Alu {
-    /// Addition.
-    Add,
-    /// Bitwise or.
-    Or,
-    /// Addition with carry.
-    Adc,
-    /// Subtraction with borrow.
-    Sbb,
-    /// Bitwise and.
-    And,
-    /// Subtraction.
-    Sub,
-    /// Bitwise exclusive or.
-    Xor,
-    /// Compare (subtraction without write back).
-    Cmp,
-    /// Rotate left.
-    Rol,
-    /// Rotate right.
-    Ror,
-    /// Rotate left through carry.
-    Rcl,
-    /// Rotate right through carry.
-    Rcr,
-    /// Shift left.
-    Shl,
-    /// Shift right.
-    Shr,
-    /// Arithmetic shift right.
-    Sar,
-    /// Rotate left within twelve bits.
-    Rol12,
-    /// One division step.
-    Div,
-    /// One multiplication step.
-    Mul,
-    /// Decimal adjust.
-    AdjustDecimal,
-    /// ASCII adjust.
-    AdjustAscii,
-    /// Single bit mask of the operand bit number.
-    BitMask,
-    /// Increment.
-    Inc,
-    /// Decrement.
-    Dec,
-    /// Ones complement.
-    Not,
-    /// Twos complement.
-    Neg,
-    /// Increment by two.
-    Inc2,
-    /// Decrement by two.
-    Dec2,
-    /// Absolute value of a signed multiply or divide operand.
-    MulDiv,
-    /// Pass the operand through.
-    Pass,
+save_state::runtime_state_enum! {
+    /// ALU operation selected by the microcode or the instruction decoder.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum Alu {
+        /// Addition.
+        Add = 0,
+        /// Bitwise or.
+        Or = 1,
+        /// Addition with carry.
+        Adc = 2,
+        /// Subtraction with borrow.
+        Sbb = 3,
+        /// Bitwise and.
+        And = 4,
+        /// Subtraction.
+        Sub = 5,
+        /// Bitwise exclusive or.
+        Xor = 6,
+        /// Compare (subtraction without write back).
+        Cmp = 7,
+        /// Rotate left.
+        Rol = 8,
+        /// Rotate right.
+        Ror = 9,
+        /// Rotate left through carry.
+        Rcl = 10,
+        /// Rotate right through carry.
+        Rcr = 11,
+        /// Shift left.
+        Shl = 12,
+        /// Shift right.
+        Shr = 13,
+        /// Arithmetic shift right.
+        Sar = 14,
+        /// Rotate left within twelve bits.
+        Rol12 = 15,
+        /// One division step.
+        Div = 16,
+        /// One multiplication step.
+        Mul = 17,
+        /// Decimal adjust.
+        AdjustDecimal = 18,
+        /// ASCII adjust.
+        AdjustAscii = 19,
+        /// Single bit mask of the operand bit number.
+        BitMask = 20,
+        /// Increment.
+        Inc = 21,
+        /// Decrement.
+        Dec = 22,
+        /// Ones complement.
+        Not = 23,
+        /// Twos complement.
+        Neg = 24,
+        /// Increment by two.
+        Inc2 = 25,
+        /// Decrement by two.
+        Dec2 = 26,
+        /// Absolute value of a signed multiply or divide operand.
+        MulDiv = 27,
+        /// Pass the operand through.
+        Pass = 28,
+    }
 }
 
 /// Instruction family of the group decode ROM.
@@ -278,27 +294,31 @@ const EMPTY_INSTRUCTION_INFO: InstructionInfo = InstructionInfo {
     xi_bank: 0,
 };
 
-/// Storage of an instruction operand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum OperandKind {
-    /// General purpose word register.
-    Word,
-    /// General purpose byte register.
-    Byte,
-    /// Segment register.
-    Segment,
-    /// Memory operand in OPR.
-    Memory,
+save_state::runtime_state_enum! {
+    /// Storage of an instruction operand.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum OperandKind {
+        /// General purpose word register.
+        Word = 0,
+        /// General purpose byte register.
+        Byte = 1,
+        /// Segment register.
+        Segment = 2,
+        /// Memory operand in OPR.
+        Memory = 3,
+    }
 }
 
-/// Instruction operand OP1 or OP2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Operand {
-    /// Storage of the operand.
-    kind: OperandKind,
-    /// Register number within the storage kind.
-    index: u8,
+save_state::runtime_state! {
+    /// Instruction operand OP1 or OP2.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Operand {
+        /// Storage of the operand.
+        kind: OperandKind,
+        /// Register number within the storage kind.
+        index: u8,
+    }
 }
 
 impl Operand {
@@ -309,112 +329,122 @@ impl Operand {
     };
 }
 
-/// Step of the instruction loader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum Loader {
-    /// Takes the opcode or a prefix.
-    Opcode,
-    /// Idle clock after a prefix.
-    PrefixDelay,
-    /// Takes the ModR/M byte.
-    Modrm,
-    /// Idle clock before a displacement byte.
-    DisplacementDelay,
-    /// Takes a displacement byte.
-    Displacement,
-    /// Counts down the effective address setup.
-    EaDelay,
-    /// Waits for the initial operand read.
-    EaRead,
-    /// Runs the microcode.
-    Execute,
-    /// Retires the instruction.
-    Finish,
-    /// Takes the first byte of the next instruction in a single instruction run.
-    NextOpcode,
+save_state::runtime_state_enum! {
+    /// Step of the instruction loader.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum Loader {
+        /// Takes the opcode or a prefix.
+        Opcode = 0,
+        /// Idle clock after a prefix.
+        PrefixDelay = 1,
+        /// Takes the ModR/M byte.
+        Modrm = 2,
+        /// Idle clock before a displacement byte.
+        DisplacementDelay = 3,
+        /// Takes a displacement byte.
+        Displacement = 4,
+        /// Counts down the effective address setup.
+        EaDelay = 5,
+        /// Waits for the initial operand read.
+        EaRead = 6,
+        /// Runs the microcode.
+        Execute = 7,
+        /// Retires the instruction.
+        Finish = 8,
+        /// Takes the first byte of the next instruction in a single instruction run.
+        NextOpcode = 9,
+    }
 }
 
-/// State of the execution unit with respect to a pending write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum ExecutionUnitState {
-    /// No pending write needs data.
-    Running,
-    /// A pending write waits for its data in OPR.
-    SupplyingWriteData,
+save_state::runtime_state_enum! {
+    /// State of the execution unit with respect to a pending write.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum ExecutionUnitState {
+        /// No pending write needs data.
+        Running = 0,
+        /// A pending write waits for its data in OPR.
+        SupplyingWriteData = 1,
+    }
 }
 
-/// Run state of the microcode sequencer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum MicroState {
-    /// Executes microcode words.
-    Running,
-    /// Waits for queue bytes.
-    WaitingForQueueData,
-    /// Waits for the operand of an F word.
-    WaitingForOperand,
-    /// Waits for a free BIU request slot.
-    WaitingForRequestSlot,
-    /// Waits for the BIU to suspend prefetching before a flush.
-    WaitingForPrefetch,
+save_state::runtime_state_enum! {
+    /// Run state of the microcode sequencer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum MicroState {
+        /// Executes microcode words.
+        Running = 0,
+        /// Waits for queue bytes.
+        WaitingForQueueData = 1,
+        /// Waits for the operand of an F word.
+        WaitingForOperand = 2,
+        /// Waits for a free BIU request slot.
+        WaitingForRequestSlot = 3,
+        /// Waits for the BIU to suspend prefetching before a flush.
+        WaitingForPrefetch = 4,
+    }
 }
 
-/// Bus transfer that the execution unit requested from the BIU.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct BiuRequest {
-    /// Segment base address.
-    base: u32,
-    /// Offset of the first byte.
-    offset: u16,
-    /// Number of bytes.
-    bytes: u8,
-    /// BIU segment register number for the segment status.
-    segment: u8,
-    /// Write transfer.
-    write: bool,
-    /// I/O transfer.
-    io: bool,
-    /// Interrupt acknowledge transfer.
-    inta: bool,
+save_state::runtime_state! {
+    /// Bus transfer that the execution unit requested from the BIU.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    struct BiuRequest {
+        /// Segment base address.
+        base: u32,
+        /// Offset of the first byte.
+        offset: u16,
+        /// Number of bytes.
+        bytes: u8,
+        /// BIU segment register number for the segment status.
+        segment: u8,
+        /// Write transfer.
+        write: bool,
+        /// I/O transfer.
+        io: bool,
+        /// Interrupt acknowledge transfer.
+        inta: bool,
+    }
 }
 
-/// Pins and internal markers of one clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CycleSnapshot {
-    /// Latched address of the bus cycle.
-    pub address: u32,
-    /// Multiplexed address and data bus at the end of the clock.
-    pub multiplexed: u32,
-    /// Data transferred in this clock.
-    pub data: u16,
-    /// T-state of this clock.
-    pub t_state: TState,
-    /// Bus status S2:S0.
-    pub status: BusStatus,
-    /// Asserted MRDC, AMWC and MWTC in bits 2, 1 and 0.
-    pub memory: u8,
-    /// Asserted IORC, AIOWC and IOWC in bits 2, 1 and 0.
-    pub io: u8,
-    /// Segment status S4:S3, or 4 without a segment status.
-    pub segment: u8,
-    /// Byte taken from the queue that the queue status reports.
-    pub queue_byte: u8,
-    /// READY input of this clock.
-    pub ready: bool,
-    /// Microcode address executed in this clock.
-    pub microcode_pointer: Option<u16>,
-    /// ALE pin.
-    pub ale: bool,
-    /// BHE pin level. The pin is active low, true is the high level.
-    pub bhe: bool,
-    /// LOCK pin.
-    pub lock: bool,
-    /// QS0 pin.
-    pub qs0: bool,
-    /// QS1 pin.
-    pub qs1: bool,
+save_state::runtime_state! {
+    /// Pins and internal markers of one clock.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CycleSnapshot {
+        /// Latched address of the bus cycle.
+        pub address: u32,
+        /// Multiplexed address and data bus at the end of the clock.
+        pub multiplexed: u32,
+        /// Data transferred in this clock.
+        pub data: u16,
+        /// T-state of this clock.
+        pub t_state: TState,
+        /// Bus status S2:S0.
+        pub status: BusStatus,
+        /// Asserted MRDC, AMWC and MWTC in bits 2, 1 and 0.
+        pub memory: u8,
+        /// Asserted IORC, AIOWC and IOWC in bits 2, 1 and 0.
+        pub io: u8,
+        /// Segment status S4:S3, or 4 without a segment status.
+        pub segment: u8,
+        /// Byte taken from the queue that the queue status reports.
+        pub queue_byte: u8,
+        /// READY input of this clock.
+        pub ready: bool,
+        /// Microcode address executed in this clock.
+        pub microcode_pointer: Option<u16>,
+        /// ALE pin.
+        pub ale: bool,
+        /// BHE pin level. The pin is active low, true is the high level.
+        pub bhe: bool,
+        /// LOCK pin.
+        pub lock: bool,
+        /// QS0 pin.
+        pub qs0: bool,
+        /// QS1 pin.
+        pub qs1: bool,
+    }
 }
 
 impl Default for CycleSnapshot {
@@ -1016,10 +1046,7 @@ impl NecVx0 {
 
     /// Returns the prefetch queue size of the model in bytes.
     pub const fn queue_capacity(&self) -> usize {
-        match self.model {
-            NecVx0Model::V20 => 4,
-            NecVx0Model::V30 => 6,
-        }
+        self.model.queue_capacity()
     }
 
     /// Returns the queue status QS1:QS0 of the last clock.

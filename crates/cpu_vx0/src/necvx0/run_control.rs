@@ -20,6 +20,11 @@ use crate::{BusStatus, Host, TState, bus_bridge::BusBridge};
 /// ended without reaching an instruction boundary.
 pub(super) const YIELD_OVERRUN_LIMIT: u64 = 1 << 24;
 
+/// Number of real clocks that a halted fast forward runs at most. A halted core with an idle bus
+/// settles within a few clocks. The bound ends the search for every state, and the clocks past
+/// it only add to the clock counter.
+const FAST_FORWARD_CLOCK_LIMIT: u64 = 1024;
+
 /// Host that connects the pins of the core to a `common::Bus` through a bus bridge.
 struct SystemBusHost<'a, B: common::Bus> {
     /// System bus of the machine.
@@ -188,10 +193,11 @@ impl NecVx0 {
     /// changes nothing but the clock counter, every further clock does the same and only adds
     /// to the counter. The core reads the clock counter only as the difference to a stored
     /// clock of an event, which an idle clock never records. A clock that leaves the halted
-    /// state with an idle bus ends the fast forward.
+    /// state with an idle bus ends the fast forward. At most `FAST_FORWARD_CLOCK_LIMIT` clocks
+    /// run, the rest only add to the counter.
     fn fast_forward_halted(&mut self, clocks: u64) {
         let mut remaining = clocks;
-        while remaining != 0 {
+        for _ in 0..clocks.min(FAST_FORWARD_CLOCK_LIMIT) {
             let before = self.clone();
             self.clock(&mut IdleHost);
             remaining -= 1;
@@ -201,10 +207,10 @@ impl NecVx0 {
             let mut settled = before;
             settled.clocks = self.clocks;
             if settled == *self {
-                self.clocks = self.clocks.wrapping_add(remaining);
-                return;
+                break;
             }
         }
+        self.clocks = self.clocks.wrapping_add(remaining);
     }
 }
 
@@ -484,6 +490,22 @@ mod tests {
             cpu.run_for(10, &mut bus);
             assert!(cpu.cycle_count() - before < 100, "{model:?}");
             assert!(!cpu.halted(), "{model:?}");
+        }
+    }
+
+    #[test]
+    fn fast_forward_ends_with_an_unsettled_delay_counter() {
+        for model in MODELS {
+            let (mut cpu, mut bus) = setup(model, &[0xF4]);
+            cpu.run_for(1_000, &mut bus);
+            assert!(cpu.halted(), "{model:?}");
+            cpu.bus_bridge.set_halted_return_cycle(0);
+            cpu.request_delay = u32::MAX;
+            bus.cycle = 10_000_000_000;
+            let before = cpu.cycle_count();
+            cpu.run_for(10, &mut bus);
+            assert!(cpu.halted(), "{model:?}");
+            assert!(cpu.cycle_count() - before >= 10_000_000_000, "{model:?}");
         }
     }
 
