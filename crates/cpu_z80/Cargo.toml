@@ -1,0 +1,16 @@
+[package]
+name = "cpu_z80"
+version = "0.1.0"
+publish = false
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+verification = ["zlib-rs"]
+
+[dependencies]
+common.workspace = true
+save_state.workspace = true
+zlib-rs = { workspace = true, optional = true }

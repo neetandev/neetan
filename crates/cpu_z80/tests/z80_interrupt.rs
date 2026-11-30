@@ -1,5 +1,5 @@
 use common::{Bus as _, CpuZ80 as _};
-use cpu::Z80;
+use cpu_z80::Z80;
 
 struct TestBus {
     ram: Box<[u8; 65_536]>,

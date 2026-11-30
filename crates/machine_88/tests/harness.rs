@@ -12,8 +12,8 @@ pub fn build_machine_with(configure: impl FnOnce(&mut Pc8801Bus)) -> Pc8801Machi
     // that the MC otherwise maps over 0x0000-0x7FFF at reset.
     bus.set_cdrom_bios_bank(false);
     configure(&mut bus);
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
-    let sub_cpu = cpu::Z80::new(bus.sub_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
+    let sub_cpu = cpu_z80::Z80::new(bus.sub_clock_hz());
     Pc8801Machine::new(main_cpu, sub_cpu, bus)
 }
 

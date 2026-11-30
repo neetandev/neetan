@@ -6,7 +6,7 @@ use machine_msx::{MainBusView, MsxBus, MsxMachine, MsxModel};
 fn instruction_cycles(model: MsxModel, program: &[u8]) -> u64 {
     let mut bus = MsxBus::new(model, 48_000);
     bus.load_synthetic_program(program).unwrap();
-    let mut cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let mut cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     let mut view = MainBusView { bus: &mut bus };
     cpu.step(&mut view);
     cpu.cycles_consumed()
@@ -89,7 +89,7 @@ fn instruction_boundary_access_order_is_stable() {
     ])
     .unwrap();
     bus.poke_byte(0x4000, 0x42);
-    let mut cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let mut cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
 
     {
         let mut view = MainBusView { bus: &mut bus };
@@ -150,7 +150,7 @@ fn instruction_boundary_access_order_is_stable() {
 fn long_run_has_no_vdp_clock_drift() {
     let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
     bus.load_synthetic_program(&[0x18, 0xFE]).unwrap();
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     let mut machine = MsxMachine::new(main_cpu, bus);
 
     machine.run_for(5_000_001);

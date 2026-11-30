@@ -23,7 +23,7 @@ fn signature_machine<T: TraceSink>(tracer: T) -> MsxMachine<T> {
         0xC3, 0x00, 0x00, // JP 0
     ])
     .unwrap();
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     MsxMachine::new(main_cpu, bus)
 }
 

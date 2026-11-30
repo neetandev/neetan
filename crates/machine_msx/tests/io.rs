@@ -400,7 +400,7 @@ fn synthetic_program_scans_keyboard_controllers_and_starts_a_tone() {
             ..MsxJoystickState::default()
         }),
     );
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     let mut machine = MsxMachine::new(main_cpu, bus);
     machine.run_for(2_000);
     assert_eq!(machine.bus.peek_byte(0xC000), 0xBF);

@@ -134,7 +134,7 @@ fn synthetic_program_receives_im1_vblank_interrupts() {
     let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
     bus.load_synthetic_program(&program).unwrap();
     write_register(&mut bus, 1, 0x20);
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     let mut machine = MsxMachine::new(main_cpu, bus);
     machine.run_for(FRAME_CYCLES * 2);
     assert!(machine.bus.peek_byte(0xC000) >= 1);
