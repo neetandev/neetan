@@ -23,6 +23,17 @@ pub use state::Z80State;
 /// Default Z80 clock frequency used by verification tests.
 pub const DEFAULT_CLOCK_HZ: u32 = 4_000_000;
 
+/// Process technology of the emulated Z80. It selects the behaviour that differs between
+/// NMOS and CMOS parts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Z80Model {
+    /// NMOS Z80. A maskable interrupt accepted right after LD A,I or LD A,R clears P/V.
+    #[default]
+    Nmos,
+    /// CMOS Z80.
+    Cmos,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IndexMode {
     HL,
@@ -36,6 +47,10 @@ pub struct Z80 {
     pub state: Z80State,
 
     clock_hz: u32,
+    model: Z80Model,
+    /// Set while the instruction of an IM0 interrupt response executes: opcode bytes come
+    /// from acknowledge cycles and PC stays at the interrupted address.
+    interrupt_mode_0_response: bool,
     cycles_remaining: i64,
     /// Bus cycle at the start of the running `run_for` or `step` call.
     run_start_cycle: u64,
@@ -64,17 +79,29 @@ impl Default for Z80 {
 }
 
 impl Z80 {
-    /// Creates a new Z80 CPU in its reset state.
+    /// Creates a new NMOS Z80 CPU in its reset state.
     pub fn new(clock_hz: u32) -> Self {
+        Self::with_model(clock_hz, Z80Model::Nmos)
+    }
+
+    /// Creates a new Z80 CPU of the given model in its reset state.
+    pub fn with_model(clock_hz: u32, model: Z80Model) -> Self {
         let mut cpu = Self {
             state: Z80State::default(),
             clock_hz,
+            model,
+            interrupt_mode_0_response: false,
             cycles_remaining: 0,
             run_start_cycle: 0,
             run_budget: 0,
         };
         cpu.reset();
         cpu
+    }
+
+    /// Returns the model of the CPU.
+    pub const fn model(&self) -> Z80Model {
+        self.model
     }
 
     #[inline(always)]
@@ -90,7 +117,7 @@ impl Z80 {
 
     /// Advances to the T-state that samples the bus and publishes its cycle.
     #[inline(always)]
-    fn begin_access(&mut self, bus: &mut impl common::Bus, sample_offset: i32) {
+    pub(crate) fn begin_access(&mut self, bus: &mut impl common::Bus, sample_offset: i32) {
         self.clk(sample_offset);
         bus.set_current_cycle(self.current_cycle());
     }
@@ -103,7 +130,7 @@ impl Z80 {
 
     /// Charges the wait states of the access and finishes its machine cycle.
     #[inline(always)]
-    fn finish_access(&mut self, bus: &mut impl common::Bus, remaining_cycles: i32) {
+    pub(crate) fn finish_access(&mut self, bus: &mut impl common::Bus, remaining_cycles: i32) {
         self.charge_wait(bus);
         self.clk(remaining_cycles);
     }
@@ -126,7 +153,9 @@ impl Z80 {
     #[inline(always)]
     pub(crate) fn fetch_u8(&mut self, bus: &mut impl common::Bus) -> u8 {
         let value = self.read_byte(bus, self.pc);
-        self.pc = self.pc.wrapping_add(1);
+        if !self.interrupt_mode_0_response {
+            self.pc = self.pc.wrapping_add(1);
+        }
         value
     }
 
@@ -139,12 +168,33 @@ impl Z80 {
 
     #[inline(always)]
     pub(crate) fn fetch_m1(&mut self, bus: &mut impl common::Bus) -> u8 {
+        if self.interrupt_mode_0_response {
+            return self.acknowledge_interrupt(bus);
+        }
         self.begin_access(bus, 1);
         let value = bus.fetch_opcode_byte(u32::from(self.pc));
         self.pc = self.pc.wrapping_add(1);
         self.increment_r();
         self.finish_access(bus, 3);
         value
+    }
+
+    /// Runs an interrupt acknowledge cycle: an M1 cycle with two automatic wait clocks whose
+    /// data is the byte `acknowledge_irq` returns.
+    pub(crate) fn acknowledge_interrupt(&mut self, bus: &mut impl common::Bus) -> u8 {
+        self.begin_access(bus, 3);
+        let value = bus.acknowledge_irq();
+        self.increment_r();
+        self.finish_access(bus, 3);
+        value
+    }
+
+    /// Runs the M1 cycle of a halted CPU: an opcode fetch at PC whose data is ignored.
+    fn fetch_halted_opcode(&mut self, bus: &mut impl common::Bus) {
+        self.begin_access(bus, 1);
+        bus.fetch_opcode_byte(u32::from(self.pc));
+        self.increment_r();
+        self.finish_access(bus, 3);
     }
 
     #[inline(always)]
@@ -197,16 +247,22 @@ impl Z80 {
         }
         self.ei = 0;
         if self.halted {
-            self.increment_r();
-            self.clk(4);
+            self.fetch_halted_opcode(bus);
             return;
         }
         self.p = 0;
         self.set_q_latch(false);
 
+        let opcode = self.fetch_m1(bus);
+        self.execute_opcode(opcode, bus);
+        self.finish_q();
+    }
+
+    /// Executes the instruction that starts with the fetched `first_opcode`.
+    pub(crate) fn execute_opcode(&mut self, first_opcode: u8, bus: &mut impl common::Bus) {
         let mut mode = IndexMode::HL;
         let mut xy_prefix = false;
-        let mut opcode = self.fetch_m1(bus);
+        let mut opcode = first_opcode;
         loop {
             match opcode {
                 0xDD => {
@@ -244,8 +300,6 @@ impl Z80 {
             }
             _ => self.execute_base(opcode, mode, xy_prefix, bus),
         }
-
-        self.finish_q();
     }
 
     /// Loads complete CPU state without resetting execution latches.

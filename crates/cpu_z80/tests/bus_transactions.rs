@@ -1,9 +1,14 @@
 //! Bus cycle of every access and wait states charged at the access.
 
-use std::collections::HashMap;
+#[path = "common/recording_bus.rs"]
+mod recording_bus;
 
-use common::{Bus, CpuZ80};
+use common::CpuZ80;
 use cpu_z80::Z80;
+use recording_bus::{
+    AccessKind::{self, IoWrite, MemoryRead, MemoryWrite, OpcodeFetch},
+    RecordingBus,
+};
 
 /// Bus cycle at which the timed instructions start.
 const INSTRUCTION_START_CYCLE: u64 = 1000;
@@ -16,125 +21,13 @@ const INCREMENT_INDEXED: [u8; 3] = [0xDD, 0x34, 0x05];
 /// OUT (0x10),A followed by NOP.
 const OUTPUT_THEN_NOP: [u8; 3] = [0xD3, 0x10, 0x00];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum AccessKind {
-    OpcodeFetch,
-    MemoryRead,
-    MemoryWrite,
-    IoRead,
-    IoWrite,
-}
+type Transaction = (u64, AccessKind, u16, u8);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RecordedAccess {
-    cycle: u64,
-    kind: AccessKind,
-    address: u16,
-}
-
-/// A 64 KiB bus that charges scripted wait states at single accesses.
-struct WaitBus {
-    memory: Vec<u8>,
-    current_cycle: u64,
-    pending_wait_cycles: i64,
-    access_wait_cycles: HashMap<(AccessKind, u16), i64>,
-    accesses: Vec<RecordedAccess>,
-}
-
-impl WaitBus {
-    fn new(program: &[u8]) -> Self {
-        let mut memory = vec![0; 0x1_0000];
-        let start = usize::from(PROGRAM_BASE);
-        memory[start..start + program.len()].copy_from_slice(program);
-        Self {
-            memory,
-            current_cycle: INSTRUCTION_START_CYCLE,
-            pending_wait_cycles: 0,
-            access_wait_cycles: HashMap::new(),
-            accesses: Vec::new(),
-        }
-    }
-
-    fn with_wait(mut self, kind: AccessKind, address: u16, wait_cycles: i64) -> Self {
-        self.access_wait_cycles.insert((kind, address), wait_cycles);
-        self
-    }
-
-    fn record(&mut self, kind: AccessKind, address: u16) {
-        self.accesses.push(RecordedAccess {
-            cycle: self.current_cycle,
-            kind,
-            address,
-        });
-        self.pending_wait_cycles += self
-            .access_wait_cycles
-            .get(&(kind, address))
-            .copied()
-            .unwrap_or(0);
-    }
-
-    /// Bus cycle offset of every access from the instruction start.
-    fn access_offsets(&self) -> Vec<(u64, AccessKind)> {
-        self.accesses
-            .iter()
-            .map(|access| (access.cycle - INSTRUCTION_START_CYCLE, access.kind))
-            .collect()
-    }
-}
-
-impl Bus for WaitBus {
-    fn read_byte(&mut self, address: u32) -> u8 {
-        let address = address as u16;
-        self.record(AccessKind::MemoryRead, address);
-        self.memory[usize::from(address)]
-    }
-
-    fn fetch_opcode_byte(&mut self, address: u32) -> u8 {
-        let address = address as u16;
-        self.record(AccessKind::OpcodeFetch, address);
-        self.memory[usize::from(address)]
-    }
-
-    fn write_byte(&mut self, address: u32, value: u8) {
-        let address = address as u16;
-        self.record(AccessKind::MemoryWrite, address);
-        self.memory[usize::from(address)] = value;
-    }
-
-    fn io_read_byte(&mut self, port: u16) -> u8 {
-        self.record(AccessKind::IoRead, port);
-        0xFF
-    }
-
-    fn io_write_byte(&mut self, port: u16, _value: u8) {
-        self.record(AccessKind::IoWrite, port);
-    }
-
-    fn has_irq(&self) -> bool {
-        false
-    }
-
-    fn acknowledge_irq(&mut self) -> u8 {
-        0xFF
-    }
-
-    fn has_nmi(&self) -> bool {
-        false
-    }
-
-    fn acknowledge_nmi(&mut self) {}
-
-    fn current_cycle(&self) -> u64 {
-        self.current_cycle
-    }
-
-    fn set_current_cycle(&mut self, cycle: u64) {
-        self.current_cycle = cycle;
-    }
-
-    fn drain_wait_cycles(&mut self) -> i64 {
-        core::mem::take(&mut self.pending_wait_cycles)
-    }
+/// A bus at [`INSTRUCTION_START_CYCLE`] with `program` at [`PROGRAM_BASE`].
+fn program_bus(program: &[u8]) -> RecordingBus {
+    let mut bus = RecordingBus::new(INSTRUCTION_START_CYCLE);
+    bus.load(PROGRAM_BASE, program);
+    bus
 }
 
 fn indexed_cpu() -> Z80 {
@@ -144,98 +37,92 @@ fn indexed_cpu() -> Z80 {
     cpu
 }
 
-/// Steps INC (IX+5) and returns the access offsets and the cycles of the instruction.
-fn step_increment_indexed(bus: &mut WaitBus) -> (Vec<(u64, AccessKind)>, u64) {
+/// The accesses of INC (IX+5) on a zeroed operand at the given offsets.
+fn increment_indexed_transactions(offsets: [u64; 5]) -> [Transaction; 5] {
+    [
+        (offsets[0], OpcodeFetch, PROGRAM_BASE, 0xDD),
+        (offsets[1], OpcodeFetch, PROGRAM_BASE + 1, 0x34),
+        (offsets[2], MemoryRead, PROGRAM_BASE + 2, 0x05),
+        (offsets[3], MemoryRead, INDEX_BASE + 5, 0x00),
+        (offsets[4], MemoryWrite, INDEX_BASE + 5, 0x01),
+    ]
+}
+
+/// The accesses of OUT (0x10),A and the following NOP at the given offsets.
+fn output_then_nop_transactions(offsets: [u64; 4]) -> [Transaction; 4] {
+    [
+        (offsets[0], OpcodeFetch, PROGRAM_BASE, 0xD3),
+        (offsets[1], MemoryRead, PROGRAM_BASE + 1, 0x10),
+        (offsets[2], IoWrite, 0x0010, 0x00),
+        (offsets[3], OpcodeFetch, PROGRAM_BASE + 2, 0x00),
+    ]
+}
+
+/// Steps INC (IX+5) and returns its transactions and cycles.
+fn step_increment_indexed(bus: &mut RecordingBus) -> (Vec<Transaction>, u64) {
     let mut cpu = indexed_cpu();
     cpu.step(bus);
     assert_eq!(
         bus.current_cycle,
         INSTRUCTION_START_CYCLE + cpu.cycles_consumed()
     );
-    (bus.access_offsets(), cpu.cycles_consumed())
+    (
+        bus.transactions(INSTRUCTION_START_CYCLE),
+        cpu.cycles_consumed(),
+    )
 }
 
 #[test]
 fn accesses_see_the_cycle_of_their_sample_point() {
-    let mut bus = WaitBus::new(&INCREMENT_INDEXED);
-    let (offsets, cycles) = step_increment_indexed(&mut bus);
+    let mut bus = program_bus(&INCREMENT_INDEXED);
+    let (transactions, cycles) = step_increment_indexed(&mut bus);
     assert_eq!(
-        offsets,
-        [
-            (1, AccessKind::OpcodeFetch),
-            (5, AccessKind::OpcodeFetch),
-            (9, AccessKind::MemoryRead),
-            (17, AccessKind::MemoryRead),
-            (21, AccessKind::MemoryWrite),
-        ]
+        transactions,
+        increment_indexed_transactions([1, 5, 9, 17, 21])
     );
     assert_eq!(cycles, 23);
 }
 
 #[test]
 fn opcode_fetch_wait_delays_later_accesses() {
-    let mut bus =
-        WaitBus::new(&INCREMENT_INDEXED).with_wait(AccessKind::OpcodeFetch, PROGRAM_BASE + 1, 2);
-    let (offsets, cycles) = step_increment_indexed(&mut bus);
+    let mut bus = program_bus(&INCREMENT_INDEXED).with_wait(OpcodeFetch, PROGRAM_BASE + 1, 2);
+    let (transactions, cycles) = step_increment_indexed(&mut bus);
     assert_eq!(
-        offsets,
-        [
-            (1, AccessKind::OpcodeFetch),
-            (5, AccessKind::OpcodeFetch),
-            (11, AccessKind::MemoryRead),
-            (19, AccessKind::MemoryRead),
-            (23, AccessKind::MemoryWrite),
-        ]
+        transactions,
+        increment_indexed_transactions([1, 5, 11, 19, 23])
     );
     assert_eq!(cycles, 25);
 }
 
 #[test]
 fn memory_read_wait_delays_later_accesses() {
-    let mut bus =
-        WaitBus::new(&INCREMENT_INDEXED).with_wait(AccessKind::MemoryRead, INDEX_BASE + 5, 3);
-    let (offsets, cycles) = step_increment_indexed(&mut bus);
+    let mut bus = program_bus(&INCREMENT_INDEXED).with_wait(MemoryRead, INDEX_BASE + 5, 3);
+    let (transactions, cycles) = step_increment_indexed(&mut bus);
     assert_eq!(
-        offsets,
-        [
-            (1, AccessKind::OpcodeFetch),
-            (5, AccessKind::OpcodeFetch),
-            (9, AccessKind::MemoryRead),
-            (17, AccessKind::MemoryRead),
-            (24, AccessKind::MemoryWrite),
-        ]
+        transactions,
+        increment_indexed_transactions([1, 5, 9, 17, 24])
     );
     assert_eq!(cycles, 26);
 }
 
 #[test]
 fn io_wait_delays_the_next_instruction_in_run_for() {
-    let mut plain_bus = WaitBus::new(&OUTPUT_THEN_NOP);
+    let mut plain_bus = program_bus(&OUTPUT_THEN_NOP);
     let mut plain_cpu = Z80::default();
     plain_cpu.state.pc = PROGRAM_BASE;
     assert_eq!(plain_cpu.run_for(15, &mut plain_bus), 15);
     assert_eq!(
-        plain_bus.access_offsets(),
-        [
-            (1, AccessKind::OpcodeFetch),
-            (5, AccessKind::MemoryRead),
-            (9, AccessKind::IoWrite),
-            (12, AccessKind::OpcodeFetch),
-        ]
+        plain_bus.transactions(INSTRUCTION_START_CYCLE),
+        output_then_nop_transactions([1, 5, 9, 12])
     );
 
-    let mut waiting_bus = WaitBus::new(&OUTPUT_THEN_NOP).with_wait(AccessKind::IoWrite, 0x0010, 1);
+    let mut waiting_bus = program_bus(&OUTPUT_THEN_NOP).with_wait(IoWrite, 0x0010, 1);
     let mut waiting_cpu = Z80::default();
     waiting_cpu.state.pc = PROGRAM_BASE;
     assert_eq!(waiting_cpu.run_for(15, &mut waiting_bus), 16);
     assert_eq!(
-        waiting_bus.access_offsets(),
-        [
-            (1, AccessKind::OpcodeFetch),
-            (5, AccessKind::MemoryRead),
-            (9, AccessKind::IoWrite),
-            (13, AccessKind::OpcodeFetch),
-        ]
+        waiting_bus.transactions(INSTRUCTION_START_CYCLE),
+        output_then_nop_transactions([1, 5, 9, 13])
     );
     assert_eq!(waiting_bus.current_cycle, INSTRUCTION_START_CYCLE + 16);
 }
@@ -243,55 +130,49 @@ fn io_wait_delays_the_next_instruction_in_run_for() {
 #[test]
 fn step_and_run_for_agree_on_access_cycles_with_waits() {
     let waiting_bus = || {
-        WaitBus::new(&INCREMENT_INDEXED)
-            .with_wait(AccessKind::OpcodeFetch, PROGRAM_BASE, 1)
-            .with_wait(AccessKind::MemoryWrite, INDEX_BASE + 5, 2)
+        program_bus(&INCREMENT_INDEXED)
+            .with_wait(OpcodeFetch, PROGRAM_BASE, 1)
+            .with_wait(MemoryWrite, INDEX_BASE + 5, 2)
     };
 
     let mut step_bus = waiting_bus();
-    let (step_offsets, step_cycles) = step_increment_indexed(&mut step_bus);
+    let (step_transactions, step_cycles) = step_increment_indexed(&mut step_bus);
 
     let mut run_for_bus = waiting_bus();
     let mut cpu = indexed_cpu();
     let run_for_cycles = cpu.run_for(1, &mut run_for_bus);
 
     assert_eq!(
-        step_offsets,
-        [
-            (1, AccessKind::OpcodeFetch),
-            (6, AccessKind::OpcodeFetch),
-            (10, AccessKind::MemoryRead),
-            (18, AccessKind::MemoryRead),
-            (22, AccessKind::MemoryWrite),
-        ]
+        step_transactions,
+        increment_indexed_transactions([1, 6, 10, 18, 22])
     );
     assert_eq!(step_cycles, 26);
     assert_eq!(run_for_cycles, step_cycles);
-    assert_eq!(run_for_bus.access_offsets(), step_offsets);
+    assert_eq!(
+        run_for_bus.transactions(INSTRUCTION_START_CYCLE),
+        step_transactions
+    );
     assert_eq!(run_for_bus.current_cycle, step_bus.current_cycle);
 }
 
 #[test]
 fn wait_pending_before_the_call_delays_the_first_fetch() {
     const PENDING_WAIT: i64 = 3;
-    let expected_offsets = [
-        (4, AccessKind::OpcodeFetch),
-        (8, AccessKind::OpcodeFetch),
-        (12, AccessKind::MemoryRead),
-        (20, AccessKind::MemoryRead),
-        (24, AccessKind::MemoryWrite),
-    ];
+    let expected_transactions = increment_indexed_transactions([4, 8, 12, 20, 24]);
 
-    let mut step_bus = WaitBus::new(&INCREMENT_INDEXED);
+    let mut step_bus = program_bus(&INCREMENT_INDEXED);
     step_bus.pending_wait_cycles = PENDING_WAIT;
-    let (step_offsets, step_cycles) = step_increment_indexed(&mut step_bus);
-    assert_eq!(step_offsets, expected_offsets);
+    let (step_transactions, step_cycles) = step_increment_indexed(&mut step_bus);
+    assert_eq!(step_transactions, expected_transactions);
     assert_eq!(step_cycles, 26);
 
-    let mut run_for_bus = WaitBus::new(&INCREMENT_INDEXED);
+    let mut run_for_bus = program_bus(&INCREMENT_INDEXED);
     run_for_bus.pending_wait_cycles = PENDING_WAIT;
     let mut cpu = indexed_cpu();
     assert_eq!(cpu.run_for(1, &mut run_for_bus), 26);
-    assert_eq!(run_for_bus.access_offsets(), expected_offsets);
+    assert_eq!(
+        run_for_bus.transactions(INSTRUCTION_START_CYCLE),
+        expected_transactions
+    );
     assert_eq!(run_for_bus.current_cycle, INSTRUCTION_START_CYCLE + 26);
 }
