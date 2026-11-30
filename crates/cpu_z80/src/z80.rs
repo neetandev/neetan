@@ -37,6 +37,10 @@ pub struct Z80 {
 
     clock_hz: u32,
     cycles_remaining: i64,
+    /// Bus cycle at the start of the running `run_for` or `step` call.
+    run_start_cycle: u64,
+    /// Cycle budget of the running `run_for` or `step` call.
+    run_budget: i64,
 }
 
 impl Deref for Z80 {
@@ -66,6 +70,8 @@ impl Z80 {
             state: Z80State::default(),
             clock_hz,
             cycles_remaining: 0,
+            run_start_cycle: 0,
+            run_budget: 0,
         };
         cpu.reset();
         cpu
@@ -76,24 +82,51 @@ impl Z80 {
         self.cycles_remaining -= i64::from(cycles);
     }
 
+    /// Bus cycle of the current T-state.
+    #[inline(always)]
+    fn current_cycle(&self) -> u64 {
+        self.run_start_cycle + (self.run_budget - self.cycles_remaining) as u64
+    }
+
+    /// Advances to the T-state that samples the bus and publishes its cycle.
+    #[inline(always)]
+    fn begin_access(&mut self, bus: &mut impl common::Bus, sample_offset: i32) {
+        self.clk(sample_offset);
+        bus.set_current_cycle(self.current_cycle());
+    }
+
+    /// Charges the wait states the bus reports. A negative wait counts as zero.
+    #[inline(always)]
+    fn charge_wait(&mut self, bus: &mut impl common::Bus) {
+        self.cycles_remaining -= bus.drain_wait_cycles().max(0);
+    }
+
+    /// Charges the wait states of the access and finishes its machine cycle.
+    #[inline(always)]
+    fn finish_access(&mut self, bus: &mut impl common::Bus, remaining_cycles: i32) {
+        self.charge_wait(bus);
+        self.clk(remaining_cycles);
+    }
+
     #[inline(always)]
     pub(crate) fn read_byte(&mut self, bus: &mut impl common::Bus, address: u16) -> u8 {
+        self.begin_access(bus, 1);
         let value = bus.read_byte(u32::from(address));
-        self.clk(3);
+        self.finish_access(bus, 2);
         value
     }
 
     #[inline(always)]
     pub(crate) fn write_byte(&mut self, bus: &mut impl common::Bus, address: u16, value: u8) {
+        self.begin_access(bus, 1);
         bus.write_byte(u32::from(address), value);
-        self.clk(3);
+        self.finish_access(bus, 2);
     }
 
     #[inline(always)]
     pub(crate) fn fetch_u8(&mut self, bus: &mut impl common::Bus) -> u8 {
-        let value = bus.read_byte(u32::from(self.pc));
+        let value = self.read_byte(bus, self.pc);
         self.pc = self.pc.wrapping_add(1);
-        self.clk(3);
         value
     }
 
@@ -106,24 +139,27 @@ impl Z80 {
 
     #[inline(always)]
     pub(crate) fn fetch_m1(&mut self, bus: &mut impl common::Bus) -> u8 {
+        self.begin_access(bus, 1);
         let value = bus.fetch_opcode_byte(u32::from(self.pc));
         self.pc = self.pc.wrapping_add(1);
         self.increment_r();
-        self.clk(4);
+        self.finish_access(bus, 3);
         value
     }
 
     #[inline(always)]
     pub(crate) fn read_port(&mut self, bus: &mut impl common::Bus, port: u16) -> u8 {
+        self.begin_access(bus, 2);
         let value = bus.io_read_byte(port);
-        self.clk(4);
+        self.finish_access(bus, 2);
         value
     }
 
     #[inline(always)]
     pub(crate) fn write_port(&mut self, bus: &mut impl common::Bus, port: u16, value: u8) {
+        self.begin_access(bus, 2);
         bus.io_write_byte(port, value);
-        self.clk(4);
+        self.finish_access(bus, 2);
     }
 
     pub(crate) fn push(&mut self, bus: &mut impl common::Bus, value: u16) {
@@ -155,6 +191,7 @@ impl Z80 {
     }
 
     pub(crate) fn execute_one(&mut self, bus: &mut impl common::Bus) {
+        self.charge_wait(bus);
         if self.pending_irq != 0 {
             self.check_interrupts(bus);
         }
@@ -232,14 +269,15 @@ impl Z80 {
     /// Executes one instruction or halted M1 cycle, servicing pending interrupts first.
     /// This entry point should only be used in tests.
     pub fn step(&mut self, bus: &mut impl common::Bus) {
-        let start_cycle = bus.current_cycle();
+        self.run_start_cycle = bus.current_cycle();
+        self.run_budget = i64::MAX;
         self.cycles_remaining = i64::MAX;
         self.execute_one(bus);
-        self.cycles_remaining -= bus.drain_wait_cycles();
-        bus.set_current_cycle(start_cycle + self.cycles_consumed());
+        self.charge_wait(bus);
+        bus.set_current_cycle(self.current_cycle());
         bus.on_instruction_end();
-        self.cycles_remaining -= bus.drain_wait_cycles();
-        bus.set_current_cycle(start_cycle + self.cycles_consumed());
+        self.charge_wait(bus);
+        bus.set_current_cycle(self.current_cycle());
     }
 
     /// Returns the number of T-states consumed by the last `step()` call.
@@ -250,8 +288,9 @@ impl Z80 {
 
 impl CpuZ80 for Z80 {
     fn run_for(&mut self, cycles_to_run: u64, bus: &mut impl common::Bus) -> u64 {
-        let start_cycle = bus.current_cycle();
-        self.cycles_remaining = cycles_to_run as i64;
+        self.run_start_cycle = bus.current_cycle();
+        self.run_budget = cycles_to_run as i64;
+        self.cycles_remaining = self.run_budget;
 
         while self.cycles_remaining > 0 {
             if self.halted {
@@ -266,16 +305,12 @@ impl CpuZ80 for Z80 {
             }
 
             self.execute_one(bus);
-            self.cycles_remaining -= bus.drain_wait_cycles();
-
-            let consumed = cycles_to_run as i64 - self.cycles_remaining;
-            bus.set_current_cycle(start_cycle + consumed as u64);
+            self.charge_wait(bus);
+            bus.set_current_cycle(self.current_cycle());
 
             bus.on_instruction_end();
-            self.cycles_remaining -= bus.drain_wait_cycles();
-
-            let consumed = cycles_to_run as i64 - self.cycles_remaining;
-            bus.set_current_cycle(start_cycle + consumed as u64);
+            self.charge_wait(bus);
+            bus.set_current_cycle(self.current_cycle());
 
             if bus.has_nmi() {
                 self.pending_irq |= crate::PENDING_NMI;
@@ -291,9 +326,8 @@ impl CpuZ80 for Z80 {
             }
         }
 
-        let actual = (cycles_to_run as i64 - self.cycles_remaining) as u64;
-        bus.set_current_cycle(start_cycle + actual);
-        actual
+        bus.set_current_cycle(self.current_cycle());
+        (self.run_budget - self.cycles_remaining) as u64
     }
 
     fn reset(&mut self) {

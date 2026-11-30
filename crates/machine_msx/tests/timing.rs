@@ -81,7 +81,7 @@ impl TraceSink for AccessTrace {
 }
 
 #[test]
-fn instruction_boundary_access_order_is_stable() {
+fn each_access_carries_the_cycle_of_its_bus_sample() {
     let mut bus = MsxBus::new_with_trace_sink(MsxModel::Msx, 48_000, AccessTrace::default());
     bus.load_synthetic_program(&[
         0x3A, 0x00, 0x40, // LD A,(0x4000)
@@ -101,43 +101,43 @@ fn instruction_boundary_access_order_is_stable() {
         bus.tracer().accesses,
         [
             ObservedAccess {
-                tick: 0,
+                tick: 1,
                 space: TraceAddressSpace::MAIN_MEMORY,
                 kind: TraceAccessKind::Fetch,
                 address: 0,
             },
             ObservedAccess {
-                tick: 0,
+                tick: 6,
                 space: TraceAddressSpace::MAIN_MEMORY,
                 kind: TraceAccessKind::Read,
                 address: 1,
             },
             ObservedAccess {
-                tick: 0,
+                tick: 9,
                 space: TraceAddressSpace::MAIN_MEMORY,
                 kind: TraceAccessKind::Read,
                 address: 2,
             },
             ObservedAccess {
-                tick: 0,
+                tick: 12,
                 space: TraceAddressSpace::MAIN_MEMORY,
                 kind: TraceAccessKind::Read,
                 address: 0x4000,
             },
             ObservedAccess {
-                tick: 14,
+                tick: 15,
                 space: TraceAddressSpace::MAIN_MEMORY,
                 kind: TraceAccessKind::Fetch,
                 address: 3,
             },
             ObservedAccess {
-                tick: 14,
+                tick: 20,
                 space: TraceAddressSpace::MAIN_MEMORY,
                 kind: TraceAccessKind::Read,
                 address: 4,
             },
             ObservedAccess {
-                tick: 14,
+                tick: 24,
                 space: TraceAddressSpace::MAIN_IO,
                 kind: TraceAccessKind::Write,
                 address: 0x4298,
