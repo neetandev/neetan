@@ -40,7 +40,7 @@ pub fn machine() -> Pc88VaMachine {
 /// Builds a reset PC-88VA2 machine from an explicit ROM set.
 pub fn machine_from_roms(roms: LoadedRoms) -> Pc88VaMachine {
     let bus = Pc88VaBus::new(Pc88VaModel::PC88VA2, roms, 48_000);
-    let sub_cpu = cpu::Z80::new(bus.clock_config().sub_clock_hz);
+    let sub_cpu = cpu_z80::Z80::new(bus.clock_config().sub_clock_hz);
     Pc88VaMachine::new(Pc88VaMachine::reset_cpu(), sub_cpu, bus)
 }
 

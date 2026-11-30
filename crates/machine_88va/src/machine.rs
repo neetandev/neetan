@@ -14,7 +14,7 @@ save_state::runtime_state! {
 #[derive(Clone)]
 struct Pc88VaRuntimeState {
     main_cpu: cpu_vx0::NecVx0State,
-    sub_cpu: cpu::Z80State,
+    sub_cpu: cpu_z80::Z80State,
     bus: crate::bus::Pc88VaBusState,
 }}
 
@@ -26,14 +26,14 @@ pub struct Pc88VaMachine<T: TraceSink = NoTrace> {
     /// The V30 main CPU.
     pub cpu: cpu_vx0::NecVx0,
     /// The Z80 floppy sub-CPU (PC80S31K).
-    pub sub_cpu: cpu::Z80,
+    pub sub_cpu: cpu_z80::Z80,
     /// The VA system bus, owning memory and devices.
     pub bus: Pc88VaBus<T>,
 }
 
 /// Builds an untraced PC-88VA machine around a configured bus.
 pub fn build_untraced_machine(bus: Pc88VaBus<NoTrace>) -> Box<dyn common::Machine> {
-    let sub_cpu = cpu::Z80::new(bus.clock_config().sub_clock_hz);
+    let sub_cpu = cpu_z80::Z80::new(bus.clock_config().sub_clock_hz);
     Box::new(Pc88VaMachine::new(reset_cpu(), sub_cpu, bus))
 }
 
@@ -41,7 +41,7 @@ pub fn build_untraced_machine(bus: Pc88VaBus<NoTrace>) -> Box<dyn common::Machin
 pub fn build_automated_machine(
     bus: Pc88VaBus<common::tracing::ApplicationTraceSink>,
 ) -> Box<dyn common::AutomatedMachine> {
-    let sub_cpu = cpu::Z80::new(bus.clock_config().sub_clock_hz);
+    let sub_cpu = cpu_z80::Z80::new(bus.clock_config().sub_clock_hz);
     Box::new(Pc88VaMachine::new(reset_cpu(), sub_cpu, bus))
 }
 
@@ -251,7 +251,7 @@ impl common::MachineInspector for Pc88VaMachine<common::tracing::ApplicationTrac
 
 impl<T: TraceSink> Pc88VaMachine<T> {
     /// Builds a machine around configured CPUs and bus.
-    pub fn new(cpu: cpu_vx0::NecVx0, sub_cpu: cpu::Z80, bus: Pc88VaBus<T>) -> Self {
+    pub fn new(cpu: cpu_vx0::NecVx0, sub_cpu: cpu_z80::Z80, bus: Pc88VaBus<T>) -> Self {
         Self { cpu, sub_cpu, bus }
     }
 
@@ -749,7 +749,7 @@ mod tests {
             subsys: vec![0; 0x2000],
         };
         let bus = Pc88VaBus::new_with_trace_sink(model, roms, 48_000, YieldOnScheduled::default());
-        let sub_cpu = cpu::Z80::new(bus.clock_config().sub_clock_hz);
+        let sub_cpu = cpu_z80::Z80::new(bus.clock_config().sub_clock_hz);
         let mut machine = Pc88VaMachine::new(reset_cpu(), sub_cpu, bus);
 
         machine.run_for(100_000);
@@ -770,7 +770,7 @@ mod tests {
             subsys: vec![0; 0x2000],
         };
         let bus = Pc88VaBus::new_with_trace_sink(model, roms, 48_000, YieldOnMainFetch::default());
-        let sub_cpu = cpu::Z80::new(bus.clock_config().sub_clock_hz);
+        let sub_cpu = cpu_z80::Z80::new(bus.clock_config().sub_clock_hz);
         let mut machine = Pc88VaMachine::new(reset_cpu(), sub_cpu, bus);
         machine.bus.tracer_mut().arm();
 

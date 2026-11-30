@@ -1,6 +1,6 @@
-use common::{Bus, Cpu as _, Cpu6809, CpuZ80};
+use common::{Bus, Cpu as _, Cpu6809};
 use cpu::{
-    ADDRESS_WIDTH_24, CPU_MODEL_386_DX, CPU_MODEL_386_SX, CPU_MODEL_486_DX, I286, I386, M6809, Z80,
+    ADDRESS_WIDTH_24, CPU_MODEL_386_DX, CPU_MODEL_386_SX, CPU_MODEL_486_DX, I286, I386, M6809,
 };
 use save_state::{RuntimeState, decode_runtime_state, encode_runtime_state};
 
@@ -114,29 +114,6 @@ fn codec_round_trip<State: RuntimeState>(state: &State) -> State {
     decode_runtime_state(&encoded, 4096).unwrap()
 }
 
-fn replay_z80(source: &Z80, source_bus: &TraceBus, operation: impl Fn(&mut Z80, &mut TraceBus)) {
-    let state = codec_round_trip(&source.capture_state());
-    let mut restored = Z80::new(source.clock_hz());
-    restored.restore_state(state).unwrap();
-
-    let mut uninterrupted = Z80::new(source.clock_hz());
-    uninterrupted.load_state(&source.capture_state());
-    let mut uninterrupted_bus = source_bus.clone();
-    let mut restored_bus = source_bus.clone();
-    uninterrupted_bus.clear_events();
-    restored_bus.clear_events();
-
-    operation(&mut uninterrupted, &mut uninterrupted_bus);
-    operation(&mut restored, &mut restored_bus);
-
-    assert_eq!(restored.capture_state(), uninterrupted.capture_state());
-    assert_eq!(restored_bus.events, uninterrupted_bus.events);
-    assert_eq!(restored_bus.memory, uninterrupted_bus.memory);
-    assert_eq!(restored_bus.current_cycle, uninterrupted_bus.current_cycle);
-    assert_eq!(restored_bus.irq, uninterrupted_bus.irq);
-    assert_eq!(restored_bus.nmi, uninterrupted_bus.nmi);
-}
-
 fn replay_m6809(
     source: &M6809,
     source_bus: &TraceBus,
@@ -215,71 +192,6 @@ fn replay_i386<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8>(
 }
 
 #[test]
-fn z80_replays_halt_with_pending_nmi() {
-    let mut cpu = Z80::default();
-    let mut bus = TraceBus::new();
-    cpu.state.pc = 0x1000;
-    cpu.state.sp = 0x9000;
-    bus.set_bytes(0x1000, &[0x76]);
-    bus.set_bytes(0x0066, &[0x00]);
-
-    assert_eq!(cpu.run_for(4, &mut bus), 4);
-    assert!(cpu.state.halted);
-    bus.nmi = true;
-
-    replay_z80(&cpu, &bus, |replayed, replayed_bus| {
-        replayed.run_for(1, replayed_bus);
-        assert!(replayed_bus.events.contains(&BusEvent::Nmi));
-    });
-}
-
-#[test]
-fn z80_replays_ei_interrupt_deferral() {
-    let mut cpu = Z80::default();
-    let mut bus = TraceBus::new();
-    cpu.state.pc = 0x1000;
-    cpu.state.sp = 0x9000;
-    cpu.state.im = 1;
-    bus.set_bytes(0x1000, &[0xFB, 0x00, 0x00]);
-    bus.set_bytes(0x0038, &[0x00]);
-    bus.irq = true;
-
-    cpu.run_for(1, &mut bus);
-    assert_eq!(cpu.state.ei, 1);
-    assert_eq!(cpu.state.pending_irq, 1);
-
-    replay_z80(&cpu, &bus, |replayed, replayed_bus| {
-        replayed.run_for(4, replayed_bus);
-        assert_eq!(replayed.state.pc, 0x1002);
-        assert!(!replayed_bus.events.contains(&BusEvent::Irq));
-        replayed.run_for(1, replayed_bus);
-        assert!(replayed_bus.events.contains(&BusEvent::Irq));
-    });
-}
-
-#[test]
-fn z80_replays_repeating_ldir() {
-    let mut cpu = Z80::default();
-    let mut bus = TraceBus::new();
-    cpu.state.pc = 0x1000;
-    cpu.state.set_bc(2);
-    cpu.state.set_hl(0x2000);
-    cpu.state.set_de(0x3000);
-    bus.set_bytes(0x1000, &[0xED, 0xB0]);
-    bus.set_bytes(0x2000, &[0x41, 0x42]);
-
-    cpu.run_for(1, &mut bus);
-    assert_eq!(cpu.state.bc(), 1);
-    assert_eq!(cpu.state.pc, 0x1000);
-
-    replay_z80(&cpu, &bus, |replayed, replayed_bus| {
-        replayed.run_for(1, replayed_bus);
-        assert_eq!(replayed.state.bc(), 0);
-        assert_eq!(replayed_bus.memory[0x3001], 0x42);
-    });
-}
-
-#[test]
 fn m6809_replays_split_extended_clear() {
     let mut cpu = M6809::default();
     let mut bus = TraceBus::new();
@@ -334,18 +246,6 @@ fn m6809_replays_armed_nmi() {
         assert_eq!(replayed.state.pc, 0x2345);
         assert!(replayed_bus.events.contains(&BusEvent::Nmi));
     });
-}
-
-#[test]
-fn z80_rejects_invalid_state_transactionally() {
-    let mut cpu = Z80::default();
-    cpu.state.pc = 0x1234;
-    let before = cpu.capture_state();
-    let mut invalid = before.clone();
-    invalid.im = 3;
-
-    assert!(cpu.restore_state(invalid).is_err());
-    assert_eq!(cpu.capture_state(), before);
 }
 
 #[test]

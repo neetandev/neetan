@@ -9,7 +9,7 @@ use machine_x1::{LoadedRoms, X1Bus, X1Machine, X1Model};
 pub fn build_machine_with(model: X1Model, configure: impl FnOnce(&mut X1Bus)) -> X1Machine {
     let mut bus = X1Bus::new(model, 48_000);
     configure(&mut bus);
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     X1Machine::new(main_cpu, bus)
 }
 

@@ -6,7 +6,7 @@ mod verification_common;
 use std::{collections::HashMap, path::Path, sync::LazyLock};
 
 use common::CpuZ80 as _;
-use cpu::{Z80, Z80State};
+use cpu_z80::{Z80, Z80State};
 use verification_common::{MooPort, load_moo_tests};
 
 const REG_ORDER_Z80: [&str; 25] = [
@@ -200,7 +200,7 @@ fn format_flags_diff(expected: u8, actual: u8) -> String {
 
 fn run_test_file(stem: &str) {
     let path = test_dir().join(format!("{stem}.moo.gz"));
-    let test_cases = load_moo_tests(&path, &[], &REG_ORDER_Z80);
+    let test_cases = load_moo_tests(&path, &REG_ORDER_Z80);
 
     let mut failures = Vec::new();
 
@@ -312,7 +312,7 @@ fn run_test_file(stem: &str) {
         check_u16("pc", initial_state.pc, cpu.pc, expected.pc, &mut diffs);
         check_u16("sp", initial_state.sp, cpu.sp, expected.sp, &mut diffs);
         let actual_cycles = cpu.cycles_consumed();
-        let expected_cycles = test.cycles.len() as u64;
+        let expected_cycles = test.cycle_count as u64;
         if actual_cycles != expected_cycles {
             diffs.push(format!(
                 "  cycles: expected {expected_cycles}, got {actual_cycles}"

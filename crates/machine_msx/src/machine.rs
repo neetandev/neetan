@@ -10,21 +10,21 @@ save_state::runtime_state! {
 /// Machine-root state for one MSX family snapshot.
 #[derive(Clone)]
 struct MsxRuntimeState {
-    cpu: cpu::Z80State,
+    cpu: cpu_z80::Z80State,
     bus: crate::bus::MsxBusState,
 }}
 
 /// MSX machine with one Z80 and one system bus.
 pub struct MsxMachine<T: TraceSink = NoTrace> {
     /// Main Z80.
-    pub main_cpu: cpu::Z80,
+    pub main_cpu: cpu_z80::Z80,
     /// System bus.
     pub bus: MsxBus<T>,
 }
 
 /// Builds an untraced machine around a configured bus.
 pub fn build_untraced_machine(bus: MsxBus<NoTrace>) -> Box<dyn common::Machine> {
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     Box::new(MsxMachine::new(main_cpu, bus))
 }
 
@@ -32,7 +32,7 @@ pub fn build_untraced_machine(bus: MsxBus<NoTrace>) -> Box<dyn common::Machine> 
 pub fn build_automated_machine(
     bus: MsxBus<common::tracing::ApplicationTraceSink>,
 ) -> Box<dyn common::AutomatedMachine> {
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     Box::new(MsxMachine::new(main_cpu, bus))
 }
 
@@ -220,7 +220,7 @@ impl common::MachineInspector for MsxMachine<common::tracing::ApplicationTraceSi
 
 impl<T: TraceSink> MsxMachine<T> {
     /// Creates a machine from a Z80 and bus.
-    pub const fn new(main_cpu: cpu::Z80, bus: MsxBus<T>) -> Self {
+    pub const fn new(main_cpu: cpu_z80::Z80, bus: MsxBus<T>) -> Self {
         Self { main_cpu, bus }
     }
 
@@ -608,7 +608,7 @@ mod tests {
         let mut bus =
             MsxBus::new_with_trace_sink(MsxModel::Msx, 48_000, YieldOnScheduled::default());
         bus.load_synthetic_program(&[0xC3, 0x00, 0x00]).unwrap();
-        let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
         let mut machine = MsxMachine::new(main_cpu, bus);
         machine.run_for(1_000);
         assert!(machine.bus.tracer().saw_scheduled);
@@ -619,7 +619,7 @@ mod tests {
     fn halted_cpu_advances_through_scheduler_events() {
         let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
         bus.load_synthetic_program(&[0x76]).unwrap();
-        let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
         let mut machine = MsxMachine::new(main_cpu, bus);
         machine.run_for(1_000);
         assert!(machine.bus.current_cycle() >= 1_000);
@@ -635,7 +635,7 @@ mod tests {
             0xC3, 0x00, 0x00, // JP 0
         ])
         .unwrap();
-        let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
         MsxMachine::new(main_cpu, bus)
     }
 

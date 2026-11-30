@@ -14,21 +14,21 @@ save_state::runtime_state! {
 /// Machine-root state for one PC-6000 family snapshot.
 #[derive(Clone)]
 struct Pc6000RuntimeState {
-    cpu: cpu::Z80State,
+    cpu: cpu_z80::Z80State,
     bus: crate::bus::Pc6000BusState,
 }}
 
 /// PC-6000 machine: the main Z80 sharing one bus.
 pub struct Pc6000Machine<T: TraceSink = NoTrace> {
     /// Main CPU.
-    pub main_cpu: cpu::Z80,
+    pub main_cpu: cpu_z80::Z80,
     /// System bus.
     pub bus: Pc6000Bus<T>,
 }
 
 /// Builds an untraced PC-6000 machine around a configured bus.
 pub fn build_untraced_machine(bus: Pc6000Bus<NoTrace>) -> Box<dyn common::Machine> {
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     Box::new(Pc6000Machine::new(main_cpu, bus))
 }
 
@@ -36,7 +36,7 @@ pub fn build_untraced_machine(bus: Pc6000Bus<NoTrace>) -> Box<dyn common::Machin
 pub fn build_automated_machine(
     bus: Pc6000Bus<common::tracing::ApplicationTraceSink>,
 ) -> Box<dyn common::AutomatedMachine> {
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     Box::new(Pc6000Machine::new(main_cpu, bus))
 }
 
@@ -214,7 +214,7 @@ impl common::MachineInspector for Pc6000Machine<common::tracing::ApplicationTrac
 
 impl<T: TraceSink> Pc6000Machine<T> {
     /// Creates a new machine from the given CPU and bus.
-    pub fn new(main_cpu: cpu::Z80, bus: Pc6000Bus<T>) -> Self {
+    pub fn new(main_cpu: cpu_z80::Z80, bus: Pc6000Bus<T>) -> Self {
         Self { main_cpu, bus }
     }
 
@@ -556,14 +556,14 @@ mod tests {
     fn machine_with_boot(model: Pc6000Model, boot: Vec<u8>) -> Pc6000Machine {
         let mut bus = Pc6000Bus::new(model, 48_000);
         bus.load_roms(&loaded_roms_with_boot(model, boot));
-        let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
         Pc6000Machine::new(main_cpu, bus)
     }
 
     #[test]
     fn translate_host_key_folds_shift_and_control() {
         let bus = Pc6000Bus::new(Pc6000Model::Pc6001, 48_000);
-        let machine = Pc6000Machine::new(cpu::Z80::new(bus.cpu_clock_hz()), bus);
+        let machine = Pc6000Machine::new(cpu_z80::Z80::new(bus.cpu_clock_hz()), bus);
         let none = KeyModifiers::default();
         let shift = KeyModifiers {
             shift: true,
@@ -709,7 +709,7 @@ mod tests {
         let model = Pc6000Model::Pc6001;
         let mut bus = Pc6000Bus::new_with_trace_sink(model, 48_000, YieldOnFirstEvent::default());
         bus.load_roms(&loaded_roms_with_boot(model, vec![0x00; 0x1000]));
-        let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
         let mut machine = Pc6000Machine::new(main_cpu, bus);
         let start_pc = machine.main_cpu.pc();
 
@@ -727,7 +727,7 @@ mod tests {
         let model = Pc6000Model::Pc6001;
         let mut bus = Pc6000Bus::new_with_trace_sink(model, 48_000, YieldOnScheduled::default());
         bus.load_roms(&loaded_roms_with_boot(model, vec![0x00; 0x1000]));
-        let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
         let mut machine = Pc6000Machine::new(main_cpu, bus);
 
         machine.run_for(100_000);
@@ -741,7 +741,7 @@ mod tests {
         let model = Pc6000Model::Pc6001;
         let mut bus = Pc6000Bus::new_with_trace_sink(model, 48_000, YieldOnPresentation::default());
         bus.load_roms(&loaded_roms_with_boot(model, vec![0x00; 0x1000]));
-        let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
         let mut machine = Pc6000Machine::new(main_cpu, bus);
 
         let ran = machine.run_for(100_000);

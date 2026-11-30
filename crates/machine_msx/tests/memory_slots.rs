@@ -175,7 +175,7 @@ fn synthetic_program_reports_all_four_primary_slots() {
     bus.insert_cartridge(1, &vec![0x22; PLAIN_CARTRIDGE_SIZE])
         .unwrap();
     bus.poke_byte(0x8000, 0x33);
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     let mut machine = MsxMachine::new(main_cpu, bus);
 
     machine.run_for(1_000);

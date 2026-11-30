@@ -151,7 +151,7 @@ fn synthetic_program_accesses_rtc_and_s1985() {
     let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
     bus.set_host_date_time_source(std::sync::Arc::new(common::FixedHostDateTime(host_time())));
     bus.load_synthetic_program(&program).unwrap();
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     let mut machine = MsxMachine::new(main_cpu, bus);
     machine.run_for(1_000);
     assert!(machine.main_cpu.halted());
@@ -165,7 +165,7 @@ fn halted_run_loop_advances_rtc_and_video_events() {
     let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
     bus.set_host_date_time_source(std::sync::Arc::new(common::FixedHostDateTime(host_time())));
     bus.load_synthetic_program(&[0x76]).unwrap();
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     let mut machine = MsxMachine::new(main_cpu, bus);
     let scanlines_before = machine.bus.completed_scanlines();
     machine.run_for(u64::from(machine.bus.cpu_clock_hz()));

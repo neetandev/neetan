@@ -10,7 +10,7 @@ rust-version.workspace = true
 [dependencies]
 rom_loader.workspace = true
 common = { workspace = true, features = ["std"] }
-cpu.workspace = true
+cpu_z80.workspace = true
 device.workspace = true
 save_state.workspace = true
 software_renderer = { workspace = true, features = ["std", "msx"] }

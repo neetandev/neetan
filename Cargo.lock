@@ -106,6 +106,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpu_z80"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "save_state",
+ "zlib-rs",
+]
+
+[[package]]
 name = "create_font"
 version = "0.1.0"
 
@@ -166,7 +175,7 @@ name = "machine_60"
 version = "2026.11.1"
 dependencies = [
  "common",
- "cpu",
+ "cpu_z80",
  "device",
  "rom_loader",
  "save_state",
@@ -180,7 +189,7 @@ name = "machine_88"
 version = "2026.11.1"
 dependencies = [
  "common",
- "cpu",
+ "cpu_z80",
  "device",
  "rom_loader",
  "save_state",
@@ -193,8 +202,8 @@ name = "machine_88va"
 version = "2026.11.1"
 dependencies = [
  "common",
- "cpu",
  "cpu_vx0",
+ "cpu_z80",
  "device",
  "rom_loader",
  "save_state",
@@ -270,7 +279,7 @@ name = "machine_msx"
 version = "2026.11.1"
 dependencies = [
  "common",
- "cpu",
+ "cpu_z80",
  "device",
  "rom_loader",
  "save_state",
@@ -298,7 +307,7 @@ name = "machine_x1"
 version = "2026.11.1"
 dependencies = [
  "common",
- "cpu",
+ "cpu_z80",
  "device",
  "rom_loader",
  "save_state",

@@ -21,7 +21,7 @@
 //! Preserving correct total cycle cost is the priority; modeling exactly where a wait lands
 //! between internal clock counts is not.
 //!
-//! Our Z80 and 6809 CPUs should be cycle-count accurate, since they have a complexitly,
+//! Our 6809 CPU should be cycle-count accurate, since it has a complexitly,
 //! that still can be accurately modeled while still beeing performant enough to run on modern
 //! hardware with a single core.
 //!
@@ -59,10 +59,10 @@
 //! | 80386DX | Yes                    | No                   | No                  | Yes               |
 //! | 80386SX | Yes                    | No                   | Aggregate (2)       | Yes               |
 //! | 80486   | Yes                    | No                   | No                  | Yes               |
-//! | Z80     | Yes                    | Yes                  | Yes                 | No                |
 //! | 6809    | Yes                    | Yes (1)              | Yes                 | No                |
 //!
 //! The 8088, 8086, V20 and V30 are microcode based cores in the crates `cpu_808x` and `cpu_vx0`.
+//! The Z80 core is in the crate `cpu_z80`.
 //!
 //! Note 1: We validate the cycle-count against test files generated with MAME's m6809 core, which
 //!         is believed to be the most accurate emulation of the 6809. Once real hardware traces
@@ -110,7 +110,6 @@ macro_rules! state_enum_codec {
 mod i286;
 mod i386;
 mod m6809;
-mod z80;
 
 pub use i286::{
     EaClass, I286, I286AuStage, I286BusPhase, I286CycleState, I286CycleTraceEntry, I286EuStage,
@@ -122,7 +121,6 @@ pub use i386::{
     I386Flags, I386State,
 };
 pub use m6809::{M6809, M6809Flags, M6809State};
-pub use z80::{Z80, Z80Flags, Z80State};
 
 pub(crate) const PENDING_IRQ: u8 = 0x01;
 pub(crate) const PENDING_NMI: u8 = 0x02;

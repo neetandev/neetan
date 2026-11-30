@@ -15,25 +15,25 @@ save_state::runtime_state! {
 /// Machine-root state for one PC-8801 snapshot.
 #[derive(Clone)]
 struct Pc8801RuntimeState {
-    main_cpu: cpu::Z80State,
-    sub_cpu: cpu::Z80State,
+    main_cpu: cpu_z80::Z80State,
+    sub_cpu: cpu_z80::Z80State,
     bus: crate::bus::Pc8801BusState,
 }}
 
 /// PC-8801 machine: the main Z80 and the disk sub-CPU sharing one bus.
 pub struct Pc8801Machine<T: TraceSink = NoTrace> {
     /// Main CPU.
-    pub main_cpu: cpu::Z80,
+    pub main_cpu: cpu_z80::Z80,
     /// Disk sub-CPU (PC80S31K).
-    pub sub_cpu: cpu::Z80,
+    pub sub_cpu: cpu_z80::Z80,
     /// System bus.
     pub bus: Pc8801Bus<T>,
 }
 
 /// Builds an untraced PC-8801 machine around a configured bus.
 pub fn build_untraced_machine(bus: Pc8801Bus<NoTrace>) -> Box<dyn common::Machine> {
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
-    let sub_cpu = cpu::Z80::new(bus.sub_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
+    let sub_cpu = cpu_z80::Z80::new(bus.sub_clock_hz());
     Box::new(Pc8801Machine::new(main_cpu, sub_cpu, bus))
 }
 
@@ -41,8 +41,8 @@ pub fn build_untraced_machine(bus: Pc8801Bus<NoTrace>) -> Box<dyn common::Machin
 pub fn build_automated_machine(
     bus: Pc8801Bus<common::tracing::ApplicationTraceSink>,
 ) -> Box<dyn common::AutomatedMachine> {
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
-    let sub_cpu = cpu::Z80::new(bus.sub_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
+    let sub_cpu = cpu_z80::Z80::new(bus.sub_clock_hz());
     Box::new(Pc8801Machine::new(main_cpu, sub_cpu, bus))
 }
 
@@ -251,7 +251,7 @@ impl common::MachineInspector for Pc8801Machine<common::tracing::ApplicationTrac
 
 impl<T: TraceSink> Pc8801Machine<T> {
     /// Creates a new machine from the given CPUs and bus.
-    pub fn new(main_cpu: cpu::Z80, sub_cpu: cpu::Z80, bus: Pc8801Bus<T>) -> Self {
+    pub fn new(main_cpu: cpu_z80::Z80, sub_cpu: cpu_z80::Z80, bus: Pc8801Bus<T>) -> Self {
         Self {
             main_cpu,
             sub_cpu,
@@ -633,8 +633,8 @@ mod tests {
 
     fn machine() -> Pc8801Machine {
         let bus = Pc8801Bus::new(Pc8801Model::PC8801MC, ClockSelect::FourMhz, 48_000);
-        let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
-        let sub_cpu = cpu::Z80::new(bus.sub_clock_hz());
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
+        let sub_cpu = cpu_z80::Z80::new(bus.sub_clock_hz());
         Pc8801Machine::new(main_cpu, sub_cpu, bus)
     }
 
@@ -772,8 +772,8 @@ mod tests {
             48_000,
             YieldOnScheduled::default(),
         );
-        let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
-        let sub_cpu = cpu::Z80::new(bus.sub_clock_hz());
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
+        let sub_cpu = cpu_z80::Z80::new(bus.sub_clock_hz());
         let mut machine = Pc8801Machine::new(main_cpu, sub_cpu, bus);
 
         machine.run_for(100_000);
@@ -791,8 +791,8 @@ mod tests {
             48_000,
             YieldOnMainFetch::default(),
         );
-        let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
-        let sub_cpu = cpu::Z80::new(bus.sub_clock_hz());
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
+        let sub_cpu = cpu_z80::Z80::new(bus.sub_clock_hz());
         let mut machine = Pc8801Machine::new(main_cpu, sub_cpu, bus);
         machine.bus.tracer_mut().arm();
 

@@ -16,7 +16,7 @@ pub fn build_machine_with(
 ) -> Pc6000Machine {
     let mut bus = Pc6000Bus::new(model, 48_000);
     configure(&mut bus);
-    let main_cpu = cpu::Z80::new(bus.cpu_clock_hz());
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
     Pc6000Machine::new(main_cpu, bus)
 }
 
