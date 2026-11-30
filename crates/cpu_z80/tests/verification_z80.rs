@@ -7,12 +7,50 @@ use std::{collections::HashMap, path::Path, sync::LazyLock};
 
 use common::CpuZ80 as _;
 use cpu_z80::{Z80, Z80State};
-use verification_common::{MooPort, load_moo_tests};
+use verification_common::{MooCycle, MooPort, load_moo_tests};
 
 const REG_ORDER_Z80: [&str; 25] = [
     "a", "b", "c", "d", "e", "f", "h", "l", "i", "r", "ei", "wz", "ix", "iy", "af_", "bc_", "de_",
     "hl_", "im", "p", "q", "iff1", "iff2", "pc", "sp",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessKind {
+    OpcodeFetch,
+    MemoryRead,
+    MemoryWrite,
+    IoRead,
+    IoWrite,
+}
+
+impl AccessKind {
+    /// Kind as the pin samples of a trace show it. An opcode fetch and a memory read both
+    /// drive RD and MREQ.
+    fn pin_class(self) -> Self {
+        match self {
+            Self::OpcodeFetch => Self::MemoryRead,
+            kind => kind,
+        }
+    }
+}
+
+/// One bus access at its cycle offset from the start of the instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BusAccess {
+    offset: u64,
+    kind: AccessKind,
+    address: u16,
+    data: u8,
+}
+
+impl BusAccess {
+    fn pin_class(self) -> Self {
+        Self {
+            kind: self.kind.pin_class(),
+            ..self
+        }
+    }
+}
 
 struct TestBus {
     ram: Box<[u8; 65_536]>,
@@ -21,6 +59,7 @@ struct TestBus {
     read_index: usize,
     current_cycle: u64,
     wait_cycles: i64,
+    accesses: Vec<BusAccess>,
 }
 
 impl TestBus {
@@ -32,17 +71,39 @@ impl TestBus {
             read_index: 0,
             current_cycle: 0,
             wait_cycles: 0,
+            accesses: Vec::new(),
         }
+    }
+
+    fn record(&mut self, kind: AccessKind, address: u16, data: u8) {
+        self.accesses.push(BusAccess {
+            offset: self.current_cycle,
+            kind,
+            address,
+            data,
+        });
     }
 }
 
 impl common::Bus for TestBus {
     fn read_byte(&mut self, address: u32) -> u8 {
-        self.ram[(address & 0xFFFF) as usize]
+        let address = address as u16;
+        let value = self.ram[usize::from(address)];
+        self.record(AccessKind::MemoryRead, address, value);
+        value
+    }
+
+    fn fetch_opcode_byte(&mut self, address: u32) -> u8 {
+        let address = address as u16;
+        let value = self.ram[usize::from(address)];
+        self.record(AccessKind::OpcodeFetch, address, value);
+        value
     }
 
     fn write_byte(&mut self, address: u32, value: u8) {
-        self.ram[(address & 0xFFFF) as usize] = value;
+        let address = address as u16;
+        self.ram[usize::from(address)] = value;
+        self.record(AccessKind::MemoryWrite, address, value);
     }
 
     fn io_read_byte(&mut self, port: u16) -> u8 {
@@ -61,11 +122,15 @@ impl common::Bus for TestBus {
             self.read_index
         );
         self.read_index += 1;
-        self.observed_ports.push(expected.clone());
-        expected.value
+        let expected = expected.clone();
+        let value = expected.value;
+        self.record(AccessKind::IoRead, port, value);
+        self.observed_ports.push(expected);
+        value
     }
 
     fn io_write_byte(&mut self, port: u16, value: u8) {
+        self.record(AccessKind::IoWrite, port, value);
         self.observed_ports.push(MooPort {
             address: port,
             value,
@@ -198,6 +263,86 @@ fn format_flags_diff(expected: u8, actual: u8) -> String {
     )
 }
 
+/// Derives the bus accesses from the pin samples of a trace. Entry k of the trace is the
+/// T-state at offset k. A read shows its data in the sample after RD, a write shows it in
+/// the sample with WR.
+fn expected_accesses(cycles: &[MooCycle]) -> Vec<BusAccess> {
+    let mut accesses = Vec::new();
+    for (offset, cycle) in cycles.iter().enumerate() {
+        let (kind, data_cycle) = match &cycle.status {
+            b"----" => continue,
+            b"r-m-" => (AccessKind::MemoryRead, offset + 1),
+            b"-wm-" => (AccessKind::MemoryWrite, offset),
+            b"r--i" => (AccessKind::IoRead, offset + 1),
+            b"-w-i" => (AccessKind::IoWrite, offset),
+            status => panic!(
+                "unknown pin sample {:?} at offset {offset}",
+                String::from_utf8_lossy(status)
+            ),
+        };
+        accesses.push(BusAccess {
+            offset: offset as u64,
+            kind,
+            address: cycle
+                .address
+                .unwrap_or_else(|| panic!("pin sample without address at offset {offset}")),
+            data: cycles
+                .get(data_cycle)
+                .and_then(|data_sample| data_sample.data)
+                .unwrap_or_else(|| panic!("pin sample without data at offset {offset}")),
+        });
+    }
+    accesses
+}
+
+/// Checks that every opcode fetch shows the refresh address of an M1 cycle in the two
+/// samples after RD, and that every memory read holds its address in the data sample.
+fn check_fetch_shapes(
+    accesses: &[BusAccess],
+    cycles: &[MooCycle],
+    initial_state: &Z80State,
+    diffs: &mut Vec<String>,
+) {
+    let mut refresh = initial_state.r();
+    for access in accesses {
+        let offset = access.offset as usize;
+        let sample_address =
+            |index: usize| cycles.get(offset + index).and_then(|sample| sample.address);
+        match access.kind {
+            AccessKind::OpcodeFetch => {
+                let refresh_address = (u16::from(initial_state.i) << 8) | u16::from(refresh);
+                if sample_address(1) != Some(refresh_address)
+                    || sample_address(2) != Some(refresh_address)
+                {
+                    diffs.push(format!(
+                        "  opcode fetch at offset {offset}: no refresh of 0x{refresh_address:04X} after it"
+                    ));
+                }
+                refresh = (refresh & 0x80) | (refresh.wrapping_add(1) & 0x7F);
+            }
+            AccessKind::MemoryRead if sample_address(1) != Some(access.address) => {
+                diffs.push(format!(
+                    "  memory read at offset {offset}: the trace shows an opcode fetch"
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn format_accesses(accesses: &[BusAccess]) -> String {
+    accesses
+        .iter()
+        .map(|access| {
+            format!(
+                "{}:{:?}@{:04X}={:02X}",
+                access.offset, access.kind, access.address, access.data
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn run_test_file(stem: &str) {
     let path = test_dir().join(format!("{stem}.moo.gz"));
     let test_cases = load_moo_tests(&path, &REG_ORDER_Z80);
@@ -312,7 +457,7 @@ fn run_test_file(stem: &str) {
         check_u16("pc", initial_state.pc, cpu.pc, expected.pc, &mut diffs);
         check_u16("sp", initial_state.sp, cpu.sp, expected.sp, &mut diffs);
         let actual_cycles = cpu.cycles_consumed();
-        let expected_cycles = test.cycle_count as u64;
+        let expected_cycles = test.cycles.len() as u64;
         if actual_cycles != expected_cycles {
             diffs.push(format!(
                 "  cycles: expected {expected_cycles}, got {actual_cycles}"
@@ -345,6 +490,21 @@ fn run_test_file(stem: &str) {
                 test.ports, bus.observed_ports
             ));
         }
+
+        let expected_accesses = expected_accesses(&test.cycles);
+        let observed_accesses: Vec<BusAccess> = bus
+            .accesses
+            .iter()
+            .map(|access| access.pin_class())
+            .collect();
+        if observed_accesses != expected_accesses {
+            diffs.push(format!(
+                "  bus: expected {}\n       got      {}",
+                format_accesses(&expected_accesses),
+                format_accesses(&bus.accesses)
+            ));
+        }
+        check_fetch_shapes(&bus.accesses, &test.cycles, &initial_state, &mut diffs);
 
         if !diffs.is_empty() {
             let bytes_hex: Vec<String> = test

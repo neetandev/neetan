@@ -11,6 +11,13 @@ pub struct MooState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MooCycle {
+    pub address: Option<u16>,
+    pub data: Option<u8>,
+    pub status: [u8; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MooPort {
     pub address: u16,
     pub value: u8,
@@ -23,7 +30,7 @@ pub struct MooTest {
     pub bytes: Vec<u8>,
     pub initial: MooState,
     pub final_state: MooState,
-    pub cycle_count: usize,
+    pub cycles: Vec<MooCycle>,
     pub ports: Vec<MooPort>,
 }
 
@@ -76,6 +83,37 @@ fn parse_ram(payload: &[u8]) -> Vec<(u32, u8)> {
     }
 
     entries
+}
+
+fn parse_cycles(payload: &[u8]) -> Vec<MooCycle> {
+    let mut offset = 0;
+    let count = read_u32(payload, &mut offset) as usize;
+    let mut cycles = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        let pin_bitfield = payload[offset];
+        offset += 1;
+        let address = read_u16(payload, &mut offset);
+        let data = payload[offset];
+        offset += 1;
+        let status = read_tag(payload, &mut offset);
+
+        cycles.push(MooCycle {
+            address: if pin_bitfield & 0x01 != 0 {
+                Some(address)
+            } else {
+                None
+            },
+            data: if pin_bitfield & 0x02 != 0 {
+                Some(data)
+            } else {
+                None
+            },
+            status,
+        });
+    }
+
+    cycles
 }
 
 fn parse_ports(payload: &[u8]) -> Vec<MooPort> {
@@ -135,7 +173,7 @@ fn parse_test_chunk(payload: &[u8], reg_order: &[&str]) -> MooTest {
         regs: HashMap::new(),
         ram: Vec::new(),
     };
-    let mut cycle_count = 0;
+    let mut cycles = Vec::new();
     let mut ports = Vec::new();
 
     while offset < payload.len() {
@@ -158,10 +196,7 @@ fn parse_test_chunk(payload: &[u8], reg_order: &[&str]) -> MooTest {
             }
             b"INIT" => initial = parse_cpu_state(sub_payload, reg_order),
             b"FINA" => final_state = parse_cpu_state(sub_payload, reg_order),
-            b"CYCL" => {
-                let mut cycles_offset = 0;
-                cycle_count = read_u32(sub_payload, &mut cycles_offset) as usize;
-            }
+            b"CYCL" => cycles = parse_cycles(sub_payload),
             b"PORT" => ports = parse_ports(sub_payload),
             _ => {}
         }
@@ -174,7 +209,7 @@ fn parse_test_chunk(payload: &[u8], reg_order: &[&str]) -> MooTest {
         bytes,
         initial,
         final_state,
-        cycle_count,
+        cycles,
         ports,
     }
 }
