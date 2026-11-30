@@ -12,7 +12,7 @@ extern crate alloc;
 
 mod z80;
 
-pub use z80::{Z80, Z80Flags, Z80State};
+pub use z80::{Z80, Z80Flags, Z80Model, Z80State};
 
 pub(crate) const PENDING_IRQ: u8 = 0x01;
 pub(crate) const PENDING_NMI: u8 = 0x02;
