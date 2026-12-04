@@ -13,7 +13,7 @@ pub trait Host {
 
     /// Starts a bus cycle. Called in T1 with the latched 20-bit address (16-bit for I/O),
     /// the bus status of the cycle and the transfer width in bytes (1, or 2 for an
-    /// aligned 8086 word).
+    /// aligned 8086 word). The halt bus cycle transfers no data and makes no call.
     fn start_access(&mut self, address: u32, status: BusStatus, width: u8);
 
     /// Drives the write data of a memory or I/O write cycle. Called in T2 before READY is

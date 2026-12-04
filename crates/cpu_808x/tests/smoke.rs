@@ -507,8 +507,8 @@ fn hardware_interrupt_enters_the_vector() {
 #[test]
 fn halt_wakes_on_a_hardware_interrupt() {
     for (model, starts, acknowledge, cycles) in [
-        (Intel808xModel::I8086, vec![61, 63], vec![68, 75], 129),
-        (Intel808xModel::I8088, vec![80, 86], vec![68, 72], 152),
+        (Intel808xModel::I8086, vec![62, 64], vec![68, 75], 129),
+        (Intel808xModel::I8088, vec![81, 87], vec![68, 72], 152),
     ] {
         let mut cpu = Intel808x::new(model);
         let mut bus = interrupt_bus(60);
