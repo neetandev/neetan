@@ -960,7 +960,7 @@ impl Intel808x {
                 return self.opr();
             }
             if !self.word_size {
-                return u16::from(self.rb(self.mod_rm_rm_field()));
+                return self.byte_register_word(self.mod_rm_rm_field());
             }
             return self.rw(self.mod_rm_rm_field());
         }
@@ -970,16 +970,21 @@ impl Intel808x {
         }
 
         if !self.word_size {
-            let index = self.mod_rm_reg_field();
-            let value = self.rw(index & 3);
-            return if (index & 4) != 0 {
-                value.swap_bytes()
-            } else {
-                value
-            };
+            return self.byte_register_word(self.mod_rm_reg_field());
         }
 
         self.rw(self.mod_rm_reg_field())
+    }
+
+    /// Returns the 16-bit value of a read of byte register `index`. The low byte holds the
+    /// byte register and the high byte holds the other half of its word register.
+    fn byte_register_word(&self, index: usize) -> u16 {
+        let value = self.rw(index & 3);
+        if (index & 4) != 0 {
+            value.swap_bytes()
+        } else {
+            value
+        }
     }
 
     /// Writes the ModR/M operand: the r/m operand when `mem` is true, else the reg operand.
