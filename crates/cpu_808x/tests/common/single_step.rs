@@ -2,7 +2,7 @@
 //!
 //! The runner loads the initial registers, RAM and queue into a reset CPU and clocks the CPU
 //! up to the clock that ends the trace of the test, which reports a first byte. It drives the
-//! INTR and NMI inputs with the levels of the trace. It compares the final registers with the
+//! INTR, NMI and TEST inputs with the levels of the trace. It compares the final registers with the
 //! full FLAGS word, the final RAM, the ordered operand and I/O transfers and the trace of every
 //! clock from the first byte of the test instruction on. A suite is a directory of MOO files
 //! below the SingleStepTests submodule.
@@ -168,11 +168,11 @@ struct TraceCycle {
 }
 
 impl TraceCycle {
-    /// Converts the pins of one clock in which the harness drives INTR and NMI with `pins`
-    /// and TEST low. The data counts as valid on the clock that completes a transfer with a
+    /// Converts the pins of one clock in which the harness drives INTR, NMI and TEST with
+    /// `pins`. The data counts as valid on the clock that completes a transfer with a
     /// memory or I/O command or an interrupt acknowledge cycle, `acknowledge` marks the
     /// latter.
-    fn from_snapshot(snapshot: &CycleSnapshot, pins: InterruptPins, acknowledge: bool) -> Self {
+    fn from_snapshot(snapshot: &CycleSnapshot, pins: InputPins, acknowledge: bool) -> Self {
         let data_valid = snapshot.data_valid()
             && (acknowledge || (snapshot.memory | snapshot.io) & TRANSFER_COMMANDS != 0);
         Self {
@@ -181,7 +181,7 @@ impl TraceCycle {
             lock: Some(!snapshot.lock),
             intr: pins.intr,
             nmi: pins.nmi,
-            busy: Some(false),
+            busy: Some(pins.test),
             address: snapshot.address,
             segment: snapshot.segment,
             memory: snapshot.memory,
@@ -220,27 +220,31 @@ impl TraceCycle {
     }
 }
 
-/// Levels of the INTR and NMI inputs in one clock.
+/// Levels of the INTR, NMI and TEST inputs in one clock.
 #[derive(Debug, Clone, Copy, Default)]
-struct InterruptPins {
+struct InputPins {
     /// INTR input.
     intr: bool,
     /// NMI input.
     nmi: bool,
+    /// TEST input, recorded in the BUSY column.
+    test: bool,
 }
 
-/// Returns the INTR and NMI levels of record `record` of `cycles`. Before the first record both
-/// inputs are low. Past the last record they keep the levels of the last record.
-fn interrupt_pins(cycles: &[MooCycle], record: Option<usize>) -> InterruptPins {
+/// Returns the INTR, NMI and TEST levels of record `record` of `cycles`. Before the first record
+/// all inputs are low. Past the last record they keep the levels of the last record. A record
+/// without a BUSY column drives TEST low.
+fn input_pins(cycles: &[MooCycle], record: Option<usize>) -> InputPins {
     let Some(record) = record else {
-        return InterruptPins::default();
+        return InputPins::default();
     };
     cycles
         .get(record)
         .or(cycles.last())
-        .map_or_else(InterruptPins::default, |cycle| InterruptPins {
+        .map_or_else(InputPins::default, |cycle| InputPins {
             intr: cycle.intr,
             nmi: cycle.nmi,
+            test: cycle.busy.unwrap_or(false),
         })
 }
 
@@ -290,8 +294,8 @@ fn optional_pin(expected: Option<bool>, actual: Option<bool>) -> (u32, u32) {
 /// queue operation. READY, LOCK and BUSY are compared when the record holds them. The capture
 /// format `version` selects the clocks of the segment column, of the data column outside a
 /// transfer and of the queue byte column on a flush, see `compares_segment`,
-/// `compares_idle_data` and `compares_flush_queue_byte`. INTR and NMI hold the levels that
-/// the harness drives. Every other column is compared on every clock.
+/// `compares_idle_data` and `compares_flush_queue_byte`. INTR, NMI and BUSY hold the levels
+/// that the harness drives. Every other column is compared on every clock.
 fn signal_checks(
     expected: &MooCycle,
     actual: &TraceCycle,
@@ -582,7 +586,6 @@ pub fn run_suite_file(model: Intel808xModel, suite: &str, stem: &str) {
     }
 
     let mut cpu = Intel808x::new(model);
-    cpu.set_test_pin(false);
     let mut bus = SingleStepBus::new();
     let mut counts = FailureCounts::default();
     let mut details = Vec::new();
@@ -848,7 +851,7 @@ fn run_test(
 /// core takes the bytes into its queue in the T3. The view therefore holds the queued bytes
 /// without the bytes of a fetch whose T3 ends the trace. Then the clock that ends the test is
 /// the T4. A fetch transfers two bytes on a word bus at an even address, else one byte. The
-/// 8088 suite exercises the rule with traces that end on a T3. The 8086 v2 suite records no
+/// 8088 suite exercises the rule with traces that end on a T3. The 8086 v2 suites record no
 /// final queue.
 fn final_queue(cpu: &Intel808x, trace: &[TraceCycle], word_bus: bool) -> Vec<u8> {
     let mut fetch = false;
@@ -917,7 +920,9 @@ fn seed_bhe_latch(cpu: &mut Intel808x, test: &MooTest) -> Option<String> {
 /// end of a clock and acts on it from the next clock on. The bus carries the INTR level of a
 /// record in the clock of the record. An NMI level takes effect in the core from the clock
 /// after `set_nmi_line`, and the runner sets the NMI level of a record after the clock of the
-/// record.
+/// record. The BUSY column records the level of the TEST input under the same capture rule.
+/// The WAIT microcode reads the TEST input in the clock in which it runs. The runner therefore
+/// drives the TEST level of a record in the clock after the record.
 fn run_single_step(
     cpu: &mut Intel808x,
     bus: &mut SingleStepBus,
@@ -928,11 +933,12 @@ fn run_single_step(
     let mut trace = Vec::new();
     let mut started = false;
     let mut leading_clocks = 0;
-    let mut previous_pins = InterruptPins::default();
+    let mut previous_pins = InputPins::default();
     let mut acknowledge = false;
     for clock in 0..CLOCK_LIMIT as usize {
-        let pins = interrupt_pins(&test.cycles, clock.checked_sub(expected_leading));
+        let pins = input_pins(&test.cycles, clock.checked_sub(expected_leading));
         cpu.set_nmi_line(previous_pins.nmi);
+        cpu.set_test_pin(previous_pins.test);
         bus.set_interrupt_request(pins.intr);
         let snapshot = cpu.clock_with_cycles(bus);
         previous_pins = pins;
