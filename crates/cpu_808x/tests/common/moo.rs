@@ -1,6 +1,6 @@
 //! Reader of the gzipped MOO test files of the SingleStepTests suites.
 //!
-//! The 8088 suite stores its tests in MOO version 1.0 and the 8086 suite in MOO version 1.2.
+//! The 8088 suite stores its tests in MOO version 1.0 and the 8086 v2 suites in MOO version 1.2.
 //! The reader handles both versions, keeps the whole decompressed file and parses one test at a
 //! time. Every read is bounds-checked against the enclosing chunk. The header chunk `MOO `
 //! comes first. In MOO 1.2 the `META` chunk follows it. The `TEST` chunks follow. A `TEST`
@@ -257,7 +257,7 @@ pub struct MooCycle {
     pub intr: bool,
     /// NMI input.
     pub nmi: bool,
-    /// BUSY input that drives the TEST pin, `None` in MOO 1.0.
+    /// BUSY column: the level of the TEST input, `None` in MOO 1.0.
     pub busy: Option<bool>,
     /// Multiplexed address and data bus.
     pub address: u32,
