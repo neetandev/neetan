@@ -117,14 +117,13 @@ save_state::runtime_state! {
         io_requested: bool,
         /// The BIU may prefetch.
         prefetching: bool,
-        /// A queue flush restarts prefetching at the end of the clock.
+        /// Prefetching restarts at the end of the clock, after a queue flush or when an
+        /// interrupt sequence releases the BIU of a halted CPU.
         flushing: bool,
         /// The last clock was the T4 clock of a bus cycle.
         t4: bool,
         /// The clock before the last one was the T4 clock of a bus cycle.
         t5: bool,
-        /// The clock two before the last one was the T4 clock of a bus cycle.
-        t6: bool,
         /// The queue holds enough bytes to stop prefetching.
         queue_filled: bool,
         /// The last clock took a byte from the queue and `queue_bytes` still counts it.
@@ -159,8 +158,6 @@ save_state::runtime_state! {
         inhibit_intr: bool,
         /// All interrupts are blocked for the next instruction.
         inhibit_all: bool,
-        /// The wake up from the halted state takes one extra clock.
-        extra_halt_delay: bool,
         /// Microcode entry of the interrupt sequence that the loader starts, 0 for none.
         interrupt_entry: u16,
         /// Number of clocks run.
@@ -201,6 +198,8 @@ save_state::runtime_state! {
         interrupt_return_ip: u16,
         /// The stored INTR sample predates a stop for a yield request.
         resample_interrupt_line: bool,
+        /// A rising edge of the NMI input sets the NMI latch at the end of the clock.
+        nmi_edge: bool,
     }
 }
 
@@ -356,7 +355,6 @@ impl Intel808x {
             flushing,
             t4,
             t5,
-            t6,
             queue_filled,
             dequeueing,
             lock,
@@ -374,7 +372,6 @@ impl Intel808x {
             all_shadow,
             inhibit_intr,
             inhibit_all,
-            extra_halt_delay,
             interrupt_entry,
             cycle_count,
             instruction_count,
@@ -395,6 +392,7 @@ impl Intel808x {
             bus_bridge,
             interrupt_return_ip,
             resample_interrupt_line,
+            nmi_edge,
         } = self;
         Intel808xState {
             registers: *registers,
@@ -452,7 +450,6 @@ impl Intel808x {
             flushing: *flushing,
             t4: *t4,
             t5: *t5,
-            t6: *t6,
             queue_filled: *queue_filled,
             dequeueing: *dequeueing,
             lock: *lock,
@@ -470,7 +467,6 @@ impl Intel808x {
             all_shadow: *all_shadow,
             inhibit_intr: *inhibit_intr,
             inhibit_all: *inhibit_all,
-            extra_halt_delay: *extra_halt_delay,
             interrupt_entry: *interrupt_entry,
             cycle_count: *cycle_count,
             instruction_count: *instruction_count,
@@ -491,6 +487,7 @@ impl Intel808x {
             bus_bridge: *bus_bridge,
             interrupt_return_ip: *interrupt_return_ip,
             resample_interrupt_line: *resample_interrupt_line,
+            nmi_edge: *nmi_edge,
         }
     }
 
@@ -569,7 +566,6 @@ impl save_state::RestoreTarget for Intel808x {
             flushing,
             t4,
             t5,
-            t6,
             queue_filled,
             dequeueing,
             lock,
@@ -587,7 +583,6 @@ impl save_state::RestoreTarget for Intel808x {
             all_shadow,
             inhibit_intr,
             inhibit_all,
-            extra_halt_delay,
             interrupt_entry,
             cycle_count,
             instruction_count,
@@ -608,6 +603,7 @@ impl save_state::RestoreTarget for Intel808x {
             bus_bridge,
             interrupt_return_ip,
             resample_interrupt_line,
+            nmi_edge,
         } = state;
         *self = Self {
             registers,
@@ -666,7 +662,6 @@ impl save_state::RestoreTarget for Intel808x {
             flushing,
             t4,
             t5,
-            t6,
             queue_filled,
             dequeueing,
             lock,
@@ -684,7 +679,6 @@ impl save_state::RestoreTarget for Intel808x {
             all_shadow,
             inhibit_intr,
             inhibit_all,
-            extra_halt_delay,
             interrupt_entry,
             cycle_count,
             instruction_count,
@@ -705,6 +699,7 @@ impl save_state::RestoreTarget for Intel808x {
             bus_bridge,
             interrupt_return_ip,
             resample_interrupt_line,
+            nmi_edge,
         };
     }
 }

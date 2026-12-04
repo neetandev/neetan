@@ -177,7 +177,7 @@ impl Intel808x {
     /// Returns true when an interrupt input or the INTR sample of the last clock asks a halted
     /// CPU to wake up. A pending INTR counts also with interrupts disabled.
     fn halt_wake_pending<B: common::Bus>(&self, bus: &B) -> bool {
-        self.nmi_pending || self.intr_line || bus.has_nmi() || bus.has_irq()
+        self.nmi_edge || self.nmi_pending || self.intr_line || bus.has_nmi() || bus.has_irq()
     }
 
     /// Runs `clocks` clocks of a halted CPU with an idle bus, INTR low and no hold. Once a clock

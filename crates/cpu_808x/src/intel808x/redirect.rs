@@ -97,7 +97,6 @@ impl Intel808x {
         self.all_shadow = initial.all_shadow;
         self.inhibit_intr = initial.inhibit_intr;
         self.inhibit_all = initial.inhibit_all;
-        self.extra_halt_delay = initial.extra_halt_delay;
         self.interrupt_entry = initial.interrupt_entry;
         self.pending = initial.pending;
     }

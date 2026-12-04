@@ -294,7 +294,7 @@ pub struct MooTest {
     pub final_state: MooState,
     /// Clock trace of the instruction.
     pub cycles: Vec<MooCycle>,
-    /// Interrupt that the instruction raised.
+    /// Interrupt whose handler the test enters.
     pub exception: Option<MooException>,
     /// Generator data of the test.
     pub generator: Option<GeneratorMetadata>,
