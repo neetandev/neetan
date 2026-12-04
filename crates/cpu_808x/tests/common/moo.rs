@@ -1,17 +1,16 @@
 //! Reader of the gzipped MOO test files of the SingleStepTests suites.
 //!
 //! The 8088 suite stores its tests in MOO version 1.0 and the 8086 suite in MOO version 1.2.
-//! The reader handles both versions, keeps the whole decompressed file and parses one test at
-//! a time. Every read is bounds-checked against the enclosing chunk. The header chunk `MOO `
+//! The reader handles both versions, keeps the whole decompressed file and parses one test at a
+//! time. Every read is bounds-checked against the enclosing chunk. The header chunk `MOO `
 //! comes first. In MOO 1.2 the `META` chunk follows it. The `TEST` chunks follow. A `TEST`
-//! chunk holds the
-//! chunks `NAME`, `BYTS`, `INIT`, `FINA` and `CYCL` and optionally `GMET`, `EXCP` and `HASH`.
-//! An `INIT` or `FINA` chunk holds `REGS` and `RAM `. In MOO 1.0 it also holds `QUEU`. In MOO
-//! 1.2 an `INIT` chunk optionally holds `QUEU` and `EA32` and a `FINA` chunk optionally holds
-//! `RMSK` and `QUEU`. The version selects the decoding
-//! of the pin bitfields and the bus status of a cycle record. A missing, repeated or unknown
-//! chunk, a payload with unread bytes, a reserved pin bit that is set and data after the last
-//! test fail with the file, the offset and the cause.
+//! chunk holds the chunks `NAME`, `BYTS`, `INIT`, `FINA` and `CYCL` and optionally `GMET`,
+//! `EXCP` and `HASH`. An `INIT` or `FINA` chunk holds `REGS` and `RAM `. In MOO 1.0 it also
+//! holds `QUEU`. In MOO 1.2 an `INIT` chunk optionally holds `QUEU` and `EA32` and a `FINA`
+//! chunk optionally holds `RMSK` and `QUEU`. The version selects the decoding of the pin
+//! bitfields and the bus status of a cycle record. A missing, repeated or unknown chunk, a
+//! payload with unread bytes, a reserved pin bit that is set and data after the last test fail
+//! with the file, the offset and the cause.
 
 use std::{
     fs, iter,
