@@ -1,11 +1,17 @@
 //! Reader of the gzipped MOO test files of the SingleStepTests suites.
 //!
-//! The 8088 and 8086 suites store their tests in MOO version 1.0. The reader handles MOO
-//! versions 1.0 and 1.1, keeps the whole decompressed file and parses one test at a time.
-//! Every read is bounds-checked against the enclosing chunk. A `TEST` chunk holds the chunks
-//! `NAME`, `BYTS`, `INIT`, `FINA` and `CYCL` and optionally `HASH`. An `INIT` or `FINA` chunk
-//! holds `REGS`, `RAM ` and `QUEU`. A missing, repeated or unknown chunk, a payload with
-//! unread bytes and data after the last test fail with the file, the offset and the cause.
+//! The 8088 suite stores its tests in MOO version 1.0 and the 8086 suite in MOO version 1.2.
+//! The reader handles both versions, keeps the whole decompressed file and parses one test at
+//! a time. Every read is bounds-checked against the enclosing chunk. The header chunk `MOO `
+//! comes first. In MOO 1.2 the `META` chunk follows it. The `TEST` chunks follow. A `TEST`
+//! chunk holds the
+//! chunks `NAME`, `BYTS`, `INIT`, `FINA` and `CYCL` and optionally `GMET`, `EXCP` and `HASH`.
+//! An `INIT` or `FINA` chunk holds `REGS` and `RAM `. In MOO 1.0 it also holds `QUEU`. In MOO
+//! 1.2 an `INIT` chunk optionally holds `QUEU` and `EA32` and a `FINA` chunk optionally holds
+//! `RMSK` and `QUEU`. The version selects the decoding
+//! of the pin bitfields and the bus status of a cycle record. A missing, repeated or unknown
+//! chunk, a payload with unread bytes, a reserved pin bit that is set and data after the last
+//! test fail with the file, the offset and the cause.
 
 use std::{
     fs, iter,
@@ -40,6 +46,21 @@ const CYCLE_RECORD_SIZE: usize = 15;
 /// Size of one entry of the `RAM ` chunk in bytes.
 const RAM_ENTRY_SIZE: usize = 5;
 
+/// Size of a `HASH` payload in bytes.
+const HASH_SIZE: usize = 20;
+
+/// Size of the mnemonic field of a `META` payload in bytes.
+const MNEMONIC_SIZE: usize = 8;
+
+/// Number of reserved bytes at the end of a `META` payload.
+const META_RESERVED_SIZE: usize = 2;
+
+/// Value of the `META` extension field of a file without an opcode group extension.
+const NO_EXTENSION: u8 = 0xFF;
+
+/// Names of the segment registers of the `EA32` register field.
+const SEGMENT_REGISTER_NAMES: [&str; 6] = ["cs", "ss", "ds", "es", "fs", "gs"];
+
 /// Magic bytes at the start of a gzip stream.
 const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
 
@@ -49,7 +70,97 @@ const DEFLATE_MAXIMUM_RATIO: usize = 1032;
 /// Size of the smallest gzip stream: header and trailer.
 const GZIP_MINIMUM_SIZE: usize = 18;
 
-/// Register values of a `REGS` chunk.
+/// S2:S0 value of each bus status code of MOO 1.0. MOO 1.0 numbers the bus states INTA, IOR,
+/// IOW, MEMR, MEMW, HALT, CODE and PASV.
+const VERSION_1_0_BUS_STATUS: [u8; 8] = [0, 1, 2, 5, 6, 3, 4, 7];
+
+/// ALE bit of the first pin bitfield.
+const PIN_ALE: u8 = 1 << 0;
+
+/// INTR bit of the first pin bitfield in MOO 1.0, as the README of the 8088 suite defines it.
+const VERSION_1_0_PIN_INTR: u8 = 1 << 1;
+
+/// NMI bit of the first pin bitfield in MOO 1.0, as the README of the 8088 suite defines it.
+const VERSION_1_0_PIN_NMI: u8 = 1 << 2;
+
+/// BHE bit of the first pin bitfield in MOO 1.2.
+const VERSION_1_2_PIN_BHE: u8 = 1 << 1;
+
+/// READY bit of the first pin bitfield in MOO 1.2.
+const VERSION_1_2_PIN_READY: u8 = 1 << 2;
+
+/// LOCK bit of the first pin bitfield in MOO 1.2.
+const VERSION_1_2_PIN_LOCK: u8 = 1 << 3;
+
+/// INTR bit of the first pin bitfield in MOO 1.2.
+const VERSION_1_2_PIN_INTR: u8 = 1 << 4;
+
+/// NMI bit of the first pin bitfield in MOO 1.2.
+const VERSION_1_2_PIN_NMI: u8 = 1 << 5;
+
+/// BUSY bit of the first pin bitfield in MOO 1.2.
+const VERSION_1_2_PIN_BUSY: u8 = 1 << 6;
+
+/// Reserved bit of the first pin bitfield in MOO 1.2.
+const VERSION_1_2_PIN_RESERVED: u8 = 1 << 7;
+
+/// BHE bit of the second pin bitfield.
+const PIN_HIGH_BHE: u8 = 1 << 0;
+
+/// MOO format version of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MooVersion {
+    /// Version 1.0: bus status in the MOO 1.0 numbering, ALE, INTR and NMI in the first pin
+    /// bitfield after the README of the 8088 suite. The `INIT` and `FINA` chunks hold `QUEU`.
+    Version1_0,
+    /// Version 1.2: bus status as S2:S0, ALE, BHE, READY, LOCK, INTR, NMI and BUSY in the
+    /// first pin bitfield. The file holds a `META` chunk.
+    Version1_2,
+}
+
+/// File metadata of a `META` chunk.
+#[derive(Debug, Clone)]
+pub struct MooMetadata {
+    /// Major version of the test collection.
+    pub collection_major: u8,
+    /// Minor version of the test collection.
+    pub collection_minor: u8,
+    /// CPU model that generated the tests (0 is the 8088, 1 the 8086).
+    pub cpu_type: u8,
+    /// Opcode of the tested instruction, `u32::MAX` for a file with several opcodes.
+    pub opcode: u32,
+    /// Mnemonic of the tested instruction without the padding.
+    pub mnemonic: String,
+    /// Number of tests of the file.
+    pub test_count: u32,
+    /// Base seed of the generator for the file.
+    pub file_seed: u64,
+    /// CPU mode of the tests, 0 for real mode.
+    pub cpu_mode: u8,
+    /// ModR/M reg field of the opcode group, `None` for an opcode without a group extension.
+    pub extension: Option<u8>,
+}
+
+impl MooMetadata {
+    /// Returns the mnemonic, the opcode, the extension, the collection version and the file
+    /// seed as one line.
+    pub fn describe(&self) -> String {
+        let extension = self
+            .extension
+            .map(|extension| format!(".{extension}"))
+            .unwrap_or_default();
+        format!(
+            "{} {:02X}{extension}, collection {}.{}, file seed {:#018X}",
+            self.mnemonic,
+            self.opcode,
+            self.collection_major,
+            self.collection_minor,
+            self.file_seed
+        )
+    }
+}
+
+/// Register values of a `REGS` or `RMSK` chunk.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RegisterSet {
     /// Bit `n` set when register `n` is present.
@@ -65,22 +176,90 @@ impl RegisterSet {
     }
 }
 
+/// Effective address of the memory operand of an `EA32` chunk.
+#[derive(Debug, Clone, Copy)]
+pub struct EffectiveAddress {
+    /// Segment register of the address (0 CS, 1 SS, 2 DS, 3 ES, 4 FS, 5 GS).
+    pub segment_register: u8,
+    /// Value of the segment register.
+    pub selector: u16,
+    /// Base address of the segment.
+    pub base: u32,
+    /// Limit of the segment.
+    pub limit: u32,
+    /// Offset within the segment.
+    pub offset: u32,
+    /// Linear address.
+    pub linear: u32,
+    /// Physical address.
+    pub physical: u32,
+}
+
+impl EffectiveAddress {
+    /// Returns the address with its segment as one line.
+    pub fn describe(&self) -> String {
+        let segment = SEGMENT_REGISTER_NAMES
+            .get(usize::from(self.segment_register))
+            .unwrap_or(&"??");
+        format!(
+            "{segment}={:04X} base {:05X} limit {:04X} offset {:04X} linear {:05X} physical \
+             {:05X}",
+            self.selector, self.base, self.limit, self.offset, self.linear, self.physical
+        )
+    }
+}
+
 /// CPU state of an `INIT` or `FINA` chunk.
 #[derive(Debug, Clone, Default)]
 pub struct MooState {
     /// Registers of the `REGS` chunk.
     pub registers: RegisterSet,
+    /// Masks of the registers with undefined bits of the `RMSK` chunk. A set mask bit marks a
+    /// defined register bit.
+    pub register_masks: Option<RegisterSet>,
     /// Address and value pairs of the `RAM ` chunk.
     pub ram: Vec<(u32, u8)>,
     /// Instruction queue bytes of the `QUEU` chunk.
-    pub queue: Vec<u8>,
+    pub queue: Option<Vec<u8>>,
+    /// Effective address of the memory operand of the `EA32` chunk.
+    pub effective_address: Option<EffectiveAddress>,
 }
 
-/// One clock of the `CYCL` chunk.
+/// Generator data of a `GMET` chunk.
+#[derive(Debug, Clone, Copy)]
+pub struct GeneratorMetadata {
+    /// Seed of the generator for the test.
+    pub seed: u64,
+    /// Number of attempts the generator took to create the test.
+    pub attempts: u16,
+}
+
+/// Interrupt of an `EXCP` chunk.
+#[derive(Debug, Clone, Copy)]
+pub struct MooException {
+    /// Interrupt type.
+    pub number: u8,
+    /// Physical address of the FLAGS word the interrupt pushes.
+    pub flags_address: u32,
+}
+
+/// One clock of the `CYCL` chunk. The pin fields hold the pin levels, true is the high level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MooCycle {
-    /// Pin bitfield: bit 0 is ALE, bit 1 the INTR input and bit 2 the NMI input.
-    pub pins: u8,
+    /// ALE pin.
+    pub ale: bool,
+    /// BHE pin. The pin is active low.
+    pub bhe: bool,
+    /// READY input, `None` in MOO 1.0.
+    pub ready: Option<bool>,
+    /// LOCK pin, `None` in MOO 1.0. The pin is active low.
+    pub lock: Option<bool>,
+    /// INTR input.
+    pub intr: bool,
+    /// NMI input.
+    pub nmi: bool,
+    /// BUSY input that drives the TEST pin, `None` in MOO 1.0.
+    pub busy: Option<bool>,
     /// Multiplexed address and data bus.
     pub address: u32,
     /// Segment status S4:S3, 4 when not valid.
@@ -89,11 +268,9 @@ pub struct MooCycle {
     pub memory: u8,
     /// I/O status: read in bit 2, advanced write in bit 1, write in bit 0.
     pub io: u8,
-    /// Second pin bitfield: bit 0 is the BHE pin level of a CPU with a 16-bit bus.
-    pub pins_high: u8,
     /// Data bus.
     pub data: u16,
-    /// Bus status in MOO numbering (0 INTA, 1 IOR, 2 IOW, 3 MEMR, 4 MEMW, 5 HALT, 6 CODE, 7 PASV).
+    /// Bus status S2:S0.
     pub bus_status: u8,
     /// T-state (0 Ti, 1 T1, 2 T2, 3 T3, 4 T4, 5 Tw).
     pub t_state: u8,
@@ -101,28 +278,6 @@ pub struct MooCycle {
     pub queue_operation: u8,
     /// Byte read from the queue.
     pub queue_byte: u8,
-}
-
-impl MooCycle {
-    /// Returns the ALE pin.
-    pub fn ale(&self) -> bool {
-        self.pins & 1 != 0
-    }
-
-    /// Returns the INTR input.
-    pub fn intr(&self) -> bool {
-        self.pins & 2 != 0
-    }
-
-    /// Returns the NMI input.
-    pub fn nmi(&self) -> bool {
-        self.pins & 4 != 0
-    }
-
-    /// Returns the BHE pin level.
-    pub fn bhe(&self) -> bool {
-        self.pins_high & 1 != 0
-    }
 }
 
 /// One test of a MOO file.
@@ -140,8 +295,12 @@ pub struct MooTest {
     pub final_state: MooState,
     /// Clock trace of the instruction.
     pub cycles: Vec<MooCycle>,
-    /// SHA-1 hash of the source JSON test.
-    pub hash: Option<[u8; 20]>,
+    /// Interrupt that the instruction raised.
+    pub exception: Option<MooException>,
+    /// Generator data of the test.
+    pub generator: Option<GeneratorMetadata>,
+    /// SHA-1 hash of the test.
+    pub hash: Option<[u8; HASH_SIZE]>,
 }
 
 impl MooTest {
@@ -159,6 +318,15 @@ impl MooTest {
         }
     }
 
+    /// Returns the mask of the defined bits of the final register `index`, all ones when the
+    /// test has no mask for it.
+    pub fn defined_register_bits(&self, index: usize) -> u16 {
+        match self.final_state.register_masks {
+            Some(masks) if masks.has(index) => masks.values[index],
+            _ => u16::MAX,
+        }
+    }
+
     /// Returns the hash as a lowercase hex string, or `None` when the test has no hash.
     pub fn hash_hex(&self) -> Option<String> {
         self.hash
@@ -172,16 +340,21 @@ pub struct MooFile {
     path: PathBuf,
     /// Decompressed contents.
     data: Vec<u8>,
+    /// Format version of the header.
+    pub version: MooVersion,
     /// CPU name of the header, padded with spaces.
     pub cpu_name: String,
     /// Number of tests in the file.
     pub test_count: u32,
-    /// Offset of the first chunk after the header chunk.
+    /// Metadata of the `META` chunk.
+    pub metadata: Option<MooMetadata>,
+    /// Offset of the first `TEST` chunk.
     tests_offset: usize,
 }
 
 impl MooFile {
-    /// Reads and decompresses the gzipped MOO file at `path` and parses its header.
+    /// Reads and decompresses the gzipped MOO file at `path` and parses its header and its
+    /// metadata.
     ///
     /// Panics with the file, the offset and the cause on malformed input.
     pub fn open(path: &Path) -> Self {
@@ -195,21 +368,40 @@ impl MooFile {
         }
         let version_major = header.u8();
         let version_minor = header.u8();
-        if version_major != 1 || version_minor > 1 {
-            header.fail(&format!(
+        let version = match (version_major, version_minor) {
+            (1, 0) => MooVersion::Version1_0,
+            (1, 2) => MooVersion::Version1_2,
+            _ => header.fail(&format!(
                 "unsupported MOO version {version_major}.{version_minor}"
-            ));
-        }
+            )),
+        };
         header.bytes(2);
         let test_count = header.u32();
         let cpu_name = String::from_utf8_lossy(header.bytes(4)).into_owned();
         header.expect_end("the chunk \"MOO \"");
+        if version == MooVersion::Version1_2 && reader.peek_tag() != Some(*b"META") {
+            reader.fail("the MOO 1.2 file lacks the chunk \"META\" after the header");
+        }
+        let metadata = (reader.peek_tag() == Some(*b"META")).then(|| {
+            let (_, mut payload) = reader.chunk();
+            let metadata = read_metadata(&mut payload);
+            payload.expect_end("the chunk \"META\"");
+            if metadata.test_count != test_count {
+                payload.fail(&format!(
+                    "the chunk \"META\" counts {} tests, the header {test_count}",
+                    metadata.test_count
+                ));
+            }
+            metadata
+        });
         let tests_offset = reader.offset;
         Self {
             path: path.to_owned(),
             data,
+            version,
             cpu_name,
             test_count,
+            metadata,
             tests_offset,
         }
     }
@@ -233,7 +425,7 @@ impl MooFile {
                 return None;
             }
             tests_read += 1;
-            Some(read_test(&mut reader))
+            Some(read_test(&mut reader, self.version))
         })
     }
 }
@@ -343,6 +535,11 @@ impl<'a> ByteReader<'a> {
         u32::from_le_bytes(self.bytes(4).try_into().unwrap())
     }
 
+    /// Reads a 64-bit value.
+    fn u64(&mut self) -> u64 {
+        u64::from_le_bytes(self.bytes(8).try_into().unwrap())
+    }
+
     /// Reads a 32-bit length or count field as `usize`.
     fn length(&mut self) -> usize {
         self.u32() as usize
@@ -359,6 +556,12 @@ impl<'a> ByteReader<'a> {
         if !self.is_empty() {
             self.fail(&format!("{what} holds {} unread bytes", self.remaining()));
         }
+    }
+
+    /// Returns the type of the next chunk without reading it, or `None` at the end of the
+    /// payload or before a truncated chunk type.
+    fn peek_tag(&self) -> Option<[u8; 4]> {
+        (self.remaining() >= 4).then(|| self.data[self.offset..self.offset + 4].try_into().unwrap())
     }
 
     /// Reads a chunk header and returns the chunk type and a cursor over its payload. The
@@ -439,8 +642,35 @@ fn read_chunks<'a>(
     }
 }
 
-/// Reads the next chunk, which must be a `TEST` chunk.
-fn read_test(reader: &mut ByteReader) -> MooTest {
+/// Reads a `META` payload.
+fn read_metadata(reader: &mut ByteReader) -> MooMetadata {
+    let collection_major = reader.u8();
+    let collection_minor = reader.u8();
+    let cpu_type = reader.u8();
+    let opcode = reader.u32();
+    let mnemonic = String::from_utf8_lossy(reader.bytes(MNEMONIC_SIZE))
+        .trim_end()
+        .to_owned();
+    let test_count = reader.u32();
+    let file_seed = reader.u64();
+    let cpu_mode = reader.u8();
+    let extension = reader.u8();
+    reader.bytes(META_RESERVED_SIZE);
+    MooMetadata {
+        collection_major,
+        collection_minor,
+        cpu_type,
+        opcode,
+        mnemonic,
+        test_count,
+        file_seed,
+        cpu_mode,
+        extension: (extension != NO_EXTENSION).then_some(extension),
+    }
+}
+
+/// Reads the next chunk, which must be a `TEST` chunk, of a file of `version`.
+fn read_test(reader: &mut ByteReader, version: MooVersion) -> MooTest {
     let start = reader.offset;
     let (tag, mut payload) = reader.chunk();
     if &tag != b"TEST" {
@@ -457,34 +687,52 @@ fn read_test(reader: &mut ByteReader) -> MooTest {
         &mut payload,
         "TEST",
         &[*b"NAME", *b"BYTS", *b"INIT", *b"FINA", *b"CYCL"],
-        &[*b"HASH"],
+        &[*b"GMET", *b"EXCP", *b"HASH"],
         |tag, chunk| match tag {
             b"NAME" => {
                 test.name = String::from_utf8_lossy(chunk.length_prefixed_bytes()).into_owned();
             }
             b"BYTS" => test.bytes = chunk.length_prefixed_bytes().to_vec(),
-            b"INIT" => test.initial = read_state(chunk, "INIT"),
-            b"FINA" => test.final_state = read_state(chunk, "FINA"),
-            b"CYCL" => test.cycles = read_cycles(chunk),
-            b"HASH" => test.hash = Some(chunk.bytes(20).try_into().unwrap()),
+            b"INIT" => test.initial = read_state(chunk, "INIT", version),
+            b"FINA" => test.final_state = read_state(chunk, "FINA", version),
+            b"CYCL" => test.cycles = read_cycles(chunk, version),
+            b"GMET" => {
+                test.generator = Some(GeneratorMetadata {
+                    seed: chunk.u64(),
+                    attempts: chunk.u16(),
+                });
+            }
+            b"EXCP" => {
+                test.exception = Some(MooException {
+                    number: chunk.u8(),
+                    flags_address: chunk.u32(),
+                });
+            }
+            b"HASH" => test.hash = Some(chunk.bytes(HASH_SIZE).try_into().unwrap()),
             _ => unreachable!("read_chunks admits only the listed tags"),
         },
     );
     test
 }
 
-/// Reads the subchunks of an `INIT` or `FINA` payload. `container` names the chunk. The
-/// `INIT` chunk must hold every register.
-fn read_state(reader: &mut ByteReader, container: &str) -> MooState {
+/// Reads the subchunks of an `INIT` or `FINA` payload of a file of `version`. `container`
+/// names the chunk. The `INIT` chunk must hold every register.
+fn read_state(reader: &mut ByteReader, container: &str, version: MooVersion) -> MooState {
     let start = reader.offset;
     let mut state = MooState::default();
+    let (mandatory, optional): (&[[u8; 4]], &[[u8; 4]]) = match (version, container) {
+        (MooVersion::Version1_0, _) => (&[*b"REGS", *b"RAM ", *b"QUEU"], &[]),
+        (MooVersion::Version1_2, "INIT") => (&[*b"REGS", *b"RAM "], &[*b"QUEU", *b"EA32"]),
+        (MooVersion::Version1_2, _) => (&[*b"REGS", *b"RAM "], &[*b"RMSK", *b"QUEU"]),
+    };
     read_chunks(
         reader,
         container,
-        &[*b"REGS", *b"RAM ", *b"QUEU"],
-        &[],
+        mandatory,
+        optional,
         |tag, chunk| match tag {
             b"REGS" => state.registers = read_registers(chunk),
+            b"RMSK" => state.register_masks = Some(read_registers(chunk)),
             b"RAM " => {
                 let count = chunk.length();
                 if count > chunk.remaining() / RAM_ENTRY_SIZE {
@@ -492,7 +740,18 @@ fn read_state(reader: &mut ByteReader, container: &str) -> MooState {
                 }
                 state.ram = (0..count).map(|_| (chunk.u32(), chunk.u8())).collect();
             }
-            b"QUEU" => state.queue = chunk.length_prefixed_bytes().to_vec(),
+            b"QUEU" => state.queue = Some(chunk.length_prefixed_bytes().to_vec()),
+            b"EA32" => {
+                state.effective_address = Some(EffectiveAddress {
+                    segment_register: chunk.u8(),
+                    selector: chunk.u16(),
+                    base: chunk.u32(),
+                    limit: chunk.u32(),
+                    offset: chunk.u32(),
+                    linear: chunk.u32(),
+                    physical: chunk.u32(),
+                });
+            }
             _ => unreachable!("read_chunks admits only the listed tags"),
         },
     );
@@ -509,12 +768,12 @@ fn read_state(reader: &mut ByteReader, container: &str) -> MooState {
     state
 }
 
-/// Reads a `REGS` payload. Panics on a bitmask bit past the last register.
+/// Reads a `REGS` or `RMSK` payload. Panics on a bitmask bit past the last register.
 fn read_registers(reader: &mut ByteReader) -> RegisterSet {
     let bitmask = reader.u16();
     if bitmask & !ALL_REGISTERS != 0 {
         reader.fail(&format!(
-            "REGS bitmask {bitmask:#06X} sets a bit past the {REGISTER_COUNT} registers"
+            "register bitmask {bitmask:#06X} sets a bit past the {REGISTER_COUNT} registers"
         ));
     }
     let mut set = RegisterSet {
@@ -529,27 +788,83 @@ fn read_registers(reader: &mut ByteReader) -> RegisterSet {
     set
 }
 
-/// Reads a `CYCL` payload.
-fn read_cycles(reader: &mut ByteReader) -> Vec<MooCycle> {
+/// Reads a `CYCL` payload of a file of `version`.
+fn read_cycles(reader: &mut ByteReader, version: MooVersion) -> Vec<MooCycle> {
     let count = reader.length();
     if count > reader.remaining() / CYCLE_RECORD_SIZE {
         reader.fail(&format!("cycle count {count} exceeds the chunk"));
     }
     let mut cycles = Vec::with_capacity(count);
     for _ in 0..count {
-        cycles.push(MooCycle {
-            pins: reader.u8(),
-            address: reader.u32(),
-            segment: reader.u8(),
-            memory: reader.u8(),
-            io: reader.u8(),
-            pins_high: reader.u8(),
-            data: reader.u16(),
-            bus_status: reader.u8(),
-            t_state: reader.u8(),
-            queue_operation: reader.u8(),
-            queue_byte: reader.u8(),
-        });
+        let pins = reader.u8();
+        let address = reader.u32();
+        let segment = reader.u8();
+        let memory = reader.u8();
+        let io = reader.u8();
+        let pins_high = reader.u8();
+        let data = reader.u16();
+        let bus_status = reader.u8();
+        let t_state = reader.u8();
+        let queue_operation = reader.u8();
+        let queue_byte = reader.u8();
+        if pins_high & !PIN_HIGH_BHE != 0 {
+            reader.fail(&format!(
+                "the second pin bitfield {pins_high:#04X} sets a reserved bit"
+            ));
+        }
+        if bus_status > 7 {
+            reader.fail(&format!("bus status {bus_status} exceeds 7"));
+        }
+        let bhe = pins_high & PIN_HIGH_BHE != 0;
+        let mut cycle = MooCycle {
+            ale: pins & PIN_ALE != 0,
+            bhe,
+            ready: None,
+            lock: None,
+            intr: false,
+            nmi: false,
+            busy: None,
+            address,
+            segment,
+            memory,
+            io,
+            data,
+            bus_status,
+            t_state,
+            queue_operation,
+            queue_byte,
+        };
+        match version {
+            MooVersion::Version1_0 => {
+                if pins & !(PIN_ALE | VERSION_1_0_PIN_INTR | VERSION_1_0_PIN_NMI) != 0 {
+                    reader.fail(&format!(
+                        "the first pin bitfield {pins:#04X} sets a reserved bit"
+                    ));
+                }
+                cycle.intr = pins & VERSION_1_0_PIN_INTR != 0;
+                cycle.nmi = pins & VERSION_1_0_PIN_NMI != 0;
+                cycle.bus_status = VERSION_1_0_BUS_STATUS[usize::from(bus_status)];
+            }
+            MooVersion::Version1_2 => {
+                if pins & VERSION_1_2_PIN_RESERVED != 0 {
+                    reader.fail(&format!(
+                        "the first pin bitfield {pins:#04X} sets the reserved bit 7"
+                    ));
+                }
+                if (pins & VERSION_1_2_PIN_BHE != 0) != bhe {
+                    reader.fail(&format!(
+                        "the BHE bits of the pin bitfields {pins:#04X} and {pins_high:#04X} \
+                         differ"
+                    ));
+                }
+                cycle.ready = Some(pins & VERSION_1_2_PIN_READY != 0);
+                cycle.lock = Some(pins & VERSION_1_2_PIN_LOCK != 0);
+                cycle.intr = pins & VERSION_1_2_PIN_INTR != 0;
+                cycle.nmi = pins & VERSION_1_2_PIN_NMI != 0;
+                cycle.busy = Some(pins & VERSION_1_2_PIN_BUSY != 0);
+            }
+        }
+        cycles.push(cycle);
     }
     cycles
 }

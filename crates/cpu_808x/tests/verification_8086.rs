@@ -1,12 +1,12 @@
 #![cfg(feature = "verification")]
-//! SingleStepTests 8086 suite in cycle mode: registers, the full FLAGS word, final RAM, the
-//! ordered operand and I/O transfers and the pins and queue status of every clock.
+//! SingleStepTests 8086 v2 core suite in cycle mode: registers, the full FLAGS word, final RAM,
+//! the ordered operand and I/O transfers and the pins and queue status of every clock.
 
 #[macro_use]
 mod common;
 
 suite_files! {
-    I8086, "8086";
+    I8086, "8086", "8086/v2/core";
     op_00 => "00",
     op_01 => "01",
     op_02 => "02",
@@ -22,6 +22,7 @@ suite_files! {
     op_0c => "0C",
     op_0d => "0D",
     op_0e => "0E",
+    op_0f => "0F",
     op_10 => "10",
     op_11 => "11",
     op_12 => "12",
@@ -274,13 +275,6 @@ suite_files! {
     op_d6 => "D6",
     op_d7 => "D7",
     op_d8 => "D8",
-    op_d9 => "D9",
-    op_da => "DA",
-    op_db => "DB",
-    op_dc => "DC",
-    op_dd => "DD",
-    op_de => "DE",
-    op_df => "DF",
     op_e0 => "E0",
     op_e1 => "E1",
     op_e2 => "E2",
