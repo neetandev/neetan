@@ -219,6 +219,11 @@ impl I286State {
     pub fn set_compressed_flags(&mut self, v: u16) {
         self.flags.expand(v);
     }
+
+    /// Returns whether the CPU is in the shutdown state after a triple fault.
+    pub fn shutdown(&self) -> bool {
+        self.shutdown
+    }
 }
 
 impl ValidateState for I286State {

@@ -25,3 +25,6 @@
 [submodule "crates/cpu/tests/test386/upstream"]
 	path = crates/cpu/tests/test386/upstream
 	url = https://github.com/barotto/test386.asm
+[submodule "crates/cpu/tests/test286/upstream"]
+	path = crates/cpu/tests/test286/upstream
+	url = https://github.com/dbalsom/test286.asm

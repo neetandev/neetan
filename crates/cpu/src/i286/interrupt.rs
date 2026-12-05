@@ -1,7 +1,11 @@
 use super::{ADDRESS_MASK, I286};
 use crate::{PENDING_IRQ, PENDING_NMI, SegReg16};
 
+/// System descriptor type of a 286 task gate.
+const TASKGATE: u8 = 5;
+/// System descriptor type of a 286 interrupt gate.
 const INTGATE: u8 = 6;
+/// System descriptor type of a 286 trap gate.
 const TRAPGATE: u8 = 7;
 
 enum DoubleFaultResult {
@@ -122,9 +126,32 @@ impl I286 {
                     bus,
                 );
             }
+            TASKGATE => {
+                self.dispatch_task_gate(gate_selector, return_ip, error_code, ext, bus);
+            }
             _ => {
                 self.raise_fault_with_code(13, gate_offset as u16 + 2 + ext, bus);
             }
+        }
+    }
+
+    /// Delivers an interrupt through a task gate. The old task saves the return
+    /// IP. The new task receives the error code on its stack once the switch
+    /// completes without a fault.
+    fn dispatch_task_gate(
+        &mut self,
+        task_selector: u16,
+        return_ip: u16,
+        error_code: Option<u16>,
+        ext: u16,
+        bus: &mut impl common::Bus,
+    ) {
+        self.ip = return_ip;
+        if !self.switch_task(task_selector, super::TaskType::Call, ext, bus) {
+            return;
+        }
+        if let Some(code) = error_code {
+            self.push(bus, code);
         }
     }
 
@@ -270,7 +297,7 @@ impl I286 {
         }
 
         self.set_accessed_bit(gate_selector, bus);
-        let adjusted_selector = (gate_selector & !3) | target_dpl;
+        let adjusted_selector = (gate_selector & !3) | cpl;
         self.set_loaded_segment_cache(SegReg16::CS, adjusted_selector, descriptor);
         self.ip = gate_ip;
 

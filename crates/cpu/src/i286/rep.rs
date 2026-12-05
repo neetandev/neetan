@@ -60,6 +60,9 @@ impl I286 {
                     next = self.handle_rep_segment_prefix(bus, SegReg16::DS);
                 }
                 0xF0 => {
+                    if !self.check_io_privilege(bus) {
+                        return;
+                    }
                     rep_prefix_seen = true;
                     self.state.timing.note_lock_prefix(0);
                     next = self.fetch(bus);
@@ -90,6 +93,10 @@ impl I286 {
         let mut count = self.regs.word(WordReg::CX);
 
         if count == 0 {
+            return;
+        }
+
+        if matches!(next, 0x6C..=0x6F) && !self.check_io_privilege(bus) {
             return;
         }
 

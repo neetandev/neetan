@@ -715,19 +715,7 @@ test_opcode!(op_f6_3, "F6.3");
 test_opcode!(op_f6_4, "F6.4");
 test_opcode!(op_f6_5, "F6.5");
 test_opcode!(op_f6_6, "F6.6");
-// These vectors match a quirk of the specific CPU/model used to generate the
-// validation data, not strict 80286 divide-fault behavior. Keep them as local
-// skips until the upstream dataset is reconciled.
-test_opcode!(
-    op_f6_7,
-    "F6.7",
-    [
-        "0038b4bacfb75535b5da175f619b0812b16d0601",
-        "de153d1e3812cdb2c9d25272844b4b28a5adc35f",
-        "dce03c62813266bf0ba50e3325fa3898132cad1f",
-        "38a27640b8a9475f75998d2cab801d51eb8bb0b2",
-    ]
-);
+test_opcode!(op_f6_7, "F6.7");
 test_opcode!(op_f7_0, "F7.0");
 test_opcode!(op_f7_1, "F7.1");
 test_opcode!(op_f7_2, "F7.2");

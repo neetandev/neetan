@@ -347,6 +347,9 @@ impl I286 {
     }
 
     pub(super) fn insb(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         self.insb_body(bus);
         let timing = string_timing(0x6C);
         self.clk(timing.non_rep_base_cycles);
@@ -362,6 +365,9 @@ impl I286 {
     }
 
     pub(super) fn insw(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         self.insw_body(bus);
         let timing = string_timing(0x6D);
         self.clk(timing.non_rep_base_cycles);
@@ -378,6 +384,9 @@ impl I286 {
     }
 
     pub(super) fn outsb(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         self.outsb_body(bus);
         let timing = string_timing(0x6E);
         self.clk(timing.non_rep_base_cycles);
@@ -394,6 +403,9 @@ impl I286 {
     }
 
     pub(super) fn outsw(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         self.outsw_body(bus);
         let timing = string_timing(0x6F);
         self.clk(timing.non_rep_base_cycles);
