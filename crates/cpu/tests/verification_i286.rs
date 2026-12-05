@@ -14,7 +14,7 @@ use std::{
 use common::Cpu as _;
 use cpu::{I286, I286State};
 use metadata_json::{Metadata, load_metadata};
-use verification_common::{load_moo_tests, load_revocation_list};
+use verification_common::{MooException, load_moo_tests, load_revocation_list};
 
 const RAM_SIZE: usize = 16 << 20;
 const ADDRESS_MASK: u32 = 0x00FF_FFFF;
@@ -168,21 +168,52 @@ fn parse_stem(stem: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn status_and_mask(stem: &str) -> Option<(&str, u16)> {
+/// Returns the ModRM `reg` field of an instruction, skipping its prefixes.
+fn modrm_reg_field(instruction: &[u8]) -> Option<u8> {
+    let opcode_index = instruction
+        .iter()
+        .position(|byte| !matches!(byte, 0x26 | 0x2E | 0x36 | 0x3E | 0xF0 | 0xF2 | 0xF3))?;
+    instruction
+        .get(opcode_index + 1)
+        .map(|modrm| (modrm >> 3) & 7)
+}
+
+/// Returns the metadata status and flags mask of the instruction form in a test.
+/// A file without a `reg` extension in its name takes the form from the ModRM
+/// byte when the metadata lists the opcode only per `reg` field.
+fn status_and_mask(stem: &str, instruction: &[u8]) -> Option<(&'static str, u16)> {
     let metadata = metadata();
     let (opcode, reg_ext) = parse_stem(stem);
 
     let entry = metadata.opcodes.get(opcode)?;
-    if let Some(reg_ext) = reg_ext {
-        let reg_info = entry.reg.as_ref()?.get(reg_ext)?;
-        Some((
-            reg_info.status.as_str(),
-            reg_info.flags_mask.unwrap_or(0xFFFF),
-        ))
-    } else if let Some(status) = &entry.status {
-        Some((status.as_str(), entry.flags_mask.unwrap_or(0xFFFF)))
-    } else {
-        None
+    if let Some(status) = &entry.status
+        && reg_ext.is_none()
+    {
+        return Some((status.as_str(), entry.flags_mask.unwrap_or(0xFFFF)));
+    }
+    let reg_key = match reg_ext {
+        Some(reg_ext) => reg_ext.to_string(),
+        None => modrm_reg_field(instruction)?.to_string(),
+    };
+    let reg_info = entry.reg.as_ref()?.get(&reg_key)?;
+    Some((
+        reg_info.status.as_str(),
+        reg_info.flags_mask.unwrap_or(0xFFFF),
+    ))
+}
+
+/// Returns the compare mask of a final RAM byte. The bytes of the flags word an
+/// exception pushes keep only the flag bits the metadata defines for the opcode.
+fn pushed_flags_byte_mask(exception: Option<&MooException>, address: u32, flags_mask: u16) -> u8 {
+    let Some(exception) = exception else {
+        return 0xFF;
+    };
+    let flags_low_address = exception.flag_address & ADDRESS_MASK;
+    let flags_high_address = exception.flag_address.wrapping_add(1) & ADDRESS_MASK;
+    match address & ADDRESS_MASK {
+        address if address == flags_low_address => flags_mask as u8,
+        address if address == flags_high_address => (flags_mask >> 8) as u8,
+        _ => 0xFF,
     }
 }
 
@@ -218,20 +249,9 @@ fn format_flags_diff(expected: u16, actual: u16, mask: u16) -> String {
     )
 }
 
-fn run_test_file(stem: &str, local_revoked_hashes: &[&str]) {
+fn run_test_file(stem: &str) {
     let revoked = revocation_list();
-    let local_revoked: HashSet<String> = local_revoked_hashes
-        .iter()
-        .map(|hash| hash.to_ascii_lowercase())
-        .collect();
     let mut bus = TestBus::new();
-
-    let Some((status, flags_mask)) = status_and_mask(stem) else {
-        return;
-    };
-    if !should_test(status) {
-        return;
-    }
 
     let filename = format!("{stem}.MOO.gz");
     let path = test_dir().join(&filename);
@@ -240,12 +260,17 @@ fn run_test_file(stem: &str, local_revoked_hashes: &[&str]) {
 
     for test in &test_cases {
         if let Some(hash) = &test.hash
-            && (revoked.contains(&hash.to_ascii_lowercase())
-                || local_revoked.contains(&hash.to_ascii_lowercase()))
+            && revoked.contains(&hash.to_ascii_lowercase())
         {
             continue;
         }
-        if test.exception.is_some() {
+        let (status, flags_mask) = status_and_mask(stem, &test.bytes).unwrap_or_else(|| {
+            panic!(
+                "{filename}: no metadata for test idx={} ({})",
+                test.idx, test.name
+            )
+        });
+        if !should_test(status) {
             continue;
         }
 
@@ -342,7 +367,8 @@ fn run_test_file(stem: &str, local_revoked_hashes: &[&str]) {
 
         for &(address, expected_value) in &test.final_state.ram {
             let actual_value = bus.ram[(address & ADDRESS_MASK) as usize];
-            if actual_value != expected_value {
+            let compare_mask = pushed_flags_byte_mask(test.exception.as_ref(), address, flags_mask);
+            if (actual_value ^ expected_value) & compare_mask != 0 {
                 let initial_value = test
                     .initial
                     .ram
@@ -402,13 +428,7 @@ macro_rules! test_opcode {
     ($name:ident, $file:expr) => {
         #[test]
         fn $name() {
-            run_test_file($file, &[]);
-        }
-    };
-    ($name:ident, $file:expr, [$($skip_hash:expr),* $(,)?]) => {
-        #[test]
-        fn $name() {
-            run_test_file($file, &[$($skip_hash),*]);
+            run_test_file($file);
         }
     };
 }

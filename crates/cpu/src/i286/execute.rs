@@ -1172,7 +1172,6 @@ impl I286 {
             self.regs.word(WordReg::CX),
             self.regs.word(WordReg::AX),
         ];
-        self.regs.set_word(WordReg::SP, final_sp);
         for (index, value) in values.into_iter().enumerate() {
             self.write_word_seg(
                 bus,
@@ -1184,6 +1183,7 @@ impl I286 {
                 .timing
                 .borrow_internal_cycles(STACK_WORD_OVERLAP_CREDIT);
         }
+        self.regs.set_word(WordReg::SP, final_sp);
         self.clk(tail_cycles);
     }
 
@@ -1224,6 +1224,7 @@ impl I286 {
         let modrm = self.fetch(bus);
         let val = self.regs.word(self.reg_word(modrm)) as i16;
         if modrm::modrm_is_register(modrm) {
+            self.raise_fault(6, bus);
             return;
         }
         self.calc_ea(modrm, bus);
@@ -1468,7 +1469,11 @@ impl I286 {
 
     fn mov_rm_sreg(&mut self, bus: &mut impl common::Bus) {
         let modrm = self.fetch(bus);
-        let seg = SegReg16::from_index((modrm >> 3) & 3);
+        if modrm::modrm_register(modrm) > 3 {
+            self.raise_fault(6, bus);
+            return;
+        }
+        let seg = SegReg16::from_index(modrm::modrm_register(modrm));
         let val = self.sregs[seg as usize];
         self.put_rm_word(modrm, val, bus);
         self.clk_move_word_template(bus, modrm, MOV_WRITE_WORD_TIMING);
@@ -1499,6 +1504,10 @@ impl I286 {
 
     fn lea(&mut self, bus: &mut impl common::Bus) {
         let modrm = self.fetch(bus);
+        if modrm::modrm_is_register(modrm) {
+            self.raise_fault(6, bus);
+            return;
+        }
         self.calc_ea(modrm, bus);
         let reg = self.reg_word(modrm);
         let val = self.eo;
@@ -1517,6 +1526,10 @@ impl I286 {
 
     fn pop_rm(&mut self, bus: &mut impl common::Bus) {
         let modrm = self.fetch(bus);
+        if modrm::modrm_register(modrm) != 0 {
+            self.raise_fault(6, bus);
+            return;
+        }
         let sp_pen = self.sp_penalty(1);
         let val = self.pop(bus);
         self.put_rm_word(modrm, val, bus);
@@ -2010,6 +2023,10 @@ impl I286 {
 
     fn mov_rm_imm8(&mut self, bus: &mut impl common::Bus) {
         let modrm = self.fetch(bus);
+        if modrm::modrm_register(modrm) != 0 {
+            self.raise_fault(6, bus);
+            return;
+        }
         if modrm::modrm_is_register(modrm) {
             let val = self.fetch(bus);
             let reg = self.rm_byte(modrm);
@@ -2024,6 +2041,10 @@ impl I286 {
 
     fn mov_rm_imm16(&mut self, bus: &mut impl common::Bus) {
         let modrm = self.fetch(bus);
+        if modrm::modrm_register(modrm) != 0 {
+            self.raise_fault(6, bus);
+            return;
+        }
         if modrm::modrm_is_register(modrm) {
             let val = self.fetchword(bus);
             let reg = self.rm_word(modrm);
@@ -2038,6 +2059,10 @@ impl I286 {
 
     fn les(&mut self, bus: &mut impl common::Bus) {
         let modrm = self.fetch(bus);
+        if modrm::modrm_is_register(modrm) {
+            self.raise_fault(6, bus);
+            return;
+        }
         self.calc_ea(modrm, bus);
         let offset = self.seg_read_word(bus);
         self.state.timing.suppress_next_memory_read_window();
@@ -2052,6 +2077,10 @@ impl I286 {
 
     fn lds(&mut self, bus: &mut impl common::Bus) {
         let modrm = self.fetch(bus);
+        if modrm::modrm_is_register(modrm) {
+            self.raise_fault(6, bus);
+            return;
+        }
         self.calc_ea(modrm, bus);
         let offset = self.seg_read_word(bus);
         self.state.timing.suppress_next_memory_read_window();
@@ -2073,30 +2102,33 @@ impl I286 {
         let frame_read_split = level > 1
             && self.word_access_is_split(SegReg16::SS, self.regs.word(WordReg::BP).wrapping_sub(2));
         self.clk_prefetch(bus, 4);
-        self.push(bus, bp);
-        let frame_ptr = self.regs.word(WordReg::SP);
+        let mut stack_pointer = self.regs.word(WordReg::SP).wrapping_sub(2);
+        self.push_to(bus, stack_pointer, bp);
+        let frame_ptr = stack_pointer;
         if level > 0 {
             if stack_write_split {
                 self.clk(2);
             } else {
                 self.clk(4);
             }
+            let mut frame_read_pointer = bp;
             for _ in 1..level {
-                let bp_val = self.regs.word(WordReg::BP).wrapping_sub(2);
-                self.regs.set_word(WordReg::BP, bp_val);
-                let val = self.read_word_seg(bus, SegReg16::SS, bp_val);
+                frame_read_pointer = frame_read_pointer.wrapping_sub(2);
+                let val = self.read_word_seg(bus, SegReg16::SS, frame_read_pointer);
                 self.state.timing.suppress_next_read_writeback_gap();
-                self.push(bus, val);
+                stack_pointer = stack_pointer.wrapping_sub(2);
+                self.push_to(bus, stack_pointer, val);
             }
             if level > 1 {
                 self.state.timing.advance_visible_internal_cycles(2);
                 self.sync_timing_cycles();
             }
-            self.push(bus, frame_ptr);
+            stack_pointer = stack_pointer.wrapping_sub(2);
+            self.push_to(bus, stack_pointer, frame_ptr);
         }
         self.regs.set_word(WordReg::BP, frame_ptr);
-        let sp = self.regs.word(WordReg::SP).wrapping_sub(alloc);
-        self.regs.set_word(WordReg::SP, sp);
+        self.regs
+            .set_word(WordReg::SP, stack_pointer.wrapping_sub(alloc));
         if level == 0 {
             self.clk(9);
         } else if level == 1 {
@@ -2109,8 +2141,7 @@ impl I286 {
 
     fn leave(&mut self, bus: &mut impl common::Bus) {
         let bp = self.regs.word(WordReg::BP);
-        self.regs.set_word(WordReg::SP, bp);
-        let val = self.pop(bus);
+        let val = self.pop_from(bus, bp);
         self.regs.set_word(WordReg::BP, val);
         self.clk(5);
     }
@@ -2514,10 +2545,11 @@ impl I286 {
             17
         };
         if base == 0 {
-            self.regs.set_byte(ByteReg::AH, 0xFF);
-            let val = self.regs.byte(ByteReg::AL) as u32;
-            self.flags.set_szpf_byte(val);
-            self.clk(cycles);
+            // The divide step sets SF, ZF and PF from AL shifted right by one
+            // bit before it raises the divide error.
+            let shifted = u32::from(self.regs.byte(ByteReg::AL) >> 1);
+            self.flags.set_szpf_byte(shifted);
+            self.raise_fault(0, bus);
             return;
         }
         let al = self.regs.byte(ByteReg::AL);
@@ -2560,6 +2592,10 @@ impl I286 {
         if modrm::modrm_is_memory(modrm) {
             self.calc_ea(modrm, bus);
             operand_pointer = Some((self.eo, self.sregs[self.ea_seg as usize]));
+            // A real-mode memory operand must hold a word inside its segment.
+            if !self.is_protected_mode() {
+                self.check_segment_access(self.ea_seg, self.eo, 2, false, bus);
+            }
         }
 
         let (mut pre_io_cycles, mut prefetch_lead_cycles): (u8, Option<u8>) = match self.ea_class {

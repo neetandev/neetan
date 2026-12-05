@@ -117,7 +117,7 @@ impl I286 {
                 self.tr_rights |= 0x02;
                 if let Some(addr) = self.descriptor_addr_checked(selector) {
                     let r = bus.read_byte(addr.wrapping_add(5) & ADDRESS_MASK);
-                    bus.write_byte(addr.wrapping_add(5) & ADDRESS_MASK, r | 0x02);
+                    self.write_byte_phys(bus, addr.wrapping_add(5), r | 0x02);
                 }
                 self.clk_modrm_prefetch(bus, modrm, 17, 19);
             }
@@ -149,12 +149,12 @@ impl I286 {
                     return;
                 }
                 self.calc_ea(modrm, bus);
-                bus.write_byte(self.ea, self.gdt_limit as u8);
-                bus.write_byte(self.seg_addr(1), (self.gdt_limit >> 8) as u8);
-                bus.write_byte(self.seg_addr(2), self.gdt_base as u8);
-                bus.write_byte(self.seg_addr(3), (self.gdt_base >> 8) as u8);
-                bus.write_byte(self.seg_addr(4), (self.gdt_base >> 16) as u8);
-                bus.write_byte(self.seg_addr(5), 0xFF);
+                self.write_byte_phys(bus, self.ea, self.gdt_limit as u8);
+                self.write_byte_phys(bus, self.seg_addr(1), (self.gdt_limit >> 8) as u8);
+                self.write_byte_phys(bus, self.seg_addr(2), self.gdt_base as u8);
+                self.write_byte_phys(bus, self.seg_addr(3), (self.gdt_base >> 8) as u8);
+                self.write_byte_phys(bus, self.seg_addr(4), (self.gdt_base >> 16) as u8);
+                self.write_byte_phys(bus, self.seg_addr(5), 0xFF);
                 self.clk(11);
             }
             1 => {
@@ -164,12 +164,12 @@ impl I286 {
                     return;
                 }
                 self.calc_ea(modrm, bus);
-                bus.write_byte(self.ea, self.idt_limit as u8);
-                bus.write_byte(self.seg_addr(1), (self.idt_limit >> 8) as u8);
-                bus.write_byte(self.seg_addr(2), self.idt_base as u8);
-                bus.write_byte(self.seg_addr(3), (self.idt_base >> 8) as u8);
-                bus.write_byte(self.seg_addr(4), (self.idt_base >> 16) as u8);
-                bus.write_byte(self.seg_addr(5), 0xFF);
+                self.write_byte_phys(bus, self.ea, self.idt_limit as u8);
+                self.write_byte_phys(bus, self.seg_addr(1), (self.idt_limit >> 8) as u8);
+                self.write_byte_phys(bus, self.seg_addr(2), self.idt_base as u8);
+                self.write_byte_phys(bus, self.seg_addr(3), (self.idt_base >> 8) as u8);
+                self.write_byte_phys(bus, self.seg_addr(4), (self.idt_base >> 16) as u8);
+                self.write_byte_phys(bus, self.seg_addr(5), 0xFF);
                 self.clk(12);
             }
             2 => {
