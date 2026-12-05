@@ -1,5 +1,8 @@
 use super::{ADDRESS_MASK, I286};
 
+/// Task switched bit of the machine status word.
+const MSW_TASK_SWITCHED: u16 = 0x0008;
+
 impl I286 {
     pub(super) fn extended_0f(&mut self, bus: &mut impl common::Bus) {
         let sub = self.fetch(bus);
@@ -8,8 +11,19 @@ impl I286 {
             0x01 => self.group_0f01(bus),
             0x02 => self.lar(bus),
             0x03 => self.lsl_instr(bus),
+            0x06 => self.clts(bus),
             _ => self.raise_fault(6, bus),
         }
+    }
+
+    /// CLTS: clears the task switched bit of the MSW. Protected mode requires CPL 0.
+    fn clts(&mut self, bus: &mut impl common::Bus) {
+        if self.is_protected_mode() && self.cpl() != 0 {
+            self.raise_fault_with_code(13, 0, bus);
+            return;
+        }
+        self.msw &= !MSW_TASK_SWITCHED;
+        self.clk(2);
     }
 
     fn group_0f00(&mut self, bus: &mut impl common::Bus) {

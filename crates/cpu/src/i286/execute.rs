@@ -648,7 +648,7 @@ impl I286 {
             0xF3 => self.repe(bus),
 
             // HLT
-            0xF4 => self.hlt(),
+            0xF4 => self.hlt(bus),
 
             // CMC
             0xF5 => self.cmc(),
@@ -660,8 +660,8 @@ impl I286 {
             // CLC, STC, CLI, STI, CLD, STD
             0xF8 => self.clc(),
             0xF9 => self.stc(),
-            0xFA => self.cli(),
-            0xFB => self.sti(),
+            0xFA => self.cli(bus),
+            0xFB => self.sti(bus),
             0xFC => self.cld(),
             0xFD => self.std(),
 
@@ -1476,8 +1476,18 @@ impl I286 {
 
     fn mov_sreg_rm(&mut self, bus: &mut impl common::Bus) {
         let modrm = self.fetch(bus);
+        let seg = match (modrm >> 3) & 7 {
+            0 => SegReg16::ES,
+            2 => SegReg16::SS,
+            3 => SegReg16::DS,
+            _ => {
+                // CS and the reg values 4 to 7 are invalid destinations. The
+                // CPU raises #UD before it reads the operand.
+                self.raise_fault(6, bus);
+                return;
+            }
+        };
         let val = self.get_rm_word(modrm, bus);
-        let seg = SegReg16::from_index((modrm >> 3) & 3);
         if !self.load_segment(seg, val, bus) {
             return;
         }
@@ -2164,7 +2174,7 @@ impl I286 {
         if self.flags.nt {
             let backlink = bus.read_byte(self.tr_base & ADDRESS_MASK) as u16
                 | ((bus.read_byte(self.tr_base.wrapping_add(1) & ADDRESS_MASK) as u16) << 8);
-            self.switch_task(backlink, super::TaskType::Iret, bus);
+            self.switch_task(backlink, super::TaskType::Iret, 0, bus);
             let flags_val = self.flags.compress();
             let cpl = self.cpl();
             self.flags.load_flags(flags_val, cpl, true);
@@ -2310,6 +2320,9 @@ impl I286 {
     }
 
     fn in_al_imm(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         let port = self.fetch(bus) as u16;
         if port != 0 && !self.state.timing.lock_active() {
             self.clk_visible(1);
@@ -2320,6 +2333,9 @@ impl I286 {
     }
 
     fn in_aw_imm(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         let port = self.fetch(bus) as u16;
         if port != 0 && !self.state.timing.lock_active() {
             self.clk_visible(1);
@@ -2330,6 +2346,9 @@ impl I286 {
     }
 
     fn out_imm_al(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         let port = self.fetch(bus) as u16;
         let val = self.regs.byte(ByteReg::AL);
         if port != 0 && !self.state.timing.lock_active() {
@@ -2340,6 +2359,9 @@ impl I286 {
     }
 
     fn out_imm_aw(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         let port = self.fetch(bus) as u16;
         let val = self.regs.word(WordReg::AX);
         if !self.state.timing.lock_active() {
@@ -2351,6 +2373,9 @@ impl I286 {
     }
 
     fn in_al_dw(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         let port = self.regs.word(WordReg::DX);
         let val = self.read_io_byte(bus, port);
         self.regs.set_byte(ByteReg::AL, val);
@@ -2358,6 +2383,9 @@ impl I286 {
     }
 
     fn in_aw_dw(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         let port = self.regs.word(WordReg::DX);
         let val = self.read_io_word(bus, port);
         self.regs.set_word(WordReg::AX, val);
@@ -2365,6 +2393,9 @@ impl I286 {
     }
 
     fn out_dw_al(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         let port = self.regs.word(WordReg::DX);
         let val = self.regs.byte(ByteReg::AL);
         self.write_io_byte(bus, port, val);
@@ -2373,6 +2404,9 @@ impl I286 {
     }
 
     fn out_dw_aw(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         let port = self.regs.word(WordReg::DX);
         let val = self.regs.word(WordReg::AX);
         self.write_io_word(bus, port, val);
@@ -2594,12 +2628,18 @@ impl I286 {
         self.clk(2);
     }
 
-    fn cli(&mut self) {
+    fn cli(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         self.flags.if_flag = false;
         self.clk(3);
     }
 
-    fn sti(&mut self) {
+    fn sti(&mut self, bus: &mut impl common::Bus) {
+        if !self.check_io_privilege(bus) {
+            return;
+        }
         self.flags.if_flag = true;
         self.no_interrupt = 1;
         self.clk(2);
@@ -2620,7 +2660,11 @@ impl I286 {
         self.clk(2);
     }
 
-    fn hlt(&mut self) {
+    fn hlt(&mut self, bus: &mut impl common::Bus) {
+        if self.is_protected_mode() && self.cpl() != 0 {
+            self.raise_fault_with_code(13, 0, bus);
+            return;
+        }
         self.halted = true;
         self.state.timing.note_halt();
         self.sync_timing_cycles();

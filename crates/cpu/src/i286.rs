@@ -736,6 +736,24 @@ impl I286 {
         self.sregs[SegReg16::CS as usize] & 3
     }
 
+    /// Returns whether the I/O privilege level permits I/O, CLI, STI and LOCK.
+    /// Protected mode requires CPL <= IOPL. Real mode permits them always.
+    #[inline(always)]
+    fn io_privilege_granted(&self) -> bool {
+        !self.is_protected_mode() || self.cpl() <= u16::from(self.flags.iopl)
+    }
+
+    /// Raises #GP(0) when the I/O privilege level denies the instruction.
+    /// Returns whether the instruction may continue.
+    #[inline(always)]
+    fn check_io_privilege(&mut self, bus: &mut impl common::Bus) -> bool {
+        if self.io_privilege_granted() {
+            return true;
+        }
+        self.raise_fault_with_code(13, 0, bus);
+        false
+    }
+
     #[inline(always)]
     fn is_protected_mode(&self) -> bool {
         self.msw & 1 != 0
@@ -835,14 +853,9 @@ impl I286 {
         self.raise_fault_with_code(vector, Self::segment_error_code(selector), bus);
     }
 
-    fn raise_segment_protection(
-        &mut self,
-        seg: SegReg16,
-        selector: u16,
-        bus: &mut impl common::Bus,
-    ) {
-        let vector = if seg == SegReg16::SS { 12 } else { 13 };
-        self.raise_fault_with_code(vector, Self::segment_error_code(selector), bus);
+    /// Raises #GP with the error code of `selector`.
+    fn raise_segment_protection(&mut self, selector: u16, bus: &mut impl common::Bus) {
+        self.raise_fault_with_code(13, Self::segment_error_code(selector), bus);
     }
 
     fn load_protected_segment(
@@ -856,12 +869,12 @@ impl I286 {
             return true;
         }
         if selector & 0xFFFC == 0 {
-            self.raise_segment_protection(seg, selector, bus);
+            self.raise_segment_protection(selector, bus);
             return false;
         }
 
         let Some(descriptor) = self.decode_descriptor(selector, bus) else {
-            self.raise_segment_protection(seg, selector, bus);
+            self.raise_segment_protection(selector, bus);
             return false;
         };
         let rights = descriptor.rights;
@@ -873,16 +886,16 @@ impl I286 {
         match seg {
             SegReg16::CS => {
                 if !Self::descriptor_is_segment(rights) || !Self::descriptor_is_code(rights) {
-                    self.raise_segment_protection(seg, selector, bus);
+                    self.raise_segment_protection(selector, bus);
                     return false;
                 }
                 if Self::descriptor_is_conforming_code(rights) {
                     if dpl > cpl {
-                        self.raise_segment_protection(seg, selector, bus);
+                        self.raise_segment_protection(selector, bus);
                         return false;
                     }
                 } else if dpl != cpl || rpl > cpl {
-                    self.raise_segment_protection(seg, selector, bus);
+                    self.raise_segment_protection(selector, bus);
                     return false;
                 }
                 // Present check for CS -> #NP.
@@ -918,15 +931,15 @@ impl I286 {
             }
             SegReg16::DS | SegReg16::ES => {
                 if !Self::descriptor_is_segment(rights) {
-                    self.raise_segment_protection(seg, selector, bus);
+                    self.raise_segment_protection(selector, bus);
                     return false;
                 }
                 if !Self::descriptor_is_readable(rights) {
-                    self.raise_segment_protection(seg, selector, bus);
+                    self.raise_segment_protection(selector, bus);
                     return false;
                 }
                 if !Self::descriptor_is_conforming_code(rights) && dpl < cpl.max(rpl) {
-                    self.raise_segment_protection(seg, selector, bus);
+                    self.raise_segment_protection(selector, bus);
                     return false;
                 }
                 // Present check for DS/ES -> #NP.
@@ -1336,15 +1349,24 @@ impl I286 {
         bus.write_byte(addr.wrapping_add(1) & ADDRESS_MASK, (value >> 8) as u8);
     }
 
-    fn switch_task(&mut self, ntask: u16, task_type: TaskType, bus: &mut impl common::Bus) {
+    /// Switches to the task of the TSS selector `ntask`. `ext` is the EXT bit of the
+    /// error codes of the faults the switch raises. Returns false when a fault
+    /// aborts the switch.
+    fn switch_task(
+        &mut self,
+        ntask: u16,
+        task_type: TaskType,
+        ext: u16,
+        bus: &mut impl common::Bus,
+    ) -> bool {
         if ntask & 0x0004 != 0 {
-            self.raise_fault_with_code(10, Self::segment_error_code(ntask), bus);
-            return;
+            self.raise_fault_with_code(10, Self::segment_error_code(ntask) + ext, bus);
+            return false;
         }
 
         let Some(naddr) = self.descriptor_addr_checked(ntask) else {
-            self.raise_fault_with_code(10, Self::segment_error_code(ntask), bus);
-            return;
+            self.raise_fault_with_code(10, Self::segment_error_code(ntask) + ext, bus);
+            return false;
         };
 
         let ndesc = SegmentDescriptor {
@@ -1357,27 +1379,27 @@ impl I286 {
 
         let r = ndesc.rights;
         if Self::descriptor_is_segment(r) || (r & 0x0D) != 0x01 {
-            self.raise_fault_with_code(13, Self::segment_error_code(ntask), bus);
-            return;
+            self.raise_fault_with_code(13, Self::segment_error_code(ntask) + ext, bus);
+            return false;
         }
         if task_type == TaskType::Iret {
             if r & 0x02 == 0 {
-                self.raise_fault_with_code(13, Self::segment_error_code(ntask), bus);
-                return;
+                self.raise_fault_with_code(13, Self::segment_error_code(ntask) + ext, bus);
+                return false;
             }
         } else if r & 0x02 != 0 {
-            self.raise_fault_with_code(13, Self::segment_error_code(ntask), bus);
-            return;
+            self.raise_fault_with_code(13, Self::segment_error_code(ntask) + ext, bus);
+            return false;
         }
 
         if !Self::descriptor_present(r) {
-            self.raise_fault_with_code(11, Self::segment_error_code(ntask), bus);
-            return;
+            self.raise_fault_with_code(11, Self::segment_error_code(ntask) + ext, bus);
+            return false;
         }
 
         if ndesc.limit < 43 {
-            self.raise_fault_with_code(10, Self::segment_error_code(ntask), bus);
-            return;
+            self.raise_fault_with_code(10, Self::segment_error_code(ntask) + ext, bus);
+            return false;
         }
 
         let mut flags = self.flags.compress();
@@ -1474,13 +1496,13 @@ impl I286 {
 
         // Load LDT from new TSS.
         if ntss_ldt & 0x0004 != 0 {
-            self.raise_fault_with_code(10, Self::segment_error_code(ntss_ldt), bus);
-            return;
+            self.raise_fault_with_code(10, Self::segment_error_code(ntss_ldt) + ext, bus);
+            return false;
         }
         if ntss_ldt & 0xFFFC != 0 {
             let Some(ldtaddr) = self.descriptor_addr_checked(ntss_ldt) else {
-                self.raise_fault_with_code(10, Self::segment_error_code(ntss_ldt), bus);
-                return;
+                self.raise_fault_with_code(10, Self::segment_error_code(ntss_ldt) + ext, bus);
+                return false;
             };
             let ldt_desc = SegmentDescriptor {
                 limit: self.read_word_phys(bus, ldtaddr),
@@ -1491,12 +1513,12 @@ impl I286 {
             };
             let lr = ldt_desc.rights;
             if Self::descriptor_is_segment(lr) || (lr & 0x0F) != 0x02 {
-                self.raise_fault_with_code(10, Self::segment_error_code(ntss_ldt), bus);
-                return;
+                self.raise_fault_with_code(10, Self::segment_error_code(ntss_ldt) + ext, bus);
+                return false;
             }
             if !Self::descriptor_present(lr) {
-                self.raise_fault_with_code(10, Self::segment_error_code(ntss_ldt), bus);
-                return;
+                self.raise_fault_with_code(10, Self::segment_error_code(ntss_ldt) + ext, bus);
+                return false;
             }
             self.ldtr = ntss_ldt;
             self.ldtr_base = ldt_desc.base;
@@ -1515,89 +1537,103 @@ impl I286 {
 
         // Load segment registers from new TSS. SS first (uses new CS RPL as CPL).
         let new_cpl = ntss_cs & 3;
-        self.load_task_data_segment(SegReg16::SS, ntss_ss, new_cpl, bus);
-        self.load_task_code_segment(ntss_cs, ntss_ip, bus);
+        if !self.load_task_data_segment(SegReg16::SS, ntss_ss, new_cpl, ext, bus)
+            || !self.load_task_code_segment(ntss_cs, ntss_ip, ext, bus)
+        {
+            return false;
+        }
         let cpl = self.cpl();
-        self.load_task_data_segment(SegReg16::ES, ntss_es, cpl, bus);
-        self.load_task_data_segment(SegReg16::DS, ntss_ds, cpl, bus);
+        self.load_task_data_segment(SegReg16::ES, ntss_es, cpl, ext, bus)
+            && self.load_task_data_segment(SegReg16::DS, ntss_ds, cpl, ext, bus)
     }
 
+    /// Loads a data segment register from the new TSS. Returns false when it raises #TS.
     fn load_task_data_segment(
         &mut self,
         seg: SegReg16,
         selector: u16,
         required_cpl: u16,
+        ext: u16,
         bus: &mut impl common::Bus,
-    ) {
+    ) -> bool {
         if selector & 0xFFFC == 0 {
             self.set_null_segment(seg, selector);
-            return;
+            return true;
         }
         let Some(descriptor) = self.decode_descriptor(selector, bus) else {
-            self.raise_fault_with_code(10, Self::segment_error_code(selector), bus);
-            return;
+            self.raise_fault_with_code(10, Self::segment_error_code(selector) + ext, bus);
+            return false;
         };
         let rights = descriptor.rights;
         if seg == SegReg16::SS {
             if !Self::descriptor_is_segment(rights) || !Self::descriptor_is_writable(rights) {
-                self.raise_fault_with_code(10, Self::segment_error_code(selector), bus);
-                return;
+                self.raise_fault_with_code(10, Self::segment_error_code(selector) + ext, bus);
+                return false;
             }
             let dpl = Self::descriptor_dpl(rights);
             let rpl = selector & 3;
             if dpl != required_cpl || rpl != required_cpl {
-                self.raise_fault_with_code(10, Self::segment_error_code(selector), bus);
-                return;
+                self.raise_fault_with_code(10, Self::segment_error_code(selector) + ext, bus);
+                return false;
             }
         } else {
             if !Self::descriptor_is_segment(rights) || !Self::descriptor_is_readable(rights) {
-                self.raise_fault_with_code(10, Self::segment_error_code(selector), bus);
-                return;
+                self.raise_fault_with_code(10, Self::segment_error_code(selector) + ext, bus);
+                return false;
             }
             if !Self::descriptor_is_conforming_code(rights) {
                 let dpl = Self::descriptor_dpl(rights);
                 let rpl = selector & 3;
                 if dpl < required_cpl.max(rpl) {
-                    self.raise_fault_with_code(10, Self::segment_error_code(selector), bus);
-                    return;
+                    self.raise_fault_with_code(10, Self::segment_error_code(selector) + ext, bus);
+                    return false;
                 }
             }
         }
         if !Self::descriptor_present(rights) {
-            self.raise_fault_with_code(10, Self::segment_error_code(selector), bus);
-            return;
+            self.raise_fault_with_code(10, Self::segment_error_code(selector) + ext, bus);
+            return false;
         }
         self.set_accessed_bit(selector, bus);
         self.set_loaded_segment_cache(seg, selector, descriptor);
+        true
     }
 
-    fn load_task_code_segment(&mut self, selector: u16, offset: u16, bus: &mut impl common::Bus) {
+    /// Loads CS:IP from the new TSS. Returns false when it raises a fault.
+    fn load_task_code_segment(
+        &mut self,
+        selector: u16,
+        offset: u16,
+        ext: u16,
+        bus: &mut impl common::Bus,
+    ) -> bool {
         if selector & 0xFFFC == 0 {
-            self.raise_fault_with_code(10, Self::segment_error_code(selector), bus);
-            return;
+            self.raise_fault_with_code(10, Self::segment_error_code(selector) + ext, bus);
+            return false;
         }
         let Some(descriptor) = self.decode_descriptor(selector, bus) else {
-            self.raise_fault_with_code(10, Self::segment_error_code(selector), bus);
-            return;
+            self.raise_fault_with_code(10, Self::segment_error_code(selector) + ext, bus);
+            return false;
         };
         let rights = descriptor.rights;
         if !Self::descriptor_is_segment(rights) || !Self::descriptor_is_code(rights) {
-            self.raise_fault_with_code(10, Self::segment_error_code(selector), bus);
-            return;
+            self.raise_fault_with_code(10, Self::segment_error_code(selector) + ext, bus);
+            return false;
         }
         if !Self::descriptor_present(rights) {
-            self.raise_fault_with_code(11, Self::segment_error_code(selector), bus);
-            return;
+            self.raise_fault_with_code(11, Self::segment_error_code(selector) + ext, bus);
+            return false;
         }
         if offset > descriptor.limit {
-            self.raise_fault_with_code(10, 0, bus);
-            return;
+            self.raise_fault_with_code(10, ext, bus);
+            return false;
         }
         self.set_accessed_bit(selector, bus);
         let cpl = selector & 3;
         let adjusted = (selector & !3) | cpl;
         self.set_loaded_segment_cache(SegReg16::CS, adjusted, descriptor);
         self.ip = offset;
+        true
     }
 
     fn code_descriptor(
@@ -1731,7 +1767,7 @@ impl I286 {
                     let old_ss_base = self.seg_base(SegReg16::SS);
 
                     // Load new SS with target DPL as required privilege.
-                    self.load_task_data_segment(SegReg16::SS, tss_ss, target_dpl, bus);
+                    self.load_task_data_segment(SegReg16::SS, tss_ss, target_dpl, 0, bus);
                     self.regs.set_word(WordReg::SP, tss_sp);
 
                     self.push(bus, saved_ss);
@@ -1758,7 +1794,7 @@ impl I286 {
             5 => {
                 // Task gate: extract TSS selector and switch.
                 let task_selector = self.read_word_phys(bus, addr.wrapping_add(2));
-                self.switch_task(task_selector, gate, bus);
+                self.switch_task(task_selector, gate, 0, bus);
                 let flags_val = self.flags.compress();
                 let cpl = self.cpl();
                 self.flags.load_flags(flags_val, cpl, true);
@@ -1766,7 +1802,7 @@ impl I286 {
             }
             1 => {
                 // Idle TSS descriptor: direct task switch.
-                self.switch_task(selector, gate, bus);
+                self.switch_task(selector, gate, 0, bus);
                 let flags_val = self.flags.compress();
                 let cpl = self.cpl();
                 self.flags.load_flags(flags_val, cpl, true);
@@ -1846,6 +1882,9 @@ impl I286 {
                         opcode = self.fetch(bus);
                     }
                     0xF0 => {
+                        if !self.check_io_privilege(bus) {
+                            break;
+                        }
                         let prefix_count_before_lock = prefix_count;
                         self.state.timing.note_lock_prefix(prefix_count_before_lock);
                         prefix_count = prefix_count.saturating_add(1);

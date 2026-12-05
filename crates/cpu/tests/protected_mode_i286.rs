@@ -1368,9 +1368,7 @@ fn i286_ret_far_inter_privilege_ring0_to_ring3() {
     // RETF at CS:0x0000
     place_at(&mut bus, PM_CODE_BASE, &[0xCB]);
 
-    // Ring 3 target: HLT
     let ring3_ip: u16 = 0x0100;
-    bus.ram[(PM_RING3_CODE_BASE + ring3_ip as u32) as usize] = 0xF4;
 
     // Stack frame: IP, CS(ring3), SP(ring3), SS(ring3)
     let sp = cpu.sp();
@@ -1380,9 +1378,8 @@ fn i286_ret_far_inter_privilege_ring0_to_ring3() {
     write_word_at(&mut bus, PM_STACK_BASE + sp as u32 + 6, PM_RING3_SS_SEL);
 
     cpu.step(&mut bus); // RETF -> ring 3
-    cpu.step(&mut bus); // HLT
 
-    assert!(cpu.halted());
+    assert_eq!(cpu.ip(), ring3_ip);
     assert_eq!(cpu.cs() & 3, 3, "CPL should be 3");
     assert_eq!(cpu.ss(), PM_RING3_SS_SEL);
     assert_eq!(cpu.sp(), 0xFF00);
@@ -1426,7 +1423,6 @@ fn i286_iret_inter_privilege_ring0_to_ring3() {
     place_at(&mut bus, PM_CODE_BASE, &[0xCF]);
 
     let ring3_ip: u16 = 0x0100;
-    bus.ram[(PM_RING3_CODE_BASE + ring3_ip as u32) as usize] = 0xF4;
 
     // IRET stack: IP, CS, FLAGS, SP, SS
     let sp = cpu.sp();
@@ -1437,9 +1433,8 @@ fn i286_iret_inter_privilege_ring0_to_ring3() {
     write_word_at(&mut bus, PM_STACK_BASE + sp as u32 + 8, PM_RING3_SS_SEL);
 
     cpu.step(&mut bus); // IRET -> ring 3
-    cpu.step(&mut bus); // HLT
 
-    assert!(cpu.halted());
+    assert_eq!(cpu.ip(), ring3_ip);
     assert_eq!(cpu.cs() & 3, 3, "CPL should be 3 after IRET");
     assert_eq!(cpu.ss(), PM_RING3_SS_SEL);
     assert_eq!(cpu.sp(), 0xFF00);
@@ -1583,7 +1578,6 @@ fn i286_ret_far_imm_inter_privilege_reads_correct_offset() {
     place_at(&mut bus, PM_CODE_BASE, &[0xCA, 0x04, 0x00]);
 
     let ring3_ip: u16 = 0x0100;
-    bus.ram[(PM_RING3_CODE_BASE + ring3_ip as u32) as usize] = 0xF4;
 
     // Stack layout for RETF 4 inter-privilege:
     // SP+0: IP
@@ -1599,9 +1593,8 @@ fn i286_ret_far_imm_inter_privilege_reads_correct_offset() {
     write_word_at(&mut bus, PM_STACK_BASE + sp as u32 + 10, PM_RING3_SS_SEL); // new SS
 
     cpu.step(&mut bus); // RETF 4 -> ring 3
-    cpu.step(&mut bus); // HLT
 
-    assert!(cpu.halted());
+    assert_eq!(cpu.ip(), ring3_ip);
     assert_eq!(cpu.cs() & 3, 3, "CPL should be 3");
     assert_eq!(cpu.ss(), PM_RING3_SS_SEL, "SS should be ring 3");
     // SP = new_sp + imm = 0xFE00 + 4 = 0xFE04
@@ -2102,9 +2095,6 @@ fn i286_ret_far_to_conforming_code_adopts_rpl() {
     let conforming_sel_rpl3: u16 = PM_CONFORMING_CS_SEL | 3; // 0x005B
     let target_ip: u16 = 0x0200;
 
-    // HLT at target
-    bus.ram[(PM_CODE_BASE + target_ip as u32) as usize] = 0xF4;
-
     // Build stack frame for RETF: [IP, CS(conforming RPL3), SP_new, SS_new]
     // This is an inter-privilege return (RPL=3 > CPL=0).
     let sp = cpu.sp();
@@ -2119,10 +2109,8 @@ fn i286_ret_far_to_conforming_code_adopts_rpl() {
     place_at(&mut bus, PM_CODE_BASE, &[0xCB]);
 
     cpu.step(&mut bus); // RETF
-    cpu.step(&mut bus); // HLT
 
-    assert!(cpu.halted());
-    assert_eq!(cpu.ip(), target_ip + 1);
+    assert_eq!(cpu.ip(), target_ip);
     assert_eq!(
         cpu.cs() & 3,
         3,
@@ -2623,4 +2611,113 @@ fn i286_task_switch_saves_and_restores_registers() {
     assert_eq!(cpu.state.bp(), 0x1357, "BP should be restored");
     assert_eq!(cpu.state.si(), 0x2468, "SI should be restored");
     assert_eq!(cpu.state.di(), 0x3579, "DI should be restored");
+}
+
+const PM_DF_HANDLER_IP: u16 = 0xC000;
+const PM_TASK_GATE_IRQ_VECTOR: u8 = 0x20;
+const PM_TASK_GATE_TYPE: u8 = 5;
+/// Stack pointer of the second task. Its SS selector is invalid.
+const PM_TSS2_STACK_POINTER: u16 = 0xE000;
+
+/// Points TSS2 at a ring 3 stack selector while its CS is ring 0. Loading SS raises #TS.
+fn write_tss2_with_invalid_stack(bus: &mut TestBus) {
+    write_tss(
+        bus,
+        PM_TSS2_BASE,
+        0,
+        0xFFF0,
+        PM_SS_SEL,
+        0x0400,
+        0x0002,
+        0,
+        0,
+        0,
+        0,
+        PM_TSS2_STACK_POINTER,
+        0,
+        0,
+        0,
+        PM_DS_SEL,
+        PM_CS_SEL,
+        PM_RING3_SS_SEL,
+        PM_DS_SEL,
+        0,
+    );
+}
+
+#[test]
+fn i286_task_gate_exception_skips_error_code_after_fault_in_new_task() {
+    let mut cpu = I286::new();
+    let mut bus = TestBus::new();
+    let state = setup_protected_mode_extended(&mut bus);
+    cpu.load_state(&state);
+
+    write_tss2_with_invalid_stack(&mut bus);
+    write_idt_gate(
+        &mut bus,
+        PM_IDT_BASE,
+        13,
+        0,
+        PM_TSS2_SEL,
+        PM_TASK_GATE_TYPE,
+        0,
+    );
+    write_idt_gate(&mut bus, PM_IDT_BASE, 8, PM_DF_HANDLER_IP, PM_CS_SEL, 6, 0);
+    bus.ram[(PM_CODE_BASE + PM_DF_HANDLER_IP as u32) as usize] = 0xF4;
+
+    // MOV AX, 0x00F8; MOV DS, AX raises #GP(00F8h). The #GP task gate fails at
+    // the SS of the new task. The contributory #TS escalates to #DF.
+    place_at(&mut bus, PM_CODE_BASE, &[0xB8, 0xF8, 0x00, 0x8E, 0xD8]);
+
+    cpu.step(&mut bus); // MOV AX
+    cpu.step(&mut bus); // MOV DS -> #GP -> task gate -> #TS -> #DF
+    cpu.step(&mut bus); // HLT
+
+    assert!(cpu.halted());
+    assert_eq!(cpu.ip(), PM_DF_HANDLER_IP + 1);
+    assert_eq!(
+        cpu.sp(),
+        PM_TSS2_STACK_POINTER - 8,
+        "The #DF frame holds FLAGS, CS, IP and its error code only"
+    );
+    let error_code = read_word_at(&bus, PM_STACK_BASE + cpu.sp() as u32);
+    assert_eq!(
+        error_code, 0,
+        "The #GP error code must not follow the #DF frame"
+    );
+}
+
+#[test]
+fn i286_task_gate_hardware_interrupt_fault_in_new_task_sets_ext() {
+    let mut cpu = I286::new();
+    let mut bus = TestBus::new();
+    let state = setup_protected_mode_extended(&mut bus);
+    cpu.load_state(&state);
+    cpu.state.flags.expand(0x0202);
+
+    write_tss2_with_invalid_stack(&mut bus);
+    write_idt_gate(
+        &mut bus,
+        PM_IDT_BASE,
+        PM_TASK_GATE_IRQ_VECTOR,
+        0,
+        PM_TSS2_SEL,
+        PM_TASK_GATE_TYPE,
+        0,
+    );
+    place_at(&mut bus, PM_CODE_BASE, &[0x90]);
+
+    bus.irq_vector = PM_TASK_GATE_IRQ_VECTOR;
+    cpu.signal_irq();
+    cpu.step(&mut bus); // IRQ -> task gate -> #TS -> HLT
+
+    assert!(cpu.halted());
+    assert_eq!(cpu.ip(), PM_TS_HANDLER_IP + 1);
+    assert_eq!(cpu.sp(), PM_TSS2_STACK_POINTER - 8);
+    let error_code = read_word_at(&bus, PM_STACK_BASE + cpu.sp() as u32);
+    assert_eq!(
+        error_code,
+        (PM_RING3_SS_SEL & 0xFFFC) | 1,
+        "#TS from a hardware interrupt task switch carries the EXT bit"
+    );
 }

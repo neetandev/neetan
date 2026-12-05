@@ -862,21 +862,14 @@ impl I286 {
             }
             7 => {
                 // IDIV r/m8 (signed)
-                let src = self.get_rm_byte(modrm, bus) as i8 as i16;
-                if src == 0 {
-                    self.raise_fault(0, bus);
-                    return;
-                }
-                let aw = self.regs.word(WordReg::AX) as i16;
-                let Some(quotient) = aw.checked_div(src) else {
+                let src = self.get_rm_byte(modrm, bus);
+                let aw = self.regs.word(WordReg::AX);
+                let Some((quotient, remainder)) =
+                    super::alu::signed_divide(u32::from(aw), u16::from(src), 8)
+                else {
                     self.raise_fault(0, bus);
                     return;
                 };
-                if !(-128..=127).contains(&quotient) {
-                    self.raise_fault(0, bus);
-                    return;
-                }
-                let remainder = aw.checked_rem(src).unwrap_or(0);
                 self.regs.set_byte(ByteReg::AL, quotient as u8);
                 self.regs.set_byte(ByteReg::AH, remainder as u8);
                 self.clk_modrm_prefetch(bus, modrm, 17, self.divide_byte_memory_cycles(20));
@@ -966,25 +959,17 @@ impl I286 {
             }
             7 => {
                 // IDIV r/m16 (signed)
-                let src = self.get_rm_word(modrm, bus) as i16 as i32;
-                if src == 0 {
-                    self.raise_fault(0, bus);
-                    return;
-                }
+                let src = self.get_rm_word(modrm, bus);
                 let dw = self.regs.word(WordReg::DX) as u32;
                 let aw = self.regs.word(WordReg::AX) as u32;
-                let dividend = ((dw << 16) | aw) as i32;
-                let Some(quotient) = dividend.checked_div(src) else {
+                let Some((quotient, remainder)) =
+                    super::alu::signed_divide((dw << 16) | aw, src, 16)
+                else {
                     self.raise_fault(0, bus);
                     return;
                 };
-                if !(-32768..=32767).contains(&quotient) {
-                    self.raise_fault(0, bus);
-                    return;
-                }
-                let remainder = dividend.checked_rem(src).unwrap_or(0);
-                self.regs.set_word(WordReg::AX, quotient as u16);
-                self.regs.set_word(WordReg::DX, remainder as u16);
+                self.regs.set_word(WordReg::AX, quotient);
+                self.regs.set_word(WordReg::DX, remainder);
                 self.clk_modrm_word_prefetch(bus, modrm, 25, self.divide_word_memory_cycles(28), 0);
             }
             _ => unreachable!(),
