@@ -4,7 +4,8 @@
 //! This is a deliberate decision, so that CPUs can evolve independently.
 //!
 //! All CPUs are verified with the help of [the SingleStepTests](https://github.com/SingleStepTests/),
-//! when available. The 386/486 also are verified against [test386.asm](https://github.com/barotto/test386.asm).
+//! when available. The 286 is also verified against [test286.asm](https://github.com/dbalsom/test286.asm)
+//! and the 386 against [test386.asm](https://github.com/barotto/test386.asm).
 //!
 //! ## Timing Scope
 //!
