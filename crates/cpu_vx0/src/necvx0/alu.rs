@@ -4,7 +4,7 @@ use super::{AF, ALU_FLAGS, Alu, CF, FLAGS, InstructionGroup, LC, NecVx0, OF, PF,
 
 impl NecVx0 {
     /// Returns the constant source K of the selected operation. A BITMASK or decimal adjust
-    /// operation computes it first.
+    /// operation computes it first. Every other operation reads all ones.
     pub(super) fn read_k(&mut self) -> u16 {
         if self.alu_operation == Alu::BitMask {
             self.evaluate_alu();
@@ -30,6 +30,8 @@ impl NecVx0 {
                 } else {
                     0
                 });
+        } else {
+            self.k = 0xFFFF;
         }
 
         self.k
@@ -384,8 +386,13 @@ impl NecVx0 {
 
 #[cfg(test)]
 mod tests {
+    use common::Cpu as _;
+
     use super::*;
-    use crate::{NecVx0Model, Register};
+    use crate::{
+        NecVx0Model, Register,
+        necvx0::test_support::{MODELS, run_to_halt, setup},
+    };
 
     /// Creates a native CPU with the given operand width and TMPA/TMPB values.
     fn cpu_with(word_size: bool, tmpa: u16, tmpb: u16) -> NecVx0 {
@@ -453,6 +460,27 @@ mod tests {
         assert_eq!(cpu.evaluate_alu(), 0x9A);
         assert!(cpu.alu_carry());
         assert_eq!(cpu.adjust_kind, Alu::Pass);
+    }
+
+    #[test]
+    fn k_is_all_ones_after_a_decimal_adjust() {
+        let mut cpu = cpu_with(false, 0, 0x9A);
+        cpu.setup_alu::<false, false>(Alu::AdjustDecimal, TB);
+        assert_eq!(cpu.read_k(), 0x66);
+        cpu.evaluate_alu();
+        cpu.setup_alu::<false, false>(Alu::Pass, TA);
+        assert_eq!(cpu.read_k(), 0xFFFF);
+    }
+
+    #[test]
+    fn cwd_after_a_decimal_adjust_extends_the_sign() {
+        let program = [0xB8, 0x9A, 0x00, 0x27, 0xB8, 0x00, 0x80, 0x99, 0xF4];
+        for model in MODELS {
+            let (mut cpu, mut bus) = setup(model, &program);
+            run_to_halt(&mut cpu, &mut bus);
+            assert_eq!(cpu.ax(), 0x8000, "{model:?}");
+            assert_eq!(cpu.dx(), 0xFFFF, "{model:?}");
+        }
     }
 
     #[test]
