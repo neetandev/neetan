@@ -69,8 +69,9 @@ exact timings become.
 | 80486   | PC-9821, FM Towns II MX, PC/AT | Datasheet timings                                                       |
 
 The tests are the [SingleStepTests](https://github.com/SingleStepTests) per-instruction
-suites and [test386.asm](https://github.com/barotto/test386.asm). The 80386 and 80486
-cores include an x87 FPU with 80-bit floating point.
+suites, [test286.asm](https://github.com/dbalsom/test286.asm) and
+[test386.asm](https://github.com/barotto/test386.asm). The 80386 and 80486 cores include
+an x87 FPU with 80-bit floating point.
 
 ## Getting started
 
@@ -156,6 +157,8 @@ These projects provided references and test vectors for the implementation:
 - [Tsugaru](https://github.com/captainys/TOWNSEMU)
 - [XEiJ](https://stdkmd.net/xeij/)
 - [SingleStepTests](https://github.com/SingleStepTests)
+- [test286.asm](https://github.com/dbalsom/test286.asm)
+- [test386.asm](https://github.com/barotto/test386.asm)
 - [undoc98](https://www.webtech.co.jp/company/doc/undocumented_mem/index.html)
 
 Neetan contains Rust ports of these projects:

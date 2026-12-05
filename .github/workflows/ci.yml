@@ -82,3 +82,44 @@ jobs:
           echo "::group::auto only, all machines"
           cargo check -p neetan --no-default-features --features "auto,all-machines"
           echo "::endgroup::"
+
+  verification:
+    name: Verification (${{ matrix.crate }})
+    needs: fmt
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: cpu
+            submodules: >-
+              crates/cpu/tests/SingleStepTests/6809
+              crates/cpu/tests/SingleStepTests/80286
+              crates/cpu/tests/SingleStepTests/80386
+          - crate: cpu_68k
+            submodules: crates/cpu_68k/tests/SingleStepTests/m68000
+          - crate: cpu_808x
+            submodules: >-
+              crates/cpu_808x/tests/SingleStepTests/8086
+              crates/cpu_808x/tests/SingleStepTests/8088
+          - crate: cpu_vx0
+            submodules: crates/cpu_vx0/tests/SingleStepTests/v20
+          - crate: cpu_z80
+            submodules: crates/cpu_z80/tests/SingleStepTests/z80
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out test suites
+        run: git submodule update --init --depth 1 ${{ matrix.submodules }}
+
+      - uses: dtolnay/rust-toolchain@1.100
+
+      - uses: taiki-e/install-action@nextest
+
+      - name: Install linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang mold
+
+      - name: Test
+        run: cargo nextest run --release -p ${{ matrix.crate }} --features verification
