@@ -54,6 +54,8 @@ pub const ADDRESS_WIDTH_32: u8 = 32;
 const EFLAGS_RESUME_FLAG: u32 = 0x0001_0000;
 const EFLAGS_VIRTUAL_8086_FLAG: u32 = 0x0002_0000;
 const EFLAGS_ALIGNMENT_CHECK_FLAG: u32 = 0x0004_0000;
+/// Upper word of every general register after a task switch to a 286 TSS.
+const TSS_286_REGISTER_UPPER_WORD: u32 = 0xFFFF_0000;
 /// The access rights byte of a present, readable, accessed code segment with DPL 0.
 const REAL_MODE_CODE_RIGHTS: u8 = 0x9B;
 /// DR6.BS: the debug exception is a single-step trap (80486 PRM 11.2.3).
@@ -2123,17 +2125,27 @@ impl<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8> I386<CPU_MODEL, ADDRESS_WIDTH
             ntss_gs = self.read_word_linear(bus, new_base.wrapping_add(92))?;
             ntss_ldt = self.read_word_linear(bus, new_base.wrapping_add(96))?;
         } else {
+            // A 286 TSS holds 16-bit registers. The 386 sets the upper word of each general
+            // register to FFFFh.
             ntss_cr3 = 0;
             ntss_eip = self.read_word_linear(bus, new_base.wrapping_add(14))? as u32;
             ntss_eflags = self.read_word_linear(bus, new_base.wrapping_add(16))? as u32;
-            ntss_eax = self.read_word_linear(bus, new_base.wrapping_add(18))? as u32;
-            ntss_ecx = self.read_word_linear(bus, new_base.wrapping_add(20))? as u32;
-            ntss_edx = self.read_word_linear(bus, new_base.wrapping_add(22))? as u32;
-            ntss_ebx = self.read_word_linear(bus, new_base.wrapping_add(24))? as u32;
-            ntss_esp = self.read_word_linear(bus, new_base.wrapping_add(26))? as u32;
-            ntss_ebp = self.read_word_linear(bus, new_base.wrapping_add(28))? as u32;
-            ntss_esi = self.read_word_linear(bus, new_base.wrapping_add(30))? as u32;
-            ntss_edi = self.read_word_linear(bus, new_base.wrapping_add(32))? as u32;
+            ntss_eax = TSS_286_REGISTER_UPPER_WORD
+                | self.read_word_linear(bus, new_base.wrapping_add(18))? as u32;
+            ntss_ecx = TSS_286_REGISTER_UPPER_WORD
+                | self.read_word_linear(bus, new_base.wrapping_add(20))? as u32;
+            ntss_edx = TSS_286_REGISTER_UPPER_WORD
+                | self.read_word_linear(bus, new_base.wrapping_add(22))? as u32;
+            ntss_ebx = TSS_286_REGISTER_UPPER_WORD
+                | self.read_word_linear(bus, new_base.wrapping_add(24))? as u32;
+            ntss_esp = TSS_286_REGISTER_UPPER_WORD
+                | self.read_word_linear(bus, new_base.wrapping_add(26))? as u32;
+            ntss_ebp = TSS_286_REGISTER_UPPER_WORD
+                | self.read_word_linear(bus, new_base.wrapping_add(28))? as u32;
+            ntss_esi = TSS_286_REGISTER_UPPER_WORD
+                | self.read_word_linear(bus, new_base.wrapping_add(30))? as u32;
+            ntss_edi = TSS_286_REGISTER_UPPER_WORD
+                | self.read_word_linear(bus, new_base.wrapping_add(32))? as u32;
             ntss_es = self.read_word_linear(bus, new_base.wrapping_add(34))?;
             ntss_cs = self.read_word_linear(bus, new_base.wrapping_add(36))?;
             ntss_ss = self.read_word_linear(bus, new_base.wrapping_add(38))?;

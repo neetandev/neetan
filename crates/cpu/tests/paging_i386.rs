@@ -4330,7 +4330,14 @@ fn run_task_gate_error_code_push(is_386_tss: bool, stack_pte_flags: u32) -> (I38
 
 /// Checks that the error code push of the new CPL 3 task raised #PF with a user write
 /// error code, left the task stack untouched and reached the CPL 0 #PF handler.
-fn assert_task_gate_error_code_push_page_fault(mut cpu: I386, mut bus: TestBus, push_address: u32) {
+/// `task_esp_upper_word` is the upper word of ESP after the task switch. The 16-bit CPL 0
+/// stack keeps it.
+fn assert_task_gate_error_code_push_page_fault(
+    mut cpu: I386,
+    mut bus: TestBus,
+    push_address: u32,
+    task_esp_upper_word: u32,
+) {
     cpu.step(&mut bus);
 
     assert!(cpu.halted());
@@ -4343,8 +4350,8 @@ fn assert_task_gate_error_code_push_page_fault(mut cpu: I386, mut bus: TestBus, 
         "the faulting push must not write the task stack"
     );
 
-    let frame = PG_STACK_BASE + cpu.esp();
-    assert_eq!(cpu.esp(), 0xFFF0 - 24);
+    let frame = PG_STACK_BASE + (cpu.esp() & 0xFFFF);
+    assert_eq!(cpu.esp(), task_esp_upper_word | (0xFFF0 - 24));
     assert_eq!(
         read_dword_at(&bus, frame),
         0x0007,
@@ -4358,7 +4365,7 @@ fn assert_task_gate_error_code_push_page_fault(mut cpu: I386, mut bus: TestBus, 
     assert_eq!(read_word_at(&bus, frame + 8), PG_RING3_CS_SEL);
     assert_eq!(
         read_dword_at(&bus, frame + 16),
-        TASK_GATE_TASK_ESP,
+        task_esp_upper_word | TASK_GATE_TASK_ESP,
         "the task ESP must not be decremented"
     );
     assert_eq!(read_word_at(&bus, frame + 20), PG_RING3_SS_SEL);
@@ -4390,6 +4397,7 @@ fn paging_task_gate_error_code_push_to_supervisor_stack_page_faults() {
         cpu,
         bus,
         PG_RING3_STACK_BASE + TASK_GATE_TASK_ESP - 4,
+        0,
     );
 }
 
@@ -4402,6 +4410,7 @@ fn paging_task_gate_error_code_push_to_read_only_user_stack_page_faults() {
         cpu,
         bus,
         PG_RING3_STACK_BASE + TASK_GATE_TASK_ESP - 4,
+        0,
     );
 }
 
@@ -4430,5 +4439,6 @@ fn paging_task_gate_286_tss_error_code_push_to_supervisor_stack_page_faults() {
         cpu,
         bus,
         PG_RING3_STACK_BASE + TASK_GATE_TASK_ESP - 2,
+        0xFFFF_0000,
     );
 }
