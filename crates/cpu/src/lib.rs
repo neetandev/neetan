@@ -4,8 +4,7 @@
 //! This is a deliberate decision, so that CPUs can evolve independently.
 //!
 //! All CPUs are verified with the help of [the SingleStepTests](https://github.com/SingleStepTests/),
-//! when available. The 286 is also verified against [test286.asm](https://github.com/dbalsom/test286.asm)
-//! and the 386 against [test386.asm](https://github.com/barotto/test386.asm).
+//! when available. The 386 is also verified against [test386.asm](https://github.com/barotto/test386.asm).
 //!
 //! ## Timing Scope
 //!
@@ -26,12 +25,6 @@
 //! that still can be accurately modeled while still beeing performant enough to run on modern
 //! hardware with a single core.
 //!
-//! The 286 is in an odd space, were we have the CPU power to emulate it cycle-count accurate,
-//! but since there is no microcode of the 286 available, it's really hard to fully model.
-//! For now the 286 is calibrated using real 286 traces, so it runs with within 99% of the target
-//! cycles and should be indistinguishable from a performance point of view. It's also questionable
-//! that there is any games / software that requires a cycle-count accurate 286 emulation.
-//!
 //! The 386 / 486 are out of scope for full cycle-count accuracy, since their real hardware
 //! design and behavior is much more complex and the benefit of having a 486 cycle-count accurate
 //! core is very minimal. When the 386 and 486 were dominant, there were a lot of alternative
@@ -44,8 +37,8 @@
 //! prefetch make it noticeably slower than a 386DX at the same clock, so it gets an extra bus
 //! and prefetch penalty model on top of the shared 386 flat timings. That model is calibrated
 //! on aggregate against captured 386EX traces (the 386EX drives the same 16-bit bus), so the
-//! SX matches the real chip closely on overall throughput. Unlike the 286, it is not tuned per
-//! individual instruction, so it is not in the same accuracy league as the trace-calibrated 286.
+//! SX matches the real chip closely on overall throughput. It is not tuned per individual
+//! instruction.
 //!
 //! Since Neetan aims to emulate NEC machines roughly between 1979 and 1996, and put a hard line
 //! with the introduction of the Win32 API (and the irrelevance of the PC-98 as a platform),
@@ -56,13 +49,13 @@
 //!
 //! | CPU     | Functionality verified | Cycle-count accurate | Trace based timings | Datasheet timings |
 //! |---------|------------------------|----------------------|---------------------|-------------------|
-//! | 80286   | Yes                    | No                   | Yes                 | No                |
 //! | 80386DX | Yes                    | No                   | No                  | Yes               |
 //! | 80386SX | Yes                    | No                   | Aggregate (2)       | Yes               |
 //! | 80486   | Yes                    | No                   | No                  | Yes               |
 //! | 6809    | Yes                    | Yes (1)              | Yes                 | No                |
 //!
-//! The 8088, 8086, V20 and V30 are microcode based cores in the crates `cpu_808x` and `cpu_vx0`.
+//! The 8088, 8086, V20, V30 and 80286 are microcode based cores in the crates `cpu_808x`,
+//! `cpu_vx0` and `cpu_286`.
 //! The Z80 core is in the crate `cpu_z80`.
 //!
 //! Note 1: We validate the cycle-count against test files generated with MAME's m6809 core, which
@@ -71,7 +64,7 @@
 //! Note 2: The 386DX and 486 use their datasheet flat timings. The 386SX shares those flat
 //!         timings but adds a 16-bit bus and prefetch penalty model that is calibrated on
 //!         aggregate against the SingleStepTests 386EX traces (same 16-bit bus). It matches the
-//!         real chip on overall throughput but, unlike the 286, is not tuned per instruction.
+//!         real chip on overall throughput but is not tuned per instruction.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(clippy::unnecessary_wraps)]
@@ -108,15 +101,9 @@ macro_rules! state_enum_codec {
     };
 }
 
-mod i286;
 mod i386;
 mod m6809;
 
-pub use i286::{
-    EaClass, I286, I286AuStage, I286BusPhase, I286CycleState, I286CycleTraceEntry, I286EuStage,
-    I286FinishState, I286Flags, I286FlushState, I286PendingBusRequest, I286RepState, I286State,
-    I286TimingMilestones, I286TraceBusStatus, I286WarmStartConfig,
-};
 pub use i386::{
     ADDRESS_WIDTH_24, ADDRESS_WIDTH_32, CPU_MODEL_386_DX, CPU_MODEL_386_SX, CPU_MODEL_486_DX, I386,
     I386Flags, I386State,
@@ -346,41 +333,6 @@ impl SegReg32 {
     }
 }
 
-/// 8086/i286/V30 segment registers (4 segments).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum SegReg16 {
-    /// Extra segment.
-    ES = 0,
-    /// Code segment.
-    CS = 1,
-    /// Stack segment.
-    SS = 2,
-    /// Data segment.
-    #[default]
-    DS = 3,
-}
-
-state_enum_codec!(SegReg16 {
-    SegReg16::ES = 0,
-    SegReg16::CS = 1,
-    SegReg16::SS = 2,
-    SegReg16::DS = 3,
-});
-
-impl SegReg16 {
-    /// Returns the segment register for the given 2-bit index.
-    pub const fn from_index(index: u8) -> Self {
-        match index & 3 {
-            0 => Self::ES,
-            1 => Self::CS,
-            2 => Self::SS,
-            3 => Self::DS,
-            _ => unreachable!(),
-        }
-    }
-}
-
 save_state::runtime_state! {
     /// 32-bit register file holding eight general-purpose dword registers.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,63 +397,6 @@ impl RegisterFile32 {
         } else {
             let i = (idx - 4) as usize;
             self.d[i] = (self.d[i] & 0xFFFF_00FF) | ((value as u32) << 8);
-        }
-    }
-}
-
-save_state::runtime_state! {
-    /// 16-bit register file holding eight general-purpose word registers.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct RegisterFile16 {
-        w: [u16; 8],
-    }
-}
-
-impl Default for RegisterFile16 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RegisterFile16 {
-    /// Creates a new register file with all registers zeroed.
-    pub const fn new() -> Self {
-        Self { w: [0; 8] }
-    }
-
-    /// Reads a 16-bit register.
-    #[inline(always)]
-    pub const fn word(&self, reg: WordReg) -> u16 {
-        self.w[reg as usize]
-    }
-
-    /// Writes a 16-bit register.
-    #[inline(always)]
-    pub const fn set_word(&mut self, reg: WordReg, value: u16) {
-        self.w[reg as usize] = value;
-    }
-
-    /// Reads an 8-bit register (low or high byte of a word register).
-    #[inline(always)]
-    pub const fn byte(&self, reg: ByteReg) -> u8 {
-        let idx = reg as u8;
-        if idx < 4 {
-            self.w[idx as usize] as u8
-        } else {
-            (self.w[(idx - 4) as usize] >> 8) as u8
-        }
-    }
-
-    /// Writes an 8-bit register (low or high byte of a word register).
-    #[inline(always)]
-    pub const fn set_byte(&mut self, reg: ByteReg, value: u8) {
-        let idx = reg as u8;
-        if idx < 4 {
-            let i = idx as usize;
-            self.w[i] = (self.w[i] & 0xFF00) | value as u16;
-        } else {
-            let i = (idx - 4) as usize;
-            self.w[i] = (self.w[i] & 0x00FF) | ((value as u16) << 8);
         }
     }
 }

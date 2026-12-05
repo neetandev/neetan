@@ -1,7 +1,5 @@
 use common::{Bus, Cpu as _, Cpu6809};
-use cpu::{
-    ADDRESS_WIDTH_24, CPU_MODEL_386_DX, CPU_MODEL_386_SX, CPU_MODEL_486_DX, I286, I386, M6809,
-};
+use cpu::{ADDRESS_WIDTH_24, CPU_MODEL_386_DX, CPU_MODEL_386_SX, CPU_MODEL_486_DX, I386, M6809};
 use save_state::{RuntimeState, decode_runtime_state, encode_runtime_state};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,29 +139,6 @@ fn replay_m6809(
     assert_eq!(restored_bus.nmi, uninterrupted_bus.nmi);
 }
 
-fn replay_i286(source: &I286, source_bus: &TraceBus, operation: impl Fn(&mut I286, &mut TraceBus)) {
-    let state = codec_round_trip(&source.capture_state());
-    let mut restored = I286::new();
-    restored.restore_state(state).unwrap();
-
-    let mut uninterrupted = I286::new();
-    uninterrupted.load_state(&source.capture_state());
-    let mut uninterrupted_bus = source_bus.clone();
-    let mut restored_bus = source_bus.clone();
-    uninterrupted_bus.clear_events();
-    restored_bus.clear_events();
-
-    operation(&mut uninterrupted, &mut uninterrupted_bus);
-    operation(&mut restored, &mut restored_bus);
-
-    assert_eq!(restored.capture_state(), uninterrupted.capture_state());
-    assert_eq!(restored_bus.events, uninterrupted_bus.events);
-    assert_eq!(restored_bus.memory, uninterrupted_bus.memory);
-    assert_eq!(restored_bus.current_cycle, uninterrupted_bus.current_cycle);
-    assert_eq!(restored_bus.irq, uninterrupted_bus.irq);
-    assert_eq!(restored_bus.nmi, uninterrupted_bus.nmi);
-}
-
 fn replay_i386<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8>(
     source: &I386<CPU_MODEL, ADDRESS_WIDTH>,
     source_bus: &TraceBus,
@@ -256,71 +231,6 @@ fn m6809_rejects_invalid_state_transactionally() {
     let mut invalid = before.clone();
     invalid.cwai_waiting = true;
     invalid.halted = false;
-
-    assert!(cpu.restore_state(invalid).is_err());
-    assert_eq!(cpu.capture_state(), before);
-}
-
-#[test]
-fn i286_replays_repeating_movsb_with_timing_state() {
-    let mut cpu = I286::new();
-    let mut bus = TraceBus::new();
-    cpu.state.set_cs(0);
-    cpu.state.ip = 0x1000;
-    cpu.state.set_sp(0x9000);
-    cpu.state.set_cx(2);
-    cpu.state.set_si(0x2000);
-    cpu.state.set_di(0x3000);
-    cpu.state.initialize_real_mode_caches();
-    bus.set_bytes(0x1000, &[0xF3, 0xA4, 0xF4]);
-    bus.set_bytes(0x2000, &[0x41, 0x42]);
-
-    for _ in 0..8 {
-        cpu.run_for(1, &mut bus);
-        if cpu.state.cx() == 1 {
-            break;
-        }
-    }
-    assert_eq!(cpu.state.cx(), 1);
-
-    replay_i286(&cpu, &bus, |replayed, replayed_bus| {
-        replayed.run_for(100, replayed_bus);
-        assert!(replayed.halted());
-        assert_eq!(replayed.state.cx(), 0);
-        assert_eq!(replayed_bus.memory[0x3001], 0x42);
-    });
-}
-
-#[test]
-fn i286_replays_sti_interrupt_deferral_and_frontend() {
-    let mut cpu = I286::new();
-    let mut bus = TraceBus::new();
-    cpu.state.set_cs(0);
-    cpu.state.ip = 0x1000;
-    cpu.state.set_sp(0x9000);
-    cpu.state.initialize_real_mode_caches();
-    bus.set_bytes(0x1000, &[0xFB, 0x90, 0x90]);
-    bus.set_bytes(0x03FC, &[0x00, 0x20, 0x00, 0x00]);
-    bus.set_bytes(0x2000, &[0x90]);
-    bus.irq = true;
-
-    cpu.step(&mut bus);
-    cpu.signal_irq();
-
-    replay_i286(&cpu, &bus, |replayed, replayed_bus| {
-        replayed.step(replayed_bus);
-        assert!(!replayed_bus.events.contains(&BusEvent::Irq));
-        replayed.step(replayed_bus);
-        assert!(replayed_bus.events.contains(&BusEvent::Irq));
-    });
-}
-
-#[test]
-fn i286_rejects_invalid_state_transactionally() {
-    let mut cpu = I286::new();
-    let before = cpu.capture_state();
-    let mut invalid = before.clone();
-    invalid.gdt_base = 0x0100_0000;
 
     assert!(cpu.restore_state(invalid).is_err());
     assert_eq!(cpu.capture_state(), before);

@@ -4,6 +4,7 @@ use super::{
     TEST_CODE, boot_and_run_f, boot_and_run_ra, boot_and_run_vm, boot_and_run_vx, create_machine_f,
     create_machine_ra, create_machine_vm, create_machine_vx, read_ivt_vector, write_bytes,
 };
+use crate::cpu_286_state::real_mode_state;
 
 const RESULT: u32 = 0x0600;
 const DESCRIPTOR_BASE: u32 = 0x0700;
@@ -239,12 +240,9 @@ fn int1fh_memcpy_basic_vx() {
 
     let code = make_memcpy_code(0, 0, 16);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT1FH_BUDGET);
 
     assert_eq!(
@@ -307,12 +305,9 @@ fn int1fh_memcpy_with_offsets_vx() {
     // Copy 8 bytes from SRC_DATA+4 to DST_DATA+8.
     let code = make_memcpy_code(4, 8, 8);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT1FH_BUDGET);
 
     assert_eq!(
@@ -381,12 +376,9 @@ fn int1fh_memcpy_ignores_src_limit_vx() {
 
     let code = make_memcpy_code(0x0010, 0, 8);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT1FH_BUDGET);
 
     assert_eq!(
@@ -433,12 +425,9 @@ fn int1fh_memcpy_ignores_dst_limit_vx() {
 
     let code = make_memcpy_code(0, 0x0010, 8);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT1FH_BUDGET);
 
     assert_eq!(

@@ -63,7 +63,7 @@ exact timings become.
 | MC68000 | X68000                         | Cycle-exact, microcoded. Port of the MAME core                          |
 | 8086    | PC-9801F                       | Cycle-exact, microcoded. Port of the XTCE Blue core                     |
 | V30     | PC-9801VM, PC-88VA             | Cycle-exact, microcoded. Port of the XTCE Blue core                     |
-| 80286   | PC-9801VX                      | Calibrated against real 80286 traces, within 1% of the real cycle count |
+| 80286   | PC-9801VX                      | Cycle-exact, microcoded                                                 |
 | 80386SX | PC-9801RS, FM Towns            | Calibrated against real 386EX traces, within 1% of the real cycle count |
 | 80386DX | PC-9801RA, FM Towns II CX      | Datasheet timings                                                       |
 | 80486   | PC-9821, FM Towns II MX, PC/AT | Datasheet timings                                                       |

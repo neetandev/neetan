@@ -1,0 +1,86 @@
+# WE DO NOT KNOW WHETHER THESE TRACES ARE MEASUREMENT ERRORS OF THE CAPTURE BOARD OR REAL BEHAVIOR
+# OF THE CPU.
+# The listed tests fail the cycle comparison. No mechanism of the core explains them, and they do
+# not pass the rules of the clock slip pattern. The opcode tests skip them.
+#
+# Entry rule. open_trace_list_holds_only_failing_tests checks every entry: the test exists, fails
+# the gate with the listed first divergence, is not in clock_slip_traces.txt, appears once, and
+# its group is a group line below whose count equals the number of its entries.
+#
+# One group a line: the tag, the number of tests and the pin picture.
+# Group early_data_cycle 42: exceptions, BHE# high in the last fetch Tc, data cycles one clock early.
+# Group lock_drop 12: LOCK# and BHE# inactive and A23-A0 FFFFFF for one Tc inside a locked sequence.
+# Group zero_write 5: write of 0000 to address or port 0, C00007 in its Tc, HLT one clock early.
+# Group early_out 1: OUT write one clock early, its Tc without IOW and with data 0000.
+# Group rep_stos 3: REP STOS to low addresses, one clock early at two to four of the writes.
+# Group three_slips 3: IP F688, three half slips at rows 14, 16 and 51 or 52 without support.
+#
+# One entry per line: the suite file stem, the test hash, the group and the first divergence of
+# the gate as column@row.
+
+62 519138ef30455ca69c151bc81558fb7794eade60 early_data_cycle t_state@12
+62 29d9693266a66a9ffb5b01815a18089eb97c9d79 early_data_cycle t_state@12
+62 b932d3b8652842636541969621a9ca5c48745019 early_data_cycle t_state@11
+62 221dc27c847d4172c759a46b69570ccca136ad04 early_data_cycle t_state@10
+62 09e1d82aadd0b2866cbb6e463b771078bfae2452 early_data_cycle t_state@11
+62 0a91eaeffaee911a23f294167bf56bfe4ee95c42 early_data_cycle t_state@10
+62 e781c290df6aef5d8c6353db742b8d84a3c577f7 early_data_cycle t_state@11
+62 bbb20af81f532c54819880c3157b53fc2ad683cb early_data_cycle t_state@11
+62 14894412bd6c49ad9e7deb37e1fbdac04a69d284 early_data_cycle t_state@12
+8E bee9992e6727e4aaecb93c274095bd16ad76bd45 early_data_cycle t_state@13
+8E 9de660e98527d75c7f1359d2a60323ce813a82b9 early_data_cycle t_state@14
+8E 7a38ebdbf95a1a618ee688b011b1887a29611792 early_data_cycle t_state@13
+8E 957ad23f4953f914b01c2bd056b522e38fd74ad0 early_data_cycle t_state@14
+8F 0335c9e49bcad967db20a2a3de7e2350db439b4c early_data_cycle t_state@14
+C4 216dd97ad3eee6a7a50a773c6fe9c268f23833d0 early_data_cycle t_state@12
+C4 9fd23c1fd05bd56ddf626e3048c6eefa46d447ca early_data_cycle t_state@12
+C4 eb1aaa3f1eb7489eda183d4168c81b42cb22b2ae early_data_cycle t_state@12
+C5 91ae51a4d4b1c83abbf36a641fb9790a89cc3b65 early_data_cycle t_state@12
+C5 c00cc930f0cbd48cc5d244edf006439e6fe1c1bf early_data_cycle t_state@12
+C5 32fca4c1b1b884339544c13ea0f27f7afb90ba7e early_data_cycle t_state@12
+CC 8830f81ded287cdb9bbbac9b54b32124e1c99b4e early_data_cycle t_state@10
+CC b96e20a374a60062184855619527fbc54dec9d67 early_data_cycle t_state@10
+CE 67e585f7db31b82cdb08451ac2d2366f26ac3b6a early_data_cycle t_state@10
+F6.6 dd28286ccf1523fe14bcebe648c308d0adc6c8c5 early_data_cycle t_state@11
+F6.6 d3900638977a3a8f90d865a6a4524d54a43ea1c1 early_data_cycle t_state@10
+F6.6 4bc3f1c2277a5cdd7a7b71b8830e988ec3acf361 early_data_cycle t_state@11
+F6.6 6adc9155dcab3db8c987c013ad88ae4410096ce1 early_data_cycle t_state@11
+F6.6 24beb2b96dfc591d41c3b23a038a455229f486ce early_data_cycle t_state@11
+F6.7 12ea42c0c9af86baaae4bce3f4cd86ef26b6d08b early_data_cycle t_state@11
+F6.7 a07a1ffdf8ac6276db095cf322fad55f18022ac7 early_data_cycle t_state@11
+F6.7 41d4ad5ef187d992d744a7e5eb686e22a7c0602a early_data_cycle t_state@11
+F7.6 e9c95608fba14c3fb9462d3e27136dcd0fbb9ae6 early_data_cycle t_state@11
+F7.6 ff3911bf8ad6b525f8a7e3d132e0bfd65ca7961f early_data_cycle t_state@11
+F7.6 c560257fa4dc69fe12895c55d531784e4c187b08 early_data_cycle t_state@10
+F7.6 224de91a0644e275139c0e32f9c1e7e7b4420ced early_data_cycle t_state@11
+F7.6 18791c59af8685f0e662ec714b81b67c2d2be7b1 early_data_cycle t_state@11
+F7.7 71e3ef8b115b671552bb037cb7b0f0281e9628d4 early_data_cycle t_state@11
+F7.7 9a184c540219bbb402f523f2c97a114931cd4edd early_data_cycle t_state@11
+F7.7 a14bd9ce379f77cf825b3def4e3f68bcb83b5855 early_data_cycle t_state@11
+F7.7 9ba35b371d7d07fa7d49e70da40942b3048ea775 early_data_cycle t_state@10
+F7.7 5c5eca57eb4952e598a74f4e51ed5a559109dbb0 early_data_cycle t_state@11
+F7.7 72c190ad30c149279685d450b091433810972563 early_data_cycle t_state@11
+6C c63a51295ca581957121a65fbfae9e30d9a35d98 lock_drop lock@10
+6C 3fc46905a56f1ab3999b013b557bb691f3a73f51 lock_drop lock@10
+6C 56917439d7b1d951dfb2abff62934a1f8c231ba6 lock_drop lock@15
+6C 299c03ab14c494e773a7e95e27220e6a248a8f69 lock_drop lock@10
+6D ff9598cb49a8334ede3429508c524da147d3ad68 lock_drop lock@10
+6D 8812c2265d622c9b891b57ba1050b1c06093f454 lock_drop lock@10
+6D 4c60e5ca8cf1418597184ac7559314c8e5d972c5 lock_drop lock@12
+6D e0e9edc6f841cdebe3519f76d4a89289b1bbd08d lock_drop lock@15
+6D b871d1741b5de15735fdacb1adf66172d894051a lock_drop lock@12
+A4 4018e91e89dea2e46fd5baba52a9ec6c899d28fc lock_drop lock@10
+A5 f81be5dec245e63362aa7d4882f38532d5e3db33 lock_drop lock@10
+FF.3 1920eb708556b765b59366bb64b195ddc3778a43 lock_drop lock@27
+6F 196aa2ac2f011349dc74990e38b6cfe4e0b50abf zero_write t_state@14
+6F 843b708f87dd4fb98ac543452724d8063e2ee2e6 zero_write t_state@14
+A5 42b75d9f9cb0911535c2b523cb7119335c696ef4 zero_write t_state@16
+A5 49668d5e48029b9afe492c3b64c9bb54a11003ed zero_write t_state@14
+EF 9276767eb49bf3461b02a2cab25f2ab68632ba69 zero_write t_state@10
+E7 c56d37647cc2dbcce82ca640fdd25ddea1f3ee5e early_out t_state@8
+AA 572af8d8a86fdaa65291cfd3df135850617bdd4a rep_stos t_state@15
+AB 0dbd5db276e4191f4d3768ee7f3d7e713af37acc rep_stos t_state@15
+AB 1070b3a0058d292294c07400725fc58a56424ac6 rep_stos t_state@18
+D2.5 6e44639908a34df23af346c7057356f234e0a7e0 three_slips t_state@14
+D2.6 6ec2daba749b8320a8e381866643a0aafd9568eb three_slips t_state@14
+D3.4 82b63f6f28fc653e1aa34731e25675aa7db70dfc three_slips t_state@14

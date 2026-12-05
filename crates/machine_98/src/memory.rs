@@ -61,6 +61,14 @@ const BIOS_ROM_START: u32 = 0xE8000;
 const BIOS_ROM_END: u32 = 0xFFFFF;
 /// BIOS ROM size in bytes (96 KB, covering E8000-FFFFF).
 const BIOS_ROM_SIZE: usize = 0x18000;
+/// Start of the BIOS ROM image below the top of the 24-bit address space.
+const HIGH_BIOS_ROM_IMAGE_START: u32 = 0xFE8000;
+/// End of the BIOS ROM image below the top of the 24-bit address space.
+const HIGH_BIOS_ROM_IMAGE_END: u32 = 0xFFFFFF;
+/// Start of the BIOS ROM image that the CPU reaches with A20 masked.
+const A20_MASKED_BIOS_ROM_IMAGE_START: u32 = 0xEE8000;
+/// End of the BIOS ROM image that the CPU reaches with A20 masked.
+const A20_MASKED_BIOS_ROM_IMAGE_END: u32 = 0xEFFFFF;
 /// Start of the ITF/BIOS bank-switched region (F8000h).
 ///
 /// Port 0x043D controls which ROM bank is visible at F8000-FFFFF (32 KB).
@@ -257,6 +265,8 @@ impl fmt::Debug for Pc9801MemoryState {
 /// | Address range   | Read                              | Write                             |
 /// |-----------------|-----------------------------------|-----------------------------------|
 /// | 100000+         | Extended RAM (if backed) / 0xFF   | Extended RAM (if backed)          |
+/// | EE8000-EFFFFF   | BIOS ROM image (VX)               | Ignored                           |
+/// | FE8000-FFFFFF   | BIOS ROM image (VX)               | Ignored                           |
 ///
 /// # Shadow RAM / BIOS RAM (I/O 053Dh) - 386+ machines only
 ///
@@ -282,6 +292,8 @@ pub(crate) struct Pc9801Memory {
     bios_bank1: Option<Box<[u8; BIOS_ROM_SIZE]>>,
     /// Optional 16 KB sound ROM (CC000-CFFFF).
     sound_rom: Option<Box<[u8; SOUND_ROM_SIZE]>>,
+    /// True when the BIOS ROM window also answers at FE8000-FFFFFF and EE8000-EFFFFF.
+    high_bios_rom_image: bool,
 }
 
 impl Deref for Pc9801Memory {
@@ -386,6 +398,7 @@ impl Pc9801Memory {
                 .unwrap(),
             bios_bank1: None,
             sound_rom: None,
+            high_bios_rom_image: machine_model.has_high_bios_rom_image(),
         }
     }
 
@@ -683,12 +696,32 @@ impl Pc9801Memory {
         self.state.ems_page_frame_slot_mappings[slot].map(|base| base + slot_offset)
     }
 
+    /// Returns the address in the BIOS ROM window E8000-FFFFF that a high ROM image address
+    /// reads, or `None` outside the images.
+    fn high_bios_rom_image_address(&self, address: u32) -> Option<u32> {
+        if !self.high_bios_rom_image {
+            return None;
+        }
+        match address {
+            HIGH_BIOS_ROM_IMAGE_START..=HIGH_BIOS_ROM_IMAGE_END => {
+                Some(BIOS_ROM_START + (address - HIGH_BIOS_ROM_IMAGE_START))
+            }
+            A20_MASKED_BIOS_ROM_IMAGE_START..=A20_MASKED_BIOS_ROM_IMAGE_END => {
+                Some(BIOS_ROM_START + (address - A20_MASKED_BIOS_ROM_IMAGE_START))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn read_byte(&self, address: u32) -> u8 {
         let address = address & self.address_mask;
         if address >= EXTENDED_RAM_START {
             let offset = (address - EXTENDED_RAM_START) as usize;
             if offset < self.extended_ram.len() {
                 return self.extended_ram[offset];
+            }
+            if let Some(rom_address) = self.high_bios_rom_image_address(address) {
+                return self.read_byte(rom_address);
             }
             return 0xFF;
         }
@@ -911,7 +944,10 @@ mod tests {
     use common::MachineModel;
     use software_renderer::V98_FONT_ROM_SIZE;
 
-    use super::Pc9801Memory;
+    use super::{
+        A20_MASKED_BIOS_ROM_IMAGE_END, A20_MASKED_BIOS_ROM_IMAGE_START, BIOS_ROM_SIZE,
+        BIOS_ROM_START, HIGH_BIOS_ROM_IMAGE_END, HIGH_BIOS_ROM_IMAGE_START, Pc9801Memory,
+    };
 
     fn expected_chargraph16_bytes(char_code: u8) -> [u8; 16] {
         let mut output = [0u8; 16];
@@ -1031,9 +1067,47 @@ mod tests {
         assert!(memory.state.shadow_ram.is_none());
     }
 
+    /// Returns a 96 KB ROM image with a distinct byte at its first and last offset.
+    fn marked_rom() -> Vec<u8> {
+        let mut rom = vec![0x00u8; BIOS_ROM_SIZE];
+        rom[0] = 0x5A;
+        rom[BIOS_ROM_SIZE - 1] = 0xA5;
+        rom
+    }
+
+    #[test]
+    fn vx_reads_the_bios_rom_at_both_high_images() {
+        let mut memory = Pc9801Memory::new(MachineModel::PC9801VX, 0x400000);
+        memory.load_rom(&marked_rom());
+        for start in [HIGH_BIOS_ROM_IMAGE_START, A20_MASKED_BIOS_ROM_IMAGE_START] {
+            assert_eq!(memory.read_byte(start), 0x5A, "{start:06X}");
+            assert_eq!(memory.read_byte(start - 1), 0xFF, "{start:06X}");
+        }
+        assert_eq!(memory.read_byte(HIGH_BIOS_ROM_IMAGE_END), 0xA5);
+        assert_eq!(memory.read_byte(A20_MASKED_BIOS_ROM_IMAGE_END), 0xA5);
+    }
+
+    #[test]
+    fn vx_ignores_writes_to_the_high_bios_rom_images() {
+        let mut memory = Pc9801Memory::new(MachineModel::PC9801VX, 0x400000);
+        memory.load_rom(&marked_rom());
+        memory.write_byte(HIGH_BIOS_ROM_IMAGE_START, 0x11);
+        memory.write_byte(A20_MASKED_BIOS_ROM_IMAGE_END, 0x22);
+        assert_eq!(memory.read_byte(HIGH_BIOS_ROM_IMAGE_START), 0x5A);
+        assert_eq!(memory.read_byte(BIOS_ROM_START), 0x5A);
+        assert_eq!(memory.read_byte(A20_MASKED_BIOS_ROM_IMAGE_END), 0xA5);
+    }
+
+    #[test]
+    fn ra_has_no_high_bios_rom_image() {
+        let mut memory = Pc9801Memory::new(MachineModel::PC9801RA, 0xC00000);
+        memory.load_rom(&marked_rom());
+        assert_eq!(memory.read_byte(HIGH_BIOS_ROM_IMAGE_START), 0xFF);
+        assert_eq!(memory.read_byte(A20_MASKED_BIOS_ROM_IMAGE_START), 0xFF);
+    }
+
     #[test]
     fn shadow_ram_allocated_for_i386() {
-        use super::BIOS_ROM_SIZE;
         let memory = Pc9801Memory::new(MachineModel::PC9801RA, 0x100000);
         assert!(memory.state.shadow_ram.is_some());
         assert_eq!(BIOS_ROM_SIZE, 0x18000);

@@ -9,6 +9,7 @@ use super::{
     create_machine_f, create_machine_pc9821as, create_machine_ra, create_machine_vm,
     create_machine_vx, read_ivt_vector, read_ram_u16, start_cpu, write_bytes, write_vm_test_code,
 };
+use crate::cpu_286_state::real_mode_state;
 
 const RESULT: u32 = 0x0600;
 const DATA_BUFFER: u32 = 0x3000;
@@ -263,12 +264,9 @@ fn boot_and_run_fdd_vx(
         machine.bus.insert_floppy(drive, image, None);
     }
     write_bytes(&mut machine.bus, TEST_CODE, code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(budget);
     machine
 }
@@ -340,12 +338,9 @@ fn boot_and_run_sasi_vx(
     }
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, TEST_CODE, code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(budget);
     machine
 }
@@ -3127,12 +3122,9 @@ fn int1bh_fdd_write_single_sector_drive1_vx() {
         .bus
         .insert_floppy(1, make_standard_2hd_disk(false), None);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT1BH_BUDGET);
     let state = machine.inspection_state();
     assert_result_ah(&state.memory.ram, 0x00, "FDD write single sector drive 1");

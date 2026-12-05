@@ -53,7 +53,7 @@ fn create_machine_vm() -> machine_98::Pc9801Vm {
 
 fn create_machine_vx() -> machine_98::Pc9801Vx {
     machine_98::Pc9801Vx::new(
-        cpu::I286::new(),
+        machine_98::pc9801vx_cpu(),
         Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VX, CpuMode::High, 48000),
     )
 }

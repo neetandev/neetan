@@ -61,9 +61,9 @@ impl Pc98RuntimeCpu for cpu_vx0::NecVx0 {
     }
 }
 
-impl Pc98RuntimeCpu for cpu::I286 {
-    type RuntimeState = cpu::I286State;
-    const STOPS_AT_BUDGET: bool = false;
+impl Pc98RuntimeCpu for cpu_286::Intel286 {
+    type RuntimeState = cpu_286::Intel286State;
+    const STOPS_AT_BUDGET: bool = true;
 
     fn capture_runtime_state(&self) -> Self::RuntimeState {
         self.capture_state()
@@ -108,6 +108,14 @@ pub fn pc9801vm_cpu() -> cpu_vx0::NecVx0 {
     cpu
 }
 
+/// Creates the 80286 CPU of the PC-9801VX after the RESET routine, with its first fetch at
+/// FFFFF0.
+pub fn pc9801vx_cpu() -> cpu_286::Intel286 {
+    let mut cpu = cpu_286::Intel286::new();
+    cpu.reset();
+    cpu
+}
+
 /// Generic PC-9801 machine: a CPU wired to the shared PC-9801 bus.
 pub struct Pc98Machine<C: Cpu, T: TraceSink = NoTrace> {
     /// The CPU.
@@ -124,7 +132,7 @@ pub fn build_untraced_machine(
     match model.cpu_type() {
         common::CpuType::I8086 => Box::new(Pc98Machine::new(pc9801f_cpu(), bus)),
         common::CpuType::V30 => Box::new(Pc98Machine::new(pc9801vm_cpu(), bus)),
-        common::CpuType::I286 => Box::new(Pc98Machine::new(cpu::I286::new(), bus)),
+        common::CpuType::I286 => Box::new(Pc98Machine::new(pc9801vx_cpu(), bus)),
         common::CpuType::I386 => match model {
             common::MachineModel::PC9801RS => Box::new(Pc98Machine::new(
                 cpu::I386::<{ cpu::CPU_MODEL_386_SX }>::new(),
@@ -155,7 +163,7 @@ pub fn build_automated_machine(
     match model.cpu_type() {
         common::CpuType::I8086 => Box::new(Pc98Machine::new(pc9801f_cpu(), bus)),
         common::CpuType::V30 => Box::new(Pc98Machine::new(pc9801vm_cpu(), bus)),
-        common::CpuType::I286 => Box::new(Pc98Machine::new(cpu::I286::new(), bus)),
+        common::CpuType::I286 => Box::new(Pc98Machine::new(pc9801vx_cpu(), bus)),
         common::CpuType::I386 => match model {
             common::MachineModel::PC9801RS => Box::new(Pc98Machine::new(
                 cpu::I386::<{ cpu::CPU_MODEL_386_SX }>::new(),
@@ -661,7 +669,7 @@ pub type Pc9801F = Pc98Machine<cpu_808x::Intel808x>;
 pub type Pc9801Vm = Pc98Machine<cpu_vx0::NecVx0>;
 
 /// PC-9801VX machine type (80286 CPU at 8 / 10 MHz).
-pub type Pc9801Vx = Pc98Machine<cpu::I286>;
+pub type Pc9801Vx = Pc98Machine<cpu_286::Intel286>;
 
 /// PC-9801RS machine type (80386SX CPU at 16 MHz).
 pub type Pc9801Rs = Pc98Machine<cpu::I386<{ cpu::CPU_MODEL_386_SX }>>;
@@ -691,11 +699,11 @@ impl<T: TraceSink> Pc98Machine<cpu_vx0::NecVx0, T> {
     }
 }
 
-impl<T: TraceSink> Pc98Machine<cpu::I286, T> {
+impl<T: TraceSink> Pc98Machine<cpu_286::Intel286, T> {
     /// Captures the read-only compatibility inspection view.
     pub fn inspection_state(&self) -> Pc98InspectionState {
         self.bus
-            .inspection_state(Pc98InspectionCpuState::I286(self.cpu.state.clone()))
+            .inspection_state(Pc98InspectionCpuState::I286(self.cpu.capture_state()))
     }
 }
 
@@ -1200,7 +1208,7 @@ mod save_state_tests {
     fn every_pc98_model_replays_from_the_machine_root() {
         assert_replay(MachineModel::PC9801F, pc9801f_cpu());
         assert_replay(MachineModel::PC9801VM, pc9801vm_cpu());
-        assert_replay(MachineModel::PC9801VX, cpu::I286::new());
+        assert_replay(MachineModel::PC9801VX, pc9801vx_cpu());
         assert_replay(
             MachineModel::PC9801RS,
             cpu::I386::<{ cpu::CPU_MODEL_386_SX }>::new(),

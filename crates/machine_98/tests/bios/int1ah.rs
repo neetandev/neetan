@@ -5,6 +5,7 @@ use super::{
     create_machine_ra, create_machine_vm, create_machine_vx, read_ivt_vector, read_ram_u16,
     start_cpu, write_bytes, write_vm_test_code,
 };
+use crate::cpu_286_state::real_mode_state;
 const INT1AH_BUDGET: u64 = 2_000_000;
 const RESULT: u32 = 0x0600;
 
@@ -564,12 +565,9 @@ fn boot_and_run_printer_vx(code: &[u8], budget: u64) -> (machine_98::Pc9801Vx, T
     machine.bus.attach_printer(file);
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, TEST_CODE, code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(budget);
     (machine, folder)
 }

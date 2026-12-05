@@ -1,5 +1,5 @@
 [submodule "crates/cpu/tests/SingleStepTests/80286"]
-	path = crates/cpu/tests/SingleStepTests/80286
+	path = crates/cpu_286/tests/SingleStepTests/80286
 	url = https://github.com/SingleStepTests/80286
 [submodule "crates/cpu/tests/SingleStepTests/80386"]
 	path = crates/cpu/tests/SingleStepTests/80386
@@ -26,5 +26,5 @@
 	path = crates/cpu/tests/test386/upstream
 	url = https://github.com/barotto/test386.asm
 [submodule "crates/cpu/tests/test286/upstream"]
-	path = crates/cpu/tests/test286/upstream
+	path = crates/cpu_286/tests/test286/upstream
 	url = https://github.com/dbalsom/test286.asm

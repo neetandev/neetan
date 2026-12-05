@@ -1,6 +1,6 @@
 //! End-to-end tests for the EGC (Enhanced Graphic Charger) path on a PC-9801VX.
 //!
-//! Each test boots the `debug_egc.asm` ROM on a PC-9801VX (I286 CPU,
+//! Each test boots the `debug_egc.asm` ROM on a PC-9801VX (80286 CPU,
 //! EGC) with a different mode-selector byte and asserts the framebuffer
 //! matches the expected quadrant pattern. This exercises the EGC FGC/BGC
 //! fill, CPU broadcast with plane access mask, and ROP block copy paths
@@ -8,7 +8,7 @@
 //! the standard 16-color analog palette programmed by the ROM.
 
 use common::{Bus, Cpu, CpuMode, MachineModel};
-use machine_98::{BUILTIN_FONT_ROM, Pc9801Bus, Pc9801Vx};
+use machine_98::{BUILTIN_FONT_ROM, Pc9801Bus, Pc9801Vx, pc9801vx_cpu};
 
 const DEBUG_EGC_ROM: &[u8] = include_bytes!("../../../utils/debug/debug_egc.rom");
 
@@ -21,7 +21,7 @@ const FB_HEIGHT_MAX: u32 = 480;
 fn run_mode(mode: u8) -> (Vec<u8>, u32) {
     let bus = Pc9801Bus::new(MachineModel::PC9801VX, CpuMode::High, 48000);
 
-    let mut machine = Pc9801Vx::new(cpu::I286::new(), bus);
+    let mut machine = Pc9801Vx::new(pc9801vx_cpu(), bus);
     machine.bus.load_font_rom(BUILTIN_FONT_ROM);
     machine.bus.load_bios_rom(DEBUG_EGC_ROM);
     machine.bus.write_byte(MODE_BYTE_ADDR, mode);

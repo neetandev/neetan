@@ -3509,6 +3509,10 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
             || self.fdd640k_hle.take_yield_requested()
             || self.bios.take_yield_requested()
     }
+
+    fn io_write_raises_yield(&self, port: u16) -> bool {
+        self.is_hle_trap_port(port)
+    }
 }
 
 impl<T: TraceSink> Pc9801Bus<T> {
@@ -4397,6 +4401,44 @@ mod tests {
         assert_eq!(bus.read_byte_with_access_page(0x80000), 0xAB);
         // Original RAM at 0x80000 should be untouched.
         assert_eq!(bus.memory.state.ram[0x80000], 0x00);
+    }
+
+    /// Asserts that the reset fetch of the 80286 reads the ROM bytes at FFFF0 through FFFFF,
+    /// with A20 masked and with A20 enabled.
+    fn assert_reset_fetch_reads_the_bios_rom(bus: &mut Pc9801Bus<NoTrace>) {
+        let expected: Vec<u16> = (0xFFFF0..0x100000)
+            .step_by(2)
+            .map(|address| bus.read_word(address))
+            .collect();
+        assert!(expected.iter().any(|&word| word != 0xFFFF));
+        for a20_enabled in [false, true] {
+            bus.a20_enabled = a20_enabled;
+            let fetched: Vec<u16> = (0xFFFFF0..0x1000000)
+                .step_by(2)
+                .map(|address| bus.fetch_opcode_word(address))
+                .collect();
+            assert_eq!(fetched, expected, "A20 enabled {a20_enabled}");
+        }
+        bus.a20_enabled = false;
+        assert_eq!(bus.read_word(0xEFFFF0), expected[0]);
+    }
+
+    #[test]
+    fn vx_reset_fetch_reads_the_hle_bios() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VX, CpuMode::High, 48000);
+        assert_reset_fetch_reads_the_bios_rom(&mut bus);
+    }
+
+    #[test]
+    fn vx_reset_fetch_reads_a_dual_bank_rom_set() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VX, CpuMode::High, 48000);
+        let mut image = vec![0u8; 0x30000];
+        for (offset, byte) in image.iter_mut().enumerate() {
+            *byte = (offset ^ (offset >> 8) ^ (offset >> 16)) as u8;
+        }
+        bus.load_bios_rom(&image);
+        assert_reset_fetch_reads_the_bios_rom(&mut bus);
+        assert_eq!(bus.read_byte(0xFFFFFF), image[0x17FFF]);
     }
 
     fn create_pc9821_bus() -> Pc9801Bus<NoTrace> {

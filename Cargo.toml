@@ -17,6 +17,7 @@ automation = { path = "crates/automation", default-features = false }
 blake3 = { path = "crates/blake3" }
 common = { path = "crates/common" }
 cpu = { path = "crates/cpu" }
+cpu_286 = { path = "crates/cpu_286" }
 cpu_68k = { path = "crates/cpu_68k" }
 cpu_808x = { path = "crates/cpu_808x" }
 cpu_vx0 = { path = "crates/cpu_vx0" }
@@ -143,6 +144,10 @@ opt-level = 3
 codegen-units = 1
 
 [profile.dev.package.cpu]
+opt-level = 3
+codegen-units = 1
+
+[profile.dev.package.cpu_286]
 opt-level = 3
 codegen-units = 1
 

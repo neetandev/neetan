@@ -1,0 +1,16 @@
+[package]
+name = "cpu_286"
+version = "0.1.0"
+publish = false
+authors.workspace = true
+edition.workspace = true
+license = "0BSD"
+rust-version.workspace = true
+
+[features]
+verification = ["zlib-rs"]
+
+[dependencies]
+common.workspace = true
+save_state.workspace = true
+zlib-rs = { workspace = true, optional = true }

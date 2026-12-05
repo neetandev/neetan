@@ -1,4 +1,8 @@
+#[path = "common/cpu_286_state.rs"]
+mod cpu_286_state;
+
 use common::{Bus, CpuMode, MachineModel, NoTrace};
+use cpu_286_state::real_mode_state;
 use machine_98::{Pc9801Bus, Pc9801Vx};
 
 const OUTPUT_SAMPLE_RATE: u32 = 48_000;
@@ -88,7 +92,10 @@ fn soundboard_26k_declares_sound_rom_in_memory_switch_4() {
 
 #[test]
 fn soundboard_26k_sound_rom_declaration_survives_hle_cold_reset() {
-    let mut machine = Pc9801Vx::new(cpu::I286::new(), setup_26k_bus(MachineModel::PC9801VX));
+    let mut machine = Pc9801Vx::new(
+        machine_98::pc9801vx_cpu(),
+        setup_26k_bus(MachineModel::PC9801VX),
+    );
 
     machine.bus.io_write_byte(0x68, MEMORY_SWITCH_WRITE_ENABLE);
     machine.bus.write_byte(MEMORY_SWITCH_4, 0x00);
@@ -108,12 +115,7 @@ fn soundboard_26k_sound_rom_declaration_survives_hle_cold_reset() {
     for (offset, &byte) in code.iter().enumerate() {
         machine.bus.write_byte(0x0100 + offset as u32, byte);
     }
-    machine.cpu.load_state(&{
-        let mut state = cpu::I286State::default();
-        state.set_sp(0x1000);
-        state.ip = 0x0100;
-        state
-    });
+    machine.cpu.load_state(&real_mode_state(0x0100, 0x1000));
 
     machine.run_for(50_000);
 

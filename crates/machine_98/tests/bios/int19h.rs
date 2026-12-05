@@ -2,6 +2,7 @@ use super::{
     TEST_CODE, create_machine_f, create_machine_ra, create_machine_vm, create_machine_vx,
     read_ivt_vector, read_ram_u16, start_cpu, write_bytes, write_vm_test_code,
 };
+use crate::cpu_286_state::real_mode_state;
 
 const INT19H_BUDGET: u64 = 500_000;
 const RESULT: u32 = 0x0600;
@@ -171,21 +172,15 @@ fn boot_serial_receive_then_query_vx(
         machine.bus.push_serial_byte(byte);
     }
     write_bytes(&mut machine.bus, TEST_CODE, &receive_code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT19H_BUDGET);
 
     write_bytes(&mut machine.bus, TEST_CODE, query_code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT19H_BUDGET);
     machine
 }
