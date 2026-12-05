@@ -657,6 +657,73 @@ fn i286_protected_mode_int_sets_cs_rpl_correctly() {
     assert_eq!(cpu.ip(), handler_ip, "IP should be at gate offset");
 }
 
+/// Runs one real-mode instruction longer than 10 bytes at 1000:0100 and checks
+/// that it raises #13 with the IP of the instruction instead of its own interrupt.
+fn assert_over_length_instruction_raises_segment_overrun(code: &[u8], flags: u16) {
+    let mut cpu = I286::new();
+    let mut bus = TestBus::new();
+
+    let handler_cs: u16 = 0x2000;
+    let handler_ip: u16 = 0x0040;
+    let ivt_addr = 13 * 4;
+    bus.ram[ivt_addr] = handler_ip as u8;
+    bus.ram[ivt_addr + 1] = (handler_ip >> 8) as u8;
+    bus.ram[ivt_addr + 2] = handler_cs as u8;
+    bus.ram[ivt_addr + 3] = (handler_cs >> 8) as u8;
+
+    let mut state = cpu::I286State::default();
+    state.set_cs(0x1000);
+    state.ip = 0x0100;
+    state.set_ss(0x3000);
+    state.set_sp(0x1000);
+    state.set_compressed_flags(flags);
+    state.initialize_real_mode_caches();
+    cpu.load_state(&state);
+    place_code(&mut bus, 0x1000, 0x0100, code);
+
+    cpu.step(&mut bus);
+
+    assert!(
+        !cpu.shutdown(),
+        "an over-length instruction must not shut down"
+    );
+    assert_eq!(cpu.cs(), handler_cs, "CS should be at the #13 handler");
+    assert_eq!(cpu.ip(), handler_ip, "IP should be at the #13 handler");
+    assert_eq!(
+        cpu.sp(),
+        0x0FFA,
+        "the #13 frame should hold FLAGS, CS and IP"
+    );
+    assert_eq!(
+        read_word_at(&bus, 0x30000 + 0x0FFA),
+        0x0100,
+        "the pushed IP should point at the first prefix of the instruction"
+    );
+    assert_eq!(read_word_at(&bus, 0x30000 + 0x0FFC), 0x1000);
+    assert_eq!(read_word_at(&bus, 0x30000 + 0x0FFE), flags);
+}
+
+#[test]
+fn i286_over_length_int_imm_raises_segment_overrun() {
+    let mut code = vec![0x2E; 9];
+    code.extend_from_slice(&[0xCD, 0x21]);
+    assert_over_length_instruction_raises_segment_overrun(&code, 0x0002);
+}
+
+#[test]
+fn i286_over_length_int3_raises_segment_overrun() {
+    let mut code = vec![0x2E; 10];
+    code.push(0xCC);
+    assert_over_length_instruction_raises_segment_overrun(&code, 0x0002);
+}
+
+#[test]
+fn i286_over_length_into_with_overflow_raises_segment_overrun() {
+    let mut code = vec![0x2E; 10];
+    code.push(0xCE);
+    assert_over_length_instruction_raises_segment_overrun(&code, 0x0802);
+}
+
 #[test]
 fn i286_real_mode_fault_no_error_code() {
     let mut cpu = I286::new();

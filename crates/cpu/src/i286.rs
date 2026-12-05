@@ -20,6 +20,7 @@ mod state;
 mod string_ops;
 mod timing;
 
+use alloc::boxed::Box;
 use core::ops::{Deref, DerefMut};
 
 use common::Cpu as _;
@@ -194,6 +195,23 @@ impl I286GroupFfLookahead {
     }
 }
 
+/// Interrupt vector of the segment overrun exception and the general protection fault.
+const SEGMENT_OVERRUN_VECTOR: u8 = 13;
+
+/// Longest instruction in bytes, prefixes included. A longer instruction raises
+/// the segment overrun exception.
+const MAX_INSTRUCTION_LENGTH: u16 = 10;
+
+/// Exception that aborts the instruction in execution. The CPU delivers it when
+/// the instruction ends.
+struct PendingFault {
+    /// Interrupt vector of the exception.
+    vector: u8,
+    /// Architectural state at the moment of the fault. The instruction keeps
+    /// the effects it had before the fault and loses all later ones.
+    state_at_fault: Box<I286State>,
+}
+
 /// Intel 80286 CPU emulator.
 pub struct I286 {
     /// Embedded state for save/restore.
@@ -202,6 +220,10 @@ pub struct I286 {
     cycles_remaining: i64,
     run_start_cycle: u64,
     run_budget: u64,
+    /// IP of the first byte of the instruction in execution.
+    instruction_start_ip: u16,
+    /// Exception that aborts the instruction in execution.
+    pending_fault: Option<PendingFault>,
 }
 
 impl Deref for I286 {
@@ -231,6 +253,8 @@ impl I286 {
             cycles_remaining: 0,
             run_start_cycle: 0,
             run_budget: 0,
+            instruction_start_ip: 0,
+            pending_fault: None,
         };
         cpu.reset();
         cpu
@@ -620,8 +644,41 @@ impl I286 {
         even_tail_cycles - i32::from(self.regs.word(WordReg::SP) & 1)
     }
 
+    /// Aborts the instruction in execution with an exception. Memory and I/O
+    /// accesses do nothing until the CPU delivers the exception at the end of
+    /// the instruction. The first exception of an instruction wins.
+    fn abort_instruction(&mut self, vector: u8) {
+        if self.pending_fault.is_none() {
+            self.pending_fault = Some(PendingFault {
+                vector,
+                state_at_fault: Box::new(self.state.clone()),
+            });
+        }
+    }
+
+    /// Returns whether an exception aborts the instruction in execution.
+    #[inline(always)]
+    fn instruction_aborted(&self) -> bool {
+        self.pending_fault.is_some()
+    }
+
+    /// Restores the state at the fault of an aborted instruction and delivers
+    /// the exception with the IP of the faulting instruction.
+    fn deliver_pending_fault(&mut self, bus: &mut impl common::Bus) {
+        let Some(fault) = self.pending_fault.take() else {
+            return;
+        };
+        let timing = core::mem::take(&mut self.state.timing);
+        self.state = *fault.state_at_fault;
+        self.state.timing = timing;
+        self.raise_fault_with_code(fault.vector, 0, bus);
+    }
+
     #[inline(always)]
     fn fetch(&mut self, bus: &mut impl common::Bus) -> u8 {
+        if self.ip.wrapping_sub(self.instruction_start_ip) >= MAX_INSTRUCTION_LENGTH {
+            self.abort_instruction(SEGMENT_OVERRUN_VECTOR);
+        }
         let addr =
             self.seg_bases[SegReg16::CS as usize].wrapping_add(self.ip as u32) & ADDRESS_MASK;
         let value = bus.read_byte(addr);
@@ -674,6 +731,9 @@ impl I286 {
 
     #[inline(always)]
     fn read_io_byte(&mut self, bus: &mut impl common::Bus, port: u16) -> u8 {
+        if self.instruction_aborted() {
+            return 0;
+        }
         let value = bus.io_read_byte(port);
         self.state.timing.note_io_read_byte(
             bus,
@@ -687,6 +747,9 @@ impl I286 {
 
     #[inline(always)]
     fn read_io_word(&mut self, bus: &mut impl common::Bus, port: u16) -> u16 {
+        if self.instruction_aborted() {
+            return 0;
+        }
         let value = bus.io_read_word(port);
         self.state.timing.note_io_read_word(
             bus,
@@ -700,6 +763,9 @@ impl I286 {
 
     #[inline(always)]
     fn write_io_byte(&mut self, bus: &mut impl common::Bus, port: u16, value: u8) {
+        if self.instruction_aborted() {
+            return;
+        }
         bus.io_write_byte(port, value);
         self.state.timing.note_io_write_byte(
             bus,
@@ -712,6 +778,9 @@ impl I286 {
 
     #[inline(always)]
     fn write_io_word(&mut self, bus: &mut impl common::Bus, port: u16, value: u16) {
+        if self.instruction_aborted() {
+            return;
+        }
         bus.io_write_word(port, value);
         self.state.timing.note_io_write_word(
             bus,
@@ -1014,7 +1083,14 @@ impl I286 {
         write: bool,
         bus: &mut impl common::Bus,
     ) -> bool {
+        if self.instruction_aborted() {
+            return false;
+        }
         if !self.is_protected_mode() {
+            if u32::from(offset) + u32::from(size) > 0x1_0000 {
+                self.abort_instruction(SEGMENT_OVERRUN_VECTOR);
+                return false;
+            }
             return true;
         }
 
@@ -1234,10 +1310,17 @@ impl I286 {
 
     fn push(&mut self, bus: &mut impl common::Bus, value: u16) {
         let sp = self.regs.word(WordReg::SP).wrapping_sub(2);
-        if !self.check_segment_access(SegReg16::SS, sp, 2, true, bus) {
-            return;
+        if self.push_to(bus, sp, value) {
+            self.regs.set_word(WordReg::SP, sp);
         }
-        self.regs.set_word(WordReg::SP, sp);
+    }
+
+    /// Writes a stack word at SS:`sp` with the timing of a push and leaves SP
+    /// unchanged. Returns false when the write faults.
+    fn push_to(&mut self, bus: &mut impl common::Bus, sp: u16, value: u16) -> bool {
+        if !self.check_segment_access(SegReg16::SS, sp, 2, true, bus) {
+            return false;
+        }
         let base = self.seg_base(SegReg16::SS);
         let low_address = base.wrapping_add(sp as u32) & ADDRESS_MASK;
         let high_address = base.wrapping_add(sp.wrapping_add(1) as u32) & ADDRESS_MASK;
@@ -1252,10 +1335,17 @@ impl I286 {
         );
         self.state.timing.borrow_internal_cycles(2);
         self.sync_timing_cycles();
+        true
     }
 
     fn pop(&mut self, bus: &mut impl common::Bus) -> u16 {
         let sp = self.regs.word(WordReg::SP);
+        self.pop_from(bus, sp)
+    }
+
+    /// Reads a stack word at SS:`sp` with the timing of a pop and sets SP to
+    /// the offset after it. SP keeps its value when the read faults.
+    fn pop_from(&mut self, bus: &mut impl common::Bus, sp: u16) -> u16 {
         if !self.check_segment_access(SegReg16::SS, sp, 2, false, bus) {
             return 0;
         }
@@ -1316,7 +1406,7 @@ impl I286 {
         if let Some(addr) = self.descriptor_addr_checked(selector) {
             let rights = bus.read_byte(addr.wrapping_add(5) & ADDRESS_MASK);
             if rights & 0x01 == 0 {
-                bus.write_byte(addr.wrapping_add(5) & ADDRESS_MASK, rights | 0x01);
+                self.write_byte_phys(bus, addr.wrapping_add(5), rights | 0x01);
             }
         }
     }
@@ -1345,8 +1435,16 @@ impl I286 {
     }
 
     fn write_word_phys(&self, bus: &mut impl common::Bus, addr: u32, value: u16) {
-        bus.write_byte(addr & ADDRESS_MASK, value as u8);
-        bus.write_byte(addr.wrapping_add(1) & ADDRESS_MASK, (value >> 8) as u8);
+        self.write_byte_phys(bus, addr, value as u8);
+        self.write_byte_phys(bus, addr.wrapping_add(1), (value >> 8) as u8);
+    }
+
+    /// Writes a byte at a physical address outside of segment checks. The
+    /// write does nothing while an exception aborts the instruction.
+    fn write_byte_phys(&self, bus: &mut impl common::Bus, addr: u32, value: u8) {
+        if !self.instruction_aborted() {
+            bus.write_byte(addr & ADDRESS_MASK, value);
+        }
     }
 
     /// Switches to the task of the TSS selector `ntask`. `ext` is the EXT bit of the
@@ -1468,13 +1566,13 @@ impl I286 {
             && let Some(oaddr) = self.descriptor_addr_checked(self.tr)
         {
             let old_rights = bus.read_byte(oaddr.wrapping_add(5) & ADDRESS_MASK);
-            bus.write_byte(oaddr.wrapping_add(5) & ADDRESS_MASK, old_rights & !0x02);
+            self.write_byte_phys(bus, oaddr.wrapping_add(5), old_rights & !0x02);
         }
 
         // Mark new TSS busy (CALL/JMP).
         if task_type != TaskType::Iret {
             let new_rights = bus.read_byte(naddr.wrapping_add(5) & ADDRESS_MASK);
-            bus.write_byte(naddr.wrapping_add(5) & ADDRESS_MASK, new_rights | 0x02);
+            self.write_byte_phys(bus, naddr.wrapping_add(5), new_rights | 0x02);
         }
 
         // Update TR.
@@ -1831,6 +1929,7 @@ impl I286 {
         if self.pending_irq != 0 {
             self.check_interrupts(bus);
         }
+        self.instruction_start_ip = self.ip;
         if self.no_interrupt > 0 {
             self.no_interrupt -= 1;
         }
@@ -1907,6 +2006,9 @@ impl I286 {
                     }
                 }
             }
+        }
+        if self.instruction_aborted() {
+            self.deliver_pending_fault(bus);
         }
 
         self.state.timing.finish_instruction(

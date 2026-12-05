@@ -1078,6 +1078,7 @@ impl I286 {
             3 => {
                 // CALL m16:16 (far indirect)
                 if modrm::modrm_is_register(modrm) {
+                    self.raise_fault(6, bus);
                     return;
                 }
                 self.finish_state = I286FinishState::ControlTransferRestart;
@@ -1179,6 +1180,7 @@ impl I286 {
             5 => {
                 // JMP m16:16 (far indirect)
                 if modrm::modrm_is_register(modrm) {
+                    self.raise_fault(6, bus);
                     return;
                 }
                 self.finish_state = I286FinishState::ControlTransferRestart;

@@ -90,9 +90,7 @@ impl I286 {
     }
 
     fn do_rep(&mut self, rep_type: RepType, next: u8, bus: &mut impl common::Bus) {
-        let mut count = self.regs.word(WordReg::CX);
-
-        if count == 0 {
+        if self.regs.word(WordReg::CX) == 0 {
             return;
         }
 
@@ -109,32 +107,34 @@ impl I286 {
             let di_before = self.regs.word(WordReg::DI);
 
             match next {
-                0x6C => self.insb_body(bus),
-                0x6D => self.insw_body(bus),
-                0x6E => self.outsb_body(bus),
-                0x6F => self.outsw_body(bus),
-                0xA4 => self.movsb_body(bus),
-                0xA5 => self.movsw_body(bus),
-                0xA6 => self.cmpsb_body(bus),
-                0xA7 => self.cmpsw_body(bus),
-                0xAA => self.stosb_body(bus),
-                0xAB => self.stosw_body(bus),
-                0xAC => self.lodsb_body(bus),
-                0xAD => self.lodsw_body(bus),
-                0xAE => self.scasb_body(bus),
-                0xAF => self.scasw_body(bus),
+                0x6C => self.insb_body(bus, true),
+                0x6D => self.insw_body(bus, true),
+                0x6E => self.outsb_body(bus, true),
+                0x6F => self.outsw_body(bus, true),
+                0xA4 => self.movsb_body(bus, true),
+                0xA5 => self.movsw_body(bus, true),
+                0xA6 => self.cmpsb_body(bus, true),
+                0xA7 => self.cmpsw_body(bus, true),
+                0xAA => self.stosb_body(bus, true),
+                0xAB => self.stosw_body(bus, true),
+                0xAC => self.lodsb_body(bus, true),
+                0xAD => self.lodsw_body(bus, true),
+                0xAE => self.scasb_body(bus, true),
+                0xAF => self.scasw_body(bus, true),
                 _ => {
                     self.dispatch(next, bus);
                     return;
                 }
+            }
+            if self.instruction_aborted() {
+                return;
             }
 
             let timing = string_timing(next);
             let odd_di_adjustment = rep_string_odd_di_adjustment(timing, di_before);
             self.clk(timing.rep_iter_base_cycles + odd_di_adjustment);
 
-            count -= 1;
-            if count == 0 {
+            if self.regs.word(WordReg::CX) == 0 {
                 break;
             }
 
@@ -173,13 +173,11 @@ impl I286 {
                     RepType::RepNe => 1,
                     RepType::RepE => 0,
                 };
-                self.regs.set_word(WordReg::CX, count);
                 self.ip = self.rep_restart_ip;
                 return;
             }
         }
 
-        self.regs.set_word(WordReg::CX, count);
         self.seg_prefix = false;
         let complete_cycles =
             rep_string_complete_cycles(string_timing(next), self.regs.word(WordReg::DI));

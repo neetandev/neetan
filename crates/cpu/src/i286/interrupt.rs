@@ -40,6 +40,10 @@ impl I286 {
         is_external: bool,
         bus: &mut impl common::Bus,
     ) {
+        // An aborted instruction delivers its pending exception and nothing else.
+        if self.instruction_aborted() {
+            return;
+        }
         self.finish_state = super::timing::I286FinishState::FaultRestart;
         self.rep_active = false;
         if self.msw & 1 == 0 {
@@ -51,6 +55,13 @@ impl I286 {
             let cs = self.sregs[SegReg16::CS as usize];
             self.push(bus, cs);
             self.push(bus, return_ip);
+            if self.instruction_aborted() {
+                // The stack frame does not fit in the stack segment.
+                self.pending_fault = None;
+                self.shutdown = true;
+                self.halted = true;
+                return;
+            }
 
             let addr = (vector as u32) * 4;
             let dest_ip = bus.read_word(addr);
@@ -327,7 +338,7 @@ impl I286 {
     }
 
     pub(super) fn raise_fault(&mut self, vector: u8, bus: &mut impl common::Bus) {
-        if self.shutdown {
+        if self.shutdown || self.instruction_aborted() {
             return;
         }
         self.finish_state = super::timing::I286FinishState::FaultRestart;
@@ -352,7 +363,7 @@ impl I286 {
         error_code: u16,
         bus: &mut impl common::Bus,
     ) {
-        if self.shutdown {
+        if self.shutdown || self.instruction_aborted() {
             return;
         }
         self.finish_state = super::timing::I286FinishState::FaultRestart;
