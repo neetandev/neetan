@@ -1,4 +1,8 @@
+#[path = "common/cpu_286_state.rs"]
+mod cpu_286_state;
+
 use common::{Bus, Cpu, CpuMode, MachineModel};
+use cpu_286_state::real_mode_state;
 use device::floppy::FloppyImage;
 use machine_98::{BUILTIN_FONT_ROM, Pc9801Bus, Pc9801Ra, Pc9801Vm, Pc9801Vx};
 
@@ -83,7 +87,7 @@ fn create_vm() -> Pc9801Vm {
 
 fn create_vx() -> Pc9801Vx {
     let mut machine = Pc9801Vx::new(
-        cpu::I286::new(),
+        machine_98::pc9801vx_cpu(),
         Pc9801Bus::new(MachineModel::PC9801VX, CpuMode::High, 48000),
     );
     machine.bus.load_font_rom(BUILTIN_FONT_ROM);
@@ -270,12 +274,9 @@ fn hle_int1ah_dos_chain_vx() {
 
     let code = make_printer_status_test();
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(BUDGET);
 
     let ax = machine.bus.read_byte(RESULT) as u16 | (machine.bus.read_byte(RESULT + 1) as u16) << 8;

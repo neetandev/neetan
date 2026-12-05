@@ -20,7 +20,25 @@ use crate::{
     scheduler::Event98,
 };
 
+/// I/O port of the 640 KB FDD HLE trap.
+const FDD640K_TRAP_PORT: u16 = device::fdd640k_hle::TRAP_PORT;
+/// I/O port of the SASI HLE trap.
+const SASI_TRAP_PORT: u16 = 0x07EF;
+/// I/O port of the BIOS HLE trap.
+const BIOS_TRAP_PORT: u16 = 0x07F0;
+
 impl<T: TraceSink> Pc9801Bus<T> {
+    /// Returns true when `port` is an HLE trap port of this machine. A write to such a port can
+    /// raise a yield request.
+    pub(super) fn is_hle_trap_port(&self, port: u16) -> bool {
+        match port {
+            FDD640K_TRAP_PORT => self.fdd640k_hle.rom_installed(),
+            SASI_TRAP_PORT => self.machine_model.has_sasi(),
+            BIOS_TRAP_PORT => true,
+            _ => false,
+        }
+    }
+
     #[inline]
     pub(super) fn io_write_byte_impl(&mut self, port: u16, value: u8) {
         self.pending_wait_cycles += IO_WAIT_CYCLES;
@@ -523,17 +541,17 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
 
             // 640KB FDD HLE trap port.
-            0x07ED if self.fdd640k_hle.rom_installed() => {
+            FDD640K_TRAP_PORT if self.is_hle_trap_port(port) => {
                 self.fdd640k_hle.write_trap_port(value);
             }
 
             // SASI HLE trap port.
-            0x07EF if self.machine_model.has_sasi() => {
+            SASI_TRAP_PORT if self.is_hle_trap_port(port) => {
                 self.sasi.write_trap_port(value);
             }
 
             // BIOS HLE trap port.
-            0x07F0 => {
+            BIOS_TRAP_PORT if self.is_hle_trap_port(port) => {
                 self.bios.write_trap_port(value);
                 // We could change these made up values if any game actually cares
                 // about how many cycles any of the bios function take.

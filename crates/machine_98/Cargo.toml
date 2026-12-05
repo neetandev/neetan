@@ -15,6 +15,7 @@ sc55 = ["device/sc55"]
 rom_loader.workspace = true
 common = { workspace = true, features = ["std"] }
 cpu.workspace = true
+cpu_286.workspace = true
 cpu_808x.workspace = true
 cpu_vx0.workspace = true
 device.workspace = true

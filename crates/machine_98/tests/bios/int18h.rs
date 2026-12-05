@@ -7,6 +7,7 @@ use super::{
     boot_inject_run_vx, create_machine_f, create_machine_ra, create_machine_vm, create_machine_vx,
     read_ivt_vector, read_ram_u16, start_cpu, write_bytes, write_vm_test_code,
 };
+use crate::cpu_286_state::real_mode_state;
 
 const RESULT: u32 = 0x0600;
 const DATA_TABLE: u32 = 0x0700;
@@ -201,12 +202,9 @@ fn run_draw_test_vx(ucw_data: &[u8], draw_ah: u8) -> machine_98::Pc98InspectionS
     write_bytes(&mut machine.bus, DATA_TABLE, ucw_data);
     let code = make_draw_test_code(draw_ah);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(DRAW_BUDGET);
     machine.inspection_state()
 }
@@ -1627,12 +1625,9 @@ fn run_palette_set_vx(gbcpc: &[u8; 4]) -> machine_98::Pc98InspectionState {
     write_bytes(&mut machine.bus, DATA_TABLE + 4, gbcpc);
     let code = make_int18h_call_ds_bx(0x43, DATA_TABLE as u16);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT18H_BUDGET);
     machine.inspection_state()
 }
@@ -2378,12 +2373,9 @@ fn run_multi_display_area_vx() -> machine_98::Pc98InspectionState {
     write_bytes(&mut machine.bus, DATA_TABLE, &scroll_data);
     let code = make_int18h_call_bx_cx_dx(0x0F, 0x0000, DATA_TABLE as u16, 0x0002);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT18H_BUDGET);
     machine.inspection_state()
 }
@@ -2534,12 +2526,9 @@ fn run_user_char_define_vx() -> machine_98::Pc98InspectionState {
         0xF4,
     ];
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(DRAW_BUDGET);
     machine.inspection_state()
 }
@@ -3097,12 +3086,9 @@ fn run_pattern_read_vx() -> machine_98::Pc98InspectionState {
         0xF4,
     ];
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(DRAW_BUDGET);
     machine.inspection_state()
 }
@@ -3234,12 +3220,9 @@ fn key_read_blocks_on_empty_buffer_vx() {
     boot_to_halt!(machine);
     let code = make_int18h_call(0x00);
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT18H_BUDGET);
     assert!(
         !machine.cpu.halted(),
@@ -3430,12 +3413,9 @@ fn single_display_area_does_not_zero_other_partitions_vx() {
         0xF4,
     ];
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT18H_BUDGET);
     let state = machine.inspection_state();
     assert_eq!(
@@ -3750,12 +3730,9 @@ fn user_char_define_skips_header_vx() {
         0xF4,
     ];
     write_bytes(&mut machine.bus, TEST_CODE, &code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(DRAW_BUDGET);
     let state = machine.inspection_state();
     let left_byte = state.memory.ram[RESULT as usize + 2];

@@ -45,7 +45,11 @@ macro_rules! boot_to_halt_hdd {
     }};
 }
 
+#[path = "common/cpu_286_state.rs"]
+mod cpu_286_state;
+
 use common::{Bus, Cpu};
+use cpu_286_state::real_mode_state;
 use device::{
     cdrom::CdImage,
     disk::{HddFormat, HddGeometry, HddImage},
@@ -338,7 +342,7 @@ fn create_machine_vm() -> Pc9801Vm {
 
 fn create_machine_vx() -> Pc9801Vx {
     let mut machine = Pc9801Vx::new(
-        cpu::I286::new(),
+        machine_98::pc9801vx_cpu(),
         machine_98::Pc9801Bus::new(MachineModel::PC9801VX, CpuMode::High, 48000),
     );
     machine.bus.load_font_rom(BUILTIN_FONT_ROM);
@@ -510,12 +514,9 @@ fn boot_and_run_vx(main_code: &[u8], callback: &[u8], budget: u64) -> (Pc9801Vx,
     if !callback.is_empty() {
         write_bytes(&mut machine.bus, TEST_CALLBACK, callback);
     }
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     let cycles = machine.run_for(budget);
     (machine, cycles)
 }
@@ -570,12 +571,9 @@ fn boot_inject_run_vx(scancodes: &[u8], code: &[u8], budget: u64) -> Pc9801Vx {
         machine.bus.push_keyboard_scancode(sc);
     }
     write_bytes(&mut machine.bus, TEST_CODE, code);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(budget);
     machine
 }

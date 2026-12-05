@@ -1,4 +1,8 @@
+#[path = "common/cpu_286_state.rs"]
+mod cpu_286_state;
+
 use common::{Bus, Cpu, CpuMode, Machine as _, MachineModel};
+use cpu_286_state::real_mode_state;
 use machine_98::{Pc98RuntimeCpu, Pc9801Bus, Pc9801Ra, Pc9801Vm, Pc9801Vx};
 
 /// Resets the CPU and starts it at 0000:`ip` with the stack pointer `sp`. The other
@@ -316,17 +320,10 @@ fn pit_timer_eoi_in_handler_allows_repeated_refire() {
 fn pit_timer_interrupt_fires_i286() {
     pit_timer_single_interrupt_test(
         Pc9801Vx::new(
-            cpu::I286::new(),
+            machine_98::pc9801vx_cpu(),
             Pc9801Bus::new(MachineModel::PC9801VX, CpuMode::High, 48000),
         ),
-        |cpu| {
-            cpu.load_state(&{
-                let mut s = cpu::I286State::default();
-                s.set_sp(0x1000);
-                s.ip = 0x0100;
-                s
-            })
-        },
+        |cpu| cpu.load_state(&real_mode_state(0x0100, 0x1000)),
     );
 }
 
@@ -358,7 +355,7 @@ fn place_code(bus: &mut Pc9801Bus, base: u32, code: &[u8]) {
 #[test]
 fn hle_cold_reset_reinitialises_devices() {
     let mut machine = Pc9801Vx::new(
-        cpu::I286::new(),
+        machine_98::pc9801vx_cpu(),
         Pc9801Bus::new(MachineModel::PC9801VX, CpuMode::High, 48000),
     );
 
@@ -388,12 +385,7 @@ fn hle_cold_reset_reinitialises_devices() {
     ];
     place_code(&mut machine.bus, 0x0100, code);
 
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.set_sp(0x1000);
-        s.ip = 0x0100;
-        s
-    });
+    machine.cpu.load_state(&real_mode_state(0x0100, 0x1000));
 
     // Run enough cycles for the cold reset -> stub ROM -> HLE INT F0h.
     machine.run_for(50_000);
@@ -417,7 +409,7 @@ fn hle_cold_reset_reinitialises_devices() {
 #[test]
 fn hle_warm_reset_resumes_execution() {
     let mut machine = Pc9801Vx::new(
-        cpu::I286::new(),
+        machine_98::pc9801vx_cpu(),
         Pc9801Bus::new(MachineModel::PC9801VX, CpuMode::High, 48000),
     );
 
@@ -452,12 +444,7 @@ fn hle_warm_reset_resumes_execution() {
     ];
     place_code(&mut machine.bus, 0x0100, code);
 
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.set_sp(0x1000);
-        s.ip = 0x0100;
-        s
-    });
+    machine.cpu.load_state(&real_mode_state(0x0100, 0x1000));
 
     machine.run_for(5_000);
 
@@ -475,7 +462,7 @@ fn hle_warm_reset_resumes_execution() {
 #[test]
 fn hle_shutdown_stops_machine() {
     let mut machine = Pc9801Vx::new(
-        cpu::I286::new(),
+        machine_98::pc9801vx_cpu(),
         Pc9801Bus::new(MachineModel::PC9801VX, CpuMode::High, 48000),
     );
 
@@ -496,12 +483,7 @@ fn hle_shutdown_stops_machine() {
     ];
     place_code(&mut machine.bus, 0x0100, code);
 
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.set_sp(0x1000);
-        s.ip = 0x0100;
-        s
-    });
+    machine.cpu.load_state(&real_mode_state(0x0100, 0x1000));
 
     machine.run_for(5_000);
 

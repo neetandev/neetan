@@ -94,8 +94,9 @@ jobs:
           - crate: cpu
             submodules: >-
               crates/cpu/tests/SingleStepTests/6809
-              crates/cpu/tests/SingleStepTests/80286
               crates/cpu/tests/SingleStepTests/80386
+          - crate: cpu_286
+            submodules: crates/cpu_286/tests/SingleStepTests/80286
           - crate: cpu_68k
             submodules: crates/cpu_68k/tests/SingleStepTests/m68000
           - crate: cpu_808x

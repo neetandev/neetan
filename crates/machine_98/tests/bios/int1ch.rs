@@ -5,6 +5,7 @@ use super::{
     boot_and_run_vx, create_machine_f, create_machine_ra, create_machine_vm, create_machine_vx,
     read_ivt_vector, start_cpu, write_bytes, write_vm_test_code,
 };
+use crate::cpu_286_state::real_mode_state;
 
 const RESULT: u32 = 0x0600;
 const MARKER: u32 = 0x0700;
@@ -200,12 +201,9 @@ fn get_datetime_reads_calendar_vx() {
         test_local_time(),
     )));
     write_bytes(&mut machine.bus, TEST_CODE, GET_DATETIME_CODE);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT1CH_BUDGET);
 
     verify_datetime_buffer(&mut machine.bus, RESULT);
@@ -335,12 +333,9 @@ fn set_datetime_completes_vx() {
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, RESULT, &SET_DATE);
     write_bytes(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT1CH_BUDGET);
 
     assert_eq!(
@@ -577,12 +572,9 @@ fn set_datetime_stores_year_in_msw8_vx() {
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, RESULT, &SET_DATE);
     write_bytes(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT1CH_BUDGET);
 
     let state = machine.inspection_state();
@@ -674,12 +666,9 @@ fn set_datetime_distinct_bytes_completes_vx() {
     boot_to_halt!(machine);
     write_bytes(&mut machine.bus, RESULT, &SET_DATE_DISTINCT);
     write_bytes(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
-    machine.cpu.load_state(&{
-        let mut s = cpu::I286State::default();
-        s.ip = TEST_CODE as u16;
-        s.set_sp(0x4000);
-        s
-    });
+    machine
+        .cpu
+        .load_state(&real_mode_state(TEST_CODE as u16, 0x4000));
     machine.run_for(INT1CH_BUDGET);
 
     let state = machine.inspection_state();

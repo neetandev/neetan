@@ -691,6 +691,22 @@ impl MachineModel {
         }
     }
 
+    /// Returns true for a machine whose emulated memory map shows the BIOS ROM window
+    /// E8000-FFFFF also at FE8000-FFFFFF and at EE8000-EFFFFF. The PC-9801VX selects it: its
+    /// 80286 fetches the first instruction after RESET at FFFFF0, and at EFFFF0 while A20 is
+    /// masked.
+    pub const fn has_high_bios_rom_image(self) -> bool {
+        match self {
+            Self::PC9801VX => true,
+            Self::PC9801F
+            | Self::PC9801VM
+            | Self::PC9801RS
+            | Self::PC9801RA
+            | Self::PC9821AS
+            | Self::PC9821AP => false,
+        }
+    }
+
     /// Returns the default extended RAM size in bytes.
     pub const fn extended_ram_default_size(self) -> usize {
         match self {
@@ -1294,6 +1310,16 @@ pub trait Bus {
     /// an instruction boundary. When this returns `true`, the CPU breaks out of
     /// its execution loop so the machine loop can service the request.
     fn cpu_should_yield(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` for an I/O port whose write raises a yield request.
+    ///
+    /// A CPU that ends an instruction before its write reaches the bus holds
+    /// the start of the next instruction until a write to such a port has
+    /// reached the device. The yield then ends the run behind the instruction
+    /// that made the write. The default returns `false` for every port.
+    fn io_write_raises_yield(&self, _port: u16) -> bool {
         false
     }
 }

@@ -79,6 +79,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpu_286"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "save_state",
+ "zlib-rs",
+]
+
+[[package]]
 name = "cpu_68k"
 version = "0.1.0"
 dependencies = [
@@ -217,6 +226,7 @@ version = "2026.11.1"
 dependencies = [
  "common",
  "cpu",
+ "cpu_286",
  "cpu_808x",
  "cpu_vx0",
  "device",
