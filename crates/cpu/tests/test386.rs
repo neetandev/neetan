@@ -1,21 +1,25 @@
 //! End-to-end CPU verification using the test386.asm self-test ROM.
 //!
-//! The ROM is built from vendored upstream sources under
-//! `test386/upstream/` and assembled into `test386/test386.bin` via the
-//! Makefile next to it. The ROM runs ~25 numbered test phases across real
-//! mode, protected mode, ring-3, VM86, and paging, then HLTs with POST code
-//! 0xFF on success. See `test386/upstream/README.md` for the POST code
-//! table.
+//! The Makefile in `test386/` assembles `test386/test386.bin` from the
+//! test386.asm git submodule at `test386/upstream/` and copies the POST 0xEE
+//! reference output next to it. The test reads only the checked-in files
+//! beside the Makefile. The 128KB ROM runs about 30 numbered test phases
+//! across real mode, protected mode, ring 3, VM86, task switches and paging,
+//! then HLTs with POST code 0xFF on success. The test386.asm README lists
+//! the POST codes.
 
 use common::{Bus, Cpu};
 use cpu::{CPU_MODEL_386_DX, I386};
 
 const ROM_BYTES: &[u8] = include_bytes!("test386/test386.bin");
-const EE_REFERENCE: &str = include_str!("test386/upstream/test386-EE-reference.txt");
+const EE_REFERENCE: &str = include_str!("test386/test386-EE-reference.txt");
 
 const RAM_SIZE: usize = 16 << 20;
 const ADDRESS_MASK: u32 = 0x00FF_FFFF;
-const ROM_BASE: usize = 0x000F_0000;
+/// Physical end of the ROM. The ROM occupies the top of the first megabyte.
+const ROM_END: usize = 0x0010_0000;
+/// Physical start of the ROM: 0xF0000 for the 64KB build and 0xE0000 for the 128KB build.
+const ROM_BASE: usize = ROM_END - ROM_BYTES.len();
 
 // Must match the EQUs in tests/test386/configuration.asm.
 const POST_PORT: u16 = 0x0190;
@@ -127,8 +131,8 @@ fn test386_reaches_post_ff() {
         last,
         0xFF,
         "test386.asm failed at POST 0x{last:02X} after {steps} steps; \
-         history: [{}]; consult crates/cpu/tests/test386/upstream/README.md \
-         POST table and crates/cpu/tests/test386/test386.lst",
+         history: [{}]; consult the POST table of the test386.asm README \
+         and crates/cpu/tests/test386/test386.lst",
         format_post_history(&bus.post_history),
     );
 }

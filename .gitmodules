@@ -22,3 +22,6 @@
 [submodule "crates/cpu_vx0/tests/SingleStepTests/v20"]
 	path = crates/cpu_vx0/tests/SingleStepTests/v20
 	url = https://github.com/SingleStepTests/v20
+[submodule "crates/cpu/tests/test386/upstream"]
+	path = crates/cpu/tests/test386/upstream
+	url = https://github.com/barotto/test386.asm
