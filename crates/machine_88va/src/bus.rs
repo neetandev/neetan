@@ -472,6 +472,7 @@ impl<T: TraceSink> Pc88VaBus<T> {
             .schedule(Event88Va::Timer3, self.current_cycle + period);
     }
 
+    #[inline(never)]
     fn process_events(&mut self) {
         let due = self.scheduler.pop_due_events(self.current_cycle);
         for event in &due {
@@ -1171,6 +1172,7 @@ impl<T: TraceSink> Bus for Pc88VaBus<T> {
         self.current_cycle
     }
 
+    #[inline(always)]
     fn set_current_cycle(&mut self, cycle: u64) {
         self.current_cycle = cycle;
         if cycle >= self.next_event_cycle {

@@ -2715,6 +2715,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.next_event_cycle = self.scheduler.next_event_cycle().unwrap_or(u64::MAX);
     }
 
+    #[inline(never)]
     fn process_events(&mut self) {
         let events = self.scheduler.pop_due_events(self.current_cycle);
 
@@ -3481,6 +3482,7 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
         self.current_cycle
     }
 
+    #[inline(always)]
     fn set_current_cycle(&mut self, cycle: u64) {
         self.current_cycle = cycle;
         if cycle >= self.next_event_cycle {
