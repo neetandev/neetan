@@ -2,7 +2,7 @@ use std::{ffi::CString, marker::PhantomData};
 
 use sdl3_sys::{init, keyboard as keyboard_ffi, mouse as mouse_ffi, rect::SDL_Rect, video as ffi};
 
-use crate::{Error, render::Renderer};
+use crate::{Error, render::Renderer, surface::Surface};
 
 /// Manages the SDL3 video subsystem. Calls `SDL_QuitSubSystem(VIDEO)` on drop.
 pub struct VideoSubsystem {
@@ -330,6 +330,17 @@ impl Window {
         unsafe {
             ffi::SDL_SetWindowTitle(self.ptr, c_title.as_ptr());
         }
+    }
+
+    /// Sets the window icon. SDL keeps its own copy of `icon` and of its
+    /// alternate images.
+    pub fn set_icon(&self, icon: &Surface) -> Result<(), Error> {
+        // Safety: Window and surface pointers are valid.
+        let ok = unsafe { ffi::SDL_SetWindowIcon(self.ptr, icon.raw()) };
+        if !ok {
+            return Err(crate::get_error());
+        }
+        Ok(())
     }
 
     /// Enables or disables relative mouse mode on this window.

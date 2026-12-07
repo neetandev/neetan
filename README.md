@@ -1,4 +1,6 @@
-# Neetan (ねーたん)
+<p align="center">
+  <img src="artwork/logo.png" alt="Neetan (ねーたん)">
+</p>
 
 Neetan is an emulator of Japanese personal computers of the 1980s and 1990s
 written in Rust. We strive to provide an easy-to-use emulator with a good out
@@ -167,10 +169,19 @@ Neetan contains Rust ports of these projects:
 - [Nuked-SC55](https://github.com/nukeykt/Nuked-SC55): Roland SC-55 emulation
 - [munt](https://github.com/munt/munt): Roland MT-32 emulation
 
+This artist contributed the artwork for Neetan:
+
+- [WaWa（わわ）](https://88wawa88wawa.github.io/88wawa88wawa/): logo and icon
+
 ## License
 
 The source code of Neetan is licensed under the
 [3-clause BSD](https://opensource.org/license/bsd-3-clause) license.
+
+The logo and the icon were created by
+[Wawa (わわ)](https://88wawa88wawa.github.io/88wawa88wawa/) and are licensed under the
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) license. The originals
+are in the [`artwork/`](artwork/) folder.
 
 The optional SC-55 and MT-32 emulations are licensed under the
 [GPL 2.0 or later](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html) and the

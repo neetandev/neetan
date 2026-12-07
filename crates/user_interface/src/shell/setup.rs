@@ -11,7 +11,23 @@ use sdl3::{
 };
 use sdl3_backend::{DisplayAspectMode, GraphicsEngine, LegacySdlBackend, ModernSdlGpuBackend};
 
-use crate::{GAME_NAME, Result, config::Backend};
+use crate::{CARGO_PKG_VERSION, GAME_NAME, Result, config::Backend};
+
+/// The name of the application that SDL reports to the desktop.
+const APPLICATION_NAME: &str = "Neetan";
+
+/// The identifier of the application. It matches the name of the desktop
+/// entry, which lets Wayland and X11 find the icon of the entry.
+const APPLICATION_IDENTIFIER: &str = "neetan";
+
+/// The 64x64 pixel art icon of the window.
+#[cfg(not(windows))]
+const WINDOW_ICON_PNG: &[u8] = include_bytes!("../../../../artwork/icon_transparent.png");
+
+/// The scale factors of the alternate window icon images for high pixel
+/// densities.
+#[cfg(not(windows))]
+const WINDOW_ICON_SCALES: [u32; 2] = [2, 4];
 
 /// The SDL3 context and its subsystems.
 pub(super) struct SdlSubsystems {
@@ -28,6 +44,12 @@ pub(super) struct SdlSubsystems {
 /// Initializes SDL3, routes its log into the emulator log and opens the
 /// subsystems.
 pub(super) fn initialize_sdl3() -> Result<SdlSubsystems> {
+    if let Err(error) =
+        sdl3::set_app_metadata(APPLICATION_NAME, CARGO_PKG_VERSION, APPLICATION_IDENTIFIER)
+    {
+        warn!("Failed to set the SDL3 application metadata: {error}");
+    }
+
     let context = sdl3::init().context("Failed to initialize SDL3")?;
 
     sdl3::log::set_log_priorities(LogPriority::Verbose);
@@ -105,7 +127,27 @@ pub(super) fn build_window(
     let window = builder
         .build()
         .context("Failed to create window with SDL3")?;
+
+    #[cfg(not(windows))]
+    if let Err(error) = set_window_icon(&window) {
+        warn!("Failed to set the window icon: {error}");
+    }
+
     Ok(window)
+}
+
+/// Sets the window icon, with nearest-neighbour scaled copies as
+/// alternate images for high pixel densities. Windows takes the icon of the
+/// window from the icon resource of the executable.
+#[cfg(not(windows))]
+fn set_window_icon(window: &Window) -> std::result::Result<(), sdl3::Error> {
+    let icon = sdl3::surface::Surface::load_png(WINDOW_ICON_PNG)?;
+    let (width, height) = icon.dimensions();
+    for scale in WINDOW_ICON_SCALES {
+        let alternate = icon.scale_nearest(width * scale, height * scale)?;
+        icon.add_alternate_image(&alternate)?;
+    }
+    window.set_icon(&icon)
 }
 
 /// Constructs the rendering backend and initializes its rendering surface.

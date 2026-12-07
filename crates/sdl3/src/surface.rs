@@ -127,6 +127,53 @@ impl Surface {
         bytes
     }
 
+    /// Returns a copy of this surface scaled to `width` by `height` with
+    /// nearest pixel sampling.
+    pub fn scale_nearest(&self, width: u32, height: u32) -> Result<Self, Error> {
+        // Safety: the source pointer is valid; a null result is rejected below.
+        let scaled = unsafe {
+            ffi::SDL_ScaleSurface(
+                self.ptr,
+                width as i32,
+                height as i32,
+                ffi::SDL_SCALEMODE_NEAREST,
+            )
+        };
+        Self::from_ptr(scaled)
+    }
+
+    /// Adds `image` as an alternate version of this surface for high pixel
+    /// densities. The surface keeps its own reference to `image`.
+    pub fn add_alternate_image(&self, image: &Surface) -> Result<(), Error> {
+        // Safety: both pointers are valid; SDL increments the reference count
+        // of `image`, so dropping the wrapper of `image` keeps it alive.
+        let ok = unsafe { ffi::SDL_AddSurfaceAlternateImage(self.ptr, image.ptr) };
+        if !ok {
+            return Err(crate::get_error());
+        }
+        Ok(())
+    }
+
+    /// Returns the number of images of this surface, the surface itself
+    /// included.
+    #[must_use]
+    pub fn image_count(&self) -> usize {
+        let mut count = 0;
+        // Safety: the pointer is valid; SDL returns an allocated array or null.
+        let images = unsafe { ffi::SDL_GetSurfaceImages(self.ptr, &mut count) };
+        if images.is_null() {
+            return 0;
+        }
+        // Safety: the array came from SDL_GetSurfaceImages and is freed once.
+        unsafe { sdl3_sys::stdinc::SDL_free(images.cast()) };
+        count.max(0) as usize
+    }
+
+    /// Returns the raw SDL surface pointer.
+    pub(crate) fn raw(&self) -> *mut ffi::SDL_Surface {
+        self.ptr
+    }
+
     /// Returns the `(width, height)` of the surface in pixels.
     #[must_use]
     pub fn dimensions(&self) -> (u32, u32) {
@@ -271,5 +318,44 @@ mod tests {
         let decoded = Surface::load_png(&encoded).expect("decode png");
         assert_eq!(decoded.dimensions(), (width, height));
         assert_eq!(decoded.to_rgba8().expect("read decoded"), pixels);
+    }
+
+    #[test]
+    fn scale_nearest_repeats_each_pixel() {
+        let pixels = [
+            0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0x00, //
+            0x70, 0x80, 0x90, 0xFF, 0xA0, 0xB0, 0xC0, 0x80,
+        ];
+        let surface = Surface::from_rgba8(2, 2, &pixels).expect("create surface");
+
+        let scaled = surface.scale_nearest(4, 4).expect("scale surface");
+        assert_eq!(scaled.dimensions(), (4, 4));
+        let scaled_pixels = scaled.to_rgba8().expect("read pixels");
+        for y in 0..4 {
+            for x in 0..4 {
+                let target = (y * 4 + x) * 4;
+                let source = ((y / 2) * 2 + x / 2) * 4;
+                assert_eq!(
+                    scaled_pixels[target..target + 4],
+                    pixels[source..source + 4],
+                    "pixel {x}, {y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alternate_images_outlive_their_wrappers() {
+        let pixels = [0xFF; 2 * 2 * 4];
+        let surface = Surface::from_rgba8(2, 2, &pixels).expect("create surface");
+        assert_eq!(surface.image_count(), 1);
+
+        for size in [4, 8] {
+            let alternate = surface.scale_nearest(size, size).expect("scale surface");
+            surface
+                .add_alternate_image(&alternate)
+                .expect("add alternate image");
+        }
+        assert_eq!(surface.image_count(), 3);
     }
 }

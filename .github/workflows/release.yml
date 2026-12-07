@@ -26,7 +26,10 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      # The linker embeds the icon resource into the executables.
       - name: Build release
+        env:
+          RUSTFLAGS: '-C link-arg=${{ github.workspace }}\assets\neetan.res'
         run: cargo build --release --features sdl3-build-from-source
 
       - name: Locate SDL3 shared library
@@ -139,6 +142,10 @@ jobs:
             local OUTPUT="$3"
             local APPDIR="$RUNNER_TEMP/${NAME}.AppDir"
             local WORKDIR="$RUNNER_TEMP/${NAME}-build"
+            local ICON_ARGUMENTS=()
+            for ICON in "$GITHUB_WORKSPACE"/assets/icons/hicolor/*/apps/neetan.png; do
+              ICON_ARGUMENTS+=(--icon-file "$ICON")
+            done
 
             mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" "$APPDIR/usr/share/licenses/neetan" "$WORKDIR"
             cp "target/release/${NAME}" "$APPDIR/usr/bin/"
@@ -154,7 +161,7 @@ jobs:
                 --appdir "$APPDIR" \
                 --executable "$GITHUB_WORKSPACE/target/release/${NAME}" \
                 --desktop-file "$GITHUB_WORKSPACE/${DESKTOP_FILE}" \
-                --icon-file "$GITHUB_WORKSPACE/assets/neetan.png" \
+                "${ICON_ARGUMENTS[@]}" \
                 --exclude-library "libvulkan*" \
                 --exclude-library "libGLX*" \
                 --exclude-library "libGLdispatch*" \
