@@ -229,9 +229,10 @@ impl Intel286 {
     /// microword of that clock. The execution unit passes the data at the beginning of the write
     /// cycle, [P849] col. 5, l. 29-30. The clock of the pass is fitted to the ENTER traces.
     pub(super) fn pass_forwarded_write_data(&mut self) {
-        let Some(cycle) = self.bus.cycle.filter(|cycle| cycle.forwards_read) else {
+        let Some(cycle) = self.bus.cycle.as_ref().filter(|cycle| cycle.forwards_read) else {
             return;
         };
+        let cycle = *cycle;
         let value = self.registers.operand_read;
         let write_data = match cycle.part {
             CyclePart::FirstHalf => byte_on_both_lanes(value),
