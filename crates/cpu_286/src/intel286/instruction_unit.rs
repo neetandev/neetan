@@ -354,8 +354,12 @@ impl InstructionUnit {
     /// the instruction queue and while it executes, until a flush or a prefetch resume.
     pub fn blocks_prefetch(&self, clock_count: u64) -> bool {
         self.executing_sequencing
-            || (0..self.length).any(|position| {
-                let instruction = &self.queue[(self.head + position) % INSTRUCTION_QUEUE_CAPACITY];
+            || (self.head..self.head + self.length).any(|index| {
+                let instruction = &self.queue[if index < INSTRUCTION_QUEUE_CAPACITY {
+                    index
+                } else {
+                    index - INSTRUCTION_QUEUE_CAPACITY
+                }];
                 instruction.sequencing && instruction.queued_at <= clock_count
             })
     }
@@ -381,20 +385,21 @@ impl InstructionUnit {
         if self.length == 0 {
             return None;
         }
-        let mut instruction = self.queue[self.head];
-        let trapped = instruction.io_privileged && !io_privilege;
+        let oldest = &self.queue[self.head];
+        let trapped = oldest.io_privileged && !io_privilege;
         let extra_clocks = if trapped {
             PROTECTION_TRAP_EXTRA_CLOCKS
         } else {
             0
         };
         if clock_count
-            < instruction
+            < oldest
                 .queued_at
                 .saturating_add(CROM_DELAY_CLOCKS + extra_clocks)
         {
             return None;
         }
+        let mut instruction = *oldest;
         if trapped {
             instruction.entry = protection_trap_entry();
             instruction.word = true;
@@ -411,6 +416,7 @@ impl InstructionUnit {
     ///
     /// An instruction of the sequencing class (control transfers and HLT) halts prefetching from
     /// its queue write. Decoding continues behind it.
+    #[inline(always)]
     pub fn step(
         &mut self,
         prefetcher: &mut Prefetcher,
@@ -657,9 +663,31 @@ fn is_modrm_state(state: u8) -> bool {
     matches!(state, 0x02 | 0x03 | 0x10..=0x13 | 0x1C | 0x1D)
 }
 
+/// Bit position of the output O6 of the control PLA.
+const NEXT_STATE_SHIFT: u32 = 6;
+/// Mask of the five outputs O6..O10 after the shift.
+const NEXT_STATE_MASK: u16 = 0x1F;
+
+/// State codes F of the outputs O6..O10 in their bit order: the five bits reversed.
+const NEXT_STATE_TABLE: [u8; 32] = {
+    let mut table = [0; 32];
+    let mut outputs = 0;
+    while outputs < 32 {
+        let mut state = 0;
+        let mut bit = 0;
+        while bit < 5 {
+            state = (state << 1) | ((outputs >> bit) & 1) as u8;
+            bit += 1;
+        }
+        table[outputs] = state;
+        outputs += 1;
+    }
+    table
+};
+
 /// Returns the next state code F of the outputs O6..O10. O6 is the most significant bit.
 fn next_state(output: u16) -> u8 {
-    (6..11).fold(0, |state, bit| (state << 1) | ((output >> bit) & 1) as u8)
+    NEXT_STATE_TABLE[usize::from((output >> NEXT_STATE_SHIFT) & NEXT_STATE_MASK)]
 }
 
 /// Sign extends the low byte of a value.
@@ -845,6 +873,14 @@ mod tests {
         );
         unit.resume_prefetch();
         assert!(!unit.blocks_prefetch(clock));
+    }
+
+    #[test]
+    fn next_state_table_reverses_the_outputs_o6_to_o10() {
+        for output in 0..=u16::MAX {
+            let expected = (6..11).fold(0, |state, bit| (state << 1) | ((output >> bit) & 1) as u8);
+            assert_eq!(next_state(output), expected, "output {output:04X}");
+        }
     }
 
     #[test]

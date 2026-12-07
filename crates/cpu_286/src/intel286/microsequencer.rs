@@ -88,26 +88,25 @@ impl Intel286 {
     /// next clock. A divide error or a failed check without a bus cycle in the previous clock
     /// discards the word of this clock. The discard is fitted to D8 after a failed LIMIT_CHECK
     /// and assumed after a violating M_RD_PROBE.
+    #[inline(always)]
     pub(super) fn step_execution_unit(&mut self) -> Option<u16> {
         self.address_unit.busy = core::mem::take(&mut self.address_unit.second_clock_requested);
         if self.fault_dispatch_delay > 0 {
             self.fault_dispatch_delay -= 1;
             return None;
         }
-        if core::mem::take(&mut self.divide_error_pending) {
+        if self.divide_error_pending {
+            self.divide_error_pending = false;
             self.enter_divide_error();
             return None;
         }
-        match self.check_event.take() {
-            Some(CheckEvent::LimitFault) => {
-                self.enter_fault_dispatch();
-                return None;
+        if let Some(check_event) = self.check_event {
+            self.check_event = None;
+            match check_event {
+                CheckEvent::LimitFault => self.enter_fault_dispatch(),
+                CheckEvent::ProbeViolation => self.enter_probe_violation(),
             }
-            Some(CheckEvent::ProbeViolation) => {
-                self.enter_probe_violation();
-                return None;
-            }
-            None => {}
+            return None;
         }
         if self.sequencer.next_address == NEXT_INSTRUCTION {
             if self.fault_pending {
@@ -152,7 +151,8 @@ impl Intel286 {
             self.held_at_instruction_start = true;
             return false;
         }
-        if core::mem::take(&mut self.interrupt_clear_hold) {
+        if self.interrupt_clear_hold {
+            self.interrupt_clear_hold = false;
             self.choose_boundary_event();
             return false;
         }

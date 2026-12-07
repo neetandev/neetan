@@ -182,7 +182,7 @@ impl BusUnit {
     /// after a Tc, [P849] col. 13, l. 1-11, [HRM87] p.3-64. After HOLD falls, HLDA falls one
     /// clock later and the next Ts follows one clock after that.
     pub fn begin_clock(&mut self, hold_allowed: bool) {
-        match (self.t_state, self.cycle) {
+        match (self.t_state, &self.cycle) {
             (TState::Tc, Some(_)) if !self.cycle_ends => self.first_command = false,
             (TState::Ts, Some(cycle)) if !cycle.aborted => {
                 self.t_state = TState::Tc;
@@ -213,6 +213,11 @@ impl BusUnit {
         }
     }
 
+    /// Returns true when the two last samples of HOLD are high.
+    pub fn hold_sampled_twice(&self) -> bool {
+        self.hold_previous && self.hold_current
+    }
+
     /// Takes the HOLD level of the clock.
     pub fn sample_hold(&mut self, hold: bool) {
         self.hold_previous = self.hold_current;
@@ -230,6 +235,7 @@ impl BusUnit {
         self.cycle_ends = ready
             || self
                 .cycle
+                .as_ref()
                 .is_some_and(|cycle| cycle.status == BusStatus::HaltOrShutdown);
     }
 
@@ -240,7 +246,7 @@ impl BusUnit {
 
     /// Returns the data of a write cycle in its first Tc clock.
     pub fn write_data_in_first_command(&self) -> Option<u16> {
-        match self.cycle {
+        match &self.cycle {
             Some(cycle) if self.first_command && self.t_state == TState::Tc => {
                 cycle.status.is_write().then_some(cycle.write_data)
             }
@@ -256,7 +262,7 @@ impl BusUnit {
     /// Returns the number of code bytes of a prefetch in its Ts or in a Tc that does not end
     /// the cycle. The transfer has not yet written them to the code queue.
     pub fn prefetch_bytes_in_flight(&self) -> usize {
-        match self.cycle {
+        match &self.cycle {
             Some(cycle)
                 if self.t_state == TState::Ts
                     || (self.t_state == TState::Tc && !self.cycle_ends) =>
@@ -269,7 +275,7 @@ impl BusUnit {
 
     /// Returns true in the Ts of a cycle that runs a Tc.
     fn in_start_state(&self) -> bool {
-        self.t_state == TState::Ts && self.cycle.is_some_and(|cycle| !cycle.aborted)
+        self.t_state == TState::Ts && self.cycle.as_ref().is_some_and(|cycle| !cycle.aborted)
     }
 
     /// Returns the bus state that the pins show. The Ts of an aborted cycle shows as Ti.
@@ -303,10 +309,10 @@ impl BusUnit {
         if self.hold_acknowledge {
             return;
         }
-        let cycle_kind = match (self.t_state, self.cycle) {
+        let cycle_kind = match (self.t_state, &self.cycle) {
             (TState::Ts, Some(cycle)) if cycle.aborted => return,
             (TState::Ts, Some(cycle)) => cycle.status,
-            (TState::Ts | TState::Tc | TState::Ti | TState::Th, _) => match self.request {
+            (TState::Ts | TState::Tc | TState::Ti | TState::Th, _) => match &self.request {
                 Some(request) => request.status,
                 None => return,
             },

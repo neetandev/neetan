@@ -48,6 +48,28 @@ fn written_ports(cycle: BusCycle) -> [Option<u16>; 2] {
     }
 }
 
+/// Returns true when a cycle of the execution unit waits for its device access. An aborted
+/// cycle has no access.
+#[inline(always)]
+fn waits_for_access(cycle: &BusCycle) -> bool {
+    cycle.requester == Requester::ExecutionUnit && !cycle.aborted
+}
+
+/// Returns true when a cycle is an I/O write that waits for its device access and the host
+/// reports a yield for the write of one of its ports.
+#[inline(always)]
+fn write_raises_yield<H: Host>(cycle: Option<&BusCycle>, host: &mut H) -> bool {
+    match cycle {
+        Some(cycle) if cycle.status == BusStatus::IoWrite && waits_for_access(cycle) => {
+            written_ports(*cycle)
+                .into_iter()
+                .flatten()
+                .any(|port| host.io_write_raises_yield(port))
+        }
+        Some(_) | None => false,
+    }
+}
+
 /// Host that connects the pins of the core to a `common::Bus` through a bus bridge.
 struct SystemBusHost<'a, B: common::Bus> {
     /// System bus of the machine.
@@ -360,30 +382,41 @@ impl Intel286 {
         self.held_at_instruction_start && self.execution_cycles_before_access().next().is_none()
     }
 
-    /// Returns the cycles of the execution unit whose device access has not happened yet: in the
-    /// request latch, as the second half of a transfer, in the latch of the next bus cycle and
-    /// in a Ts. The access of a cycle happens in its first Tc.
-    fn execution_cycles_before_access(&self) -> impl Iterator<Item = BusCycle> {
-        let latched = self.bus.request;
-        let starting = self.bus.cycle.filter(|_| self.bus.t_state == TState::Ts);
-        [self.execution_request, self.second_half, latched, starting]
+    /// Returns the cycles that may wait for their device access, in this order: the cycle in the
+    /// request latch, the second half of a transfer, the cycle in the latch of the next bus cycle
+    /// and the cycle in a Ts. The access of a cycle happens in its first Tc.
+    #[inline(always)]
+    fn cycles_before_access(&self) -> [Option<&BusCycle>; 4] {
+        let starting = if self.bus.t_state == TState::Ts {
+            self.bus.cycle.as_ref()
+        } else {
+            None
+        };
+        [
+            self.execution_request.as_ref(),
+            self.second_half.as_ref(),
+            self.bus.request.as_ref(),
+            starting,
+        ]
+    }
+
+    /// Returns the cycles of the execution unit whose device access has not happened yet.
+    fn execution_cycles_before_access(&self) -> impl Iterator<Item = &BusCycle> {
+        self.cycles_before_access()
             .into_iter()
             .flatten()
-            .filter(|cycle| cycle.requester == Requester::ExecutionUnit && !cycle.aborted)
+            .filter(|cycle| waits_for_access(cycle))
     }
 
     /// Returns true when an I/O write of the execution unit waits for its device access and the
     /// host reports a yield for the write of one of its ports.
     #[inline(always)]
     pub(super) fn yield_write_waits<H: Host>(&self, host: &mut H) -> bool {
-        self.execution_cycles_before_access()
-            .filter(|cycle| cycle.status == BusStatus::IoWrite)
-            .any(|cycle| {
-                written_ports(cycle)
-                    .into_iter()
-                    .flatten()
-                    .any(|port| host.io_write_raises_yield(port))
-            })
+        let [request, second_half, latched, starting] = self.cycles_before_access();
+        write_raises_yield(request, host)
+            || write_raises_yield(second_half, host)
+            || write_raises_yield(latched, host)
+            || write_raises_yield(starting, host)
     }
 
     /// Runs `clocks` clocks of a halted CPU with an idle bus and inactive inputs. Once a clock

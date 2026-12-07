@@ -384,10 +384,14 @@ impl Intel286 {
             return snapshot;
         }
         self.prefetch_inhibited = false;
-        self.prefetcher.suspended |= core::mem::take(&mut self.prefetcher.suspend_requested);
+        if self.prefetcher.suspend_requested {
+            self.prefetcher.suspend_requested = false;
+            self.prefetcher.suspended = true;
+        }
         self.prefetcher.begin_clock();
-        self.bus.begin_clock(self.hold_allowed());
-        if let (TState::Ts, Some(cycle)) = (self.bus.t_state, self.bus.cycle) {
+        let hold_allowed = self.bus.hold_sampled_twice() && self.hold_allowed();
+        self.bus.begin_clock(hold_allowed);
+        if let (TState::Ts, Some(cycle)) = (self.bus.t_state, &self.bus.cycle) {
             if cycle.aborted {
                 self.fault_pending |= cycle.requester == Requester::ExecutionUnit;
             } else {
@@ -459,9 +463,10 @@ impl Intel286 {
 
     /// Transfers the data of the cycle in the Tc that ends it.
     fn transfer<H: Host>(&mut self, host: &mut H) {
-        let Some(cycle) = self.bus.cycle else {
+        let Some(cycle) = &self.bus.cycle else {
             return;
         };
+        let cycle = *cycle;
         if cycle.status.is_read() {
             let value = host.read(cycle.address, cycle.status, cycle.bhe_active);
             self.bus.data = value;
@@ -494,6 +499,7 @@ impl Intel286 {
         if self
             .bus
             .cycle
+            .as_ref()
             .is_some_and(|cycle| cycle.aborted && cycle.requester == Requester::Prefetcher)
         {
             self.prefetcher.place_limit_marker();
@@ -506,17 +512,19 @@ impl Intel286 {
         !self.lock.open
             && !self
                 .execution_request
+                .as_ref()
                 .is_some_and(|cycle| cycle.part == CyclePart::SecondHalf || cycle.sequence_member)
     }
 
     /// Latches the bus cycle that starts in the next clock: a waiting execution unit cycle,
     /// else a fetch restart or a prefetch. The second cycle of a split transfer takes the
     /// request latch after the first. A sampled HOLD blocks the latch when it may take the bus.
+    #[inline(always)]
     fn latch_next_bus_cycle(&mut self) {
         if !self.bus.free_next_clock() || (self.bus.hold_requested() && self.hold_allowed()) {
             return;
         }
-        if let Some(cycle) = self.execution_request.take() {
+        if let Some(cycle) = self.execution_request {
             self.bus.latch(cycle);
             self.execution_request = self.second_half.take();
             return;
