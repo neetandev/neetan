@@ -953,6 +953,37 @@ fn repeated_move_with_interrupt_waits_and_hold_restores_at_every_clock() {
     assert_restore_at_every_clock(interrupted_string_machine, clocks);
 }
 
+/// `clock` and `clock_with_snapshot` leave the core in the same saved state after every clock
+/// of REP MOVSW with wait states, an interrupt acknowledge and HOLD.
+#[test]
+fn clock_without_snapshot_saves_the_state_of_clock_with_snapshot() {
+    let clocks = clocks_to_end(interrupted_string_machine, &[], 4);
+    let mut capturing = interrupted_string_machine();
+    let mut plain = interrupted_string_machine();
+    capturing.cpu.load_state(&capturing.state);
+    plain.cpu.load_state(&plain.state);
+    let mut wait_states = 0;
+    let mut previous_t_state = TState::Ti;
+    for clock in 0..clocks {
+        let snapshot = capturing.cpu.clock_with_snapshot(&mut capturing.bus);
+        plain.cpu.clock(&mut plain.bus);
+        assert!(
+            save_state::encode_runtime_state(&plain.cpu.capture_state())
+                == save_state::encode_runtime_state(&capturing.cpu.capture_state()),
+            "clock {clock}"
+        );
+        wait_states +=
+            usize::from(previous_t_state == TState::Tc && snapshot.t_state == TState::Tc);
+        previous_t_state = snapshot.t_state;
+        capturing.snapshots.push(snapshot);
+    }
+    assert!(capturing.bus.halted && plain.bus.halted);
+    assert!(wait_states > 0);
+    assert!(!hold_clocks(&capturing).is_empty());
+    assert_eq!(capturing.bus.interrupt_acknowledges.len(), 2);
+    assert_eq!(plain.bus.interrupt_acknowledges.len(), 2);
+}
+
 /// Returns a machine that runs a locked exchange with memory with READY# inactive in every
 /// third clock.
 fn locked_exchange_machine() -> Machine {

@@ -695,6 +695,10 @@ impl MachineModel {
     /// E8000-FFFFF also at FE8000-FFFFFF and at EE8000-EFFFFF. The PC-9801VX selects it: its
     /// 80286 fetches the first instruction after RESET at FFFFF0, and at EFFFF0 while A20 is
     /// masked.
+    // TODO: The 386 and 486 cores reset with CS=FFFF and a base of FFFF0 on the 24-bit bus. The
+    // hardware fetches the first instruction at the top of the address space. The reset of the
+    // 386/486 core needs a cleanup to the hardware behavior, and then the RS, RA, AS and AP need
+    // the ROM images at the top of their address space as well.
     pub const fn has_high_bios_rom_image(self) -> bool {
         match self {
             Self::PC9801VX => true,

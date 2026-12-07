@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use save_state::{StateDecode, StateDecodeError, StateDecoder, StateEncode};
 
 use super::{
-    microcode_generated::{DECODE_PLA_TERMS, ENTRY_PLA_TERMS},
+    microcode_generated::{DECODE_PLA_TABLE, ENTRY_PLA_TABLE},
     prefetcher::Prefetcher,
     register_file::SegmentRegister,
 };
@@ -129,7 +129,13 @@ const REAL_MODE: DecodeMode = DecodeMode {
     protected_mode: false,
 };
 
+/// Bit position of the escape latch in the index of `DECODE_PLA_TABLE`.
+const DECODE_TABLE_ESCAPE_SHIFT: u32 = 13;
+/// Bit position of the state code F in the index of `DECODE_PLA_TABLE`.
+const DECODE_TABLE_STATE_SHIFT: u32 = 8;
+
 /// One term of a PLA: the inputs match when `inputs & mask == value`.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PlaTerm {
     /// Inputs the term tests.
@@ -140,12 +146,17 @@ pub(super) struct PlaTerm {
     pub output: u16,
 }
 
-/// Returns the OR of the outputs of all matching terms.
-fn evaluate(terms: &[PlaTerm], inputs: u16) -> u16 {
-    terms
-        .iter()
-        .filter(|term| inputs & term.mask == term.value)
-        .fold(0, |output, term| output | term.output)
+/// Returns the output of the control PLA for the escape latch, the state code F and the byte.
+fn decode_pla_output(escape: bool, state: u8, byte: u8) -> u16 {
+    let index = (usize::from(escape) << DECODE_TABLE_ESCAPE_SHIFT)
+        | (usize::from(state) << DECODE_TABLE_STATE_SHIFT)
+        | usize::from(byte);
+    DECODE_PLA_TABLE[index]
+}
+
+/// Returns the output of the entry point PLA for its 12-bit input.
+fn entry_pla_output(inputs: u16) -> u16 {
+    ENTRY_PLA_TABLE[usize::from(inputs)]
 }
 
 /// Register operand of a decoded instruction.
@@ -429,13 +440,7 @@ impl InstructionUnit {
         } else {
             0
         };
-        let direct_displacement = modrm_mode(byte) == MODE_NO_DISPLACEMENT
-            && modrm_register_memory(byte) == REGISTER_MEMORY_DIRECT;
-        let inputs = (u16::from(self.partial.escape) << 14)
-            | (u16::from(state_input_bits(state)) << 9)
-            | (u16::from(direct_displacement) << 8)
-            | u16::from(byte);
-        let output = evaluate(&DECODE_PLA_TERMS, inputs);
+        let output = decode_pla_output(self.partial.escape, state, byte);
         let next = next_state(output);
         self.sequencing |= output & OUTPUT_SEQUENCING != 0;
         if consumes_byte {
@@ -544,7 +549,7 @@ impl InstructionUnit {
             | (u16::from(self.partial.repeat.is_none()) << 9)
             | (u16::from(protected_mode) << 8)
             | u16::from(opcode);
-        let entry_output = evaluate(&ENTRY_PLA_TERMS, inputs);
+        let entry_output = entry_pla_output(inputs);
         if is_modrm_state(next) {
             self.selector = entry_output & 0x3F;
         } else {
@@ -616,7 +621,7 @@ impl InstructionUnit {
             modrm_mode(modrm) != MODE_REGISTER,
             modrm_register(modrm),
         );
-        self.partial.entry = evaluate(&ENTRY_PLA_TERMS, inputs);
+        self.partial.entry = entry_pla_output(inputs);
     }
 }
 
@@ -638,10 +643,7 @@ fn modrm_pass_inputs(selector: u16, escape: bool, memory: bool, register: u8) ->
 /// Returns the entry address of the protection trap marker: the ModR/M pass of the entry point
 /// PLA with the selector `PROTECTION_TRAP_SELECTOR`.
 fn protection_trap_entry() -> u16 {
-    evaluate(
-        &ENTRY_PLA_TERMS,
-        modrm_pass_inputs(PROTECTION_TRAP_SELECTOR, false, false, 0),
-    )
+    entry_pla_output(modrm_pass_inputs(PROTECTION_TRAP_SELECTOR, false, false, 0))
 }
 
 /// Returns true for the states that read a short displacement, which the sign extension states
@@ -653,17 +655,6 @@ fn is_short_displacement_state(state: u8) -> bool {
 /// Returns true for the states that decode a ModR/M byte.
 fn is_modrm_state(state: u8) -> bool {
     matches!(state, 0x02 | 0x03 | 0x10..=0x13 | 0x1C | 0x1D)
-}
-
-/// Returns the inputs Q4..Q0 of a state code F. F holds Q0 in its most significant bit.
-fn state_input_bits(state: u8) -> u8 {
-    (0..5).fold(0, |bits, index| {
-        if state & (1 << (4 - index)) != 0 {
-            bits | (1 << index)
-        } else {
-            bits
-        }
-    })
 }
 
 /// Returns the next state code F of the outputs O6..O10. O6 is the most significant bit.
@@ -679,6 +670,69 @@ fn sign_extend(value: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::intel286::microcode_generated::{DECODE_PLA_TERMS, ENTRY_PLA_TERMS};
+
+    /// Number of inputs of the entry point PLA.
+    const ENTRY_PLA_INPUT_BITS: u32 = 12;
+
+    /// Returns the OR of the outputs of all matching terms.
+    fn evaluate(terms: &[PlaTerm], inputs: u16) -> u16 {
+        terms
+            .iter()
+            .filter(|term| inputs & term.mask == term.value)
+            .fold(0, |output, term| output | term.output)
+    }
+
+    /// Returns the inputs Q4..Q0 of a state code F. F holds Q0 in its most significant bit.
+    fn state_input_bits(state: u8) -> u8 {
+        (0..5).fold(0, |bits, index| {
+            if state & (1 << (4 - index)) != 0 {
+                bits | (1 << index)
+            } else {
+                bits
+            }
+        })
+    }
+
+    /// Returns the 15-bit input `E Q4 Q3 Q2 Q1 Q0 D B7..B0` of the control PLA terms for the
+    /// escape latch, the state code F and the byte.
+    fn decode_pla_inputs(escape: bool, state: u8, byte: u8) -> u16 {
+        let direct_displacement = modrm_mode(byte) == MODE_NO_DISPLACEMENT
+            && modrm_register_memory(byte) == REGISTER_MEMORY_DIRECT;
+        (u16::from(escape) << 14)
+            | (u16::from(state_input_bits(state)) << 9)
+            | (u16::from(direct_displacement) << 8)
+            | u16::from(byte)
+    }
+
+    #[test]
+    fn decode_table_matches_the_control_pla_terms_for_every_input() {
+        for escape in [false, true] {
+            for state in 0..=STATE_LIMIT {
+                for byte in 0..=u8::MAX {
+                    let inputs = decode_pla_inputs(escape, state, byte);
+                    assert_eq!(
+                        decode_pla_output(escape, state, byte),
+                        evaluate(&DECODE_PLA_TERMS, inputs),
+                        "escape {escape}, state {state:02X}, byte {byte:02X}"
+                    );
+                }
+            }
+        }
+        assert_eq!(DECODE_PLA_TABLE.len(), 1 << (DECODE_TABLE_ESCAPE_SHIFT + 1));
+    }
+
+    #[test]
+    fn entry_table_matches_the_entry_point_pla_terms_for_every_input() {
+        assert_eq!(ENTRY_PLA_TABLE.len(), 1 << ENTRY_PLA_INPUT_BITS);
+        for inputs in 0..1u16 << ENTRY_PLA_INPUT_BITS {
+            assert_eq!(
+                entry_pla_output(inputs),
+                evaluate(&ENTRY_PLA_TERMS, inputs),
+                "input {inputs:03X}"
+            );
+        }
+    }
 
     /// Decodes a byte sequence and returns the decoded instructions.
     fn decode(bytes: &[u8]) -> Vec<DecodedInstruction> {
