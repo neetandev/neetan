@@ -844,6 +844,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
     }
 
     /// Advances the cycle clock, processing any events that have come due.
+    #[inline(always)]
     pub fn set_current_cycle(&mut self, cycle: u64) {
         self.current_cycle = cycle;
 
@@ -958,6 +959,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.crtc_line_period * u64::from(self.crtc.char_height)
     }
 
+    #[inline(never)]
     fn process_events(&mut self) {
         let due = self.scheduler.pop_due_events(self.current_cycle);
         for index in 0..due.len() {
@@ -1900,6 +1902,7 @@ impl<T: TraceSink> common::Bus for MainBusView<'_, T> {
         self.bus.current_cycle
     }
 
+    #[inline(always)]
     fn set_current_cycle(&mut self, cycle: u64) {
         self.bus.set_current_cycle(cycle);
     }

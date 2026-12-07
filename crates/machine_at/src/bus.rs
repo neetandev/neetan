@@ -942,6 +942,7 @@ impl<T: TraceSink> AtBus<T> {
     }
 
     /// Dispatches all events due at the current cycle and re-arms periodic ones.
+    #[inline(never)]
     fn process_events(&mut self) {
         let due = self.scheduler.pop_due_events(self.current_cycle);
         for event in due.iter() {
@@ -1507,6 +1508,7 @@ impl<T: TraceSink> Bus for AtBus<T> {
         self.current_cycle
     }
 
+    #[inline(always)]
     fn set_current_cycle(&mut self, cycle: u64) {
         self.current_cycle = cycle;
 
