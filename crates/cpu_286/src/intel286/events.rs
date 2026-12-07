@@ -155,6 +155,7 @@ impl Intel286 {
     /// Takes the event chosen for this boundary. A load of SS in the finished instruction
     /// drops it, [PRM] p.8-73 and p.8-83.
     pub(super) fn take_boundary_event(&mut self) -> Option<Event> {
+        self.events.boundary_event?;
         let event = self.events.boundary_event.take();
         if self.events.inhibited { None } else { event }
     }

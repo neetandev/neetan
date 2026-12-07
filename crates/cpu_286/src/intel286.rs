@@ -532,10 +532,10 @@ impl Intel286 {
         let restart = self.prefetcher.restart_pending;
         if !restart
             && (self.prefetch_inhibited
-                || self.instruction_unit.blocks_prefetch(self.clock_count)
                 || self.prefetcher.suspended
                 || self.prefetcher.limit_reached
-                || self.free_for_next_fetch() < FETCH_FREE_BYTES)
+                || self.free_for_next_fetch() < FETCH_FREE_BYTES
+                || self.instruction_unit.blocks_prefetch(self.clock_count))
         {
             return;
         }
