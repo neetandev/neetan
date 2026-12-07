@@ -34,7 +34,12 @@ pub mod time;
 /// Video subsystem and window creation.
 pub mod video;
 
-use std::{error, ffi::CStr, fmt, marker::PhantomData};
+use std::{
+    error,
+    ffi::{CStr, CString},
+    fmt,
+    marker::PhantomData,
+};
 
 /// An SDL3 error message.
 #[derive(Debug)]
@@ -60,6 +65,26 @@ pub fn get_error() -> Error {
         }
     };
     Error(msg)
+}
+
+/// Sets the name, the version and the reverse-domain or plain identifier of
+/// the application. SDL reads them for the X11 window class, the Wayland app
+/// id and the names of the audio streams. Call it before [`init`].
+pub fn set_app_metadata(name: &str, version: &str, identifier: &str) -> Result<(), Error> {
+    let to_c_string = |text: &str| {
+        CString::new(text).map_err(|_| Error(format!("set_app_metadata: {text:?} holds a NUL")))
+    };
+    let name = to_c_string(name)?;
+    let version = to_c_string(version)?;
+    let identifier = to_c_string(identifier)?;
+    // Safety: All three pointers are valid C strings; SDL copies them.
+    let ok = unsafe {
+        sdl3_sys::init::SDL_SetAppMetadata(name.as_ptr(), version.as_ptr(), identifier.as_ptr())
+    };
+    if !ok {
+        return Err(get_error());
+    }
+    Ok(())
 }
 
 /// Initializes SDL3 and returns the top-level context.
