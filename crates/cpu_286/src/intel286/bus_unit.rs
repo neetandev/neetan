@@ -296,10 +296,28 @@ impl BusUnit {
         self.request = Some(cycle);
     }
 
-    /// Returns the pin levels of the current clock and updates the held M/IO and COD/INTA levels.
-    /// The released bus shows the idle levels. The LOCK output of a locked cycle ends with its
-    /// first Tc whatever the number of wait states, [HAR] p.30.
-    pub fn pins(&mut self) -> BusPins {
+    /// Updates the M/IO and COD/INTA levels. In the Ts of a cycle that runs, they take the kind
+    /// of that cycle, else the kind of the latched request. They keep their levels while HLDA is
+    /// high, in the Ts of an aborted cycle and without a latched request.
+    pub fn update_cycle_kind_lines(&mut self) {
+        if self.hold_acknowledge {
+            return;
+        }
+        let cycle_kind = match (self.t_state, self.cycle) {
+            (TState::Ts, Some(cycle)) if cycle.aborted => return,
+            (TState::Ts, Some(cycle)) => cycle.status,
+            (TState::Ts | TState::Tc | TState::Ti | TState::Th, _) => match self.request {
+                Some(request) => request.status,
+                None => return,
+            },
+        };
+        self.cycle_kind_lines = cycle_kind.pins() & CYCLE_KIND_LINES;
+    }
+
+    /// Returns the pin levels of the current clock after `update_cycle_kind_lines`. The released
+    /// bus shows the idle levels. The LOCK output of a locked cycle ends with its first Tc
+    /// whatever the number of wait states, [HAR] p.30.
+    pub fn pins(&self) -> BusPins {
         if self.hold_acknowledge {
             return BusPins {
                 address: IDLE_ADDRESS,
@@ -321,7 +339,6 @@ impl BusUnit {
                     hold_acknowledge: false,
                 };
             }
-            self.cycle_kind_lines = cycle.status.pins() & CYCLE_KIND_LINES;
             return BusPins {
                 address: cycle.address,
                 status: cycle.status.pins(),
@@ -331,13 +348,7 @@ impl BusUnit {
                 hold_acknowledge: false,
             };
         }
-        let address = match self.request {
-            Some(request) => {
-                self.cycle_kind_lines = request.status.pins() & CYCLE_KIND_LINES;
-                request.address
-            }
-            None => IDLE_ADDRESS,
-        };
+        let address = self.request.map_or(IDLE_ADDRESS, |request| request.address);
         let in_transfer = self.t_state == TState::Tc;
         let bhe_active = in_transfer && self.cycle.is_some_and(|cycle| cycle.bhe_active);
         let lock_active =
@@ -448,12 +459,15 @@ mod tests {
             status: BusStatus::HaltOrShutdown,
             ..fetch(2)
         });
+        bus.update_cycle_kind_lines();
         let pins = bus.pins();
         assert_eq!(pins.address, 2);
         assert_eq!(pins.status, 0x7);
         bus.begin_clock(true);
+        bus.update_cycle_kind_lines();
         assert_eq!(bus.pins().status, 0x4);
         bus.begin_clock(true);
+        bus.update_cycle_kind_lines();
         let pins = bus.pins();
         assert_eq!(pins.status, 0x7);
         assert_eq!(pins.address, IDLE_ADDRESS);

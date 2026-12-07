@@ -25,7 +25,9 @@ use descriptor_cache::{CachePart, DescriptorBank, DescriptorField};
 use events::EventState;
 use execution_transfer::{LockState, ReadQueue, TransferData};
 pub use instruction_unit::IU_TO_EU_CLOCKS;
-use instruction_unit::{DecodeMode, DecodedInstruction, InstructionUnit, PlaTerm};
+#[cfg(test)]
+use instruction_unit::PlaTerm;
+use instruction_unit::{DecodeMode, DecodedInstruction, InstructionUnit};
 use microsequencer::{CheckEvent, Sequencer};
 use multiply_divide::DivideSigns;
 use prefetcher::{FETCH_FREE_BYTES, Prefetcher};
@@ -354,23 +356,30 @@ impl Intel286 {
     }
 
     /// Runs one processor clock.
-    pub fn clock<H: Host>(&mut self, host: &mut H) {
-        self.clock_with_snapshot(host);
-    }
-
-    /// Runs one processor clock and returns its pins.
     ///
     /// RESET is sampled first. While RESET is high the core samples only the event inputs, for
     /// the NMI edge detector (assumed). Outside RESET the inputs are sampled in the order
     /// READY#, HOLD, BUSY# and ERROR#, INTR and NMI, instruction start hold. The units step in
     /// the order execution unit, instruction unit, bus transfer, prefetcher and the latch of the
     /// next bus cycle. A unit sees the results of the units after it from the next clock on.
+    pub fn clock<H: Host>(&mut self, host: &mut H) {
+        self.clock_impl::<false, H>(host);
+    }
+
+    /// Runs one processor clock like `clock` and also returns its pins.
     pub fn clock_with_snapshot<H: Host>(&mut self, host: &mut H) -> CycleSnapshot {
+        self.clock_impl::<true, H>(host)
+            .expect("a clock with capture returns its snapshot")
+    }
+
+    /// Runs one processor clock and returns its pins when `CAPTURE` is true.
+    #[inline(always)]
+    fn clock_impl<const CAPTURE: bool, H: Host>(&mut self, host: &mut H) -> Option<CycleSnapshot> {
         self.clock_count = self.clock_count.saturating_add(1);
         if host.reset_active() {
             self.hold_in_reset();
             self.sample_event_inputs(host);
-            let snapshot = self.snapshot(None);
+            let snapshot = CAPTURE.then(|| self.snapshot(None));
             host.tick();
             return snapshot;
         }
@@ -424,14 +433,15 @@ impl Intel286 {
             TState::Tc | TState::Ti | TState::Th => {}
         }
         self.latch_next_bus_cycle();
+        self.bus.update_cycle_kind_lines();
 
-        let snapshot = self.snapshot(microcode_address);
+        let snapshot = CAPTURE.then(|| self.snapshot(microcode_address));
         host.tick();
         snapshot
     }
 
     /// Returns the pins of the clock with the executed microcode address.
-    fn snapshot(&mut self, microcode_address: Option<u16>) -> CycleSnapshot {
+    fn snapshot(&self, microcode_address: Option<u16>) -> CycleSnapshot {
         let pins = self.bus.pins();
         CycleSnapshot {
             t_state: self.bus.visible_t_state(),
