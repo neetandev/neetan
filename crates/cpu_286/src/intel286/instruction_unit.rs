@@ -116,6 +116,17 @@ const IO_PRIVILEGE_OPCODES: [u8; 14] = [
     0xE4, 0xE5, 0xEC, 0xED, 0xE6, 0xE7, 0xEE, 0xEF, 0x6C, 0x6D, 0x6E, 0x6F, 0xFA, 0xFB,
 ];
 
+/// True for every opcode of `IO_PRIVILEGE_OPCODES`, indexed by the opcode byte.
+const IO_PRIVILEGE_TABLE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut index = 0;
+    while index < IO_PRIVILEGE_OPCODES.len() {
+        table[IO_PRIVILEGE_OPCODES[index] as usize] = true;
+        index += 1;
+    }
+    table
+};
+
 /// Processor state that the decode of an instruction depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DecodeMode {
@@ -147,9 +158,10 @@ pub(super) struct PlaTerm {
 }
 
 /// Returns the output of the control PLA for the escape latch, the state code F and the byte.
+/// The state code is a five-bit value.
 fn decode_pla_output(escape: bool, state: u8, byte: u8) -> u16 {
     let index = (usize::from(escape) << DECODE_TABLE_ESCAPE_SHIFT)
-        | (usize::from(state) << DECODE_TABLE_STATE_SHIFT)
+        | (usize::from(state & STATE_LIMIT) << DECODE_TABLE_STATE_SHIFT)
         | usize::from(byte);
     DECODE_PLA_TABLE[index]
 }
@@ -269,6 +281,30 @@ save_state::runtime_state! {
     }
 }
 
+/// Instruction under decode at the start of an opcode: the default value of every field.
+const CLEARED_INSTRUCTION: DecodedInstruction = DecodedInstruction {
+    entry: 0,
+    offset: 0,
+    length: 0,
+    opcode: 0,
+    modrm: None,
+    escape: false,
+    segment_prefix: None,
+    lock: false,
+    repeat: None,
+    displacement_field: 0,
+    immediate: 0,
+    word: false,
+    operation: 0,
+    opcode_register: 0,
+    segment_operand: SegmentRegister::Es,
+    operand0: Operand::Unresolved,
+    operand1: Operand::Unresolved,
+    queued_at: 0,
+    sequencing: false,
+    io_privileged: false,
+};
+
 impl DecodedInstruction {
     /// Returns true when the operation field, the register field and the register numbers of
     /// the operands fit their three bits.
@@ -371,19 +407,20 @@ impl InstructionUnit {
         self.executing_sequencing = false;
     }
 
-    /// Removes and returns the oldest decoded instruction when the CROM delay after its
-    /// queue write has passed. Without `io_privilege` an instruction that needs CPL at most IOPL
-    /// becomes the protection trap marker. The CPL and IOPL of the clock of the take decide,
-    /// since the outer RETF and IRET fetch the new code before word 59A loads CPL. The marker
-    /// takes the extra clock of the length fault marker and halts prefetching from the take
-    /// (assumed).
+    /// Removes the oldest decoded instruction into `target` when the CROM delay after its queue
+    /// write has passed and returns true, else leaves `target` unchanged and returns false.
+    /// Without `io_privilege` an instruction that needs CPL at most IOPL becomes the protection
+    /// trap marker. The CPL and IOPL of the clock of the take decide, since the outer RETF and
+    /// IRET fetch the new code before word 59A loads CPL. The marker takes the extra clock of
+    /// the length fault marker and halts prefetching from the take (assumed).
     pub fn take_ready(
         &mut self,
         clock_count: u64,
         io_privilege: bool,
-    ) -> Option<DecodedInstruction> {
+        target: &mut DecodedInstruction,
+    ) -> bool {
         if self.length == 0 {
-            return None;
+            return false;
         }
         let oldest = &self.queue[self.head];
         let trapped = oldest.io_privileged && !io_privilege;
@@ -397,18 +434,18 @@ impl InstructionUnit {
                 .queued_at
                 .saturating_add(CROM_DELAY_CLOCKS + extra_clocks)
         {
-            return None;
+            return false;
         }
-        let mut instruction = *oldest;
+        *target = *oldest;
         if trapped {
-            instruction.entry = protection_trap_entry();
-            instruction.word = true;
-            instruction.sequencing = true;
+            target.entry = protection_trap_entry();
+            target.word = true;
+            target.sequencing = true;
         }
         self.head = (self.head + 1) % INSTRUCTION_QUEUE_CAPACITY;
         self.length -= 1;
-        self.executing_sequencing |= instruction.sequencing;
-        Some(instruction)
+        self.executing_sequencing |= target.sequencing;
+        true
     }
 
     /// Runs one decode step on the oldest code queue byte. Returns an error for a path without
@@ -429,10 +466,8 @@ impl InstructionUnit {
         let state = self.state;
         let consumes_byte = !matches!(state, 0x18..=0x1B | 0x1F);
         if state == STATE_OPCODE {
-            self.partial = DecodedInstruction {
-                offset: self.decode_offset,
-                ..DecodedInstruction::default()
-            };
+            self.partial = CLEARED_INSTRUCTION;
+            self.partial.offset = self.decode_offset;
             self.sequencing = false;
         }
         let byte = if consumes_byte {
@@ -450,7 +485,7 @@ impl InstructionUnit {
         let next = next_state(output);
         self.sequencing |= output & OUTPUT_SEQUENCING != 0;
         if consumes_byte {
-            prefetcher.pop();
+            prefetcher.remove_oldest();
             self.decode_offset = self.decode_offset.wrapping_add(1);
             if self.decode_offset.wrapping_sub(self.partial.offset) > MAXIMUM_INSTRUCTION_LENGTH {
                 self.queue_protection_trap(clock_count);
@@ -498,7 +533,7 @@ impl InstructionUnit {
     /// STI and every instruction with the LOCK prefix), [HAR] p.29, [PRM] p.8-68, [P484] col. 21.
     fn needs_io_privilege(&self) -> bool {
         self.partial.lock
-            || (!self.partial.escape && IO_PRIVILEGE_OPCODES.contains(&self.partial.opcode))
+            || (!self.partial.escape && IO_PRIVILEGE_TABLE[usize::from(self.partial.opcode)])
     }
 
     /// Ends the instruction under decode with the protection trap marker in clock
@@ -788,7 +823,8 @@ mod tests {
                 }
             }
             unit.step(&mut prefetcher, clock, mode).unwrap();
-            if let Some(instruction) = unit.take_ready(clock + IU_TO_EU_CLOCKS, io_privilege) {
+            let mut instruction = DecodedInstruction::default();
+            if unit.take_ready(clock + IU_TO_EU_CLOCKS, io_privilege, &mut instruction) {
                 decoded.push(instruction);
             }
         }
@@ -861,18 +897,19 @@ mod tests {
             unit.step(&mut prefetcher, clock, REAL_MODE).unwrap();
         }
         let clock = 2 + IU_TO_EU_CLOCKS;
-        assert!(
-            unit.take_ready(clock, true)
-                .is_some_and(|first| first.sequencing)
-        );
+        let mut first = DecodedInstruction::default();
+        assert!(unit.take_ready(clock, true, &mut first) && first.sequencing);
         unit.resume_prefetch();
         assert!(unit.blocks_prefetch(clock));
-        assert!(
-            unit.take_ready(clock, true)
-                .is_some_and(|second| second.sequencing)
-        );
+        let mut second = DecodedInstruction::default();
+        assert!(unit.take_ready(clock, true, &mut second) && second.sequencing);
         unit.resume_prefetch();
         assert!(!unit.blocks_prefetch(clock));
+    }
+
+    #[test]
+    fn cleared_instruction_is_the_default_instruction() {
+        assert_eq!(CLEARED_INSTRUCTION, DecodedInstruction::default());
     }
 
     #[test]

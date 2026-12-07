@@ -95,13 +95,24 @@ impl Prefetcher {
         (self.length > 0).then(|| self.bytes[self.head])
     }
 
-    /// Removes the oldest byte.
+    /// Removes and returns the oldest byte.
+    #[cfg(test)]
     pub fn pop(&mut self) -> Option<u8> {
         let byte = self.peek()?;
-        self.head = (self.head + 1) % CODE_QUEUE_CAPACITY;
+        self.remove_oldest();
+        Some(byte)
+    }
+
+    /// Removes the oldest byte of a queue that holds at least one byte.
+    pub fn remove_oldest(&mut self) {
+        debug_assert!(self.length > 0);
+        self.head = if self.head + 1 == CODE_QUEUE_CAPACITY {
+            0
+        } else {
+            self.head + 1
+        };
         self.length -= 1;
         self.pending_release[0] += 1;
-        Some(byte)
     }
 
     /// Appends a fetched byte.

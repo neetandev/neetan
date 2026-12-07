@@ -167,16 +167,15 @@ impl Intel286 {
             return false;
         }
         let io_privilege = self.io_privilege_allowed();
-        let Some(instruction) = self
+        if !self
             .instruction_unit
-            .take_ready(self.clock_count, io_privilege)
-        else {
+            .take_ready(self.clock_count, io_privilege, &mut self.current)
+        {
             return false;
-        };
-        self.current = instruction;
-        self.registers.instruction_pointer = instruction.offset;
+        }
+        self.registers.instruction_pointer = self.current.offset;
         self.begin_instruction_events();
-        self.begin_instruction(instruction.entry);
+        self.begin_instruction(self.current.entry);
         true
     }
 
