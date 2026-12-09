@@ -246,13 +246,16 @@ impl Intel808x {
                 self.do_pzs(result as u16);
             }
             AluOp::DAS => {
-                self.carry = self.carry || operand > if self.auxiliary { 0x9F } else { 0x99 };
-                self.auxiliary = self.auxiliary || (operand & 0x0F) > 9;
+                let al = operand as u8;
 
-                result = operand
-                    .wrapping_sub(if self.auxiliary { 0x06 } else { 0 })
-                    .wrapping_sub(if self.carry { 0x60 } else { 0 });
-                self.overflow = (operand & !result & 0x80) != 0;
+                self.carry = self.carry || al > if self.auxiliary { 0x9F } else { 0x99 };
+                self.auxiliary = self.auxiliary || (al & 0x0F) > 9;
+
+                result = u32::from(
+                    al.wrapping_sub(if self.auxiliary { 0x06 } else { 0 })
+                        .wrapping_sub(if self.carry { 0x60 } else { 0 }),
+                );
+                self.overflow = (u32::from(al) & !result & 0x80) != 0;
                 self.do_pzs(result as u16);
             }
             AluOp::AAA => {
@@ -432,6 +435,74 @@ mod tests {
         cpu.auxiliary = false;
         assert_eq!(cpu.calculate_alu(AluOp::DAS, AluInput::TmpA), 0x34);
         assert!(cpu.auxiliary && cpu.carry);
+    }
+
+    /// Stale TMPA high bytes that DAA and DAS must ignore.
+    const STALE_HIGH_BYTES: [u16; 3] = [0x0000, 0xAB00, 0xFF00];
+
+    #[test]
+    fn das_ignores_the_tmpa_high_byte() {
+        // (AL in, FLAGS in, AL out, FLAGS out)
+        let cases = [
+            (0x34, 0xF8C6, 0x34, 0xF002),
+            (0x9A, 0xF002, 0x34, 0xF813),
+            (0x00, 0xF802, 0x00, 0xF046),
+            (0x00, 0xF003, 0xA0, 0xF087),
+            (0x66, 0xF012, 0x60, 0xF016),
+        ];
+        for high_byte in STALE_HIGH_BYTES {
+            for (al, flags, expected_al, expected_flags) in cases {
+                let mut cpu = cpu_with(Intel808xModel::I8088, false, high_byte | al, 0);
+                cpu.set_register(Register::Flags, flags);
+                cpu.read_flags();
+                let result = cpu.calculate_alu(AluOp::DAS, AluInput::TmpA);
+                cpu.update_flags();
+                assert_eq!(result, expected_al, "AL {al:#04X} high {high_byte:#06X}");
+                assert_eq!(
+                    cpu.register(Register::Flags),
+                    expected_flags,
+                    "FLAGS of AL {al:#04X} high {high_byte:#06X}"
+                );
+                assert_eq!(
+                    cpu.super_zero,
+                    expected_al == 0,
+                    "super zero of AL {al:#04X} high {high_byte:#06X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn daa_ignores_the_tmpa_high_byte() {
+        // (AX in, FLAGS in, AX out, FLAGS out)
+        let cases = [
+            (0x162C, 0xFCC7, 0x1692, 0xFC93),
+            (0x4A40, 0xF047, 0x4AA0, 0xF887),
+        ];
+        for high_byte in STALE_HIGH_BYTES {
+            for (ax, flags, expected_ax, expected_flags) in cases {
+                let mut cpu = cpu_with(Intel808xModel::I8088, false, high_byte | (ax & 0xFF), 0);
+                cpu.set_register(Register::Flags, flags);
+                cpu.read_flags();
+                let result = cpu.calculate_alu(AluOp::DAA, AluInput::TmpA);
+                cpu.update_flags();
+                assert_eq!(
+                    result,
+                    expected_ax & 0xFF,
+                    "AX {ax:#06X} high {high_byte:#06X}"
+                );
+                assert_eq!(
+                    cpu.register(Register::Flags),
+                    expected_flags,
+                    "FLAGS of AX {ax:#06X} high {high_byte:#06X}"
+                );
+                assert_eq!(
+                    cpu.super_zero,
+                    result == 0,
+                    "super zero of AX {ax:#06X} high {high_byte:#06X}"
+                );
+            }
+        }
     }
 
     #[test]
