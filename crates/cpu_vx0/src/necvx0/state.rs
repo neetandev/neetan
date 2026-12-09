@@ -36,7 +36,7 @@ save_state::runtime_state! {
         opcode: u8,
         /// Current ModR/M byte.
         modrm: u8,
-        /// Number of prefixes of the instruction, saturated at 3.
+        /// Number of prefix classes of the instruction: LOCK, repeat and segment override.
         prefix_count: u8,
         /// Word operand width.
         word_size: bool,

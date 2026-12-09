@@ -92,6 +92,9 @@ const FIXED_FLAGS: u16 = 0x7002;
 /// Segment override value without an override.
 const NO_SEGMENT_OVERRIDE: u8 = 0xFF;
 
+/// Native opcode of POPF.
+const POPF_OPCODE: u8 = 0x9D;
+
 /// Microcode entry of the NMI sequence.
 const NMI_ENTRY: u16 = 0x7002;
 /// Microcode entry of the maskable interrupt sequence.
@@ -235,6 +238,8 @@ save_state::runtime_state_enum! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum InstructionGroup {
+    /// POP of a segment register and MOV to or from a segment register.
+    SegmentTransfer = 0x1,
     /// Bit field instructions INS and EXT.
     Bitfield = 0x3,
     /// Instructions whose ModR/M byte selects the microcode entry.
@@ -508,7 +513,7 @@ pub struct NecVx0 {
     opcode: u8,
     /// Current ModR/M byte.
     modrm: u8,
-    /// Number of prefixes of the instruction, saturated at 3.
+    /// Number of prefix classes of the instruction: LOCK, repeat and segment override.
     prefix_count: u8,
     /// Word operand width.
     word_size: bool,
@@ -1189,16 +1194,12 @@ impl NecVx0 {
             | ((u32::from(value) & 0xFF) << shift)) as u16;
     }
 
-    /// Sets segment register `index`. A CS load records its clock and source, an SS load
-    /// defers interrupts.
+    /// Sets segment register `index`. A CS load records its clock and source.
     fn write_segment(&mut self, index: usize, value: u16, from_operand: bool) {
         self.registers[index & 3] = value;
         if index == CS {
             self.cs_clock = self.clocks;
             self.cs_transfer_pending = from_operand;
-        }
-        if index == SS {
-            self.defer_interrupt();
         }
     }
 
@@ -1262,7 +1263,8 @@ impl NecVx0 {
         self.registers[IP]
     }
 
-    /// Writes FLAGS with the reserved bits set and the mode flag protected.
+    /// Writes FLAGS with the reserved bits set and the mode flag protected. A native POPF that
+    /// sets IF defers interrupts through the next instruction.
     fn write_flags(&mut self, value: u16) {
         self.registers[FLAGS] = (value & (ALU_FLAGS | CONTROL_FLAGS))
             | FIXED_FLAGS
@@ -1271,6 +1273,13 @@ impl NecVx0 {
             } else {
                 MF
             };
+        if self.instruction_native
+            && !self.extended_opcode
+            && self.opcode == POPF_OPCODE
+            && (value & IF) != 0
+        {
+            self.defer_interrupt();
+        }
     }
 
     /// Returns the string index step of the direction flag and the operand width.
@@ -1685,7 +1694,8 @@ impl NecVx0 {
         }
     }
 
-    /// Configures the operands, the XI operation and the entry of a native instruction.
+    /// Configures the operands, the XI operation and the entry of a native instruction. A
+    /// segment transfer defers interrupts through the next instruction for every segment.
     fn configure_operands(&mut self) {
         self.word_size = self.decode_info().word;
         if !self.instruction_native {
@@ -1693,6 +1703,9 @@ impl NecVx0 {
             return;
         }
         let info = self.decode_info();
+        if info.is_group(InstructionGroup::SegmentTransfer) {
+            self.defer_interrupt();
+        }
         self.op1 = self.reg_operand(if info.accumulator {
             0
         } else {
@@ -1896,9 +1909,9 @@ impl NecVx0 {
             _ => {}
         }
 
-        if self.prefix_count < 3 {
-            self.prefix_count += 1;
-        }
+        self.prefix_count = u8::from(self.locked)
+            + u8::from(self.repeat_prefix != 0)
+            + u8::from(self.segment_override != NO_SEGMENT_OVERRIDE);
 
         true
     }
@@ -2680,7 +2693,15 @@ impl NecVx0 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use common::Cpu as _;
+
+    use super::{
+        test_support::{
+            HANDLER_SEGMENT, IRQ_VECTOR, MODELS, STACK_POINTER, STACK_SEGMENT, opcode_in_progress,
+            run_to_halt, run_until, setup, word_at,
+        },
+        *,
+    };
 
     #[test]
     fn reset_state_matches_the_reference() {
@@ -2774,5 +2795,142 @@ mod tests {
     fn set_prefetch_queue_rejects_an_oversized_queue() {
         let mut cpu = NecVx0::new(NecVx0Model::V20);
         cpu.set_prefetch_queue(&[0x90; 5]);
+    }
+
+    /// Runs `program` with a maskable interrupt pending from the first clock and returns the
+    /// offset that the interrupt pushes as its return address.
+    fn interrupt_return_offset(model: NecVx0Model, program: &[u8]) -> u16 {
+        let (mut cpu, mut bus) = setup(model, program);
+        bus.interrupts.raise(0, IRQ_VECTOR);
+        run_to_halt(&mut cpu, &mut bus);
+        assert_eq!(bus.interrupts.acknowledge_cycles.len(), 1, "{model:?}");
+        assert_eq!(cpu.cs(), HANDLER_SEGMENT, "{model:?}");
+        word_at(&bus, STACK_SEGMENT, STACK_POINTER - 6)
+    }
+
+    #[test]
+    fn segment_transfers_defer_the_interrupt_through_the_next_instruction() {
+        let programs: [(&str, &[u8], u16); 6] = [
+            ("POP ES", &[0x06, 0xFB, 0x07, 0x40, 0x40, 0xF4], 4),
+            ("POP SS", &[0x16, 0xFB, 0x17, 0x40, 0x40, 0xF4], 4),
+            ("POP DS", &[0x1E, 0xFB, 0x1F, 0x40, 0x40, 0xF4], 4),
+            ("MOV ES, AX", &[0xFB, 0x8E, 0xC0, 0x40, 0x40, 0xF4], 4),
+            (
+                "MOV ES, [0600h]",
+                &[0xFB, 0x8E, 0x06, 0x00, 0x06, 0x40, 0x40, 0xF4],
+                6,
+            ),
+            ("MOV AX, ES", &[0xFB, 0x8C, 0xC0, 0x40, 0x40, 0xF4], 4),
+        ];
+        for model in MODELS {
+            for (name, program, expected) in programs {
+                assert_eq!(
+                    interrupt_return_offset(model, program),
+                    expected,
+                    "{model:?} {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plain_instruction_takes_the_interrupt_at_its_end() {
+        for model in MODELS {
+            assert_eq!(
+                interrupt_return_offset(model, &[0xFB, 0x90, 0x40, 0x40, 0xF4]),
+                2,
+                "{model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn popf_that_sets_if_defers_the_interrupt_through_the_next_instruction() {
+        for model in MODELS {
+            assert_eq!(
+                interrupt_return_offset(model, &[0x68, 0x00, 0x02, 0x9D, 0x40, 0x40, 0xF4]),
+                5,
+                "{model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_native_popf_that_sets_if_defers_the_interrupt() {
+        let mut cpu = NecVx0::new(NecVx0Model::V20);
+        cpu.opcode = POPF_OPCODE;
+        cpu.write_flags(0);
+        assert_eq!(cpu.interrupt_delay, 0, "POPF with IF clear");
+        cpu.write_flags(IF);
+        assert_eq!(cpu.interrupt_delay, 2, "POPF with IF set");
+
+        cpu.interrupt_delay = 0;
+        cpu.extended_opcode = true;
+        cpu.write_flags(IF);
+        assert_eq!(cpu.interrupt_delay, 0, "extended opcode");
+
+        cpu.extended_opcode = false;
+        cpu.instruction_native = false;
+        cpu.write_flags(IF);
+        assert_eq!(cpu.interrupt_delay, 0, "8080 opcode");
+
+        cpu.instruction_native = true;
+        cpu.opcode = 0x9E;
+        cpu.write_flags(IF);
+        assert_eq!(cpu.interrupt_delay, 0, "SAHF");
+    }
+
+    #[test]
+    fn interrupted_string_instruction_returns_past_the_repeated_prefixes() {
+        let prefixes: [(&[u8], u16); 5] = [
+            (&[0xF3, 0xF3], 1),
+            (&[0xF3, 0xF3, 0xF3, 0xF3], 1),
+            (&[0x26, 0x26, 0xF3], 2),
+            (&[0xF3, 0x26, 0xF0], 3),
+            (&[0xF0, 0xF0, 0xF3, 0x26, 0x26], 3),
+        ];
+        for model in MODELS {
+            for (prefix, classes) in prefixes {
+                let mut program = vec![0xFB, 0xB9, 0x64, 0x00, 0xBF, 0x00, 0x08, 0xB0, 0xAA];
+                program.extend_from_slice(prefix);
+                program.extend_from_slice(&[0xAA, 0xF4]);
+                let string_offset = (program.len() - 2) as u16;
+                let (mut cpu, mut bus) = setup(model, &program);
+                run_until(&mut cpu, &mut bus, 1, |_, bus| bus.memory[0x800] == 0xAA);
+                bus.interrupts.raise(bus.cycle, IRQ_VECTOR);
+                run_to_halt(&mut cpu, &mut bus);
+                let context = format!("{model:?} {prefix:02X?}");
+                assert!((1..100).contains(&cpu.cx()), "{context}");
+                assert_eq!(
+                    word_at(&bus, STACK_SEGMENT, STACK_POINTER - 6),
+                    string_offset - classes,
+                    "{context}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_count_holds_the_prefix_classes() {
+        let programs: [(&[u8], u8, bool, u8); 4] = [
+            (&[0x26, 0x26, 0x8B, 0x06, 0x00, 0x06, 0xF4], 0x8B, false, 1),
+            (
+                &[0xF3, 0x26, 0xF0, 0x8B, 0x06, 0x00, 0x06, 0xF4],
+                0x8B,
+                false,
+                3,
+            ),
+            (&[0x0F, 0x28, 0xC0, 0xF4], 0x28, true, 0),
+            (&[0xF3, 0x0F, 0x28, 0xC0, 0xF4], 0x28, true, 1),
+        ];
+        for model in MODELS {
+            for (program, opcode, extended, classes) in programs {
+                let (mut cpu, mut bus) = setup(model, program);
+                run_until(&mut cpu, &mut bus, 1, |cpu, _| {
+                    opcode_in_progress(cpu) == Some(opcode) && cpu.extended_opcode == extended
+                });
+                assert_eq!(cpu.prefix_count, classes, "{model:?} {program:02X?}");
+            }
+        }
     }
 }
