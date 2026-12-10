@@ -109,7 +109,7 @@ ipl_entry:
     ;             multi-track) into offset 0x400..0x1FFF (linear 0x20000+).
 
     ; ----- Pass 1: sectors 2..4 (3 sectors) at offset 0x0100..0x03FF -----
-    mov ah, 0x96                    ; multi-track + update seek + read
+    mov ah, 0xD6                    ; multi-track + MFM + update seek + read
     mov ch, SECTOR_SIZE_CODE
     mov cl, 0x00
     mov dh, 0x00
@@ -124,7 +124,7 @@ ipl_entry:
 
     ; ----- Pass 2: sectors 5..16 of head 0 + 1..16 of head 1 (28 sectors)
     ; via multi-track at offset 0x0400..0x1FFF -----
-    mov ah, 0x86                    ; multi-track + read (no seek; cyl unchanged)
+    mov ah, 0xC6                    ; multi-track + MFM + read (no seek; cyl unchanged)
     mov ch, SECTOR_SIZE_CODE
     mov cl, 0x00
     mov dh, 0x00
@@ -141,7 +141,7 @@ ipl_entry:
     ; one cylinder. Sector 1 is the IPL; we load sectors 2..8 of head 0 to
     ; offset 0x0400 (linear 0x20000), which lies exactly on the 64 KB page
     ; boundary, so the 7 * 1024 = 7168 B transfer stays inside page 2.
-    mov ah, 0x86                    ; multi-track + read (no seek)
+    mov ah, 0xC6                    ; multi-track + MFM + read (no seek)
     mov ch, SECTOR_SIZE_CODE
     mov cl, 0x00
     mov dh, 0x00
