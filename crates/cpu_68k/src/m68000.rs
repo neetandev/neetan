@@ -6,6 +6,7 @@
 
 #[cfg(feature = "verification")]
 use alloc::vec::Vec;
+use alloc::{boxed::Box, vec};
 use core::ops::{Deref, DerefMut};
 
 use common::{
@@ -23,6 +24,9 @@ const RUN_BUDGET: i32 = 1 << 28;
 /// Largest number of handler dispatches between two entry points. It ends a
 /// state machine that no longer reaches an instruction boundary.
 const MAX_DISPATCHES_BETWEEN_ENTRY_POINTS: usize = 4096;
+
+/// Number of entries in the opcode decode table, one for each 16-bit opcode.
+const DECODE_TABLE_SIZE: usize = 0x10000;
 
 const S_RESET: u32 = 0;
 const S_BUS_ERROR: u32 = 1;
@@ -299,7 +303,9 @@ impl ValidateState<()> for M68000RuntimeState {
 pub struct M68000 {
     clock_hz: u32,
     last_cycles: u64,
-    m_decode_table: [u32; 0x10000],
+    /// Opcode to entry state map. The 256 KiB table lives on the heap to keep
+    /// the core small on the stack.
+    m_decode_table: Box<[u32; DECODE_TABLE_SIZE]>,
     /// Authoritative microcoded execution state.
     pub state: M68000RuntimeState,
     m_icount: i32,
@@ -312,6 +318,14 @@ pub struct M68000 {
     instruction_start_cycle: u64,
     #[cfg(feature = "verification")]
     bus_cycles: Vec<M68000BusCycle>,
+}
+
+/// Allocates an opcode decode table on the heap with every entry illegal.
+fn new_decode_table() -> Box<[u32; DECODE_TABLE_SIZE]> {
+    vec![S_ILLEGAL; DECODE_TABLE_SIZE]
+        .into_boxed_slice()
+        .try_into()
+        .expect("decode table has DECODE_TABLE_SIZE entries")
 }
 
 impl Deref for M68000 {
@@ -340,7 +354,7 @@ impl M68000 {
         let mut cpu = Self {
             clock_hz,
             last_cycles: 0,
-            m_decode_table: [S_ILLEGAL; 0x10000],
+            m_decode_table: new_decode_table(),
             state: M68000RuntimeState::default(),
             m_icount: 0,
             call_start_cycle: 0,
@@ -2157,6 +2171,19 @@ mod tests {
             );
             assert_eq!(cut_cycles, whole_cycles, "{name}: cycles");
         }
+    }
+
+    #[test]
+    fn core_is_built_on_a_small_thread_stack() {
+        const STACK_SIZE: usize = 64 * 1024;
+        let cpu = std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn(|| Box::new(M68000::new(M68000_DEFAULT_CLOCK_HZ)))
+            .expect("thread spawns")
+            .join()
+            .expect("core is built without a stack overflow");
+        assert!(core::mem::size_of::<M68000>() < STACK_SIZE / 16);
+        assert_eq!(cpu.m_decode_table.len(), DECODE_TABLE_SIZE);
     }
 }
 
