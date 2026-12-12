@@ -29,6 +29,11 @@ const INITIAL_WINDOW_HEIGHT_ASPECT_1_BY_1: u32 = 800;
 /// the user interface.
 pub(crate) const MINIMUM_WINDOW_SIZE: (u32, u32) = (1024, 640);
 
+/// Whether the window grabs the keyboard while Right Ctrl is held. Windows
+/// reserves Ctrl+Esc for the Start menu and delivers it only to a window with
+/// a grabbed keyboard.
+const GRAB_KEYBOARD_WITH_RIGHT_CONTROL: bool = cfg!(target_os = "windows");
+
 /// The smallest size of the window of a game session in screen coordinates.
 pub(crate) const SESSION_MINIMUM_WINDOW_SIZE: (u32, u32) = (960, 600);
 
@@ -66,7 +71,7 @@ pub(crate) struct Host {
     /// The display scale factor of the window.
     pub(crate) scale_factor: f32,
     /// Whether the right Ctrl key is held.
-    pub(crate) right_control_held: bool,
+    right_control_held: bool,
     /// Whether a Shift key is held after the key events so far.
     pub(crate) shift_held: bool,
     /// Whether a media hotkey already logged that the GUI is disabled.
@@ -260,6 +265,26 @@ impl Host {
     pub(crate) fn update_gui_window(&mut self) {
         if let Some(gui) = self.gui.as_mut() {
             gui.update_window(&self.window);
+        }
+    }
+
+    /// Whether the right Ctrl key is held.
+    pub(crate) fn right_control_held(&self) -> bool {
+        self.right_control_held
+    }
+
+    /// Records whether the right Ctrl key is held. On Windows the window
+    /// grabs the keyboard while the key is held.
+    pub(crate) fn set_right_control_held(&mut self, held: bool) {
+        if held == self.right_control_held {
+            return;
+        }
+        self.right_control_held = held;
+        if !GRAB_KEYBOARD_WITH_RIGHT_CONTROL {
+            return;
+        }
+        if let Err(error) = self.window.set_keyboard_grab(held) {
+            warn!("Failed to set the keyboard grab to {held}: {error}");
         }
     }
 
