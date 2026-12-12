@@ -230,7 +230,7 @@ impl Shell {
                     .as_ref()
                     .and_then(|gui| gui.key_event(scancode, keymod, *repeat))
             }
-            Event::TextInput { .. } if self.host.right_control_held => None,
+            Event::TextInput { .. } if self.host.right_control_held() => None,
             Event::GamepadButtonDown { which, button }
             | Event::GamepadButtonUp { which, button } => {
                 if !self.host.is_active_gamepad(*which) {

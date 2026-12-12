@@ -417,7 +417,7 @@ impl Shell {
                     session.guarded(|session| session.focus_lost(host));
                     host.audio_engine.pause();
                 }
-                host.right_control_held = false;
+                host.set_right_control_held(false);
                 host.shift_held = false;
                 if let Some(gui) = host.gui.as_mut() {
                     gui.gamepad.clear();
@@ -472,13 +472,13 @@ impl Shell {
                     Event::KeyDown {
                         scancode, keymod, ..
                     } if *scancode == Some(Scancode::RCtrl) || keymod.rctrl() => {
-                        host.right_control_held = true;
+                        host.set_right_control_held(true);
                     }
                     Event::KeyUp {
                         scancode: Some(Scancode::RCtrl),
                         ..
                     } => {
-                        host.right_control_held = false;
+                        host.set_right_control_held(false);
                     }
                     _ => {}
                 }

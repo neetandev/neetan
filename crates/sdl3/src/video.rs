@@ -342,6 +342,17 @@ impl Window {
         Ok(())
     }
 
+    /// Grabs or releases the keyboard on this window. A window with a grabbed
+    /// keyboard receives the system shortcuts while it has the input focus.
+    pub fn set_keyboard_grab(&self, grabbed: bool) -> Result<(), Error> {
+        // Safety: Window pointer is valid.
+        let ok = unsafe { ffi::SDL_SetWindowKeyboardGrab(self.ptr, grabbed) };
+        if !ok {
+            return Err(crate::get_error());
+        }
+        Ok(())
+    }
+
     /// Creates a 2D rendering context for this window. SDL picks the best driver.
     pub fn create_renderer(&self) -> Result<Renderer, Error> {
         Renderer::new_for_raw_window(self.ptr)

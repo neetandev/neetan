@@ -32,7 +32,7 @@ impl Session {
             Event::KeyUp {
                 scancode, repeat, ..
             } => self.handle_key_up(*scancode, *repeat, host),
-            Event::TextInput { .. } if host.right_control_held => {}
+            Event::TextInput { .. } if host.right_control_held() => {}
             Event::TextInput { .. }
             | Event::TextEditing { .. }
             | Event::MouseMotion { .. }
