@@ -1,12 +1,12 @@
-NEETAN ?= cargo run --release --manifest-path ../../Cargo.toml --quiet --
+NEETAN ?= cargo run --release --manifest-path ../../../Cargo.toml --quiet --
 NASM   ?= nasm
 
-all: dhrystone_2dd.d88 dhrystone_2hd.d88
+all: benchmark_2dd.d88 benchmark_2hd.d88
 
-dhrystone_2dd.bin: dhrystone.asm
+benchmark_2dd.bin: benchmark.asm
 	$(NASM) -f bin -DFDD_TYPE=2DD -o $@ $<
 
-dhrystone_2hd.bin: dhrystone.asm
+benchmark_2hd.bin: benchmark.asm
 	$(NASM) -f bin -DFDD_TYPE=2HD -o $@ $<
 
 # 2DD layout used by the d88 image:
@@ -18,7 +18,7 @@ dhrystone_2hd.bin: dhrystone.asm
 # write each 256-byte chunk in place with `dd bs=16 count=16` without
 # clobbering the surrounding sector headers (which carry C/H/R/N metadata
 # the FDC needs).
-dhrystone_2dd.d88: dhrystone_2dd.bin
+benchmark_2dd.d88: benchmark_2dd.bin
 	rm -f $@
 	$(NEETAN) create-fdd $@ --type 2dd
 	@bin_size=`wc -c < $<`; \
@@ -44,7 +44,7 @@ dhrystone_2dd.d88: dhrystone_2dd.bin
 # 688 + t*8320 + i*1040 + 16. We copy 1024 bytes as 64 blocks of 16 bytes
 # each, which keeps `dd` aligned to the 16-byte boundary the surrounding
 # sector headers depend on.
-dhrystone_2hd.d88: dhrystone_2hd.bin
+benchmark_2hd.d88: benchmark_2hd.bin
 	rm -f $@
 	$(NEETAN) create-fdd $@ --type 2hd
 	@bin_size=`wc -c < $<`; \
@@ -63,6 +63,6 @@ dhrystone_2hd.d88: dhrystone_2hd.bin
 	rm -f $<
 
 clean:
-	rm -f dhrystone_2dd.bin dhrystone_2dd.d88 dhrystone_2hd.bin dhrystone_2hd.d88
+	rm -f benchmark_2dd.bin benchmark_2dd.d88 benchmark_2hd.bin benchmark_2hd.d88
 
 .PHONY: all clean

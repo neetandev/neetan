@@ -293,7 +293,7 @@ impl DisplayControl {
     }
 
     /// Returns whether CG access mode is dot access (mode1 bit 5).
-    pub fn is_kac_dot_access_mode(&self) -> bool {
+    pub const fn is_kac_dot_access_mode(&self) -> bool {
         self.state.video_mode & MODE1_KAC_MODE != 0
     }
 

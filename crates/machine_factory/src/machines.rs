@@ -345,7 +345,11 @@ where
     }
 
     // GDC clock rate configuration logic
-    match (model.has_pegc(), model.has_egc(), config.force_gdc_clock) {
+    match (
+        model.has_pegc(),
+        model.has_5mhz_graphics_gdc_switch(),
+        config.force_gdc_clock,
+    ) {
         // PEGC machines (PC-9821): default to 5 MHz
         (true, _, None) => {
             bus.set_gdc_clock_5mhz();
@@ -357,7 +361,8 @@ where
         (true, _, Some(ForceGdcClock::Force2_5)) => {
             info!("GDC clock forced to 2.5 MHz (200-line compatibility mode)");
         }
-        // EGC-only machines (PC-9801VX/RS/RA): default to 2.5 MHz
+        // Machines with the 5 MHz switch and without the PEGC (PC-9801VX/RS/RA): default to
+        // 2.5 MHz
         (false, true, Some(ForceGdcClock::Force5)) => {
             bus.set_gdc_clock_5mhz();
             info!("GDC clock forced to 5 MHz (400-line graphics mode)");
@@ -366,7 +371,7 @@ where
             info!("GDC clock forced to 2.5 MHz (200-line compatibility mode)");
         }
         (false, true, None) => {}
-        // Non-EGC machines (PC-9801VM): no 5 MHz support
+        // Machines without the 5 MHz switch (PC-9801F/VM): 2.5 MHz only
         (false, false, Some(ForceGdcClock::Force5)) => {
             warn!("{model} does not support 5 MHz GDC clock, ignoring --force-gdc-clock 5");
         }

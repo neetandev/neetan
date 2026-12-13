@@ -67,6 +67,8 @@ const FIXED_WINDOW_PORT: u16 = 0x1600;
 const COMPATIBILITY_MAPPED_REGISTER_BASE_OFFSET: u32 = 0x1F00;
 const COMPATIBILITY_MAPPED_REGISTER_PLUS_TWO_OFFSET: u32 = 0x1F40;
 const MAPPED_REGISTER_APERTURE_BYTES: u32 = 0x40;
+/// Distance of the HGA register aperture from the end of the WBA1 window.
+const HGA_MAPPED_REGISTER_APERTURE_FROM_END: u32 = 0x100;
 const WBA_LOW_BYTE_SEGMENT_MASK: u16 = 0x00FE;
 
 const CONVENTIONAL_WINDOW_BASE: u32 = 0x000C_0000;
@@ -915,6 +917,37 @@ impl Ga1280a {
         true
     }
 
+    /// Calls `mark` with the first and the last physical bus address of every range that the
+    /// host VRAM window or the mapped register aperture answers. An open window answers as a
+    /// whole. A closed WBA1 window answers at its register apertures, repeated with the last
+    /// window size over the conventional window area.
+    pub fn for_each_answered_range(&self, mut mark: impl FnMut(u32, u32)) {
+        if let Some(size) = self.window_size().bytes() {
+            let base = u32::from(self.window_segment()) << 4;
+            mark(base, base + size - 1);
+            return;
+        }
+        let Some(size) = self
+            .closed_wba1_mapped_window_size()
+            .and_then(|size| size.bytes())
+        else {
+            return;
+        };
+        let aperture_bytes = 2 * MAPPED_REGISTER_APERTURE_BYTES;
+        for repeat_base in (CONVENTIONAL_WINDOW_BASE
+            ..CONVENTIONAL_WINDOW_BASE + CONVENTIONAL_WINDOW_BYTES)
+            .step_by(size as usize)
+        {
+            for aperture_offset in [
+                COMPATIBILITY_MAPPED_REGISTER_BASE_OFFSET,
+                size - HGA_MAPPED_REGISTER_APERTURE_FROM_END,
+            ] {
+                let start = repeat_base + aperture_offset;
+                mark(start, start + aperture_bytes - 1);
+            }
+        }
+    }
+
     /// Reads a byte through the mapped register aperture using a physical bus address.
     pub fn mapped_register_read_byte(&mut self, address: u32) -> Option<u8> {
         let offset = self.mapped_register_offset(address)?;
@@ -1160,12 +1193,12 @@ impl Ga1280a {
         let size = self
             .mapped_register_window_size()
             .and_then(|size| size.bytes())?;
-        if size < 0x100 {
+        if size < HGA_MAPPED_REGISTER_APERTURE_FROM_END {
             return None;
         }
 
         // HGA*.DRV uses the register aperture at the end of the WBA1 window.
-        let base = size - 0x100;
+        let base = size - HGA_MAPPED_REGISTER_APERTURE_FROM_END;
         Self::mapped_register_address_at(offset, base, base + 0x40)
     }
 

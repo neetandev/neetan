@@ -1092,7 +1092,54 @@ impl<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8> I386<CPU_MODEL, ADDRESS_WIDTH
         }
     }
 
+    /// Checks an access of `size` bytes at `offset` in segment `seg` and raises the fault of a
+    /// violation. An access inside the limit of a readable or writable expand-up segment
+    /// without an alignment check passes without a call.
+    #[inline(always)]
     fn check_segment_access(
+        &mut self,
+        seg: SegReg32,
+        offset: u32,
+        size: u32,
+        write: bool,
+        bus: &mut impl common::Bus,
+    ) -> Step {
+        if likely(self.segment_access_passes(seg, offset, size, write)) {
+            return Ok(());
+        }
+        self.check_segment_access_with_faults(seg, offset, size, write, bus)
+    }
+
+    /// Returns true when an access of `size` bytes at `offset` in segment `seg` passes every
+    /// check of `check_segment_access_with_faults`: no fault is pending, the access lies inside
+    /// the limit of an expand-up segment that allows it, and no alignment check applies.
+    #[inline(always)]
+    fn segment_access_passes(&self, seg: SegReg32, offset: u32, size: u32, write: bool) -> bool {
+        let index = seg as usize;
+        let rights = self.seg_rights[index];
+        let Some(end) = offset.checked_add(size.saturating_sub(1)) else {
+            return false;
+        };
+        let protected_access_rights = self.is_protected_mode() && !self.is_virtual_mode();
+        let rights_allow = !protected_access_rights
+            || (self.seg_valid[index]
+                && if write {
+                    Self::descriptor_is_writable(rights)
+                } else {
+                    Self::descriptor_is_readable(rights)
+                });
+        let alignment_check_off = CPU_MODEL != CPU_MODEL_486_DX || self.cr0 & 0x0004_0000 == 0;
+        !self.fault_pending
+            && end <= self.seg_limits[index]
+            && !Self::descriptor_is_expand_down(rights)
+            && rights_allow
+            && alignment_check_off
+    }
+
+    /// Checks an access of `size` bytes at `offset` in segment `seg` and raises the fault of a
+    /// violation.
+    #[inline(never)]
+    fn check_segment_access_with_faults(
         &mut self,
         seg: SegReg32,
         offset: u32,

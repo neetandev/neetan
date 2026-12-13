@@ -52,6 +52,12 @@ const FGBG_READ_PLANE_SHIFT: u32 = 8;
 /// Register 3 bit 13: compare read.
 const OPE_COMPARE_READ: u16 = 0x2000;
 
+/// Shift of the compare read bit in register 3.
+const OPE_COMPARE_READ_SHIFT: u32 = 13;
+
+/// Number of EGC read timing indexes: the plain read and the compare read.
+pub const EGC_READ_TIMING_INDEXES: usize = 2;
+
 /// Register 3 bits 12-11: write source.
 const OPE_WRITE_SOURCE_MASK: u16 = 0x1800;
 
@@ -651,6 +657,12 @@ impl Egc {
     /// Returns whether the shifter runs right to left (register 7 bit 12).
     pub fn is_descending(&self) -> bool {
         self.state.descending()
+    }
+
+    /// Returns the read timing index of the current mode: 0 for a plain read and 1 for a
+    /// compare read (register 3 bit 13).
+    pub const fn read_timing_index(&self) -> usize {
+        ((self.state.ope & OPE_COMPARE_READ) >> OPE_COMPARE_READ_SHIFT) as usize
     }
 
     /// Returns whether register 1 enables writes to `plane`.

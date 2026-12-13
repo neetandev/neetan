@@ -196,7 +196,6 @@ impl BusBridge {
     /// latches the yield and reset requests.
     fn perform_access<B: common::Bus>(&mut self, bus: &mut B) {
         let memory_address = self.address & MEMORY_ADDRESS_MASK;
-        let next_memory_address = self.address.wrapping_add(1) & MEMORY_ADDRESS_MASK;
         let port = self.address as u16;
         let word = self.width == 2;
         match self.status {
@@ -208,17 +207,17 @@ impl BusBridge {
                 };
             }
             BusStatus::MemoryRead => {
-                let low = u16::from(bus.read_byte(memory_address));
                 self.read_data = if word {
-                    low | (u16::from(bus.read_byte(next_memory_address)) << 8)
+                    bus.read_word(memory_address)
                 } else {
-                    low
+                    u16::from(bus.read_byte(memory_address))
                 };
             }
             BusStatus::MemoryWrite => {
-                bus.write_byte(memory_address, self.write_data as u8);
                 if word {
-                    bus.write_byte(next_memory_address, (self.write_data >> 8) as u8);
+                    bus.write_word(memory_address, self.write_data);
+                } else {
+                    bus.write_byte(memory_address, self.write_data as u8);
                 }
             }
             BusStatus::IoRead => {
@@ -299,6 +298,15 @@ mod tests {
 
         fn write_byte(&mut self, address: u32, value: u8) {
             self.record(format!("write_byte {address:05X} {value:02X}"));
+        }
+
+        fn read_word(&mut self, address: u32) -> u16 {
+            self.record(format!("read_word {address:05X}"));
+            0x1110
+        }
+
+        fn write_word(&mut self, address: u32, value: u16) {
+            self.record(format!("write_word {address:05X} {value:04X}"));
         }
 
         fn fetch_opcode_byte(&mut self, address: u32) -> u8 {
@@ -461,7 +469,7 @@ mod tests {
                 BusStatus::MemoryRead,
                 2,
                 0,
-                &["read_byte 00010", "read_byte 00011"],
+                &["read_word 00010"],
                 0x1110,
             ),
             case(
@@ -477,7 +485,7 @@ mod tests {
                 BusStatus::MemoryWrite,
                 2,
                 0xCDAB,
-                &["write_byte 00020 AB", "write_byte 00021 CD"],
+                &["write_word 00020 CDAB"],
                 0,
             ),
             case(

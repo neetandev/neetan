@@ -194,7 +194,7 @@ pub struct I8255SystemPpiState {
     /// CRT type flag (bit 3 of port 0x33).
     ///
     /// Derived from `(~DIP_SW_1) & 1` (DIP switch 1-1).
-    /// `true` = standard-resolution display (bit 3 set).
+    /// `true` = high resolution display (bit 3 set), `false` = standard resolution display.
     /// Ref: undoc98 `io_syste.txt`
     pub crtt: bool,
 }}
@@ -238,6 +238,11 @@ impl I8255SystemPpi {
     /// Reads port B (port 0x42).
     pub fn read_port_b(&self) -> u8 {
         self.state.port_b
+    }
+
+    /// Returns whether the machine runs the 8 MHz clock lineage, port B bit 5.
+    pub fn is_8mhz_lineage(&self) -> bool {
+        self.state.port_b & PORT_B_CLOCK_8MHZ != 0
     }
 
     /// Reads port C (port 0x35).

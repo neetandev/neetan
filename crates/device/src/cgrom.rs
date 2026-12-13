@@ -67,7 +67,7 @@ const CG_WINDOW_DEFAULT_LOW: usize = 0x7FFF0;
 
 /// CG window address computation result.
 ///
-/// The CG window maps 0xA4000–0xA4FFF in physical memory to font ROM.
+/// The CG window maps A4000h-A4FFFh in physical memory to font ROM.
 /// Even-offset bytes read from `low`, odd-offset bytes read from `high`.
 /// Writes go to `high` only when `writable` is true and the address is odd.
 pub struct CgWindow {
@@ -181,10 +181,7 @@ impl Cgrom {
         }
     }
 
-    /// Computes the CG window mapping for memory-mapped access at 0xA4000–0xA4FFF.
-    ///
-    /// Only meaningful on VX+ machines (GRCG chip >= 2). On VM, the caller should
-    /// not route through this path.
+    /// Computes the CG window mapping for memory-mapped access at A4000h-A4FFFh.
     ///
     /// `font_8x16_mode`: true when mode1 bit 3 (font select) is set, which
     /// selects the 8x16-cell font (7x13-dot font in 400-line). Affects the

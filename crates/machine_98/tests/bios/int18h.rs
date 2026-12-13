@@ -139,6 +139,20 @@ fn make_int18h_call_ch(ah: u8, ch: u8) -> Vec<u8> {
     ]
 }
 
+// AH=4Ah call with DIP SW 1-8 off: clears PRXCRT bit 0 at 0000:054Ch first.
+#[rustfmt::skip]
+fn make_int18h_draw_mode_call(ch: u8) -> Vec<u8> {
+    vec![
+        0x31, 0xC0,                     // XOR AX, AX
+        0x8E, 0xD8,                     // MOV DS, AX
+        0x80, 0x26, 0x4C, 0x05, 0xFE,   // AND BYTE [054Ch], FEh
+        0xB4, 0x4A,                     // MOV AH, 4Ah
+        0xB5, ch,                       // MOV CH, ch
+        0xCD, 0x18,                     // INT 18h
+        0xF4,                           // HLT
+    ]
+}
+
 // Pattern G: AH+BX+CX+DX call (font read, user char define, multi display area).
 #[rustfmt::skip]
 fn make_int18h_call_bx_cx_dx(ah: u8, bx: u16, cx: u16, dx: u16) -> Vec<u8> {
@@ -2130,7 +2144,7 @@ fn display_area_set_ra() {
 
 #[test]
 fn draw_mode_set_f() {
-    let code = make_int18h_call_ch(0x4A, 0x16);
+    let code = make_int18h_draw_mode_call(0x16);
     let machine = boot_inject_run_f(&[], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
     // CH=0x16 has bit 4 set -> PRXDUPD bit 3 should be cleared.
@@ -2143,7 +2157,7 @@ fn draw_mode_set_f() {
 
 #[test]
 fn draw_mode_set_vm() {
-    let code = make_int18h_call_ch(0x4A, 0x16);
+    let code = make_int18h_draw_mode_call(0x16);
     let machine = boot_inject_run_vm(&[], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
     // CH=0x16 has bit 4 set -> PRXDUPD bit 3 should be cleared.
@@ -2155,8 +2169,21 @@ fn draw_mode_set_vm() {
 }
 
 #[test]
+fn draw_mode_set_does_nothing_with_dip_switch_1_8_on_vm() {
+    let code = make_int18h_call_ch(0x4A, 0x02);
+    let machine = boot_inject_run_vm(&[], &code, INT18H_BUDGET);
+    let state = machine.inspection_state();
+    assert_eq!(state.memory.ram[0x054C] & 0x01, 0x01);
+    assert_eq!(state.memory.ram[0x054D] & 0x08, 0);
+    assert!(
+        !state.gdc_slave.draw_on_retrace,
+        "the SYNC of the POST keeps flash drawing"
+    );
+}
+
+#[test]
 fn draw_mode_set_vx() {
-    let code = make_int18h_call_ch(0x4A, 0x16);
+    let code = make_int18h_draw_mode_call(0x16);
     let machine = boot_inject_run_vx(&[], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
     assert_eq!(
@@ -2168,7 +2195,7 @@ fn draw_mode_set_vx() {
 
 #[test]
 fn draw_mode_set_ra() {
-    let code = make_int18h_call_ch(0x4A, 0x16);
+    let code = make_int18h_draw_mode_call(0x16);
     let machine = boot_inject_run_ra(&[], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
     assert_eq!(
@@ -4218,7 +4245,7 @@ fn display_area_set_400line_preserves_slave_sync_ra() {
 fn draw_mode_set_sync_mode_byte_f() {
     // AH=4Ah issues SYNC to the GDC slave with CH as the P1 mode byte.
     // CH=0x02 selects the graphics display mode.
-    let code = make_int18h_call_ch(0x4A, 0x02);
+    let code = make_int18h_draw_mode_call(0x02);
     let machine = boot_inject_run_f(&[], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
     assert_eq!(state.gdc_slave.display_mode, DISPLAY_MODE_GRAPHICS);
@@ -4228,7 +4255,7 @@ fn draw_mode_set_sync_mode_byte_f() {
 fn draw_mode_set_sync_mode_byte_vm() {
     // AH=4Ah issues SYNC to the GDC slave with CH as the P1 mode byte.
     // CH=0x02 selects the graphics display mode.
-    let code = make_int18h_call_ch(0x4A, 0x02);
+    let code = make_int18h_draw_mode_call(0x02);
     let machine = boot_inject_run_vm(&[], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
     assert_eq!(state.gdc_slave.display_mode, DISPLAY_MODE_GRAPHICS);
@@ -4236,7 +4263,7 @@ fn draw_mode_set_sync_mode_byte_vm() {
 
 #[test]
 fn draw_mode_set_sync_mode_byte_vx() {
-    let code = make_int18h_call_ch(0x4A, 0x02);
+    let code = make_int18h_draw_mode_call(0x02);
     let machine = boot_inject_run_vx(&[], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
     assert_eq!(state.gdc_slave.display_mode, DISPLAY_MODE_GRAPHICS);
@@ -4244,7 +4271,7 @@ fn draw_mode_set_sync_mode_byte_vx() {
 
 #[test]
 fn draw_mode_set_sync_mode_byte_ra() {
-    let code = make_int18h_call_ch(0x4A, 0x02);
+    let code = make_int18h_draw_mode_call(0x02);
     let machine = boot_inject_run_ra(&[], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
     assert_eq!(state.gdc_slave.display_mode, DISPLAY_MODE_GRAPHICS);
@@ -4254,33 +4281,33 @@ fn assert_draw_mode_preserves_slave_sync(state: &machine_98::Pc98InspectionState
     assert_eq!(state.gdc_slave.pitch, 40);
     assert_eq!(state.gdc_slave.aw, 40);
     assert_eq!(state.gdc_slave.al, 400);
-    assert_ne!(state.gdc_slave.display_period, 0);
+    assert_ne!(state.gdc_slave.vsync_period, 0);
 }
 
 #[test]
 fn draw_mode_set_preserves_slave_sync_f() {
-    let code = make_int18h_call_ch(0x4A, 0x02);
+    let code = make_int18h_draw_mode_call(0x02);
     let machine = boot_inject_run_f(&[], &code, INT18H_BUDGET);
     assert_draw_mode_preserves_slave_sync(&machine.inspection_state());
 }
 
 #[test]
 fn draw_mode_set_preserves_slave_sync_vm() {
-    let code = make_int18h_call_ch(0x4A, 0x02);
+    let code = make_int18h_draw_mode_call(0x02);
     let machine = boot_inject_run_vm(&[], &code, INT18H_BUDGET);
     assert_draw_mode_preserves_slave_sync(&machine.inspection_state());
 }
 
 #[test]
 fn draw_mode_set_preserves_slave_sync_vx() {
-    let code = make_int18h_call_ch(0x4A, 0x02);
+    let code = make_int18h_draw_mode_call(0x02);
     let machine = boot_inject_run_vx(&[], &code, INT18H_BUDGET);
     assert_draw_mode_preserves_slave_sync(&machine.inspection_state());
 }
 
 #[test]
 fn draw_mode_set_preserves_slave_sync_ra() {
-    let code = make_int18h_call_ch(0x4A, 0x02);
+    let code = make_int18h_draw_mode_call(0x02);
     let machine = boot_inject_run_ra(&[], &code, 2_000_000);
     assert_draw_mode_preserves_slave_sync(&machine.inspection_state());
 }
@@ -4288,7 +4315,7 @@ fn draw_mode_set_preserves_slave_sync_ra() {
 #[test]
 fn draw_mode_set_sync_draw_on_retrace_f() {
     // CH=0x12 has bit 4 set -> draw_on_retrace should be true.
-    let code = make_int18h_call_ch(0x4A, 0x12);
+    let code = make_int18h_draw_mode_call(0x12);
     let machine = boot_inject_run_f(&[], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
     assert!(
@@ -4300,7 +4327,7 @@ fn draw_mode_set_sync_draw_on_retrace_f() {
 #[test]
 fn draw_mode_set_sync_draw_on_retrace_vm() {
     // CH=0x12 has bit 4 set -> draw_on_retrace should be true.
-    let code = make_int18h_call_ch(0x4A, 0x12);
+    let code = make_int18h_draw_mode_call(0x12);
     let machine = boot_inject_run_vm(&[], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
     assert!(
@@ -4311,7 +4338,7 @@ fn draw_mode_set_sync_draw_on_retrace_vm() {
 
 #[test]
 fn draw_mode_set_sync_draw_on_retrace_vx() {
-    let code = make_int18h_call_ch(0x4A, 0x12);
+    let code = make_int18h_draw_mode_call(0x12);
     let machine = boot_inject_run_vx(&[], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
     assert!(state.gdc_slave.draw_on_retrace);
@@ -4319,7 +4346,7 @@ fn draw_mode_set_sync_draw_on_retrace_vx() {
 
 #[test]
 fn draw_mode_set_sync_draw_on_retrace_ra() {
-    let code = make_int18h_call_ch(0x4A, 0x12);
+    let code = make_int18h_draw_mode_call(0x12);
     let machine = boot_inject_run_ra(&[], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
     assert!(state.gdc_slave.draw_on_retrace);

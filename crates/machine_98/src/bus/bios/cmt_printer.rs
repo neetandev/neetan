@@ -2,22 +2,27 @@
 
 use common::{Cpu, MachineModel};
 
-use super::{super::Pc9801Bus, PIT_CLOCK_8MHZ_LINEAGE};
+use super::super::Pc9801Bus;
 use crate::TraceSink;
 
 impl<T: TraceSink> Pc9801Bus<T> {
     pub(super) fn hle_int1ah(&mut self, cpu: &mut impl Cpu) {
+        let cmt_unsupported = match self.machine_model {
+            MachineModel::PC9801F | MachineModel::PC9801VM | MachineModel::PC9801VX => false,
+            MachineModel::PC9801RS
+            | MachineModel::PC9801RA
+            | MachineModel::PC9821AS
+            | MachineModel::PC9821AP => true,
+        };
         let result_ah = match cpu.ah() {
             // CMT functions (0x00..0x05): stubs.
-            // VM/VX have no CMT hardware - AH=04h returns 0x00, AH=05h returns 0x27.
-            // RA returns 0x02 for both (unsupported device).
+            // F/VM/VX return 0x00 for AH=04h and 0x27 for AH=05h.
+            // RS and later return 0x02 for both (unsupported device).
             0x00 | 0x01 => 0x00,
             0x02 | 0x03 => 0x00,
-            0x04 if self.machine_model == MachineModel::PC9801F => 0x00,
-            0x04 if self.clocks.pit_clock_hz == PIT_CLOCK_8MHZ_LINEAGE => 0x02,
+            0x04 if cmt_unsupported => 0x02,
             0x04 => 0x00,
-            0x05 if self.machine_model == MachineModel::PC9801F => 0x27,
-            0x05 if self.clocks.pit_clock_hz == PIT_CLOCK_8MHZ_LINEAGE => 0x02,
+            0x05 if cmt_unsupported => 0x02,
             0x05 => 0x27,
             // Printer functions.
             0x10 => {

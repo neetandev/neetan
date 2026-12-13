@@ -2,8 +2,8 @@ use common::{Bus, HostDateTime, Machine as _};
 
 use super::{
     CALLBACK_IRET, TEST_CALLBACK, TEST_CODE, boot_and_run_f, boot_and_run_ra, boot_and_run_vm,
-    boot_and_run_vx, create_machine_f, create_machine_ra, create_machine_vm, create_machine_vx,
-    read_ivt_vector, start_cpu, write_bytes, write_vm_test_code,
+    boot_and_run_vm_8mhz, boot_and_run_vx, create_machine_f, create_machine_ra, create_machine_vm,
+    create_machine_vx, read_ivt_vector, start_cpu, write_bytes, write_vm_test_code,
 };
 use crate::cpu_286_state::real_mode_state;
 
@@ -495,6 +495,21 @@ fn setup_timer_programs_pit_vm() {
     assert_eq!(
         state.pit.channels[0].value, 0x6000,
         "PIT ch0 value should be 0x6000 (5MHz-lineage 10ms divider)"
+    );
+}
+
+#[test]
+fn setup_timer_programs_pit_vm_8mhz_mode() {
+    let (machine, _cycles) = boot_and_run_vm_8mhz(SETUP_TIMER_CODE, CALLBACK_IRET, INT1CH_BUDGET);
+    let state = machine.inspection_state();
+
+    assert_eq!(
+        state.pit.channels[0].ctrl, 0x36,
+        "PIT ch0 ctrl should be 0x36 (mode 3) after INT 1Ch AH=02h"
+    );
+    assert_eq!(
+        state.pit.channels[0].value, 0x4E00,
+        "PIT ch0 value should be 0x4E00 (8MHz-lineage 10ms divider)"
     );
 }
 

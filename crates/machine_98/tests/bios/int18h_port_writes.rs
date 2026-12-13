@@ -436,9 +436,16 @@ fn int18h_palette_writes_the_digital_palette_ports_under_v86() {
     );
 }
 
+/// Work area byte with the graphics status flags (PRXCRT).
+const PRXCRT_ADDRESS: u32 = 0x054C;
+/// PRXCRT bit 0: DIP SW 1-8. AH=4Ah does nothing while it is set.
+const PRXCRT_DIP_SWITCH_1_8: u8 = 0x01;
+
 #[test]
 fn int18h_draw_mode_writes_sync_and_pitch_to_the_graphics_gdc_under_v86() {
     let (mut machine, handler) = boot_for_int18h(create_machine_ra());
+    let prxcrt = machine.bus.read_byte(PRXCRT_ADDRESS) & !PRXCRT_DIP_SWITCH_1_8;
+    write_bytes(&mut machine.bus, PRXCRT_ADDRESS, &[prxcrt]);
 
     let accesses = int18h_under_v86_monitor(&mut machine, handler, &ax_cx(0x4A00, 0x1200));
 

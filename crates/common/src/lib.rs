@@ -530,6 +530,17 @@ pub enum MachineModel {
     PC9821AP,
 }
 
+/// PIT clock of the 8 MHz lineage of the PC-9801VM in Hz: the nominal 1.9968 MHz plus the
+/// 600 ppm against the RTC measured on a PC-9801VM2. The 5/10 MHz lineage runs at its nominal
+/// clock.
+const PC9801VM_8MHZ_LINEAGE_PIT_CLOCK_HZ: u32 = 1_997_998;
+
+/// Nominal PIT clock of the 8 MHz lineage in Hz.
+const PIT_CLOCK_8MHZ_LINEAGE_HZ: u32 = 1_996_800;
+
+/// Nominal PIT clock of the 5/10 MHz lineage in Hz.
+const PIT_CLOCK_5_10MHZ_LINEAGE_HZ: u32 = 2_457_600;
+
 impl MachineModel {
     /// V30 (20-bit) address mask: 0xF_FFFF (1 MB).
     pub const ADDRESS_MASK_V30: u32 = 0xF_FFFF;
@@ -556,9 +567,35 @@ impl MachineModel {
 
     /// Returns the CPU clock frequency in Hz for the given CPU mode.
     ///
-    /// PC-9801 models switch between Low and High speeds. PC-9821 models
+    /// The PC-9801F, VM and VX switch the clock lineage with the CPU mode. Their CPU runs at four
+    /// PIT clocks of the lineage, and the PC-9801F at 5 MHz at two. Models with a single clock
     /// ignore `mode`.
     pub const fn cpu_clock_hz(self, mode: CpuMode) -> u32 {
+        match self {
+            Self::PC9801F => match mode {
+                CpuMode::Low => PIT_CLOCK_5_10MHZ_LINEAGE_HZ * 2,
+                CpuMode::High => PIT_CLOCK_8MHZ_LINEAGE_HZ * 4,
+            },
+            Self::PC9801VM => match mode {
+                CpuMode::Low => PC9801VM_8MHZ_LINEAGE_PIT_CLOCK_HZ * 4,
+                CpuMode::High => PIT_CLOCK_5_10MHZ_LINEAGE_HZ * 4,
+            },
+            Self::PC9801VX => match mode {
+                CpuMode::Low => PIT_CLOCK_8MHZ_LINEAGE_HZ * 4,
+                CpuMode::High => PIT_CLOCK_5_10MHZ_LINEAGE_HZ * 4,
+            },
+            Self::PC9801RS => 16_000_000,
+            Self::PC9801RA => 20_000_000,
+            Self::PC9821AS => 33_000_000,
+            Self::PC9821AP => 66_000_000,
+        }
+    }
+
+    /// Returns the nominal CPU clock in Hz for the given CPU mode, as the machine
+    /// is sold and as the user sees it.
+    ///
+    /// Models with a single clock ignore `mode`.
+    pub const fn nominal_cpu_clock_hz(self, mode: CpuMode) -> u32 {
         match self {
             Self::PC9801F => match mode {
                 CpuMode::Low => 5_000_000,
@@ -575,23 +612,35 @@ impl MachineModel {
         }
     }
 
-    /// Returns the PIT clock frequency in Hz.
-    pub const fn pit_clock_hz(self) -> u32 {
+    /// Returns the PIT clock frequency in Hz for the given CPU mode.
+    ///
+    /// The PIT clock follows the clock lineage of the CPU mode: 1.9968 MHz in the 8 MHz lineage
+    /// and 2.4576 MHz in the 5/10 MHz lineage.
+    pub const fn pit_clock_hz(self, mode: CpuMode) -> u32 {
+        if !self.is_8mhz_pit_lineage(mode) {
+            return PIT_CLOCK_5_10MHZ_LINEAGE_HZ;
+        }
         match self {
-            Self::PC9801VM | Self::PC9801VX => 2_457_600,
-            Self::PC9801F | Self::PC9801RS | Self::PC9801RA | Self::PC9821AS | Self::PC9821AP => {
-                1_996_800
-            }
+            Self::PC9801VM => PC9801VM_8MHZ_LINEAGE_PIT_CLOCK_HZ,
+            Self::PC9801F
+            | Self::PC9801VX
+            | Self::PC9801RS
+            | Self::PC9801RA
+            | Self::PC9821AS
+            | Self::PC9821AP => PIT_CLOCK_8MHZ_LINEAGE_HZ,
         }
     }
 
-    /// Returns whether this machine uses the 8 MHz PIT clock lineage.
-    pub const fn is_8mhz_pit_lineage(self) -> bool {
-        match self {
-            Self::PC9801F | Self::PC9801RS | Self::PC9801RA | Self::PC9821AS | Self::PC9821AP => {
-                true
-            }
-            Self::PC9801VM | Self::PC9801VX => false,
+    /// Returns whether this machine uses the 8 MHz PIT clock lineage in the given CPU mode.
+    /// The PC-9801F runs at 5 MHz in Low mode and at 8 MHz in High mode, the PC-9801VM and VX
+    /// at 8 MHz in Low mode and at 10 MHz in High mode.
+    pub const fn is_8mhz_pit_lineage(self, mode: CpuMode) -> bool {
+        match (self, mode) {
+            (Self::PC9801F, CpuMode::Low) => false,
+            (Self::PC9801F, CpuMode::High) => true,
+            (Self::PC9801VM | Self::PC9801VX, CpuMode::Low) => true,
+            (Self::PC9801VM | Self::PC9801VX, CpuMode::High) => false,
+            (Self::PC9801RS | Self::PC9801RA | Self::PC9821AS | Self::PC9821AP, _) => true,
         }
     }
 
@@ -636,10 +685,7 @@ impl MachineModel {
         }
     }
 
-    /// Returns whether this machine has the GRCG (Graphics Charger).
-    ///
-    /// The PC-9801F is the only currently-supported model without GRCG;
-    /// it has only the basic µPD7220 GDC functionality.
+    /// Returns whether this machine has the GRCG (Graphics Charger). The PC-9801F has none.
     pub const fn has_grcg(self) -> bool {
         match self {
             Self::PC9801F => false,
@@ -665,7 +711,47 @@ impl MachineModel {
         }
     }
 
-    /// Returns whether this machine has CG RAM (user-definable character generator).
+    /// Returns whether this machine maps the CG window, the font pattern window at
+    /// A4000h-A4FFFh. The PC-9801F decodes no memory there. The PC-9801VM has the window, as
+    /// measured on a PC-9801VM2.
+    pub const fn has_cg_window(self) -> bool {
+        match self {
+            Self::PC9801F => false,
+            Self::PC9801VM
+            | Self::PC9801VX
+            | Self::PC9801RS
+            | Self::PC9801RA
+            | Self::PC9821AS
+            | Self::PC9821AP => true,
+        }
+    }
+
+    /// Returns whether this machine has 188 user-defined characters. The PC-9801F has 63.
+    pub const fn has_188_user_defined_characters(self) -> bool {
+        match self {
+            Self::PC9801F => false,
+            Self::PC9801VM
+            | Self::PC9801VX
+            | Self::PC9801RS
+            | Self::PC9801RA
+            | Self::PC9821AS
+            | Self::PC9821AP => true,
+        }
+    }
+
+    /// Returns whether the BIOS of this machine reads DIP SW 2-8 to allow the graphics GDC at
+    /// 5 MHz in 640x400. The PC-9801F and the PC-9801VM2 run the graphics GDC at 2.5 MHz only.
+    pub const fn has_5mhz_graphics_gdc_switch(self) -> bool {
+        match self {
+            Self::PC9801F | Self::PC9801VM => false,
+            Self::PC9801VX | Self::PC9801RS | Self::PC9801RA | Self::PC9821AS | Self::PC9821AP => {
+                true
+            }
+        }
+    }
+
+    /// Returns whether the whole character generator is RAM, from the PC-9801VX on. Every
+    /// pattern of it is then writable through port A9h.
     pub const fn has_cg_ram(self) -> bool {
         match self {
             Self::PC9801F | Self::PC9801VM => false,
@@ -2701,6 +2787,24 @@ mod tests {
     #[test]
     fn machine_cpu_clock_hz_uses_cpu_mode_for_pc9801_models() {
         let cases = [
+            (MachineModel::PC9801F, 4_915_200, 7_987_200),
+            (MachineModel::PC9801VM, 7_991_992, 9_830_400),
+            (MachineModel::PC9801VX, 7_987_200, 9_830_400),
+            (MachineModel::PC9801RS, 16_000_000, 16_000_000),
+            (MachineModel::PC9801RA, 20_000_000, 20_000_000),
+            (MachineModel::PC9821AS, 33_000_000, 33_000_000),
+            (MachineModel::PC9821AP, 66_000_000, 66_000_000),
+        ];
+
+        for (model, low_clock_hz, high_clock_hz) in cases {
+            assert_eq!(model.cpu_clock_hz(CpuMode::Low), low_clock_hz);
+            assert_eq!(model.cpu_clock_hz(CpuMode::High), high_clock_hz);
+        }
+    }
+
+    #[test]
+    fn machine_nominal_cpu_clock_hz_gives_the_sold_clocks() {
+        let cases = [
             (MachineModel::PC9801F, 5_000_000, 8_000_000),
             (MachineModel::PC9801VM, 8_000_000, 10_000_000),
             (MachineModel::PC9801VX, 8_000_000, 10_000_000),
@@ -2711,8 +2815,53 @@ mod tests {
         ];
 
         for (model, low_clock_hz, high_clock_hz) in cases {
-            assert_eq!(model.cpu_clock_hz(CpuMode::Low), low_clock_hz);
-            assert_eq!(model.cpu_clock_hz(CpuMode::High), high_clock_hz);
+            assert_eq!(model.nominal_cpu_clock_hz(CpuMode::Low), low_clock_hz);
+            assert_eq!(model.nominal_cpu_clock_hz(CpuMode::High), high_clock_hz);
+        }
+    }
+
+    #[test]
+    fn machine_pit_clock_and_lineage_follow_cpu_mode() {
+        let cases = [
+            (MachineModel::PC9801F, 2_457_600, 1_996_800),
+            (MachineModel::PC9801VM, 1_997_998, 2_457_600),
+            (MachineModel::PC9801VX, 1_996_800, 2_457_600),
+            (MachineModel::PC9801RS, 1_996_800, 1_996_800),
+            (MachineModel::PC9801RA, 1_996_800, 1_996_800),
+            (MachineModel::PC9821AS, 1_996_800, 1_996_800),
+            (MachineModel::PC9821AP, 1_996_800, 1_996_800),
+        ];
+
+        for (model, low_pit_clock_hz, high_pit_clock_hz) in cases {
+            for (mode, pit_clock_hz) in [
+                (CpuMode::Low, low_pit_clock_hz),
+                (CpuMode::High, high_pit_clock_hz),
+            ] {
+                assert_eq!(model.pit_clock_hz(mode), pit_clock_hz, "{model} {mode:?}");
+                assert_eq!(
+                    model.is_8mhz_pit_lineage(mode),
+                    pit_clock_hz < 2_000_000,
+                    "{model} {mode:?} lineage"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_clock_is_a_multiple_of_the_pit_clock_of_its_lineage() {
+        for (model, mode, pit_clocks) in [
+            (MachineModel::PC9801F, CpuMode::Low, 2),
+            (MachineModel::PC9801F, CpuMode::High, 4),
+            (MachineModel::PC9801VM, CpuMode::Low, 4),
+            (MachineModel::PC9801VM, CpuMode::High, 4),
+            (MachineModel::PC9801VX, CpuMode::Low, 4),
+            (MachineModel::PC9801VX, CpuMode::High, 4),
+        ] {
+            assert_eq!(
+                model.cpu_clock_hz(mode),
+                pit_clocks * model.pit_clock_hz(mode),
+                "{model} {mode:?}"
+            );
         }
     }
 

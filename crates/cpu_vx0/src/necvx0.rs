@@ -107,6 +107,42 @@ const PC_READ_CLOCK_RESET: u64 = 0u64.wrapping_sub(3);
 
 /// Storage size of the prefetch queue in bytes.
 const PREFETCH_QUEUE_STORAGE: usize = 6;
+
+/// Free queue bytes the V20 BIU needs before it starts a prefetch.
+const V20_PREFETCH_FREE_BYTES: usize = 1;
+
+/// Free queue bytes the V30 BIU needs before it starts a prefetch: room for a whole word.
+const V30_PREFETCH_FREE_BYTES: usize = 2;
+
+/// Clocks from the operand read of the EA setup without a displacement to the first clock in
+/// which the V20 may start the operand transfer.
+const V20_EA_DELAY_WITHOUT_DISPLACEMENT: u8 = 4;
+
+/// Clocks from the operand read of the EA setup without a displacement to the first clock in
+/// which the V30 may start the operand transfer, one clock earlier than on the V20.
+const V30_EA_DELAY_WITHOUT_DISPLACEMENT: u8 = 3;
+
+/// Clocks of the EA setup after the last displacement byte for a one-byte displacement that the
+/// queue delivered without a stall.
+const EA_DELAY_AFTER_SHORT_DISPLACEMENT: u8 = 2;
+
+/// Clocks of the EA setup after the last displacement byte for a two-byte displacement or a
+/// displacement fetch that stalled.
+const EA_DELAY_AFTER_LONG_DISPLACEMENT: u8 = 3;
+
+/// Clocks of the EA setup after the last displacement byte of a V30 instruction that transfers
+/// a memory operand. One-byte and two-byte displacements take the same delay, with or without
+/// a stall in the displacement fetch.
+const V30_EA_DELAY_AFTER_DISPLACEMENT: u8 = 2;
+
+/// Decode indexes of the native MOV and POP forms that store their ModR/M memory operand
+/// without a read: MOV r/m,reg (88, 89), POP r/m (8F) and MOV r/m,imm (C6, C7).
+const NATIVE_STORE_DECODE_INDEXES: [u16; 5] = [0x88, 0x89, 0x8F, 0xC6, 0xC7];
+
+/// Clocks until the V30 BIU starts the next prefetch after the execution unit takes a byte from
+/// a full queue.
+const V30_PREFETCH_RESTART_CLOCKS: u32 = 1;
+
 /// Number of read results the BIU holds for the execution unit.
 const READ_RESULT_CAPACITY: usize = 4;
 
@@ -150,6 +186,49 @@ impl NecVx0Model {
         match self {
             NecVx0Model::V20 => 4,
             NecVx0Model::V30 => 6,
+        }
+    }
+
+    /// Returns the free queue bytes the BIU needs before it starts a prefetch.
+    const fn prefetch_free_bytes(self) -> usize {
+        match self {
+            NecVx0Model::V20 => V20_PREFETCH_FREE_BYTES,
+            NecVx0Model::V30 => V30_PREFETCH_FREE_BYTES,
+        }
+    }
+
+    /// Returns the clocks of the EA setup without a displacement before the operand transfer.
+    const fn ea_delay_without_displacement(self) -> u8 {
+        match self {
+            NecVx0Model::V20 => V20_EA_DELAY_WITHOUT_DISPLACEMENT,
+            NecVx0Model::V30 => V30_EA_DELAY_WITHOUT_DISPLACEMENT,
+        }
+    }
+
+    /// Returns the clocks of the EA setup after the last displacement byte before the operand
+    /// transfer.
+    const fn ea_delay_after_displacement(
+        self,
+        displacement_bytes: u8,
+        stalled: bool,
+        transfers_memory_operand: bool,
+    ) -> u8 {
+        match self {
+            NecVx0Model::V30 if transfers_memory_operand => V30_EA_DELAY_AFTER_DISPLACEMENT,
+            NecVx0Model::V20 | NecVx0Model::V30 if displacement_bytes == 2 || stalled => {
+                EA_DELAY_AFTER_LONG_DISPLACEMENT
+            }
+            NecVx0Model::V20 | NecVx0Model::V30 => EA_DELAY_AFTER_SHORT_DISPLACEMENT,
+        }
+    }
+
+    /// Returns true when the last two clocks of the EA setup reserve the bus for the operand
+    /// transfer. The V30 reserves the bus only after a displacement. Without a displacement, a
+    /// prefetch may start during the EA setup.
+    const fn ea_setup_reserves_bus(self, displacement_bytes: u8, stalled: bool) -> bool {
+        match self {
+            NecVx0Model::V20 => displacement_bytes != 1 || stalled,
+            NecVx0Model::V30 => displacement_bytes != 0,
         }
     }
 }
@@ -1327,13 +1406,18 @@ impl NecVx0 {
         self.prefetch_head = (self.prefetch_head + 1) % PREFETCH_QUEUE_STORAGE;
         self.prefetch_count = self.prefetch_count.wrapping_sub(1);
 
-        if self.fetch_blocked {
+        if self.fetch_blocked && self.prefetch_room() {
             self.fetch_blocked = false;
             self.fetch_restart_pending = self.t_state != TState::TIdle && self.bus_prefetch;
-            self.prefetch_start_delay = if self.prefetch_publish_delay != 0 {
-                u32::from(self.prefetch_publish_delay) + 1
-            } else {
-                2
+            self.prefetch_start_delay = match self.model {
+                NecVx0Model::V20 => {
+                    if self.prefetch_publish_delay != 0 {
+                        u32::from(self.prefetch_publish_delay) + 1
+                    } else {
+                        2
+                    }
+                }
+                NecVx0Model::V30 => V30_PREFETCH_RESTART_CLOCKS,
             };
         }
 
@@ -1341,6 +1425,16 @@ impl NecVx0 {
         self.queue_status = if first { 1 } else { 3 };
         self.queue_byte = value;
         value
+    }
+
+    /// Returns true when the queue has room for the next prefetch. The count holds the queue
+    /// bytes and the bytes of a completed prefetch that the BIU has not yet published to the
+    /// queue. The count leaves out the bytes of a prefetch cycle in T1 to T4.
+    const fn prefetch_room(&self) -> bool {
+        self.prefetch_count
+            + self.pending_prefetch_bytes as usize
+            + self.model.prefetch_free_bytes()
+            <= self.model.queue_capacity()
     }
 
     /// Suspends the microcode until `bytes` queue bytes are visible.
@@ -2112,7 +2206,7 @@ impl NecVx0 {
 
                     if self.displacement_bytes == 0 {
                         if self.decode_info().read_ea || self.decode_info().write_ea {
-                            self.ea_delay = 4;
+                            self.ea_delay = self.model.ea_delay_without_displacement();
                             self.loader = Loader::EaDelay;
                         } else {
                             self.prepare_ea();
@@ -2145,11 +2239,11 @@ impl NecVx0 {
                         self.displacement = Self::extend_byte(self.displacement);
                     }
 
-                    self.ea_delay = if self.displacement_bytes == 2 || self.displacement_stalled {
-                        3
-                    } else {
-                        2
-                    };
+                    self.ea_delay = self.model.ea_delay_after_displacement(
+                        self.displacement_bytes,
+                        self.displacement_stalled,
+                        self.transfers_memory_operand(),
+                    );
                     if !self.decode_info().read_ea && !self.decode_info().write_ea {
                         self.ea_delay -= 2;
                     }
@@ -2334,6 +2428,17 @@ impl NecVx0 {
         self.execution_unit = ExecutionUnitState::Running;
     }
 
+    /// Returns true when the decoded instruction reads, writes or stores its ModR/M memory
+    /// operand.
+    fn transfers_memory_operand(&self) -> bool {
+        let info = self.decode_info();
+        info.read_ea
+            || info.write_ea
+            || self
+                .decode_index
+                .is_some_and(|index| NATIVE_STORE_DECODE_INDEXES.contains(&index))
+    }
+
     /// Returns true when the EA setup reserves the bus for the initial operand transfer.
     fn ea_reserves_bus(&self) -> bool {
         if self.loader != Loader::EaDelay || self.ea_delay > 2 {
@@ -2343,7 +2448,8 @@ impl NecVx0 {
             return false;
         }
 
-        self.displacement_bytes != 1 || self.displacement_stalled
+        self.model
+            .ea_setup_reserves_bus(self.displacement_bytes, self.displacement_stalled)
     }
 
     /// Runs one clock of the bus interface unit.
@@ -2365,8 +2471,11 @@ impl NecVx0 {
             0
         };
         if fetch_ready
-            && self.prefetch_count + usize::from(self.pending_prefetch_bytes) + fetch_reserved
-                == self.queue_capacity()
+            && self.prefetch_count
+                + usize::from(self.pending_prefetch_bytes)
+                + fetch_reserved
+                + self.model.prefetch_free_bytes()
+                > self.queue_capacity()
         {
             self.fetch_blocked = true;
         }
@@ -2551,8 +2660,7 @@ impl NecVx0 {
         } else if fetch_ready
             && !self.prefetch_suspended
             && !request_reserved
-            && self.prefetch_count + usize::from(self.pending_prefetch_bytes)
-                < self.queue_capacity()
+            && self.prefetch_room()
             && !self.ea_reserves_bus()
         {
             self.bus_prefetch = true;

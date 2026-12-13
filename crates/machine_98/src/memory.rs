@@ -13,7 +13,7 @@ const RAM_END: u32 = 0x9FFFF;
 const RAM_SIZE: usize = 0xA0000;
 
 /// Extended RAM start address (1 MB).
-const EXTENDED_RAM_START: u32 = 0x100000;
+pub(crate) const EXTENDED_RAM_START: u32 = 0x100000;
 
 /// Text VRAM start address (A0000h). 16 KB (characters + attributes).
 const TEXT_VRAM_START: u32 = 0xA0000;
@@ -244,6 +244,68 @@ impl fmt::Debug for Pc9801MemoryState {
     }
 }
 
+/// Shift of an address to its page in the memory class table: 4 KB pages.
+const MEMORY_PAGE_SHIFT: u32 = 12;
+
+/// Number of pages of the memory class table over the first megabyte.
+const MEMORY_PAGE_COUNT: usize = 0x100000 >> MEMORY_PAGE_SHIFT;
+
+/// Pages of the first megabyte, one bit per page.
+pub(crate) type MemoryPageSet = [u64; MEMORY_PAGE_COUNT / u64::BITS as usize];
+
+/// Returns `pages` with the pages from the page of `first_address` to the page of
+/// `last_address` added. Addresses above the first megabyte add nothing.
+pub(crate) fn add_memory_pages(
+    mut pages: MemoryPageSet,
+    first_address: u32,
+    last_address: u32,
+) -> MemoryPageSet {
+    let last_page = ((last_address >> MEMORY_PAGE_SHIFT) as usize).min(MEMORY_PAGE_COUNT - 1);
+    for page in (first_address >> MEMORY_PAGE_SHIFT) as usize..=last_page {
+        pages[page / u64::BITS as usize] |= 1 << (page % u64::BITS as usize);
+    }
+    pages
+}
+
+/// Returns true when `pages` holds `page`.
+const fn holds_memory_page(pages: &MemoryPageSet, page: usize) -> bool {
+    pages[page / u64::BITS as usize] & (1 << (page % u64::BITS as usize)) != 0
+}
+
+/// Class value of a memory page: the kind of memory that answers the page. The value indexes
+/// the precomputed bus timing tables.
+pub(crate) type MemoryClass = u8;
+
+/// Main RAM, a ROM or memory on an expansion board.
+pub(crate) const MEMORY_CLASS_MAIN_MEMORY: MemoryClass = 0;
+
+/// No memory, ROM or device answers the page.
+pub(crate) const MEMORY_CLASS_OPEN_BUS: MemoryClass = 1;
+
+/// Text RAM, the CG window or graphics VRAM.
+pub(crate) const MEMORY_CLASS_DISPLAY_MEMORY: MemoryClass = 2;
+
+/// Number of entries of a table indexed by memory class: a power of two above the largest
+/// class value.
+pub(crate) const MEMORY_CLASS_TABLE_SIZE: usize = 4;
+
+/// Mask that limits a memory class to the entries of a table indexed by memory class.
+pub(crate) const MEMORY_CLASS_INDEX_MASK: usize = 3;
+
+/// Returns true when the graphics board of `machine_model` decodes E0000h-E7FFFh while the E
+/// plane is disabled. On the other models the board decodes the area only while the E plane is
+/// enabled.
+const fn decodes_e_plane_area_while_the_plane_is_disabled(machine_model: MachineModel) -> bool {
+    match machine_model {
+        MachineModel::PC9801F | MachineModel::PC9801VM => false,
+        MachineModel::PC9801VX
+        | MachineModel::PC9801RS
+        | MachineModel::PC9801RA
+        | MachineModel::PC9821AS
+        | MachineModel::PC9821AP => true,
+    }
+}
+
 /// PC-9801 series memory subsystem: RAM, VRAM, ROM, and address decoding.
 ///
 /// # Memory map (V30 / 20-bit address space)
@@ -252,7 +314,8 @@ impl fmt::Debug for Pc9801MemoryState {
 /// |-----------------|-----------------------------------|-----------------------------------|
 /// | 00000-9FFFF     | Main RAM (640 KB)                 | Main RAM                          |
 /// | A0000-A3FFF     | Text VRAM (16 KB)                 | Text VRAM                         |
-/// | A4000-A7FFF     | 0xFF (unmapped)                   | Ignored                           |
+/// | A4000-A4FFF     | CG window (bus) / 0xFF (F)        | CG window (bus) / Ignored (F)     |
+/// | A5000-A7FFF     | 0xFF (unmapped)                   | Ignored                           |
 /// | A8000-BFFFF     | Graphics VRAM (96 KB, B/R/G)      | Graphics VRAM                     |
 /// | C0000-CBFFF     | 0xFF (unmapped)                   | Ignored                           |
 /// | CC000-CFFFF     | Sound ROM (16 KB, if loaded)      | Ignored                           |
@@ -294,6 +357,12 @@ pub(crate) struct Pc9801Memory {
     sound_rom: Option<Box<[u8; SOUND_ROM_SIZE]>>,
     /// True when the BIOS ROM window also answers at FE8000-FFFFFF and EE8000-EFFFFF.
     high_bios_rom_image: bool,
+    /// True when the graphics board decodes E0000h-E7FFFh while the E plane is disabled.
+    decodes_e_plane_area_while_the_plane_is_disabled: bool,
+    /// Pages that a ROM or a window of a bus device answers.
+    device_pages: MemoryPageSet,
+    /// Memory class of each page of the first megabyte, rebuilt at every mapping change.
+    page_classes: [MemoryClass; MEMORY_PAGE_COUNT],
 }
 
 impl Deref for Pc9801Memory {
@@ -357,7 +426,7 @@ impl Pc9801Memory {
         } else {
             None
         };
-        Self {
+        let mut memory = Self {
             state: Pc9801MemoryState {
                 ram: vec![0u8; RAM_SIZE].into_boxed_slice().try_into().unwrap(),
                 extended_ram: vec![0u8; extended_ram_size].into_boxed_slice(),
@@ -399,6 +468,81 @@ impl Pc9801Memory {
             bios_bank1: None,
             sound_rom: None,
             high_bios_rom_image: machine_model.has_high_bios_rom_image(),
+            decodes_e_plane_area_while_the_plane_is_disabled:
+                decodes_e_plane_area_while_the_plane_is_disabled(machine_model),
+            device_pages: MemoryPageSet::default(),
+            page_classes: [MEMORY_CLASS_MAIN_MEMORY; MEMORY_PAGE_COUNT],
+        };
+        memory.rebuild_page_classes();
+        memory
+    }
+
+    /// Replaces the memory state with `state` and rebuilds the memory class table.
+    pub(crate) fn restore_state(&mut self, state: Pc9801MemoryState) {
+        self.state = state;
+        self.rebuild_page_classes();
+    }
+
+    /// Returns the memory class of the page of `address`. An address above the first megabyte
+    /// is main memory.
+    #[inline(always)]
+    pub(crate) const fn page_class(&self, address: u32) -> MemoryClass {
+        let page = (address >> MEMORY_PAGE_SHIFT) as usize;
+        if page < MEMORY_PAGE_COUNT {
+            self.page_classes[page]
+        } else {
+            MEMORY_CLASS_MAIN_MEMORY
+        }
+    }
+
+    /// Sets the pages that a ROM or a window of a bus device answers and rebuilds the memory
+    /// class table when they change.
+    pub(crate) fn set_device_pages(&mut self, pages: MemoryPageSet) {
+        if self.device_pages != pages {
+            self.device_pages = pages;
+            self.rebuild_page_classes();
+        }
+    }
+
+    /// Returns true when a ROM or a window of a bus device answers a page from the page of
+    /// `first_address` to the page of `last_address`.
+    pub(crate) fn holds_device_page_between(&self, first_address: u32, last_address: u32) -> bool {
+        (first_address >> MEMORY_PAGE_SHIFT..=last_address >> MEMORY_PAGE_SHIFT)
+            .any(|page| holds_memory_page(&self.device_pages, page as usize))
+    }
+
+    /// Rebuilds the memory class of every page from the current memory map. Text RAM, the CG
+    /// window, graphics VRAM, and E0000h-E7FFFh while the E plane is enabled are display memory
+    /// before any other mapping. Another page that a bus device answers is main memory. While
+    /// the E plane is disabled, a bus device window in E0000h-E7FFFh answers before the graphics
+    /// board: the 8-color mode frees the area for an expansion board. A page of C0000h-DFFFFh is
+    /// main memory when EMS memory, UMB memory or the sound ROM answers it, and open bus
+    /// otherwise. E0000h-E7FFFh without a device is display memory while the graphics board
+    /// decodes it and open bus otherwise.
+    fn rebuild_page_classes(&mut self) {
+        let decodes_e_plane_area =
+            self.decodes_e_plane_area_while_the_plane_is_disabled || self.state.e_plane_enabled;
+        for page in 0..MEMORY_PAGE_COUNT {
+            let address = (page as u32) << MEMORY_PAGE_SHIFT;
+            self.page_classes[page] = match address {
+                TEXT_VRAM_START..=GRAPHICS_VRAM_END => MEMORY_CLASS_DISPLAY_MEMORY,
+                E_PLANE_VRAM_START..=E_PLANE_VRAM_END if self.state.e_plane_enabled => {
+                    MEMORY_CLASS_DISPLAY_MEMORY
+                }
+                _ if holds_memory_page(&self.device_pages, page) => MEMORY_CLASS_MAIN_MEMORY,
+                E_PLANE_VRAM_START..=E_PLANE_VRAM_END if decodes_e_plane_area => {
+                    MEMORY_CLASS_DISPLAY_MEMORY
+                }
+                GRAPHICS_GAP_START..=GRAPHICS_GAP_END => {
+                    if self.maps_expansion_area(address) {
+                        MEMORY_CLASS_MAIN_MEMORY
+                    } else {
+                        MEMORY_CLASS_OPEN_BUS
+                    }
+                }
+                E_PLANE_VRAM_START..=E_PLANE_VRAM_END => MEMORY_CLASS_OPEN_BUS,
+                _ => MEMORY_CLASS_MAIN_MEMORY,
+            };
         }
     }
 
@@ -593,12 +737,14 @@ impl Pc9801Memory {
     /// Enables or disables E-plane VRAM mapping at E0000-E7FFF.
     pub(crate) fn set_e_plane_enabled(&mut self, enabled: bool) {
         self.state.e_plane_enabled = enabled;
+        self.rebuild_page_classes();
     }
 
     /// Sets the shadow RAM control register (port 0x053D). Only effective on i386+ machines.
     pub(crate) fn set_shadow_control(&mut self, value: u8) {
         if self.state.shadow_ram.is_some() {
             self.state.shadow_control = value;
+            self.rebuild_page_classes();
         }
     }
 
@@ -643,6 +789,7 @@ impl Pc9801Memory {
             }
         }
         self.sound_rom = Some(rom);
+        self.rebuild_page_classes();
     }
 
     /// Returns whether a sound ROM has been loaded.
@@ -655,6 +802,7 @@ impl Pc9801Memory {
         if self.state.ems_page_frame.is_none() {
             self.state.ems_page_frame = Some(Box::new([0u8; EMS_PAGE_FRAME_SIZE]));
         }
+        self.rebuild_page_classes();
     }
 
     /// Maps or unmaps one 16 KB EMS page-frame slot.
@@ -668,6 +816,7 @@ impl Pc9801Memory {
             return;
         }
         self.state.ems_page_frame_slot_mappings[physical_page] = backing_linear_addr;
+        self.rebuild_page_classes();
     }
 
     /// Enables the UMB region backing at C0000-DFFFF (128 KB).
@@ -676,6 +825,20 @@ impl Pc9801Memory {
         if backing_linear_addr.is_none() && self.state.umb_region.is_none() {
             self.state.umb_region = Some(Box::new([0u8; UMB_REGION_SIZE]));
         }
+        self.rebuild_page_classes();
+    }
+
+    /// Returns true when EMS memory, UMB memory or the sound ROM answers a cycle to `address`
+    /// in C0000h-DFFFFh.
+    pub(crate) fn maps_expansion_area(&self, address: u32) -> bool {
+        let in_page_frame = (EMS_PAGE_FRAME_START..=EMS_PAGE_FRAME_END).contains(&address);
+        let ems_mapped = in_page_frame
+            && (self.ems_page_frame_linear_address(address).is_some()
+                || self.state.ems_page_frame.is_some());
+        let sound_rom_mapped = self.sound_rom.is_some()
+            && (SOUND_ROM_START..=SOUND_ROM_END).contains(&address)
+            && (self.state.shadow_ram.is_none() || self.sound_bios_enabled());
+        ems_mapped || self.umb_region_enabled() || sound_rom_mapped
     }
 
     pub(crate) fn umb_region_enabled(&self) -> bool {

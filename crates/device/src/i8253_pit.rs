@@ -126,8 +126,8 @@ impl I8253Pit {
     /// Creates a new PIT in the PC-98 boot default state.
     ///
     /// `is_8mhz_lineage`: selects the beep counter reload value.
-    ///   - `true`  -> 998  (8 MHz-series, PIT clock 2.4576 MHz)
-    ///   - `false` -> 1229 (5/10 MHz-series, PIT clock 1.9968 MHz)
+    ///   - `true`  -> 998  (8 MHz-series, PIT clock 1.9968 MHz)
+    ///   - `false` -> 1229 (5/10 MHz-series, PIT clock 2.4576 MHz)
     pub fn new(is_8mhz_lineage: bool) -> Self {
         let beep_counter = if is_8mhz_lineage {
             BEEP_COUNTER_8MHZ

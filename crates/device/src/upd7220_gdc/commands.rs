@@ -1,8 +1,8 @@
 use common::warn;
 
 use super::{
-    Gdc, GdcAction, RdatRequest, STATUS_DATA_READY, STATUS_DRAWING, STATUS_FIFO_EMPTY,
-    STATUS_LIGHT_PEN,
+    FIFO_STATUS_BITS, Gdc, GdcAction, RdatRequest, STATUS_DATA_READY, STATUS_DRAWING,
+    STATUS_FIFO_EMPTY, STATUS_LIGHT_PEN,
 };
 
 impl Gdc {
@@ -84,12 +84,11 @@ impl Gdc {
         self.mask = 0;
         self.status &= !STATUS_DRAWING;
         self.fifo.clear();
-        self.status =
-            (self.status & !(STATUS_DATA_READY | STATUS_FIFO_EMPTY)) | self.fifo.status_bits();
+        self.status = (self.status & !FIFO_STATUS_BITS) | self.fifo.status_bits();
         self.rdat_pending = false;
         self.stop_dma();
 
-        GdcAction::None
+        GdcAction::Reset
     }
 
     /// Called from `write_data()` after every parameter byte. Dispatches to
@@ -112,23 +111,20 @@ impl Gdc {
         }
     }
 
+    /// Loads the SYNC parameters of a RESET. RESET restarts the frame.
     fn apply_reset_incremental(&mut self) -> GdcAction {
         if self.param_index >= 8 {
             self.parse_sync_params();
-            if self.master_mode {
-                return GdcAction::TimingChanged;
-            }
+            return GdcAction::FrameRestart;
         }
         GdcAction::None
     }
 
+    /// Loads the SYNC parameters. A SYNC takes effect at the next frame start (estimate).
     fn apply_sync_incremental(&mut self, cmd: u8) -> GdcAction {
         if self.param_index >= 8 {
             self.display_enabled = cmd & 1 != 0;
             self.parse_sync_params();
-            if self.master_mode {
-                return GdcAction::TimingChanged;
-            }
         }
         GdcAction::None
     }
@@ -353,14 +349,12 @@ impl Gdc {
         GdcAction::Draw(result)
     }
 
+    /// Selects the master or the slave mode. The frame timing takes effect at the next frame
+    /// start (estimate).
     fn apply_vsync(&mut self, cmd: u8) -> GdcAction {
         self.master_mode = cmd & 1 != 0;
         self.recompute_timing();
-        if self.master_mode {
-            GdcAction::TimingChanged
-        } else {
-            GdcAction::None
-        }
+        GdcAction::None
     }
 
     fn apply_start(&mut self) -> GdcAction {
@@ -418,6 +412,7 @@ impl Gdc {
         GdcAction::None
     }
 
+    /// Starts an RDAT of DC words. A PC-9801VM2 transfers DC words, and no word for DC=0.
     fn apply_rdat(&mut self, cmd: u8) -> GdcAction {
         let transfer_type = (cmd >> 3) & 3;
 
@@ -426,13 +421,16 @@ impl Gdc {
             return GdcAction::None;
         }
 
+        self.fifo.clear();
+        self.status = (self.status & !FIFO_STATUS_BITS) | self.fifo.status_bits();
+        if self.drawing_dc == 0 {
+            self.reset_figs_params();
+            return GdcAction::None;
+        }
+
         self.rdat_pending = true;
         self.rdat_remaining = self.drawing_dc;
         self.rdat_type = transfer_type;
-
-        self.fifo.clear();
-        self.status |= STATUS_DATA_READY;
-        self.status &= !STATUS_FIFO_EMPTY;
 
         GdcAction::ReadVram(RdatRequest { transfer_type })
     }

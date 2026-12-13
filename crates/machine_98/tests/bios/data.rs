@@ -1,8 +1,8 @@
 use common::Bus;
 
 use super::{
-    create_machine_f, create_machine_ra, create_machine_vm, create_machine_vx, run_f, run_vm,
-    write_bytes,
+    create_machine_f, create_machine_ra, create_machine_vm, create_machine_vm_8mhz,
+    create_machine_vx, run_f, run_vm, write_bytes,
 };
 
 const NEC_COPYRIGHT: &[u8] = b"Copyright (C) 1983 by NEC Corporation";
@@ -231,6 +231,44 @@ fn system_config_vm() {
     assert_eq!(machine.bus.read_byte(BDA_DISK_EQUIPS), 0x00, "DISK_EQUIPS");
     assert_eq!(machine.bus.read_byte(BDA_BIOS_FLAG0), 0x03, "BIOS_FLAG0");
     assert_eq!(machine.bus.read_byte(BDA_BIOS_FLAG1), 0x64, "BIOS_FLAG1");
+}
+
+/// PC-9801VM in 8 MHz mode: the 8 MHz clock lineage sets BIOS_FLAG1 bit 7, port 42h bit 5,
+/// the beep counter and the FDC step, unload and load times.
+#[test]
+fn system_config_vm_8mhz_mode() {
+    let mut machine = create_machine_vm_8mhz();
+    let _cycles = boot_to_halt!(machine);
+
+    assert_eq!(machine.bus.read_byte(BDA_BIOS_FLAG1), 0xE4, "BIOS_FLAG1");
+    assert_eq!(
+        machine.bus.io_read_byte(0x42) & 0x20,
+        0x20,
+        "port 42h bit 5"
+    );
+    assert_eq!(machine.bus.pit_clock_hz(), 1_997_998, "PIT clock");
+    assert_eq!(machine.bus.cpu_clock_hz(), 7_991_992, "CPU clock");
+
+    let state = machine.inspection_state();
+    assert_eq!(state.pit.channels[1].value, 998, "PIT ch1 beep counter");
+    assert_eq!(state.fdc_1mb.srt, 12, "FDC 1MB SRT");
+    assert_eq!(state.fdc_1mb.hut, 15, "FDC 1MB HUT");
+    assert_eq!(state.fdc_1mb.hlt, 18, "FDC 1MB HLT");
+}
+
+/// The VSYNC rate of the PC-9801VM is about 56.42 Hz in both CPU modes.
+#[test]
+fn vsync_rate_vm_is_independent_of_the_cpu_mode() {
+    for mut machine in [create_machine_vm(), create_machine_vm_8mhz()] {
+        let _cycles = boot_to_halt!(machine);
+        let state = machine.inspection_state();
+        let vsync_hz = f64::from(state.clocks.cpu_clock_hz) / state.gdc_master.vsync_period as f64;
+        assert!(
+            (vsync_hz - 56.42).abs() < 0.05,
+            "VSYNC {vsync_hz} Hz at CPU clock {}",
+            state.clocks.cpu_clock_hz
+        );
+    }
 }
 
 /// PC-9801VX (80286 @ 8 / 10 MHz, dual-bank BIOS ROM).

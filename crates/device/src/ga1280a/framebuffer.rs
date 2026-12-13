@@ -352,17 +352,6 @@ impl Ga1280a {
             && Self::window_size_from(self.state.wba2).is_some()
     }
 
-    fn packed_indexed_position(&self, offset: u32, start: u16) -> Option<(u32, u32)> {
-        let width = self.pixel_map_width();
-        if width == 0 {
-            return None;
-        }
-
-        let x = offset % width;
-        let y = self.raster_line(start, offset / width)?;
-        Some((x, y))
-    }
-
     fn packed_direct16_position(&self, offset: u32, start: u16) -> Option<(u32, u32, u32)> {
         let width = self.pixel_map_width();
         if width == 0 {
@@ -428,17 +417,34 @@ impl Ga1280a {
     }
 
     fn host_window_write_packed_indexed(&mut self, offset: u32, palette_index: u8) {
-        let Some((x, y)) = self.packed_indexed_position(offset, self.state.srw) else {
-            return;
-        };
-        self.write_indexed_pixel(x, y, palette_index);
+        if let Some(vram_offset) = self.packed_indexed_vram_offset(offset, self.state.srw) {
+            self.state.vram[vram_offset] = palette_index;
+        }
     }
 
     fn host_window_read_packed_indexed(&self, offset: u32) -> u8 {
-        let Some((x, y)) = self.packed_indexed_position(offset, self.state.srr) else {
+        let Some(vram_offset) = self.packed_indexed_vram_offset(offset, self.state.srr) else {
             return 0xFF;
         };
-        self.read_packed_pixel(x, y) as u8
+        self.state.vram[vram_offset]
+    }
+
+    /// Returns the VRAM offset of the indexed pixel at host window `offset` of a raster that
+    /// starts at line `start`. The pixel map holds one byte per pixel and its lines follow each
+    /// other, so the raster line wraps at the end of the map. The offset is `(start * width +
+    /// offset) mod (width * height)`.
+    fn packed_indexed_vram_offset(&self, offset: u32, start: u16) -> Option<usize> {
+        let width = u64::from(self.pixel_map_width());
+        let map_bytes = width * u64::from(self.pixel_map_height());
+        if map_bytes == 0 {
+            return None;
+        }
+        let mut linear = u64::from(start) * width + u64::from(offset);
+        if linear >= map_bytes {
+            linear %= map_bytes;
+        }
+        let vram_offset = linear as usize;
+        (vram_offset < self.state.vram.len()).then_some(vram_offset)
     }
 
     fn packed_full_color_position(&self, offset: u32, start: u16) -> Option<(u32, u32, u32)> {
@@ -590,10 +596,6 @@ impl Ga1280a {
             };
             self.vram_write_plane_byte_masked(plane, line, byte_in_line, value, pixel_mask);
         }
-    }
-
-    fn write_indexed_pixel(&mut self, x: u32, y: u32, palette_index: u8) {
-        self.write_packed_pixel(x, y, u32::from(palette_index));
     }
 
     pub(super) fn active_plane_count(&self) -> usize {

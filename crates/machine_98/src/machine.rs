@@ -1384,3 +1384,209 @@ mod trace_yield_tests {
         assert!(!machine.bus.tracer().fetch_after_scheduled);
     }
 }
+
+#[cfg(test)]
+mod bus_timing_tests {
+    use common::{Bus, CpuMode, MachineModel};
+
+    use super::*;
+
+    /// Clocks that a test program runs at most until it halts.
+    const PROGRAM_CLOCK_LIMIT: u64 = 1_000_000;
+    /// Offset of the test programs in segment 0000.
+    const PROGRAM_OFFSET: u16 = 0x0100;
+    /// Segment of the string operands, in main RAM at 30000h.
+    const DATA_SEGMENT: u16 = 0x3000;
+    /// Offset of the MOVSW destination in the data segment.
+    const MOVSW_DESTINATION: u16 = 0x8000;
+    /// Repeat counts of the long and the short string loop of a test.
+    const REPEAT_COUNTS: [u16; 2] = [60_000, 10_000];
+    /// Largest difference in CPU clocks per iteration from the value of the timing model.
+    const MODEL_TOLERANCE_CLOCKS: f64 = 0.01;
+    /// Largest difference in CPU clocks per iteration from the value measured on a PC-9801VM2.
+    const MEASUREMENT_TOLERANCE_CLOCKS: f64 = 0.25;
+    /// Segment of the display memory string operands in text RAM at A1000h.
+    const TEXT_RAM_SEGMENT: u16 = 0xA100;
+    /// Segment of the display memory string operands in graphics VRAM at A8000h.
+    const VRAM_SEGMENT: u16 = 0xA800;
+    /// Repeat counts of the long and the short string loop on display memory. The long loop of
+    /// words stays inside text RAM from A1000h.
+    const DISPLAY_REPEAT_COUNTS: [u16; 2] = [4_000, 1_000];
+    /// Largest difference in CPU clocks per iteration from the value measured on a PC-9801VM2 on
+    /// display memory.
+    const DISPLAY_MEASUREMENT_TOLERANCE_CLOCKS: f64 = 3.0;
+    /// I/O port of the GRCG mode register.
+    const GRCG_MODE_PORT: u16 = 0x007C;
+    /// GRCG mode: inactive.
+    const GRCG_MODE_OFF: u8 = 0x00;
+    /// GRCG mode: active, TDW writes and TCR reads on all four planes.
+    const GRCG_MODE_TDW: u8 = 0x80;
+    /// GRCG mode: active, RMW writes on all four planes.
+    const GRCG_MODE_RMW: u8 = 0xC0;
+    /// CLI, CLD, REP STOSW, HLT.
+    const REP_STOSW: [u8; 5] = [0xFA, 0xFC, 0xF3, 0xAB, 0xF4];
+    /// CLI, CLD, REP LODSW, HLT.
+    const REP_LODSW: [u8; 5] = [0xFA, 0xFC, 0xF3, 0xAD, 0xF4];
+    /// CLI, CLD, REP MOVSW, HLT.
+    const REP_MOVSW: [u8; 5] = [0xFA, 0xFC, 0xF3, 0xA5, 0xF4];
+
+    /// Creates a PC-9801VM machine in `cpu_mode`.
+    fn vm_machine(cpu_mode: CpuMode) -> Pc9801Vm {
+        Pc98Machine::new(
+            pc9801vm_cpu(),
+            Pc9801Bus::new(MachineModel::PC9801VM, cpu_mode, 48_000),
+        )
+    }
+
+    /// Loads `program` at 0000:0100 and starts it with CX = `count`, DS:SI and ES:DI at the
+    /// data segment.
+    fn start_program(machine: &mut Pc9801Vm, program: &[u8], count: u16) {
+        start_program_on_segment(machine, program, count, DATA_SEGMENT, MOVSW_DESTINATION);
+    }
+
+    /// Loads `program` at 0000:0100 and starts it with CX = `count`, DS:SI at `segment`:0000
+    /// and ES:DI at `segment`:`destination`.
+    fn start_program_on_segment(
+        machine: &mut Pc9801Vm,
+        program: &[u8],
+        count: u16,
+        segment: u16,
+        destination: u16,
+    ) {
+        for (offset, value) in program.iter().enumerate() {
+            machine
+                .bus
+                .write_byte(u32::from(PROGRAM_OFFSET) + offset as u32, *value);
+        }
+        machine.cpu.reset();
+        machine.cpu.set_cs(0);
+        machine.cpu.set_ip(PROGRAM_OFFSET);
+        machine.cpu.set_ds(segment);
+        machine.cpu.set_es(segment);
+        machine.cpu.set_si(0);
+        machine.cpu.set_di(destination);
+        machine.cpu.set_cx(count);
+    }
+
+    /// Runs the machine clock by clock until the CPU halts and returns the clocks.
+    fn run_to_halt(machine: &mut Pc9801Vm) -> u64 {
+        let start_cycle = machine.bus.current_cycle();
+        while !machine.cpu.halted() {
+            assert!(
+                machine.bus.current_cycle() - start_cycle < PROGRAM_CLOCK_LIMIT,
+                "the program halts"
+            );
+            machine.run_for(1);
+        }
+        machine.bus.current_cycle() - start_cycle
+    }
+
+    /// Returns the CPU clocks per iteration of `program` from a long and a short run.
+    fn clocks_per_iteration(cpu_mode: CpuMode, program: &[u8]) -> f64 {
+        let [long, short] = REPEAT_COUNTS.map(|count| {
+            let mut machine = vm_machine(cpu_mode);
+            start_program(&mut machine, program, count);
+            run_to_halt(&mut machine)
+        });
+        (long - short) as f64 / f64::from(REPEAT_COUNTS[0] - REPEAT_COUNTS[1])
+    }
+
+    /// Returns the CPU clocks per iteration of `program` on the display memory at `segment`
+    /// from a long and a short run.
+    fn display_clocks_per_iteration(cpu_mode: CpuMode, program: &[u8], segment: u16) -> f64 {
+        grcg_clocks_per_iteration(cpu_mode, program, segment, GRCG_MODE_OFF)
+    }
+
+    /// Returns the CPU clocks per iteration of `program` on the display memory at `segment`
+    /// with `grcg_mode` in the GRCG mode register from a long and a short run.
+    fn grcg_clocks_per_iteration(
+        cpu_mode: CpuMode,
+        program: &[u8],
+        segment: u16,
+        grcg_mode: u8,
+    ) -> f64 {
+        let [long, short] = DISPLAY_REPEAT_COUNTS.map(|count| {
+            let mut machine = vm_machine(cpu_mode);
+            machine.bus.io_write_byte(GRCG_MODE_PORT, grcg_mode);
+            start_program_on_segment(&mut machine, program, count, segment, 0);
+            run_to_halt(&mut machine)
+        });
+        (long - short) as f64 / f64::from(DISPLAY_REPEAT_COUNTS[0] - DISPLAY_REPEAT_COUNTS[1])
+    }
+
+    #[test]
+    fn string_loops_in_display_memory_against_the_pc9801vm2() {
+        // Mode, program, segment, value of the timing model, value measured on a PC-9801VM2.
+        let cases = [
+            (CpuMode::High, &REP_LODSW, TEXT_RAM_SEGMENT, 21.0, 23.58),
+            (CpuMode::High, &REP_STOSW, TEXT_RAM_SEGMENT, 16.0, 16.48),
+            (CpuMode::High, &REP_LODSW, VRAM_SEGMENT, 21.0, 23.57),
+            (CpuMode::High, &REP_STOSW, VRAM_SEGMENT, 16.0, 16.48),
+            (CpuMode::Low, &REP_LODSW, TEXT_RAM_SEGMENT, 19.0, 20.14),
+            (CpuMode::Low, &REP_STOSW, TEXT_RAM_SEGMENT, 13.0, 13.70),
+            (CpuMode::Low, &REP_LODSW, VRAM_SEGMENT, 19.0, 20.13),
+            (CpuMode::Low, &REP_STOSW, VRAM_SEGMENT, 13.0, 13.84),
+        ];
+        for (cpu_mode, program, segment, model, measured_on_hardware) in cases {
+            let measured = display_clocks_per_iteration(cpu_mode, program, segment);
+            assert!(
+                (measured - model).abs() <= MODEL_TOLERANCE_CLOCKS,
+                "{cpu_mode:?} {program:02X?} {segment:04X}: {measured:.3} clocks, model {model}"
+            );
+            assert!(
+                (measured - measured_on_hardware).abs() <= DISPLAY_MEASUREMENT_TOLERANCE_CLOCKS,
+                "{cpu_mode:?} {program:02X?} {segment:04X}: {measured:.3} clocks, hardware \
+                 {measured_on_hardware}"
+            );
+        }
+    }
+
+    #[test]
+    fn grcg_string_loops_against_the_pc9801vm2() {
+        // Mode, program, GRCG mode, value of the timing model, value measured on a PC-9801VM2.
+        let cases = [
+            (CpuMode::High, &REP_STOSW, GRCG_MODE_TDW, 30.0, 29.56),
+            (CpuMode::High, &REP_STOSW, GRCG_MODE_RMW, 67.0, 67.24),
+            (CpuMode::High, &REP_LODSW, GRCG_MODE_TDW, 54.0, 54.91),
+            (CpuMode::Low, &REP_STOSW, GRCG_MODE_TDW, 25.0, 24.76),
+            (CpuMode::Low, &REP_STOSW, GRCG_MODE_RMW, 55.0, 54.66),
+            (CpuMode::Low, &REP_LODSW, GRCG_MODE_TDW, 46.0, 46.31),
+        ];
+        for (cpu_mode, program, grcg_mode, model, measured_on_hardware) in cases {
+            let measured = grcg_clocks_per_iteration(cpu_mode, program, VRAM_SEGMENT, grcg_mode);
+            assert!(
+                (measured - model).abs() <= MODEL_TOLERANCE_CLOCKS,
+                "{cpu_mode:?} {program:02X?} {grcg_mode:02X}: {measured:.3} clocks, model {model}"
+            );
+            assert!(
+                (measured - measured_on_hardware).abs() <= DISPLAY_MEASUREMENT_TOLERANCE_CLOCKS,
+                "{cpu_mode:?} {program:02X?} {grcg_mode:02X}: {measured:.3} clocks, hardware \
+                 {measured_on_hardware}"
+            );
+        }
+    }
+
+    #[test]
+    fn string_loops_in_ram_match_the_pc9801vm2() {
+        // Mode, program, value of the timing model, value measured on a PC-9801VM2.
+        let cases = [
+            (CpuMode::High, &REP_STOSW, 5.556, 5.58),
+            (CpuMode::High, &REP_LODSW, 10.811, 10.91),
+            (CpuMode::High, &REP_MOVSW, 11.111, 11.16),
+            (CpuMode::Low, &REP_STOSW, 5.753, 5.73),
+            (CpuMode::Low, &REP_LODSW, 11.130, 11.13),
+            (CpuMode::Low, &REP_MOVSW, 11.506, 11.46),
+        ];
+        for (cpu_mode, program, model, measured_on_hardware) in cases {
+            let measured = clocks_per_iteration(cpu_mode, program);
+            assert!(
+                (measured - model).abs() <= MODEL_TOLERANCE_CLOCKS,
+                "{cpu_mode:?} {program:02X?}: {measured:.3} clocks, model {model}"
+            );
+            assert!(
+                (measured - measured_on_hardware).abs() <= MEASUREMENT_TOLERANCE_CLOCKS,
+                "{cpu_mode:?} {program:02X?}: {measured:.3} clocks, hardware {measured_on_hardware}"
+            );
+        }
+    }
+}
