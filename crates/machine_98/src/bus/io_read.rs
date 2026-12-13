@@ -6,34 +6,18 @@ use device::ga1280a::is_ga1280a_port;
 use crate::{
     Pc9801Bus, TraceSink,
     bus::{
-        FDC_1MB_INPUT_REGISTER, FDC_640K_INPUT_REGISTER, FDC_MEDIA_READ_FIXED_BITS, IO_WAIT_CYCLES,
+        FDC_1MB_INPUT_REGISTER, FDC_640K_INPUT_REGISTER, FDC_MEDIA_READ_FIXED_BITS,
         MODE_DETECT_NORMAL, SYSTEM_STATUS_DEFAULT,
     },
     scheduler::Event98,
 };
 
 impl<T: TraceSink> Pc9801Bus<T> {
-    fn next_gdc_frame_event_cycle(&self) -> Option<u64> {
-        let vsync_cycle = self.scheduler.state.fire_cycles[Event98::GdcVsync as usize];
-        let display_start_cycle =
-            self.scheduler.state.fire_cycles[Event98::GdcDisplayStart as usize];
-
-        match (vsync_cycle, display_start_cycle) {
-            (Some(vsync_cycle), Some(display_start_cycle)) => {
-                Some(vsync_cycle.min(display_start_cycle))
-            }
-            (Some(vsync_cycle), None) => Some(vsync_cycle),
-            (None, Some(display_start_cycle)) => Some(display_start_cycle),
-            (None, None) => None,
-        }
-    }
-
     #[inline]
     pub(super) fn io_read_byte_impl(&mut self, port: u16) -> u8 {
-        self.pending_wait_cycles += IO_WAIT_CYCLES;
+        self.add_io_wait();
 
         if is_ga1280a_port(port) {
-            self.pending_wait_cycles += self.cbus_wait_cycles();
             let value = self
                 .ga1280a
                 .as_mut()
@@ -64,10 +48,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // (xxD0/D4/DC/E0/E4/E8/EC + 1) at selector 0x1D to detect a board
             // at a non-factory port. Our GA is hard-wired to the factory base
             // (xxD8h), so these probes must read back as open bus.
-            0x1DD1 | 0x1DD5 | 0x1DDD | 0x1DE1 | 0x1DE5 | 0x1DE9 | 0x1DED => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
-                0xFF
-            }
+            0x1DD1 | 0x1DD5 | 0x1DDD | 0x1DE1 | 0x1DE5 | 0x1DE9 | 0x1DED => 0xFF,
 
             // PIC
             0x00 | 0x08 => self.pic.read_port0(((port >> 3) & 1) as usize),
@@ -172,11 +153,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
             // GDC master (text)
             0x60 => {
-                let cycles_until_frame_event = self
-                    .next_gdc_frame_event_cycle()
-                    .map(|cycle| cycle.saturating_sub(self.current_cycle));
-                self.gdc_master
-                    .update_hblank_status(cycles_until_frame_event);
+                let frame_cycles = self.current_cycle - self.gdc_frame_start_cycle();
+                self.gdc_master.update_sync_status(frame_cycles);
                 self.gdc_master.read_status()
             }
             0x62 => {
@@ -221,18 +199,17 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
             // GDC slave (graphics)
             0xA0 => {
-                let cycles_until_frame_event = self
-                    .next_gdc_frame_event_cycle()
-                    .map(|cycle| cycle.saturating_sub(self.current_cycle));
-                self.gdc_slave
-                    .update_hblank_status(cycles_until_frame_event);
+                let frame_cycles = self.current_cycle - self.gdc_frame_start_cycle();
+                self.gdc_slave.update_sync_status(frame_cycles);
                 self.gdc_slave.read_status()
             }
             0xA2 => {
                 if self.gdc_slave.state.dma_active && !self.gdc_slave.state.dma_is_write {
                     self.read_gdc_slave_dmar()
                 } else {
-                    self.gdc_slave.read_data()
+                    let value = self.gdc_slave.read_data();
+                    self.feed_gdc_slave_rdat();
+                    value
                 }
             }
 
@@ -248,6 +225,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             // CGROM glyph data read
             0xA9 => {
+                self.add_kanji_read_wait();
                 if let Some(extractor) = self.text_extractor.as_deref_mut() {
                     self.cgrom.notify_read(extractor);
                 }
@@ -342,7 +320,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
             // PC-9801-14 PPI port A / dual-board 26K alternate status.
             0x0088 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref sb14) = self.soundboard_14 {
                     sb14.read_port_a()
                 } else if self.soundboard_86.is_some()
@@ -357,7 +334,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             // PC-9801-14 PPI port B / dual-board 26K alternate data.
             0x008A => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref sb14) = self.soundboard_14 {
                     sb14.read_port_b()
                 } else if let Some(sb26k) = self.soundboard_26k.as_mut()
@@ -383,7 +359,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             // PC-9801-14 PPI port C (TMS3631 key data latch).
             0x008C => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref sb14) = self.soundboard_14 {
                     sb14.read_port_c()
                 } else {
@@ -392,7 +367,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             // PC-9801-14 PPI DIP switch (I/O-address selector).
             0x008E => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref sb14) = self.soundboard_14 {
                     sb14.read_dip_switch()
                 } else {
@@ -403,7 +377,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // FM sound board status (OPN / OPNA low bank), or 14-board
             // channel-enable mask readback.
             0x0188 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref sb14) = self.soundboard_14 {
                     sb14.read_enable_mask()
                 } else if let Some(ref mut sb86) = self.soundboard_86 {
@@ -421,7 +394,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // FM sound board data read (OPN / OPNA low bank), or 14-board
             // mirror of 0x0188 (enable mask).
             0x018A => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref sb14) = self.soundboard_14 {
                     sb14.read_enable_mask()
                 } else if let Some(ref mut sb86) = self.soundboard_86 {
@@ -450,7 +422,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // OPNA extended status (high bank), or 14-board 8253 counter #2
             // readback.
             0x018C => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref sb14) = self.soundboard_14 {
                     sb14.read_pit_counter()
                 } else if let Some(ref mut sb86) = self.soundboard_86 {
@@ -464,7 +435,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // OPNA extended data read (high bank), or 14-board strap
             // switch (INT5 = 0x80).
             0x018E => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref sb14) = self.soundboard_14 {
                     sb14.read_strap_switch()
                 } else if let Some(ref mut sb86) = self.soundboard_86 {
@@ -558,7 +528,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
             // PCM86 DAC ports.
             0xA460 | 0xA462 | 0xA464 | 0xA466 | 0xA468 | 0xA46A | 0xA46C | 0xA46E => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref mut sb86) = self.soundboard_86 {
                     let pcm86_pending =
                         self.scheduler.state.fire_cycles[Event98::Pcm86Irq as usize].is_some();
@@ -575,7 +544,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
             // PCM86 mute control port.
             0xA66E => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref mut sb86) = self.soundboard_86 {
                     let pcm86_pending =
                         self.scheduler.state.fire_cycles[Event98::Pcm86Irq as usize].is_some();
@@ -773,7 +741,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
             // Sound Blaster 16 OPL3 status (base+0x2000, base+0x2800).
             0x20D2 | 0x28D2 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref mut sb16) = self.sound_blaster_16 {
                     let v = sb16.read_opl3_status(self.current_cycle);
                     self.process_soundboard_sb16_actions();
@@ -783,15 +750,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
             }
             // Sound Blaster 16 OPL3 data ports (base+0x2100, base+0x2900) - write-only.
-            0x21D2 | 0x29D2 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
-                0xFF
-            }
+            0x21D2 | 0x29D2 => 0xFF,
             // Sound Blaster 16 OPL3 bank-1 address write / status read (base+0x2200).
             // YMF262 has a single status register accessible from either bank, so
             // mirror the bank-0 status read.
             0x22D2 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref mut sb16) = self.sound_blaster_16 {
                     let v = sb16.read_opl3_status(self.current_cycle);
                     self.process_soundboard_sb16_actions();
@@ -801,21 +764,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
             }
             // Sound Blaster 16 OPL3 bank-1 data write (base+0x2300) - write-only.
-            0x23D2 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
-                0xFF
-            }
+            0x23D2 => 0xFF,
             // Misaligned IN AX, DX issued by SimCity 2000's OPL3 probe at the
             // low byte adjacent to the bank-0 / bank-1 data write ports; the
             // high byte hits 0x21D2 / 0x23D2 above. Return open bus without
             // warning.
-            0x21D1 | 0x23D1 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
-                0xFF
-            }
+            0x21D1 | 0x23D1 => 0xFF,
             // Sound Blaster 16 mixer address (base+0x2400).
             0x24D2 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref sb16) = self.sound_blaster_16 {
                     sb16.read_mixer_address()
                 } else {
@@ -824,7 +780,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             // Sound Blaster 16 mixer data (base+0x2500).
             0x25D2 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref sb16) = self.sound_blaster_16 {
                     sb16.read_mixer_data()
                 } else {
@@ -833,7 +788,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             // Sound Blaster 16 DSP reset (base+0x2600).
             0x26D2 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref sb16) = self.sound_blaster_16 {
                     sb16.read_dsp_reset()
                 } else {
@@ -842,7 +796,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             // Sound Blaster 16 DSP read data (base+0x2A00).
             0x2AD2 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref mut sb16) = self.sound_blaster_16 {
                     sb16.read_dsp_data()
                 } else {
@@ -851,7 +804,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             // Sound Blaster 16 DSP write status (base+0x2C00).
             0x2CD2 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref sb16) = self.sound_blaster_16 {
                     sb16.read_dsp_write_status()
                 } else {
@@ -860,7 +812,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             // Sound Blaster 16 DSP read status 8-bit / IRQ ack (base+0x2E00).
             0x2ED2 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref mut sb16) = self.sound_blaster_16 {
                     let v = sb16.read_dsp_status_8bit();
                     self.process_soundboard_sb16_actions();
@@ -871,7 +822,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             // Sound Blaster 16 DSP read status 16-bit / IRQ ack (base+0x2F00).
             0x2FD2 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 if let Some(ref mut sb16) = self.sound_blaster_16 {
                     let v = sb16.read_dsp_status_16bit();
                     self.process_soundboard_sb16_actions();
@@ -883,15 +833,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
             // MPU-PC98II MIDI interface (C-Bus, default base 0xE0D0).
             0xE0D0 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
                 let value = self.mpu401.read_data();
                 self.sync_mpu_irq_and_timer();
                 value
             }
-            0xE0D2 => {
-                self.pending_wait_cycles += self.cbus_wait_cycles();
-                self.mpu401.read_status()
-            }
+            0xE0D2 => self.mpu401.read_status(),
 
             // C-Bus expansion card probing (no extension hardware present).
             0xC0E0..=0xFCE2 => 0xFF,

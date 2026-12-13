@@ -69,16 +69,28 @@ const DRAW_MODE_RETRACE_ONLY: u8 = 0x10;
 
 /// Work area byte with the graphics status flags (PRXCRT).
 pub(super) const PRXCRT_ADDRESS: usize = 0x054C;
+/// PRXCRT bit 6: a high resolution CRT (24.83 kHz) after DIP SW 1-1.
+const PRXCRT_HIGH_RESOLUTION_CRT: u8 = 0x40;
 /// PRXCRT bit 5: the display runs at 31.47 kHz.
 pub(super) const PRXCRT_31KHZ: u8 = 0x20;
+/// PRXCRT bit 3: 188 user-defined characters. Clear, the machine has 63.
+const PRXCRT_188_USER_DEFINED_CHARACTERS: u8 = 0x08;
+/// PRXCRT bit 2: the graphics VRAM of the 16-color mode (E plane at E0000h) is present.
+const PRXCRT_16_COLOR_VRAM: u8 = 0x04;
+/// PRXCRT bit 1: the GRCG is present.
+const PRXCRT_GRCG: u8 = 0x02;
 /// PRXCRT bit 0: DIP SW 1-8 was on at boot. AH=4Ah does nothing while it is set.
 pub(super) const PRXCRT_DIP_SWITCH_1_8: u8 = 0x01;
 /// Work area byte with the graphics mode flags (PRXDUPD).
-pub(super) const PRXDUPD_ADDRESS: usize = 0x054D;
+pub(in crate::bus) const PRXDUPD_ADDRESS: usize = 0x054D;
 /// PRXDUPD bit: extended graphics mode (PEGC) on the PC-9821.
 pub(super) const PRXDUPD_EXTENDED_GRAPHICS: u8 = 0x80;
+/// PRXDUPD bit: the EGC is present.
+const PRXDUPD_EGC: u8 = 0x40;
+/// PRXDUPD bit: the machine draws flashless at all times.
+const PRXDUPD_ALWAYS_FLASHLESS: u8 = 0x10;
 /// PRXDUPD bit: DIP SW 2-8 selects 5 MHz for 640x400 graphics.
-pub(super) const PRXDUPD_5MHZ_ALLOWED: u8 = 0x20;
+pub(in crate::bus) const PRXDUPD_5MHZ_ALLOWED: u8 = 0x20;
 /// PRXDUPD bit: flash drawing.
 pub(super) const PRXDUPD_FLASH_DRAW: u8 = 0x08;
 /// PRXDUPD bit: the GDC runs at 5 MHz.
@@ -182,6 +194,49 @@ pub(super) const SYNC_TIMING_5MHZ: SyncTiming = SyncTiming {
 };
 
 impl<T: TraceSink> Pc9801Bus<T> {
+    /// Writes the boot values of PRXCRT (0000:054Ch) and PRXDUPD (0000:054Dh) for the machine
+    /// model, the CRT type, the 16-color graphics extension and DIP SW 1-8 and 2-8 (undoc98
+    /// `memsys.txt`).
+    pub(in crate::bus) fn graphics_initialize_work_area(&mut self) {
+        let model = self.machine_model;
+        let mut prxcrt = 0;
+        if self.system_ppi.state.crtt {
+            prxcrt |= PRXCRT_HIGH_RESOLUTION_CRT;
+        }
+        if model.has_188_user_defined_characters() {
+            prxcrt |= PRXCRT_188_USER_DEFINED_CHARACTERS;
+        }
+        if self.graphics_extension_enabled {
+            prxcrt |= PRXCRT_16_COLOR_VRAM | PRXCRT_DIP_SWITCH_1_8;
+        }
+        if model.has_grcg() {
+            prxcrt |= PRXCRT_GRCG;
+        }
+
+        let mut prxdupd = 0;
+        if model.has_egc() {
+            prxdupd |= PRXDUPD_EGC;
+        }
+        let always_flashless = match model {
+            MachineModel::PC9801F | MachineModel::PC9801VM => false,
+            MachineModel::PC9801VX
+            | MachineModel::PC9801RS
+            | MachineModel::PC9801RA
+            | MachineModel::PC9821AS
+            | MachineModel::PC9821AP => true,
+        };
+        if always_flashless {
+            prxdupd |= PRXDUPD_ALWAYS_FLASHLESS;
+        }
+        let dip_switch_2_8_on = self.system_ppi.state.dip_switch_2 & 0x80 == 0;
+        if dip_switch_2_8_on && model.has_5mhz_graphics_gdc_switch() {
+            prxdupd |= PRXDUPD_5MHZ_ALLOWED;
+        }
+
+        self.memory.state.ram[PRXCRT_ADDRESS] = prxcrt;
+        self.memory.state.ram[PRXDUPD_ADDRESS] = prxdupd;
+    }
+
     /// INT 18h AH=40h: shows the graphics screen.
     pub(super) fn int18h_graphics_display_start(&mut self) {
         self.bios_gdc_command(BiosGdc::Graphics, GDC_DISPLAY_ON, &[]);

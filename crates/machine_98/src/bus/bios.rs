@@ -21,6 +21,7 @@ mod timer;
 
 use common::{Cpu, CpuAccess, SegmentRegister, inspect::capture_x86_snapshot, warn};
 use device::upd765a_fdc::{UPD765_PLATFORM_STANDARD, Upd765aFdc};
+pub(super) use graphics::{PRXDUPD_5MHZ_ALLOWED, PRXDUPD_ADDRESS};
 pub(super) use port_writes::PORT_WRITE_CAPACITY;
 
 use super::{
@@ -29,7 +30,6 @@ use super::{
 };
 use crate::{TraceSink, memory::Pc9801Memory};
 
-const PIT_CLOCK_8MHZ_LINEAGE: u32 = 1_996_800;
 const PAGE_PRESENT: u32 = 0x01;
 const PAGE_ACCESSED: u32 = 0x20;
 const PAGE_DIRTY: u32 = 0x40;

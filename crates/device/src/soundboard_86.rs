@@ -1,6 +1,5 @@
 //! PC-9801-86 sound board: YM2608 (OPNA) stereo FM + SSG + ADPCM + PCM86 DAC.
 
-use common::MachineModel;
 use resampler::{Attenuation, Latency, ResamplerFir, ResamplerFirState};
 use ymfm_oxide::{Ym2608, Ym2608State, YmfmOutput3};
 
@@ -548,10 +547,10 @@ struct Pcm86 {
 
 impl Pcm86 {
     /// Creates the FIFO in its reset state.
-    fn new(sample_rate: u32, cpu_clock_hz: u32, machine_model: MachineModel) -> Self {
+    fn new(sample_rate: u32, cpu_clock_hz: u32, pit_clock_hz: u32) -> Self {
         let resampler = new_resampler(DAC_SAMPLE_RATES[0], sample_rate);
         let output_size = resampler.buffer_size_output();
-        let clock_multiple = u64::from((cpu_clock_hz / machine_model.pit_clock_hz()).max(1));
+        let clock_multiple = u64::from((cpu_clock_hz / pit_clock_hz).max(1));
         Self {
             state: Pcm86State {
                 irq_wait_cycles: DATA_WRITE_IRQ_WAIT_PIT_CLOCKS * clock_multiple,
@@ -1390,13 +1389,14 @@ impl Soundboard86 {
     ///
     /// `rhythm_rom` is the optional 8 KB `ym2608.rom` ADPCM-A rhythm data.
     /// When `None`, the embedded evolved rhythm ROM is used.
-    /// `adpcm_ram` enables the 256 KiB ADPCM-B sample RAM upgrade.
+    /// `adpcm_ram` enables the 256 KiB ADPCM-B sample RAM upgrade. `pit_clock_hz` is the PIT clock
+    /// of the machine and sets the PCM86 interrupt timing.
     pub fn new(
         cpu_clock_hz: u32,
         sample_rate: u32,
         rhythm_rom: Option<&[u8]>,
         adpcm_ram: bool,
-        machine_model: MachineModel,
+        pit_clock_hz: u32,
     ) -> Self {
         let rom_data = rhythm_rom.unwrap_or(EVOLVED_RHYTHM_ROM.as_slice());
         let mut core = OpnFm::<Ym2608>::new(cpu_clock_hz, sample_rate, YM2608_CLOCK_HZ);
@@ -1413,7 +1413,7 @@ impl Soundboard86 {
             core,
             cpu_clock_hz,
             chip_action_cycle: 0,
-            pcm86: Pcm86::new(sample_rate, cpu_clock_hz, machine_model),
+            pcm86: Pcm86::new(sample_rate, cpu_clock_hz, pit_clock_hz),
             sample_rate,
             fm_timer_just_fired: false,
             action_buffer: Vec::new(),
@@ -1727,7 +1727,7 @@ mod tests {
     use super::*;
 
     fn make_pcm86() -> Pcm86 {
-        let mut pcm = Pcm86::new(48000, 8_000_000, MachineModel::PC9801RA);
+        let mut pcm = Pcm86::new(48000, 8_000_000, 1_996_800);
         pcm.state.mute = 0x00;
         pcm
     }
@@ -2345,7 +2345,7 @@ mod tests {
 
     #[test]
     fn pcm86_timer_expired_uses_reschedule_when_condition_not_met() {
-        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, MachineModel::PC9801RA);
+        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, 1_996_800);
         sb.pcm86.state.data_written = true;
         sb.pcm86.state.irq_threshold_bytes = 128;
         sb.pcm86.state.frame_mask = 3;
@@ -2373,7 +2373,7 @@ mod tests {
 
     #[test]
     fn drain_actions_only_schedules_when_needs_reschedule() {
-        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, MachineModel::PC9801RA);
+        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, 1_996_800);
         sb.pcm86.state.data_written = true;
         sb.pcm86.state.fifo_control = 0x80; // playback active
         sb.pcm86.needs_reschedule = false;
@@ -2533,7 +2533,7 @@ mod tests {
 
     #[test]
     fn pcm86_timer_expired_reschedules_when_data_written_false() {
-        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, MachineModel::PC9801RA);
+        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, 1_996_800);
         sb.pcm86.state.data_written = false;
         sb.pcm86.state.fifo_control = 0x80; // playing
 
@@ -2551,7 +2551,7 @@ mod tests {
 
     #[test]
     fn pcm86_timer_expired_does_not_reschedule_when_not_playing() {
-        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, MachineModel::PC9801RA);
+        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, 1_996_800);
         sb.pcm86.state.data_written = false;
         sb.pcm86.state.fifo_control = 0x00; // NOT playing
 
@@ -2717,7 +2717,7 @@ mod tests {
 
     #[test]
     fn fm_timer_piggyback_asserts_pcm86_irq() {
-        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, MachineModel::PC9801RA);
+        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, 1_996_800);
         sb.pcm86.state.fifo_control = 0xA0; // playing + IRQ enabled
         sb.pcm86.state.irq_threshold_bytes = 128;
         sb.pcm86.state.irq_wait_cycles = 0;
@@ -2742,7 +2742,7 @@ mod tests {
 
     #[test]
     fn fm_timer_piggyback_skipped_when_pcm86_timer_pending() {
-        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, MachineModel::PC9801RA);
+        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, 1_996_800);
         sb.pcm86.state.fifo_control = 0xA0;
         sb.pcm86.state.irq_threshold_bytes = 128;
         sb.pcm86.state.irq_wait_cycles = 0;

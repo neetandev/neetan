@@ -36,7 +36,7 @@ impl LimitReason {
     pub fn fixed_clock(self, model: MachineSelection) -> Option<Megahertz> {
         match self {
             Self::Phrase(_) => None,
-            Self::FixedClock => model.cpu_clock_hz(CpuMode::High).map(Megahertz),
+            Self::FixedClock => model.nominal_cpu_clock_hz(CpuMode::High).map(Megahertz),
         }
     }
 }

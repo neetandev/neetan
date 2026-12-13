@@ -1,4 +1,10 @@
-use super::{DrawResult, Gdc, VramOp};
+use super::{
+    DrawResult, Gdc, VramOp,
+    draw_timing::{
+        BYTE_TRANSFER_START_CLOCKS, FIGURE_START_CLOCKS, WORD_TRANSFER_START_CLOCKS,
+        character_cycles,
+    },
+};
 
 fn rotate_left(v: u16) -> u16 {
     v.rotate_left(1)
@@ -118,7 +124,10 @@ impl Gdc {
             1 => self.draw_line(),
             4 => self.draw_arc(),
             8 => self.draw_rectangle(),
-            _ => DrawResult { dot_count: 0 },
+            _ => DrawResult {
+                cycle_count: 0,
+                start_clocks: FIGURE_START_CLOCKS,
+            },
         }
     }
 
@@ -128,7 +137,10 @@ impl Gdc {
         if self.figure_type & 0x0F == 2 {
             self.draw_character()
         } else {
-            DrawResult { dot_count: 0 }
+            DrawResult {
+                cycle_count: 0,
+                start_clocks: FIGURE_START_CLOCKS,
+            }
         }
     }
 
@@ -145,7 +157,8 @@ impl Gdc {
         }
 
         DrawResult {
-            dot_count: (dc + 1) as u32,
+            cycle_count: (dc + 1) as u32,
+            start_clocks: FIGURE_START_CLOCKS,
         }
     }
 
@@ -175,7 +188,8 @@ impl Gdc {
         }
 
         DrawResult {
-            dot_count: (dc + 1) as u32,
+            cycle_count: (dc + 1) as u32,
+            start_clocks: FIGURE_START_CLOCKS,
         }
     }
 
@@ -193,7 +207,6 @@ impl Gdc {
         };
         let mut err = -(self.drawing_d as i32);
         let mut d = self.drawing_d as i32 + 1;
-        let mut dot_count = 0u32;
 
         for i in 0..=dc {
             let pattern = self.get_pattern(i % 0xF);
@@ -201,7 +214,6 @@ impl Gdc {
             if i >= dm {
                 let op = self.make_vram_op(pattern);
                 self.draw_buffer.push(op);
-                dot_count += 1;
             }
 
             let dir = if err < 0 {
@@ -226,7 +238,10 @@ impl Gdc {
             self.next_pixel(dir);
         }
 
-        DrawResult { dot_count }
+        DrawResult {
+            cycle_count: u32::from(dc) + 1,
+            start_clocks: FIGURE_START_CLOCKS,
+        }
     }
 
     /// Rectangle outline drawing (figure_type=8).
@@ -234,7 +249,7 @@ impl Gdc {
         let d_width = self.drawing_d;
         let d2_height = self.drawing_d2;
         let mut dir = self.drawing_dir;
-        let mut dot_count = 0u32;
+        let mut cycle_count = 0u32;
 
         for side in 0..=3u16 {
             let dist = if side & 1 != 0 { d2_height } else { d_width };
@@ -243,7 +258,7 @@ impl Gdc {
                 let pattern = self.get_pattern(j & 0xF);
                 let op = self.make_vram_op(pattern);
                 self.draw_buffer.push(op);
-                dot_count += 1;
+                cycle_count += 1;
 
                 if side > 0 && j == 0 {
                     dir = (dir + 2) & 7;
@@ -252,7 +267,10 @@ impl Gdc {
             }
         }
 
-        DrawResult { dot_count }
+        DrawResult {
+            cycle_count,
+            start_clocks: FIGURE_START_CLOCKS,
+        }
     }
 
     /// Graphics character drawing using RA[8..15] font data.
@@ -261,7 +279,6 @@ impl Gdc {
         let d_width = self.drawing_d;
         let gchr = self.zoom_gchr as u16;
         let mut dir = self.drawing_dir;
-        let mut dot_count = 0u32;
 
         let figure_type = self.figure_type;
         let scan_type = if figure_type & 0x10 != 0 { 1 } else { 0 };
@@ -289,9 +306,6 @@ impl Gdc {
                     for zd in 0..=gchr {
                         let op = self.make_vram_op(pat);
                         self.draw_buffer.push(op);
-                        if pat != 0 {
-                            dot_count += 1;
-                        }
 
                         if j != d_width - 1 || zd != gchr {
                             self.next_pixel(dir);
@@ -309,7 +323,10 @@ impl Gdc {
             }
         }
 
-        DrawResult { dot_count }
+        DrawResult {
+            cycle_count: character_cycles(d_width, gchr),
+            start_clocks: FIGURE_START_CLOCKS,
+        }
     }
 
     /// WDAT bulk write: writes (DC+1) words to VRAM.
@@ -344,7 +361,29 @@ impl Gdc {
         }
 
         DrawResult {
-            dot_count: (dc + 1) as u32,
+            cycle_count: (dc + 1) as u32,
+            start_clocks: if transfer_type == 0 {
+                WORD_TRANSFER_START_CLOCKS
+            } else {
+                BYTE_TRANSFER_START_CLOCKS
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_transfer_and_a_byte_transfer_take_their_start_latency() {
+        let mut gdc = Gdc::new_slave(9_830_400);
+        let word = gdc.execute_wdat(0xFFFF, 0, 0);
+        assert_eq!(word.cycle_count, 1);
+        assert_eq!(word.start_clocks, WORD_TRANSFER_START_CLOCKS);
+        for transfer_type in [2, 3] {
+            let byte = gdc.execute_wdat(0xFFFF, transfer_type, 0);
+            assert_eq!(byte.start_clocks, BYTE_TRANSFER_START_CLOCKS);
         }
     }
 }

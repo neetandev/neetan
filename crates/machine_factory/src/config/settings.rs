@@ -431,8 +431,8 @@ impl Setting {
                 (!values.is_empty()).then_some(FactData::Choices(values))
             }
             ChoiceFact::CpuClock => {
-                let low = model.cpu_clock_hz(CpuMode::Low)?;
-                let high = model.cpu_clock_hz(CpuMode::High)?;
+                let low = model.nominal_cpu_clock_hz(CpuMode::Low)?;
+                let high = model.nominal_cpu_clock_hz(CpuMode::High)?;
                 (low != high).then_some(FactData::CpuClock {
                     low: Megahertz(low),
                     high: Megahertz(high),

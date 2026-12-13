@@ -340,6 +340,15 @@ fn create_machine_vm() -> Pc9801Vm {
     machine
 }
 
+fn create_machine_vm_8mhz() -> Pc9801Vm {
+    let mut machine = Pc9801Vm::new(
+        machine_98::pc9801vm_cpu(),
+        machine_98::Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::Low, 48000),
+    );
+    machine.bus.load_font_rom(BUILTIN_FONT_ROM);
+    machine
+}
+
 fn create_machine_vx() -> Pc9801Vx {
     let mut machine = Pc9801Vx::new(
         machine_98::pc9801vx_cpu(),
@@ -485,6 +494,18 @@ fn run_f(machine: &mut Pc9801F, code: &[u8], budget: u64) -> u64 {
 
 fn boot_and_run_vm(main_code: &[u8], callback: &[u8], budget: u64) -> (Pc9801Vm, u64) {
     let mut machine = create_machine_vm();
+    boot_to_halt!(machine);
+    write_vm_test_code(&mut machine.bus, TEST_CODE, main_code);
+    if !callback.is_empty() {
+        write_bytes(&mut machine.bus, TEST_CALLBACK, callback);
+    }
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    let cycles = machine.run_for(budget);
+    (machine, cycles)
+}
+
+fn boot_and_run_vm_8mhz(main_code: &[u8], callback: &[u8], budget: u64) -> (Pc9801Vm, u64) {
+    let mut machine = create_machine_vm_8mhz();
     boot_to_halt!(machine);
     write_vm_test_code(&mut machine.bus, TEST_CODE, main_code);
     if !callback.is_empty() {

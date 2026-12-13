@@ -87,7 +87,7 @@ fn post_bios_state_vm() {
     check!(f, state.pit.channels[2].value, 0x0000, "PIT ch2 value");
 
     // === Clocks ===
-    check!(f, state.clocks.cpu_clock_hz, 10_000_000, "CPU clock");
+    check!(f, state.clocks.cpu_clock_hz, 9_830_400, "CPU clock");
     check!(f, state.clocks.pit_clock_hz, 2_457_600, "PIT clock");
 
     // === GDC Master (text) ===
@@ -208,7 +208,7 @@ fn post_bios_state_vm() {
         DISPLAY_MODE_GRAPHICS,
         "Slave GDC display mode"
     );
-    check_true!(
+    check_false!(
         f,
         state.gdc_slave.draw_on_retrace,
         "Slave GDC draw on retrace"
@@ -256,9 +256,6 @@ fn post_bios_state_vm() {
     check!(f, state.hole_15m_control, 0, "15M hole control");
     check!(f, state.protected_memory_max, 0, "Protected memory max");
     check_false!(f, state.b_bank_ems, "B-bank EMS disabled");
-    check!(f, state.tram_wait, 1, "TRAM wait");
-    check!(f, state.vram_wait, 6, "VRAM wait");
-    check!(f, state.grcg_wait, 8, "GRCG wait");
 
     // === Keyboard ===
     check!(f, state.keyboard.mode, 0x5E, "KB mode");
@@ -411,7 +408,7 @@ fn post_bios_state_vm() {
     check!(f, state.memory.ram[0x0493], 0xFF, "BDA F2HD_MODE");
     check!(f, state.memory.ram[0x053B], 0x0F, "BDA CRT_RASTER");
     check!(f, state.memory.ram[0x053C], 0x84, "BDA CRT_STS_FLAG");
-    check!(f, state.memory.ram[0x054C], 0x4E, "BDA PRXCRT");
+    check!(f, state.memory.ram[0x054C], 0x4F, "BDA PRXCRT");
     check!(f, state.memory.ram[0x054D], 0x00, "BDA PRXDUPD");
     check!(f, state.memory.ram[0x055C], 0x03, "BDA DISK_EQUIP");
     check!(f, state.memory.ram[0x0584], 0x90, "BDA BOOT_DEVICE");
@@ -564,7 +561,7 @@ fn post_bios_state_f() {
     check!(f, state.pit.channels[2].value, 0x0000, "PIT ch2 value");
 
     // === Clocks ===
-    check!(f, state.clocks.cpu_clock_hz, 8_000_000, "CPU clock");
+    check!(f, state.clocks.cpu_clock_hz, 7_987_200, "CPU clock");
     check!(f, state.clocks.pit_clock_hz, 1_996_800, "PIT clock");
 
     // === GDC Master (text) ===
@@ -632,7 +629,7 @@ fn post_bios_state_f() {
     check!(f, state.fdc_640k.drive_equipped, 3, "FDC 640K equipped");
 
     // === System PPI ===
-    check!(f, state.system_ppi.port_b, 0xA0, "System PPI port B");
+    check!(f, state.system_ppi.port_b, 0xA8, "System PPI port B");
     check!(f, state.system_ppi.port_c, 0x18, "System PPI port C");
 
     // === CGROM ===
@@ -678,6 +675,15 @@ fn post_bios_state_f() {
     // === Memory: BDA fields ===
     check!(f, state.memory.ram[0x0493], 0x00, "BDA F2HD_MODE");
     check!(f, state.memory.ram[0x053C], 0x84, "BDA CRT_STS_FLAG");
+    // The F has a high resolution CRT, 63 user-defined characters and neither the 16-color
+    // graphics VRAM, the GRCG nor DIP SW 1-8 (undoc98 `memsys.txt` 0000:054Ch, 0000:054Dh).
+    check!(f, state.memory.ram[0x054C], 0x40, "BDA PRXCRT");
+    check!(f, state.memory.ram[0x054D], 0x00, "BDA PRXDUPD");
+    check_true!(
+        f,
+        state.gdc_slave.draw_on_retrace,
+        "Slave GDC draw on retrace without DIP SW 1-8"
+    );
     check!(f, state.memory.ram[0x055C], 0x00, "BDA DISK_EQUIP");
     check!(f, state.memory.ram[0x0584], 0x90, "BDA BOOT_DEVICE");
     check!(
@@ -736,7 +742,7 @@ fn post_bios_state_vx() {
     check!(f, state.pit.channels[2].value, 0x0000, "PIT ch2 value");
 
     // === Clocks ===
-    check!(f, state.clocks.cpu_clock_hz, 10_000_000, "CPU clock");
+    check!(f, state.clocks.cpu_clock_hz, 9_830_400, "CPU clock");
     check!(f, state.clocks.pit_clock_hz, 2_457_600, "PIT clock");
 
     // === GDC Master ===
@@ -807,7 +813,7 @@ fn post_bios_state_vx() {
         2,
         "Slave GDC lines per row"
     );
-    check_true!(
+    check_false!(
         f,
         state.gdc_slave.draw_on_retrace,
         "Slave GDC draw on retrace"
@@ -833,9 +839,7 @@ fn post_bios_state_vx() {
     check!(f, state.vram_ems_bank, 0, "VRAM EMS bank");
     check!(f, state.ram_window, 8, "RAM window");
     check_false!(f, state.b_bank_ems, "B-bank EMS disabled");
-    check!(f, state.tram_wait, 1, "TRAM wait");
-    check!(f, state.vram_wait, 6, "VRAM wait");
-    check!(f, state.grcg_wait, 8, "GRCG wait");
+    check!(f, state.gdc_master.status, 0x04, "Master GDC status");
 
     // === Keyboard ===
     check!(f, state.keyboard.mode, 0x5E, "KB mode");
@@ -920,7 +924,7 @@ fn post_bios_state_vx() {
     // === Memory: BDA fields ===
     check!(f, state.memory.ram[0x0401], 0x20, "BDA EXPMMSZ");
     check!(f, state.memory.ram[0x0493], 0xFF, "BDA F2HD_MODE");
-    check!(f, state.memory.ram[0x054C], 0x4E, "BDA PRXCRT");
+    check!(f, state.memory.ram[0x054C], 0x4F, "BDA PRXCRT");
     check!(f, state.memory.ram[0x054D], 0x50, "BDA PRXDUPD");
     check!(f, state.memory.ram[0x055C], 0x03, "BDA DISK_EQUIP");
     check!(f, state.memory.ram[0x0584], 0x90, "BDA BOOT_DEVICE");
@@ -1096,7 +1100,7 @@ fn post_bios_state_ra() {
         2,
         "Slave GDC lines per row"
     );
-    check_true!(
+    check_false!(
         f,
         state.gdc_slave.draw_on_retrace,
         "Slave GDC draw on retrace"
@@ -1123,9 +1127,7 @@ fn post_bios_state_ra() {
     check!(f, state.ram_window, 8, "RAM window");
     check_true!(f, state.b_bank_ems, "RA has B-bank EMS");
     check!(f, state.protected_memory_max, 0xE0, "Protected memory max");
-    check!(f, state.tram_wait, 1, "TRAM wait");
-    check!(f, state.vram_wait, 6, "VRAM wait");
-    check!(f, state.grcg_wait, 8, "GRCG wait");
+    check!(f, state.gdc_master.status, 0x04, "Master GDC status");
 
     // === Keyboard ===
     check!(f, state.keyboard.mode, 0x5E, "KB mode");
@@ -1192,7 +1194,7 @@ fn post_bios_state_ra() {
     check!(f, state.memory.ram[0x0400], 0x00, "BDA byte 0x0400");
     check!(f, state.memory.ram[0x0401], 0x60, "BDA EXPMMSZ");
     check!(f, state.memory.ram[0x0493], 0xFF, "BDA F2HD_MODE");
-    check!(f, state.memory.ram[0x054C], 0x4E, "BDA PRXCRT");
+    check!(f, state.memory.ram[0x054C], 0x4F, "BDA PRXCRT");
     check!(f, state.memory.ram[0x054D], 0x50, "BDA PRXDUPD");
     check!(f, state.memory.ram[0x055C], 0x03, "BDA DISK_EQUIP");
     check!(f, state.memory.ram[0x0584], 0x90, "BDA BOOT_DEVICE");
@@ -1388,7 +1390,7 @@ fn post_bios_state_pc9821as_ide() {
         2,
         "Slave GDC lines per row"
     );
-    check_true!(
+    check_false!(
         f,
         state.gdc_slave.draw_on_retrace,
         "Slave GDC draw on retrace"
@@ -1415,9 +1417,7 @@ fn post_bios_state_pc9821as_ide() {
     check!(f, state.ram_window, 8, "RAM window");
     check_true!(f, state.b_bank_ems, "B-bank EMS");
     check!(f, state.protected_memory_max, 0xE0, "Protected memory max");
-    check!(f, state.tram_wait, 1, "TRAM wait");
-    check!(f, state.vram_wait, 6, "VRAM wait");
-    check!(f, state.grcg_wait, 8, "GRCG wait");
+    check!(f, state.gdc_master.status, 0x04, "Master GDC status");
 
     // === Keyboard ===
     check!(f, state.keyboard.mode, 0x5E, "KB mode");
@@ -1512,7 +1512,7 @@ fn post_bios_state_pc9821as_ide() {
     check!(f, state.memory.ram[0x0400], 0x00, "BDA byte 0x0400");
     check!(f, state.memory.ram[0x0401], 0x70, "BDA EXPMMSZ");
     check!(f, state.memory.ram[0x0493], 0xFF, "BDA F2HD_MODE");
-    check!(f, state.memory.ram[0x054C], 0x4E, "BDA PRXCRT");
+    check!(f, state.memory.ram[0x054C], 0x4F, "BDA PRXCRT");
     check!(f, state.memory.ram[0x054D], 0x50, "BDA PRXDUPD");
     check!(f, state.memory.ram[0x0584], 0x80, "BDA BOOT_DEVICE");
     check!(

@@ -21,13 +21,25 @@ fn setup_26k_bus(model: MachineModel) -> Pc9801Bus<NoTrace> {
     bus
 }
 
+/// Wait states of an I/O cycle of 450 ns, as measured on a PC-9801VM2, on a CPU whose data
+/// clock follows T1 by one bus clock. The 486DX2 of the PC-9821AP runs two CPU clocks in one
+/// bus clock.
 fn expected_wait(model: MachineModel) -> i64 {
-    let cbus = (u64::from(model.cpu_clock_hz(CpuMode::High)) * 6).div_ceil(10_000_000) as i64;
-    1 + cbus
+    let cpu_clocks_per_bus_clock = match model {
+        MachineModel::PC9821AP => 2,
+        MachineModel::PC9801F
+        | MachineModel::PC9801VM
+        | MachineModel::PC9801VX
+        | MachineModel::PC9801RS
+        | MachineModel::PC9801RA
+        | MachineModel::PC9821AS => 1,
+    };
+    (u64::from(model.cpu_clock_hz(CpuMode::High)) * 45).div_ceil(100_000_000) as i64
+        - cpu_clocks_per_bus_clock
 }
 
 #[test]
-fn soundboard_26k_cbus_wait_read_20mhz() {
+fn soundboard_26k_io_wait_read_20mhz() {
     let mut bus = setup_26k_bus(MachineModel::PC9801RA);
     let expected = expected_wait(MachineModel::PC9801RA);
 
@@ -39,7 +51,7 @@ fn soundboard_26k_cbus_wait_read_20mhz() {
 }
 
 #[test]
-fn soundboard_26k_cbus_wait_read_66mhz() {
+fn soundboard_26k_io_wait_read_66mhz() {
     let mut bus = setup_26k_bus(MachineModel::PC9821AP);
     let expected = expected_wait(MachineModel::PC9821AP);
 
@@ -51,7 +63,7 @@ fn soundboard_26k_cbus_wait_read_66mhz() {
 }
 
 #[test]
-fn soundboard_26k_cbus_wait_write_20mhz() {
+fn soundboard_26k_io_wait_write_20mhz() {
     let mut bus = setup_26k_bus(MachineModel::PC9801RA);
     let expected = expected_wait(MachineModel::PC9801RA);
 
@@ -63,7 +75,7 @@ fn soundboard_26k_cbus_wait_write_20mhz() {
 }
 
 #[test]
-fn soundboard_26k_cbus_wait_write_66mhz() {
+fn soundboard_26k_io_wait_write_66mhz() {
     let mut bus = setup_26k_bus(MachineModel::PC9821AP);
     let expected = expected_wait(MachineModel::PC9821AP);
 

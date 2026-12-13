@@ -4,8 +4,7 @@ use common::{Cpu, SegmentRegister};
 use device::i8253_pit::PIT_FLAG_I;
 
 use super::{
-    super::Pc9801Bus, InterruptMaskChange, PIT_CLOCK_8MHZ_LINEAGE, iret_stack_base,
-    request_interrupt_mask_change,
+    super::Pc9801Bus, InterruptMaskChange, iret_stack_base, request_interrupt_mask_change,
 };
 use crate::TraceSink;
 
@@ -124,7 +123,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.bios_interval_timer_active = true;
 
         // Program PIT channel 0 for 10ms interval timer.
-        let divider: u16 = if self.clocks.pit_clock_hz == PIT_CLOCK_8MHZ_LINEAGE {
+        let divider: u16 = if self.system_ppi.is_8mhz_lineage() {
             0x4E00
         } else {
             0x6000
@@ -154,7 +153,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// AH=03h: reloads the 10 ms interval timer and requests the IR0 unmask.
     fn int1ch_continue_interval_timer(&mut self) -> InterruptMaskChange {
         // The real BIOS calls this on every non-expired INT 08H tick.
-        let divider: u16 = if self.clocks.pit_clock_hz == PIT_CLOCK_8MHZ_LINEAGE {
+        let divider: u16 = if self.system_ppi.is_8mhz_lineage() {
             0x4E00
         } else {
             0x6000

@@ -368,6 +368,9 @@ pub mod trace_id {
             GA_VSYNC => "pc98.ga.vsync",
             GA_DISPLAY_START => "pc98.ga.display_start",
             FLOPPY_READY => "pc98.floppy.ready",
+            GDC_DRAWING_START => "pc98.gdc.drawing_start",
+            GDC_MASTER_DRAWING_COMPLETE => "pc98.gdc.master_drawing_complete",
+            GDC_VSYNC_INTERRUPT => "pc98.gdc.vsync_interrupt",
         ]);
         scheduled_catalog!(at, AT, [
             PIT_CHANNEL0 => "at.pit.channel0",
@@ -1241,6 +1244,13 @@ pub trait TraceSink {
         Self::ENABLED && TraceInterest::ALL.contains(key.class())
     }
 
+    /// Returns whether the sink collects any event of `class`. An emitter checks this before it
+    /// builds an event of a frequent class.
+    #[inline]
+    fn collects_class(&self, _class: TraceEventClass) -> bool {
+        Self::ENABLED
+    }
+
     /// Records an event with explicit origin and clock information.
     fn trace(&mut self, context: TraceContext, event: TraceEvent<'_>);
 
@@ -1276,6 +1286,11 @@ impl TraceSink for NoTrace {
 
     #[inline(always)]
     fn interested(&self, _key: TraceEventKey) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn collects_class(&self, _class: TraceEventClass) -> bool {
         false
     }
 }
@@ -1420,7 +1435,7 @@ mod tests {
             ("pc60", trace_id::scheduled::PC60, 11),
             ("pc88", trace_id::scheduled::PC88, 15),
             ("pc88va", trace_id::scheduled::PC88VA, 11),
-            ("pc98", trace_id::scheduled::PC98, 24),
+            ("pc98", trace_id::scheduled::PC98, 27),
             ("at", trace_id::scheduled::AT, 18),
             ("fm7", trace_id::scheduled::FM7, 18),
             ("msx", trace_id::scheduled::MSX, 5),

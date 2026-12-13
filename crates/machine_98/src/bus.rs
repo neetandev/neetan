@@ -4,6 +4,7 @@
 //! the appropriate peripheral (PIC, PIT, etc.).
 
 mod bios;
+mod bus_timing;
 mod dos_adapter;
 mod fdc;
 mod fdd_hle;
@@ -15,6 +16,8 @@ mod io_write;
 
 use std::path::PathBuf;
 
+use bios::{PRXDUPD_5MHZ_ALLOWED, PRXDUPD_ADDRESS};
+use bus_timing::{BUS_READ, BUS_WRITE, DISPLAY_CG_WINDOW, DISPLAY_TEXT_RAM, DISPLAY_VRAM};
 use common::{
     BootDevice, CpuType, HleDosVersion, LineDoubling, MachineModel, SharedHostDateTimeSource,
     TraceAccessKind, TraceAccessWidth, TraceAddressSpace, TraceCall, TraceCallInterface,
@@ -64,7 +67,7 @@ use stack_vec::StackVec;
 use crate::{
     NoTrace, TraceSink,
     config::ClockConfig,
-    memory::Pc9801Memory,
+    memory::{EXTENDED_RAM_START, MemoryPageSet, Pc9801Memory, add_memory_pages},
     scheduler::{Event98, Pc98Scheduler},
 };
 
@@ -111,40 +114,21 @@ macro_rules! trace_access {
         $width:ident,
         $value:expr
     ) => {
-        if <$sink as TraceSink>::ENABLED {
-            ($bus).tracer.trace(
-                TraceContext::main_cpu(
-                    ($bus).current_cycle,
-                    Some(u64::from(($bus).clocks.cpu_clock_hz)),
-                ),
-                TraceEvent::access(
-                    TraceAddressSpace::$space,
-                    $kind,
-                    u64::from($address),
-                    TraceAccessWidth::$width,
-                    Some(u64::from($value)),
-                    true,
-                ),
+        if <$sink as TraceSink>::ENABLED
+            && ($bus)
+                .tracer
+                .collects_class(common::TraceEventClass::Access)
+        {
+            ($bus).trace_main_cpu_access(
+                TraceAddressSpace::$space,
+                $kind,
+                u64::from($address),
+                TraceAccessWidth::$width,
+                u64::from($value),
             );
         }
     };
 }
-
-/// Text RAM (0xA0000-0xA3FFF) access wait penalty in CPU cycles.
-const TRAM_WAIT_CYCLES: i64 = 1;
-
-/// Graphics VRAM (0xA8000-0xBFFFF) access wait penalty in CPU cycles (display period).
-/// During VSYNC blanking, this drops to 1 cycle.
-const VRAM_WAIT_CYCLES: i64 = 6;
-
-/// GRCG VRAM access wait penalty in CPU cycles (display period).
-/// During VSYNC blanking, this drops to 1 cycle.
-/// Used for TCR reads, TDW writes, and RMW writes. RMW reads use VRAM_WAIT_CYCLES instead.
-const GRCG_WAIT_CYCLES: i64 = 8;
-
-/// I/O bus access wait penalty in CPU cycles.
-/// Each byte-sized I/O read or write incurs this penalty.
-const IO_WAIT_CYCLES: i64 = 1;
 
 const DIGITAL_GRAPHICS_PALETTE_BASE: usize = 8;
 
@@ -314,6 +298,41 @@ const MPU_IRQ_LINE: u8 = 3;
 const KEYBOARD_ROM_OFFSET_F: usize = 0x0A58;
 const KEYBOARD_ROM_OFFSET_VM: usize = 0x0B28;
 
+/// First address of the 640 KB FDD HLE ROM.
+const FDD640K_ROM_START: u32 = 0xD6000;
+/// Last address of the 640 KB FDD HLE ROM.
+const FDD640K_ROM_END: u32 = 0xD6FFF;
+/// First address of the SASI HLE ROM.
+const SASI_ROM_START: u32 = 0xD7000;
+/// Last address of the SASI HLE ROM.
+const SASI_ROM_END: u32 = 0xD7FFF;
+/// First address of the IDE HLE ROM.
+const IDE_ROM_START: u32 = 0xD8000;
+/// Last address of the IDE HLE ROM.
+const IDE_ROM_END: u32 = 0xD9FFF;
+
+/// First byte of the device windows above the first megabyte: the flat aperture of the
+/// GA-1280A and the upper VRAM window of the PEGC.
+const UPPER_DEVICE_WINDOWS_START: u32 = 0xF0_0000;
+
+/// First byte of the main memory area 80000h-9FFFFh that the RAM window remaps.
+const RAM_WINDOW_AREA_START: u32 = 0x8_0000;
+
+/// Last byte of the main memory area that the RAM window remaps.
+const RAM_WINDOW_AREA_END: u32 = 0x9_FFFF;
+
+/// RAM window register value that maps 80000h-9FFFFh to the main memory at the same address.
+const RAM_WINDOW_IDENTITY: u8 = 0x08;
+
+/// Start of the CG window at A4000h.
+const CG_WINDOW_START: u32 = 0xA4000;
+/// End of the CG window, inclusive.
+const CG_WINDOW_END: u32 = 0xA4FFF;
+
+/// End of the text board area A4000h-A7FFFh, inclusive. Every access in it takes the CG window
+/// timing.
+const CG_TIMING_END: u32 = 0xA7FFF;
+
 /// Graphics VRAM bytes per page for the B/R/G planes.
 const GRAPHICS_PAGE_SIZE_BYTES: usize = 0x18000;
 
@@ -380,6 +399,24 @@ pub(crate) struct Pc9801BusState {
     b_bank_ems: bool,
     graphics_extension_enabled: bool,
     pending_wait_cycles: i64,
+    memory_cycle_wait_cycles: i64,
+    display_cycle_wait_cycles: i64,
+    io_cycle_wait_cycles: i64,
+    bus_cycle_defers_refresh: bool,
+    bus_cycle_waits_for_refresh: bool,
+    bus_cycle_io_recovery_clocks: u64,
+    bus_cycle_waits_for_display_floor: bool,
+    bus_cycle_display_start_clocks: u64,
+    bus_cycle_display_floor_clocks: u64,
+    earlier_cycles_clocks: u64,
+    earlier_cycles_defer_refresh: bool,
+    earlier_cycles_wait_for_refresh: bool,
+    earlier_cycles_wait_for_display_floor: bool,
+    earlier_cycles_display_floor_end_clocks: u64,
+    dram_refresh_request_cycle: u64,
+    dram_refresh_busy_until: u64,
+    io_recovery_until: u64,
+    display_floor_until: u64,
     rtc_control_22: u8,
     key_sense_0ec: u8,
     external_interrupt_43a: u8,
@@ -392,9 +429,6 @@ pub(crate) struct Pc9801BusState {
     simm_data: [u8; 32],
     memory_bank_063c: u8,
     cache_control_063f: u8,
-    tram_wait: i64,
-    vram_wait: i64,
-    grcg_wait: i64,
     fdd_seek_cylinder: [u8; 4],
     fdd_read_id_index: [usize; 4],
     hle_cr0: u32,
@@ -501,6 +535,10 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
     vram_ems_bank: u8,
     /// RAM window register (write-only via port 0x0461).
     ram_window: u8,
+    /// First byte above the main memory that the CPU accesses reach on the inlined path:
+    /// A0000h while 80000h-9FFFFh maps the main memory at the same address, and 80000h while
+    /// the RAM window or a device window remaps a part of it.
+    inlined_main_memory_end: u32,
     /// 15M hole control register (port 0x043B). Controls F00000-FFFFFF accessibility.
     hole_15m_control: u8,
     /// Protected memory registration register (port 0x0567).
@@ -513,6 +551,51 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
     /// Whether the 16-color graphics extension (E-plane VRAM) is installed.
     graphics_extension_enabled: bool,
     pending_wait_cycles: i64,
+    /// Bus timing of the machine model and CPU mode resolved to CPU clocks.
+    timing_table: bus_timing::BusTimingTable,
+    /// Wait states of the memory bus cycle in progress outside display memory. The byte
+    /// accesses of a word cycle set it to the same value, so the cycle counts its wait states
+    /// once.
+    memory_cycle_wait_cycles: i64,
+    /// Wait states of the display memory bus cycle in progress with access durations. The byte
+    /// accesses of a word cycle set it to the same value, so the cycle counts its wait states
+    /// once.
+    display_cycle_wait_cycles: i64,
+    /// I/O wait states of the bus cycle in progress when a word I/O access is one cycle.
+    io_cycle_wait_cycles: i64,
+    /// The bus cycle in progress defers a refresh request during the cycle until its end.
+    bus_cycle_defers_refresh: bool,
+    /// The bus cycle in progress waits for a refresh in progress.
+    bus_cycle_waits_for_refresh: bool,
+    /// Clocks of the I/O recovery after the bus cycle in progress, zero without a recovery.
+    bus_cycle_io_recovery_clocks: u64,
+    /// The bus cycle in progress is a display memory cycle that waits for the display memory
+    /// floor.
+    bus_cycle_waits_for_display_floor: bool,
+    /// Clocks from the start of the instruction in progress to the start of the display memory
+    /// cycle in progress.
+    bus_cycle_display_start_clocks: u64,
+    /// Clocks of the display memory floor after the start of the bus cycle in progress.
+    bus_cycle_display_floor_clocks: u64,
+    /// Clocks of the earlier bus cycles of the instruction in progress with their wait states.
+    earlier_cycles_clocks: u64,
+    /// An earlier bus cycle of the instruction in progress defers a refresh request.
+    earlier_cycles_defer_refresh: bool,
+    /// An earlier bus cycle of the instruction in progress waits for a refresh in progress.
+    earlier_cycles_wait_for_refresh: bool,
+    /// An earlier bus cycle of the instruction in progress waits for the display memory floor.
+    earlier_cycles_wait_for_display_floor: bool,
+    /// Clocks from the start of the instruction in progress to the end of the display memory
+    /// floor of its earlier bus cycles.
+    earlier_cycles_display_floor_end_clocks: u64,
+    /// Cycle of the next DRAM refresh request that the bus has not evaluated yet.
+    dram_refresh_request_cycle: u64,
+    /// First cycle after the last DRAM refresh that the bus has started.
+    dram_refresh_busy_until: u64,
+    /// First cycle after the last I/O recovery.
+    io_recovery_until: u64,
+    /// First cycle after the last display memory floor.
+    display_floor_until: u64,
     /// Undocumented RTC control/mode latch (port 0x0022).
     rtc_control_22: u8,
     /// Key-down sense latch (port 0x00EC).
@@ -543,14 +626,6 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
     /// CPU/cache control register (port 0x063F).
     /// Ref: undoc98 `io_mem.txt` (port 0x063F)
     cache_control_063f: u8,
-    /// Current text RAM access wait penalty in CPU cycles.
-    /// Switched between display-period and VSYNC-blanking values by the
-    /// GdcVsync / GdcDisplayStart event handlers.
-    tram_wait: i64,
-    /// Current graphics VRAM access wait penalty in CPU cycles.
-    vram_wait: i64,
-    /// Current GRCG VRAM access wait penalty in CPU cycles.
-    grcg_wait: i64,
     /// Trace sink that receives the trace events of the bus and its devices.
     tracer: T,
     /// HLE BIOS: per-drive seek cylinder position.
@@ -584,6 +659,27 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
 }
 
 impl<T: TraceSink> Pc9801Bus<T> {
+    /// Records a memory or I/O access of the main CPU. The access paths call it only while the
+    /// sink collects access events.
+    #[cold]
+    #[inline(never)]
+    fn trace_main_cpu_access(
+        &mut self,
+        space: TraceAddressSpace,
+        kind: TraceAccessKind,
+        address: u64,
+        width: TraceAccessWidth,
+        value: u64,
+    ) {
+        self.tracer.trace(
+            TraceContext::main_cpu(
+                self.current_cycle,
+                Some(u64::from(self.clocks.cpu_clock_hz)),
+            ),
+            TraceEvent::access(space, kind, address, width, Some(value), true),
+        );
+    }
+
     /// Sets the boot device for the HLE bootstrap.
     pub fn set_boot_device(&mut self, device: BootDevice) {
         self.boot_device = device;
@@ -703,6 +799,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         if install_fdd640k_hle {
             self.fdd640k_hle.install_rom();
+            self.update_device_pages();
         }
         if let Some(dos) = self.dos.as_mut() {
             dos.invalidate_drive_caches(pc98_drives::FLOPPY_2HD_CLASS | drive as u8);
@@ -778,6 +875,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
             }
         }
+        self.update_device_pages();
         if let Some(dos) = self.dos.as_mut() {
             dos.invalidate_drive_caches(pc98_drives::HARD_DISK_CLASS | drive as u8);
         }
@@ -824,6 +922,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     pub fn insert_cdrom(&mut self, image: CdImage) {
         if self.machine_model.has_ide() {
             self.ide.insert_cdrom(image);
+            self.update_device_pages();
         }
     }
 
@@ -917,7 +1016,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Sets DIP switch 2-8 to ON: the BIOS may run the graphics GDC at 5 MHz in 640x400.
     ///
-    /// The GDC keeps the 2.5 MHz boot clock (undoc98 `memsys.txt` 0000:054Dh bits 2 and 5).
+    /// The GDC keeps the 2.5 MHz boot clock (undoc98 `memsys.txt` 0000:054Dh bits 2 and 5). A
+    /// model without the 5 MHz switch keeps its 2.5 MHz setup.
     pub fn set_gdc_clock_5mhz(&mut self) {
         self.system_ppi.state.dip_switch_2 &= !0x80;
         if self.machine_model.has_sdip() {
@@ -925,9 +1025,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // Clearing it selects 5 MHz; parity at bit 4 is recomputed.
             self.sdip.set_front_bank_bit(1, 7, false);
         }
-        self.memory.state.ram[0x054C] &= !0x40;
-        self.memory.state.ram[0x054D] |= 0x20;
-        self.gdc_slave.state.lines_per_row = 1;
+        if self.machine_model.has_5mhz_graphics_gdc_switch() {
+            self.memory.state.ram[PRXDUPD_ADDRESS] |= PRXDUPD_5MHZ_ALLOWED;
+            self.gdc_slave.state.lines_per_row = 1;
+        }
     }
 
     /// Returns the CPU clock frequency in Hz.
@@ -1142,6 +1243,61 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.ga1280a = Some(ga1280a);
         self.scheduler.schedule(Event98::GaVsync, first_vsync_cycle);
         self.update_next_event_cycle();
+        self.update_device_pages();
+    }
+
+    /// Tells the memory the pages that a ROM or a window of a bus device answers: the 640 KB
+    /// FDD, SASI and IDE ROMs, and the GA-1280A windows wherever the WBA places them.
+    fn update_device_pages(&mut self) {
+        let mut pages = MemoryPageSet::default();
+        for (installed, first_address, last_address) in [
+            (
+                self.fdd640k_hle.rom_installed(),
+                FDD640K_ROM_START,
+                FDD640K_ROM_END,
+            ),
+            (self.sasi.rom_installed(), SASI_ROM_START, SASI_ROM_END),
+            (self.ide.rom_installed(), IDE_ROM_START, IDE_ROM_END),
+        ] {
+            if installed {
+                pages = add_memory_pages(pages, first_address, last_address);
+            }
+        }
+        if let Some(ga1280a) = self.ga1280a.as_ref() {
+            ga1280a.for_each_answered_range(|first_address, last_address| {
+                pages = add_memory_pages(pages, first_address, last_address);
+            });
+        }
+        self.memory.set_device_pages(pages);
+        self.update_inlined_main_memory_end();
+    }
+
+    /// Sets the RAM window register (port 0461h) that maps 80000h-9FFFFh.
+    pub(crate) fn set_ram_window(&mut self, value: u8) {
+        self.ram_window = value;
+        self.update_inlined_main_memory_end();
+    }
+
+    /// Recomputes the end of the main memory that the CPU accesses reach on the inlined path
+    /// from the RAM window and the device windows.
+    fn update_inlined_main_memory_end(&mut self) {
+        let identity_mapped = self.ram_window == RAM_WINDOW_IDENTITY
+            && !self
+                .memory
+                .holds_device_page_between(RAM_WINDOW_AREA_START, RAM_WINDOW_AREA_END);
+        self.inlined_main_memory_end = if identity_mapped {
+            RAM_WINDOW_AREA_END + 1
+        } else {
+            RAM_WINDOW_AREA_START
+        };
+    }
+
+    /// Returns true when an access of `bytes` bytes at `address` lies wholly in the main memory
+    /// below the end of the inlined path. An access that wraps at the top of the 4 GB address
+    /// space lies outside it.
+    #[inline(always)]
+    const fn is_inlined_main_memory_access(&self, address: u32, bytes: u32) -> bool {
+        address < self.inlined_main_memory_end - (bytes - 1)
     }
 
     /// Composes and snapshots the GA-1280A framebuffer synchronously.
@@ -1234,7 +1390,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             sample_rate,
             rhythm_rom,
             adpcm_ram,
-            self.machine_model,
+            self.clocks.pit_clock_hz,
         ));
         self.resolve_dual_soundboard_irq_conflict();
         self.declare_expansion_roms_in_memory_switch();
@@ -1395,7 +1551,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     fn read_byte_with_access_page(&self, address: u32) -> u8 {
-        if (0x80000..=0x9FFFF).contains(&address) && self.ram_window != 0x08 {
+        if (RAM_WINDOW_AREA_START..=RAM_WINDOW_AREA_END).contains(&address)
+            && self.ram_window != RAM_WINDOW_IDENTITY
+        {
             let physical = ((self.ram_window & 0xFE) as u32) * 0x10000 + (address - 0x80000);
             if (0xE0000..=0xFFFFF).contains(&physical)
                 && (self.memory.state.shadow_control & 0x04) != 0
@@ -1410,7 +1568,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             return value;
         }
         match address {
-            0xA4000..=0xA4FFF if self.grcg.state.chip >= 2 => {
+            CG_WINDOW_START..=CG_WINDOW_END if self.machine_model.has_cg_window() => {
                 let window = self
                     .cgrom
                     .compute_window(self.display_control.is_font_8x16_mode());
@@ -1510,7 +1668,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
             return;
         }
 
-        if (0x80000..=0x9FFFF).contains(&address) && self.ram_window != 0x08 {
+        if (RAM_WINDOW_AREA_START..=RAM_WINDOW_AREA_END).contains(&address)
+            && self.ram_window != RAM_WINDOW_IDENTITY
+        {
             let physical = ((self.ram_window & 0xFE) as u32) * 0x10000 + (address - 0x80000);
             if (0xE0000..=0xFFFFF).contains(&physical)
                 && (self.memory.state.shadow_control & 0x04) != 0
@@ -1528,7 +1688,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
 
         match address {
-            0xA4000..=0xA4FFF if self.grcg.state.chip >= 2 => {
+            CG_WINDOW_START..=CG_WINDOW_END if self.machine_model.has_cg_window() => {
                 let window = self
                     .cgrom
                     .compute_window(self.display_control.is_font_8x16_mode());
@@ -2064,6 +2224,24 @@ impl<T: TraceSink> Pc9801Bus<T> {
             b_bank_ems: self.b_bank_ems,
             graphics_extension_enabled: self.graphics_extension_enabled,
             pending_wait_cycles: self.pending_wait_cycles,
+            memory_cycle_wait_cycles: self.memory_cycle_wait_cycles,
+            display_cycle_wait_cycles: self.display_cycle_wait_cycles,
+            io_cycle_wait_cycles: self.io_cycle_wait_cycles,
+            bus_cycle_defers_refresh: self.bus_cycle_defers_refresh,
+            bus_cycle_waits_for_refresh: self.bus_cycle_waits_for_refresh,
+            bus_cycle_io_recovery_clocks: self.bus_cycle_io_recovery_clocks,
+            bus_cycle_waits_for_display_floor: self.bus_cycle_waits_for_display_floor,
+            bus_cycle_display_start_clocks: self.bus_cycle_display_start_clocks,
+            bus_cycle_display_floor_clocks: self.bus_cycle_display_floor_clocks,
+            earlier_cycles_clocks: self.earlier_cycles_clocks,
+            earlier_cycles_defer_refresh: self.earlier_cycles_defer_refresh,
+            earlier_cycles_wait_for_refresh: self.earlier_cycles_wait_for_refresh,
+            earlier_cycles_wait_for_display_floor: self.earlier_cycles_wait_for_display_floor,
+            earlier_cycles_display_floor_end_clocks: self.earlier_cycles_display_floor_end_clocks,
+            dram_refresh_request_cycle: self.dram_refresh_request_cycle,
+            dram_refresh_busy_until: self.dram_refresh_busy_until,
+            io_recovery_until: self.io_recovery_until,
+            display_floor_until: self.display_floor_until,
             rtc_control_22: self.rtc_control_22,
             key_sense_0ec: self.key_sense_0ec,
             external_interrupt_43a: self.external_interrupt_43a,
@@ -2076,9 +2254,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             simm_data: self.simm_data,
             memory_bank_063c: self.memory_bank_063c,
             cache_control_063f: self.cache_control_063f,
-            tram_wait: self.tram_wait,
-            vram_wait: self.vram_wait,
-            grcg_wait: self.grcg_wait,
             fdd_seek_cylinder: self.fdd_seek_cylinder,
             fdd_read_id_index: self.fdd_read_id_index,
             hle_cr0: self.hle_cr0,
@@ -2126,6 +2301,21 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 save_state::StateValidationError::new("PC-98 state configuration differs").into(),
             );
         }
+        let drawing_complete_pending =
+            state.scheduler.fire_cycles[Event98::GdcDrawingComplete as usize].is_some();
+        if state.gdc_slave.queued_figure_count != 0 && !drawing_complete_pending {
+            return Err(save_state::StateValidationError::new(
+                "PC-98 state has a queued GDC figure without a figure that draws",
+            )
+            .into());
+        }
+        if state.gdc_master.frame_start_cycle > state.current_cycle {
+            return Err(save_state::StateValidationError::new(
+                "PC-98 state has a GDC frame start after the current cycle",
+            )
+            .into());
+        }
+        self.validate_bus_timing_state(&state)?;
         let Some(dos_version) = hle_dos_version_from_state(state.dos_version) else {
             return Err(save_state::StateValidationError::new(
                 "PC-98 state has an unknown DOS version",
@@ -2202,7 +2392,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.current_cycle = state.current_cycle;
             self.presented_frames = state.presented_frames;
             self.nmi_enabled = state.nmi_enabled;
-            self.memory.state = state.memory;
+            self.memory.restore_state(state.memory);
             self.scheduler.state = state.scheduler;
             self.pit.state = state.pit;
             self.dma.state = state.dma;
@@ -2234,11 +2424,32 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.dma_access_ctrl = state.dma_access_ctrl;
             self.vram_ems_bank = state.vram_ems_bank;
             self.ram_window = state.ram_window;
+            self.update_inlined_main_memory_end();
             self.hole_15m_control = state.hole_15m_control;
             self.protected_memory_max = state.protected_memory_max;
             self.b_bank_ems = state.b_bank_ems;
             self.graphics_extension_enabled = state.graphics_extension_enabled;
             self.pending_wait_cycles = state.pending_wait_cycles;
+            self.memory_cycle_wait_cycles = state.memory_cycle_wait_cycles;
+            self.display_cycle_wait_cycles = state.display_cycle_wait_cycles;
+            self.io_cycle_wait_cycles = state.io_cycle_wait_cycles;
+            self.bus_cycle_defers_refresh = state.bus_cycle_defers_refresh;
+            self.bus_cycle_waits_for_refresh = state.bus_cycle_waits_for_refresh;
+            self.bus_cycle_io_recovery_clocks = state.bus_cycle_io_recovery_clocks;
+            self.bus_cycle_waits_for_display_floor = state.bus_cycle_waits_for_display_floor;
+            self.bus_cycle_display_start_clocks = state.bus_cycle_display_start_clocks;
+            self.bus_cycle_display_floor_clocks = state.bus_cycle_display_floor_clocks;
+            self.earlier_cycles_clocks = state.earlier_cycles_clocks;
+            self.earlier_cycles_defer_refresh = state.earlier_cycles_defer_refresh;
+            self.earlier_cycles_wait_for_refresh = state.earlier_cycles_wait_for_refresh;
+            self.earlier_cycles_wait_for_display_floor =
+                state.earlier_cycles_wait_for_display_floor;
+            self.earlier_cycles_display_floor_end_clocks =
+                state.earlier_cycles_display_floor_end_clocks;
+            self.dram_refresh_request_cycle = state.dram_refresh_request_cycle;
+            self.dram_refresh_busy_until = state.dram_refresh_busy_until;
+            self.io_recovery_until = state.io_recovery_until;
+            self.display_floor_until = state.display_floor_until;
             self.rtc_control_22 = state.rtc_control_22;
             self.key_sense_0ec = state.key_sense_0ec;
             self.external_interrupt_43a = state.external_interrupt_43a;
@@ -2251,9 +2462,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.simm_data = state.simm_data;
             self.memory_bank_063c = state.memory_bank_063c;
             self.cache_control_063f = state.cache_control_063f;
-            self.tram_wait = state.tram_wait;
-            self.vram_wait = state.vram_wait;
-            self.grcg_wait = state.grcg_wait;
             self.fdd_seek_cylinder = state.fdd_seek_cylinder;
             self.fdd_read_id_index = state.fdd_read_id_index;
             self.hle_cr0 = state.hle_cr0;
@@ -2278,6 +2486,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.memory.state.font_rom_dirty = true;
             self.mouse_ppi.set_cpu_clock(self.clocks.cpu_clock_hz);
             self.update_plane_e_mapping();
+            self.update_device_pages();
             self.update_next_event_cycle();
             self.render_display_frame();
             self.render_ga1280a_frame();
@@ -2320,6 +2529,19 @@ impl<T: TraceSink> Pc9801Bus<T> {
         Ok(())
     }
 
+    /// Returns the offset in extended RAM of an access of `bytes` bytes at the bus address
+    /// `address` when extended RAM answers the whole access below the device windows at
+    /// F00000h.
+    #[inline(always)]
+    fn extended_ram_offset_below_device_windows(&self, address: u32, bytes: u32) -> Option<usize> {
+        if !(EXTENDED_RAM_START..=UPPER_DEVICE_WINDOWS_START - bytes).contains(&address) {
+            return None;
+        }
+        let offset = (address - EXTENDED_RAM_START) as usize;
+        (offset + bytes as usize <= self.memory.extended_ram.len()).then_some(offset)
+    }
+
+    #[inline(always)]
     fn a20_mask(&self, address: u32) -> u32 {
         if self.a20_enabled {
             address
@@ -2376,9 +2598,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             hole_15m_control: self.hole_15m_control,
             protected_memory_max: self.protected_memory_max,
             b_bank_ems: self.b_bank_ems,
-            tram_wait: self.tram_wait,
-            vram_wait: self.vram_wait,
-            grcg_wait: self.grcg_wait,
             bios_interval_timer_active: self.bios_interval_timer_active,
         }
     }
@@ -2751,39 +2970,30 @@ impl<T: TraceSink> Pc9801Bus<T> {
                         self.render_display_frame();
                         self.trace_presentation();
                     }
-                    self.tram_wait = 1;
-                    self.vram_wait = 1;
-                    self.grcg_wait = 1;
                     self.gdc_master.on_vsync_event();
-                    self.gdc_slave.set_vsync(true);
+                    let interrupt_cycle = event.fire_cycle + self.vsync_interrupt_delay_clocks();
+                    self.scheduler
+                        .schedule(Event98::GdcVsyncInterrupt, interrupt_cycle);
+                }
+                Event98::GdcVsyncInterrupt => {
                     if self.display_control.state.vsync_irq_enabled {
                         self.display_control.state.vsync_irq_enabled = false;
                         self.raise_pic_irq(2);
                     }
-                    self.scheduler.schedule(
-                        Event98::GdcDisplayStart,
-                        self.current_cycle + self.gdc_master.state.vsync_blanking_period,
-                    );
                 }
-                Event98::GdcDisplayStart => {
-                    self.tram_wait = TRAM_WAIT_CYCLES;
-                    self.vram_wait = VRAM_WAIT_CYCLES;
-                    self.grcg_wait = GRCG_WAIT_CYCLES;
-                    self.gdc_master.set_vsync(false);
-                    self.gdc_slave.set_vsync(false);
-                    self.scheduler.schedule(
-                        Event98::GdcVsync,
-                        self.current_cycle + self.gdc_master.state.display_period,
-                    );
-                }
+                Event98::GdcDisplayStart => self.start_gdc_frame(event.fire_cycle),
                 Event98::FdcExecution => {
                     self.handle_fdc_execution();
                 }
                 Event98::FdcInterrupt => {
                     self.handle_fdc_interrupt();
                 }
-                Event98::GdcDrawingComplete => {
-                    self.gdc_slave.on_drawing_complete();
+                Event98::GdcDrawingStart => {
+                    self.gdc_slave.on_drawing_start();
+                }
+                Event98::GdcDrawingComplete => self.complete_slave_drawing(),
+                Event98::GdcMasterDrawingComplete => {
+                    self.gdc_master.on_drawing_complete();
                 }
                 Event98::MouseTimer => {
                     if self.mouse_timer_irq_enabled() {
@@ -2918,18 +3128,50 @@ impl<T: TraceSink> Pc9801Bus<T> {
 }
 
 impl<T: TraceSink> Pc9801Bus<T> {
+    /// Reads one byte for the CPU. Main memory below 512 KB and extended RAM below the device
+    /// windows take an inlined path.
+    #[inline(always)]
     fn read_byte_for_cpu<const FETCH: bool>(&mut self, address: u32) -> u8 {
         let trace_kind = if FETCH {
             TraceAccessKind::Fetch
         } else {
             TraceAccessKind::Read
         };
-        if address < 0x80000 {
+        if self.is_inlined_main_memory_access(address, 1) {
+            self.latch_main_memory_cycle::<BUS_READ>();
             let value = self.memory.state.ram[address as usize];
             trace_access!(T, self, MAIN_MEMORY, (trace_kind), address, Byte, value);
             return value;
         }
+        let masked_address = self.a20_mask(address);
+        if let Some(offset) = self.extended_ram_offset_below_device_windows(masked_address, 1) {
+            self.latch_main_memory_cycle::<BUS_READ>();
+            let value = self.memory.extended_ram[offset];
+            trace_access!(
+                T,
+                self,
+                MAIN_MEMORY,
+                (trace_kind),
+                masked_address,
+                Byte,
+                value
+            );
+            return value;
+        }
+        self.read_byte_for_cpu_from_bus::<FETCH>(address)
+    }
+
+    /// Reads one byte for the CPU outside the inlined ranges of main memory below 512 KB and of
+    /// extended RAM below the device windows.
+    #[inline(never)]
+    fn read_byte_for_cpu_from_bus<const FETCH: bool>(&mut self, address: u32) -> u8 {
+        let trace_kind = if FETCH {
+            TraceAccessKind::Fetch
+        } else {
+            TraceAccessKind::Read
+        };
         let address = self.a20_mask(address);
+        self.latch_main_memory_wait::<BUS_READ>(address);
         if let Some(ga) = self.ga1280a.as_mut()
             && let Some(value) = ga.flat_aperture_read_byte(address)
         {
@@ -2948,9 +3190,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let ems_b_bank = self.b_bank_ems
             && self.vram_ems_bank & 0x02 != 0
             && (0xB0000..=0xBFFFF).contains(&address);
-        let in_grcg_range = !ems_b_bank
-            && !pegc_active
-            && ((0xA8000..=0xBFFFF).contains(&address) || (0xE0000..=0xE7FFF).contains(&address));
+        let in_grcg_range = !ems_b_bank && !pegc_active && self.is_vram_area(address);
         if self.grcg.is_active() && in_grcg_range {
             if self.is_egc_effective() {
                 let value = self.egc_read_byte(address);
@@ -2967,43 +3207,24 @@ impl<T: TraceSink> Pc9801Bus<T> {
             trace_access!(T, self, MAIN_MEMORY, (trace_kind), address, Byte, value);
             return value;
         }
-        if !ems_b_bank
-            && ((0xA8000..=0xBFFFF).contains(&address) || (0xE0000..=0xE7FFF).contains(&address))
-        {
-            self.pending_wait_cycles += self.vram_wait;
+        if !ems_b_bank && self.is_vram_area(address) {
+            self.add_display_memory_wait::<BUS_READ, DISPLAY_VRAM>();
         } else if (0xA0000..=0xA3FFF).contains(&address) {
-            self.pending_wait_cycles += self.tram_wait;
+            self.add_display_memory_wait::<BUS_READ, DISPLAY_TEXT_RAM>();
+        } else if (CG_WINDOW_START..=CG_TIMING_END).contains(&address) {
+            self.add_display_memory_wait::<BUS_READ, DISPLAY_CG_WINDOW>();
         }
         let value = self.read_byte_with_access_page(address);
         trace_access!(T, self, MAIN_MEMORY, (trace_kind), address, Byte, value);
         value
     }
-}
 
-impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
-    fn read_byte(&mut self, address: u32) -> u8 {
-        self.read_byte_for_cpu::<false>(address)
-    }
-
-    fn fetch_opcode_byte(&mut self, address: u32) -> u8 {
-        self.read_byte_for_cpu::<true>(address)
-    }
-
-    fn fetch_opcode_word(&mut self, address: u32) -> u16 {
-        self.read_word_for_cpu::<true>(address)
-    }
-
-    fn fetch_opcode_dword(&mut self, address: u32) -> u32 {
-        self.read_dword_for_cpu::<true>(address)
-    }
-
-    fn write_byte(&mut self, address: u32, value: u8) {
-        if address < 0x80000 {
-            self.memory.state.ram[address as usize] = value;
-            trace_access!(T, self, MAIN_MEMORY, Write, address, Byte, value);
-            return;
-        }
+    /// Writes one byte for the CPU outside the inlined ranges of main memory below 512 KB and of
+    /// extended RAM below the device windows.
+    #[inline(never)]
+    fn write_byte_to_bus(&mut self, address: u32, value: u8) {
         let address = self.a20_mask(address);
+        self.latch_main_memory_wait::<BUS_WRITE>(address);
         if let Some(ga) = self.ga1280a.as_mut()
             && ga.flat_aperture_write_byte(address, value)
         {
@@ -3022,9 +3243,7 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
         let ems_b_bank = self.b_bank_ems
             && self.vram_ems_bank & 0x02 != 0
             && (0xB0000..=0xBFFFF).contains(&address);
-        let in_grcg_range = !ems_b_bank
-            && !pegc_active
-            && ((0xA8000..=0xBFFFF).contains(&address) || (0xE0000..=0xE7FFF).contains(&address));
+        let in_grcg_range = !ems_b_bank && !pegc_active && self.is_vram_area(address);
         if self.grcg.is_active() && in_grcg_range {
             if self.is_egc_effective() {
                 self.egc_write_byte(address, value);
@@ -3038,33 +3257,27 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
         if let Some(ga) = self.ga1280a.as_mut()
             && ga.mapped_register_write_byte(address, value)
         {
+            self.update_device_pages();
             trace_access!(T, self, MAIN_MEMORY, Write, address, Byte, value);
             return;
         }
-        if !ems_b_bank
-            && ((0xA8000..=0xBFFFF).contains(&address) || (0xE0000..=0xE7FFF).contains(&address))
-        {
-            self.pending_wait_cycles += self.vram_wait;
+        if !ems_b_bank && self.is_vram_area(address) {
+            self.add_display_memory_wait::<BUS_WRITE, DISPLAY_VRAM>();
         } else if (0xA0000..=0xA3FFF).contains(&address) {
-            self.pending_wait_cycles += self.tram_wait;
+            self.add_display_memory_wait::<BUS_WRITE, DISPLAY_TEXT_RAM>();
+        } else if (CG_WINDOW_START..=CG_TIMING_END).contains(&address) {
+            self.add_display_memory_wait::<BUS_WRITE, DISPLAY_CG_WINDOW>();
         }
         self.write_byte_with_access_page(address, value);
         trace_access!(T, self, MAIN_MEMORY, Write, address, Byte, value);
     }
 
-    fn read_word(&mut self, address: u32) -> u16 {
-        self.read_word_for_cpu::<false>(address)
-    }
-
-    fn write_word(&mut self, address: u32, value: u16) {
-        if address.wrapping_add(1) < 0x80000 {
-            let a = address as usize;
-            self.memory.state.ram[a] = value as u8;
-            self.memory.state.ram[a + 1] = (value >> 8) as u8;
-            trace_access!(T, self, MAIN_MEMORY, Write, address, Word, value);
-            return;
-        }
+    /// Writes one word for the CPU outside the inlined ranges of main memory below 512 KB and of
+    /// extended RAM below the device windows.
+    #[inline(never)]
+    fn write_word_to_bus(&mut self, address: u32, value: u16) {
         let address = self.a20_mask(address);
+        self.latch_main_memory_wait::<BUS_WRITE>(address);
         if let Some(ga) = self.ga1280a.as_mut()
             && ga.flat_aperture_write_word(address, value)
         {
@@ -3095,7 +3308,7 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
         }
         let pegc_active = self.pegc.is_256_color_active();
         if pegc_active && (0xA8000..=0xB7FFF).contains(&address) {
-            self.pending_wait_cycles += self.vram_wait;
+            self.add_display_memory_wait::<BUS_WRITE, DISPLAY_VRAM>();
             if self.pegc.is_plane_mode() {
                 let mut offset = address - 0xA8000;
                 if self.pegc.state.screen_mode == device::pegc::PegcScreenMode::TwoScreen
@@ -3120,7 +3333,7 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
             return;
         }
         if pegc_active && (0xE0000..=0xE7FFF).contains(&address) {
-            self.pending_wait_cycles += self.vram_wait;
+            self.add_display_memory_wait::<BUS_WRITE, DISPLAY_VRAM>();
             self.pegc.mmio_write_word(address - 0xE0000, value);
             trace_access!(T, self, MAIN_MEMORY, Write, address, Word, value);
             return;
@@ -3128,12 +3341,11 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
         let ems_b_bank = self.b_bank_ems
             && self.vram_ems_bank & 0x02 != 0
             && ((0xB0000..=0xBFFFF).contains(&address)
-                || (0xB0000..=0xBFFFF).contains(&(address + 1)));
+                || (0xB0000..=0xBFFFF).contains(&address.wrapping_add(1)));
         let in_grcg_range = !ems_b_bank
             && !pegc_active
-            && ((0xA8000..=0xBFFFF).contains(&address) || (0xE0000..=0xE7FFF).contains(&address))
-            && ((0xA8000..=0xBFFFF).contains(&(address + 1))
-                || (0xE0000..=0xE7FFF).contains(&(address + 1)));
+            && self.is_vram_area(address)
+            && self.is_vram_area(address.wrapping_add(1));
         if self.grcg.is_active() && in_grcg_range {
             if self.is_egc_effective() {
                 self.egc_write_word(address, value);
@@ -3147,45 +3359,32 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
         if let Some(ga) = self.ga1280a.as_mut()
             && ga.mapped_register_write_word(address, value)
         {
+            self.update_device_pages();
             trace_access!(T, self, MAIN_MEMORY, Write, address, Word, value);
             return;
         }
         if in_grcg_range {
-            self.pending_wait_cycles += self.vram_wait;
+            self.add_display_memory_wait::<BUS_WRITE, DISPLAY_VRAM>();
         } else if (0xA0000..=0xA3FFF).contains(&address)
-            && (0xA0000..=0xA3FFF).contains(&(address + 1))
+            && (0xA0000..=0xA3FFF).contains(&address.wrapping_add(1))
         {
-            self.pending_wait_cycles += self.tram_wait;
+            self.add_display_memory_wait::<BUS_WRITE, DISPLAY_TEXT_RAM>();
+        } else if (CG_WINDOW_START..=CG_TIMING_END).contains(&address)
+            && (CG_WINDOW_START..=CG_TIMING_END).contains(&address.wrapping_add(1))
+        {
+            self.add_display_memory_wait::<BUS_WRITE, DISPLAY_CG_WINDOW>();
         }
         self.write_byte_with_access_page(address, value as u8);
         self.write_byte_with_access_page(address.wrapping_add(1), (value >> 8) as u8);
         trace_access!(T, self, MAIN_MEMORY, Write, address, Word, value);
     }
 
-    fn read_dword(&mut self, address: u32) -> u32 {
-        self.read_dword_for_cpu::<false>(address)
-    }
-
-    fn write_dword(&mut self, address: u32, value: u32) {
-        if address.wrapping_add(3) < 0x80000 {
-            let a = address as usize;
-            self.memory.state.ram[a] = value as u8;
-            self.memory.state.ram[a + 1] = (value >> 8) as u8;
-            self.memory.state.ram[a + 2] = (value >> 16) as u8;
-            self.memory.state.ram[a + 3] = (value >> 24) as u8;
-            trace_access!(T, self, MAIN_MEMORY, Write, address, Word, value as u16);
-            trace_access!(
-                T,
-                self,
-                MAIN_MEMORY,
-                Write,
-                address.wrapping_add(2),
-                Word,
-                (value >> 16) as u16
-            );
-            return;
-        }
+    /// Writes one doubleword for the CPU outside the inlined ranges of main memory below 512 KB and of
+    /// extended RAM below the device windows.
+    #[inline(never)]
+    fn write_dword_to_bus(&mut self, address: u32, value: u32) {
         let address_masked = self.a20_mask(address);
+        self.latch_main_memory_wait::<BUS_WRITE>(address_masked);
         if let Some(ga) = self.ga1280a.as_mut()
             && ga.flat_aperture_write_dword(address_masked, value)
         {
@@ -3218,10 +3417,8 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
                 || (0xB0000..=0xBFFFF).contains(&dword_end));
         let in_grcg_range = !ems_b_bank
             && !pegc_active
-            && (((0xA8000..=0xBFFFF).contains(&address_masked)
-                && (0xA8000..=0xBFFFF).contains(&dword_end))
-                || ((0xE0000..=0xE7FFF).contains(&address_masked)
-                    && (0xE0000..=0xE7FFF).contains(&dword_end)));
+            && self.is_vram_area(address_masked)
+            && self.is_vram_area(dword_end);
 
         if self.grcg.is_active() && in_grcg_range && self.is_egc_effective() {
             self.egc_write_dword(address_masked, value);
@@ -3248,7 +3445,7 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
 
         match address_masked {
             0xA8000..=0xB7FFC if pegc_active && self.pegc.is_plane_mode() => {
-                self.pending_wait_cycles += self.vram_wait;
+                self.add_display_memory_dword_wait::<BUS_WRITE, DISPLAY_VRAM>();
                 let mut offset = address_masked - 0xA8000;
                 if self.pegc.state.screen_mode == device::pegc::PegcScreenMode::TwoScreen
                     && self.access_page_index() != 0
@@ -3277,7 +3474,7 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
                 );
             }
             0xE0000..=0xE7FFC if pegc_active => {
-                self.pending_wait_cycles += self.vram_wait;
+                self.add_display_memory_dword_wait::<BUS_WRITE, DISPLAY_VRAM>();
                 self.pegc.mmio_write_dword(address_masked - 0xE0000, value);
                 trace_access!(
                     T,
@@ -3355,21 +3552,147 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
                         return;
                     }
                 }
-                self.write_word(address, value as u16);
-                self.write_word(address.wrapping_add(2), (value >> 16) as u16);
+                self.discard_bus_cycle_latch();
+                common::Bus::write_word(self, address, value as u16);
+                common::Bus::write_word(self, address.wrapping_add(2), (value >> 16) as u16);
             }
         }
     }
+}
+
+impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
+    #[inline]
+    fn read_byte(&mut self, address: u32) -> u8 {
+        self.read_byte_for_cpu::<false>(address)
+    }
+
+    #[inline(always)]
+    fn fetch_opcode_byte(&mut self, address: u32) -> u8 {
+        self.read_byte_for_cpu::<true>(address)
+    }
+
+    #[inline]
+    fn fetch_opcode_word(&mut self, address: u32) -> u16 {
+        self.read_word_for_cpu::<true>(address)
+    }
+
+    #[inline]
+    fn fetch_opcode_dword(&mut self, address: u32) -> u32 {
+        self.read_dword_for_cpu::<true>(address)
+    }
+
+    #[inline]
+    fn write_byte(&mut self, address: u32, value: u8) {
+        if self.is_inlined_main_memory_access(address, 1) {
+            self.latch_main_memory_cycle::<BUS_WRITE>();
+            self.memory.state.ram[address as usize] = value;
+            trace_access!(T, self, MAIN_MEMORY, Write, address, Byte, value);
+            return;
+        }
+        let masked_address = self.a20_mask(address);
+        if let Some(offset) = self.extended_ram_offset_below_device_windows(masked_address, 1) {
+            self.latch_main_memory_cycle::<BUS_WRITE>();
+            self.memory.extended_ram[offset] = value;
+            trace_access!(T, self, MAIN_MEMORY, Write, masked_address, Byte, value);
+            return;
+        }
+        self.write_byte_to_bus(address, value);
+    }
+
+    #[inline]
+    fn read_word(&mut self, address: u32) -> u16 {
+        self.read_word_for_cpu::<false>(address)
+    }
+
+    #[inline]
+    fn write_word(&mut self, address: u32, value: u16) {
+        if self.is_inlined_main_memory_access(address, 2) {
+            self.latch_main_memory_cycle::<BUS_WRITE>();
+            let a = address as usize;
+            self.memory.state.ram[a] = value as u8;
+            self.memory.state.ram[a + 1] = (value >> 8) as u8;
+            trace_access!(T, self, MAIN_MEMORY, Write, address, Word, value);
+            return;
+        }
+        let masked_address = self.a20_mask(address);
+        if let Some(offset) = self.extended_ram_offset_below_device_windows(masked_address, 2) {
+            self.latch_main_memory_cycle::<BUS_WRITE>();
+            self.memory.extended_ram[offset] = value as u8;
+            self.memory.extended_ram[offset + 1] = (value >> 8) as u8;
+            trace_access!(T, self, MAIN_MEMORY, Write, masked_address, Word, value);
+            return;
+        }
+        self.write_word_to_bus(address, value);
+    }
+
+    #[inline]
+    fn read_dword(&mut self, address: u32) -> u32 {
+        self.read_dword_for_cpu::<false>(address)
+    }
+
+    #[inline]
+    fn write_dword(&mut self, address: u32, value: u32) {
+        if self.is_inlined_main_memory_access(address, 4) {
+            self.latch_main_memory_cycle::<BUS_WRITE>();
+            let a = address as usize;
+            self.memory.state.ram[a] = value as u8;
+            self.memory.state.ram[a + 1] = (value >> 8) as u8;
+            self.memory.state.ram[a + 2] = (value >> 16) as u8;
+            self.memory.state.ram[a + 3] = (value >> 24) as u8;
+            trace_access!(T, self, MAIN_MEMORY, Write, address, Word, value as u16);
+            trace_access!(
+                T,
+                self,
+                MAIN_MEMORY,
+                Write,
+                address.wrapping_add(2),
+                Word,
+                (value >> 16) as u16
+            );
+            return;
+        }
+        let masked_address = self.a20_mask(address);
+        if let Some(offset) = self.extended_ram_offset_below_device_windows(masked_address, 4) {
+            self.latch_main_memory_cycle::<BUS_WRITE>();
+            self.memory.extended_ram[offset] = value as u8;
+            self.memory.extended_ram[offset + 1] = (value >> 8) as u8;
+            self.memory.extended_ram[offset + 2] = (value >> 16) as u8;
+            self.memory.extended_ram[offset + 3] = (value >> 24) as u8;
+            trace_access!(
+                T,
+                self,
+                MAIN_MEMORY,
+                Write,
+                masked_address,
+                Word,
+                value as u16
+            );
+            trace_access!(
+                T,
+                self,
+                MAIN_MEMORY,
+                Write,
+                masked_address.wrapping_add(2),
+                Word,
+                (value >> 16) as u16
+            );
+            return;
+        }
+        self.write_dword_to_bus(address, value);
+    }
 
     fn io_read_byte(&mut self, port: u16) -> u8 {
+        self.latch_io_cycle();
         self.io_read_byte_impl(port)
     }
 
     fn io_write_byte(&mut self, port: u16, value: u8) {
+        self.latch_io_cycle();
         self.io_write_byte_impl(port, value)
     }
 
     fn io_read_word(&mut self, port: u16) -> u16 {
+        self.latch_io_cycle();
         // I-O DATA GA-1280A: word-only when the GA has an atomic
         // word handler. When it does not, fall through to the byte-split path
         // so the byte handlers compose the result.
@@ -3379,7 +3702,7 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
                 .as_mut()
                 .and_then(|ga| ga.try_handle_io_read_word(port))
         {
-            self.pending_wait_cycles += IO_WAIT_CYCLES + self.cbus_wait_cycles();
+            self.add_io_wait();
             trace_access!(T, self, MAIN_IO, Read, port, Word, value);
             return value;
         }
@@ -3387,21 +3710,22 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
         match port {
             // IDE 16-bit data register.
             0x0640 if self.machine_model.has_ide() => {
-                self.pending_wait_cycles += IO_WAIT_CYCLES;
+                self.add_io_wait();
                 let (word, action) = self.ide.read_data_word();
                 self.process_ide_action(action);
                 trace_access!(T, self, MAIN_IO, Read, port, Word, word);
                 word
             }
             _ => {
-                let low = self.io_read_byte(port) as u16;
-                let high = self.io_read_byte(port.wrapping_add(1)) as u16;
+                let low = self.io_read_byte_impl(port) as u16;
+                let high = self.io_read_byte_impl(port.wrapping_add(1)) as u16;
                 low | (high << 8)
             }
         }
     }
 
     fn io_write_word(&mut self, port: u16, value: u16) {
+        self.latch_io_cycle();
         // I-O DATA GA-1280A: word-only when the GA has an atomic
         // word handler. When it does not, fall through to the byte-split path.
         if is_ga1280a_port(port)
@@ -3410,7 +3734,8 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
                 .as_mut()
                 .is_some_and(|ga| ga.try_handle_io_write_word(port, value))
         {
-            self.pending_wait_cycles += IO_WAIT_CYCLES + self.cbus_wait_cycles();
+            self.update_device_pages();
+            self.add_io_wait();
             trace_access!(T, self, MAIN_IO, Write, port, Word, value);
             return;
         }
@@ -3418,7 +3743,7 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
         match port {
             // IDE 16-bit data register.
             0x0640 if self.machine_model.has_ide() => {
-                self.pending_wait_cycles += IO_WAIT_CYCLES;
+                self.add_io_wait();
                 let action = self.ide.write_data_word(value);
                 self.process_ide_action(action);
                 trace_access!(T, self, MAIN_IO, Write, port, Word, value);
@@ -3426,7 +3751,7 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
             // EGC registers take a word write in one step. A write to the shift
             // (0x04AC) or length (0x04AE) register starts a new operation.
             0x04A0..=0x04AE if port & 1 == 0 => {
-                self.pending_wait_cycles += IO_WAIT_CYCLES;
+                self.add_io_wait();
 
                 if self.machine_model.has_egc()
                     && self.display_control.is_egc_extended_mode_effective()
@@ -3437,8 +3762,8 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
                 trace_access!(T, self, MAIN_IO, Write, port, Word, value);
             }
             _ => {
-                self.io_write_byte(port, value as u8);
-                self.io_write_byte(port.wrapping_add(1), (value >> 8) as u8);
+                self.io_write_byte_impl(port, value as u8);
+                self.io_write_byte_impl(port.wrapping_add(1), (value >> 8) as u8);
             }
         }
     }
@@ -3452,6 +3777,7 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
     }
 
     fn acknowledge_irq(&mut self) -> u8 {
+        self.add_interrupt_acknowledge_wait();
         let acknowledge = self.pic.acknowledge_with_line();
 
         if T::ENABLED {
@@ -3490,10 +3816,14 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
         }
     }
 
+    #[inline]
     fn drain_wait_cycles(&mut self) -> i64 {
-        let cycles = self.pending_wait_cycles;
-        self.pending_wait_cycles = 0;
-        cycles
+        if self.bus_cycles_are_empty() {
+            let cycles = self.pending_wait_cycles;
+            self.pending_wait_cycles = 0;
+            return cycles + self.empty_bus_cycle_wait_cycles();
+        }
+        self.drain_latched_wait_cycles()
     }
 
     fn reset_pending(&self) -> bool {
@@ -3518,21 +3848,53 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
 }
 
 impl<T: TraceSink> Pc9801Bus<T> {
-    /// Reads one word while preserving PC-98 wide-access behavior and trace kind.
+    /// Reads one word while preserving PC-98 wide-access behavior and trace kind. Main memory
+    /// below 512 KB and extended RAM below the device windows take an inlined path.
+    #[inline(always)]
     fn read_word_for_cpu<const FETCH: bool>(&mut self, address: u32) -> u16 {
         let trace_kind = if FETCH {
             TraceAccessKind::Fetch
         } else {
             TraceAccessKind::Read
         };
-        if address.wrapping_add(1) < 0x80000 {
+        if self.is_inlined_main_memory_access(address, 2) {
+            self.latch_main_memory_cycle::<BUS_READ>();
             let a = address as usize;
             let value =
                 self.memory.state.ram[a] as u16 | ((self.memory.state.ram[a + 1] as u16) << 8);
             trace_access!(T, self, MAIN_MEMORY, (trace_kind), address, Word, value);
             return value;
         }
+        let masked_address = self.a20_mask(address);
+        if let Some(offset) = self.extended_ram_offset_below_device_windows(masked_address, 2) {
+            self.latch_main_memory_cycle::<BUS_READ>();
+            let value = self.memory.extended_ram[offset] as u16
+                | ((self.memory.extended_ram[offset + 1] as u16) << 8);
+            trace_access!(
+                T,
+                self,
+                MAIN_MEMORY,
+                (trace_kind),
+                masked_address,
+                Word,
+                value
+            );
+            return value;
+        }
+        self.read_word_for_cpu_from_bus::<FETCH>(address)
+    }
+
+    /// Reads one word for the CPU outside the inlined ranges of main memory below 512 KB and of
+    /// extended RAM below the device windows.
+    #[inline(never)]
+    fn read_word_for_cpu_from_bus<const FETCH: bool>(&mut self, address: u32) -> u16 {
+        let trace_kind = if FETCH {
+            TraceAccessKind::Fetch
+        } else {
+            TraceAccessKind::Read
+        };
         let address = self.a20_mask(address);
+        self.latch_main_memory_wait::<BUS_READ>(address);
         if let Some(ga) = self.ga1280a.as_mut()
             && let Some(value) = ga.flat_aperture_read_word(address)
         {
@@ -3564,7 +3926,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         let pegc_active = self.pegc.is_256_color_active();
         if pegc_active && (0xA8000..=0xB7FFF).contains(&address) {
-            self.pending_wait_cycles += self.vram_wait;
+            self.add_display_memory_wait::<BUS_READ, DISPLAY_VRAM>();
             if self.pegc.is_plane_mode() {
                 let mut offset = address - 0xA8000;
                 if self.pegc.state.screen_mode == device::pegc::PegcScreenMode::TwoScreen
@@ -3589,7 +3951,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             return value;
         }
         if pegc_active && (0xE0000..=0xE7FFF).contains(&address) {
-            self.pending_wait_cycles += self.vram_wait;
+            self.add_display_memory_wait::<BUS_READ, DISPLAY_VRAM>();
             let value = self.pegc.mmio_read_word(address - 0xE0000);
             trace_access!(T, self, MAIN_MEMORY, (trace_kind), address, Word, value);
             return value;
@@ -3597,12 +3959,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let ems_b_bank = self.b_bank_ems
             && self.vram_ems_bank & 0x02 != 0
             && ((0xB0000..=0xBFFFF).contains(&address)
-                || (0xB0000..=0xBFFFF).contains(&(address + 1)));
+                || (0xB0000..=0xBFFFF).contains(&address.wrapping_add(1)));
         let in_grcg_range = !ems_b_bank
             && !pegc_active
-            && ((0xA8000..=0xBFFFF).contains(&address) || (0xE0000..=0xE7FFF).contains(&address))
-            && ((0xA8000..=0xBFFFF).contains(&(address + 1))
-                || (0xE0000..=0xE7FFF).contains(&(address + 1)));
+            && self.is_vram_area(address)
+            && self.is_vram_area(address.wrapping_add(1));
         if self.grcg.is_active() && in_grcg_range {
             if self.is_egc_effective() {
                 let value = self.egc_read_word(address);
@@ -3620,11 +3981,15 @@ impl<T: TraceSink> Pc9801Bus<T> {
             return value;
         }
         if in_grcg_range {
-            self.pending_wait_cycles += self.vram_wait;
+            self.add_display_memory_wait::<BUS_READ, DISPLAY_VRAM>();
         } else if (0xA0000..=0xA3FFF).contains(&address)
-            && (0xA0000..=0xA3FFF).contains(&(address + 1))
+            && (0xA0000..=0xA3FFF).contains(&address.wrapping_add(1))
         {
-            self.pending_wait_cycles += self.tram_wait;
+            self.add_display_memory_wait::<BUS_READ, DISPLAY_TEXT_RAM>();
+        } else if (CG_WINDOW_START..=CG_TIMING_END).contains(&address)
+            && (CG_WINDOW_START..=CG_TIMING_END).contains(&address.wrapping_add(1))
+        {
+            self.add_display_memory_wait::<BUS_READ, DISPLAY_CG_WINDOW>();
         }
         let low = self.read_byte_with_access_page(address) as u16;
         let high = self.read_byte_with_access_page(address.wrapping_add(1)) as u16;
@@ -3633,25 +3998,53 @@ impl<T: TraceSink> Pc9801Bus<T> {
         value
     }
 
-    /// Reads one doubleword as PC-98 bus transactions with the requested trace kind.
+    /// Reads one doubleword as PC-98 bus transactions with the requested trace kind. Main
+    /// memory below 512 KB and extended RAM below the device windows take an inlined path.
+    #[inline(always)]
     fn read_dword_for_cpu<const FETCH: bool>(&mut self, address: u32) -> u32 {
         let trace_kind = if FETCH {
             TraceAccessKind::Fetch
         } else {
             TraceAccessKind::Read
         };
-        if address.wrapping_add(3) < 0x80000 {
+        if self.is_inlined_main_memory_access(address, 4) {
+            self.latch_main_memory_cycle::<BUS_READ>();
             let a = address as usize;
             let value = self.memory.state.ram[a] as u32
                 | ((self.memory.state.ram[a + 1] as u32) << 8)
                 | ((self.memory.state.ram[a + 2] as u32) << 16)
                 | ((self.memory.state.ram[a + 3] as u32) << 24);
-            if T::ENABLED {
+            if T::ENABLED && self.tracer.collects_class(common::TraceEventClass::Access) {
                 self.trace_dword_words(trace_kind, address, value);
             }
             return value;
         }
+        let masked_address = self.a20_mask(address);
+        if let Some(offset) = self.extended_ram_offset_below_device_windows(masked_address, 4) {
+            self.latch_main_memory_cycle::<BUS_READ>();
+            let value = self.memory.extended_ram[offset] as u32
+                | ((self.memory.extended_ram[offset + 1] as u32) << 8)
+                | ((self.memory.extended_ram[offset + 2] as u32) << 16)
+                | ((self.memory.extended_ram[offset + 3] as u32) << 24);
+            if T::ENABLED && self.tracer.collects_class(common::TraceEventClass::Access) {
+                self.trace_dword_words(trace_kind, masked_address, value);
+            }
+            return value;
+        }
+        self.read_dword_for_cpu_from_bus::<FETCH>(address)
+    }
+
+    /// Reads one doubleword for the CPU outside the inlined ranges of main memory below 512 KB and of
+    /// extended RAM below the device windows.
+    #[inline(never)]
+    fn read_dword_for_cpu_from_bus<const FETCH: bool>(&mut self, address: u32) -> u32 {
+        let trace_kind = if FETCH {
+            TraceAccessKind::Fetch
+        } else {
+            TraceAccessKind::Read
+        };
         let address_masked = self.a20_mask(address);
+        self.latch_main_memory_wait::<BUS_READ>(address_masked);
         if let Some(ga) = self.ga1280a.as_mut()
             && let Some(value) = ga.flat_aperture_read_dword(address_masked)
         {
@@ -3680,7 +4073,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
         match address_masked {
             0xA8000..=0xB7FFC if pegc_active && self.pegc.is_plane_mode() => {
-                self.pending_wait_cycles += self.vram_wait;
+                self.add_display_memory_dword_wait::<BUS_READ, DISPLAY_VRAM>();
                 let mut offset = address_masked - 0xA8000;
                 if self.pegc.state.screen_mode == device::pegc::PegcScreenMode::TwoScreen
                     && self.access_page_index() != 0
@@ -3710,7 +4103,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 value
             }
             0xE0000..=0xE7FFC if pegc_active => {
-                self.pending_wait_cycles += self.vram_wait;
+                self.add_display_memory_dword_wait::<BUS_READ, DISPLAY_VRAM>();
                 let value = self.pegc.mmio_read_dword(address_masked - 0xE0000);
                 trace_access!(
                     T,
@@ -3771,12 +4164,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
                             | ((self.memory.extended_ram[base + 1] as u32) << 8)
                             | ((self.memory.extended_ram[base + 2] as u32) << 16)
                             | ((self.memory.extended_ram[base + 3] as u32) << 24);
-                        if T::ENABLED {
+                        if T::ENABLED && self.tracer.collects_class(common::TraceEventClass::Access)
+                        {
                             self.trace_dword_words(trace_kind, address_masked, value);
                         }
                         return value;
                     }
                 }
+                self.discard_bus_cycle_latch();
                 let low = self.read_word_for_cpu::<FETCH>(address) as u32;
                 let high = self.read_word_for_cpu::<FETCH>(address.wrapping_add(2)) as u32;
                 low | (high << 16)
@@ -3785,6 +4180,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Emits the two 16-bit transactions used for a PC-98 doubleword access.
+    #[cold]
     fn trace_dword_words(&mut self, kind: TraceAccessKind, address: u32, value: u32) {
         trace_access!(T, self, MAIN_MEMORY, (kind), address, Word, value as u16);
         trace_access!(
@@ -3808,8 +4204,8 @@ mod tests {
     use device::disk::{HddFormat, HddGeometry, HddImage};
 
     use super::{
-        DOS310_STATE_TAG, DOS620_STATE_TAG, HleDosVersion, NoTrace, Pc9801Bus,
-        hle_dos_version_from_state, hle_dos_version_state_tag,
+        DOS310_STATE_TAG, DOS620_STATE_TAG, EXTENDED_RAM_START, HleDosVersion, NoTrace, Pc9801Bus,
+        RAM_WINDOW_IDENTITY, hle_dos_version_from_state, hle_dos_version_state_tag,
     };
     use crate::scheduler::Event98;
 
@@ -4222,6 +4618,48 @@ mod tests {
     }
 
     #[test]
+    fn a_display_page_written_after_the_rise_of_vsync_shows_in_the_next_frame() {
+        const RED: [u8; 4] = [0xFF, 0x00, 0x00, 0xFF];
+        const BLACK: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
+
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::Low, 48000);
+        bus.display_control.state.video_mode = 0x80;
+        bus.display_control.state.mode2 |= 0x01;
+        bus.gdc_slave.state.display_enabled = true;
+        bus.gdc_slave.state.pitch = 40;
+        bus.gdc_slave.state.scroll[0].line_count = 400;
+        bus.gdc_slave.state.lines_per_row = 1;
+        bus.palette.state.analog[2] = [0x00, 0x0F, 0x00];
+        bus.memory.state.graphics_vram[0x8000] = 0x80;
+
+        let fire_cycle = |bus: &Pc9801Bus<NoTrace>, event: Event98| {
+            bus.scheduler.state.fire_cycles[event as usize].expect("the event is scheduled")
+        };
+        let vsync_cycle = fire_cycle(&bus, Event98::GdcVsync);
+        Bus::set_current_cycle(&mut bus, vsync_cycle);
+        let interrupt_cycle = fire_cycle(&bus, Event98::GdcVsyncInterrupt);
+        assert!(interrupt_cycle > vsync_cycle);
+
+        bus.io_write_byte(0xA4, 0x01);
+        Bus::set_current_cycle(&mut bus, interrupt_cycle);
+        assert_eq!(
+            &bus.display_framebuffer()[0..4],
+            &RED,
+            "frame of the old page"
+        );
+
+        let next_frame_cycle = fire_cycle(&bus, Event98::GdcDisplayStart);
+        Bus::set_current_cycle(&mut bus, next_frame_cycle);
+        let next_vsync_cycle = fire_cycle(&bus, Event98::GdcVsync);
+        Bus::set_current_cycle(&mut bus, next_vsync_cycle);
+        assert_eq!(
+            &bus.display_framebuffer()[0..4],
+            &BLACK,
+            "frame of the new page"
+        );
+    }
+
+    #[test]
     fn line_doubling_selects_gap_raster_and_survives_state_restore() {
         const RED: [u8; 4] = [0xFF, 0x00, 0x00, 0xFF];
         const BLACK: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
@@ -4304,28 +4742,32 @@ mod tests {
     }
 
     #[test]
-    fn e_plane_read_charges_vram_wait() {
+    fn e_plane_read_takes_the_vram_wait_states() {
         let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::Low, 48000);
         bus.set_graphics_extension_enabled(true);
+        bus.io_write_byte(0x6A, 0x01);
 
-        bus.pending_wait_cycles = 0;
+        bus.drain_wait_cycles();
         let _ = bus.read_byte(0xE0000);
-        assert!(
-            bus.pending_wait_cycles > 0,
-            "E-plane read should charge vram_wait"
+        assert_eq!(
+            bus.drain_wait_cycles(),
+            10,
+            "an E-plane read takes the VRAM wait states"
         );
     }
 
     #[test]
-    fn e_plane_write_charges_vram_wait() {
+    fn e_plane_write_takes_the_vram_wait_states() {
         let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::Low, 48000);
         bus.set_graphics_extension_enabled(true);
+        bus.io_write_byte(0x6A, 0x01);
 
-        bus.pending_wait_cycles = 0;
+        bus.drain_wait_cycles();
         bus.write_byte(0xE0000, 0x42);
-        assert!(
-            bus.pending_wait_cycles > 0,
-            "E-plane write should charge vram_wait"
+        assert_eq!(
+            bus.drain_wait_cycles(),
+            8,
+            "an E-plane write takes the VRAM wait states"
         );
     }
 
@@ -4856,5 +5298,254 @@ mod tests {
             0x02,
             "GDC CLOCK-2 bit ORed into index 0x04 readback"
         );
+    }
+
+    /// A CPU memory access of the inlined path tests.
+    #[derive(Debug, Clone, Copy)]
+    enum CpuMemoryAccess {
+        ReadByte,
+        FetchByte,
+        ReadWord,
+        FetchWord,
+        ReadDword,
+        FetchDword,
+        WriteByte,
+        WriteWord,
+        WriteDword,
+    }
+
+    const CPU_MEMORY_ACCESSES: [CpuMemoryAccess; 9] = [
+        CpuMemoryAccess::WriteByte,
+        CpuMemoryAccess::WriteWord,
+        CpuMemoryAccess::WriteDword,
+        CpuMemoryAccess::ReadByte,
+        CpuMemoryAccess::FetchByte,
+        CpuMemoryAccess::ReadWord,
+        CpuMemoryAccess::FetchWord,
+        CpuMemoryAccess::ReadDword,
+        CpuMemoryAccess::FetchDword,
+    ];
+
+    /// Cycles between two accesses of the inlined path tests.
+    const CPU_ACCESS_SPACING_CYCLES: u64 = 5;
+
+    /// Runs `access` at `address` through the CPU entry points of the bus and returns the
+    /// value of a read or zero for a write.
+    fn run_inlined_access(
+        bus: &mut Pc9801Bus<AccessTrace>,
+        access: CpuMemoryAccess,
+        address: u32,
+        value: u32,
+    ) -> u32 {
+        match access {
+            CpuMemoryAccess::ReadByte => u32::from(Bus::read_byte(bus, address)),
+            CpuMemoryAccess::FetchByte => u32::from(Bus::fetch_opcode_byte(bus, address)),
+            CpuMemoryAccess::ReadWord => u32::from(Bus::read_word(bus, address)),
+            CpuMemoryAccess::FetchWord => u32::from(Bus::fetch_opcode_word(bus, address)),
+            CpuMemoryAccess::ReadDword => Bus::read_dword(bus, address),
+            CpuMemoryAccess::FetchDword => Bus::fetch_opcode_dword(bus, address),
+            CpuMemoryAccess::WriteByte => {
+                Bus::write_byte(bus, address, value as u8);
+                0
+            }
+            CpuMemoryAccess::WriteWord => {
+                Bus::write_word(bus, address, value as u16);
+                0
+            }
+            CpuMemoryAccess::WriteDword => {
+                Bus::write_dword(bus, address, value);
+                0
+            }
+        }
+    }
+
+    /// Runs `access` at `address` through the full bus path and returns the value of a read
+    /// or zero for a write.
+    fn run_full_bus_access(
+        bus: &mut Pc9801Bus<AccessTrace>,
+        access: CpuMemoryAccess,
+        address: u32,
+        value: u32,
+    ) -> u32 {
+        match access {
+            CpuMemoryAccess::ReadByte => {
+                u32::from(bus.read_byte_for_cpu_from_bus::<false>(address))
+            }
+            CpuMemoryAccess::FetchByte => {
+                u32::from(bus.read_byte_for_cpu_from_bus::<true>(address))
+            }
+            CpuMemoryAccess::ReadWord => {
+                u32::from(bus.read_word_for_cpu_from_bus::<false>(address))
+            }
+            CpuMemoryAccess::FetchWord => {
+                u32::from(bus.read_word_for_cpu_from_bus::<true>(address))
+            }
+            CpuMemoryAccess::ReadDword => bus.read_dword_for_cpu_from_bus::<false>(address),
+            CpuMemoryAccess::FetchDword => bus.read_dword_for_cpu_from_bus::<true>(address),
+            CpuMemoryAccess::WriteByte => {
+                bus.write_byte_to_bus(address, value as u8);
+                0
+            }
+            CpuMemoryAccess::WriteWord => {
+                bus.write_word_to_bus(address, value as u16);
+                0
+            }
+            CpuMemoryAccess::WriteDword => {
+                bus.write_dword_to_bus(address, value);
+                0
+            }
+        }
+    }
+
+    /// Creates a bus of `machine_model` for the inlined path tests. The PC-9821AP gets a
+    /// GA-1280A for its flat aperture at F00000h.
+    fn inlined_path_bus(machine_model: MachineModel, a20_enabled: bool) -> Pc9801Bus<AccessTrace> {
+        let mut bus = Pc9801Bus::new_with_trace_sink(
+            machine_model,
+            CpuMode::High,
+            48_000,
+            AccessTrace::default(),
+        );
+        if machine_model == MachineModel::PC9821AP {
+            bus.install_ga1280a();
+        }
+        bus.a20_enabled = a20_enabled;
+        bus
+    }
+
+    /// Runs every CPU memory access at each of `addresses` on two buses of `machine_model`,
+    /// once through the CPU entry points and once through the full bus path, with an empty
+    /// bus cycle latch and after a display memory write. Asserts equal values, drained wait
+    /// cycles, trace events and memory.
+    fn assert_inlined_path_matches_full_bus_path(
+        machine_model: MachineModel,
+        a20_enabled: bool,
+        addresses: &[u32],
+    ) {
+        let mut inlined = inlined_path_bus(machine_model, a20_enabled);
+        let mut full = inlined_path_bus(machine_model, a20_enabled);
+        let mut value = 0x1234_5678u32;
+        for &address in addresses {
+            for access in CPU_MEMORY_ACCESSES {
+                for after_display_write in [false, true] {
+                    value = value.wrapping_mul(0x0101_0101).wrapping_add(0x9E37_79B9);
+                    let context = format!(
+                        "{machine_model:?} A20 {a20_enabled} {access:?} at {address:08X}h, \
+                         after display write {after_display_write}"
+                    );
+                    if after_display_write {
+                        Bus::write_byte(&mut inlined, 0xA8000, value as u8);
+                        Bus::write_byte(&mut full, 0xA8000, value as u8);
+                    }
+                    let inlined_value = run_inlined_access(&mut inlined, access, address, value);
+                    let full_value = run_full_bus_access(&mut full, access, address, value);
+                    assert_eq!(inlined_value, full_value, "value: {context}");
+                    let inlined_waits = Bus::drain_wait_cycles(&mut inlined);
+                    let full_waits = Bus::drain_wait_cycles(&mut full);
+                    assert_eq!(inlined_waits, full_waits, "wait cycles: {context}");
+                    let next_cycle = Bus::current_cycle(&inlined)
+                        + CPU_ACCESS_SPACING_CYCLES
+                        + inlined_waits as u64;
+                    Bus::set_current_cycle(&mut inlined, next_cycle);
+                    Bus::set_current_cycle(&mut full, next_cycle);
+                    assert_eq!(
+                        inlined.tracer().accesses,
+                        full.tracer().accesses,
+                        "trace: {context}"
+                    );
+                }
+            }
+        }
+        assert!(
+            inlined.memory.state.ram == full.memory.state.ram,
+            "{machine_model:?} A20 {a20_enabled}: main memory differs"
+        );
+        assert!(
+            inlined.memory.extended_ram == full.memory.extended_ram,
+            "{machine_model:?} A20 {a20_enabled}: extended RAM differs"
+        );
+    }
+
+    #[test]
+    fn inlined_memory_accesses_match_the_full_bus_path_at_their_range_boundaries() {
+        for machine_model in [
+            MachineModel::PC9801VX,
+            MachineModel::PC9801RA,
+            MachineModel::PC9821AS,
+            MachineModel::PC9821AP,
+        ] {
+            let extended_ram_end = EXTENDED_RAM_START
+                + inlined_path_bus(machine_model, true)
+                    .memory
+                    .extended_ram
+                    .len() as u32;
+            let addresses: Vec<u32> = (0x7FFFC..=0x8_0000)
+                .chain(0x9FFFC..=0xA_0003)
+                .chain(0xFFFFC..=0x10_0003)
+                .chain(0xEF_FFFC..=0xF0_0003)
+                .chain(extended_ram_end - 4..=extended_ram_end + 1)
+                .chain(0xFFFF_FFFC..=0xFFFF_FFFF)
+                .collect();
+            for a20_enabled in [true, false] {
+                assert_inlined_path_matches_full_bus_path(machine_model, a20_enabled, &addresses);
+            }
+        }
+    }
+
+    #[test]
+    fn a_remapped_ram_window_area_takes_the_full_bus_path() {
+        let mut bus = inlined_path_bus(MachineModel::PC9821AP, true);
+        bus.memory.state.ram[0x8_0000] = 0x33;
+        bus.memory.state.ram[0x8_0001] = 0x44;
+        bus.memory.extended_ram[0] = 0x5A;
+        assert_eq!(Bus::read_byte(&mut bus, 0x8_0000), 0x33);
+        bus.io_write_byte(0x0461, 0x10);
+        assert_eq!(Bus::read_byte(&mut bus, 0x8_0000), 0x5A);
+        Bus::write_byte(&mut bus, 0x8_0001, 0xA5);
+        assert_eq!(bus.memory.extended_ram[1], 0xA5);
+        bus.io_write_byte(0x0461, RAM_WINDOW_IDENTITY);
+        assert_eq!(Bus::read_byte(&mut bus, 0x8_0000), 0x33);
+        assert_eq!(Bus::read_byte(&mut bus, 0x8_0001), 0x44);
+    }
+
+    #[test]
+    fn word_and_dword_accesses_at_the_top_of_the_address_space_take_the_full_bus_path() {
+        for a20_enabled in [true, false] {
+            assert_inlined_path_matches_full_bus_path(
+                MachineModel::PC9821AP,
+                a20_enabled,
+                &[0xFFFF_FFFD, 0xFFFF_FFFE, 0xFFFF_FFFF],
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_bus_cycle_takes_the_wait_cycles_of_the_full_drain() {
+        for machine_model in [MachineModel::PC9821AS, MachineModel::PC9821AP] {
+            for current_cycle in [0, 1, 3, 50, 200] {
+                for io_recovery_until in [0, 2, 10, 100] {
+                    for display_floor_until in [0, 40, 300] {
+                        let mut bus = Pc9801Bus::new(machine_model, CpuMode::High, 48_000);
+                        bus.current_cycle = current_cycle;
+                        bus.io_recovery_until = io_recovery_until;
+                        bus.display_floor_until = display_floor_until;
+                        let context = format!(
+                            "{machine_model:?} cycle {current_cycle}, recovery until \
+                             {io_recovery_until}, floor until {display_floor_until}"
+                        );
+                        assert!(bus.bus_cycles_are_empty(), "{context}");
+                        let empty_wait_cycles = bus.empty_bus_cycle_wait_cycles();
+                        assert_eq!(
+                            empty_wait_cycles,
+                            bus.take_bus_busy_wait_cycles(0),
+                            "{context}"
+                        );
+                        assert!(bus.bus_cycles_are_empty(), "{context}");
+                        assert_eq!(bus.display_floor_until, display_floor_until, "{context}");
+                        assert_eq!(bus.io_recovery_until, io_recovery_until, "{context}");
+                    }
+                }
+            }
+        }
     }
 }

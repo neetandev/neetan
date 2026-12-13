@@ -1,11 +1,14 @@
 //! µPD7220 GDC (Graphics Display Controller) emulator.
 
 mod commands;
+mod draw_timing;
 mod drawing;
 mod fifo;
+mod frame;
 
 use std::ops::{Deref, DerefMut};
 
+pub use draw_timing::DrawingClocks;
 pub use fifo::FifoState;
 
 /// Status register bit 0: data ready for CPU to read from FIFO.
@@ -17,6 +20,12 @@ pub(crate) const STATUS_FIFO_FULL: u8 = 0x02;
 /// Status register bit 2: command FIFO is empty, GDC is idle.
 const STATUS_FIFO_EMPTY: u8 = 0x04;
 
+/// Figures that wait in the FIFO at most: one command byte each in the 16 entries of the FIFO.
+pub const FIGURE_QUEUE_CAPACITY: usize = 16;
+
+/// Status register bits that follow the fill of the FIFO.
+const FIFO_STATUS_BITS: u8 = STATUS_DATA_READY | STATUS_FIFO_FULL | STATUS_FIFO_EMPTY;
+
 /// Status register bit 3: GDC drawing operation in progress.
 pub const STATUS_DRAWING: u8 = 0x08;
 
@@ -24,7 +33,7 @@ pub const STATUS_DRAWING: u8 = 0x08;
 pub const STATUS_DMA_EXECUTE: u8 = 0x10;
 
 /// Status register bit 5: vertical sync is active.
-const STATUS_VSYNC: u8 = 0x20;
+pub const STATUS_VSYNC: u8 = 0x20;
 
 /// Status register bit 6: horizontal blanking period.
 const STATUS_HBLANK: u8 = 0x40;
@@ -88,8 +97,10 @@ pub struct VramOp {
 /// Result of a drawing operation.
 #[derive(Debug, Clone)]
 pub struct DrawResult {
-    /// Number of dots drawn (for timing calculation).
-    pub dot_count: u32,
+    /// Drawing cycles of the figure.
+    pub cycle_count: u32,
+    /// GDC clocks from the command to the first drawing cycle.
+    pub start_clocks: u64,
 }
 
 /// Request for VRAM read data (RDAT command).
@@ -109,8 +120,10 @@ pub enum GdcAction {
     DackWrite(VramOp),
     /// Read VRAM data for RDAT command.
     ReadVram(RdatRequest),
-    /// Master GDC timing recomputed, bus should reschedule VSYNC events.
-    TimingChanged,
+    /// RESET restarted the frame.
+    FrameRestart,
+    /// RESET command ended every drawing operation.
+    Reset,
 }
 
 save_state::runtime_state! {
@@ -221,12 +234,13 @@ pub struct GdcState {
     /// Odd/even field counter for interlace (0 or 1).
     pub current_field: u8,
 
-    /// VSYNC period in CPU cycles.
+    /// CPU cycles of one frame.
     pub vsync_period: u64,
-    /// CPU cycles for the active display period.
-    pub display_period: u64,
-    /// CPU cycles for the VSYNC blanking period.
-    pub vsync_blanking_period: u64,
+    /// CPU cycles from the start of the first active line to the rise of VSYNC at the end of
+    /// the active words of the last line of the vertical front porch.
+    pub vsync_start_period: u64,
+    /// CPU cycle at which the first active line of the current frame starts.
+    pub frame_start_cycle: u64,
 
     /// 4 scroll display partitions.
     pub scroll: [GdcScrollPartition; 4],
@@ -253,6 +267,13 @@ pub struct GdcState {
     pub dma_transfer_length: u32,
     /// Cached data word for multi-byte DMA transfers.
     pub dma_data: u16,
+
+    /// Number of figures that wait in the FIFO for the end of the figure that draws.
+    pub queued_figure_count: u8,
+    /// CPU cycles at which the drawing flags of the queued figures rise, oldest first.
+    pub queued_flag_rise_cycles: [u64; FIGURE_QUEUE_CAPACITY],
+    /// CPU cycles at which the last drawing cycles of the queued figures end, oldest first.
+    pub queued_end_cycles: [u64; FIGURE_QUEUE_CAPACITY],
 }}
 
 /// µPD7220 Graphics Display Controller.
@@ -332,8 +353,8 @@ impl Gdc {
                 dot_clock_hz: DOT_CLOCK_400LINE,
                 current_field: 0,
                 vsync_period: 0,
-                display_period: 0,
-                vsync_blanking_period: 0,
+                vsync_start_period: 0,
+                frame_start_cycle: 0,
                 scroll: [GdcScrollPartition::default(); 4],
                 blink_counter: 0,
                 rdat_pending: false,
@@ -345,6 +366,9 @@ impl Gdc {
                 dma_mod: 0,
                 dma_transfer_length: 0,
                 dma_data: 0,
+                queued_figure_count: 0,
+                queued_flag_rise_cycles: [0; FIGURE_QUEUE_CAPACITY],
+                queued_end_cycles: [0; FIGURE_QUEUE_CAPACITY],
             },
             draw_buffer: Vec::new(),
         };
@@ -404,8 +428,8 @@ impl Gdc {
                 dot_clock_hz: 0,
                 current_field: 0,
                 vsync_period: 0,
-                display_period: 0,
-                vsync_blanking_period: 0,
+                vsync_start_period: 0,
+                frame_start_cycle: 0,
                 scroll: [GdcScrollPartition::default(); 4],
                 blink_counter: 0,
                 rdat_pending: false,
@@ -417,6 +441,9 @@ impl Gdc {
                 dma_mod: 0,
                 dma_transfer_length: 0,
                 dma_data: 0,
+                queued_figure_count: 0,
+                queued_flag_rise_cycles: [0; FIGURE_QUEUE_CAPACITY],
+                queued_end_cycles: [0; FIGURE_QUEUE_CAPACITY],
             },
             draw_buffer: Vec::new(),
         }
@@ -442,6 +469,13 @@ impl Gdc {
             || state.bitmap_mod > 3
             || state.dma_type > 3
             || state.dma_mod > 3
+            || usize::from(state.queued_figure_count) > FIGURE_QUEUE_CAPACITY
+            || state
+                .queued_flag_rise_cycles
+                .iter()
+                .zip(&state.queued_end_cycles)
+                .take(usize::from(state.queued_figure_count))
+                .any(|(flag_rise_cycle, end_cycle)| flag_rise_cycle > end_cycle)
         {
             return Err(save_state::StateValidationError::new(
                 "uPD7220 command or FIFO state is invalid",
@@ -466,8 +500,7 @@ impl Gdc {
 
         // Clear read FIFO on new command (direction switches to write).
         self.fifo.clear();
-        self.status =
-            (self.status & !(STATUS_DATA_READY | STATUS_FIFO_EMPTY)) | self.fifo.status_bits();
+        self.status = (self.status & !FIFO_STATUS_BITS) | self.fifo.status_bits();
         self.rdat_pending = false;
 
         // Commands with 0 params execute immediately.
@@ -511,9 +544,13 @@ impl Gdc {
         self.apply_incremental()
     }
 
-    /// Reads and returns the status register.
+    /// Reads and returns the status register. The FIFO is not empty while the bytes of a
+    /// queued figure wait in it.
     pub fn read_status(&mut self) -> u8 {
         let mut value = self.status;
+        if self.queued_figure_count != 0 {
+            value &= !STATUS_FIFO_EMPTY;
+        }
         // Slave GDC always has light pen detect bit set.
         if self.is_slave {
             value |= STATUS_LIGHT_PEN;
@@ -521,89 +558,62 @@ impl Gdc {
         value
     }
 
+    /// Appends a figure whose drawing flag rises at `flag_rise_cycle` and whose last drawing
+    /// cycle ends at `end_cycle` to the queued figures. A figure beyond the capacity of the
+    /// FIFO extends the last queued figure.
+    pub fn queue_figure(&mut self, flag_rise_cycle: u64, end_cycle: u64) {
+        let count = usize::from(self.queued_figure_count);
+        if count == FIGURE_QUEUE_CAPACITY {
+            self.queued_end_cycles[count - 1] = end_cycle;
+            return;
+        }
+        self.queued_flag_rise_cycles[count] = flag_rise_cycle;
+        self.queued_end_cycles[count] = end_cycle;
+        self.queued_figure_count += 1;
+    }
+
+    /// Returns the CPU cycle at which the last queued figure ends, or `None` without one.
+    pub fn last_queued_end_cycle(&self) -> Option<u64> {
+        let count = usize::from(self.queued_figure_count);
+        count
+            .checked_sub(1)
+            .map(|last| self.queued_end_cycles[last])
+    }
+
+    /// Removes the oldest queued figure and returns its flag rise and end cycles.
+    pub fn dequeue_figure(&mut self) -> Option<(u64, u64)> {
+        if self.queued_figure_count == 0 {
+            return None;
+        }
+        let figure = (self.queued_flag_rise_cycles[0], self.queued_end_cycles[0]);
+        let count = usize::from(self.queued_figure_count);
+        self.queued_flag_rise_cycles.copy_within(1..count, 0);
+        self.queued_end_cycles.copy_within(1..count, 0);
+        self.queued_figure_count -= 1;
+        Some(figure)
+    }
+
     /// Reads the next byte from the read FIFO.
     pub fn read_data(&mut self) -> u8 {
         let value = self.fifo.dequeue_byte();
-        self.status =
-            (self.status & !(STATUS_DATA_READY | STATUS_FIFO_EMPTY)) | self.fifo.status_bits();
-
-        // If RDAT is pending and FIFO has space, continue filling.
-        if self.rdat_pending && self.fifo.is_empty() {
-            // Bus needs to provide more data. The bus checks rdat_pending.
-        }
-
+        self.status = (self.status & !FIFO_STATUS_BITS) | self.fifo.status_bits();
         value
     }
 
-    /// Sets or clears the VSYNC status flag.
-    pub fn set_vsync(&mut self, active: bool) {
-        if active {
-            self.status |= STATUS_VSYNC;
-        } else {
-            self.status &= !STATUS_VSYNC;
-        }
-    }
-
-    /// Sets or clears the HBLANK status flag.
-    pub fn set_hblank(&mut self, active: bool) {
-        if active {
-            self.status |= STATUS_HBLANK;
-        } else {
-            self.status &= !STATUS_HBLANK;
-        }
-    }
-
-    /// Recomputes the HBLANK status flag from the time remaining until the
-    /// next frame transition event.
-    ///
-    /// Real PC-98 software polls GDC status bit 6 directly while waiting for
-    /// horizontal retrace. We model this from the remaining cycles to the
-    /// next frame event, which preserves the correct phase relationship across
-    /// both display and vertical blank intervals.
-    pub fn update_hblank_status(&mut self, cycles_until_frame_event: Option<u64>) {
-        if self.aw == 0 || self.al == 0 || self.dot_clock_hz == 0 || self.cpu_clock_hz == 0 {
-            self.set_hblank(false);
-            return;
-        }
-
-        let total_chars = u64::from(self.hs + self.hbp + self.aw + self.hfp);
-        let horiz_mult: u64 = if self.display_mode == DISPLAY_MODE_GRAPHICS {
-            16
-        } else {
-            8
-        };
-        let cpu = u64::from(self.cpu_clock_hz);
-        let dot = u64::from(self.dot_clock_hz);
-        let line_period = cpu * total_chars * horiz_mult / dot;
-        let mut hblank_period = cpu * u64::from(self.hs) * horiz_mult / dot;
-
-        if line_period == 0 {
-            self.set_hblank(false);
-            return;
-        }
-
-        if hblank_period == 0 && self.hs != 0 {
-            hblank_period = 1;
-        }
-
-        let Some(remaining) = cycles_until_frame_event else {
-            self.set_hblank(false);
-            return;
-        };
-
-        self.set_hblank(remaining % line_period < hblank_period);
-    }
-
-    /// Handles the VSYNC event: sets the status flag, increments the blink counter,
-    /// and toggles the field counter for interlace modes.
+    /// Handles the rise of VSYNC: increments the blink counter and toggles the field counter
+    /// for interlace modes.
     pub fn on_vsync_event(&mut self) {
-        self.set_vsync(true);
         self.state.blink_counter = self.state.blink_counter.wrapping_add(1);
         if self.state.interlace_mode == 0x08 || self.state.interlace_mode == 0x09 {
             self.state.current_field ^= 1;
         } else {
             self.state.current_field = 0;
         }
+    }
+
+    /// Sets the DRAWING status flag at the first drawing cycle of a figure.
+    pub fn on_drawing_start(&mut self) {
+        self.status |= STATUS_DRAWING;
     }
 
     /// Clears the DRAWING status flag (called when drawing timing event fires).
@@ -640,8 +650,7 @@ impl Gdc {
             self.reset_figs_params();
         }
 
-        self.status =
-            (self.status & !(STATUS_DATA_READY | STATUS_FIFO_EMPTY)) | self.fifo.status_bits();
+        self.status = (self.status & !FIFO_STATUS_BITS) | self.fifo.status_bits();
         self.rdat_remaining > 0
     }
 
@@ -842,41 +851,6 @@ impl Gdc {
         }
 
         byte
-    }
-
-    /// Recomputes display timing from current SYNC parameters and dot clock.
-    ///
-    /// Derives vsync_period, display_period, and vsync_blanking_period from
-    /// the character clock (dot_clock / 8), horizontal/vertical totals, and
-    /// the CPU clock frequency.
-    pub fn recompute_timing(&mut self) {
-        if self.aw == 0 || self.al == 0 || self.dot_clock_hz == 0 || self.cpu_clock_hz == 0 {
-            return;
-        }
-        let vert_mult: u64 = if self.interlace_mode == 0x09 { 2 } else { 1 };
-        let total_chars = u64::from(self.hs + self.hbp + self.aw + self.hfp);
-        let total_lines =
-            (u64::from(self.vs + self.vbp + self.vfp) + u64::from(self.al)) * vert_mult;
-        let active_lines = u64::from(self.al) * vert_mult;
-
-        // dot_clock / 8 = character clock (master GDC text mode: 8 dots per char)
-        // frame_chars = total_chars * total_lines
-        // frame_time_s = frame_chars / char_clock = frame_chars * 8 / dot_clock
-        // vsync_period = frame_time_s * cpu_clock
-        let cpu = u64::from(self.cpu_clock_hz);
-        let dot = u64::from(self.dot_clock_hz);
-        let horiz_mult: u64 = if self.display_mode == DISPLAY_MODE_GRAPHICS {
-            16
-        } else {
-            8
-        };
-        self.vsync_period = cpu * total_chars * total_lines * horiz_mult / dot;
-
-        if total_lines == 0 || self.vsync_period == 0 {
-            return;
-        }
-        self.display_period = self.vsync_period * active_lines / total_lines;
-        self.vsync_blanking_period = self.vsync_period - self.display_period;
     }
 
     /// Updates scroll partition data from current Parameter RAM contents.

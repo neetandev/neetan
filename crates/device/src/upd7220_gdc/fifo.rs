@@ -34,6 +34,11 @@ impl FifoState {
         self.read_pos = 0;
     }
 
+    /// Returns whether the FIFO holds room for the two bytes of a word.
+    pub fn has_room_for_word(&self) -> bool {
+        self.count <= 14
+    }
+
     /// Enqueues a byte into the FIFO.
     pub fn queue_byte(&mut self, value: u8) {
         if self.count < 16 {

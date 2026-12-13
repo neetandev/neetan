@@ -9,8 +9,8 @@ use std::{
 };
 
 use crate::{
-    OwnedTraceEvent, ProcessorSnapshot, TraceContext, TraceEvent, TraceEventKey, TraceInterest,
-    TraceSink,
+    OwnedTraceEvent, ProcessorSnapshot, TraceContext, TraceEvent, TraceEventClass, TraceEventKey,
+    TraceInterest, TraceSink,
 };
 
 /// Default number of owned events retained by an application trace queue.
@@ -477,6 +477,24 @@ impl ApplicationTraceSink {
     pub fn presentation_boundary_reached(&self) -> bool {
         self.state.borrow().presentation_boundary_reached
     }
+
+    /// Records `event` at `context` when the sink is interested in it, and marks the armed
+    /// presentation boundary as reached when `event` presents its frame.
+    #[inline(never)]
+    fn trace_event(&mut self, context: TraceContext, event: TraceEvent<'_>) {
+        if let TraceEvent::Presentation(presentation) = event {
+            let mut state = self.state.borrow_mut();
+            if let Some(target) = state.presentation_yield_target
+                && presentation.frame >= target
+            {
+                state.presentation_boundary_reached = true;
+            }
+        }
+        if self.interested(event.key()) {
+            self.record(context, event);
+            self.ring_capture(context, event);
+        }
+    }
 }
 
 impl Default for ApplicationTraceSink {
@@ -504,19 +522,19 @@ impl TraceSink for ApplicationTraceSink {
         true
     }
 
+    #[inline]
+    fn collects_class(&self, class: TraceEventClass) -> bool {
+        class == TraceEventClass::Presentation || self.interest.get().contains(class)
+    }
+
+    #[inline]
     fn trace(&mut self, context: TraceContext, event: TraceEvent<'_>) {
-        if let TraceEvent::Presentation(presentation) = event {
-            let mut state = self.state.borrow_mut();
-            if let Some(target) = state.presentation_yield_target
-                && presentation.frame >= target
-            {
-                state.presentation_boundary_reached = true;
-            }
+        if !matches!(event, TraceEvent::Presentation(_))
+            && !self.interest.get().contains(event.key().class())
+        {
+            return;
         }
-        if self.interested(event.key()) {
-            self.record(context, event);
-            self.ring_capture(context, event);
-        }
+        self.trace_event(context, event);
     }
 
     fn yield_requested(&self) -> bool {

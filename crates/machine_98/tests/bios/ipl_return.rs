@@ -170,10 +170,19 @@ fn make_ide_hdd(ipl: &[u8]) -> HddImage {
 fn run_until_halted<C: Pc98RuntimeCpu>(machine: &mut Pc98Machine<C>, label: &str) {
     const MAX_CYCLES: u64 = 500_000_000;
     const CHECK_INTERVAL: u64 = 1_000_000;
+    /// Clocks that the search steps one at a time after each interval. A loop that halts for
+    /// a single clock, such as a HLT under the single-step trap, halts inside this window.
+    const HALT_SCAN_CLOCKS: u32 = 1_000;
 
     let mut total_cycles = 0u64;
     loop {
         total_cycles += machine.run_for(CHECK_INTERVAL);
+        for _ in 0..HALT_SCAN_CLOCKS {
+            if machine.cpu.halted() {
+                return;
+            }
+            total_cycles += machine.run_for(1);
+        }
         if machine.cpu.halted() {
             return;
         }

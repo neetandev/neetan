@@ -1865,15 +1865,16 @@ impl FloppyController {
         Some(self.drives[drive].as_ref()?.image().track_slot_count())
     }
 
-    /// Sets all FDC state to match the PC-98 post-ITF boot state.
-    pub fn initialize_boot_state(&mut self, pit_clock_hz: u32) {
+    /// Sets all FDC state to match the PC-98 post-ITF boot state of the 8 MHz clock lineage
+    /// when `is_8mhz_lineage` is set and of the 5/10 MHz lineage otherwise.
+    pub fn initialize_boot_state(&mut self, is_8mhz_lineage: bool) {
         self.fdc_1mb.state.status = 0x80;
         self.fdc_1mb.state.control = 0x18;
         self.fdc_1mb.state.prev_control = 0xC8;
         self.fdc_1mb.state.command = 0x07;
         self.fdc_1mb.state.params[0] = 0x03;
         self.fdc_1mb.state.drive_st0 = [0x20, 0x21, 0x22, 0x23];
-        if pit_clock_hz == 1_996_800 {
+        if is_8mhz_lineage {
             self.fdc_1mb.state.srt = 12;
             self.fdc_1mb.state.hut = 15;
             self.fdc_1mb.state.hlt = 18;

@@ -73,32 +73,116 @@ fn graphics_vram_access() {
 }
 
 #[test]
-fn bus_clock_config_uses_cpu_mode_without_changing_pit_lineage() {
+fn bus_clock_config_follows_cpu_mode() {
     let cases = [
-        (MachineModel::PC9801F, 5_000_000, 8_000_000, 1_996_800),
-        (MachineModel::PC9801VM, 8_000_000, 10_000_000, 2_457_600),
-        (MachineModel::PC9801VX, 8_000_000, 10_000_000, 2_457_600),
-        (MachineModel::PC9801RS, 16_000_000, 16_000_000, 1_996_800),
-        (MachineModel::PC9801RA, 20_000_000, 20_000_000, 1_996_800),
-        (MachineModel::PC9821AS, 33_000_000, 33_000_000, 1_996_800),
-        (MachineModel::PC9821AP, 66_000_000, 66_000_000, 1_996_800),
+        (
+            MachineModel::PC9801F,
+            4_915_200,
+            7_987_200,
+            2_457_600,
+            1_996_800,
+        ),
+        (
+            MachineModel::PC9801VM,
+            7_991_992,
+            9_830_400,
+            1_997_998,
+            2_457_600,
+        ),
+        (
+            MachineModel::PC9801VX,
+            7_987_200,
+            9_830_400,
+            1_996_800,
+            2_457_600,
+        ),
+        (
+            MachineModel::PC9801RS,
+            16_000_000,
+            16_000_000,
+            1_996_800,
+            1_996_800,
+        ),
+        (
+            MachineModel::PC9801RA,
+            20_000_000,
+            20_000_000,
+            1_996_800,
+            1_996_800,
+        ),
+        (
+            MachineModel::PC9821AS,
+            33_000_000,
+            33_000_000,
+            1_996_800,
+            1_996_800,
+        ),
+        (
+            MachineModel::PC9821AP,
+            66_000_000,
+            66_000_000,
+            1_996_800,
+            1_996_800,
+        ),
     ];
 
-    for (model, low_clock_hz, high_clock_hz, pit_clock_hz) in cases {
+    for (model, low_clock_hz, high_clock_hz, low_pit_clock_hz, high_pit_clock_hz) in cases {
         let low_bus = Pc9801Bus::<NoTrace>::new(model, CpuMode::Low, 48000);
         let high_bus = Pc9801Bus::<NoTrace>::new(model, CpuMode::High, 48000);
 
         assert_eq!(low_bus.cpu_clock_hz(), low_clock_hz, "{model} low clock");
         assert_eq!(high_bus.cpu_clock_hz(), high_clock_hz, "{model} high clock");
-        assert_eq!(low_bus.pit_clock_hz(), pit_clock_hz, "{model} low PIT");
-        assert_eq!(high_bus.pit_clock_hz(), pit_clock_hz, "{model} high PIT");
+        assert_eq!(low_bus.pit_clock_hz(), low_pit_clock_hz, "{model} low PIT");
+        assert_eq!(
+            high_bus.pit_clock_hz(),
+            high_pit_clock_hz,
+            "{model} high PIT"
+        );
     }
 }
 
 #[test]
-fn kanji_ram_stub() {
+fn pc9801vm_port_42h_bit_5_reports_the_clock_lineage_of_the_cpu_mode() {
+    const PORT_B_8MHZ_LINEAGE: u8 = 0x20;
+    let mut low_bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::Low, 48000);
+    let mut high_bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
+
+    assert_eq!(
+        low_bus.io_read_byte(0x42) & PORT_B_8MHZ_LINEAGE,
+        PORT_B_8MHZ_LINEAGE,
+        "8 MHz mode"
+    );
+    assert_eq!(
+        high_bus.io_read_byte(0x42) & PORT_B_8MHZ_LINEAGE,
+        0x00,
+        "10 MHz mode"
+    );
+}
+
+/// Selects the gaiji 7621h for the CG window through ports A1h and A3h and writes `pattern` to
+/// its first line at A4001h. Returns the byte read back.
+fn cg_window_gaiji_round_trip(bus: &mut Pc9801Bus<NoTrace>, pattern: u8) -> u8 {
+    bus.io_write_byte(0xA1, 0x21);
+    bus.io_write_byte(0xA3, 0x56);
+    bus.write_byte(0xA4001, pattern);
+    bus.read_byte(0xA4001)
+}
+
+/// The PC-9801VM maps the CG window at A4000h-A4FFFh, as measured on a PC-9801VM2.
+#[test]
+fn cg_window_is_mapped_on_the_vm() {
     let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
 
+    assert_eq!(cg_window_gaiji_round_trip(&mut bus, 0x5A), 0x5A);
+    assert_eq!(cg_window_gaiji_round_trip(&mut bus, 0xA5), 0xA5);
+}
+
+/// The PC-9801F decodes no memory at A4000h-A4FFFh.
+#[test]
+fn cg_window_is_absent_on_the_f() {
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::High, 48000);
+
+    assert_eq!(cg_window_gaiji_round_trip(&mut bus, 0x5A), 0xFF);
     assert_eq!(bus.read_byte(0xA4000), 0xFF);
     assert_eq!(bus.read_byte(0xA4FFF), 0xFF);
 }
@@ -338,14 +422,16 @@ fn pc9821_pit_latch_command_applies_delay() {
     bus.io_write_byte(0x71, 0x03);
     bus.drain_wait_cycles();
 
-    bus.set_current_cycle(1000);
+    const LATCH_DELAY_CYCLES: i64 = 67;
+    const IO_WAIT_CYCLES: i64 = 28;
+    bus.set_current_cycle(1500);
     bus.io_write_byte(0x77, 0x00);
-    assert_eq!(bus.drain_wait_cycles(), 68);
+    assert_eq!(bus.drain_wait_cycles(), LATCH_DELAY_CYCLES + IO_WAIT_CYCLES);
 
     let low = bus.io_read_byte(0x71);
     let high = bus.io_read_byte(0x71);
     let count = (high as u16) << 8 | low as u16;
-    assert_eq!(count, 968);
+    assert_eq!(count, 953);
 }
 
 #[test]

@@ -61,20 +61,30 @@ fn halted_timer_machine() -> Pc9801Vm {
     machine
 }
 
+/// Runs a halted machine from event to event until the timer interrupt is pending and returns
+/// the cycle of the timer event. Each run ends exactly at its event with the CPU still halted.
+fn run_to_timer_event(machine: &mut Pc9801Vm) -> u64 {
+    let instruction_pointer = machine.cpu.ip();
+    loop {
+        let start_cycle = machine.bus.current_cycle();
+        let event_cycle = machine.bus.next_event_cycle().unwrap();
+
+        let ran_cycles = machine.run_for(event_cycle - start_cycle);
+
+        assert_eq!(ran_cycles, event_cycle - start_cycle);
+        assert_eq!(machine.bus.current_cycle(), event_cycle);
+        assert_eq!(machine.cpu.ip(), instruction_pointer);
+        assert!(machine.cpu.halted());
+        if machine.bus.has_irq_pending() {
+            return event_cycle;
+        }
+    }
+}
+
 #[test]
 fn event_at_budget_boundary_wakes_cpu_on_next_run() {
     let mut machine = halted_timer_machine();
-    let start_cycle = machine.bus.current_cycle();
-    let event_cycle = machine.bus.next_event_cycle().unwrap();
-    let instruction_pointer = machine.cpu.ip();
-
-    let ran_cycles = machine.run_for(event_cycle - start_cycle);
-
-    assert_eq!(ran_cycles, event_cycle - start_cycle);
-    assert_eq!(machine.bus.current_cycle(), event_cycle);
-    assert_eq!(machine.cpu.ip(), instruction_pointer);
-    assert!(machine.cpu.halted());
-    assert!(machine.bus.has_irq_pending());
+    run_to_timer_event(&mut machine);
 
     machine.run_for(1);
 
@@ -83,11 +93,11 @@ fn event_at_budget_boundary_wakes_cpu_on_next_run() {
 
 #[test]
 fn event_before_budget_boundary_resumes_cpu_in_same_run() {
+    let timer_event_cycle = run_to_timer_event(&mut halted_timer_machine());
     let mut machine = halted_timer_machine();
     let start_cycle = machine.bus.current_cycle();
-    let event_cycle = machine.bus.next_event_cycle().unwrap();
 
-    machine.run_for(event_cycle - start_cycle + 256);
+    machine.run_for(timer_event_cycle - start_cycle + 256);
 
     assert_eq!(machine.bus.read_byte(0x00500), 1);
     assert_eq!(machine.bus.read_byte(0x00501), 1);

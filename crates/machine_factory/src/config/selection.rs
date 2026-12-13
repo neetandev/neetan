@@ -161,8 +161,8 @@ impl MachineSelection {
         }
     }
 
-    /// Returns the clock of the main CPU in Hz in the CPU mode `mode`. `None` for a family
-    /// whose machine has no CPU mode.
+    /// Returns the nominal clock of the main CPU in Hz in the CPU mode `mode`, as the user sees
+    /// it. `None` for a family whose machine has no CPU mode.
     #[must_use]
     #[cfg_attr(
         not(any(
@@ -174,10 +174,10 @@ impl MachineSelection {
         )),
         expect(unused_variables)
     )]
-    pub fn cpu_clock_hz(self, mode: CpuMode) -> Option<u32> {
+    pub fn nominal_cpu_clock_hz(self, mode: CpuMode) -> Option<u32> {
         match self {
             #[cfg(feature = "pc98")]
-            Self::Pc98(model) => Some(model.cpu_clock_hz(mode)),
+            Self::Pc98(model) => Some(model.nominal_cpu_clock_hz(mode)),
             #[cfg(feature = "pc88")]
             Self::Pc88(model) => Some(match mode {
                 CpuMode::Low => model.main_clock_hz_4mhz(),

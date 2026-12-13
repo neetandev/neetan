@@ -144,12 +144,6 @@ pub struct Pc98InspectionState {
     pub protected_memory_max: u8,
     /// Whether NEC B-bank EMS (port 0x043F bit 1) is supported.
     pub b_bank_ems: bool,
-    /// Current text RAM access wait penalty in CPU cycles.
-    pub tram_wait: i64,
-    /// Current graphics VRAM access wait penalty in CPU cycles.
-    pub vram_wait: i64,
-    /// Current GRCG VRAM access wait penalty in CPU cycles.
-    pub grcg_wait: i64,
     /// Whether the BIOS interval timer single-shot service is currently armed.
     pub bios_interval_timer_active: bool,
 }

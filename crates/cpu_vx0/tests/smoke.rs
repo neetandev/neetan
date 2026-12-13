@@ -276,11 +276,11 @@ fn program_from_loaded_state_on_the_v30() {
     assert_eq!(
         run.instruction_starts,
         [
-            0, 4, 18, 46, 50, 63, 67, 78, 86, 90, 95, 100, 103, 105, 139, 143, 147, 171, 177, 220,
-            222, 244
+            0, 4, 17, 49, 53, 66, 70, 81, 91, 95, 99, 104, 107, 109, 143, 147, 151, 175, 181, 223,
+            225, 247
         ]
     );
-    assert_eq!(cpu.cycle_count(), 245);
+    assert_eq!(cpu.cycle_count(), 248);
     assert_eq!(
         run.trace,
         [
@@ -290,21 +290,24 @@ fn program_from_loaded_state_on_the_v30() {
             "20410106312",
             "30710106103",
             "4071010631E",
-            "11410108310",
-            "20410108000",
-            "30710108300",
-            "40710108000",
+            "00700000310",
+            "00700000000",
+            "00700000300",
             "00700000000",
             "00700000000",
             "11520010000",
             "20520010000",
             "30720010000",
             "40720010000",
+            "11410108000",
+            "20410108000",
+            "30710108101",
+            "40710108000",
             "1141010A000",
-            "2041010A000",
-            "3071010A101",
-            "4071010A306",
-            "1141010C311",
+            "2041010A306",
+            "3071010A311",
+            "4071010A000",
+            "1141010C000",
             "2041010C000",
             "3071010C300",
             "4071010C000",
@@ -329,9 +332,6 @@ fn program_from_loaded_state_on_the_v30() {
             "11620012000",
             "20620012000",
             "30720012000",
-            "40720012000",
-            "1141011013D",
-            "20410110000",
         ]
     );
 }
@@ -409,7 +409,7 @@ fn program_with_wait_states() {
         (
             NecVx0Model::V30,
             vec![
-                0, 4, 19, 50, 54, 69, 73, 83, 92, 96, 102, 107, 111, 113, 148, 152, 156, 180, 186,
+                0, 4, 17, 51, 55, 69, 73, 83, 92, 96, 102, 107, 111, 113, 148, 152, 156, 180, 186,
                 231, 233, 258,
             ],
             259,
@@ -428,6 +428,35 @@ fn program_with_wait_states() {
         assert_eq!(run.instruction_starts, starts, "{model:?}");
         assert_eq!(cpu.cycle_count(), cycles, "{model:?}");
     }
+}
+
+/// Runs the stores and LEA forms with displacements on the V30 and pins the EA delay split:
+/// the stores use the delay of the operand transfer, LEA keeps the delay of its displacement.
+#[test]
+fn stores_and_lea_with_displacements_on_the_v30() {
+    let mut cpu = NecVx0::new(NecVx0Model::V30);
+    let mut bus = TestBus::new();
+    bus.put(
+        PROGRAM_ADDRESS,
+        &[
+            0x89, 0x84, 0x34, 0x12, // MOV [SI+1234h],AX
+            0x89, 0x44, 0x12, // MOV [SI+12h],AX
+            0x8D, 0x84, 0x34, 0x12, // LEA AX,[SI+1234h]
+            0x8D, 0x44, 0x12, // LEA AX,[SI+12h]
+            0xC7, 0x84, 0x34, 0x12, 0x78, 0x56, // MOV word [SI+1234h],5678h
+            0xF4, // HLT
+        ],
+    );
+    let queue_length = cpu.queue_capacity();
+    load_state(&mut cpu, &bus, 0xF002, queue_length);
+    cpu.set_register(Register::Ax, 0xABCD);
+    cpu.set_register(Register::Si, 0x0010);
+    let run = run_until_halt(&mut cpu, &mut bus, 0);
+
+    assert_eq!(run.instruction_starts, [0, 12, 24, 31, 35, 52]);
+    assert_eq!(bus.bytes(0x21244, 2), &[0x78, 0x56]);
+    assert_eq!(bus.bytes(0x20022, 2), &[0xCD, 0xAB]);
+    assert_eq!(cpu.register(Register::Ax), 0x0022);
 }
 
 /// Creates a bus that raises INTR with vector 30h and holds the handler INC DX; HLT.
@@ -583,7 +612,7 @@ fn emulation_mode_round_trip() {
 
 #[test]
 fn single_instruction_stops_at_the_next_first_byte() {
-    for model in [NecVx0Model::V30, NecVx0Model::V20] {
+    for (model, next_first_byte) in [(NecVx0Model::V30, 32), (NecVx0Model::V20, 32)] {
         let mut cpu = NecVx0::new_single_instruction(model);
         let mut bus = TestBus::new();
         // ADD [BX+SI+10h],AX; NOP
@@ -607,13 +636,13 @@ fn single_instruction_stops_at_the_next_first_byte() {
             clocks += 1;
         }
 
-        assert_eq!(clocks, 33, "{model:?}");
-        assert_eq!(first_bytes, [0, 32], "{model:?}");
+        assert_eq!(clocks, next_first_byte + 1, "{model:?}");
+        assert_eq!(first_bytes, [0, next_first_byte], "{model:?}");
         assert_eq!(cpu.instruction_count(), 1, "{model:?}");
         assert_eq!(cpu.current_instruction_pointer(), 0x0103, "{model:?}");
         assert_eq!(bus.bytes(DATA_ADDRESS + 7, 2), &[0x33, 0x44], "{model:?}");
         cpu.clock(&mut bus);
-        assert_eq!(cpu.cycle_count(), 34, "{model:?}");
+        assert_eq!(cpu.cycle_count(), next_first_byte + 2, "{model:?}");
         assert_eq!(cpu.next_instruction_pointer(), 0x0103, "{model:?}");
     }
 }

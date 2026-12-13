@@ -18,6 +18,21 @@ const MODE_RMW: u8 = 0x40;
 /// Number of tile registers (one per VRAM plane).
 const TILE_REGISTER_COUNT: usize = 4;
 
+/// Plane enable bits of the mode register, active low.
+const MODE_PLANE_ENABLE_MASK: u8 = 0x0F;
+
+/// Number of enabled-plane counts: zero to four planes.
+pub const GRCG_PLANE_COUNTS: usize = TILE_REGISTER_COUNT + 1;
+
+/// Number of timing indexes: the TDW/TCR mode and the RMW mode, each by enabled-plane count.
+pub const GRCG_TIMING_INDEXES: usize = 2 * GRCG_PLANE_COUNTS;
+
+/// Returns the timing index of a GRCG mode: the enabled-plane count `plane_count`, plus
+/// `GRCG_PLANE_COUNTS` in the RMW mode.
+pub const fn grcg_timing_index(rmw: bool, plane_count: usize) -> usize {
+    rmw as usize * GRCG_PLANE_COUNTS + plane_count
+}
+
 /// GRCG chip version. Determines which features are available.
 /// 0=none, 1=GRCG v1 (VM), 2=GRCG v2 (VX), 3=EGC (VX+).
 pub const GRCG_CHIP_NONE: u8 = 0;
@@ -102,6 +117,16 @@ impl Grcg {
     /// Planes are enabled when the corresponding bit is 0 (active-low).
     pub fn plane_enabled(&self, p: usize) -> bool {
         self.state.mode & (1 << p) == 0
+    }
+
+    /// Returns the number of planes that the mode register enables.
+    pub const fn enabled_plane_count(&self) -> usize {
+        (!self.state.mode & MODE_PLANE_ENABLE_MASK).count_ones() as usize
+    }
+
+    /// Returns the timing index of the current mode, see `grcg_timing_index`.
+    pub const fn timing_index(&self) -> usize {
+        grcg_timing_index(self.state.mode & MODE_RMW != 0, self.enabled_plane_count())
     }
 
     /// Returns true if GDC drawing should route through GRCG/EGC (chip >= 2 only).
@@ -219,6 +244,24 @@ mod tests {
         assert!(grcg.plane_enabled(1));
         assert!(!grcg.plane_enabled(2));
         assert!(grcg.plane_enabled(3));
+    }
+
+    #[test]
+    fn timing_index_counts_the_enabled_planes_per_mode() {
+        let mut grcg = Grcg::new(GRCG_CHIP_V1);
+        for (mode, plane_count, timing_index) in [
+            (0x80, 4, 4),
+            (0x8E, 1, 1),
+            (0x8F, 0, 0),
+            (0x85, 2, 2),
+            (0xC0, 4, 9),
+            (0xCE, 1, 6),
+            (0xC8, 3, 8),
+        ] {
+            grcg.write_mode(mode);
+            assert_eq!(grcg.enabled_plane_count(), plane_count, "{mode:02X}");
+            assert_eq!(grcg.timing_index(), timing_index, "{mode:02X}");
+        }
     }
 
     #[test]

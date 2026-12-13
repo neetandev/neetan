@@ -1,6 +1,9 @@
 use crate::{
     Pc9801Bus, TraceSink,
-    bus::{E_PLANE_PAGE_SIZE_BYTES, GRAPHICS_PAGE_SIZE_BYTES},
+    bus::{
+        E_PLANE_PAGE_SIZE_BYTES, GRAPHICS_PAGE_SIZE_BYTES,
+        bus_timing::{BUS_READ, BUS_WRITE, DISPLAY_VRAM},
+    },
 };
 
 impl<T: TraceSink> Pc9801Bus<T> {
@@ -82,7 +85,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     pub(super) fn grcg_write_byte(&mut self, address: u32, value: u8) {
-        self.pending_wait_cycles += self.grcg_wait;
+        self.add_grcg_wait::<BUS_WRITE>();
         let offset = Self::graphics_vram_offset(address);
         if !self.grcg.is_rmw() {
             // TDW: write tile to each enabled plane, ignore CPU data
@@ -112,11 +115,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
     pub(super) fn grcg_read_byte(&mut self, address: u32) -> u8 {
         if self.grcg.is_rmw() {
             // RMW reads use standard VRAM wait.
-            self.pending_wait_cycles += self.vram_wait;
+            self.add_display_memory_wait::<BUS_READ, DISPLAY_VRAM>();
             return self.read_byte_with_access_page(address);
         }
         // TCR reads use GRCG wait.
-        self.pending_wait_cycles += self.grcg_wait;
+        self.add_grcg_wait::<BUS_READ>();
         // TCR: compare VRAM against tiles, return match bitmask
         let offset = Self::graphics_vram_offset(address);
         let mut result = 0xFF;
@@ -132,7 +135,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     pub(super) fn grcg_write_word(&mut self, address: u32, value: u16) {
-        self.pending_wait_cycles += self.grcg_wait;
+        self.add_grcg_wait::<BUS_WRITE>();
         let offset = Self::graphics_vram_offset(address);
         let low = value as u8;
         let high = (value >> 8) as u8;
@@ -165,12 +168,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     pub(super) fn grcg_read_word(&mut self, address: u32) -> u16 {
         if self.grcg.is_rmw() {
-            self.pending_wait_cycles += self.vram_wait;
+            self.add_display_memory_wait::<BUS_READ, DISPLAY_VRAM>();
             let low = self.read_byte_with_access_page(address) as u16;
             let high = self.read_byte_with_access_page(address.wrapping_add(1)) as u16;
             return low | (high << 8);
         }
-        self.pending_wait_cycles += self.grcg_wait;
+        self.add_grcg_wait::<BUS_READ>();
         let offset = Self::graphics_vram_offset(address);
         let mut result_lo: u8 = 0xFF;
         let mut result_hi: u8 = 0xFF;
@@ -188,7 +191,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     pub(super) fn egc_read_byte(&mut self, address: u32) -> u8 {
-        self.pending_wait_cycles += self.grcg_wait;
+        self.add_egc_read_wait();
         self.egc_read_byte_inner(address)
     }
 
@@ -208,7 +211,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     pub(super) fn egc_write_byte(&mut self, address: u32, value: u8) {
-        self.pending_wait_cycles += self.grcg_wait;
+        self.add_grcg_wait::<BUS_WRITE>();
         self.egc_write_byte_inner(address, value);
     }
 
@@ -240,7 +243,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     pub(super) fn egc_read_word(&mut self, address: u32) -> u16 {
-        self.pending_wait_cycles += self.grcg_wait;
+        self.add_egc_read_wait();
         if address & 1 != 0 {
             // Misaligned: decompose into two byte operations (no extra wait charge).
             return if !self.egc.is_descending() {
@@ -268,7 +271,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     pub(super) fn egc_write_word(&mut self, address: u32, value: u16) {
-        self.pending_wait_cycles += self.grcg_wait;
+        self.add_grcg_wait::<BUS_WRITE>();
         self.egc_write_word_inner(address, value);
     }
 
@@ -310,8 +313,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
+    /// Writes a doubleword through the EGC in two 16-bit bus cycles.
     pub(super) fn egc_write_dword(&mut self, address: u32, value: u32) {
-        self.pending_wait_cycles += self.grcg_wait;
+        self.add_grcg_wait::<BUS_WRITE>();
+        self.begin_bus_cycle();
+        self.add_grcg_wait::<BUS_WRITE>();
         if !self.egc.is_descending() {
             self.egc_write_word_inner(address, value as u16);
             self.egc_write_word_inner(address.wrapping_add(2), (value >> 16) as u16);
@@ -428,43 +434,55 @@ mod tests {
     }
 
     #[test]
-    fn egc_aligned_word_write_charges_one_grcg_wait() {
+    fn egc_aligned_word_write_takes_the_grcg_wait_states_once() {
         let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VX, CpuMode::High, 48000);
         enable_egc_mode(&mut bus);
         bus.grcg.write_mode(0x80);
 
         bus.pending_wait_cycles = 0;
         bus.egc_write_word(0xA8000, 0x1234);
-        assert_eq!(bus.pending_wait_cycles, 8);
+        assert_eq!(bus.pending_wait_cycles, 0);
+        assert_eq!(bus.display_cycle_wait_cycles, 11);
     }
 
     #[test]
-    fn egc_misaligned_word_write_charges_one_grcg_wait() {
+    fn egc_misaligned_word_write_takes_the_grcg_wait_states_once() {
         let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VX, CpuMode::High, 48000);
         enable_egc_mode(&mut bus);
         bus.grcg.write_mode(0x80);
 
         bus.pending_wait_cycles = 0;
         bus.egc_write_word(0xA8001, 0x1234); // misaligned
+        assert_eq!(bus.pending_wait_cycles, 0);
         assert_eq!(
-            bus.pending_wait_cycles, 8,
-            "misaligned should charge exactly 1x grcg_wait"
+            bus.display_cycle_wait_cycles, 11,
+            "a misaligned access takes the GRCG wait states once"
         );
     }
 
     #[test]
     fn egc_mono_dword_write_draws_color_and_preserves_zero_bits() {
-        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VX, CpuMode::High, 48000);
+        const EGC_WRITE_WAIT_CYCLES: i64 = 22;
+        const SECOND_CYCLE_FLOOR_WAIT_CYCLES: i64 = 37;
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801RA, CpuMode::High, 48000);
         bus.set_graphics_extension_enabled(true);
         enable_egc_mode(&mut bus);
         bus.grcg.write_mode(0x80);
         configure_egc_mono(&mut bus, 10, 0xAC, 0x0000);
         seed_background_color5(&mut bus, 0, 4);
 
-        bus.pending_wait_cycles = 0;
+        bus.drain_wait_cycles();
         bus.write_dword(0xA8000, 0x81CC_AAF0);
 
-        assert_eq!(bus.pending_wait_cycles, 8);
+        assert_eq!(
+            bus.pending_wait_cycles,
+            EGC_WRITE_WAIT_CYCLES + SECOND_CYCLE_FLOOR_WAIT_CYCLES,
+            "the first 16-bit cycle and the floor of the first cycle"
+        );
+        assert_eq!(
+            bus.display_cycle_wait_cycles, EGC_WRITE_WAIT_CYCLES,
+            "the second 16-bit cycle"
+        );
         assert_eq!(graphics_pixel(&bus, 0), 10);
         assert_eq!(graphics_pixel(&bus, 4), 5);
         assert_eq!(graphics_pixel(&bus, 8), 10);
@@ -492,16 +510,28 @@ mod tests {
     }
 
     #[test]
-    fn egc_misaligned_word_read_charges_one_grcg_wait() {
+    fn egc_misaligned_word_read_takes_its_wait_states_once() {
+        const EGC_READ_WRITE_MODE_REGISTER: u8 = 0x04;
+        const EGC_COMPARE_READ: u16 = 0x2000;
         let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VX, CpuMode::High, 48000);
         enable_egc_mode(&mut bus);
         bus.grcg.write_mode(0x80);
 
         bus.pending_wait_cycles = 0;
         let _ = bus.egc_read_word(0xA8001); // misaligned
+        assert_eq!(bus.pending_wait_cycles, 0);
         assert_eq!(
-            bus.pending_wait_cycles, 8,
-            "misaligned should charge exactly 1x grcg_wait"
+            bus.display_cycle_wait_cycles, 13,
+            "a misaligned read takes the VRAM read wait states once"
+        );
+
+        bus.egc
+            .write_register_word(EGC_READ_WRITE_MODE_REGISTER, EGC_COMPARE_READ);
+        let _ = bus.egc_read_word(0xA8001);
+        assert_eq!(bus.pending_wait_cycles, 0);
+        assert_eq!(
+            bus.display_cycle_wait_cycles, 46,
+            "a misaligned compare read takes the TCR read wait states once"
         );
     }
 

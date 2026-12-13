@@ -28,9 +28,11 @@ use software_renderer::SoftwareRenderer;
 use crate::{
     ClockConfig, Pc9801Bus, TraceSink,
     bus::{
-        BootDevice, DMA_ACCESS_CTRL_20BIT, GRCG_WAIT_CYCLES, HleDosVersion, KEYBOARD_ROM_OFFSET_F,
+        BootDevice, DMA_ACCESS_CTRL_20BIT, HleDosVersion, KEYBOARD_ROM_OFFSET_F,
         KEYBOARD_ROM_OFFSET_VM, MOUSE_TIMER_DEFAULT_SETTING, MOUSE_TIMER_IRQ_LINE,
-        TRAM_WAIT_CYCLES, VRAM_WAIT_CYCLES, bios::PORT_WRITE_CAPACITY,
+        RAM_WINDOW_AREA_START, RAM_WINDOW_IDENTITY,
+        bios::PORT_WRITE_CAPACITY,
+        bus_timing::{BusTiming, BusTimingTable},
     },
     memory::Pc9801Memory,
     scheduler::{Event98, Pc98Scheduler},
@@ -179,10 +181,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
     ) -> Self {
         let clocks = ClockConfig {
             cpu_clock_hz: machine_model.cpu_clock_hz(cpu_mode),
-            pit_clock_hz: machine_model.pit_clock_hz(),
+            pit_clock_hz: machine_model.pit_clock_hz(cpu_mode),
             sample_rate,
         };
-        let is_8mhz_lineage = machine_model.is_8mhz_pit_lineage();
+        let is_8mhz_lineage = machine_model.is_8mhz_pit_lineage(cpu_mode);
+        let bus_timing = BusTiming::of_model(machine_model, cpu_mode);
+        let timing_table =
+            BusTimingTable::new(&bus_timing, machine_model.cpu_type(), clocks.cpu_clock_hz);
 
         let mut bus = Self {
             current_cycle: 0,
@@ -255,12 +260,32 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 | MachineModel::PC9821AP => 0x00,
             },
             vram_ems_bank: 0x00,
-            ram_window: 0x08,
+            ram_window: RAM_WINDOW_IDENTITY,
+            inlined_main_memory_end: RAM_WINDOW_AREA_START,
             hole_15m_control: 0x00,
             protected_memory_max: 0x00,
             b_bank_ems: machine_model.has_b_bank_ems(),
             graphics_extension_enabled: false,
             pending_wait_cycles: 0,
+            timing_table,
+            memory_cycle_wait_cycles: 0,
+            display_cycle_wait_cycles: 0,
+            io_cycle_wait_cycles: 0,
+            bus_cycle_defers_refresh: false,
+            bus_cycle_waits_for_refresh: false,
+            bus_cycle_io_recovery_clocks: 0,
+            bus_cycle_waits_for_display_floor: false,
+            bus_cycle_display_start_clocks: 0,
+            bus_cycle_display_floor_clocks: 0,
+            earlier_cycles_clocks: 0,
+            earlier_cycles_defer_refresh: false,
+            earlier_cycles_wait_for_refresh: false,
+            earlier_cycles_wait_for_display_floor: false,
+            earlier_cycles_display_floor_end_clocks: 0,
+            dram_refresh_request_cycle: timing_table.refresh_period_clocks(),
+            dram_refresh_busy_until: 0,
+            io_recovery_until: 0,
+            display_floor_until: 0,
             rtc_control_22: 0x00,
             key_sense_0ec: 0xFF,
             external_interrupt_43a: 0xFF,
@@ -273,9 +298,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             simm_data: [0u8; 32],
             memory_bank_063c: 0x00,
             cache_control_063f: 0x00,
-            tram_wait: TRAM_WAIT_CYCLES,
-            vram_wait: VRAM_WAIT_CYCLES,
-            grcg_wait: GRCG_WAIT_CYCLES,
             tracer,
             fdd_seek_cylinder: [0; 4],
             fdd_read_id_index: [0; 4],
@@ -301,14 +323,20 @@ impl<T: TraceSink> Pc9801Bus<T> {
             | MachineModel::PC9821AP => bus.set_cg_ram(true),
         }
 
-        // Emulate a machine with the analog 16-color graphics extension installed.
-        bus.set_graphics_extension_enabled(true);
+        // Every model except the PC-9801F carries the analog 16-color graphics extension.
+        bus.set_graphics_extension_enabled(match machine_model {
+            MachineModel::PC9801F => false,
+            MachineModel::PC9801VM
+            | MachineModel::PC9801VX
+            | MachineModel::PC9801RS
+            | MachineModel::PC9801RA
+            | MachineModel::PC9821AS
+            | MachineModel::PC9821AP => true,
+        });
 
         bus.mouse_ppi.set_cpu_clock(clocks.cpu_clock_hz);
 
-        // Schedule the first VSYNC event after one display period.
-        bus.scheduler
-            .schedule(Event98::GdcVsync, bus.gdc_master.state.display_period);
+        bus.start_gdc_frame(0);
         bus.system_ppi.set_cpu_mode_bit(match machine_model {
             MachineModel::PC9801F => false,
             MachineModel::PC9801VM => true,
@@ -318,6 +346,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             | MachineModel::PC9821AS
             | MachineModel::PC9821AP => false,
         });
+        bus.update_inlined_main_memory_end();
         bus.update_next_event_cycle();
         bus.initialize_post_boot_state();
         bus
@@ -398,15 +427,21 @@ impl<T: TraceSink> Pc9801Bus<T> {
         //   bit 6 = 1 if V30 CPU
         //   bit 5 = 1 (always set)
         //   bits 0-2 = real-mode memory size from MSW3 (128KB units above base 128KB)
-        let bios_flag1 = match self.machine_model {
-            MachineModel::PC9801F => 0xA0 | (msw3 & 0x07),
-            MachineModel::PC9801VM => 0x60 | (msw3 & 0x07),
-            MachineModel::PC9801VX => 0x20 | (msw3 & 0x07),
-            MachineModel::PC9801RS
+        let lineage_flag = if self.system_ppi.is_8mhz_lineage() {
+            0x80
+        } else {
+            0x00
+        };
+        let v30_flag = match self.machine_model {
+            MachineModel::PC9801VM => 0x40,
+            MachineModel::PC9801F
+            | MachineModel::PC9801VX
+            | MachineModel::PC9801RS
             | MachineModel::PC9801RA
             | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => 0xA0 | (msw3 & 0x07),
+            | MachineModel::PC9821AP => 0x00,
         };
+        let bios_flag1 = lineage_flag | v30_flag | 0x20 | (msw3 & 0x07);
         self.memory.state.ram[0x0501] = bios_flag1;
 
         // BIOS_FLAG2 (0x0400): per undoc98/memsys.txt:
@@ -536,28 +571,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         // CRT_STS_FLAG (0x053C): display status.
         self.memory.state.ram[0x053C] = 0x84;
 
-        // PRXCRT (0x054C): display config (color, GRCG present, 8MHz).
-        // Bit 6: GDC 2.5 MHz mode (set when DIP SW 2-8 is OFF = 2.5 MHz).
-        let gdc_2_5mhz = self.system_ppi.state.dip_switch_2 & 0x80 != 0;
-        self.memory.state.ram[0x054C] = if gdc_2_5mhz { 0x4E } else { 0x0E };
-
-        // PRXDUPD (0x054D): graphics mode / GRCG version.
-        // Bit 4: EGC present. Bit 5: GDC 5 MHz capable (from DIP SW 2-8).
-        let mut prxdupd: u8 = 0x00;
-        match self.machine_model {
-            MachineModel::PC9801F | MachineModel::PC9801VM => {}
-            MachineModel::PC9801VX
-            | MachineModel::PC9801RS
-            | MachineModel::PC9801RA
-            | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => {
-                prxdupd |= 0x50;
-            }
-        }
-        if !gdc_2_5mhz {
-            prxdupd |= 0x20;
-        }
-        self.memory.state.ram[0x054D] = prxdupd;
+        self.graphics_initialize_work_area();
 
         // 0x0597: bit 7 = INT 18h AH=30h/31h supported, bit 2 = extended graphics supported.
         let mut extended_screen_flags: u8 = 0x00;
@@ -786,8 +800,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.gdc_slave.state.vfp = 7;
         self.gdc_slave.state.vbp = 25;
         self.gdc_slave.state.al = 400;
-        let gdc_is_2_5mhz = self.system_ppi.state.dip_switch_2 & 0x80 != 0;
-        self.gdc_slave.state.lines_per_row = if gdc_is_2_5mhz { 2 } else { 1 };
+        let dip_switch_2_8_on = self.system_ppi.state.dip_switch_2 & 0x80 == 0;
+        let gdc_is_5mhz = dip_switch_2_8_on && self.machine_model.has_5mhz_graphics_gdc_switch();
+        self.gdc_slave.state.lines_per_row = if gdc_is_5mhz { 1 } else { 2 };
         self.gdc_slave.state.scroll[0] = GdcScrollPartition {
             start_address: 0x0000,
             line_count: 0x1FF,
@@ -808,7 +823,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
             | MachineModel::PC9821AS
             | MachineModel::PC9821AP => 1,
         };
-        self.gdc_slave.state.draw_on_retrace = true;
+        // DIP SW 1-8 on: the BIOS selects flash drawing, a SYNC with the F bit clear.
+        self.gdc_slave.state.draw_on_retrace = !self.graphics_extension_enabled;
         match self.machine_model {
             MachineModel::PC9801F => {
                 self.gdc_slave.state.status = 0x44;
@@ -965,7 +981,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.update_mouse_timer(false);
 
         // FDC 1MB + 640K: post-Recalibrate state.
-        self.floppy.initialize_boot_state(self.clocks.pit_clock_hz);
+        self.floppy
+            .initialize_boot_state(self.system_ppi.is_8mhz_lineage());
 
         // Text VRAM: character area filled with space words (0x0020).
         for i in (0..0x2000).step_by(2) {
@@ -1000,7 +1017,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
         // Apply display line/mode2 clock selection and refresh VSYNC timing.
         self.apply_gdc_dot_clock();
-        self.reschedule_gdc_events();
+        self.restart_gdc_frame();
 
         // Registers of the 386/486 machines (RS and later).
         match self.machine_model {

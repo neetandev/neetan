@@ -8,7 +8,7 @@ use device::{
 use stack_vec::StackVec;
 
 /// Number of distinct PC-98 event kinds.
-const EVENT98_KIND_COUNT: usize = 24;
+const EVENT98_KIND_COUNT: usize = 27;
 
 /// Kinds of scheduled PC-98 events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -17,7 +17,7 @@ pub enum Event98 {
     /// PIT channel 0 reached terminal count.
     #[default]
     PitTimer0,
-    /// GDC vertical sync begins.
+    /// GDC vertical sync rises: the frame is composed and presented.
     GdcVsync,
     /// GDC active display period begins.
     GdcDisplayStart,
@@ -63,6 +63,12 @@ pub enum Event98 {
     GaDisplayStart,
     /// The ready line of a drive with a new floppy disk rises.
     FloppyReady,
+    /// GDC drawing operation runs its first drawing cycle.
+    GdcDrawingStart,
+    /// Text GDC drawing operation completes.
+    GdcMasterDrawingComplete,
+    /// The VSYNC interrupt request follows the rise of the GDC vertical sync.
+    GdcVsyncInterrupt,
 }
 
 #[cfg(test)]
@@ -123,6 +129,9 @@ impl Event98 {
         Self::GaVsync,
         Self::GaDisplayStart,
         Self::FloppyReady,
+        Self::GdcDrawingStart,
+        Self::GdcMasterDrawingComplete,
+        Self::GdcVsyncInterrupt,
     ];
 
     const fn from_index(index: usize) -> Self {
@@ -156,6 +165,9 @@ impl Event98 {
             Self::GaVsync => pc98::GA_VSYNC,
             Self::GaDisplayStart => pc98::GA_DISPLAY_START,
             Self::FloppyReady => pc98::FLOPPY_READY,
+            Self::GdcDrawingStart => pc98::GDC_DRAWING_START,
+            Self::GdcMasterDrawingComplete => pc98::GDC_MASTER_DRAWING_COMPLETE,
+            Self::GdcVsyncInterrupt => pc98::GDC_VSYNC_INTERRUPT,
         }
     }
 }

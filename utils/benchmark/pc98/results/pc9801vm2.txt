@@ -1,0 +1,840 @@
+NEETAN RUN 00001
+
+Dhrystone Benchmark, Version 2.1 (NASM port)
+
+CPU V30, GRCG y, EGC n, 16 colors y, page 1 y, gaiji y, CG win y, GDC 2.5 MHz
+
+Execution starts, benchmark will run for 10 seconds
+Execution ends
+
+Self check: OK
+
+Measured runtime in Seconds:                    10.0
+Microseconds for one run through Dhrystone:    858.0
+Dhrystones per Second:                        1165.4
+DMIPS:                                           0.6
+
+Timing tests (CPU clocks per iteration, timed by PIT counter 0)
+CPU V30, port 42h bit 5: 5/10 MHz lineage, PIT 2.4576 MHz
+PIT counts per 100 DIV BX:  699.96
+CPU clocks per PIT count: 4.00  CPU clock:   9.83 MHz
+PIT counts per VSYNC: 43559.00  VSYNC:  56.42 Hz
+Region           Fetch  LODSW  STOSW  MOVSW
+RAM 30000h        5.58  10.91   5.58  11.16
+RAM 80000h        5.58  10.91   5.58  11.16
+Text RAM A1000h      -  23.57  16.48      -
+VRAM A8000h          -  23.56  16.48      -
+ROM F8000h           -  10.91      -      -
+IN AL,42h        13.33
+Micro tests in RAM 30000h (CPU clocks per group)
+NOP                           3.19  INC AX                        2.79
+MOV AX,[SI]                  13.33  MOV AL,[SI]                  13.33
+MOV AX,[BX] odd              18.84  MOV [DI],AX                  13.33
+ADD AX,[SI]                  13.33  ADD [SI],AX                  24.24
+2x MOV AX,[abs]              30.00  MOV [abs],imm                22.32
+MUL word [SI]                44.47  PUSH AX;POP AX               24.25
+MUL CX                       31.02  MUL CX;MOV AX,[SI]           47.09
+MUL CX;MOV [DI],AX           45.73  MUL CX;MOV AX,[BX] odd       53.35
+2x MUL CX;NOP;MOV AX,[SI]   100.08  MUL CX;NOP;NOP;MOV AX,[SI]   53.35
+AAM                          14.99  AAM;MOV AX,[SI]              32.01
+MUL CX;JMP $+2               45.70  JMP $+2                      14.22
+CALL $+4;INC SP;INC SP       30.00  NOP;CALL near;RET            44.25
+
+Timing tests, more micro tests in RAM 30000h (CPU clocks per group)
+MOV AX,[SI];NOP;NOP              20.00  MOV AX,[SI];MOV [DI],AX          25.27
+MOV AX,[SI];4x NOP               26.67  MOV [DI],AX;2x NOP;MOV AX,[SI]   33.94
+NOP;MOV AX,[SI+0]                18.84  MOV AX,[SI+0];NOP                18.67
+NOP;MOV AX,[BX+0] odd            24.35  NOP;ADD [SI+0],AX                26.67
+ADD [SI+0],AX;NOP                28.57  AAM;NOP;MOV AX,[SI+0]            31.99
+MOV AX,[SI];ADD [DI],AX          40.00  AAM;MOV AX,[SI];MOV [DI],AX      45.68
+AAM;2x MOV AX,[SI]               45.68  AAM;PUSH AX;ADD SP,2             32.03
+AAM;MOV [DI],AX                  30.01  AAM;PUSH AX;POP AX               40.00
+PUSH AX;POP AX;NOP;NOP           32.01  MOV AX,[abs] (8B 06)             18.82
+PUSH AX;ADD SP,2                 18.82  SUB SP,2;POP DX                  16.75
+AAM;NOP;NOP                      21.01  AAM;ADD [SI],AX                  39.98
+AAM;NOP;NOP;MOV AX,[SI]          35.56  AAM;4x NOP;MOV AX,[SI]           39.96
+
+Refresh: PIT counts of 256 single runs of N x MOV BX,AX, from c0 to c0+31 up
+N= 64 c0=  192   5  23   0   0 112 107   9   0   0   0   0   0   0   0   0   0
+                 0   0   0   0   0   0   0   0   0   0   0   0   0   0   0   0
+N= 96 c0=  236  12   0   0   0  81 140  23   0   0   0   0   0   0   0   0   0
+                 0   0   0   0   0   0   0   0   0   0   0   0   0   0   0   0
+
+Timing tests, graphics GDC drawing with SYNC F=0 (flash) and F=1 (flashless)
+054Ch=4Fh 054Dh=00h, page 1 check: page 1=FFFFh page 0=5AA5h ok
+DIP SW 1-8 set, INT 18h AH=4Ah does nothing, F cells not measured
+
+Timing tests, GDC line from HBLANK rise + d clocks, 3 ms after VSYNC, displayed
+   d   1 dot smallest largest   4 dot      d   1 dot smallest largest   4 dot
+   0  536.00?  536.00  536.00  767.50    208  518.00   484.00  540.00  550.00
+  16  670.86?  484.00  720.00  775.00    224  524.00   512.00  540.00  540.00
+  32  674.29?  660.00  704.00  763.00    240  522.00   484.00  540.00  532.50
+  48  664.50   656.00  716.00  758.50    256  520.00?  516.00  524.00  525.50
+  64  654.00   616.00  676.00  734.50    272  520.00?  520.00  520.00  559.00
+  80  628.00   600.00  660.00  712.50    288  528.00?  524.00  532.00  675.00
+  96  615.50   596.00  620.00  702.00    304  522.67?  516.00  528.00  727.50
+ 112  593.50   564.00  624.00  669.00    320  532.00?  524.00  540.00  768.00
+ 128  572.00   560.00  580.00  646.00    336  574.00?  524.00  708.00  766.50
+ 144  549.50   520.00  580.00  626.50    352  652.67?  488.00  716.00  779.50
+ 160  532.50   516.00  576.00  625.50    368  687.50   656.00  716.00  762.00
+ 176  525.00   520.00  532.00  591.00    384  671.00   660.00  708.00  750.50
+ 192  522.00   488.00  540.00  576.50    400  640.50   608.00  664.00  723.00
+
+Timing tests, graphics GDC, blanked unless displayed, CPU clocks, 8 runs
+Line       to flag  to idle  flag  CSRW+FIGS+FIGD no wait
+    1 dots   388.00   620.00?     1  5079.00
+   16 dots   438.00   655.00      8  5223.00
+  256 dots   434.00  4612.00      8  9171.50
+Queue  blanked: 2 lines  1 line gaps   displayed: 2 lines  1 line
+2x  16  5524.00    909.00      0  6652.00   3447.50
+2x 256  9494.00   8830.00      0 27833.50  40617.00
+FIFO drain bytes  CSRW blank  displayed  MASK blank  displayed
+  4   471.00    470.50       3   423.00    427.00
+  8   572.50    571.50       6   495.00    493.50
+ 12   671.00    674.50       9   569.50    566.50
+ 16   772.00    770.00      12   643.50    642.50
+ 20         -         -     15   712.00    712.50
+RDAT          blanked displayed  missing bytes (displayed)
+    1 words 43320.50  43319.00        8
+    8 words 46390.50  46482.50        8
+   64 words 70639.50  70813.50        8
+
+Timing tests, GCHRD on page 1, blanked, CPU clocks, ZOOM/direction
+Character      0/0      0/2      1/0      1/2      3/0      3/2
+8x8 00h        711.50    751.50   1554.50   1418.50   4337.50   4328.50
+8x8 FFh        679.00    818.00   1434.50   1088.50   4864.00   4595.00
+8x8 55h/AAh    588.00    670.00   1153.50   1435.50   4329.50   3529.50
+16x8 00h      1019.50    802.00   2621.50   2742.50   4593.50  11462.00
+16x8 FFh      1117.00   1086.50   2475.00   2763.00   9875.00   6712.00
+16x8 55h/AAh  1003.50    864.50   3554.00   2483.50  12529.50   9881.50
+8x16 00h       995.00    593.50   1913.00   1291.00   5386.00   5400.00
+8x16 FFh       757.50    689.50   1083.50   1564.00   4592.50   6457.50
+8x16 55h/AAh   784.00    843.50   1543.50   1567.50   4615.00   3799.00
+Figure on page 1  blanked displayed
+Rectangle 4x4        578.50   1315.50
+Rectangle 16x8      1107.50   4138.50
+Rectangle 64x32     3459.00  15922.50
+Arc r12 DC8 DM0      523.00   1218.00
+Arc r12 DC8 DM4      525.50   1226.50
+Arc r46 DC32 DM0     919.00   3332.00
+Arc r46 DC32 DM16    905.00   3657.50
+
+Timing tests, WDAT w=word l=low h=high, MASK FFFFh, CPU clocks to idle,
+b=blanked d=displayed, replace complement clear set
+Type      b rep   b comp    b clr    b set    d rep   d comp    d clr    d set
+w 1           -!       -!       -!       -!  578.67?  602.86?  677.14?  589.50
+w 16     665.00   691.00   672.00   676.00  1945.00  1873.00  1622.00  1755.00
+w 64    1466.50  1449.00  1461.50  1486.00  5604.00  5245.50  5909.50  5467.50
+w 256   4629.50  4643.50  4613.00  4643.50  20073.0  22704.5  22520.5  19727.0
+l 1      564.00?       -!       -!       -!  595.43?  548.00?  596.00?  680.67?
+l 16     670.00   669.50   661.50   662.50  1658.00  1503.50  1930.50  1598.50
+l 64    1437.50  1446.50  1456.50  1440.00  6021.00  6557.50  6704.50  6612.50
+l 256   4600.00  4595.00  4611.00  4630.00  22887.5  19370.0  21566.5  22504.5
+h 1           -!       -!       -!       -!  658.00?  588.00?  632.67?  606.29?
+h 16     668.50   678.00   665.00   655.50  1867.50  1844.50  1730.50  1683.00
+h 64    1446.00  1453.50  1443.00  1454.00  6679.00  6633.50  6623.00  6596.50
+h 256   4622.00  4624.00  4628.50  4611.00  20536.0  20128.0  22459.5  22411.0
+GRCG TDW, GDC line 64 on page 1, blank/disp:  1426.00   6584.00
+Page 1 words B=ADD2h R=0000h G=0000h E=0000h
+EGC ROP ACh color 5, GDC line 64 on page 1, blank/disp: -
+
+Timing tests, GDC lines of 64 dots on page 1 by direction, blanked, CPU clocks
+Dir  dot0 rep dot8 rep dot0 comp dot0 clr dot0 set dot0 diag
+0     1427.50   1431.00   1437.00   1436.50   1434.50   1451.50
+1     1422.50   1422.00   1425.50   1431.00   1434.50   1426.00
+2     1433.50   1437.50   1424.00   1434.00   1429.00   1426.00
+3     1429.50   1434.00   1441.50   1429.00   1431.00   1447.00
+4     1422.00   1430.50   1427.50   1453.50   1431.50   1437.00
+5     1436.50   1431.00   1436.00   1444.00   1431.00   1434.00
+6     1434.00   1437.50   1426.00   1436.00   1444.50   1442.50
+7     1422.50   1428.50   1439.00   1426.50   1444.00   1439.50
+Text GDC line at A1000h, text displayed, then text blanked
+    1 dots   509.14?        -!
+   16 dots  1008.50    484.50
+   64 dots  2014.00    805.50
+  256 dots  7638.00   2254.00
+
+Timing tests, graphics GDC frame and status, CPU clocks
+Frame PIT counts  43561.50, HBLANK rises per frame 439.00
+REP INSB status samples per frame 13058, clocks per line 396.92
+HBLANK percent 24.50, high clocks (percent of the line)  97.25
+VSYNC high clocks, graphics  3135.25, text  3142.50
+INT 0Ah entry minus a frame: HLT    14.24 16/0/32, loop    20.76 16/0/0
+RTC 10 s in PIT counts 24576390, nominal 24576000, +16 ppm
+Display memory, graphics displayed, runs from VSYNC and 10 ms later
+Group             TRAM8     B8
+2x W at VSYNC     58.08  58.24
+2x R at VSYNC     63.88  63.32
+2x W in display   58.04  58.21
+2x R in display   63.89  63.21
+
+Timing tests, accesses with NOP and INC CX gaps, W=MOV m,AX R=MOV DX,m, m=ES:0
+Group              W TRAM R TRAM W VRAM R VRAM  W RAM  R RAM
+2x m                58.15  64.07  58.17  63.30  40.99  41.08
+2x(m;1N)            65.89  65.91  65.91  65.94  48.70  44.64
+2x(m;2N)            67.44  74.54  68.25  74.50  55.41  53.37
+2x(m;3N)            81.79  82.39  82.23  82.42  60.02  61.96
+2x(m;4N)            82.29  83.52  82.39  83.48  66.65  66.70
+2x(m;5N)            83.54  96.03  84.37  96.02  71.09  73.02
+2x(m;6N)            92.16  98.86  93.98  98.87  77.92  77.83
+2x(m;7N)            99.23 100.82  99.30 100.85  87.85  84.18
+2x(m;8N)           113.04 114.29 114.13 114.30  93.40  92.18
+2x(m;9N)           115.37 116.36 115.40 116.42  98.56 100.58
+2x(m;10N)          116.89 128.55 123.28 128.56 106.59 106.65
+2x(m;11N)          130.21 130.60 130.89 130.56 110.03 111.29
+2x(m;12N)          132.53 133.29 133.37 133.25 116.36 116.34
+2x(m;13N)          145.21 145.24 145.86 145.18 126.65 123.13
+2x(m;14N)          147.66 148.38 147.70 148.23 132.26 130.91
+2x(m;15N)          150.30 160.11 155.57 160.03 137.15 137.15
+2x(m;16N)          160.11 159.85 160.07 159.87 144.00 143.98
+2x(m;1 INC CX)      65.90  65.93  65.94  65.92  48.69  44.64
+2x(m;2 INC CX)      67.59  74.49  68.07  74.43  52.24  52.25
+2x(m;3 INC CX)      81.82  82.38  82.21  82.40  60.01  55.80
+2x(m;4 INC CX)      81.77  83.49  82.32  83.61  63.26  63.24
+2x(m;5 INC CX)      83.55  83.58  84.39  83.58  71.17  66.95
+
+Timing tests, accesses with SHL BX,CL after each, CL=n, m=ES:0
+Group              W TRAM R TRAM W VRAM R VRAM  W RAM  R RAM  2xSHL
+2x(m;SHL 0)         73.83  79.93  73.91  79.90  56.95  58.23  17.98
+2x(m;SHL 1)         79.96  80.18  80.20  80.11  59.99  62.24  22.03
+2x(m;SHL 2)         80.11  80.21  80.15  80.08  61.52  63.98  24.03
+2x(m;SHL 3)         80.26  83.45  80.07  83.58  64.07  63.84  25.98
+2x(m;SHL 4)         80.15  85.22  80.07  85.25  63.86  66.69  27.97
+2x(m;SHL 5)         80.13  85.20  80.14  85.46  66.67  69.13  30.00
+2x(m;SHL 6)         80.18  91.53  81.02  91.53  68.49  71.17  31.95
+2x(m;SHL 7)         85.72  92.05  88.38  91.66  71.17  71.02  34.07
+2x(m;SHL 8)         91.43  92.79  91.43  92.50  71.01  76.22  35.99
+2x(m;SHL 9)         91.28  93.23  91.33  93.01  76.10  79.88  37.92
+2x(m;SHL 10)        91.36 100.82  91.32 100.08  79.84  80.14  40.00
+2x(m;SHL 11)        91.31 106.47  92.26 106.47  80.04  80.24  41.94
+2x(m;SHL 12)        93.65 106.44  93.71 106.53  80.02  80.23  44.00
+2x(m;SHL 13)        93.70 106.46  93.54 106.53  80.21  80.05  45.99
+2x(m;SHL 14)       100.63 106.51 106.36 106.51  80.09  84.70  47.97
+2x(m;SHL 15)       106.47 106.57 106.57 106.61  84.66  87.83  50.00
+2x(m;SHL 16)       106.56 106.51 106.54 106.54  88.39  91.41  52.01
+2x(m;SHL 17)       106.52 106.61 106.53 106.62  91.39  91.59  54.00
+2x(m;SHL 18)       106.57 112.97 106.62 112.97  91.51  91.31  55.99
+2x(m;SHL 19)       106.55 114.02 106.65 113.99  91.45  95.93  57.98
+2x(m;SHL 20)       106.57 114.19 106.61 114.19  95.83 100.08  59.99
+2x(m;SHL 21)       106.57 120.05 112.79 119.99 100.24 106.42  61.94
+
+Timing tests, SHL BX,CL and INC CX gaps, m=ES:0
+Group              W TRAM R TRAM W VRAM R VRAM  W RAM  R RAM  2xSHL
+2x(m;SHL 22)       114.34 121.57 115.08 121.37 106.43 106.41  64.07
+2x(m;SHL 23)       120.47 122.14 120.65 122.35 106.43 106.63  65.99
+2x(m;SHL 24)       121.95 123.46 121.81 123.63 106.57 106.64  67.94
+2x(m;SHL 25)       122.14 128.05 122.54 128.02 106.57 106.55  69.99
+2x(m;SHL 26)       122.60 128.43 122.48 127.74 106.57 107.23  72.01
+2x(m;SHL 27)       122.78 127.71 123.33 127.69 107.16 109.96  74.07
+2x(m;SHL 28)       123.81 127.86 124.11 127.79 109.99 112.94  76.01
+2x(m;SHL 29)       128.07 136.92 127.72 137.32 112.91 115.56  78.03
+2x(m;SHL 30)       128.26 137.09 137.26 137.21 115.53 117.87  79.99
+2x(m;SHL 31)       137.19 137.05 137.45 137.11 118.30 119.90  82.01
+Group              W TRAM R TRAM W VRAM R VRAM  W RAM  R RAM
+2x(m;6 INC CX)      91.45  97.13  91.51  96.55  74.30  74.29
+2x(m;7 INC CX)      98.87  98.87  98.88  98.89  82.02  78.16
+2x(m;8 INC CX)     101.14 107.66 101.02 107.59  85.34  85.34
+2x(m;9 INC CX)     114.78 115.37 115.23 115.38  93.35  89.34
+2x(m;10 INC CX)    115.21 116.37 115.22 116.31  96.64  96.50
+2x(m;11 INC CX)    116.30 117.54 118.70 117.89 104.49 100.50
+2x(m;12 INC CX)    125.17 128.22 125.65 128.15 107.69 107.69
+2x(m;13 INC CX)    131.84 131.88 131.83 131.86 115.44 111.58
+2x(m;14 INC CX)    135.38 140.72 136.00 140.74 118.96 118.96
+2x(m;15 INC CX)    147.66 148.35 147.85 148.35 126.50 122.81
+2x(m;16 INC CX)    147.72 149.60 148.02 149.51 130.03 129.99
+
+Timing tests, string reads from DS:0, TCR1 plane B, TCR4 all planes
+Group                   TRAM8     B8   TCR1   TCR4  CG A4  A5000  C0000    RAM
+REP LODSW 1             46.86  46.92  54.68  79.80  46.95  46.92  35.60  34.27
+REP LODSW 2             70.72  70.62  83.49 134.61  70.94  70.76  48.00  45.76
+REP LODSW 3             93.72  93.64 119.80 186.64  93.73  93.64  59.98  53.34
+REP LODSW 4            117.52 117.40 150.61 242.93 117.52 117.56  72.10  66.63
+REP LODSW 5            142.39 142.21 179.09 299.58 142.20 142.21  80.07  80.02
+REP LODSW 6            160.07 160.07 212.94 352.05 160.07 160.07  96.03  88.85
+REP LODSW 7            187.61 187.13 240.09 407.97 187.52 187.43 106.71  99.98
+REP LODSW 8            213.22 213.43 274.12 465.45 213.20 213.41 120.04 110.83
+REP LODSW 12           306.75 306.83 400.21 681.13 307.07 307.18 160.15 155.48
+REP LODSW 16           400.17 400.16 526.41 903.19 400.15 400.16 213.42 197.52
+REP LODSB 1             46.91  46.89  54.64  79.84  46.83  46.90  35.60  34.27
+REP LODSB 2             70.82  70.48  83.37 134.73  70.73  70.87  48.00  45.76
+REP LODSB 4            117.56 117.31 150.55 242.53 117.53 117.49  72.10  66.63
+REP LODSB 16           400.11 400.19 526.04 903.42 400.16 400.16 213.42 197.52
+XOR SI;2x LODSW         49.43  49.42  65.93 115.34  49.43  49.42  29.78  27.59
+XOR SI;4x LODSW         97.63  97.60 130.30 228.34  97.58  97.62  56.02  51.74
+XOR SI;8x LODSW        194.86 194.94 258.97 453.27 194.91 194.96 106.44 100.01
+XOR SI;4x(LODSW;LOOP)  160.25 160.24 195.21 290.94 160.24 160.30 128.02 122.69
+XOR SI;REP ES:LODSW 8  206.79 206.75 269.18 460.24 206.82 206.75 119.92 106.69
+REPNE SCASW 8          213.55 213.58 275.67 466.81 213.61 213.60 133.27 120.55
+REPE CMPSW 8           349.21 349.07 480.20 861.72 348.83 348.81 186.71 160.23
+
+ 1   <s      <s ring writes to ES:0, RAM>m reads SS:0, CG: gaiji 7621h
+Group                   TRAM8     B8   TDW1   TDW4   RMW1   RMW4  CG A4    RAM
+REP STOSW 1             34.27  34.46  34.58  34.54  34.55  67.18  34.29  30.02
+REP STOSW 2             51.03  51.82  51.88  66.18  58.32 134.45  51.05  33.52
+REP STOSW 3             67.71  68.13  68.14  96.12  80.13 201.79  67.66  39.21
+REP STOSW 4             83.49  83.53  83.51 128.15 106.81 268.90  83.44  44.66
+REP STOSW 5            100.61 101.10 101.07 160.02 130.85 336.26 100.74  50.24
+REP STOSW 6            116.80 117.49 117.52 185.50 159.98 403.46 116.66  55.80
+REP STOSW 7            133.38 133.31 133.33 216.99 174.57 470.71 133.31  61.39
+REP STOSW 8            150.30 150.89 150.59 240.04 199.65 537.82 150.15  67.04
+REP STOSW 12           215.38 215.65 215.73 364.78 295.73 806.91 215.50  89.32
+REP STOSW 16           281.72 282.18 282.27 480.10 388.28 1075.8 281.61 111.67
+REP STOSW 4 odd        150.30 150.93 150.84 240.13 199.74 537.94 150.21  66.95
+REP STOSB 1             34.31  34.50  34.54  34.55  34.60  67.16  34.29  30.02
+REP STOSB 2             51.14  51.83  51.85  66.10  58.47 134.48  51.08  33.52
+REP STOSB 4             83.53  83.54  83.51 128.18 106.72 268.89  83.49  44.66
+REP STOSB 16           281.79 282.39 282.29 480.14 388.34 1075.7 281.88 111.67
+REP MOVSW RAM>m 1       51.45  52.03  51.95  52.00  51.96  67.26  51.33  44.67
+REP MOVSW RAM>m 4      102.69 103.83 103.69 151.51 126.36 269.00 102.74  78.16
+REP MOVSW RAM>m 16     306.71 310.47 310.42 519.46 421.39 1075.8 306.96 211.83
+REP MOVSW RAM>m 4 odd  169.05 170.33 170.26 266.71 219.92 537.91 169.19 100.48
+REP MOVSW m>m 4;N      165.10 165.24 198.63 340.03 187.36 349.30 165.12  79.74
+REP MOVSW m>m 8;N      296.91 297.24 363.05 657.35 350.82 709.17 296.90 126.27
+REP MOVSW m>m 4 odd;N  231.00 231.10 264.21 470.43 281.25 640.05 230.97 104.35
+
+Timing tests, EGC, m=AFD00h, R/b13=REP LODS, W/PAT/ROP=REP STOS, COPY=OUT 4AEh
+and REP MOVS to +40h, R=copy, b13=4A4h bit 13, ROP=S&P|~S&D, 1=B 4=BRGE
+Group                   R  b13=0  b13=1     W1     W4   PAT4   ROP4   COPY
+1 word                  -      -      -      -      -      -      -      -
+2 words                 -      -      -      -      -      -      -      -
+4 words                 -      -      -      -      -      -      -      -
+8 words                 -      -      -      -      -      -      -      -
+16 words                -      -      -      -      -      -      -      -
+4 bytes                 -      -      -      -      -      -      -      -
+4 words odd             -      -      -      -      -      -      -      -
+Word OUT, W4 mode      0N     4N     8N
+2x OUT 4A0h,AX          -      -      -
+2x OUT 4AEh,AX          -      -      -
+
+Timing tests, W(ES) then DS access, T=TRAM A1000h V=VRAM AFD00h
+Pair                 0N     4N     8N
+W(T);R(V)             65.48  82.61 113.47
+W(V);W(T)             58.19  85.91 107.37
+W(V);R(CG A4)         65.89  82.42 115.24
+TDW(V);R(T)           65.90  82.42 115.26
+EGC W(V);R(T)             -      -      -
+W(V);R(RAM)           49.92  74.17  99.97
+OUT 7Ch;W(V) 0/2/4N   93.15 127.83 147.71
+OUT 4A0h;W(V) 0/2/4N      -      -      -
+OUT A6h;W(V) 0/2/4N   83.39 114.76 139.79
+Regions: attributes, VRAM page 1 AFD00h, E plane in 8-color mode
+Group                  A3000h page 1  E 8c
+2x W                    58.18  58.20  43.33
+2x R                    64.01  63.42  43.34
+2x(W;4N)                82.26  82.40  68.59
+
+Timing tests, single runs at random PIT phases, PIT reload 64000, CPU clocks:
+the smallest bin mean and the excess of every bin over it, bins from phase 0
+Kind      smallest     0     4     8    12    16    20    24    28    32    36
+RAM fetch   700.90 14.81  4.63  2.92  0.00  2.60  2.41 11.46 17.25 18.06 17.97
+RAM read    860.59 12.87  3.48  1.46  0.82  1.11  0.00 11.41 17.91 18.09 17.28
+open bus   1142.64  3.66  1.91  2.82  0.17  2.18  1.96 13.57 16.47  5.65  0.00
+VRAM read  1010.06  6.32  2.38  0.25  0.00  2.56  2.08 11.74 16.28 17.12 11.44
+VRAM write  934.18 21.24 16.31 13.62 11.84 11.54  0.00  6.49 12.64 15.54 18.38
+TRAM read  1203.26 21.10 20.20  4.15  0.00  0.81  2.14 13.24 17.97 19.34 18.57
+IN AL,42h   629.43 10.57  9.20  7.27  5.24  7.01  0.00  2.57  6.44  7.69  5.18
+
+Timing tests, IRQ0+ISR after the instruction and nN, minus no IRQ, reload 8000
+Instruction     0N      1N      2N      3N      4N
+NOP           161.97  160.53  166.09  164.69  160.13
+OUT A6h       165.50  408.81  161.56  166.47  162.28
+OUT 7Ch       164.13  166.34  162.03  162.53  161.28
+W VRAM        167.25  164.97  161.00  164.28  164.56
+W TDW         166.00  162.75  160.06  166.13  165.16
+OUT 4A0h           -       -       -       -       -
+HLT           160.31  161.31  164.66  167.72  159.94
+IRQ taken 3840, not pending 0. Port reads, no read side effect, OUT 64h
+2x IN AL,20h                     26.67  2x(IN AL,20h;4N)                 53.33
+2x IN AL,21h                     26.67  2x(IN AL,21h;4N)                 53.33
+2x IN AL,23h                     26.67  2x(IN AL,23h;4N)                 53.33
+2x IN AL,25h                     26.67  2x(IN AL,25h;4N)                 53.33
+2x IN AL,27h                     26.67  2x(IN AL,27h;4N)                 53.33
+2x IN AL,70h                     26.67  2x(IN AL,70h;4N)                 53.33
+2x IN AL,72h                     26.67  2x(IN AL,72h;4N)                 53.33
+2x IN AL,74h                     26.67  2x(IN AL,74h;4N)                 53.33
+2x IN AL,76h                     26.67  2x(IN AL,76h;4N)                 53.33
+2x IN AL,78h                     26.67  2x(IN AL,78h;4N)                 53.33
+2x IN AL,7Ah                     26.67  2x(IN AL,7Ah;4N)                 53.33
+2x IN AL,7Ch                     26.67  2x(IN AL,7Ch;4N)                 53.33
+2x OUT 64h,AL                    26.67  2x(OUT 64h,AL;4N)                53.33
+Not read: 22h 24h 26h 29h 73h 75h 79h 7Bh 7Dh 439h
+
+Timing tests, RAM through [SI], [SI+d8], [SI+d16] with nN after each, 2x
+Group                  0N     1N     2N     3N     4N
+R [SI]              26.66  36.90  40.02  47.58  53.27
+R [SI+d8]           30.89  37.34  42.92  50.62  58.22
+R [SI+d16]          37.63  41.89  48.68  53.33  60.01
+W [SI]              26.68  32.02  40.02  45.69  50.53
+W [SI+d8]           30.01  37.65  42.10  48.68  55.41
+W [SI+d16]          33.52  41.14  49.87  55.36  61.93
+ADD [SI]            48.53  53.38  59.27  63.95  71.05
+ADD [SI+d8]         48.49  57.29  63.96  66.18  74.64
+ADD [SI+d16]        51.19  57.13  62.25  71.99  77.58
+Odd stack, jumps, odd ports and odd strings in RAM
+DEC SP;INT 80h;INC SP           120.01  DEC SP;INC SP;INT 80h            83.50
+JMP to even                      22.06  JMP to odd                       23.33
+DEC SP;INC SP;PUSH;POP           28.80  DEC SP;PUSH;POP;INC SP           40.00
+DEC SP;INC SP;CALL;NOP           54.31  DEC SP;CALL;INC SP;NOP           60.95
+2x IN AL,42h                     26.67  2x IN AX,42h                     26.66
+2x IN AX,43h                     42.42  REP MOVSW 8 even;N              126.28
+REP MOVSW 8 odd;N               215.67
+
+Timing tests, INT 18h AH=42h line modes, CPU clocks. The page restores
+400 lines (CH=C0h).
+Cell                          boot  400 C0h 200L 80h 200U 40h
+GDC line 16 blanked         624.50    645.00    638.00    662.00
+GDC line 64 blanked        1437.00   1426.50   1446.00   1434.00
+GDC line 256 blanked       4609.00   4612.00   4593.00   4587.50
+GDC line 1024 blanked     17274.00  17255.00  17269.00  17264.50
+GDC line 16 displayed      1868.50   1877.00   1860.00   1559.50
+GDC line 64 displayed      5971.00   5376.50   5170.50   6004.00
+GDC line 256 displayed    20330.50  20565.50  22505.50  21482.50
+GDC line 1024 displayed   77746.00  75879.50  79277.00  76626.50
+Frame PIT counts          43558.00  43562.50  43561.75  43559.75
+HBLANK rises per frame      439.00    439.00    439.00    439.00
+Clocks per line             396.88    396.92    396.92    396.90
+HBLANK percent               24.52     24.52     24.50     24.52
+HBLANK high clocks           97.31     97.32     97.25     97.32
+VSYNC high clocks          3142.25   3135.00   3133.00   3142.75
+B8 2x W at VSYNC             58.20     58.18     58.26     58.17
+B8 2x R at VSYNC             63.85     63.80     63.72     63.74
+B8 2x W in display           58.24     58.34     58.33     58.17
+B8 2x R in display           63.64     63.88     63.48     63.40
+
+GDC line from HBLANK rise + d clocks by line mode, 1 and 4 dots, CPU clocks
+    d   boot 1   boot 4    400 1    400 4   200L 1   200L 4   200U 1   200U 4
+    0   520.00   763.50   614.00   753.50   512.00   759.00   484.00   773.50
+   32   680.00   771.00   667.43   767.00   648.57   767.00   674.29   766.50
+   64   647.00   731.50   664.50   725.50   648.50   728.50   653.50   729.50
+   96   612.50   692.00   612.00   691.00   610.50   696.00   615.50   708.00
+  128   574.00   665.50   569.00   653.50   572.00   641.00   572.00   651.00
+  160   534.50   607.00   534.50   620.50   534.00   620.50   533.00   605.50
+  192   524.00   586.00   527.50   576.50   519.50   592.00   522.50   581.50
+  224   523.00   541.00   527.00   542.00   520.00   534.50   522.00   548.00
+  256   510.00   520.50   515.33   521.00   513.00   521.00   530.00   525.00
+  288   528.00   670.50   525.33   676.50   525.33   617.50   528.00   675.00
+  320   540.00   757.00   534.67   770.00   534.67   769.50   529.33   768.00
+  352   697.00   778.00   692.00   787.00   655.33   783.50   689.33   773.50
+  384   655.00   740.00   669.50   740.50   665.00   750.50   671.00   751.00
+Port 42h=96h, E plane yes, largest cell run PIT counts 41125 on page 15
+
+NEETAN RUN 00002
+
+Dhrystone Benchmark, Version 2.1 (NASM port)
+
+CPU V30, GRCG y, EGC n, 16 colors y, page 1 y, gaiji y, CG win y, GDC 2.5 MHz
+
+Execution starts, benchmark will run for 10 seconds
+Execution ends
+
+Self check: OK
+
+Measured runtime in Seconds:                    10.0
+Microseconds for one run through Dhrystone:   1079.0
+Dhrystones per Second:                         926.7
+DMIPS:                                           0.5
+
+Timing tests (CPU clocks per iteration, timed by PIT counter 0)
+CPU V30, port 42h bit 5: 8 MHz lineage, PIT 1.9968 MHz
+PIT counts per 100 DIV BX:  699.98
+CPU clocks per PIT count: 4.00  CPU clock:   7.99 MHz
+PIT counts per VSYNC: 35412.13  VSYNC:  56.39 Hz
+Region           Fetch  LODSW  STOSW  MOVSW
+RAM 30000h        5.73  11.13   5.73  11.46
+RAM 80000h        5.73  11.13   5.73  11.46
+Text RAM A1000h      -  20.14  13.70      -
+VRAM A8000h          -  20.14  13.85      -
+ROM F8000h           -  11.13      -      -
+IN AL,42h        12.59
+Micro tests in RAM 30000h (CPU clocks per group)
+NOP                           3.28  INC AX                        2.87
+MOV AX,[SI]                  13.62  MOV AL,[SI]                  13.62
+MOV AX,[BX] odd              19.20  MOV [DI],AX                  13.62
+ADD AX,[SI]                  13.62  ADD [SI],AX                  24.89
+2x MOV AX,[abs]              30.90  MOV [abs],imm                22.93
+MUL word [SI]                43.37  PUSH AX;POP AX               24.89
+MUL CX                       31.00  MUL CX;MOV AX,[SI]           48.04
+MUL CX;MOV [DI],AX           44.81  MUL CX;MOV AX,[BX] odd       54.88
+2x MUL CX;NOP;MOV AX,[SI]    99.61  MUL CX;NOP;NOP;MOV AX,[SI]   51.20
+AAM                          14.99  AAM;MOV AX,[SI]              31.97
+MUL CX;JMP $+2               44.81  JMP $+2                      14.55
+CALL $+4;INC SP;INC SP       30.90  NOP;CALL near;RET            45.34
+
+Timing tests, more micro tests in RAM 30000h (CPU clocks per group)
+MOV AX,[SI];NOP;NOP              20.22  MOV AX,[SI];MOV [DI],AX          25.60
+MOV AX,[SI];4x NOP               28.45  MOV [DI],AX;2x NOP;MOV AX,[SI]   34.45
+NOP;MOV AX,[SI+0]                19.20  MOV AX,[SI+0];NOP                19.20
+NOP;MOV AX,[BX+0] odd            25.10  NOP;ADD [SI+0],AX                26.95
+ADD [SI+0],AX;NOP                29.54  AAM;NOP;MOV AX,[SI+0]            32.00
+MOV AX,[SI];ADD [DI],AX          42.67  AAM;MOV AX,[SI];MOV [DI],AX      42.65
+AAM;2x MOV AX,[SI]               46.55  AAM;PUSH AX;ADD SP,2             31.99
+AAM;MOV [DI],AX                  32.00  AAM;PUSH AX;POP AX               42.65
+PUSH AX;POP AX;NOP;NOP           32.01  MOV AX,[abs] (8B 06)             19.20
+PUSH AX;ADD SP,2                 19.20  SUB SP,2;POP DX                  17.20
+AAM;NOP;NOP                      21.00  AAM;ADD [SI],AX                  42.64
+AAM;NOP;NOP;MOV AX,[SI]          35.31  AAM;4x NOP;MOV AX,[SI]           42.66
+
+Refresh: PIT counts of 256 single runs of N x MOV BX,AX, from c0 to c0+31 up
+N= 64 c0=  198   4  76  90  15   0  30  41   0   0   0   0   0   0   0   0   0
+                 0   0   0   0   0   0   0   0   0   0   0   0   0   0   0   0
+N= 96 c0=  243   6  56  11   8  79  88   8   0   0   0   0   0   0   0   0   0
+                 0   0   0   0   0   0   0   0   0   0   0   0   0   0   0   0
+
+Timing tests, graphics GDC drawing with SYNC F=0 (flash) and F=1 (flashless)
+054Ch=4Fh 054Dh=00h, page 1 check: page 1=FFFFh page 0=5AA5h ok
+DIP SW 1-8 set, INT 18h AH=4Ah does nothing, F cells not measured
+
+Timing tests, GDC line from HBLANK rise + d clocks, 3 ms after VSYNC, displayed
+   d   1 dot smallest largest   4 dot      d   1 dot smallest largest   4 dot
+   0  568.50   532.00  588.00  638.00    208  494.00?  492.00  496.00  695.50
+  16  556.00   532.00  588.00  607.00    224  629.33?  624.00  636.00  676.50
+  32  529.00   496.00  540.00  600.00    240  601.71?  576.00  628.00  678.50
+  48  515.50   488.00  552.00  584.00    256  589.50   540.00  628.00  665.00
+  64  506.00   480.00  528.00  574.50    272  575.00   532.00  592.00  630.50
+  80  503.00   480.00  536.00  540.00    288  551.00   532.00  592.00  629.50
+  96  513.50   480.00  532.00  524.00    304  525.50   496.00  536.00  602.00
+ 112  495.00   480.00  500.00  502.50    320  519.50   492.00  536.00  577.50
+ 128  490.67?  488.00  492.00  503.00    336  491.00   480.00  496.00  550.00
+ 144  515.00?  496.00  532.00  512.50    352  508.50   492.00  536.00  537.50
+ 160  496.00?  496.00  496.00  584.50    368  495.50   488.00  532.00  530.00
+ 176  494.00?  492.00  496.00  569.50    384  504.00?  480.00  536.00  508.00
+ 192  497.00?  492.00  500.00  671.50    400  489.60?  480.00  492.00  511.00
+
+Timing tests, graphics GDC, blanked unless displayed, CPU clocks, 8 runs
+Line       to flag  to idle  flag  CSRW+FIGS+FIGD no wait
+    1 dots        -        -!     0  5168.00?
+   16 dots   420.00   641.50      8  5259.50
+  256 dots   410.00  3804.00      8  8470.00
+Queue  blanked: 2 lines  1 line gaps   displayed: 2 lines  1 line
+2x  16  5590.00    782.50      0  6452.00   2364.50
+2x 256  8780.00   7239.50      0 28600.00  36444.00
+FIFO drain bytes  CSRW blank  displayed  MASK blank  displayed
+  4   467.50    477.00       3   429.00    429.50
+  8   578.50    571.00       6   498.00    502.00
+ 12   671.00    671.00       9   575.00    573.50
+ 16   768.50    769.50      12   648.00    644.00
+ 20         -         -     15   719.00    713.00
+RDAT          blanked displayed  missing bytes (displayed)
+    1 words 44267.00  44267.50        8
+    8 words 47359.00  47438.50        8
+   64 words 71931.00  72052.00        8
+
+Timing tests, GCHRD on page 1, blanked, CPU clocks, ZOOM/direction
+Character      0/0      0/2      1/0      1/2      3/0      3/2
+8x8 00h        658.00    714.00   1601.00   2324.50   2941.50   3377.50
+8x8 FFh        689.50    728.00   1377.00   1654.00   4225.50   4222.50
+8x8 55h/AAh    742.00    717.00   1386.50   1706.00   3363.50   5726.50
+16x8 00h       762.00    788.50   5237.00   4465.00   5068.00  10245.50
+16x8 FFh       868.00    757.50   2291.50   3161.50  11102.50   9391.50
+16x8 55h/AAh   836.00    837.00   4691.00   3601.50  11961.00   9372.50
+8x16 00h       677.50    718.50   1598.00   2034.50   4238.00   4425.50
+8x16 FFh       672.00    764.50   1710.00   2045.00   4641.50   5513.00
+8x16 55h/AAh   740.50    720.00   1706.50   1879.50   4225.50   4238.50
+Figure on page 1  blanked displayed
+Rectangle 4x4        513.00   1201.00
+Rectangle 16x8       951.00   3829.00
+Rectangle 64x32     2892.00  13867.00
+Arc r12 DC8 DM0      503.00   1046.00
+Arc r12 DC8 DM4      493.00   1035.00
+Arc r46 DC32 DM0     800.00   2738.50
+Arc r46 DC32 DM16    811.50   2761.50
+
+Timing tests, WDAT w=word l=low h=high, MASK FFFFh, CPU clocks to idle,
+b=blanked d=displayed, replace complement clear set
+Type      b rep   b comp    b clr    b set    d rep   d comp    d clr    d set
+w 1           -!       -!       -!       -!  644.00?  566.67?  574.67?  581.00?
+w 16     591.50   607.00   595.00   610.00  1475.00  1595.00  1566.50  1596.50
+w 64    1247.00  1264.00  1257.00  1261.50  5215.00  4894.00  4410.50  4427.00
+w 256   3811.50  3829.50  3843.00  3819.50  18359.5  16704.0  18565.5  18787.0
+l 1           -!       -!       -!       -!  573.00?  592.00?  556.00?  570.00?
+l 16     585.00   588.00   608.00   595.50  1442.50  1328.00  1598.00  1538.50
+l 64    1226.50  1223.00  1229.00  1222.00  4603.50  4375.00  4242.00  4923.50
+l 256   3809.50  3810.50  3803.50  3805.00  18477.5  17812.0  17630.0  18771.5
+h 1           -!       -!       -!       -!  562.67?  560.00?  559.00?  584.00?
+h 16     582.00   597.00   592.00   599.50  1264.50  1560.00  1574.50  1562.50
+h 64    1221.00  1232.50  1222.50  1221.00  4843.00  4858.00  4865.50  4714.00
+h 256   3807.50  3801.50  3811.50  3810.50  18698.0  13817.0  18344.0  17730.5
+GRCG TDW, GDC line 64 on page 1, blank/disp:  1216.00   4461.00
+Page 1 words B=ADD2h R=0000h G=0000h E=0000h
+EGC ROP ACh color 5, GDC line 64 on page 1, blank/disp: -
+
+Timing tests, GDC lines of 64 dots on page 1 by direction, blanked, CPU clocks
+Dir  dot0 rep dot8 rep dot0 comp dot0 clr dot0 set dot0 diag
+0     1229.00   1215.00   1230.00   1217.00   1230.50   1221.00
+1     1220.00   1216.50   1222.50   1206.00   1226.50   1219.00
+2     1218.50   1228.50   1223.50   1227.00   1219.50   1219.50
+3     1208.00   1234.50   1216.00   1228.00   1229.50   1213.00
+4     1217.50   1220.50   1233.00   1220.00   1225.50   1210.50
+5     1225.50   1223.50   1226.50   1228.50   1221.00   1234.00
+6     1217.00   1214.00   1220.50   1223.00   1228.50   1222.50
+7     1216.50   1222.50   1218.00   1224.00   1228.50   1223.50
+Text GDC line at A1000h, text displayed, then text blanked
+    1 dots   560.00?        -!
+   16 dots   758.00    494.50
+   64 dots  1832.50    721.50
+  256 dots  6630.50   1887.50
+
+Timing tests, graphics GDC frame and status, CPU clocks
+Frame PIT counts  35416.75, HBLANK rises per frame 439.00
+REP INSB status samples per frame 11240, clocks per line 322.70
+HBLANK percent 24.51, high clocks (percent of the line)  79.09
+VSYNC high clocks, graphics  2548.50, text  2549.75
+INT 0Ah entry minus a frame: HLT     6.52 16/0/18, loop    19.76 16/0/0
+RTC 10 s in PIT counts 19980167, nominal 19968000, +609 ppm
+Display memory, graphics displayed, runs from VSYNC and 10 ms later
+Group             TRAM8     B8
+2x W at VSYNC     55.65  55.60
+2x R at VSYNC     60.38  60.29
+2x W in display   55.68  55.51
+2x R in display   60.61  59.99
+
+Timing tests, accesses with NOP and INC CX gaps, W=MOV m,AX R=MOV DX,m, m=ES:0
+Group              W TRAM R TRAM W VRAM R VRAM  W RAM  R RAM
+2x m                55.71  60.16  55.72  60.26  42.63  42.65
+2x(m;1N)            67.08  64.09  67.80  63.64  50.18  45.84
+2x(m;2N)            69.94  69.74  70.24  69.85  56.89  54.85
+2x(m;3N)            71.12  81.28  74.66  81.28  61.82  63.99
+2x(m;4N)            82.43  83.63  83.29  83.54  68.27  68.30
+2x(m;5N)            84.85  93.98  84.93  93.98  73.12  75.29
+2x(m;6N)            91.53  96.02  93.86  96.00  79.96  79.98
+2x(m;7N)           106.73 101.92 107.36 101.40  89.65  85.37
+2x(m;8N)           108.49 110.49 109.25 110.49  96.10  95.94
+2x(m;9N)           112.87 121.47 115.26 121.60 101.32 102.30
+2x(m;10N)          123.49 126.23 124.95 126.23 108.34 106.77
+2x(m;11N)          126.45 128.72 126.89 128.86 112.64 113.81
+2x(m;12N)          128.02 136.76 129.57 136.62 119.44 119.45
+2x(m;13N)          144.13 141.76 146.32 141.34 127.98 127.95
+2x(m;14N)          147.80 149.34 148.58 149.33 133.87 133.09
+2x(m;15N)          152.40 158.97 153.34 159.07 140.79 140.85
+2x(m;16N)          160.42 162.88 161.64 162.86 146.36 146.32
+2x(m;1 INC CX)      67.11  64.05  67.80  63.70  50.23  45.85
+2x(m;2 INC CX)      68.47  69.51  68.81  69.46  53.70  53.70
+2x(m;3 INC CX)      71.11  70.80  74.60  70.84  61.80  57.32
+2x(m;4 INC CX)      77.93  83.23  82.32  83.34  64.22  64.00
+2x(m;5 INC CX)      84.89  84.98  84.91  84.98  73.11  68.67
+
+Timing tests, accesses with SHL BX,CL after each, CL=n, m=ES:0
+Group              W TRAM R TRAM W VRAM R VRAM  W RAM  R RAM  2xSHL
+2x(m;SHL 0)         69.98  79.38  72.03  79.03  58.65  60.77  17.97
+2x(m;SHL 1)         73.46  80.19  76.98  80.34  61.43  63.93  21.96
+2x(m;SHL 2)         78.49  80.73  78.94  80.72  63.81  63.94  23.96
+2x(m;SHL 3)         79.21  83.92  79.35  83.85  63.96  63.95  25.96
+2x(m;SHL 4)         79.27  85.41  79.50  85.42  64.04  67.51  27.96
+2x(m;SHL 5)         79.56  85.43  80.04  85.48  67.12  70.89  29.97
+2x(m;SHL 6)         82.37  85.74  82.81  85.27  69.94  73.11  31.96
+2x(m;SHL 7)         85.41  89.16  85.43  89.17  71.61  73.30  33.97
+2x(m;SHL 8)         85.84  90.00  85.76  89.93  73.24  76.90  35.96
+2x(m;SHL 9)         85.88  90.92  85.29  91.18  76.95  78.95  37.97
+2x(m;SHL 10)        85.78  94.98  85.32  95.17  76.74  85.43  39.96
+2x(m;SHL 11)        85.91  95.98  85.94  95.90  85.34  85.38  41.97
+2x(m;SHL 12)        85.94  99.83  88.03  99.68  85.41  85.47  43.96
+2x(m;SHL 13)        92.28 102.53  95.30 102.61  85.38  85.49  45.97
+2x(m;SHL 14)        98.34 102.53 100.32 102.11  85.49  85.43  47.96
+2x(m;SHL 15)       102.23 102.42 102.23 102.35  85.19  85.28  49.97
+2x(m;SHL 16)       102.22 103.98 102.49 103.96  85.30  88.02  51.96
+2x(m;SHL 17)       102.50 104.60 102.51 104.52  87.82  91.52  53.97
+2x(m;SHL 18)       102.41 111.70 102.56 111.40  91.38  94.67  55.96
+2x(m;SHL 19)       103.65 119.33 107.74 119.77  94.23  96.06  57.97
+2x(m;SHL 20)       112.39 119.41 112.49 119.48  96.03  99.58  59.96
+2x(m;SHL 21)       114.61 124.90 115.29 124.96  99.61 102.54  61.97
+
+Timing tests, SHL BX,CL and INC CX gaps, m=ES:0
+Group              W TRAM R TRAM W VRAM R VRAM  W RAM  R RAM  2xSHL
+2x(m;SHL 22)       119.46 127.72 119.38 127.74 102.74 102.63  64.03
+2x(m;SHL 23)       119.24 127.83 119.21 127.93 102.17 102.53  65.97
+2x(m;SHL 24)       123.31 127.83 123.80 127.93 102.61 102.56  67.96
+2x(m;SHL 25)       127.82 127.83 127.85 127.91 102.56 109.77  69.97
+2x(m;SHL 26)       127.82 127.84 127.91 127.85 109.80 113.91  71.96
+2x(m;SHL 27)       127.79 127.83 127.88 127.89 112.64 114.01  73.97
+2x(m;SHL 28)       127.79 127.82 127.90 127.92 113.95 127.87  75.96
+2x(m;SHL 29)       127.79 127.83 127.84 127.88 129.02 127.83  77.97
+2x(m;SHL 30)       127.82 128.49 127.88 128.38 127.92 127.89  79.96
+2x(m;SHL 31)       127.82 135.41 128.31 135.42 127.83 127.83  81.97
+Group              W TRAM R TRAM W VRAM R VRAM  W RAM  R RAM
+2x(m;6 INC CX)      90.31  94.47  90.91  94.20  76.70  76.82
+2x(m;7 INC CX)      98.03  99.15  98.30  99.11  85.32  80.24
+2x(m;8 INC CX)     102.52 104.56 102.48 104.50  87.89  87.88
+2x(m;9 INC CX)     110.98 110.58 111.74 110.67  96.07  91.72
+2x(m;10 INC CX)    112.13 117.70 113.45 117.53  99.25  99.27
+2x(m;11 INC CX)    121.94 121.51 123.20 121.52 107.35 103.13
+2x(m;12 INC CX)    126.98 127.97 127.02 127.93 110.65 110.65
+2x(m;13 INC CX)    132.89 129.42 134.20 129.32 118.81 114.63
+2x(m;14 INC CX)    136.47 139.20 136.72 139.17 122.21 122.21
+2x(m;15 INC CX)    141.65 141.66 142.06 141.64 127.96 126.09
+2x(m;16 INC CX)    147.22 151.30 148.14 151.30 133.53 133.55
+
+Timing tests, string reads from DS:0, TCR1 plane B, TCR4 all planes
+Group                   TRAM8     B8   TCR1   TCR4  CG A4  A5000  C0000    RAM
+REP LODSW 1             42.83  42.83  50.15  70.54  42.89  42.84  34.96  34.97
+REP LODSW 2             63.95  63.92  76.70 119.45  63.90  63.99  45.74  45.74
+REP LODSW 3             82.58  82.57 104.54 162.44  82.50  82.59  58.18  58.18
+REP LODSW 4            104.28 103.97 127.95 210.51 104.10 104.15  64.24  64.21
+REP LODSW 5            127.93 127.93 156.98 255.91 127.97 127.95  79.98  80.04
+REP LODSW 6            143.02 143.06 184.42 303.67 143.06 142.99  91.42  91.42
+REP LODSW 7            164.88 164.95 210.81 351.77 164.88 164.84 102.42 102.42
+REP LODSW 8            184.68 184.65 238.41 394.26 184.63 184.59 115.13 115.42
+REP LODSW 12           256.65 256.56 345.13 585.98 256.52 256.18 159.97 160.00
+REP LODSW 16           345.31 345.64 450.93 767.86 345.42 345.60 201.29 201.29
+REP LODSB 1             42.79  42.76  50.19  70.55  42.87  42.90  34.96  34.97
+REP LODSB 2             63.89  63.94  76.67 119.48  63.92  63.91  45.74  45.74
+REP LODSB 4            104.21 104.24 127.92 210.45 104.14 104.14  64.23  64.26
+REP LODSB 16           345.59 345.29 451.44 767.97 345.65 345.32 201.27 201.27
+XOR SI;2x LODSW         42.13  42.20  56.22  98.27  42.20  42.19  28.42  28.42
+XOR SI;4x LODSW         83.97  84.08 111.38 193.86  84.00  84.09  52.95  52.94
+XOR SI;8x LODSW        167.17 167.10 221.23 384.41 167.61 167.14 102.50 102.53
+XOR SI;4x(LODSW;LOOP)  161.79 161.82 191.05 269.54 161.68 161.76 128.06 128.05
+XOR SI;REP ES:LODSW 8  182.13 182.11 235.90 394.07 182.08 182.19 111.99 112.01
+REPNE SCASW 8          191.38 191.41 243.34 396.32 191.34 191.47 127.99 128.00
+REPE CMPSW 8           298.67 298.73 414.01 743.95 298.58 298.60 170.84 170.84
+
+ 1   <s      <s ring writes to ES:0, RAM>m reads SS:0, CG: gaiji 7621h
+Group                   TRAM8     B8   TDW1   TDW4   RMW1   RMW4  CG A4    RAM
+REP STOSW 1             35.42  35.41  35.40  35.41  35.40  54.62  35.40  30.72
+REP STOSW 2             49.02  49.11  49.23  63.62  55.71 109.33  49.04  34.36
+REP STOSW 3             63.63  63.68  63.67  86.48  75.25 164.03  63.58  40.12
+REP STOSW 4             76.74  76.84  76.82 115.28  95.89 218.67  76.65  45.86
+REP STOSW 5             90.04  90.76  90.78 132.95 115.71 273.30  90.15  51.56
+REP STOSW 6            104.26 104.42 104.49 159.99 132.73 327.97 104.29  57.31
+REP STOSW 7            117.78 118.56 118.62 187.13 153.70 382.62 117.74  63.04
+REP STOSW 8            130.57 131.94 131.95 211.27 173.70 437.32 130.62  68.74
+REP STOSW 12           186.20 187.64 187.72 311.00 255.88 655.95 186.11  91.68
+REP STOSW 16           240.77 242.63 242.93 410.05 329.95 874.47 240.73 114.60
+REP STOSW 4 odd        130.53 131.84 131.89 211.53 173.77 437.24 130.61  68.77
+REP STOSB 1             35.41  35.41  35.40  35.42  35.40  54.62  35.41  30.73
+REP STOSB 2             49.04  49.17  49.22  63.65  55.71 109.34  49.02  34.36
+REP STOSB 4             76.68  76.84  76.88 115.25  95.93 218.67  76.70  45.85
+REP STOSB 16           240.70 242.84 242.68 409.92 330.03 874.58 240.78 114.62
+REP MOVSW RAM>m 1       53.11  53.76  53.76  53.62  53.65  57.51  53.07  45.84
+REP MOVSW RAM>m 4      113.82 115.11 115.10 128.56 115.09 222.70 113.80  80.24
+REP MOVSW RAM>m 16     355.78 358.33 358.30 440.07 358.49 879.42 355.37 217.80
+REP MOVSW RAM>m 4 odd  169.40 169.65 169.62 231.02 194.47 442.17 169.39 103.27
+REP MOVSW m>m 4;N      147.16 148.77 176.95 296.77 168.30 297.90 147.05  85.32
+REP MOVSW m>m 8;N      258.77 260.03 317.66 575.96 303.72 597.27 258.31 128.42
+REP MOVSW m>m 4 odd;N  202.92 204.12 231.22 399.90 250.01 511.96 203.01 106.64
+
+Timing tests, EGC, m=AFD00h, R/b13=REP LODS, W/PAT/ROP=REP STOS, COPY=OUT 4AEh
+and REP MOVS to +40h, R=copy, b13=4A4h bit 13, ROP=S&P|~S&D, 1=B 4=BRGE
+Group                   R  b13=0  b13=1     W1     W4   PAT4   ROP4   COPY
+1 word                  -      -      -      -      -      -      -      -
+2 words                 -      -      -      -      -      -      -      -
+4 words                 -      -      -      -      -      -      -      -
+8 words                 -      -      -      -      -      -      -      -
+16 words                -      -      -      -      -      -      -      -
+4 bytes                 -      -      -      -      -      -      -      -
+4 words odd             -      -      -      -      -      -      -      -
+Word OUT, W4 mode      0N     4N     8N
+2x OUT 4A0h,AX          -      -      -
+2x OUT 4AEh,AX          -      -      -
+
+Timing tests, W(ES) then DS access, T=TRAM A1000h V=VRAM AFD00h
+Pair                 0N     4N     8N
+W(T);R(V)             56.63  83.24 108.96
+W(V);W(T)             55.38  82.45 111.48
+W(V);R(CG A4)         58.38  83.91 109.39
+TDW(V);R(T)           58.31  84.10 109.37
+EGC W(V);R(T)             -      -      -
+W(V);R(RAM)           50.17  74.82 101.69
+OUT 7Ch;W(V) 0/2/4N   85.38 121.42 146.33
+OUT 4A0h;W(V) 0/2/4N      -      -      -
+OUT A6h;W(V) 0/2/4N   83.33 111.27 136.70
+Regions: attributes, VRAM page 1 AFD00h, E plane in 8-color mode
+Group                  A3000h page 1  E 8c
+2x W                    55.68  55.65  42.64
+2x R                    60.41  60.20  42.61
+2x(W;4N)                82.91  83.27  68.27
+
+Timing tests, single runs at random PIT phases, PIT reload 64000, CPU clocks:
+the smallest bin mean and the excess of every bin over it, bins from phase 0
+Kind      smallest     0     4     8    12    16    20    24    28
+RAM fetch   717.11  0.00 14.89 13.96 17.30 12.69 15.91 12.93  0.64
+RAM read    884.00  6.93  0.00  5.01  6.63  5.87  5.72  8.14  7.11
+open bus   1140.00  6.93  0.00  4.12  6.97  5.71  6.35  7.69  6.89
+VRAM read  1032.30  3.93  8.83  7.70  1.60  0.00  6.01  2.38  3.70
+VRAM write  946.59  3.17 18.09 21.16 18.55 16.64 27.75  0.00  9.07
+TRAM read  1232.60  0.00  7.23 12.55 12.14  7.64 13.26  5.44  0.54
+IN AL,42h   646.92  2.90 13.08  1.20  3.48  0.00  4.34  2.11  3.35
+
+Timing tests, IRQ0+ISR after the instruction and nN, minus no IRQ, reload 8000
+Instruction     0N      1N      2N      3N      4N
+NOP           161.09  160.19  163.06  165.31  159.59
+OUT A6h       165.72  160.09  162.13  165.56 - 86.25
+OUT 7Ch       165.91  168.41  161.63  162.91  158.13
+W VRAM        164.09  163.16  161.59 - 84.06  165.16
+W TDW         164.22  163.69  162.00  166.41  165.19
+OUT 4A0h           -       -       -       -       -
+HLT           161.09  160.84  165.81  165.50  158.97
+IRQ taken 3840, not pending 0. Port reads, no read side effect, OUT 64h
+2x IN AL,20h                     25.18  2x(IN AL,20h;4N)                 53.89
+2x IN AL,21h                     25.18  2x(IN AL,21h;4N)                 53.89
+2x IN AL,23h                     25.18  2x(IN AL,23h;4N)                 53.89
+2x IN AL,25h                     25.18  2x(IN AL,25h;4N)                 53.89
+2x IN AL,27h                     25.18  2x(IN AL,27h;4N)                 53.89
+2x IN AL,70h                     25.18  2x(IN AL,70h;4N)                 53.89
+2x IN AL,72h                     25.18  2x(IN AL,72h;4N)                 53.89
+2x IN AL,74h                     25.18  2x(IN AL,74h;4N)                 53.89
+2x IN AL,76h                     25.18  2x(IN AL,76h;4N)                 53.89
+2x IN AL,78h                     25.18  2x(IN AL,78h;4N)                 53.89
+2x IN AL,7Ah                     25.18  2x(IN AL,7Ah;4N)                 53.89
+2x IN AL,7Ch                     25.18  2x(IN AL,7Ch;4N)                 53.89
+2x OUT 64h,AL                    25.18  2x(OUT 64h,AL;4N)                53.89
+Not read: 22h 24h 26h 29h 73h 75h 79h 7Bh 7Dh 439h
+
+Timing tests, RAM through [SI], [SI+d8], [SI+d16] with nN after each, 2x
+Group                  0N     1N     2N     3N     4N
+R [SI]              27.24  36.56  40.39  48.87  56.87
+R [SI+d8]           32.00  38.34  43.89  51.21  60.23
+R [SI+d16]          38.36  42.63  50.21  54.86  61.82
+W [SI]              27.25  32.01  40.40  47.95  51.17
+W [SI+d8]           30.90  38.39  42.67  50.18  56.89
+W [SI+d16]          34.34  42.65  51.19  56.80  63.98
+ADD [SI]            49.80  54.17  61.29  63.95  73.07
+ADD [SI+d8]         50.09  59.07  63.95  68.27  76.77
+ADD [SI+d16]        51.27  58.81  64.00  73.08  79.43
+Odd stack, jumps, odd ports and odd strings in RAM
+DEC SP;INT 80h;INC SP           123.75  DEC SP;INC SP;INT 80h            85.33
+JMP to even                      22.44  JMP to odd                       24.01
+DEC SP;INC SP;PUSH;POP           29.25  DEC SP;PUSH;POP;INC SP           40.98
+DEC SP;INC SP;CALL;NOP           56.03  DEC SP;CALL;INC SP;NOP           62.79
+2x IN AL,42h                     25.18  2x IN AX,42h                     25.18
+2x IN AX,43h                     39.06  REP MOVSW 8 even;N              128.51
+REP MOVSW 8 odd;N               221.62
+
+Timing tests, INT 18h AH=42h line modes, CPU clocks. The page restores
+400 lines (CH=C0h).
+Cell                          boot  400 C0h 200L 80h 200U 40h
+GDC line 16 blanked         576.50    583.50    583.50    567.50
+GDC line 64 blanked        1232.00   1224.50   1218.50   1227.00
+GDC line 256 blanked       3799.00   3800.00   3802.00   3804.00
+GDC line 1024 blanked     14095.00  14115.00  14104.00  14103.00
+GDC line 16 displayed      1560.50   1303.50   1476.50   1478.50
+GDC line 64 displayed      4310.00   4873.00   4325.00   5404.50
+GDC line 256 displayed    16279.00  18704.50  18982.00  18932.50
+GDC line 1024 displayed   68037.50  59731.50  63352.00  60923.00
+Frame PIT counts          35413.75  35415.25  35415.50  35416.25
+HBLANK rises per frame      439.00    439.00    439.00    439.00
+Clocks per line             322.68    322.69    322.69    322.70
+HBLANK percent               24.51     24.49     24.52     24.47
+HBLANK high clocks           79.09     79.03     79.12     78.96
+VSYNC high clocks          2548.75   2552.00   2553.00   2550.50
+B8 2x W at VSYNC             55.88     55.73     55.68     55.71
+B8 2x R at VSYNC             60.21     59.82     59.94     60.14
+B8 2x W in display           55.58     55.76     55.69     55.59
+B8 2x R in display           60.14     60.48     60.29     60.30
+
+GDC line from HBLANK rise + d clocks by line mode, 1 and 4 dots, CPU clocks
+    d   boot 1   boot 4    400 1    400 4   200L 1   200L 4   200U 1   200U 4
+    0   570.50   650.50   583.50   649.00   575.50   644.00   573.00   642.00
+   32   545.50   600.00   531.00   596.50   528.50   599.00   522.00   586.00
+   64   494.00   542.00   504.50   570.50   496.00   554.50   505.00   568.00
+   96   489.50   525.00   495.50   522.50   498.50   531.00   493.00   527.50
+  128   498.40   499.50   499.20   504.50   500.00   504.50   496.00   496.00
+  160   498.00   548.00   496.00   565.50   496.00   524.00   496.00   573.00
+  192   492.00   651.00   497.33   677.00   492.67   679.00   500.00   675.00
+  224   565.60   669.00   610.29   676.50   601.60   676.00   628.00   677.00
+  256   594.00   665.50   589.00   665.00   602.00   656.50   590.50   660.00
+  288   549.50   616.50   556.50   623.50   553.50   617.00   550.00   623.00
+  320   523.00   590.50   512.50   582.50   515.50   578.00   508.00   581.00
+  352   504.00   536.50   508.00   541.00   502.50   541.00   509.00   537.50
+  384   503.43   501.00   504.00   523.50   488.00   512.50   516.00   513.00
+Port 42h=B6h, E plane yes, largest cell run PIT counts 32937 on page 15
+
