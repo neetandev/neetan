@@ -81,8 +81,15 @@ pub(super) fn initialize_sdl3() -> Result<SdlSubsystems> {
     })
 }
 
+/// Start of the SDL3 D3D12 warning about a missing PIX event runtime. The
+/// runtime only serves GPU debug labels, which we never set.
+const PIX_RUNTIME_WARNING_PREFIX: &str = "WinPixEventRuntime.dll is not available.";
+
 /// Passes one SDL3 log message to the emulator log.
 fn sdl3_log_callback(_category: i32, priority: LogPriority, message: &str) {
+    if message.starts_with(PIX_RUNTIME_WARNING_PREFIX) {
+        return;
+    }
     let level = match priority {
         LogPriority::Trace | LogPriority::Verbose => common::log::Level::Trace,
         LogPriority::Debug => common::log::Level::Debug,
