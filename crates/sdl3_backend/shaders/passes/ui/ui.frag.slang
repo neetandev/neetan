@@ -14,16 +14,20 @@ import ui_common;
 // uniform buffers and the storage buffers in one range, takes the index of a register and
 // ignores its space. The storage buffers follow the one uniform buffer at index 0.
 //
+// The storage buffers are byte address buffers. On D3D12 SDL gives a StructuredBuffer a view
+// without a stride, and AMD drivers then read the first record for every index.
+//
 // Reference: https://wiki.libsdl.org/SDL3/SDL_CreateGPUShader
+// Reference: https://github.com/libsdl-org/SDL/issues/12200
 [[vk::binding(0, 2)]] Sampler2D<float> blue_noise : register(t0, space2) : register(s0, space2);
 #ifdef TARGET_METAL
-[[vk::binding(1, 2)]] StructuredBuffer<float4> slug_curves : register(t1);
-[[vk::binding(2, 2)]] StructuredBuffer<uint> slug_bands : register(t2);
-[[vk::binding(3, 2)]] StructuredBuffer<SlugGlyph> slug_glyphs : register(t3);
+[[vk::binding(1, 2)]] ByteAddressBuffer slug_curves : register(t1);
+[[vk::binding(2, 2)]] ByteAddressBuffer slug_bands : register(t2);
+[[vk::binding(3, 2)]] ByteAddressBuffer slug_glyphs : register(t3);
 #else
-[[vk::binding(1, 2)]] StructuredBuffer<float4> slug_curves : register(t1, space2);
-[[vk::binding(2, 2)]] StructuredBuffer<uint> slug_bands : register(t2, space2);
-[[vk::binding(3, 2)]] StructuredBuffer<SlugGlyph> slug_glyphs : register(t3, space2);
+[[vk::binding(1, 2)]] ByteAddressBuffer slug_curves : register(t1, space2);
+[[vk::binding(2, 2)]] ByteAddressBuffer slug_bands : register(t2, space2);
+[[vk::binding(3, 2)]] ByteAddressBuffer slug_glyphs : register(t3, space2);
 #endif
 [[vk::binding(0, 3)]] ConstantBuffer<UiUniforms> uniforms : register(b0, space3);
 
@@ -127,7 +131,7 @@ func glyph(input: UiVaryings, pixel: float2) -> float4 {
     // of one pixel.
     let em = input.parameters.xy + (pixel - input.rect.xy) * input.parameters.zw;
     let pixels_per_em = 1.0 / abs(input.parameters.zw);
-    let coverage = slug_coverage(slug_curves, slug_bands, slug_glyphs[input.kind.y], em, pixels_per_em);
+    let coverage = slug_coverage(slug_curves, slug_bands, load_slug_glyph(slug_glyphs, input.kind.y), em, pixels_per_em);
     if (coverage <= 0.0) {
         return float4(0.0);
     }

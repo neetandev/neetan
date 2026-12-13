@@ -20,6 +20,32 @@ public struct SlugGlyph {
     public var padding: uint;
 };
 
+// The size in bytes of one curve entry.
+static const uint CURVE_BYTES = 16u;
+
+// The size in bytes of one band entry.
+static const uint BAND_BYTES = 4u;
+
+// The size in bytes of one glyph record.
+public static const uint SLUG_GLYPH_BYTES = 32u;
+
+// The curve entry at `index` in the curve buffer.
+[ForceInline]
+func load_curve(curves: ByteAddressBuffer, index: uint) -> float4 {
+    return curves.Load<float4>(index * CURVE_BYTES);
+}
+
+// The band entry at `index` in the band buffer.
+[ForceInline]
+func load_band(bands: ByteAddressBuffer, index: uint) -> uint {
+    return bands.Load(index * BAND_BYTES);
+}
+
+// The glyph record at `index` in the glyph buffer.
+public func load_slug_glyph(glyphs: ByteAddressBuffer, index: uint) -> SlugGlyph {
+    return glyphs.Load<SlugGlyph>(index * SLUG_GLYPH_BYTES);
+}
+
 // Calculates the root eligibility code for a sample relative quadratic Bezier curve
 // from the signs of the y coordinates of its three control points. Bit 0 tells if the
 // first root contributes and bit 8 tells if the second root contributes.
@@ -81,8 +107,8 @@ func solve_vertical_polynomial(points12: float4, point3: float2) -> float2 {
 // Calculates the coverage of the pixel at the em space coordinate by the glyph, using the
 // nonzero fill rule.
 public func slug_coverage(
-    curves: StructuredBuffer<float4>,
-    bands: StructuredBuffer<uint>,
+    curves: ByteAddressBuffer,
+    bands: ByteAddressBuffer,
     glyph: SlugGlyph,
     render_coordinate: float2,
     pixels_per_em: float2,
@@ -97,16 +123,16 @@ public func slug_coverage(
     // The header of a band holds the number of curves in the band and the offset of its
     // curve list relative to the first header of the glyph.
     let horizontal_header = base + uint(band_index.y) * 2u;
-    let horizontal_count = bands[horizontal_header];
-    let horizontal_list = base + bands[horizontal_header + 1u];
+    let horizontal_count = load_band(bands, horizontal_header);
+    let horizontal_list = base + load_band(bands, horizontal_header + 1u);
 
     for (var curve_index = 0u; curve_index < horizontal_count; curve_index++) {
-        let curve_location = bands[horizontal_list + curve_index];
+        let curve_location = load_band(bands, horizontal_list + curve_index);
 
         // The first entry holds p1 and p2, the next entry holds point3 in its first two
         // components. Subtracting the render coordinate places the sample at the origin.
-        let points12 = curves[curve_location] - float4(render_coordinate, render_coordinate);
-        let point3 = curves[curve_location + 1u].xy - render_coordinate;
+        let points12 = load_curve(curves, curve_location) - float4(render_coordinate, render_coordinate);
+        let point3 = load_curve(curves, curve_location + 1u).xy - render_coordinate;
 
         // The curves are sorted in descending order of their maximum x coordinate. Once a
         // curve lies left of the pixel, no further curve can contribute.
@@ -136,13 +162,13 @@ public func slug_coverage(
 
     // The vertical band headers follow the horizontal band headers.
     let vertical_header = base + uint(band_max.y + 1 + band_index.x) * 2u;
-    let vertical_count = bands[vertical_header];
-    let vertical_list = base + bands[vertical_header + 1u];
+    let vertical_count = load_band(bands, vertical_header);
+    let vertical_list = base + load_band(bands, vertical_header + 1u);
 
     for (var curve_index = 0u; curve_index < vertical_count; curve_index++) {
-        let curve_location = bands[vertical_list + curve_index];
-        let points12 = curves[curve_location] - float4(render_coordinate, render_coordinate);
-        let point3 = curves[curve_location + 1u].xy - render_coordinate;
+        let curve_location = load_band(bands, vertical_list + curve_index);
+        let points12 = load_curve(curves, curve_location) - float4(render_coordinate, render_coordinate);
+        let point3 = load_curve(curves, curve_location + 1u).xy - render_coordinate;
 
         // The curves are sorted in descending order of their maximum y coordinate.
         if (max(max(points12.y, points12.w), point3.y) * pixels_per_em.y < -0.5) {
