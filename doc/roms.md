@@ -87,7 +87,7 @@ for that machine.
 | Sharp X68000 XVI      | `x68kxvi`                                 | IPL V1.1 with the compatible Compact-XVI SCSI ROM                                   |
 | MSX                   | `hb201` + `msx1_cart:fsca1`               | Sony HB-201 firmware. FS-CA1 MSX-AUDIO from a software list, see the MSX section    |
 | MSX2                  | `hbf1xd` + `msx1_cart:fsca1`              | Sony HB-F1XD firmware. FS-CA1 MSX-AUDIO from a software list, see the MSX section   |
-| MSX2+                 | `hbf1xdj` + `msx1_cart:fsca1`             | Sony HB-F1XDJ firmware. FS-CA1 MSX-AUDIO from a software list, see the MSX section  |
+| MSX2+                 | `hbf1xdj` + `ym2413` + `msx1_cart:fsca1`  | Sony HB-F1XDJ firmware, YM2413 instruments. FS-CA1 MSX-AUDIO, see the MSX section   |
 | Sharp X1              | `x1`                                      | Both X1 sets share the `--x1-roms` directory                                        |
 | Sharp X1 turbo        | `x1turbo`                                 | The ANK font is byte-identical with the `x1` set                                    |
 | Fujitsu FM-7          | `fm7`                                     | Both FM-7 sets share the `--fm7-roms` directory. Kanji ROM optional                 |
@@ -131,10 +131,11 @@ roms/
 |   |-- rh-ix0897cezz.ic12, rh-ix0898cezz.ic11     (original split IPL)
 |   |-- iplrom.dat, scsiinsu.bin                   (SUPER)
 |   `-- iplromxv.dat, scsiinco.bin                 (XVI compatibility set)
-|-- msx/           --msx-roms                      hb201 + hbf1xd + hbf1xdj sets + FS-CA1
+|-- msx/           --msx-roms                      hb201 + hbf1xd + hbf1xdj + ym2413 sets + FS-CA1
 |   |-- 201bios.ic9, 201note.ic8                   (Sony HB-201)
 |   |-- f1xdbios.rom.ic27, f1xdext.rom.ic27, f1xddisk.rom.ic27
 |   |-- hb-f1xdj_main.rom, f1xjfirm.rom, f1xjkfn.rom
+|   |-- ym2413_instruments.bin                     (YM2413 instruments for the HB-F1XDJ)
 |   `-- fs-ca1_firmware.rom                        (Panasonic FS-CA1 MSX-AUDIO)
 |-- x1/            --x1-roms                       x1 + x1turbo sets
 |   |-- ipl.x1, ipl.x1t                            (IPL ROMs: X1, X1turbo)
@@ -335,6 +336,7 @@ f89293a24e85a897a12193bff2a75edead4667f2fa0a43f2fe969abecd14ee44  msx/f1xddisk.r
 cf60edceac5ceff127f719da30f1cf0335b4fce9866ce92edf4823d75bbd0797  msx/hb-f1xdj_main.rom
 1535249326208c0447d09b918dd025b8e9e3dbd542c7625e509ef41c83c84be1  msx/f1xjfirm.rom
 9953b4914d1567ac414fb57279872df830aecbb7dfa83e64ec63eb44b8df42e0  msx/f1xjkfn.rom
+bc83b081e75dd31e0bacd92d5828be6dc8b0ec9b54a715cfc09d3d8dae60c0d3  msx/ym2413_instruments.bin
 fa7cf919162d7118e4b434b9442501d166b18c127521c1614506f7535c02f69a|5a2241ea860d89951ca2eab1402d22b4d6c06a4b40929e9d0f5b11c7ef62e257  msx/fs-ca1_firmware.rom
 # --- Sharp X1 / X1 turbo (both sets share roms/x1) ---
 194f351bc1024188162856e2374d92bc608d9c742ca007d8c19a4b4eed44abbc  x1/ipl.x1
@@ -581,6 +583,9 @@ targets use the Sony HB-201, HB-F1XD, and HB-F1XDJ firmware respectively. Extrac
 whichever MAME sets you need into the directory. They can share it because ROMs
 are identified by BLAKE3 content hash rather than by file name.
 
+The MSX2+ also needs the instrument ROM of its YM2413 sound chip. MAME keeps it
+outside the HB-F1XDJ set, in the device set `ym2413` as `ym2413_instruments.bin`.
+
 All three targets also install Panasonic FS-CA1 MSX-AUDIO internally. This firmware
 is a cartridge and no MAME machine set holds it. Either of two 128 KiB dumps is
 accepted:
@@ -596,18 +601,19 @@ accepted:
 The file `fs-ca1.rom` of the openMSX system ROM pack is a third dump with RAM
 contents in it. neetan rejects it.
 
-| Model | Firmware image      | Size    | Contents             | BLAKE3                                                             |
-| ----- | ------------------- | ------- | -------------------- | ------------------------------------------------------------------ |
-| MSX   | `201bios.ic9`       | 32 KiB  | BIOS and BASIC       | `038b7767b129a59483f1b0f0e94bfc479c3895a7222928515e8d0084736033aa` |
-| MSX   | `201note.ic8`       | 16 KiB  | Personal Data Bank   | `7acf34a44a5798c4ca4382e33c8096347de552633722533878ab24b3d4a002b3` |
-| MSX2  | `f1xdbios.rom.ic27` | 32 KiB  | BIOS and BASIC       | `d5425c727a090ab43aca5d98a8092b28d87aa55bc275f5a72a65f16363a7f72f` |
-| MSX2  | `f1xdext.rom.ic27`  | 16 KiB  | Sub-ROM              | `9f4b9133b43f82833916ef9e1771245b23ed9ab5426218c7531c453e675a4443` |
-| MSX2  | `f1xddisk.rom.ic27` | 16 KiB  | Disk ROM             | `f89293a24e85a897a12193bff2a75edead4667f2fa0a43f2fe969abecd14ee44` |
-| MSX2+ | `hb-f1xdj_main.rom` | 128 KiB | Combined system ROM  | `cf60edceac5ceff127f719da30f1cf0335b4fce9866ce92edf4823d75bbd0797` |
-| MSX2+ | `f1xjfirm.rom`      | 1 MiB   | Sony firmware mapper | `1535249326208c0447d09b918dd025b8e9e3dbd542c7625e509ef41c83c84be1` |
-| MSX2+ | `f1xjkfn.rom`       | 256 KiB | Kanji font           | `9953b4914d1567ac414fb57279872df830aecbb7dfa83e64ec63eb44b8df42e0` |
-| All   | `fs-ca1_CLEAN.rom`  | 128 KiB | FS-CA1 clean EEPROM  | `fa7cf919162d7118e4b434b9442501d166b18c127521c1614506f7535c02f69a` |
-| All   | `fsca1` (MAME)      | 128 KiB | FS-CA1 MAME variant  | `5a2241ea860d89951ca2eab1402d22b4d6c06a4b40929e9d0f5b11c7ef62e257` |
+| Model | Firmware image           | Size    | Contents             | BLAKE3                                                             |
+| ----- | ------------------------ | ------- | -------------------- | ------------------------------------------------------------------ |
+| MSX   | `201bios.ic9`            | 32 KiB  | BIOS and BASIC       | `038b7767b129a59483f1b0f0e94bfc479c3895a7222928515e8d0084736033aa` |
+| MSX   | `201note.ic8`            | 16 KiB  | Personal Data Bank   | `7acf34a44a5798c4ca4382e33c8096347de552633722533878ab24b3d4a002b3` |
+| MSX2  | `f1xdbios.rom.ic27`      | 32 KiB  | BIOS and BASIC       | `d5425c727a090ab43aca5d98a8092b28d87aa55bc275f5a72a65f16363a7f72f` |
+| MSX2  | `f1xdext.rom.ic27`       | 16 KiB  | Sub-ROM              | `9f4b9133b43f82833916ef9e1771245b23ed9ab5426218c7531c453e675a4443` |
+| MSX2  | `f1xddisk.rom.ic27`      | 16 KiB  | Disk ROM             | `f89293a24e85a897a12193bff2a75edead4667f2fa0a43f2fe969abecd14ee44` |
+| MSX2+ | `hb-f1xdj_main.rom`      | 128 KiB | Combined system ROM  | `cf60edceac5ceff127f719da30f1cf0335b4fce9866ce92edf4823d75bbd0797` |
+| MSX2+ | `f1xjfirm.rom`           | 1 MiB   | Sony firmware mapper | `1535249326208c0447d09b918dd025b8e9e3dbd542c7625e509ef41c83c84be1` |
+| MSX2+ | `f1xjkfn.rom`            | 256 KiB | Kanji font           | `9953b4914d1567ac414fb57279872df830aecbb7dfa83e64ec63eb44b8df42e0` |
+| MSX2+ | `ym2413_instruments.bin` | 144 B   | YM2413 instruments   | `bc83b081e75dd31e0bacd92d5828be6dc8b0ec9b54a715cfc09d3d8dae60c0d3` |
+| All   | `fs-ca1_CLEAN.rom`       | 128 KiB | FS-CA1 clean EEPROM  | `fa7cf919162d7118e4b434b9442501d166b18c127521c1614506f7535c02f69a` |
+| All   | `fsca1` (MAME)           | 128 KiB | FS-CA1 MAME variant  | `5a2241ea860d89951ca2eab1402d22b4d6c06a4b40929e9d0f5b11c7ef62e257` |
 
 ## Sharp X1
 
