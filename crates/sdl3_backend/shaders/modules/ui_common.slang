@@ -20,6 +20,9 @@ public struct UiUniforms {
     public uint glyph_count;
 };
 
+// The size in bytes of one `Instance` record.
+public static const uint INSTANCE_BYTES = 128u;
+
 // One draw item. Must match `Instance` in `crates/gui/src/scene.rs`.
 public struct Instance {
     // The item rectangle as left, top, width and height.

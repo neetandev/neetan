@@ -9,11 +9,15 @@ import ui_common;
 // Bindings follow the SDL3 GPU binding convention of a vertex shader. Metal numbers the
 // uniform buffers and the storage buffers in one range and takes the index of a register.
 //
+// The instance buffer is a byte address buffer. On D3D12 SDL gives a StructuredBuffer a view
+// without a stride, and AMD drivers then read the first record for every index.
+//
 // Reference: https://wiki.libsdl.org/SDL3/SDL_CreateGPUShader
+// Reference: https://github.com/libsdl-org/SDL/issues/12200
 #ifdef TARGET_METAL
-[[vk::binding(0, 0)]] StructuredBuffer<Instance> instances : register(t1, space0);
+[[vk::binding(0, 0)]] ByteAddressBuffer instances : register(t1, space0);
 #else
-[[vk::binding(0, 0)]] StructuredBuffer<Instance> instances : register(t0, space0);
+[[vk::binding(0, 0)]] ByteAddressBuffer instances : register(t0, space0);
 #endif
 [[vk::binding(0, 1)]] ConstantBuffer<UiUniforms> uniforms : register(b0, space1);
 
@@ -25,7 +29,7 @@ static const float2 CORNERS[6] = {
 
 // The vertex `vertex_index` of the quad of the instance `instance_index`.
 func build_quad(vertex_index: uint, instance_index: uint) -> UiVaryings {
-    let instance = instances[instance_index];
+    let instance = instances.Load<Instance>(instance_index * INSTANCE_BYTES);
 
     // The quad grows past the item to give the edge coverage room. A shadow grows by
     // three standard deviations of its blur.
