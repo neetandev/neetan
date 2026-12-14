@@ -6,7 +6,7 @@ dual-CPU machines with two MC68B09 processors (`--cpu-mode` is ignored):
 | Machine | `--machine` | CPU / Clock                         | Main RAM | Sound              | Drive default |
 | ------- | ----------- | ----------------------------------- | -------- | ------------------ | ------------- |
 | FM-7    | `FM7`       | 2x MC68B09, 1.8 MHz main, 2 MHz sub | 64 KiB   | AY-3-8910 + buzzer | 5.25" 2D      |
-| FM-77AV | `FM77AV`    | 2x MC68B09, 1.8 MHz main, 2 MHz sub | 128 KiB  | YM2203 + buzzer    | 5.25" 2D      |
+| FM-77AV | `FM77AV`    | 2x MC68B09, 1.8 MHz main, 2 MHz sub | 128 KiB  | YM2203 + buzzer    | 3.5" 2D       |
 
 The FM-7 (1982) pairs a main CPU running F-BASIC 3.0 from ROM with a dedicated
 sub CPU that owns the video hardware: 640x200 graphics in three bit planes with
