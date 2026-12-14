@@ -747,6 +747,23 @@ mod tests {
     }
 
     #[test]
+    fn forced_ready_recalibrate_finds_only_the_two_internal_drives() {
+        let mut bus = bus(X68kModel::X68000);
+        write_register(&mut bus, 0xE90001, 0x1B);
+        write_register(&mut bus, 0xE90003, 0x40);
+        let mut statuses = [0u8; 4];
+        for (drive, status) in statuses.iter_mut().enumerate() {
+            write_register(&mut bus, 0xE94003, 0x07);
+            write_register(&mut bus, 0xE94003, drive as u8);
+            bus.on_fdc_seek_complete();
+            write_register(&mut bus, 0xE94003, 0x08);
+            *status = read_register(&mut bus, 0xE94003);
+            read_register(&mut bus, 0xE94003);
+        }
+        assert_eq!(statuses, [0x20, 0x21, 0x72, 0x73]);
+    }
+
+    #[test]
     fn drive_control_and_select_clear_the_fdd_interrupt() {
         let mut bus = bus(X68kModel::X68000);
         bus.signal_ioc_interrupt(crate::IocSource::Fdd);
