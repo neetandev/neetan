@@ -18,7 +18,7 @@ impl<T: TraceSink> X68kBus<T> {
     ) -> Result<(), M68000BusError> {
         let (address, region) = self.check_access(access)?;
         match region {
-            X68kRegion::Cgrom | X68kRegion::InternalScsiRom | X68kRegion::IplRom => {
+            X68kRegion::Cgrom | X68kRegion::LowerIplRom | X68kRegion::IplRom => {
                 return Err(M68000BusError);
             }
             _ => {}
@@ -174,7 +174,7 @@ impl<T: TraceSink> X68kBus<T> {
                     self.sram.write((address - 0xED0000) as usize, value);
                 }
             }
-            X68kRegion::Cgrom | X68kRegion::InternalScsiRom | X68kRegion::IplRom => {
+            X68kRegion::Cgrom | X68kRegion::LowerIplRom | X68kRegion::IplRom => {
                 return Err(M68000BusError);
             }
             X68kRegion::BuiltinDevice | X68kRegion::UserIo | X68kRegion::Unmapped => {
