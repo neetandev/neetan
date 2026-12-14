@@ -128,8 +128,9 @@ pub enum X68kRegion {
     Unmapped,
     /// Character-generator ROM.
     Cgrom,
-    /// Internal SCSI boot-ROM window.
-    InternalScsiRom,
+    /// Lower half of the 256 KB IPL ROM area. It holds the internal SCSI boot
+    /// ROM, or a mirror of the IPL ROM on a model without one.
+    LowerIplRom,
     /// IPL ROM.
     IplRom,
 }
@@ -256,7 +257,7 @@ const fn cpu_access_wait_cycles(region: X68kRegion) -> u64 {
         | X68kRegion::Sprite
         | X68kRegion::Sram
         | X68kRegion::Cgrom
-        | X68kRegion::InternalScsiRom
+        | X68kRegion::LowerIplRom
         | X68kRegion::IplRom
         | X68kRegion::StandardSupervisorArea
         | X68kRegion::EnhancedSupervisorArea
@@ -854,7 +855,7 @@ impl<T: TraceSink> X68kBus<T> {
             0xED0000..=0xED3FFF => X68kRegion::Sram,
             0xED4000..=0xEFFFFF => X68kRegion::Unmapped,
             0xF00000..=0xFBFFFF => X68kRegion::Cgrom,
-            0xFC0000..=0xFDFFFF => X68kRegion::InternalScsiRom,
+            0xFC0000..=0xFDFFFF => X68kRegion::LowerIplRom,
             0xFE0000..=0xFFFFFF => X68kRegion::IplRom,
             _ => X68kRegion::Unmapped,
         }
@@ -883,17 +884,23 @@ impl<T: TraceSink> X68kBus<T> {
                 .get((address - 0xF00000) as usize)
                 .copied()
                 .unwrap_or(OPEN_BUS),
-            X68kRegion::InternalScsiRom => self
-                .internal_scsi
-                .as_ref()
-                .and_then(|rom| rom.get((address - 0xFC0000) as usize).copied())
-                .unwrap_or(OPEN_BUS),
+            X68kRegion::LowerIplRom => self.lower_ipl_rom_byte(address),
             X68kRegion::IplRom => self
                 .ipl
                 .get((address - 0xFE0000) as usize)
                 .copied()
                 .unwrap_or(OPEN_BUS),
             _ => OPEN_BUS,
+        }
+    }
+
+    /// Reads one byte of the lower IPL ROM area. On a model without the
+    /// internal SCSI ROM the 128 KB IPL ROM repeats in that area.
+    fn lower_ipl_rom_byte(&self, address: u32) -> u8 {
+        let offset = (address - 0xFC0000) as usize;
+        match &self.internal_scsi {
+            Some(rom) => rom[offset],
+            None => self.ipl[offset],
         }
     }
 
@@ -1164,7 +1171,6 @@ impl<T: TraceSink> X68kBus<T> {
             }
             X68kRegion::Sprite if self.sprite_window_blocked(address) => Err(M68000BusError),
             X68kRegion::Midi if self.midi_card.is_none() => Err(M68000BusError),
-            X68kRegion::InternalScsiRom if self.internal_scsi.is_none() => Err(M68000BusError),
             _ => Ok((address, region)),
         }
     }
@@ -1210,7 +1216,7 @@ impl<T: TraceSink> X68kBus<T> {
             | X68kRegion::BuiltinDevice
             | X68kRegion::Sram
             | X68kRegion::Cgrom
-            | X68kRegion::InternalScsiRom
+            | X68kRegion::LowerIplRom
             | X68kRegion::IplRom => true,
             X68kRegion::UserIo | X68kRegion::Unmapped => false,
         }
@@ -2375,21 +2381,27 @@ mod tests {
     }
 
     #[test]
-    fn original_model_has_no_internal_scsi_window() {
-        let mut original = bus(X68kModel::X68000);
+    fn original_model_mirrors_the_ipl_rom_in_the_lower_window() {
+        let mut roms = test_roms(X68kModel::X68000);
+        for (offset, byte) in roms.ipl.iter_mut().enumerate() {
+            *byte = (offset ^ offset >> 8 ^ offset >> 16) as u8;
+        }
+        let mut original =
+            X68kBus::new(X68kModel::X68000, CpuMode::High, roms, TEST_SAMPLE_RATE).unwrap();
         let mut super_model = bus(X68kModel::X68000Super);
-        let read = access(
-            0xFC0000,
-            M68000AccessSize::Byte,
-            M68000FunctionCode::SupervisorData,
-        );
-        assert!(original.m68000_read(read).is_err());
+        let supervisor = M68000FunctionCode::SupervisorData;
+        for offset in [0x0000, 0x1234, 0x10004, 0x1FFFE] {
+            let lower = access(0xFC0000 + offset, M68000AccessSize::Word, supervisor);
+            let upper = access(0xFE0000 + offset, M68000AccessSize::Word, supervisor);
+            let byte = |index: u32| (index ^ index >> 8 ^ index >> 16) as u8;
+            let expected = u16::from_be_bytes([byte(offset), byte(offset + 1)]);
+            assert_eq!(original.m68000_read(lower), Ok(expected));
+            assert_eq!(original.m68000_read(upper), Ok(expected));
+            assert_eq!(original.peek_byte(0xFC0001 + offset), byte(offset + 1));
+        }
+        let read = access(0xFC0000, M68000AccessSize::Byte, supervisor);
         assert_eq!(super_model.m68000_read(read), Ok(0x5A));
-        let fill = access(
-            0xFC2000,
-            M68000AccessSize::Byte,
-            M68000FunctionCode::SupervisorData,
-        );
+        let fill = access(0xFC2000, M68000AccessSize::Byte, supervisor);
         assert_eq!(super_model.m68000_read(fill), Ok(0xFF));
     }
 

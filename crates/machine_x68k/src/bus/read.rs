@@ -151,10 +151,7 @@ impl<T: TraceSink> X68kBus<T> {
             }
             X68kRegion::Sram => self.sram.read((address - 0xED0000) as usize),
             X68kRegion::Cgrom => self.cgrom[(address - 0xF00000) as usize],
-            X68kRegion::InternalScsiRom => {
-                self.internal_scsi.as_ref().expect("validated SCSI window")
-                    [(address - 0xFC0000) as usize]
-            }
+            X68kRegion::LowerIplRom => self.lower_ipl_rom_byte(address),
             X68kRegion::IplRom => self.ipl[(address - 0xFE0000) as usize],
             X68kRegion::StandardSupervisorArea | X68kRegion::EnhancedSupervisorArea => {
                 return Err(M68000BusError);

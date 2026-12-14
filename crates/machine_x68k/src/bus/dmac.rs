@@ -27,7 +27,7 @@ const fn dmac_access_wait_clocks(region: X68kRegion) -> u64 {
         X68kRegion::MainRam
         | X68kRegion::Sram
         | X68kRegion::Cgrom
-        | X68kRegion::InternalScsiRom
+        | X68kRegion::LowerIplRom
         | X68kRegion::IplRom => 0,
         X68kRegion::GraphicVram
         | X68kRegion::Crtc
