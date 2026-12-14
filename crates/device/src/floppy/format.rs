@@ -146,7 +146,15 @@ fn write_logical_sector(
         .ok_or(FormatError::SectorOutOfRange)?;
     let track_index = usize::from(cylinder) * 2 + usize::from(head);
     image
-        .write_sector_payload(track_index, id_cylinder, id_head, record, size_code, data)
+        .write_sector_payload(
+            track_index,
+            id_cylinder,
+            id_head,
+            record,
+            size_code,
+            data,
+            false,
+        )
         .map(|_| ())
         .ok_or(FormatError::SectorOutOfRange)
 }

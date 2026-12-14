@@ -9,6 +9,7 @@
 //! image lookups, DMA transfers, and scheduling interrupts.
 
 mod at;
+pub mod sequencer;
 mod x68k;
 
 use std::{
@@ -63,13 +64,28 @@ pub enum FdcPhase {
     Result = 3,
 }}
 
+/// Target of a head positioning command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeekTarget {
+    /// SEEK to a cylinder.
+    Cylinder(u8),
+    /// RECALIBRATE to the cylinder of the Track 0 signal.
+    TrackZero,
+}
+
 /// Actions the bus must take after an FDC write_data call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FdcAction {
     /// No bus action needed.
     None,
-    /// Schedule a seek/recalibrate interrupt after a delay.
-    ScheduleSeekInterrupt,
+    /// Start SEEK or RECALIBRATE on a drive. The drive shows busy in the main
+    /// status register until SENSE INTERRUPT STATUS takes its Seek End status.
+    StartSeek {
+        /// Drive of the command.
+        drive: usize,
+        /// Target of the command.
+        target: SeekTarget,
+    },
     /// Start a READ DATA transfer: bus should look up sector and DMA.
     StartReadData,
     /// Start a READ ID: bus should provide sector ID at current rotation.
@@ -185,9 +201,14 @@ pub struct Upd765aFdcState {
     pub drive_write_protected: u8,
     /// Drive ready lines watched by the ready polling (bit per drive 0-3).
     pub drive_ready_line: u8,
+    /// Track 0 signals of the drives (bit per drive 0-3), which SENSE DRIVE
+    /// STATUS reports.
+    pub track_zero_lines: u8,
     /// Ready level of each drive as the ready polling last reported it (bit per
     /// drive 0-3).
     pub drive_ready_reported: u8,
+    /// Whether the ready polling waits for the first polling after a reset.
+    pub ready_polling_held: bool,
     /// Non-DMA (PIO) execution-phase data FIFO (one sector at a time). Unused on
     /// the DMA path; only touched while `exec_pio` is set.
     pub exec_buf: Vec<u8>,
@@ -203,6 +224,8 @@ pub struct Upd765aFdcState {
     pub exec_dma: bool,
     /// Whether the current SCAN sector still satisfies its condition.
     pub scan_condition_held: bool,
+    /// Last byte that passed through the data register in either direction.
+    pub data_latch: u8,
 }}
 
 impl Upd765aFdcState {
@@ -256,10 +279,10 @@ impl<const PLATFORM: u8> Default for Upd765aFdc<PLATFORM> {
 }
 
 /// MSR bit 7: RQM (Request for Master) - host may transfer data.
-const MSR_RQM: u8 = 0x80;
+pub const MSR_RQM: u8 = 0x80;
 
 /// MSR bit 6: DIO (Data Input/Output) - 1 = FDC->host (result), 0 = host->FDC (command/params).
-const MSR_DIO: u8 = 0x40;
+pub const MSR_DIO: u8 = 0x40;
 
 /// MSR bit 5: EXM/NDM (Execution Mode) - set during a non-DMA data transfer so
 /// the host polls this bit to know a data byte is due.
@@ -287,6 +310,9 @@ pub const ST0_EQUIPMENT_CHECK: u8 = 0x10;
 /// ST0 bit 3: NR (Not Ready) - drive not ready.
 pub const ST0_NOT_READY: u8 = 0x08;
 
+/// ST0 bit 2: HD (head address) - the head selected at the interrupt.
+pub const ST0_HEAD_ADDRESS: u8 = 0x04;
+
 /// ST0 bits 7-6: IC (Interrupt Code) - 11 = abnormal termination caused by the
 /// drive ready line changing state (the uPD765A polls each drive's ready line
 /// while idle and raises an interrupt on any transition).
@@ -301,11 +327,27 @@ pub const ST1_NOT_WRITABLE: u8 = 0x02;
 /// ST1 bit 2: ND (No Data) - the requested sector could not be found.
 pub const ST1_NO_DATA: u8 = 0x04;
 
+/// ST1 bit 7: EN (End of Cylinder) - the transfer reached EOT without a
+/// terminal count.
+pub const ST1_END_OF_CYLINDER: u8 = 0x80;
+
+/// ST1 bit 4: OR (Overrun) - the host did not service a data byte before the
+/// next byte cell.
+pub const ST1_OVERRUN: u8 = 0x10;
+
 /// ST1 bit 5: DE (Data Error) - CRC error in the ID or data field.
 pub const ST1_DATA_ERROR: u8 = 0x20;
 
 /// ST2 bit 0: MD (Missing Address Mark in Data Field).
 pub const ST2_MISSING_DATA_ADDRESS_MARK: u8 = 0x01;
+
+/// ST2 bit 1: BC (Bad Cylinder) - an ID read during the search holds cylinder
+/// FFh.
+pub const ST2_BAD_CYLINDER: u8 = 0x02;
+
+/// ST2 bit 4: WC (Wrong Cylinder) - an ID read during the search holds another
+/// cylinder.
+pub const ST2_WRONG_CYLINDER: u8 = 0x10;
 
 /// ST2 bit 2: SN (Scan Not Satisfied) - no sector satisfied the SCAN condition.
 pub const ST2_SCAN_NOT_SATISFIED: u8 = 0x04;
@@ -395,6 +437,9 @@ const HD_US_DRIVE_MASK: u8 = 0x03;
 /// Mask for head select (HD bit 2) from HD/US parameter byte.
 const HD_US_HEAD_SHIFT: u8 = 2;
 
+/// Mask of the head select bit after the shift.
+const HD_US_HEAD_MASK: u8 = 0x01;
+
 /// Control register bit 7: RST (Reset) - triggers FDC reset on rising edge.
 /// Ref: undoc98 `io_fdd.txt`
 const CTRL_RESET: u8 = 0x80;
@@ -467,7 +512,9 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 },
                 drive_write_protected: 0,
                 drive_ready_line: 0,
+                track_zero_lines: 0x0F,
                 drive_ready_reported: 0,
+                ready_polling_held: false,
                 exec_buf: Vec::new(),
                 exec_index: 0,
                 exec_len: 0,
@@ -475,6 +522,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 exec_pio: false,
                 exec_dma: false,
                 scan_condition_held: false,
+                data_latch: 0,
             },
             drives: [None, None],
             dor: 0,
@@ -604,7 +652,10 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
     /// active, so nothing is reported while it is set. Returns whether a change
     /// was reported.
     fn poll_ready_lines(&mut self) -> bool {
-        if self.state.phase != FdcPhase::Idle || self.state.control & CTRL_FORCED_READY != 0 {
+        if self.state.phase != FdcPhase::Idle
+            || self.state.control & CTRL_FORCED_READY != 0
+            || self.state.ready_polling_held
+        {
             return false;
         }
         let mut reported = false;
@@ -644,19 +695,37 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             .any(|&status| status != 0)
     }
 
-    /// Promotes completed seek statuses into SENSE INTERRUPT STATUS requests.
-    pub fn release_waiting_drive_statuses(&mut self) {
+    /// Promotes waiting seek statuses into SENSE INTERRUPT STATUS requests. A
+    /// drive whose previous status is still pending keeps its waiting status.
+    /// Returns whether a status was promoted.
+    pub fn release_waiting_drive_statuses(&mut self) -> bool {
+        let mut promoted = false;
         for drive in 0..self.state.drive_st0.len() {
             let waiting_status = self.state.drive_st0_waiting[drive];
-            if waiting_status != 0 {
-                self.state.status &= !(1u8 << drive);
-                if self.state.drive_st0[drive] == 0 {
-                    self.state.drive_st0[drive] = waiting_status;
-                    self.state.drive_st0_waiting[drive] = 0;
-                }
+            if waiting_status != 0 && self.state.drive_st0[drive] == 0 {
+                self.state.drive_st0[drive] = waiting_status;
+                self.state.drive_st0_waiting[drive] = 0;
+                promoted = true;
             }
         }
         self.state.interrupt_pending = self.state.drive_st0.iter().any(|&status| status != 0);
+        promoted
+    }
+
+    /// Sets the track 0 signal of a drive.
+    pub fn set_track_zero_line(&mut self, drive: usize, at_track_zero: bool) {
+        let mask = 1u8 << (drive & usize::from(HD_US_DRIVE_MASK));
+        if at_track_zero {
+            self.state.track_zero_lines |= mask;
+        } else {
+            self.state.track_zero_lines &= !mask;
+        }
+    }
+
+    /// Sets the phase bits of the main status register. The drive busy bits
+    /// of the seeks in progress keep their state.
+    fn set_phase_status(&mut self, bits: u8) {
+        self.state.status = (self.state.status & MSR_DB) | bits;
     }
 
     /// Reads the main status register (MSR).
@@ -696,6 +765,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             if self.state.exec_index < self.state.exec_len {
                 self.state.exec_index += 1;
             }
+            self.state.data_latch = value;
             return (value, false);
         }
 
@@ -715,7 +785,8 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             if self.state.exec_index < self.state.exec_len {
                 self.state.exec_index += 1;
             }
-            self.state.status = MSR_DIO | MSR_EXM | MSR_CB;
+            self.set_phase_status(MSR_DIO | MSR_EXM | MSR_CB);
+            self.state.data_latch = value;
             return (value, false);
         }
 
@@ -726,10 +797,11 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         let index = self.state.result_index as usize;
         let value = self.state.result[index];
         self.state.result_index += 1;
+        self.state.data_latch = value;
 
         if self.state.result_index >= self.state.result_count {
             self.state.phase = FdcPhase::Idle;
-            self.state.status = MSR_RQM;
+            self.set_phase_status(MSR_RQM);
             self.state.sense_interrupt_result = false;
             self.state.interrupt_pending = self.state.drive_st0.iter().any(|&status| status != 0);
             return (value, self.poll_ready_lines());
@@ -747,6 +819,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             return FdcAction::None;
         }
 
+        self.state.data_latch = value;
         let action = match self.state.phase {
             FdcPhase::Idle => {
                 self.state.interrupt_pending = false;
@@ -765,7 +838,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                     self.execute_command()
                 } else {
                     self.state.phase = FdcPhase::Command;
-                    self.state.status = MSR_RQM | MSR_CB;
+                    self.set_phase_status(MSR_RQM | MSR_CB);
                     FdcAction::None
                 }
             }
@@ -796,7 +869,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                         self.state.exec_index += 1;
                     }
                     if self.state.exec_pio {
-                        self.state.status = MSR_EXM | MSR_CB;
+                        self.set_phase_status(MSR_EXM | MSR_CB);
                     }
                 }
                 FdcAction::None
@@ -814,6 +887,18 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         action
     }
 
+    /// Returns whether the last control register write raised the reset
+    /// signal.
+    pub fn reset_asserted_by_control(&self) -> bool {
+        self.state.control & CTRL_RESET != 0 && self.state.prev_control & CTRL_RESET == 0
+    }
+
+    /// Returns whether the last control register write released the reset
+    /// signal.
+    pub fn reset_released_by_control(&self) -> bool {
+        self.state.control & CTRL_RESET == 0 && self.state.prev_control & CTRL_RESET != 0
+    }
+
     /// Writes the external circuit control register.
     pub fn write_control(&mut self, value: u8) {
         self.state.prev_control = self.state.control;
@@ -823,15 +908,6 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         if value & CTRL_RESET != 0 && self.state.prev_control & CTRL_RESET == 0 {
             self.reset();
         }
-    }
-
-    /// Called by the bus after looking up sector data for READ DATA.
-    /// `data` is the sector content, `d88_status` is the D88 sector status byte.
-    pub fn provide_sector_data(&mut self, data: &[u8], d88_status: u8) {
-        // The bus handles DMA transfer. We just need the status for the result phase.
-        // d88_status of 0 = normal, non-zero flags error conditions.
-        let _ = data;
-        let _ = d88_status;
     }
 
     /// Called by the bus with READ ID result. Sets up result bytes.
@@ -858,7 +934,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.state.exec_reading = true;
         self.state.exec_pio = true;
         self.state.phase = FdcPhase::Execution;
-        self.state.status = MSR_DIO | MSR_EXM | MSR_CB;
+        self.set_phase_status(MSR_DIO | MSR_EXM | MSR_CB);
     }
 
     /// Begins a non-DMA (PIO) WRITE execution: arms the FIFO to accept `len`
@@ -871,7 +947,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.state.exec_reading = false;
         self.state.exec_pio = true;
         self.state.phase = FdcPhase::Execution;
-        self.state.status = MSR_EXM | MSR_CB;
+        self.set_phase_status(MSR_EXM | MSR_CB);
     }
 
     /// Releases the next PIO byte slot (sets RQM) when a data-rate DRQ tick fires.
@@ -917,7 +993,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.state.exec_dma = true;
         self.state.exec_pio = false;
         self.state.phase = FdcPhase::Execution;
-        self.state.status = MSR_CB;
+        self.set_phase_status(MSR_CB);
     }
 
     /// Begins a DMA-paced WRITE execution: arms the FIFO to accept `len` bytes
@@ -931,7 +1007,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.state.exec_dma = true;
         self.state.exec_pio = false;
         self.state.phase = FdcPhase::Execution;
-        self.state.status = MSR_CB;
+        self.set_phase_status(MSR_CB);
     }
 
     /// Begins a SCAN comparison for one sector: loads the recorded disk bytes
@@ -947,7 +1023,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.state.exec_pio = false;
         self.state.scan_condition_held = true;
         self.state.phase = FdcPhase::Execution;
-        self.state.status = MSR_CB;
+        self.set_phase_status(MSR_CB);
     }
 
     /// Returns whether a DMA-paced execution-phase byte transfer is armed.
@@ -1073,6 +1149,18 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         false
     }
 
+    /// Returns whether the current command is SPECIFY.
+    pub fn is_specify(&self) -> bool {
+        self.state.command == CMD_SPECIFY
+    }
+
+    /// Returns whether the current command is SENSE DRIVE STATUS or SENSE
+    /// INTERRUPT STATUS.
+    pub fn is_sense_command(&self) -> bool {
+        self.state.command == CMD_SENSE_DRIVE_STATUS
+            || self.state.command == CMD_SENSE_INTERRUPT_STATUS
+    }
+
     /// Returns the drive number from the current command parameters.
     pub fn current_drive(&self) -> usize {
         (self.state.hd_us & HD_US_DRIVE_MASK) as usize
@@ -1091,11 +1179,31 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.state.command == CMD_READ_DELETED_DATA
     }
 
+    /// Whether the active write command is WRITE DELETED DATA, which records
+    /// a deleted data address mark.
+    pub fn is_write_deleted(&self) -> bool {
+        self.state.command == CMD_WRITE_DELETED_DATA
+    }
+
+    /// Returns the head number from the current command parameters.
+    pub fn selected_head(&self) -> u8 {
+        (self.state.hd_us >> HD_US_HEAD_SHIFT) & HD_US_HEAD_MASK
+    }
+
+    /// Returns whether the RDY input of the controller is active for a drive:
+    /// the drive is equipped and either holds a disk or the forced ready
+    /// signal (FRY) is set.
+    pub fn drive_ready(&self, drive: usize) -> bool {
+        let mask = 1u8 << (drive & usize::from(HD_US_DRIVE_MASK));
+        let equipped = self.state.drive_equipped & mask != 0;
+        let has_disk = self.state.drive_has_disk & mask != 0;
+        equipped && (self.state.control & CTRL_FORCED_READY != 0 || has_disk)
+    }
+
     /// Returns the track index for the current command (cylinder*2 + head).
     pub fn current_track_index(&self) -> usize {
         let cylinder = self.state.drive_cylinder[self.current_drive()] as usize;
-        let head = ((self.state.hd_us >> HD_US_HEAD_SHIFT) & 0x01) as usize;
-        cylinder * 2 + head
+        cylinder * 2 + usize::from(self.selected_head())
     }
 
     /// Resets the FDC to idle state.
@@ -1130,7 +1238,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 self.state.hlt = (self.state.params[1] >> 1) & 0x7F;
                 self.state.nd = self.state.params[1] & 0x01 != 0;
                 self.state.phase = FdcPhase::Idle;
-                self.state.status = MSR_RQM;
+                self.set_phase_status(MSR_RQM);
                 if self.poll_ready_lines() {
                     FdcAction::ReadyChangeInterrupt
                 } else {
@@ -1146,17 +1254,13 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 } else {
                     0
                 };
-                let track0 = if self.state.drive_cylinder[drive] == 0 {
+                let track0 = if self.state.track_zero_lines & (1 << drive) != 0 {
                     ST3_TRACK_0
                 } else {
                     0
                 };
                 let equipped = self.state.drive_equipped & (1 << drive) != 0;
-                let has_disk = self.state.drive_has_disk & (1 << drive) != 0;
-                // Ready: set if drive is equipped and either FRY (forced ready)
-                // is set in the control register, or a disk is actually present.
-                let ready = if equipped && (self.state.control & CTRL_FORCED_READY != 0 || has_disk)
-                {
+                let ready = if self.drive_ready(drive) {
                     ST3_READY
                 } else {
                     0x00
@@ -1188,48 +1292,26 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 self.state.tc = false;
                 self.state.phase = FdcPhase::Execution;
                 // MSR: CB set, RQM cleared during execution.
-                self.state.status = MSR_CB;
+                self.set_phase_status(MSR_CB);
                 FdcAction::StartReadData
             }
 
-            // Recalibrate: step toward track 0, at most `recalibrate_step_limit`
-            // pulses. If track 0 is not reached the command terminates with
-            // Equipment Check and the head stays short of track 0.
             CMD_RECALIBRATE => {
                 let drive = (self.state.params[0] & HD_US_DRIVE_MASK) as usize;
-                let drive_busy = (1u8 << drive) & MSR_DB;
-                let position = self.state.drive_cylinder[drive];
-                let limit = if PLATFORM == UPD765_PLATFORM_X68K {
-                    u8::MAX
-                } else {
-                    77
-                };
-                if position > limit {
-                    self.state.drive_cylinder[drive] = position - limit;
-                    self.state.drive_st0[drive] = ST0_ABNORMAL_TERMINATION
-                        | ST0_SEEK_END
-                        | ST0_EQUIPMENT_CHECK
-                        | (drive as u8);
-                } else {
-                    self.state.drive_cylinder[drive] = 0;
-                    // ST0: Seek End | drive number.
-                    self.state.drive_st0[drive] = ST0_SEEK_END | (drive as u8);
-                }
-                self.state.interrupt_pending = true;
-                self.state.phase = FdcPhase::Idle;
-                self.state.status = MSR_RQM | drive_busy;
-                self.poll_ready_lines();
-                FdcAction::ScheduleSeekInterrupt
+                self.begin_seek(drive, SeekTarget::TrackZero)
             }
 
             // Sense Interrupt Status: return pending ST0 + PCN.
             CMD_SENSE_INTERRUPT_STATUS => {
                 self.state.sense_interrupt_result = true;
                 if let Some(drive) = self.pending_interrupt_drive() {
-                    self.state.result[0] = self.state.drive_st0[drive];
+                    let status = self.state.drive_st0[drive];
+                    self.state.result[0] = status;
                     self.state.result[1] = self.state.drive_cylinder[drive];
                     self.state.drive_st0[drive] = 0;
-                    self.state.status &= !(1u8 << drive);
+                    if status & ST0_SEEK_END != 0 {
+                        self.state.status &= !(1u8 << drive);
+                    }
                     self.state.interrupt_pending =
                         self.state.drive_st0.iter().any(|&status| status != 0);
                     self.enter_result(2);
@@ -1247,23 +1329,13 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 self.state.hd_us = self.state.params[0];
                 self.state.active_command = FdcCommand::ReadId;
                 self.state.phase = FdcPhase::Execution;
-                self.state.status = MSR_CB;
+                self.set_phase_status(MSR_CB);
                 FdcAction::StartReadId
             }
 
-            // Seek: move to target cylinder.
             CMD_SEEK => {
                 let drive = (self.state.params[0] & HD_US_DRIVE_MASK) as usize;
-                let drive_busy = (1u8 << drive) & MSR_DB;
-                let target = self.state.params[1];
-                self.state.drive_cylinder[drive] = target;
-                // ST0: Seek End | drive number.
-                self.state.drive_st0[drive] = ST0_SEEK_END | (drive as u8);
-                self.state.interrupt_pending = true;
-                self.state.phase = FdcPhase::Idle;
-                self.state.status = MSR_RQM | drive_busy;
-                self.poll_ready_lines();
-                FdcAction::ScheduleSeekInterrupt
+                self.begin_seek(drive, SeekTarget::Cylinder(self.state.params[1]))
             }
 
             // WRITE DATA / WRITE DELETED DATA.
@@ -1272,7 +1344,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 self.state.active_command = FdcCommand::WriteData;
                 self.state.tc = false;
                 self.state.phase = FdcPhase::Execution;
-                self.state.status = MSR_CB;
+                self.set_phase_status(MSR_CB);
                 FdcAction::StartWriteData
             }
 
@@ -1286,7 +1358,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 self.state.active_command = FdcCommand::FormatTrack;
                 self.state.tc = false;
                 self.state.phase = FdcPhase::Execution;
-                self.state.status = MSR_CB;
+                self.set_phase_status(MSR_CB);
                 FdcAction::StartFormatTrack
             }
 
@@ -1304,7 +1376,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 self.state.tc = false;
                 self.state.scan_condition_held = true;
                 self.state.phase = FdcPhase::Execution;
-                self.state.status = MSR_CB;
+                self.set_phase_status(MSR_CB);
                 FdcAction::StartScan
             }
 
@@ -1315,6 +1387,51 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 FdcAction::None
             }
         }
+    }
+
+    /// Ends the command phase of SEEK or RECALIBRATE: the controller turns
+    /// idle and shows the drive busy until its Seek End status is taken.
+    fn begin_seek(&mut self, drive: usize, target: SeekTarget) -> FdcAction {
+        self.state.phase = FdcPhase::Idle;
+        self.set_phase_status(MSR_RQM);
+        self.state.status |= (1u8 << drive) & MSR_DB;
+        FdcAction::StartSeek { drive, target }
+    }
+
+    /// Completes SEEK or RECALIBRATE at once: the cylinder and the head move
+    /// to the target, the track 0 signal follows the new cylinder, and the
+    /// Seek End status is pending. RECALIBRATE issues at most 77 step pulses
+    /// (255 on the uPD72065). A head beyond that ends short of track 0 with
+    /// Equipment Check.
+    pub fn complete_seek_at_once(&mut self, drive: usize, target: SeekTarget) {
+        let drive = drive & usize::from(HD_US_DRIVE_MASK);
+        match target {
+            SeekTarget::Cylinder(cylinder) => {
+                self.state.drive_cylinder[drive] = cylinder;
+                self.state.drive_st0[drive] = ST0_SEEK_END | (drive as u8);
+            }
+            SeekTarget::TrackZero => {
+                let position = self.state.drive_cylinder[drive];
+                let limit = if PLATFORM == UPD765_PLATFORM_X68K {
+                    u8::MAX
+                } else {
+                    77
+                };
+                if position > limit {
+                    self.state.drive_cylinder[drive] = position - limit;
+                    self.state.drive_st0[drive] = ST0_ABNORMAL_TERMINATION
+                        | ST0_SEEK_END
+                        | ST0_EQUIPMENT_CHECK
+                        | (drive as u8);
+                } else {
+                    self.state.drive_cylinder[drive] = 0;
+                    self.state.drive_st0[drive] = ST0_SEEK_END | (drive as u8);
+                }
+            }
+        }
+        self.set_track_zero_line(drive, self.state.drive_cylinder[drive] == 0);
+        self.state.interrupt_pending = true;
+        self.poll_ready_lines();
     }
 
     /// Extracts C/H/R/N/EOT/GPL/DTL from data command parameters.
@@ -1333,7 +1450,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.state.phase = FdcPhase::Result;
         self.state.result_count = count;
         self.state.result_index = 0;
-        self.state.status = MSR_RQM | MSR_DIO | MSR_CB;
+        self.set_phase_status(MSR_RQM | MSR_DIO | MSR_CB);
         self.state.exec_pio = false;
         self.state.exec_dma = false;
     }
@@ -1578,6 +1695,24 @@ impl FloppyController {
         }
     }
 
+    /// Returns the FDC of an interface together with the disk in a drive.
+    pub fn interface_fdc_with_image_mut(
+        &mut self,
+        interface: u8,
+        drive: usize,
+    ) -> (
+        &mut Upd765aFdc<UPD765_PLATFORM_STANDARD>,
+        Option<&FloppyImage>,
+    ) {
+        let image = self.drives[drive].as_ref().map(MountedFloppy::image);
+        let fdc = if interface == 0 {
+            &mut self.fdc_1mb
+        } else {
+            &mut self.fdc_640k
+        };
+        (fdc, image)
+    }
+
     /// Returns the interface (0=1MB, 1=640K) that PORT EXC maps to the I/O
     /// ports.
     pub fn port_interface(&self) -> u8 {
@@ -1750,8 +1885,10 @@ impl FloppyController {
             .and_then(|mounted| mounted.image().sector_at_index(track_index, sector_index))
     }
 
-    /// Writes sector data to the specified drive by C/H/R/N near the given track index.
-    /// Returns `true` if the sector was found and written.
+    /// Writes sector data and its data address mark, deleted or normal, to
+    /// the specified drive by C/H/R/N near the given track index. A
+    /// read-only disk keeps its data. Returns `false` if the drive is empty
+    /// or the sector does not exist on a writable disk.
     #[allow(clippy::too_many_arguments)]
     pub fn write_sector_data(
         &mut self,
@@ -1762,9 +1899,28 @@ impl FloppyController {
         r: u8,
         n: u8,
         data: &[u8],
+        deleted_mark: bool,
     ) -> bool {
         match self.drives[drive].as_mut() {
-            Some(mounted) => mounted.write_sector_data(track_index, c, h, r, n, data),
+            Some(mounted) => mounted.write_sector_data(track_index, c, h, r, n, data, deleted_mark),
+            None => false,
+        }
+    }
+
+    /// Writes sector data and its data address mark, deleted or normal, to
+    /// the sector in a slot of a track of the specified drive. A read-only
+    /// disk keeps its data. Returns `false` if the drive is empty or the slot
+    /// holds no sector on a writable disk.
+    pub fn write_sector_at(
+        &mut self,
+        drive: usize,
+        track_index: usize,
+        slot: usize,
+        data: &[u8],
+        deleted_mark: bool,
+    ) -> bool {
+        match self.drives[drive].as_mut() {
+            Some(mounted) => mounted.write_sector_at(track_index, slot, data, deleted_mark),
             None => false,
         }
     }
@@ -1846,7 +2002,16 @@ impl FloppyController {
         let head = (track % h) as u8;
         let record = ((lba % spt) + 1) as u8;
         let track_index = cylinder as usize * heads as usize + head as usize;
-        self.write_sector_data(drive, track_index, cylinder, head, record, size_code, data)
+        self.write_sector_data(
+            drive,
+            track_index,
+            cylinder,
+            head,
+            record,
+            size_code,
+            data,
+            false,
+        )
     }
 
     /// Returns the sector size for the given drive (from track 0, sector 0).
@@ -2009,14 +2174,26 @@ mod tests {
     }
 
     #[test]
-    fn recalibrate_returns_schedule_seek() {
+    fn recalibrate_starts_a_seek_and_completes_at_once() {
         let mut fdc = StandardUpd765aFdc::new();
         fdc.state.drive_cylinder[0] = 10;
 
         let action = fdc.write_data(0x07); // Recalibrate
         assert_eq!(action, FdcAction::None);
         let action = fdc.write_data(0x00); // Drive 0
-        assert_eq!(action, FdcAction::ScheduleSeekInterrupt);
+        assert_eq!(
+            action,
+            FdcAction::StartSeek {
+                drive: 0,
+                target: SeekTarget::TrackZero
+            }
+        );
+        assert_eq!(
+            fdc.state.drive_cylinder[0], 10,
+            "the cylinder is 10 until the seek steps"
+        );
+        assert_eq!(fdc.state.drive_st0[0], 0);
+        fdc.complete_seek_at_once(0, SeekTarget::TrackZero);
 
         assert_eq!(fdc.state.drive_cylinder[0], 0);
         assert_eq!(fdc.state.drive_st0[0], 0x20);
@@ -2033,6 +2210,7 @@ mod tests {
 
         fdc.write_data(0x07);
         fdc.write_data(0x01);
+        fdc.complete_seek_at_once(1, SeekTarget::TrackZero);
         assert_eq!(fdc.state.drive_cylinder[1], 0);
         assert_eq!(fdc.state.drive_st0[1], ST0_SEEK_END | 0x01);
     }
@@ -2044,6 +2222,7 @@ mod tests {
 
         fdc.write_data(0x07);
         fdc.write_data(0x00);
+        fdc.complete_seek_at_once(0, SeekTarget::TrackZero);
         assert_eq!(fdc.state.drive_cylinder[0], 23);
         assert_eq!(
             fdc.state.drive_st0[0],
@@ -2164,13 +2343,20 @@ mod tests {
     }
 
     #[test]
-    fn seek_returns_schedule_seek() {
+    fn seek_starts_a_seek_and_completes_at_once() {
         let mut fdc = StandardUpd765aFdc::new();
         let action = fdc.write_data(0x0F); // Seek
         assert_eq!(action, FdcAction::None);
         fdc.write_data(0x01); // Drive 1
         let action = fdc.write_data(42); // Track 42
-        assert_eq!(action, FdcAction::ScheduleSeekInterrupt);
+        assert_eq!(
+            action,
+            FdcAction::StartSeek {
+                drive: 1,
+                target: SeekTarget::Cylinder(42)
+            }
+        );
+        fdc.complete_seek_at_once(1, SeekTarget::Cylinder(42));
 
         assert_eq!(fdc.state.drive_cylinder[1], 42);
         assert_eq!(fdc.state.drive_st0[1], 0x21);
@@ -2182,6 +2368,7 @@ mod tests {
         let mut fdc = StandardUpd765aFdc::new();
         fdc.write_data(0x07);
         fdc.write_data(0x02); // Drive 2
+        fdc.complete_seek_at_once(2, SeekTarget::TrackZero);
         assert_eq!(fdc.read_status() & MSR_DB, 0x04);
 
         // Now Sense Interrupt Status.
@@ -2198,22 +2385,84 @@ mod tests {
     }
 
     #[test]
-    fn deferred_seek_keeps_drive_busy_until_completion() {
+    fn deferred_seek_keeps_drive_busy_until_sense_interrupt_status_takes_it() {
         let mut fdc = StandardUpd765aFdc::new();
         fdc.write_data(CMD_SEEK);
         fdc.write_data(0x01);
         fdc.write_data(42);
+        fdc.complete_seek_at_once(1, SeekTarget::Cylinder(42));
         fdc.defer_drive_status(1);
 
         assert_eq!(fdc.state.drive_st0[1], 0);
         assert_eq!(fdc.state.drive_st0_waiting[1], ST0_SEEK_END | 0x01);
         assert_eq!(fdc.read_status() & MSR_DB, 0x02);
 
-        fdc.release_waiting_drive_statuses();
+        assert!(fdc.release_waiting_drive_statuses());
         assert_eq!(fdc.state.drive_st0[1], ST0_SEEK_END | 0x01);
         assert_eq!(fdc.state.drive_st0_waiting[1], 0);
-        assert_eq!(fdc.read_status() & MSR_DB, 0);
+        assert_eq!(fdc.read_status() & MSR_DB, 0x02);
         assert!(fdc.state.interrupt_pending);
+
+        fdc.write_data(CMD_SENSE_INTERRUPT_STATUS);
+        assert_eq!(fdc.read_status() & MSR_DB, 0);
+        assert_eq!(fdc.read_data(), ST0_SEEK_END | 0x01);
+    }
+
+    #[test]
+    fn drive_busy_bits_of_running_seeks_stay_set_through_other_commands() {
+        let mut fdc = StandardUpd765aFdc::new();
+        fdc.state.drive_equipped = 0x0F;
+        for byte in [CMD_SEEK, 0x00, 76] {
+            fdc.write_data(byte);
+        }
+        assert_eq!(fdc.read_status(), MSR_RQM | 0x01);
+        for byte in [CMD_SEEK, 0x01, 10] {
+            fdc.write_data(byte);
+        }
+        assert_eq!(fdc.read_status(), MSR_RQM | 0x03);
+        fdc.write_data(CMD_SENSE_DRIVE_STATUS);
+        assert_eq!(fdc.read_status() & MSR_DB, 0x03);
+        fdc.write_data(0x00);
+        assert_eq!(fdc.read_status(), MSR_RQM | MSR_DIO | MSR_CB | 0x03);
+        fdc.read_data();
+        assert_eq!(fdc.read_status(), MSR_RQM | 0x03);
+        for byte in [CMD_SPECIFY, 0xBF, 0x02] {
+            fdc.write_data(byte);
+        }
+        assert_eq!(fdc.read_status(), MSR_RQM | 0x03);
+
+        fdc.state.drive_st0[1] = ST0_READY_LINE_CHANGED | 0x01;
+        fdc.write_data(CMD_SENSE_INTERRUPT_STATUS);
+        fdc.read_data();
+        fdc.read_data();
+        assert_eq!(
+            fdc.read_status(),
+            MSR_RQM | 0x03,
+            "a ready change keeps the drive busy"
+        );
+        fdc.state.drive_st0[1] = ST0_SEEK_END | 0x01;
+        fdc.write_data(CMD_SENSE_INTERRUPT_STATUS);
+        fdc.read_data();
+        fdc.read_data();
+        assert_eq!(fdc.read_status(), MSR_RQM | 0x01);
+    }
+
+    #[test]
+    fn sense_drive_status_reports_the_track_zero_signal() {
+        let mut fdc = StandardUpd765aFdc::new();
+        fdc.state.drive_cylinder[0] = 0;
+        fdc.set_track_zero_line(0, false);
+        fdc.write_data(CMD_SENSE_DRIVE_STATUS);
+        fdc.write_data(0x00);
+        assert_eq!(fdc.read_data() & ST3_TRACK_0, 0);
+        fdc.complete_seek_at_once(0, SeekTarget::Cylinder(0));
+        fdc.write_data(CMD_SENSE_DRIVE_STATUS);
+        fdc.write_data(0x00);
+        assert_eq!(fdc.read_data() & ST3_TRACK_0, ST3_TRACK_0);
+        fdc.complete_seek_at_once(0, SeekTarget::Cylinder(5));
+        fdc.write_data(CMD_SENSE_DRIVE_STATUS);
+        fdc.write_data(0x00);
+        assert_eq!(fdc.read_data() & ST3_TRACK_0, 0);
     }
 
     #[test]
@@ -2616,7 +2865,7 @@ mod tests {
         controller.insert_drive(0, parsed, Some(path.clone()));
 
         let pattern = [0x7Au8; 128];
-        assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &pattern));
+        assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &pattern, false));
         controller.flush_all_drives().expect("flush succeeds");
 
         let raw = std::fs::read(&path).unwrap();
@@ -2635,7 +2884,7 @@ mod tests {
         controller.insert_drive(0, first_image, Some(first_path.clone()));
 
         let pattern = [0x55u8; 128];
-        assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &pattern));
+        assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &pattern, false));
 
         let second_image = single_sector_floppy_image(0xAA);
         let second_path_file =
@@ -2733,7 +2982,7 @@ mod tests {
             save_state::decode_runtime_state::<FloppyControllerState>(&encoded, 1 << 20).unwrap();
 
         let replacement = [0x7Cu8; 128];
-        assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &replacement));
+        assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &replacement, false));
         controller.set_active_interface(0);
         controller.fdc_640k_mut().state.command_byte = 0;
         controller.restore_state(state).unwrap();

@@ -139,6 +139,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                         current_r,
                         n_val,
                         &data,
+                        false,
                     ) {
                         if multi_track && hd == 0 {
                             hd = 1;
@@ -153,6 +154,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                                 current_r,
                                 n_val,
                                 &data,
+                                false,
                             ) {
                                 break;
                             }

@@ -63,7 +63,8 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
     fn on_fdc_action(&mut self, action: FdcAction) {
         match action {
             FdcAction::None | FdcAction::ReadyChangeInterrupt => {}
-            FdcAction::ScheduleSeekInterrupt => {
+            FdcAction::StartSeek { drive, target } => {
+                self.fdc.complete_seek_at_once(drive, target);
                 // Defer the seek/recalibrate completion interrupt by the head-settle
                 // delay, then raise it for the sub CPU to service.
                 self.fdc.state.interrupt_pending = false;
@@ -309,8 +310,9 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
                 self.fdc.state.r,
                 self.fdc.state.n,
             );
+            let deleted_mark = self.fdc.is_write_deleted();
             self.floppy
-                .write_sector_data(drive, track_index, c, h, r, n, &sector);
+                .write_sector_data(drive, track_index, c, h, r, n, &sector, deleted_mark);
             let command_ended = self.fdc.advance_sector();
             if remaining == 0 || command_ended {
                 break;
@@ -418,8 +420,9 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             self.fdc.state.n,
         );
         let data = self.fdc.take_pio_write_buf().to_vec();
+        let deleted_mark = self.fdc.is_write_deleted();
         self.floppy
-            .write_sector_data(drive, track_index, c, h, r, n, &data);
+            .write_sector_data(drive, track_index, c, h, r, n, &data, deleted_mark);
     }
 
     fn start_pio_format(&mut self) {

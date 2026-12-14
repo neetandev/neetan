@@ -301,7 +301,8 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
             .and_then(|mounted| mounted.image().sector_at_index(track_index, sector_index))
     }
 
-    /// Writes AT sector data by C/H/R/N near a track index.
+    /// Writes AT sector data and its data address mark, deleted or normal, by
+    /// C/H/R/N near a track index.
     #[allow(clippy::too_many_arguments)]
     pub fn write_sector_data(
         &mut self,
@@ -312,11 +313,18 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         record: u8,
         size_code: u8,
         data: &[u8],
+        deleted_mark: bool,
     ) -> bool {
         match self.drives.get_mut(drive).and_then(Option::as_mut) {
-            Some(mounted) => {
-                mounted.write_sector_data(track_index, cylinder, head, record, size_code, data)
-            }
+            Some(mounted) => mounted.write_sector_data(
+                track_index,
+                cylinder,
+                head,
+                record,
+                size_code,
+                data,
+                deleted_mark,
+            ),
             None => false,
         }
     }

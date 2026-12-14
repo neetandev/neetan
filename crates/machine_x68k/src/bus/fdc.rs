@@ -83,7 +83,10 @@ impl<T: TraceSink> X68kBus<T> {
     fn on_fdc_action(&mut self, action: FdcAction, cylinders_before: [u8; 4]) {
         match action {
             FdcAction::None | FdcAction::ReadyChangeInterrupt => {}
-            FdcAction::ScheduleSeekInterrupt => self.schedule_fdc_seek_interrupt(cylinders_before),
+            FdcAction::StartSeek { drive, target } => {
+                self.fdc.complete_seek_at_once(drive, target);
+                self.schedule_fdc_seek_interrupt(cylinders_before);
+            }
             FdcAction::StartReadData => self.start_fdc_read(),
             FdcAction::StartWriteData => self.start_fdc_write(),
             FdcAction::StartReadId => self.handle_fdc_read_id(),
@@ -428,8 +431,9 @@ impl<T: TraceSink> X68kBus<T> {
         let state = &self.fdc.state;
         let (c, h, r, n) = (state.c, state.h, state.r, state.n);
         let data = self.fdc.execution_write_buf().to_vec();
+        let deleted_mark = self.fdc.is_write_deleted();
         if let Some(mounted) = self.floppy_drives[drive].as_mut() {
-            mounted.write_sector_data(track_index, c, h, r, n, &data);
+            mounted.write_sector_data(track_index, c, h, r, n, &data, deleted_mark);
         }
     }
 

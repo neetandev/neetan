@@ -11,7 +11,8 @@ use std::fmt;
 
 use common::warn;
 
-use super::d88::{D88Disk, D88MediaType, D88Sector};
+use super::d88::{D88Disk, D88MediaType, D88Sector, SectorDefect};
+use crate::upd765a_fdc::ST2_CONTROL_MARK;
 
 const NFD_R0_MAGIC: &[u8; 15] = b"T98FDDIMAGE.R0\0";
 const NFD_R1_MAGIC: &[u8; 15] = b"T98FDDIMAGE.R1\0";
@@ -23,6 +24,13 @@ const R1_TRACK_MAX: usize = 164;
 const SECTORS_PER_TRACK: usize = 26;
 const SECTOR_ENTRY_SIZE: usize = 16;
 const DIAG_ENTRY_SIZE: usize = 16;
+
+/// flDDAM value of a sector with a deleted data address mark (NP21W
+/// fdd_head_nfd.h).
+const NFD_DELETED_MARK: u8 = 0x01;
+
+/// ST0 bits of the drive unit and the head, the bits a clean read keeps.
+const ST0_UNIT_AND_HEAD: u8 = 0x07;
 
 /// Number of leading bytes an empty R0 sector-map entry fills with 0xFF (the
 /// C/H/R/N, MFM, DDAM, status, ST0-2, and PDA fields); the trailing reserved
@@ -260,6 +268,51 @@ impl NfdExtra {
             NfdRevisionExtra::R0(_) => NfdRevision::R0,
             NfdRevisionExtra::R1(_) => NfdRevision::R1,
         }
+    }
+
+    /// Returns the stored ST0, ST1 and ST2 of the sector in a slot of a track.
+    fn fdc_status_mut(&mut self, track_index: usize, slot: usize) -> Option<&mut [u8; 3]> {
+        match &mut self.revision {
+            NfdRevisionExtra::R0(r0) => r0
+                .tracks
+                .get_mut(track_index)?
+                .get_mut(slot)
+                .map(|sector| &mut sector.fdc_status),
+            NfdRevisionExtra::R1(r1) => r1
+                .tracks
+                .get_mut(track_index)?
+                .as_mut()?
+                .sectors
+                .get_mut(slot)
+                .map(|sector| &mut sector.fdc_status),
+        }
+    }
+
+    /// Records a newly written data field of the sector in a slot of a track
+    /// in the NFD encoding. flDDAM holds 0 or 1 and byStatus holds the PC-98
+    /// disk BIOS result code (NP21W fdd_head_nfd.h). The stored ST0 to ST2
+    /// become the result of a READ DATA of the new field. A sector with a
+    /// defect of its ID field keeps them. Returns whether a byte changed.
+    pub(crate) fn record_data_field(
+        &mut self,
+        track_index: usize,
+        slot: usize,
+        sector: &mut D88Sector,
+        deleted_mark: bool,
+    ) -> bool {
+        let deleted = if deleted_mark { NFD_DELETED_MARK } else { 0x00 };
+        let mut changed = sector.record_data_field(deleted);
+        let id_defect = matches!(
+            sector.defect(),
+            SectorDefect::IdCrcError | SectorDefect::NoIdAddressMark
+        );
+        if !id_defect && let Some(fdc_status) = self.fdc_status_mut(track_index, slot) {
+            let st2 = if deleted_mark { ST2_CONTROL_MARK } else { 0x00 };
+            let written = [fdc_status[0] & ST0_UNIT_AND_HEAD, 0x00, st2];
+            changed |= *fdc_status != written;
+            *fdc_status = written;
+        }
+        changed
     }
 
     /// Resets a track's preserved metadata to defaults after a format. Newly
@@ -1357,5 +1410,75 @@ mod tests {
         assert!(s1.data.iter().all(|&b| b == 0xAA));
         let s2 = reparsed.find_sector(0, 0, 2, 1).unwrap();
         assert!(s2.data.iter().all(|&b| b == 0x55));
+    }
+
+    /// Returns the stored flDDAM, byStatus and ST0 to ST2 of a sector of
+    /// track 0 after a re-emit and a reparse of the image.
+    fn reemitted_entry(image: &crate::floppy::FloppyImage, slot: usize) -> (u8, u8, [u8; 3]) {
+        let (disk, extra) = from_bytes(&image.to_bytes()).unwrap();
+        let sector = disk.sector_at_index(0, slot).unwrap();
+        let fdc_status = match &extra.revision {
+            NfdRevisionExtra::R0(r0) => r0.tracks[0][slot].fdc_status,
+            NfdRevisionExtra::R1(r1) => r1.tracks[0].as_ref().unwrap().sectors[slot].fdc_status,
+        };
+        (sector.deleted, sector.status, fdc_status)
+    }
+
+    #[test]
+    fn written_data_fields_reemit_in_the_nfd_encoding() {
+        let mut r0 = build_minimal_r0(0xAB);
+        let entry = COMMON_HEADER_SIZE;
+        r0[entry + 7..entry + 10].copy_from_slice(&[0x40, 0x20, 0x20]);
+        r0[entry + 6] = 0xB0;
+        let mut r1 = build_minimal_r1(0xAA, 0xBB);
+        let entry = R1_FIXED_HEADER_END + R1_TRACK_HEADER_SIZE + SECTOR_ENTRY_SIZE;
+        r1[entry + 7..entry + 10].copy_from_slice(&[0x44, 0x20, 0x20]);
+        r1[entry + 6] = 0xB0;
+
+        for (bytes, slot) in [(r0, 0), (r1, 1)] {
+            let mut image = crate::floppy::FloppyImage::from_nfd_bytes(&bytes).unwrap();
+            let head_bits = reemitted_entry(&image, slot).2[0] & ST0_UNIT_AND_HEAD;
+            let payload = [0x3C; 256];
+
+            let writeback = image
+                .write_sector_payload_at(0, slot, &payload, false)
+                .unwrap();
+            assert!(writeback.mark_changed);
+            assert_eq!(
+                reemitted_entry(&image, slot),
+                (0x00, 0x00, [head_bits, 0x00, 0x00]),
+                "cleared data CRC error in slot {slot}"
+            );
+
+            image
+                .write_sector_payload_at(0, slot, &payload, true)
+                .unwrap();
+            assert_eq!(
+                reemitted_entry(&image, slot),
+                (NFD_DELETED_MARK, 0x10, [head_bits, 0x00, ST2_CONTROL_MARK]),
+                "deleted write in slot {slot}"
+            );
+            let reparsed = crate::floppy::FloppyImage::from_nfd_bytes(&image.to_bytes()).unwrap();
+            let sector = reparsed.sector_at_index(0, slot).unwrap();
+            assert!(sector.has_deleted_mark());
+            assert_eq!(sector.defect(), SectorDefect::None);
+            assert!(sector.data.iter().all(|&byte| byte == 0x3C));
+        }
+    }
+
+    #[test]
+    fn written_data_field_keeps_the_status_of_an_id_defect() {
+        let mut bytes = build_minimal_r0(0xAB);
+        let entry = COMMON_HEADER_SIZE;
+        bytes[entry + 6] = 0xA0;
+        bytes[entry + 7..entry + 10].copy_from_slice(&[0x40, 0x20, 0x00]);
+        let mut image = crate::floppy::FloppyImage::from_nfd_bytes(&bytes).unwrap();
+        image
+            .write_sector_payload_at(0, 0, &[0x3C; 256], true)
+            .unwrap();
+        assert_eq!(
+            reemitted_entry(&image, 0),
+            (NFD_DELETED_MARK, 0xA0, [0x40, 0x20, 0x00])
+        );
     }
 }

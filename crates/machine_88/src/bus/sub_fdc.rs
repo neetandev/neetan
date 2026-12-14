@@ -1,11 +1,10 @@
 //! Disk sub-CPU FDC orchestration: non-DMA (PIO) byte transfers.
 //!
-//! Mirrors the PC-98 driver (`crates/machine_98/src/bus/fdc.rs`) but for the single
-//! PC80S31K uPD765A driven by programmed I/O: the sub CPU moves each data byte
-//! through port 0xFB while polling the MSR, and asserts terminal count through
-//! port 0xF8. The device is a passive byte FIFO (see [`device::upd765a_fdc`]);
-//! this layer resolves sectors, paces bytes at the data rate via
-//! `Event88::FdcDrqByte`, and finalizes commands.
+//! The PC80S31K disk unit drives its single uPD765A by programmed I/O: the sub
+//! CPU moves each data byte through port 0xFB while polling the MSR, and
+//! asserts terminal count through port 0xF8. The device is a passive byte FIFO
+//! (see [`device::upd765a_fdc`]). This layer resolves sectors, paces bytes at
+//! the data rate via `Event88::FdcDrqByte`, and finalizes commands.
 
 use common::{
     TraceContext, TraceDeviceEvent, TraceEvent, TraceEventKey, TraceField, TraceSink, TraceValue,
@@ -68,7 +67,8 @@ impl<T: TraceSink> Pc8801Bus<T> {
     fn on_fdc_action(&mut self, action: FdcAction, context: TraceContext) {
         match action {
             FdcAction::None | FdcAction::ReadyChangeInterrupt => {}
-            FdcAction::ScheduleSeekInterrupt => {
+            FdcAction::StartSeek { drive, target } => {
+                self.fdc.complete_seek_at_once(drive, target);
                 // Defer the seek/recalibrate completion interrupt by the head-settle
                 // delay, then raise it for the sub CPU to service.
                 self.fdc.state.interrupt_pending = false;
@@ -273,8 +273,9 @@ impl<T: TraceSink> Pc8801Bus<T> {
             self.fdc.state.n,
         );
         let data = self.fdc.take_pio_write_buf().to_vec();
+        let deleted_mark = self.fdc.is_write_deleted();
         self.floppy
-            .write_sector_data(drive, track_index, c, h, r, n, &data);
+            .write_sector_data(drive, track_index, c, h, r, n, &data, deleted_mark);
     }
 
     fn start_pio_format(&mut self) {

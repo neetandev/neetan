@@ -61,6 +61,12 @@ const PAGE_HIGH_NIBBLE_MASK: u8 = 0xF0;
 /// 0 = single transfer (stops at TC), 1 = auto-init (reloads base on TC).
 const MODE_AUTO_INIT_BIT: u8 = 0x10;
 
+/// Mode register bits 3-2: transfer type.
+const MODE_TRANSFER_TYPE_MASK: u8 = 0x0C;
+
+/// Transfer type of a verify transfer, which moves no data.
+const MODE_TRANSFER_VERIFY: u8 = 0x00;
+
 save_state::runtime_state! {
 /// Authoritative state of a single DMA channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,63 +309,75 @@ impl I8237Dma {
         self.state.mask & (1 << channel) == 0
     }
 
-    /// Performs a write transfer (device->memory) on the given channel.
+    /// Performs one byte transfer cycle on the given channel.
     ///
-    /// Iterates through `data`, computing physical addresses from
-    /// extended_page:page:address registers, incrementing or decrementing
-    /// the address per mode bit 5, and decrementing the count register.
-    /// When the 16-bit address wraps at 64KB boundaries, the page register
-    /// is auto-incremented according to the channel's bound mode.
-    ///
-    /// Returns a list of (address, byte) pairs for the bus to write to
-    /// memory, plus whether terminal count was reached.
-    pub fn transfer_write_to_memory(&mut self, channel: usize, data: &[u8]) -> DmaTransferResult {
+    /// Computes the physical address from extended_page:page:address,
+    /// increments or decrements the address per mode bit 5, and decrements
+    /// the count register. When the 16-bit address wraps at a 64KB boundary,
+    /// the page register is auto-incremented according to the channel's bound
+    /// mode. Terminal count fires when the count wraps from 0 to 0xFFFF.
+    pub fn transfer_step(&mut self, channel: usize) -> DmaStep {
         let ch = &mut self.state.channels[channel];
         let increment = ch.mode & MODE_DECREMENT_BIT == 0;
-        let mut writes = Vec::with_capacity(data.len());
-        let mut terminal_count = false;
+        let verify = ch.mode & MODE_TRANSFER_TYPE_MASK == MODE_TRANSFER_VERIFY;
+        let address =
+            ((ch.extended_page as u32) << 24) | ((ch.page as u32) << 16) | (ch.address as u32);
 
-        for &byte in data {
-            // Compute physical address: extended_page[6:0]:page[7:0]:address[15:0].
-            let physical =
-                ((ch.extended_page as u32) << 24) | ((ch.page as u32) << 16) | (ch.address as u32);
-            writes.push((physical, byte));
-
-            // Auto-increment bank when 8237 address is at boundary wrap point.
-            if increment && ch.address == 0xFFFF {
-                match ch.bound {
-                    BOUND_MODE_1MB => {
-                        ch.page = (ch.page.wrapping_add(1) & PAGE_LOW_NIBBLE_MASK)
-                            | (ch.page & PAGE_HIGH_NIBBLE_MASK)
-                    }
-                    BOUND_MODE_16MB => ch.page = ch.page.wrapping_add(1),
-                    _ => {}
+        if increment && ch.address == 0xFFFF {
+            match ch.bound {
+                BOUND_MODE_1MB => {
+                    ch.page = (ch.page.wrapping_add(1) & PAGE_LOW_NIBBLE_MASK)
+                        | (ch.page & PAGE_HIGH_NIBBLE_MASK)
                 }
-            }
-
-            // Update address register.
-            if increment {
-                ch.address = ch.address.wrapping_add(1);
-            } else {
-                ch.address = ch.address.wrapping_sub(1);
-            }
-
-            // Decrement count (16-bit wrapping). TC when count wraps from 0 to 0xFFFF.
-            if ch.count == 0 {
-                terminal_count = true;
-                self.state.status |= 1 << channel;
-                if ch.mode & MODE_AUTO_INIT_BIT != 0 {
-                    ch.address = ch.start_address;
-                    ch.count = ch.start_count;
-                } else {
-                    ch.count = 0xFFFF;
-                }
-                break;
-            } else {
-                ch.count -= 1;
+                BOUND_MODE_16MB => ch.page = ch.page.wrapping_add(1),
+                _ => {}
             }
         }
 
+        if increment {
+            ch.address = ch.address.wrapping_add(1);
+        } else {
+            ch.address = ch.address.wrapping_sub(1);
+        }
+
+        if ch.count == 0 {
+            self.state.status |= 1 << channel;
+            if ch.mode & MODE_AUTO_INIT_BIT != 0 {
+                ch.address = ch.start_address;
+                ch.count = ch.start_count;
+            } else {
+                ch.count = 0xFFFF;
+            }
+            return DmaStep {
+                address,
+                terminal_count: true,
+                verify,
+            };
+        }
+        ch.count -= 1;
+        DmaStep {
+            address,
+            terminal_count: false,
+            verify,
+        }
+    }
+
+    /// Performs a write transfer (device->memory) on the given channel.
+    ///
+    /// Runs one [`transfer_step`](Self::transfer_step) per byte of `data`
+    /// and stops at terminal count. Returns a list of (address, byte) pairs
+    /// for the bus to write to memory, plus whether terminal count was reached.
+    pub fn transfer_write_to_memory(&mut self, channel: usize, data: &[u8]) -> DmaTransferResult {
+        let mut writes = Vec::with_capacity(data.len());
+        let mut terminal_count = false;
+        for &byte in data {
+            let step = self.transfer_step(channel);
+            writes.push((step.address, byte));
+            if step.terminal_count {
+                terminal_count = true;
+                break;
+            }
+        }
         DmaTransferResult {
             writes,
             terminal_count,
@@ -368,62 +386,41 @@ impl I8237Dma {
 
     /// Performs a read transfer (memory->device) on the given channel.
     ///
-    /// Computes `byte_count` physical addresses from
-    /// extended_page:page:address registers, advancing registers exactly
-    /// like [`transfer_write_to_memory`](Self::transfer_write_to_memory).
-    /// The bus reads memory at each returned address to assemble the data.
+    /// Runs up to `byte_count` [`transfer_step`](Self::transfer_step) cycles
+    /// and stops at terminal count. The bus reads memory at each returned
+    /// address to assemble the data.
     pub fn transfer_read_from_memory(
         &mut self,
         channel: usize,
         byte_count: usize,
     ) -> DmaReadTransferResult {
-        let ch = &mut self.state.channels[channel];
-        let increment = ch.mode & MODE_DECREMENT_BIT == 0;
         let mut addresses = Vec::with_capacity(byte_count);
         let mut terminal_count = false;
-
         for _ in 0..byte_count {
-            let physical =
-                ((ch.extended_page as u32) << 24) | ((ch.page as u32) << 16) | (ch.address as u32);
-            addresses.push(physical);
-
-            if increment && ch.address == 0xFFFF {
-                match ch.bound {
-                    BOUND_MODE_1MB => {
-                        ch.page = (ch.page.wrapping_add(1) & PAGE_LOW_NIBBLE_MASK)
-                            | (ch.page & PAGE_HIGH_NIBBLE_MASK)
-                    }
-                    BOUND_MODE_16MB => ch.page = ch.page.wrapping_add(1),
-                    _ => {}
-                }
-            }
-
-            if increment {
-                ch.address = ch.address.wrapping_add(1);
-            } else {
-                ch.address = ch.address.wrapping_sub(1);
-            }
-
-            if ch.count == 0 {
+            let step = self.transfer_step(channel);
+            addresses.push(step.address);
+            if step.terminal_count {
                 terminal_count = true;
-                self.state.status |= 1 << channel;
-                if ch.mode & MODE_AUTO_INIT_BIT != 0 {
-                    ch.address = ch.start_address;
-                    ch.count = ch.start_count;
-                } else {
-                    ch.count = 0xFFFF;
-                }
                 break;
-            } else {
-                ch.count -= 1;
             }
         }
-
         DmaReadTransferResult {
             addresses,
             terminal_count,
         }
     }
+}
+
+/// One byte transfer cycle of a DMA channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmaStep {
+    /// Physical address of the transferred byte.
+    pub address: u32,
+    /// Whether the cycle reached terminal count.
+    pub terminal_count: bool,
+    /// Whether the channel runs a verify transfer, which moves no data
+    /// between the device and memory.
+    pub verify: bool,
 }
 
 /// Result of a DMA write transfer (device->memory).
@@ -482,6 +479,20 @@ mod tests {
         assert_eq!(result.writes[2], (0x000001, 0x33));
         assert_eq!(result.writes[3], (0x000000, 0x44));
         assert!(result.terminal_count);
+    }
+
+    #[test]
+    fn verify_transfer_counts_to_terminal_count() {
+        let mut dma = I8237Dma::new();
+        dma.state.channels[2].count = 1;
+        dma.state.channels[2].mode = 0x42; // Single mode, verify, channel 2
+        let first = dma.transfer_step(2);
+        assert!(first.verify && !first.terminal_count);
+        let second = dma.transfer_step(2);
+        assert!(second.verify && second.terminal_count);
+
+        dma.state.channels[2].mode = 0x46; // Single mode, write, channel 2
+        assert!(!dma.transfer_step(2).verify);
     }
 
     #[test]

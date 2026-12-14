@@ -331,10 +331,16 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 *byte = self.memory.read_byte(address);
             }
 
-            if !self
-                .floppy
-                .write_sector_data(drive, track_index, c, h, current_record, n, &data)
-            {
+            if !self.floppy.write_sector_data(
+                drive,
+                track_index,
+                c,
+                h,
+                current_record,
+                n,
+                &data,
+                false,
+            ) {
                 if multi_track && hd == 0 {
                     hd = 1;
                     h = 1;
@@ -348,6 +354,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                         current_record,
                         n,
                         &data,
+                        false,
                     ) {
                         break;
                     }

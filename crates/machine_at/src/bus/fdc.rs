@@ -114,7 +114,10 @@ impl<T: TraceSink> AtBus<T> {
     fn on_fdc_action(&mut self, action: FdcAction, cylinders_before: [u8; 4]) {
         match action {
             FdcAction::None | FdcAction::ReadyChangeInterrupt => {}
-            FdcAction::ScheduleSeekInterrupt => self.schedule_fdc_seek_interrupt(cylinders_before),
+            FdcAction::StartSeek { drive, target } => {
+                self.fdc.complete_seek_at_once(drive, target);
+                self.schedule_fdc_seek_interrupt(cylinders_before);
+            }
             FdcAction::StartReadData
             | FdcAction::StartWriteData
             | FdcAction::StartReadId
@@ -359,8 +362,9 @@ impl<T: TraceSink> AtBus<T> {
                 sector_data.push(self.memory.read_physical(address));
             }
 
+            let deleted_mark = self.fdc.is_write_deleted();
             self.fdc
-                .write_sector_data(drive, track_index, c, h, r, n, &sector_data);
+                .write_sector_data(drive, track_index, c, h, r, n, &sector_data, deleted_mark);
 
             if dma_result.terminal_count {
                 self.fdc.signal_terminal_count();

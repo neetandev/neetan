@@ -425,9 +425,8 @@ impl FloppyImage {
         }
     }
 
-    /// Applies a guest sector write to the in-memory image, refreshing any NFD
-    /// retry copies so every stored read returns the new data, and returns
-    /// where the file copies live for synchronous write-through.
+    /// Applies a guest sector write to the sector with the C/H/R/N near
+    /// `track_index`. See [`FloppyImage::write_sector_payload_at`].
     #[allow(clippy::too_many_arguments)]
     pub fn write_sector_payload(
         &mut self,
@@ -437,6 +436,7 @@ impl FloppyImage {
         record: u8,
         size_code: u8,
         payload: &[u8],
+        deleted_mark: bool,
     ) -> Option<SectorWriteBack> {
         let (track, slot) = self.disk.find_sector_slot_near_track_index(
             track_index,
@@ -445,10 +445,33 @@ impl FloppyImage {
             record,
             size_code,
         )?;
+        self.write_sector_payload_at(track, slot, payload, deleted_mark)
+    }
 
+    /// Applies a guest sector write to the sector in a slot of a track: the
+    /// data and the data address mark, deleted or normal. It refreshes any
+    /// NFD retry copies so every stored read returns the new data, and
+    /// returns where the file copies live for synchronous write-through.
+    pub fn write_sector_payload_at(
+        &mut self,
+        track: usize,
+        slot: usize,
+        payload: &[u8],
+        deleted_mark: bool,
+    ) -> Option<SectorWriteBack> {
         let sector = self.disk.sector_at_index_mut(track, slot)?;
         let copy_len = payload.len().min(sector.data.len());
         sector.data[..copy_len].copy_from_slice(&payload[..copy_len]);
+        let mark_changed = match &mut self.extra {
+            Some(FormatExtra::Nfd(extra)) => {
+                extra.record_data_field(track, slot, sector, deleted_mark)
+            }
+            _ => sector.record_data_field(if deleted_mark {
+                d88::D88_DELETED_MARK
+            } else {
+                0x00
+            }),
+        };
         let source_offset = sector.source_offset;
         let sector_size = sector.data.len();
         let updated = sector.data.clone();
@@ -477,6 +500,7 @@ impl FloppyImage {
             sector_size,
             retry_copies,
             full_sector,
+            mark_changed,
         })
     }
 }
@@ -492,6 +516,9 @@ pub struct SectorWriteBack {
     pub retry_copies: usize,
     /// The full updated sector bytes, present only when retry copies exist.
     pub full_sector: Option<Vec<u8>>,
+    /// Whether the deleted flag or the status of the sector changed. The
+    /// file then needs a re-emit of the image.
+    pub mark_changed: bool,
 }
 
 /// A floppy image bound to its source file for synchronous write-through.
@@ -598,8 +625,10 @@ impl MountedFloppy {
         self.dirty
     }
 
-    /// Writes sector data identified by C/H/R/N near `track_index`.
-    /// Returns `true` if the sector was found.
+    /// Writes sector data and its data address mark, deleted or normal, to
+    /// the sector identified by C/H/R/N near `track_index`. A read-only disk
+    /// keeps its data. Returns `false` if the sector does not exist on a
+    /// writable disk.
     #[allow(clippy::too_many_arguments)]
     pub fn write_sector_data(
         &mut self,
@@ -609,18 +638,51 @@ impl MountedFloppy {
         r: u8,
         n: u8,
         data: &[u8],
+        deleted_mark: bool,
     ) -> bool {
         if self.read_only {
             return true;
         }
-        let Some(writeback) = self
-            .image
-            .write_sector_payload(track_index, c, h, r, n, data)
+        let Some(writeback) =
+            self.image
+                .write_sector_payload(track_index, c, h, r, n, data, deleted_mark)
         else {
             return false;
         };
-        let copy_len = data.len().min(writeback.sector_size);
+        self.write_through(&writeback, data);
+        true
+    }
 
+    /// Writes sector data and its data address mark, deleted or normal, to
+    /// the sector in a slot of a track. A read-only disk keeps its data.
+    /// Returns `false` if the slot holds no sector on a writable disk.
+    pub fn write_sector_at(
+        &mut self,
+        track_index: usize,
+        slot: usize,
+        data: &[u8],
+        deleted_mark: bool,
+    ) -> bool {
+        if self.read_only {
+            return true;
+        }
+        let Some(writeback) =
+            self.image
+                .write_sector_payload_at(track_index, slot, data, deleted_mark)
+        else {
+            return false;
+        };
+        self.write_through(&writeback, data);
+        true
+    }
+
+    /// Writes the data of an in-memory sector write to the file. A changed
+    /// data address mark or status marks the image dirty for a re-emit.
+    fn write_through(&mut self, writeback: &SectorWriteBack, data: &[u8]) {
+        let copy_len = data.len().min(writeback.sector_size);
+        if writeback.mark_changed {
+            self.dirty = true;
+        }
         if let (Some(backend), Some(offset)) = (self.backend.as_mut(), writeback.source_offset) {
             if let Err(err) = backend.write_at(offset, &data[..copy_len]) {
                 self.dirty = true;
@@ -641,7 +703,6 @@ impl MountedFloppy {
         } else {
             self.dirty = true;
         }
-        true
     }
 
     /// Formats a track and re-emits the image atomically. The image is
@@ -992,7 +1053,7 @@ mod tests {
         let mut mounted = MountedFloppy::new(image, Some(path.clone()));
 
         let pattern = [0x42u8; 256];
-        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern));
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern, false));
 
         // Flush the BufWriter before re-reading the file.
         mounted.flush().expect("flush succeeds");
@@ -1001,6 +1062,43 @@ mod tests {
         let reparsed = FloppyImage::from_d88_bytes(&raw).unwrap();
         let s = reparsed.find_sector(0, 0, 1, 1).unwrap();
         assert!(s.data.iter().all(|&b| b == 0x42));
+    }
+
+    #[test]
+    fn mounted_floppy_d88_deleted_mark_reaches_the_file() {
+        let original = build_minimal_d88(0x00);
+        let file = TemporaryFile::new("floppy_test", "image.d88", &original);
+        let path = file.path().to_path_buf();
+
+        let image = FloppyImage::from_d88_bytes(&original).unwrap();
+        let mut mounted = MountedFloppy::new(image, Some(path.clone()));
+        let pattern = [0x24u8; 256];
+        assert!(mounted.write_sector_at(0, 0, &pattern, true));
+        assert!(mounted.is_dirty(), "the changed mark needs a re-emit");
+        let sector = mounted.image().sector_at_index(0, 0).unwrap();
+        assert_eq!(
+            (sector.deleted, sector.status),
+            (d88::D88_DELETED_MARK, d88::D88_STATUS_DELETED)
+        );
+
+        mounted.flush().expect("flush succeeds");
+        drop(mounted);
+        let raw = std::fs::read(&path).unwrap();
+        let reparsed = FloppyImage::from_d88_bytes(&raw).unwrap();
+        let sector = reparsed.find_sector(0, 0, 1, 1).unwrap();
+        assert!(sector.has_deleted_mark());
+        assert_eq!(sector.status, d88::D88_STATUS_DELETED);
+        assert!(sector.data.iter().all(|&byte| byte == 0x24));
+
+        let mut mounted = MountedFloppy::new(reparsed, Some(path.clone()));
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern, false));
+        assert!(
+            !mounted
+                .image()
+                .sector_at_index(0, 0)
+                .unwrap()
+                .has_deleted_mark()
+        );
     }
 
     #[test]
@@ -1019,7 +1117,7 @@ mod tests {
         // After format_track + re-emit + reparse, source_offsets should be
         // populated again, and a subsequent sector write reaches the file.
         let pattern = [0x55u8; 256];
-        assert!(mounted.write_sector_data(0, 0, 0, 2, 1, &pattern));
+        assert!(mounted.write_sector_data(0, 0, 0, 2, 1, &pattern, false));
 
         mounted.flush().expect("flush succeeds");
         drop(mounted);
@@ -1052,7 +1150,7 @@ mod tests {
 
         // Overwrite C=0 H=0 R=1.
         let pattern = [0xCCu8; 1024];
-        assert!(mounted.write_sector_data(0, 0, 0, 1, 3, &pattern));
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 3, &pattern, false));
 
         mounted.flush().expect("flush succeeds");
         drop(mounted);
@@ -1097,7 +1195,7 @@ mod tests {
         let mut mounted = MountedFloppy::new(image, Some(path.clone()));
 
         let pattern = [0xCCu8; 1024];
-        assert!(mounted.write_sector_data(0, 0, 0, 1, 3, &pattern));
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 3, &pattern, false));
         assert!(!mounted.is_dirty());
 
         mounted.flush().expect("flush succeeds");
@@ -1130,7 +1228,7 @@ mod tests {
         assert!(!mounted.is_dirty());
 
         let pattern = [0x5Au8; 1024];
-        assert!(mounted.write_sector_data(1, 0, 1, 2, 3, &pattern));
+        assert!(mounted.write_sector_data(1, 0, 1, 2, 3, &pattern, false));
         assert!(!mounted.is_dirty());
         mounted.flush().expect("flush succeeds");
         drop(mounted);
@@ -1325,7 +1423,7 @@ mod tests {
         let mut mounted = MountedFloppy::new(image, Some(path.clone()));
 
         let pattern = [0x77u8; 256];
-        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern));
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern, false));
 
         mounted.flush().expect("flush succeeds");
         drop(mounted);
@@ -1353,7 +1451,7 @@ mod tests {
         mounted.dirty = true;
 
         let pattern = [0x42u8; 256];
-        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern));
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern, false));
         assert!(
             mounted.is_dirty(),
             "dirty must remain set after later successful write"
@@ -1391,7 +1489,7 @@ mod tests {
         assert!(!mounted.is_read_only());
 
         let pattern = [0x42u8; 256];
-        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern));
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern, false));
 
         // The write is visible in the in-memory image.
         let reparsed = FloppyImage::from_d88_bytes(&mounted.image_bytes()).unwrap();
@@ -1408,7 +1506,7 @@ mod tests {
 
         let pattern = [0x42u8; 256];
         // The write reports success to the guest but is dropped.
-        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern));
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern, false));
 
         let reparsed = FloppyImage::from_d88_bytes(&mounted.image_bytes()).unwrap();
         let sector = reparsed.find_sector(0, 0, 1, 1).unwrap();
@@ -1429,7 +1527,7 @@ mod tests {
         assert!(!mounted.is_read_only());
 
         let pattern = [0x42u8; 256];
-        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern));
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern, false));
         mounted.flush().expect("flush succeeds");
         drop(mounted);
 
@@ -1456,7 +1554,7 @@ mod tests {
             mounted_from_backing(image, common::MediaBacking::WriteThrough(path.clone()));
         assert!(mounted.flush().is_ok());
 
-        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &[0x42u8; 256]));
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &[0x42u8; 256], false));
         let error = mounted.flush().expect_err("the host file is read-only");
         let [message] = error.messages.as_slice() else {
             panic!("one image failed: {error}");

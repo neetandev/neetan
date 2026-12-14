@@ -1,7 +1,7 @@
 //! Integration tests for the uPD72065 FDC specialization.
 
 use device::upd765a_fdc::{
-    FdcAction, FdcCommand, FdcPhase, ST0_SEEK_END, UPD765_PLATFORM_X68K, Upd765aFdc,
+    FdcAction, FdcCommand, FdcPhase, ST0_SEEK_END, SeekTarget, UPD765_PLATFORM_X68K, Upd765aFdc,
 };
 
 type X68kUpd765aFdc = Upd765aFdc<UPD765_PLATFORM_X68K>;
@@ -119,7 +119,15 @@ fn recalibrate_reaches_track_zero_within_255_steps() {
     fdc.state.drive_cylinder[0] = 200;
 
     fdc.write_data(0x07);
-    fdc.write_data(0x00);
+    let action = fdc.write_data(0x00);
+    assert_eq!(
+        action,
+        FdcAction::StartSeek {
+            drive: 0,
+            target: SeekTarget::TrackZero
+        }
+    );
+    fdc.complete_seek_at_once(0, SeekTarget::TrackZero);
     assert_eq!(fdc.state.drive_cylinder[0], 0);
     assert_eq!(fdc.state.drive_st0[0], ST0_SEEK_END);
 }
@@ -130,7 +138,15 @@ fn recalibrate_at_255_steps_reaches_track_zero() {
     fdc.state.drive_cylinder[0] = 255;
 
     fdc.write_data(0x07);
-    fdc.write_data(0x00);
+    let action = fdc.write_data(0x00);
+    assert_eq!(
+        action,
+        FdcAction::StartSeek {
+            drive: 0,
+            target: SeekTarget::TrackZero
+        }
+    );
+    fdc.complete_seek_at_once(0, SeekTarget::TrackZero);
     assert_eq!(fdc.state.drive_cylinder[0], 0);
     assert_eq!(fdc.state.drive_st0[0], ST0_SEEK_END);
 }
