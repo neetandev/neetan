@@ -17,7 +17,7 @@ pub enum Pc6000Model {
     Pc6001,
     /// PC-6001mkII: extended video modes, AY-3-8910, uPD7752 voice.
     Pc6001Mk2,
-    /// PC-6601: mkII video, AY-3-8910, voice, non-intelligent built-in 5.25" FDD.
+    /// PC-6601: mkII video, AY-3-8910, voice, non-intelligent built-in 3.5" FDD.
     Pc6601,
     /// PC-6001mkIISR: native SR video, YM2203 (OPN), voice.
     Pc6001Mk2Sr,
