@@ -267,7 +267,7 @@ mod tests {
     }
 
     /// Returns the length in bytes of the first span of `text` after a word border that spells
-    /// `name`. Letters or digits may follow the span: `PC-8801MA` holds `PC-8801`.
+    /// `name`. Letters or digits may follow the span: `PC-8801mkIISR` holds `PC-8801`.
     fn name_span(text: &str, name: &str) -> Option<usize> {
         let mut previous = None;
         text.char_indices().find_map(|(start, character)| {
@@ -295,7 +295,7 @@ mod tests {
     /// than an ASCII letter or digit is a border, the hyphen included. A name followed by
     /// letters or digits is a longer name of the same family and counts too. The name with the
     /// longest span wins, the first name of the tables on a tie. The check finds `PC-8801` for
-    /// the series of `PC8801MC`, also in `PC-8801MA`, `PC-AT` for the system `PC/AT` and
+    /// the series of `PC8801MC`, also in `PC-8801mkIISR`, `PC-AT` for the system `PC/AT` and
     /// `X68000` in `X68000-only`. The names of [`PRODUCT_NAMES_WITH_A_SYSTEM_PREFIX`] pass.
     fn product_name_in(text: &str) -> Option<&'static str> {
         let mut text = text.to_owned();
@@ -344,7 +344,7 @@ mod tests {
         assert_eq!(product_name_in("X68000-only."), Some("X68000"));
         assert_eq!(product_name_in("An FM-7-style keyboard."), Some("FM-7"));
         assert_eq!(product_name_in("An MSX-only cartridge."), Some("MSX"));
-        assert_eq!(product_name_in("The PC-8801MA BIOS."), Some("PC8801"));
+        assert_eq!(product_name_in("The PC-8801mkIISR BIOS."), Some("PC8801"));
         assert_eq!(product_name_in("The PC-9821Ap2 BIOS."), Some("PC9821AP"));
         assert_eq!(product_name_in("The PC-6001mkII tape."), Some("PC6001"));
         assert_eq!(product_name_in("The FM77AV40 ROM."), Some("FM77AV"));
