@@ -7,7 +7,7 @@ Select the PC-6000 family with `--machine` set to one of `PC6001`, `PC6001MK2`,
 | ------------- | ------------- | ------------- | ------ | ---------- | ------- | ------------ |
 | PC-6001       | `PC6001`      | Z80 ~4 MHz    | 16 KiB | AY-3-8910  | No      | No           |
 | PC-6001mkII   | `PC6001MK2`   | Z80 ~4 MHz    | 64 KiB | AY-3-8910  | uPD7752 | No           |
-| PC-6601       | `PC6601`      | Z80 ~4 MHz    | 64 KiB | AY-3-8910  | uPD7752 | 5.25"        |
+| PC-6601       | `PC6601`      | Z80 ~4 MHz    | 64 KiB | AY-3-8910  | uPD7752 | 3.5"         |
 | PC-6001mkIISR | `PC6001MK2SR` | Z80 ~3.58 MHz | 64 KiB | YM2203 OPN | uPD7752 | No           |
 | PC-6601SR     | `PC6601SR`    | Z80 ~3.58 MHz | 64 KiB | YM2203 OPN | uPD7752 | 3.5"         |
 
