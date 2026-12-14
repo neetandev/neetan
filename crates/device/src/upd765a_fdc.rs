@@ -1402,9 +1402,11 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
     /// to the target, the track 0 signal follows the new cylinder, and the
     /// Seek End status is pending. RECALIBRATE issues at most 77 step pulses
     /// (255 on the uPD72065). A head beyond that ends short of track 0 with
-    /// Equipment Check.
+    /// Equipment Check. A unit without a drive never raises the track 0
+    /// signal and ends RECALIBRATE with Equipment Check as well.
     pub fn complete_seek_at_once(&mut self, drive: usize, target: SeekTarget) {
         let drive = drive & usize::from(HD_US_DRIVE_MASK);
+        let equipped = self.state.drive_equipped & (1u8 << drive) != 0;
         match target {
             SeekTarget::Cylinder(cylinder) => {
                 self.state.drive_cylinder[drive] = cylinder;
@@ -1417,7 +1419,13 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 } else {
                     77
                 };
-                if position > limit {
+                if !equipped {
+                    self.state.drive_cylinder[drive] = 0;
+                    self.state.drive_st0[drive] = ST0_ABNORMAL_TERMINATION
+                        | ST0_SEEK_END
+                        | ST0_EQUIPMENT_CHECK
+                        | (drive as u8);
+                } else if position > limit {
                     self.state.drive_cylinder[drive] = position - limit;
                     self.state.drive_st0[drive] = ST0_ABNORMAL_TERMINATION
                         | ST0_SEEK_END
@@ -1429,7 +1437,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 }
             }
         }
-        self.set_track_zero_line(drive, self.state.drive_cylinder[drive] == 0);
+        self.set_track_zero_line(drive, equipped && self.state.drive_cylinder[drive] == 0);
         self.state.interrupt_pending = true;
         self.poll_ready_lines();
     }
@@ -2231,6 +2239,22 @@ mod tests {
     }
 
     #[test]
+    fn recalibrate_of_a_unit_without_a_drive_sets_equipment_check() {
+        let mut fdc = X68kUpd765aFdc::new();
+        fdc.state.drive_equipped = 0x03;
+
+        fdc.write_data(0x07);
+        fdc.write_data(0x02);
+        fdc.complete_seek_at_once(2, SeekTarget::TrackZero);
+        assert_eq!(fdc.state.drive_cylinder[2], 0);
+        assert_eq!(
+            fdc.state.drive_st0[2],
+            ST0_ABNORMAL_TERMINATION | ST0_SEEK_END | ST0_EQUIPMENT_CHECK | 0x02
+        );
+        assert_eq!(fdc.state.track_zero_lines & 0x04, 0);
+    }
+
+    #[test]
     fn scan_disabled_keeps_not_ready_error() {
         // PC-98 regression pin: with scan support disabled the SCAN commands
         // keep failing with abnormal termination and Not Ready.
@@ -2366,6 +2390,7 @@ mod tests {
     #[test]
     fn sense_interrupt_after_recalibrate() {
         let mut fdc = StandardUpd765aFdc::new();
+        fdc.state.drive_equipped = 0x0F;
         fdc.write_data(0x07);
         fdc.write_data(0x02); // Drive 2
         fdc.complete_seek_at_once(2, SeekTarget::TrackZero);
