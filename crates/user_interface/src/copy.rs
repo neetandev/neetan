@@ -948,7 +948,15 @@ impl DiskIo for FileImageDiskIo {
                         sector.size_code,
                     );
                     image
-                        .write_sector_payload(track_index, cylinder, head, record, size_code, chunk)
+                        .write_sector_payload(
+                            track_index,
+                            cylinder,
+                            head,
+                            record,
+                            size_code,
+                            chunk,
+                            false,
+                        )
                         .ok_or(0x40u8)?;
                 }
             }

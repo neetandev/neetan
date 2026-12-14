@@ -11,9 +11,12 @@ use common::{
     TraceContext, TraceDeviceEvent, TraceEvent, TraceEventKey, TraceField, TraceSink, TraceValue,
     trace_id,
 };
-use device::upd765a_fdc::{
-    FdcAction, FdcCommand, FdcPhase, ST0_NOT_READY, ST1_DATA_ERROR, ST1_MISSING_ADDRESS_MARK,
-    ST1_NOT_WRITABLE, ST2_CONTROL_MARK, ST2_DATA_ERROR, ST2_MISSING_DATA_ADDRESS_MARK,
+use device::{
+    floppy::d88::SectorDefect,
+    upd765a_fdc::{
+        FdcAction, FdcCommand, FdcPhase, ST0_NOT_READY, ST1_DATA_ERROR, ST1_MISSING_ADDRESS_MARK,
+        ST1_NOT_WRITABLE, ST2_CONTROL_MARK, ST2_DATA_ERROR, ST2_MISSING_DATA_ADDRESS_MARK,
+    },
 };
 
 use super::{FDC_FORCED_READY, OPEN_BUS, Pc6000Bus};
@@ -23,12 +26,6 @@ use crate::scheduler::Event60;
 /// interrupt, modelling the head-settle latency the disk BIOS expects before it
 /// issues Sense Interrupt Status.
 const SEEK_INTERRUPT_DELAY_CYCLES: u64 = 2000;
-
-/// D88 per-sector status byte values (high nibble) for abnormal reads.
-const D88_STATUS_ID_CRC_ERROR: u8 = 0xA0;
-const D88_STATUS_DATA_CRC_ERROR: u8 = 0xB0;
-const D88_STATUS_NO_ADDRESS_MARK: u8 = 0xE0;
-const D88_STATUS_NO_DATA_ADDRESS_MARK: u8 = 0xF0;
 
 save_state::runtime_state! {
 /// How the current read sector should terminate once its data has drained.
@@ -178,7 +175,8 @@ impl<T: TraceSink> Pc6000Bus<T> {
     fn on_fdc_action(&mut self, action: FdcAction) {
         match action {
             FdcAction::None | FdcAction::ReadyChangeInterrupt => {}
-            FdcAction::ScheduleSeekInterrupt => {
+            FdcAction::StartSeek { drive, target } => {
+                self.fdc.complete_seek_at_once(drive, target);
                 self.fdc.state.interrupt_pending = false;
                 self.scheduler.schedule(
                     Event60::FdcSeekComplete,
@@ -350,10 +348,8 @@ impl<T: TraceSink> Pc6000Bus<T> {
             let Some(sector) = self.floppy.find_sector(drive, track_index, c, h, r, n) else {
                 return ReadLoad::Missing;
             };
-            let deleted = sector.deleted;
-            let status = sector.status;
             let data = sector.data.clone();
-            let end = self.sector_end_for(deleted, status);
+            let end = self.sector_end_for(sector.has_deleted_mark(), sector.defect());
 
             // SK set skips a deleted-mark mismatch instead of flagging it.
             if end.st2 & ST2_CONTROL_MARK != 0 && self.fdc.state.sk {
@@ -430,44 +426,32 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
-    /// Computes how a read sector should terminate given its D88 deleted flag and
-    /// status byte, relative to whether the command is READ DELETED DATA.
-    fn sector_end_for(&self, sector_deleted: u8, sector_status: u8) -> FdcSectorEnd {
+    /// Computes how a read sector should terminate given its data address
+    /// mark and its recorded defect, relative to whether the command is READ
+    /// DELETED DATA.
+    fn sector_end_for(&self, deleted_mark: bool, defect: SectorDefect) -> FdcSectorEnd {
         let mut end = FdcSectorEnd::default();
 
         // A deleted-data address mark that does not match the command type raises
         // the control mark; the command still reads this sector then stops.
-        if (sector_deleted != 0) != self.fdc.is_read_deleted() {
+        if deleted_mark != self.fdc.is_read_deleted() {
             end.st2 |= ST2_CONTROL_MARK;
             end.terminate = true;
         }
 
-        match sector_status & 0xF0 {
-            D88_STATUS_ID_CRC_ERROR => {
-                end.st1 |= ST1_DATA_ERROR;
-                end.abnormal = true;
-                end.terminate = true;
+        let (st1, st2) = match defect {
+            SectorDefect::None => return end,
+            SectorDefect::IdCrcError => (ST1_DATA_ERROR, 0),
+            SectorDefect::DataCrcError => (ST1_DATA_ERROR, ST2_DATA_ERROR),
+            SectorDefect::NoIdAddressMark => (ST1_MISSING_ADDRESS_MARK, 0),
+            SectorDefect::NoDataAddressMark => {
+                (ST1_MISSING_ADDRESS_MARK, ST2_MISSING_DATA_ADDRESS_MARK)
             }
-            D88_STATUS_DATA_CRC_ERROR => {
-                end.st1 |= ST1_DATA_ERROR;
-                end.st2 |= ST2_DATA_ERROR;
-                end.abnormal = true;
-                end.terminate = true;
-            }
-            D88_STATUS_NO_ADDRESS_MARK => {
-                end.st1 |= ST1_MISSING_ADDRESS_MARK;
-                end.abnormal = true;
-                end.terminate = true;
-            }
-            D88_STATUS_NO_DATA_ADDRESS_MARK => {
-                end.st1 |= ST1_MISSING_ADDRESS_MARK;
-                end.st2 |= ST2_MISSING_DATA_ADDRESS_MARK;
-                end.abnormal = true;
-                end.terminate = true;
-            }
-            _ => {}
-        }
-
+        };
+        end.st1 |= st1;
+        end.st2 |= st2;
+        end.abnormal = true;
+        end.terminate = true;
         end
     }
 
@@ -505,12 +489,12 @@ impl<T: TraceSink> Pc6000Bus<T> {
             sector.record,
             sector.size_code,
         );
-        let deleted = sector.deleted;
-        let status = sector.status;
+        let deleted_mark = sector.has_deleted_mark();
+        let defect = sector.defect();
         let data = sector.data.clone();
         // The result registers reflect the most recently read sector's ID.
         self.fdc.provide_read_id(c, h, r, n);
-        let end = self.sector_end_for(deleted, status);
+        let end = self.sector_end_for(deleted_mark, defect);
         self.fdc_read.track_st1 |= end.st1;
         self.fdc_read.track_st2 |= end.st2;
         self.begin_read_transfer(&data);
@@ -592,8 +576,9 @@ impl<T: TraceSink> Pc6000Bus<T> {
             self.fdc.state.n,
         );
         let data = self.fdc.take_pio_write_buf().to_vec();
+        let deleted_mark = self.fdc.is_write_deleted();
         self.floppy
-            .write_sector_data(drive, track_index, c, h, r, n, &data);
+            .write_sector_data(drive, track_index, c, h, r, n, &data, deleted_mark);
     }
 
     fn start_pio_format(&mut self) {

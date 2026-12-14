@@ -7,6 +7,7 @@ mod bios;
 mod bus_timing;
 mod dos_adapter;
 mod fdc;
+mod fdc_execution;
 mod fdd_hle;
 mod graphics;
 mod hdd;
@@ -34,6 +35,7 @@ use device::{
     fdd320_ppi::Fdd320Ppi,
     fdd640k_hle::Fdd640kHle,
     floppy::FloppyImage,
+    floppy_drive::FloppyDrive,
     ga1280a::{Ga1280a, Ga1280aRenderSnapshot, is_ga1280a_port},
     grcg::Grcg,
     i8237_dma::I8237Dma,
@@ -52,7 +54,7 @@ use device::{
     soundboard_14::{Soundboard14, Soundboard14Action},
     soundboard_26k::{Soundboard26k, Soundboard26kAction},
     soundboard_86::{Soundboard86, Soundboard86Action},
-    upd765a_fdc::FloppyController,
+    upd765a_fdc::{FloppyController, sequencer::FdcSequencer},
     upd4990a_rtc::Upd4990aRtc,
     upd7220_gdc::{DISPLAY_MODE_GRAPHICS, Gdc},
     upd52611_crtc::Upd52611Crtc,
@@ -356,6 +358,8 @@ pub(crate) struct Pc9801BusState {
     gdc_master: device::upd7220_gdc::GdcState,
     gdc_slave: device::upd7220_gdc::GdcState,
     floppy: device::upd765a_fdc::FloppyControllerState,
+    floppy_drives: [device::floppy_drive::FloppyDriveState; 4],
+    fdc_sequencers: [device::upd765a_fdc::sequencer::FdcSequencerState; 2],
     fdd640k_hle: device::fdd640k_hle::Fdd640kHleState,
     fdd320_ppi: device::fdd320_ppi::Fdd320PpiState,
     system_ppi: device::i8255_system_ppi::I8255SystemPpiState,
@@ -459,6 +463,10 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
     gdc_slave: Gdc,
     /// PC-98 floppy controller (both FDC interfaces + drive storage).
     floppy: FloppyController,
+    /// The four floppy disk drives with their spindles.
+    floppy_drives: [FloppyDrive; 4],
+    /// Execution phase sequencers of the 1MB and the 640KB FDC interface.
+    fdc_sequencers: [FdcSequencer; 2],
     /// PC-9801-09-style 640KB FDD BIOS HLE extension.
     fdd640k_hle: Fdd640kHle,
     fdd320_ppi: Fdd320Ppi,
@@ -797,6 +805,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 .schedule(Event98::FloppyReady, self.current_cycle + delay_cycles);
             self.update_next_event_cycle();
         }
+        self.update_floppy_motor();
+        self.follow_fdc_spindles();
         if install_fdd640k_hle {
             self.fdd640k_hle.install_rom();
             self.update_device_pages();
@@ -828,6 +838,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.floppy.eject_drive(drive);
         self.floppy.set_drive_ready_pending(drive, false);
         self.signal_floppy_ready_change(interface, drive, false);
+        self.update_floppy_motor();
         if let Some(dos) = self.dos.as_mut() {
             dos.invalidate_drive_caches(pc98_drives::FLOPPY_2HD_CLASS | drive as u8);
             dos.invalidate_drive_caches(pc98_drives::FLOPPY_2DD_CLASS | drive as u8);
@@ -2156,6 +2167,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
             gdc_master: self.gdc_master.capture_state(),
             gdc_slave: self.gdc_slave.capture_state(),
             floppy: self.floppy.capture_state()?,
+            floppy_drives: std::array::from_fn(|drive| self.floppy_drives[drive].capture_state()),
+            fdc_sequencers: std::array::from_fn(|interface| {
+                self.fdc_sequencers[interface].capture_state()
+            }),
             fdd640k_hle: self.fdd640k_hle.capture_state(),
             fdd320_ppi: self.fdd320_ppi.state.clone(),
             system_ppi: self.system_ppi.state.clone(),
@@ -2316,6 +2331,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .into());
         }
         self.validate_bus_timing_state(&state)?;
+        for sequencer_state in &state.fdc_sequencers {
+            FdcSequencer::validate_state(sequencer_state)?;
+        }
+        for (drive, drive_state) in self.floppy_drives.iter().zip(&state.floppy_drives) {
+            drive.validate_state(drive_state)?;
+        }
         let Some(dos_version) = hle_dos_version_from_state(state.dos_version) else {
             return Err(save_state::StateValidationError::new(
                 "PC-98 state has an unknown DOS version",
@@ -2398,6 +2419,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.dma.state = state.dma;
             self.keyboard.state = state.keyboard;
             self.serial.state = state.serial;
+            for (drive, drive_state) in self.floppy_drives.iter_mut().zip(state.floppy_drives) {
+                drive.restore_state(drive_state);
+            }
+            for (sequencer, sequencer_state) in
+                self.fdc_sequencers.iter_mut().zip(state.fdc_sequencers)
+            {
+                sequencer.restore_state(sequencer_state);
+            }
             self.fdd640k_hle.restore_state(state.fdd640k_hle);
             self.fdd320_ppi.state = state.fdd320_ppi;
             self.system_ppi.state = state.system_ppi;

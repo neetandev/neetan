@@ -402,6 +402,7 @@ impl<T: TraceSink> AtBus<T> {
                         record,
                         sector_size_code,
                         &sector_data,
+                        false,
                     );
                     if !written {
                         status = STATUS_ADDRESS_MARK;

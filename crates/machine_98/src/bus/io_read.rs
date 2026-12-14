@@ -269,7 +269,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // FDC uPD765A - 1MB interface (active when PORT EXC = 1).
             0x90 => {
                 if self.floppy.port_exc_is_1mb() {
-                    self.floppy.fdc_1mb_mut().read_status()
+                    self.read_fdc_status(0)
                 } else {
                     0xFF
                 }
@@ -291,7 +291,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // FDC uPD765A - 640KB interface (active when PORT EXC = 0).
             0xC8 => {
                 if !self.floppy.port_exc_is_1mb() {
-                    self.floppy.fdc_640k_mut().read_status()
+                    self.read_fdc_status(1)
                 } else {
                     0xFF
                 }

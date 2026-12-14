@@ -69,6 +69,8 @@ const SELECT_MODEB: u8 = 0x80;
 const CMD_MULTI_SECTOR: u8 = 0x10;
 /// Force-interrupt flag requesting an immediate interrupt.
 const CMD_FORCE_IRQ: u8 = 0x08;
+/// Write sector flag a0 selecting the deleted data address mark.
+const CMD_DELETED_DATA_MARK: u8 = 0x01;
 
 /// The undocumented command the SYSROM issues at startup; treated as a no-op.
 const CMD_UNKNOWN_FE: u8 = 0xFE;
@@ -645,7 +647,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             return false;
         };
         let track_index = usize::from(cylinder) * 2 + usize::from(head);
-        mounted.write_sector_data(track_index, cylinder, head, record, size_code, data)
+        mounted.write_sector_data(track_index, cylinder, head, record, size_code, data, false)
     }
 
     /// Positions the head of `drive` on `cylinder` and selects the drive and
@@ -1525,6 +1527,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                             .map(|sector| sector.size_code)
                     })
                     .unwrap_or(0);
+                let deleted_mark = self.command & CMD_DELETED_DATA_MARK != 0;
                 if let Some(mounted) = self.drives[self.drive_select].as_mut() {
                     mounted.write_sector_data(
                         track_index,
@@ -1533,6 +1536,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                         sector_reg,
                         size_code,
                         data,
+                        deleted_mark,
                     );
                 }
                 if self.command & CMD_MULTI_SECTOR != 0 && self.advance_multi_sector() {

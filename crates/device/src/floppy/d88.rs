@@ -4,6 +4,11 @@
 //! It stores per-sector metadata (C/H/R/N, status, density) alongside
 //! raw sector data, preserving copy-protection quirks and format
 //! variations that flat images cannot represent.
+//!
+//! The status byte of a sector holds the PC-98 disk BIOS result code of the
+//! read that dumped it. A sector with status E0h counts as a sector without a
+//! readable ID address mark. The real BIOS returns E0h for Missing Address
+//! Mark in ST1, so the dump recorded the result of an ID search that failed.
 
 use std::fmt;
 
@@ -71,6 +76,54 @@ impl fmt::Display for D88Error {
     }
 }
 
+/// D88 deleted flag value of a sector recorded with a deleted data address
+/// mark.
+pub const D88_DELETED_MARK: u8 = 0x10;
+
+/// D88 status of a sector read without an error.
+pub const D88_STATUS_NORMAL: u8 = 0x00;
+
+/// D88 status of a sector with a deleted data address mark read without an
+/// error.
+pub const D88_STATUS_DELETED: u8 = 0x10;
+
+/// D88 status of a CRC error in the ID field.
+pub const D88_STATUS_ID_CRC_ERROR: u8 = 0xA0;
+
+/// D88 status of a CRC error in the data field.
+pub const D88_STATUS_DATA_CRC_ERROR: u8 = 0xB0;
+
+/// D88 status of a missing ID address mark.
+pub const D88_STATUS_NO_ID_ADDRESS_MARK: u8 = 0xE0;
+
+/// D88 status of a missing data address mark.
+pub const D88_STATUS_NO_DATA_ADDRESS_MARK: u8 = 0xF0;
+
+/// Mask of the status byte bits that hold the result code. The low nibble
+/// holds detail bits of the PC-98 disk BIOS result code.
+const D88_STATUS_CODE_MASK: u8 = 0xF0;
+
+/// Recorded defect of a sector that a read meets.
+///
+/// The D88 status byte holds the PC-98 disk BIOS result code (AH) of the read
+/// that dumped the sector. The codes A0h, B0h, E0h and F0h are the BIOS codes
+/// of the four defects (undoc98 int1b_h.txt). Common Source Code Project and
+/// MAME decode A0h and B0h. NP21W passes the byte on as the BIOS AH. Other
+/// codes describe no defect of the recorded fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectorDefect {
+    /// The sector reads without an error.
+    None,
+    /// The CRC of the ID field does not match (status A0h).
+    IdCrcError,
+    /// The CRC of the data field does not match (status B0h).
+    DataCrcError,
+    /// The ID address mark cannot be read (status E0h).
+    NoIdAddressMark,
+    /// The data address mark is missing (status F0h).
+    NoDataAddressMark,
+}
+
 /// A single sector parsed from a D88 image.
 #[derive(Debug, Clone)]
 pub struct D88Sector {
@@ -99,6 +152,46 @@ pub struct D88Sector {
     /// to seek-and-overwrite the sector in the file. `None` for sectors
     /// created by `D88Disk::format_track` until a re-emit + reparse runs.
     pub source_offset: Option<u64>,
+}
+
+impl D88Sector {
+    /// Returns whether the data field carries a deleted data address mark.
+    pub fn has_deleted_mark(&self) -> bool {
+        self.deleted != 0
+    }
+
+    /// Returns the recorded defect the status byte describes.
+    pub fn defect(&self) -> SectorDefect {
+        match self.status & D88_STATUS_CODE_MASK {
+            D88_STATUS_ID_CRC_ERROR => SectorDefect::IdCrcError,
+            D88_STATUS_DATA_CRC_ERROR => SectorDefect::DataCrcError,
+            D88_STATUS_NO_ID_ADDRESS_MARK => SectorDefect::NoIdAddressMark,
+            D88_STATUS_NO_DATA_ADDRESS_MARK => SectorDefect::NoDataAddressMark,
+            _ => SectorDefect::None,
+        }
+    }
+
+    /// Records a newly written data field: the deleted flag in the encoding of
+    /// the image format, zero for a normal mark, and the status of a field
+    /// that reads without an error. A defect of the ID field stays. Returns
+    /// whether the deleted flag or the status changed.
+    pub fn record_data_field(&mut self, deleted: u8) -> bool {
+        let written_status = if deleted != 0 {
+            D88_STATUS_DELETED
+        } else {
+            D88_STATUS_NORMAL
+        };
+        let status = match self.defect() {
+            SectorDefect::IdCrcError | SectorDefect::NoIdAddressMark => self.status,
+            SectorDefect::None | SectorDefect::DataCrcError | SectorDefect::NoDataAddressMark => {
+                written_status
+            }
+        };
+        let changed = self.deleted != deleted || self.status != status;
+        self.deleted = deleted;
+        self.status = status;
+        changed
+    }
 }
 
 /// A parsed track containing its sectors.
@@ -990,6 +1083,67 @@ mod tests {
         assert_eq!(
             s2.source_offset,
             Some((HEADER_SIZE + SECTOR_HEADER_SIZE + 128 + SECTOR_HEADER_SIZE) as u64),
+        );
+    }
+
+    fn sector_with(deleted: u8, status: u8) -> D88Sector {
+        D88Sector {
+            cylinder: 0,
+            head: 0,
+            record: 1,
+            size_code: 0,
+            sector_count: 1,
+            mfm_flag: 0x00,
+            deleted,
+            status,
+            reserved: [0; 5],
+            data: vec![0; 128],
+            source_offset: None,
+        }
+    }
+
+    #[test]
+    fn status_byte_decodes_the_recorded_defect() {
+        for (status, defect) in [
+            (D88_STATUS_NORMAL, SectorDefect::None),
+            (D88_STATUS_DELETED, SectorDefect::None),
+            (D88_STATUS_ID_CRC_ERROR, SectorDefect::IdCrcError),
+            (D88_STATUS_DATA_CRC_ERROR, SectorDefect::DataCrcError),
+            (0xB8, SectorDefect::DataCrcError),
+            (D88_STATUS_NO_ID_ADDRESS_MARK, SectorDefect::NoIdAddressMark),
+            (
+                D88_STATUS_NO_DATA_ADDRESS_MARK,
+                SectorDefect::NoDataAddressMark,
+            ),
+            (0xC0, SectorDefect::None),
+        ] {
+            assert_eq!(sector_with(0, status).defect(), defect, "{status:#04X}");
+        }
+        assert!(sector_with(D88_DELETED_MARK, D88_STATUS_DELETED).has_deleted_mark());
+        assert!(!sector_with(0, D88_STATUS_DELETED).has_deleted_mark());
+    }
+
+    #[test]
+    fn written_data_field_replaces_data_defects_and_keeps_id_defects() {
+        let mut sector = sector_with(0, D88_STATUS_DATA_CRC_ERROR);
+        assert!(sector.record_data_field(D88_DELETED_MARK));
+        assert_eq!(
+            (sector.deleted, sector.status),
+            (D88_DELETED_MARK, D88_STATUS_DELETED)
+        );
+        assert!(!sector.record_data_field(D88_DELETED_MARK));
+        assert!(sector.record_data_field(0));
+        assert_eq!((sector.deleted, sector.status), (0, D88_STATUS_NORMAL));
+
+        let mut sector = sector_with(0, D88_STATUS_NO_DATA_ADDRESS_MARK);
+        sector.record_data_field(0);
+        assert_eq!(sector.defect(), SectorDefect::None);
+
+        let mut sector = sector_with(0, D88_STATUS_ID_CRC_ERROR);
+        assert!(sector.record_data_field(D88_DELETED_MARK));
+        assert_eq!(
+            (sector.deleted, sector.status),
+            (D88_DELETED_MARK, D88_STATUS_ID_CRC_ERROR)
         );
     }
 

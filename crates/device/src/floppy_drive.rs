@@ -1,0 +1,1235 @@
+//! Physical floppy disk drive: the spindle motor, the head carriage and the
+//! recorded track layout.
+//!
+//! The spindle position counts revolutions in fixed point. The integer part
+//! counts the index pulses since power-on, the fraction is the angle past the
+//! index hole. The spindle state is a reference point (time, position, speed)
+//! and the motor flag. The speed ramps linearly from the reference speed to
+//! full speed in the spin-up time, or down to standstill in the coast-down
+//! time. The position at a time integrates this ramp, and the time of a
+//! position inverts it.
+//!
+//! A track records its fields at fixed byte cells after the index, so a cell
+//! maps to a fixed angle. [`TrackLayout`] derives the cells of the address
+//! marks and the data fields from the sector list of a disk image.
+//!
+//! The carriage is driven by a stepper motor. Its position counts full steps
+//! of the rotor. Every step pulse advances the coil phase by the steps of one
+//! cylinder. The rotor follows the coil phase at most one step per rotor step
+//! time, so faster pulses build up a lag. While the lag is at most half an
+//! electrical cycle, the rotor stays synchronous and comes to rest on the
+//! coil phase. A larger lag loses synchronism. The rotor then runs on at its
+//! step rate while the pulses arrive and stops one rotor step time after the
+//! last pulse. The next pulse starts from the step where it stopped. This
+//! fits the end cylinders of fast seeks on a PC-9801VM2, which do not follow
+//! the coil phase. The drive is assumed to ignore step pulses outward while
+//! its track 0 sensor is active. At the last cylinder an end stop holds the
+//! rotor. After its last step the head reads only after the step settle time.
+
+/// Spindle position units per revolution (32 fraction bits).
+pub const POSITION_UNITS_PER_REVOLUTION: u64 = 1 << 32;
+
+/// Spindle speed at full speed in fixed point (32 fraction bits).
+pub const FULL_SPEED: u64 = 1 << 32;
+
+/// Largest drive time in nanoseconds and largest spindle position a restored
+/// runtime state may hold. The limit keeps the time and position arithmetic
+/// of the spindle and the sequencer far from overflow.
+pub const MAX_STATE_TIME_OR_POSITION: u64 = 1 << 62;
+
+/// Nanoseconds per second.
+const NANOSECONDS_PER_SECOND: u128 = 1_000_000_000;
+
+/// Bits per recorded byte in MFM: one byte cell holds 8 data bits.
+const MFM_BITS_PER_BYTE: u32 = 8;
+
+/// Bits per recorded byte in FM: the clock bits halve the data rate.
+const FM_BITS_PER_BYTE: u32 = 16;
+
+/// Bytes of a CRC field.
+pub const CRC_BYTES: u32 = 2;
+
+/// Electrical and mechanical constants of a drive model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriveModel {
+    /// Revolution time at full speed in nanoseconds.
+    pub revolution_nanoseconds: u64,
+    /// Time from standstill to full speed in nanoseconds.
+    pub spin_up_nanoseconds: u64,
+    /// Time from full speed to standstill after the motor stops, in
+    /// nanoseconds.
+    pub coast_down_nanoseconds: u64,
+    /// Bit rate of high density (2HD) media in bits per second.
+    pub high_density_bits_per_second: u32,
+    /// Bit rate of double density (2DD and 2D) media in bits per second.
+    pub double_density_bits_per_second: u32,
+    /// Time the rotor needs for the steps of one cylinder, in nanoseconds.
+    /// Step pulses at this period or slower keep the rotor synchronous.
+    pub rotor_step_time_nanoseconds: u64,
+    /// Equilibrium positions of the stepper rotor per electrical cycle.
+    pub stepper_phase_count: u8,
+    /// Full steps of the stepper rotor per cylinder.
+    pub stepper_steps_per_cylinder: u8,
+    /// Time after the last step until the head reads, in nanoseconds.
+    pub step_settle_nanoseconds: u64,
+    /// Time after the start of a head load until the head reads, in
+    /// nanoseconds.
+    pub head_load_settle_nanoseconds: u64,
+    /// Innermost cylinder the carriage reaches.
+    pub last_cylinder: u8,
+}
+
+save_state::runtime_state! {
+/// Authoritative state of a spindle motor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpindleState {
+    /// Whether the motor is powered.
+    pub motor_on: bool,
+    /// Drive time of the reference point in nanoseconds.
+    pub reference_nanoseconds: u64,
+    /// Spindle position at the reference point.
+    pub reference_position: u64,
+    /// Speed at the reference point in fixed point, [`FULL_SPEED`] at full
+    /// speed.
+    pub reference_speed: u64,
+}}
+
+save_state::runtime_state! {
+/// Authoritative state of a head carriage and its stepper motor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarriageState {
+    /// Rotor position in full steps at the reference time.
+    pub rotor_step: u16,
+    /// Coil phase in full steps: the equilibrium of a synchronous rotor. It
+    /// lies outside the travel of the carriage when pulses run past a stop.
+    pub phase_step: i32,
+    /// Whether the rotor follows the coil phase.
+    pub synchronous: bool,
+    /// Drive time of the last step pulse in nanoseconds.
+    pub last_pulse_nanoseconds: u64,
+    /// Whether the rotor took a step since power-on.
+    pub stepped: bool,
+    /// Drive time of the start of the last rotor step in nanoseconds.
+    pub last_step_nanoseconds: u64,
+    /// Drive time from which the rotor follows the present coil phase, in
+    /// nanoseconds.
+    pub lag_start_nanoseconds: u64,
+}}
+
+save_state::runtime_state! {
+/// Authoritative state of a floppy disk drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FloppyDriveState {
+    /// Spindle motor state.
+    pub spindle: SpindleState,
+    /// Head carriage state.
+    pub carriage: CarriageState,
+}}
+
+/// Direction of a step pulse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepDirection {
+    /// Toward the center of the disk, to a higher cylinder.
+    Inward,
+    /// Toward the edge of the disk, to cylinder 0.
+    Outward,
+}
+
+/// Recording density of a medium, which selects the bit rate of the drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaDensity {
+    /// High density (2HD) media.
+    High,
+    /// Double density (2DD and 2D) media.
+    Double,
+}
+
+/// Recording mode of a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackEncoding {
+    /// Frequency modulation (single density).
+    Fm,
+    /// Modified frequency modulation (double density).
+    Mfm,
+}
+
+/// Byte counts of the fixed fields of one recording mode.
+struct FieldBytes {
+    gap4a: u32,
+    sync: u32,
+    index_address_mark: u32,
+    gap1: u32,
+    address_mark: u32,
+    id: u32,
+    gap2: u32,
+}
+
+/// Fixed field bytes of an MFM track (IBM System 34 format). The gaps of this
+/// table and of the FM table follow the standard IBM and PC-98 format. A disk
+/// written by another formatter places its sectors at slightly different
+/// cells.
+const MFM_FIELD_BYTES: FieldBytes = FieldBytes {
+    gap4a: 80,
+    sync: 12,
+    index_address_mark: 4,
+    gap1: 50,
+    address_mark: 4,
+    id: 4,
+    gap2: 22,
+};
+
+/// Fixed field bytes of an FM track (IBM 3740 format).
+const FM_FIELD_BYTES: FieldBytes = FieldBytes {
+    gap4a: 40,
+    sync: 6,
+    index_address_mark: 1,
+    gap1: 26,
+    address_mark: 1,
+    id: 4,
+    gap2: 11,
+};
+
+/// Format gap 3 of the uPD765A data sheet for MFM sector sizes 256, 512 and
+/// 1024 bytes and larger.
+const MFM_FORMAT_GAP3: [u32; 3] = [0x36, 0x54, 0x74];
+
+/// Format gap 3 of the uPD765A data sheet for FM sector sizes 128, 256, 512
+/// and 1024 bytes and larger.
+const FM_FORMAT_GAP3: [u32; 4] = [0x1B, 0x2A, 0x3A, 0x8A];
+
+impl TrackEncoding {
+    /// Returns the byte counts of the fixed fields of the recording mode.
+    fn field_bytes(self) -> &'static FieldBytes {
+        match self {
+            Self::Fm => &FM_FIELD_BYTES,
+            Self::Mfm => &MFM_FIELD_BYTES,
+        }
+    }
+
+    /// Returns the bits one recorded byte takes on the medium.
+    pub fn bits_per_byte(self) -> u32 {
+        match self {
+            Self::Fm => FM_BITS_PER_BYTE,
+            Self::Mfm => MFM_BITS_PER_BYTE,
+        }
+    }
+
+    /// Returns the standard format gap 3 for a sector size code.
+    pub fn standard_gap3(self, size_code: u8) -> u32 {
+        match self {
+            Self::Fm => FM_FORMAT_GAP3[usize::from(size_code).min(FM_FORMAT_GAP3.len() - 1)],
+            Self::Mfm => {
+                let index = usize::from(size_code.saturating_sub(1));
+                MFM_FORMAT_GAP3[index.min(MFM_FORMAT_GAP3.len() - 1)]
+            }
+        }
+    }
+
+    /// Returns the bytes from the index to the first sector ID: gap 4a, sync,
+    /// index address mark and gap 1.
+    fn preamble_bytes(self) -> u32 {
+        let fields = self.field_bytes();
+        fields.gap4a + fields.sync + fields.index_address_mark + fields.gap1
+    }
+}
+
+/// One sector as recorded on a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedSector {
+    /// Size code N of the ID field.
+    pub size_code: u8,
+    /// Bytes of the data field.
+    pub data_length: usize,
+}
+
+/// Byte cells of the fields of one sector, counted from the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectorPlacement {
+    /// First cell of the ID address mark.
+    pub id_address_mark: u32,
+    /// First cell of the C, H, R, N bytes of the ID field.
+    pub id_field: u32,
+    /// Cell after the CRC of the ID field.
+    pub id_end: u32,
+    /// First cell of the data field.
+    pub data_start: u32,
+    /// Cell after the last data byte.
+    pub data_end: u32,
+    /// Cell after the CRC of the data field.
+    pub crc_end: u32,
+}
+
+/// Byte cells of the sectors of one track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackLayout {
+    sectors: Vec<SectorPlacement>,
+}
+
+impl TrackLayout {
+    /// Derives the layout of a track formatted with the standard gap 3 of its
+    /// largest sector size. The gap 3 shrinks evenly when the sectors do not
+    /// fit in one revolution with it. Gap 4b takes the rest of the revolution.
+    pub fn standard(
+        encoding: TrackEncoding,
+        sectors: &[RecordedSector],
+        cells_per_revolution: u32,
+    ) -> Self {
+        let largest_size_code = sectors
+            .iter()
+            .map(|sector| sector.size_code)
+            .max()
+            .unwrap_or(0);
+        let standard_gap3 = encoding.standard_gap3(largest_size_code);
+        let fixed_bytes = Self::recorded_bytes(encoding, sectors, 0);
+        let free_bytes = u64::from(cells_per_revolution).saturating_sub(fixed_bytes);
+        let fitting_gap3 = match sectors.len() {
+            0 => standard_gap3,
+            count => (free_bytes / count as u64).min(u64::from(u32::MAX)) as u32,
+        };
+        Self::with_gap3(
+            encoding,
+            sectors,
+            standard_gap3.min(fitting_gap3),
+            cells_per_revolution,
+        )
+    }
+
+    /// Derives the layout of a track formatted with the given gap 3. When the
+    /// sectors do not fit in one revolution, all cells scale into it.
+    pub fn with_gap3(
+        encoding: TrackEncoding,
+        sectors: &[RecordedSector],
+        gap3: u32,
+        cells_per_revolution: u32,
+    ) -> Self {
+        let fields = encoding.field_bytes();
+        let total = Self::recorded_bytes(encoding, sectors, gap3);
+        let scale = |cell: u64| -> u32 {
+            if total > u64::from(cells_per_revolution) {
+                (cell * u64::from(cells_per_revolution) / total) as u32
+            } else {
+                cell as u32
+            }
+        };
+        let mut cell = u64::from(encoding.preamble_bytes());
+        let mut placements = Vec::with_capacity(sectors.len());
+        for sector in sectors {
+            let id_address_mark = cell + u64::from(fields.sync);
+            let id_field = id_address_mark + u64::from(fields.address_mark);
+            let id_end = id_field + u64::from(fields.id + CRC_BYTES);
+            let data_start = id_end + u64::from(fields.gap2 + fields.sync + fields.address_mark);
+            let data_end = data_start + sector.data_length as u64;
+            let crc_end = data_end + u64::from(CRC_BYTES);
+            placements.push(SectorPlacement {
+                id_address_mark: scale(id_address_mark),
+                id_field: scale(id_field),
+                id_end: scale(id_end),
+                data_start: scale(data_start),
+                data_end: scale(data_end),
+                crc_end: scale(crc_end),
+            });
+            cell = crc_end + u64::from(gap3);
+        }
+        Self {
+            sectors: placements,
+        }
+    }
+
+    /// Returns the sector placements in recording order.
+    pub fn sectors(&self) -> &[SectorPlacement] {
+        &self.sectors
+    }
+
+    /// Returns the bytes of a track from the index to the end of the last
+    /// gap 3, with the given gap 3 after each sector.
+    fn recorded_bytes(encoding: TrackEncoding, sectors: &[RecordedSector], gap3: u32) -> u64 {
+        let fields = encoding.field_bytes();
+        let per_sector = u64::from(
+            2 * fields.sync + 2 * fields.address_mark + fields.id + 2 * CRC_BYTES + fields.gap2,
+        ) + u64::from(gap3);
+        let data: u64 = sectors.iter().map(|sector| sector.data_length as u64).sum();
+        u64::from(encoding.preamble_bytes()) + per_sector * sectors.len() as u64 + data
+    }
+}
+
+/// Spindle motor with a linear spin-up ramp and a linear coast-down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spindle {
+    revolution_nanoseconds: u64,
+    spin_up_nanoseconds: u64,
+    coast_down_nanoseconds: u64,
+    state: SpindleState,
+}
+
+impl Spindle {
+    /// Creates a spindle that turns at full speed from drive time zero with
+    /// the index at position zero.
+    pub fn at_speed(
+        revolution_nanoseconds: u64,
+        spin_up_nanoseconds: u64,
+        coast_down_nanoseconds: u64,
+    ) -> Self {
+        Self {
+            revolution_nanoseconds,
+            spin_up_nanoseconds,
+            coast_down_nanoseconds,
+            state: SpindleState {
+                motor_on: true,
+                reference_nanoseconds: 0,
+                reference_position: 0,
+                reference_speed: FULL_SPEED,
+            },
+        }
+    }
+
+    /// Creates a spindle that stands still at position zero.
+    pub fn stopped(
+        revolution_nanoseconds: u64,
+        spin_up_nanoseconds: u64,
+        coast_down_nanoseconds: u64,
+    ) -> Self {
+        Self {
+            revolution_nanoseconds,
+            spin_up_nanoseconds,
+            coast_down_nanoseconds,
+            state: SpindleState {
+                motor_on: false,
+                reference_nanoseconds: 0,
+                reference_position: 0,
+                reference_speed: 0,
+            },
+        }
+    }
+
+    /// Returns the runtime state.
+    pub fn state(&self) -> &SpindleState {
+        &self.state
+    }
+
+    /// Replaces the runtime state.
+    pub fn restore_state(&mut self, state: SpindleState) {
+        self.state = state;
+    }
+
+    /// Powers the motor at `now`. The spindle ramps up from its current speed.
+    pub fn start_motor(&mut self, now: u64) {
+        if !self.state.motor_on {
+            self.rebase(now, true);
+        }
+    }
+
+    /// Cuts the motor power at `now`. The spindle coasts down to standstill.
+    pub fn stop_motor(&mut self, now: u64) {
+        if self.state.motor_on {
+            self.rebase(now, false);
+        }
+    }
+
+    /// Returns whether the motor is powered.
+    pub fn motor_on(&self) -> bool {
+        self.state.motor_on
+    }
+
+    /// Returns the spindle position at drive time `now`.
+    pub fn position_at(&self, now: u64) -> u64 {
+        let elapsed = now.saturating_sub(self.state.reference_nanoseconds);
+        let travelled = self.equivalent_nanoseconds(elapsed)
+            * u128::from(POSITION_UNITS_PER_REVOLUTION)
+            / u128::from(self.revolution_nanoseconds);
+        self.state.reference_position + travelled as u64
+    }
+
+    /// Returns the earliest drive time at which the spindle reaches
+    /// `position`, or `None` when the spindle stops before it gets there.
+    pub fn time_at_position(&self, position: u64) -> Option<u64> {
+        if position <= self.state.reference_position {
+            return Some(self.state.reference_nanoseconds);
+        }
+        let distance = u128::from(position - self.state.reference_position);
+        let needed = (distance * u128::from(self.revolution_nanoseconds))
+            .div_ceil(u128::from(POSITION_UNITS_PER_REVOLUTION));
+        let ramp_end = self.ramp_end_nanoseconds();
+        let ramp_travel = self.equivalent_nanoseconds(ramp_end);
+        let elapsed = if needed > ramp_travel {
+            if !self.state.motor_on {
+                return None;
+            }
+            u128::from(ramp_end) + (needed - ramp_travel)
+        } else {
+            let mut low = 0;
+            let mut high = ramp_end;
+            while low < high {
+                let middle = low + (high - low) / 2;
+                if self.equivalent_nanoseconds(middle) >= needed {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            u128::from(low)
+        };
+        Some(self.state.reference_nanoseconds + elapsed as u64)
+    }
+
+    /// Returns the whole byte cells of one revolution at full speed.
+    pub fn cells_per_revolution(&self, bytes_per_second: u32) -> u32 {
+        (u128::from(self.revolution_nanoseconds) * u128::from(bytes_per_second)
+            / NANOSECONDS_PER_SECOND) as u32
+    }
+
+    /// Returns the angle of a byte cell past the index in position units.
+    pub fn cell_position(&self, cell: u32, bytes_per_second: u32) -> u64 {
+        (u128::from(cell) * u128::from(POSITION_UNITS_PER_REVOLUTION) * NANOSECONDS_PER_SECOND
+            / (u128::from(bytes_per_second) * u128::from(self.revolution_nanoseconds)))
+            as u64
+    }
+
+    /// Takes the position and speed at `now` as the new reference point and
+    /// powers the motor on or off.
+    fn rebase(&mut self, now: u64, motor_on: bool) {
+        let now = now.max(self.state.reference_nanoseconds);
+        let position = self.position_at(now);
+        let speed = self.speed_after(now - self.state.reference_nanoseconds);
+        self.state = SpindleState {
+            motor_on,
+            reference_nanoseconds: now,
+            reference_position: position,
+            reference_speed: speed,
+        };
+    }
+
+    /// Returns the ramp time from standstill to full speed or back while the
+    /// motor is on or off.
+    fn ramp_nanoseconds(&self) -> u64 {
+        if self.state.motor_on {
+            self.spin_up_nanoseconds
+        } else {
+            self.coast_down_nanoseconds
+        }
+    }
+
+    /// Returns the time after the reference point at which the ramp ends: the
+    /// spindle then turns at full speed or stands still.
+    fn ramp_end_nanoseconds(&self) -> u64 {
+        let speed = u128::from(self.state.reference_speed.min(FULL_SPEED));
+        let remaining = if self.state.motor_on {
+            u128::from(FULL_SPEED) - speed
+        } else {
+            speed
+        };
+        (remaining * u128::from(self.ramp_nanoseconds())).div_ceil(u128::from(FULL_SPEED)) as u64
+    }
+
+    /// Returns the speed `elapsed` nanoseconds after the reference point.
+    fn speed_after(&self, elapsed: u64) -> u64 {
+        let speed = self.state.reference_speed.min(FULL_SPEED);
+        let ramp = self.ramp_nanoseconds();
+        let change = if ramp == 0 {
+            FULL_SPEED
+        } else {
+            (u128::from(elapsed) * u128::from(FULL_SPEED) / u128::from(ramp))
+                .min(u128::from(FULL_SPEED)) as u64
+        };
+        if self.state.motor_on {
+            (speed + change).min(FULL_SPEED)
+        } else {
+            speed.saturating_sub(change)
+        }
+    }
+
+    /// Returns the distance travelled `elapsed` nanoseconds after the
+    /// reference point, as the nanoseconds the spindle takes for it at full
+    /// speed.
+    fn equivalent_nanoseconds(&self, elapsed: u64) -> u128 {
+        let speed = u128::from(self.state.reference_speed.min(FULL_SPEED));
+        let full = u128::from(FULL_SPEED);
+        let ramp_end = self.ramp_end_nanoseconds();
+        let ramp_time = u128::from(elapsed.min(ramp_end));
+        let ramp = u128::from(self.ramp_nanoseconds());
+        let ramp_travel = if ramp_time == 0 {
+            0
+        } else {
+            let linear = 2 * speed * ramp_time * ramp;
+            let quadratic = full * ramp_time * ramp_time;
+            let numerator = if self.state.motor_on {
+                linear + quadratic
+            } else {
+                linear.saturating_sub(quadratic)
+            };
+            numerator / (2 * full * ramp)
+        };
+        if self.state.motor_on {
+            ramp_travel + u128::from(elapsed.saturating_sub(ramp_end))
+        } else {
+            ramp_travel
+        }
+    }
+}
+
+/// Floppy disk drive of a drive model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FloppyDrive {
+    model: DriveModel,
+    spindle: Spindle,
+    carriage: CarriageState,
+}
+
+impl FloppyDrive {
+    /// Creates a drive whose spindle turns at full speed from drive time zero
+    /// and whose head stands on cylinder 0.
+    pub fn spinning(model: DriveModel) -> Self {
+        Self {
+            model,
+            spindle: Spindle::at_speed(
+                model.revolution_nanoseconds,
+                model.spin_up_nanoseconds,
+                model.coast_down_nanoseconds,
+            ),
+            carriage: CarriageState {
+                rotor_step: 0,
+                phase_step: 0,
+                synchronous: true,
+                last_pulse_nanoseconds: 0,
+                stepped: false,
+                last_step_nanoseconds: 0,
+                lag_start_nanoseconds: 0,
+            },
+        }
+    }
+
+    /// Captures the runtime state.
+    pub fn capture_state(&self) -> FloppyDriveState {
+        FloppyDriveState {
+            spindle: self.spindle.state().clone(),
+            carriage: self.carriage.clone(),
+        }
+    }
+
+    /// Validates a runtime state against the drive model.
+    pub fn validate_state(
+        &self,
+        state: &FloppyDriveState,
+    ) -> Result<(), save_state::StateValidationError> {
+        if state.spindle.reference_speed > FULL_SPEED {
+            return Err(save_state::StateValidationError::new(
+                "floppy spindle speed exceeds the full speed",
+            ));
+        }
+        if state.spindle.reference_nanoseconds > MAX_STATE_TIME_OR_POSITION
+            || state.spindle.reference_position > MAX_STATE_TIME_OR_POSITION
+        {
+            return Err(save_state::StateValidationError::new(
+                "floppy spindle reference is out of range",
+            ));
+        }
+        let phase_range = self.phase_range();
+        if state.carriage.rotor_step > self.last_step()
+            || !phase_range.contains(&state.carriage.phase_step)
+            || state.carriage.last_pulse_nanoseconds > MAX_STATE_TIME_OR_POSITION
+            || state.carriage.last_step_nanoseconds > MAX_STATE_TIME_OR_POSITION
+            || state.carriage.lag_start_nanoseconds > MAX_STATE_TIME_OR_POSITION
+        {
+            return Err(save_state::StateValidationError::new(
+                "floppy carriage state is out of range",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Restores the runtime state.
+    pub fn restore_state(&mut self, state: FloppyDriveState) {
+        self.spindle.restore_state(state.spindle);
+        self.carriage = state.carriage;
+    }
+
+    /// Returns the spindle motor.
+    pub fn spindle(&self) -> &Spindle {
+        &self.spindle
+    }
+
+    /// Powers the spindle motor at `now`.
+    pub fn start_motor(&mut self, now: u64) {
+        self.spindle.start_motor(now);
+    }
+
+    /// Cuts the spindle motor power at `now`.
+    pub fn stop_motor(&mut self, now: u64) {
+        self.spindle.stop_motor(now);
+    }
+
+    /// Returns the cylinder under the head at `now`.
+    pub fn cylinder_at(&self, now: u64) -> u8 {
+        self.cylinder_of(self.rotor_at(now))
+    }
+
+    /// Returns the cylinder on which the head comes to rest after the step
+    /// pulses so far.
+    pub fn resting_cylinder(&self) -> u8 {
+        self.cylinder_of(self.rest_step())
+    }
+
+    /// Returns whether the track 0 sensor sees the head on cylinder 0 at
+    /// `now`.
+    pub fn at_track_zero(&self, now: u64) -> bool {
+        self.rotor_at(now) == 0
+    }
+
+    /// Returns the time the head takes to settle after the start of a head
+    /// load, in nanoseconds.
+    pub fn head_load_settle_nanoseconds(&self) -> u64 {
+        self.model.head_load_settle_nanoseconds
+    }
+
+    /// Returns the drive time at which the head settles after its last step.
+    pub fn settle_until(&self) -> u64 {
+        let carriage = &self.carriage;
+        let remaining = self.rest_step().abs_diff(carriage.rotor_step);
+        if remaining == 0 {
+            if !carriage.stepped {
+                return 0;
+            }
+            return carriage
+                .last_step_nanoseconds
+                .saturating_add(self.model.step_settle_nanoseconds);
+        }
+        self.next_step_nanoseconds()
+            .saturating_add(u64::from(remaining - 1) * self.rotor_step_nanoseconds())
+            .saturating_add(self.model.step_settle_nanoseconds)
+    }
+
+    /// Sends a step pulse to the stepper motor at `now`. The coil phase
+    /// advances by the steps of one cylinder. A rotor that then lags it by
+    /// more than half an electrical cycle loses synchronism. After a rotor
+    /// without synchronism stopped, the pulse starts from its step. The drive
+    /// is assumed to ignore an outward pulse while the track 0 sensor is
+    /// active.
+    pub fn step_pulse(&mut self, now: u64, direction: StepDirection) {
+        self.advance_rotor(now);
+        if direction == StepDirection::Outward && self.at_track_zero(now) {
+            return;
+        }
+        if !self.carriage.synchronous && now >= self.run_on_end() {
+            self.carriage.phase_step = i32::from(self.carriage.rotor_step);
+            self.carriage.synchronous = true;
+        }
+        if self.carriage.rotor_step == self.rest_step() {
+            self.carriage.lag_start_nanoseconds = now;
+        }
+        let steps = i32::from(self.model.stepper_steps_per_cylinder.max(1));
+        let pull_out_limit = i32::from(self.phase_count()) / 2;
+        let phase_range = self.phase_range();
+        let carriage = &mut self.carriage;
+        let phase_step = carriage.phase_step
+            + match direction {
+                StepDirection::Inward => steps,
+                StepDirection::Outward => -steps,
+            };
+        carriage.phase_step = phase_step.clamp(*phase_range.start(), *phase_range.end());
+        carriage.last_pulse_nanoseconds = now;
+        if (carriage.phase_step - i32::from(carriage.rotor_step)).abs() > pull_out_limit {
+            carriage.synchronous = false;
+        }
+        self.advance_rotor(now);
+    }
+
+    /// Places the head on a cylinder at once and at rest, without step pulses
+    /// and without settle time. The cylinder stops at the last cylinder.
+    pub fn place_head(&mut self, cylinder: u8) {
+        let step = u16::from(cylinder.min(self.model.last_cylinder))
+            * u16::from(self.model.stepper_steps_per_cylinder.max(1));
+        self.carriage.rotor_step = step;
+        self.carriage.phase_step = i32::from(step);
+        self.carriage.synchronous = true;
+        self.carriage.stepped = false;
+    }
+
+    /// Returns the step of the innermost cylinder.
+    fn last_step(&self) -> u16 {
+        u16::from(self.model.last_cylinder)
+            * u16::from(self.model.stepper_steps_per_cylinder.max(1))
+    }
+
+    /// Returns the range the coil phase step keeps: the travel of the
+    /// carriage and one electrical cycle beyond each stop.
+    fn phase_range(&self) -> std::ops::RangeInclusive<i32> {
+        let phase_count = i32::from(self.phase_count());
+        -phase_count..=i32::from(self.last_step()) + phase_count
+    }
+
+    /// Returns the phase count, at least 2.
+    fn phase_count(&self) -> u8 {
+        self.model.stepper_phase_count.max(2)
+    }
+
+    /// Returns the time of one rotor step in nanoseconds.
+    fn rotor_step_nanoseconds(&self) -> u64 {
+        (self.model.rotor_step_time_nanoseconds
+            / u64::from(self.model.stepper_steps_per_cylinder.max(1)))
+        .max(1)
+    }
+
+    /// Returns the step the rotor heads for: the coil phase clamped to the
+    /// travel of the carriage.
+    fn heading_step(&self) -> u16 {
+        self.carriage
+            .phase_step
+            .clamp(0, i32::from(self.last_step())) as u16
+    }
+
+    /// Returns the drive time at which a rotor that lost synchronism stops:
+    /// one rotor step time after the last pulse.
+    fn run_on_end(&self) -> u64 {
+        self.carriage
+            .last_pulse_nanoseconds
+            .saturating_add(self.rotor_step_nanoseconds())
+    }
+
+    /// Returns the step at which the rotor comes to rest.
+    fn rest_step(&self) -> u16 {
+        if self.carriage.synchronous {
+            self.heading_step()
+        } else {
+            self.rotor_at(self.run_on_end())
+        }
+    }
+
+    /// Returns the earliest drive time of the next rotor step.
+    fn next_step_nanoseconds(&self) -> u64 {
+        let carriage = &self.carriage;
+        if !carriage.stepped {
+            return carriage.lag_start_nanoseconds;
+        }
+        carriage
+            .last_step_nanoseconds
+            .saturating_add(self.rotor_step_nanoseconds())
+            .max(carriage.lag_start_nanoseconds)
+    }
+
+    /// Returns the rotor steps taken toward the heading step up to `now`. A
+    /// rotor that lost synchronism takes no step after it stops.
+    fn steps_until(&self, now: u64) -> u16 {
+        let remaining = self.heading_step().abs_diff(self.carriage.rotor_step);
+        let next = self.next_step_nanoseconds();
+        let horizon = if self.carriage.synchronous {
+            now
+        } else {
+            now.min(self.run_on_end())
+        };
+        if remaining == 0 || horizon < next {
+            return 0;
+        }
+        let possible = (horizon - next) / self.rotor_step_nanoseconds() + 1;
+        possible.min(u64::from(remaining)) as u16
+    }
+
+    /// Returns the rotor position at `now`.
+    fn rotor_at(&self, now: u64) -> u16 {
+        let steps = self.steps_until(now);
+        if self.heading_step() >= self.carriage.rotor_step {
+            self.carriage.rotor_step + steps
+        } else {
+            self.carriage.rotor_step - steps
+        }
+    }
+
+    /// Takes the rotor steps due up to `now`.
+    fn advance_rotor(&mut self, now: u64) {
+        let steps = self.steps_until(now);
+        if steps == 0 {
+            return;
+        }
+        let first = self.next_step_nanoseconds();
+        self.carriage.rotor_step = self.rotor_at(now);
+        self.carriage.last_step_nanoseconds =
+            first + u64::from(steps - 1) * self.rotor_step_nanoseconds();
+        self.carriage.stepped = true;
+    }
+
+    /// Returns the cylinder of a rotor step.
+    fn cylinder_of(&self, step: u16) -> u8 {
+        (step / u16::from(self.model.stepper_steps_per_cylinder.max(1))) as u8
+    }
+
+    /// Returns the recorded bytes per second of a medium density in a
+    /// recording mode.
+    pub fn bytes_per_second(&self, density: MediaDensity, encoding: TrackEncoding) -> u32 {
+        let bits_per_second = match density {
+            MediaDensity::High => self.model.high_density_bits_per_second,
+            MediaDensity::Double => self.model.double_density_bits_per_second,
+        };
+        bits_per_second / encoding.bits_per_byte()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HIGH_DENSITY_MFM_BYTES_PER_SECOND: u32 = 62_500;
+
+    /// A 5.25-inch dual mode drive at 360 rpm.
+    const FD1155D: DriveModel = DriveModel {
+        revolution_nanoseconds: 166_666_000,
+        spin_up_nanoseconds: 500_000_000,
+        coast_down_nanoseconds: 1_000_000_000,
+        high_density_bits_per_second: 500_000,
+        double_density_bits_per_second: 300_000,
+        rotor_step_time_nanoseconds: 3_000_000,
+        stepper_phase_count: 4,
+        stepper_steps_per_cylinder: 1,
+        step_settle_nanoseconds: 15_000_000,
+        head_load_settle_nanoseconds: 15_000_000,
+        last_cylinder: 83,
+    };
+
+    fn uniform_sectors(count: usize, size_code: u8) -> Vec<RecordedSector> {
+        vec![
+            RecordedSector {
+                size_code,
+                data_length: 128 << size_code,
+            };
+            count
+        ]
+    }
+
+    #[test]
+    fn spindle_at_speed_counts_one_index_pulse_per_revolution() {
+        let spindle = Spindle::at_speed(FD1155D.revolution_nanoseconds, 0, 0);
+        assert_eq!(spindle.position_at(0), 0);
+        assert_eq!(
+            spindle.position_at(FD1155D.revolution_nanoseconds) / POSITION_UNITS_PER_REVOLUTION,
+            1
+        );
+        assert_eq!(
+            spindle.position_at(FD1155D.revolution_nanoseconds - 1) / POSITION_UNITS_PER_REVOLUTION,
+            0
+        );
+        assert_eq!(
+            spindle.time_at_position(3 * POSITION_UNITS_PER_REVOLUTION),
+            Some(3 * FD1155D.revolution_nanoseconds)
+        );
+    }
+
+    #[test]
+    fn spindle_at_speed_ignores_the_spin_up_time() {
+        let spindle = Spindle::at_speed(
+            FD1155D.revolution_nanoseconds,
+            FD1155D.spin_up_nanoseconds,
+            FD1155D.coast_down_nanoseconds,
+        );
+        let half_revolution = FD1155D.revolution_nanoseconds / 2;
+        assert_eq!(
+            spindle.position_at(half_revolution),
+            POSITION_UNITS_PER_REVOLUTION / 2
+        );
+    }
+
+    #[test]
+    fn spindle_spin_up_is_slow_first_then_at_speed() {
+        let mut spindle = Spindle::stopped(
+            FD1155D.revolution_nanoseconds,
+            FD1155D.spin_up_nanoseconds,
+            FD1155D.coast_down_nanoseconds,
+        );
+        assert_eq!(spindle.position_at(1_000_000), 0);
+        assert_eq!(spindle.time_at_position(1), None);
+        spindle.start_motor(1_000_000);
+        let ramp_end = 1_000_000 + FD1155D.spin_up_nanoseconds;
+        let ramp_travel = spindle.position_at(ramp_end);
+        let full_speed_travel =
+            spindle.position_at(ramp_end + FD1155D.spin_up_nanoseconds) - ramp_travel;
+        assert!(full_speed_travel.abs_diff(2 * ramp_travel) <= 64);
+
+        let mut previous = 0;
+        for step in 0..100 {
+            let now = 1_000_000 + step * 10_000_000;
+            let position = spindle.position_at(now);
+            assert!(position >= previous);
+            previous = position;
+        }
+    }
+
+    #[test]
+    fn spindle_time_at_position_inverts_position_at() {
+        let mut spindle = Spindle::stopped(
+            FD1155D.revolution_nanoseconds,
+            FD1155D.spin_up_nanoseconds,
+            FD1155D.coast_down_nanoseconds,
+        );
+        spindle.start_motor(5_000);
+        for position in [
+            1,
+            POSITION_UNITS_PER_REVOLUTION / 7,
+            POSITION_UNITS_PER_REVOLUTION,
+            3 * POSITION_UNITS_PER_REVOLUTION + 12_345,
+            40 * POSITION_UNITS_PER_REVOLUTION,
+        ] {
+            let time = spindle.time_at_position(position).unwrap();
+            assert!(spindle.position_at(time) >= position);
+            assert!(spindle.position_at(time - 1) < position);
+        }
+    }
+
+    #[test]
+    fn state_beyond_the_time_and_position_limit_fails_validation() {
+        let drive = FloppyDrive::spinning(FD1155D);
+        let valid = drive.capture_state();
+        assert!(drive.validate_state(&valid).is_ok());
+        let mut far_position = valid.clone();
+        far_position.spindle.reference_position = u64::MAX - 1;
+        far_position.spindle.reference_speed = 0;
+        let mut far_time = valid.clone();
+        far_time.spindle.reference_nanoseconds = MAX_STATE_TIME_OR_POSITION + 1;
+        let mut too_fast = valid.clone();
+        too_fast.spindle.reference_speed = FULL_SPEED + 1;
+        let mut past_last_cylinder = valid.clone();
+        past_last_cylinder.carriage.rotor_step = u16::from(FD1155D.last_cylinder) + 1;
+        let mut far_pulse = valid.clone();
+        far_pulse.carriage.last_step_nanoseconds = MAX_STATE_TIME_OR_POSITION + 1;
+        let mut far_phase = valid.clone();
+        far_phase.carriage.phase_step = i32::MIN;
+        for state in [
+            far_position,
+            far_time,
+            too_fast,
+            past_last_cylinder,
+            far_pulse,
+            far_phase,
+        ] {
+            assert!(drive.validate_state(&state).is_err(), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn spindle_coasts_down_to_standstill_after_the_motor_stops() {
+        let mut spindle = Spindle::at_speed(
+            FD1155D.revolution_nanoseconds,
+            FD1155D.spin_up_nanoseconds,
+            FD1155D.coast_down_nanoseconds,
+        );
+        let stop = 10 * FD1155D.revolution_nanoseconds;
+        spindle.stop_motor(stop);
+        let at_stop = spindle.position_at(stop);
+        let coast_end = stop + FD1155D.coast_down_nanoseconds;
+        let coast_travel = spindle.position_at(coast_end) - at_stop;
+        let full_speed_travel =
+            spindle.position_at(stop + FD1155D.coast_down_nanoseconds / 2) - at_stop;
+        let half_coast_at_full_speed = u128::from(FD1155D.coast_down_nanoseconds / 2)
+            * u128::from(POSITION_UNITS_PER_REVOLUTION)
+            / u128::from(FD1155D.revolution_nanoseconds);
+        assert!(u128::from(full_speed_travel) < half_coast_at_full_speed);
+        assert!(u128::from(coast_travel).abs_diff(half_coast_at_full_speed) <= 64);
+        assert_eq!(
+            spindle.position_at(coast_end + 5_000_000_000),
+            at_stop + coast_travel
+        );
+        assert_eq!(spindle.time_at_position(at_stop + coast_travel + 1), None);
+        let reachable = at_stop + coast_travel / 2;
+        let time = spindle.time_at_position(reachable).unwrap();
+        assert!(spindle.position_at(time) >= reachable);
+        assert!(spindle.position_at(time - 1) < reachable);
+    }
+
+    #[test]
+    fn spindle_restarted_during_the_coast_down_ramps_up_from_its_speed() {
+        let mut spindle = Spindle::at_speed(
+            FD1155D.revolution_nanoseconds,
+            FD1155D.spin_up_nanoseconds,
+            FD1155D.coast_down_nanoseconds,
+        );
+        spindle.stop_motor(0);
+        let restart = FD1155D.coast_down_nanoseconds / 2;
+        spindle.start_motor(restart);
+        assert_eq!(spindle.state().reference_speed, FULL_SPEED / 2);
+        let ramp_end = restart + FD1155D.spin_up_nanoseconds / 2;
+        let after = spindle.position_at(ramp_end + FD1155D.revolution_nanoseconds)
+            - spindle.position_at(ramp_end);
+        assert!(after.abs_diff(POSITION_UNITS_PER_REVOLUTION) <= 64);
+    }
+
+    /// Sends `count` inward step pulses `period` apart from drive time 0 and
+    /// returns the drive time of the last pulse.
+    fn pulse_inward(drive: &mut FloppyDrive, count: u64, period: u64) -> u64 {
+        for pulse in 0..count {
+            drive.step_pulse(pulse * period, StepDirection::Inward);
+        }
+        (count - 1) * period
+    }
+
+    #[test]
+    fn carriage_follows_pulses_at_the_rotor_step_time() {
+        let mut drive = FloppyDrive::spinning(FD1155D);
+        let period = FD1155D.rotor_step_time_nanoseconds;
+        let last = pulse_inward(&mut drive, 5, period);
+        assert_eq!(drive.cylinder_at(last), 5);
+        assert_eq!(drive.resting_cylinder(), 5);
+        assert_eq!(drive.settle_until(), last + FD1155D.step_settle_nanoseconds);
+    }
+
+    #[test]
+    fn rotor_that_loses_synchronism_stops_one_rotor_step_time_after_the_last_pulse() {
+        for (period_milliseconds, rest) in [(1, 15), (2, 28)] {
+            let mut drive = FloppyDrive::spinning(FD1155D);
+            let last = pulse_inward(&mut drive, 40, period_milliseconds * 1_000_000);
+            assert_eq!(
+                drive.resting_cylinder(),
+                rest,
+                "pulses {period_milliseconds} ms apart"
+            );
+            assert!(drive.settle_until() > last);
+            assert_eq!(drive.cylinder_at(drive.settle_until()), rest);
+            let resume = drive.settle_until();
+            let period = FD1155D.rotor_step_time_nanoseconds;
+            for pulse in 0..5 {
+                drive.step_pulse(resume + pulse * period, StepDirection::Outward);
+            }
+            assert_eq!(drive.resting_cylinder(), rest - 5, "locked again");
+        }
+        let mut drive = FloppyDrive::spinning(FD1155D);
+        drive.step_pulse(0, StepDirection::Inward);
+        drive.step_pulse(1_000_000, StepDirection::Inward);
+        assert_eq!(drive.cylinder_at(1_000_000), 1, "the rotor lags one step");
+        assert_eq!(drive.cylinder_at(3_000_000), 2, "and catches up");
+        drive.step_pulse(2_000_000, StepDirection::Inward);
+        drive.step_pulse(2_500_000, StepDirection::Inward);
+        assert_eq!(
+            drive.resting_cylinder(),
+            2,
+            "a lag of three steps loses synchronism"
+        );
+    }
+
+    #[test]
+    fn carriage_stops_at_cylinder_0_and_at_the_last_cylinder() {
+        let mut drive = FloppyDrive::spinning(FD1155D);
+        let period = FD1155D.rotor_step_time_nanoseconds;
+        assert!(drive.at_track_zero(0));
+        for pulse in 0..10 {
+            drive.step_pulse(pulse * period, StepDirection::Outward);
+            assert!(drive.at_track_zero(pulse * period), "outward pulse {pulse}");
+        }
+        assert_eq!(drive.resting_cylinder(), 0);
+        drive.step_pulse(10 * period, StepDirection::Inward);
+        assert_eq!(drive.cylinder_at(11 * period), 1);
+        let mut drive = FloppyDrive::spinning(FD1155D);
+        let last = pulse_inward(&mut drive, 100, period);
+        assert_eq!(drive.cylinder_at(last), FD1155D.last_cylinder);
+        drive.place_head(200);
+        assert_eq!(drive.resting_cylinder(), FD1155D.last_cylinder);
+    }
+
+    #[test]
+    fn high_density_track_holds_10416_byte_cells() {
+        let spindle = Spindle::at_speed(FD1155D.revolution_nanoseconds, 0, 0);
+        assert_eq!(
+            spindle.cells_per_revolution(HIGH_DENSITY_MFM_BYTES_PER_SECOND),
+            10_416
+        );
+        let cell = spindle.cell_position(1, HIGH_DENSITY_MFM_BYTES_PER_SECOND);
+        let time = spindle.time_at_position(cell).unwrap();
+        assert!(time.abs_diff(16_000) <= 1);
+    }
+
+    #[test]
+    fn fd1155d_bytes_per_second_follow_density_and_encoding() {
+        let drive = FloppyDrive::spinning(FD1155D);
+        assert_eq!(
+            drive.bytes_per_second(MediaDensity::High, TrackEncoding::Mfm),
+            62_500
+        );
+        assert_eq!(
+            drive.bytes_per_second(MediaDensity::High, TrackEncoding::Fm),
+            31_250
+        );
+        assert_eq!(
+            drive.bytes_per_second(MediaDensity::Double, TrackEncoding::Mfm),
+            37_500
+        );
+        assert_eq!(
+            drive.bytes_per_second(MediaDensity::Double, TrackEncoding::Fm),
+            18_750
+        );
+    }
+
+    #[test]
+    fn layout_of_eight_1024_byte_sectors_matches_the_pc9801vm2() {
+        let layout = TrackLayout::standard(TrackEncoding::Mfm, &uniform_sectors(8, 3), 10_416);
+        let sectors = layout.sectors();
+        assert_eq!(sectors.len(), 8);
+        assert_eq!(sectors[0].id_address_mark, 158);
+        for pair in sectors.windows(2) {
+            assert_eq!(pair[1].id_address_mark - pair[0].id_address_mark, 1202);
+        }
+        let index_gap = 10_416 - sectors[7].id_address_mark + sectors[0].id_address_mark;
+        assert_eq!(index_gap, 2002);
+        assert_eq!(sectors[0].id_field - sectors[0].id_address_mark, 4);
+        assert_eq!(sectors[0].id_end - sectors[0].id_address_mark, 10);
+        assert_eq!(sectors[0].data_start - sectors[0].id_end, 38);
+        assert_eq!(sectors[0].data_end - sectors[0].data_start, 1024);
+        assert_eq!(sectors[0].crc_end - sectors[0].data_end, 2);
+    }
+
+    #[test]
+    fn layout_of_fifteen_512_byte_sectors_uses_gap3_84() {
+        let layout = TrackLayout::standard(TrackEncoding::Mfm, &uniform_sectors(15, 2), 10_416);
+        let sectors = layout.sectors();
+        assert_eq!(
+            sectors[1].id_address_mark - sectors[0].id_address_mark,
+            574 + 84
+        );
+        assert!(sectors[14].crc_end < 10_416);
+    }
+
+    #[test]
+    fn layout_of_mixed_sizes_follows_each_data_length() {
+        let sectors = [
+            RecordedSector {
+                size_code: 1,
+                data_length: 256,
+            },
+            RecordedSector {
+                size_code: 3,
+                data_length: 1024,
+            },
+            RecordedSector {
+                size_code: 0,
+                data_length: 128,
+            },
+        ];
+        let layout = TrackLayout::standard(TrackEncoding::Mfm, &sectors, 10_416);
+        let placed = layout.sectors();
+        assert_eq!(placed[0].data_end - placed[0].data_start, 256);
+        assert_eq!(placed[1].data_end - placed[1].data_start, 1024);
+        assert_eq!(placed[2].data_end - placed[2].data_start, 128);
+        assert_eq!(placed[1].id_address_mark - placed[0].crc_end, 116 + 12);
+    }
+
+    #[test]
+    fn layout_of_an_odd_count_shrinks_gap3_to_fit() {
+        let layout = TrackLayout::standard(TrackEncoding::Mfm, &uniform_sectors(9, 3), 10_416);
+        let sectors = layout.sectors();
+        assert_eq!(sectors.len(), 9);
+        assert!(sectors[8].crc_end <= 10_416);
+        let gap3 = sectors[1].id_address_mark - sectors[0].crc_end - 12;
+        assert!(gap3 < 116);
+    }
+
+    #[test]
+    fn layout_of_an_overfull_track_scales_into_one_revolution() {
+        let layout = TrackLayout::standard(TrackEncoding::Mfm, &uniform_sectors(12, 3), 10_416);
+        let sectors = layout.sectors();
+        assert!(sectors[11].crc_end <= 10_416);
+        for pair in sectors.windows(2) {
+            assert!(pair[1].id_address_mark > pair[0].crc_end);
+        }
+    }
+
+    #[test]
+    fn fm_layout_of_26_128_byte_sectors_fits_a_high_density_revolution() {
+        let layout = TrackLayout::standard(TrackEncoding::Fm, &uniform_sectors(26, 0), 5_208);
+        let sectors = layout.sectors();
+        assert_eq!(sectors[0].id_address_mark, 79);
+        assert_eq!(sectors[1].id_address_mark - sectors[0].id_address_mark, 188);
+        assert!(sectors[25].crc_end < 5_208);
+    }
+}

@@ -4,6 +4,7 @@ use device::{
     cgrom::Cgrom,
     display_control::DisplayControl,
     egc::Egc,
+    floppy_drive::FloppyDrive,
     grcg::Grcg,
     i8237_dma::I8237Dma,
     i8251_keyboard::I8251Keyboard,
@@ -18,7 +19,7 @@ use device::{
     printer::Printer,
     sasi::SasiController,
     sdip::Sdip,
-    upd765a_fdc::FloppyController,
+    upd765a_fdc::{FloppyController, sequencer::FdcSequencer},
     upd4990a_rtc::Upd4990aRtc,
     upd7220_gdc::{DISPLAY_MODE_GRAPHICS, Gdc, GdcScrollPartition},
     upd52611_crtc::Upd52611Crtc,
@@ -33,6 +34,7 @@ use crate::{
         RAM_WINDOW_AREA_START, RAM_WINDOW_IDENTITY,
         bios::PORT_WRITE_CAPACITY,
         bus_timing::{BusTiming, BusTimingTable},
+        fdc_execution::{FD1155D, FloppyTiming},
     },
     memory::Pc9801Memory,
     scheduler::{Event98, Pc98Scheduler},
@@ -204,6 +206,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
             gdc_master: Gdc::new_master(clocks.cpu_clock_hz),
             gdc_slave: Gdc::new_slave(clocks.cpu_clock_hz),
             floppy: FloppyController::new(),
+            floppy_drives: std::array::from_fn(|_| FloppyDrive::spinning(FD1155D)),
+            fdc_sequencers: std::array::from_fn(|_| {
+                FdcSequencer::new(
+                    FloppyTiming::of_model(machine_model).sequencer_timing(clocks.cpu_clock_hz),
+                )
+            }),
             fdd640k_hle: device::fdd640k_hle::Fdd640kHle::new(),
             fdd320_ppi: device::fdd320_ppi::Fdd320Ppi::new(),
             system_ppi: I8255SystemPpi::new(is_8mhz_lineage),
@@ -983,6 +991,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         // FDC 1MB + 640K: post-Recalibrate state.
         self.floppy
             .initialize_boot_state(self.system_ppi.is_8mhz_lineage());
+        self.update_floppy_motor();
 
         // Text VRAM: character area filled with space words (0x0020).
         for i in (0..0x2000).step_by(2) {

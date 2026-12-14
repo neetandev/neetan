@@ -7,7 +7,7 @@ use device::{
     grcg,
     i8253_pit::{PIT_FLAG_I, WriteResult},
     sasi::{SasiAction, SasiPhase},
-    upd765a_fdc::FdcAction,
+    upd765a_fdc::{FdcAction, SeekTarget},
     upd7220_gdc,
 };
 use upd7220_gdc::{
@@ -253,25 +253,23 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // FDC uPD765A - 1MB interface (active when PORT EXC = 1).
             0x92 => {
                 if self.floppy.port_exc_is_1mb() {
-                    let action = self.floppy.fdc_1mb_mut().write_data(value);
-                    self.handle_fdc_action(action, 0);
+                    self.write_fdc_data(0, value);
                 }
             }
             0x94 => {
                 if self.floppy.port_exc_is_1mb() {
-                    self.floppy.fdc_1mb_mut().write_control(value);
+                    self.write_fdc_control(0, value);
                 }
             }
             // FDC uPD765A - 640KB interface (active when PORT EXC = 0).
             0xCA => {
                 if !self.floppy.port_exc_is_1mb() {
-                    let action = self.floppy.fdc_640k_mut().write_data(value);
-                    self.handle_fdc_action(action, 1);
+                    self.write_fdc_data(1, value);
                 }
             }
             0xCC => {
                 if !self.floppy.port_exc_is_1mb() {
-                    self.floppy.fdc_640k_mut().write_control(value);
+                    self.write_fdc_control(1, value);
                 }
             }
 
@@ -383,6 +381,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // Dual-mode FDC interface control.
             0xBE => {
                 self.floppy.set_fdc_media(value);
+                self.update_floppy_motor();
             }
 
             // A20 gate enable + restore V30 native mode (no reset).
@@ -1005,75 +1004,54 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .max(1)
     }
 
-    /// Seek delay in CPU cycles (~500µs at 10 MHz = 5000 cycles).
-    const SEEK_DELAY_CYCLES: u64 = 5000;
-    /// Execution delay in CPU cycles (data ready after command).
-    const EXECUTION_DELAY_CYCLES: u64 = 512;
-
-    fn handle_fdc_action(&mut self, action: FdcAction, interface: u8) {
+    pub(super) fn handle_fdc_action(&mut self, action: FdcAction, interface: u8) {
         match action {
             FdcAction::None => {}
             FdcAction::ReadyChangeInterrupt => self.raise_fdc_ready_change_interrupt(interface),
-            FdcAction::ScheduleSeekInterrupt => {
+            FdcAction::StartSeek { drive, target } => {
+                if T::ENABLED
+                    && self.tracer.interested(TraceEventKey::Device {
+                        device: trace_id::device::PC98_FDC,
+                        action: trace_id::action::SEEK,
+                    })
                 {
-                    let fdc = if interface == 0 {
-                        self.floppy.fdc_1mb()
-                    } else {
-                        self.floppy.fdc_640k()
+                    let fdc = self.floppy.interface_fdc_mut(interface);
+                    let cylinder = match target {
+                        SeekTarget::Cylinder(cylinder) => cylinder,
+                        SeekTarget::TrackZero => 0,
                     };
-                    let drive = fdc.current_drive();
-                    let cyl = fdc.state.drive_cylinder[drive];
                     let hd_us = fdc.state.hd_us;
-                    if T::ENABLED
-                        && self.tracer.interested(TraceEventKey::Device {
+                    self.tracer.trace(
+                        TraceContext::main_cpu(
+                            self.current_cycle,
+                            Some(u64::from(self.clocks.cpu_clock_hz)),
+                        ),
+                        TraceEvent::Device(TraceDeviceEvent {
                             device: trace_id::device::PC98_FDC,
                             action: trace_id::action::SEEK,
-                        })
-                    {
-                        self.tracer.trace(
-                            TraceContext::main_cpu(
-                                self.current_cycle,
-                                Some(u64::from(self.clocks.cpu_clock_hz)),
-                            ),
-                            TraceEvent::Device(TraceDeviceEvent {
-                                device: trace_id::device::PC98_FDC,
-                                action: trace_id::action::SEEK,
-                                fields: &[
-                                    TraceField {
-                                        name: trace_id::field::DRIVE,
-                                        value: TraceValue::Unsigned(drive as u64),
-                                    },
-                                    TraceField {
-                                        name: trace_id::field::CYLINDER,
-                                        value: TraceValue::Unsigned(u64::from(cyl)),
-                                    },
-                                    TraceField {
-                                        name: trace_id::field::HEAD_UNIT_SELECT,
-                                        value: TraceValue::Unsigned(u64::from(hd_us)),
-                                    },
-                                ],
-                            }),
-                        );
-                    }
+                            fields: &[
+                                TraceField {
+                                    name: trace_id::field::DRIVE,
+                                    value: TraceValue::Unsigned(drive as u64),
+                                },
+                                TraceField {
+                                    name: trace_id::field::CYLINDER,
+                                    value: TraceValue::Unsigned(u64::from(cylinder)),
+                                },
+                                TraceField {
+                                    name: trace_id::field::HEAD_UNIT_SELECT,
+                                    value: TraceValue::Unsigned(u64::from(hd_us)),
+                                },
+                            ],
+                        }),
+                    );
                 }
-                self.floppy.set_active_interface(interface);
-                self.scheduler.schedule(
-                    Event98::FdcInterrupt,
-                    self.current_cycle + Self::SEEK_DELAY_CYCLES,
-                );
-                self.update_next_event_cycle();
+                self.start_fdc_seek(interface, drive, target);
             }
             FdcAction::StartReadData
             | FdcAction::StartReadId
             | FdcAction::StartWriteData
-            | FdcAction::StartFormatTrack => {
-                self.floppy.set_active_interface(interface);
-                self.scheduler.schedule(
-                    Event98::FdcExecution,
-                    self.current_cycle + Self::EXECUTION_DELAY_CYCLES,
-                );
-                self.update_next_event_cycle();
-            }
+            | FdcAction::StartFormatTrack => self.start_fdc_execution(interface),
             FdcAction::StartScan => unreachable!("SCAN commands are disabled on this FDC"),
         }
     }
