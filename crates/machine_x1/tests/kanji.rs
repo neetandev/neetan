@@ -21,8 +21,8 @@ fn latch_address(bus: &mut machine_x1::X1Bus, address: u16) {
 
 #[test]
 fn kanji_port_reads_the_mapped_rom_byte() {
-    // jis_convert(0x0E00) maps to kanji ROM offset 0x0E00; the low port reads
-    // that byte directly (row 0 of the left half).
+    // Port address 0x0E00 (JIS 0x2330) maps to kanji ROM offset 0x0E00. The low
+    // port reads that byte directly (row 0 of the left half).
     let mut machine = build_machine_with_synthetic_roms(X1Model::X1Turbo, |roms| {
         let kanji = roms.kanji.as_mut().unwrap();
         kanji[0x0E00] = 0xAB;
