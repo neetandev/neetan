@@ -229,6 +229,26 @@
       }
     },
     {
+      "title": "Hydlide 3 Special Version",
+      "title-original": "ハイドライド3 スペシャルバージョン",
+      "developer": "T&E Soft",
+      "publisher": "T&E Soft",
+      "year": 1989,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "Drive 2 needs a user disk. Press ESC in the first menu to make one. During character creation, RETURN ends the name entry. In the windows that follow, RETURN goes back one window and SPACE confirms.",
+        "ja": "ドライブ2にユーザーディスクが必要です。最初のメニューでESCキーを押すと作成できます。キャラクター作成では、名前の入力をリターンキーで終えます。その後のウィンドウでは、リターンキーで一つ前のウィンドウに戻り、スペースキーで決定します"
+      },
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.4",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      }
+    },
+    {
       "title": "Illusion City",
       "title-original": "幻影都市 ILLUSION CITY",
       "developer": "MicroCabin",
