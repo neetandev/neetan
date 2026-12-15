@@ -175,7 +175,6 @@ impl<T: TraceSink> X1Bus<T> {
         } = effect
         {
             self.column40 = column40;
-            self.schedule_next_scanline_after(self.current_cycle);
             if vram_mode_latch {
                 self.video.latch_vram_mode();
             }

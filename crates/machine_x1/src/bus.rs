@@ -2049,6 +2049,22 @@ mod tests {
     }
 
     #[test]
+    fn port_c_write_keeps_a_due_scanline_latch() {
+        let mut bus = make_bus(X1Model::X1);
+        program_standard_crtc(&mut bus);
+        let first_scanline = bus.horizontal_blank_start_cycles();
+
+        bus.set_current_cycle(first_scanline + 4);
+        bus.io_write(0x1A02, 0xDF);
+
+        let due = bus.scheduler.pop_due_events(bus.current_cycle);
+        assert!(
+            due.iter()
+                .any(|event| event.kind == EventX1::Scanline && event.fire_cycle == first_scanline)
+        );
+    }
+
+    #[test]
     fn vsync_pulse_has_a_start_and_a_width() {
         let mut bus = make_bus(X1Model::X1);
         program_standard_crtc(&mut bus);
