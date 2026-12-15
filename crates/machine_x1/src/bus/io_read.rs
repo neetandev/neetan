@@ -33,7 +33,7 @@ impl<T: TraceSink> X1Bus<T> {
             0x3000 => {
                 // On turbo the upper half of the text window is the kanji plane
                 // (kvram); on the base X1 it mirrors text VRAM.
-                if self.model.has_kanji() && (port & 0x0800) != 0 {
+                if self.model.has_kanji_vram() && (port & 0x0800) != 0 {
                     (self.video.read_kvram(port), true)
                 } else {
                     (self.video.read_text(port), true)
@@ -52,7 +52,7 @@ impl<T: TraceSink> X1Bus<T> {
         let value = match port {
             0x0700..=0x0707 if self.model.has_fm() => return self.fm_read(port),
             0x0B00 if self.model.is_turbo() => self.memory.ex_bank(),
-            0x0E80 | 0x0E81 if self.model.has_kanji() => self.kanji_data_read(port & 0x01),
+            0x0E80 | 0x0E81 if self.has_kanji_rom() => self.kanji_data_read(port & 0x01),
             0x0E03 => 0x00, // cartridge ROM read; no cartridge on the base machine
             0x0FF8..=0x0FFF => self.fdc_read(port),
             _ => return (OPEN_BUS, false),

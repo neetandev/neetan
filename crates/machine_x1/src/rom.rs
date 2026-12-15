@@ -6,7 +6,8 @@
 //! of how the files are named, and stray files are ignored.
 //!
 //! The 8x16 ANK font dump is byte-identical on both machines, so a single file
-//! can satisfy the matching slot for both models.
+//! can satisfy the matching slot for both models. The four kanji ROM dumps are
+//! required on the turbo. The base X1 fits the kanji ROM when all four are present.
 
 use std::path::Path;
 
@@ -78,9 +79,9 @@ pub struct LoadedRoms {
     pub cgrom_8x8: Vec<u8>,
     /// 8x16 ANK font ROM.
     pub ank: Vec<u8>,
-    /// De-interleaved 128 KiB kanji ROM (turbo only): a glyph occupies
-    /// `char_code * 0x20` bytes, sixteen rows per left/right half. `None` on the
-    /// base X1.
+    /// De-interleaved 128 KiB kanji ROM: a glyph occupies `char_code * 0x20`
+    /// bytes, sixteen rows per left/right half. `None` on a base X1 without the
+    /// kanji ROM dumps.
     pub kanji: Option<Vec<u8>>,
 }
 
@@ -90,8 +91,8 @@ const ROM_SIZES: &[usize] = &[ROM_SIZE_2K, ROM_SIZE_4K, ROM_SIZE_8K, ROM_SIZE_32
 ///
 /// Every file in `rom_dir` is hashed and matched against the accepted digests for
 /// each ROM slot, so the dump's file names do not matter. The base X1 needs only
-/// the IPL, 8x8 CG and ANK fonts; the turbo additionally requires the four kanji
-/// ROMs, concatenated into the linear 128 KiB kanji region.
+/// the IPL, 8x8 CG and ANK fonts and loads the four kanji ROMs when present. The
+/// turbo requires the four kanji ROMs.
 pub fn load_rom_set(model: X1Model, rom_dir: &Path) -> Result<LoadedRoms, RomError> {
     load_rom_set_from_index(model, &scan_rom_directory(rom_dir)?)
 }
@@ -118,18 +119,8 @@ pub fn load_rom_set_from_index(model: X1Model, index: &RomIndex) -> Result<Loade
     };
 
     let kanji = match model {
-        X1Model::X1 => None,
-        X1Model::X1Turbo => {
-            // The raw dumps are laid out in the order kanji4, kanji2, kanji3,
-            // kanji1 (the order the two 64 KiB halves are wired on the board);
-            // the de-interleave below relies on that arrangement.
-            let mut raw = Vec::with_capacity(4 * ROM_SIZE_32K);
-            raw.extend_from_slice(&take(&KANJI4_SLOT)?);
-            raw.extend_from_slice(&take(&KANJI2_SLOT)?);
-            raw.extend_from_slice(&take(&KANJI3_SLOT)?);
-            raw.extend_from_slice(&take(&KANJI1_SLOT)?);
-            Some(deinterleave_kanji(&raw))
-        }
+        X1Model::X1 => load_kanji(index).ok(),
+        X1Model::X1Turbo => Some(load_kanji(index)?),
     };
 
     Ok(LoadedRoms {
@@ -139,6 +130,19 @@ pub fn load_rom_set_from_index(model: X1Model, index: &RomIndex) -> Result<Loade
         ank: take(&ANK_SLOT)?,
         kanji,
     })
+}
+
+/// Loads the four kanji ROM dumps and concatenates them into the linear 128 KiB
+/// kanji region.
+fn load_kanji(index: &RomIndex) -> Result<Vec<u8>, RomError> {
+    // The raw dumps are laid out in the order kanji4, kanji2, kanji3, kanji1
+    // (the order the two 64 KiB halves are wired on the board). The
+    // de-interleave relies on that arrangement.
+    let mut raw = Vec::with_capacity(4 * ROM_SIZE_32K);
+    for slot in [&KANJI4_SLOT, &KANJI2_SLOT, &KANJI3_SLOT, &KANJI1_SLOT] {
+        raw.extend_from_slice(&index.take(slot)?);
+    }
+    Ok(deinterleave_kanji(&raw))
 }
 
 /// De-interleaves the raw 128 KiB kanji dump into the addressing the video and

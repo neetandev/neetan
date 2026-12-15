@@ -33,7 +33,7 @@ impl<T: TraceSink> X1Bus<T> {
                 true
             }
             0x3000 => {
-                if self.model.has_kanji() && (port & 0x0800) != 0 {
+                if self.model.has_kanji_vram() && (port & 0x0800) != 0 {
                     self.video.write_kvram(port, value);
                 } else {
                     self.video.write_text(port, value);
@@ -53,7 +53,7 @@ impl<T: TraceSink> X1Bus<T> {
         match port {
             0x0700..=0x0707 if self.model.has_fm() => return self.fm_write(port, value),
             0x0B00 if self.model.is_turbo() => self.memory.set_ex_bank(value),
-            0x0E80..=0x0E82 if self.model.has_kanji() => self.kanji_write(port & 0x03, value),
+            0x0E80..=0x0E82 if self.has_kanji_rom() => self.kanji_write(port & 0x03, value),
             0x0E00..=0x0E02 => {} // cartridge ROM address latch; no cartridge here
             0x0FF8..=0x0FFF => self.fdc_write(port, value),
             _ => return false,

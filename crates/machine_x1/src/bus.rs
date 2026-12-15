@@ -690,6 +690,11 @@ impl<T: TraceSink> X1Bus<T> {
         }
     }
 
+    /// Whether a kanji ROM is fitted. It serves the kanji ports `0x0E80`-`0x0E82`.
+    fn has_kanji_rom(&self) -> bool {
+        !self.kanji_rom.is_empty()
+    }
+
     /// Reads a kanji data port (`0x0E80` left half, `0x0E81` right half). With a
     /// glyph latched (address high byte nonzero) the ports return the current
     /// glyph row of their half; the row advances once both halves were read.

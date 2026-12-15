@@ -1,4 +1,4 @@
-//! Turbo kanji data-port tests (0x0E80-0x0E82).
+//! Kanji data-port tests (0x0E80-0x0E82).
 
 mod harness;
 
@@ -37,9 +37,25 @@ fn kanji_port_reads_the_mapped_rom_byte() {
 }
 
 #[test]
-fn base_x1_has_no_kanji_port() {
+fn base_x1_without_kanji_rom_has_no_kanji_port() {
     let mut machine = build_machine_with_synthetic_roms(X1Model::X1, |_| {});
     let bus = &mut machine.bus;
+    latch_address(bus, 0x0E00);
     assert_eq!(bus.io_read(KANJI_DATA_LOW).0, 0xFF);
     assert_eq!(bus.io_read(KANJI_DATA_HIGH).0, 0xFF);
+}
+
+#[test]
+fn base_x1_with_kanji_rom_reads_the_mapped_rom_byte() {
+    let mut machine = build_machine_with_synthetic_roms(X1Model::X1, |roms| {
+        let mut kanji = vec![0u8; 4 * 0x8000];
+        kanji[0x0E00] = 0xAB;
+        kanji[0x0E00 + 0x10] = 0xCD;
+        roms.kanji = Some(kanji);
+    });
+    let bus = &mut machine.bus;
+
+    latch_address(bus, 0x0E00);
+    assert_eq!(bus.io_read(KANJI_DATA_LOW).0, 0xAB);
+    assert_eq!(bus.io_read(KANJI_DATA_HIGH).0, 0xCD);
 }
