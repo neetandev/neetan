@@ -1,0 +1,124 @@
+{
+  "system": "towns",
+  "environments": [
+    "rom-bios",
+    "hle-bios"
+  ],
+  "games": [
+    {
+      "title": "After Burner",
+      "title-original": "アフターバーナー",
+      "genre": "Shooter",
+      "machine": "FMTowns",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    },
+    {
+      "title": "After Burner III",
+      "title-original": "アフターバーナーIII",
+      "genre": "Shooter",
+      "notes": {
+        "en": "Needs 386SX 16 MHz to run correctly",
+        "ja": "正常に動作させるには386SX 16 MHzが必要です"
+      },
+      "machine": "FMTowns",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    },
+    {
+      "title": "Genocide Square",
+      "title-original": "ジェノサイド スクウェア",
+      "developer": "Zoom",
+      "publisher": "Zoom",
+      "genre": "Action",
+      "machine": "FMTowns",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      },
+      "features": [
+        "sc55"
+      ]
+    },
+    {
+      "title": "Power Dolls",
+      "title-original": "パワードール",
+      "developer": "Kogado Studio",
+      "publisher": "Kogado Studio",
+      "genre": "Strategy",
+      "machine": "FMTowns",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    },
+    {
+      "title": "Power Dolls 2",
+      "title-original": "パワードール2",
+      "developer": "Kogado Studio",
+      "publisher": "Kogado Studio",
+      "genre": "Strategy",
+      "machine": "FMTowns",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    },
+    {
+      "title": "Princess Maker 2",
+      "title-original": "プリンセスメーカー2",
+      "developer": "Gainax",
+      "publisher": "Gainax",
+      "genre": "Simulation",
+      "machine": "FMTowns",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    },
+    {
+      "title": "Psychic Detective Series Vol. 4: Orgel",
+      "title-original": "サイキック・ディテクティブ・シリーズ Vol.4 オルゴール",
+      "developer": "Data West",
+      "publisher": "Data West",
+      "genre": "Adventure",
+      "machine": "FMTowns",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    },
+    {
+      "title": "Super D.P.S.",
+      "title-original": "スーパーD.P.S.",
+      "developer": "AliceSoft",
+      "publisher": "AliceSoft",
+      "genre": "Adventure",
+      "machine": "FMTowns",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    }
+  ]
+}

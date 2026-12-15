@@ -24,6 +24,9 @@ files are needed. Pass `--bios` with `--at-roms` to boot a real ROM set instead
 floppy images (IBM PC DOS J5.0x/V through PC DOS 7.0/V, and MS-DOS 5.0/V and
 6.2/V).
 
+Some western DOS programs need the US mode of DOS/V. The command `CHEV US /F`
+switches to the US mode with the normal DOS text mode.
+
 ## Installed hardware
 
 | Card / device           | Notes                                                    |

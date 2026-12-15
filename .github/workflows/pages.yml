@@ -1,0 +1,73 @@
+name: Pages
+
+on:
+  push:
+    branches: [ master ]
+    paths:
+      - "compatibility/**"
+      - "site/**"
+      - "artwork/**"
+      - "assets/**"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    branches: [ master ]
+    paths:
+      - "compatibility/**"
+      - "site/**"
+      - "artwork/**"
+      - "assets/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs on master share one group. A running master run always finishes. The group keeps one pending run, and a
+# newer master run cancels an older pending one. Runs of other refs get a group of their own and replace their
+# older runs.
+concurrency:
+  group: ${{ github.ref == 'refs/heads/master' && 'pages' || format('pages-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.9
+
+      - name: Format
+        run: deno fmt --check compatibility/ site/
+
+      - name: Lint
+        run: deno lint site/
+
+      - name: Type check
+        run: deno check site/build.ts
+
+      # The build script validates the compatibility data and fails on an invalid entry.
+      - name: Build site
+        run: deno run --allow-read --allow-write site/build.ts _site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy
+    needs: build
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

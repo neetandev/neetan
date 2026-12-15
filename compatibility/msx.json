@@ -1,0 +1,345 @@
+{
+  "system": "msx",
+  "games": [
+    {
+      "title": "1942",
+      "title-original": "1942",
+      "publisher": "ASCII",
+      "year": 1986,
+      "genre": "Shooter",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "3-D Golf Simulation",
+      "title-original": "３Ｄゴルフシミュレーション",
+      "developer": "T&E Soft",
+      "publisher": "T&E Soft",
+      "year": 1984,
+      "genre": "Sports",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "A Ressha de Ikou MSX",
+      "title-original": "A列車で行こうMSX",
+      "developer": "Artdink",
+      "genre": "Simulation",
+      "machine": "MSX2",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "A.E.",
+      "title-original": "A.E.",
+      "developer": "Programmers-3",
+      "publisher": "Toshiba EMI",
+      "genre": "Shooter",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Aliens: Alien 2",
+      "title-original": "エイリアン2",
+      "developer": "Square",
+      "publisher": "Square",
+      "year": 1987,
+      "genre": "Action",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Boulder Dash",
+      "title-original": "チャンピオンバルダーダッシュ",
+      "genre": "Puzzle",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Confused?",
+      "title-original": "Confused?",
+      "genre": "Puzzle",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Cross Blaim",
+      "title-original": "クロスブレイム",
+      "developer": "dB-Soft",
+      "publisher": "dB-Soft",
+      "year": 1986,
+      "genre": "Action",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Deep Dungeon",
+      "title-original": "ディープダンジョン魔洞戦記",
+      "genre": "RPG",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Dragon City X-Shitei",
+      "title-original": "ドラゴンシティ X指定",
+      "developer": "Fairytale",
+      "publisher": "Fairytale",
+      "year": 1991,
+      "genre": "Adventure",
+      "notes": {
+        "en": "Hold Left Ctrl during start or during a reset with Right Ctrl + R",
+        "ja": "起動時、または右Ctrl + Rでのリセット時に左Ctrlを押し続けてください"
+      },
+      "machine": "MSX2",
+      "status": "working",
+      "version": "2026.12.4"
+    },
+    {
+      "title": "Dragon Slayer II: Xanadu",
+      "title-original": "ドラゴンスレイヤーII ザナドゥ",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1987,
+      "genre": "Action RPG",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Flappy",
+      "title-original": "フラッピー",
+      "developer": "dB-Soft",
+      "publisher": "dB-Soft",
+      "year": 1984,
+      "genre": "Puzzle",
+      "notes": {
+        "en": "Boot into Basic. \"CLOAD\" then \"RUN\"",
+        "ja": "BASICを起動し、\"CLOAD\"の後に\"RUN\"を実行してください"
+      },
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Game Master 2",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Genghis Khan",
+      "title-original": "蒼き狼と白き牝鹿・ジンギスカン",
+      "developer": "Koei",
+      "publisher": "Koei",
+      "genre": "Strategy",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Gladius",
+      "title-original": "Gladius",
+      "publisher": "MSX Magazine",
+      "year": 1992,
+      "machine": "MSX2PLUS",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Hai no Majutsushi",
+      "title-original": "牌の魔術師",
+      "genre": "Mahjong",
+      "machine": "MSX2",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Harry Fox MSX Special",
+      "title-original": "は～りぃふぉっくす雪の魔王編",
+      "developer": "MicroCabin",
+      "publisher": "MicroCabin",
+      "genre": "Adventure",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Harry Fox: The Demon King of Snow",
+      "title-original": "ハリー・フォックス ～雪の魔王～",
+      "developer": "MicroCabin",
+      "publisher": "MicroCabin",
+      "genre": "Adventure",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Megadoom",
+      "title-original": "Megadoom",
+      "developer": "First Class Software",
+      "publisher": "First Class Software",
+      "year": 1992,
+      "machine": "MSX2PLUS",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Metal Gear",
+      "title-original": "メタルギア",
+      "developer": "Konami",
+      "publisher": "Konami",
+      "year": 1987,
+      "genre": "Action",
+      "machine": "MSX2",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Metal Gear 2: Solid Snake",
+      "title-original": "メタルギア2 ソリッドスネーク",
+      "developer": "Konami",
+      "publisher": "Konami",
+      "year": 1990,
+      "genre": "Action",
+      "machine": "MSX2",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Moero!! Nettou Yakyuu '88",
+      "title-original": "燃えろ！！熱闘野球’88",
+      "developer": "Jaleco",
+      "publisher": "Jaleco",
+      "year": 1988,
+      "genre": "Sports",
+      "machine": "MSX2",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Nemesis 3: The Eve of Destruction",
+      "title-original": "ゴーファーの野望EPISODEII",
+      "developer": "Konami",
+      "publisher": "Konami",
+      "year": 1988,
+      "genre": "Shooter",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Penguin Adventure",
+      "title-original": "夢大陸アドベンチャー",
+      "developer": "Konami",
+      "publisher": "Konami",
+      "year": 1986,
+      "genre": "Action",
+      "machine": "MSX2",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Play Ball",
+      "title-original": "プレイボール",
+      "genre": "Sports",
+      "notes": {
+        "en": "Small graphic glitches",
+        "ja": "軽微な表示の乱れがあります"
+      },
+      "machine": "MSX",
+      "status": "issues",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "R-Type",
+      "title-original": "R-TYPE",
+      "developer": "Irem",
+      "publisher": "Irem",
+      "year": 1988,
+      "genre": "Shooter",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Salamander",
+      "title-original": "沙羅曼蛇",
+      "developer": "Konami",
+      "publisher": "Konami",
+      "year": 1987,
+      "genre": "Shooter",
+      "machine": "MSX",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "SD Snatcher",
+      "title-original": "SDスナッチャー",
+      "developer": "Konami",
+      "publisher": "Konami",
+      "year": 1990,
+      "genre": "RPG",
+      "machine": "MSX2PLUS",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Snatcher",
+      "title-original": "スナッチャー",
+      "developer": "Konami",
+      "publisher": "Konami",
+      "year": 1988,
+      "genre": "Adventure",
+      "machine": "MSX2PLUS",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Super Lode Runner",
+      "title-original": "スーパーロードランナー",
+      "developer": "Irem",
+      "publisher": "Irem",
+      "genre": "Puzzle",
+      "machine": "MSX2",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Vampire Killer",
+      "title-original": "悪魔城ドラキュラ",
+      "developer": "Konami",
+      "publisher": "Konami",
+      "year": 1986,
+      "genre": "Action",
+      "machine": "MSX2",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Wizardry",
+      "title-original": "ウィザードリィ",
+      "publisher": "ASCII",
+      "genre": "RPG",
+      "machine": "MSX2PLUS",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Wonder Boy",
+      "title-original": "ワンダーボーイ",
+      "publisher": "Sega",
+      "genre": "Action",
+      "machine": "MSX2",
+      "status": "working",
+      "version": "2026.12.3"
+    }
+  ]
+}

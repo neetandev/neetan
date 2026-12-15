@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en" class="language-pending">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#ffffff"
+      media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#161616"
+      media="(prefers-color-scheme: dark)">
+    <title
+      data-text="compatibility.title">Game compatibility - Neetan</title>
+    <meta name="description" data-text-content="compatibility.description"
+      content="Searchable list of the games tested in Neetan, an emulator of Japanese personal computers, with their compatibility status for each system.">
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="Neetan game compatibility">
+    <meta property="og:description"
+      content="Searchable list of the games tested in Neetan with their compatibility status.">
+    <meta property="og:image"
+      content="https://neetandev.github.io/neetan/assets/logo.png">
+    <link rel="icon" type="image/png" sizes="64x64"
+      href="../assets/icon_transparent.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans+JP:wght@300;400;600&family=IBM+Plex+Sans:ital,wght@0,300;0,400;0,600;1,400&display=swap">
+    <link rel="stylesheet" href="../assets/carbon.css">
+    <link rel="stylesheet" href="../assets/site.css">
+    <noscript><style>.language-pending body { visibility: visible; animation: none; }</style></noscript>
+    <link rel="modulepreload" href="../assets/i18n.js">
+    <script type="module" src="../assets/compatibility.js"
+      blocking="render"></script>
+  </head>
+  <body>
+    <a class="cds--skip-to-content" href="#main-content"
+      data-text="header.skip">Skip to main content</a>
+
+    <header class="cds--header">
+      <a class="cds--header__name" href="../">
+        <img class="cds--header__logo" src="../assets/icon_transparent.png"
+          alt="" width="32" height="32">
+        <span>Neetan</span>
+      </a>
+      <nav class="cds--header__nav" aria-label="Main"
+        data-text-aria-label="header.navigation">
+        <ul class="cds--header__menu-bar" role="list">
+          <li><a class="cds--header__menu-item" href="./" aria-current="page" data-text="header.compatibility">Compatibility</a></li>
+          <li><a class="cds--header__menu-item" href="https://github.com/neetandev/neetan#documentation" data-text="header.documentation">Documentation</a></li>
+          <li><a class="cds--header__menu-item" href="https://github.com/neetandev/neetan">GitHub</a></li>
+        </ul>
+      </nav>
+      <div class="cds--header__global" role="group" aria-label="Language"
+        data-text-aria-label="header.language">
+        <button class="cds--header__action" type="button" data-language="ja"
+          aria-pressed="false" aria-label="日本語" title="日本語" lang="ja">
+          <svg class="flag" viewBox="0 0 30 20" aria-hidden="true"
+            focusable="false">
+            <rect width="30" height="20" fill="#fff" />
+            <circle cx="15" cy="10" r="6" fill="#bc002d" />
+          </svg>
+        </button>
+        <button class="cds--header__action" type="button" data-language="en"
+          aria-pressed="true" aria-label="English" title="English" lang="en">
+          <svg class="flag" viewBox="0 0 60 40" aria-hidden="true"
+            focusable="false">
+            <clipPath id="flag-uk-counterchange">
+              <path d="M30 20h30v20zv20H0zH0V0zV0h30z" />
+            </clipPath>
+            <rect width="60" height="40" fill="#012169" />
+            <path d="M0 0l60 40m0-40L0 40" stroke="#fff" stroke-width="6" />
+            <path d="M0 0l60 40m0-40L0 40" stroke="#c8102e" stroke-width="4"
+              clip-path="url(#flag-uk-counterchange)" />
+            <path d="M30 0v40M0 20h60" stroke="#fff" stroke-width="10" />
+            <path d="M30 0v40M0 20h60" stroke="#c8102e" stroke-width="6" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="main-content" tabindex="-1">
+      <section class="page-header" aria-labelledby="page-title">
+        <div class="cds--grid">
+          <div
+            class="cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-10">
+            <h1 id="page-title" class="page-header__title"
+              data-text="compatibility.heading">Game compatibility</h1>
+            <p class="page-header__lead" data-html="compatibility.lead">
+              The list holds the compatibility status for games that were tested in Neetan. A game missing from the list still has a good chance to run. Compatibility reports are welcome, see
+              <a class="cds--link cds--link--inline" href="https://github.com/neetandev/neetan/blob/master/CONTRIBUTING.md">CONTRIBUTING.md</a>.
+            </p>
+            <p class="page-header__meta" data-generated hidden>
+              Last updated on <time data-generated-time></time>.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <div class="cds--grid compatibility" data-filters-open="false">
+        <div class="compatibility__toolbar">
+          <div class="cds--search cds--search--lg" role="search">
+            <label class="cds--visually-hidden" for="search"
+              data-text="compatibility.search.label">Search the games</label>
+            <svg class="cds--search-magnifier" viewBox="0 0 32 32"
+              aria-hidden="true" focusable="false">
+              <path
+                d="M29 27.586l-7.552-7.552a11.018 11.018 0 10-1.414 1.414L27.586 29zM4 13a9 9 0 119 9 9.01 9.01 0 01-9-9z" />
+            </svg>
+            <input id="search" class="cds--search-input" type="search"
+              autocomplete="off" spellcheck="false" disabled
+              data-text-placeholder="compatibility.search.placeholder"
+              placeholder="Search titles, developers, publishers, genres and notes">
+            <button class="cds--search-close" type="button"
+              data-search-clear aria-label="Clear the search"
+              data-text-aria-label="compatibility.search.clear">
+              <svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+                <path
+                  d="M17.414 16L24 9.414 22.586 8 16 14.586 9.414 8 8 9.414 14.586 16 8 22.586 9.414 24 16 17.414 22.586 24 24 22.586 17.414 16z" />
+              </svg>
+            </button>
+          </div>
+          <div class="compatibility__summary">
+            <p class="compatibility__count"
+              data-result-count>Loading the games</p>
+            <button
+              class="cds--btn cds--btn--tertiary cds--btn--md compatibility__toggle"
+              type="button" aria-expanded="false" aria-controls="filters"
+              aria-haspopup="dialog" data-filters-toggle>
+              <span class="cds--btn__label"
+                data-filters-toggle-label
+                data-text="compatibility.filters.toggle">Filters</span>
+              <svg class="cds--btn__icon" viewBox="0 0 32 32"
+                aria-hidden="true" focusable="false">
+                <path
+                  d="M18 28h-4a2 2 0 01-2-2v-7.59L4.59 11A2 2 0 014 9.59V6a2 2 0 012-2h20a2 2 0 012 2v3.59a2 2 0 01-.59 1.41L20 18.41V26a2 2 0 01-2 2zM6 6v3.59l8 8V26h4v-8.41l8-8V6z" />
+              </svg>
+            </button>
+          </div>
+          <p class="cds--visually-hidden" role="status" aria-live="polite"
+            data-result-announcement></p>
+        </div>
+
+        <div class="compatibility__scrim" data-filters-scrim></div>
+
+        <aside id="filters" class="compatibility__filters"
+          aria-labelledby="filters-title">
+          <form class="filters" data-filters inert>
+            <div class="filters__header">
+              <h2 id="filters-title" class="filters__title"
+                data-text="compatibility.filters.title">Filters</h2>
+              <button class="cds--btn cds--btn--ghost cds--btn--sm"
+                type="button" data-filters-clear disabled
+                data-text="compatibility.filters.clear">Clear filters</button>
+              <button
+                class="cds--btn cds--btn--ghost cds--btn--icon-only cds--btn--md filters__close"
+                type="button" aria-label="Close the filters" data-filters-close
+                data-text-aria-label="compatibility.filters.close">
+                <svg class="cds--btn__icon" viewBox="0 0 32 32"
+                  aria-hidden="true" focusable="false">
+                  <path
+                    d="M17.414 16L24 9.414 22.586 8 16 14.586 9.414 8 8 9.414 14.586 16 8 22.586 9.414 24 16 17.414 22.586 24 24 22.586 17.414 16z" />
+                </svg>
+              </button>
+            </div>
+            <div class="filters__body">
+              <div class="filters__groups"
+                data-filter-groups="before-year"></div>
+              <fieldset class="filters__group">
+                <legend class="cds--label"
+                  data-text="compatibility.year">Year</legend>
+                <div class="filters__range">
+                  <div class="cds--number cds--number--nosteppers">
+                    <label class="cds--label" for="filter-year-from"
+                      data-text="compatibility.year.from">From</label>
+                    <div class="cds--number__input-wrapper">
+                      <input id="filter-year-from" type="number"
+                        inputmode="numeric"
+                        min="1970" max="2100" step="1" data-year="from">
+                    </div>
+                  </div>
+                  <div class="cds--number cds--number--nosteppers">
+                    <label class="cds--label" for="filter-year-to"
+                      data-text="compatibility.year.to">To</label>
+                    <div class="cds--number__input-wrapper">
+                      <input id="filter-year-to" type="number"
+                        inputmode="numeric"
+                        min="1970" max="2100" step="1" data-year="to">
+                    </div>
+                  </div>
+                </div>
+              </fieldset>
+              <div class="filters__groups"
+                data-filter-groups="after-year"></div>
+            </div>
+            <div class="filters__footer">
+              <button class="cds--btn cds--btn--primary filters__show"
+                type="button" data-filters-show
+                data-text="compatibility.showAll">Show the games</button>
+            </div>
+          </form>
+        </aside>
+
+        <div class="compatibility__results">
+          <div
+            class="cds--inline-notification cds--inline-notification--error compatibility__error"
+            role="alert" data-error hidden>
+            <svg class="cds--inline-notification__icon" viewBox="0 0 20 20"
+              aria-hidden="true" focusable="false">
+              <path class="cds--icon-outer"
+                d="M10 1c-5 0-9 4-9 9s4 9 9 9 9-4 9-9-4-9-9-9z" />
+              <path class="cds--icon-inner" d="M13.5 14.5l-8-8 1-1 8 8z" />
+            </svg>
+            <div class="cds--inline-notification__text-wrapper">
+              <p class="cds--inline-notification__title"
+                data-text="compatibility.error.title">The compatibility data could not be loaded.</p>
+              <p class="cds--inline-notification__subtitle"
+                data-error-message></p>
+            </div>
+          </div>
+
+          <table
+            class="cds--data-table cds--data-table--sticky-header compatibility-table"
+            aria-busy="true" data-table>
+            <caption class="cds--visually-hidden"
+              data-text="compatibility.caption">Games and their compatibility</caption>
+            <thead>
+              <tr data-table-head></tr>
+            </thead>
+            <tbody data-table-body></tbody>
+          </table>
+
+          <section class="legend" aria-labelledby="legend-title">
+            <h2 id="legend-title" class="legend__title"
+              data-text="compatibility.legend.title">Status legend</h2>
+            <dl class="legend__list">
+              <div class="legend__item">
+                <dt><span class="cds--tag cds--tag--green"
+                    data-text="compatibility.status.working">Working</span></dt>
+                <dd
+                  data-text="compatibility.legend.working">The game runs and plays without known problems.</dd>
+              </div>
+              <div class="legend__item">
+                <dt><span class="cds--tag cds--tag--yellow"
+                    data-text="compatibility.status.issues">Issues</span></dt>
+                <dd
+                  data-text="compatibility.legend.issues">The game runs with known problems, for example wrong graphics or sound.</dd>
+              </div>
+              <div class="legend__item">
+                <dt><span class="cds--tag cds--tag--red"
+                    data-text="compatibility.status.broken">Broken</span></dt>
+                <dd
+                  data-text="compatibility.legend.broken">The game fails to start or cannot be played.</dd>
+              </div>
+              <div class="legend__item">
+                <dt><span class="cds--tag cds--tag--gray"
+                    data-text="compatibility.status.untested">Untested</span></dt>
+                <dd
+                  data-text="compatibility.legend.untested">Nobody has rated the game in Neetan yet.</dd>
+              </div>
+              <div class="legend__item">
+                <dt><span class="cds--tag cds--tag--outline"
+                    data-text="compatibility.status.na">n/a</span></dt>
+                <dd
+                  data-text="compatibility.legend.na">The environment does not apply to the game.</dd>
+              </div>
+            </dl>
+            <p class="legend__report" data-html="compatibility.legend.report">
+              Tell us how a game runs in Neetan. Post a report in the
+              <a class="cds--link cds--link--inline" href="https://github.com/neetandev/neetan/discussions/categories/game-compatibility">Game compatibility</a>
+              category of the GitHub Discussions.
+            </p>
+          </section>
+        </div>
+      </div>
+
+      <template id="expand-icon">
+        <svg class="cds--table-expand__svg" viewBox="0 0 16 16"
+          aria-hidden="true" focusable="false">
+          <path d="M11 8l-5 5-.7-.7L9.6 8 5.3 3.7 6 3z" />
+        </svg>
+      </template>
+
+      <template id="sort-icons">
+        <svg class="cds--table-sort__icon" viewBox="0 0 32 32"
+          aria-hidden="true" focusable="false">
+          <path
+            d="M16 4L6 14l1.41 1.41L15 7.83V28h2V7.83l7.59 7.58L26 14 16 4z" />
+        </svg>
+        <svg class="cds--table-sort__icon-unsorted" viewBox="0 0 32 32"
+          aria-hidden="true" focusable="false">
+          <path
+            d="M27.6 20.6L24 24.2V4h-2v20.2l-3.6-3.6L17 22l6 6 6-6-1.4-1.4zM9 4l-6 6 1.4 1.4L8 7.8V28h2V7.8l3.6 3.6L15 10 9 4z" />
+        </svg>
+      </template>
+    </main>
+
+    <footer class="footer">
+      <div class="cds--grid">
+        <div class="cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-10">
+          <h2 class="footer__title" data-text="footer.license">License</h2>
+          <p data-html="footer.licenseText">
+            The source code of Neetan is licensed under the
+            <a class="cds--link cds--link--inline" href="https://opensource.org/license/bsd-3-clause">3-clause BSD</a>
+            license. The release binaries contain the SC-55 and MT-32 emulations and are licensed under the
+            <a class="cds--link cds--link--inline" href="https://www.gnu.org/licenses/old-licenses/gpl-2.0.html">GPL 2.0 or later</a>.
+            The <a class="cds--link cds--link--inline" href="https://github.com/neetandev/neetan#license">README</a>
+            describes the license of each component.
+          </p>
+          <p data-html="footer.logo">
+            The logo and the icon were created by
+            <a class="cds--link cds--link--inline" href="https://88wawa88wawa.github.io/88wawa88wawa/">Wawa (<span lang="ja">わわ</span>)</a>
+            and are licensed under the
+            <a class="cds--link cds--link--inline" href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>
+            license.
+          </p>
+        </div>
+        <div class="cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-6">
+          <h2 class="footer__title"
+            data-text="footer.contributing">Contributing</h2>
+          <p data-html="footer.contributingText">
+            Compatibility reports, bug reports and pull requests are welcome. Issues and pull requests can be written in English or Japanese. See
+            <a class="cds--link cds--link--inline" href="https://github.com/neetandev/neetan/blob/master/CONTRIBUTING.md">CONTRIBUTING.md</a>.
+          </p>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

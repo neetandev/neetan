@@ -1,0 +1,20 @@
+{
+  "system": "x1",
+  "games": [
+    {
+      "title": "Templo del Sol: Asteka II",
+      "title-original": "太陽の神殿 アステカII",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1986,
+      "genre": "Adventure",
+      "notes": {
+        "en": "Needs the kanji ROMs in the X1 ROM folder",
+        "ja": "X1のROMフォルダーに漢字ROMが必要です"
+      },
+      "machine": "X1",
+      "status": "working",
+      "version": "2026.12.4"
+    }
+  ]
+}

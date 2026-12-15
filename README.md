@@ -7,6 +7,7 @@ written in Rust. We strive to provide an easy-to-use emulator with a good out
 of the box experience. Our prime emulator for the PC-98 does not need any
 BIOS or OS files to run the vast majority of the games for that system.
 
+[Website](https://neetandev.github.io/neetan/) |
 [Download](https://github.com/neetandev/neetan/releases) |
 [Documentation](#documentation) |
 [Building](#building) |
@@ -14,18 +15,18 @@ BIOS or OS files to run the vast majority of the games for that system.
 
 ## Supported systems
 
-| Family                                         | Compatibility              |
-| ---------------------------------------------- | -------------------------- |
-| [NEC PC-9801 / PC-9821](doc/machine-pc98.md)   | [List](doc/games-pc98.md)  |
-| [NEC PC-88VA2](doc/machine-pc88va.md)          | [List](doc/games-88va.md)  |
-| [NEC PC-8001 / PC-8801](doc/machine-pc88.md)   | -                          |
-| [NEC PC-6001 / PC-6601](doc/machine-pc6000.md) | -                          |
-| [MSX / MSX2 / MSX2+](doc/machine-msx.md)       | [List](doc/games-msx.md)   |
-| [Fujitsu FM Towns](doc/machine-towns.md)       | [List](doc/games-towns.md) |
-| [Fujitsu FM-7 / FM-77AV](doc/machine-fm7.md)   | [List](doc/games-fm7.md)   |
-| [Sharp X68000](doc/machine-x68k.md)            | [List](doc/games-x68k.md)  |
-| [Sharp X1](doc/machine-x1.md)                  | -                          |
-| [IBM PC/AT (DOS/V)](doc/machine-at.md)         | [List](doc/games-at.md)    |
+| Family                                         | Compatibility                                                           |
+| ---------------------------------------------- | ----------------------------------------------------------------------- |
+| [NEC PC-9801 / PC-9821](doc/machine-pc98.md)   | [List](https://neetandev.github.io/neetan/compatibility/?system=pc98)   |
+| [NEC PC-88VA2](doc/machine-pc88va.md)          | [List](https://neetandev.github.io/neetan/compatibility/?system=pc88va) |
+| [NEC PC-8001 / PC-8801](doc/machine-pc88.md)   | [List](https://neetandev.github.io/neetan/compatibility/?system=pc88)   |
+| [NEC PC-6001 / PC-6601](doc/machine-pc6000.md) | [List](https://neetandev.github.io/neetan/compatibility/?system=pc6000) |
+| [MSX / MSX2 / MSX2+](doc/machine-msx.md)       | [List](https://neetandev.github.io/neetan/compatibility/?system=msx)    |
+| [Fujitsu FM Towns](doc/machine-towns.md)       | [List](https://neetandev.github.io/neetan/compatibility/?system=towns)  |
+| [Fujitsu FM-7 / FM-77AV](doc/machine-fm7.md)   | [List](https://neetandev.github.io/neetan/compatibility/?system=fm7)    |
+| [Sharp X68000](doc/machine-x68k.md)            | [List](https://neetandev.github.io/neetan/compatibility/?system=x68k)   |
+| [Sharp X1](doc/machine-x1.md)                  | [List](https://neetandev.github.io/neetan/compatibility/?system=x1)     |
+| [IBM PC/AT (DOS/V)](doc/machine-at.md)         | [List](https://neetandev.github.io/neetan/compatibility/?system=at)     |
 
 Neetan contains no ROM files. The PC-98, FM Towns and the PC/AT run without ROM
 files on a built-in HLE BIOS. All other families need a ROM set dumped from the
