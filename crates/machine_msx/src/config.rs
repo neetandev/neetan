@@ -438,10 +438,9 @@ pub struct FirmwarePlacement {
     pub slot: MsxSlot,
     /// First CPU address where the region is mapped.
     pub address: u16,
-    /// Size of the visible CPU window.
+    /// Size of the CPU window the slot decodes. Addresses past the end of
+    /// the firmware read open bus.
     pub mapped_size: u32,
-    /// Whether source bytes repeat through the visible window.
-    pub mirrored: bool,
 }
 
 const fn device(slot: MsxSlot, address: u16, size: u32, kind: MsxSlotDeviceKind) -> MsxSlotDevice {
@@ -458,14 +457,12 @@ const fn firmware(
     slot: MsxSlot,
     address: u16,
     mapped_size: u32,
-    mirrored: bool,
 ) -> FirmwarePlacement {
     FirmwarePlacement {
         region,
         slot,
         address,
         mapped_size,
-        mirrored,
     }
 }
 
@@ -519,19 +516,12 @@ const FULL_SLOT: u32 = 0x1_0000;
 
 /// HB-201 firmware placement.
 const HB201_FIRMWARE: &[FirmwarePlacement] = &[
-    firmware(
-        FirmwareRegion::Bios,
-        MsxSlot::primary(0),
-        0x0000,
-        0x8000,
-        false,
-    ),
+    firmware(FirmwareRegion::Bios, MsxSlot::primary(0), 0x0000, 0x8000),
     firmware(
         FirmwareRegion::PersonalDataBank,
         MsxSlot::primary(0),
         0x8000,
         0x4000,
-        false,
     ),
 ];
 /// HB-201 slot devices.
@@ -572,26 +562,18 @@ const HB201_LAYOUT: MsxSlotLayout = MsxSlotLayout::new(0, HB201_DEVICES);
 
 /// HB-F1XD firmware placement.
 const HBF1XD_FIRMWARE: &[FirmwarePlacement] = &[
-    firmware(
-        FirmwareRegion::Bios,
-        MsxSlot::primary(0),
-        0x0000,
-        0x8000,
-        false,
-    ),
+    firmware(FirmwareRegion::Bios, MsxSlot::primary(0), 0x0000, 0x8000),
     firmware(
         FirmwareRegion::SubRom,
         MsxSlot::secondary(3, 0),
         0x0000,
         0x4000,
-        false,
     ),
     firmware(
         FirmwareRegion::DiskRom,
         MsxSlot::secondary(3, 0),
         0x4000,
         0x8000,
-        true,
     ),
 ];
 /// HB-F1XD slot devices with the target's 512 KiB mapper upgrade.
@@ -643,42 +625,36 @@ const HBF1XDJ_FIRMWARE: &[FirmwarePlacement] = &[
         MsxSlot::secondary(0, 0),
         0x0000,
         0x8000,
-        false,
     ),
     firmware(
         FirmwareRegion::FirmwareMapper,
         MsxSlot::secondary(0, 3),
         0x0000,
         FULL_SLOT,
-        false,
     ),
     firmware(
         FirmwareRegion::SubRom,
         MsxSlot::secondary(3, 1),
         0x0000,
         0x4000,
-        false,
     ),
     firmware(
         FirmwareRegion::KanjiDriver,
         MsxSlot::secondary(3, 1),
         0x4000,
         0x8000,
-        false,
     ),
     firmware(
         FirmwareRegion::DiskRom,
         MsxSlot::secondary(3, 2),
         0x4000,
         0x4000,
-        false,
     ),
     firmware(
         FirmwareRegion::MsxMusic,
         MsxSlot::secondary(3, 3),
         0x4000,
         0x4000,
-        false,
     ),
 ];
 /// HB-F1XDJ slot devices.
@@ -903,7 +879,6 @@ mod tests {
             .unwrap();
         assert_eq!(msx2.address, 0x4000);
         assert_eq!(msx2.mapped_size, 0x8000);
-        assert!(msx2.mirrored);
 
         let msx2_plus = MsxModel::Msx2Plus
             .firmware_layout()
@@ -912,7 +887,6 @@ mod tests {
             .unwrap();
         assert_eq!(msx2_plus.address, 0x4000);
         assert_eq!(msx2_plus.mapped_size, 0x4000);
-        assert!(!msx2_plus.mirrored);
     }
 
     #[test]
