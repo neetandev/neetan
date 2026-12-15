@@ -109,7 +109,12 @@ pub(super) fn literal(f: &Form) -> Result<crate::CoreExpr, Error> {
         FormKind::Symbol(s) => Ok(call(
             "string->symbol",
             vec![literal(&Form {
-                kind: FormKind::String(s.strip_prefix("#literal#").unwrap_or(s).to_owned()),
+                kind: FormKind::String(
+                    s.strip_prefix("#literal#")
+                        .or_else(|| s.strip_prefix("#syntax#"))
+                        .unwrap_or(s)
+                        .to_owned(),
+                ),
                 span: f.span,
             })?],
         )),
