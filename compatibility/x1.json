@@ -15,6 +15,21 @@
       "machine": "X1",
       "status": "working",
       "version": "2026.12.4"
+    },
+    {
+      "title": "Thexder",
+      "title-original": "テグザー",
+      "developer": "Game Arts",
+      "publisher": "Square",
+      "year": 1985,
+      "genre": "Action",
+      "notes": {
+        "en": "On the X1 turbo, set the monitor to 15k",
+        "ja": "X1 turboではモニターを15kに設定してください"
+      },
+      "machine": "X1",
+      "status": "working",
+      "version": "2026.12.4"
     }
   ]
 }
