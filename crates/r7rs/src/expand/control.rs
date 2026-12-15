@@ -273,39 +273,58 @@ impl Expander<'_> {
         }
         match &form.kind {
             FormKind::List(items, tail) => {
-                let mut result = match tail {
-                    Some(tail) => self.quasiquote(tail, env, depth)?,
-                    None => crate::CoreExpr::Literal(Value::nil()),
-                };
-                for item in items.iter().rev() {
-                    if depth == 1
-                        && let Some(splice) = item.proper_list()
-                        && splice.first().and_then(Form::symbol) == Some("unquote-splicing")
-                    {
-                        if splice.len() != 2 {
-                            return Err(
-                                self.error(item.span, "unquote-splicing requires one expression")
-                            );
-                        }
-                        result = call("append", vec![self.expr(&splice[1], env)?, result]);
-                    } else {
-                        result = call("cons", vec![self.quasiquote(item, env, depth)?, result]);
-                    }
+                if tail.is_none()
+                    && items.len() > 2
+                    && matches!(
+                        items[items.len() - 2].symbol(),
+                        Some("unquote" | "unquote-splicing" | "quasiquote")
+                    )
+                {
+                    let split = items.len() - 2;
+                    let tail = Form {
+                        kind: FormKind::List(items[split..].to_vec(), None),
+                        span: items[split].span,
+                    };
+                    return self.quasiquote_elements(&items[..split], Some(&tail), env, depth);
                 }
-                Ok(result)
+                self.quasiquote_elements(items, tail.as_deref(), env, depth)
             }
-            FormKind::Vector(items) => {
-                let list = Form {
-                    kind: FormKind::List(items.clone(), None),
-                    span: form.span,
-                };
-                Ok(call(
-                    "list->vector",
-                    vec![self.quasiquote(&list, env, depth)?],
-                ))
-            }
+            FormKind::Vector(items) => Ok(call(
+                "list->vector",
+                vec![self.quasiquote_elements(items, None, env, depth)?],
+            )),
             _ => self.quote(form),
         }
+    }
+
+    /// Expands the elements of a list or vector template in front of an
+    /// optional tail template. A tail of the form `(unquote x)` is the cdr of
+    /// a dotted template such as `(a . ,x)`.
+    fn quasiquote_elements(
+        &mut self,
+        items: &[Form],
+        tail: Option<&Form>,
+        env: &mut Env,
+        depth: usize,
+    ) -> Result<crate::CoreExpr, Error> {
+        let mut result = match tail {
+            Some(tail) => self.quasiquote(tail, env, depth)?,
+            None => crate::CoreExpr::Literal(Value::nil()),
+        };
+        for item in items.iter().rev() {
+            if depth == 1
+                && let Some(splice) = item.proper_list()
+                && splice.first().and_then(Form::symbol) == Some("unquote-splicing")
+            {
+                if splice.len() != 2 {
+                    return Err(self.error(item.span, "unquote-splicing requires one expression"));
+                }
+                result = call("append", vec![self.expr(&splice[1], env)?, result]);
+            } else {
+                result = call("cons", vec![self.quasiquote(item, env, depth)?, result]);
+            }
+        }
+        Ok(result)
     }
 
     pub(super) fn quasiquote_tagged(
