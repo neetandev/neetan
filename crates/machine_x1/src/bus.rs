@@ -742,7 +742,7 @@ impl<T: TraceSink> X1Bus<T> {
                     (u16::from(value) << 8) | (self.kanji_address_latch & 0x00FF);
             }
             2 => {
-                self.kanji_glyph_base = jis_convert(self.kanji_address_latch & 0xFFF0);
+                self.kanji_glyph_base = kanji_port_glyph_offset(self.kanji_address_latch);
             }
             _ => {}
         }
@@ -1498,22 +1498,40 @@ fn sub_poll_period(main_clock_hz: u32) -> u64 {
 }
 
 /// Maps a kanji data-port address to an offset into the de-interleaved kanji ROM.
-/// The mapping groups the JIS code ranges the BIOS uses for the kanji data ports;
-/// unmapped codes read back as glyph zero.
-fn jis_convert(kanji_address: u16) -> usize {
-    let address = kanji_address as usize;
-    let convert = |base: usize, low: usize, span: usize| -> usize {
-        (base + (((address - low) & span) >> 3)) << 4
+/// The port address holds the 0x60 glyphs of a JIS row 0x10 apart. Rows 0x21 and
+/// up start at `0x0100`, rows 0x30 and up start at `0x4000`. An address outside
+/// the glyph rows of the kanji ROM reads back as glyph zero.
+fn kanji_port_glyph_offset(kanji_address: u16) -> usize {
+    let address = usize::from(kanji_address & 0xFFF0);
+    let (first_row, row_base) = if address >= 0x4000 {
+        (0x30, 0x4000)
+    } else {
+        (0x21, 0x0100)
     };
-    match address {
-        0x0E00..=0x0E9F => convert(0x0E0, 0x0E00, 0x0FF),
-        0x0F00..=0x109F => convert(0x4C0, 0x0F00, 0x1FF),
-        0x1100..=0x129F => convert(0x2C0, 0x1100, 0x1FF),
-        0x0100..=0x01FF => convert(0x040, 0x0100, 0x0FF),
-        0x0500..=0x06FF => convert(0x240, 0x0500, 0x1FF),
-        0x0300..=0x04FF => convert(0x440, 0x0300, 0x1FF),
-        _ => 0,
-    }
+    let Some(offset) = address.checked_sub(row_base) else {
+        return 0;
+    };
+    let row = first_row + offset / 0x600;
+    let column = 0x20 + (offset % 0x600) / 0x10;
+    kanji_glyph_code(row, column).map_or(0, |code| code * 0x20)
+}
+
+/// The kanji ROM glyph code of the JIS code `row`/`column`. Bits 0-4 hold the
+/// column bits 0-4 and bits 5-7 the row bits 0-2. The bits from 8 up select the
+/// column group of 0x20 codes and the group of eight rows. The non-kanji rows
+/// 0x21-0x27 take the codes below `0x0300`. The level-1 kanji rows 0x30-0x4F
+/// take the codes from `0x0400` to `0x0FFF`.
+fn kanji_glyph_code(row: usize, column: usize) -> Option<usize> {
+    let low = ((row & 0x07) << 5) | (column & 0x1F);
+    let column_group = column >> 5;
+    let high = match (row, column_group) {
+        (0x21..=0x27, 1) => 0,
+        (0x21..=0x27, 3) => 1,
+        (0x21..=0x27, 2) => 2,
+        (0x30..=0x4F, 1..=3) => ((3 * (row >> 4) + column_group - 8) << 1) | ((row >> 3) & 1),
+        _ => return None,
+    };
+    Some((high << 8) | low)
 }
 
 /// The kanji-port address of the first glyph of a JIS row. Returned (high byte)
@@ -1926,6 +1944,60 @@ mod tests {
         }
         // After sixteen rows the counter wraps to the first row.
         assert_eq!(bus.io_read(0x0E80).0, 0x10);
+    }
+
+    /// The JIS code of a kanji ROM glyph code, or `None` for a code without a
+    /// glyph. Follows the glyph code layout of the turbo kanji text VRAM.
+    fn glyph_code_to_jis(code: usize) -> Option<(usize, usize)> {
+        let high = code >> 8;
+        let low = code & 0xFF;
+        let row_low = low >> 5;
+        let column_low = low & 0x1F;
+        if high < 4 {
+            let column_base = match high {
+                0 => 0x20,
+                1 => 0x60,
+                2 => 0x40,
+                _ => return None,
+            };
+            Some((0x20 | row_low, column_low | column_base))
+        } else {
+            let row = ((((high >> 1) + 7) / 3) << 4) | ((high & 1) << 3) | row_low;
+            let column = column_low | ((((high >> 1) + 1) % 3 + 1) << 5);
+            Some((row, column))
+        }
+    }
+
+    #[test]
+    fn kanji_port_address_selects_every_glyph_of_the_kanji_rom() {
+        for code in 0..0x1000 {
+            let Some((row, column)) = glyph_code_to_jis(code) else {
+                continue;
+            };
+            if row == 0x20 {
+                continue;
+            }
+            let address = jis_row_address(row as u8) + (column as u16 - 0x20) * 0x10;
+            assert_eq!(
+                kanji_port_glyph_offset(address),
+                code * 0x20,
+                "glyph code {code:#05X}, JIS {row:02X}{column:02X}"
+            );
+        }
+    }
+
+    #[test]
+    fn kanji_port_address_maps_jis_codes() {
+        // JIS 0x2330, the full-width digit zero.
+        assert_eq!(kanji_port_glyph_offset(0x0E00), 0x0E00);
+        // JIS 0x2341, the full-width letter A.
+        assert_eq!(kanji_port_glyph_offset(0x0F10), 0x4C20);
+        // JIS 0x3021, the first level-1 kanji.
+        assert_eq!(kanji_port_glyph_offset(0x4010), 0x8020);
+        // The row index in the low nibble does not select another glyph.
+        assert_eq!(kanji_port_glyph_offset(0x401F), 0x8020);
+        // Below the first glyph row.
+        assert_eq!(kanji_port_glyph_offset(0x00F0), 0);
     }
 
     #[test]
