@@ -89,7 +89,7 @@ fn sony_disk_rom_window_runs_the_wd2793_through_the_scheduler() {
 }
 
 #[test]
-/// The mirrored disk ROM exposes the same registers in page two.
+/// The disk slot exposes the FDC registers in page two.
 fn sony_disk_registers_are_mirrored_in_page_two() {
     let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
     io_write(&mut bus, PPI_CONTROL, PPI_OUTPUT_MODE);

@@ -843,14 +843,7 @@ impl MsxMemory {
             return OPEN_BUS;
         };
         let offset = usize::from(address.wrapping_sub(placement.address));
-        let bytes = loaded.bytes();
-        if let Some(value) = bytes.get(offset) {
-            *value
-        } else if placement.mirrored && !bytes.is_empty() {
-            bytes[offset % bytes.len()]
-        } else {
-            OPEN_BUS
-        }
+        loaded.bytes().get(offset).copied().unwrap_or(OPEN_BUS)
     }
 
     /// Reads the banked Sony firmware mapper.
@@ -1056,7 +1049,7 @@ mod tests {
         memory.secondary_slot_registers[3] = 0;
         assert_eq!(memory.read(0).value, 0x20);
         assert_eq!(memory.read(0x4000).value, 0x30);
-        assert_eq!(memory.read(0x8000).value, 0x30);
+        assert_eq!(memory.read(0x8000).value, OPEN_BUS);
 
         memory.reset_mapping();
         assert_eq!(memory.read(0).value, 0x10);
