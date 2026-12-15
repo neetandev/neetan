@@ -10,8 +10,11 @@ single-Z80 machines running at a fixed 4 MHz (`--cpu-mode` is ignored):
 
 The base X1 (CZ-800C) offers 640x200 and 320x200 graphics with a digital 8-color
 palette, a programmable character generator (PCG), text attributes, and the
-AY-3-8910 PSG. The keyboard, cassette transport, and real-time clock are handled by
-the machine's sub-CPU, which the emulator provides as a high-level emulation.
+AY-3-8910 PSG. Several base models and an expansion board add a kanji ROM, read
+through the kanji ports `0x0E80`-`0x0E82`. The base X1 fits it when the ROM set
+holds the four kanji ROMs. The keyboard, cassette transport, and real-time clock
+are handled by the machine's sub-CPU, which the emulator provides as a high-level
+emulation.
 
 The X1 turbo (CZ-850C) is a strict hardware superset of the base X1 and still runs
 all base-X1 software. It keeps 64 KiB of main RAM while adding expanded graphics
@@ -54,8 +57,9 @@ Floppy images are supplied with the shared `--fdd1` / `--fdd2` options.
 The Sharp X1 targets need a real ROM set, pointed to by `--x1-roms`. ROMs are
 identified by their BLAKE3 content hash rather than by file name, so any dump layout
 works. Each model requires its IPL boot ROM, its 8x8 character generator, and the
-8x16 ANK font; the turbo additionally requires the four kanji ROMs. Both MAME sets
-(`x1`, `x1turbo`) can share the directory.
+8x16 ANK font. The turbo additionally requires the four kanji ROMs of the `x1turbo`
+set. The base X1 uses them when present. Both MAME sets (`x1`, `x1turbo`) can share
+the directory.
 
 See the [Sharp X1 ROMs](roms.md#sharp-x1) section for the exact ROM slots,
 per-model requirements, and hashes.

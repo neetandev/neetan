@@ -88,7 +88,7 @@ for that machine.
 | MSX                   | `hb201` + `msx1_cart:fsca1`               | Sony HB-201 firmware. FS-CA1 MSX-AUDIO from a software list, see the MSX section    |
 | MSX2                  | `hbf1xd` + `msx1_cart:fsca1`              | Sony HB-F1XD firmware. FS-CA1 MSX-AUDIO from a software list, see the MSX section   |
 | MSX2+                 | `hbf1xdj` + `ym2413` + `msx1_cart:fsca1`  | Sony HB-F1XDJ firmware, YM2413 instruments. FS-CA1 MSX-AUDIO, see the MSX section   |
-| Sharp X1              | `x1`                                      | Both X1 sets share the `--x1-roms` directory                                        |
+| Sharp X1              | `x1`                                      | Both X1 sets share `--x1-roms`. The X1 uses the `x1turbo` kanji ROMs                |
 | Sharp X1 turbo        | `x1turbo`                                 | The ANK font is byte-identical with the `x1` set                                    |
 | Fujitsu FM-7          | `fm7`                                     | Both FM-7 sets share the `--fm7-roms` directory. Kanji ROM optional                 |
 | Fujitsu FM-77AV       | `fm77av`                                  | The sub monitor C and kanji ROMs are byte-identical with the `fm7` set              |
@@ -140,7 +140,7 @@ roms/
 |-- x1/            --x1-roms                       x1 + x1turbo sets
 |   |-- ipl.x1, ipl.x1t                            (IPL ROMs: X1, X1turbo)
 |   |-- fnt0808.x1, fnt0808_turbo.x1, ank.fnt      (8x8 CG fonts + shared 8x16 ANK font)
-|   `-- kanji1.rom ... kanji4.rom                  (turbo kanji ROMs)
+|   `-- kanji1.rom ... kanji4.rom                  (kanji ROMs: X1turbo, optional on X1)
 |-- fm7/           --fm7-roms                      fm7 + fm77av sets
 |   |-- fbasic300.rom, boot_bas.rom, boot_dos_a.rom (FM-7 F-BASIC + boot ROMs)
 |   |-- initiate.rom, fbasic30.rom                 (FM-77AV initiator + F-BASIC)
@@ -624,21 +624,21 @@ are identified by their BLAKE3 content hash rather than by file name, so any dum
 layout works.
 
 Each model requires its IPL boot ROM, its 8x8 character generator, and the 8x16 ANK
-font. The turbo additionally requires the four kanji ROMs. The ANK font is
-byte-identical across both sets, so a single file can satisfy the matching slot for
-both models.
+font. The turbo additionally requires the four kanji ROMs of the `x1turbo` set. The
+base X1 uses them when present. The ANK font is byte-identical across both sets, so a
+single file can satisfy the matching slot for both models.
 
-| Slot            | Size   | Contents                  | Required for | BLAKE3                                                             |
-| --------------- | ------ | ------------------------- | ------------ | ------------------------------------------------------------------ |
-| `ipl` (X1)      | 4 KiB  | IPL boot ROM              | `X1`         | `194f351bc1024188162856e2374d92bc608d9c742ca007d8c19a4b4eed44abbc` |
-| `ipl` (X1turbo) | 32 KiB | IPL boot ROM              | `X1TURBO`    | `871c77226a6e65bf1820c0a3e6f63a330cb1d2eb6c135fc9e4da9741ce38106c` |
-| `cgrom` (X1)    | 2 KiB  | 8x8 character generator   | `X1`         | `61440d736fdec066b825428f4d26fbdb04b3a4fcc7f05bbdd4b5bbe9e55318c3` |
-| `cgrom` (turbo) | 2 KiB  | 8x8 character generator   | `X1TURBO`    | `f26c67af04f3b4819e0bd474ded7b083e3d370a62ea0672f09787b8ca4ebc4a6` |
-| `ank`           | 8 KiB  | 8x16 ANK font             | both models  | `a8695470e98492a2d969ba3fdeee76ee9b3573f525eee20f98627fb5e98279a0` |
-| `kanji1`        | 32 KiB | Kanji ROM, first quarter  | `X1TURBO`    | `212d081a600377a1068d56f4049d03916ea705465eb2feca950b6df186a12ba4` |
-| `kanji2`        | 32 KiB | Kanji ROM, second quarter | `X1TURBO`    | `0bd59d087b3197c8136e5664e311234930ec566b61d184204144f04a84ba769b` |
-| `kanji3`        | 32 KiB | Kanji ROM, third quarter  | `X1TURBO`    | `f2495255441c15bfce5c7441f6d94809d4f0e0dba1c7f43f9153991e326b881a` |
-| `kanji4`        | 32 KiB | Kanji ROM, fourth quarter | `X1TURBO`    | `84e0afa27e1f4ef01b6e5dac452835f487c98968e14fceaac3c93331524b51d7` |
+| Slot            | Size   | Contents                  | Required for                 | BLAKE3                                                             |
+| --------------- | ------ | ------------------------- | ---------------------------- | ------------------------------------------------------------------ |
+| `ipl` (X1)      | 4 KiB  | IPL boot ROM              | `X1`                         | `194f351bc1024188162856e2374d92bc608d9c742ca007d8c19a4b4eed44abbc` |
+| `ipl` (X1turbo) | 32 KiB | IPL boot ROM              | `X1TURBO`                    | `871c77226a6e65bf1820c0a3e6f63a330cb1d2eb6c135fc9e4da9741ce38106c` |
+| `cgrom` (X1)    | 2 KiB  | 8x8 character generator   | `X1`                         | `61440d736fdec066b825428f4d26fbdb04b3a4fcc7f05bbdd4b5bbe9e55318c3` |
+| `cgrom` (turbo) | 2 KiB  | 8x8 character generator   | `X1TURBO`                    | `f26c67af04f3b4819e0bd474ded7b083e3d370a62ea0672f09787b8ca4ebc4a6` |
+| `ank`           | 8 KiB  | 8x16 ANK font             | both models                  | `a8695470e98492a2d969ba3fdeee76ee9b3573f525eee20f98627fb5e98279a0` |
+| `kanji1`        | 32 KiB | Kanji ROM, first quarter  | `X1TURBO` (optional on `X1`) | `212d081a600377a1068d56f4049d03916ea705465eb2feca950b6df186a12ba4` |
+| `kanji2`        | 32 KiB | Kanji ROM, second quarter | `X1TURBO` (optional on `X1`) | `0bd59d087b3197c8136e5664e311234930ec566b61d184204144f04a84ba769b` |
+| `kanji3`        | 32 KiB | Kanji ROM, third quarter  | `X1TURBO` (optional on `X1`) | `f2495255441c15bfce5c7441f6d94809d4f0e0dba1c7f43f9153991e326b881a` |
+| `kanji4`        | 32 KiB | Kanji ROM, fourth quarter | `X1TURBO` (optional on `X1`) | `84e0afa27e1f4ef01b6e5dac452835f487c98968e14fceaac3c93331524b51d7` |
 
 ## Fujitsu FM-7 / FM-77AV
 

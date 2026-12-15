@@ -67,8 +67,8 @@ impl X1Model {
         }
     }
 
-    /// Whether the kanji ROM and kanji text VRAM plane are present.
-    pub const fn has_kanji(self) -> bool {
+    /// Whether the kanji text VRAM plane is present.
+    pub const fn has_kanji_vram(self) -> bool {
         match self {
             X1Model::X1 => false,
             X1Model::X1Turbo => true,
