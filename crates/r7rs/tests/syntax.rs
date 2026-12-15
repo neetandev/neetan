@@ -28,6 +28,44 @@ fn source_forms_compile_and_execute() {
 }
 
 #[test]
+fn quasiquote_unquotes_a_dotted_tail() {
+    let cases = [
+        ("`(frames . ,x)", "'(frames . 5)"),
+        ("`((frames . ,x))", "'((frames . 5))"),
+        ("`(1 . ,y)", "'(1 2 3)"),
+        ("`(1 unquote x)", "'(1 . 5)"),
+        ("`(,@y . ,x)", "'(2 3 . 5)"),
+        ("`(1 . `(2 . ,,x))", "'(1 quasiquote (2 unquote 5))"),
+        (
+            "`(1 `(2 . ,(3 . ,x)))",
+            "'(1 (quasiquote (2 unquote (3 . 5))))",
+        ),
+        ("`(1 . `,x)", "'(1 quasiquote (unquote x))"),
+        ("`(1 unquote x . 7)", "'(1 unquote x . 7)"),
+        ("`#(1 unquote x)", "'#(1 unquote x)"),
+        ("`#(unquote x)", "'#(unquote x)"),
+    ];
+    for (template, expected) in cases {
+        assert_eq!(
+            run(&format!(
+                "(let ((x 5) (y '(2 3))) (equal? {template} {expected}))"
+            )),
+            Value::boolean(true),
+            "{template}"
+        );
+    }
+}
+
+#[test]
+fn quasiquote_rejects_a_spliced_dotted_tail() {
+    let mut engine = Engine::new(EngineConfig::default()).unwrap();
+    let error = engine
+        .compile("splice-tail.scm", "(let ((y '(2))) `(1 . ,@y))")
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ExpandError);
+}
+
+#[test]
 fn nested_quasiquote_decrements_unquote_splicing_depth() {
     assert_eq!(
         run(r#"
