@@ -159,20 +159,21 @@ impl Session {
     }
 
     /// Handles a key release: stops fast forward and releases the key on the
-    /// machine keyboard and the keyboard joystick.
+    /// machine keyboard and the keyboard joystick. The keyboard forwarding
+    /// state sees every release, also while an overlay is open.
     fn handle_key_up(&mut self, scancode: Option<Scancode>, repeat: bool, host: &mut Host) {
         let fast_forward_released =
             scancode == Some(Hotkey::FastForward.scancode()) || scancode == Some(Scancode::RCtrl);
         if self.fast_forward && fast_forward_released {
             self.set_fast_forward(false, host);
         }
-        if self.overlay.is_some() {
-            return;
-        }
         self.keyboard_forwarding_state
             .handle_key_up(scancode, repeat);
         self.keyboard_forwarding_state
             .apply_pending_actions(self.machine.as_mut());
+        if self.overlay.is_some() {
+            return;
+        }
         if let Some(key) = JoystickKey::from_scancode(scancode) {
             key.apply(&mut self.keyboard_joystick, false);
             self.update_joystick(host);

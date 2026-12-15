@@ -23,6 +23,12 @@ Left Ctrl.
 | Right Ctrl + 5     | Quick save                                             |
 | Right Ctrl + 9     | Quick load                                             |
 
+## Hard reset
+
+`Right Ctrl + R` restarts the machine. Keys held during the reset stay held on the
+restarted machine. Some games ask for a key held at boot, for example Ctrl on the
+MSX. Hold Left Ctrl, press `Right Ctrl + R` and release Left Ctrl after the boot.
+
 ## Mouse
 
 Games with mouse support need a captured mouse pointer. `Right Ctrl + M` captures

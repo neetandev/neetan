@@ -8,7 +8,6 @@ use common::{info, warn};
 use super::{Session, SessionExit};
 use crate::{
     host::Host,
-    input::KeyboardForwardingState,
     machines::{initialize_machine, sdl_host_date_time_source},
 };
 
@@ -33,7 +32,9 @@ impl Session {
     }
 
     /// Flushes the media of the machine, creates the machine again and
-    /// inserts the first image of every drive. A failed flush is logged.
+    /// inserts the first image of every drive. The keys, mouse buttons and
+    /// joystick controls the host holds stay held on the new machine. A failed
+    /// flush is logged.
     pub(super) fn hard_reset(&mut self, host: &mut Host) {
         let result = super::flush_machine_media(self.machine.as_mut());
         self.keep_flush_result(result);
@@ -91,7 +92,11 @@ impl Session {
         self.cdrom_index = cdrom_index;
         self.cpu_hz = self.machine.cpu_clock_hz();
         self.cycle_overshoot = 0;
-        self.keyboard_forwarding_state = KeyboardForwardingState::new();
+        self.keyboard_forwarding_state
+            .press_held_keys(self.machine.as_mut());
+        self.machine
+            .set_mouse_buttons(self.mouse_left, self.mouse_right, self.mouse_middle);
+        self.update_joystick(host);
         host.audio_engine.reset_buffer();
         info!("Hard reset complete");
     }

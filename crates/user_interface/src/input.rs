@@ -254,6 +254,9 @@ fn dispatch_held_key(machine: &mut dyn Machine, held: HeldKey, pressed: bool) {
 pub(crate) struct KeyboardForwardingState {
     shortcut_modifier_active: bool,
     held_keys: [Option<HeldKey>; Scancode::COUNT],
+    /// The keys the host still holds after the shortcut modifier released
+    /// them on the machine.
+    suspended_keys: [Option<HeldKey>; Scancode::COUNT],
     pending_press: Option<HeldKey>,
     pending_releases: Vec<HeldKey>,
 }
@@ -263,6 +266,7 @@ impl KeyboardForwardingState {
         Self {
             shortcut_modifier_active: false,
             held_keys: [None; Scancode::COUNT],
+            suspended_keys: [None; Scancode::COUNT],
             pending_press: None,
             pending_releases: Vec::with_capacity(Scancode::COUNT),
         }
@@ -323,15 +327,33 @@ impl KeyboardForwardingState {
             return;
         };
         let scancode_index = scancode.index();
+        self.suspended_keys[scancode_index] = None;
         if let Some(held) = self.held_keys[scancode_index].take() {
             self.pending_releases.push(held);
         }
     }
 
     fn release_all_guest_keys(&mut self) {
-        for held_key in &mut self.held_keys {
+        for (held_key, suspended_key) in self.held_keys.iter_mut().zip(&mut self.suspended_keys) {
             if let Some(held) = held_key.take() {
                 self.pending_releases.push(held);
+                *suspended_key = Some(held);
+            }
+        }
+    }
+
+    /// Presses every key the host holds on `machine`, a machine created while
+    /// the keys are down. This includes the keys the shortcut modifier
+    /// released on the previous machine.
+    pub(crate) fn press_held_keys(&mut self, machine: &mut dyn Machine) {
+        self.clear_pending_actions();
+        self.shortcut_modifier_active = false;
+        for (held_key, suspended_key) in self.held_keys.iter_mut().zip(&mut self.suspended_keys) {
+            if let Some(suspended) = suspended_key.take() {
+                *held_key = Some(suspended);
+            }
+            if let Some(held) = *held_key {
+                dispatch_held_key(machine, held, true);
             }
         }
     }
@@ -351,5 +373,178 @@ impl KeyboardForwardingState {
     fn clear_pending_actions(&mut self) {
         self.pending_press = None;
         self.pending_releases.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common::{FlushError, KeyModifiers, Machine, MediaBacking, MediaImage};
+    use sdl3::keyboard::Scancode;
+
+    use super::KeyboardForwardingState;
+
+    /// Native key code of the left Ctrl key in the tests.
+    const CTRL_CODE: u8 = 0x10;
+
+    /// Native key code of the R key in the tests.
+    const R_CODE: u8 = 0x20;
+
+    /// Release flag of a native key code.
+    const RELEASE_FLAG: u8 = 0x80;
+
+    /// A machine that records the native key codes it receives.
+    #[derive(Default)]
+    struct RecordingMachine {
+        /// The received native key codes.
+        codes: Vec<u8>,
+    }
+
+    impl Machine for RecordingMachine {
+        fn cpu_clock_hz(&self) -> f64 {
+            8_000_000.0
+        }
+
+        fn run_for(&mut self, budget: u64) -> u64 {
+            budget
+        }
+
+        fn shutdown_requested(&self) -> bool {
+            false
+        }
+
+        fn display_framebuffer(&self) -> &[u8] {
+            &[]
+        }
+
+        fn display_dimensions(&self) -> (u32, u32) {
+            (0, 0)
+        }
+
+        fn push_keyboard_scancode(&mut self, code: u8) {
+            self.codes.push(code);
+        }
+
+        fn generate_audio_samples(&mut self, _volume: f32, _output: &mut [f32]) -> usize {
+            0
+        }
+
+        fn insert_floppy(
+            &mut self,
+            _drive: usize,
+            _image: MediaImage<'_>,
+            _backing: MediaBacking,
+        ) -> Result<String, String> {
+            Err("no floppy drive".to_owned())
+        }
+
+        fn eject_floppy(&mut self, _drive: usize) {}
+
+        fn flush_floppies(&mut self) -> Result<(), FlushError> {
+            Ok(())
+        }
+    }
+
+    /// Presses `scancode` with the native code `native` and applies the
+    /// result to `machine`. `shortcut` is the state of the shortcut modifier.
+    fn press(
+        state: &mut KeyboardForwardingState,
+        machine: &mut RecordingMachine,
+        scancode: Scancode,
+        native: Option<u8>,
+        shortcut: bool,
+    ) {
+        state.handle_key_down(
+            Some(scancode),
+            shortcut,
+            None,
+            KeyModifiers::default(),
+            native,
+            false,
+        );
+        state.apply_pending_actions(machine);
+    }
+
+    /// Releases `scancode` and applies the result to `machine`.
+    fn release(
+        state: &mut KeyboardForwardingState,
+        machine: &mut RecordingMachine,
+        scancode: Scancode,
+    ) {
+        state.handle_key_up(Some(scancode), false);
+        state.apply_pending_actions(machine);
+    }
+
+    #[test]
+    fn a_key_held_through_the_reset_hotkey_is_pressed_on_the_new_machine() {
+        let mut state = KeyboardForwardingState::new();
+        let mut old_machine = RecordingMachine::default();
+        press(
+            &mut state,
+            &mut old_machine,
+            Scancode::LCtrl,
+            Some(CTRL_CODE),
+            false,
+        );
+        press(&mut state, &mut old_machine, Scancode::RCtrl, None, true);
+        press(
+            &mut state,
+            &mut old_machine,
+            Scancode::R,
+            Some(R_CODE),
+            true,
+        );
+        assert_eq!(old_machine.codes, [CTRL_CODE, CTRL_CODE | RELEASE_FLAG]);
+
+        let mut new_machine = RecordingMachine::default();
+        state.press_held_keys(&mut new_machine);
+        assert_eq!(new_machine.codes, [CTRL_CODE]);
+
+        release(&mut state, &mut new_machine, Scancode::LCtrl);
+        assert_eq!(new_machine.codes, [CTRL_CODE, CTRL_CODE | RELEASE_FLAG]);
+    }
+
+    #[test]
+    fn a_key_released_before_the_reset_is_not_pressed_on_the_new_machine() {
+        let mut state = KeyboardForwardingState::new();
+        let mut old_machine = RecordingMachine::default();
+        press(
+            &mut state,
+            &mut old_machine,
+            Scancode::LCtrl,
+            Some(CTRL_CODE),
+            false,
+        );
+        press(&mut state, &mut old_machine, Scancode::RCtrl, None, true);
+        release(&mut state, &mut old_machine, Scancode::LCtrl);
+        assert_eq!(old_machine.codes, [CTRL_CODE, CTRL_CODE | RELEASE_FLAG]);
+
+        let mut new_machine = RecordingMachine::default();
+        state.press_held_keys(&mut new_machine);
+        assert!(new_machine.codes.is_empty());
+    }
+
+    #[test]
+    fn a_shortcut_after_the_reset_releases_the_held_keys_again() {
+        let mut state = KeyboardForwardingState::new();
+        let mut old_machine = RecordingMachine::default();
+        press(
+            &mut state,
+            &mut old_machine,
+            Scancode::LCtrl,
+            Some(CTRL_CODE),
+            false,
+        );
+        press(&mut state, &mut old_machine, Scancode::RCtrl, None, true);
+
+        let mut new_machine = RecordingMachine::default();
+        state.press_held_keys(&mut new_machine);
+        press(
+            &mut state,
+            &mut new_machine,
+            Scancode::R,
+            Some(R_CODE),
+            true,
+        );
+        assert_eq!(new_machine.codes, [CTRL_CODE, CTRL_CODE | RELEASE_FLAG]);
     }
 }
