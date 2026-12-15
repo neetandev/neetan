@@ -1,6 +1,6 @@
-//! Reset and restore: a hard reset advances the automation epoch and rewinds the
-//! epoch-relative counters, and `restore-startup!` reconstructs from the startup
-//! specification.
+//! Reset and restore: a hard reset advances the automation epoch, rewinds the
+//! epoch-relative counters and keeps held keys held, and `restore-startup!`
+//! reconstructs from the startup specification.
 
 #[path = "common/harness.rs"]
 mod harness;

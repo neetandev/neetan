@@ -217,6 +217,8 @@ impl AutomationSession {
     /// A hard reset retains the current mounted media and its written contents:
     /// the written image bytes are captured from the outgoing machine and
     /// re-injected into the reconstructed one. A soft reset leaves media alone.
+    /// Held keys, joystick controls and mouse buttons stay held across both
+    /// resets. A hard reset presses them on the reconstructed machine.
     pub fn reset(&mut self, hard: bool) -> Result<(), OpError> {
         if !self.has_machine() {
             return Err(OpError::NoMachine);
@@ -238,7 +240,7 @@ impl AutomationSession {
                 .expect("machine present")
                 .mounts
                 .clear();
-            self.release_all_controls();
+            self.press_tracked_controls();
             for request in &requests {
                 let bytes = captured
                     .get(&(request.kind, request.slot))
@@ -247,7 +249,6 @@ impl AutomationSession {
             }
             Ok(())
         } else {
-            self.release_all_controls();
             let performed = self
                 .active
                 .as_mut()

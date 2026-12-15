@@ -222,6 +222,24 @@ impl AutomationSession {
         Ok(())
     }
 
+    /// Presses every tracked key, joystick control, and mouse button on the
+    /// active machine. A machine reconstructed while controls are held sees
+    /// them held from its first tick.
+    pub(super) fn press_tracked_controls(&mut self) {
+        if let Some(active) = self.active.as_mut() {
+            for key in &active.tracked.keys_down {
+                active
+                    .machine
+                    .push_host_key(*key, true, KeyModifiers::default());
+            }
+            for (index, state) in &active.tracked.joysticks {
+                active.machine.set_joystick(*index, *state);
+            }
+            let (left, right, middle) = active.tracked.mouse_buttons;
+            active.machine.set_mouse_buttons(left, right, middle);
+        }
+    }
+
     /// Releases every tracked key, joystick, and mouse button.
     pub fn release_all_controls(&mut self) {
         if let Some(active) = self.active.as_mut() {
