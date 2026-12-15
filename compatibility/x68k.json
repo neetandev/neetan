@@ -1,0 +1,105 @@
+{
+  "system": "x68k",
+  "games": [
+    {
+      "title": "A Ressha de Ikou III",
+      "title-original": "A列車で行こうIII",
+      "developer": "Artdink",
+      "year": 1991,
+      "genre": "Simulation",
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.4"
+    },
+    {
+      "title": "Akumajou Dracula",
+      "title-original": "悪魔城ドラキュラ",
+      "developer": "Konami",
+      "publisher": "Konami",
+      "year": 1993,
+      "genre": "Action",
+      "notes": {
+        "en": "Long loading with a black screen is normal",
+        "ja": "黒い画面のまま読み込みが長く続きますが、正常な動作です"
+      },
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Daimakaimura",
+      "title-original": "大魔界村",
+      "developer": "Capcom",
+      "publisher": "Capcom",
+      "genre": "Action",
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Genocide",
+      "title-original": "ジェノサイド",
+      "developer": "Zoom",
+      "publisher": "Zoom",
+      "genre": "Action",
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Genocide 2",
+      "title-original": "ジェノサイド2",
+      "developer": "Zoom",
+      "publisher": "Zoom",
+      "genre": "Action",
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.3",
+      "features": [
+        "sc55"
+      ]
+    },
+    {
+      "title": "Geograph Seal",
+      "title-original": "ジオグラフシール",
+      "developer": "Exact",
+      "publisher": "Exact",
+      "year": 1994,
+      "genre": "Shooter",
+      "machine": "X68000XVI",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Magical Block Carat",
+      "title-original": "マジカルブロックカラット",
+      "developer": "Zoom",
+      "publisher": "Zoom",
+      "genre": "Puzzle",
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.3",
+      "features": [
+        "sc55"
+      ]
+    },
+    {
+      "title": "Space Harrier",
+      "title-original": "スペースハリアー",
+      "publisher": "Dempa",
+      "genre": "Shooter",
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Ys",
+      "title-original": "イース",
+      "developer": "Nihon Falcom",
+      "genre": "Action RPG",
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.3"
+    }
+  ]
+}

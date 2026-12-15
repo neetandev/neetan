@@ -1,0 +1,61 @@
+{
+  "system": "fm7",
+  "games": [
+    {
+      "title": "Backgammon",
+      "title-original": "バック・ギャモン",
+      "genre": "Board game",
+      "notes": {
+        "en": "BASIC program",
+        "ja": "BASICプログラムです"
+      },
+      "machine": "FM7",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Metal-X-",
+      "title-original": "METAL-X-",
+      "notes": {
+        "en": "RUN \"METAL-X-\"",
+        "ja": "RUN \"METAL-X-\"を実行してください"
+      },
+      "machine": "FM77AV",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Mugen Senshi Valis",
+      "title-original": "夢幻戦士ヴァリス",
+      "developer": "Telenet Japan",
+      "publisher": "Telenet Japan",
+      "year": 1986,
+      "genre": "Action",
+      "machine": "FM77AV",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Psy-O-Blade",
+      "title-original": "サイオブレード",
+      "developer": "T&E Soft",
+      "publisher": "T&E Soft",
+      "year": 1988,
+      "genre": "Adventure",
+      "machine": "FM77AV",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Ys",
+      "title-original": "イース",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1987,
+      "genre": "Action RPG",
+      "machine": "FM77AV",
+      "status": "working",
+      "version": "2026.12.3"
+    }
+  ]
+}

@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="en" class="language-pending">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#ffffff"
+      media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#161616"
+      media="(prefers-color-scheme: dark)">
+    <title
+      data-text="landing.title">Neetan: an emulator of Japanese personal computers</title>
+    <meta name="description" data-text-content="landing.description"
+      content="Neetan is an emulator of Japanese personal computers of the 1980s and 1990s: PC-98, PC-88VA, PC-88, PC-6000, MSX, FM Towns, FM-7, X68000, X1 and PC/AT.">
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="Neetan">
+    <meta property="og:description"
+      content="An emulator of Japanese personal computers of the 1980s and 1990s.">
+    <meta property="og:image"
+      content="https://neetandev.github.io/neetan/assets/logo.png">
+    <link rel="icon" type="image/png" sizes="64x64"
+      href="assets/icon_transparent.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans+JP:wght@300;400;600&family=IBM+Plex+Sans:ital,wght@0,300;0,400;0,600;1,400&display=swap">
+    <link rel="stylesheet" href="assets/carbon.css">
+    <link rel="stylesheet" href="assets/site.css">
+    <noscript><style>.language-pending body { visibility: visible; animation: none; }</style></noscript>
+    <link rel="modulepreload" href="assets/i18n.js">
+    <script type="module" src="assets/landing.js" blocking="render"></script>
+  </head>
+  <body>
+    <a class="cds--skip-to-content" href="#main-content"
+      data-text="header.skip">Skip to main content</a>
+
+    <header class="cds--header">
+      <a class="cds--header__name" href="./">
+        <img class="cds--header__logo" src="assets/icon_transparent.png" alt=""
+          width="32" height="32">
+        <span>Neetan</span>
+      </a>
+      <nav class="cds--header__nav" aria-label="Main"
+        data-text-aria-label="header.navigation">
+        <ul class="cds--header__menu-bar" role="list">
+          <li><a class="cds--header__menu-item" href="compatibility/" data-text="header.compatibility">Compatibility</a></li>
+          <li><a class="cds--header__menu-item" href="https://github.com/neetandev/neetan#documentation" data-text="header.documentation">Documentation</a></li>
+          <li><a class="cds--header__menu-item" href="https://github.com/neetandev/neetan">GitHub</a></li>
+        </ul>
+      </nav>
+      <div class="cds--header__global" role="group" aria-label="Language"
+        data-text-aria-label="header.language">
+        <button class="cds--header__action" type="button" data-language="ja"
+          aria-pressed="false" aria-label="日本語" title="日本語" lang="ja">
+          <svg class="flag" viewBox="0 0 30 20" aria-hidden="true"
+            focusable="false">
+            <rect width="30" height="20" fill="#fff" />
+            <circle cx="15" cy="10" r="6" fill="#bc002d" />
+          </svg>
+        </button>
+        <button class="cds--header__action" type="button" data-language="en"
+          aria-pressed="true" aria-label="English" title="English" lang="en">
+          <svg class="flag" viewBox="0 0 60 40" aria-hidden="true"
+            focusable="false">
+            <clipPath id="flag-uk-counterchange">
+              <path d="M30 20h30v20zv20H0zH0V0zV0h30z" />
+            </clipPath>
+            <rect width="60" height="40" fill="#012169" />
+            <path d="M0 0l60 40m0-40L0 40" stroke="#fff" stroke-width="6" />
+            <path d="M0 0l60 40m0-40L0 40" stroke="#c8102e" stroke-width="4"
+              clip-path="url(#flag-uk-counterchange)" />
+            <path d="M30 0v40M0 20h60" stroke="#fff" stroke-width="10" />
+            <path d="M30 0v40M0 20h60" stroke="#c8102e" stroke-width="6" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="main-content" tabindex="-1">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="cds--grid">
+          <div
+            class="hero__text cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-8">
+            <h1 id="hero-title" class="hero__title">
+              Neetan <span class="hero__reading" lang="ja">ねーたん</span>
+            </h1>
+            <p class="hero__lead" data-text="landing.hero.lead">
+              Neetan is an emulator of Japanese personal computers of the 1980s and 1990s.
+            </p>
+            <p class="hero__lead" data-html="landing.hero.systems">
+              <strong>Supports:</strong>
+              <span class="hero__system">NEC PC-9801 / PC-9821</span>,
+              <span class="hero__system">NEC PC-88VA2</span>,
+              <span class="hero__system">NEC PC-8001 / PC-8801</span>,
+              <span class="hero__system">NEC PC-6001 / PC-6601</span>,
+              <span class="hero__system">MSX / MSX2 / MSX2+</span>,
+              <span class="hero__system">Fujitsu FM Towns</span>,
+              <span class="hero__system">Fujitsu FM-7 / FM-77AV</span>,
+              <span class="hero__system">Sharp X68000</span>,
+              <span class="hero__system">Sharp X1</span>,
+              <span class="hero__system">IBM PC/AT (DOS/V)</span>.
+            </p>
+            <div class="cds--btn-set hero__actions">
+              <a class="cds--btn cds--btn--primary" href="#download">
+                <span class="cds--btn__label"
+                  data-text="landing.hero.download">Download</span>
+                <svg class="cds--btn__icon" viewBox="0 0 32 32"
+                  aria-hidden="true" focusable="false">
+                  <path
+                    d="M26 24v4H6v-4H4v4a2 2 0 002 2h20a2 2 0 002-2v-4zM26 14l-1.41-1.41L17 20.17V2h-2v18.17l-7.59-7.58L6 14l10 10 10-10z" />
+                </svg>
+              </a>
+              <a class="cds--btn cds--btn--tertiary"
+                href="https://github.com/neetandev/neetan">
+                <span class="cds--btn__label">GitHub</span>
+                <svg class="cds--btn__icon" viewBox="0 0 32 32"
+                  aria-hidden="true" focusable="false">
+                  <path
+                    d="M26 28H6a2 2 0 01-2-2V6a2 2 0 012-2h10v2H6v20h20V16h2v10a2 2 0 01-2 2z" />
+                  <path d="M20 2v2h6.59L18 12.59 19.41 14 28 5.41V12h2V2H20z" />
+                </svg>
+              </a>
+            </div>
+          </div>
+          <div
+            class="hero__media cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-8">
+            <img class="hero__logo" src="assets/logo.png" width="640"
+              height="480" data-text-alt="landing.hero.logo"
+              alt="The Neetan logo: a girl with long brown hair waves next to a beige personal computer, above the pink word neetan.">
+          </div>
+        </div>
+      </section>
+
+      <section id="download" class="section" aria-labelledby="download-title">
+        <div class="cds--grid">
+          <h2 id="download-title" class="section__title"
+            data-text="landing.download.title">Download</h2>
+          <div class="cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-8">
+            <p class="download__release" data-release hidden>
+              <span
+                data-release-summary>Latest release <strong data-release-version></strong>, published on
+                <time data-release-date></time>. </span><a
+                class="cds--link cds--link--inline" data-release-notes
+                href="https://github.com/neetandev/neetan/releases/latest"
+                data-text="landing.download.notes">Release notes</a>
+            </p>
+            <p class="download__release" data-release-fallback
+              data-html="landing.download.fallback">
+              The latest release is on the
+              <a class="cds--link cds--link--inline" href="https://github.com/neetandev/neetan/releases/latest">releases page</a>.
+            </p>
+            <ul class="download__list" role="list">
+              <li class="download__item">
+                <a class="cds--btn cds--btn--primary" data-download="windows"
+                  href="https://github.com/neetandev/neetan/releases/latest">
+                  <span class="cds--btn__label">Windows (x86-64)</span>
+                  <svg class="cds--btn__icon" viewBox="0 0 32 32"
+                    aria-hidden="true" focusable="false">
+                    <path
+                      d="M26 24v4H6v-4H4v4a2 2 0 002 2h20a2 2 0 002-2v-4zM26 14l-1.41-1.41L17 20.17V2h-2v18.17l-7.59-7.58L6 14l10 10 10-10z" />
+                  </svg>
+                </a>
+                <p class="download__detail"
+                  data-download-detail="windows"
+                  data-text="landing.download.windows">ZIP archive on the releases page</p>
+              </li>
+              <li class="download__item">
+                <a class="cds--btn cds--btn--secondary" data-download="linux"
+                  href="https://github.com/neetandev/neetan/releases/latest">
+                  <span class="cds--btn__label">Linux (x86-64 AppImage)</span>
+                  <svg class="cds--btn__icon" viewBox="0 0 32 32"
+                    aria-hidden="true" focusable="false">
+                    <path
+                      d="M26 24v4H6v-4H4v4a2 2 0 002 2h20a2 2 0 002-2v-4zM26 14l-1.41-1.41L17 20.17V2h-2v18.17l-7.59-7.58L6 14l10 10 10-10z" />
+                  </svg>
+                </a>
+                <p class="download__detail"
+                  data-download-detail="linux"
+                  data-text="landing.download.linux">ZIP archive with AppImages on the releases page</p>
+              </li>
+            </ul>
+            <p>
+              <a class="cds--link"
+                href="https://github.com/neetandev/neetan/releases"
+                data-text="landing.download.all">All releases</a>
+            </p>
+          </div>
+          <div
+            class="download__steps cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-8">
+            <h3 class="section__subtitle"
+              data-text="landing.start.title">Getting started</h3>
+            <ol class="steps" role="list">
+              <li data-html="landing.start.unpack">
+                Unpack the archive. It holds a portable installation with the settings file <code>neetan.conf</code>, the game files below <code>config/</code> and the ROM sets below <code>roms/</code>.
+              </li>
+              <li data-html="landing.start.roms">
+                Copy the ROM sets into the folders below <code>roms/</code>. The
+                <a class="cds--link cds--link--inline" href="https://github.com/neetandev/neetan/blob/master/doc/roms.md">ROMs</a>
+                page lists the files of each set. The PC-98, the FM Towns and the PC/AT run without ROM files.
+              </li>
+              <li data-html="landing.start.launch">
+                Start <code>neetan</code>. The game manager opens. Add games to the library of a system and launch them. We suggest that you store game data under a folder named <code>games/</code>.
+              </li>
+            </ol>
+          </div>
+        </div>
+      </section>
+
+      <section id="systems" class="section section--layer"
+        aria-labelledby="systems-title">
+        <div class="cds--grid">
+          <h2 id="systems-title" class="section__title"
+            data-text="landing.systems.title">Supported systems</h2>
+          <p data-text="landing.systems.intro"
+            class="section__intro cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-10">
+            Neetan contains no ROM files. The PC-98, FM Towns and the PC/AT run without ROM files on a built-in HLE BIOS. All other families need a ROM set dumped from the real machine. The PC-98 even does not need an operating system, since it ships with an MS-DOS compatible DOS.
+          </p>
+          <ul class="systems" role="list">
+            <li class="system cds--tile">
+              <h3
+                class="system__name">NEC <span class="system__model">PC-9801</span> / <span class="system__model">PC-9821</span></h3>
+              <p data-html="landing.systems.models.pc98"
+                class="system__models"><span class="system__model">PC-9801F</span>, <span class="system__model">PC-9801VM</span>, <span class="system__model">PC-9801VX</span>, <span class="system__model">PC-9801RS</span>, <span class="system__model">PC-9801RA</span>, <span class="system__model">PC-9821AS</span> and <span class="system__model">PC-9821AP</span></p>
+              <p
+                class="system__tags"><span class="cds--tag cds--tag--green" data-text="landing.systems.noRoms">No ROM files needed</span></p>
+              <ul class="system__links" role="list">
+                <li><a class="cds--link" href="compatibility/?system=pc98"><span data-text="landing.systems.compatibility">Compatibility</span><span class="cds--visually-hidden" data-text="landing.systems.of.pc98"> of the PC-9801 / PC-9821</span></a></li>
+                <li><a class="cds--link" href="https://github.com/neetandev/neetan/blob/master/doc/machine-pc98.md"><span data-text="landing.systems.documentation">Documentation</span><span class="cds--visually-hidden" data-text="landing.systems.of.pc98"> of the PC-9801 / PC-9821</span></a></li>
+              </ul>
+            </li>
+            <li class="system cds--tile">
+              <h3
+                class="system__name">NEC <span class="system__model">PC-88VA2</span></h3>
+              <p data-html="landing.systems.models.pc88va"
+                class="system__models"><span class="system__model">PC-88VA2</span> with the V30 and the SGP blitter</p>
+              <p
+                class="system__tags"><span class="cds--tag cds--tag--gray" data-text="landing.systems.romSet">ROM set needed</span></p>
+              <ul class="system__links" role="list">
+                <li><a class="cds--link" href="compatibility/?system=pc88va"><span data-text="landing.systems.compatibility">Compatibility</span><span class="cds--visually-hidden" data-text="landing.systems.of.pc88va"> of the PC-88VA2</span></a></li>
+                <li><a class="cds--link" href="https://github.com/neetandev/neetan/blob/master/doc/machine-pc88va.md"><span data-text="landing.systems.documentation">Documentation</span><span class="cds--visually-hidden" data-text="landing.systems.of.pc88va"> of the PC-88VA2</span></a></li>
+              </ul>
+            </li>
+            <li class="system cds--tile">
+              <h3
+                class="system__name">NEC <span class="system__model">PC-8001</span> / <span class="system__model">PC-8801</span></h3>
+              <p data-html="landing.systems.models.pc88"
+                class="system__models"><span class="system__model">PC-8801MC</span>, with boot modes for the <span class="system__model">PC-8001</span> line</p>
+              <p
+                class="system__tags"><span class="cds--tag cds--tag--gray" data-text="landing.systems.romSet">ROM set needed</span></p>
+              <ul class="system__links" role="list">
+                <li><a class="cds--link" href="compatibility/?system=pc88"><span data-text="landing.systems.compatibility">Compatibility</span><span class="cds--visually-hidden" data-text="landing.systems.of.pc88"> of the PC-8001 / PC-8801</span></a></li>
+                <li><a class="cds--link" href="https://github.com/neetandev/neetan/blob/master/doc/machine-pc88.md"><span data-text="landing.systems.documentation">Documentation</span><span class="cds--visually-hidden" data-text="landing.systems.of.pc88"> of the PC-8001 / PC-8801</span></a></li>
+              </ul>
+            </li>
+            <li class="system cds--tile">
+              <h3
+                class="system__name">NEC <span class="system__model">PC-6001</span> / <span class="system__model">PC-6601</span></h3>
+              <p data-html="landing.systems.models.pc6000"
+                class="system__models"><span class="system__model">PC-6001</span>, <span class="system__model">PC-6001mkII</span>, <span class="system__model">PC-6601</span>, <span class="system__model">PC-6001mkIISR</span> and <span class="system__model">PC-6601SR</span></p>
+              <p
+                class="system__tags"><span class="cds--tag cds--tag--gray" data-text="landing.systems.romSet">ROM set needed</span></p>
+              <ul class="system__links" role="list">
+                <li><a class="cds--link" href="compatibility/?system=pc6000"><span data-text="landing.systems.compatibility">Compatibility</span><span class="cds--visually-hidden" data-text="landing.systems.of.pc6000"> of the PC-6001 / PC-6601</span></a></li>
+                <li><a class="cds--link" href="https://github.com/neetandev/neetan/blob/master/doc/machine-pc6000.md"><span data-text="landing.systems.documentation">Documentation</span><span class="cds--visually-hidden" data-text="landing.systems.of.pc6000"> of the PC-6001 / PC-6601</span></a></li>
+              </ul>
+            </li>
+            <li class="system cds--tile">
+              <h3 class="system__name">MSX / MSX2 / MSX2+</h3>
+              <p data-html="landing.systems.models.msx"
+                class="system__models"><span class="system__model">Sony HB-201</span>, <span class="system__model">HB-F1XD</span> and <span class="system__model">HB-F1XDJ</span></p>
+              <p
+                class="system__tags"><span class="cds--tag cds--tag--gray" data-text="landing.systems.romSet">ROM set needed</span></p>
+              <ul class="system__links" role="list">
+                <li><a class="cds--link" href="compatibility/?system=msx"><span data-text="landing.systems.compatibility">Compatibility</span><span class="cds--visually-hidden" data-text="landing.systems.of.msx"> of the MSX</span></a></li>
+                <li><a class="cds--link" href="https://github.com/neetandev/neetan/blob/master/doc/machine-msx.md"><span data-text="landing.systems.documentation">Documentation</span><span class="cds--visually-hidden" data-text="landing.systems.of.msx"> of the MSX</span></a></li>
+              </ul>
+            </li>
+            <li class="system cds--tile">
+              <h3
+                class="system__name">Fujitsu <span class="system__model">FM Towns</span></h3>
+              <p data-html="landing.systems.models.towns"
+                class="system__models"><span class="system__model">FM Towns</span>, <span class="system__model">FM Towns II CX</span> and <span class="system__model">FM Towns II MX</span></p>
+              <p
+                class="system__tags"><span class="cds--tag cds--tag--green" data-text="landing.systems.noRoms">No ROM files needed</span></p>
+              <ul class="system__links" role="list">
+                <li><a class="cds--link" href="compatibility/?system=towns"><span data-text="landing.systems.compatibility">Compatibility</span><span class="cds--visually-hidden" data-text="landing.systems.of.towns"> of the FM Towns</span></a></li>
+                <li><a class="cds--link" href="https://github.com/neetandev/neetan/blob/master/doc/machine-towns.md"><span data-text="landing.systems.documentation">Documentation</span><span class="cds--visually-hidden" data-text="landing.systems.of.towns"> of the FM Towns</span></a></li>
+              </ul>
+            </li>
+            <li class="system cds--tile">
+              <h3
+                class="system__name">Fujitsu <span class="system__model">FM-7</span> / <span class="system__model">FM-77AV</span></h3>
+              <p data-html="landing.systems.models.fm7"
+                class="system__models"><span class="system__model">FM-7</span> and <span class="system__model">FM-77AV</span></p>
+              <p
+                class="system__tags"><span class="cds--tag cds--tag--gray" data-text="landing.systems.romSet">ROM set needed</span></p>
+              <ul class="system__links" role="list">
+                <li><a class="cds--link" href="compatibility/?system=fm7"><span data-text="landing.systems.compatibility">Compatibility</span><span class="cds--visually-hidden" data-text="landing.systems.of.fm7"> of the FM-7 / FM-77AV</span></a></li>
+                <li><a class="cds--link" href="https://github.com/neetandev/neetan/blob/master/doc/machine-fm7.md"><span data-text="landing.systems.documentation">Documentation</span><span class="cds--visually-hidden" data-text="landing.systems.of.fm7"> of the FM-7 / FM-77AV</span></a></li>
+              </ul>
+            </li>
+            <li class="system cds--tile">
+              <h3 class="system__name">Sharp X68000</h3>
+              <p data-html="landing.systems.models.x68k"
+                class="system__models"><span class="system__model">X68000</span>, <span class="system__model">X68000 SUPER</span> and <span class="system__model">X68000 XVI</span></p>
+              <p
+                class="system__tags"><span class="cds--tag cds--tag--gray" data-text="landing.systems.romSet">ROM set needed</span></p>
+              <ul class="system__links" role="list">
+                <li><a class="cds--link" href="compatibility/?system=x68k"><span data-text="landing.systems.compatibility">Compatibility</span><span class="cds--visually-hidden" data-text="landing.systems.of.x68k"> of the X68000</span></a></li>
+                <li><a class="cds--link" href="https://github.com/neetandev/neetan/blob/master/doc/machine-x68k.md"><span data-text="landing.systems.documentation">Documentation</span><span class="cds--visually-hidden" data-text="landing.systems.of.x68k"> of the X68000</span></a></li>
+              </ul>
+            </li>
+            <li class="system cds--tile">
+              <h3 class="system__name">Sharp X1</h3>
+              <p data-html="landing.systems.models.x1"
+                class="system__models"><span class="system__model">X1</span> and <span class="system__model">X1 turbo</span></p>
+              <p
+                class="system__tags"><span class="cds--tag cds--tag--gray" data-text="landing.systems.romSet">ROM set needed</span></p>
+              <ul class="system__links" role="list">
+                <li><a class="cds--link" href="compatibility/?system=x1"><span data-text="landing.systems.compatibility">Compatibility</span><span class="cds--visually-hidden" data-text="landing.systems.of.x1"> of the X1</span></a></li>
+                <li><a class="cds--link" href="https://github.com/neetandev/neetan/blob/master/doc/machine-x1.md"><span data-text="landing.systems.documentation">Documentation</span><span class="cds--visually-hidden" data-text="landing.systems.of.x1"> of the X1</span></a></li>
+              </ul>
+            </li>
+            <li class="system cds--tile">
+              <h3
+                class="system__name">IBM <span class="system__model">PC/AT</span> <span class="system__model">(DOS/V)</span></h3>
+              <p data-html="landing.systems.models.at"
+                class="system__models"><span class="system__model">i486DX2-50</span> and <span class="system__model">i486DX2-66</span> on the CS4031 chipset with a <span class="system__model">Tseng ET4000</span> SVGA card</p>
+              <p
+                class="system__tags"><span class="cds--tag cds--tag--green" data-text="landing.systems.noRoms">No ROM files needed</span></p>
+              <ul class="system__links" role="list">
+                <li><a class="cds--link" href="compatibility/?system=at"><span data-text="landing.systems.compatibility">Compatibility</span><span class="cds--visually-hidden" data-text="landing.systems.of.at"> of the PC/AT</span></a></li>
+                <li><a class="cds--link" href="https://github.com/neetandev/neetan/blob/master/doc/machine-at.md"><span data-text="landing.systems.documentation">Documentation</span><span class="cds--visually-hidden" data-text="landing.systems.of.at"> of the PC/AT</span></a></li>
+              </ul>
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <section id="features" class="section" aria-labelledby="features-title">
+        <div class="cds--grid">
+          <h2 id="features-title" class="section__title"
+            data-text="landing.features.title">Features</h2>
+          <ul
+            role="list"
+            class="features cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-6">
+            <li
+              data-text="landing.features.manager">Game manager with one library for each system.</li>
+            <li
+              data-text="landing.features.dos">Built-in MS-DOS compatible DOS with EMS, XMS and MSCDEX drivers for the PC-98.</li>
+            <li
+              data-text="landing.features.states">Runtime savestates for fast saving and loading.</li>
+            <li
+              data-text="landing.features.display">CRT effect, pixel-art scaling and a choice of 4:3 or square pixel aspect.</li>
+            <li
+              data-text="landing.features.fm">Yamaha FM synthesis (OPN, OPNA, OPM, OPL, SSG).</li>
+            <li
+              data-text="landing.features.midi">MIDI Roland MT-32 and SC-55 emulation.</li>
+            <li
+              data-text="landing.features.languages">User interface in English, Japanese, German, French, Spanish, Simplified Chinese and Traditional Chinese.</li>
+            <li
+              data-text="landing.features.extractor">Copy of on-screen Japanese text to the clipboard on the PC-98, for use with translation tools.</li>
+            <li
+              data-text="landing.features.images">Commands to create disk images, convert hard disk images and copy files into FAT-formatted images.</li>
+            <li
+              data-html="landing.features.automation">A headless frontend, <code>neetan-auto</code>, that runs R7RS Scheme scripts against an emulated machine.</li>
+          </ul>
+          <figure
+            class="screenshot cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-10">
+            <img src="assets/01-Manager.png" width="1920" height="1242"
+              loading="lazy" decoding="async"
+              data-text-src="landing.features.screenshotSource"
+              data-text-alt="landing.features.screenshot"
+              alt="The game manager of Neetan: the systems with their game counts on the left and the PC-98 library on the right, a table of games with title, original title, developer and year.">
+            <figcaption
+              class="screenshot__caption"
+              data-text="landing.features.caption">The game manager showing the PC-98 library</figcaption>
+          </figure>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="cds--grid">
+        <div class="cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-10">
+          <h2 class="footer__title" data-text="footer.license">License</h2>
+          <p data-html="footer.licenseText">
+            The source code of Neetan is licensed under the
+            <a class="cds--link cds--link--inline" href="https://opensource.org/license/bsd-3-clause">3-clause BSD</a>
+            license. The release binaries contain the SC-55 and MT-32 emulations and are licensed under the
+            <a class="cds--link cds--link--inline" href="https://www.gnu.org/licenses/old-licenses/gpl-2.0.html">GPL 2.0 or later</a>.
+            The <a class="cds--link cds--link--inline" href="https://github.com/neetandev/neetan#license">README</a>
+            describes the license of each component.
+          </p>
+          <p data-html="footer.logo">
+            The logo and the icon were created by
+            <a class="cds--link cds--link--inline" href="https://88wawa88wawa.github.io/88wawa88wawa/">Wawa (<span lang="ja">わわ</span>)</a>
+            and are licensed under the
+            <a class="cds--link cds--link--inline" href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>
+            license.
+          </p>
+        </div>
+        <div class="cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-6">
+          <h2 class="footer__title"
+            data-text="footer.contributing">Contributing</h2>
+          <p data-html="footer.contributingText">
+            Compatibility reports, bug reports and pull requests are welcome. Issues and pull requests can be written in English or Japanese. See
+            <a class="cds--link cds--link--inline" href="https://github.com/neetandev/neetan/blob/master/CONTRIBUTING.md">CONTRIBUTING.md</a>.
+          </p>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

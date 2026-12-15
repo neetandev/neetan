@@ -21,9 +21,10 @@ line drawing, bankable sub monitors, a serial keyboard encoder with a real-time
 clock, and the YM2203 OPN (FM 3ch + SSG 3ch) in place of the PSG. It boots
 through an initiator ROM that seeds the boot RAM before starting F-BASIC.
 
-Cassette tape images are inserted with `--cassette` (`.t77`); the floppy drives
-use the shared `--fdd1` / `--fdd2` options with D77/D88 images. These targets
-have no HLE firmware and require a real ROM set (see [ROM set](#rom-set)).
+Cassette tape images are inserted with `--cassette` (`.t77`). BASIC programs on
+cassette load with `LOAD` and start with `RUN`. The floppy drives use the shared
+`--fdd1` / `--fdd2` options with D77/D88 images. These targets have no HLE
+firmware and require a real ROM set (see [ROM set](#rom-set)).
 
 ## Platform options
 

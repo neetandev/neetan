@@ -1,0 +1,635 @@
+{
+  "system": "pc98",
+  "environments": [
+    "rom-bios",
+    "hle-bios",
+    "hle-os"
+  ],
+  "games": [
+    {
+      "title": "A-Train 4",
+      "title-original": "A列車で行こうIV",
+      "developer": "Artdink",
+      "publisher": "Artdink",
+      "year": 1993,
+      "genre": "Simulation",
+      "machine": "PC9821AP",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "n/a",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "mt32",
+        "sc55"
+      ]
+    },
+    {
+      "title": "Albatros",
+      "title-original": "アルバトロス",
+      "genre": "Sports",
+      "notes": {
+        "en": "Rare title that supports PC-9801-14",
+        "ja": "PC-9801-14に対応する数少ないタイトルです"
+      },
+      "machine": "PC9801F",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      }
+    },
+    {
+      "title": "D.P.S.",
+      "title-original": "D.P.S.",
+      "developer": "AliceSoft",
+      "publisher": "AliceSoft",
+      "year": 1989,
+      "genre": "Adventure",
+      "notes": {
+        "en": "Needs N88 Basic of an original ROM",
+        "ja": "実機ROMのN88-BASICが必要です"
+      },
+      "machine": "PC9801VX",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "broken",
+        "hle-os": "n/a"
+      }
+    },
+    {
+      "title": "Daiva Story 7: Light of Kali Yuga",
+      "title-original": "ディーヴァ カリ・ユガの光輝",
+      "developer": "T&E Soft",
+      "publisher": "T&E Soft",
+      "year": 1988,
+      "genre": "Strategy",
+      "notes": {
+        "en": "Per manual, needs a V30. But runs on both the PC-9801VM and by chance on the PC-9801VX.",
+        "ja": "マニュアルによるとV30が必要ですが、PC-9801VMのほか、偶然PC-9801VXでも動作します"
+      },
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.4",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    },
+    {
+      "title": "Dōkyūsei 2",
+      "title-original": "同級生 2",
+      "developer": "elf",
+      "publisher": "elf",
+      "year": 1995,
+      "genre": "Adventure",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "Doom",
+      "title-original": "ドゥーム",
+      "developer": "id Software",
+      "publisher": "Imagineer",
+      "year": 1995,
+      "genre": "First-person shooter",
+      "notes": {
+        "en": "Best sound with SB16",
+        "ja": "サウンドはSB16が最適です"
+      },
+      "machine": "PC9821AP",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "n/a",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "pegc",
+        "ga-1280a",
+        "sc55"
+      ]
+    },
+    {
+      "title": "Door Door",
+      "title-original": "ドアドア",
+      "publisher": "Enix",
+      "genre": "Puzzle",
+      "notes": {
+        "en": "Needs N88 Basic of an original ROM",
+        "ja": "実機ROMのN88-BASICが必要です"
+      },
+      "machine": "PC9801F",
+      "cpu-mode": "low",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "broken",
+        "hle-os": "n/a"
+      }
+    },
+    {
+      "title": "Dragon Knight",
+      "title-original": "ドラゴンナイト",
+      "developer": "elf",
+      "year": 1989,
+      "genre": "RPG",
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    },
+    {
+      "title": "Dragon Slayer: The Legend of Heroes",
+      "title-original": "英雄伝説",
+      "developer": "Nihon Falcom",
+      "year": 1990,
+      "genre": "RPG",
+      "notes": {
+        "en": "Choose analog colors in the settings of the start menu",
+        "ja": "起動メニューの設定でアナログカラーを選んでください"
+      },
+      "machine": "PC9801RS",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      }
+    },
+    {
+      "title": "Dragon Slayer: The Legend of Heroes II",
+      "title-original": "英雄伝説II",
+      "developer": "Nihon Falcom",
+      "year": 1992,
+      "genre": "RPG",
+      "notes": {
+        "en": "Runs on HLE DOS 3.1. Choose analog colors in the settings of the start menu",
+        "ja": "HLE DOS 3.1で動作します。起動メニューの設定でアナログカラーを選んでください"
+      },
+      "machine": "PC9801RS",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "Edge",
+      "title-original": "エッジ",
+      "developer": "TGL",
+      "publisher": "TGL",
+      "year": 1993,
+      "genre": "Shooter",
+      "machine": "PC9821AP",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "n/a",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "sc55"
+      ]
+    },
+    {
+      "title": "EVE Burst Error",
+      "title-original": "EVE Burst Error",
+      "developer": "C's Ware",
+      "year": 1995,
+      "genre": "Adventure",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "Illusion City",
+      "title-original": "幻影都市 ILLUSION CITY",
+      "developer": "MicroCabin",
+      "publisher": "MicroCabin",
+      "year": 1991,
+      "genre": "RPG",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "mt32"
+      ]
+    },
+    {
+      "title": "Love Escalator",
+      "title-original": "ラブ・エスカレーター",
+      "developer": "Kaigetsu Seisakusho",
+      "year": 1998,
+      "genre": "Adventure",
+      "machine": "PC9821AS",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "n/a",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "Mujintou Monogatari",
+      "title-original": "無人島物語",
+      "developer": "KSS",
+      "publisher": "KSS",
+      "year": 1994,
+      "genre": "Simulation",
+      "notes": {
+        "en": "Must load STMOUSE.DRV in CONFIG.SYS",
+        "ja": "CONFIG.SYSでSTMOUSE.DRVを組み込む必要があります"
+      },
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "Mujintou Monogatari 2",
+      "title-original": "無人島物語 ２",
+      "developer": "KSS",
+      "publisher": "KSS",
+      "genre": "Simulation",
+      "notes": {
+        "en": "Must load STMOUSE.DRV in CONFIG.SYS",
+        "ja": "CONFIG.SYSでSTMOUSE.DRVを組み込む必要があります"
+      },
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "Mujintou Monogatari 3",
+      "title-original": "無人島物語 ３",
+      "developer": "KSS",
+      "publisher": "KSS",
+      "genre": "Simulation",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "Only you - Seikimatsu no Juliette-tachi",
+      "title-original": "Only you 世紀末のジュリエットたち",
+      "developer": "AliceSoft",
+      "genre": "Adventure",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "Only you - Seikimatsu no Juliette-tachi (CD-ROM)",
+      "title-original": "Only you 世紀末のジュリエットたち",
+      "developer": "AliceSoft",
+      "year": 1996,
+      "genre": "Adventure",
+      "machine": "PC9821AS",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "n/a",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "Power DoLLs",
+      "title-original": "パワードール",
+      "developer": "Kogado Studio",
+      "publisher": "Kogado Studio",
+      "year": 1994,
+      "genre": "Strategy",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "sc55"
+      ]
+    },
+    {
+      "title": "Power DoLLs 2",
+      "title-original": "パワードール ２",
+      "developer": "Kogado Studio",
+      "publisher": "Kogado Studio",
+      "year": 1995,
+      "genre": "Strategy",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "sc55"
+      ]
+    },
+    {
+      "title": "Power DoLLs S",
+      "title-original": "パワードール S",
+      "developer": "Kogado Studio",
+      "publisher": "Kogado Studio",
+      "year": 1994,
+      "genre": "Strategy",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "sc55"
+      ]
+    },
+    {
+      "title": "Princess Maker 2",
+      "title-original": "プリンセスメーカー ２",
+      "developer": "Gainax",
+      "publisher": "Gainax",
+      "year": 1993,
+      "genre": "Simulation",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "mt32"
+      ]
+    },
+    {
+      "title": "Rance 4.2",
+      "title-original": "ランス４.２",
+      "developer": "AliceSoft",
+      "publisher": "AliceSoft",
+      "year": 1995,
+      "genre": "RPG",
+      "notes": {
+        "en": "Force GDC Clock to 2.5 MHz",
+        "ja": "GDCクロックを2.5 MHzに固定してください"
+      },
+      "machine": "PC9821AS",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "n/a",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "pegc",
+        "ga-1280a"
+      ]
+    },
+    {
+      "title": "SimCity 2000",
+      "title-original": "シムシティ2000",
+      "developer": "Maxis",
+      "publisher": "Imagineer",
+      "year": 1994,
+      "genre": "Simulation",
+      "machine": "PC9821AS",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "n/a",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "pegc",
+        "ga-1280a"
+      ]
+    },
+    {
+      "title": "Sorcerian",
+      "title-original": "ソーサリアン",
+      "developer": "Nihon Falcom",
+      "year": 1988,
+      "genre": "RPG",
+      "machine": "PC9801F",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      }
+    },
+    {
+      "title": "Star Cruiser 2",
+      "title-original": "スター クルーザー２",
+      "developer": "Arsys Software",
+      "year": 1993,
+      "genre": "Shooter",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "mt32",
+        "sc55"
+      ]
+    },
+    {
+      "title": "Tamashii no Mon - Dante Shinkyoku yori",
+      "title-original": "魂の門 ダンテ「神曲」より",
+      "developer": "Koei",
+      "publisher": "Koei",
+      "year": 1992,
+      "genre": "Adventure",
+      "machine": "PC9801VX",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "Teitoku no Ketsudan",
+      "title-original": "提督の決断",
+      "developer": "Koei",
+      "publisher": "Koei",
+      "year": 1989,
+      "genre": "Strategy",
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      }
+    },
+    {
+      "title": "TFX",
+      "title-original": "TFX",
+      "developer": "Digital Software Design",
+      "year": 1996,
+      "genre": "Simulation",
+      "notes": {
+        "en": "Must load RMOUSE.SYS in CONFIG.SYS and SET DOS16M=1 in AUTOEXEC.BAT",
+        "ja": "CONFIG.SYSでRMOUSE.SYSを組み込み、AUTOEXEC.BATにSET DOS16M=1を記述する必要があります"
+      },
+      "machine": "PC9821AP",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "n/a",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "The Legend of Heroes III: White Witch",
+      "title-original": "英雄伝説III",
+      "developer": "Nihon Falcom",
+      "year": 1994,
+      "genre": "RPG",
+      "notes": {
+        "en": "Runs on HLE DOS 3.1. Choose analog colors in the settings of the start menu",
+        "ja": "HLE DOS 3.1で動作します。起動メニューの設定でアナログカラーを選んでください"
+      },
+      "machine": "PC9801RS",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "The Legend of Heroes IV: A Tear of Vermillion",
+      "title-original": "英雄伝説IV",
+      "developer": "Nihon Falcom",
+      "year": 1996,
+      "genre": "RPG",
+      "machine": "PC9821AS",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "n/a",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "sc55"
+      ]
+    },
+    {
+      "title": "Travel Junction",
+      "title-original": "トラベル☆ジャンクション",
+      "developer": "COCKTAIL SOFT",
+      "year": 1996,
+      "genre": "Adventure",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
+      "title": "Ys",
+      "title-original": "イース",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "genre": "Action RPG",
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    },
+    {
+      "title": "YU-NO: A Girl Who Chants Love at the Bound of this World",
+      "title-original": "この世の果てで恋を唄う少女YU-NO",
+      "developer": "elf",
+      "publisher": "elf",
+      "year": 1996,
+      "genre": "Adventure",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.3",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    }
+  ]
+}

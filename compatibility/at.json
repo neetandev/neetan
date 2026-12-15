@@ -1,0 +1,29 @@
+{
+  "system": "at",
+  "games": [
+    {
+      "title": "Doom (US)",
+      "title-original": "Doom",
+      "developer": "id Software",
+      "publisher": "id Software",
+      "year": 1993,
+      "genre": "First-person shooter",
+      "notes": {
+        "en": "Install in US mode",
+        "ja": "USモードでインストールしてください"
+      },
+      "machine": "AT486DX66",
+      "cpu-mode": "high",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Fermion - Mirai kara no Houmonsha",
+      "title-original": "フェルミオン 未来からの訪問者",
+      "machine": "AT486DX50",
+      "cpu-mode": "low",
+      "status": "working",
+      "version": "2026.12.3"
+    }
+  ]
+}

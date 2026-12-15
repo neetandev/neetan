@@ -11,11 +11,56 @@ Pull Requestはクローズします。文章を書く時間は、読み手が�
 
 ## Compatibility reports / 互換性レポート
 
-The compatibility lists in [`doc/`](doc/) record which titles run on each system.
-Reports of working and broken titles are welcome as issues or pull requests.
+The [compatibility list](https://neetandev.github.io/neetan/compatibility/) on the
+website records which titles run on each system. Its data lives in
+`compatibility/<system>.json`. Reports of working and broken titles are welcome as
+issues or pull requests. For a less formal report, post it in the
+[Game compatibility](https://github.com/neetandev/neetan/discussions/categories/game-compatibility)
+category of the GitHub Discussions. A pull request adds or updates the entry of a
+title in the JSON file of its system. The `version` of the entry names the emulator
+release since which the status applies. Keep the list sorted by title. The optional
+`notes` hold one text in English and one in Japanese:
 
-[`doc/`](doc/)の互換性リストには、各システムで動作するタイトルが記録されています。動作するタイトルと
-動作しないタイトルの報告を、IssueまたはPull Requestで歓迎します。
+```json
+"notes": {
+  "en": "Must load STMOUSE.DRV in CONFIG.SYS",
+  "ja": "CONFIG.SYSでSTMOUSE.DRVを組み込む必要があります"
+}
+```
+
+The `genre` must be a genre of the genre table in `site/build.ts`. A new genre needs
+an entry with its Japanese name in that table. Format the files and validate them
+with the build script before you open the pull request:
+
+```bash
+deno fmt compatibility/
+deno run --allow-read --allow-write site/build.ts target/site
+```
+
+ウェブサイトの[互換性リスト](https://neetandev.github.io/neetan/compatibility/)には、各システムで
+動作するタイトルが記録されています。データは`compatibility/<system>.json`にあります。動作するタイトルと
+動作しないタイトルの報告を、IssueまたはPull Requestで歓迎します。より気軽な方法として、
+GitHub Discussionsの[Game compatibility](https://github.com/neetandev/neetan/discussions/categories/game-compatibility)
+カテゴリーに投稿することもできます。Pull Requestでは、そのシステムの
+JSONファイルにタイトルのエントリーを追加または更新してください。エントリーの`version`には、その
+ステータスが適用される最初のエミュレーターのリリースを記入します。リストはタイトル順に並べてください。
+省略可能な`notes`には、英語と日本語の文章を1つずつ記入します:
+
+```json
+"notes": {
+  "en": "Must load STMOUSE.DRV in CONFIG.SYS",
+  "ja": "CONFIG.SYSでSTMOUSE.DRVを組み込む必要があります"
+}
+```
+
+`genre`には、`site/build.ts`のジャンル表にあるジャンルを指定してください。新しいジャンルを使う場合は、
+日本語名を添えてその表に追加してください。Pull Requestを作成する前に、ファイルを整形してビルドスクリプトで
+検証してください:
+
+```bash
+deno fmt compatibility/
+deno run --allow-read --allow-write site/build.ts target/site
+```
 
 ## Language / 言語
 

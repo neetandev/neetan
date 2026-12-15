@@ -1,0 +1,279 @@
+{
+  "system": "pc88va",
+  "games": [
+    {
+      "title": "AD&D \"Pool of Radiance\"",
+      "title-original": "AD&D\"Pool of Radiance\"",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Arrantia VA Special",
+      "title-original": "アランティアVAスペシャル",
+      "notes": {
+        "en": "Graphic glitches and input issues",
+        "ja": "表示の乱れと入力の不具合があります"
+      },
+      "machine": "PC88VA2",
+      "status": "broken",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Art of War",
+      "title-original": "アート・オブ・ウォー",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Balance of Power",
+      "title-original": "バランス・オブ・パワー",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Death Bringer",
+      "title-original": "デス・ブリンガー",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "DIRES -giger loop-",
+      "title-original": "DIRES-giger loop-",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Eiyū Napoleon",
+      "title-original": "英雄ナポレオン",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Family Stadium '89 Pennant Race",
+      "title-original": "ファミリースタジアム'89ペナントレース版",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Fantasy 3",
+      "title-original": "ファンタジー3",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "First Queen",
+      "title-original": "ファースト・クイーン",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Fray",
+      "title-original": "FRAY",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Heroes of the Lance",
+      "title-original": "ヒーロー オブ ランス",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Illusion City",
+      "title-original": "幻影都市",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Ishin no Arashi",
+      "title-original": "維新の嵐",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Jissen Igo Taikyoku \"Gokichi-kun\"",
+      "title-original": "実践囲碁対局「碁キチくん」",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Kawaisō Monogatari",
+      "title-original": "かわいそう物語",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Lightning Bacchus",
+      "title-original": "ライトニングバッカス",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Meikantoku",
+      "title-original": "名監督",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Meikantoku 2",
+      "title-original": "名監督2",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Might and Magic",
+      "title-original": "マイト・アンド・マジック",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Might and Magic II",
+      "title-original": "マイト・アンド・マジック2",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Nobunaga's Ambition: Sengoku Gun'yūden",
+      "title-original": "信長の野望・戦国群雄伝",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Orteus",
+      "title-original": "オルテウス",
+      "developer": "Winky Soft",
+      "publisher": "Winky Soft",
+      "year": 1987,
+      "machine": "PC88VA2",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "R-Type",
+      "title-original": "R-TYPE",
+      "developer": "Irem",
+      "publisher": "Irem",
+      "year": 1988,
+      "genre": "Shooter",
+      "machine": "PC88VA2",
+      "status": "working",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Record of Lodoss War",
+      "title-original": "ロードス島戦記",
+      "developer": "Humming Bird Soft",
+      "publisher": "Humming Bird Soft",
+      "genre": "RPG",
+      "notes": {
+        "en": "Small graphic glitches when fighting",
+        "ja": "戦闘中に軽微な表示の乱れがあります"
+      },
+      "machine": "PC88VA2",
+      "status": "issues",
+      "version": "2026.12.3"
+    },
+    {
+      "title": "Rogue Alliance",
+      "title-original": "ローグ・アライアンス",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Shanghai",
+      "title-original": "上海",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Shinra Banshō: Chōnōryokusha-tachi no Tō",
+      "title-original": "神羅万象-超能力者たちの塔-",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Sorcerian",
+      "title-original": "ソーサリアン",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Suikoden: Tenmei no Chikai",
+      "title-original": "水滸伝・天命の誓い",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Taiheiyō no Arashi",
+      "title-original": "太平洋の嵐",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Taiheiyō no Arashi DX",
+      "title-original": "太平洋の嵐DX",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Teitoku no Ketsudan",
+      "title-original": "提督の決断",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Temple Master",
+      "title-original": "テンプルマスター",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Tetris",
+      "title-original": "TETRIS",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Ultima I",
+      "title-original": "Ultima I",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Ultima II",
+      "title-original": "Ultima II",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Ultima III",
+      "title-original": "Ultima III",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Ultima IV",
+      "title-original": "Ultima IV",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Ultima V",
+      "title-original": "Ultima V",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Xak II",
+      "title-original": "Xak II",
+      "machine": "PC88VA2",
+      "status": "untested"
+    },
+    {
+      "title": "Xak: The Tower of Gazzel",
+      "title-original": "Xak ガゼルの塔",
+      "machine": "PC88VA2",
+      "status": "untested"
+    }
+  ]
+}
