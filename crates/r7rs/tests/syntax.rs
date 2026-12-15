@@ -314,6 +314,94 @@ fn syntax_rules_supports_binding_aware_literals_and_nested_templates() {
 }
 
 #[test]
+fn syntax_rules_quasiquote_templates_keep_literal_names() {
+    let cases = [
+        ("((_ v) `(k ,v))", "(m 1)", "'(k 1)"),
+        ("((_ v ...) `(k ,v ... z))", "(m 1 2)", "'(k 1 2 z)"),
+        ("((_ v ...) `#(k ,@(list v ...)))", "(m 1 2)", "'#(k 1 2)"),
+        (
+            "((_ (a b) ...) `((a ,b) ...))",
+            "(m (x 1) (y 2))",
+            "'((x 1) (y 2))",
+        ),
+        ("((_ v) `(k . ,v))", "(m 5)", "'(k . 5)"),
+        (
+            "((_ v) `(k `(j ,,v)))",
+            "(m 3)",
+            "'(k (quasiquote (j (unquote 3))))",
+        ),
+        (
+            "((_ v) `(1 `(2 ,(3 ,v))))",
+            "(m 4)",
+            "'(1 (quasiquote (2 (unquote (3 4)))))",
+        ),
+        ("((_ v) `(else => if ,v))", "(m 1)", "'(else => if 1)"),
+        ("((_ v) `(k unquote))", "(m 1)", "'(k unquote)"),
+        ("((_ v) `(k v))", "(let ((y 3)) (m ,y))", "'(k 3)"),
+        (
+            "((_ v) (let ((k 2)) `(k ,k ,v)))",
+            "(let ((k 1)) (m k))",
+            "'(k 2 1)",
+        ),
+        ("((_ v) '(a 'b v))", "(m 1)", "'(a (quote b) 1)"),
+        (
+            "((_) `(car ,car))",
+            "(let ((car 1)) (m))",
+            "(list 'car car)",
+        ),
+        (
+            "((_ v ...) `(k (... ...) ,v ...))",
+            "(m 1 2)",
+            "'(k ... 1 2)",
+        ),
+        (
+            "((_ v) `(a `(b . ,,v)))",
+            "(m 3)",
+            "'(a (quasiquote (b unquote 3)))",
+        ),
+    ];
+    for (rule, call, expected) in cases {
+        assert_eq!(
+            run(&format!(
+                "(let-syntax ((m (syntax-rules () {rule}))) (equal? {call} {expected}))"
+            )),
+            Value::boolean(true),
+            "{rule} {call}"
+        );
+    }
+}
+
+#[test]
+fn syntax_rules_defined_by_a_template_keep_quasiquote_pattern_variables() {
+    assert_eq!(
+        run("(let ()
+               (define-syntax define-pair
+                 (syntax-rules ()
+                   ((_ name) (define-syntax name (syntax-rules () ((_ k) `(k ,k)))))))
+               (define-pair pair)
+               (equal? (pair 1) '(1 1)))"),
+        Value::boolean(true)
+    );
+    assert_eq!(
+        run("(let-syntax ((outer (syntax-rules ()
+                                ((_ v)
+                                 (let-syntax ((inner (syntax-rules () ((_ k) `(k ,k v)))))
+                                   (inner 1))))))
+               (equal? (outer 2) '(1 1 2)))"),
+        Value::boolean(true)
+    );
+    assert_eq!(
+        run("(let ()
+               (define-syntax define-tagger
+                 (syntax-rules ()
+                   ((_ name) (define-syntax name (syntax-rules () ((_ v) `(k ,v)))))))
+               (define-tagger tag)
+               (equal? (tag 1) '(k 1)))"),
+        Value::boolean(true)
+    );
+}
+
+#[test]
 fn syntax_rules_rejects_invalid_patterns() {
     let mut engine = Engine::new(EngineConfig::default()).unwrap();
     let duplicate = engine

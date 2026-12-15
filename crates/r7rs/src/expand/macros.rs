@@ -461,8 +461,12 @@ pub(super) fn matches_vector_pattern(
     true
 }
 
+/// Recovers the identifier of a tagged name. A `#literal#` tag marks a symbol
+/// that a template keeps as data, such as a pattern variable of a macro that a
+/// template defines.
 pub(super) fn canonical_identifier(name: &str) -> &str {
-    super::strip_hygiene(name)
+    let name = super::strip_hygiene(name);
+    name.strip_prefix("#literal#").unwrap_or(name)
 }
 
 pub(super) fn pattern_variables(
@@ -517,6 +521,49 @@ pub(super) fn merge_repetition(
     true
 }
 
+/// The role of a template part, which decides how its free identifiers
+/// instantiate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TemplateContext {
+    /// Code. A free identifier refers to its binding at the macro definition.
+    Code,
+    /// The datum of a quote. Identifiers keep their written names.
+    Datum,
+    /// The template of a quasiquote at the given nesting depth. Literal parts
+    /// keep their written names and unquoted parts at depth one are code.
+    Quasiquote(usize),
+}
+
+/// Returns the context of the operand of a quasiquote, unquote or
+/// unquote-splicing form with the head `head` in `context`.
+fn quasiquote_operand_context(head: &str, context: TemplateContext) -> Option<TemplateContext> {
+    match (head, context) {
+        ("quasiquote", TemplateContext::Code) => Some(TemplateContext::Quasiquote(1)),
+        ("quasiquote", TemplateContext::Quasiquote(depth)) => {
+            Some(TemplateContext::Quasiquote(depth + 1))
+        }
+        ("unquote" | "unquote-splicing", TemplateContext::Quasiquote(1)) => {
+            Some(TemplateContext::Code)
+        }
+        ("unquote" | "unquote-splicing", TemplateContext::Quasiquote(depth)) => {
+            Some(TemplateContext::Quasiquote(depth - 1))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `name` is one of the quasiquote keywords.
+fn quasiquote_keyword(name: &str) -> bool {
+    matches!(name, "quasiquote" | "unquote" | "unquote-splicing")
+}
+
+/// Returns the index where the dotted tail of a flattened quasiquote list
+/// template starts. The reader stores `(a . ,x)` as the list `(a unquote x)`.
+fn quasiquote_tail_start(templates: &[Form]) -> Option<usize> {
+    let start = templates.len().checked_sub(2)?;
+    (start > 0 && templates[start].symbol().is_some_and(quasiquote_keyword)).then_some(start)
+}
+
 pub(super) fn expand_template(
     t: &Form,
     c: &HashMap<String, Capture>,
@@ -534,7 +581,7 @@ pub(super) fn expand_template(
         definition_env,
         ellipsis,
         ellipsis_active,
-        true,
+        TemplateContext::Code,
         mark,
         &mut repetition_path,
     )
@@ -548,7 +595,7 @@ pub(super) fn expand_template_mode(
     definition_env: &Env,
     ellipsis: &str,
     ellipsis_active: bool,
-    resolve_free: bool,
+    context: TemplateContext,
     mark: u64,
     repetition_path: &mut Vec<usize>,
 ) -> Result<Form, Error> {
@@ -565,23 +612,67 @@ pub(super) fn expand_template_mode(
                         "pattern variable requires another template ellipsis",
                     ));
                 }
-                None if template_keyword(n) && resolve_free => Form {
-                    kind: FormKind::Symbol(format!("#syntax#{n}")),
-                    span: t.span,
-                },
-                None if !resolve_free => t.clone(),
-                None => Form {
-                    kind: FormKind::Symbol(format!(
-                        "#resolved#{mark}#{}",
-                        definition_env.resolve(n)
-                    )),
-                    span: t.span,
+                None => match context {
+                    TemplateContext::Code if template_keyword(n) => Form {
+                        kind: FormKind::Symbol(format!("#syntax#{n}")),
+                        span: t.span,
+                    },
+                    TemplateContext::Code => Form {
+                        kind: FormKind::Symbol(format!(
+                            "#resolved#{mark}#{}",
+                            definition_env.resolve(n)
+                        )),
+                        span: t.span,
+                    },
+                    TemplateContext::Datum => t.clone(),
+                    TemplateContext::Quasiquote(_) if quasiquote_keyword(n) => Form {
+                        kind: FormKind::Symbol(format!("#syntax#{n}")),
+                        span: t.span,
+                    },
+                    TemplateContext::Quasiquote(_) => Form {
+                        kind: FormKind::Symbol(format!("#literal#{n}")),
+                        span: t.span,
+                    },
                 },
             },
         );
     }
+    if let FormKind::List(ts, None) = &t.kind
+        && ts.len() == 2
+        && let Some(head) = ts[0].symbol()
+        && let Some(operand_context) = quasiquote_operand_context(head, context)
+    {
+        let operand = expand_template_mode(
+            &ts[1],
+            c,
+            e,
+            definition_env,
+            ellipsis,
+            ellipsis_active,
+            operand_context,
+            mark,
+            repetition_path,
+        )?;
+        return Ok(Form {
+            kind: FormKind::List(
+                vec![
+                    Form {
+                        kind: FormKind::Symbol(format!("#syntax#{head}")),
+                        span: ts[0].span,
+                    },
+                    operand,
+                ],
+                None,
+            ),
+            span: t.span,
+        });
+    }
     match &t.kind {
-        FormKind::List(ts, None) if ts.len() == 2 && ts[0].symbol() == Some("quote") => {
+        FormKind::List(ts, None)
+            if context == TemplateContext::Code
+                && ts.len() == 2
+                && ts[0].symbol() == Some("quote") =>
+        {
             let mut quoted = expand_template_mode(
                 &ts[1],
                 c,
@@ -589,7 +680,7 @@ pub(super) fn expand_template_mode(
                 definition_env,
                 ellipsis,
                 ellipsis_active,
-                false,
+                TemplateContext::Datum,
                 mark,
                 repetition_path,
             )?;
@@ -618,12 +709,24 @@ pub(super) fn expand_template_mode(
                 definition_env,
                 ellipsis,
                 false,
-                false,
+                TemplateContext::Datum,
                 mark,
                 repetition_path,
             )
         }
         FormKind::List(ts, tail) => {
+            let tail_start = match (context, tail) {
+                (TemplateContext::Quasiquote(_), None) => quasiquote_tail_start(ts),
+                _ => None,
+            };
+            let unquoted_tail = tail_start.map(|start| Form {
+                kind: FormKind::List(ts[start..].to_vec(), None),
+                span: ts[start].span,
+            });
+            let (ts, tail) = match tail_start {
+                Some(start) => (&ts[..start], unquoted_tail.as_ref()),
+                None => (&ts[..], tail.as_deref()),
+            };
             let out = expand_template_sequence(
                 ts,
                 c,
@@ -631,12 +734,11 @@ pub(super) fn expand_template_mode(
                 definition_env,
                 ellipsis,
                 ellipsis_active,
-                resolve_free,
+                context,
                 mark,
                 repetition_path,
             )?;
             let tail = tail
-                .as_deref()
                 .map(|tail| {
                     expand_template_mode(
                         tail,
@@ -645,7 +747,7 @@ pub(super) fn expand_template_mode(
                         definition_env,
                         ellipsis,
                         ellipsis_active,
-                        resolve_free,
+                        context,
                         mark,
                         repetition_path,
                     )
@@ -673,7 +775,7 @@ pub(super) fn expand_template_mode(
                 definition_env,
                 ellipsis,
                 ellipsis_active,
-                resolve_free,
+                context,
                 mark,
                 repetition_path,
             )?),
@@ -691,7 +793,7 @@ pub(super) fn expand_template_sequence(
     definition_env: &Env,
     ellipsis: &str,
     ellipsis_active: bool,
-    resolve_free: bool,
+    context: TemplateContext,
     mark: u64,
     repetition_path: &mut Vec<usize>,
 ) -> Result<Vec<Form>, Error> {
@@ -719,7 +821,7 @@ pub(super) fn expand_template_sequence(
                     definition_env,
                     ellipsis,
                     ellipsis_active,
-                    resolve_free,
+                    context,
                     mark,
                     repetition_path,
                 );
@@ -735,7 +837,7 @@ pub(super) fn expand_template_sequence(
                 definition_env,
                 ellipsis,
                 ellipsis_active,
-                resolve_free,
+                context,
                 mark,
                 repetition_path,
             )?);
