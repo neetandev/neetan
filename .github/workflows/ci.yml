@@ -5,6 +5,7 @@ on:
     branches: [ master ]
   pull_request:
     branches: [ master ]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,17 +27,14 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
+      # A pull request checks Linux only. A push to master and a manual run also check Windows and macOS.
       matrix:
-        include:
-          - name: Linux x86_64
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - name: Windows x86_64
-            runner: windows-2025
-            target: x86_64-pc-windows-msvc
-          - name: macOS aarch64 (15)
-            runner: macos-15
-            target: aarch64-apple-darwin
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            '{"name": "Linux x86_64", "runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"}',
+            github.event_name != 'pull_request' && format(',{0},{1}',
+              '{"name": "Windows x86_64", "runner": "windows-2025", "target": "x86_64-pc-windows-msvc"}',
+              '{"name": "macOS aarch64 (15)", "runner": "macos-15", "target": "aarch64-apple-darwin"}') || '')) }}
     steps:
       - uses: actions/checkout@v4
 
