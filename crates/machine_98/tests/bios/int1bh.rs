@@ -1434,6 +1434,96 @@ fn int1bh_fdd_write_single_sector_ra() {
     );
 }
 
+/// Number of bytes of a transfer that ends inside its first 1024-byte sector.
+const PARTIAL_TRANSFER_SIZE: u16 = 243;
+
+/// Generates code that fills 1024 bytes of DATA_BUFFER with a byte and then
+/// runs an INT 1Bh read or write of PARTIAL_TRANSFER_SIZE bytes at sector 1.
+#[rustfmt::skip]
+fn make_fdd_partial_transfer_code(ah: u8, fill: u8) -> Vec<u8> {
+    let buf_lo = (DATA_BUFFER & 0xFF) as u8;
+    let buf_hi = ((DATA_BUFFER >> 8) & 0xFF) as u8;
+    let size_lo = (PARTIAL_TRANSFER_SIZE & 0xFF) as u8;
+    let size_hi = (PARTIAL_TRANSFER_SIZE >> 8) as u8;
+    vec![
+        0x31, 0xC0,                     // XOR AX, AX
+        0x8E, 0xC0,                     // MOV ES, AX
+        0xBF, buf_lo, buf_hi,           // MOV DI, DATA_BUFFER
+        0xB0, fill,                     // MOV AL, fill
+        0xB9, 0x00, 0x04,               // MOV CX, 1024
+        0xFC,                           // CLD
+        0xF3, 0xAA,                     // REP STOSB
+        0xBD, buf_lo, buf_hi,           // MOV BP, DATA_BUFFER
+        0xBB, size_lo, size_hi,         // MOV BX, PARTIAL_TRANSFER_SIZE
+        0xB9, 0x00, 0x03,               // MOV CX, cyl=0, len_code=3
+        0xBA, 0x01, 0x00,               // MOV DX, head=0, sector=1
+        0xB8, 0x90, ah,                 // MOV AX, ah:0x90 (drive 0)
+        0xCD, 0x1B,                     // INT 0x1B
+        0xA3, 0x00, 0x06,               // MOV [RESULT], AX
+        0xF4,                           // HLT
+    ]
+}
+
+#[test]
+fn int1bh_fdd_write_partial_sector_pads_with_zero_vm() {
+    // AH=0x55: MF(bit6) + SEEK(bit4) + Write(0x05)
+    let code = make_fdd_partial_transfer_code(0x55, 0xBB);
+    let machine = boot_and_run_fdd_vm(
+        &code,
+        Some((0, make_standard_2hd_disk(false))),
+        INT1BH_BUDGET,
+    );
+    let state = machine.inspection_state();
+    assert_result_ah(&state.memory.ram, 0x00, "FDD write partial sector");
+
+    let disk = machine.bus.floppy_disk(0).expect("disk should be inserted");
+    let sector = disk
+        .find_sector_near_track_index(0, 0, 0, 1, 3)
+        .expect("sector 1 should exist");
+    let (written, padding) = sector.data.split_at(usize::from(PARTIAL_TRANSFER_SIZE));
+    assert!(
+        written.iter().all(|&b| b == 0xBB),
+        "transferred bytes of sector 1 should be 0xBB"
+    );
+    assert!(
+        padding.iter().all(|&b| b == 0x00),
+        "rest of sector 1 should be 0x00"
+    );
+}
+
+#[test]
+fn int1bh_fdd_read_partial_sector_vm() {
+    // AH=0x56: MF(bit6) + SEEK(bit4) + Read(0x06)
+    let code = make_fdd_partial_transfer_code(0x56, 0xCC);
+    let machine = boot_and_run_fdd_vm(
+        &code,
+        Some((0, make_standard_2hd_disk(false))),
+        INT1BH_BUDGET,
+    );
+    let state = machine.inspection_state();
+    assert_result_ah(&state.memory.ram, 0x00, "FDD read partial sector");
+
+    let ram = &state.memory.ram;
+    let buffer_start = DATA_BUFFER as usize;
+    let transfer_end = buffer_start + usize::from(PARTIAL_TRANSFER_SIZE);
+    assert_eq!(
+        ram[buffer_start], 0x01,
+        "first byte should be the sector 1 marker"
+    );
+    assert!(
+        ram[buffer_start + 1..transfer_end]
+            .iter()
+            .all(|&b| b == 0xA5),
+        "transferred bytes should hold the sector 1 data"
+    );
+    assert!(
+        ram[transfer_end..buffer_start + 1024]
+            .iter()
+            .all(|&b| b == 0xCC),
+        "bytes after the transfer should keep their value"
+    );
+}
+
 // ============================================================================
 // §12.2 FDD Write - Write Protected
 // ============================================================================

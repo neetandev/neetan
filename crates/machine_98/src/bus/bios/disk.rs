@@ -105,7 +105,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 } else {
                     sector_size
                 };
-                let sector_count = size / sector_size;
+                let sector_count = size.div_ceil(sector_size);
                 if !self.floppy.has_drive(drive) {
                     return 0x60;
                 }
@@ -127,8 +127,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 let mut offset = 0u32;
                 let mut current_r = r;
                 for _ in 0..sector_count {
+                    let transfer = (size - offset as usize).min(sector_size);
                     let mut data = vec![0u8; sector_size];
-                    for (j, data_byte) in data.iter_mut().enumerate() {
+                    for (j, data_byte) in data.iter_mut().take(transfer).enumerate() {
                         *data_byte = self.read_mem_byte(buf_addr + offset + j as u32);
                     }
                     if !self.floppy.write_sector_data(
@@ -162,12 +163,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
                             break;
                         }
                     }
-                    offset += sector_size as u32;
+                    offset += transfer as u32;
                     current_r += 1;
                 }
-                // If no sector was written at all, the starting sector
-                // didn't exist - return 0xE0. Otherwise the FDC reached
-                // EOT and reports success for whatever was transferred.
+                // The terminal count ends a transfer inside its last sector.
+                // The FDC writes 00h to the rest of that sector. If no sector
+                // was written at all, the starting sector didn't exist - return
+                // 0xE0. Otherwise the FDC reached EOT and reports success for
+                // whatever was transferred.
                 if offset == 0 { 0xE0 } else { 0x00 }
             }
             0x02 | 0x06 => {
@@ -198,24 +201,26 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 if ah & 0x10 != 0 {
                     self.fdd_seek_cylinder[drive] = c;
                 }
-                let sector_count = size / sector_size;
+                let sector_count = size.div_ceil(sector_size);
                 let multi_track = ah & 0x80 != 0;
                 let mut track_index = (self.fdd_seek_cylinder[drive] as usize) * 2 + hd as usize;
 
                 let mut offset = 0u32;
                 let mut current_r = r;
                 for _ in 0..sector_count {
+                    let remaining = size - offset as usize;
                     if let Some(data) = self
                         .floppy
                         .read_sector_data(drive, track_index, c, h, current_r, n_val)
                         .map(<[u8]>::to_vec)
                     {
+                        let transfer = remaining.min(data.len());
                         if !is_diagnostic {
-                            for (j, &byte) in data.iter().enumerate() {
+                            for (j, &byte) in data.iter().take(transfer).enumerate() {
                                 self.write_mem_byte(buf_addr + offset + j as u32, byte);
                             }
                         }
-                        offset += data.len() as u32;
+                        offset += transfer as u32;
                     } else if multi_track && hd == 0 {
                         // Head switch: try head 1 on same cylinder.
                         hd = 1;
@@ -227,12 +232,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
                             .read_sector_data(drive, track_index, c, h, current_r, n_val)
                             .map(<[u8]>::to_vec)
                         {
+                            let transfer = remaining.min(data.len());
                             if !is_diagnostic {
-                                for (j, &byte) in data.iter().enumerate() {
+                                for (j, &byte) in data.iter().take(transfer).enumerate() {
                                     self.write_mem_byte(buf_addr + offset + j as u32, byte);
                                 }
                             }
-                            offset += data.len() as u32;
+                            offset += transfer as u32;
                         } else {
                             // Diagnostic read returns 0x00 on error.
                             return if is_diagnostic { 0x00 } else { 0xE0 };
