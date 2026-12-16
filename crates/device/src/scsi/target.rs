@@ -150,6 +150,22 @@ impl ScsiTarget {
         }
     }
 
+    /// Returns the drive type of a data transfer since the last call and
+    /// clears the record. A disk reports a hard disk transfer and a CD-ROM a
+    /// CD-ROM transfer.
+    pub fn take_drive_activity(&self) -> common::DriveActivity {
+        match self {
+            ScsiTarget::Disk(disk) => common::DriveActivity {
+                hard_disk: disk.take_drive_access(),
+                ..common::DriveActivity::default()
+            },
+            ScsiTarget::Cdrom(cdrom) => common::DriveActivity {
+                cdrom: cdrom.take_drive_access(),
+                ..common::DriveActivity::default()
+            },
+        }
+    }
+
     /// Flushes pending writes to the backing file. Returns the error of a
     /// failed write.
     pub fn flush(&mut self) -> Result<(), common::FlushError> {

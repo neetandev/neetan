@@ -372,6 +372,23 @@ impl TownsScsiController {
         self.targets.get(id).is_some_and(Option::is_some)
     }
 
+    /// Returns the drive types with a data transfer of an attached target
+    /// since the last call and clears the records.
+    pub fn take_drive_activity(&self) -> common::DriveActivity {
+        let mut activity = common::DriveActivity::default();
+        for target in self.targets.iter().flatten() {
+            activity |= target.take_drive_activity();
+        }
+        activity
+    }
+
+    /// Clears the data transfer record of the target at `id`.
+    pub fn clear_target_drive_activity(&self, id: usize) {
+        if let Some(Some(target)) = self.targets.get(id) {
+            target.take_drive_activity();
+        }
+    }
+
     /// Returns the number of 512-byte blocks of the hard disk at `id`.
     pub fn disk_block_count(&self, id: usize) -> Option<u32> {
         self.targets.get(id)?.as_ref()?.disk_block_count()
@@ -962,5 +979,49 @@ mod tests {
         select_and_command(&mut spc, &read);
         assert_eq!(spc.phase(), Phase::DataIn);
         assert_eq!(complete_data_in(&mut spc), sector);
+    }
+
+    #[test]
+    fn guest_read_and_write_report_hard_disk_activity() {
+        let hard_disk = common::DriveActivity {
+            hard_disk: true,
+            ..common::DriveActivity::default()
+        };
+        let mut spc = controller_with_disk(256);
+        assert!(spc.take_drive_activity().is_idle());
+
+        select_and_command(&mut spc, &[opcode::READ10, 0, 0, 0, 0, 1, 0, 0, 1, 0]);
+        complete_data_in(&mut spc);
+        assert_eq!(spc.take_drive_activity(), hard_disk);
+        assert!(spc.take_drive_activity().is_idle());
+        spc.io_read(0x0C30, 0);
+        spc.io_read(0x0C30, 0);
+
+        let write = [opcode::WRITE10, 0, 0, 0, 0, 2, 0, 0, 1, 0];
+        assert_eq!(
+            spc.execute_data_out_direct(0, &write, &[0x11; 512]),
+            Some(status::GOOD)
+        );
+        assert_eq!(spc.take_drive_activity(), hard_disk);
+    }
+
+    #[test]
+    fn metadata_state_and_cleared_target_report_no_activity() {
+        let mut spc = controller_with_disk(256);
+        select_and_command(&mut spc, &[opcode::INQUIRY, 0, 0, 0, 36, 0]);
+        complete_data_in(&mut spc);
+        spc.io_read(0x0C30, 0);
+        spc.io_read(0x0C30, 0);
+        let capacity = [opcode::READ_CAPACITY, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(spc.execute_data_in_direct(0, &capacity).is_some());
+        let state = spc.capture_state().expect("capture of the state");
+        spc.restore_state(state).expect("restore of the state");
+        spc.flush().expect("flush succeeds");
+        assert!(spc.take_drive_activity().is_idle());
+
+        let read = [opcode::READ10, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+        assert!(spc.execute_data_in_direct(0, &read).is_some());
+        spc.clear_target_drive_activity(0);
+        assert!(spc.take_drive_activity().is_idle());
     }
 }

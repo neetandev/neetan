@@ -760,6 +760,10 @@ impl<const CPU_MODEL: u8, T: TraceSink> Machine for TownsMachine<CPU_MODEL, T> {
         self.bus.flush_hdds()
     }
 
+    fn take_drive_activity(&mut self) -> common::DriveActivity {
+        self.bus.take_drive_activity()
+    }
+
     fn hdd_image_bytes(&self, drive: usize) -> Option<Vec<u8>> {
         self.bus.hdd_image_bytes(drive)
     }

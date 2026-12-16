@@ -353,6 +353,8 @@ pub struct X68kBus<T: TraceSink = NoTrace> {
     spc: Mb89352Spc,
     spc_irq_line: bool,
     floppy_drives: [Option<MountedFloppy>; 4],
+    /// Sticky flag of a floppy sector or track data transfer.
+    floppy_access: common::DriveAccessFlag,
     opm: OpnFm<Ym2151>,
     adpcm: Msm6258,
     midi_card: Option<Ym3802>,
@@ -471,6 +473,7 @@ impl<T: TraceSink> X68kBus<T> {
             spc: Mb89352Spc::new(cpu_clock_hz),
             spc_irq_line: false,
             floppy_drives: [None, None, None, None],
+            floppy_access: common::DriveAccessFlag::new(),
             opm: OpnFm::new(model.cpu_clock_hz(cpu_mode), sample_rate, OPM_CLOCK_HZ),
             adpcm: Msm6258::new(sample_rate),
             midi_card: None,
@@ -947,6 +950,17 @@ impl<T: TraceSink> X68kBus<T> {
     /// Returns the completed video-frame dimensions.
     pub fn display_dimensions(&self) -> (u32, u32) {
         self.renderer.dimensions()
+    }
+
+    /// Returns the drive types with a guest data transfer since the last call
+    /// and clears them.
+    pub fn take_drive_activity(&mut self) -> common::DriveActivity {
+        self.spc.take_drive_activity()
+            | common::DriveActivity {
+                floppy: self.floppy_access.take(),
+                hard_disk: self.hdc.take_drive_access(),
+                ..common::DriveActivity::default()
+            }
     }
 
     /// Installs the local-calendar source used for the first RTC access.

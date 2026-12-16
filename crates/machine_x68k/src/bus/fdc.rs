@@ -409,7 +409,8 @@ impl<T: TraceSink> X68kBus<T> {
         true
     }
 
-    /// Returns a copy of the sector named by the current command.
+    /// Returns a copy of the sector named by the current command. A found
+    /// sector records a floppy access.
     fn fdc_sector_data(&self, drive: usize) -> Option<Vec<u8>> {
         let mounted = self.floppy_drives.get(drive)?.as_ref()?;
         let track_index = self.fdc.current_track_index();
@@ -421,10 +422,12 @@ impl<T: TraceSink> X68kBus<T> {
             state.r,
             state.n,
         )?;
+        self.floppy_access.record();
         Some(sector.data.clone())
     }
 
-    /// Persists the accumulated write FIFO to the target sector.
+    /// Persists the accumulated write FIFO to the target sector. A written
+    /// sector records a floppy access.
     fn flush_fdc_write_sector(&mut self) {
         let drive = self.fdc.current_drive();
         let track_index = self.fdc.current_track_index();
@@ -432,12 +435,15 @@ impl<T: TraceSink> X68kBus<T> {
         let (c, h, r, n) = (state.c, state.h, state.r, state.n);
         let data = self.fdc.execution_write_buf().to_vec();
         let deleted_mark = self.fdc.is_write_deleted();
-        if let Some(mounted) = self.floppy_drives[drive].as_mut() {
-            mounted.write_sector_data(track_index, c, h, r, n, &data, deleted_mark);
+        if let Some(mounted) = self.floppy_drives[drive].as_mut()
+            && mounted.write_sector_data(track_index, c, h, r, n, &data, deleted_mark)
+        {
+            self.floppy_access.record();
         }
     }
 
-    /// Builds the track from the streamed ID bytes and formats it.
+    /// Builds the track from the streamed ID bytes and formats it. A
+    /// formatted track records a floppy access.
     fn flush_fdc_format(&mut self) {
         let drive = self.fdc.current_drive();
         let track_index = self.fdc.current_track_index();
@@ -455,6 +461,7 @@ impl<T: TraceSink> X68kBus<T> {
             && let Some(mounted) = self.floppy_drives[drive].as_mut()
         {
             mounted.format_track(track_index, &chrn, data_n, fill_byte);
+            self.floppy_access.record();
         }
         self.fdc.complete_success();
     }
@@ -1010,5 +1017,98 @@ mod tests {
             .collect();
         assert_eq!(&result[..3], &[0, 0, 0]);
         assert_eq!(&result[3..], &[0, 0, 2, SECTOR_SIZE_CODE]);
+    }
+
+    /// Writes the bytes of an FDC command to the data register.
+    fn write_fdc_command(bus: &mut X68kBus, bytes: &[u8]) {
+        for &value in bytes {
+            write_register(bus, 0xE94003, value);
+        }
+    }
+
+    /// Reads the seven result bytes of a finished data command.
+    fn drain_fdc_result(bus: &mut X68kBus) {
+        for _ in 0..7 {
+            read_register(bus, 0xE94003);
+        }
+    }
+
+    #[test]
+    fn sector_read_and_write_record_floppy_activity_until_taken() {
+        let floppy = common::DriveActivity {
+            floppy: true,
+            ..common::DriveActivity::default()
+        };
+        let mut bus = bus(X68kModel::X68000);
+        bus.insert_floppy(0, two_sector_disk(), None).unwrap();
+        bus.set_fdc_forced_ready(true);
+        assert!(bus.take_drive_activity().is_idle());
+
+        write_fdc_command(
+            &mut bus,
+            &[
+                0x46,
+                0x00,
+                0x00,
+                0x00,
+                0x01,
+                SECTOR_SIZE_CODE,
+                0x01,
+                0x1B,
+                0xFF,
+            ],
+        );
+        assert_eq!(bus.take_drive_activity(), floppy);
+        assert!(bus.take_drive_activity().is_idle());
+        bus.on_fdc_terminal_count();
+        drain_fdc_result(&mut bus);
+
+        write_fdc_command(
+            &mut bus,
+            &[
+                0x45,
+                0x00,
+                0x00,
+                0x00,
+                0x02,
+                SECTOR_SIZE_CODE,
+                0x02,
+                0x1B,
+                0xFF,
+            ],
+        );
+        assert!(bus.take_drive_activity().is_idle());
+        for _ in 0..SECTOR_BYTES {
+            write_register(&mut bus, 0xE94003, 0x5A);
+        }
+        assert_eq!(bus.take_drive_activity(), floppy);
+        drain_fdc_result(&mut bus);
+        assert_eq!(
+            bus.floppy_drives[0].as_ref().and_then(|mounted| mounted
+                .image()
+                .find_sector_near_track_index(0, 0, 0, 2, SECTOR_SIZE_CODE)
+                .map(|sector| sector.data[0])),
+            Some(0x5A)
+        );
+    }
+
+    #[test]
+    fn read_id_head_movement_media_handling_and_state_record_no_floppy_activity() {
+        let mut bus = bus(X68kModel::X68000);
+        bus.insert_floppy(0, two_sector_disk(), None).unwrap();
+        bus.set_fdc_forced_ready(true);
+        write_fdc_command(&mut bus, &[0x4A, 0x00]);
+        drain_fdc_result(&mut bus);
+        write_fdc_command(&mut bus, &[0x07, 0x00]);
+        write_fdc_command(&mut bus, &[0x0F, 0x00, 0x05]);
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        bus.flush_floppies().expect("flush succeeds");
+        bus.eject_floppy(0);
+
+        assert!(bus.take_drive_activity().is_idle());
     }
 }

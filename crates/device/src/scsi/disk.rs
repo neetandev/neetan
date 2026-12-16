@@ -4,6 +4,8 @@
 //! 512-byte-sector image and tracks sense data across REQUEST SENSE. A host
 //! adapter front-end feeds it CDBs and moves the data-phase bytes.
 
+use common::DriveAccessFlag;
+
 use crate::{
     disk::MountedHdd,
     scsi::command::{
@@ -19,6 +21,8 @@ pub const SCSI_BLOCK_SIZE: usize = 512;
 pub struct ScsiDisk {
     drive: MountedHdd,
     sense: SenseData,
+    /// Sticky flag of a block data transfer.
+    access: DriveAccessFlag,
 }
 
 impl ScsiDisk {
@@ -27,7 +31,14 @@ impl ScsiDisk {
         Self {
             drive,
             sense: SenseData::CLEAR,
+            access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Returns whether a block data transfer happened since the last call
+    /// and clears the record.
+    pub fn take_drive_access(&self) -> bool {
+        self.access.take()
     }
 
     /// Returns the current in-memory bytes of the mounted image.
@@ -142,6 +153,7 @@ impl ScsiDisk {
         for lba in 0..self.block_count() {
             self.drive.write_sector(lba, &zero);
         }
+        self.access.record();
         self.ok()
     }
 
@@ -188,6 +200,7 @@ impl ScsiDisk {
             if !self.drive.write_sector(lba + index, sector) {
                 return self.fail(sense_key::MEDIUM_ERROR, asc::NO_ADDITIONAL);
             }
+            self.access.record();
         }
         self.ok()
     }
@@ -220,7 +233,10 @@ impl ScsiDisk {
         let mut out = Vec::with_capacity(blocks as usize * SCSI_BLOCK_SIZE);
         for index in 0..blocks {
             match self.drive.read_sector(lba + index) {
-                Some(sector) => out.extend_from_slice(sector),
+                Some(sector) => {
+                    out.extend_from_slice(sector);
+                    self.access.record();
+                }
                 None => {
                     return (
                         Vec::new(),
@@ -374,5 +390,45 @@ mod tests {
             disk.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]),
             status::GOOD
         );
+    }
+
+    #[test]
+    fn read_write_and_format_record_drive_access_until_taken() {
+        let mut disk = disk_with_blocks(256);
+        assert!(!disk.take_drive_access());
+
+        let (_, st) = disk.data_in(&[opcode::READ10, 0, 0, 0, 0, 1, 0, 0, 1, 0]);
+        assert_eq!(st, status::GOOD);
+        assert!(disk.take_drive_access());
+        assert!(!disk.take_drive_access());
+
+        let write = [opcode::WRITE10, 0, 0, 0, 0, 2, 0, 0, 1, 0];
+        assert_eq!(
+            disk.write_data_out(&write, &[0x5A; SCSI_BLOCK_SIZE]),
+            status::GOOD
+        );
+        assert!(disk.take_drive_access());
+
+        let format = [opcode::FORMAT_UNIT, 0, 0, 0, 0, 0];
+        assert_eq!(disk.execute_no_data(&format), status::GOOD);
+        assert!(disk.take_drive_access());
+    }
+
+    #[test]
+    fn metadata_commands_failed_reads_and_flush_record_no_drive_access() {
+        let mut disk = disk_with_blocks(256);
+        disk.data_in(&[opcode::INQUIRY, 0, 0, 0, 36, 0]);
+        disk.data_in(&[opcode::READ_CAPACITY, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        disk.data_in(&[opcode::MODE_SENSE6, 0, 0, 0, 12, 0]);
+        disk.data_in(&[opcode::READ10, 0, 0, 0, 0x10, 0, 0, 0, 1, 0]);
+        disk.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
+        disk.data_in(&[opcode::READ10, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        disk.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
+        disk.execute_no_data(&[opcode::SEEK10, 0, 0, 0, 0, 4, 0, 0, 0, 0]);
+        let state = disk.capture_state();
+        disk.restore_state(state);
+        disk.flush().expect("flush succeeds");
+
+        assert!(!disk.take_drive_access());
     }
 }

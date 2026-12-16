@@ -1425,6 +1425,7 @@ impl<T: TraceSink> TownsBus<T> {
             device::disk::mounted_hdd_from_backing(image, backing),
         );
         let partition_count = self.scsi_ms_dos_partition_count(drive).max(1);
+        self.scsi.clear_target_drive_activity(drive);
         for partition in 0..partition_count {
             self.memory.register_scsi_hdd(drive as u8, partition);
         }
@@ -1459,6 +1460,17 @@ impl<T: TraceSink> TownsBus<T> {
     /// Flushes all attached hard disks to their backing files.
     pub(crate) fn flush_hdds(&mut self) -> Result<(), common::FlushError> {
         self.scsi.flush()
+    }
+
+    /// Returns the drive types with a guest data transfer since the last call
+    /// and clears them.
+    pub(crate) fn take_drive_activity(&mut self) -> common::DriveActivity {
+        self.scsi.take_drive_activity()
+            | common::DriveActivity {
+                floppy: self.fdc.take_drive_access(),
+                cdrom: self.cdc.take_drive_access(),
+                ..common::DriveActivity::default()
+            }
     }
 
     /// Reasserts or clears the shared sound IRQ 13 line (slave IR5). The OPN2 FM
@@ -2335,5 +2347,112 @@ mod tests {
         assert_eq!(read_serial_bits(&mut bus, 56, 8), 0x02);
         assert_eq!(read_serial_bits(&mut bus, 88, 8), 0xFE);
         assert_eq!(read_serial_bits(&mut bus, 248, 8), 0x04);
+    }
+
+    /// Builds a one-track floppy with two 256-byte sectors.
+    fn two_sector_floppy() -> device::floppy::FloppyImage {
+        use device::floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage};
+        let sectors = (1..=2)
+            .map(|record| D88Sector {
+                cylinder: 0,
+                head: 0,
+                record,
+                size_code: 1,
+                sector_count: 2,
+                mfm_flag: 0x00,
+                deleted: 0x00,
+                status: 0x00,
+                reserved: [0; 5],
+                data: vec![record; 256],
+                source_offset: None,
+            })
+            .collect();
+        FloppyImage::from_d88(D88Disk::from_tracks(
+            String::new(),
+            false,
+            D88MediaType::Disk2HD,
+            vec![Some(sectors)],
+        ))
+    }
+
+    /// Builds a bus with a SCSI disk at ID 0, a floppy in drive 0 and a
+    /// data CD.
+    fn bus_with_media() -> TownsBus<AccessTrace> {
+        let mut bus = traced_bus();
+        let hdd = device::disk::HddImage::from_raw_flat(vec![0; 256 * 512]).unwrap();
+        bus.insert_hdd_backed(0, hdd, common::MediaBacking::Ram);
+        bus.insert_floppy_backed(0, two_sector_floppy(), common::MediaBacking::Ram);
+        let cue = "FILE \"test.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n";
+        bus.insert_cdrom(device::cdrom::CdImage::from_cue(cue, vec![0; 2048 * 20]).unwrap());
+        bus
+    }
+
+    #[test]
+    fn hle_transfers_report_their_drive_types() {
+        use common::{CdromIo, DiskIo, DriveActivity};
+
+        let mut bus = bus_with_media();
+        let mut disk = super::dos_adapter::DosDiskIo {
+            floppy: &mut bus.fdc,
+            scsi: &mut bus.scsi,
+            cdrom: &mut bus.cdc,
+            os_rom: crate::rom::hle_os_rom_image(),
+        };
+        assert!(disk.read_sectors(0xB0, 1, 2).is_ok());
+        assert!(disk.write_sectors(0xB0, 3, &[0x5A; 512]).is_ok());
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                hard_disk: true,
+                ..DriveActivity::default()
+            }
+        );
+
+        let mut disk = super::dos_adapter::DosDiskIo {
+            floppy: &mut bus.fdc,
+            scsi: &mut bus.scsi,
+            cdrom: &mut bus.cdc,
+            os_rom: crate::rom::hle_os_rom_image(),
+        };
+        assert!(disk.read_sectors(0x20, 0, 1).is_ok());
+        assert!(disk.write_sectors(0x20, 1, &[0x33; 256]).is_ok());
+        let mut sector = [0u8; 2048];
+        assert_eq!(disk.read_sector_cooked(2, &mut sector), Some(2048));
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                floppy: true,
+                cdrom: true,
+                ..DriveActivity::default()
+            }
+        );
+        assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn media_handling_metadata_and_state_report_no_drive_activity() {
+        use common::{CdromIo, DiskIo};
+
+        let mut bus = bus_with_media();
+        let disk = super::dos_adapter::DosDiskIo {
+            floppy: &mut bus.fdc,
+            scsi: &mut bus.scsi,
+            cdrom: &mut bus.cdc,
+            os_rom: crate::rom::hle_os_rom_image(),
+        };
+        assert_eq!(DiskIo::total_sectors(&disk, 0xB0), Some(256));
+        assert_eq!(disk.sector_size(0x20), Some(256));
+        assert!(disk.track_info(1).is_some());
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        bus.flush_hdds().expect("flush succeeds");
+        bus.flush_floppies().expect("flush succeeds");
+        bus.eject_floppy(0);
+        bus.eject_cdrom();
+
+        assert!(bus.take_drive_activity().is_idle());
     }
 }

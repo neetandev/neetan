@@ -245,9 +245,10 @@ impl<T: TraceSink> TownsBus<T> {
         };
         let mut sector = [0u8; CD_SECTOR_BYTES];
         for index in 0..count {
-            if !self
+            if self
                 .cdc
                 .read_user_data_direct(block.wrapping_add(u32::from(index)), &mut sector)
+                .is_none()
             {
                 cpu.set_bx(count - index);
                 return DiskStatus::HardError(DETAIL_MEDIA_ERROR);
@@ -262,7 +263,7 @@ impl<T: TraceSink> TownsBus<T> {
     /// Reads one CD-ROM sector to `address` for the boot device search.
     pub(super) fn cdrom_read_sector_to(&mut self, block: u32, address: u32) -> bool {
         let mut sector = [0u8; CD_SECTOR_BYTES];
-        if !self.cdc.read_user_data_direct(block, &mut sector) {
+        if self.cdc.read_user_data_direct(block, &mut sector).is_none() {
             return false;
         }
         self.write_buffer(address, &sector);
@@ -806,5 +807,47 @@ mod tests {
         let cpu = call(&mut bus, 0x0510, 1, 0, 0);
         assert_eq!(cpu.ah(), STATUS_DEVICE);
         assert_eq!(cpu.flags() & 1, 1);
+    }
+
+    #[test]
+    fn sector_reads_light_their_drive_type_and_status_calls_stay_dark() {
+        use common::DriveActivity;
+
+        let mut bus = hle_bus();
+        bus.insert_floppy_backed(0, floppy_image(), common::MediaBacking::ReadOnly);
+        let image = device::disk::HddImage::from_raw_flat(vec![0; 256 * 512]).expect("hdd image");
+        bus.insert_hdd_backed(0, image, common::MediaBacking::ReadOnly);
+        bus.insert_cdrom(cd_image(4));
+        call(&mut bus, 0x0320, 0, 0, 0);
+        call(&mut bus, 0x02B0, 0, 0, 0);
+        call(&mut bus, 0x03C0, 0, 0, 0);
+        call(&mut bus, 0x03C0, 0, 0, 0);
+        assert!(bus.take_drive_activity().is_idle());
+
+        assert_eq!(call(&mut bus, 0x0520, 1, 0, 0x0001).ah(), 0);
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                floppy: true,
+                ..DriveActivity::default()
+            }
+        );
+        assert_eq!(call(&mut bus, 0x05B0, 1, 0, 2).ah(), 0);
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                hard_disk: true,
+                ..DriveActivity::default()
+            }
+        );
+        assert_eq!(call(&mut bus, 0x05C0, 1, 0, 1).ah(), 0);
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                cdrom: true,
+                ..DriveActivity::default()
+            }
+        );
+        assert!(bus.take_drive_activity().is_idle());
     }
 }
