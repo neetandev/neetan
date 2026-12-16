@@ -19,7 +19,7 @@ use std::{
 
 use at::{AT_DRIVE_COUNT, AT_DRIVES_READY_MASK};
 pub use at::{DorEffect, FdcDataRate};
-use common::warn;
+use common::{DriveAccessFlag, warn};
 
 use crate::floppy::{
     FloppyImage, MountedFloppy,
@@ -1513,6 +1513,8 @@ pub struct FloppyController {
     /// Drives with a new disk whose ready line rises when the disk is spun up
     /// (bit per drive 0-3).
     drive_ready_pending: u8,
+    /// Sticky flag of a sector data transfer on any drive.
+    access: DriveAccessFlag,
 }
 
 impl Default for FloppyController {
@@ -1531,7 +1533,19 @@ impl FloppyController {
             drives: [None, None, None, None],
             fdc_media: FDC_MEDIA_DEFAULT,
             drive_ready_pending: 0,
+            access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Records a sector data transfer that bypasses the sector accessors.
+    pub fn record_drive_access(&self) {
+        self.access.record();
+    }
+
+    /// Returns whether a sector data transfer happened since the last call
+    /// and clears the record.
+    pub fn take_drive_access(&self) -> bool {
+        self.access.take()
     }
 
     /// Captures the electronics state and mounted media identities.
@@ -1843,6 +1857,7 @@ impl FloppyController {
     }
 
     /// Reads sector data from the specified drive by C/H/R/N near the given track index.
+    /// A found sector records a drive access.
     pub fn read_sector_data(
         &self,
         drive: usize,
@@ -1852,14 +1867,18 @@ impl FloppyController {
         r: u8,
         n: u8,
     ) -> Option<&[u8]> {
-        self.drives[drive]
+        let data = self.drives[drive]
             .as_ref()
             .and_then(|mounted| {
                 mounted
                     .image()
                     .find_sector_near_track_index(track_index, c, h, r, n)
             })
-            .map(|s| s.data.as_slice())
+            .map(|s| s.data.as_slice());
+        if data.is_some() {
+            self.access.record();
+        }
+        data
     }
 
     /// Returns the full sector record matching C/H/R/N near the given track
@@ -1896,7 +1915,8 @@ impl FloppyController {
     /// Writes sector data and its data address mark, deleted or normal, to
     /// the specified drive by C/H/R/N near the given track index. A
     /// read-only disk keeps its data. Returns `false` if the drive is empty
-    /// or the sector does not exist on a writable disk.
+    /// or the sector does not exist on a writable disk. A successful write
+    /// records a drive access.
     #[allow(clippy::too_many_arguments)]
     pub fn write_sector_data(
         &mut self,
@@ -1909,16 +1929,21 @@ impl FloppyController {
         data: &[u8],
         deleted_mark: bool,
     ) -> bool {
-        match self.drives[drive].as_mut() {
+        let written = match self.drives[drive].as_mut() {
             Some(mounted) => mounted.write_sector_data(track_index, c, h, r, n, data, deleted_mark),
             None => false,
+        };
+        if written {
+            self.access.record();
         }
+        written
     }
 
     /// Writes sector data and its data address mark, deleted or normal, to
     /// the sector in a slot of a track of the specified drive. A read-only
     /// disk keeps its data. Returns `false` if the drive is empty or the slot
-    /// holds no sector on a writable disk.
+    /// holds no sector on a writable disk. A successful write records a drive
+    /// access.
     pub fn write_sector_at(
         &mut self,
         drive: usize,
@@ -1927,14 +1952,19 @@ impl FloppyController {
         data: &[u8],
         deleted_mark: bool,
     ) -> bool {
-        match self.drives[drive].as_mut() {
+        let written = match self.drives[drive].as_mut() {
             Some(mounted) => mounted.write_sector_at(track_index, slot, data, deleted_mark),
             None => false,
+        };
+        if written {
+            self.access.record();
         }
+        written
     }
 
     /// Formats a track on the specified drive. Replaces the track's sectors
     /// with new ones described by `chrn` entries, filled with `fill_byte`.
+    /// Formatting a mounted disk records a drive access.
     pub fn format_track(
         &mut self,
         drive: usize,
@@ -1945,6 +1975,7 @@ impl FloppyController {
     ) {
         if let Some(mounted) = self.drives[drive].as_mut() {
             mounted.format_track(track_index, chrn, data_n, fill_byte);
+            self.access.record();
         }
     }
 
@@ -3052,5 +3083,59 @@ mod tests {
         );
 
         controller.eject_drive(0);
+    }
+
+    #[test]
+    fn sector_read_records_drive_access_until_taken() {
+        let mut controller = FloppyController::new();
+        controller.insert_drive(0, single_sector_floppy_image(0x11), None);
+        assert!(!controller.take_drive_access());
+
+        assert!(controller.read_sector_data(0, 0, 0, 0, 1, 0).is_some());
+        assert!(controller.take_drive_access());
+        assert!(!controller.take_drive_access());
+    }
+
+    #[test]
+    fn sector_write_and_format_record_drive_access() {
+        let mut controller = FloppyController::new();
+        controller.insert_drive(0, single_sector_floppy_image(0x11), None);
+
+        assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &[0x22; 128], false));
+        assert!(controller.take_drive_access());
+        assert!(controller.write_sector_at(0, 0, 0, &[0x33; 128], false));
+        assert!(controller.take_drive_access());
+        controller.format_track(0, 0, &[(0, 0, 1, 0)], 0, 0xE5);
+        assert!(controller.take_drive_access());
+    }
+
+    #[test]
+    fn sector_lookups_and_missing_sectors_record_no_drive_access() {
+        let mut controller = FloppyController::new();
+        controller.insert_drive(0, single_sector_floppy_image(0x11), None);
+
+        assert!(controller.find_sector(0, 0, 0, 0, 1, 0).is_some());
+        assert!(controller.sector_at_index(0, 0, 0).is_some());
+        assert!(controller.read_id_at_index(0, 0, 0).is_some());
+        assert_eq!(controller.boot_sector_size_code(0), Some(0));
+        assert!(controller.read_sector_data(0, 0, 0, 0, 9, 0).is_none());
+        assert!(!controller.write_sector_data(1, 0, 0, 0, 1, 0, &[0; 128], false));
+        assert!(!controller.take_drive_access());
+    }
+
+    #[test]
+    fn media_handling_and_state_records_no_drive_access() {
+        let image = single_sector_floppy_image(0x11);
+        let file = TemporaryFile::new("fdc_access", "image.d88", &image.to_bytes());
+        let mut controller = FloppyController::new();
+        controller.insert_drive(0, image, Some(file.path().to_path_buf()));
+        assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &[0x22; 128], false));
+        assert!(controller.take_drive_access());
+        controller.flush_all_drives().expect("flush succeeds");
+        let state = controller.capture_state().unwrap();
+        controller.restore_state(state).unwrap();
+        controller.eject_drive(0);
+
+        assert!(!controller.take_drive_access());
     }
 }

@@ -197,6 +197,12 @@ impl Controller {
         self.engine.current_sector()
     }
 
+    /// Returns whether a block moved between a drive and the buffer since
+    /// the last call and clears the record.
+    pub(super) fn take_drive_access(&self) -> bool {
+        self.engine.take_drive_access()
+    }
+
     /// Handles a write to port 0x80 (data register).
     pub(super) fn write_data(&mut self, value: u8, drives: &[Option<MountedHdd>; 2]) -> SasiAction {
         match self.phase {

@@ -12,6 +12,7 @@ mod x68k_hdc;
 
 use std::{cell::Cell, path::PathBuf};
 
+use common::DriveAccessFlag;
 pub use lle::{SasiAction, SasiPhase};
 pub use x68k_hdc::{X68K_SASI_DRIVE_COUNT, X68kSasiHdc, X68kSasiHdcState};
 
@@ -54,6 +55,7 @@ pub struct SasiController {
     yield_requested: Cell<bool>,
     rom: Option<Box<[u8; ROM_SIZE]>>,
     drives: [Option<MountedHdd>; 2],
+    access: DriveAccessFlag,
 }
 
 impl Default for SasiController {
@@ -71,7 +73,24 @@ impl SasiController {
             yield_requested: Cell::new(false),
             rom: None,
             drives: [None, None],
+            access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Returns whether a sector data transfer happened since the last call
+    /// and clears the record.
+    pub fn take_drive_access(&self) -> bool {
+        let bios_access = self.access.take();
+        let controller_access = self.lle_controller.take_drive_access();
+        bios_access || controller_access
+    }
+
+    /// Records a drive access when a BIOS operation ended with success.
+    fn record_bios_status(&self, status: u8) -> u8 {
+        if status == 0x00 {
+            self.access.record();
+        }
+        status
     }
 
     /// Captures SASI electronics and stable mounted image identities.
@@ -191,6 +210,7 @@ impl SasiController {
     }
 
     /// Executes a BIOS read: reads sectors and writes to memory via closure.
+    /// Success records a drive access.
     pub fn execute_read(
         &self,
         drive_index: usize,
@@ -199,14 +219,14 @@ impl SasiController {
         buf_addr: u32,
         write_byte: impl FnMut(u32, u8),
     ) -> u8 {
-        crate::disk_hle::execute_read(
+        self.record_bios_status(crate::disk_hle::execute_read(
             drive_index,
             xfer_size,
             sector_pos,
             buf_addr,
             &self.drives,
             write_byte,
-        )
+        ))
     }
 
     /// Reads the boot sector (LBA 0, 1024 bytes) from the specified drive
@@ -224,6 +244,7 @@ impl SasiController {
     }
 
     /// Executes a BIOS write: reads from memory via closure and writes sectors.
+    /// Success records a drive access.
     pub fn execute_write(
         &mut self,
         drive_index: usize,
@@ -232,14 +253,15 @@ impl SasiController {
         buf_addr: u32,
         read_byte: impl FnMut(u32) -> u8,
     ) -> u8 {
-        crate::disk_hle::execute_write::<256>(
+        let status = crate::disk_hle::execute_write::<256>(
             drive_index,
             xfer_size,
             sector_pos,
             buf_addr,
             &mut self.drives,
             read_byte,
-        )
+        );
+        self.record_bios_status(status)
     }
 
     /// Executes a BIOS sense: returns the SASI media type.
@@ -253,17 +275,18 @@ impl SasiController {
         crate::disk_hle::execute_init(&self.drives, current_equip)
     }
 
-    /// Executes a BIOS format on a track.
+    /// Executes a BIOS format on a track. Success records a drive access.
     pub fn execute_format(&mut self, drive_index: usize, sector_pos: u32) -> u8 {
         let sectors_per_track = self
             .drive_geometry(drive_index)
             .map_or(0, |geometry| geometry.sectors_per_track);
-        crate::disk_hle::execute_format(
+        let status = crate::disk_hle::execute_format(
             drive_index,
             sector_pos,
             sectors_per_track,
             &mut self.drives,
-        )
+        );
+        self.record_bios_status(status)
     }
 
     /// Executes a BIOS mode set (function 0x0E): selects drive mode
@@ -308,26 +331,31 @@ impl SasiController {
         self.drives.get(drive)?.as_ref().map(MountedHdd::geometry)
     }
 
-    /// Reads a single sector by LBA, returning a copy of the data.
+    /// Reads a single sector by LBA, returning a copy of the data. A read
+    /// sector records a drive access.
     pub fn read_sector_raw(&self, drive: usize, lba: u32) -> Option<Vec<u8>> {
-        self.drives
-            .get(drive)?
-            .as_ref()?
-            .read_sector(lba)
-            .map(|data| data.to_vec())
+        self.read_sector(drive, lba).map(<[u8]>::to_vec)
     }
 
-    /// Reads a single sector by LBA as a borrowed slice.
+    /// Reads a single sector by LBA as a borrowed slice. A read sector
+    /// records a drive access.
     pub fn read_sector(&self, drive: usize, lba: u32) -> Option<&[u8]> {
-        self.drives.get(drive)?.as_ref()?.read_sector(lba)
+        let data = self.drives.get(drive)?.as_ref()?.read_sector(lba)?;
+        self.access.record();
+        Some(data)
     }
 
-    /// Writes a single sector by LBA.
+    /// Writes a single sector by LBA. A successful write records a drive
+    /// access.
     pub fn write_sector_raw(&mut self, drive: usize, lba: u32, data: &[u8]) -> bool {
-        match self.drives.get_mut(drive).and_then(Option::as_mut) {
+        let written = match self.drives.get_mut(drive).and_then(Option::as_mut) {
             Some(mounted) => mounted.write_sector(lba, data),
             None => false,
+        };
+        if written {
+            self.access.record();
         }
+        written
     }
 
     /// Returns the sector size for the given drive.
@@ -400,7 +428,9 @@ impl SasiController {
         let sector = self.lle_controller.current_sector();
         if let Some(drive) = &mut self.drives[unit] {
             let sectors_per_track = drive.geometry().sectors_per_track;
-            drive.format_track(sector, sectors_per_track);
+            if drive.format_track(sector, sectors_per_track) {
+                self.access.record();
+            }
         }
     }
 
@@ -666,5 +696,100 @@ mod tests {
         let mut target = SasiController::new();
         target.insert_drive(0, different_image, None);
         assert!(target.restore_state(state).is_err());
+    }
+
+    /// Selects the controller and sends a six-byte command for unit 0.
+    fn send_sasi_command(controller: &mut SasiController, command: [u8; 6]) -> SasiAction {
+        controller.write_data(1);
+        let mut action = SasiAction::None;
+        for byte in command {
+            action = controller.write_data(byte);
+        }
+        action
+    }
+
+    #[test]
+    fn controller_read_and_write_record_drive_access_until_taken() {
+        let mut controller = SasiController::new();
+        controller.insert_drive(0, make_test_drive(), None);
+        assert!(!controller.take_drive_access());
+
+        send_sasi_command(&mut controller, [0x08, 0x00, 0x00, 0x03, 0x01, 0x00]);
+        assert_eq!(controller.phase(), SasiPhase::Read);
+        for _ in 0..256 {
+            controller.dma_read_byte();
+        }
+        assert!(controller.take_drive_access());
+        assert!(!controller.take_drive_access());
+        controller.read_data();
+        controller.read_data();
+
+        send_sasi_command(&mut controller, [0x0A, 0x00, 0x00, 0x03, 0x01, 0x00]);
+        assert_eq!(controller.phase(), SasiPhase::Write);
+        controller.take_drive_access();
+        for _ in 0..256 {
+            controller.write_data(0x5A);
+        }
+        assert!(controller.take_drive_access());
+        assert!(
+            controller
+                .read_sector(0, 3)
+                .unwrap()
+                .iter()
+                .all(|&byte| byte == 0x5A)
+        );
+    }
+
+    #[test]
+    fn controller_commands_without_data_record_no_drive_access() {
+        let mut controller = SasiController::new();
+        controller.insert_drive(0, make_test_drive(), None);
+        for command in [
+            [0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x0B, 0x00, 0x00, 0x10, 0x00, 0x00],
+        ] {
+            send_sasi_command(&mut controller, command);
+            controller.complete_operation();
+            controller.read_data();
+            controller.read_data();
+        }
+        assert!(!controller.take_drive_access());
+    }
+
+    #[test]
+    fn bios_transfers_record_drive_access() {
+        let mut controller = SasiController::new();
+        controller.insert_drive(0, make_test_drive(), None);
+
+        assert_eq!(controller.execute_read(0, 256, 0, 0, |_, _| {}), 0x00);
+        assert!(controller.take_drive_access());
+        assert_eq!(controller.execute_write(0, 256, 0, 0, |_| 0x11), 0x00);
+        assert!(controller.take_drive_access());
+        assert_eq!(controller.execute_format(0, 0), 0x00);
+        assert!(controller.take_drive_access());
+        assert!(controller.read_sector_raw(0, 0).is_some());
+        assert!(controller.take_drive_access());
+        assert!(controller.write_sector_raw(0, 0, &[0x22; 256]));
+        assert!(controller.take_drive_access());
+        assert_eq!(controller.execute_read(1, 256, 0, 0, |_, _| {}), 0x60);
+        assert!(!controller.take_drive_access());
+    }
+
+    #[test]
+    fn media_handling_and_state_record_no_drive_access() {
+        let image = make_test_drive();
+        let file = TemporaryFile::new("sasi_access", "image.thd", &image.to_bytes());
+        let mut controller = SasiController::new();
+        controller.insert_drive(0, image, Some(file.path().to_path_buf()));
+        assert!(controller.write_sector_raw(0, 2, &[0x44; 256]));
+        assert!(controller.take_drive_access());
+        controller.flush_all_drives().expect("flush succeeds");
+        let state = controller.capture_state().unwrap();
+        controller.restore_state(state).unwrap();
+        controller.execute_sense(0);
+        controller.execute_init(0);
+
+        assert!(!controller.take_drive_access());
     }
 }
