@@ -3,10 +3,8 @@ use sdl3::keyboard::Scancode;
 
 /// A joystick input the keyboard fallback can drive.
 ///
-/// The fallback is only used when no gamepad is connected. The arrow keys drive
-/// the four directions and Z/X drive the two triggers; these keys also reach the
-/// emulated keyboard, which is acceptable since PC-88 software reads either the
-/// keyboard or the joystick port for a given control, not both at once.
+/// The fallback is only used when no gamepad is connected. Its keys also reach
+/// the emulated keyboard.
 pub(crate) enum JoystickKey {
     Up,
     Down,
@@ -23,11 +21,19 @@ pub(crate) enum JoystickKey {
 }
 
 impl JoystickKey {
+    /// Maps a key press to a joystick input. A press with the Right Ctrl
+    /// shortcut modifier held belongs to a hotkey and presses no input.
+    pub(crate) fn from_key_press(scancode: Option<Scancode>, shortcut_held: bool) -> Option<Self> {
+        if shortcut_held {
+            return None;
+        }
+        Self::from_scancode(scancode)
+    }
+
     /// Maps a host scancode to a joystick input, if it is one of the fallback keys.
     ///
-    /// Arrows drive the directions and Z/X the two face buttons; the extra
-    /// 6-button pad inputs sit on nearby keys (C/V/B/N for C/X/Y/Z, Space for
-    /// Run, Return for Select).
+    /// Arrows drive the directions and Z/X the two triggers. C/V/B/N drive the
+    /// 6-button pad buttons C/X/Y/Z, R drives Run and E drives Select.
     pub(crate) fn from_scancode(scancode: Option<Scancode>) -> Option<Self> {
         match scancode {
             Some(Scancode::Up) => Some(Self::Up),
@@ -40,8 +46,8 @@ impl JoystickKey {
             Some(Scancode::V) => Some(Self::ButtonX),
             Some(Scancode::B) => Some(Self::ButtonY),
             Some(Scancode::N) => Some(Self::ButtonZ),
-            Some(Scancode::Space) => Some(Self::Run),
-            Some(Scancode::Return) => Some(Self::Select),
+            Some(Scancode::R) => Some(Self::Run),
+            Some(Scancode::E) => Some(Self::Select),
             _ => None,
         }
     }
@@ -381,7 +387,7 @@ mod tests {
     use common::{FlushError, KeyModifiers, Machine, MediaBacking, MediaImage};
     use sdl3::keyboard::Scancode;
 
-    use super::KeyboardForwardingState;
+    use super::{JoystickKey, KeyboardForwardingState};
 
     /// Native key code of the left Ctrl key in the tests.
     const CTRL_CODE: u8 = 0x10;
@@ -391,6 +397,32 @@ mod tests {
 
     /// Release flag of a native key code.
     const RELEASE_FLAG: u8 = 0x80;
+
+    /// Return and Space leave the keyboard joystick alone, and R and E press Run
+    /// and Select.
+    #[test]
+    fn confirm_keys_drive_no_joystick_input() {
+        assert!(JoystickKey::from_scancode(Some(Scancode::Return)).is_none());
+        assert!(JoystickKey::from_scancode(Some(Scancode::Space)).is_none());
+        assert!(matches!(
+            JoystickKey::from_scancode(Some(Scancode::R)),
+            Some(JoystickKey::Run)
+        ));
+        assert!(matches!(
+            JoystickKey::from_scancode(Some(Scancode::E)),
+            Some(JoystickKey::Select)
+        ));
+    }
+
+    /// A hotkey press with Right Ctrl held presses no joystick input.
+    #[test]
+    fn hotkey_presses_drive_no_joystick_input() {
+        assert!(JoystickKey::from_key_press(Some(Scancode::R), true).is_none());
+        assert!(matches!(
+            JoystickKey::from_key_press(Some(Scancode::R), false),
+            Some(JoystickKey::Run)
+        ));
+    }
 
     /// A machine that records the native key codes it receives.
     #[derive(Default)]

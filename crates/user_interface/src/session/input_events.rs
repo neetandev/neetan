@@ -98,7 +98,7 @@ impl Session {
         self.keyboard_forwarding_state
             .apply_pending_actions(self.machine.as_mut());
 
-        if let Some(key) = JoystickKey::from_scancode(scancode) {
+        if let Some(key) = JoystickKey::from_key_press(scancode, keymod.rctrl()) {
             key.apply(&mut self.keyboard_joystick, true);
             self.update_joystick(host);
         }
