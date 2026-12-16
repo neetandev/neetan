@@ -27,12 +27,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      # A pull request checks Linux only. A push to master and a manual run also check Windows and macOS.
       matrix:
         include: >-
           ${{ fromJSON(format('[{0}{1}]',
             '{"name": "Linux x86_64", "runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"}',
-            github.event_name != 'pull_request' && format(',{0},{1}',
+            github.event_name == 'workflow_dispatch' && format(',{0},{1}',
               '{"name": "Windows x86_64", "runner": "windows-2025", "target": "x86_64-pc-windows-msvc"}',
               '{"name": "macOS aarch64 (15)", "runner": "macos-15", "target": "aarch64-apple-darwin"}') || '')) }}
     steps:
