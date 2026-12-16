@@ -4,7 +4,7 @@ use common::SchedulerState;
 use stack_vec::StackVec;
 
 /// Number of distinct PC/AT event kinds.
-const EVENT_AT_KIND_COUNT: usize = 18;
+const EVENT_AT_KIND_COUNT: usize = 19;
 
 /// Kinds of scheduled PC/AT events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,6 +47,8 @@ pub(crate) enum EventAt {
     MpuTimer,
     /// COM1 UART received-byte release (paces the serial mouse packet).
     UartRx,
+    /// Arrival of the floppy disks inserted while the machine runs.
+    FloppyArrival,
 }
 
 #[cfg(test)]
@@ -88,6 +90,7 @@ impl EventAt {
         EventAt::Sb16DspDma,
         EventAt::MpuTimer,
         EventAt::UartRx,
+        EventAt::FloppyArrival,
     ];
 
     const fn from_index(index: usize) -> Self {
@@ -115,6 +118,7 @@ impl EventAt {
             Self::Sb16DspDma => at::SB16_DSP_DMA,
             Self::MpuTimer => at::MPU_TIMER,
             Self::UartRx => at::UART_RX,
+            Self::FloppyArrival => at::FLOPPY_ARRIVAL,
         }
     }
 }

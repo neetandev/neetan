@@ -9,29 +9,19 @@ use common::{
     TraceContext, TraceDeviceEvent, TraceEvent, TraceEventKey, TraceField, TraceSink, TraceValue,
     trace_id,
 };
-use device::{
-    floppy::FloppyImage,
-    upd765a_fdc::{
-        DorEffect, FdcAction, FdcCommand, ST0_NOT_READY, ST1_MISSING_ADDRESS_MARK,
-        ST1_NOT_WRITABLE, ST2_SCAN_EQUAL_HIT, ST2_SCAN_NOT_SATISFIED,
-    },
+use device::upd765a_fdc::{
+    DorEffect, FdcAction, FdcCommand, ST0_NOT_READY, ST1_MISSING_ADDRESS_MARK, ST1_NOT_WRITABLE,
+    ST2_SCAN_EQUAL_HIT, ST2_SCAN_NOT_SATISFIED,
 };
 use stack_vec::StackVec;
 
 use crate::{
     bus::{AtBus, IRQ_FDC},
-    cmos::{
-        FLOPPY_TYPE_360K, FLOPPY_TYPE_720K, FLOPPY_TYPE_1200K, FLOPPY_TYPE_1440K, FLOPPY_TYPE_NONE,
-        set_floppy_drive_types,
-    },
     scheduler::EventAt,
 };
 
 /// DMA channel wired to the FDC on the AT.
 const FDC_DMA_CHANNEL: usize = 2;
-
-/// Number of drive slots on the AT controller.
-const FDC_DRIVE_COUNT: usize = 2;
 
 /// Delay from command assembly to execution, in microseconds.
 const FDC_EXECUTION_DELAY_MICROS: u64 = 200;
@@ -479,73 +469,5 @@ impl<T: TraceSink> AtBus<T> {
                 break;
             }
         }
-    }
-
-    /// Mounts a floppy image into `drive` and refreshes the CMOS drive types.
-    pub fn insert_floppy(
-        &mut self,
-        drive: usize,
-        image: FloppyImage,
-        path: Option<std::path::PathBuf>,
-    ) -> Result<(), String> {
-        self.insert_floppy_backed(drive, image, path.into())
-    }
-
-    /// Mounts a floppy image into `drive` with the requested backing.
-    pub fn insert_floppy_backed(
-        &mut self,
-        drive: usize,
-        image: FloppyImage,
-        backing: common::MediaBacking,
-    ) -> Result<(), String> {
-        if drive >= FDC_DRIVE_COUNT {
-            return Err(format!("AT floppy drive {drive} is not installed"));
-        }
-        self.fdc.insert_drive_backed(drive, image, backing);
-        self.update_cmos_floppy_types();
-        Ok(())
-    }
-
-    /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
-    pub fn floppy_image_bytes(&self, drive: usize) -> Option<Vec<u8>> {
-        self.fdc.drive_image_bytes(drive)
-    }
-
-    /// Ejects and flushes the floppy in `drive`.
-    pub fn eject_floppy(&mut self, drive: usize) {
-        self.fdc.eject_drive(drive);
-        self.update_cmos_floppy_types();
-    }
-
-    /// Flushes every mounted floppy to its backing file.
-    pub fn flush_floppies(&mut self) -> Result<(), common::FlushError> {
-        self.fdc.flush_all_drives()
-    }
-
-    /// Derives the CMOS floppy drive types from the mounted media. Drive A
-    /// defaults to a 1.44 MB drive so the BIOS always reports an A: drive;
-    /// drive B only materializes when media is attached.
-    fn update_cmos_floppy_types(&mut self) {
-        let drive_a = self.floppy_cmos_type(0).unwrap_or(FLOPPY_TYPE_1440K);
-        let drive_b = self.floppy_cmos_type(1).unwrap_or(FLOPPY_TYPE_NONE);
-        set_floppy_drive_types(&mut self.rtc.cmos, drive_a, drive_b);
-    }
-
-    /// Maps the mounted media in `drive` to its CMOS drive type nibble.
-    fn floppy_cmos_type(&self, drive: usize) -> Option<u8> {
-        use device::floppy::d88::D88MediaType;
-
-        let image = self.fdc.drive(drive)?;
-        Some(match image.media_type {
-            D88MediaType::Disk2D => FLOPPY_TYPE_360K,
-            D88MediaType::Disk2DD => FLOPPY_TYPE_720K,
-            D88MediaType::Disk2HD => {
-                if image.sector_count(0) == 15 {
-                    FLOPPY_TYPE_1200K
-                } else {
-                    FLOPPY_TYPE_1440K
-                }
-            }
-        })
     }
 }

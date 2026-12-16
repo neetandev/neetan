@@ -1,9 +1,12 @@
 use std::path::PathBuf;
 
 use super::{CTRL_RESET, ST0_READY_LINE_CHANGED, UPD765_PLATFORM_ISA_AT, Upd765aFdc};
-use crate::floppy::{
-    FloppyImage, MountedFloppy,
-    d88::{D88MediaType, D88Sector},
+use crate::{
+    floppy::{
+        FloppyImage, MountedFloppy,
+        d88::{D88MediaType, D88Sector},
+    },
+    floppy_presence::PresenceEdges,
 };
 
 /// AT DOR bits 0-1 select the drive.
@@ -108,14 +111,12 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         }
     }
 
-    /// Reads the AT Digital Input Register.
+    /// Reads the AT Digital Input Register. Bit 7 (DSKCHG) reports the
+    /// disk-change latch or a drive without a present disk while the motor
+    /// of the selected drive runs.
     pub fn read_dir(&self) -> u8 {
         let drive = (self.dor & DOR_DRIVE_SELECT_MASK) as usize;
-        let changed = match self.drives.get(drive) {
-            Some(slot) => self.disk_change[drive] || slot.is_none(),
-            None => true,
-        };
-        if changed && self.motor_on(drive) {
+        if self.disk_changed(drive) && self.motor_on(drive) {
             0xFF
         } else {
             0x7F
@@ -142,9 +143,9 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         self.rate
     }
 
-    /// Returns whether the AT data rate can read the mounted media.
+    /// Returns whether the AT data rate can read the present media.
     pub fn data_rate_matches(&self, drive: usize) -> bool {
-        let Some(mounted) = self.drives.get(drive).and_then(Option::as_ref) else {
+        let Some(mounted) = self.reachable(drive) else {
             return true;
         };
         match mounted.image().media_type {
@@ -181,48 +182,111 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
     }
 
     /// Returns whether the AT disk-change latch is set for the drive. Also
-    /// true when no media is mounted.
+    /// true when the drive holds no present disk.
     pub fn disk_changed(&self, drive: usize) -> bool {
-        match self.drives.get(drive) {
-            Some(slot) => self.disk_change[drive] || slot.is_none(),
-            None => true,
+        if drive >= AT_DRIVE_COUNT {
+            return true;
         }
+        self.disk_change[drive] || self.reachable(drive).is_none()
     }
 
-    /// Clears an AT disk-change latch after a head step.
+    /// Clears an AT disk-change latch after a head step. A step without a
+    /// present disk keeps the latch.
     pub fn clear_disk_change_on_step(&mut self, drive: usize) {
-        if drive < AT_DRIVE_COUNT && self.drives[drive].is_some() {
+        if drive < AT_DRIVE_COUNT && self.reachable(drive).is_some() {
             self.disk_change[drive] = false;
         }
     }
 
-    /// Inserts an AT floppy disk image.
-    pub fn insert_drive(&mut self, drive: usize, image: FloppyImage, path: Option<PathBuf>) {
-        self.insert_drive_backed(drive, image, path.into());
+    /// Returns the mounted disk of an AT drive when it is present. A disk on
+    /// its way stays hidden.
+    fn reachable(&self, drive: usize) -> Option<&MountedFloppy> {
+        if !self.presence.present(drive) {
+            return None;
+        }
+        self.drives.get(drive)?.as_ref()
     }
 
-    /// Inserts an AT floppy disk image with the requested backing.
+    /// Returns the writable mounted disk of an AT drive when it is present.
+    fn reachable_mut(&mut self, drive: usize) -> Option<&mut MountedFloppy> {
+        if !self.presence.present(drive) {
+            return None;
+        }
+        self.drives.get_mut(drive)?.as_mut()
+    }
+
+    /// Updates the disk-change latches and the write protect lines for the
+    /// presence changes of an operation. A removal and an arrival both latch
+    /// DSKCHG.
+    fn apply_presence_edges(&mut self, edges: PresenceEdges) {
+        for drive in 0..AT_DRIVE_COUNT {
+            let mask = 1u8 << drive;
+            if edges.removed(drive) {
+                self.disk_change[drive] = true;
+                self.state.drive_write_protected &= !mask;
+            }
+            if edges.arrived(drive) {
+                self.disk_change[drive] = true;
+                let write_protected = self.drives[drive].as_ref().is_some_and(|mounted| {
+                    mounted.image().write_protected || mounted.is_read_only()
+                });
+                if write_protected {
+                    self.state.drive_write_protected |= mask;
+                } else {
+                    self.state.drive_write_protected &= !mask;
+                }
+            }
+        }
+    }
+
+    /// Inserts an AT floppy disk image at machine cycle `now`. Returns the
+    /// presence changes, see [`Self::insert_drive_backed`].
+    pub fn insert_drive(
+        &mut self,
+        drive: usize,
+        image: FloppyImage,
+        path: Option<PathBuf>,
+        now: u64,
+        delay_cycles: u64,
+    ) -> PresenceEdges {
+        self.insert_drive_backed(drive, image, path.into(), now, delay_cycles)
+    }
+
+    /// Inserts an AT floppy disk image with the requested backing at machine
+    /// cycle `now`. The disk in the drive leaves first. The new disk is
+    /// present at once at power-on or with a zero `delay_cycles`, and arrives
+    /// after `delay_cycles` otherwise. Returns the presence changes.
     pub fn insert_drive_backed(
         &mut self,
         drive: usize,
         image: FloppyImage,
         backing: common::MediaBacking,
-    ) {
+        now: u64,
+        delay_cycles: u64,
+    ) -> PresenceEdges {
         if drive >= AT_DRIVE_COUNT {
-            return;
+            return PresenceEdges::default();
         }
         if let Some(mounted) = self.drives[drive].take() {
             mounted.eject();
         }
-        let mask = 1u8 << drive;
-        let read_only = matches!(backing, common::MediaBacking::ReadOnly);
-        if image.write_protected || read_only {
-            self.state.drive_write_protected |= mask;
-        } else {
-            self.state.drive_write_protected &= !mask;
-        }
         self.drives[drive] = Some(crate::floppy::mounted_from_backing(image, backing));
-        self.disk_change[drive] = true;
+        let edges = self.presence.insert(drive, now, delay_cycles);
+        self.apply_presence_edges(edges);
+        edges
+    }
+
+    /// Makes the AT disks on their way present once machine cycle `now`
+    /// reached their arrival cycle. Returns the presence changes.
+    pub fn complete_arrivals(&mut self, now: u64) -> PresenceEdges {
+        let edges = self.presence.complete_arrivals(now);
+        self.apply_presence_edges(edges);
+        edges
+    }
+
+    /// Returns the machine cycle at which the AT disks on their way arrive.
+    pub fn arrival_cycle(&self) -> Option<u64> {
+        self.presence.arrival_cycle()
     }
 
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
@@ -233,16 +297,18 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
             .map(MountedFloppy::image_bytes)
     }
 
-    /// Ejects an AT floppy disk image.
-    pub fn eject_drive(&mut self, drive: usize) {
+    /// Ejects an AT floppy disk image. A disk on its way never arrives.
+    /// Returns the presence changes.
+    pub fn eject_drive(&mut self, drive: usize) -> PresenceEdges {
         if drive >= AT_DRIVE_COUNT {
-            return;
+            return PresenceEdges::default();
         }
         if let Some(mounted) = self.drives[drive].take() {
             mounted.eject();
         }
-        self.state.drive_write_protected &= !(1u8 << drive);
-        self.disk_change[drive] = true;
+        let edges = self.presence.eject(drive);
+        self.apply_presence_edges(edges);
+        edges
     }
 
     /// Flushes all dirty AT floppy images. Returns the errors of the failed
@@ -251,21 +317,24 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         common::FlushError::combine(self.drives.iter_mut().flatten().map(|drive| drive.flush()))
     }
 
-    /// Returns an AT floppy image.
+    /// Returns the present AT floppy image of a drive.
     pub fn drive(&self, drive: usize) -> Option<&FloppyImage> {
+        self.reachable(drive).map(MountedFloppy::image)
+    }
+
+    /// Returns the mounted AT floppy image of a drive, present or on its way.
+    pub fn mounted_image(&self, drive: usize) -> Option<&FloppyImage> {
         self.drives.get(drive)?.as_ref().map(MountedFloppy::image)
     }
 
-    /// Returns whether an AT drive has media.
+    /// Returns whether an AT drive holds a present disk.
     pub fn has_drive(&self, drive: usize) -> bool {
-        self.drives.get(drive).is_some_and(Option::is_some)
+        self.reachable(drive).is_some()
     }
 
-    /// Returns whether an AT floppy is write-protected.
+    /// Returns whether the present AT floppy of a drive is write-protected.
     pub fn is_write_protected(&self, drive: usize) -> bool {
-        self.drives
-            .get(drive)
-            .and_then(Option::as_ref)
+        self.reachable(drive)
             .is_some_and(|mounted| mounted.image().write_protected)
     }
 
@@ -281,9 +350,7 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         size_code: u8,
     ) -> Option<&[u8]> {
         let data = self
-            .drives
-            .get(drive)?
-            .as_ref()
+            .reachable(drive)
             .and_then(|mounted| {
                 mounted.image().find_sector_near_track_index(
                     track_index,
@@ -305,9 +372,7 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         track_index: usize,
         sector_index: usize,
     ) -> Option<&D88Sector> {
-        self.drives
-            .get(drive)?
-            .as_ref()
+        self.reachable(drive)
             .and_then(|mounted| mounted.image().sector_at_index(track_index, sector_index))
     }
 
@@ -325,7 +390,7 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         data: &[u8],
         deleted_mark: bool,
     ) -> bool {
-        let written = match self.drives.get_mut(drive).and_then(Option::as_mut) {
+        let written = match self.reachable_mut(drive) {
             Some(mounted) => mounted.write_sector_data(
                 track_index,
                 cylinder,
@@ -353,7 +418,7 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         data_size_code: u8,
         fill_byte: u8,
     ) {
-        if let Some(mounted) = self.drives.get_mut(drive).and_then(Option::as_mut) {
+        if let Some(mounted) = self.reachable_mut(drive) {
             mounted.format_track(track_index, identifiers, data_size_code, fill_byte);
             self.access.record();
         }
@@ -379,9 +444,7 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
 
     /// Returns the number of sectors on an AT floppy track.
     pub fn sector_count(&self, drive: usize, track_index: usize) -> usize {
-        self.drives
-            .get(drive)
-            .and_then(Option::as_ref)
+        self.reachable(drive)
             .map(|mounted| mounted.image().sector_count(track_index))
             .unwrap_or(0)
     }
@@ -401,14 +464,209 @@ mod tests {
 
     type AtUpd765aFdc = Upd765aFdc<UPD765_PLATFORM_ISA_AT>;
 
+    /// Machine cycle of the power-on.
+    const POWER_ON_CYCLE: u64 = 0;
+
+    /// Machine cycle of the runtime inserts of the presence tests.
+    const RUNTIME_CYCLE: u64 = 1_000;
+
+    /// Insert delay of the tests in machine cycles.
+    const INSERT_DELAY_CYCLES: u64 = 500;
+
+    /// Arrival cycle of a runtime insert.
+    const ARRIVAL_CYCLE: u64 = RUNTIME_CYCLE + INSERT_DELAY_CYCLES;
+
+    /// DOR value with the drive 0 motor on, drive 0 selected and the
+    /// controller out of reset.
+    const DOR_DRIVE_0_MOTOR_ON: u8 = DOR_MOTOR_0 | DOR_NOT_RESET | DOR_IRQ_DMA_ENABLE;
+
+    /// DIR bit 7: the disk-change line.
+    const DIR_DISK_CHANGE: u8 = 0x80;
+
+    /// Drive mask of drive 0 in the drive line bit fields.
+    const DRIVE_0_MASK: u8 = 0x01;
+
+    /// Size of a 1.44 MB image in bytes.
+    const IMAGE_1440K_SIZE: usize = 1_474_560;
+
     fn image_1440k() -> FloppyImage {
-        FloppyImage::from_img_bytes(&vec![0u8; 1_474_560]).unwrap()
+        FloppyImage::from_img_bytes(&vec![0u8; IMAGE_1440K_SIZE]).unwrap()
+    }
+
+    /// Builds a 1.44 MB image whose bytes all hold `fill`.
+    fn filled_1440k(fill: u8) -> FloppyImage {
+        FloppyImage::from_img_bytes(&vec![fill; IMAGE_1440K_SIZE]).unwrap()
+    }
+
+    /// Builds a controller with a power-on disk filled with 0x11 in drive 0,
+    /// the drive 0 motor on and its disk-change latch cleared by a step.
+    fn controller_with_settled_disk() -> AtUpd765aFdc {
+        let mut fdc = AtUpd765aFdc::new();
+        fdc.insert_drive(
+            0,
+            filled_1440k(0x11),
+            None,
+            POWER_ON_CYCLE,
+            INSERT_DELAY_CYCLES,
+        );
+        fdc.write_dor(DOR_DRIVE_0_MOTOR_ON);
+        fdc.clear_disk_change_on_step(0);
+        assert_eq!(fdc.read_dir() & DIR_DISK_CHANGE, 0);
+        fdc
+    }
+
+    /// Asserts that drive 0 reports no present disk to the guest.
+    fn assert_drive_hidden(fdc: &AtUpd765aFdc) {
+        assert!(!fdc.has_drive(0));
+        assert!(fdc.drive(0).is_none());
+        assert!(fdc.read_sector_data(0, 0, 0, 0, 1, 2).is_none());
+        assert!(fdc.read_id_at_index(0, 0, 0).is_none());
+        assert_eq!(fdc.sector_count(0, 0), 0);
+        assert!(fdc.disk_changed(0));
+        assert_ne!(fdc.read_dir() & DIR_DISK_CHANGE, 0);
+    }
+
+    #[test]
+    fn power_on_insert_is_present_and_latches_disk_change() {
+        let mut fdc = AtUpd765aFdc::new();
+        let edges = fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
+        assert!(edges.arrived(0));
+        assert!(fdc.has_drive(0));
+        assert!(fdc.disk_changed(0));
+        assert_eq!(fdc.arrival_cycle(), None);
+    }
+
+    #[test]
+    fn swap_hides_the_new_disk_until_it_arrives() {
+        let mut fdc = controller_with_settled_disk();
+        let edges = fdc.insert_drive(
+            0,
+            filled_1440k(0x22),
+            None,
+            RUNTIME_CYCLE,
+            INSERT_DELAY_CYCLES,
+        );
+        assert!(edges.removed(0));
+        assert!(!edges.arrived(0));
+        assert_eq!(fdc.arrival_cycle(), Some(ARRIVAL_CYCLE));
+        assert_drive_hidden(&fdc);
+        assert!(fdc.mounted_image(0).is_some());
+        assert_eq!(fdc.drive_image_bytes(0).unwrap()[0], 0x22);
+
+        assert!(fdc.complete_arrivals(ARRIVAL_CYCLE - 1).is_empty());
+        assert_drive_hidden(&fdc);
+
+        let edges = fdc.complete_arrivals(ARRIVAL_CYCLE);
+        assert!(edges.arrived(0));
+        assert_eq!(fdc.arrival_cycle(), None);
+        assert_eq!(fdc.read_sector_data(0, 0, 0, 0, 1, 2).unwrap()[0], 0x22);
+        assert_ne!(fdc.read_dir() & DIR_DISK_CHANGE, 0);
+        fdc.clear_disk_change_on_step(0);
+        assert_eq!(fdc.read_dir() & DIR_DISK_CHANGE, 0);
+    }
+
+    #[test]
+    fn step_during_the_arrival_keeps_the_disk_change_latch() {
+        let mut fdc = controller_with_settled_disk();
+        fdc.insert_drive(
+            0,
+            filled_1440k(0x22),
+            None,
+            RUNTIME_CYCLE,
+            INSERT_DELAY_CYCLES,
+        );
+        fdc.clear_disk_change_on_step(0);
+        fdc.complete_arrivals(ARRIVAL_CYCLE);
+        assert!(fdc.disk_changed(0));
+    }
+
+    #[test]
+    fn arrival_into_an_empty_drive_latches_disk_change() {
+        let mut fdc = AtUpd765aFdc::new();
+        fdc.write_dor(DOR_DRIVE_0_MOTOR_ON);
+        fdc.insert_drive(
+            0,
+            filled_1440k(0x22),
+            None,
+            RUNTIME_CYCLE,
+            INSERT_DELAY_CYCLES,
+        );
+        assert_drive_hidden(&fdc);
+
+        let edges = fdc.complete_arrivals(ARRIVAL_CYCLE);
+        assert!(edges.arrived(0));
+        assert!(fdc.has_drive(0));
+        assert!(fdc.disk_changed(0), "the arrival latches DSKCHG");
+        assert_ne!(fdc.read_dir() & DIR_DISK_CHANGE, 0);
+        fdc.clear_disk_change_on_step(0);
+        assert!(!fdc.disk_changed(0));
+    }
+
+    #[test]
+    fn eject_during_the_arrival_cancels_it() {
+        let mut fdc = controller_with_settled_disk();
+        fdc.insert_drive(
+            0,
+            filled_1440k(0x22),
+            None,
+            RUNTIME_CYCLE,
+            INSERT_DELAY_CYCLES,
+        );
+        let edges = fdc.eject_drive(0);
+        assert!(edges.is_empty());
+        assert_eq!(fdc.arrival_cycle(), None);
+        assert!(fdc.complete_arrivals(ARRIVAL_CYCLE).is_empty());
+        assert_drive_hidden(&fdc);
+        assert!(fdc.mounted_image(0).is_none());
+    }
+
+    #[test]
+    fn write_protect_line_follows_the_present_disk() {
+        let mut fdc = AtUpd765aFdc::new();
+        let mut image = image_1440k();
+        image.write_protected = true;
+        fdc.insert_drive(0, image, None, RUNTIME_CYCLE, INSERT_DELAY_CYCLES);
+        assert_eq!(fdc.state.drive_write_protected & DRIVE_0_MASK, 0);
+        assert!(!fdc.is_write_protected(0));
+        fdc.complete_arrivals(ARRIVAL_CYCLE);
+        assert_ne!(fdc.state.drive_write_protected & DRIVE_0_MASK, 0);
+        assert!(fdc.is_write_protected(0));
+        fdc.eject_drive(0);
+        assert_eq!(fdc.state.drive_write_protected & DRIVE_0_MASK, 0);
+    }
+
+    #[test]
+    fn state_restore_keeps_the_disk_on_its_way() {
+        let mut fdc = controller_with_settled_disk();
+        fdc.insert_drive(
+            0,
+            filled_1440k(0x22),
+            None,
+            RUNTIME_CYCLE,
+            INSERT_DELAY_CYCLES,
+        );
+        let state = fdc.capture_mounted_state().unwrap();
+        fdc.complete_arrivals(ARRIVAL_CYCLE);
+        assert!(fdc.has_drive(0));
+
+        fdc.restore_mounted_state(state).unwrap();
+        assert_eq!(fdc.arrival_cycle(), Some(ARRIVAL_CYCLE));
+        assert_drive_hidden(&fdc);
+    }
+
+    #[test]
+    fn state_restore_rejects_presence_without_mounted_media() {
+        let mut fdc = controller_with_settled_disk();
+        let mut state = fdc.capture_mounted_state().unwrap();
+        fdc.eject_drive(0);
+        state.media = fdc.mounted_media_manifest().unwrap();
+        assert!(fdc.restore_mounted_state(state).is_err());
     }
 
     #[test]
     fn sector_read_records_drive_access_until_taken() {
         let mut fdc = AtUpd765aFdc::new();
-        fdc.insert_drive(0, image_1440k(), None);
+        fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
         assert!(!fdc.take_drive_access());
 
         assert!(fdc.read_sector_data(0, 0, 0, 0, 1, 2).is_some());
@@ -419,7 +677,7 @@ mod tests {
     #[test]
     fn sector_write_and_format_record_drive_access() {
         let mut fdc = AtUpd765aFdc::new();
-        fdc.insert_drive(0, image_1440k(), None);
+        fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
 
         assert!(fdc.write_sector_data(0, 0, 0, 0, 1, 2, &[0x22; 512], false));
         assert!(fdc.take_drive_access());
@@ -430,7 +688,7 @@ mod tests {
     #[test]
     fn metadata_queries_and_missing_sectors_record_no_drive_access() {
         let mut fdc = AtUpd765aFdc::new();
-        fdc.insert_drive(0, image_1440k(), None);
+        fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
         fdc.write_ccr(0);
 
         assert!(fdc.drive(0).is_some());
@@ -451,7 +709,13 @@ mod tests {
         let image = image_1440k();
         let file = TemporaryFile::new("at_fdc_access", "image.img", &vec![0u8; 1_474_560]);
         let mut fdc = AtUpd765aFdc::new();
-        fdc.insert_drive(0, image, Some(file.path().to_path_buf()));
+        fdc.insert_drive(
+            0,
+            image,
+            Some(file.path().to_path_buf()),
+            POWER_ON_CYCLE,
+            INSERT_DELAY_CYCLES,
+        );
         assert!(fdc.write_sector_data(0, 0, 0, 0, 1, 2, &[0x22; 512], false));
         assert!(fdc.take_drive_access());
         fdc.flush_all_drives().expect("flush succeeds");

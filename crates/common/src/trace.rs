@@ -394,6 +394,7 @@ pub mod trace_id {
             SB16_DSP_DMA => "at.sb16.dsp.dma",
             MPU_TIMER => "at.mpu.timer",
             UART_RX => "at.uart.rx",
+            FLOPPY_ARRIVAL => "at.floppy.arrival",
         ]);
         scheduled_catalog!(fm7, FM7, [
             VIDEO_VBLANK => "fm7.video.vblank",
@@ -1444,7 +1445,7 @@ mod tests {
             ("pc88", trace_id::scheduled::PC88, 16),
             ("pc88va", trace_id::scheduled::PC88VA, 12),
             ("pc98", trace_id::scheduled::PC98, 27),
-            ("at", trace_id::scheduled::AT, 18),
+            ("at", trace_id::scheduled::AT, 19),
             ("fm7", trace_id::scheduled::FM7, 19),
             ("msx", trace_id::scheduled::MSX, 6),
             ("towns", trace_id::scheduled::TOWNS, 12),

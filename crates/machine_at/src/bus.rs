@@ -4,6 +4,7 @@
 mod atapi;
 mod bios;
 mod fdc;
+mod floppy;
 mod hdd;
 mod init;
 mod io_read;
@@ -469,7 +470,7 @@ impl<T: TraceSink> AtBus<T> {
             self.needs_full_reinit = state.needs_full_reinit;
             self.memory.refresh_uma(&self.chipset);
             self.memory.set_a20(self.chipset.a20_enabled());
-            self.next_event_cycle = self.scheduler.next_event_cycle().unwrap_or(u64::MAX);
+            self.sync_floppy_arrival_event();
             Ok(())
         })();
 
@@ -1036,6 +1037,7 @@ impl<T: TraceSink> AtBus<T> {
                     self.sync_com1_irq();
                     self.reschedule_uart_rx();
                 }
+                EventAt::FloppyArrival => self.on_floppy_arrival(),
             }
         }
         self.update_next_event_cycle();

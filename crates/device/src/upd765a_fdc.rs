@@ -46,6 +46,7 @@ pub struct Upd765aMountedState {
     disk_change: [bool; AT_DRIVE_COUNT],
     reset_held: bool,
     standby: bool,
+    presence: FloppyPresence,
     media: save_state::MediaManifest,
 }}
 
@@ -260,6 +261,8 @@ pub struct Upd765aFdc<const PLATFORM: u8> {
     reset_held: bool,
     warned_non_dma: bool,
     standby: bool,
+    /// Presence of the disks in the AT drives.
+    presence: FloppyPresence,
     /// Sticky flag of a sector data transfer on any drive, recorded by the AT
     /// sector read, write and format accessors.
     access: DriveAccessFlag,
@@ -537,6 +540,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             reset_held: PLATFORM == UPD765_PLATFORM_ISA_AT,
             warned_non_dma: false,
             standby: false,
+            presence: FloppyPresence::new(),
             access: DriveAccessFlag::new(),
         }
     }
@@ -557,11 +561,13 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             disk_change: self.disk_change,
             reset_held: self.reset_held,
             standby: self.standby,
+            presence: self.presence.clone(),
             media: self.mounted_media_manifest()?,
         })
     }
 
-    /// Restores controller electronics and AT glue while retaining media contents.
+    /// Restores controller electronics and AT glue while retaining media
+    /// contents. The presence state must match the mounted media.
     pub fn restore_mounted_state(
         &mut self,
         state: Upd765aMountedState,
@@ -570,6 +576,13 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         state
             .media
             .verify_current(&self.mounted_media_manifest()?)?;
+        let mounted_mask = self
+            .drives
+            .iter()
+            .enumerate()
+            .filter(|(_, mounted)| mounted.is_some())
+            .fold(0u8, |mask, (drive, _)| mask | (1u8 << drive));
+        state.presence.validate(mounted_mask)?;
         let rate = match state.rate {
             0 => FdcDataRate::Rate500Kbps,
             1 => FdcDataRate::Rate300Kbps,
@@ -587,6 +600,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.disk_change = state.disk_change;
         self.reset_held = state.reset_held;
         self.standby = state.standby;
+        self.presence = state.presence;
         Ok(())
     }
 
