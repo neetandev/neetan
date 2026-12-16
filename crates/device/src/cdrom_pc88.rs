@@ -10,6 +10,8 @@
 //! This is PC-88 specific and is not shared with the PC-98, whose CD-ROM is ATAPI
 //! over the IDE interface (see [`crate::ide`]).
 
+use common::DriveAccessFlag;
+
 use crate::{
     cd_audio::{CdAudioPlayer, CdAudioPlayerState, CdAudioState},
     cdrom::{CdImage, TrackType},
@@ -162,6 +164,8 @@ pub struct Pc88Cdrom {
     current_frame: u32,
     end_frame: u32,
     last_frame: u32,
+    /// Sticky flag of a data sector read from the disc.
+    access: DriveAccessFlag,
 }
 
 impl Pc88Cdrom {
@@ -192,7 +196,14 @@ impl Pc88Cdrom {
             current_frame: 0,
             end_frame: 0,
             last_frame: 0,
+            access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Returns whether a data sector was read from the disc since the last
+    /// call and clears the record.
+    pub fn take_drive_access(&self) -> bool {
+        self.access.take()
     }
 
     /// Inserts a disc image.
@@ -677,6 +688,7 @@ impl Pc88Cdrom {
                 self.complete_check(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD_IN_CDB, 0x00);
                 return;
             }
+            self.access.record();
         }
         let length = buffer.len();
         self.data = buffer;
@@ -964,4 +976,79 @@ fn dec_to_bcd(value: u8) -> u8 {
 
 fn bcd_to_dec(value: u8) -> u8 {
     (value >> 4) * 10 + (value & 0x0F)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a disc with a data track of 16 sectors and an audio track of 75
+    /// sectors.
+    fn mixed_image() -> CdImage {
+        let cue = "FILE \"disc.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 00:00:16\n";
+        let mut bin = vec![0u8; 16 * 2048 + 75 * 2352];
+        for (index, byte) in bin[16 * 2048..].iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        CdImage::from_cue_files(cue, vec![bin]).unwrap()
+    }
+
+    fn ready_cdrom() -> Pc88Cdrom {
+        let mut cdrom = Pc88Cdrom::new(44_100);
+        cdrom.insert(mixed_image());
+        cdrom.write_control(CONTROL_DRIVE_ENABLE);
+        cdrom
+    }
+
+    /// Selects the target, sends `command`, drains the data phase and returns
+    /// the status byte.
+    fn run_command(cdrom: &mut Pc88Cdrom, command: &[u8]) -> u8 {
+        cdrom.write_select(0x01);
+        cdrom.write_select(0x00);
+        for &byte in command {
+            cdrom.write_data(byte);
+        }
+        while cdrom.phase == Phase::DataIn {
+            cdrom.read_data();
+        }
+        let status = cdrom.read_data();
+        cdrom.read_data();
+        status
+    }
+
+    #[test]
+    fn data_read_records_cdrom_access_until_taken() {
+        let mut cdrom = ready_cdrom();
+        assert!(!cdrom.take_drive_access());
+
+        let read_10 = [CMD_READ_10, 0, 0, 0, 0, 0, 0, 0, 2, 0];
+        assert_eq!(run_command(&mut cdrom, &read_10), SCSI_GOOD);
+        assert!(cdrom.take_drive_access());
+        assert!(!cdrom.take_drive_access());
+    }
+
+    #[test]
+    fn queries_playback_media_and_state_record_no_cdrom_access() {
+        let mut cdrom = ready_cdrom();
+        for command in [
+            &[CMD_TEST_UNIT_READY, 0, 0, 0, 0, 0][..],
+            &[CMD_REQUEST_SENSE, 0, 0, 0, 18, 0],
+            &[CMD_INQUIRY, 0, 0, 0, 36, 0],
+            &[CMD_READ_CAPACITY, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[CMD_READ_TOC, 0, 0, 0, 0, 0, 0, 0x03, 0x24, 0],
+            &[CMD_NEC_GET_DIR_INFO, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[CMD_NEC_AUDIO_START, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0x80],
+            &[CMD_NEC_GET_SUBQ, 0x0A, 0, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            assert_eq!(run_command(&mut cdrom, command), SCSI_GOOD);
+        }
+        assert_eq!(cdrom.audio_status, AudioStatus::Playing);
+        cdrom.generate_audio_samples(1.0, &mut [0.0; 256]);
+        let state = cdrom.capture_state();
+        cdrom.restore_state(state).unwrap();
+        cdrom.eject();
+        cdrom.insert(mixed_image());
+
+        assert!(!cdrom.take_drive_access());
+    }
 }

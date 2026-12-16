@@ -852,6 +852,15 @@ impl<T: TraceSink> Pc88VaBus<T> {
     pub(crate) fn flush_floppies(&mut self) -> Result<(), common::FlushError> {
         self.floppy.flush_all_drives()
     }
+
+    /// Returns the drive types with a guest data transfer since the last call
+    /// and clears them.
+    pub(crate) fn take_drive_activity(&mut self) -> common::DriveActivity {
+        common::DriveActivity {
+            floppy: self.floppy.take_drive_access(),
+            ..common::DriveActivity::default()
+        }
+    }
 }
 
 /// Floppy sub-CPU (PC80S31K) view over the bus: implements `common::Bus` with

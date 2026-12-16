@@ -366,7 +366,9 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
+    /// Starts the transfer of a read sector and records a drive access.
     fn begin_read_transfer(&mut self, data: &[u8]) {
+        self.floppy.record_drive_access();
         if self.fdc.state.nd {
             self.fdc.begin_pio_read(data);
         } else {
@@ -644,6 +646,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
 
 #[cfg(test)]
 mod tests {
+    use common::DriveActivity;
     use device::floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage};
 
     use super::{OPEN_BUS, Pc6000Bus};
@@ -855,11 +858,9 @@ mod tests {
         assert_eq!(bus.fdc_read(0xD2), OPEN_BUS);
     }
 
-    #[test]
-    fn pio_write_round_trips_through_the_image() {
-        let mut bus = bus_with_disk(image_with_sectors("RW", vec![sector(1, 1, 0)]));
-        specify_non_dma_mode(&mut bus);
-
+    /// Writes sector 1 of drive 0 in non-DMA mode with a pattern that starts
+    /// at `first_value` and drains the result phase.
+    fn write_sector_one(bus: &mut Pc6000Bus, first_value: u8) {
         // 0x45 = WRITE DATA with the MFM flag set.
         bus.fdc_write(0xDD, 0x45);
         for byte in [0x00, 0x00, 0x00, 0x01, SIZE_CODE_256, 0x01, 0x1B, 0xFF] {
@@ -872,13 +873,19 @@ mod tests {
                 bus.set_current_cycle(fire);
                 bus.process_events();
                 if bus.fdc_read(0xDC) & MSR_RQM != 0 {
-                    bus.fdc_write(0xDD, 0xA0u8.wrapping_add(value as u8));
+                    bus.fdc_write(0xDD, first_value.wrapping_add(value as u8));
                     break;
                 }
             }
         }
-        // Drain the result phase.
-        let _result: Vec<u8> = (0..7).map(|_| bus.fdc_read(0xDD)).collect();
+        let _result = read_result(bus);
+    }
+
+    #[test]
+    fn pio_write_round_trips_through_the_image() {
+        let mut bus = bus_with_disk(image_with_sectors("RW", vec![sector(1, 1, 0)]));
+        specify_non_dma_mode(&mut bus);
+        write_sector_one(&mut bus, 0xA0);
 
         // Reading the sector back yields the written pattern.
         issue_read(&mut bus, 1);
@@ -899,5 +906,90 @@ mod tests {
         let result: Vec<u8> = (0..7).map(|_| bus.fdc_read(0xDD)).collect();
         assert_eq!(result[0] & 0xC0, 0x40, "abnormal termination");
         assert_eq!(result[1] & 0x01, 0x01, "ST1 missing address mark");
+    }
+
+    #[test]
+    fn controller_read_and_write_record_floppy_activity_until_taken() {
+        let mut bus = bus_with_disk(image_with_sectors("ACT", vec![sector(1, 1, 0x10)]));
+        assert!(bus.take_drive_activity().is_idle());
+
+        specify_dma_mode(&mut bus);
+        issue_read(&mut bus, 1);
+        pump_until_result_phase(&mut bus, 1);
+        assert_eq!(read_result(&mut bus)[0] & 0xC0, 0x00, "normal termination");
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                floppy: true,
+                ..DriveActivity::default()
+            }
+        );
+        assert!(bus.take_drive_activity().is_idle());
+
+        specify_non_dma_mode(&mut bus);
+        write_sector_one(&mut bus, 0x40);
+        assert!(bus.take_drive_activity().floppy);
+        assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn read_track_and_format_record_floppy_activity() {
+        let mut bus = bus_with_disk(image_with_sectors(
+            "TRK",
+            vec![sector(1, 2, 0x00), sector(2, 2, 0x80)],
+        ));
+        specify_dma_mode(&mut bus);
+        // 0x42 = READ TRACK with the MFM flag set.
+        bus.fdc_write(0xDD, 0x42);
+        for byte in [0x00, 0x00, 0x00, 0x01, SIZE_CODE_256, 0x02, 0x1B, 0xFF] {
+            bus.fdc_write(0xDD, byte);
+        }
+        pump_until_result_phase(&mut bus, 2);
+        assert_eq!(read_result(&mut bus)[0] & 0xC0, 0x00, "normal termination");
+        assert!(bus.take_drive_activity().floppy);
+        assert!(bus.take_drive_activity().is_idle());
+
+        specify_non_dma_mode(&mut bus);
+        // 0x4D = FORMAT TRACK with the MFM flag set, one sector.
+        for byte in [0x4D, 0x00, SIZE_CODE_256, 0x01, 0x1B, 0xE5] {
+            bus.fdc_write(0xDD, byte);
+        }
+        for byte in [0x00, 0x00, 0x01, SIZE_CODE_256] {
+            for _ in 0..4096 {
+                pump_next_event(&mut bus);
+                if bus.fdc_read(0xDC) & MSR_RQM != 0 {
+                    bus.fdc_write(0xDD, byte);
+                    break;
+                }
+            }
+        }
+        assert_eq!(read_result(&mut bus)[0] & 0xC0, 0x00, "normal termination");
+        assert_eq!(bus.floppy.sector_count(0, 0), 1);
+        assert!(bus.take_drive_activity().floppy);
+    }
+
+    #[test]
+    fn read_id_seek_media_handling_and_state_record_no_floppy_activity() {
+        let mut bus = bus_with_disk(image_with_sectors("IDLE", vec![sector(1, 1, 0)]));
+        specify_non_dma_mode(&mut bus);
+        // 0x4A = READ ID with the MFM flag set.
+        bus.fdc_write(0xDD, 0x4A);
+        bus.fdc_write(0xDD, 0x00);
+        assert_eq!(read_result(&mut bus)[0] & 0xC0, 0x00, "normal termination");
+        // 0x0F = SEEK of drive 0 to cylinder 2.
+        for byte in [0x0F, 0x00, 0x02] {
+            bus.fdc_write(0xDD, byte);
+        }
+        pump_next_event(&mut bus);
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        bus.flush_floppies().expect("flush succeeds");
+        bus.eject_floppy(0);
+        bus.insert_floppy(0, image_with_sectors("NEW", vec![sector(1, 1, 0)]), None);
+
+        assert!(bus.take_drive_activity().is_idle());
     }
 }

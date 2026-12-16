@@ -456,6 +456,15 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.floppy.flush_all_drives()
     }
 
+    /// Returns the drive types with a guest data transfer since the last call
+    /// and clears them.
+    pub fn take_drive_activity(&mut self) -> common::DriveActivity {
+        common::DriveActivity {
+            floppy: self.floppy.take_drive_access(),
+            ..common::DriveActivity::default()
+        }
+    }
+
     /// The configured machine model.
     pub fn model(&self) -> Pc6000Model {
         self.model

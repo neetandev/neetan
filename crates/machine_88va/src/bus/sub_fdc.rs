@@ -657,6 +657,7 @@ mod tests {
         assert!(matches!(bus.fdc.state.phase, FdcPhase::Result));
         let result_bytes: Vec<u8> = (0..7).map(|_| bus.sub_io_read(0xFB).0).collect();
         assert_eq!(result_bytes[5], 1);
+        assert!(bus.take_drive_activity().floppy);
     }
 
     #[test]
@@ -685,6 +686,7 @@ mod tests {
         assert!(matches!(bus.fdc.state.phase, FdcPhase::Result));
         assert!(!bus.fdc.pio_active());
         assert_eq!(bus.floppy.sector_count(0, 0), 2);
+        assert!(bus.take_drive_activity().floppy);
         let result_bytes: Vec<u8> = (0..7).map(|_| bus.sub_io_read(0xFB).0).collect();
         assert_eq!(result_bytes[1], 0x00);
         assert_eq!(result_bytes[2], 0x00);
@@ -982,5 +984,55 @@ mod tests {
 
         bus.io_write(0x1B0, 0x00); // PIO mode: the sub-CPU owns the FDC again
         assert!(bus.sub_irq_pending());
+    }
+
+    #[test]
+    fn dma_read_and_write_record_floppy_activity_until_taken() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, hd_track0_image(8), None);
+        assert!(bus.take_drive_activity().is_idle());
+
+        setup_dma(&mut bus, DMA_TARGET, HD_SECTOR_SIZE as u16);
+        issue_data_command(&mut bus, 0x46, 0, 0, 2, SIZE_CODE_1024, 8);
+        assert_eq!(read_result(&mut bus)[0] & 0xC0, 0x00);
+        assert_eq!(
+            bus.take_drive_activity(),
+            common::DriveActivity {
+                floppy: true,
+                ..common::DriveActivity::default()
+            }
+        );
+        assert!(bus.take_drive_activity().is_idle());
+
+        setup_dma(&mut bus, DMA_TARGET, HD_SECTOR_SIZE as u16);
+        issue_data_command(&mut bus, 0x45, 0, 0, 3, SIZE_CODE_1024, 8);
+        assert_eq!(read_result(&mut bus)[0] & 0xC0, 0x00);
+        assert!(bus.floppy.is_drive_dirty(0));
+        assert!(bus.take_drive_activity().floppy);
+    }
+
+    #[test]
+    fn read_id_seek_media_handling_and_state_record_no_floppy_activity() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, hd_track0_image(8), None);
+        setup_dma(&mut bus, DMA_TARGET, HD_SECTOR_SIZE as u16);
+
+        bus.io_write(0x1BA, 0x4A);
+        bus.io_write(0x1BA, 0x00);
+        assert_eq!(read_result(&mut bus)[0] & 0xC0, 0x00);
+        for byte in [0x0F, 0x00, 0x02] {
+            bus.io_write(0x1BA, byte);
+        }
+        fire_fdc_completion(&mut bus, Event88Va::FdcSeekComplete);
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        bus.flush_floppies().expect("flush succeeds");
+        bus.eject_floppy(0);
+        bus.insert_floppy(0, hd_track0_image(8), None);
+
+        assert!(bus.take_drive_activity().is_idle());
     }
 }

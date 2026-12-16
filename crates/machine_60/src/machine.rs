@@ -510,6 +510,10 @@ impl<T: TraceSink> common::Machine for Pc6000Machine<T> {
         self.bus.eject_floppy(drive);
     }
 
+    fn take_drive_activity(&mut self) -> common::DriveActivity {
+        self.bus.take_drive_activity()
+    }
+
     fn insert_cassette(&mut self, path: &std::path::Path) -> Result<String, String> {
         let image = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let extension = path
