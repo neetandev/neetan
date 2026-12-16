@@ -312,6 +312,7 @@ pub mod trace_id {
             VIDEO_SCANLINE => "pc60.video.scanline",
             VIDEO_BUS_REQUEST_END => "pc60.video.bus_request_end",
             VOICE_REQUEST => "pc60.voice.request",
+            FLOPPY_ARRIVAL => "pc60.floppy.arrival",
         ]);
         scheduled_catalog!(pc88, PC88, [
             CLOCK_TIMER => "pc88.clock.timer",
@@ -329,6 +330,7 @@ pub mod trace_id {
             FDC_SEEK_COMPLETE => "pc88.fdc.seek_complete",
             FDC_TC_CLEAR => "pc88.fdc.tc_clear",
             BEEPER_TOGGLE => "pc88.beeper.toggle",
+            FLOPPY_ARRIVAL => "pc88.floppy.arrival",
         ]);
         scheduled_catalog!(pc88va, PC88VA, [
             PIT_TIMER0 => "pc88va.pit.timer0",
@@ -342,6 +344,7 @@ pub mod trace_id {
             OPNA_TIMER_A => "pc88va.opna.timer_a",
             OPNA_TIMER_B => "pc88va.opna.timer_b",
             TIMER3 => "pc88va.timer3",
+            FLOPPY_ARRIVAL => "pc88va.floppy.arrival",
         ]);
         scheduled_catalog!(pc98, PC98, [
             PIT_TIMER0 => "pc98.pit.timer0",
@@ -1433,9 +1436,9 @@ mod tests {
     #[test]
     fn scheduled_identifiers_are_stable_and_well_formed() {
         let catalogs = [
-            ("pc60", trace_id::scheduled::PC60, 11),
-            ("pc88", trace_id::scheduled::PC88, 15),
-            ("pc88va", trace_id::scheduled::PC88VA, 11),
+            ("pc60", trace_id::scheduled::PC60, 12),
+            ("pc88", trace_id::scheduled::PC88, 16),
+            ("pc88va", trace_id::scheduled::PC88VA, 12),
             ("pc98", trace_id::scheduled::PC98, 27),
             ("at", trace_id::scheduled::AT, 18),
             ("fm7", trace_id::scheduled::FM7, 18),

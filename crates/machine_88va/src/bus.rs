@@ -5,6 +5,7 @@
 //! the dispatch matches on the whole port value.
 
 mod cgrom;
+mod floppy;
 mod init;
 mod io_read;
 mod io_write;
@@ -371,7 +372,7 @@ impl<T: TraceSink> Pc88VaBus<T> {
         self.fdc_dma_mode = state.fdc_dma_mode;
         self.dmac.state = state.dma;
         self.timer3_ctrl = state.timer3_control;
-        self.update_next_event_cycle();
+        self.sync_floppy_arrival_event();
         Ok(())
     }
 
@@ -525,6 +526,7 @@ impl<T: TraceSink> Pc88VaBus<T> {
                         self.schedule_timer3();
                     }
                 }
+                Event88Va::FloppyArrival => self.on_floppy_arrival(),
             }
         }
         self.update_next_event_cycle();
@@ -791,61 +793,6 @@ impl<T: TraceSink> Pc88VaBus<T> {
     /// from the main-unit `current_cycle`, which alone drives scheduled events.
     pub(crate) fn set_sub_cycle(&mut self, cycle: u64) {
         self.sub_cycle = cycle;
-    }
-
-    /// Mounts a floppy image into a drive and marks the FDC drive as occupied.
-    ///
-    /// A path-based convenience retained for the sub-FDC tests.
-    #[cfg(test)]
-    pub(crate) fn insert_floppy(
-        &mut self,
-        drive: usize,
-        image: device::floppy::FloppyImage,
-        path: Option<std::path::PathBuf>,
-    ) {
-        self.insert_floppy_backed(drive, image, path.into());
-    }
-
-    /// Mounts a floppy image with the requested backing.
-    pub(crate) fn insert_floppy_backed(
-        &mut self,
-        drive: usize,
-        image: device::floppy::FloppyImage,
-        backing: common::MediaBacking,
-    ) {
-        self.floppy
-            .insert_drive_backed(drive, image, backing, self.current_cycle, 0);
-        if drive < 4 {
-            self.fdc.state.drive_has_disk |= 1 << drive;
-            self.signal_drive_ready_change(drive, true);
-        }
-    }
-
-    /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
-    pub(crate) fn floppy_image_bytes(&self, drive: usize) -> Option<Vec<u8>> {
-        self.floppy.drive_image_bytes(drive)
-    }
-
-    /// Ejects the floppy from a drive and clears the FDC drive-occupied bit.
-    pub(crate) fn eject_floppy(&mut self, drive: usize) {
-        self.floppy.eject_drive(drive);
-        if drive < 4 {
-            self.fdc.state.drive_has_disk &= !(1 << drive);
-            self.signal_drive_ready_change(drive, false);
-        }
-    }
-
-    /// Sets the uPD765A ready line of a drive after a media swap. The ready
-    /// polling reports a runtime swap with an interrupt, so system software can
-    /// invalidate its cached directory. A mount at power-on only latches the
-    /// level, since the boot FDC reset has not run yet.
-    fn signal_drive_ready_change(&mut self, drive: usize, ready: bool) {
-        if device::floppy_presence::FloppyPresence::is_power_on(self.current_cycle) {
-            self.fdc.latch_ready_line(drive, ready);
-            return;
-        }
-        self.fdc.signal_ready_line_change(drive, ready);
-        self.update_main_fdc_irq();
     }
 
     /// Flushes any dirty mounted floppies back to their source files.

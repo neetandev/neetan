@@ -32,6 +32,8 @@ pub(crate) enum Event60 {
     BusReqEnd,
     /// uPD7752 is ready to request its next voice parameter frame.
     VoiceRequest,
+    /// A floppy disk inserted while the machine runs arrives in its drive.
+    FloppyArrival,
 }
 
 #[cfg(test)]
@@ -68,11 +70,12 @@ impl Event60 {
             Self::Scanline => pc60::VIDEO_SCANLINE,
             Self::BusReqEnd => pc60::VIDEO_BUS_REQUEST_END,
             Self::VoiceRequest => pc60::VOICE_REQUEST,
+            Self::FloppyArrival => pc60::FLOPPY_ARRIVAL,
         }
     }
 }
 
-const EVENT_COUNT: usize = 11;
+const EVENT_COUNT: usize = 12;
 
 impl Event60 {
     const ALL: [Event60; EVENT_COUNT] = [
@@ -87,6 +90,7 @@ impl Event60 {
         Event60::Scanline,
         Event60::BusReqEnd,
         Event60::VoiceRequest,
+        Event60::FloppyArrival,
     ];
 
     const fn index(self) -> usize {

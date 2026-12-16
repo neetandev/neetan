@@ -4,7 +4,7 @@ use common::SchedulerState;
 use stack_vec::StackVec;
 
 /// Number of distinct PC-88 event kinds.
-const EVENT88_KIND_COUNT: usize = 15;
+const EVENT88_KIND_COUNT: usize = 16;
 
 /// Kinds of scheduled PC-8801 events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,6 +41,8 @@ pub(crate) enum Event88 {
     FdcTcClear,
     /// Fixed-tone beeper toggle.
     BeepToggle,
+    /// A floppy disk inserted while the machine runs arrives in its drive.
+    FloppyArrival,
 }
 
 #[cfg(test)]
@@ -81,6 +83,7 @@ impl Event88 {
             Self::FdcSeekComplete => pc88::FDC_SEEK_COMPLETE,
             Self::FdcTcClear => pc88::FDC_TC_CLEAR,
             Self::BeepToggle => pc88::BEEPER_TOGGLE,
+            Self::FloppyArrival => pc88::FLOPPY_ARRIVAL,
         }
     }
 }
@@ -102,6 +105,7 @@ impl Event88 {
         Event88::FdcSeekComplete,
         Event88::FdcTcClear,
         Event88::BeepToggle,
+        Event88::FloppyArrival,
     ];
 
     const fn from_index(index: usize) -> Self {

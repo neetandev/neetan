@@ -1,11 +1,10 @@
 //! PC-6000 system bus.
 
 mod fdc;
+mod floppy;
 mod io_read;
 mod io_write;
 mod ppi_link;
-
-use std::path::PathBuf;
 
 use common::{
     JoystickState, NoTrace, TraceAccessKind, TraceAccessWidth, TraceAddressSpace, TraceContext,
@@ -13,7 +12,6 @@ use common::{
 };
 use device::{
     cassette::{CassetteDeck, CassetteError, CassetteRead, parse_tape},
-    floppy::FloppyImage,
     i8251_serial::I8251Serial,
     opn_fm::{FmTimerAction, OpnFm, Ym2203},
     psg::Ay38910,
@@ -420,38 +418,6 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.scheduler.cancel(Event60::CassetteByte);
     }
 
-    /// Mounts a floppy image into a drive and marks the FDC drive as occupied.
-    pub fn insert_floppy(&mut self, drive: usize, image: FloppyImage, path: Option<PathBuf>) {
-        self.insert_floppy_backed(drive, image, path.into());
-    }
-
-    /// Mounts a floppy image with the requested backing.
-    pub fn insert_floppy_backed(
-        &mut self,
-        drive: usize,
-        image: FloppyImage,
-        backing: common::MediaBacking,
-    ) {
-        self.floppy
-            .insert_drive_backed(drive, image, backing, self.current_cycle, 0);
-        if drive < 4 {
-            self.fdc.state.drive_has_disk |= 1 << drive;
-        }
-    }
-
-    /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
-    pub fn floppy_image_bytes(&self, drive: usize) -> Option<Vec<u8>> {
-        self.floppy.drive_image_bytes(drive)
-    }
-
-    /// Ejects the floppy from a drive and clears the FDC drive-occupied bit.
-    pub fn eject_floppy(&mut self, drive: usize) {
-        self.floppy.eject_drive(drive);
-        if drive < 4 {
-            self.fdc.state.drive_has_disk &= !(1 << drive);
-        }
-    }
-
     /// Flushes any dirty mounted floppies back to their source files.
     pub fn flush_floppies(&mut self) -> Result<(), common::FlushError> {
         self.floppy.flush_all_drives()
@@ -609,6 +575,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.sr_bitmap_x_offset = state.sr_bitmap_x_offset;
         self.sr_bitmap_y_offset = state.sr_bitmap_y_offset;
         self.presented_frames = state.presented_frames;
+        self.sync_floppy_arrival_event();
         self.render_frame();
         Ok(())
     }
@@ -934,6 +901,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
                     self.voice.arm_request();
                     self.update_voice_irq();
                 }
+                Event60::FloppyArrival => self.on_floppy_arrival(),
             }
         }
     }

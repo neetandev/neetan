@@ -354,7 +354,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
     }
 
     /// Returns the drive type selected by the PC80S31K port 0xF4 latch.
-    fn pc88_drive_media_type(&self, drive: usize) -> D88MediaType {
+    pub(super) fn pc88_drive_media_type(&self, drive: usize) -> D88MediaType {
         let two_hd_bit = if drive == 0 { 0x01 } else { 0x02 };
         let two_dd_bit = if drive == 0 { 0x04 } else { 0x08 };
         if self.drive_mode & two_hd_bit != 0 {

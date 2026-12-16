@@ -4,7 +4,7 @@ use common::SchedulerState;
 use stack_vec::StackVec;
 
 /// Number of distinct PC-88VA2 event kinds.
-const EVENT88VA_KIND_COUNT: usize = 11;
+const EVENT88VA_KIND_COUNT: usize = 12;
 
 /// Kinds of scheduled PC-88VA2 events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,6 +33,8 @@ pub(crate) enum Event88Va {
     OpnaTimerB,
     /// General-purpose timer 3 (TCU) tick, raising slave IRQ 13 (vector 0x15).
     Timer3,
+    /// A floppy disk inserted while the machine runs arrives in its drive.
+    FloppyArrival,
 }
 
 #[cfg(test)]
@@ -69,6 +71,7 @@ impl Event88Va {
             Self::OpnaTimerA => pc88va::OPNA_TIMER_A,
             Self::OpnaTimerB => pc88va::OPNA_TIMER_B,
             Self::Timer3 => pc88va::TIMER3,
+            Self::FloppyArrival => pc88va::FLOPPY_ARRIVAL,
         }
     }
 }
@@ -86,6 +89,7 @@ impl Event88Va {
         Event88Va::OpnaTimerA,
         Event88Va::OpnaTimerB,
         Event88Va::Timer3,
+        Event88Va::FloppyArrival,
     ];
 
     const fn from_index(index: usize) -> Self {
