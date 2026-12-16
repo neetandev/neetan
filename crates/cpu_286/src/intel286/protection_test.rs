@@ -144,8 +144,7 @@ pub(super) enum TestInputs {
     /// of CPL and the RPL of the selector latch, [PRM] CALL.
     CallGate,
     /// The cache of a data segment register: C15 marks a segment that the current level may
-    /// not use (assumed, compared with CPL only, where [PRM] RETF also keeps a DPL at or above
-    /// the RPL).
+    /// not use with the RPL of its selector (assumed, [PRM] RETF).
     DataSegment(DescriptorBank),
     /// The class of the last address unit fault.
     FaultClass,
@@ -336,7 +335,10 @@ impl Intel286 {
             }
             TestInputs::DataSegment(bank) => {
                 let access_rights = self.cache(bank).access_rights;
-                let usable = data_segment_usable(access_rights, self.current_privilege_level());
+                let privilege = self
+                    .current_privilege_level()
+                    .max(requested_privilege(self.registers.selectors[bank.index()]));
+                let usable = data_segment_usable(access_rights, privilege);
                 (INPUT_C15, flag_if(!usable, INPUT_C15))
             }
             TestInputs::FaultClass => {
@@ -436,8 +438,9 @@ fn access_rights_values(value: u16) -> u16 {
 }
 
 /// Returns true when a data segment register with an access rights byte stays valid at a
-/// privilege level: a data segment or a readable code segment, and a DPL at or above the level
-/// unless the segment is conforming code, [PRM] RETF.
+/// privilege level, the greater of CPL and the RPL of its selector: a data segment or a
+/// readable code segment, and a DPL at or above the level unless the segment is conforming
+/// code, [PRM] RETF.
 fn data_segment_usable(access_rights: u8, privilege: u8) -> bool {
     if access_rights & ACCESS_SEGMENT == 0 {
         return false;
@@ -792,11 +795,18 @@ mod tests {
     }
 
     /// Runs the DS test of the outer return at a CPL with an access rights byte in the DS
-    /// cache. Returns true when the test redirects past the DS null.
+    /// cache and a DS selector of RPL 0. Returns true when the test redirects past the DS null.
     fn data_segment_kept(access_rights: u8, current: u8) -> bool {
+        data_segment_kept_with_selector(access_rights, current, 0x0010)
+    }
+
+    /// Runs the DS test of the outer return at a CPL with an access rights byte in the DS
+    /// cache and a DS selector. Returns true when the test redirects past the DS null.
+    fn data_segment_kept_with_selector(access_rights: u8, current: u8, selector: u16) -> bool {
         let mut cpu = Intel286::new();
         cpu.registers.machine_status = 1;
         cpu.registers.current_privilege_level = current;
+        cpu.registers.selectors[DescriptorBank::Ds.index()] = selector;
         cpu.registers.caches[DescriptorBank::Ds.index()].access_rights = access_rights;
         cpu.protection_test(
             TestOperand::Idle,
@@ -816,6 +826,16 @@ mod tests {
         assert!(!data_segment_kept(0x9A, 3));
         assert!(!data_segment_kept(0x98, 0));
         assert!(!data_segment_kept(0x00, 0));
+    }
+
+    #[test]
+    fn data_segment_test_compares_the_dpl_with_the_selector_rpl() {
+        assert!(data_segment_kept_with_selector(0xB3, 1, 0x0011));
+        assert!(!data_segment_kept_with_selector(0xB3, 1, 0x0012));
+        assert!(!data_segment_kept_with_selector(0xB3, 0, 0x0013));
+        assert!(data_segment_kept_with_selector(0xF3, 1, 0x0013));
+        assert!(data_segment_kept_with_selector(0x9E, 3, 0x0013));
+        assert!(!data_segment_kept_with_selector(0x9A, 0, 0x0013));
     }
 
     #[test]

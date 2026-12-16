@@ -76,8 +76,6 @@ page is the number of its footer "Page N of 65", which equals the PDF page count
   (entry offsets 0 to 5), where [PRM] checks the whole entry.
 - Unknown words of the delivery: test 2F at 54A has no known effect beyond the violation of
   column 022. CT 1B at 5E2 and 5EC has no known effect.
-- Outer return data segments: the core nulls DS or ES by the DPL against the new CPL only. [PRM]
-  RETF and IRET also keep a DPL at or above the RPL. C15 of the tests 22 and 23 is `assumed`.
 - Test word SIGMA: the ALU effect of a protection test word is unknown. The rule (zero flags,
   SIGMA kept) is fitted to 2CD, 5D2, 5D8, 5F1, 520 and 537.
 - IOPL decision: the clock that samples CPL and IOPL for the trap of the I/O sensitive
