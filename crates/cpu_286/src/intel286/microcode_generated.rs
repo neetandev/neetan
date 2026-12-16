@@ -3623,7 +3623,7 @@ pub(super) static DECODE_PLA_TERMS: [PlaTerm; 101] = [
 /// - C15 (Gate): DPL of the gate below CPL; assumed, [PRM] INT: INT n faults on a gate DPL below CPL, and the exception columns of test 20 match both values.
 /// - C6-C11 (CallGate): AR bits 0 to 4 and 7 of the test value high byte, as for AccessRights; assumed, [PRM] CALL and JMP; the columns of the tests 38 and 39 match the gate type 4.
 /// - C15 (CallGate): DPL of the gate below the greater of CPL and the RPL of the selector latch; assumed, [PRM] CALL and JMP: #GP(gate selector) for a gate DPL below CPL or RPL.
-/// - C15 (DataSegment): the cache of DS or ES holds a data or non-conforming code segment with a DPL below CPL; assumed, [PRM] RETF and IRET to an outer level load a null selector into such a register; [PRM] also keeps a DPL at or above the RPL, which the core does not compare.
+/// - C15 (DataSegment): the cache of DS or ES holds a data or non-conforming code segment with a DPL below the greater of CPL and the RPL of its selector; assumed, [PRM] RETF and IRET to an outer level load a null selector into such a register.
 /// - RPL latch (effects RaiseRpl, RplFromCpl and RplFromDpl): the RPL that the effect writes into X1; assumed, the stack selector test 03 at 502 compares the RPL of the TSS stack selector with the new CPL that test 25 at 4F3 writes.
 /// - C6-C9, C11 (FaultClass): class of the last address unit fault: segment C11, stack C6 and C8, descriptor table C7, interrupt table C6; assumed, [PRM] #GP(0), #SS(0) and #GP(selector) of the violations.
 /// - C9-C14 (MachineStatus): unknown; open point.

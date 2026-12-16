@@ -1202,9 +1202,8 @@ PROTECTION_INPUTS = (
     ("C15", "CallGate", "DPL of the gate below the greater of CPL and the RPL of the selector "
      "latch", Assumed("[PRM] CALL and JMP: #GP(gate selector) for a gate DPL below CPL or RPL")),
     ("C15", "DataSegment", "the cache of DS or ES holds a data or non-conforming code segment "
-     "with a DPL below CPL", Assumed("[PRM] RETF and IRET to an outer level load a null selector "
-                                     "into such a register; [PRM] also keeps a DPL at or above "
-                                     "the RPL, which the core does not compare")),
+     "with a DPL below the greater of CPL and the RPL of its selector",
+     Assumed("[PRM] RETF and IRET to an outer level load a null selector into such a register")),
     ("RPL latch", "effects RaiseRpl, RplFromCpl and RplFromDpl", "the RPL that the effect "
      "writes into X1", Assumed("the stack selector test 03 at 502 compares the RPL of the TSS "
                                "stack selector with the new CPL that test 25 at 4F3 writes")),
