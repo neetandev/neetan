@@ -375,13 +375,13 @@ impl<T: TraceSink> AtBus<T> {
 
 #[cfg(test)]
 mod tests {
-    use common::{Bus, Cpu, CpuType, NoTrace, SegmentRegister};
+    use common::{Bus, Cpu, CpuType, DriveActivity, NoTrace, SegmentRegister};
 
     use super::{
         PAGE_ACCESSED, PAGE_DIRTY, hle_page_translate_read, hle_page_translate_write,
         hle_read_dword, hle_write_dword,
     };
-    use crate::{AtBus, memory::AtMemory, rom::LoadedRoms};
+    use crate::{AtBootDevice, AtBus, memory::AtMemory, rom::LoadedRoms};
 
     #[derive(Default)]
     struct TestCpu {
@@ -1073,5 +1073,122 @@ mod tests {
         assert_eq!(cpu.sp(), 0x7BFA);
         assert_eq!(read_bus_word(&mut bus, 0x7BFA), halt_offset);
         assert_eq!(read_bus_word(&mut bus, 0x7BFC), 0xF000);
+    }
+
+    /// Runs one trapped INT 13h with the saved `ax` and `dx`, CX = `cx` and
+    /// the buffer at 0000:8000. Returns the status in AH.
+    fn run_int13h(bus: &mut AtBus<NoTrace>, ax: u16, cx: u16, dx: u16) -> u8 {
+        let mut cpu = TestCpu::default();
+        cpu.set_sp(0x7BF6);
+        cpu.set_ss(0x0000);
+        cpu.set_es(0x0000);
+        cpu.set_bx(0x8000);
+        cpu.set_cx(cx);
+        write_bus_word(bus, 0x7BF6, dx);
+        write_bus_word(bus, 0x7BF8, ax);
+        write_bus_word(bus, 0x7BFE, 0x0202);
+        bus.bios.write_trap_port(0x13);
+        bus.execute_bios_hle(&mut cpu);
+        cpu.ah()
+    }
+
+    #[test]
+    fn int13h_floppy_transfers_report_floppy_activity() {
+        let mut bus = test_bus();
+        let image = device::floppy::FloppyImage::from_img_bytes(&vec![0u8; 1_474_560])
+            .expect("valid 1.44 MB image");
+        bus.insert_floppy(0, image, None).expect("insert succeeds");
+        bus.fdc.clear_disk_change_on_step(0);
+        assert!(bus.take_drive_activity().is_idle());
+
+        assert_eq!(run_int13h(&mut bus, 0x0201, 0x0001, 0x0000), 0x00);
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                floppy: true,
+                ..DriveActivity::default()
+            }
+        );
+        assert_eq!(run_int13h(&mut bus, 0x0301, 0x0001, 0x0000), 0x00);
+        assert!(bus.take_drive_activity().floppy);
+        for (offset, byte) in [0u8, 0, 1, 2].into_iter().enumerate() {
+            bus.write_byte(0x8000 + offset as u32, byte);
+        }
+        assert_eq!(run_int13h(&mut bus, 0x0501, 0x0000, 0x0000), 0x00);
+        assert!(bus.take_drive_activity().floppy);
+        assert_eq!(run_int13h(&mut bus, 0x0801, 0x0000, 0x0000), 0x00);
+        assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn int13h_hard_disk_transfers_report_hard_disk_activity() {
+        let mut bus = test_bus();
+        bus.insert_hdd(0, one_cylinder_hdd(), None)
+            .expect("insert succeeds");
+        assert!(bus.take_drive_activity().is_idle());
+
+        assert_eq!(run_int13h(&mut bus, 0x0201, 0x0001, 0x0080), 0x00);
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                hard_disk: true,
+                ..DriveActivity::default()
+            }
+        );
+        assert_eq!(run_int13h(&mut bus, 0x0301, 0x0001, 0x0080), 0x00);
+        assert!(bus.take_drive_activity().hard_disk);
+        assert_eq!(run_int13h(&mut bus, 0x0401, 0x0001, 0x0080), 0x00);
+        assert!(bus.take_drive_activity().hard_disk);
+        assert_eq!(run_int13h(&mut bus, 0x0800, 0x0000, 0x0080), 0x00);
+        assert_eq!(run_int13h(&mut bus, 0x0C00, 0x0001, 0x0080), 0x00);
+        assert!(bus.take_drive_activity().is_idle());
+    }
+
+    /// Runs the HLE bootstrap with the trap frame at 0000:7BF6.
+    fn run_bootstrap(bus: &mut AtBus<NoTrace>) {
+        let mut cpu = TestCpu::default();
+        cpu.set_sp(0x7BF6);
+        cpu.set_ss(0x0000);
+        bus.hle_bootstrap(&mut cpu);
+    }
+
+    #[test]
+    fn bootstrap_floppy_read_reports_floppy_activity() {
+        let mut bus = test_bus();
+        let image = device::floppy::FloppyImage::from_img_bytes(&vec![0x5A; 1_474_560])
+            .expect("valid 1.44 MB image");
+        bus.insert_floppy(0, image, None).expect("insert succeeds");
+        bus.set_boot_device(AtBootDevice::FloppyFirst);
+
+        run_bootstrap(&mut bus);
+        assert_eq!(bus.read_byte(0x7C00), 0x5A);
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                floppy: true,
+                ..DriveActivity::default()
+            }
+        );
+    }
+
+    #[test]
+    fn bootstrap_hard_disk_read_reports_hard_disk_activity() {
+        let mut bus = test_bus();
+        let mut data = vec![0u8; 16 * 63 * 512];
+        data[510] = 0x55;
+        data[511] = 0xAA;
+        let image = device::disk::HddImage::from_at_flat(data).expect("valid AT flat image");
+        bus.insert_hdd(0, image, None).expect("insert succeeds");
+        bus.set_boot_device(AtBootDevice::HddFirst);
+
+        run_bootstrap(&mut bus);
+        assert_eq!(bus.read_byte(0x7DFE), 0x55);
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                hard_disk: true,
+                ..DriveActivity::default()
+            }
+        );
     }
 }

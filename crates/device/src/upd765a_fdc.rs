@@ -257,6 +257,9 @@ pub struct Upd765aFdc<const PLATFORM: u8> {
     reset_held: bool,
     warned_non_dma: bool,
     standby: bool,
+    /// Sticky flag of a sector data transfer on any drive, recorded by the AT
+    /// sector read, write and format accessors.
+    access: DriveAccessFlag,
 }
 
 impl<const PLATFORM: u8> Deref for Upd765aFdc<PLATFORM> {
@@ -531,6 +534,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             reset_held: PLATFORM == UPD765_PLATFORM_ISA_AT,
             warned_non_dma: false,
             standby: false,
+            access: DriveAccessFlag::new(),
         }
     }
 

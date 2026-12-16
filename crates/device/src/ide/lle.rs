@@ -491,7 +491,7 @@ impl Controller {
     }
 
     /// Writes the command register (port 0x064E). A read command records an
-    /// access in `access` for its first sector.
+    /// access in `access` for its first sector, a read verify for its run.
     pub(super) fn write_command(
         &mut self,
         command: u8,
@@ -558,6 +558,7 @@ impl Controller {
             // Read Verify (0x40/0x41)
             0x40 | 0x41 => {
                 if drive_present {
+                    access.record();
                     self.set_ready();
                     IdeAction::ScheduleCompletion
                 } else {
@@ -2368,5 +2369,21 @@ mod tests {
         // NIEN=1: read_status should NOT signal IRQ deassertion.
         let (_status, clear_irq) = controller.read_status();
         assert!(!clear_irq);
+    }
+
+    #[test]
+    fn read_verify_records_access_and_seek_does_not() {
+        let mut controller = Controller::new();
+        let drives = make_drives(Some(make_test_drive()));
+        let access = DriveAccessFlag::new();
+
+        controller.write_command(0x70, &drives, &access);
+        assert!(!access.take());
+        controller.write_command(0x40, &drives, &access);
+        assert!(access.take());
+        controller.write_command(0x41, &drives, &access);
+        assert!(access.take());
+        controller.write_command(0x40, &make_drives(None), &access);
+        assert!(!access.take());
     }
 }

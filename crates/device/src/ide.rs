@@ -1951,9 +1951,17 @@ mod tests {
         for _ in 0..256 {
             ide.read_data_word();
         }
-        issue_lba_sector_command(&mut ide, 0x40, 3);
         issue_lba_sector_command(&mut ide, 0x70, 3);
         assert!(!ide.take_hard_disk_access());
+    }
+
+    #[test]
+    fn hard_disk_read_verify_records_hard_disk_access() {
+        let mut ide = IdeController::new(44100);
+        ide.insert_drive(0, make_test_drive(), None);
+        issue_lba_sector_command(&mut ide, 0x40, 3);
+        assert!(ide.take_hard_disk_access());
+        assert!(!ide.take_cdrom_access());
     }
 
     #[test]

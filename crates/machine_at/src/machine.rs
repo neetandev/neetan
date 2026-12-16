@@ -621,4 +621,8 @@ impl<T: TraceSink> Machine for AtMachine<T> {
     fn cd_audio_status(&self) -> Option<common::CdAudioStatus> {
         self.bus.cd_audio_status()
     }
+
+    fn take_drive_activity(&mut self) -> common::DriveActivity {
+        self.bus.take_drive_activity()
+    }
 }
