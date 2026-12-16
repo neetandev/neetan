@@ -514,12 +514,41 @@ fn fdc_640k_forced_ready_reports_no_disk_swap() {
     bus.set_current_cycle(1000);
     drain_fdc_interrupt_statuses(&mut bus, 0xCA);
 
+    bus.io_write_byte(0x02, 0x7F);
+    bus.io_write_byte(0x0A, 0xFB);
+
     bus.insert_floppy(0, test_disk(0x55), None);
-    bus.set_current_cycle(2000);
-    bus.eject_floppy(0);
-    bus.set_current_cycle(3000);
-    assert!(!bus.has_irq(), "FRY holds RDY active, so IRQ 10 stays low");
+    run_until_floppy_present(&mut bus, 0);
+    let arrival_cycle = bus.current_cycle();
+    bus.set_current_cycle(arrival_cycle + 1000);
+    assert!(
+        !bus.has_irq(),
+        "FRY holds RDY active, so the arrival leaves IRQ 10 low"
+    );
     assert!(drain_fdc_interrupt_statuses(&mut bus, 0xCA).is_empty());
+
+    bus.eject_floppy(0);
+    bus.set_current_cycle(arrival_cycle + 2000);
+    assert!(
+        !bus.has_irq(),
+        "FRY holds RDY active, so the eject leaves IRQ 10 low"
+    );
+    assert!(drain_fdc_interrupt_statuses(&mut bus, 0xCA).is_empty());
+}
+
+/// Largest number of bus events served while a disk is on its way.
+const ARRIVAL_EVENT_LIMIT: usize = 100_000;
+
+/// Serves the bus events until the disk in `drive` arrived.
+fn run_until_floppy_present(bus: &mut Pc9801Bus<NoTrace>, drive: usize) {
+    for _ in 0..ARRIVAL_EVENT_LIMIT {
+        if bus.floppy_present(drive) {
+            return;
+        }
+        let next_event = bus.next_event_cycle().expect("the arrival is scheduled");
+        bus.set_current_cycle(next_event.max(bus.current_cycle() + 1));
+    }
+    panic!("the disk in drive {drive} did not arrive");
 }
 
 /// Bytes of a sector with size code 3.

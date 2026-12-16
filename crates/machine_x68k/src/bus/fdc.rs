@@ -562,6 +562,7 @@ impl<T: TraceSink> X68kBus<T> {
             }
             self.fdd.eject(drive);
         }
+        self.sync_floppy_arrival_event();
         self.sync_fdc_ready_lines();
         self.sync_fdd_interrupt();
     }
@@ -580,7 +581,7 @@ impl<T: TraceSink> X68kBus<T> {
     /// that replaces another one empties the drive first, like the removal of
     /// a physical disk. A disk inserted while the machine runs arrives after
     /// `floppy_drive::INSERT_DELAY_REVOLUTIONS` revolutions. A disk mounted
-    /// before power-on arrives at once.
+    /// at power-on arrives at once.
     pub fn insert_floppy_backed(
         &mut self,
         drive: usize,
@@ -594,16 +595,12 @@ impl<T: TraceSink> X68kBus<T> {
             previous.eject();
         }
         self.floppy_drives[drive] = Some(device::floppy::mounted_from_backing(image, backing));
-        let delayed = self.current_cycle != 0;
-        self.fdd.insert(drive, delayed);
-        if delayed {
-            let delay_cycles = device::floppy_drive::insert_delay_cycles(
-                self.cpu_clock_hz,
-                FLOPPY_REVOLUTIONS_PER_MINUTE,
-            );
-            self.scheduler
-                .schedule(EventX68k::FddArrival, self.current_cycle + delay_cycles);
-        }
+        let delay_cycles = device::floppy_drive::insert_delay_cycles(
+            self.cpu_clock_hz,
+            FLOPPY_REVOLUTIONS_PER_MINUTE,
+        );
+        self.fdd.insert(drive, self.current_cycle, delay_cycles);
+        self.sync_floppy_arrival_event();
         self.sync_fdc_ready_lines();
         self.sync_fdd_interrupt();
         Ok(())
@@ -611,9 +608,19 @@ impl<T: TraceSink> X68kBus<T> {
 
     /// Inserts the floppy disks that are on their way into their drives.
     pub(super) fn on_floppy_arrival(&mut self) {
-        self.fdd.complete_arrivals();
+        self.fdd.complete_arrivals(self.current_cycle);
+        self.sync_floppy_arrival_event();
         self.sync_fdc_ready_lines();
         self.sync_fdd_interrupt();
+    }
+
+    /// Arms the floppy arrival event at the arrival cycle of the disks on
+    /// their way, or cancels it when no disk is on its way.
+    pub(super) fn sync_floppy_arrival_event(&mut self) {
+        match self.fdd.arrival_cycle() {
+            Some(cycle) => self.scheduler.schedule(EventX68k::FloppyArrival, cycle),
+            None => self.scheduler.cancel(EventX68k::FloppyArrival),
+        }
     }
 
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
@@ -631,6 +638,7 @@ impl<T: TraceSink> X68kBus<T> {
         };
         mounted.eject();
         self.fdd.eject(drive);
+        self.sync_floppy_arrival_event();
         self.sync_fdc_ready_lines();
         self.sync_fdd_interrupt();
     }
@@ -904,11 +912,73 @@ mod tests {
         let mut bus = bus(X68kModel::X68000);
         let arrival = swap_disk_at(&mut bus, 1000);
         bus.m68000_reset_line(true);
+        assert!(bus.inserted_floppy(0).is_none(), "the disk is on its way");
+        assert_eq!(
+            bus.scheduler
+                .event_cycle(crate::scheduler::EventX68k::FloppyArrival),
+            Some(arrival)
+        );
 
         run_to(&mut bus, arrival);
         write_register(&mut bus, 0xE94005, 0x01);
         assert_ne!(read_register(&mut bus, 0xE94005) & 0x80, 0);
         assert!(bus.inserted_floppy(0).is_some());
+    }
+
+    #[test]
+    fn eject_during_the_arrival_keeps_the_drive_empty() {
+        let mut bus = bus(X68kModel::X68000);
+        write_register(&mut bus, 0xE9C001, 0x0F);
+        let arrival = swap_disk_at(&mut bus, 1000);
+        write_register(&mut bus, 0xE94005, 0x01);
+        assert_eq!(read_register(&mut bus, 0xE9C001) & 0x40, 0);
+
+        run_to(&mut bus, arrival / 2);
+        bus.eject_floppy(0);
+        assert_eq!(
+            read_register(&mut bus, 0xE9C001) & 0x40,
+            0,
+            "a disk on its way leaves unseen"
+        );
+        assert_eq!(
+            bus.scheduler
+                .event_cycle(crate::scheduler::EventX68k::FloppyArrival),
+            None
+        );
+
+        run_to(&mut bus, arrival);
+        assert_eq!(read_register(&mut bus, 0xE9C001) & 0x40, 0);
+        write_register(&mut bus, 0xE94005, 0x01);
+        assert_eq!(read_register(&mut bus, 0xE94005) & 0x80, 0);
+        assert!(bus.inserted_floppy(0).is_none());
+        assert_eq!(bus.fdd.ready_mask(), 0);
+    }
+
+    #[test]
+    fn state_restore_during_the_arrival_keeps_the_disk_on_its_way() {
+        let mut bus = bus(X68kModel::X68000);
+        let arrival = swap_disk_at(&mut bus, 1000);
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.scheduler.fire_cycles[crate::scheduler::EventX68k::FloppyArrival as usize] = None;
+
+        run_to(&mut bus, arrival);
+        assert!(bus.inserted_floppy(0).is_some());
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        assert!(bus.inserted_floppy(0).is_none(), "the disk is on its way");
+        assert_eq!(
+            bus.scheduler
+                .event_cycle(crate::scheduler::EventX68k::FloppyArrival),
+            Some(arrival)
+        );
+
+        run_to(&mut bus, arrival);
+        write_register(&mut bus, 0xE94005, 0x01);
+        assert_ne!(read_register(&mut bus, 0xE94005) & 0x80, 0);
+        assert!(bus.inserted_floppy(0).is_some());
+        assert_eq!(bus.fdd.ready_mask(), 0x01);
     }
 
     #[test]

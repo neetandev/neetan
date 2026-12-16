@@ -331,7 +331,7 @@ fn copy_broken_source_chain_reports_read_error() {
 #[test]
 fn copy_from_cdrom_to_floppy() {
     let mut machine = boot_hle_with_cdrom_image(create_test_cdimage());
-    machine.bus.insert_floppy(0, create_blank_floppy(), None);
+    insert_arrived_floppy(&mut machine, 0, create_blank_floppy());
 
     format_drive_a_ap(&mut machine);
 
@@ -638,7 +638,7 @@ fn copy_host_dir_to_dos_rejects_long_filename_preflight() {
 #[test]
 fn copy_rejects_cdrom_destination() {
     let mut machine = boot_hle_with_cdrom_image(create_test_cdimage());
-    machine.bus.insert_floppy(0, create_blank_floppy(), None);
+    insert_arrived_floppy(&mut machine, 0, create_blank_floppy());
 
     format_drive_a_ap(&mut machine);
 

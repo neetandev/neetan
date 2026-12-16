@@ -61,8 +61,8 @@ pub enum Event98 {
     GaVsync,
     /// GA-1280A active display begins.
     GaDisplayStart,
-    /// The ready line of a drive with a new floppy disk rises.
-    FloppyReady,
+    /// A floppy disk inserted while the machine runs arrives in its drive.
+    FloppyArrival,
     /// GDC drawing operation runs its first drawing cycle.
     GdcDrawingStart,
     /// Text GDC drawing operation completes.
@@ -128,7 +128,7 @@ impl Event98 {
         Self::MusicGen14Timer,
         Self::GaVsync,
         Self::GaDisplayStart,
-        Self::FloppyReady,
+        Self::FloppyArrival,
         Self::GdcDrawingStart,
         Self::GdcMasterDrawingComplete,
         Self::GdcVsyncInterrupt,
@@ -164,7 +164,7 @@ impl Event98 {
             Self::MusicGen14Timer => pc98::MUSIC_GEN14_TIMER,
             Self::GaVsync => pc98::GA_VSYNC,
             Self::GaDisplayStart => pc98::GA_DISPLAY_START,
-            Self::FloppyReady => pc98::FLOPPY_READY,
+            Self::FloppyArrival => pc98::FLOPPY_ARRIVAL,
             Self::GdcDrawingStart => pc98::GDC_DRAWING_START,
             Self::GdcMasterDrawingComplete => pc98::GDC_MASTER_DRAWING_COMPLETE,
             Self::GdcVsyncInterrupt => pc98::GDC_VSYNC_INTERRUPT,

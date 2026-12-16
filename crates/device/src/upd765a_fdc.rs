@@ -21,9 +21,12 @@ use at::{AT_DRIVE_COUNT, AT_DRIVES_READY_MASK};
 pub use at::{DorEffect, FdcDataRate};
 use common::{DriveAccessFlag, warn};
 
-use crate::floppy::{
-    FloppyImage, MountedFloppy,
-    d88::{D88MediaType, D88Sector},
+use crate::{
+    floppy::{
+        FloppyImage, MountedFloppy,
+        d88::{D88MediaType, D88Sector},
+    },
+    floppy_presence::{FloppyPresence, PresenceEdges},
 };
 
 /// Standard uPD765A platform selector for [`Upd765aFdc`].
@@ -1493,9 +1496,8 @@ pub struct FloppyControllerState {
     pub active_interface: u8,
     /// Dual-mode interface control register.
     pub fdc_media: u8,
-    /// Drives with a new disk whose ready line rises when the disk is spun up
-    /// (bit per drive 0-3).
-    pub drive_ready_pending: u8,
+    /// Presence of the disks in the drives.
+    pub presence: FloppyPresence,
     /// Mounted media identities required by this state.
     pub media: save_state::MediaManifest,
 }}
@@ -1514,9 +1516,9 @@ pub struct FloppyController {
     drives: [Option<MountedFloppy>; 4],
     /// Dual-mode FDC interface control register (port 0xBE).
     fdc_media: u8,
-    /// Drives with a new disk whose ready line rises when the disk is spun up
-    /// (bit per drive 0-3).
-    drive_ready_pending: u8,
+    /// Presence of the disks in the drives. A disk on its way stays out of
+    /// reach of every guest-facing accessor.
+    presence: FloppyPresence,
     /// Sticky flag of a sector data transfer on any drive.
     access: DriveAccessFlag,
 }
@@ -1536,7 +1538,7 @@ impl FloppyController {
             active_interface: 0,
             drives: [None, None, None, None],
             fdc_media: FDC_MEDIA_DEFAULT,
-            drive_ready_pending: 0,
+            presence: FloppyPresence::new(),
             access: DriveAccessFlag::new(),
         }
     }
@@ -1559,7 +1561,7 @@ impl FloppyController {
             fdc_640k: self.fdc_640k.state.clone(),
             active_interface: self.active_interface,
             fdc_media: self.fdc_media,
-            drive_ready_pending: self.drive_ready_pending,
+            presence: self.presence.clone(),
             media: self.media_manifest()?,
         })
     }
@@ -1573,20 +1575,53 @@ impl FloppyController {
         save_state::restore_root(self, state, &current_media)
     }
 
-    /// Marks or clears a drive whose ready line rises when its new disk is spun
-    /// up.
-    pub fn set_drive_ready_pending(&mut self, drive: usize, pending: bool) {
-        let mask = 1u8 << drive;
-        if pending {
-            self.drive_ready_pending |= mask;
-        } else {
-            self.drive_ready_pending &= !mask;
-        }
+    /// Returns the machine cycle at which the disks on their way arrive.
+    pub fn arrival_cycle(&self) -> Option<u64> {
+        self.presence.arrival_cycle()
     }
 
-    /// Returns and clears the drives whose ready line rises now.
-    pub fn take_drive_ready_pending(&mut self) -> u8 {
-        std::mem::take(&mut self.drive_ready_pending)
+    /// Returns the mounted disk of a drive when it is present. A disk on its
+    /// way stays hidden.
+    fn reachable(&self, drive: usize) -> Option<&MountedFloppy> {
+        if !self.presence.present(drive) {
+            return None;
+        }
+        self.drives.get(drive)?.as_ref()
+    }
+
+    /// Returns the writable mounted disk of a drive when it is present.
+    fn reachable_mut(&mut self, drive: usize) -> Option<&mut MountedFloppy> {
+        if !self.presence.present(drive) {
+            return None;
+        }
+        self.drives.get_mut(drive)?.as_mut()
+    }
+
+    /// Updates the disk and write protect lines of both FDCs for the presence
+    /// changes of an operation.
+    fn apply_presence_edges(&mut self, edges: PresenceEdges) {
+        for drive in 0..self.drives.len() {
+            let mask = 1u8 << drive;
+            if edges.removed(drive) {
+                for fdc in [&mut self.fdc_1mb, &mut self.fdc_640k] {
+                    fdc.state.drive_has_disk &= !mask;
+                    fdc.state.drive_write_protected &= !mask;
+                }
+            }
+            if edges.arrived(drive) {
+                let write_protected = self.drives[drive].as_ref().is_some_and(|mounted| {
+                    mounted.image().write_protected || mounted.is_read_only()
+                });
+                for fdc in [&mut self.fdc_1mb, &mut self.fdc_640k] {
+                    fdc.state.drive_has_disk |= mask;
+                    if write_protected {
+                        fdc.state.drive_write_protected |= mask;
+                    } else {
+                        fdc.state.drive_write_protected &= !mask;
+                    }
+                }
+            }
+        }
     }
 
     /// Returns stable identities for all mounted floppy slots.
@@ -1612,33 +1647,47 @@ impl FloppyController {
         save_state::MediaManifest::new(bindings)
     }
 
-    /// Inserts a floppy disk image into the specified drive (0-3).
-    pub fn insert_drive(&mut self, drive: usize, image: FloppyImage, path: Option<PathBuf>) {
-        self.insert_drive_backed(drive, image, path.into());
+    /// Inserts a floppy disk image into the specified drive (0-3) at machine
+    /// cycle `now`. Returns the presence changes, see
+    /// [`Self::insert_drive_backed`].
+    pub fn insert_drive(
+        &mut self,
+        drive: usize,
+        image: FloppyImage,
+        path: Option<PathBuf>,
+        now: u64,
+        delay_cycles: u64,
+    ) -> PresenceEdges {
+        self.insert_drive_backed(drive, image, path.into(), now, delay_cycles)
     }
 
-    /// Inserts a floppy disk image with the requested backing.
+    /// Inserts a floppy disk image with the requested backing at machine cycle
+    /// `now`. The disk in the drive leaves first. The new disk is present at
+    /// once at power-on or with a zero `delay_cycles`, and arrives after
+    /// `delay_cycles` otherwise. Returns the presence changes.
     pub fn insert_drive_backed(
         &mut self,
         drive: usize,
         image: FloppyImage,
         backing: common::MediaBacking,
-    ) {
+        now: u64,
+        delay_cycles: u64,
+    ) -> PresenceEdges {
         if let Some(mounted) = self.drives[drive].take() {
             mounted.eject();
         }
-        let mask = 1u8 << drive;
-        let read_only = matches!(backing, common::MediaBacking::ReadOnly);
-        if image.write_protected || read_only {
-            self.fdc_1mb.state.drive_write_protected |= mask;
-            self.fdc_640k.state.drive_write_protected |= mask;
-        } else {
-            self.fdc_1mb.state.drive_write_protected &= !mask;
-            self.fdc_640k.state.drive_write_protected &= !mask;
-        }
         self.drives[drive] = Some(crate::floppy::mounted_from_backing(image, backing));
-        self.fdc_1mb.state.drive_has_disk |= mask;
-        self.fdc_640k.state.drive_has_disk |= mask;
+        let edges = self.presence.insert(drive, now, delay_cycles);
+        self.apply_presence_edges(edges);
+        edges
+    }
+
+    /// Makes the disks on their way present once machine cycle `now` reached
+    /// their arrival cycle. Returns the presence changes.
+    pub fn complete_arrivals(&mut self, now: u64) -> PresenceEdges {
+        let edges = self.presence.complete_arrivals(now);
+        self.apply_presence_edges(edges);
+        edges
     }
 
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
@@ -1649,16 +1698,15 @@ impl FloppyController {
             .map(MountedFloppy::image_bytes)
     }
 
-    /// Ejects the floppy disk from the specified drive, flushing if dirty.
-    pub fn eject_drive(&mut self, drive: usize) {
+    /// Ejects the floppy disk from the specified drive, flushing if dirty. A
+    /// disk on its way never arrives. Returns the presence changes.
+    pub fn eject_drive(&mut self, drive: usize) -> PresenceEdges {
         if let Some(mounted) = self.drives[drive].take() {
             mounted.eject();
         }
-        let mask = 1u8 << drive;
-        self.fdc_1mb.state.drive_has_disk &= !mask;
-        self.fdc_640k.state.drive_has_disk &= !mask;
-        self.fdc_1mb.state.drive_write_protected &= !mask;
-        self.fdc_640k.state.drive_write_protected &= !mask;
+        let edges = self.presence.eject(drive);
+        self.apply_presence_edges(edges);
+        edges
     }
 
     /// Flushes the floppy image to its source file. Returns the error of a
@@ -1678,7 +1726,12 @@ impl FloppyController {
 
     /// Returns a reference to the disk image in the given drive, if present.
     pub fn drive(&self, index: usize) -> Option<&FloppyImage> {
-        self.drives[index].as_ref().map(MountedFloppy::image)
+        self.reachable(index).map(MountedFloppy::image)
+    }
+
+    /// Returns the mounted disk image of a drive, present or on its way.
+    pub fn mounted_image(&self, index: usize) -> Option<&FloppyImage> {
+        self.drives.get(index)?.as_ref().map(MountedFloppy::image)
     }
 
     /// Returns whether the disk in the given drive has been modified
@@ -1730,7 +1783,11 @@ impl FloppyController {
         &mut Upd765aFdc<UPD765_PLATFORM_STANDARD>,
         Option<&FloppyImage>,
     ) {
-        let image = self.drives[drive].as_ref().map(MountedFloppy::image);
+        let image = if self.presence.present(drive) {
+            self.drives[drive].as_ref().map(MountedFloppy::image)
+        } else {
+            None
+        };
         let fdc = if interface == 0 {
             &mut self.fdc_1mb
         } else {
@@ -1802,10 +1859,11 @@ impl FloppyController {
     /// density detection mechanism overrides the software-set data rate when
     /// the inserted disk doesn't match. A 2DD disk forces both PORT EXC (bit 0)
     /// and FDD EXC (bit 1) low, routing accesses to the 640KB FDC at 250 kbps.
+    /// The drive senses the density of a disk on its way as well.
     pub fn effective_fdc_media(&self) -> u8 {
         let mut value = self.fdc_media;
-        if let Some(mounted) = &self.drives[0]
-            && mounted.image().media_type != D88MediaType::Disk2HD
+        if let Some(image) = self.mounted_image(0)
+            && image.media_type != D88MediaType::Disk2HD
         {
             value &= !0x03;
         }
@@ -1821,7 +1879,7 @@ impl FloppyController {
     /// the disk in the specified drive.
     pub fn density_matches(&self, drive: usize) -> bool {
         let track_index = self.active_fdc().current_track_index();
-        let Some(mounted) = &self.drives[drive] else {
+        let Some(mounted) = self.reachable(drive) else {
             return true;
         };
         let image = mounted.image();
@@ -1840,22 +1898,20 @@ impl FloppyController {
         fdc_mf == sector_is_mfm
     }
 
-    /// Returns whether a drive has a disk inserted.
+    /// Returns whether a drive has a disk present.
     pub fn has_drive(&self, drive: usize) -> bool {
-        self.drives[drive].is_some()
+        self.reachable(drive).is_some()
     }
 
     /// Returns whether the disk in the specified drive is write-protected.
     pub fn is_write_protected(&self, drive: usize) -> bool {
-        self.drives[drive]
-            .as_ref()
+        self.reachable(drive)
             .is_some_and(|m| m.image().write_protected)
     }
 
     /// Returns the size code (N) of the first sector on track 0 of the specified drive.
     pub fn boot_sector_size_code(&self, drive: usize) -> Option<u8> {
-        self.drives[drive]
-            .as_ref()
+        self.reachable(drive)
             .and_then(|mounted| mounted.image().sector_at_index(0, 0))
             .map(|s| s.size_code)
     }
@@ -1871,8 +1927,8 @@ impl FloppyController {
         r: u8,
         n: u8,
     ) -> Option<&[u8]> {
-        let data = self.drives[drive]
-            .as_ref()
+        let data = self
+            .reachable(drive)
             .and_then(|mounted| {
                 mounted
                     .image()
@@ -1897,7 +1953,7 @@ impl FloppyController {
         r: u8,
         n: u8,
     ) -> Option<&D88Sector> {
-        self.drives[drive].as_ref().and_then(|mounted| {
+        self.reachable(drive).and_then(|mounted| {
             mounted
                 .image()
                 .find_sector_near_track_index(track_index, c, h, r, n)
@@ -1911,8 +1967,7 @@ impl FloppyController {
         track_index: usize,
         sector_index: usize,
     ) -> Option<&D88Sector> {
-        self.drives[drive]
-            .as_ref()
+        self.reachable(drive)
             .and_then(|mounted| mounted.image().sector_at_index(track_index, sector_index))
     }
 
@@ -1933,7 +1988,7 @@ impl FloppyController {
         data: &[u8],
         deleted_mark: bool,
     ) -> bool {
-        let written = match self.drives[drive].as_mut() {
+        let written = match self.reachable_mut(drive) {
             Some(mounted) => mounted.write_sector_data(track_index, c, h, r, n, data, deleted_mark),
             None => false,
         };
@@ -1956,7 +2011,7 @@ impl FloppyController {
         data: &[u8],
         deleted_mark: bool,
     ) -> bool {
-        let written = match self.drives[drive].as_mut() {
+        let written = match self.reachable_mut(drive) {
             Some(mounted) => mounted.write_sector_at(track_index, slot, data, deleted_mark),
             None => false,
         };
@@ -1977,7 +2032,7 @@ impl FloppyController {
         data_n: u8,
         fill_byte: u8,
     ) {
-        if let Some(mounted) = self.drives[drive].as_mut() {
+        if let Some(mounted) = self.reachable_mut(drive) {
             mounted.format_track(track_index, chrn, data_n, fill_byte);
             self.access.record();
         }
@@ -1990,7 +2045,7 @@ impl FloppyController {
         track_index: usize,
         sector_index: usize,
     ) -> Option<(u8, u8, u8, u8)> {
-        self.drives[drive].as_ref().and_then(|mounted| {
+        self.reachable(drive).and_then(|mounted| {
             mounted
                 .image()
                 .sector_at_index(track_index, sector_index)
@@ -2000,8 +2055,7 @@ impl FloppyController {
 
     /// Returns the number of sectors on a track for the specified drive.
     pub fn sector_count(&self, drive: usize, track_index: usize) -> usize {
-        self.drives[drive]
-            .as_ref()
+        self.reachable(drive)
             .map(|mounted| mounted.image().sector_count(track_index))
             .unwrap_or(0)
     }
@@ -2059,8 +2113,8 @@ impl FloppyController {
 
     /// Returns the sector size for the given drive (from track 0, sector 0).
     pub fn sector_size_for_drive(&self, drive: usize) -> Option<u16> {
-        let size_code = self.drives[drive]
-            .as_ref()?
+        let size_code = self
+            .reachable(drive)?
             .image()
             .sector_at_index(0, 0)?
             .size_code;
@@ -2070,7 +2124,7 @@ impl FloppyController {
     /// Returns the total number of track slots in the floppy image for a drive.
     /// Each slot represents one side of one cylinder (track_index = cylinder * 2 + head).
     pub fn track_slot_count(&self, drive: usize) -> Option<usize> {
-        Some(self.drives[drive].as_ref()?.image().track_slot_count())
+        Some(self.reachable(drive)?.image().track_slot_count())
     }
 
     /// Sets all FDC state to match the PC-98 post-ITF boot state of the 8 MHz clock lineage
@@ -2115,7 +2169,15 @@ impl save_state::ValidateState<save_state::MediaManifest> for FloppyControllerSt
         for controller in [&self.fdc_1mb, &self.fdc_640k] {
             controller.validate_runtime_state()?;
         }
-        self.media.verify_current(current_media)
+        self.media.verify_current(current_media)?;
+        let mounted_mask = current_media
+            .bindings()
+            .iter()
+            .filter(|binding| binding.slot.kind == save_state::MediaKind::Floppy)
+            .fold(0u8, |mask, binding| {
+                mask | 1u8.checked_shl(binding.slot.index).unwrap_or(0)
+            });
+        self.presence.validate(mounted_mask)
     }
 }
 
@@ -2132,7 +2194,7 @@ impl save_state::RestoreTarget for FloppyController {
         self.fdc_640k.state = state.fdc_640k;
         self.active_interface = state.active_interface;
         self.fdc_media = state.fdc_media;
-        self.drive_ready_pending = state.drive_ready_pending;
+        self.presence = state.presence;
     }
 }
 
@@ -2922,7 +2984,7 @@ mod tests {
         let parsed = FloppyImage::from_d88_bytes(&first_bytes).unwrap();
 
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, parsed, Some(path.clone()));
+        controller.insert_drive(0, parsed, Some(path.clone()), 0, 0);
 
         let pattern = [0x7Au8; 128];
         assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &pattern, false));
@@ -2941,7 +3003,7 @@ mod tests {
         let first_path = first_path_file.path().to_path_buf();
 
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, first_image, Some(first_path.clone()));
+        controller.insert_drive(0, first_image, Some(first_path.clone()), 0, 0);
 
         let pattern = [0x55u8; 128];
         assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &pattern, false));
@@ -2950,7 +3012,7 @@ mod tests {
         let second_path_file =
             TemporaryFile::new("fdc_test", "image.d88", &second_image.to_bytes());
         let second_path = second_path_file.path().to_path_buf();
-        controller.insert_drive(0, second_image, Some(second_path.clone()));
+        controller.insert_drive(0, second_image, Some(second_path.clone()), 0, 0);
 
         let raw = std::fs::read(&first_path).unwrap();
         let reparsed = FloppyImage::from_d88_bytes(&raw).unwrap();
@@ -3033,7 +3095,7 @@ mod tests {
     #[test]
     fn controller_state_restores_electronics_and_retains_media_writes() {
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, single_sector_floppy_image(0x11), None);
+        controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
         controller.set_active_interface(1);
         controller.fdc_640k_mut().state.command_byte = 0x46;
         controller.fdc_640k_mut().state.phase = FdcPhase::Execution;
@@ -3058,11 +3120,11 @@ mod tests {
     #[test]
     fn controller_state_rejects_different_mounted_media() {
         let mut source = FloppyController::new();
-        source.insert_drive(0, single_sector_floppy_image(0x11), None);
+        source.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
         let state = source.capture_state().unwrap();
 
         let mut target = FloppyController::new();
-        target.insert_drive(0, single_sector_floppy_image(0x22), None);
+        target.insert_drive(0, single_sector_floppy_image(0x22), None, 0, 0);
         assert!(target.restore_state(state).is_err());
     }
 
@@ -3073,9 +3135,15 @@ mod tests {
         let path = file.path().to_path_buf();
 
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, original, Some(path.clone()));
+        controller.insert_drive(0, original, Some(path.clone()), 0, 0);
         let state = controller.capture_state().unwrap();
-        controller.insert_drive(0, single_sector_floppy_image(0x7C), Some(path.clone()));
+        controller.insert_drive(
+            0,
+            single_sector_floppy_image(0x7C),
+            Some(path.clone()),
+            0,
+            0,
+        );
 
         controller.restore_state(state).unwrap();
         assert!(
@@ -3092,7 +3160,7 @@ mod tests {
     #[test]
     fn sector_read_records_drive_access_until_taken() {
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, single_sector_floppy_image(0x11), None);
+        controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
         assert!(!controller.take_drive_access());
 
         assert!(controller.read_sector_data(0, 0, 0, 0, 1, 0).is_some());
@@ -3103,7 +3171,7 @@ mod tests {
     #[test]
     fn sector_write_and_format_record_drive_access() {
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, single_sector_floppy_image(0x11), None);
+        controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
 
         assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &[0x22; 128], false));
         assert!(controller.take_drive_access());
@@ -3116,7 +3184,7 @@ mod tests {
     #[test]
     fn sector_lookups_and_missing_sectors_record_no_drive_access() {
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, single_sector_floppy_image(0x11), None);
+        controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
 
         assert!(controller.find_sector(0, 0, 0, 0, 1, 0).is_some());
         assert!(controller.sector_at_index(0, 0, 0).is_some());
@@ -3132,7 +3200,7 @@ mod tests {
         let image = single_sector_floppy_image(0x11);
         let file = TemporaryFile::new("fdc_access", "image.d88", &image.to_bytes());
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, image, Some(file.path().to_path_buf()));
+        controller.insert_drive(0, image, Some(file.path().to_path_buf()), 0, 0);
         assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &[0x22; 128], false));
         assert!(controller.take_drive_access());
         controller.flush_all_drives().expect("flush succeeds");
@@ -3141,5 +3209,110 @@ mod tests {
         controller.eject_drive(0);
 
         assert!(!controller.take_drive_access());
+    }
+
+    /// Machine cycle of the runtime inserts of the presence tests.
+    const RUNTIME_CYCLE: u64 = 1_000;
+
+    /// Insert delay of the presence tests in machine cycles.
+    const DELAY_CYCLES: u64 = 500;
+
+    #[test]
+    fn disk_on_its_way_stays_out_of_reach_until_it_arrives() {
+        let mut controller = FloppyController::new();
+        controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
+        let edges = controller.insert_drive(
+            0,
+            single_sector_floppy_image(0x22),
+            None,
+            RUNTIME_CYCLE,
+            DELAY_CYCLES,
+        );
+        assert!(edges.removed(0));
+        assert!(!edges.arrived(0));
+        assert!(!controller.has_drive(0));
+        assert!(controller.drive(0).is_none());
+        assert!(controller.read_sector_data(0, 0, 0, 0, 1, 0).is_none());
+        assert!(!controller.write_sector_data(0, 0, 0, 0, 1, 0, &[0x33; 128], false));
+        assert_eq!(controller.fdc_1mb().state.drive_has_disk & 0x01, 0);
+        assert_eq!(controller.fdc_640k().state.drive_has_disk & 0x01, 0);
+        assert!(
+            controller.mounted_image(0).is_some(),
+            "the host sees the disk"
+        );
+        assert_eq!(
+            controller.arrival_cycle(),
+            Some(RUNTIME_CYCLE + DELAY_CYCLES)
+        );
+
+        let edges = controller.complete_arrivals(RUNTIME_CYCLE + DELAY_CYCLES);
+        assert!(edges.arrived(0));
+        assert!(controller.has_drive(0));
+        assert_eq!(
+            controller.read_sector_data(0, 0, 0, 0, 1, 0).unwrap()[0],
+            0x22
+        );
+        assert_eq!(controller.fdc_1mb().state.drive_has_disk & 0x01, 0x01);
+        assert_eq!(controller.fdc_640k().state.drive_has_disk & 0x01, 0x01);
+    }
+
+    #[test]
+    fn arrival_raises_the_write_protect_line_of_a_read_only_disk() {
+        let mut controller = FloppyController::new();
+        controller.insert_drive_backed(
+            1,
+            single_sector_floppy_image(0x11),
+            common::MediaBacking::ReadOnly,
+            RUNTIME_CYCLE,
+            DELAY_CYCLES,
+        );
+        assert_eq!(controller.fdc_1mb().state.drive_write_protected & 0x02, 0);
+        controller.complete_arrivals(RUNTIME_CYCLE + DELAY_CYCLES);
+        assert_eq!(
+            controller.fdc_1mb().state.drive_write_protected & 0x02,
+            0x02
+        );
+        assert_eq!(
+            controller.fdc_640k().state.drive_write_protected & 0x02,
+            0x02
+        );
+
+        let edges = controller.eject_drive(1);
+        assert!(edges.removed(1));
+        assert_eq!(controller.fdc_1mb().state.drive_write_protected & 0x02, 0);
+    }
+
+    #[test]
+    fn controller_state_keeps_a_disk_on_its_way() {
+        let mut controller = FloppyController::new();
+        controller.insert_drive(
+            0,
+            single_sector_floppy_image(0x11),
+            None,
+            RUNTIME_CYCLE,
+            DELAY_CYCLES,
+        );
+        let state = controller.capture_state().unwrap();
+        controller.complete_arrivals(RUNTIME_CYCLE + DELAY_CYCLES);
+        controller.restore_state(state).unwrap();
+
+        assert!(!controller.has_drive(0));
+        assert_eq!(
+            controller.arrival_cycle(),
+            Some(RUNTIME_CYCLE + DELAY_CYCLES)
+        );
+        controller.complete_arrivals(RUNTIME_CYCLE + DELAY_CYCLES);
+        assert!(controller.has_drive(0));
+    }
+
+    #[test]
+    fn controller_state_rejects_presence_without_mounted_media() {
+        let mut source = FloppyController::new();
+        source.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
+        let mut state = source.capture_state().unwrap();
+        let empty = FloppyController::new();
+        state.media = empty.media_manifest().unwrap();
+        let mut target = FloppyController::new();
+        assert!(target.restore_state(state).is_err());
     }
 }

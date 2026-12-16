@@ -757,7 +757,7 @@ fn batch_if_exist_sees_swapped_floppy_after_pause() {
         "PAUSE should display before the floppy swap",
     );
 
-    machine.bus.insert_floppy(0, second_floppy_image, None);
+    insert_arrived_floppy(&mut machine, 0, second_floppy_image);
     submit_command(&mut machine, b" ");
 
     assert_screen_contains(
@@ -793,7 +793,7 @@ fn batch_if_exist_sees_swapped_floppy_on_drive_c_with_hdd_present() {
         "PAUSE should display before the C: floppy swap",
     );
 
-    machine.bus.insert_floppy(0, second_floppy_image, None);
+    insert_arrived_floppy(&mut machine, 0, second_floppy_image);
     submit_command(&mut machine, b" ");
 
     assert_screen_contains(
@@ -831,7 +831,7 @@ fn batch_copy_wildcard_from_swapped_drive_c_to_hdd_directory() {
         "PAUSE should display before wildcard COPY from C:",
     );
 
-    machine.bus.insert_floppy(0, second_floppy_image, None);
+    insert_arrived_floppy(&mut machine, 0, second_floppy_image);
     submit_command(&mut machine, b" ");
 
     assert_screen_contains(

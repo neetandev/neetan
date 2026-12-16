@@ -187,7 +187,7 @@ fn xcopy_recursive_wildcard_path_copies_directory_tree() {
 #[test]
 fn xcopy_copies_directory_tree_from_cdrom_source() {
     let mut machine = boot_hle_with_cdrom_image(create_test_cdimage_with_xcopy_tree());
-    machine.bus.insert_floppy(0, create_blank_floppy(), None);
+    insert_arrived_floppy(&mut machine, 0, create_blank_floppy());
 
     type_string(&mut machine.bus, b"CLS\r");
     run_until_prompt_ap(&mut machine);

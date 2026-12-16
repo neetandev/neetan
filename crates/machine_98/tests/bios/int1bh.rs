@@ -27,6 +27,27 @@ const DA_INVALID: u8 = 0x40;
 const DA_SASI_CHS_DRIVE0: u8 = 0x80;
 const DA_SASI_LBA_DRIVE0: u8 = 0x00;
 
+/// Largest number of bus events served while a disk is on its way.
+const ARRIVAL_EVENT_LIMIT: usize = 100_000;
+
+/// Inserts a floppy disk while the machine runs and serves the bus events
+/// until the disk arrived in its drive.
+fn insert_arrived_floppy(
+    bus: &mut machine_98::Pc9801Bus<common::NoTrace>,
+    drive: usize,
+    image: FloppyImage,
+) {
+    bus.insert_floppy(drive, image, None);
+    for _ in 0..ARRIVAL_EVENT_LIMIT {
+        if bus.floppy_present(drive) {
+            return;
+        }
+        let next_event = bus.next_event_cycle().expect("the arrival is scheduled");
+        bus.set_current_cycle(next_event.max(bus.current_cycle() + 1));
+    }
+    panic!("the disk in drive {drive} did not arrive");
+}
+
 fn make_standard_2hd_disk(write_protected: bool) -> FloppyImage {
     let s1 = {
         let mut d = vec![0xA5u8; 1024];
@@ -227,7 +248,7 @@ fn boot_and_run_fdd_f(
     boot_to_halt!(machine);
     machine.bus.eject_floppy(0);
     if let Some((drive, image)) = disk {
-        machine.bus.insert_floppy(drive, image, None);
+        insert_arrived_floppy(&mut machine.bus, drive, image);
     }
     write_bytes(&mut machine.bus, TEST_CODE, code);
     start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
@@ -244,7 +265,7 @@ fn boot_and_run_fdd_vm(
     boot_to_halt!(machine);
     machine.bus.eject_floppy(0);
     if let Some((drive, image)) = disk {
-        machine.bus.insert_floppy(drive, image, None);
+        insert_arrived_floppy(&mut machine.bus, drive, image);
     }
     write_vm_test_code(&mut machine.bus, TEST_CODE, code);
     start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
@@ -261,7 +282,7 @@ fn boot_and_run_fdd_vx(
     boot_to_halt!(machine);
     machine.bus.eject_floppy(0);
     if let Some((drive, image)) = disk {
-        machine.bus.insert_floppy(drive, image, None);
+        insert_arrived_floppy(&mut machine.bus, drive, image);
     }
     write_bytes(&mut machine.bus, TEST_CODE, code);
     machine
@@ -280,7 +301,7 @@ fn boot_and_run_fdd_ra(
     boot_to_halt!(machine);
     machine.bus.eject_floppy(0);
     if let Some((drive, image)) = disk {
-        machine.bus.insert_floppy(drive, image, None);
+        insert_arrived_floppy(&mut machine.bus, drive, image);
     }
     write_bytes(&mut machine.bus, TEST_CODE, code);
     machine.cpu.load_state(&{
@@ -3019,8 +3040,8 @@ fn int1bh_fdd_seek_per_drive_isolation_f() {
     let mut machine = create_machine_f();
     boot_to_halt!(machine);
     machine.bus.eject_floppy(0);
-    machine.bus.insert_floppy(0, make_seek_test_disk(), None);
-    machine.bus.insert_floppy(1, make_seek_test_disk(), None);
+    insert_arrived_floppy(&mut machine.bus, 0, make_seek_test_disk());
+    insert_arrived_floppy(&mut machine.bus, 1, make_seek_test_disk());
 
     let code = make_seek_per_drive_code();
     write_bytes(&mut machine.bus, TEST_CODE, &code);
@@ -3040,8 +3061,8 @@ fn int1bh_fdd_seek_per_drive_isolation_vm() {
     let mut machine = create_machine_vm();
     boot_to_halt!(machine);
     machine.bus.eject_floppy(0);
-    machine.bus.insert_floppy(0, make_seek_test_disk(), None);
-    machine.bus.insert_floppy(1, make_seek_test_disk(), None);
+    insert_arrived_floppy(&mut machine.bus, 0, make_seek_test_disk());
+    insert_arrived_floppy(&mut machine.bus, 1, make_seek_test_disk());
 
     let code = make_seek_per_drive_code();
     write_vm_test_code(&mut machine.bus, TEST_CODE, &code);
@@ -3208,9 +3229,7 @@ fn int1bh_fdd_write_single_sector_drive1_vx() {
     let mut machine = create_machine_vx();
     boot_to_halt!(machine);
     machine.bus.eject_floppy(0);
-    machine
-        .bus
-        .insert_floppy(1, make_standard_2hd_disk(false), None);
+    insert_arrived_floppy(&mut machine.bus, 1, make_standard_2hd_disk(false));
     write_bytes(&mut machine.bus, TEST_CODE, &code);
     machine
         .cpu
