@@ -2,9 +2,11 @@
 
 use std::{cell::RefCell, path::Path, rc::Rc, time::Instant};
 
-use common::{FlushError, JoystickState, LineDoubling, Machine, MediaBacking, MediaImage};
+use common::{
+    DriveActivity, FlushError, JoystickState, LineDoubling, Machine, MediaBacking, MediaImage,
+};
 
-use super::Session;
+use super::{DriveLights, Session};
 use crate::{
     config::{ScalingMode, test_support::first_model_config},
     input::{KeyOverrides, KeyboardForwardingState},
@@ -28,6 +30,8 @@ pub(super) struct FakeMachine {
     pub(super) hard_disk_flush_error: Option<&'static str>,
     /// The error of the flush of the floppy disks.
     pub(super) floppy_flush_error: Option<&'static str>,
+    /// The drive activity since the last take.
+    pub(super) drive_activity: DriveActivity,
 }
 
 impl Machine for FakeMachine {
@@ -120,6 +124,10 @@ impl Machine for FakeMachine {
         Ok(())
     }
 
+    fn take_drive_activity(&mut self) -> DriveActivity {
+        std::mem::take(&mut self.drive_activity)
+    }
+
     fn set_line_doubling(&mut self, line_doubling: LineDoubling) {
         self.log.borrow_mut().push(match line_doubling {
             LineDoubling::Auto => "line doubling auto",
@@ -156,6 +164,7 @@ pub(super) fn session_with(machine: FakeMachine) -> Session {
         cdrom_entries: Vec::new(),
         cdrom_index: None,
         overlay: None,
+        drive_lights: DriveLights::default(),
         crt_enabled: false,
         composite_phase: 0,
         scaling: ScalingMode::Nearest,
@@ -177,5 +186,6 @@ pub(super) fn fake_machine(log: &CallLog) -> FakeMachine {
         panic_on_framebuffer: false,
         hard_disk_flush_error: None,
         floppy_flush_error: None,
+        drive_activity: DriveActivity::default(),
     }
 }

@@ -449,6 +449,7 @@ pub(crate) mod tests {
                 "aspect-mode",
                 "window-mode",
                 "crt",
+                "access-lights",
                 "scaling",
                 "line-doubling",
                 "force-gdc-clock",

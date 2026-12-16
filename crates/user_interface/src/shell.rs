@@ -497,7 +497,7 @@ impl Shell {
 /// session.
 fn render_session_frame(session: &mut Session, host: &mut Host) {
     let overlay_shown = session.overlay_open();
-    let result = match session.render_instructions() {
+    let result = match session.render_instructions(host.scale_factor) {
         Ok(instructions) => {
             let overlay = if overlay_shown {
                 host.gui.as_ref().map(GuiHost::overlay)

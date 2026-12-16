@@ -218,6 +218,37 @@ impl Renderer {
         Ok(())
     }
 
+    /// Sets the blend mode of the fill and line drawing operations.
+    pub fn set_draw_blend_mode(&self, mode: BlendMode) -> Result<(), Error> {
+        // Safety: renderer pointer is valid.
+        let ok = unsafe { ffi::SDL_SetRenderDrawBlendMode(self.ptr, mode.to_ffi()) };
+        if !ok {
+            return Err(crate::get_error());
+        }
+        Ok(())
+    }
+
+    /// Sets the color of the fill and line drawing operations.
+    pub fn set_draw_color(&self, r: u8, g: u8, b: u8, a: u8) -> Result<(), Error> {
+        // Safety: renderer pointer is valid.
+        let ok = unsafe { ffi::SDL_SetRenderDrawColor(self.ptr, r, g, b, a) };
+        if !ok {
+            return Err(crate::get_error());
+        }
+        Ok(())
+    }
+
+    /// Fills a rectangle with the draw color and the draw blend mode.
+    pub fn fill_rect(&self, rect: Rect) -> Result<(), Error> {
+        let frect = rect.to_sdl_frect();
+        // Safety: renderer pointer is valid; the rect pointer is a local ref.
+        let ok = unsafe { ffi::SDL_RenderFillRect(self.ptr, &frect) };
+        if !ok {
+            return Err(crate::get_error());
+        }
+        Ok(())
+    }
+
     /// Copies a portion of a texture to the rendering target.
     pub fn render_texture(
         &self,

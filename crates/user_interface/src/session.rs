@@ -1,6 +1,7 @@
 //! One running game: the machine, its media, its input state and its
 //! overlay.
 
+mod access_lights;
 mod display;
 mod emulation;
 mod input_events;
@@ -18,8 +19,8 @@ use common::{Error, FlushError, JoystickState, Machine, StringError, error, info
 use save_state::MachineStateBlob;
 use sdl3_backend::DisplayAspectMode;
 
-use self::overlay::SessionOverlay;
 pub(crate) use self::panic_guard::catch_panic;
+use self::{access_lights::DriveLights, overlay::SessionOverlay};
 use crate::{
     Result,
     config::{AspectMode, Backend, EmulatorConfig, ScalingMode, WindowMode},
@@ -98,6 +99,8 @@ pub(crate) struct Session {
     /// The open overlay over the paused game. It is the root of the pass of
     /// the session, run with `run`.
     overlay: Option<SessionOverlay>,
+    /// The host time latches of the access lights.
+    drive_lights: DriveLights,
     /// Whether the CRT effect is enabled.
     crt_enabled: bool,
     /// Composite subcarrier phase select (0..3), cycled with Right Ctrl + P. It
@@ -240,6 +243,7 @@ impl Session {
             cdrom_entries,
             cdrom_index,
             overlay: None,
+            drive_lights: DriveLights::default(),
             crt_enabled: config.crt && backend == Backend::Modern,
             composite_phase: config.pc60_composite_phase,
             scaling: config.scaling,

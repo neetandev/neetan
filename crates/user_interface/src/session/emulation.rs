@@ -25,9 +25,13 @@ const FAST_FORWARD_FACTOR: f64 = 8.0;
 const FAST_FORWARD_MAX_ELAPSED: Duration = Duration::from_millis(100);
 
 impl Session {
-    /// Runs the emulation for one frame and ticks the text extractor.
+    /// Runs the emulation for one frame, polls the drive activity while the
+    /// emulation runs and ticks the text extractor.
     pub(crate) fn run_frame(&mut self, host: &mut Host) {
         self.run_emulation(host);
+        if self.overlay.is_none() {
+            self.poll_drive_activity(Instant::now());
+        }
         self.machine.tick_text_extractor();
     }
 

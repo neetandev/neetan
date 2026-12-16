@@ -9,7 +9,7 @@
 use common::{Context, OptionContext};
 #[cfg(doc)]
 use gui::Scene;
-use gui::{BLUE_NOISE, BLUE_NOISE_SIZE, Instance, SlugData, SlugGlyph};
+use gui::{BLUE_NOISE, BLUE_NOISE_SIZE, Color, Instance, SlugData, SlugGlyph};
 use sdl3::gpu::{
     BufferRegion, GpuBuffer, GpuCopyPass, GpuDevice, GpuGraphicsPipeline, GpuRenderPass,
     GpuSampler, GpuTexture, GpuTransferBuffer, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
@@ -23,6 +23,7 @@ use sdl3::gpu::{
 
 use crate::{
     Overlay, Result,
+    access_lights::{LitLight, OUTLINE_COLOR, OUTLINE_OPACITY, opacity_byte},
     ui_pipeline::{self, UiUniforms, VERTICES_PER_INSTANCE},
 };
 
@@ -255,6 +256,38 @@ fn clear_instance(overlay: &Overlay<'_>, width: u32, height: u32) -> Option<Inst
     })
 }
 
+/// The instance of a lit access light in a target of `width` x `height`
+/// pixels: a rectangle with the light color and a dark stroke around it as
+/// its outline.
+pub(crate) fn light_instance(light: LitLight, width: u32, height: u32) -> Instance {
+    let [red, green, blue] = light.color;
+    let [outline_red, outline_green, outline_blue] = OUTLINE_COLOR;
+    let fill = Color::rgba(red, green, blue, opacity_byte(1.0, light.intensity));
+    let outline = Color::rgba(
+        outline_red,
+        outline_green,
+        outline_blue,
+        opacity_byte(OUTLINE_OPACITY, light.intensity),
+    );
+    let rect = light.outlined_rect();
+    let fill = fill.to_linear();
+    Instance {
+        rect: [
+            rect.x as f32,
+            rect.y as f32,
+            rect.width as f32,
+            rect.height as f32,
+        ],
+        clip: [0.0, 0.0, width as f32, height as f32],
+        color: fill,
+        second_color: outline.to_linear(),
+        parameters: [light.outline_width as f32, 0.0, 0.0, 0.0],
+        second_parameters: fill,
+        kind: [Instance::KIND_RECTANGLE, 0, 0, 0],
+        ..Instance::default()
+    }
+}
+
 /// The storage buffer an upload writes.
 #[derive(Clone, Copy)]
 enum UploadTarget {
@@ -341,41 +374,52 @@ impl OverlayRenderer {
         })
     }
 
-    /// Uploads the instances and the changed Slug data of `overlay` for a
-    /// target of `width` x `height` pixels in `copy_pass`. Returns `None`
-    /// when the overlay draws nothing.
+    /// Uploads the instances `lights`, followed by the instances and the
+    /// changed Slug data of `overlay`, for a target of `width` x `height`
+    /// pixels in `copy_pass`. Without an overlay the Slug buffers keep their
+    /// content. Returns `None` when nothing draws.
     pub(crate) fn upload(
         &mut self,
         device: &GpuDevice,
         copy_pass: &GpuCopyPass<'_>,
-        overlay: Overlay<'_>,
+        overlay: Option<Overlay<'_>>,
+        lights: &[Instance],
         width: u32,
         height: u32,
     ) -> Result<Option<OverlayDraw>> {
-        let clear = clear_instance(&overlay, width, height);
-        if overlay.scene.is_empty() && clear.is_none() {
+        let clear = overlay
+            .as_ref()
+            .and_then(|overlay| clear_instance(overlay, width, height));
+        let scene_bytes = overlay.map_or(&[][..], |overlay| overlay.scene.instance_bytes());
+        if scene_bytes.is_empty() && clear.is_none() && lights.is_empty() {
             return Ok(None);
         }
         let clear_bytes = clear.as_ref().map_or(&[][..], Instance::as_bytes);
-        let scene_bytes = overlay.scene.instance_bytes();
-        let instance_bytes = clear_bytes.len() + scene_bytes.len();
+        let light_bytes = size_of_val(lights);
+        let instance_bytes = clear_bytes.len() + scene_bytes.len() + light_bytes;
         let instance_count = u32::try_from(instance_bytes / size_of::<Instance>())
             .context("the overlay holds too many instances")?;
         ensure_capacity(device, &mut self.instances, instance_bytes)?;
 
-        let slug = overlay.slug;
-        let slug_bytes = [slug.curve_bytes(), slug.band_bytes(), slug.glyph_bytes()];
+        let empty: [&[u8]; SLUG_ARRAYS] = [&[], &[], &[]];
+        let slug_bytes = overlay.map_or(empty, |overlay| {
+            let slug = overlay.slug;
+            [slug.curve_bytes(), slug.band_bytes(), slug.glyph_bytes()]
+        });
         let element_sizes = [
             size_of::<[f32; 4]>(),
             size_of::<u32>(),
             size_of::<SlugGlyph>(),
         ];
         let mut grown = [false; SLUG_ARRAYS];
-        for (array, buffer) in self.slug_buffers.iter_mut().enumerate() {
-            grown[array] = ensure_capacity(device, buffer, slug_bytes[array].len())?;
+        let mut choices = [ArrayUpload::Nothing; SLUG_ARRAYS];
+        let current = overlay.map(|overlay| SlugUpload::of(overlay.slug));
+        if let Some(current) = current {
+            for (array, buffer) in self.slug_buffers.iter_mut().enumerate() {
+                grown[array] = ensure_capacity(device, buffer, slug_bytes[array].len())?;
+            }
+            choices = choose_slug_uploads(self.uploaded_slug, current, grown);
         }
-        let current = SlugUpload::of(slug);
-        let choices = choose_slug_uploads(self.uploaded_slug, current, grown);
 
         let mut uploads = [None; 1 + SLUG_ARRAYS];
         uploads[0] = Some(PendingUpload {
@@ -417,8 +461,12 @@ impl OverlayRenderer {
                 UploadTarget::Instances => [clear_bytes, scene_bytes],
                 UploadTarget::Slug(array) => [&slug_bytes[array][upload.destination_offset..], &[]],
             };
+            let light_pieces = match upload.target {
+                UploadTarget::Instances => lights,
+                UploadTarget::Slug(_) => &[],
+            };
             let mut offset = upload.source_offset;
-            for piece in pieces {
+            for piece in light_pieces.iter().map(Instance::as_bytes).chain(pieces) {
                 // Safety: the transfer buffer holds `transfer_size` bytes, and
                 // every piece lies inside the range the layout above reserved.
                 unsafe {
@@ -447,8 +495,10 @@ impl OverlayRenderer {
                 upload.cycle,
             );
         }
-        self.uploaded_slug = Some(current);
-        self.glyph_count = current.lengths[2] as u32;
+        if let Some(current) = current {
+            self.uploaded_slug = Some(current);
+            self.glyph_count = current.lengths[2] as u32;
+        }
 
         Ok(Some(OverlayDraw {
             instance_count,
@@ -844,7 +894,7 @@ mod tests {
             let draw = {
                 let copy_pass = command_buffer.begin_copy_pass();
                 renderer
-                    .upload(device, &copy_pass, overlay, WIDTH, HEIGHT)
+                    .upload(device, &copy_pass, Some(overlay), &[], WIDTH, HEIGHT)
                     .unwrap()
             };
             {

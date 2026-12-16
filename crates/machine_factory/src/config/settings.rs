@@ -1716,6 +1716,25 @@ pub static SETTINGS: &[Setting] = &[
         format: |config| format_on_off(config.crt),
     },
     Setting {
+        key: "access-lights",
+        scope: Scope::System,
+        kind: ValueKind::OnOff,
+        families: Families::ALL,
+        model_limits: &[],
+        section: Some(Section::Display),
+        explicit: None,
+        file_types: &[],
+        unset_values: &[],
+        fact: ChoiceFact::None,
+        frontend_only: true,
+        clear: None,
+        apply: |config, value| {
+            config.access_lights = parse_on_off(value)?;
+            Ok(())
+        },
+        format: |config| format_on_off(config.access_lights),
+    },
+    Setting {
         key: "scaling",
         scope: Scope::System,
         kind: ValueKind::Choice(SCALING_CHOICES),
@@ -2436,6 +2455,25 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    /// Verifies that the access lights are a frontend display setting that defaults to on.
+    #[test]
+    fn the_access_lights_default_to_on_and_take_on_and_off() {
+        let setting = find_setting("access-lights").expect("access-lights is a table key");
+        assert_eq!(setting.kind, ValueKind::OnOff);
+        assert_eq!(setting.section, Some(Section::Display));
+        assert_eq!(setting.families, Families::ALL);
+        assert!(setting.frontend_only);
+        let mut config = first_system_config();
+        assert!(config.access_lights);
+        assert_eq!((setting.format)(&config), ["on"]);
+        (setting.apply)(&mut config, "off").expect("off applies");
+        assert!(!config.access_lights);
+        assert_eq!((setting.format)(&config), ["off"]);
+        (setting.apply)(&mut config, "on").expect("on applies");
+        assert!(config.access_lights);
+        assert!((setting.apply)(&mut config, "maybe").is_err());
     }
 
     /// Verifies that keys outside the table are not found.
