@@ -8,7 +8,7 @@
 mod common;
 
 suite_files! {
-    I8086, "8086", "8086/v2_undefined/tin_cycle";
+    I8086, "8086", "8086/v2/full/undefined/tin_cycle";
     op_8c => "8C",
     op_8e => "8E",
     op_8f => "8F",

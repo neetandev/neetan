@@ -7,7 +7,7 @@
 mod common;
 
 suite_files! {
-    I8086, "8086", "8086/v2/tin_rep_prefix";
+    I8086, "8086", "8086/v2/full/tin_rep_prefix";
     op_a4 => "A4",
     op_a5 => "A5",
     op_a6 => "A6",
