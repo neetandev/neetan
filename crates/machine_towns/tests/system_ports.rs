@@ -4,8 +4,19 @@
 #[path = "common/harness.rs"]
 mod harness;
 
-use common::{Bus, Machine};
+use common::{Bus, CpuMode, Machine, MediaBacking, MediaImage};
 use harness::{machine_base, machine_mx};
+use machine_towns::TownsModel;
+
+/// Byte size of a raw 1.2 MB 2HD disk image (77 cylinders, 2 heads, 8
+/// sectors of 1024 bytes).
+const RAW_2HD_IMAGE_BYTES: usize = 77 * 2 * 8 * 1024;
+
+/// Spindle speed of the 3-mode drive in its 2HD mode.
+const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 360;
+
+/// Cycles the machine runs before the disk insert and after the reset.
+const SETTLE_CYCLES: u64 = 10_000;
 
 #[test]
 fn base_model_reports_machine_id() {
@@ -153,6 +164,45 @@ fn soft_reset_request_is_consumed_by_run_loop() {
     assert!(machine.bus.reset_pending());
     machine.run_for(10_000);
     assert!(!machine.bus.reset_pending());
+}
+
+#[test]
+fn soft_reset_during_the_floppy_arrival_keeps_the_disk_on_its_way() {
+    let mut machine = machine_mx();
+    machine.run_for(SETTLE_CYCLES);
+    let insert_cycle = machine.bus.current_cycle();
+    let image = vec![0; RAW_2HD_IMAGE_BYTES];
+    machine
+        .insert_floppy(
+            0,
+            MediaImage {
+                name: "disk.hdm",
+                bytes: &image,
+            },
+            MediaBacking::Ram,
+        )
+        .expect("raw 2HD image");
+    let arrival = insert_cycle
+        + device::floppy_drive::insert_delay_cycles(
+            u64::from(TownsModel::FmTownsIIMx.cpu_clock_hz(CpuMode::High)),
+            FLOPPY_REVOLUTIONS_PER_MINUTE,
+        );
+    assert!(!machine.bus.floppy_present(0));
+
+    machine.bus.io_write_byte(0x0020, 0x01);
+    machine.run_for(SETTLE_CYCLES);
+    assert!(!machine.bus.reset_pending());
+    assert!(machine.bus.current_cycle() < arrival);
+    assert!(!machine.bus.floppy_present(0), "the disk is on its way");
+
+    while machine.bus.current_cycle() < arrival {
+        assert!(!machine.bus.floppy_present(0));
+        machine.run_for(arrival - machine.bus.current_cycle());
+    }
+    assert!(
+        machine.bus.floppy_present(0),
+        "the disk arrives after the reset"
+    );
 }
 
 /// The CD-ROM cache/2x-speed and subcode ports return benign, non-decoded values

@@ -414,6 +414,7 @@ pub mod trace_id {
             OPN_TIMER_B => "fm7.opn.timer_b",
             RTC_SECOND => "fm7.rtc.second",
             MOUSE_TIMEOUT => "fm7.mouse.timeout",
+            FLOPPY_ARRIVAL => "fm7.floppy.arrival",
         ]);
         scheduled_catalog!(msx, MSX, [
             VIDEO_SCANLINE => "msx.video.scanline",
@@ -421,6 +422,7 @@ pub mod trace_id {
             VIDEO_LINE_INTERRUPT => "msx.video.line_interrupt",
             FDC_TASK => "msx.fdc.task",
             FDC_PIO => "msx.fdc.pio",
+            FLOPPY_ARRIVAL => "msx.floppy.arrival",
         ]);
         scheduled_catalog!(towns, TOWNS, [
             TIMER_CHANNEL0 => "towns.timer.channel0",
@@ -434,6 +436,7 @@ pub mod trace_id {
             SPRITE_FINISH => "towns.sprite.finish",
             FDC_TASK => "towns.fdc.task",
             SCSI_TASK => "towns.scsi.task",
+            FLOPPY_ARRIVAL => "towns.floppy.arrival",
         ]);
         scheduled_catalog!(x1, X1, [
             VIDEO_VBLANK => "x1.video.vblank",
@@ -458,6 +461,7 @@ pub mod trace_id {
             SOUND_CTC_CHANNEL3 => "x1.sound_ctc.channel3",
             FM_TIMER_A => "x1.fm.timer_a",
             FM_TIMER_B => "x1.fm.timer_b",
+            FLOPPY_ARRIVAL => "x1.floppy.arrival",
         ]);
         scheduled_catalog!(x68k, X68K, [
             CRTC => "x68k.crtc",
@@ -1441,10 +1445,10 @@ mod tests {
             ("pc88va", trace_id::scheduled::PC88VA, 12),
             ("pc98", trace_id::scheduled::PC98, 27),
             ("at", trace_id::scheduled::AT, 18),
-            ("fm7", trace_id::scheduled::FM7, 18),
-            ("msx", trace_id::scheduled::MSX, 5),
-            ("towns", trace_id::scheduled::TOWNS, 11),
-            ("x1", trace_id::scheduled::X1, 22),
+            ("fm7", trace_id::scheduled::FM7, 19),
+            ("msx", trace_id::scheduled::MSX, 6),
+            ("towns", trace_id::scheduled::TOWNS, 12),
+            ("x1", trace_id::scheduled::X1, 23),
             ("x68k", trace_id::scheduled::X68K, 15),
         ];
         let mut identifiers = BTreeSet::new();

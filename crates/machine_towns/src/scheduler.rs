@@ -4,7 +4,7 @@ use common::SchedulerState;
 use stack_vec::StackVec;
 
 /// Number of distinct FM Towns event kinds.
-const EVENT_TOWNS_KIND_COUNT: usize = 11;
+const EVENT_TOWNS_KIND_COUNT: usize = 12;
 
 /// Kinds of scheduled FM Towns events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,6 +33,8 @@ pub(crate) enum EventTowns {
     FdcTask,
     /// SCSI SPC command completion: performs the DMA transfer and raises IRQ 8.
     ScsiTask,
+    /// Arrival of the floppy disks inserted while the machine runs.
+    FloppyArrival,
 }
 
 #[cfg(test)]
@@ -69,6 +71,7 @@ impl EventTowns {
             Self::SpriteFinish => towns::SPRITE_FINISH,
             Self::FdcTask => towns::FDC_TASK,
             Self::ScsiTask => towns::SCSI_TASK,
+            Self::FloppyArrival => towns::FLOPPY_ARRIVAL,
         }
     }
 }
@@ -86,6 +89,7 @@ impl EventTowns {
         EventTowns::SpriteFinish,
         EventTowns::FdcTask,
         EventTowns::ScsiTask,
+        EventTowns::FloppyArrival,
     ];
 
     const fn from_index(index: usize) -> Self {

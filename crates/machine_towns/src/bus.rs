@@ -8,6 +8,7 @@
 
 mod bios;
 mod dos_adapter;
+mod floppy;
 mod hle_dos;
 mod io_read;
 mod io_write;
@@ -24,7 +25,6 @@ use device::{
     cdrom_towns::TownsCdController,
     disk::HddImage,
     electronic_volume_towns::ElectronicVolume,
-    floppy::FloppyImage,
     gameport_towns::TownsGamePort,
     i8251_serial::I8251Serial,
     i8259a_pic::I8259aPic,
@@ -612,6 +612,7 @@ impl<T: TraceSink> TownsBus<T> {
             self.bios.restore_state(state.bios);
             self.restore_bios_state(state.bios_state)?;
             self.dos = restored_dos;
+            self.sync_floppy_arrival_event();
             self.next_event_cycle = self.scheduler.next_event_cycle().unwrap_or(u64::MAX);
             Ok(())
         })();
@@ -1293,29 +1294,9 @@ impl<T: TraceSink> TownsBus<T> {
         self.reschedule_fdc();
     }
 
-    /// Inserts a mounted floppy into a drive and re-evaluates the FDC IRQ.
-    /// Mounts a floppy image into `drive` with the requested backing.
-    pub(crate) fn insert_floppy_backed(
-        &mut self,
-        drive: usize,
-        image: FloppyImage,
-        backing: common::MediaBacking,
-    ) {
-        self.fdc.insert_backed(drive, image, backing);
-        self.invalidate_dos_floppy(drive);
-        self.refresh_fdc_irq();
-    }
-
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
     pub(crate) fn floppy_image_bytes(&self, drive: usize) -> Option<Vec<u8>> {
         self.fdc.drive_image_bytes(drive)
-    }
-
-    /// Ejects a drive's floppy, flushing it.
-    pub(crate) fn eject_floppy(&mut self, drive: usize) {
-        self.fdc.eject(drive);
-        self.invalidate_dos_floppy(drive);
-        self.refresh_fdc_irq();
     }
 
     /// Flushes all mounted floppies to their backing files.
@@ -1696,6 +1677,9 @@ impl<T: TraceSink> TownsBus<T> {
                 }
                 EventTowns::ScsiTask => {
                     self.service_scsi_task();
+                }
+                EventTowns::FloppyArrival => {
+                    self.on_floppy_arrival();
                 }
             }
         }

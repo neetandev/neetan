@@ -54,6 +54,8 @@ pub(crate) enum EventX1 {
     FmTimerA,
     /// OPM (YM2151) timer B overflow.
     FmTimerB,
+    /// Arrival of the floppy disks inserted while the machine runs.
+    FloppyArrival,
 }
 
 #[cfg(test)]
@@ -101,11 +103,12 @@ impl EventX1 {
             Self::SoundCtcChannel3 => x1::SOUND_CTC_CHANNEL3,
             Self::FmTimerA => x1::FM_TIMER_A,
             Self::FmTimerB => x1::FM_TIMER_B,
+            Self::FloppyArrival => x1::FLOPPY_ARRIVAL,
         }
     }
 }
 
-const EVENT_COUNT: usize = 22;
+const EVENT_COUNT: usize = 23;
 
 impl EventX1 {
     const ALL: [EventX1; EVENT_COUNT] = [
@@ -131,6 +134,7 @@ impl EventX1 {
         EventX1::SoundCtcChannel3,
         EventX1::FmTimerA,
         EventX1::FmTimerB,
+        EventX1::FloppyArrival,
     ];
 
     const fn index(self) -> usize {

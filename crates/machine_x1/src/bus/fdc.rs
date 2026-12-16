@@ -9,12 +9,18 @@
 //!
 //! Registers live at `0x0FF8-0x0FFB`; `0x0FFC` is the drive/side/motor control
 //! latch. On the turbo, reads of `0x0FFC`/`0x0FFD` select FM / MFM density.
+//!
+//! A disk that replaces another one empties the drive first. A disk inserted
+//! while the machine runs arrives after
+//! `floppy_drive::INSERT_DELAY_REVOLUTIONS` revolutions of the drive. The
+//! MB8877 status reads not ready while the selected drive holds no present
+//! disk.
 
 use common::{
     TraceContext, TraceDeviceEvent, TraceEvent, TraceEventKey, TraceField, TraceSink, TraceValue,
     trace_id,
 };
-use device::floppy::FloppyImage;
+use device::{floppy::FloppyImage, floppy_drive};
 
 use super::{OPEN_BUS, X1Bus};
 use crate::scheduler::EventX1;
@@ -31,6 +37,10 @@ const FDC_DATA: u16 = 0x0FFB;
 const FDC_CONTROL_FM: u16 = 0x0FFC;
 /// MFM density select (read).
 const FDC_CONTROL_MFM: u16 = 0x0FFD;
+
+/// Spindle speed of the 5.25-inch 2D drive in revolutions per minute. The
+/// 2D drive spins at 300 rpm.
+const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
 
 /// Control-latch bit fields at `0x0FFC`.
 const CONTROL_DRIVE_MASK: u8 = 0x03;
@@ -146,14 +156,24 @@ impl<T: TraceSink> X1Bus<T> {
         self.insert_floppy_backed(drive, image, path.into());
     }
 
-    /// Mounts a floppy image into `drive` with the requested backing.
+    /// Mounts a floppy image into `drive` with the requested backing. A disk
+    /// that replaces another one empties the drive first. A disk inserted
+    /// while the machine runs arrives after
+    /// `floppy_drive::INSERT_DELAY_REVOLUTIONS` revolutions. A disk mounted at
+    /// power-on is present at once.
     pub fn insert_floppy_backed(
         &mut self,
         drive: usize,
         image: FloppyImage,
         backing: common::MediaBacking,
     ) {
-        self.fdc.insert_backed(drive, image, backing);
+        let delay_cycles = floppy_drive::insert_delay_cycles(
+            u64::from(self.cpu_clock_hz()),
+            FLOPPY_REVOLUTIONS_PER_MINUTE,
+        );
+        self.fdc
+            .insert_backed(drive, image, backing, self.current_cycle, delay_cycles);
+        self.sync_floppy_arrival_event();
     }
 
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
@@ -161,9 +181,26 @@ impl<T: TraceSink> X1Bus<T> {
         self.fdc.drive_image_bytes(drive)
     }
 
-    /// Ejects and flushes the floppy in `drive`.
+    /// Ejects and flushes the floppy in `drive`. A disk on its way never
+    /// arrives.
     pub fn eject_floppy(&mut self, drive: usize) {
         self.fdc.eject(drive);
+        self.sync_floppy_arrival_event();
+    }
+
+    /// Makes the floppy disks on their way present.
+    pub(super) fn on_floppy_arrival(&mut self) {
+        self.fdc.complete_arrivals(self.current_cycle);
+        self.sync_floppy_arrival_event();
+    }
+
+    /// Arms the floppy arrival event at the arrival cycle of the disks on
+    /// their way, or cancels it when no disk is on its way.
+    pub(super) fn sync_floppy_arrival_event(&mut self) {
+        match self.fdc.arrival_cycle() {
+            Some(cycle) => self.scheduler.schedule(EventX1::FloppyArrival, cycle),
+            None => self.scheduler.cancel(EventX1::FloppyArrival),
+        }
     }
 
     /// Flushes every mounted floppy to its backing file.
@@ -188,8 +225,122 @@ mod tests {
     use super::*;
     use crate::X1Model;
 
+    /// Machine cycle of the disk swap.
+    const SWAP_CYCLE: u64 = 1_000;
+
+    /// MB8877 status bit of a drive without a present disk.
+    const STATUS_NOT_READY: u8 = 0x80;
+
+    /// MB8877 command byte of READ SECTOR.
+    const COMMAND_READ_SECTOR: u8 = 0x80;
+
     /// Builds a 2D disk with one 256-byte sector on track 0.
     fn single_sector_image() -> FloppyImage {
+        filled_image(0xA5)
+    }
+
+    /// Mounts a disk at power-on, selects drive 0 with the motor on and swaps
+    /// the disk in place at [`SWAP_CYCLE`]. Returns the bus and the arrival
+    /// cycle.
+    fn swap_disk() -> (X1Bus, u64) {
+        let mut bus = X1Bus::new(X1Model::X1, 48_000);
+        bus.insert_floppy_backed(0, filled_image(0x55), common::MediaBacking::Ram);
+        bus.fdc_write(FDC_CONTROL_FM, CONTROL_MOTOR);
+        bus.set_current_cycle(SWAP_CYCLE);
+        bus.insert_floppy_backed(0, filled_image(0xAA), common::MediaBacking::Ram);
+        let arrival = SWAP_CYCLE
+            + floppy_drive::insert_delay_cycles(
+                u64::from(bus.cpu_clock_hz()),
+                FLOPPY_REVOLUTIONS_PER_MINUTE,
+            );
+        (bus, arrival)
+    }
+
+    /// Returns the armed cycle of the floppy arrival event.
+    fn arrival_event_cycle(bus: &X1Bus) -> Option<u64> {
+        bus.scheduler.capture_state().fire_cycles[EventX1::FloppyArrival as usize]
+    }
+
+    /// Reads sector 1 of drive 0 and returns its first byte, or `None` when
+    /// the command transfers no data.
+    fn read_first_byte(bus: &mut X1Bus) -> Option<u8> {
+        bus.fdc_write(FDC_SECTOR, 1);
+        bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_READ_SECTOR);
+        let task_cycle = bus
+            .fdc
+            .next_task_cycle()
+            .expect("the read sector task is scheduled");
+        bus.set_current_cycle(task_cycle);
+        bus.process_events();
+        let first_byte_cycle = bus.fdc.next_drq_cycle()?;
+        bus.set_current_cycle(first_byte_cycle);
+        Some(bus.fdc_read(FDC_DATA))
+    }
+
+    /// Asserts that drive 0 reports no present disk.
+    fn assert_drive_empty(bus: &mut X1Bus) {
+        assert_ne!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
+        assert_eq!(read_first_byte(bus), None);
+        assert_ne!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
+    }
+
+    /// Advances to the arrival cycle and asserts the readable new disk.
+    fn assert_new_disk_arrives(bus: &mut X1Bus, arrival: u64) {
+        bus.set_current_cycle(arrival - 1);
+        bus.process_events();
+        assert_ne!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
+
+        bus.set_current_cycle(arrival);
+        bus.process_events();
+        assert_eq!(arrival_event_cycle(bus), None);
+        assert_eq!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
+        assert_eq!(read_first_byte(bus), Some(0xAA));
+    }
+
+    #[test]
+    fn swap_hides_the_new_disk_until_it_arrives() {
+        let (mut bus, arrival) = swap_disk();
+        assert_eq!(arrival_event_cycle(&bus), Some(arrival));
+        assert_drive_empty(&mut bus);
+        assert_eq!(
+            bus.floppy_image_bytes(0),
+            Some(filled_image(0xAA).to_bytes()),
+            "the host view sees the disk on its way"
+        );
+        assert_new_disk_arrives(&mut bus, arrival);
+    }
+
+    #[test]
+    fn eject_during_the_arrival_keeps_the_drive_empty() {
+        let (mut bus, arrival) = swap_disk();
+        bus.eject_floppy(0);
+        assert_eq!(arrival_event_cycle(&bus), None);
+
+        bus.set_current_cycle(arrival);
+        bus.process_events();
+        assert_drive_empty(&mut bus);
+        assert_eq!(bus.floppy_image_bytes(0), None);
+    }
+
+    #[test]
+    fn state_restore_during_the_arrival_keeps_the_disk_on_its_way() {
+        let (mut bus, arrival) = swap_disk();
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.scheduler.fire_cycles[EventX1::FloppyArrival as usize] = None;
+        bus.set_current_cycle(arrival);
+        bus.process_events();
+        assert_eq!(arrival_event_cycle(&bus), None);
+
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        assert_eq!(arrival_event_cycle(&bus), Some(arrival));
+        assert_new_disk_arrives(&mut bus, arrival);
+    }
+
+    /// Builds a 2D disk whose single 256-byte sector on track 0 holds `fill`.
+    fn filled_image(fill: u8) -> FloppyImage {
         let sector = D88Sector {
             cylinder: 0,
             head: 0,
@@ -200,7 +351,7 @@ mod tests {
             deleted: 0x00,
             status: 0x00,
             reserved: [0; 5],
-            data: vec![0xA5; 256],
+            data: vec![fill; 256],
             source_offset: None,
         };
         FloppyImage::from_d88(D88Disk::from_tracks(

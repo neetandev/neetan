@@ -1,4 +1,11 @@
 //! Sony WD2793 disk-system glue.
+//!
+//! A disk that replaces another one empties the drive first. A disk inserted
+//! while the machine runs arrives after
+//! `floppy_drive::INSERT_DELAY_REVOLUTIONS` revolutions of the drive. The
+//! drive reads not ready while it holds no present disk, and the disk change
+//! latch of `0x3FFD` bit 2 records each removal and runtime arrival until the
+//! guest reads it.
 
 use std::path::PathBuf;
 
@@ -6,7 +13,7 @@ use common::{
     TraceContext, TraceDeviceEvent, TraceEvent, TraceEventKey, TraceField, TraceSink, TraceValue,
     trace_id,
 };
-use device::floppy::FloppyImage;
+use device::{floppy::FloppyImage, floppy_drive};
 
 use super::{MsxBus, OPEN_BUS};
 use crate::{FirmwareRegion, scheduler::EventMsx};
@@ -29,6 +36,12 @@ const FDC_LINE_STATUS: u16 = 0x3FFF;
 const DRIVE_CONTROL_MOTOR: u8 = 0x80;
 /// Drive-control drive-selection mask.
 const DRIVE_CONTROL_SELECT_MASK: u8 = 0x03;
+/// Drive-control readback bit that reads one while no disk change is latched.
+const DRIVE_CONTROL_NO_DISK_CHANGE: u8 = 0x04;
+
+/// Spindle speed of the Sony 3.5-inch 2DD drive in revolutions per minute.
+/// The 2DD drive spins at 300 rpm.
+const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
 
 impl<T: TraceSink> MsxBus<T> {
     /// Returns whether the disk ROM exposes an FDC register at this address.
@@ -51,8 +64,11 @@ impl<T: TraceSink> MsxBus<T> {
             FDC_DATA => controller.read_data_pio(now),
             FDC_SIDE => 0xFE | controller.side(),
             FDC_DRIVE_CONTROL => {
-                let disk_changed = controller.read_drive_status() & 0x01 != 0;
-                (self.fdc_drive_control & !0x04) | (u8::from(!disk_changed) << 2)
+                let mut value = self.fdc_drive_control & !DRIVE_CONTROL_NO_DISK_CHANGE;
+                if !controller.take_disk_changed() {
+                    value |= DRIVE_CONTROL_NO_DISK_CHANGE;
+                }
+                value
             }
             FDC_LINE_STATUS => {
                 0x3F | u8::from(!controller.irq_line()) << 6 | u8::from(!controller.drq()) << 7
@@ -173,6 +189,10 @@ impl<T: TraceSink> MsxBus<T> {
     }
 
     /// Mounts a floppy image in a built-in drive with the requested backing.
+    /// A disk that replaces another one empties the drive first. A disk
+    /// inserted while the machine runs arrives after
+    /// `floppy_drive::INSERT_DELAY_REVOLUTIONS` revolutions. A disk mounted at
+    /// power-on is present at once.
     pub fn insert_floppy_backed(
         &mut self,
         drive: usize,
@@ -187,9 +207,15 @@ impl<T: TraceSink> MsxBus<T> {
                 .insert_cartridge_with_mapper(1, &[], mapper, None, self.current_cycle)
                 .expect("automatic SCC+ cartridge has a valid slot and mapper");
         }
+        let delay_cycles = floppy_drive::insert_delay_cycles(
+            u64::from(self.cpu_clock_hz()),
+            FLOPPY_REVOLUTIONS_PER_MINUTE,
+        );
+        let now = self.current_cycle;
         if let Some(controller) = self.fdc.as_mut() {
-            controller.insert_backed(drive, image, backing);
+            controller.insert_backed(drive, image, backing, now, delay_cycles);
         }
+        self.sync_floppy_arrival_event();
     }
 
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
@@ -199,10 +225,33 @@ impl<T: TraceSink> MsxBus<T> {
             .and_then(|controller| controller.drive_image_bytes(drive))
     }
 
-    /// Ejects and flushes a built-in floppy.
+    /// Ejects and flushes a built-in floppy. A disk on its way never arrives.
     pub fn eject_floppy(&mut self, drive: usize) {
         if let Some(controller) = self.fdc.as_mut() {
             controller.eject(drive);
+        }
+        self.sync_floppy_arrival_event();
+    }
+
+    /// Makes the floppy disks on their way present.
+    pub(super) fn on_floppy_arrival(&mut self) {
+        let now = self.current_cycle;
+        if let Some(controller) = self.fdc.as_mut() {
+            controller.complete_arrivals(now);
+        }
+        self.sync_floppy_arrival_event();
+    }
+
+    /// Arms the floppy arrival event at the arrival cycle of the disks on
+    /// their way, or cancels it when no disk is on its way.
+    pub(super) fn sync_floppy_arrival_event(&mut self) {
+        match self
+            .fdc
+            .as_ref()
+            .and_then(|controller| controller.arrival_cycle())
+        {
+            Some(cycle) => self.scheduler.schedule(EventMsx::FloppyArrival, cycle),
+            None => self.scheduler.cancel(EventMsx::FloppyArrival),
         }
     }
 
@@ -239,6 +288,12 @@ mod tests {
 
     /// Builds a double-density disk with one 512-byte sector on track 0.
     fn single_sector_image() -> FloppyImage {
+        filled_image(0xA5)
+    }
+
+    /// Builds a double-density disk whose single 512-byte sector on track 0
+    /// holds `fill`.
+    fn filled_image(fill: u8) -> FloppyImage {
         let sector = D88Sector {
             cylinder: 0,
             head: 0,
@@ -249,7 +304,7 @@ mod tests {
             deleted: 0x00,
             status: 0x00,
             reserved: [0; 5],
-            data: vec![0xA5; 512],
+            data: vec![fill; 512],
             source_offset: None,
         };
         FloppyImage::from_d88(D88Disk::from_tracks(
@@ -284,6 +339,143 @@ mod tests {
             }
         );
         assert!(bus.take_drive_activity().is_idle());
+    }
+
+    /// Machine cycle of the disk swap.
+    const SWAP_CYCLE: u64 = 1_000;
+
+    /// WD2793 status bit of a drive without a present disk.
+    const STATUS_NOT_READY: u8 = 0x80;
+
+    /// WD2793 command byte of READ SECTOR.
+    const COMMAND_READ_SECTOR: u8 = 0x80;
+
+    /// WD2793 command byte of RESTORE at the fastest step rate.
+    const COMMAND_RESTORE: u8 = 0x00;
+
+    /// Mounts a disk at power-on, starts the motor and swaps the disk in place
+    /// at [`SWAP_CYCLE`]. Returns the bus and the arrival cycle.
+    fn swap_disk() -> (MsxBus, u64) {
+        let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
+        bus.insert_floppy_backed(0, filled_image(0x55), common::MediaBacking::Ram);
+        bus.fdc_write(FDC_DRIVE_CONTROL, DRIVE_CONTROL_MOTOR);
+        assert_ne!(
+            bus.fdc_read(FDC_DRIVE_CONTROL) & DRIVE_CONTROL_NO_DISK_CHANGE,
+            0
+        );
+        bus.set_current_cycle(SWAP_CYCLE);
+        bus.insert_floppy_backed(0, filled_image(0xAA), common::MediaBacking::Ram);
+        let arrival = SWAP_CYCLE
+            + floppy_drive::insert_delay_cycles(
+                u64::from(bus.cpu_clock_hz()),
+                FLOPPY_REVOLUTIONS_PER_MINUTE,
+            );
+        (bus, arrival)
+    }
+
+    /// Returns the armed cycle of the floppy arrival event.
+    fn arrival_event_cycle(bus: &MsxBus) -> Option<u64> {
+        bus.scheduler.capture_state().fire_cycles[EventMsx::FloppyArrival as usize]
+    }
+
+    /// Reads sector 1 of drive 0 and returns its first byte, or `None` when
+    /// the command transfers no data.
+    fn read_first_byte(bus: &mut MsxBus) -> Option<u8> {
+        bus.fdc_write(FDC_SECTOR, 1);
+        bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_READ_SECTOR);
+        let task_cycle = bus
+            .fdc
+            .as_ref()
+            .and_then(|controller| controller.next_task_cycle())
+            .expect("the read sector task is scheduled");
+        bus.set_current_cycle(task_cycle);
+        bus.process_events();
+        let first_byte_cycle = bus
+            .fdc
+            .as_ref()
+            .and_then(|controller| controller.next_drq_cycle())?;
+        bus.set_current_cycle(first_byte_cycle);
+        Some(bus.fdc_read(FDC_DATA))
+    }
+
+    /// Asserts that drive 0 reports no present disk.
+    fn assert_drive_empty(bus: &mut MsxBus) {
+        assert_ne!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
+        assert_eq!(read_first_byte(bus), None);
+        assert_ne!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
+    }
+
+    /// Advances to the arrival cycle and asserts the readable new disk.
+    fn assert_new_disk_arrives(bus: &mut MsxBus, arrival: u64) {
+        bus.set_current_cycle(arrival - 1);
+        bus.process_events();
+        assert_ne!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
+
+        bus.set_current_cycle(arrival);
+        bus.process_events();
+        assert_eq!(arrival_event_cycle(bus), None);
+        assert_eq!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
+        assert_eq!(read_first_byte(bus), Some(0xAA));
+    }
+
+    #[test]
+    fn swap_hides_the_new_disk_until_it_arrives() {
+        let (mut bus, arrival) = swap_disk();
+        assert_eq!(arrival_event_cycle(&bus), Some(arrival));
+        assert_drive_empty(&mut bus);
+        assert_eq!(
+            bus.floppy_image_bytes(0),
+            Some(filled_image(0xAA).to_bytes()),
+            "the host view sees the disk on its way"
+        );
+        assert_new_disk_arrives(&mut bus, arrival);
+    }
+
+    #[test]
+    fn disk_change_latch_clears_on_a_read_of_the_drive_control() {
+        let (mut bus, arrival) = swap_disk();
+        bus.set_current_cycle(arrival);
+        bus.process_events();
+        bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_RESTORE);
+        assert_eq!(
+            bus.fdc_read(FDC_DRIVE_CONTROL) & DRIVE_CONTROL_NO_DISK_CHANGE,
+            0,
+            "a command leaves the disk change latched"
+        );
+        assert_ne!(
+            bus.fdc_read(FDC_DRIVE_CONTROL) & DRIVE_CONTROL_NO_DISK_CHANGE,
+            0,
+            "the read clears the disk change"
+        );
+    }
+
+    #[test]
+    fn eject_during_the_arrival_keeps_the_drive_empty() {
+        let (mut bus, arrival) = swap_disk();
+        bus.eject_floppy(0);
+        assert_eq!(arrival_event_cycle(&bus), None);
+
+        bus.set_current_cycle(arrival);
+        bus.process_events();
+        assert_drive_empty(&mut bus);
+        assert_eq!(bus.floppy_image_bytes(0), None);
+    }
+
+    #[test]
+    fn state_restore_during_the_arrival_keeps_the_disk_on_its_way() {
+        let (mut bus, arrival) = swap_disk();
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.scheduler.fire_cycles[EventMsx::FloppyArrival as usize] = None;
+        bus.set_current_cycle(arrival);
+        bus.process_events();
+        assert_eq!(arrival_event_cycle(&bus), None);
+
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        assert_eq!(arrival_event_cycle(&bus), Some(arrival));
+        assert_new_disk_arrives(&mut bus, arrival);
     }
 
     #[test]

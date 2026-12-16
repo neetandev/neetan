@@ -543,6 +543,7 @@ impl<T: TraceSink> X1Bus<T> {
         self.display_width = state.display_width;
         self.display_height = state.display_height;
         self.sync_interrupts();
+        self.sync_floppy_arrival_event();
         Ok(())
     }
 
@@ -855,6 +856,7 @@ impl<T: TraceSink> X1Bus<T> {
                 EventX1::SoundCtcChannel3 => self.on_sound_ctc_zero(3, event.fire_cycle),
                 EventX1::FmTimerA => self.on_fm_timer(0, event.fire_cycle),
                 EventX1::FmTimerB => self.on_fm_timer(1, event.fire_cycle),
+                EventX1::FloppyArrival => self.on_floppy_arrival(),
             }
         }
     }

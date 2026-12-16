@@ -526,6 +526,36 @@ fn run_until_halt(machine: &mut TownsMachine<{ cpu::CPU_MODEL_486_DX }>, budget:
     assert!(machine.cpu.halted(), "the IPL did not reach its HLT");
 }
 
+/// Largest number of cycles a floppy disk inserted while the machine runs may
+/// take to arrive in its drive.
+const FLOPPY_ARRIVAL_MAX_CYCLES: u64 = 100_000_000;
+
+/// Cycles the bus clock advances between two checks for the arrival of a
+/// floppy disk.
+const FLOPPY_ARRIVAL_CHECK_INTERVAL: u64 = 100_000;
+
+/// Inserts `image` into `drive` while the machine runs and advances the bus
+/// clock with the CPU held until the disk arrived in its drive.
+fn insert_arrived_floppy(
+    machine: &mut TownsMachine<{ cpu::CPU_MODEL_486_DX }>,
+    drive: usize,
+    image: MediaImage<'_>,
+) {
+    machine
+        .insert_floppy(drive, image, MediaBacking::Ram)
+        .expect("floppy image");
+    let start = machine.bus.current_cycle();
+    while !machine.bus.floppy_present(drive) {
+        let elapsed = machine.bus.current_cycle() - start;
+        assert!(
+            elapsed < FLOPPY_ARRIVAL_MAX_CYCLES,
+            "the floppy disk in drive {drive} did not arrive"
+        );
+        let next = machine.bus.current_cycle() + FLOPPY_ARRIVAL_CHECK_INTERVAL;
+        machine.bus.set_current_cycle(next);
+    }
+}
+
 /// Reads the word at `segment:offset`.
 fn read_word(
     machine: &mut TownsMachine<{ cpu::CPU_MODEL_486_DX }>,
@@ -640,28 +670,24 @@ fn inserting_a_floppy_drops_the_volume_of_the_old_disk() {
     let folder = write_cd(&ipl_sector(&code.code, &code.data));
     let mut machine = boot_to_ipl(&folder);
     let empty = floppy_image(0);
-    machine
-        .insert_floppy(
-            0,
-            MediaImage {
-                name: "empty.hdm",
-                bytes: &empty,
-            },
-            MediaBacking::Ram,
-        )
-        .expect("floppy image");
+    insert_arrived_floppy(
+        &mut machine,
+        0,
+        MediaImage {
+            name: "empty.hdm",
+            bytes: &empty,
+        },
+    );
     run_to_swap_point(&mut machine, &code);
     let used = floppy_image(FLOPPY_USED_CLUSTERS);
-    machine
-        .insert_floppy(
-            0,
-            MediaImage {
-                name: "used.hdm",
-                bytes: &used,
-            },
-            MediaBacking::Ram,
-        )
-        .expect("floppy image");
+    insert_arrived_floppy(
+        &mut machine,
+        0,
+        MediaImage {
+            name: "used.hdm",
+            bytes: &used,
+        },
+    );
     run_until_halt(&mut machine, PHASE_CYCLES);
 
     assert_eq!(
