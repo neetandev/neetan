@@ -1,7 +1,7 @@
 # PC-98 16x16 level 1 kanji, JIS rows 30h-4Fh.
 #
 # The glyphs reproduce the original NEC PC-98 hardware typeface, see utils/LEGAL_FONT.md.
-# The MIT-0 licence of utils/bios/LICENSE grants no rights in the typeface.
+# The 0BSD licence of utils/bios/LICENSE grants no rights in the typeface.
 #
 # ENCODING: the JIS code (H * 256 + L) as a decimal number.
 STARTFONT 2.1

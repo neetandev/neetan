@@ -1,7 +1,7 @@
 # FM Towns 8x16 ANK font of the font ROM.
 #
 # The glyphs reproduce the original Fujitsu FM Towns hardware typeface, see utils/LEGAL_FONT.md.
-# The MIT-0 licence of utils/bios_towns/LICENSE grants no rights in the typeface.
+# The 0BSD licence of utils/bios_towns/LICENSE grants no rights in the typeface.
 #
 # ENCODING: the ANK code as a decimal number.
 STARTFONT 2.1

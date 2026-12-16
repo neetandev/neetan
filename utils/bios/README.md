@@ -30,5 +30,5 @@ make -C utils/bios
 
 ## Licence
 
-The MIT-0 licence in `LICENSE` covers the source files in this directory. It grants no rights in
+The 0BSD licence in `LICENSE` covers the source files in this directory. It grants no rights in
 the NEC PC-98 hardware typeface. See `utils/LEGAL_FONT.md`.

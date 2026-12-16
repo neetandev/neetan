@@ -23,5 +23,5 @@ ascending code order. Its table ends with the code byte `00h`.
 
 ## Licence
 
-The MIT-0 licence of `../LICENSE` covers the `.bit` files as a format and a container. It grants
+The 0BSD licence of `../LICENSE` covers the `.bit` files as a format and a container. It grants
 no rights in the Tseng Labs and AMI typefaces.

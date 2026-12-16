@@ -49,5 +49,5 @@ The raw font tables (`vga_*.bin`, `system_8x8.bin`) are intermediate files.
 
 ## Licence
 
-The MIT-0 licence in `LICENSE` covers the source files in this directory. It grants no rights in
+The 0BSD licence in `LICENSE` covers the source files in this directory. It grants no rights in
 the Tseng Labs and AMI typefaces. See `utils/LEGAL_FONT.md`.

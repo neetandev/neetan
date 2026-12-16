@@ -1,7 +1,7 @@
 # PC-98 8x16 half-width glyphs, JIS rows 29h-2Bh.
 #
 # The glyphs reproduce the original NEC PC-98 hardware typeface, see utils/LEGAL_FONT.md.
-# The MIT-0 licence of utils/bios/LICENSE grants no rights in the typeface.
+# The 0BSD licence of utils/bios/LICENSE grants no rights in the typeface.
 #
 # ENCODING: the JIS code (H * 256 + L) as a decimal number.
 STARTFONT 2.1

@@ -1,7 +1,7 @@
 # FM Towns 12x12 JIS font of the 12-dot area.
 #
 # The glyphs reproduce the original Fujitsu FM Towns hardware typeface, see utils/LEGAL_FONT.md.
-# The MIT-0 licence of utils/bios_towns/LICENSE grants no rights in the typeface.
+# The 0BSD licence of utils/bios_towns/LICENSE grants no rights in the typeface.
 #
 # ENCODING: the JIS code (H * 256 + L) as a decimal number.
 STARTFONT 2.1

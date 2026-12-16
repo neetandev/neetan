@@ -1,7 +1,7 @@
 # PC/AT 8x14 font of the VGA BIOS.
 #
 # The glyphs reproduce the original Tseng Labs ET4000 VGA BIOS typeface, see utils/LEGAL_FONT.md.
-# The MIT-0 licence of utils/bios_at/LICENSE grants no rights in the typeface.
+# The 0BSD licence of utils/bios_at/LICENSE grants no rights in the typeface.
 #
 # ENCODING: the character code as a decimal number.
 STARTFONT 2.1

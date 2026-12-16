@@ -1,6 +1,6 @@
 # Neetan glyph, 16x16 cell, for the font ROM. Neetan's own art.
 #
-# Licensed under MIT-0, see utils/bios/LICENSE.
+# Licensed under 0BSD, see utils/bios/LICENSE.
 #
 # ENCODING: the JIS code (H * 256 + L) as a decimal number.
 STARTFONT 2.1

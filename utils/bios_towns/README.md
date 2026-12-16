@@ -35,5 +35,5 @@ make -C utils/bios_towns
 
 ## Licence
 
-The MIT-0 licence in `LICENSE` covers the source files in this directory. It grants no rights in
+The 0BSD licence in `LICENSE` covers the source files in this directory. It grants no rights in
 the FM Towns hardware typeface. See `utils/LEGAL_FONT.md`.
