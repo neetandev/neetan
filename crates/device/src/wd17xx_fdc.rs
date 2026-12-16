@@ -14,6 +14,8 @@
 //! transfer behavior, timing, and composite drive-status register are selected
 //! at compile time so host quirks do not leak into one another.
 
+use common::DriveAccessFlag;
+
 use crate::floppy::MountedFloppy;
 
 /// Number of physical drives the controller tracks.
@@ -289,6 +291,9 @@ pub struct Wd17xxFdc<const PLATFORM: u8> {
     seek_step_delay_cycles: u64,
     sector_delay_cycles: u64,
     force_irq_delay_cycles: u64,
+
+    /// Sticky flag of a sector or track data transfer on any drive.
+    access: DriveAccessFlag,
 }
 
 fn ns_to_cycles(ns: u64, cpu_clock_hz: u32) -> u64 {
@@ -336,7 +341,14 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             seek_step_delay_cycles: ns_to_cycles(seek_step_delay_ns, cpu_clock_hz).max(1),
             sector_delay_cycles: ns_to_cycles(sector_delay_ns, cpu_clock_hz).max(1),
             force_irq_delay_cycles: ns_to_cycles(FORCE_IRQ_DELAY_NS, cpu_clock_hz).max(1),
+            access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Returns whether a sector or track data transfer happened since the
+    /// last call and clears the record.
+    pub fn take_drive_access(&self) -> bool {
+        self.access.take()
     }
 
     /// Captures controller electronics and mounted-media identities.
@@ -610,6 +622,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             mounted
                 .image()
                 .find_sector_id_near_track_index(track_index, cylinder, head, record)?;
+        self.access.record();
         Some((sector.data.clone(), sector.status != 0))
     }
 
@@ -647,7 +660,12 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             return false;
         };
         let track_index = usize::from(cylinder) * 2 + usize::from(head);
-        mounted.write_sector_data(track_index, cylinder, head, record, size_code, data, false)
+        let written =
+            mounted.write_sector_data(track_index, cylinder, head, record, size_code, data, false);
+        if written {
+            self.access.record();
+        }
+        written
     }
 
     /// Positions the head of `drive` on `cylinder` and selects the drive and
@@ -1334,6 +1352,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             Some((bytes, sector_status)) => {
                 let length = bytes.len();
                 self.transfer_result_status = u8::from(sector_status != 0) * STATUS_CRC_ERROR;
+                self.access.record();
                 self.begin_read_transfer(bytes, PendingTransfer::ReadSector { length }, now)
             }
             None => {
@@ -1417,6 +1436,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         });
         match bytes {
             Some(track) if !track.is_empty() => {
+                self.access.record();
                 self.begin_read_transfer(track, PendingTransfer::ReadTrack, now)
             }
             _ => {
@@ -1529,6 +1549,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                     .unwrap_or(0);
                 let deleted_mark = self.command & CMD_DELETED_DATA_MARK != 0;
                 if let Some(mounted) = self.drives[self.drive_select].as_mut() {
+                    self.access.record();
                     mounted.write_sector_data(
                         track_index,
                         track_reg,
@@ -1577,6 +1598,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Parses an IBM-format Write Track byte stream and reformats the physical
     /// track. ID address marks (0xFE) are followed by C, H, R, N.
     fn write_track(&mut self, data: &[u8]) {
+        self.access.record();
         let mut chrn: Vec<(u8, u8, u8, u8)> = Vec::new();
         let mut index = 0;
         while index < data.len() {
@@ -1606,6 +1628,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::floppy::{
+        FloppyImage,
+        d88::{D88Disk, D88MediaType, D88Sector},
+    };
 
     /// Controller clock used by the PIO timing tests.
     const CPU_CLOCK_HZ: u32 = 4_000_000;
@@ -1703,5 +1729,117 @@ mod tests {
             fdc.advance_pio_byte_cycle();
         }
         assert_eq!(fdc.pio_next_byte_cycle, 3_579_545);
+    }
+
+    /// Builds a one-track disk with two 256-byte sectors.
+    fn two_sector_image() -> FloppyImage {
+        let sectors = (1..=2)
+            .map(|record| D88Sector {
+                cylinder: 0,
+                head: 0,
+                record,
+                size_code: 1,
+                sector_count: 2,
+                mfm_flag: 0x00,
+                deleted: 0x00,
+                status: 0x00,
+                reserved: [0; 5],
+                data: vec![record; 256],
+                source_offset: None,
+            })
+            .collect();
+        let disk = D88Disk::from_tracks(
+            String::new(),
+            false,
+            D88MediaType::Disk2HD,
+            vec![Some(sectors)],
+        );
+        FloppyImage::from_d88(disk)
+    }
+
+    /// Builds a controller with the two-sector disk in drive 0.
+    fn towns_fdc_with_disk() -> Wd17xxFdc<WD17XX_PLATFORM_FM_TOWNS> {
+        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ);
+        fdc.insert(0, MountedFloppy::new(two_sector_image(), None));
+        fdc
+    }
+
+    /// Issues `command` and runs its scheduled task.
+    fn run_command(fdc: &mut Wd17xxFdc<WD17XX_PLATFORM_FM_TOWNS>, command: u8) -> Wd17xxOutcome {
+        fdc.write_command(command, 0);
+        fdc.run_task(0)
+    }
+
+    #[test]
+    fn read_sector_and_read_track_record_drive_access_until_taken() {
+        let mut fdc = towns_fdc_with_disk();
+        assert!(!fdc.take_drive_access());
+
+        fdc.write_sector_register(1);
+        let outcome = run_command(&mut fdc, 0x80);
+        let bytes = outcome.dma_read.expect("read sector transfers data");
+        fdc.on_read_dma_complete(0, bytes.len());
+        assert!(fdc.take_drive_access());
+        assert!(!fdc.take_drive_access());
+
+        let outcome = run_command(&mut fdc, 0xE0);
+        assert_eq!(outcome.dma_read.map(|bytes| bytes.len()), Some(512));
+        assert!(fdc.take_drive_access());
+        assert!(!fdc.take_drive_access());
+    }
+
+    #[test]
+    fn write_sector_and_write_track_record_drive_access() {
+        let mut fdc = towns_fdc_with_disk();
+
+        fdc.write_sector_register(2);
+        let outcome = run_command(&mut fdc, 0xA0);
+        assert_eq!(outcome.dma_write_len, Some(256));
+        assert!(!fdc.take_drive_access());
+        fdc.on_write_dma_complete(0, &[0x5A; 256]);
+        assert!(fdc.take_drive_access());
+
+        let outcome = run_command(&mut fdc, 0xF0);
+        assert!(outcome.dma_write_len.is_some());
+        fdc.on_write_dma_complete(0, &[0x4E, 0xFE, 0x00, 0x00, 0x01, 0x01, 0xF7]);
+        assert!(fdc.take_drive_access());
+        assert!(!fdc.take_drive_access());
+    }
+
+    #[test]
+    fn direct_sector_access_records_drive_access() {
+        let mut fdc = towns_fdc_with_disk();
+
+        assert!(fdc.read_sector_direct(0, 0, 0, 9).is_none());
+        assert!(!fdc.write_sector_direct(0, 0, 0, 9, &[0; 256]));
+        assert_eq!(fdc.sector_size_code_direct(0, 0, 0, 1), Some(1));
+        assert!(!fdc.take_drive_access());
+
+        assert!(fdc.read_sector_direct(0, 0, 0, 1).is_some());
+        assert!(fdc.take_drive_access());
+        assert!(fdc.write_sector_direct(0, 0, 0, 1, &[0x33; 256]));
+        assert!(fdc.take_drive_access());
+    }
+
+    #[test]
+    fn read_address_head_movement_media_handling_and_state_record_no_drive_access() {
+        let mut fdc = towns_fdc_with_disk();
+
+        let outcome = run_command(&mut fdc, 0xC0);
+        let id = outcome.dma_read.expect("read address transfers the ID");
+        fdc.on_read_dma_complete(0, id.len());
+        fdc.write_data_register(5);
+        run_command(&mut fdc, 0x10);
+        run_command(&mut fdc, 0x40);
+        run_command(&mut fdc, 0x00);
+        run_command(&mut fdc, 0xD8);
+        fdc.read_status(0);
+        let state = fdc.capture_state().expect("capture of the state");
+        fdc.restore_state(state).expect("restore of the state");
+        fdc.flush_all().expect("flush succeeds");
+        fdc.eject(0);
+        fdc.insert(0, MountedFloppy::new(two_sector_image(), None));
+
+        assert!(!fdc.take_drive_access());
     }
 }

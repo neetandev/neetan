@@ -292,4 +292,67 @@ impl<T: TraceSink> Fm7Bus<T> {
     pub fn flush_floppies(&mut self) -> Result<(), common::FlushError> {
         self.fdc.flush_all()
     }
+
+    /// Returns the drive types with a guest data transfer since the last call
+    /// and clears them.
+    pub fn take_drive_activity(&mut self) -> common::DriveActivity {
+        common::DriveActivity {
+            floppy: self.fdc.take_drive_access(),
+            ..common::DriveActivity::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use device::floppy::d88::{D88Disk, D88MediaType, D88Sector};
+
+    use super::*;
+    use crate::{BootMode, Fm7Model};
+
+    /// Builds a 2D disk with one 256-byte sector on track 0.
+    fn single_sector_image() -> FloppyImage {
+        let sector = D88Sector {
+            cylinder: 0,
+            head: 0,
+            record: 1,
+            size_code: 1,
+            sector_count: 1,
+            mfm_flag: 0x00,
+            deleted: 0x00,
+            status: 0x00,
+            reserved: [0; 5],
+            data: vec![0xA5; 256],
+            source_offset: None,
+        };
+        FloppyImage::from_d88(D88Disk::from_tracks(
+            String::new(),
+            false,
+            D88MediaType::Disk2D,
+            vec![Some(vec![sector])],
+        ))
+    }
+
+    #[test]
+    fn guest_sector_read_records_floppy_activity_until_taken() {
+        let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Dos, 48_000);
+        bus.insert_floppy_backed(0, single_sector_image(), common::MediaBacking::Ram);
+        bus.fdc_write(PORT_FDC_SECTOR, 1);
+        bus.fdc_write(PORT_FDC_STATUS_COMMAND, 0x80);
+        assert!(bus.take_drive_activity().is_idle());
+
+        let task_cycle = bus
+            .fdc
+            .next_task_cycle()
+            .expect("the read sector task is scheduled");
+        bus.on_fdc_seek_complete(task_cycle);
+        assert_eq!(
+            bus.take_drive_activity(),
+            common::DriveActivity {
+                floppy: true,
+                ..common::DriveActivity::default()
+            }
+        );
+        assert!(bus.take_drive_activity().is_idle());
+    }
 }

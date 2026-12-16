@@ -658,6 +658,10 @@ impl<T: TraceSink> common::Machine for Fm7Machine<T> {
     fn flush_floppies(&mut self) -> Result<(), common::FlushError> {
         self.bus.flush_floppies()
     }
+
+    fn take_drive_activity(&mut self) -> common::DriveActivity {
+        self.bus.take_drive_activity()
+    }
 }
 
 #[cfg(test)]

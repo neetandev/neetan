@@ -565,6 +565,10 @@ impl<T: TraceSink> common::Machine for MsxMachine<T> {
         self.bus.flush_floppies()
     }
 
+    fn take_drive_activity(&mut self) -> common::DriveActivity {
+        self.bus.take_drive_activity()
+    }
+
     fn flush_cartridges(&mut self) -> Result<(), common::FlushError> {
         self.bus.flush_cartridges().map_err(|error| {
             common::FlushError::new(format!("MSX cartridge data could not be written: {error}"))
