@@ -5,6 +5,7 @@
 //! the disk sub-system) and exposes it to the two Z80 cores through ephemeral
 //! [`MainBusView`] / [`SubBusView`] adapters that implement `common::Bus`.
 
+mod floppy;
 mod init;
 mod sub_fdc;
 mod sub_io_read;
@@ -620,7 +621,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.motor_on = state.motor_on;
         self.tc_active = state.terminal_count_active;
         self.resync_until = state.resynchronize_until;
-        self.update_next_event_cycle();
+        self.sync_floppy_arrival_event();
         Ok(())
     }
 
@@ -1011,6 +1012,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
                     self.soundboard_ii.timer_expired(1, event.fire_cycle);
                     self.apply_sound_timers();
                 }
+                Event88::FloppyArrival => self.on_floppy_arrival(),
                 Event88::CrtcBusRequestEnd
                 | Event88::FdcPhaseComplete
                 | Event88::FdcDataLost
@@ -1595,10 +1597,11 @@ impl<T: TraceSink> Pc8801Bus<T> {
 
     /// Reads the port 0x40 "strobe port". Reports the VRTC state in bit 5, the RTC
     /// serial data out in bit 4, and the BOOT device select in bit 3; the remaining
-    /// bits return fixed idle defaults.
+    /// bits return fixed idle defaults. The BOOT device select follows the mounted
+    /// disks, a disk on its way included.
     fn port40_read(&self) -> u8 {
         let mut value = PORT40_READ_BASE;
-        if !self.floppy.has_drive(0) && !self.floppy.has_drive(1) {
+        if self.floppy.mounted_image(0).is_none() && self.floppy.mounted_image(1).is_none() {
             value |= PORT40_BOOT_ROM;
         }
         if self.vrtc_active {
@@ -1943,46 +1946,6 @@ impl<T: TraceSink> Pc8801Bus<T> {
     /// from the main-unit `current_cycle`, which alone drives scheduled events.
     pub(crate) fn set_sub_cycle(&mut self, cycle: u64) {
         self.sub_cycle = cycle;
-    }
-
-    /// Mounts a floppy image into a drive and marks the FDC drive as occupied.
-    ///
-    /// A path-based convenience retained for the sub-FDC tests.
-    #[cfg(test)]
-    pub(crate) fn insert_floppy(
-        &mut self,
-        drive: usize,
-        image: device::floppy::FloppyImage,
-        path: Option<std::path::PathBuf>,
-    ) {
-        self.insert_floppy_backed(drive, image, path.into());
-    }
-
-    /// Mounts a floppy image with the requested backing.
-    pub(crate) fn insert_floppy_backed(
-        &mut self,
-        drive: usize,
-        image: device::floppy::FloppyImage,
-        backing: common::MediaBacking,
-    ) {
-        self.floppy
-            .insert_drive_backed(drive, image, backing, self.current_cycle, 0);
-        if drive < 4 {
-            self.fdc.state.drive_has_disk |= 1 << drive;
-        }
-    }
-
-    /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
-    pub(crate) fn floppy_image_bytes(&self, drive: usize) -> Option<Vec<u8>> {
-        self.floppy.drive_image_bytes(drive)
-    }
-
-    /// Ejects the floppy from a drive and clears the FDC drive-occupied bit.
-    pub(crate) fn eject_floppy(&mut self, drive: usize) {
-        self.floppy.eject_drive(drive);
-        if drive < 4 {
-            self.fdc.state.drive_has_disk &= !(1 << drive);
-        }
     }
 
     /// Flushes any dirty mounted floppies back to their source files.
