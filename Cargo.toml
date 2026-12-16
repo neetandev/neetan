@@ -7,7 +7,7 @@ authors = ["Nils Hasenbanck <nils@hasenbanck.de>"]
 edition = "2024"
 license = "BSD-3-Clause"
 rust-version = "1.100"
-version = "2026.12.3"
+version = "2026.12.4"
 
 [workspace.dependencies]
 # Internal dependencies
