@@ -1088,6 +1088,10 @@ impl<C: Pc98RuntimeCpu, T: TraceSink> common::Machine for Pc98Machine<C, T> {
         self.bus.cd_audio_status()
     }
 
+    fn take_drive_activity(&mut self) -> common::DriveActivity {
+        self.bus.take_drive_activity()
+    }
+
     fn insert_floppy(
         &mut self,
         drive: usize,

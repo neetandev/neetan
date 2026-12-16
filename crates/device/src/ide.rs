@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 pub use at::{AtIdeController, AtIdeControllerState};
 pub use at_atapi::{AtAtapiController, AtAtapiControllerState};
+use common::DriveAccessFlag;
 pub use lle::{IdeAction, IdePhase};
 
 pub use crate::disk_hle::{buffer_address, drive_index, sector_position, transfer_size};
@@ -68,6 +69,8 @@ pub struct IdeController {
     optical: ScsiCdrom,
     atapi_state: atapi::AtapiState,
     work_area_mapped: bool,
+    hard_disk_access: DriveAccessFlag,
+    cdrom_access: DriveAccessFlag,
 }
 
 impl Default for IdeController {
@@ -86,7 +89,29 @@ impl IdeController {
             optical: ScsiCdrom::new(output_sample_rate),
             atapi_state: atapi::AtapiState::new(),
             work_area_mapped: false,
+            hard_disk_access: DriveAccessFlag::new(),
+            cdrom_access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Returns whether a hard disk sector transfer happened since the last
+    /// call and clears the record.
+    pub fn take_hard_disk_access(&self) -> bool {
+        self.hard_disk_access.take()
+    }
+
+    /// Returns whether a CD-ROM sector transfer happened since the last call
+    /// and clears the record.
+    pub fn take_cdrom_access(&self) -> bool {
+        self.cdrom_access.take()
+    }
+
+    /// Records a hard disk access when a BIOS operation ended with success.
+    fn record_bios_status(&self, status: u8) -> u8 {
+        if status == 0x00 {
+            self.hard_disk_access.record();
+        }
+        status
     }
 
     /// Captures IDE, ATAPI, CD audio, and mounted media bindings.
@@ -237,6 +262,22 @@ impl IdeController {
         self.optical.media()
     }
 
+    /// Reads the user data of a CD-ROM sector into `buffer` and returns its
+    /// length. A read sector records a CD-ROM access.
+    pub fn read_cdrom_sector(&self, lba: u32, buffer: &mut [u8]) -> Option<usize> {
+        let length = self.optical.media()?.read_sector(lba, buffer)?;
+        self.cdrom_access.record();
+        Some(length)
+    }
+
+    /// Reads a raw 2352-byte CD-ROM sector into `buffer` and returns its
+    /// length. A read sector records a CD-ROM access.
+    pub fn read_cdrom_sector_raw(&self, lba: u32, buffer: &mut [u8]) -> Option<usize> {
+        let length = self.optical.media()?.read_sector_raw(lba, buffer)?;
+        self.cdrom_access.record();
+        Some(length)
+    }
+
     /// Returns a mutable reference to the CD audio player.
     pub fn cd_audio_player_mut(&mut self) -> &mut CdAudioPlayer {
         self.optical.audio_mut()
@@ -310,6 +351,7 @@ impl IdeController {
     }
 
     /// Executes a BIOS read: reads sectors and writes to memory via closure.
+    /// Success records a drive access.
     pub fn execute_read(
         &self,
         drive_index: usize,
@@ -318,14 +360,14 @@ impl IdeController {
         buf_addr: u32,
         write_byte: impl FnMut(u32, u8),
     ) -> u8 {
-        crate::disk_hle::execute_read(
+        self.record_bios_status(crate::disk_hle::execute_read(
             drive_index,
             xfer_size,
             sector_pos,
             buf_addr,
             &self.drives,
             write_byte,
-        )
+        ))
     }
 
     /// Reads the boot sector from the specified HDD drive into a local buffer.
@@ -349,6 +391,7 @@ impl IdeController {
     }
 
     /// Executes a BIOS write: reads from memory via closure and writes sectors.
+    /// Success records a drive access.
     pub fn execute_write(
         &mut self,
         drive_index: usize,
@@ -360,7 +403,7 @@ impl IdeController {
         let sector_size = crate::disk_hle::mounted_drive(&self.drives, drive_index)
             .map(|d| d.geometry().sector_size)
             .unwrap_or(512);
-        match sector_size {
+        let status = match sector_size {
             256 => crate::disk_hle::execute_write::<256>(
                 drive_index,
                 xfer_size,
@@ -377,7 +420,8 @@ impl IdeController {
                 &mut self.drives,
                 read_byte,
             ),
-        }
+        };
+        self.record_bios_status(status)
     }
 
     /// Executes a BIOS sense: returns the IDE media type.
@@ -394,9 +438,8 @@ impl IdeController {
     /// Reads the boot sector from the CD-ROM (LBA 0, first 1024 bytes).
     /// Returns the 1024-byte buffer if a CD-ROM is loaded and sector 0 is readable.
     pub fn read_cdrom_boot_sector(&self) -> Option<[u8; 1024]> {
-        let cdrom = self.optical.media()?;
         let mut sector_buf = [0u8; 2048];
-        cdrom.read_sector(0, &mut sector_buf)?;
+        self.read_cdrom_sector(0, &mut sector_buf)?;
         let mut boot_buf = [0u8; 1024];
         boot_buf.copy_from_slice(&sector_buf[..1024]);
         Some(boot_buf)
@@ -408,17 +451,18 @@ impl IdeController {
         crate::disk_hle::execute_init(&self.drives, current_equip)
     }
 
-    /// Executes a BIOS format on a track.
+    /// Executes a BIOS format on a track. Success records a drive access.
     pub fn execute_format(&mut self, drive_index: usize, sector_pos: u32) -> u8 {
         let sectors_per_track = self
             .bios_geometry(drive_index)
             .map_or(0, |geometry| geometry.sectors_per_track);
-        crate::disk_hle::execute_format(
+        let status = crate::disk_hle::execute_format(
             drive_index,
             sector_pos,
             sectors_per_track,
             &mut self.drives,
-        )
+        );
+        self.record_bios_status(status)
     }
 
     /// Executes a BIOS mode set (function 0x0E): returns 0x00 if the drive
@@ -506,26 +550,31 @@ impl IdeController {
         }
     }
 
-    /// Reads a single sector by LBA, returning a copy of the data.
+    /// Reads a single sector by LBA, returning a copy of the data. A read
+    /// sector records a hard disk access.
     pub fn read_sector_raw(&self, drive: usize, lba: u32) -> Option<Vec<u8>> {
-        self.drives
-            .get(drive)?
-            .as_ref()?
-            .read_sector(lba)
-            .map(|data| data.to_vec())
+        self.read_sector(drive, lba).map(<[u8]>::to_vec)
     }
 
-    /// Reads a single sector by LBA as a borrowed slice.
+    /// Reads a single sector by LBA as a borrowed slice. A read sector
+    /// records a hard disk access.
     pub fn read_sector(&self, drive: usize, lba: u32) -> Option<&[u8]> {
-        self.drives.get(drive)?.as_ref()?.read_sector(lba)
+        let data = self.drives.get(drive)?.as_ref()?.read_sector(lba)?;
+        self.hard_disk_access.record();
+        Some(data)
     }
 
-    /// Writes a single sector by LBA.
+    /// Writes a single sector by LBA. A successful write records a hard disk
+    /// access.
     pub fn write_sector_raw(&mut self, drive: usize, lba: u32, data: &[u8]) -> bool {
-        match self.drives.get_mut(drive).and_then(Option::as_mut) {
+        let written = match self.drives.get_mut(drive).and_then(Option::as_mut) {
             Some(mounted) => mounted.write_sector(lba, data),
             None => false,
+        };
+        if written {
+            self.hard_disk_access.record();
         }
+        written
     }
 
     /// Returns the sector size for the given drive.
@@ -591,7 +640,8 @@ impl IdeController {
             // DataIn phase (IDENTIFY PACKET DEVICE) uses the drive's buffer.
             // Fall through to standard read_data_word handling.
         }
-        self.lle_controller.read_data_word(&self.drives)
+        self.lle_controller
+            .read_data_word(&self.drives, &self.hard_disk_access)
     }
 
     /// Writes the 16-bit data register (port 0x0640).
@@ -599,7 +649,8 @@ impl IdeController {
         if self.lle_controller.is_atapi_channel_active() {
             return self.atapi_write_data_word(value);
         }
-        self.lle_controller.write_data_word(value, &mut self.drives)
+        self.lle_controller
+            .write_data_word(value, &mut self.drives, &self.hard_disk_access)
     }
 
     /// Reads the error register (port 0x0642). Clears ERR bit in status.
@@ -678,7 +729,8 @@ impl IdeController {
         if self.lle_controller.is_atapi_channel_active() {
             return self.atapi_write_command(value);
         }
-        self.lle_controller.write_command(value, &self.drives)
+        self.lle_controller
+            .write_command(value, &self.drives, &self.hard_disk_access)
     }
 
     /// Writes the device control register (port 0x074C).
@@ -749,6 +801,7 @@ impl IdeController {
             &mut self.atapi_state,
             &mut self.optical,
             value,
+            &self.cdrom_access,
         )
     }
 
@@ -1845,5 +1898,160 @@ mod tests {
 
         source.eject_cdrom();
         assert!(source.restore_state(state).is_err());
+    }
+
+    /// Sets up a one-sector transfer at LBA `lba` of drive 0 and writes
+    /// `command`.
+    fn issue_lba_sector_command(ide: &mut IdeController, command: u8, lba: u8) {
+        ide.write_device_head(0xE0);
+        ide.write_sector_count(1);
+        ide.write_sector_number(lba);
+        ide.write_cylinder_low(0);
+        ide.write_cylinder_high(0);
+        ide.write_command(command);
+    }
+
+    fn send_play_audio_cdb(ide: &mut IdeController, lba: u32, length: u16) {
+        ide.write_data_word(cdb_word(0x45, 0x00));
+        ide.write_data_word(cdb_word((lba >> 24) as u8, (lba >> 16) as u8));
+        ide.write_data_word(cdb_word((lba >> 8) as u8, lba as u8));
+        ide.write_data_word(cdb_word(0x00, (length >> 8) as u8));
+        ide.write_data_word(cdb_word(length as u8, 0x00));
+        ide.write_data_word(cdb_word(0x00, 0x00));
+    }
+
+    #[test]
+    fn hard_disk_sector_read_and_write_record_hard_disk_access() {
+        let mut ide = IdeController::new(44100);
+        ide.insert_drive(0, make_test_drive(), None);
+        assert!(!ide.take_hard_disk_access());
+
+        issue_lba_sector_command(&mut ide, 0x20, 7);
+        for _ in 0..256 {
+            ide.read_data_word();
+        }
+        assert!(ide.take_hard_disk_access());
+        assert!(!ide.take_hard_disk_access());
+
+        issue_lba_sector_command(&mut ide, 0x30, 7);
+        assert!(!ide.take_hard_disk_access());
+        for _ in 0..256 {
+            ide.write_data_word(0xA55A);
+        }
+        assert!(ide.take_hard_disk_access());
+        assert_eq!(ide.read_sector(0, 7).unwrap()[..2], [0x5A, 0xA5]);
+        assert!(!ide.take_cdrom_access());
+    }
+
+    #[test]
+    fn hard_disk_commands_without_data_record_no_access() {
+        let mut ide = IdeController::new(44100);
+        ide.insert_drive(0, make_test_drive(), None);
+        ide.write_command(0xEC);
+        for _ in 0..256 {
+            ide.read_data_word();
+        }
+        issue_lba_sector_command(&mut ide, 0x40, 3);
+        issue_lba_sector_command(&mut ide, 0x70, 3);
+        assert!(!ide.take_hard_disk_access());
+    }
+
+    #[test]
+    fn bios_transfers_record_hard_disk_access() {
+        let mut ide = IdeController::new(44100);
+        ide.insert_drive(0, make_test_drive(), None);
+
+        assert_eq!(ide.execute_read(0, 512, 0, 0, |_, _| {}), 0x00);
+        assert!(ide.take_hard_disk_access());
+        assert_eq!(ide.execute_write(0, 512, 0, 0, |_| 0x11), 0x00);
+        assert!(ide.take_hard_disk_access());
+        assert_eq!(ide.execute_format(0, 0), 0x00);
+        assert!(ide.take_hard_disk_access());
+        assert!(ide.read_boot_sector(0).is_some());
+        assert!(ide.take_hard_disk_access());
+        assert!(ide.write_sector_raw(0, 1, &[0x22; 512]));
+        assert!(ide.take_hard_disk_access());
+        assert!(ide.read_sector_raw(0, 1).is_some());
+        assert!(ide.take_hard_disk_access());
+        assert!(!ide.take_cdrom_access());
+    }
+
+    #[test]
+    fn atapi_data_reads_record_cdrom_access() {
+        let mut ide = IdeController::new(44100);
+        ide.insert_cdrom(make_test_cdimage());
+        ide.atapi_state.media_loaded = true;
+        ide.atapi_state.media_changed = false;
+        assert!(!ide.take_cdrom_access());
+
+        setup_atapi_for_packet(&mut ide, 0xFFFE);
+        send_read10_cdb(&mut ide, 0, 1);
+        assert!(ide.take_cdrom_access());
+        for _ in 0..1024 {
+            ide.read_data_word();
+        }
+
+        setup_atapi_for_packet(&mut ide, 0xFFFE);
+        send_read_cd_cdb(&mut ide, 5, 1, 0x10);
+        assert!(ide.take_cdrom_access());
+        assert!(!ide.take_cdrom_access());
+        assert!(!ide.take_hard_disk_access());
+    }
+
+    #[test]
+    fn bios_and_dos_cdrom_reads_record_cdrom_access() {
+        let mut ide = IdeController::new(44100);
+        ide.insert_cdrom(make_test_cdimage());
+        let mut buffer = [0u8; 2352];
+
+        assert!(ide.read_cdrom_boot_sector().is_some());
+        assert!(ide.take_cdrom_access());
+        assert_eq!(ide.read_cdrom_sector(3, &mut buffer), Some(2048));
+        assert!(ide.take_cdrom_access());
+        assert!(ide.read_cdrom_sector_raw(3, &mut buffer).is_some());
+        assert!(ide.take_cdrom_access());
+        assert!(!ide.take_hard_disk_access());
+    }
+
+    #[test]
+    fn cd_audio_playback_and_disc_queries_record_no_cdrom_access() {
+        let mut ide = IdeController::new(44100);
+        ide.insert_cdrom(make_test_cdimage());
+        ide.atapi_state.media_loaded = true;
+        ide.atapi_state.media_changed = false;
+
+        setup_atapi_for_packet(&mut ide, 0xFFFE);
+        send_play_audio_cdb(&mut ide, 4, 12);
+        assert_eq!(
+            ide.cd_audio_player().state(),
+            crate::cd_audio::CdAudioState::Playing
+        );
+        let mut samples = [0.0f32; 512];
+        ide.generate_cd_audio_samples(1.0, &mut samples);
+        ide.play_cd_audio(4, 12);
+        ide.generate_cd_audio_samples(1.0, &mut samples);
+        setup_atapi_for_packet(&mut ide, 0xFFFE);
+        send_sub_channel_cdb(&mut ide, true, 0x01, 16, false);
+        assert_eq!(ide.execute_cdrom_sense(), 0x0F);
+
+        assert!(!ide.take_cdrom_access());
+    }
+
+    #[test]
+    fn media_handling_and_state_record_no_drive_access() {
+        let image = make_test_drive();
+        let file = TemporaryFile::new("ide_access", "image.hdi", &image.to_bytes());
+        let mut ide = IdeController::new(44100);
+        ide.insert_drive(0, image, Some(file.path().to_path_buf()));
+        ide.insert_cdrom(make_test_cdimage());
+        assert!(ide.write_sector_raw(0, 2, &[0x44; 512]));
+        assert!(ide.take_hard_disk_access());
+        ide.flush_all_drives().expect("flush succeeds");
+        let state = ide.capture_state().unwrap();
+        ide.restore_state(state).unwrap();
+        ide.eject_cdrom();
+
+        assert!(!ide.take_hard_disk_access());
+        assert!(!ide.take_cdrom_access());
     }
 }

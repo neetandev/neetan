@@ -949,6 +949,18 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.ide.has_cdrom()
     }
 
+    /// Returns the drive types with a guest data transfer since the last call
+    /// and clears them.
+    pub fn take_drive_activity(&mut self) -> common::DriveActivity {
+        let sasi_access = self.sasi.take_drive_access();
+        let ide_access = self.ide.take_hard_disk_access();
+        common::DriveActivity {
+            floppy: self.floppy.take_drive_access(),
+            hard_disk: sasi_access || ide_access,
+            cdrom: self.ide.take_cdrom_access(),
+        }
+    }
+
     /// Returns the current CD audio playback state and positions.
     pub fn cd_audio_status(&self) -> Option<common::CdAudioStatus> {
         if !self.ide.has_cdrom() {
@@ -4227,10 +4239,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
 #[cfg(test)]
 mod tests {
     use common::{
-        Bus, CpuMode, LineDoubling, MachineModel, TraceAccess, TraceAccessKind, TraceAccessWidth,
-        TraceContext, TraceEvent, TraceInterrupt, TraceInterruptAction, TraceSink,
+        Bus, CpuMode, DriveActivity, LineDoubling, MachineModel, TraceAccess, TraceAccessKind,
+        TraceAccessWidth, TraceContext, TraceEvent, TraceInterrupt, TraceInterruptAction,
+        TraceSink,
     };
-    use device::disk::{HddFormat, HddGeometry, HddImage};
+    use device::{
+        cdrom::CdImage,
+        disk::{HddFormat, HddGeometry, HddImage, HddSizeType},
+    };
 
     use super::{
         DOS310_STATE_TAG, DOS620_STATE_TAG, EXTENDED_RAM_START, HleDosVersion, NoTrace, Pc9801Bus,
@@ -5576,5 +5592,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sasi_bios_transfers_report_hard_disk_activity() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
+        bus.insert_hdd(0, device::disk::blank_hdd_image(HddSizeType::Mb5), None);
+        assert!(bus.take_drive_activity().is_idle());
+
+        assert_eq!(bus.hle_sasi_read_to_memory(0, 256, 0, 0x20000), 0x00);
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                hard_disk: true,
+                ..DriveActivity::default()
+            }
+        );
+        assert_eq!(bus.hle_sasi_write_from_memory(0, 256, 0, 0x20000), 0x00);
+        assert!(bus.take_drive_activity().hard_disk);
+        assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn ide_and_cdrom_transfers_report_their_drive_types() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AS, CpuMode::High, 48000);
+        bus.insert_hdd(0, device::disk::blank_hdd_image(HddSizeType::IdeMb40), None);
+        let cue = "FILE \"test.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n";
+        bus.insert_cdrom(CdImage::from_cue(cue, vec![0; 2048 * 20]).unwrap());
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        assert!(bus.take_drive_activity().is_idle());
+
+        assert_eq!(bus.hle_ide_read_to_memory(0, 512, 0, 0x20000), 0x00);
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                hard_disk: true,
+                ..DriveActivity::default()
+            }
+        );
+        assert!(bus.ide.read_cdrom_boot_sector().is_some());
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                cdrom: true,
+                ..DriveActivity::default()
+            }
+        );
+        bus.flush_all_hdds().expect("flush succeeds");
+        bus.eject_cdrom();
+        assert!(bus.take_drive_activity().is_idle());
     }
 }

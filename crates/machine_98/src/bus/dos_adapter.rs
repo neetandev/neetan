@@ -361,11 +361,11 @@ impl CdromIo for DosDiskIo<'_> {
     }
 
     fn read_sector_cooked(&self, lba: u32, buf: &mut [u8]) -> Option<usize> {
-        self.ide.cdrom_image()?.read_sector(lba, buf)
+        self.ide.read_cdrom_sector(lba, buf)
     }
 
     fn read_sector_raw(&self, lba: u32, buf: &mut [u8]) -> Option<usize> {
-        self.ide.cdrom_image()?.read_sector_raw(lba, buf)
+        self.ide.read_cdrom_sector_raw(lba, buf)
     }
 
     fn track_count(&self) -> u8 {
@@ -467,5 +467,33 @@ mod tests {
         };
 
         assert_eq!(disk_io.drive_geometry(0x80), Some((7522, 8, 17)));
+    }
+
+    #[test]
+    fn dos_sector_reads_record_the_access_of_their_drive_type() {
+        let mut floppy = FloppyController::new();
+        let mut sasi = SasiController::new();
+        let mut ide = IdeController::new(48000);
+        ide.insert_drive(0, blank_hdd_image(HddSizeType::IdeMb40), None);
+        let cue = "FILE \"test.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n";
+        ide.insert_cdrom(device::cdrom::CdImage::from_cue(cue, vec![0; 2048 * 20]).unwrap());
+        let mut disk_io = DosDiskIo {
+            floppy: &mut floppy,
+            sasi: &mut sasi,
+            ide: &mut ide,
+            cdrom_drive: true,
+        };
+
+        assert!(disk_io.read_sectors(0x80, 0, 1).is_ok());
+        let mut buffer = [0u8; 2352];
+        assert_eq!(disk_io.read_sector_cooked(16, &mut buffer), Some(2048));
+        assert!(disk_io.ide.take_hard_disk_access());
+        assert!(disk_io.ide.take_cdrom_access());
+
+        assert!(disk_io.track_info(1).is_some());
+        assert_eq!(CdromIo::total_sectors(&disk_io), 20);
+        assert!(!disk_io.ide.take_cdrom_access());
+        assert!(!sasi.take_drive_access());
+        assert!(!floppy.take_drive_access());
     }
 }

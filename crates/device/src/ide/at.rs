@@ -7,6 +7,8 @@
 
 use std::path::PathBuf;
 
+use common::DriveAccessFlag;
+
 use super::lle::{self, IdeAction};
 use crate::disk::{HddGeometry, HddImage, MountedHdd};
 
@@ -26,6 +28,7 @@ pub struct AtIdeControllerState {
 pub struct AtIdeController {
     controller: lle::Controller,
     drives: [Option<MountedHdd>; DRIVE_COUNT],
+    access: DriveAccessFlag,
 }
 
 impl Default for AtIdeController {
@@ -40,7 +43,14 @@ impl AtIdeController {
         Self {
             controller: lle::Controller::new(),
             drives: [None, None],
+            access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Returns whether a sector data transfer happened since the last call
+    /// and clears the record.
+    pub fn take_drive_access(&self) -> bool {
+        self.access.take()
     }
 
     /// Captures the task file, active transfer, and mounted media bindings.
@@ -149,28 +159,38 @@ impl AtIdeController {
     }
 
     /// Reads one sector of a drive directly, bypassing the task file. Used by
-    /// the HLE BIOS for synchronous disk services.
+    /// the HLE BIOS for synchronous disk services. A read sector records a
+    /// drive access.
     pub fn read_sector(&self, drive: usize, lba: u32) -> Option<&[u8]> {
-        self.drives.get(drive)?.as_ref()?.read_sector(lba)
+        let data = self.drives.get(drive)?.as_ref()?.read_sector(lba)?;
+        self.access.record();
+        Some(data)
     }
 
     /// Writes one sector of a drive directly, bypassing the task file. Used
-    /// by the HLE BIOS for synchronous disk services.
+    /// by the HLE BIOS for synchronous disk services. A successful write
+    /// records a drive access.
     pub fn write_sector(&mut self, drive: usize, lba: u32, data: &[u8]) -> bool {
-        self.drives
+        let written = self
+            .drives
             .get_mut(drive)
             .and_then(Option::as_mut)
-            .is_some_and(|mounted| mounted.write_sector(lba, data))
+            .is_some_and(|mounted| mounted.write_sector(lba, data));
+        if written {
+            self.access.record();
+        }
+        written
     }
 
     /// Reads the 16-bit data register (port 0x1F0).
     pub fn read_data_word(&mut self) -> (u16, IdeAction) {
-        self.controller.read_data_word(&self.drives)
+        self.controller.read_data_word(&self.drives, &self.access)
     }
 
     /// Writes the 16-bit data register (port 0x1F0).
     pub fn write_data_word(&mut self, value: u16) -> IdeAction {
-        self.controller.write_data_word(value, &mut self.drives)
+        self.controller
+            .write_data_word(value, &mut self.drives, &self.access)
     }
 
     /// Reads the error register (port 0x1F1).
@@ -246,7 +266,8 @@ impl AtIdeController {
 
     /// Writes the command register (port 0x1F7).
     pub fn write_command(&mut self, value: u8) -> IdeAction {
-        self.controller.write_command(value, &self.drives)
+        self.controller
+            .write_command(value, &self.drives, &self.access)
     }
 
     /// Writes the device control register (port 0x3F6).

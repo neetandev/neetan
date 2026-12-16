@@ -12,6 +12,8 @@
 //! port 0x0640 transfers words. IRQ 9 (slave PIC IRQ 1, INT 0x11) is used
 //! for completion interrupts.
 
+use common::DriveAccessFlag;
+
 use super::atapi::{self, AtapiState};
 use crate::disk::{HddGeometry, MountedHdd};
 
@@ -303,8 +305,13 @@ impl Controller {
         &mut self.channels[self.active_channel]
     }
 
-    /// Reads the 16-bit data register (port 0x0640).
-    pub(super) fn read_data_word(&mut self, drives: &[Option<MountedHdd>; 2]) -> (u16, IdeAction) {
+    /// Reads the 16-bit data register (port 0x0640). A sector read from a
+    /// drive records an access in `access`.
+    pub(super) fn read_data_word(
+        &mut self,
+        drives: &[Option<MountedHdd>; 2],
+        access: &DriveAccessFlag,
+    ) -> (u16, IdeAction) {
         let ch = self.active_channel;
         if self.channels[ch].phase != IdePhase::DataIn {
             return (0xFFFF, IdeAction::None);
@@ -321,7 +328,7 @@ impl Controller {
             };
             drive.buffer_position = drive.buffer_size;
             let word = low | (high << 8);
-            let action = self.check_data_in_complete(drives);
+            let action = self.check_data_in_complete(drives, access);
             return (word, action);
         }
 
@@ -330,7 +337,7 @@ impl Controller {
         drive.buffer_position += 2;
 
         let action = if drive.buffer_position >= drive.buffer_size {
-            self.check_data_in_complete(drives)
+            self.check_data_in_complete(drives, access)
         } else {
             IdeAction::None
         };
@@ -339,11 +346,13 @@ impl Controller {
     }
 
     /// Writes the 16-bit data register (port 0x0640).
-    /// Returns an action if a sector buffer is now full.
+    /// Returns an action if a sector buffer is now full. A sector written to
+    /// a drive records an access in `access`.
     pub(super) fn write_data_word(
         &mut self,
         value: u16,
         drives: &mut [Option<MountedHdd>; 2],
+        access: &DriveAccessFlag,
     ) -> IdeAction {
         let ch = self.active_channel;
         if self.channels[ch].phase != IdePhase::DataOut {
@@ -359,7 +368,7 @@ impl Controller {
         }
 
         if drive.buffer_position >= drive.buffer_size {
-            self.handle_write_complete(drives)
+            self.handle_write_complete(drives, access)
         } else {
             IdeAction::None
         }
@@ -481,11 +490,13 @@ impl Controller {
         }
     }
 
-    /// Writes the command register (port 0x064E).
+    /// Writes the command register (port 0x064E). A read command records an
+    /// access in `access` for its first sector.
     pub(super) fn write_command(
         &mut self,
         command: u8,
         drives: &[Option<MountedHdd>; 2],
+        access: &DriveAccessFlag,
     ) -> IdeAction {
         // Channel 1 has no HDD drives attached - commands abort until ATAPI
         // support is wired in.
@@ -533,7 +544,7 @@ impl Controller {
                 if !drive_present {
                     return self.abort_command();
                 }
-                self.start_read(drives, false)
+                self.start_read(drives, false, access)
             }
 
             // Write Sector(s) (0x30/0x31)
@@ -590,7 +601,7 @@ impl Controller {
                 if ch.drive().multiple_count == 0 {
                     return self.abort_command();
                 }
-                self.start_read(drives, true)
+                self.start_read(drives, true, access)
             }
 
             // Write Multiple (0xC5)
@@ -888,7 +899,12 @@ impl Controller {
         }
     }
 
-    fn start_read(&mut self, drives: &[Option<MountedHdd>; 2], multiple: bool) -> IdeAction {
+    fn start_read(
+        &mut self,
+        drives: &[Option<MountedHdd>; 2],
+        multiple: bool,
+        access: &DriveAccessFlag,
+    ) -> IdeAction {
         let sel = self.channels[self.active_channel].selected_drive;
         let geometry = drives[sel].as_ref().unwrap().geometry();
         let lba = self.get_current_sector(&geometry);
@@ -902,6 +918,7 @@ impl Controller {
         let Some(sector_data) = drives[sel].as_ref().unwrap().read_sector(lba) else {
             return self.abort_command();
         };
+        access.record();
 
         {
             let ch = self.channel_mut();
@@ -926,7 +943,11 @@ impl Controller {
         IdeAction::ScheduleCompletion
     }
 
-    fn check_data_in_complete(&mut self, drives: &[Option<MountedHdd>; 2]) -> IdeAction {
+    fn check_data_in_complete(
+        &mut self,
+        drives: &[Option<MountedHdd>; 2],
+        access: &DriveAccessFlag,
+    ) -> IdeAction {
         let ch_idx = self.active_channel;
         let sel = self.channels[ch_idx].selected_drive;
         let drive = &self.channels[ch_idx].drives[sel];
@@ -964,6 +985,7 @@ impl Controller {
             ch.phase = IdePhase::Idle;
             return IdeAction::ScheduleCompletion;
         };
+        access.record();
 
         let ch = &mut self.channels[ch_idx];
         let drive = &mut ch.drives[sel];
@@ -1011,7 +1033,11 @@ impl Controller {
         IdeAction::None
     }
 
-    fn handle_write_complete(&mut self, drives: &mut [Option<MountedHdd>; 2]) -> IdeAction {
+    fn handle_write_complete(
+        &mut self,
+        drives: &mut [Option<MountedHdd>; 2],
+        access: &DriveAccessFlag,
+    ) -> IdeAction {
         let ch_idx = self.active_channel;
         let sel = self.channels[ch_idx].selected_drive;
         let geometry = drives[sel].as_ref().unwrap().geometry();
@@ -1027,6 +1053,7 @@ impl Controller {
         if !disk.write_sector(lba, data) {
             return self.abort_command();
         }
+        access.record();
 
         self.advance_sector_address(&geometry);
 
@@ -1309,14 +1336,14 @@ mod tests {
         let mut controller = Controller::new();
         let drives = make_drives(Some(make_test_drive()));
 
-        let action = controller.write_command(0xEC, &drives);
+        let action = controller.write_command(0xEC, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         assert_eq!(controller.phase(), IdePhase::DataIn);
 
         // Read 256 words.
         let mut data = vec![0u16; 256];
         for word in data.iter_mut() {
-            (*word, _) = controller.read_data_word(&drives);
+            (*word, _) = controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
 
         // Word 0: 0x0040
@@ -1362,14 +1389,14 @@ mod tests {
         controller.write_sector_number(6); // 1-based
         controller.write_sector_count(1);
 
-        let action = controller.write_command(0x20, &drives);
+        let action = controller.write_command(0x20, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         assert_eq!(controller.phase(), IdePhase::DataIn);
 
         // Read 256 words (512 bytes).
         let mut data = vec![0u16; 256];
         for word in data.iter_mut() {
-            (*word, _) = controller.read_data_word(&drives);
+            (*word, _) = controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
 
         // First two bytes should be LBA 5: 0x00, 0x05.
@@ -1391,10 +1418,10 @@ mod tests {
         controller.write_device_head(0xE0); // LBA mode, head 0
         controller.write_sector_count(1);
 
-        let action = controller.write_command(0x20, &drives);
+        let action = controller.write_command(0x20, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
 
-        let (first_word, _) = controller.read_data_word(&drives);
+        let (first_word, _) = controller.read_data_word(&drives, &DriveAccessFlag::new());
         assert_eq!(first_word & 0xFF, 0x00);
         assert_eq!(first_word >> 8, 42);
     }
@@ -1411,13 +1438,13 @@ mod tests {
         controller.write_device_head(0xE0);
         controller.write_sector_count(1);
 
-        let action = controller.write_command(0x30, &drives);
+        let action = controller.write_command(0x30, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::None); // No IRQ for initial DRQ
         assert_eq!(controller.phase(), IdePhase::DataOut);
 
         // Write 256 words of 0xAABB.
         for _ in 0..256 {
-            controller.write_data_word(0xAABB, &mut drives);
+            controller.write_data_word(0xAABB, &mut drives, &DriveAccessFlag::new());
         }
 
         // Verify the write was committed.
@@ -1438,23 +1465,23 @@ mod tests {
         controller.write_device_head(0xE0);
         controller.write_sector_count(2);
 
-        controller.write_command(0x20, &drives);
+        controller.write_command(0x20, &drives, &DriveAccessFlag::new());
 
         // Read first sector (256 words).
         for _ in 0..256 {
-            controller.read_data_word(&drives);
+            controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
         // Should still be in DataIn phase.
         assert_eq!(controller.phase(), IdePhase::DataIn);
 
         // Read second sector - first word should be LBA 1.
-        let (first_word, _) = controller.read_data_word(&drives);
+        let (first_word, _) = controller.read_data_word(&drives, &DriveAccessFlag::new());
         assert_eq!(first_word & 0xFF, 0x00);
         assert_eq!(first_word >> 8, 0x01);
 
         // Read remaining words.
         for _ in 1..256 {
-            controller.read_data_word(&drives);
+            controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
 
         assert_eq!(controller.phase(), IdePhase::Idle);
@@ -1469,7 +1496,7 @@ mod tests {
         controller.write_device_head(0xE0);
         controller.write_sector_number(0);
         controller.write_sector_count(1);
-        controller.write_command(0x20, &drives);
+        controller.write_command(0x20, &drives, &DriveAccessFlag::new());
         assert_eq!(controller.phase(), IdePhase::DataIn);
 
         // Software reset: set SRST bit.
@@ -1485,7 +1512,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives = make_drives(Some(make_test_drive()));
 
-        controller.write_command(0xE0, &drives); // Standby Immediate
+        controller.write_command(0xE0, &drives, &DriveAccessFlag::new()); // Standby Immediate
         controller.complete_operation();
 
         // Interrupt should be pending.
@@ -1501,7 +1528,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives = make_drives(Some(make_test_drive()));
 
-        controller.write_command(0xE0, &drives); // Standby Immediate
+        controller.write_command(0xE0, &drives, &DriveAccessFlag::new()); // Standby Immediate
 
         // Interrupt should be pending.
         assert!(controller.channels[0].drives[0].interrupt_pending);
@@ -1516,7 +1543,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives = make_drives(Some(make_test_drive()));
 
-        let action = controller.write_command(0x10, &drives);
+        let action = controller.write_command(0x10, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         let status = controller.read_alt_status();
         assert_ne!(status & STATUS_DRDY, 0);
@@ -1528,7 +1555,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives: [Option<MountedHdd>; 2] = [None, None];
 
-        let action = controller.write_command(0x20, &drives);
+        let action = controller.write_command(0x20, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         let status = controller.read_alt_status();
         assert_ne!(status & STATUS_ERR, 0);
@@ -1540,7 +1567,7 @@ mod tests {
         let drives = make_drives(Some(make_test_drive()));
 
         controller.write_sector_count(2);
-        let action = controller.write_command(0xC6, &drives);
+        let action = controller.write_command(0xC6, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         assert_eq!(controller.channels[0].drives[0].multiple_count, 2);
     }
@@ -1551,7 +1578,7 @@ mod tests {
         let drives = make_drives(Some(make_test_drive()));
 
         controller.write_sector_count(3); // Not a power of 2
-        let action = controller.write_command(0xC6, &drives);
+        let action = controller.write_command(0xC6, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         let status = controller.read_alt_status();
         assert_ne!(status & STATUS_ERR, 0);
@@ -1562,7 +1589,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives = make_drives(Some(make_test_drive()));
 
-        controller.write_command(0xE5, &drives);
+        controller.write_command(0xE5, &drives, &DriveAccessFlag::new());
         assert_eq!(controller.read_sector_count(), 0xFF);
     }
 
@@ -1645,7 +1672,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives: [Option<MountedHdd>; 2] = [None, None];
 
-        controller.write_command(0x20, &drives);
+        controller.write_command(0x20, &drives, &DriveAccessFlag::new());
         assert_ne!(controller.read_alt_status() & STATUS_ERR, 0);
 
         controller.read_error();
@@ -1657,7 +1684,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives: [Option<MountedHdd>; 2] = [None, None];
 
-        controller.write_command(0x20, &drives);
+        controller.write_command(0x20, &drives, &DriveAccessFlag::new());
         let status = controller.read_alt_status();
         assert_ne!(status & STATUS_DRDY, 0);
         assert_ne!(status & STATUS_DSC, 0);
@@ -1693,7 +1720,7 @@ mod tests {
         // write_bank(1, 0x11) sets active_channel to 1 (bit 0 = 1).
         // Switch back to channel 0 for HDD commands.
         controller.write_bank(1, 0x10);
-        controller.write_command(0x10, &drives);
+        controller.write_command(0x10, &drives, &DriveAccessFlag::new());
         controller.complete_operation();
 
         assert_eq!(controller.read_bank(0), 0x90);
@@ -1706,7 +1733,7 @@ mod tests {
 
         controller.write_bank(0, 0x01);
         controller.write_bank(1, 0x40);
-        controller.write_command(0x10, &drives);
+        controller.write_command(0x10, &drives, &DriveAccessFlag::new());
         controller.complete_operation();
 
         assert_eq!(controller.read_bank(0), 0xC0);
@@ -1720,7 +1747,7 @@ mod tests {
         controller.write_device_control(CONTROL_NIEN);
         controller.write_bank(0, 0x01);
         controller.write_bank(1, 0x40);
-        controller.write_command(0x10, &drives);
+        controller.write_command(0x10, &drives, &DriveAccessFlag::new());
 
         assert!(!controller.complete_operation());
         assert_eq!(controller.read_bank(0), 0x01);
@@ -1756,12 +1783,12 @@ mod tests {
         let drives = make_drives(Some(make_test_drive()));
 
         controller.write_sector_count(4);
-        controller.write_command(0xC6, &drives);
+        controller.write_command(0xC6, &drives, &DriveAccessFlag::new());
 
-        controller.write_command(0xEC, &drives);
+        controller.write_command(0xEC, &drives, &DriveAccessFlag::new());
         let mut data = vec![0u16; 256];
         for word in data.iter_mut() {
-            (*word, _) = controller.read_data_word(&drives);
+            (*word, _) = controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
 
         assert_eq!(data[59], 0x0104);
@@ -1773,10 +1800,10 @@ mod tests {
         let drives: [Option<MountedHdd>; 2] = [Some(make_test_drive()), Some(make_test_drive())];
 
         controller.write_device_head(0xF0);
-        controller.write_command(0xEC, &drives);
+        controller.write_command(0xEC, &drives, &DriveAccessFlag::new());
         let mut data = vec![0u16; 256];
         for word in data.iter_mut() {
-            (*word, _) = controller.read_data_word(&drives);
+            (*word, _) = controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
 
         assert_eq!(data[93], 0x4B00);
@@ -1787,7 +1814,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives: [Option<MountedHdd>; 2] = [Some(make_test_drive()), Some(make_test_drive())];
 
-        let action = controller.write_command(0x90, &drives);
+        let action = controller.write_command(0x90, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         assert_eq!(controller.phase(), IdePhase::Idle);
         assert_eq!(controller.channels[0].drives[0].error, 0x01);
@@ -1800,7 +1827,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives = make_drives(Some(make_test_drive()));
 
-        controller.write_command(0x90, &drives);
+        controller.write_command(0x90, &drives, &DriveAccessFlag::new());
         assert_eq!(controller.channels[0].drives[0].error, 0x01);
         assert_eq!(controller.channels[0].drives[1].error, 0x01);
         assert!(
@@ -1815,7 +1842,7 @@ mod tests {
         let drives = make_drives(Some(make_test_drive()));
 
         controller.write_device_head(0xB0);
-        controller.write_command(0x90, &drives);
+        controller.write_command(0x90, &drives, &DriveAccessFlag::new());
         assert_eq!(controller.channels[0].selected_drive, 0);
         assert_eq!(controller.channels[0].drives[0].error, 0x01);
     }
@@ -1834,7 +1861,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives = make_drives(Some(make_test_drive()));
 
-        let action = controller.write_command(0x70, &drives);
+        let action = controller.write_command(0x70, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         let status = controller.read_alt_status();
         assert_ne!(status & STATUS_DRDY, 0);
@@ -1846,7 +1873,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives: [Option<MountedHdd>; 2] = [None, None];
 
-        let action = controller.write_command(0x70, &drives);
+        let action = controller.write_command(0x70, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         let status = controller.read_alt_status();
         assert_ne!(status & STATUS_ERR, 0);
@@ -1858,10 +1885,10 @@ mod tests {
         let mut controller = Controller::new();
         let drives = make_drives(Some(make_test_drive()));
 
-        controller.write_command(0xEC, &drives);
+        controller.write_command(0xEC, &drives, &DriveAccessFlag::new());
         let mut data = vec![0u16; 256];
         for word in data.iter_mut() {
-            (*word, _) = controller.read_data_word(&drives);
+            (*word, _) = controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
         assert_eq!(data[47], 0x8080);
     }
@@ -1872,14 +1899,14 @@ mod tests {
         let drives = make_drives(Some(make_test_drive()));
 
         controller.write_sector_count(4);
-        controller.write_command(0xC6, &drives);
+        controller.write_command(0xC6, &drives, &DriveAccessFlag::new());
 
         controller.write_sector_number(0);
         controller.write_cylinder_low(0);
         controller.write_cylinder_high(0);
         controller.write_device_head(0xE0);
         controller.write_sector_count(8);
-        controller.write_command(0xC4, &drives);
+        controller.write_command(0xC4, &drives, &DriveAccessFlag::new());
         assert_eq!(controller.phase(), IdePhase::DataIn);
 
         // First sector: interrupt_pending should be true (start of block).
@@ -1889,7 +1916,7 @@ mod tests {
 
         // Read sector 1 (256 words).
         for _ in 0..256 {
-            controller.read_data_word(&drives);
+            controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
 
         // After sector 1: within block (sectors_in_block=2), no interrupt.
@@ -1897,38 +1924,38 @@ mod tests {
 
         // Read sector 2.
         for _ in 0..256 {
-            controller.read_data_word(&drives);
+            controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
         assert!(!controller.channels[0].drives[0].interrupt_pending);
 
         // Read sector 3.
         for _ in 0..256 {
-            controller.read_data_word(&drives);
+            controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
         assert!(!controller.channels[0].drives[0].interrupt_pending);
 
         // Read sector 4 (end of first block): interrupt should fire.
         for _ in 0..256 {
-            controller.read_data_word(&drives);
+            controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
         assert!(controller.channels[0].drives[0].interrupt_pending);
         controller.read_status();
 
         // Read sector 5 (start of second block).
         for _ in 0..256 {
-            controller.read_data_word(&drives);
+            controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
         assert!(!controller.channels[0].drives[0].interrupt_pending);
 
         // Read sectors 6, 7.
         for _ in 0..512 {
-            controller.read_data_word(&drives);
+            controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
         assert!(!controller.channels[0].drives[0].interrupt_pending);
 
         // Read sector 8 (end of second block, also last sector): interrupt should fire.
         for _ in 0..256 {
-            controller.read_data_word(&drives);
+            controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
         assert!(controller.channels[0].drives[0].interrupt_pending);
         assert_eq!(controller.phase(), IdePhase::Idle);
@@ -1941,7 +1968,7 @@ mod tests {
 
         controller.write_cylinder_low(0x42);
         controller.write_cylinder_high(0x01);
-        controller.write_command(0x10, &drives);
+        controller.write_command(0x10, &drives, &DriveAccessFlag::new());
 
         assert_eq!(controller.read_cylinder_low(), 0);
         assert_eq!(controller.read_cylinder_high(), 0);
@@ -1966,7 +1993,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives = make_drives(Some(make_test_drive()));
 
-        let action = controller.write_command(0x08, &drives);
+        let action = controller.write_command(0x08, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         assert!(controller.complete_operation());
     }
@@ -1978,7 +2005,7 @@ mod tests {
 
         for code in [0x02, 0x82, 0x03] {
             controller.write_features(code);
-            let action = controller.write_command(0xEF, &drives);
+            let action = controller.write_command(0xEF, &drives, &DriveAccessFlag::new());
             assert_eq!(action, IdeAction::ScheduleCompletion);
             assert_eq!(controller.read_alt_status() & STATUS_ERR, 0);
         }
@@ -1990,7 +2017,7 @@ mod tests {
         let drives = make_drives(Some(make_test_drive()));
 
         controller.write_features(0xFF);
-        let action = controller.write_command(0xEF, &drives);
+        let action = controller.write_command(0xEF, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         let status = controller.read_alt_status();
         assert_ne!(status & STATUS_ERR, 0);
@@ -2002,7 +2029,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives = make_drives(Some(make_test_drive()));
 
-        let action = controller.write_command(0x08, &drives);
+        let action = controller.write_command(0x08, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         // Drive 0 present: error = 0x01, slave absent: |= 0x80 -> 0x81.
         assert_eq!(controller.channels[0].drives[0].error, 0x81);
@@ -2013,7 +2040,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives: [Option<MountedHdd>; 2] = [Some(make_test_drive()), Some(make_test_drive())];
 
-        let action = controller.write_command(0x08, &drives);
+        let action = controller.write_command(0x08, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         // Drive 0 present, drive 1 present: error = 0x01.
         assert_eq!(controller.channels[0].drives[0].error, 0x01);
@@ -2024,7 +2051,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives: [Option<MountedHdd>; 2] = [None, None];
 
-        let action = controller.write_command(0x08, &drives);
+        let action = controller.write_command(0x08, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         // Drive 0 absent: error = 0x00, slave absent: |= 0x80 -> 0x80.
         assert_eq!(controller.channels[0].drives[0].error, 0x80);
@@ -2037,7 +2064,7 @@ mod tests {
 
         // Select drive 1 (slave).
         controller.write_device_head(0xB0);
-        let action = controller.write_command(0x08, &drives);
+        let action = controller.write_command(0x08, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         // Drive 1 absent: error = 0x00, not drive 0 so no bit 7.
         assert_eq!(controller.channels[0].drives[1].error, 0x00);
@@ -2051,7 +2078,7 @@ mod tests {
         // Set logical geometry: 5 heads, 17 sectors per track.
         controller.write_device_head(0xA4); // CHS mode, head = 4 -> heads = 5
         controller.write_sector_count(17);
-        let action = controller.write_command(0x91, &drives);
+        let action = controller.write_command(0x91, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
 
         assert_eq!(controller.channels[0].drives[0].logical_heads, 5);
@@ -2070,7 +2097,7 @@ mod tests {
         // Override logical geometry to 2 heads, 8 spt via command 0x91.
         controller.write_device_head(0xA1); // head = 1 -> heads = 2
         controller.write_sector_count(8);
-        controller.write_command(0x91, &drives);
+        controller.write_command(0x91, &drives, &DriveAccessFlag::new());
 
         // Read CHS: cylinder 1, head 0, sector 1.
         // With logical geometry (2 heads, 8 spt): LBA = (1*2+0)*8+(1-1) = 16.
@@ -2081,10 +2108,10 @@ mod tests {
         controller.write_sector_number(1);
         controller.write_sector_count(1);
 
-        let action = controller.write_command(0x20, &drives);
+        let action = controller.write_command(0x20, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
 
-        let (first_word, _) = controller.read_data_word(&drives);
+        let (first_word, _) = controller.read_data_word(&drives, &DriveAccessFlag::new());
         // LBA 16: high byte = 0x00, low byte = 16.
         assert_eq!(first_word & 0xFF, 0x00);
         assert_eq!(first_word >> 8, 16);
@@ -2097,7 +2124,7 @@ mod tests {
 
         controller.write_device_head(0xA1);
         controller.write_sector_count(8);
-        controller.write_command(0x91, &drives);
+        controller.write_command(0x91, &drives, &DriveAccessFlag::new());
 
         controller.write_device_control(CONTROL_SRST);
         controller.write_device_control(0);
@@ -2107,9 +2134,9 @@ mod tests {
         controller.write_device_head(0xA0);
         controller.write_sector_number(1);
         controller.write_sector_count(1);
-        controller.write_command(0x20, &drives);
+        controller.write_command(0x20, &drives, &DriveAccessFlag::new());
 
-        let (first_word, _) = controller.read_data_word(&drives);
+        let (first_word, _) = controller.read_data_word(&drives, &DriveAccessFlag::new());
         assert_eq!(first_word & 0xFF, 0x00);
         assert_eq!(first_word >> 8, 16);
     }
@@ -2163,7 +2190,7 @@ mod tests {
         controller.write_bank(1, 0x01);
 
         // Any command on channel 1 should abort (no ATAPI support yet).
-        let action = controller.write_command(0xEC, &drives);
+        let action = controller.write_command(0xEC, &drives, &DriveAccessFlag::new());
         assert_eq!(action, IdeAction::ScheduleCompletion);
         assert_ne!(controller.read_alt_status() & STATUS_ERR, 0);
     }
@@ -2246,7 +2273,7 @@ mod tests {
         controller.write_device_head(0xE0);
         controller.write_sector_number(0);
         controller.write_sector_count(1);
-        controller.write_command(0x20, &drives);
+        controller.write_command(0x20, &drives, &DriveAccessFlag::new());
 
         // Software reset on channel 0.
         controller.write_device_control(CONTROL_SRST);
@@ -2316,7 +2343,7 @@ mod tests {
         let mut controller = Controller::new();
         let drives = make_drives(Some(make_test_drive()));
 
-        controller.write_command(0xE0, &drives);
+        controller.write_command(0xE0, &drives, &DriveAccessFlag::new());
         controller.complete_operation();
         assert!(controller.channels[0].drives[0].interrupt_pending);
 
@@ -2335,7 +2362,7 @@ mod tests {
         // Set NIEN (disable interrupts).
         controller.write_device_control(CONTROL_NIEN);
 
-        controller.write_command(0xE0, &drives);
+        controller.write_command(0xE0, &drives, &DriveAccessFlag::new());
         controller.complete_operation();
 
         // NIEN=1: read_status should NOT signal IRQ deassertion.

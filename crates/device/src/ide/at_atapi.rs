@@ -7,6 +7,8 @@
 //! ATAPI drive lives on the core's channel 1, which this controller pins as
 //! the active channel once a disc is inserted.
 
+use common::DriveAccessFlag;
+
 use super::{
     atapi,
     lle::{self, IdeAction, IdePhase},
@@ -32,6 +34,7 @@ pub struct AtAtapiController {
     drives: [Option<MountedHdd>; 2],
     optical: ScsiCdrom,
     atapi_state: atapi::AtapiState,
+    access: DriveAccessFlag,
 }
 
 impl AtAtapiController {
@@ -42,7 +45,14 @@ impl AtAtapiController {
             drives: [None, None],
             optical: ScsiCdrom::new(output_sample_rate),
             atapi_state: atapi::AtapiState::new(),
+            access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Returns whether a disc data transfer happened since the last call and
+    /// clears the record.
+    pub fn take_drive_access(&self) -> bool {
+        self.access.take()
     }
 
     /// Captures packet transport, CD audio, and mounted disc identity.
@@ -144,7 +154,7 @@ impl AtAtapiController {
         {
             return atapi::route_read_data_word(&mut self.controller, &mut self.atapi_state);
         }
-        self.controller.read_data_word(&self.drives)
+        self.controller.read_data_word(&self.drives, &self.access)
     }
 
     /// Writes the 16-bit data register (port 0x170).
@@ -155,9 +165,11 @@ impl AtAtapiController {
                 &mut self.atapi_state,
                 &mut self.optical,
                 value,
+                &self.access,
             );
         }
-        self.controller.write_data_word(value, &mut self.drives)
+        self.controller
+            .write_data_word(value, &mut self.drives, &self.access)
     }
 
     /// Reads the error register (port 0x171).
@@ -236,7 +248,8 @@ impl AtAtapiController {
         if self.controller.is_atapi_channel_active() {
             return atapi::route_command(&mut self.controller, &mut self.atapi_state, value);
         }
-        self.controller.write_command(value, &self.drives)
+        self.controller
+            .write_command(value, &self.drives, &self.access)
     }
 
     /// Writes the device control register (port 0x376).

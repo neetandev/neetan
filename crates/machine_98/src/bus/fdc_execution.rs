@@ -354,6 +354,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         match action {
             SequencerAction::None => {}
             SequencerAction::TransferByte => {
+                self.floppy.record_drive_access();
                 if self.floppy.interface_fdc_mut(interface).state.nd {
                     self.raise_pic_irq(FloppyController::interface_irq_line(interface));
                 } else {
@@ -528,7 +529,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
 #[cfg(test)]
 mod tests {
-    use common::{Bus, CpuMode, MachineModel};
+    use common::{Bus, CpuMode, DriveActivity, MachineModel};
     use device::floppy::FloppyImage;
 
     use super::{FloppyTiming, MotorWiring};
@@ -551,6 +552,12 @@ mod tests {
     }
 
     fn start_read_of_two_sectors(bus: &mut Pc9801Bus<NoTrace>) {
+        start_transfer_of_two_sectors(bus, 0x46, 0x46);
+    }
+
+    /// Programs DMA channel 2 with `dma_mode` and issues the data command
+    /// `command` for sectors 1 and 2 of drive 0 on the 1MB interface.
+    fn start_transfer_of_two_sectors(bus: &mut Pc9801Bus<NoTrace>, dma_mode: u8, command: u8) {
         let count = TRANSFER_BYTES - 1;
         for (port, value) in [
             (0x19, 0x00),
@@ -560,12 +567,12 @@ mod tests {
             (0x0B, count as u8),
             (0x0B, (count >> 8) as u8),
             (0x23, (DMA_BUFFER >> 16) as u8),
-            (0x17, 0x46),
+            (0x17, dma_mode),
             (0x15, 0x02),
         ] {
             bus.io_write_byte(port, value);
         }
-        for byte in [0x46, 0x00, 0, 0, 1, 3, 2, 0x35, 0xFF] {
+        for byte in [command, 0x00, 0, 0, 1, 3, 2, 0x35, 0xFF] {
             bus.io_write_byte(0x92, byte);
         }
     }
@@ -787,5 +794,63 @@ mod tests {
             .expect("restore of the bus state");
         assert_eq!(seek_end(&mut bus), first);
         assert_eq!(first.1, 10);
+    }
+
+    #[test]
+    fn controller_read_records_floppy_activity_until_taken() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
+        bus.insert_floppy(0, patterned_disk(), None);
+        assert!(bus.take_drive_activity().is_idle());
+
+        start_read_of_two_sectors(&mut bus);
+        let (_, result, _) = finish_transfer(&mut bus);
+        assert_eq!(result[..3], [0x00, 0x00, 0x00]);
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                floppy: true,
+                ..DriveActivity::default()
+            }
+        );
+        assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn controller_write_records_floppy_activity() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
+        bus.insert_floppy(0, patterned_disk(), None);
+        for offset in 0..u32::from(TRANSFER_BYTES) {
+            bus.write_byte(DMA_BUFFER + offset, 0x6B);
+        }
+
+        start_transfer_of_two_sectors(&mut bus, 0x4A, 0x45);
+        let (_, result, _) = finish_transfer(&mut bus);
+        assert_eq!(result[..3], [0x00, 0x00, 0x00]);
+        assert!(bus.take_drive_activity().floppy);
+        assert!(
+            bus.floppy
+                .read_sector_data(0, 0, 0, 0, 2, 3)
+                .unwrap()
+                .iter()
+                .all(|&byte| byte == 0x6B)
+        );
+    }
+
+    #[test]
+    fn read_id_media_handling_and_state_record_no_floppy_activity() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
+        bus.insert_floppy(0, patterned_disk(), None);
+        issue_read_id(&mut bus);
+        let limit = cycles_of_microseconds(&bus, 1_000_000);
+        assert!(wait_for_read_id(&mut bus, limit).is_some());
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        bus.flush_all_floppies().expect("flush succeeds");
+        bus.eject_floppy(0);
+
+        assert!(bus.take_drive_activity().is_idle());
     }
 }

@@ -5,6 +5,8 @@
 //! adapter front ends own bus phases, signaling, and DMA; the engine owns
 //! command decoding, sector transfer state, and sense reporting.
 
+use common::DriveAccessFlag;
+
 use crate::disk::MountedHdd;
 
 /// SASI sector size in bytes.
@@ -127,6 +129,7 @@ pub(super) struct SasiTargetEngine {
     sense_data: [u8; 4],
     status: u8,
     error_code: u8,
+    access: DriveAccessFlag,
 }
 
 save_state::runtime_state! {
@@ -158,7 +161,14 @@ impl SasiTargetEngine {
             sense_data: [0; 4],
             status: 0,
             error_code: 0,
+            access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Returns whether a block moved between a drive and the buffer since
+    /// the last call and clears the record.
+    pub(super) fn take_drive_access(&self) -> bool {
+        self.access.take()
     }
 
     pub(super) fn capture_state(&self) -> SasiTargetEngineState {
@@ -367,6 +377,7 @@ impl SasiTargetEngine {
             self.error_code = self.profile.sector_failure;
             return SasiTransferStep::Failed;
         }
+        self.access.record();
         self.advance_write_block()
     }
 
@@ -381,6 +392,7 @@ impl SasiTargetEngine {
             return (None, SasiTransferStep::Failed);
         }
         let block = (self.unit, self.sector);
+        self.access.record();
         let step = self.advance_write_block();
         (Some(block), step)
     }
@@ -462,6 +474,7 @@ impl SasiTargetEngine {
         };
         self.data_buffer.copy_from_slice(sector_data);
         self.data_size = SASI_BLOCK_SIZE;
+        self.access.record();
         true
     }
 

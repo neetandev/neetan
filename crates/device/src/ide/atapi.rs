@@ -10,6 +10,8 @@
 
 use std::ops::Range;
 
+use common::DriveAccessFlag;
+
 use super::lle::{self, IdeAction, IdePhase};
 use crate::{
     cd_audio::CdAudioPlayer,
@@ -217,6 +219,12 @@ impl AtapiState {
             0xBE => self.cmd_read_cd(cdrom),
             _ => self.cmd_unsupported(),
         }
+    }
+
+    /// Returns whether the received packet reads sectors of the disc:
+    /// READ(10), READ CD MSF or READ CD.
+    fn packet_reads_disc_data(&self) -> bool {
+        matches!(self.packet[0], 0x28 | 0xB9 | 0xBE)
     }
 
     /// Returns a word from the data buffer at the current position and advances.
@@ -1254,12 +1262,14 @@ pub(super) fn route_command(
     }
 }
 
-/// Routes a data-register word write while the ATAPI channel is active.
+/// Routes a data-register word write while the ATAPI channel is active. A
+/// packet that reads sectors of the disc records an access in `access`.
 pub(super) fn route_write_data_word(
     lle: &mut lle::Controller,
     state: &mut AtapiState,
     optical: &mut ScsiCdrom,
     value: u16,
+    access: &DriveAccessFlag,
 ) -> IdeAction {
     let phase = lle.atapi_phase();
     match phase {
@@ -1271,6 +1281,9 @@ pub(super) fn route_write_data_word(
                 if is_error {
                     lle.atapi_command_error(state);
                 } else if has_data {
+                    if state.packet_reads_disc_data() {
+                        access.record();
+                    }
                     let transfer_size = state.current_transfer_size();
                     lle.atapi_start_data_in(transfer_size);
                 } else {

@@ -18,6 +18,7 @@ use alloc::{boxed::Box, format, string::String};
 mod automation;
 pub mod display;
 mod dos;
+mod drive_activity;
 pub mod error;
 pub mod input;
 pub mod inspect;
@@ -44,6 +45,7 @@ pub use dos::{
     ConsoleIo, CpuAccess, CpuRegisterAccess, CursorAccess, DiskIo, DriveIo, HardwareCursorState,
     MemoryAccess,
 };
+pub use drive_activity::{DriveAccessFlag, DriveActivity};
 pub use error::{Context, ContextError, Error, OptionContext, Result, StringError};
 pub use input::{HostKey, KeyModifiers};
 pub use inspect::{
@@ -2257,6 +2259,12 @@ pub trait Machine {
     /// Returns current CD audio playback state and positions, if available.
     fn cd_audio_status(&self) -> Option<CdAudioStatus> {
         None
+    }
+
+    /// Returns the drive types with a guest data transfer since the last call
+    /// and clears them. The default reports no activity.
+    fn take_drive_activity(&mut self) -> DriveActivity {
+        DriveActivity::default()
     }
 
     /// Sets the host date and time source used by this machine's RTC.
