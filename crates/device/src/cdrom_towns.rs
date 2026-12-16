@@ -30,6 +30,8 @@
 //! WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //! USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+use common::DriveAccessFlag;
+
 use crate::{
     cd_audio::{CdAudioPlayer, CdAudioPlayerState},
     cdrom::{CdImage, HEADER_END, TrackType},
@@ -285,6 +287,9 @@ pub struct TownsCdController {
     max_seek_cycles: u64,
     cdda_poll_interval_cycles: u64,
     sector_read_delay_cycles: u64,
+
+    /// Sticky flag of a data sector transfer.
+    access: DriveAccessFlag,
 }
 
 /// Converts a nanosecond duration to CPU cycles at the given clock.
@@ -343,6 +348,7 @@ impl TownsCdController {
             max_seek_cycles: 0,
             cdda_poll_interval_cycles: ns_to_cycles(CDDA_POLLING_INTERVAL_NS, cpu_clock_hz).max(1),
             sector_read_delay_cycles: 0,
+            access: DriveAccessFlag::new(),
         };
         controller.reset_mpu();
         controller
@@ -550,14 +556,30 @@ impl TownsCdController {
         }
     }
 
+    /// Returns whether a data sector transfer happened since the last call
+    /// and clears the record.
+    pub fn take_drive_access(&self) -> bool {
+        self.access.take()
+    }
+
     /// Reads the 2048-byte user data of the data-area sector `lba` into
-    /// `buffer`. Returns false when no disc is loaded or the sector does not
-    /// exist.
-    pub fn read_user_data_direct(&self, lba: u32, buffer: &mut [u8]) -> bool {
-        self.image
-            .as_ref()
-            .and_then(|image| image.read_sector(lba, buffer))
-            .is_some()
+    /// `buffer` and returns the number of bytes read. Returns `None` when no
+    /// disc is loaded or the sector does not exist. A read sector records a
+    /// drive access.
+    pub fn read_user_data_direct(&self, lba: u32, buffer: &mut [u8]) -> Option<usize> {
+        let length = self.image.as_ref()?.read_sector(lba, buffer)?;
+        self.access.record();
+        Some(length)
+    }
+
+    /// Reads the raw 2352-byte frame of the data-area sector `lba` into
+    /// `buffer` and returns the number of bytes read. Returns `None` when no
+    /// disc is loaded or the sector does not exist. A read sector records a
+    /// drive access.
+    pub fn read_raw_sector_direct(&self, lba: u32, buffer: &mut [u8]) -> Option<usize> {
+        let length = self.image.as_ref()?.read_sector_raw(lba, buffer)?;
+        self.access.record();
+        Some(length)
     }
 
     /// Returns the loaded disc image.
@@ -1438,8 +1460,19 @@ impl TownsCdController {
         (minutes * 60 + seconds) * SECTORS_PER_SECOND as u32 + frames
     }
 
-    /// Reads the sector at `lba` in the format selected by the current command.
+    /// Reads the sector at `lba` in the format selected by the current
+    /// command. A read sector records a drive access.
     fn read_data_sector(&self, lba: u32) -> Vec<u8> {
+        let sector = self.read_sector_in_command_format(lba);
+        if !sector.is_empty() {
+            self.access.record();
+        }
+        sector
+    }
+
+    /// Returns the sector at `lba` in the format selected by the current
+    /// command, or an empty vector without a disc or sector.
+    fn read_sector_in_command_format(&self, lba: u32) -> Vec<u8> {
         let Some(image) = self.image.as_ref() else {
             return Vec::new();
         };
@@ -1748,6 +1781,53 @@ mod tests {
                 .iter()
                 .all(|&byte| byte == 0xCD)
         );
+    }
+
+    #[test]
+    fn data_sector_reads_record_drive_access_until_taken() {
+        let mut cdc = build_controller();
+        cdc.insert(build_disc(20));
+        assert!(!cdc.take_drive_access());
+
+        cdc.command = CDCMD_MODE1READ;
+        assert_eq!(cdc.read_data_sector(3).len(), MODE1_BYTES);
+        assert!(cdc.take_drive_access());
+        assert!(!cdc.take_drive_access());
+
+        let mut sector = [0u8; RAW_BYTES];
+        assert_eq!(cdc.read_user_data_direct(1, &mut sector), Some(MODE1_BYTES));
+        assert!(cdc.take_drive_access());
+        assert_eq!(cdc.read_raw_sector_direct(1, &mut sector), Some(RAW_BYTES));
+        assert!(cdc.take_drive_access());
+
+        assert!(cdc.read_data_sector(99).is_empty());
+        assert!(cdc.read_user_data_direct(99, &mut sector).is_none());
+        assert!(!cdc.take_drive_access());
+    }
+
+    #[test]
+    fn toc_cdda_media_handling_and_state_record_no_drive_access() {
+        let mut cdc = build_controller();
+        cdc.insert(build_disc(200));
+        cdc.io_write(
+            PORT_COMMAND_STATUS,
+            CDCMD_TOCREAD | CMDFLAG_STATUS_REQUEST,
+            0,
+            false,
+        );
+        for parameter in [0, 2, 0, 0, 3, 0, 0, 0] {
+            cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(parameter), 0, false);
+        }
+        cdc.io_write(PORT_COMMAND_STATUS, CDCMD_CDDAPLAY, 0, false);
+        let now = cdc.next_task_cycle().expect("delayed cdda");
+        cdc.run_task(now, false);
+        let mut output = vec![0.0; 256];
+        cdc.generate_audio_samples([1.0, 1.0], &mut output);
+        let state = cdc.capture_state().expect("capture of the state");
+        cdc.restore_state(state).expect("restore of the state");
+        cdc.eject();
+
+        assert!(!cdc.take_drive_access());
     }
 
     #[test]

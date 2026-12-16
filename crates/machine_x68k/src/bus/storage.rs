@@ -292,4 +292,81 @@ mod tests {
             Ok(0xFF)
         );
     }
+
+    #[test]
+    fn sasi_transfers_report_hard_disk_activity() {
+        let mut bus = bus(X68kModel::X68000);
+        let geometry = device::disk::HddGeometry {
+            cylinders: 309,
+            heads: 4,
+            sectors_per_track: 33,
+            sector_size: 256,
+        };
+        let data = vec![0; geometry.total_bytes() as usize];
+        let image = device::disk::HddImage::from_raw(geometry, device::disk::HddFormat::Raw, data);
+        bus.insert_hdd(0, image, None).unwrap();
+        assert!(bus.take_drive_activity().is_idle());
+
+        bus.hdc.write_select(0x01);
+        bus.hdc.write_command_start(0);
+        for byte in [0x08, 0, 0, 7, 1, 0] {
+            bus.hdc.write_data(byte, 0);
+        }
+        assert_eq!(
+            bus.take_drive_activity(),
+            common::DriveActivity {
+                hard_disk: true,
+                ..common::DriveActivity::default()
+            }
+        );
+        assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn scsi_disk_and_cdrom_report_their_drive_types() {
+        use device::scsi::command::opcode;
+
+        let mut bus = bus(X68kModel::X68000Super);
+        let image = device::disk::HddImage::from_raw_flat(vec![0; 256 * 512]).unwrap();
+        bus.insert_hdd(0, image, None).unwrap();
+        let cue = "FILE \"test.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n";
+        let disc = device::cdrom::CdImage::from_cue(cue, vec![0; 2048 * 20]).unwrap();
+        bus.insert_cdrom(disc).unwrap();
+        let cdrom = bus.spc.target_mut(6).expect("CD-ROM at ID 6");
+        cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
+        cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
+        cdrom.data_in(&[opcode::READ_TOC, 0, 0, 0, 0, 0, 0, 0, 12, 0]);
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        assert!(bus.take_drive_activity().is_idle());
+
+        let read = [opcode::READ10, 0, 0, 0, 0, 1, 0, 0, 1, 0];
+        bus.spc.target_mut(0).expect("disk at ID 0").data_in(&read);
+        assert_eq!(
+            bus.take_drive_activity(),
+            common::DriveActivity {
+                hard_disk: true,
+                ..common::DriveActivity::default()
+            }
+        );
+        bus.spc
+            .target_mut(6)
+            .expect("CD-ROM at ID 6")
+            .data_in(&read);
+        assert_eq!(
+            bus.take_drive_activity(),
+            common::DriveActivity {
+                cdrom: true,
+                ..common::DriveActivity::default()
+            }
+        );
+
+        bus.flush_hdds().expect("flush succeeds");
+        bus.eject_cdrom();
+        bus.eject_hdd(0);
+        assert!(bus.take_drive_activity().is_idle());
+    }
 }

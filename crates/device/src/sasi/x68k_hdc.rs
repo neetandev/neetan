@@ -10,6 +10,8 @@
 
 use std::path::PathBuf;
 
+use common::DriveAccessFlag;
+
 use super::target::{
     SASI_BLOCK_SIZE, SasiCommandStart, SasiTargetEngine, SasiTransferStep, X68K_TARGET_PROFILE,
 };
@@ -95,6 +97,8 @@ pub struct X68kSasiHdc {
     interrupt_pulse: bool,
     data_phase_ready_at: Option<u64>,
     data_phase_delay_ticks: u64,
+    /// Sticky flag of a format of the selected drive.
+    format_access: DriveAccessFlag,
 }
 
 impl X68kSasiHdc {
@@ -110,7 +114,16 @@ impl X68kSasiHdc {
             interrupt_pulse: false,
             data_phase_ready_at: None,
             data_phase_delay_ticks: device_clock_hz * DATA_PHASE_DELAY_MICROSECONDS / 1_000_000,
+            format_access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Returns whether a block read, write or format happened since the last
+    /// call and clears the record.
+    pub fn take_drive_access(&self) -> bool {
+        let format_access = self.format_access.take();
+        let engine_access = self.engine.take_drive_access();
+        format_access || engine_access
     }
 
     /// Captures controller protocol, transfer progress, and media identities.
@@ -475,6 +488,7 @@ impl X68kSasiHdc {
         for lba in start..end {
             drive.write_sector(lba, &zeroes);
         }
+        self.format_access.record();
     }
 
     fn enter_status_phase(&mut self) {
@@ -741,6 +755,57 @@ mod tests {
         send_command(&mut hdc, 0x02, [0x08, 0, 0, 7, 1, 0]);
         assert_eq!(hdc.read_data(), 0);
         assert_eq!(hdc.read_data(), 7);
+    }
+
+    #[test]
+    fn read_write_and_format_record_drive_access_until_taken() {
+        let mut hdc = controller_with_drive();
+        assert!(!hdc.take_drive_access());
+
+        send_command(&mut hdc, 0x01, [0x08, 0, 0, 0x42, 1, 0]);
+        for _ in 0..256 {
+            hdc.read_data();
+        }
+        read_status_and_message(&mut hdc);
+        assert!(hdc.take_drive_access());
+        assert!(!hdc.take_drive_access());
+
+        send_command(&mut hdc, 0x01, [0x0A, 0, 0, 5, 1, 0]);
+        hdc.take_drive_access();
+        for _ in 0..256 {
+            hdc.write_data(0xAA, 0);
+        }
+        read_status_and_message(&mut hdc);
+        assert!(hdc.take_drive_access());
+
+        send_command(&mut hdc, 0x01, [0x06, 0, 0, 33, 0, 0]);
+        read_status_and_message(&mut hdc);
+        assert!(hdc.take_drive_access());
+    }
+
+    #[test]
+    fn commands_without_data_media_handling_and_state_record_no_drive_access() {
+        let mut hdc = controller_with_drive();
+        for command in [
+            [0x00, 0, 0, 0, 0, 0],
+            [0x01, 0, 0, 0, 0, 0],
+            [0x0B, 0, 0, 10, 0, 0],
+        ] {
+            send_command(&mut hdc, 0x01, command);
+            read_status_and_message(&mut hdc);
+        }
+        send_command(&mut hdc, 0x01, [0x03, 0, 0, 0, 0, 0]);
+        for _ in 0..4 {
+            hdc.read_data();
+        }
+        read_status_and_message(&mut hdc);
+        let state = hdc.capture_state().expect("capture of the state");
+        hdc.restore_state(state).expect("restore of the state");
+        hdc.flush().expect("flush succeeds");
+        hdc.eject_drive(0);
+        hdc.insert_drive(0, make_drive_image(), None);
+
+        assert!(!hdc.take_drive_access());
     }
 
     #[test]

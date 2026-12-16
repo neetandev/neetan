@@ -595,6 +595,10 @@ impl<T: TraceSink> Machine for X68kMachine<T> {
         self.bus.flush_hdds()
     }
 
+    fn take_drive_activity(&mut self) -> common::DriveActivity {
+        self.bus.take_drive_activity()
+    }
+
     fn insert_hdd(
         &mut self,
         slot: usize,

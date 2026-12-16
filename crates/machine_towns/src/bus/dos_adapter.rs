@@ -343,11 +343,11 @@ impl CdromIo for DosDiskIo<'_> {
     }
 
     fn read_sector_cooked(&self, lba: u32, buffer: &mut [u8]) -> Option<usize> {
-        self.disc()?.read_sector(lba, buffer)
+        self.cdrom.read_user_data_direct(lba, buffer)
     }
 
     fn read_sector_raw(&self, lba: u32, buffer: &mut [u8]) -> Option<usize> {
-        self.disc()?.read_sector_raw(lba, buffer)
+        self.cdrom.read_raw_sector_direct(lba, buffer)
     }
 
     fn track_count(&self) -> u8 {

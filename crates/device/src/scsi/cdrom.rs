@@ -6,6 +6,8 @@
 //! [`ScsiCdrom`] combines those builders with media, audio, and sense state
 //! behind the same CDB interface as [`crate::scsi::ScsiDisk`].
 
+use common::DriveAccessFlag;
+
 use crate::{
     cd_audio::{CdAudioPlayer, CdAudioPlayerState, CdAudioState},
     cdrom::{CdImage, TrackType},
@@ -474,6 +476,8 @@ pub struct ScsiCdrom {
     media_loaded: bool,
     media_changed: bool,
     prevent_removal: bool,
+    /// Sticky flag of a data sector transfer.
+    access: DriveAccessFlag,
 }
 
 impl ScsiCdrom {
@@ -486,7 +490,14 @@ impl ScsiCdrom {
             media_loaded: false,
             media_changed: false,
             prevent_removal: false,
+            access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Returns whether a data sector transfer happened since the last call
+    /// and clears the record.
+    pub fn take_drive_access(&self) -> bool {
+        self.access.take()
     }
 
     /// Captures target electronics, audio history, and disc identity.
@@ -833,7 +844,10 @@ impl ScsiCdrom {
         }
         let media = self.media.as_ref().expect("checked by check_ready");
         match read_data_sectors(media, lba, blocks) {
-            Some(data) => (data, self.ok()),
+            Some(data) => {
+                self.access.record();
+                (data, self.ok())
+            }
             None => (
                 Vec::new(),
                 self.fail(sense_key::ILLEGAL_REQUEST, asc::LBA_OUT_OF_RANGE),
@@ -1128,6 +1142,39 @@ mod tests {
         let st = cdrom.execute_no_data(&[opcode::PAUSE_RESUME, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
         assert_eq!(st, status::GOOD);
         assert_eq!(cdrom.audio().state(), CdAudioState::Playing);
+    }
+
+    #[test]
+    fn data_read_records_drive_access_until_taken() {
+        let mut cdrom = ready_cdrom();
+        assert!(!cdrom.take_drive_access());
+
+        let (_, st) = cdrom.data_in(&[opcode::READ10, 0, 0, 0, 0, 2, 0, 0, 1, 0]);
+        assert_eq!(st, status::GOOD);
+        assert!(cdrom.take_drive_access());
+        assert!(!cdrom.take_drive_access());
+    }
+
+    #[test]
+    fn metadata_audio_and_media_handling_record_no_drive_access() {
+        let mut cdrom = ScsiCdrom::new(44100);
+        cdrom.insert_media(make_mixed_image());
+        cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
+        cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
+        cdrom.data_in(&[opcode::INQUIRY, 0, 0, 0, 36, 0]);
+        cdrom.data_in(&[opcode::READ_CAPACITY, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        cdrom.data_in(&[opcode::READ_TOC, 0, 0, 0, 0, 0, 0, 4, 0, 0]);
+        cdrom.data_in(&[opcode::MODE_SENSE6, 0, 0x3F, 0, 0xFF, 0]);
+        cdrom.data_in(&[opcode::READ10, 0, 0, 0x10, 0, 0, 0, 0, 1, 0]);
+        cdrom.execute_no_data(&[opcode::PLAY_AUDIO10, 0, 0, 0, 0, 16, 0, 0, 75, 0]);
+        cdrom.data_in(&[opcode::READ_SUB_CHANNEL, 0, 0x40, 0x01, 0, 0, 0, 0, 16, 0]);
+        let mut output = vec![0.0; 256];
+        cdrom.generate_audio_samples([1.0, 1.0], &mut output);
+        let state = cdrom.capture_state();
+        cdrom.restore_state(state).expect("restore of the state");
+        cdrom.eject_media();
+
+        assert!(!cdrom.take_drive_access());
     }
 
     #[test]

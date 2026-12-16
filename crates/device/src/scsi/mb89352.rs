@@ -457,6 +457,16 @@ impl Mb89352Spc {
         self.targets.get(id).is_some_and(Option::is_some)
     }
 
+    /// Returns the drive types with a data transfer of an attached target
+    /// since the last call and clears the records.
+    pub fn take_drive_activity(&self) -> common::DriveActivity {
+        let mut activity = common::DriveActivity::default();
+        for target in self.targets.iter().flatten() {
+            activity |= target.take_drive_activity();
+        }
+        activity
+    }
+
     /// Flushes every attached target to its backing file. Returns the errors
     /// of the failed writes.
     pub fn flush(&mut self) -> Result<(), common::FlushError> {
@@ -1318,6 +1328,53 @@ mod tests {
         let sense = read_data_in(&mut spc, 8);
         assert_eq!(sense[2] & 0x0F, 0x05);
         assert_eq!(read_status_and_message(&mut spc), status::GOOD);
+    }
+
+    #[test]
+    fn disk_and_cdrom_reads_report_their_drive_types() {
+        let mut spc = spc_with_disk(0, 256);
+        let mut cdrom = ScsiCdrom::new(44_100);
+        cdrom.insert_media(make_mixed_image());
+        spc.insert_target(6, ScsiTarget::Cdrom(cdrom));
+        assert!(spc.take_drive_activity().is_idle());
+
+        select(&mut spc, 0);
+        send_command(&mut spc, &[opcode::READ6, 0, 0, 3, 1, 0]);
+        read_data_in(&mut spc, 512);
+        read_status_and_message(&mut spc);
+        assert_eq!(
+            spc.take_drive_activity(),
+            common::DriveActivity {
+                hard_disk: true,
+                ..common::DriveActivity::default()
+            }
+        );
+
+        select(&mut spc, 6);
+        send_command(&mut spc, &[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
+        read_status_and_message(&mut spc);
+        select(&mut spc, 6);
+        send_command(&mut spc, &[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
+        read_data_in(&mut spc, 18);
+        read_status_and_message(&mut spc);
+        select(&mut spc, 6);
+        send_command(&mut spc, &[opcode::READ_TOC, 0, 0, 0, 0, 0, 0, 0, 12, 0]);
+        read_data_in(&mut spc, 12);
+        read_status_and_message(&mut spc);
+        assert!(spc.take_drive_activity().is_idle());
+
+        select(&mut spc, 6);
+        send_command(&mut spc, &[opcode::READ10, 0, 0, 0, 0, 1, 0, 0, 1, 0]);
+        read_data_in(&mut spc, 2048);
+        read_status_and_message(&mut spc);
+        assert_eq!(
+            spc.take_drive_activity(),
+            common::DriveActivity {
+                cdrom: true,
+                ..common::DriveActivity::default()
+            }
+        );
+        assert!(spc.take_drive_activity().is_idle());
     }
 
     #[test]
