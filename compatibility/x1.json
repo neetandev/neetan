@@ -2,6 +2,20 @@
   "system": "x1",
   "games": [
     {
+      "title": "Euphory",
+      "title-original": "ユーフォリー",
+      "developer": "System Sacom",
+      "publisher": "System Sacom",
+      "genre": "Action RPG",
+      "notes": {
+        "en": "The user disk goes into drive 2",
+        "ja": "ユーザーディスクはドライブ2に入れてください"
+      },
+      "machine": "X1TURBO",
+      "status": "working",
+      "version": "2026.12.4"
+    },
+    {
       "title": "Templo del Sol: Asteka II",
       "title-original": "太陽の神殿 アステカII",
       "developer": "Nihon Falcom",
