@@ -50,6 +50,7 @@ pub mod fdd640k_hle;
 pub mod fdd_x68k;
 pub mod floppy;
 pub mod floppy_drive;
+pub mod floppy_presence;
 pub mod ga1280a;
 pub mod gameport;
 pub mod gameport_towns;

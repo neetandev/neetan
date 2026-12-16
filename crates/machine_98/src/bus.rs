@@ -777,8 +777,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// disk that replaces another one drops the ready line first, like the
     /// removal of a physical disk. A disk inserted while the machine runs
     /// raises the ready line after `floppy_drive::INSERT_DELAY_REVOLUTIONS`
-    /// revolutions.
-    /// A disk mounted before power-on is ready at once.
+    /// revolutions. A disk mounted at power-on is ready at once.
     pub fn insert_floppy_backed(
         &mut self,
         drive: usize,
@@ -787,37 +786,38 @@ impl<T: TraceSink> Pc9801Bus<T> {
     ) {
         let install_fdd640k_hle = self.machine_model == MachineModel::PC9801F;
         let interface = self.floppy.port_interface();
-        if self.floppy.has_drive(drive) {
-            self.signal_floppy_ready_change(interface, drive, false);
-        }
-        self.floppy.insert_drive_backed(drive, image, backing);
-        if self.current_cycle == 0 {
-            self.signal_floppy_ready_change(interface, drive, true);
-        } else {
-            self.floppy.set_drive_ready_pending(drive, true);
-            let delay_cycles = device::floppy_drive::insert_delay_cycles(
-                u64::from(self.clocks.cpu_clock_hz),
-                FLOPPY_REVOLUTIONS_PER_MINUTE,
-            );
-            self.scheduler
-                .schedule(Event98::FloppyReady, self.current_cycle + delay_cycles);
-            self.update_next_event_cycle();
-        }
+        let delay_cycles = device::floppy_drive::insert_delay_cycles(
+            u64::from(self.clocks.cpu_clock_hz),
+            FLOPPY_REVOLUTIONS_PER_MINUTE,
+        );
+        let edges = self.floppy.insert_drive_backed(
+            drive,
+            image,
+            backing,
+            self.current_cycle,
+            delay_cycles,
+        );
+        self.sync_floppy_arrival_event();
+        self.signal_floppy_presence_edges(interface, edges);
         self.update_floppy_motor();
         self.follow_fdc_spindles();
         if install_fdd640k_hle {
             self.fdd640k_hle.install_rom();
             self.update_device_pages();
         }
-        if let Some(dos) = self.dos.as_mut() {
-            dos.invalidate_drive_caches(pc98_drives::FLOPPY_2HD_CLASS | drive as u8);
-            dos.invalidate_drive_caches(pc98_drives::FLOPPY_2DD_CLASS | drive as u8);
-        }
+        self.invalidate_floppy_drive_caches(drive);
     }
 
-    /// Returns a reference to the disk image in the given drive, if present.
+    /// Returns whether the disk in the given drive is present. A disk on its
+    /// way is absent.
+    pub fn floppy_present(&self, drive: usize) -> bool {
+        self.floppy.has_drive(drive)
+    }
+
+    /// Returns the disk image mounted in the given drive, present or on its
+    /// way. The view belongs to the host side.
     pub fn floppy_disk(&self, drive: usize) -> Option<&FloppyImage> {
-        self.floppy.drive(drive)
+        self.floppy.mounted_image(drive)
     }
 
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
@@ -830,17 +830,16 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.floppy.is_drive_dirty(drive)
     }
 
-    /// Ejects the floppy disk from the specified drive, flushing if dirty.
+    /// Ejects the floppy disk from the specified drive, flushing if dirty. A
+    /// disk on its way never arrives.
     pub fn eject_floppy(&mut self, drive: usize) {
         let interface = self.floppy.port_interface();
-        self.floppy.eject_drive(drive);
-        self.floppy.set_drive_ready_pending(drive, false);
-        self.signal_floppy_ready_change(interface, drive, false);
+        let edges = self.floppy.eject_drive(drive);
+        self.sync_floppy_arrival_event();
+        self.signal_floppy_presence_edges(interface, edges);
         self.update_floppy_motor();
-        if let Some(dos) = self.dos.as_mut() {
-            dos.invalidate_drive_caches(pc98_drives::FLOPPY_2HD_CLASS | drive as u8);
-            dos.invalidate_drive_caches(pc98_drives::FLOPPY_2DD_CLASS | drive as u8);
-        }
+        self.follow_fdc_spindles();
+        self.invalidate_floppy_drive_caches(drive);
     }
 
     /// Writes the floppy image back to its file if it has been modified.
@@ -2521,6 +2520,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.dos_version = dos_version;
             self.dos = restored_dos;
 
+            self.sync_floppy_arrival_event();
             self.pic.invalidate_irq_cache();
             self.memory.state.font_rom_dirty = true;
             self.mouse_ppi.set_cpu_clock(self.clocks.cpu_clock_hz);
@@ -3134,15 +3134,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                             .schedule(Event98::GaVsync, self.current_cycle + display);
                     }
                 }
-                Event98::FloppyReady => {
-                    let interface = self.floppy.port_interface();
-                    let pending = self.floppy.take_drive_ready_pending();
-                    for drive in 0..4 {
-                        if pending & (1 << drive) != 0 && self.floppy.has_drive(drive) {
-                            self.signal_floppy_ready_change(interface, drive, true);
-                        }
-                    }
-                }
+                Event98::FloppyArrival => self.on_floppy_arrival(),
             }
         }
         self.update_next_event_cycle();

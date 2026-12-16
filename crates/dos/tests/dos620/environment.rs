@@ -341,7 +341,7 @@ fn child_process_program_name() {
     let parent_env_seg = read_word(&machine.bus, parent_psp_linear + 0x2C);
     machine.bus.eject_floppy(0);
     let floppy = create_test_floppy_with_program(b"TEST    COM", env_reader_com);
-    machine.bus.insert_floppy(0, floppy, None);
+    insert_arrived_floppy(&mut machine, 0, floppy);
 
     let base = INJECT_CODE_BASE;
     let seg = INJECT_CODE_SEGMENT;

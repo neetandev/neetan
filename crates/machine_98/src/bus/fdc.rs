@@ -1,12 +1,85 @@
-use device::upd765a_fdc::FloppyController;
+use device::{
+    floppy_presence::{FloppyPresence, PresenceEdges},
+    upd765a_fdc::FloppyController,
+};
 
-use crate::{Pc9801Bus, TraceSink, bus::INTERRUPT_DELAY_CYCLES, scheduler::Event98};
+use crate::{
+    Pc9801Bus, TraceSink,
+    bus::{INTERRUPT_DELAY_CYCLES, pc98_drives},
+    scheduler::Event98,
+};
+
+/// Number of floppy drives on the floppy interfaces.
+const FLOPPY_DRIVE_COUNT: usize = 4;
 
 impl<T: TraceSink> Pc9801Bus<T> {
+    /// Makes the floppy disks on their way present and raises their ready
+    /// lines.
+    pub(super) fn on_floppy_arrival(&mut self) {
+        let edges = self.floppy.complete_arrivals(self.current_cycle);
+        self.sync_floppy_arrival_event();
+        if edges.is_empty() {
+            return;
+        }
+        self.signal_floppy_arrivals(edges);
+        self.follow_fdc_spindles();
+        for drive in 0..FLOPPY_DRIVE_COUNT {
+            if edges.arrived(drive) {
+                self.invalidate_floppy_drive_caches(drive);
+            }
+        }
+    }
+
+    /// Sets the ready lines of the drives for the presence changes of an
+    /// operation. A removal drops the line before an arrival raises it. The
+    /// FDC of `removal_interface`, the interface PORT EXC selected before the
+    /// change, reports a removal. The FDC of the interface PORT EXC selects
+    /// after the change reports an arrival.
+    pub(super) fn signal_floppy_presence_edges(
+        &mut self,
+        removal_interface: u8,
+        edges: PresenceEdges,
+    ) {
+        for drive in 0..FLOPPY_DRIVE_COUNT {
+            if edges.removed(drive) {
+                self.signal_floppy_ready_change(removal_interface, drive, false);
+            }
+        }
+        self.signal_floppy_arrivals(edges);
+    }
+
+    /// Raises the ready lines of the drives whose disk arrived. The FDC of the
+    /// interface PORT EXC selects after the arrival reports it.
+    fn signal_floppy_arrivals(&mut self, edges: PresenceEdges) {
+        let interface = self.floppy.port_interface();
+        for drive in 0..FLOPPY_DRIVE_COUNT {
+            if edges.arrived(drive) {
+                self.signal_floppy_ready_change(interface, drive, true);
+            }
+        }
+    }
+
+    /// Arms the floppy arrival event at the arrival cycle of the disks on
+    /// their way, or cancels it when no disk is on its way.
+    pub(super) fn sync_floppy_arrival_event(&mut self) {
+        match self.floppy.arrival_cycle() {
+            Some(cycle) => self.scheduler.schedule(Event98::FloppyArrival, cycle),
+            None => self.scheduler.cancel(Event98::FloppyArrival),
+        }
+        self.update_next_event_cycle();
+    }
+
+    /// Drops the HLE DOS caches of both floppy classes of a drive.
+    pub(super) fn invalidate_floppy_drive_caches(&mut self, drive: usize) {
+        if let Some(dos) = self.dos.as_mut() {
+            dos.invalidate_drive_caches(pc98_drives::FLOPPY_2HD_CLASS | drive as u8);
+            dos.invalidate_drive_caches(pc98_drives::FLOPPY_2DD_CLASS | drive as u8);
+        }
+    }
+
     /// Sets the ready line of a drive after a media change. The FDC of
-    /// `interface`, the interface PORT EXC selected before the change, reports
-    /// it. The other FDC takes the level without a report. The mounts before
-    /// the machine runs (cycle 0) report nothing.
+    /// `interface` reports it. The other FDC takes the level without a report.
+    /// The mounts at power-on report nothing.
     pub(super) fn signal_floppy_ready_change(&mut self, interface: u8, drive: usize, ready: bool) {
         let ready_pulled_up = self.machine_model.fdc_ready_pulled_up();
         let other_interface = 1 - interface;
@@ -14,7 +87,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .interface_fdc_mut(other_interface)
             .latch_ready_line(drive, ready);
         let fdc = self.floppy.interface_fdc_mut(interface);
-        if self.current_cycle == 0 || ready_pulled_up {
+        if FloppyPresence::is_power_on(self.current_cycle) || ready_pulled_up {
             fdc.latch_ready_line(drive, ready);
         } else if fdc.signal_ready_line_change(drive, ready) {
             self.raise_fdc_ready_change_interrupt(interface);
@@ -63,5 +136,291 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if self.floppy.active_fdc_mut().take_interrupt_pending() {
             self.raise_pic_irq(irq);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common::{Bus, CpuMode, MachineModel};
+    use device::floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage};
+
+    use crate::{NoTrace, Pc9801Bus, bus::FLOPPY_REVOLUTIONS_PER_MINUTE, scheduler::Event98};
+
+    /// Bytes of an HDM image: 77 cylinders, 2 heads, 8 sectors of 1024 bytes.
+    const HDM_IMAGE_BYTES: usize = 77 * 2 * 8 * 1024;
+
+    /// Machine cycle of the disk swap.
+    const SWAP_CYCLE: u64 = 1000;
+
+    /// ST3 bit of a ready drive.
+    const ST3_READY: u8 = 0x20;
+
+    /// Interrupt vector of IRQ 11, the 1MB FDC.
+    const FDC_1MB_VECTOR: u8 = 0x13;
+
+    /// ST0 of a ready line change to not ready on drive 0.
+    const ST0_NOT_READY_CHANGE: u8 = 0xC8;
+
+    /// ST0 of a ready line change to ready on drive 0.
+    const ST0_READY_CHANGE: u8 = 0xC0;
+
+    /// Interrupt vector of IRQ 10, the 640KB FDC.
+    const FDC_640K_VECTOR: u8 = 0x12;
+
+    /// 640KB FDC control value with the forced ready signal (FRY) clear.
+    const FDC_640K_CONTROL_WITHOUT_FORCED_READY: u8 = 0x08;
+
+    /// Size code (128 << N) of the sectors of the 2DD test disk.
+    const DOUBLE_DENSITY_SIZE_CODE: u8 = 2;
+
+    /// Builds a single-sector 2DD disk whose sector bytes hold `fill`.
+    fn double_density_disk(fill: u8) -> FloppyImage {
+        let sector = D88Sector {
+            cylinder: 0,
+            head: 0,
+            record: 1,
+            size_code: DOUBLE_DENSITY_SIZE_CODE,
+            sector_count: 1,
+            mfm_flag: 0x00,
+            deleted: 0x00,
+            status: 0x00,
+            reserved: [0; 5],
+            data: vec![fill; 128 << DOUBLE_DENSITY_SIZE_CODE],
+            source_offset: None,
+        };
+        FloppyImage::from_d88(D88Disk::from_tracks(
+            String::from("2DD"),
+            false,
+            D88MediaType::Disk2DD,
+            vec![Some(vec![sector])],
+        ))
+    }
+
+    /// Takes the pending interrupt, issues SENSE INTERRUPT STATUS to the 640KB
+    /// FDC, ends the interrupt on both PICs and returns the vector and ST0.
+    fn service_fdc_640k_interrupt(bus: &mut Pc9801Bus<NoTrace>) -> (u8, u8) {
+        let vector = bus.acknowledge_irq();
+        bus.io_write_byte(0xCA, 0x08);
+        let st0 = bus.io_read_byte(0xCA);
+        bus.io_read_byte(0xCA);
+        bus.io_write_byte(0x08, 0x20);
+        bus.io_write_byte(0x00, 0x20);
+        (vector, st0)
+    }
+
+    /// Builds a 2HD disk whose every byte holds `fill`.
+    fn disk(fill: u8) -> FloppyImage {
+        FloppyImage::from_hdm_bytes(&vec![fill; HDM_IMAGE_BYTES]).expect("HDM image parse failed")
+    }
+
+    /// Programs both PICs and unmasks only the cascade and IRQ 11.
+    fn initialize_pics(bus: &mut Pc9801Bus<NoTrace>) {
+        for (port, value) in [
+            (0x00, 0x11),
+            (0x02, 0x08),
+            (0x02, 0x80),
+            (0x02, 0x1D),
+            (0x02, 0x00),
+            (0x08, 0x11),
+            (0x0A, 0x10),
+            (0x0A, 0x07),
+            (0x0A, 0x09),
+            (0x0A, 0x00),
+            (0x02, 0x7F),
+            (0x0A, 0xF7),
+        ] {
+            bus.io_write_byte(port, value);
+        }
+    }
+
+    /// Issues SENSE INTERRUPT STATUS to the 1MB FDC until no drive status is
+    /// left.
+    fn drain_fdc_interrupt_statuses(bus: &mut Pc9801Bus<NoTrace>) {
+        loop {
+            bus.io_write_byte(0x92, 0x08);
+            if bus.io_read_byte(0x92) == 0x80 {
+                return;
+            }
+            bus.io_read_byte(0x92);
+        }
+    }
+
+    /// Takes the pending interrupt, issues SENSE INTERRUPT STATUS to the 1MB
+    /// FDC, ends the interrupt on both PICs and returns the vector and ST0.
+    fn service_fdc_interrupt(bus: &mut Pc9801Bus<NoTrace>) -> (u8, u8) {
+        let vector = bus.acknowledge_irq();
+        bus.io_write_byte(0x92, 0x08);
+        let st0 = bus.io_read_byte(0x92);
+        bus.io_read_byte(0x92);
+        bus.io_write_byte(0x08, 0x20);
+        bus.io_write_byte(0x00, 0x20);
+        (vector, st0)
+    }
+
+    /// Returns ST3 of drive 0 head 0 from SENSE DRIVE STATUS on the 1MB FDC.
+    fn sense_drive_status(bus: &mut Pc9801Bus<NoTrace>) -> u8 {
+        bus.io_write_byte(0x92, 0x04);
+        bus.io_write_byte(0x92, 0x00);
+        bus.io_read_byte(0x92)
+    }
+
+    /// Mounts a disk at power-on, swaps it in place at [`SWAP_CYCLE`], takes
+    /// the removal interrupt and returns the arrival cycle of the new disk.
+    fn swap_disk() -> (Pc9801Bus<NoTrace>, u64) {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::High, 48000);
+        initialize_pics(&mut bus);
+        bus.insert_floppy(0, disk(0x55), None);
+        bus.set_current_cycle(SWAP_CYCLE);
+        drain_fdc_interrupt_statuses(&mut bus);
+
+        bus.insert_floppy(0, disk(0xAA), None);
+        let arrival = SWAP_CYCLE
+            + device::floppy_drive::insert_delay_cycles(
+                u64::from(bus.clocks.cpu_clock_hz),
+                FLOPPY_REVOLUTIONS_PER_MINUTE,
+            );
+        bus.set_current_cycle(SWAP_CYCLE + 1000);
+        assert!(bus.has_irq(), "the old disk leaves the drive");
+        assert_eq!(
+            service_fdc_interrupt(&mut bus),
+            (FDC_1MB_VECTOR, ST0_NOT_READY_CHANGE)
+        );
+        (bus, arrival)
+    }
+
+    /// Asserts that drive 0 reports no disk to the FDC and the HLE paths.
+    fn assert_drive_empty(bus: &mut Pc9801Bus<NoTrace>) {
+        assert_eq!(sense_drive_status(bus) & ST3_READY, 0);
+        assert!(!bus.floppy.has_drive(0));
+        assert!(bus.floppy.read_sector_data(0, 0, 0, 0, 1, 3).is_none());
+    }
+
+    /// Advances to the arrival cycle and asserts the arrival interrupt and the
+    /// readable new disk.
+    fn assert_new_disk_arrives(bus: &mut Pc9801Bus<NoTrace>, arrival: u64) {
+        bus.set_current_cycle(arrival - 1);
+        assert!(!bus.has_irq(), "the new disk is on its way");
+        assert_drive_empty(bus);
+
+        bus.set_current_cycle(arrival);
+        bus.set_current_cycle(arrival + 1000);
+        assert!(bus.has_irq(), "the new disk arrives");
+        assert_eq!(
+            service_fdc_interrupt(bus),
+            (FDC_1MB_VECTOR, ST0_READY_CHANGE)
+        );
+        assert_ne!(sense_drive_status(bus) & ST3_READY, 0);
+        assert_eq!(
+            bus.floppy.read_sector_data(0, 0, 0, 0, 1, 3).unwrap()[0],
+            0xAA
+        );
+    }
+
+    #[test]
+    fn swap_hides_the_new_disk_until_it_arrives() {
+        let (mut bus, arrival) = swap_disk();
+        assert_drive_empty(&mut bus);
+        assert_eq!(
+            bus.floppy_disk(0).map(|image| image.to_bytes()[0]),
+            Some(0xAA),
+            "the host view sees the disk on its way"
+        );
+        assert_new_disk_arrives(&mut bus, arrival);
+
+        bus.set_current_cycle(arrival + 2000);
+        assert!(!bus.has_irq());
+    }
+
+    #[test]
+    fn double_density_swap_reports_both_changes_on_the_640k_interface() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
+        initialize_pics(&mut bus);
+        bus.io_write_byte(0x0A, 0xFB);
+        bus.insert_floppy(0, double_density_disk(0x55), None);
+        assert_eq!(bus.floppy.port_interface(), 1);
+        bus.io_write_byte(0xCC, FDC_640K_CONTROL_WITHOUT_FORCED_READY);
+        bus.set_current_cycle(SWAP_CYCLE);
+        loop {
+            bus.io_write_byte(0xCA, 0x08);
+            if bus.io_read_byte(0xCA) == 0x80 {
+                break;
+            }
+            bus.io_read_byte(0xCA);
+        }
+
+        bus.insert_floppy(0, double_density_disk(0xAA), None);
+        let arrival = SWAP_CYCLE
+            + device::floppy_drive::insert_delay_cycles(
+                u64::from(bus.clocks.cpu_clock_hz),
+                FLOPPY_REVOLUTIONS_PER_MINUTE,
+            );
+        bus.set_current_cycle(SWAP_CYCLE + 1000);
+        assert!(bus.has_irq(), "the old disk leaves the drive");
+        assert_eq!(bus.floppy.port_interface(), 1);
+        assert_eq!(
+            service_fdc_640k_interrupt(&mut bus),
+            (FDC_640K_VECTOR, ST0_NOT_READY_CHANGE)
+        );
+
+        bus.set_current_cycle(arrival - 1);
+        assert!(!bus.has_irq(), "the new disk is on its way");
+        bus.set_current_cycle(arrival);
+        bus.set_current_cycle(arrival + 1000);
+        assert!(bus.has_irq(), "the new disk arrives");
+        assert_eq!(
+            service_fdc_640k_interrupt(&mut bus),
+            (FDC_640K_VECTOR, ST0_READY_CHANGE)
+        );
+        bus.set_current_cycle(arrival + 2000);
+        assert!(!bus.has_irq());
+        assert!(
+            bus.floppy
+                .fdc_1mb()
+                .state
+                .drive_st0
+                .iter()
+                .all(|&st0| st0 & ST0_READY_CHANGE != ST0_READY_CHANGE),
+            "the 1MB FDC holds no ready line change"
+        );
+    }
+
+    #[test]
+    fn eject_during_the_arrival_keeps_the_drive_empty() {
+        let (mut bus, arrival) = swap_disk();
+        bus.eject_floppy(0);
+        assert!(!bus.scheduler.is_scheduled(Event98::FloppyArrival));
+
+        bus.set_current_cycle(arrival + 1000);
+        assert!(!bus.has_irq(), "the disk on its way leaves unseen");
+        assert_drive_empty(&mut bus);
+        assert!(bus.floppy_disk(0).is_none());
+    }
+
+    #[test]
+    fn reset_during_the_arrival_keeps_the_disk_on_its_way() {
+        let (mut bus, arrival) = swap_disk();
+        bus.io_write_byte(0xF0, 0x00);
+        assert!(bus.take_reset_pending().is_some());
+        bus.initialize_post_boot_state();
+        initialize_pics(&mut bus);
+        drain_fdc_interrupt_statuses(&mut bus);
+
+        assert_new_disk_arrives(&mut bus, arrival);
+    }
+
+    #[test]
+    fn state_restore_during_the_arrival_keeps_the_disk_on_its_way() {
+        let (mut bus, arrival) = swap_disk();
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.scheduler.fire_cycles[Event98::FloppyArrival as usize] = None;
+        bus.set_current_cycle(arrival + 1000);
+        assert!(bus.floppy.has_drive(0));
+
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        assert!(bus.scheduler.is_scheduled(Event98::FloppyArrival));
+        assert_new_disk_arrives(&mut bus, arrival);
     }
 }

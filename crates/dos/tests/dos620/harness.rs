@@ -852,7 +852,7 @@ pub fn boot_hle_with_floppy() -> machine_98::Pc9801Ra {
         "HLE DOS did not show prompt within 500000000 cycles",
     );
     let floppy = create_test_floppy();
-    machine.bus.insert_floppy(0, floppy, None);
+    insert_arrived_floppy(&mut machine, 0, floppy);
     machine
 }
 
@@ -866,8 +866,33 @@ pub fn boot_hle_with_floppy_image(floppy: device::floppy::FloppyImage) -> machin
         HLE_BOOT_CHECK_INTERVAL,
         "HLE DOS did not show prompt within 500000000 cycles",
     );
-    machine.bus.insert_floppy(0, floppy, None);
+    insert_arrived_floppy(&mut machine, 0, floppy);
     machine
+}
+
+/// Largest number of cycles a floppy disk inserted while the machine runs may
+/// take to arrive in its drive.
+const FLOPPY_ARRIVAL_MAX_CYCLES: u64 = 100_000_000;
+
+/// Cycles the machine runs between two checks for the arrival of a floppy disk.
+const FLOPPY_ARRIVAL_CHECK_INTERVAL: u64 = 100_000;
+
+/// Inserts `floppy` into `drive` while the machine runs and runs the machine
+/// until the disk arrived in its drive.
+pub fn insert_arrived_floppy<C: machine_98::Pc98RuntimeCpu>(
+    machine: &mut machine_98::Pc98Machine<C>,
+    drive: usize,
+    floppy: device::floppy::FloppyImage,
+) {
+    machine.bus.insert_floppy(drive, floppy, None);
+    let mut total_cycles = 0u64;
+    while !machine.bus.floppy_present(drive) {
+        assert!(
+            total_cycles < FLOPPY_ARRIVAL_MAX_CYCLES,
+            "the floppy disk in drive {drive} did not arrive"
+        );
+        total_cycles += machine.run_for(FLOPPY_ARRIVAL_CHECK_INTERVAL);
+    }
 }
 
 pub fn create_blank_floppy() -> device::floppy::FloppyImage {
@@ -897,8 +922,8 @@ pub fn boot_hle_with_two_floppies() -> machine_98::Pc9801Ra {
 
     let floppy_a = create_test_floppy();
     let floppy_b = create_blank_floppy();
-    machine.bus.insert_floppy(0, floppy_a, None);
-    machine.bus.insert_floppy(1, floppy_b, None);
+    insert_arrived_floppy(&mut machine, 0, floppy_a);
+    insert_arrived_floppy(&mut machine, 1, floppy_b);
 
     machine
 }
@@ -915,8 +940,8 @@ pub fn boot_hle_with_two_floppy_images(
         HLE_BOOT_CHECK_INTERVAL,
         "HLE DOS did not show prompt within 500000000 cycles",
     );
-    machine.bus.insert_floppy(0, floppy_a, None);
-    machine.bus.insert_floppy(1, floppy_b, None);
+    insert_arrived_floppy(&mut machine, 0, floppy_a);
+    insert_arrived_floppy(&mut machine, 1, floppy_b);
 
     machine
 }

@@ -326,7 +326,7 @@ pub fn boot_hle_with_temp_hdd_and_floppy(
         );
     }
 
-    machine.bus.insert_floppy(0, floppy, None);
+    insert_arrived_floppy(&mut machine, 0, floppy);
     machine
 }
 

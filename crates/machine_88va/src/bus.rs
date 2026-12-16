@@ -813,7 +813,8 @@ impl<T: TraceSink> Pc88VaBus<T> {
         image: device::floppy::FloppyImage,
         backing: common::MediaBacking,
     ) {
-        self.floppy.insert_drive_backed(drive, image, backing);
+        self.floppy
+            .insert_drive_backed(drive, image, backing, self.current_cycle, 0);
         if drive < 4 {
             self.fdc.state.drive_has_disk |= 1 << drive;
             self.signal_drive_ready_change(drive, true);
@@ -836,11 +837,10 @@ impl<T: TraceSink> Pc88VaBus<T> {
 
     /// Sets the uPD765A ready line of a drive after a media swap. The ready
     /// polling reports a runtime swap with an interrupt, so system software can
-    /// invalidate its cached directory. A mount before the machine runs
-    /// (cycle 0) only latches the level, since the boot FDC reset has not run
-    /// yet.
+    /// invalidate its cached directory. A mount at power-on only latches the
+    /// level, since the boot FDC reset has not run yet.
     fn signal_drive_ready_change(&mut self, drive: usize, ready: bool) {
-        if self.current_cycle == 0 {
+        if device::floppy_presence::FloppyPresence::is_power_on(self.current_cycle) {
             self.fdc.latch_ready_line(drive, ready);
             return;
         }

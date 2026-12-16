@@ -26,7 +26,7 @@ pub(crate) enum EventX68k {
     /// uPD72065 FDC delayed interrupt delivery.
     FdcInterrupt,
     /// A floppy disk inserted while the machine runs arrives in its drive.
-    FddArrival,
+    FloppyArrival,
     /// YM2151 OPM timer A overflow.
     OpmTimerA,
     /// YM2151 OPM timer B overflow.
@@ -71,7 +71,7 @@ impl EventX68k {
         EventX68k::Dmac,
         EventX68k::Fdc,
         EventX68k::FdcInterrupt,
-        EventX68k::FddArrival,
+        EventX68k::FloppyArrival,
         EventX68k::OpmTimerA,
         EventX68k::OpmTimerB,
         EventX68k::Adpcm,
@@ -95,7 +95,7 @@ impl EventX68k {
             Self::Dmac => x68k::DMAC,
             Self::Fdc => x68k::FDC,
             Self::FdcInterrupt => x68k::FDC_INTERRUPT,
-            Self::FddArrival => x68k::FDD_ARRIVAL,
+            Self::FloppyArrival => x68k::FLOPPY_ARRIVAL,
             Self::OpmTimerA => x68k::OPM_TIMER_A,
             Self::OpmTimerB => x68k::OPM_TIMER_B,
             Self::Adpcm => x68k::ADPCM,

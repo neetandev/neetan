@@ -459,7 +459,7 @@ fn tsr_keeps_memory_resident() {
     ];
     machine.bus.eject_floppy(0);
     let floppy = create_test_floppy_with_program(b"TEST    COM", tsr_com);
-    machine.bus.insert_floppy(0, floppy, None);
+    insert_arrived_floppy(&mut machine, 0, floppy);
 
     // Set up EXEC parameter block
     write_bytes(&mut machine.bus, base + 0x0200, b"A:\\TEST.COM\x00");
@@ -552,7 +552,7 @@ fn tsr_keeps_its_handles_open() {
     ];
     machine.bus.eject_floppy(0);
     let floppy = create_test_floppy_with_program(b"TEST    COM", tsr_com);
-    machine.bus.insert_floppy(0, floppy, None);
+    insert_arrived_floppy(&mut machine, 0, floppy);
 
     write_bytes(&mut machine.bus, base + 0x0200, b"A:\\TEST.COM\x00");
     machine.bus.write_byte(base + 0x0220, 0x00);
@@ -648,7 +648,7 @@ fn exec_exe_and_get_return_code() {
     let mut machine = boot_hle_with_floppy();
     machine.bus.eject_floppy(0);
     let floppy = create_test_floppy_with_program(b"TEST    EXE", &exe_data);
-    machine.bus.insert_floppy(0, floppy, None);
+    insert_arrived_floppy(&mut machine, 0, floppy);
 
     exec_file_and_check_return_code(&mut machine, b"A:\\TEST.EXE\x00", 0x0042);
 }
@@ -672,7 +672,7 @@ fn exec_exe_max_alloc_gets_largest_available_block() {
     let mut machine = boot_hle_with_floppy();
     machine.bus.eject_floppy(0);
     let floppy = create_test_floppy_with_program(b"TEST    EXE", &exe_data);
-    machine.bus.insert_floppy(0, floppy, None);
+    insert_arrived_floppy(&mut machine, 0, floppy);
 
     exec_file_and_check_return_code(&mut machine, b"A:\\TEST.EXE\x00", 0x0042);
 }
@@ -737,7 +737,7 @@ fn exec_exe_with_relocation() {
     let mut machine = boot_hle_with_floppy();
     machine.bus.eject_floppy(0);
     let floppy = create_test_floppy_with_program(b"TEST    EXE", &exe);
-    machine.bus.insert_floppy(0, floppy, None);
+    insert_arrived_floppy(&mut machine, 0, floppy);
 
     exec_file_and_check_return_code(&mut machine, b"A:\\TEST.EXE\x00", 0x0042);
 }

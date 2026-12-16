@@ -432,7 +432,8 @@ impl<T: TraceSink> Pc6000Bus<T> {
         image: FloppyImage,
         backing: common::MediaBacking,
     ) {
-        self.floppy.insert_drive_backed(drive, image, backing);
+        self.floppy
+            .insert_drive_backed(drive, image, backing, self.current_cycle, 0);
         if drive < 4 {
             self.fdc.state.drive_has_disk |= 1 << drive;
         }
