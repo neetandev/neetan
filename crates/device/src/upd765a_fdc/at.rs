@@ -61,6 +61,12 @@ pub struct DorEffect {
 }
 
 impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
+    /// Returns whether a sector data transfer happened since the last call
+    /// and clears the record.
+    pub fn take_drive_access(&self) -> bool {
+        self.access.take()
+    }
+
     /// Reads the AT Digital Output Register.
     pub fn read_dor(&self) -> u8 {
         self.dor
@@ -263,7 +269,8 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
             .is_some_and(|mounted| mounted.image().write_protected)
     }
 
-    /// Reads AT sector data by C/H/R/N near a track index.
+    /// Reads AT sector data by C/H/R/N near a track index. A found sector
+    /// records a drive access.
     pub fn read_sector_data(
         &self,
         drive: usize,
@@ -273,7 +280,8 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         record: u8,
         size_code: u8,
     ) -> Option<&[u8]> {
-        self.drives
+        let data = self
+            .drives
             .get(drive)?
             .as_ref()
             .and_then(|mounted| {
@@ -285,7 +293,9 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
                     size_code,
                 )
             })
-            .map(|sector| sector.data.as_slice())
+            .map(|sector| sector.data.as_slice())?;
+        self.access.record();
+        Some(data)
     }
 
     /// Returns an AT sector at a rotational track index.
@@ -302,7 +312,7 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
     }
 
     /// Writes AT sector data and its data address mark, deleted or normal, by
-    /// C/H/R/N near a track index.
+    /// C/H/R/N near a track index. A successful write records a drive access.
     #[allow(clippy::too_many_arguments)]
     pub fn write_sector_data(
         &mut self,
@@ -315,7 +325,7 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         data: &[u8],
         deleted_mark: bool,
     ) -> bool {
-        match self.drives.get_mut(drive).and_then(Option::as_mut) {
+        let written = match self.drives.get_mut(drive).and_then(Option::as_mut) {
             Some(mounted) => mounted.write_sector_data(
                 track_index,
                 cylinder,
@@ -326,10 +336,15 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
                 deleted_mark,
             ),
             None => false,
+        };
+        if written {
+            self.access.record();
         }
+        written
     }
 
-    /// Formats an AT floppy track.
+    /// Formats an AT floppy track. Formatting a mounted disk records a drive
+    /// access.
     pub fn format_track(
         &mut self,
         drive: usize,
@@ -340,6 +355,7 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
     ) {
         if let Some(mounted) = self.drives.get_mut(drive).and_then(Option::as_mut) {
             mounted.format_track(track_index, identifiers, data_size_code, fill_byte);
+            self.access.record();
         }
     }
 
@@ -374,5 +390,76 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         self.write_control(CTRL_RESET);
         self.write_control(0);
         self.state.drive_has_disk = AT_DRIVES_READY_MASK;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common::temporary::TemporaryFile;
+
+    use super::*;
+
+    type AtUpd765aFdc = Upd765aFdc<UPD765_PLATFORM_ISA_AT>;
+
+    fn image_1440k() -> FloppyImage {
+        FloppyImage::from_img_bytes(&vec![0u8; 1_474_560]).unwrap()
+    }
+
+    #[test]
+    fn sector_read_records_drive_access_until_taken() {
+        let mut fdc = AtUpd765aFdc::new();
+        fdc.insert_drive(0, image_1440k(), None);
+        assert!(!fdc.take_drive_access());
+
+        assert!(fdc.read_sector_data(0, 0, 0, 0, 1, 2).is_some());
+        assert!(fdc.take_drive_access());
+        assert!(!fdc.take_drive_access());
+    }
+
+    #[test]
+    fn sector_write_and_format_record_drive_access() {
+        let mut fdc = AtUpd765aFdc::new();
+        fdc.insert_drive(0, image_1440k(), None);
+
+        assert!(fdc.write_sector_data(0, 0, 0, 0, 1, 2, &[0x22; 512], false));
+        assert!(fdc.take_drive_access());
+        fdc.format_track(0, 0, &[(0, 0, 1, 2)], 2, 0xF6);
+        assert!(fdc.take_drive_access());
+    }
+
+    #[test]
+    fn metadata_queries_and_missing_sectors_record_no_drive_access() {
+        let mut fdc = AtUpd765aFdc::new();
+        fdc.insert_drive(0, image_1440k(), None);
+        fdc.write_ccr(0);
+
+        assert!(fdc.drive(0).is_some());
+        assert!(fdc.has_drive(0));
+        assert!(!fdc.is_write_protected(0));
+        assert!(fdc.data_rate_matches(0));
+        assert!(fdc.sector_at_index(0, 0, 0).is_some());
+        assert!(fdc.read_id_at_index(0, 0, 0).is_some());
+        assert_eq!(fdc.sector_count(0, 0), 18);
+        assert!(fdc.read_sector_data(0, 0, 0, 0, 30, 2).is_none());
+        assert!(!fdc.write_sector_data(1, 0, 0, 0, 1, 2, &[0; 512], false));
+        fdc.format_track(1, 0, &[(0, 0, 1, 2)], 2, 0xF6);
+        assert!(!fdc.take_drive_access());
+    }
+
+    #[test]
+    fn media_handling_and_state_record_no_drive_access() {
+        let image = image_1440k();
+        let file = TemporaryFile::new("at_fdc_access", "image.img", &vec![0u8; 1_474_560]);
+        let mut fdc = AtUpd765aFdc::new();
+        fdc.insert_drive(0, image, Some(file.path().to_path_buf()));
+        assert!(fdc.write_sector_data(0, 0, 0, 0, 1, 2, &[0x22; 512], false));
+        assert!(fdc.take_drive_access());
+        fdc.flush_all_drives().expect("flush succeeds");
+        let state = fdc.capture_mounted_state().unwrap();
+        fdc.restore_mounted_state(state).unwrap();
+        assert!(fdc.drive_image_bytes(0).is_some());
+        fdc.eject_drive(0);
+
+        assert!(!fdc.take_drive_access());
     }
 }

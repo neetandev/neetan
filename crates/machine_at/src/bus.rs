@@ -703,6 +703,16 @@ impl<T: TraceSink> AtBus<T> {
         output.len()
     }
 
+    /// Returns the drive types with a guest data transfer since the last call
+    /// and clears them.
+    pub fn take_drive_activity(&mut self) -> common::DriveActivity {
+        common::DriveActivity {
+            floppy: self.fdc.take_drive_access(),
+            hard_disk: self.ide.take_drive_access(),
+            cdrom: self.ide_secondary.take_drive_access(),
+        }
+    }
+
     /// Returns the current CD audio playback state and positions.
     pub fn cd_audio_status(&self) -> Option<common::CdAudioStatus> {
         if !self.ide_secondary.has_cdrom() {
@@ -1521,9 +1531,11 @@ impl<T: TraceSink> Bus for AtBus<T> {
 #[cfg(test)]
 mod tests {
     use common::{
-        Bus, TraceAccess, TraceAccessKind, TraceAccessWidth, TraceContext, TraceEvent,
-        TraceInterrupt, TraceInterruptAction, TraceSink,
+        Bus, CdAudioState, DriveActivity, NoTrace, TraceAccess, TraceAccessKind, TraceAccessWidth,
+        TraceContext, TraceEvent, TraceInterrupt, TraceInterruptAction, TraceSink,
+        temporary::TemporaryFile,
     };
+    use device::{cdrom::CdImage, disk::HddImage, floppy::FloppyImage};
 
     use super::AtBus;
     use crate::{rom::LoadedRoms, scheduler::EventAt};
@@ -1688,5 +1700,267 @@ mod tests {
         bus.next_event_cycle = 7;
         Bus::set_current_cycle(&mut bus, 7);
         bus.trace_presentation();
+    }
+
+    fn plain_bus() -> AtBus<NoTrace> {
+        let roms = LoadedRoms {
+            system_bios: vec![0; 0x1_0000],
+            vga_bios: vec![0; 0x8000],
+            hle: false,
+        };
+        AtBus::new(50_000_000, 0x10_0000, roms, 48_000)
+    }
+
+    fn floppy_1440k() -> FloppyImage {
+        FloppyImage::from_img_bytes(&vec![0x5A; 1_474_560]).expect("valid 1.44 MB image")
+    }
+
+    fn one_cylinder_hdd() -> HddImage {
+        HddImage::from_at_flat(vec![0; 16 * 63 * 512]).expect("valid AT flat image")
+    }
+
+    fn data_disc() -> CdImage {
+        let cue = "FILE \"data.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n";
+        CdImage::from_cue(cue, vec![0; 2048 * 100]).expect("valid data disc")
+    }
+
+    fn audio_disc() -> CdImage {
+        let cue = "FILE \"audio.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n";
+        CdImage::from_cue(cue, vec![0x11; 2352 * 100]).expect("valid audio disc")
+    }
+
+    /// Releases the FDC reset with drive 0 selected at 500 kbps.
+    fn start_floppy_controller(bus: &mut AtBus<NoTrace>) {
+        Bus::io_write_byte(bus, 0x3F2, 0x1C);
+        Bus::io_write_byte(bus, 0x3F7, 0x00);
+    }
+
+    /// Programs DMA channel 2 with `dma_mode` for one 512-byte sector at
+    /// 0x9000, writes the FDC `command` bytes, runs the execution and returns
+    /// the result bytes.
+    fn run_floppy_command(bus: &mut AtBus<NoTrace>, dma_mode: u8, command: &[u8]) -> Vec<u8> {
+        for (port, value) in [
+            (0x0B, dma_mode),
+            (0x0A, 0x02),
+            (0x0C, 0x00),
+            (0x04, 0x00),
+            (0x04, 0x90),
+            (0x05, 0xFF),
+            (0x05, 0x01),
+            (0x81, 0x00),
+        ] {
+            Bus::io_write_byte(bus, port, value);
+        }
+        for &byte in command {
+            Bus::io_write_byte(bus, 0x3F5, byte);
+        }
+        bus.handle_fdc_execution();
+        let mut result = Vec::new();
+        while Bus::io_read_byte(bus, 0x3F4) & 0xC0 == 0xC0 {
+            result.push(Bus::io_read_byte(bus, 0x3F5));
+        }
+        result
+    }
+
+    /// Sets up a one-sector transfer at LBA `lba` of drive 0 and writes
+    /// the ATA `command`.
+    fn issue_hard_disk_command(bus: &mut AtBus<NoTrace>, command: u8, lba: u8) {
+        for (port, value) in [
+            (0x1F6, 0xE0),
+            (0x1F2, 0x01),
+            (0x1F3, lba),
+            (0x1F4, 0x00),
+            (0x1F5, 0x00),
+            (0x1F7, command),
+        ] {
+            Bus::io_write_byte(bus, port, value);
+        }
+    }
+
+    /// Sends a PACKET command with the 12-byte `cdb` and reads `word_count`
+    /// response words.
+    fn run_packet(bus: &mut AtBus<NoTrace>, cdb: [u8; 12], word_count: usize) {
+        Bus::io_write_byte(bus, 0x174, 0xFE);
+        Bus::io_write_byte(bus, 0x175, 0xFF);
+        Bus::io_write_byte(bus, 0x177, 0xA0);
+        for pair in cdb.as_chunks::<2>().0 {
+            Bus::io_write_word(bus, 0x170, u16::from_le_bytes(*pair));
+        }
+        for _ in 0..word_count {
+            Bus::io_read_word(bus, 0x170);
+        }
+    }
+
+    /// Reads the INQUIRY response, which clears the media change attention.
+    fn clear_media_attention(bus: &mut AtBus<NoTrace>) {
+        run_packet(bus, [0x12, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0], 18);
+    }
+
+    #[test]
+    fn controller_floppy_transfers_report_floppy_activity() {
+        let mut bus = plain_bus();
+        bus.insert_floppy(0, floppy_1440k(), None)
+            .expect("insert succeeds");
+        start_floppy_controller(&mut bus);
+        assert!(bus.take_drive_activity().is_idle());
+
+        let result = run_floppy_command(&mut bus, 0x46, &[0x46, 0x00, 0, 0, 1, 2, 1, 0x1B, 0xFF]);
+        assert_eq!(result[..3], [0x00, 0x00, 0x00]);
+        assert_eq!(Bus::read_byte(&mut bus, 0x91FF), 0x5A);
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                floppy: true,
+                ..DriveActivity::default()
+            }
+        );
+        assert!(bus.take_drive_activity().is_idle());
+
+        for offset in 0..512 {
+            Bus::write_byte(&mut bus, 0x9000 + offset, 0x6B);
+        }
+        let result = run_floppy_command(&mut bus, 0x4A, &[0x45, 0x00, 0, 0, 1, 2, 1, 0x1B, 0xFF]);
+        assert_eq!(result[..3], [0x00, 0x00, 0x00]);
+        assert!(bus.take_drive_activity().floppy);
+        assert_eq!(bus.fdc.read_sector_data(0, 0, 0, 0, 1, 2).unwrap()[0], 0x6B);
+    }
+
+    #[test]
+    fn controller_floppy_scan_and_format_report_floppy_activity() {
+        let mut bus = plain_bus();
+        bus.insert_floppy(0, floppy_1440k(), None)
+            .expect("insert succeeds");
+        start_floppy_controller(&mut bus);
+        for offset in 0..512 {
+            Bus::write_byte(&mut bus, 0x9000 + offset, 0x5A);
+        }
+
+        let result = run_floppy_command(&mut bus, 0x4A, &[0x51, 0x00, 0, 0, 1, 2, 1, 0x1B, 0x01]);
+        assert_eq!(result[..2], [0x00, 0x00]);
+        assert!(bus.take_drive_activity().floppy);
+
+        for (offset, byte) in [0u8, 0, 1, 2].into_iter().enumerate() {
+            Bus::write_byte(&mut bus, 0x9000 + offset as u32, byte);
+        }
+        let result = run_floppy_command(&mut bus, 0x4A, &[0x4D, 0x00, 2, 1, 0x54, 0xF6]);
+        assert_eq!(result[..2], [0x00, 0x00]);
+        assert!(bus.take_drive_activity().floppy);
+        assert_eq!(bus.fdc.read_sector_data(0, 0, 0, 0, 1, 2).unwrap()[0], 0xF6);
+    }
+
+    #[test]
+    fn floppy_read_id_and_seek_report_no_activity() {
+        let mut bus = plain_bus();
+        bus.insert_floppy(0, floppy_1440k(), None)
+            .expect("insert succeeds");
+        start_floppy_controller(&mut bus);
+
+        let result = run_floppy_command(&mut bus, 0x46, &[0x4A, 0x00]);
+        assert_eq!(result[5], 1);
+        for byte in [0x0F, 0x00, 5] {
+            Bus::io_write_byte(&mut bus, 0x3F5, byte);
+        }
+        assert_eq!(bus.fdc.state.drive_cylinder[0], 5);
+        assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn controller_hard_disk_transfers_report_hard_disk_activity() {
+        let mut bus = plain_bus();
+        bus.insert_hdd(0, one_cylinder_hdd(), None)
+            .expect("insert succeeds");
+        assert!(bus.take_drive_activity().is_idle());
+
+        issue_hard_disk_command(&mut bus, 0xEC, 0);
+        for _ in 0..256 {
+            Bus::io_read_word(&mut bus, 0x1F0);
+        }
+        assert!(bus.take_drive_activity().is_idle());
+
+        issue_hard_disk_command(&mut bus, 0x20, 3);
+        for _ in 0..256 {
+            Bus::io_read_word(&mut bus, 0x1F0);
+        }
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                hard_disk: true,
+                ..DriveActivity::default()
+            }
+        );
+
+        issue_hard_disk_command(&mut bus, 0x30, 3);
+        for _ in 0..256 {
+            Bus::io_write_word(&mut bus, 0x1F0, 0xA55A);
+        }
+        assert!(bus.take_drive_activity().hard_disk);
+        assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn atapi_data_reads_report_cdrom_activity() {
+        let mut bus = plain_bus();
+        bus.insert_cdrom(data_disc()).expect("insert succeeds");
+        clear_media_attention(&mut bus);
+        run_packet(&mut bus, [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4);
+        run_packet(&mut bus, [0x43, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0], 6);
+        assert!(bus.take_drive_activity().is_idle());
+
+        run_packet(&mut bus, [0x28, 0, 0, 0, 0, 16, 0, 0, 1, 0, 0, 0], 1024);
+        assert_eq!(
+            bus.take_drive_activity(),
+            DriveActivity {
+                cdrom: true,
+                ..DriveActivity::default()
+            }
+        );
+        assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn cd_audio_playback_reports_no_activity() {
+        let mut bus = plain_bus();
+        bus.insert_cdrom(audio_disc()).expect("insert succeeds");
+        clear_media_attention(&mut bus);
+
+        run_packet(&mut bus, [0x45, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0, 0], 0);
+        assert_eq!(
+            bus.cd_audio_status().expect("disc inserted").state,
+            CdAudioState::Playing
+        );
+        let mut samples = [0.0f32; 512];
+        bus.ide_secondary
+            .generate_cd_audio_samples(1.0, &mut samples);
+        assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn media_handling_and_state_report_no_activity() {
+        let floppy_file = TemporaryFile::new("at_access", "floppy.img", &vec![0x5A; 1_474_560]);
+        let hdd_file = TemporaryFile::new("at_access", "disk.hdd", &vec![0; 16 * 63 * 512]);
+        let mut bus = plain_bus();
+        bus.insert_floppy(0, floppy_1440k(), Some(floppy_file.path().to_path_buf()))
+            .expect("insert succeeds");
+        bus.insert_hdd(0, one_cylinder_hdd(), Some(hdd_file.path().to_path_buf()))
+            .expect("insert succeeds");
+        bus.insert_cdrom(data_disc()).expect("insert succeeds");
+        assert!(
+            bus.fdc
+                .write_sector_data(0, 0, 0, 0, 1, 2, &[0x22; 512], false)
+        );
+        assert!(bus.ide.write_sector(0, 1, &[0x33; 512]));
+        assert!(!bus.take_drive_activity().is_idle());
+
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        bus.flush_floppies().expect("flush succeeds");
+        bus.flush_hdds().expect("flush succeeds");
+        bus.eject_floppy(0);
+        bus.eject_cdrom();
+
+        assert!(bus.take_drive_activity().is_idle());
     }
 }
