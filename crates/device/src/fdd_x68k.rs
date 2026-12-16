@@ -6,6 +6,11 @@
 //! status of the last targeted drive) and the drive select register
 //! (0xE94007: motor, data rate, and unit select). Media presence changes
 //! latch a status-change flag the machine turns into an IOC FDD interrupt.
+//!
+//! Media inserted while the machine runs arrives in the drive later, and
+//! media that replaces other media first leaves the drive empty. The guest
+//! samples the drive status on the FDD interrupt and sees a swap only through
+//! the empty drive.
 
 /// Number of drive positions in the control block.
 const DRIVE_COUNT: usize = 4;
@@ -55,6 +60,8 @@ save_state::runtime_state! {
 struct FddDrive {
     /// Media is inserted.
     inserted: bool,
+    /// Media is on its way into the drive.
+    arriving: bool,
     /// Access LED blink mode (no-disk indicator).
     led_blink: bool,
     /// Eject button locked.
@@ -91,11 +98,9 @@ impl FddX68k {
     ) -> Result<(), save_state::StateValidationError> {
         if self.selected_unit >= DRIVE_COUNT
             || self.control_target_mask & !0x0F != 0
-            || self
-                .drives
-                .iter()
-                .zip(mounted)
-                .any(|(drive, present)| drive.inserted != present)
+            || self.drives.iter().zip(mounted).any(|(drive, present)| {
+                (drive.inserted && drive.arriving) || (drive.inserted || drive.arriving) != present
+            })
         {
             return Err(save_state::StateValidationError::new(
                 "X68000 floppy drive state is invalid",
@@ -116,12 +121,13 @@ impl FddX68k {
         Self::default()
     }
 
-    /// Resets the control block; inserted media stays inserted.
+    /// Resets the control block. Inserted and arriving media stay.
     pub fn reset(&mut self) {
         let drives = self.drives;
         *self = Self::default();
         for (index, drive) in drives.iter().enumerate() {
             self.drives[index].inserted = drive.inserted;
+            self.drives[index].arriving = drive.arriving;
         }
     }
 
@@ -174,20 +180,54 @@ impl FddX68k {
         }
     }
 
-    /// Updates media presence; a change latches the status-change flag.
-    pub fn set_inserted(&mut self, drive: usize, inserted: bool) {
+    /// Inserts media into `drive`. Media that replaces other media first
+    /// ejects it. Delayed media stays on its way until
+    /// [`Self::complete_arrivals`], and the drive reports no media until then.
+    pub fn insert(&mut self, drive: usize, delayed: bool) {
         if drive >= DRIVE_COUNT {
             return;
         }
-        if self.drives[drive].inserted != inserted {
-            self.drives[drive].inserted = inserted;
+        self.eject(drive);
+        if delayed {
+            self.drives[drive].arriving = true;
+        } else {
+            self.drives[drive].inserted = true;
             self.status_changed = true;
+        }
+    }
+
+    /// Removes the media of `drive`, inserted or on its way.
+    pub fn eject(&mut self, drive: usize) {
+        if drive >= DRIVE_COUNT {
+            return;
+        }
+        let state = &mut self.drives[drive];
+        state.arriving = false;
+        if state.inserted {
+            state.inserted = false;
+            self.status_changed = true;
+        }
+    }
+
+    /// Completes the insert of every disk on its way.
+    pub fn complete_arrivals(&mut self) {
+        for drive in &mut self.drives {
+            if drive.arriving {
+                drive.arriving = false;
+                drive.inserted = true;
+                self.status_changed = true;
+            }
         }
     }
 
     /// Returns whether media is inserted in `drive`.
     pub fn inserted(&self, drive: usize) -> bool {
         drive < DRIVE_COUNT && self.drives[drive].inserted
+    }
+
+    /// Returns whether media is on its way into `drive`.
+    pub fn arriving(&self, drive: usize) -> bool {
+        drive < DRIVE_COUNT && self.drives[drive].arriving
     }
 
     /// Returns whether the eject button of `drive` is locked.
@@ -263,8 +303,8 @@ mod tests {
     #[test]
     fn eject_requests_only_inserted_unlocked_drives() {
         let mut fdd = FddX68k::new();
-        fdd.set_inserted(0, true);
-        fdd.set_inserted(1, true);
+        fdd.insert(0, false);
+        fdd.insert(1, false);
         fdd.take_status_changed();
 
         // Drive 2 is empty, so only drives 0 and 1 report eject requests.
@@ -273,7 +313,7 @@ mod tests {
         assert_eq!(effects.eject_request_mask, 0x03);
 
         let mut fdd = FddX68k::new();
-        fdd.set_inserted(0, true);
+        fdd.insert(0, false);
         fdd.write_control(0x01);
         let effects = fdd.write_control(CONTROL_EJECT | CONTROL_EJECT_PREVENT | 0x01);
         assert_eq!(
@@ -291,7 +331,7 @@ mod tests {
     #[test]
     fn eject_targets_the_drive_selected_by_the_same_write() {
         let mut fdd = FddX68k::new();
-        fdd.set_inserted(0, true);
+        fdd.insert(0, false);
         fdd.take_status_changed();
 
         let triggered = fdd.write_control(CONTROL_EJECT | 0x01);
@@ -303,7 +343,7 @@ mod tests {
     #[test]
     fn status_read_reports_the_control_target() {
         let mut fdd = FddX68k::new();
-        fdd.set_inserted(1, true);
+        fdd.insert(1, false);
 
         fdd.write_control(0x01);
         assert_eq!(fdd.read_status(), 0x00);
@@ -339,40 +379,90 @@ mod tests {
         let mut fdd = FddX68k::new();
         assert!(!fdd.take_status_changed());
 
-        fdd.set_inserted(0, true);
+        fdd.insert(0, false);
+        assert!(fdd.inserted(0));
         assert!(fdd.take_status_changed());
         assert!(!fdd.take_status_changed(), "flag is consumed");
 
-        fdd.set_inserted(0, true);
-        assert!(!fdd.take_status_changed(), "no change, no latch");
-
-        fdd.set_inserted(0, false);
+        fdd.eject(0);
+        assert!(!fdd.inserted(0));
         assert!(fdd.take_status_changed());
+
+        fdd.eject(0);
+        assert!(!fdd.take_status_changed(), "an empty drive latches nothing");
+    }
+
+    #[test]
+    fn delayed_swap_reports_the_empty_drive_until_the_arrival() {
+        let mut fdd = FddX68k::new();
+        fdd.insert(0, false);
+        fdd.write_select(SELECT_MOTOR_ON);
+        fdd.write_control(0x01);
+        fdd.take_status_changed();
+
+        fdd.insert(0, true);
+        assert!(fdd.take_status_changed(), "the old media leaves the drive");
+        assert!(!fdd.inserted(0));
+        assert!(fdd.arriving(0));
+        assert_eq!(fdd.read_status(), 0x00);
+        assert_eq!(fdd.ready_mask(), 0x00);
+
+        fdd.complete_arrivals();
+        assert!(fdd.take_status_changed(), "the new media arrives");
+        assert!(fdd.inserted(0));
+        assert!(!fdd.arriving(0));
+        assert_eq!(fdd.read_status(), STATUS_INSERTED);
+        assert_eq!(fdd.ready_mask(), 0x01);
+    }
+
+    #[test]
+    fn eject_cancels_an_arrival() {
+        let mut fdd = FddX68k::new();
+        fdd.insert(0, true);
+        assert!(!fdd.take_status_changed(), "an empty drive stays empty");
+
+        fdd.eject(0);
+        assert!(!fdd.arriving(0));
+        assert!(!fdd.take_status_changed());
+        fdd.complete_arrivals();
+        assert!(!fdd.inserted(0));
+        assert!(!fdd.take_status_changed());
+    }
+
+    #[test]
+    fn validate_state_accepts_arriving_media_as_mounted() {
+        let mut fdd = FddX68k::new();
+        fdd.insert(0, true);
+        assert!(fdd.validate_state([true, false, false, false]).is_ok());
+        assert!(fdd.validate_state([false, false, false, false]).is_err());
     }
 
     #[test]
     fn ready_mask_requires_motor_and_media() {
         let mut fdd = FddX68k::new();
-        fdd.set_inserted(0, true);
-        fdd.set_inserted(1, true);
+        fdd.insert(0, false);
+        fdd.insert(1, false);
         assert_eq!(fdd.ready_mask(), 0, "motor off");
 
         fdd.write_select(SELECT_MOTOR_ON);
         assert_eq!(fdd.ready_mask(), 0x03);
 
-        fdd.set_inserted(1, false);
+        fdd.eject(1);
         assert_eq!(fdd.ready_mask(), 0x01);
     }
 
     #[test]
     fn reset_keeps_media_but_clears_control_state() {
         let mut fdd = FddX68k::new();
-        fdd.set_inserted(0, true);
+        fdd.insert(0, false);
         fdd.write_select(SELECT_MOTOR_ON | SELECT_DATA_RATE_2DD | 0x03);
         fdd.write_control(CONTROL_LED_BLINK | 0x01);
 
+        fdd.insert(1, true);
+
         fdd.reset();
         assert!(fdd.inserted(0));
+        assert!(fdd.arriving(1), "media on its way keeps arriving");
         assert!(!fdd.motor_on());
         assert!(!fdd.led_blink(0));
         assert_eq!(fdd.data_rate_hz(), 500_000);

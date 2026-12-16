@@ -84,6 +84,16 @@
       ]
     },
     {
+      "title": "Panzer Division",
+      "title-original": "機甲師団",
+      "developer": "Artdink",
+      "year": 1990,
+      "genre": "Strategy",
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.4"
+    },
+    {
       "title": "Space Harrier",
       "title-original": "スペースハリアー",
       "publisher": "Dempa",

@@ -4,7 +4,7 @@ use common::SchedulerState;
 use stack_vec::StackVec;
 
 /// Number of distinct X68000 event kinds.
-const EVENT_X68K_KIND_COUNT: usize = 14;
+const EVENT_X68K_KIND_COUNT: usize = 15;
 
 /// Kinds of scheduled X68000 events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,6 +25,8 @@ pub(crate) enum EventX68k {
     Fdc,
     /// uPD72065 FDC delayed interrupt delivery.
     FdcInterrupt,
+    /// A floppy disk inserted while the machine runs arrives in its drive.
+    FddArrival,
     /// YM2151 OPM timer A overflow.
     OpmTimerA,
     /// YM2151 OPM timer B overflow.
@@ -69,6 +71,7 @@ impl EventX68k {
         EventX68k::Dmac,
         EventX68k::Fdc,
         EventX68k::FdcInterrupt,
+        EventX68k::FddArrival,
         EventX68k::OpmTimerA,
         EventX68k::OpmTimerB,
         EventX68k::Adpcm,
@@ -92,6 +95,7 @@ impl EventX68k {
             Self::Dmac => x68k::DMAC,
             Self::Fdc => x68k::FDC,
             Self::FdcInterrupt => x68k::FDC_INTERRUPT,
+            Self::FddArrival => x68k::FDD_ARRIVAL,
             Self::OpmTimerA => x68k::OPM_TIMER_A,
             Self::OpmTimerB => x68k::OPM_TIMER_B,
             Self::Adpcm => x68k::ADPCM,

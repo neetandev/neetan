@@ -464,6 +464,7 @@ pub mod trace_id {
             DMAC => "x68k.dmac",
             FDC => "x68k.fdc",
             FDC_INTERRUPT => "x68k.fdc.interrupt",
+            FDD_ARRIVAL => "x68k.fdd.arrival",
             OPM_TIMER_A => "x68k.opm.timer_a",
             OPM_TIMER_B => "x68k.opm.timer_b",
             ADPCM => "x68k.adpcm",
@@ -1441,7 +1442,7 @@ mod tests {
             ("msx", trace_id::scheduled::MSX, 5),
             ("towns", trace_id::scheduled::TOWNS, 11),
             ("x1", trace_id::scheduled::X1, 22),
-            ("x68k", trace_id::scheduled::X68K, 14),
+            ("x68k", trace_id::scheduled::X68K, 15),
         ];
         let mut identifiers = BTreeSet::new();
 

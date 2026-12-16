@@ -25,6 +25,9 @@
 //! the coil phase. The drive is assumed to ignore step pulses outward while
 //! its track 0 sensor is active. At the last cylinder an end stop holds the
 //! rotor. After its last step the head reads only after the step settle time.
+//!
+//! A disk inserted while the machine runs reaches the drive after
+//! [`INSERT_DELAY_REVOLUTIONS`] revolutions.
 
 /// Spindle position units per revolution (32 fraction bits).
 pub const POSITION_UNITS_PER_REVOLUTION: u64 = 1 << 32;
@@ -48,6 +51,17 @@ const FM_BITS_PER_BYTE: u32 = 16;
 
 /// Bytes of a CRC field.
 pub const CRC_BYTES: u32 = 2;
+
+/// Revolutions of a disk inserted while the machine runs until the drive
+/// reports it. A disk swap keeps the drive empty for this time, so the guest
+/// sees the old disk leave before the new one arrives.
+pub const INSERT_DELAY_REVOLUTIONS: u64 = 3;
+
+/// Returns the cycles of a clock at `clock_hz` from the insert of a disk until
+/// the drive reports it, for a spindle at `revolutions_per_minute`.
+pub const fn insert_delay_cycles(clock_hz: u64, revolutions_per_minute: u64) -> u64 {
+    clock_hz * 60 * INSERT_DELAY_REVOLUTIONS / revolutions_per_minute
+}
 
 /// Electrical and mechanical constants of a drive model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
