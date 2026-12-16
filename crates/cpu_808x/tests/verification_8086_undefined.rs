@@ -7,7 +7,7 @@
 mod common;
 
 suite_files! {
-    I8086, "8086", "8086/v2_undefined/core";
+    I8086, "8086", "8086/v2/full/undefined/core";
     op_8c => "8C",
     op_8d => "8D",
     op_8e => "8E",

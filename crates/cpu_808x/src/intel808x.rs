@@ -1513,9 +1513,10 @@ impl Intel808x {
         }
     }
 
-    /// Returns true when a latched NMI or an enabled INTR ends the halt sequence.
+    /// Returns true when a latched NMI, an enabled INTR or the trap latched at the first clock
+    /// of HLT ends the halt sequence.
     fn halt_wake_requested(&self) -> bool {
-        self.nmi_pending || (self.intr_line && (self.flags() & FLAG_INTERRUPT) != 0)
+        self.nmi_pending || self.trap || (self.intr_line && (self.flags() & FLAG_INTERRUPT) != 0)
     }
 
     /// Runs one clock of the execution unit. With `hold` set a halted CPU stays halted.

@@ -62,6 +62,9 @@ const RETF_OPCODE: u8 = 0xCB;
 /// Opcode of IRET.
 const IRET_OPCODE: u8 = 0xCF;
 
+/// Opcode of HLT.
+const HLT_OPCODE: u8 = 0xF4;
+
 /// Text attribute the returning IPL writes into the attribute plane.
 const MARKER_ATTRIBUTE: u8 = 0x05;
 
@@ -193,6 +196,41 @@ fn run_until_halted<C: Pc98RuntimeCpu>(machine: &mut Pc98Machine<C>, label: &str
     }
 }
 
+/// Runs the machine until the CPU reaches the BIOS halt loop and returns the offset of its HLT.
+/// A CPU with TF set can leave the HLT through the single step trap without halting. Such a CPU
+/// counts once it is at the HLT.
+fn run_until_bios_halt_loop<C: Pc98RuntimeCpu>(machine: &mut Pc98Machine<C>, label: &str) -> u16 {
+    const MAX_CYCLES: u64 = 500_000_000;
+    const CHECK_INTERVAL: u64 = 1_000_000;
+    const HALT_SCAN_CLOCKS: u32 = 1_000;
+
+    let mut total_cycles = 0u64;
+    loop {
+        total_cycles += machine.run_for(CHECK_INTERVAL);
+        for _ in 0..HALT_SCAN_CLOCKS {
+            if machine.cpu.halted() {
+                return machine.cpu.ip() - 1;
+            }
+            let code_segment = machine.cpu.cs();
+            let instruction_pointer = machine.cpu.ip();
+            let at_halt = code_segment == BIOS_CODE_SEGMENT
+                && machine.cpu.flags() & FLAGS_TRAP != 0
+                && machine
+                    .bus
+                    .read_byte((u32::from(code_segment) << 4) + u32::from(instruction_pointer))
+                    == HLT_OPCODE;
+            if at_halt {
+                return instruction_pointer;
+            }
+            total_cycles += machine.run_for(1);
+        }
+        assert!(
+            total_cycles < MAX_CYCLES,
+            "{label}: machine did not reach the BIOS halt loop within {MAX_CYCLES} cycles"
+        );
+    }
+}
+
 /// Reads a little endian word from the bus.
 fn read_word<C: Pc98RuntimeCpu>(machine: &mut Pc98Machine<C>, address: u32) -> u16 {
     u16::from(machine.bus.read_byte(address)) | (u16::from(machine.bus.read_byte(address + 1)) << 8)
@@ -222,7 +260,7 @@ fn assert_halted_in_ipl<C: Pc98RuntimeCpu>(
 /// Runs until the halt and checks the halt with IF=0, the CRT mode, the cleared
 /// screen and the system disk message.
 fn assert_system_disk_message<C: Pc98RuntimeCpu>(machine: &mut Pc98Machine<C>, label: &str) {
-    run_until_halted(machine, label);
+    let halt_loop_start = run_until_bios_halt_loop(machine, label);
     assert_eq!(
         machine.cpu.cs(),
         BIOS_CODE_SEGMENT,
@@ -235,8 +273,8 @@ fn assert_system_disk_message<C: Pc98RuntimeCpu>(machine: &mut Pc98Machine<C>, l
     );
     // A halted V30 with interrupts disabled leaves the halt on INTR and continues after the
     // HLT. The JMP of the BIOS halt loop returns it to the HLT. With TF set the JMP also takes
-    // the single step trap, whose BIOS handler is one IRET.
-    let halt_loop_start = machine.cpu.ip() - 1;
+    // the single step trap, whose BIOS handler is one IRET. An 8086 with TF set takes the trap
+    // after the HLT before it halts.
     let halt_loop_end = halt_loop_start + HALT_LOOP_LENGTH;
     let single_step_handler = read_word(machine, SINGLE_STEP_VECTOR);
     let trap_set = machine.cpu.flags() & FLAGS_TRAP != 0;

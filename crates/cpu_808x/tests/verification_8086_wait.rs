@@ -7,6 +7,6 @@
 mod common;
 
 suite_files! {
-    I8086, "8086", "8086/v2/wait";
+    I8086, "8086", "8086/v2/full/wait";
     op_9b => "9B",
 }
