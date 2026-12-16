@@ -419,7 +419,7 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         fill_byte: u8,
     ) {
         if let Some(mounted) = self.reachable_mut(drive) {
-            mounted.format_track(track_index, identifiers, data_size_code, fill_byte);
+            mounted.format_track(track_index, identifiers, data_size_code, fill_byte, &[]);
             self.access.record();
         }
     }

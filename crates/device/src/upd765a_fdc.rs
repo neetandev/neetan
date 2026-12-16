@@ -2047,7 +2047,7 @@ impl FloppyController {
         fill_byte: u8,
     ) {
         if let Some(mounted) = self.reachable_mut(drive) {
-            mounted.format_track(track_index, chrn, data_n, fill_byte);
+            mounted.format_track(track_index, chrn, data_n, fill_byte, &[]);
             self.access.record();
         }
     }

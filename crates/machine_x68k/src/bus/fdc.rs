@@ -463,7 +463,7 @@ impl<T: TraceSink> X68kBus<T> {
         if !chrn.is_empty()
             && let Some(mounted) = self.inserted_floppy_mut(drive)
         {
-            mounted.format_track(track_index, &chrn, data_n, fill_byte);
+            mounted.format_track(track_index, &chrn, data_n, fill_byte, &[]);
             self.floppy_access.record();
         }
         self.fdc.complete_success();
