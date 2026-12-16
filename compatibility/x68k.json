@@ -71,6 +71,21 @@
       "version": "2026.12.3"
     },
     {
+      "title": "Jan Jaka Jan",
+      "title-original": "雀JAKA雀",
+      "developer": "elf",
+      "publisher": "elf",
+      "year": 1992,
+      "genre": "Mahjong",
+      "notes": {
+        "en": "Drive 1 in the disk prompts is the second drive",
+        "ja": "ディスク交換の「ドライブ1」は2台目のドライブです"
+      },
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.4"
+    },
+    {
       "title": "Magical Block Carat",
       "title-original": "マジカルブロックカラット",
       "developer": "Zoom",
