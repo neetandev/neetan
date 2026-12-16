@@ -24,6 +24,9 @@ use crate::{IocSource, scheduler::EventX68k};
 /// Highest drive unit that accepts media (the X68000 has two internal drives).
 const INSERTABLE_DRIVES: usize = 2;
 
+/// Rotation speed of a 2HD floppy disk in revolutions per minute.
+const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 360;
+
 impl<T: TraceSink> X68kBus<T> {
     /// Reads one odd-address FDC block register.
     pub(super) fn read_fdc_register(&mut self, address: u32) -> u8 {
@@ -350,7 +353,7 @@ impl<T: TraceSink> X68kBus<T> {
         }
         let track_index = self.fdc.current_track_index();
         let rotation = self.fdc.state.crcn as usize;
-        let identifier = self.floppy_drives[drive].as_ref().and_then(|mounted| {
+        let identifier = self.inserted_floppy(drive).and_then(|mounted| {
             mounted
                 .image()
                 .sector_at_index(track_index, rotation)
@@ -365,8 +368,8 @@ impl<T: TraceSink> X68kBus<T> {
         });
         match identifier {
             Some((c, h, r, n)) => {
-                let count = self.floppy_drives[drive]
-                    .as_ref()
+                let count = self
+                    .inserted_floppy(drive)
                     .map_or(0, |mounted| mounted.image().sector_count(track_index));
                 self.fdc.provide_read_id(c, h, r, n);
                 self.fdc.state.crcn = if count > 0 {
@@ -412,7 +415,7 @@ impl<T: TraceSink> X68kBus<T> {
     /// Returns a copy of the sector named by the current command. A found
     /// sector records a floppy access.
     fn fdc_sector_data(&self, drive: usize) -> Option<Vec<u8>> {
-        let mounted = self.floppy_drives.get(drive)?.as_ref()?;
+        let mounted = self.inserted_floppy(drive)?;
         let track_index = self.fdc.current_track_index();
         let state = &self.fdc.state;
         let sector = mounted.image().find_sector_near_track_index(
@@ -435,7 +438,7 @@ impl<T: TraceSink> X68kBus<T> {
         let (c, h, r, n) = (state.c, state.h, state.r, state.n);
         let data = self.fdc.execution_write_buf().to_vec();
         let deleted_mark = self.fdc.is_write_deleted();
-        if let Some(mounted) = self.floppy_drives[drive].as_mut()
+        if let Some(mounted) = self.inserted_floppy_mut(drive)
             && mounted.write_sector_data(track_index, c, h, r, n, &data, deleted_mark)
         {
             self.floppy_access.record();
@@ -458,7 +461,7 @@ impl<T: TraceSink> X68kBus<T> {
             .map(|entry| (entry[0], entry[1], entry[2], entry[3]))
             .collect();
         if !chrn.is_empty()
-            && let Some(mounted) = self.floppy_drives[drive].as_mut()
+            && let Some(mounted) = self.inserted_floppy_mut(drive)
         {
             mounted.format_track(track_index, &chrn, data_n, fill_byte);
             self.floppy_access.record();
@@ -487,10 +490,25 @@ impl<T: TraceSink> X68kBus<T> {
 
     /// Returns whether the mounted media is write-protected.
     fn fdc_drive_write_protected(&self, drive: usize) -> bool {
-        self.floppy_drives
-            .get(drive)
-            .and_then(Option::as_ref)
+        self.inserted_floppy(drive)
             .is_some_and(|mounted| mounted.image().write_protected)
+    }
+
+    /// Returns the media of `drive` when it is inserted. Arriving media stays
+    /// out of reach of the FDC.
+    fn inserted_floppy(&self, drive: usize) -> Option<&MountedFloppy> {
+        if !self.fdd.inserted(drive) {
+            return None;
+        }
+        self.floppy_drives.get(drive)?.as_ref()
+    }
+
+    /// Returns the writable media of `drive` when it is inserted.
+    fn inserted_floppy_mut(&mut self, drive: usize) -> Option<&mut MountedFloppy> {
+        if !self.fdd.inserted(drive) {
+            return None;
+        }
+        self.floppy_drives.get_mut(drive)?.as_mut()
     }
 
     /// Forwards a completed-command edge to the IOC FDC signal.
@@ -522,12 +540,9 @@ impl<T: TraceSink> X68kBus<T> {
         };
         self.fdc.set_drive_ready_mask(ready_mask);
         let mut protected_mask = 0u8;
-        for (index, drive) in self.floppy_drives.iter().enumerate() {
-            if drive
-                .as_ref()
-                .is_some_and(|mounted| mounted.image().write_protected)
-            {
-                protected_mask |= 1 << index;
+        for drive in 0..self.floppy_drives.len() {
+            if self.fdc_drive_write_protected(drive) {
+                protected_mask |= 1 << drive;
             }
         }
         self.fdc.set_drive_write_protected_mask(protected_mask);
@@ -545,7 +560,7 @@ impl<T: TraceSink> X68kBus<T> {
             if let Some(mounted) = self.floppy_drives[drive].take() {
                 mounted.eject();
             }
-            self.fdd.set_inserted(drive, false);
+            self.fdd.eject(drive);
         }
         self.sync_fdc_ready_lines();
         self.sync_fdd_interrupt();
@@ -561,7 +576,11 @@ impl<T: TraceSink> X68kBus<T> {
         self.insert_floppy_backed(drive, image, path.into())
     }
 
-    /// Mounts a floppy image into `drive` with the requested backing.
+    /// Mounts a floppy image into `drive` with the requested backing. A disk
+    /// that replaces another one empties the drive first, like the removal of
+    /// a physical disk. A disk inserted while the machine runs arrives after
+    /// `floppy_drive::INSERT_DELAY_REVOLUTIONS` revolutions. A disk mounted
+    /// before power-on arrives at once.
     pub fn insert_floppy_backed(
         &mut self,
         drive: usize,
@@ -575,10 +594,26 @@ impl<T: TraceSink> X68kBus<T> {
             previous.eject();
         }
         self.floppy_drives[drive] = Some(device::floppy::mounted_from_backing(image, backing));
-        self.fdd.set_inserted(drive, true);
+        let delayed = self.current_cycle != 0;
+        self.fdd.insert(drive, delayed);
+        if delayed {
+            let delay_cycles = device::floppy_drive::insert_delay_cycles(
+                self.cpu_clock_hz,
+                FLOPPY_REVOLUTIONS_PER_MINUTE,
+            );
+            self.scheduler
+                .schedule(EventX68k::FddArrival, self.current_cycle + delay_cycles);
+        }
         self.sync_fdc_ready_lines();
         self.sync_fdd_interrupt();
         Ok(())
+    }
+
+    /// Inserts the floppy disks that are on their way into their drives.
+    pub(super) fn on_floppy_arrival(&mut self) {
+        self.fdd.complete_arrivals();
+        self.sync_fdc_ready_lines();
+        self.sync_fdd_interrupt();
     }
 
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
@@ -595,7 +630,7 @@ impl<T: TraceSink> X68kBus<T> {
             return;
         };
         mounted.eject();
-        self.fdd.set_inserted(drive, false);
+        self.fdd.eject(drive);
         self.sync_fdc_ready_lines();
         self.sync_fdd_interrupt();
     }
@@ -805,6 +840,75 @@ mod tests {
             "eject latches FDD"
         );
         assert_eq!(bus.m68000_acknowledge_interrupt(1), 0x41);
+    }
+
+    /// Advances the bus to `cycle` and serves the events due by then.
+    fn run_to(bus: &mut X68kBus, cycle: u64) {
+        bus.advance_idle_to(cycle);
+        bus.process_due_events();
+    }
+
+    /// Returns the cycles from a runtime insert until the disk arrives.
+    fn insert_delay(bus: &X68kBus) -> u64 {
+        device::floppy_drive::insert_delay_cycles(
+            bus.cpu_clock_hz,
+            super::FLOPPY_REVOLUTIONS_PER_MINUTE,
+        )
+    }
+
+    /// Mounts a disk at power-on in drive 0, starts the motor, swaps the disk
+    /// at `swap_cycle` and returns the arrival cycle of the new disk.
+    fn swap_disk_at(bus: &mut X68kBus, swap_cycle: u64) -> u64 {
+        bus.insert_floppy(0, ramp_disk(), None).unwrap();
+        write_register(bus, 0xE94007, 0x80);
+        write_register(bus, 0xE94005, 0x01);
+        run_to(bus, swap_cycle);
+        bus.insert_floppy(0, two_sector_disk(), None).unwrap();
+        swap_cycle + insert_delay(bus)
+    }
+
+    #[test]
+    fn swap_reports_the_empty_drive_until_the_new_disk_arrives() {
+        let mut bus = bus(X68kModel::X68000);
+        write_register(&mut bus, 0xE9C001, 0x0F);
+        let arrival = swap_disk_at(&mut bus, 1000);
+
+        assert_ne!(
+            read_register(&mut bus, 0xE9C001) & 0x40,
+            0,
+            "the old disk leaves the drive"
+        );
+        write_register(&mut bus, 0xE94005, 0x01);
+        assert_eq!(read_register(&mut bus, 0xE94005) & 0x80, 0);
+        assert!(bus.inserted_floppy(0).is_none());
+        assert_eq!(bus.fdd.ready_mask(), 0);
+
+        run_to(&mut bus, arrival - 1);
+        assert_eq!(read_register(&mut bus, 0xE9C001) & 0x40, 0);
+        assert_eq!(read_register(&mut bus, 0xE94005) & 0x80, 0);
+
+        run_to(&mut bus, arrival);
+        assert_ne!(
+            read_register(&mut bus, 0xE9C001) & 0x40,
+            0,
+            "the new disk arrives"
+        );
+        write_register(&mut bus, 0xE94005, 0x01);
+        assert_ne!(read_register(&mut bus, 0xE94005) & 0x80, 0);
+        assert!(bus.inserted_floppy(0).is_some());
+        assert_eq!(bus.fdd.ready_mask(), 0x01);
+    }
+
+    #[test]
+    fn reset_keeps_a_disk_on_its_way() {
+        let mut bus = bus(X68kModel::X68000);
+        let arrival = swap_disk_at(&mut bus, 1000);
+        bus.m68000_reset_line(true);
+
+        run_to(&mut bus, arrival);
+        write_register(&mut bus, 0xE94005, 0x01);
+        assert_ne!(read_register(&mut bus, 0xE94005) & 0x80, 0);
+        assert!(bus.inserted_floppy(0).is_some());
     }
 
     #[test]

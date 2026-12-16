@@ -279,10 +279,6 @@ const INTERRUPT_DELAY_CYCLES: u64 = 512;
 /// Rotation speed of a 2HD floppy disk in revolutions per minute.
 const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 360;
 
-/// Revolutions of a newly inserted floppy disk until the drive raises its
-/// ready line. The drive raises the line once the disk spins.
-const FLOPPY_READY_DELAY_REVOLUTIONS: u64 = 3;
-
 /// Mouse interrupt timer register default (port 0xBFDB).
 ///
 /// Lower 2 bits select periodic interrupt rate: 0x00 = 120 Hz (default).
@@ -780,7 +776,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Inserts a floppy disk image with the requested backing (drive 0-3). A
     /// disk that replaces another one drops the ready line first, like the
     /// removal of a physical disk. A disk inserted while the machine runs
-    /// raises the ready line after `FLOPPY_READY_DELAY_REVOLUTIONS` revolutions.
+    /// raises the ready line after `floppy_drive::INSERT_DELAY_REVOLUTIONS`
+    /// revolutions.
     /// A disk mounted before power-on is ready at once.
     pub fn insert_floppy_backed(
         &mut self,
@@ -798,9 +795,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.signal_floppy_ready_change(interface, drive, true);
         } else {
             self.floppy.set_drive_ready_pending(drive, true);
-            let delay_cycles =
-                u64::from(self.clocks.cpu_clock_hz) * 60 * FLOPPY_READY_DELAY_REVOLUTIONS
-                    / FLOPPY_REVOLUTIONS_PER_MINUTE;
+            let delay_cycles = device::floppy_drive::insert_delay_cycles(
+                u64::from(self.clocks.cpu_clock_hz),
+                FLOPPY_REVOLUTIONS_PER_MINUTE,
+            );
             self.scheduler
                 .schedule(Event98::FloppyReady, self.current_cycle + delay_cycles);
             self.update_next_event_cycle();

@@ -1065,6 +1065,7 @@ impl<T: TraceSink> X68kBus<T> {
                 | EventX68k::SccMouse => {}
                 EventX68k::Fdc => self.on_fdc_drq(),
                 EventX68k::FdcInterrupt => self.on_fdc_seek_complete(),
+                EventX68k::FddArrival => self.on_floppy_arrival(),
                 EventX68k::Hdc => self.on_storage_hdc_due(),
                 EventX68k::Spc => self.on_storage_spc_due(),
                 EventX68k::OpmTimerA => self.on_opm_timer_expired(0, event.fire_cycle),
@@ -1144,7 +1145,11 @@ impl<T: TraceSink> X68kBus<T> {
         self.dmac_stall_remainder = 0;
         self.dmac_wait_clocks = 0;
         self.dmac_refresh_access_count = 0;
+        let floppy_arrival = self.scheduler.event_cycle(EventX68k::FddArrival);
         self.scheduler = X68kScheduler::new();
+        if let Some(cycle) = floppy_arrival {
+            self.scheduler.schedule(EventX68k::FddArrival, cycle);
+        }
         self.initialize_device_pins();
         self.schedule_events();
     }
