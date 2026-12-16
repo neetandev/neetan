@@ -260,4 +260,4 @@ signed fill, with `bytevector-copy!` keeping the R7RS-small argument order.
 
 ## License
 
-This crate is licensed under the [MIT No Attribution (MIT-0)](https://opensource.org/license/mit-0) license.
+This crate is licensed under the [BSD Zero Clause License (0BSD)](https://opensource.org/license/0bsd) license.

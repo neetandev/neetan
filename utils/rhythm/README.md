@@ -108,4 +108,4 @@ specific ones.
 ## License
 
 `evolve_rhythm.py` and `rhythm.bin` are licensed under the
-[MIT No Attribution (MIT-0)](https://opensource.org/license/mit-0) license.
+[BSD Zero Clause License (0BSD)](https://opensource.org/license/0bsd) license.

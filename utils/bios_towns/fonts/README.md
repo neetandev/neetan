@@ -23,5 +23,5 @@ explains why Japanese law does not protect typefaces of this kind.
 
 ## Licence
 
-The MIT-0 licence of `../LICENSE` covers the `.bit` files as a format and a container. It grants
+The 0BSD licence of `../LICENSE` covers the `.bit` files as a format and a container. It grants
 no rights in the FM Towns hardware typeface.

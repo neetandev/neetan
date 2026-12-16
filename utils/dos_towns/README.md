@@ -40,5 +40,5 @@ checked in.
 ## Licence
 
 The sources in this directory (the assembly sources, the builder, the Makefile) are licensed
-under the [MIT No Attribution (MIT-0)](https://opensource.org/license/mit-0) licence, see
+under the [BSD Zero Clause License (0BSD)](https://opensource.org/license/0bsd) licence, see
 `LICENSE`.

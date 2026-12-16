@@ -1,5 +1,5 @@
 ; Dhrystone Benchmark Version 2.1, NASM port for NEC PC-98.
-; Licensed under MIT-0.
+; Licensed under 0BSD.
 ;
 ; Translated from dhry.p (Pascal, Reinhold P. Weicker, 1988).
 ;
