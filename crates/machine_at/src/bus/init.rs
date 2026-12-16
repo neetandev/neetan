@@ -411,5 +411,7 @@ impl<T: TraceSink> AtBus<T> {
         // 2 font upload, the INT 1Fh/43h font vectors and the BDA video block.
         self.initialize_video_bda_state();
         self.bios_set_video_mode(0x03);
+
+        self.sync_floppy_arrival_event();
     }
 }

@@ -3,12 +3,14 @@
 //! side-by-side captures against the real ct486 ROM set.
 
 use common::NoTrace;
+use device::floppy::FloppyImage;
 use machine_at::AtMachine;
 
 use super::{
     FLOPPY_360K_SIZE, FLOPPY_720K_SIZE, FLOPPY_1200K_SIZE, FLOPPY_1232K_SIZE, FLOPPY_1440K_SIZE,
     RESULT, boot_and_run, create_machine_dx50, create_machine_dx66, inject_and_run,
-    make_pattern_floppy, read_ram_u8, read_ram_u16, write_bytes,
+    insert_arrived_floppy, make_pattern_floppy, make_pattern_floppy_data, read_ram_u8,
+    read_ram_u16, wait_for_floppy_arrival, write_bytes,
 };
 
 /// FLAGS bit 0: carry.
@@ -17,6 +19,12 @@ const FLAGS_CARRY: u16 = 0x0001;
 const DATA_BUFFER: u32 = 0x8000;
 /// Cycle budget for one injected INT 13h script against the HLE BIOS.
 const INT13H_BUDGET: u64 = 20_000_000;
+/// Cycle budget of a script that must end before a runtime insert arrives.
+const ON_ITS_WAY_BUDGET: u64 = 1_000_000;
+/// Bytes of one 1.44 MB sector.
+const SECTOR_SIZE: usize = 512;
+/// Fill byte of CHS 0/0/2 on the disk that replaces the pattern floppy.
+const SWAPPED_SECTOR_FILL: u8 = 0xC3;
 
 /// BIOS data area: diskette recalibrate and interrupt status.
 const BDA_FLOPPY_RECALIBRATE: u32 = 0x43E;
@@ -301,10 +309,7 @@ fn read_after_media_change_reports_06_then_succeeds() {
         .insert_floppy(0, make_pattern_floppy(FLOPPY_1440K_SIZE), None)
         .expect("insert pattern floppy");
     boot_to_halt!(machine);
-    machine
-        .bus
-        .insert_floppy(0, make_pattern_floppy(FLOPPY_1440K_SIZE), None)
-        .expect("swap pattern floppy");
+    insert_arrived_floppy(&mut machine, 0, make_pattern_floppy(FLOPPY_1440K_SIZE));
 
     let call = Int13hCall {
         ax: 0x0201,
@@ -754,10 +759,7 @@ fn media_change_status_reports_and_persists() {
         .insert_floppy(0, make_pattern_floppy(FLOPPY_1440K_SIZE), None)
         .expect("insert pattern floppy");
     boot_to_halt!(machine);
-    machine
-        .bus
-        .insert_floppy(0, make_pattern_floppy(FLOPPY_1440K_SIZE), None)
-        .expect("swap pattern floppy");
+    insert_arrived_floppy(&mut machine, 0, make_pattern_floppy(FLOPPY_1440K_SIZE));
 
     let status_call = Int13hCall {
         ax: 0x1600,
@@ -781,6 +783,64 @@ fn media_change_status_reports_and_persists() {
     assert_slot(&machine, 1, 0x0600, true, "change persists");
     assert_slot(&machine, 2, 0x0600, true, "read consumes the change");
     assert_slot(&machine, 3, 0x0000, false, "change cleared");
+}
+
+#[test]
+fn disk_on_its_way_reads_as_empty_and_reports_the_change() {
+    let mut machine = create_machine_dx50();
+    machine
+        .bus
+        .insert_floppy(0, make_pattern_floppy(FLOPPY_1440K_SIZE), None)
+        .expect("insert pattern floppy");
+    boot_to_halt!(machine);
+    let mut swapped = make_pattern_floppy_data(FLOPPY_1440K_SIZE);
+    swapped[SECTOR_SIZE..2 * SECTOR_SIZE].fill(SWAPPED_SECTOR_FILL);
+    machine
+        .bus
+        .insert_floppy(
+            0,
+            FloppyImage::from_img_bytes(&swapped).expect("build swapped floppy"),
+            None,
+        )
+        .expect("swap floppy");
+    assert!(!machine.bus.floppy_present(0));
+
+    let status_call = Int13hCall {
+        ax: 0x1600,
+        cx: 0,
+        dx: 0x0000,
+        es: 0,
+        bx: 0,
+    };
+    let read_call = Int13hCall {
+        ax: 0x0201,
+        cx: 0x0002,
+        dx: 0x0000,
+        es: (DATA_BUFFER >> 4) as u16,
+        bx: 0,
+    };
+    let script = int13h_script(&[read_call, status_call]);
+    write_bytes(&mut machine, RESULT, &[0; 8]);
+    inject_and_run(&mut machine, &script, &[], ON_ITS_WAY_BUDGET);
+    assert!(
+        !machine.bus.floppy_present(0),
+        "the script ran before the arrival"
+    );
+    assert_slot(&machine, 0, 0x8000, true, "read times out");
+    assert_slot(&machine, 1, 0x0600, true, "change line active");
+
+    wait_for_floppy_arrival(&mut machine, 0);
+    let script = int13h_script(&[read_call, read_call]);
+    inject_and_run(&mut machine, &script, &[], INT13H_BUDGET);
+    assert_slot(&machine, 0, 0x0600, true, "arrived media changed");
+    assert_slot(&machine, 1, 0x0001, false, "retry succeeds");
+    for offset in 0..SECTOR_SIZE as u32 {
+        assert_eq!(
+            read_ram_u8(&machine, DATA_BUFFER + offset),
+            SWAPPED_SECTOR_FILL,
+            "sector of the arrived disk, byte {offset}"
+        );
+    }
 }
 
 #[test]

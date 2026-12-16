@@ -31,6 +31,9 @@ pub const FLOPPY_1440K_SIZE: usize = 1_474_560;
 pub const AT_FLAT_CYLINDER_SIZE: usize = 16 * 63 * 512;
 /// Physical load address of the boot sector.
 pub const BOOT_SECTOR_ADDRESS: u32 = 0x7C00;
+/// Largest number of scheduled events a runtime floppy insert waits for its
+/// arrival.
+const ARRIVAL_EVENT_LIMIT: usize = 100_000;
 
 /// Runs the machine in 1M-cycle slices until the CPU halts, panicking after
 /// 500M cycles. Returns the cycles consumed.
@@ -190,6 +193,35 @@ pub fn inject_and_run(
         state
     });
     machine.run_for(budget)
+}
+
+/// Inserts `image` into `drive` while the machine runs and advances the bus
+/// through its scheduled events until the disk arrives.
+pub fn insert_arrived_floppy(machine: &mut AtMachine<NoTrace>, drive: usize, image: FloppyImage) {
+    machine
+        .bus
+        .insert_floppy(drive, image, None)
+        .expect("insert floppy");
+    wait_for_floppy_arrival(machine, drive);
+}
+
+/// Advances the bus through its scheduled events until the disk on its way
+/// into `drive` arrives.
+pub fn wait_for_floppy_arrival(machine: &mut AtMachine<NoTrace>, drive: usize) {
+    use common::Bus;
+
+    for _ in 0..ARRIVAL_EVENT_LIMIT {
+        if machine.bus.floppy_present(drive) {
+            return;
+        }
+        let next_event = machine
+            .bus
+            .next_event_cycle()
+            .expect("the arrival is scheduled");
+        let next_cycle = next_event.max(machine.bus.current_cycle() + 1);
+        machine.bus.set_current_cycle(next_cycle);
+    }
+    panic!("the disk in drive {drive} did not arrive");
 }
 
 /// Boots to the idle halt, then injects and runs test code.

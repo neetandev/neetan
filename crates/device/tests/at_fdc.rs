@@ -13,6 +13,12 @@ type AtUpd765aFdc = Upd765aFdc<UPD765_PLATFORM_ISA_AT>;
 /// DOR value: reset released, IRQ/DMA gate on, drive 0 selected, motor 0 on.
 const DOR_RUNNING: u8 = 0x1C;
 
+/// Machine cycle of a power-on insert, which makes the disk present at once.
+const POWER_ON_CYCLE: u64 = 0;
+
+/// Insert delay of a runtime insert in machine cycles.
+const INSERT_DELAY_CYCLES: u64 = 500;
+
 fn image_1440k() -> FloppyImage {
     FloppyImage::from_img_bytes(&vec![0u8; 1_474_560]).unwrap()
 }
@@ -114,7 +120,7 @@ fn dir_change_latch_over_insert_step_and_motor() {
     fdc.write_dor(DOR_RUNNING);
 
     // Insert latches the change bit until a step with media.
-    fdc.insert_drive(0, image_1440k(), None);
+    fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
     assert_eq!(fdc.read_dir(), 0xFF);
     fdc.clear_disk_change_on_step(0);
     assert_eq!(fdc.read_dir(), 0x7F);
@@ -129,19 +135,19 @@ fn dir_change_latch_over_insert_step_and_motor() {
 fn ccr_rate_matching_per_media() {
     let mut fdc = running_fdc();
 
-    fdc.insert_drive(0, image_1440k(), None);
+    fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
     fdc.write_ccr(0x00);
     assert_eq!(fdc.data_rate(), FdcDataRate::Rate500Kbps);
     assert!(fdc.data_rate_matches(0));
     fdc.write_ccr(0x02);
     assert!(!fdc.data_rate_matches(0), "1.44 MB needs 500 kbps");
 
-    fdc.insert_drive(0, image_720k(), None);
+    fdc.insert_drive(0, image_720k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
     assert!(fdc.data_rate_matches(0), "720 KB reads at 250 kbps");
     fdc.write_ccr(0x00);
     assert!(!fdc.data_rate_matches(0));
 
-    fdc.insert_drive(0, image_360k(), None);
+    fdc.insert_drive(0, image_360k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
     fdc.write_ccr(0x01);
     assert!(
         fdc.data_rate_matches(0),
@@ -189,7 +195,7 @@ fn write_protection_reported_from_image() {
     let mut fdc = running_fdc();
     let mut image = image_1440k();
     image.write_protected = true;
-    fdc.insert_drive(0, image, None);
+    fdc.insert_drive(0, image, None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
     assert!(fdc.is_write_protected(0));
 
     fdc.write_data(0x04);

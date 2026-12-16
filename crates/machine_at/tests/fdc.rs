@@ -99,6 +99,25 @@ fn pump_one_millisecond(bus: &mut AtBus) {
     }
 }
 
+/// Largest number of scheduled events a runtime floppy insert waits for its
+/// arrival.
+const ARRIVAL_EVENT_LIMIT: usize = 100_000;
+
+/// Inserts `image` into `drive` while the bus runs and advances the bus
+/// through its scheduled events until the disk arrives.
+fn insert_arrived_floppy(bus: &mut AtBus, drive: usize, image: FloppyImage) {
+    bus.insert_floppy(drive, image, None).unwrap();
+    for _ in 0..ARRIVAL_EVENT_LIMIT {
+        if bus.floppy_present(drive) {
+            return;
+        }
+        let next_event = bus.next_event_cycle().expect("the arrival is scheduled");
+        let next_cycle = next_event.max(bus.current_cycle() + 1);
+        bus.set_current_cycle(next_cycle);
+    }
+    panic!("the disk in drive {drive} did not arrive");
+}
+
 /// Reads the seven result bytes from the data register.
 fn read_result7(bus: &mut AtBus) -> [u8; 7] {
     let mut result = [0u8; 7];
@@ -186,7 +205,7 @@ fn dir_media_change_clears_on_seek() {
     // Motor on, empty drive: change bit set.
     assert_eq!(bus.io_read_byte(0x3F7), 0xFF);
 
-    bus.insert_floppy(0, patterned_1440k(), None).unwrap();
+    insert_arrived_floppy(&mut bus, 0, patterned_1440k());
     assert_eq!(bus.io_read_byte(0x3F7), 0xFF, "insert latches the bit");
 
     // SEEK drive 0 to cylinder 1 steps the head and clears the latch.
