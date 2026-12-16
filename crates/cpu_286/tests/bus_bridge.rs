@@ -276,6 +276,47 @@ fn interrupt_request_wakes_the_halt_and_takes_the_vector_of_the_bus() {
     assert_eq!(stack_word(&bus, STACK_POINTER - 4), CODE_SEGMENT);
 }
 
+/// Vector that the core reads from the floating data bus.
+const FLOATING_VECTOR: u8 = 0xFF;
+
+/// Offset of the handler of the floating vector in the handler segment.
+const FLOATING_HANDLER_OFFSET: u16 = 0x0010;
+
+/// INTR rises at every clock of a loop of a memory write with nine wait cycles and a short
+/// jump. The jump leaves a fetch restart pending at the interrupt, and the code fetch runs
+/// between the two interrupt acknowledge cycles. Every run takes the vector of the bus with
+/// one acknowledge.
+#[test]
+fn interrupt_after_a_short_jump_takes_the_vector_of_the_bus() {
+    const LOOP_PROGRAM: [u8; 6] = [
+        STI, //
+        0xA2, 0x00, 0x02, // MOV [0200], AL
+        0xEB, 0xFB, // JMP SHORT to the MOV
+    ];
+    const WAIT_CYCLES: i64 = 9;
+    for start_cycle in 20..100 {
+        let mut bus = bus_with_program(&LOOP_PROGRAM);
+        bus.memory_wait_cycles = WAIT_CYCLES;
+        bus.vector(EXTERNAL_VECTOR, HANDLER_SEGMENT, 0);
+        bus.vector(FLOATING_VECTOR, HANDLER_SEGMENT, FLOATING_HANDLER_OFFSET);
+        bus.place(linear(HANDLER_SEGMENT, 0), &[0xBB, 0x77, 0x00, HALT]);
+        bus.place(
+            linear(HANDLER_SEGMENT, FLOATING_HANDLER_OFFSET),
+            &[0xBB, 0xFF, 0x00, HALT],
+        );
+        bus.irq_vector = EXTERNAL_VECTOR;
+        bus.irq_from_cycle = Some(start_cycle);
+        let mut cpu = real_mode_core(INITIAL_FLAGS);
+        run_to_halt(&mut cpu, &mut bus);
+        assert_eq!(cpu.bx(), 0x0077, "INTR from cycle {start_cycle}");
+        assert_eq!(
+            bus.accesses_of(AccessKind::Acknowledge).len(),
+            1,
+            "INTR from cycle {start_cycle}"
+        );
+    }
+}
+
 /// A halt with IF clear ignores INTR, [HAR] p.36. The run ends early and a further run takes
 /// no clock and no acknowledge. Once IF is set, the pending request wakes the CPU.
 #[test]

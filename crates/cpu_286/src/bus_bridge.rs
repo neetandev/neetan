@@ -103,13 +103,9 @@ impl BusBridge {
         }
     }
 
-    /// Starts a bus cycle in its Ts clock. A cycle other than an interrupt acknowledge ends an
-    /// unfinished acknowledge pair.
+    /// Starts a bus cycle in its Ts clock.
     #[inline(always)]
     pub(crate) fn start_cycle(&mut self, address: u32, status: BusStatus, bhe_active: bool) {
-        if status != BusStatus::InterruptAcknowledge {
-            self.first_acknowledge_done = false;
-        }
         self.address = address;
         self.status = status;
         self.bhe_active = bhe_active;
@@ -213,7 +209,9 @@ impl BusBridge {
     /// Performs the device access of the bus cycle in progress, takes its wait cycles and
     /// latches the yield and reset requests. A byte at an even address travels on D7-D0, a byte
     /// at an odd address on D15-D8. The second interrupt acknowledge cycle of a pair calls
-    /// `acknowledge_irq` once, also when `has_irq` is false by then.
+    /// `acknowledge_irq` once, also when `has_irq` is false by then. The interrupt controller
+    /// counts only the acknowledge cycles: a code fetch between the two cycles of a pair leaves
+    /// the pair open.
     fn perform_access<B: common::Bus>(&mut self, bus: &mut B) {
         let address = self.address;
         let port = address as u16;
@@ -630,9 +628,12 @@ mod tests {
     }
 
     #[test]
-    fn other_cycles_end_an_unfinished_acknowledge_pair() {
+    fn a_code_fetch_between_the_cycles_keeps_the_acknowledge_pair() {
         let mut bridge = BusBridge::new();
-        let mut bus = RecordingBus::default();
+        let mut bus = RecordingBus {
+            vector: 0x14,
+            ..RecordingBus::default()
+        };
         run_cycle(
             &mut bridge,
             &mut bus,
@@ -651,8 +652,8 @@ mod tests {
             false,
             0,
         );
-        assert!(bus.calls.is_empty());
-        assert_eq!(bridge.read_data(), FLOATING_WORD);
+        assert_eq!(bus.calls, ["acknowledge_irq"]);
+        assert_eq!(bridge.read_data(), 0xFF14);
     }
 
     #[test]
