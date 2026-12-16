@@ -10,9 +10,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Executes the pending 640KB FDD HLE operation using the extension ROM stack frame.
     ///
-    /// The PC-9801-09 ROM pushes DS, SI, DI, ES, BP, DX, CX, BX, AX (9 words)
-    /// before dispatching to the entry-8 INT 1Bh handler. The ROM triggers
-    /// the trap via `OUT TRAP_PORT, AL`, then pops all registers and IRETs.
+    /// The INT 1Bh handler of the system BIOS pushes DS, SI, DI, ES, BP, DX,
+    /// CX, BX, AX (9 words) and jumps to entry 8 of the ROM that the DISK_XROM
+    /// table names for the device type. The ROM triggers the trap via
+    /// `OUT TRAP_PORT, AL`, then pops all registers and IRETs.
     /// The stack frame at SS:SP has:
     /// SP+0x00: AX, SP+0x02: BX, SP+0x04: CX, SP+0x06: DX, SP+0x08: BP,
     /// SP+0x0A: ES, SP+0x0C: DI, SP+0x0E: SI, SP+0x10: DS,
