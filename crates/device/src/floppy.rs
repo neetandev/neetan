@@ -505,6 +505,17 @@ impl FloppyImage {
     }
 }
 
+/// A data field that a format command writes into one sector of the new track.
+#[derive(Debug, Clone, Copy)]
+pub struct FormatDataField<'a> {
+    /// The slot of the sector in the formatted track.
+    pub slot: usize,
+    /// The written data. A shorter field keeps the fill byte after it.
+    pub data: &'a [u8],
+    /// Whether the field carries the deleted data address mark.
+    pub deleted_mark: bool,
+}
+
 /// File write-back targets produced by an in-memory sector write.
 #[derive(Debug, Clone)]
 pub struct SectorWriteBack {
@@ -705,21 +716,31 @@ impl MountedFloppy {
         }
     }
 
-    /// Formats a track and re-emits the image atomically. The image is
-    /// reparsed from the new bytes so per-sector source offsets stay
-    /// valid for subsequent write-through.
+    /// Formats a track, stores the written data fields in their slots and
+    /// re-emits the image atomically. The image is reparsed from the new
+    /// bytes so per-sector source offsets stay valid for subsequent
+    /// write-through.
     pub fn format_track(
         &mut self,
         track_index: usize,
         chrn: &[(u8, u8, u8, u8)],
         data_n: u8,
         fill_byte: u8,
+        data_fields: &[FormatDataField<'_>],
     ) {
         if self.read_only {
             return;
         }
         self.image
             .format_track(track_index, chrn, data_n, fill_byte);
+        for field in data_fields {
+            self.image.write_sector_payload_at(
+                track_index,
+                field.slot,
+                field.data,
+                field.deleted_mark,
+            );
+        }
         self.dirty = true;
 
         let Some(backend) = self.backend.as_mut() else {
@@ -1112,7 +1133,7 @@ mod tests {
         let identity = mounted.identity();
 
         // Re-format track 0 with two sectors instead of one.
-        mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5);
+        mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5, &[]);
 
         // After format_track + re-emit + reparse, source_offsets should be
         // populated again, and a subsequent sector write reaches the file.
@@ -1175,7 +1196,7 @@ mod tests {
 
         // HDM can only represent 1024-byte sectors. Formatting a track as
         // 256-byte sectors must not silently rewrite the file as zeroed HDM.
-        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5);
+        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, &[]);
 
         assert!(mounted.is_dirty());
         let raw = std::fs::read(&path).unwrap();
@@ -1224,7 +1245,7 @@ mod tests {
         let image = FloppyImage::from_fdi_bytes(&original).unwrap();
         let mut mounted = MountedFloppy::new(image, Some(path.clone()));
         let chrn: Vec<(u8, u8, u8, u8)> = (1..=8).map(|record| (0, 1, record, 3)).collect();
-        mounted.format_track(1, &chrn, 3, 0xE5);
+        mounted.format_track(1, &chrn, 3, 0xE5, &[]);
         assert!(!mounted.is_dirty());
 
         let pattern = [0x5Au8; 1024];
@@ -1260,6 +1281,46 @@ mod tests {
         );
     }
 
+    /// Verifies that the data fields of an interleaved FORMAT TRACK reach the
+    /// file at the position of their records.
+    #[test]
+    fn mounted_floppy_fdi_format_track_stores_data_fields_of_an_interleaved_track() {
+        let original = build_fdi_2hd();
+        let file = TemporaryFile::new("floppy_test", "image.fdi", &original);
+        let path = file.path().to_path_buf();
+
+        let image = FloppyImage::from_fdi_bytes(&original).unwrap();
+        let mut mounted = MountedFloppy::new(image, Some(path.clone()));
+        let records = [1u8, 5, 2, 6, 3, 7, 4, 8];
+        let chrn: Vec<(u8, u8, u8, u8)> = records.iter().map(|&record| (0, 1, record, 3)).collect();
+        let payloads: Vec<Vec<u8>> = records.iter().map(|&record| vec![record; 1024]).collect();
+        let fields: Vec<FormatDataField<'_>> = payloads
+            .iter()
+            .enumerate()
+            .map(|(slot, payload)| FormatDataField {
+                slot,
+                data: payload,
+                deleted_mark: false,
+            })
+            .collect();
+        mounted.format_track(1, &chrn, 3, 0xE5, &fields);
+        assert!(!mounted.is_dirty());
+        mounted.flush().expect("flush succeeds");
+        drop(mounted);
+
+        let raw = std::fs::read(&path).unwrap();
+        let track_start = fdi::FDI_STANDARD_HEADER_SIZE + 8 * 1024;
+        for record in 1..=8usize {
+            let start = track_start + (record - 1) * 1024;
+            assert!(
+                raw[start..start + 1024]
+                    .iter()
+                    .all(|&byte| usize::from(byte) == record),
+                "record {record}"
+            );
+        }
+    }
+
     /// Verifies that a FORMAT TRACK that FDI cannot represent leaves the file unchanged and the mount dirty.
     #[test]
     fn mounted_floppy_fdi_incompatible_format_stays_dirty_and_leaves_file_unchanged() {
@@ -1270,7 +1331,7 @@ mod tests {
         let image = FloppyImage::from_fdi_bytes(&original).unwrap();
         let mut mounted = MountedFloppy::new(image, Some(path.clone()));
 
-        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5);
+        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, &[]);
 
         assert!(mounted.is_dirty());
         let raw = std::fs::read(&path).unwrap();
@@ -1382,7 +1443,7 @@ mod tests {
         let image = FloppyImage::from_nfd_bytes(&original).unwrap();
         let mut mounted = MountedFloppy::new(image, Some(path.clone()));
 
-        mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5);
+        mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5, &[]);
 
         assert!(!mounted.is_dirty());
         mounted.flush().expect("flush succeeds");
@@ -1404,7 +1465,7 @@ mod tests {
         let image = FloppyImage::from_nfd_bytes(&original).unwrap();
         let mut mounted = MountedFloppy::new(image, Some(path.clone()));
 
-        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5);
+        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, &[]);
 
         assert!(mounted.is_dirty());
         let raw = std::fs::read(&path).unwrap();
@@ -1472,7 +1533,7 @@ mod tests {
         // After a successful format_track + replace_atomic + reparse,
         // dirty must be false. Pins down the success-path post-condition
         // for the planned restructure of the assignment site.
-        mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5);
+        mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5, &[]);
         assert!(
             !mounted.is_dirty(),
             "successful format_track must clear dirty"
