@@ -1,0 +1,243 @@
+//! The access lights of a session: one host time latch for each drive type.
+
+use std::time::{Duration, Instant};
+
+use common::DriveActivity;
+use sdl3_backend::AccessLights;
+
+use super::Session;
+
+/// The time a light stays fully lit after the last access.
+const HOLD: Duration = Duration::from_millis(250);
+
+/// The time a light fades out after the hold.
+const FADE: Duration = Duration::from_millis(150);
+
+/// The host time of the last access of one drive type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AccessLatch {
+    /// The instant of the last access, `None` before the first access.
+    last_access: Option<Instant>,
+}
+
+impl AccessLatch {
+    /// Records an access at `now`.
+    fn record(&mut self, now: Instant) {
+        self.last_access = Some(now);
+    }
+
+    /// The intensity of the light at `now`: 1 during the hold, a linear fade
+    /// to 0 over the fade time, then 0.
+    fn intensity(&self, now: Instant) -> f32 {
+        let Some(last_access) = self.last_access else {
+            return 0.0;
+        };
+        let elapsed = now.saturating_duration_since(last_access);
+        if elapsed <= HOLD {
+            return 1.0;
+        }
+        let fading = (elapsed - HOLD).as_secs_f32() / FADE.as_secs_f32();
+        (1.0 - fading).max(0.0)
+    }
+}
+
+/// The access latches of the floppy disk, hard disk and CD-ROM drives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DriveLights {
+    /// The latch of the floppy disk drives.
+    floppy: AccessLatch,
+    /// The latch of the hard disk drives.
+    hard_disk: AccessLatch,
+    /// The latch of the CD-ROM drives.
+    cdrom: AccessLatch,
+}
+
+impl DriveLights {
+    /// Records the drive types of `activity` as accessed at `now`.
+    fn record(&mut self, activity: DriveActivity, now: Instant) {
+        if activity.floppy {
+            self.floppy.record(now);
+        }
+        if activity.hard_disk {
+            self.hard_disk.record(now);
+        }
+        if activity.cdrom {
+            self.cdrom.record(now);
+        }
+    }
+
+    /// The intensities of the lights at `now`.
+    fn lights(&self, now: Instant) -> AccessLights {
+        AccessLights {
+            floppy: self.floppy.intensity(now),
+            hard_disk: self.hard_disk.intensity(now),
+            cdrom: self.cdrom.intensity(now),
+            ..AccessLights::DARK
+        }
+    }
+}
+
+impl Session {
+    /// Takes the drive activity of the machine since the last poll and
+    /// records it at `now`.
+    pub(super) fn poll_drive_activity(&mut self, now: Instant) {
+        let activity = self.machine.take_drive_activity();
+        self.drive_lights.record(activity, now);
+    }
+
+    /// The access lights at `now` in the size of `display_scale` physical
+    /// pixels per logical unit. They are dark with the setting off and while
+    /// an overlay is open.
+    pub(super) fn access_lights(&self, now: Instant, display_scale: f32) -> AccessLights {
+        let lights = if !self.config.access_lights || self.overlay.is_some() {
+            AccessLights::DARK
+        } else {
+            self.drive_lights.lights(now)
+        };
+        AccessLights {
+            scale: display_scale,
+            ..lights
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use common::DriveActivity;
+    use sdl3_backend::AccessLights;
+
+    use super::{AccessLatch, DriveLights, FADE, HOLD};
+    use crate::{
+        help_overlay::HelpOverlay,
+        hotkeys::HotkeyList,
+        session::{
+            overlay::SessionOverlay,
+            test_support::{CallLog, FakeMachine, fake_machine, session_with},
+        },
+    };
+
+    /// The instant `milliseconds` after `start`.
+    fn at(start: Instant, milliseconds: u64) -> Instant {
+        start + Duration::from_millis(milliseconds)
+    }
+
+    #[test]
+    fn a_latch_is_dark_before_the_first_access() {
+        let latch = AccessLatch::default();
+        assert_eq!(latch.intensity(Instant::now()), 0.0);
+    }
+
+    #[test]
+    fn a_light_holds_then_fades_out() {
+        let start = Instant::now();
+        let mut latch = AccessLatch::default();
+        latch.record(start);
+        assert_eq!(latch.intensity(start), 1.0);
+        assert_eq!(latch.intensity(at(start, 249)), 1.0);
+        assert_eq!(latch.intensity(start + HOLD), 1.0);
+        let fading = latch.intensity(at(start, 251));
+        assert!(fading > 0.9 && fading < 1.0, "{fading}");
+        let half = latch.intensity(at(start, 325));
+        assert!((half - 0.5).abs() < 1e-3, "{half}");
+        assert_eq!(latch.intensity(start + HOLD + FADE), 0.0);
+        assert_eq!(latch.intensity(at(start, 1000)), 0.0);
+    }
+
+    #[test]
+    fn a_new_access_extends_the_hold_and_relights_a_fading_light() {
+        let start = Instant::now();
+        let mut latch = AccessLatch::default();
+        latch.record(start);
+        latch.record(at(start, 200));
+        assert_eq!(latch.intensity(at(start, 449)), 1.0);
+        assert!(latch.intensity(at(start, 500)) < 1.0);
+
+        latch.record(at(start, 520));
+        assert_eq!(latch.intensity(at(start, 520)), 1.0);
+        assert_eq!(latch.intensity(at(start, 769)), 1.0);
+    }
+
+    #[test]
+    fn each_drive_type_drives_its_own_light() {
+        let start = Instant::now();
+        let mut lights = DriveLights::default();
+        lights.record(
+            DriveActivity {
+                hard_disk: true,
+                ..DriveActivity::default()
+            },
+            start,
+        );
+        assert_eq!(
+            lights.lights(start),
+            AccessLights {
+                hard_disk: 1.0,
+                ..AccessLights::DARK
+            }
+        );
+        lights.record(
+            DriveActivity {
+                floppy: true,
+                cdrom: true,
+                ..DriveActivity::default()
+            },
+            at(start, 300),
+        );
+        let later = lights.lights(at(start, 300));
+        assert_eq!(later.floppy, 1.0);
+        assert_eq!(later.cdrom, 1.0);
+        assert!(later.hard_disk < 1.0 && later.hard_disk > 0.0);
+        lights.record(DriveActivity::default(), at(start, 400));
+        assert_eq!(lights.lights(at(start, 400)).hard_disk, 0.0);
+    }
+
+    #[test]
+    fn a_poll_takes_the_activity_of_the_machine() {
+        let log = CallLog::default();
+        let mut session = session_with(FakeMachine {
+            drive_activity: DriveActivity {
+                cdrom: true,
+                ..DriveActivity::default()
+            },
+            ..fake_machine(&log)
+        });
+        let start = Instant::now();
+        session.poll_drive_activity(start);
+        assert_eq!(
+            session.access_lights(start, 1.0),
+            AccessLights {
+                cdrom: 1.0,
+                ..AccessLights::DARK
+            }
+        );
+        session.poll_drive_activity(at(start, 500));
+        assert!(session.access_lights(at(start, 500), 1.0).is_dark());
+    }
+
+    #[test]
+    fn the_lights_are_dark_with_the_setting_off_and_under_an_overlay() {
+        let log = CallLog::default();
+        let mut session = session_with(fake_machine(&log));
+        let now = Instant::now();
+        session.drive_lights.record(
+            DriveActivity {
+                floppy: true,
+                ..DriveActivity::default()
+            },
+            now,
+        );
+        assert_eq!(session.access_lights(now, 1.0).floppy, 1.0);
+        assert_eq!(session.access_lights(now, 2.0).scale, 2.0);
+
+        session.config.access_lights = false;
+        assert!(session.access_lights(now, 1.0).is_dark());
+
+        session.config.access_lights = true;
+        session.overlay = Some(SessionOverlay::Help(Box::new(HelpOverlay::new(
+            HotkeyList::new(),
+        ))));
+        assert!(session.access_lights(now, 1.0).is_dark());
+    }
+}

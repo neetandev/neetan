@@ -1,5 +1,7 @@
 //! The display settings of a session and the frame of its machine.
 
+use std::time::Instant;
+
 use common::{LineDoubling, info};
 use machine_factory::config::settings::{LINE_DOUBLING_KEY, find_setting};
 use sdl3_backend::RenderInstructions;
@@ -32,8 +34,12 @@ fn next_line_doubling(line_doubling: LineDoubling) -> LineDoubling {
 
 impl Session {
     /// The frame of the machine for the graphics engine, or the message of a
-    /// panic while reading it.
-    pub(crate) fn render_instructions(&self) -> Result<RenderInstructions<'_>, String> {
+    /// panic while reading it. The access lights take the size of
+    /// `display_scale` physical pixels per logical unit.
+    pub(crate) fn render_instructions(
+        &self,
+        display_scale: f32,
+    ) -> Result<RenderInstructions<'_>, String> {
         let machine = self.machine.as_ref();
         let (width, height) = catch_panic(|| machine.display_dimensions())?;
         let framebuffer = catch_panic(|| machine.display_framebuffer())?;
@@ -44,6 +50,7 @@ impl Session {
             crt: self.crt_enabled,
             composite: self.config.target.has_composite_video(),
             composite_phase: self.composite_phase,
+            access_lights: self.access_lights(Instant::now(), display_scale),
         })
     }
 
@@ -138,7 +145,7 @@ mod tests {
     fn reading_the_frame_reports_a_panic() {
         let log = CallLog::default();
         let session = session_with(fake_machine(&log));
-        let instructions = session.render_instructions().unwrap();
+        let instructions = session.render_instructions(1.0).unwrap();
         assert_eq!((instructions.width, instructions.height), (2, 1));
         assert_eq!(instructions.framebuffer.len(), 8);
 
@@ -147,7 +154,7 @@ mod tests {
             ..fake_machine(&log)
         });
         assert_eq!(
-            broken.render_instructions().err(),
+            broken.render_instructions(1.0).err(),
             Some("the frame is unreadable".to_owned())
         );
     }

@@ -270,6 +270,8 @@ pub struct EmulatorConfig {
     pub cdrom_compat: bool,
     pub aspect_mode: AspectMode,
     pub crt: bool,
+    /// Whether the window shows the access lights of the drives.
+    pub access_lights: bool,
     pub scaling: ScalingMode,
     /// Treatment of the gap rasters between the picture lines of a 200-line picture.
     pub line_doubling: LineDoubling,
@@ -367,6 +369,7 @@ impl EmulatorConfig {
             cdrom_compat: false,
             aspect_mode: AspectMode::Aspect4By3,
             crt: true,
+            access_lights: true,
             scaling: ScalingMode::Pixelart,
             line_doubling: LineDoubling::Auto,
             window_mode: DEFAULT_WINDOW_MODE,

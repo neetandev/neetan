@@ -933,6 +933,13 @@ mod tests {
         let (config, _) = parse_run_config(&["--crt", "off", "--adpcm-ram=off"]);
         assert!(!config.crt);
         assert!(!config.adpcm_ram);
+        assert!(parse_run_config(&[]).0.access_lights);
+        assert!(
+            !parse_run_config(&["--access-lights", "off"])
+                .0
+                .access_lights
+        );
+        assert!(parse_run_config(&["--access-lights=on"]).0.access_lights);
     }
 
     /// Verifies that unknown flags and invalid flag values end with an error.

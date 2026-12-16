@@ -190,8 +190,8 @@ The specification rejects these keys of the configuration file:
   `cassette`. The `media` entry mounts every image.
 - The path settings `printer` and `debug-bios`. The `printer` media kind mounts
   the printer output.
-- The presentation settings `aspect-mode`, `window-mode`, `crt`, `scaling`,
-  `pc6000-phase` and `enable-extractor`. They have no effect in a headless session.
+- The presentation settings `aspect-mode`, `window-mode`, `crt`, `access-lights`,
+  `scaling`, `pc6000-phase` and `enable-extractor`. They have no effect in a headless session.
 
 The specification applies the PC-88 derived defaults of the configuration file.
 The boot modes `v1s`, `n`, `n80` and `n80sr` select `cpu-mode` `low` and the
