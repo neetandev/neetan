@@ -667,6 +667,10 @@ impl<T: TraceSink> common::Machine for Pc88VaMachine<T> {
     }
 
     fn eject_cdrom(&mut self) {}
+
+    fn take_drive_activity(&mut self) -> common::DriveActivity {
+        self.bus.take_drive_activity()
+    }
 }
 
 #[cfg(test)]

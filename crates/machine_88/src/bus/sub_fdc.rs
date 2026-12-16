@@ -594,6 +594,7 @@ mod tests {
         assert!(matches!(bus.fdc.state.phase, FdcPhase::Result));
         assert!(!bus.fdc.pio_active());
         assert_eq!(bus.floppy.sector_count(0, 0), 2);
+        assert!(bus.take_drive_activity().floppy);
         let result_bytes: Vec<u8> = (0..7).map(|_| bus.sub_io_read(0xFB).0).collect();
         assert_eq!(result_bytes[1], 0x00);
         assert_eq!(result_bytes[2], 0x00);
@@ -619,6 +620,7 @@ mod tests {
         assert!(!bus.fdc.pio_active());
         assert_eq!(bus.floppy.sector_count(0, 0), 1);
         assert!(!bus.floppy.is_drive_dirty(0));
+        assert!(bus.take_drive_activity().is_idle());
         let result_bytes: Vec<u8> = (0..7).map(|_| bus.sub_io_read(0xFB).0).collect();
         assert_eq!(result_bytes[0] & 0xC0, 0x40);
         assert_eq!(
@@ -662,5 +664,71 @@ mod tests {
         let result_bytes: Vec<u8> = (0..7).map(|_| bus.sub_io_read(0xFB).0).collect();
         assert_eq!(result_bytes[1], 0x00);
         assert_eq!(result_bytes[2], 0x00);
+    }
+
+    #[test]
+    fn pio_read_and_write_record_floppy_activity_until_taken() {
+        let mut bus =
+            Pc8801Bus::<common::NoTrace>::new(Pc8801Model::PC8801MC, ClockSelect::FourMhz, 48_000);
+        bus.insert_floppy(0, single_sector_image(), None);
+        bus.sub_io_write(0xF4, 0x00);
+        assert!(bus.take_drive_activity().is_idle());
+
+        bus.sub_io_write(0xFB, 0x46);
+        for byte in [0x00, 0x00, 0x00, 0x01, SIZE_CODE_256, 0x01, 0x1B, 0xFF] {
+            bus.sub_io_write(0xFB, byte);
+        }
+        for expected_index in 0..SECTOR_SIZE {
+            assert_eq!(read_ready_pio_byte(&mut bus), expected_index as u8);
+        }
+        let result_bytes: Vec<u8> = (0..7).map(|_| bus.sub_io_read(0xFB).0).collect();
+        assert_eq!(result_bytes[0] & 0xC0, 0x00);
+        assert_eq!(
+            bus.take_drive_activity(),
+            common::DriveActivity {
+                floppy: true,
+                ..common::DriveActivity::default()
+            }
+        );
+        assert!(bus.take_drive_activity().is_idle());
+
+        bus.sub_io_write(0xFB, 0x45);
+        for byte in [0x00, 0x00, 0x00, 0x01, SIZE_CODE_256, 0x01, 0x1B, 0xFF] {
+            bus.sub_io_write(0xFB, byte);
+        }
+        for value in 0..SECTOR_SIZE {
+            write_ready_pio_byte(&mut bus, value as u8 ^ 0x5A);
+        }
+        assert!(bus.floppy.is_drive_dirty(0));
+        assert!(bus.take_drive_activity().floppy);
+    }
+
+    #[test]
+    fn read_id_seek_media_handling_and_state_record_no_floppy_activity() {
+        let mut bus =
+            Pc8801Bus::<common::NoTrace>::new(Pc8801Model::PC8801MC, ClockSelect::FourMhz, 48_000);
+        bus.insert_floppy(0, single_sector_image(), None);
+        bus.sub_io_write(0xF4, 0x00);
+
+        bus.sub_io_write(0xFB, 0x4A);
+        bus.sub_io_write(0xFB, 0x00);
+        assert!(matches!(bus.fdc.state.phase, FdcPhase::Result));
+        let result_bytes: Vec<u8> = (0..7).map(|_| bus.sub_io_read(0xFB).0).collect();
+        assert_eq!(result_bytes[0] & 0xC0, 0x00);
+        for byte in [0x0F, 0x00, 0x02] {
+            bus.sub_io_write(0xFB, byte);
+        }
+        bus.set_current_cycle(bus.current_cycle + SEEK_INTERRUPT_DELAY_CYCLES);
+        assert!(bus.fdc.state.interrupt_pending, "the seek completed");
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        bus.flush_floppies().expect("flush succeeds");
+        bus.eject_floppy(0);
+        bus.insert_floppy(0, single_sector_image(), None);
+
+        assert!(bus.take_drive_activity().is_idle());
     }
 }

@@ -610,6 +610,10 @@ impl<T: TraceSink> common::Machine for Pc8801Machine<T> {
     fn eject_cdrom(&mut self) {
         self.bus.eject_cdrom();
     }
+
+    fn take_drive_activity(&mut self) -> common::DriveActivity {
+        self.bus.take_drive_activity()
+    }
 }
 
 fn insert_cdrom_impl<T: TraceSink>(

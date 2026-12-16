@@ -884,6 +884,16 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.cdrom.eject();
     }
 
+    /// Returns the drive types with a guest data transfer since the last call
+    /// and clears them.
+    pub fn take_drive_activity(&mut self) -> common::DriveActivity {
+        common::DriveActivity {
+            floppy: self.floppy.take_drive_access(),
+            hard_disk: false,
+            cdrom: self.cdrom.take_drive_access(),
+        }
+    }
+
     /// Generates and mixes one audio frame from the OPNA and the beeper into
     /// `output` (interleaved stereo), returning the number of samples written.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
@@ -2776,6 +2786,7 @@ mod tests {
         }
         let image = CdImage::from_cue(cue, bin).expect("cue parses");
         bus.insert_cdrom(image);
+        assert!(bus.take_drive_activity().is_idle());
 
         // Program DMA channel 1 (ports 0x62/0x63): destination 0xA000, count =
         // 2048 bytes (the i8257 transfers count + 1, so program 2047 = 0x07FF).
@@ -2812,6 +2823,14 @@ mod tests {
         // The transfer finished, so the controller is in the status phase and
         // reports GOOD on the data port.
         assert_eq!(bus.io_read(0x91).0, 0x00, "SCSI status should be GOOD");
+        assert_eq!(
+            bus.take_drive_activity(),
+            common::DriveActivity {
+                cdrom: true,
+                ..common::DriveActivity::default()
+            }
+        );
+        assert!(bus.take_drive_activity().is_idle());
 
         // Port 0x99 identifies the board as a CD-ROM-equipped MC.
         assert_eq!(bus.io_read(0x99).0, 0xCD);
