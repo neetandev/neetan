@@ -1,4 +1,4 @@
-use common::{Bus, CpuMode, MachineModel, NoTrace, TraceSink};
+use common::{Bus, Cpu, CpuMode, MachineModel, NoTrace, TraceSink};
 use device::floppy::FloppyImage;
 use machine_98::Pc9801Bus;
 
@@ -256,6 +256,70 @@ fn fdd_hle_init_leaves_master_imr_unchanged() {
 
     let (_, imr_after, _) = bus.pic_debug();
     assert_eq!(imr_after, 0xA5, "init must leave the master IMR unchanged");
+}
+
+#[test]
+fn fdd_hle_rom_setup_registers_floppy_devices_in_disk_xrom() {
+    const SETUP_CODE: u32 = 0x0100;
+    const SETUP_BUDGET: u64 = 100_000;
+    const INT1BH_VECTOR: u32 = 0x006C;
+    const INT50H_VECTOR: u32 = 0x0140;
+    const INT52H_VECTOR: u32 = 0x0148;
+    const DISK_XROM: u32 = 0x04B0;
+    const ROM_SEGMENT_HIGH: u8 = 0xD6;
+
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::High, 48000);
+    bus.insert_floppy(0, make_xanadu_style_2hd_floppy(), None);
+
+    let int1bh_vector = [0x84, 0x19, 0x80, 0xFD];
+    for (index, &byte) in int1bh_vector.iter().enumerate() {
+        bus.write_byte(INT1BH_VECTOR + index as u32, byte);
+    }
+    let int50h_vectors: Vec<u8> = (INT50H_VECTOR..INT52H_VECTOR)
+        .map(|address| bus.read_byte(address))
+        .collect();
+    let code = [
+        0x9A, 0x0F, 0x00, 0x00, 0xD6, // CALL FAR D600:000F (vector and work-area setup)
+        0xF4, // HLT
+    ];
+    for (index, &byte) in code.iter().enumerate() {
+        bus.write_byte(SETUP_CODE + index as u32, byte);
+    }
+
+    let mut cpu = machine_98::pc9801f_cpu();
+    cpu.reset();
+    cpu.set_cs(0);
+    cpu.set_ip(SETUP_CODE as u16);
+    cpu.set_sp(0x1000);
+    cpu.run_for(SETUP_BUDGET, &mut bus);
+    assert!(cpu.halted(), "the setup entry returns");
+
+    for device_type in 0x0..=0xF_u32 {
+        let expected = if matches!(device_type, 0x5 | 0x7 | 0x9) {
+            ROM_SEGMENT_HIGH
+        } else {
+            0x00
+        };
+        assert_eq!(
+            bus.read_byte(DISK_XROM + device_type),
+            expected,
+            "DISK_XROM entry of device type {device_type:X}x"
+        );
+    }
+    for (index, &byte) in int1bh_vector.iter().enumerate() {
+        assert_eq!(
+            bus.read_byte(INT1BH_VECTOR + index as u32),
+            byte,
+            "the INT 1Bh vector keeps its value"
+        );
+    }
+    for (address, &byte) in (INT50H_VECTOR..).zip(int50h_vectors.iter()) {
+        assert_eq!(
+            bus.read_byte(address),
+            byte,
+            "the setup leaves the interrupt vectors at {address:05X} alone"
+        );
+    }
 }
 
 #[test]

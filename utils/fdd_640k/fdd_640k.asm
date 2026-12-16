@@ -3,7 +3,9 @@
 ; Assembles to a 4096-byte expansion ROM image mapped at physical 0xD6000.
 ; This is a PC-9801-09-style BIOS extension shim for early F-class machines:
 ; the ROM participates in the host BIOS expansion scan, offers a boot entry,
-; and routes INT 1Bh floppy BIOS calls to Rust through trap port 0x07ED.
+; and registers itself in the DISK_XROM table for the floppy device types.
+; The INT 1Bh handler of the host BIOS then routes their calls to entry 8,
+; which hands them to Rust through trap port 0x07ED.
 ;
 ; Build: nasm -f bin -o fdd_640k.rom fdd_640k.asm
 
@@ -19,6 +21,12 @@ IPL_SEGMENT             equ 0x1FC0
 IPL_SIZE                equ 0x0100
 FDD_1M_DEVICE_BASE      equ 0x90
 FDD_640K_DEVICE_BASE    equ 0x70
+
+; DISK_XROM entries: the segment high byte of the extended disk BIOS for one
+; device type (DA/UA high nibble).
+DISK_XROM_DEVICE_5X     equ 0x04B5
+DISK_XROM_DEVICE_7X     equ 0x04B7
+DISK_XROM_DEVICE_9X     equ 0x04B9
 
 ; --- Expansion ROM entry point vector table (offsets 0x00-0x2F) ---
 
@@ -99,42 +107,15 @@ int1b_dispatch_handler:
     pop ds
     iret
 
-int1b_direct_handler:
-    push ax
-    and al, 0xF0
-    cmp al, 0x70
-    je .handle_fdd
-    cmp al, 0x50
-    je .handle_fdd
-    cmp al, 0x90
-    je .handle_fdd
-    pop ax
-    jmp far [cs:old_int1b_vector]
-.handle_fdd:
-    pop ax
-    push ds
-    push si
-    push di
-    push es
-    push bp
-    push dx
-    push cx
-    push bx
-    push ax
-    jmp short int1b_dispatch_handler
-
 init_rom:
     mov byte [bx], 0xD9
     retf
 
 setup_vectors:
     mov ax, cs
-    mov bx, [0x006C]
-    mov [old_int1b_vector], bx
-    mov bx, [0x006E]
-    mov [old_int1b_vector + 2], bx
-    mov word [0x006C], int1b_direct_handler
-    mov [0x006E], ax
+    mov [DISK_XROM_DEVICE_5X], ah
+    mov [DISK_XROM_DEVICE_7X], ah
+    mov [DISK_XROM_DEVICE_9X], ah
     mov word [0x0048], irq_handler
     mov [0x004A], ax
     or byte [0x0480], 0x08
@@ -221,8 +202,5 @@ format_table:
     db 0, 0, 14, 1
     db 0, 0, 15, 1
     db 0, 0, 16, 1
-
-old_int1b_vector:
-    dw 0, 0
 
     times 4096 - ($ - $$) db 0xFF
