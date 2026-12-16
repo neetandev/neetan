@@ -668,6 +668,7 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.frame_number = state.frame_number;
         self.scanline = state.scanline;
         self.frame_start_cycle = state.frame_start_cycle;
+        self.sync_floppy_arrival_event();
         Ok(())
     }
 
@@ -1024,6 +1025,7 @@ impl<T: TraceSink> Fm7Bus<T> {
                     self.schedule_rtc_second();
                 }
                 EventFm7::MouseTimeout => self.on_mouse_timeout(),
+                EventFm7::FloppyArrival => self.on_floppy_arrival(),
             }
         }
     }

@@ -13,10 +13,18 @@
 //! Command decode and status assembly follow the WD1793 model. Machine-specific
 //! transfer behavior, timing, and composite drive-status register are selected
 //! at compile time so host quirks do not leak into one another.
+//!
+//! The controller owns the presence of the disks in its drives. A disk on its
+//! way is out of reach of the commands and the direct sector accessors. The
+//! drive reads not ready until the disk arrives. A removal and a runtime
+//! arrival latch the media change of the drive.
 
 use common::DriveAccessFlag;
 
-use crate::floppy::MountedFloppy;
+use crate::{
+    floppy::MountedFloppy,
+    floppy_presence::{FloppyPresence, PresenceEdges},
+};
 
 /// Number of physical drives the controller tracks.
 const DRIVE_COUNT: usize = 4;
@@ -241,6 +249,7 @@ pub struct Wd17xxFdcState {
     pio_next_byte_cycle: u64,
     pio_cycle_remainder: u64,
     transfer_result_status: u8,
+    presence: FloppyPresence,
     media: save_state::MediaManifest,
 }}
 
@@ -272,6 +281,9 @@ pub struct Wd17xxFdc<const PLATFORM: u8> {
     track_pos: [i32; DRIVE_COUNT],
     last_step_dir: i32,
     disk_changed: [bool; DRIVE_COUNT],
+    /// Presence of the disks in the drives. A disk on its way stays out of
+    /// reach of the commands and the direct sector accessors.
+    presence: FloppyPresence,
 
     irq_pending: bool,
     command_task_cycle: Option<u64>,
@@ -326,6 +338,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             track_pos: [0; DRIVE_COUNT],
             last_step_dir: 1,
             disk_changed: [false; DRIVE_COUNT],
+            presence: FloppyPresence::new(),
             irq_pending: false,
             command_task_cycle: None,
             motor_off_cycle: None,
@@ -393,6 +406,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             pio_next_byte_cycle: self.pio_next_byte_cycle,
             pio_cycle_remainder: self.pio_cycle_remainder,
             transfer_result_status: self.transfer_result_status,
+            presence: self.presence.clone(),
             media: self.media_manifest()?,
         })
     }
@@ -403,6 +417,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         state: Wd17xxFdcState,
     ) -> Result<(), save_state::StateValidationError> {
         state.media.verify_current(&self.media_manifest()?)?;
+        state.presence.validate(self.mounted_mask())?;
         if state.drive_select >= DRIVE_COUNT
             || state.side > 1
             || state.pio_read_index > state.pio_read_buffer.len()
@@ -475,6 +490,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.pio_next_byte_cycle = state.pio_next_byte_cycle;
         self.pio_cycle_remainder = state.pio_cycle_remainder;
         self.transfer_result_status = state.transfer_result_status;
+        self.presence = state.presence;
         Ok(())
     }
 
@@ -523,27 +539,49 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.transfer_result_status = 0;
     }
 
-    /// Inserts a mounted floppy into a drive. A disk present from power-on is not
-    /// treated as a media change, so boot code does not see a spurious DSKCHG.
-    pub fn insert(&mut self, drive: usize, mounted: MountedFloppy) {
+    /// Inserts a mounted floppy into a drive at machine cycle `now`. The disk
+    /// in the drive leaves first. The new disk is present at once at power-on
+    /// or with a zero `delay_cycles`, and arrives after `delay_cycles`
+    /// otherwise. Returns the presence changes.
+    pub fn insert(
+        &mut self,
+        drive: usize,
+        mounted: MountedFloppy,
+        now: u64,
+        delay_cycles: u64,
+    ) -> PresenceEdges {
         if drive >= DRIVE_COUNT {
-            return;
+            return PresenceEdges::default();
+        }
+        if let Some(previous) = self.drives[drive].take() {
+            previous.eject();
         }
         self.drives[drive] = Some(mounted);
-        self.disk_changed[drive] = false;
+        let edges = self.presence.insert(drive, now, delay_cycles);
+        self.apply_presence_edges(edges, FloppyPresence::is_power_on(now));
+        edges
     }
 
-    /// Inserts a floppy disk image with the requested backing.
+    /// Inserts a floppy disk image with the requested backing at machine cycle
+    /// `now`. Returns the presence changes, see [`Self::insert`].
     pub fn insert_backed(
         &mut self,
         drive: usize,
         image: crate::floppy::FloppyImage,
         backing: common::MediaBacking,
-    ) {
-        self.insert(drive, crate::floppy::mounted_from_backing(image, backing));
+        now: u64,
+        delay_cycles: u64,
+    ) -> PresenceEdges {
+        self.insert(
+            drive,
+            crate::floppy::mounted_from_backing(image, backing),
+            now,
+            delay_cycles,
+        )
     }
 
-    /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
+    /// Returns the current in-memory bytes of the floppy in `drive`, present
+    /// or on its way.
     pub fn drive_image_bytes(&self, drive: usize) -> Option<Vec<u8>> {
         self.drives
             .get(drive)?
@@ -551,15 +589,71 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             .map(MountedFloppy::image_bytes)
     }
 
-    /// Ejects a drive's floppy, flushing it, and latches the media-change flag.
-    pub fn eject(&mut self, drive: usize) {
+    /// Ejects a drive's floppy and flushes it. A disk on its way never
+    /// arrives. Returns the presence changes.
+    pub fn eject(&mut self, drive: usize) -> PresenceEdges {
         if drive >= DRIVE_COUNT {
-            return;
+            return PresenceEdges::default();
         }
         if let Some(mounted) = self.drives[drive].take() {
             mounted.eject();
         }
-        self.disk_changed[drive] = true;
+        let edges = self.presence.eject(drive);
+        self.apply_presence_edges(edges, false);
+        edges
+    }
+
+    /// Makes the disks on their way present once machine cycle `now` reached
+    /// their arrival cycle. Returns the presence changes.
+    pub fn complete_arrivals(&mut self, now: u64) -> PresenceEdges {
+        let edges = self.presence.complete_arrivals(now);
+        self.apply_presence_edges(edges, false);
+        edges
+    }
+
+    /// Returns the machine cycle at which the disks on their way arrive.
+    pub fn arrival_cycle(&self) -> Option<u64> {
+        self.presence.arrival_cycle()
+    }
+
+    /// Updates the disk change latches for the presence changes of an
+    /// operation. A removal and a runtime arrival latch a change. A disk
+    /// present from power-on (`power_on`) latches none.
+    fn apply_presence_edges(&mut self, edges: PresenceEdges, power_on: bool) {
+        for (drive, disk_changed) in self.disk_changed.iter_mut().enumerate() {
+            if edges.removed(drive) {
+                *disk_changed = true;
+            }
+            if edges.arrived(drive) {
+                *disk_changed = !power_on;
+            }
+        }
+    }
+
+    /// Returns the mounted disk of a drive when it is present. A disk on its
+    /// way stays hidden.
+    fn reachable(&self, drive: usize) -> Option<&MountedFloppy> {
+        if !self.presence.present(drive) {
+            return None;
+        }
+        self.drives.get(drive)?.as_ref()
+    }
+
+    /// Returns the writable mounted disk of a drive when it is present.
+    fn reachable_mut(&mut self, drive: usize) -> Option<&mut MountedFloppy> {
+        if !self.presence.present(drive) {
+            return None;
+        }
+        self.drives.get_mut(drive)?.as_mut()
+    }
+
+    /// Returns the drives that hold a mounted image (bit per drive).
+    fn mounted_mask(&self) -> u8 {
+        self.drives
+            .iter()
+            .enumerate()
+            .filter(|(_, mounted)| mounted.is_some())
+            .fold(0, |mask, (drive, _)| mask | 1 << drive)
     }
 
     /// Flushes every mounted floppy to its backing file. Returns the errors
@@ -568,42 +662,37 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         common::FlushError::combine(self.drives.iter_mut().flatten().map(|drive| drive.flush()))
     }
 
-    /// Whether any drive currently holds a floppy.
+    /// Whether any drive holds a floppy, present or on its way.
     pub fn has_floppy(&self) -> bool {
         self.drives.iter().any(Option::is_some)
     }
 
-    /// Whether `drive` holds a floppy.
+    /// Whether `drive` holds a present floppy.
     pub fn drive_has_media(&self, drive: usize) -> bool {
-        self.drives.get(drive).is_some_and(Option::is_some)
+        self.reachable(drive).is_some()
     }
 
-    /// Whether the floppy in `drive` is write protected.
+    /// Whether the present floppy in `drive` is write protected.
     pub fn drive_write_protected(&self, drive: usize) -> bool {
-        self.drives
-            .get(drive)
-            .and_then(Option::as_ref)
+        self.reachable(drive)
             .is_some_and(|mounted| mounted.image().write_protected)
     }
 
-    /// Number of track slots (cylinder * 2 + head) of the floppy in `drive`.
+    /// Number of track slots (cylinder * 2 + head) of the present floppy in
+    /// `drive`.
     pub fn drive_track_slot_count(&self, drive: usize) -> usize {
-        self.drives
-            .get(drive)
-            .and_then(Option::as_ref)
+        self.reachable(drive)
             .map_or(0, |mounted| mounted.image().track_slot_count())
     }
 
-    /// Number of sectors on the physical track `cylinder`/`head` of `drive`.
+    /// Number of sectors on the physical track `cylinder`/`head` of the
+    /// present floppy in `drive`.
     pub fn drive_sector_count(&self, drive: usize, cylinder: u8, head: u8) -> usize {
-        self.drives
-            .get(drive)
-            .and_then(Option::as_ref)
-            .map_or(0, |mounted| {
-                mounted
-                    .image()
-                    .sector_count(usize::from(cylinder) * 2 + usize::from(head))
-            })
+        self.reachable(drive).map_or(0, |mounted| {
+            mounted
+                .image()
+                .sector_count(usize::from(cylinder) * 2 + usize::from(head))
+        })
     }
 
     /// Reads the sector with the ID `cylinder`/`head`/`record` of `drive`
@@ -616,7 +705,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         head: u8,
         record: u8,
     ) -> Option<(Vec<u8>, bool)> {
-        let mounted = self.drives.get(drive)?.as_ref()?;
+        let mounted = self.reachable(drive)?;
         let track_index = usize::from(cylinder) * 2 + usize::from(head);
         let sector =
             mounted
@@ -635,7 +724,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         head: u8,
         record: u8,
     ) -> Option<u8> {
-        let mounted = self.drives.get(drive)?.as_ref()?;
+        let mounted = self.reachable(drive)?;
         let track_index = usize::from(cylinder) * 2 + usize::from(head);
         mounted
             .image()
@@ -656,7 +745,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         let Some(size_code) = self.sector_size_code_direct(drive, cylinder, head, record) else {
             return false;
         };
-        let Some(mounted) = self.drives.get_mut(drive).and_then(Option::as_mut) else {
+        let Some(mounted) = self.reachable_mut(drive) else {
             return false;
         };
         let track_index = usize::from(cylinder) * 2 + usize::from(head);
@@ -670,7 +759,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Positions the head of `drive` on `cylinder` and selects the drive and
     /// `head`, as a seek of the firmware leaves the controller. The track
-    /// register follows the head and the media-change latch clears.
+    /// register follows the head. The media-change latch clears when the drive
+    /// holds a present disk.
     pub fn position_head_direct(&mut self, drive: usize, cylinder: u8, head: u8) {
         if drive >= DRIVE_COUNT {
             return;
@@ -679,7 +769,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.side = head & 1;
         self.track_pos[drive] = i32::from(cylinder);
         self.track_reg = cylinder;
-        self.disk_changed[drive] = false;
+        if self.presence.present(drive) {
+            self.disk_changed[drive] = false;
+        }
     }
 
     /// The interrupt line level into PIC IRQ 6.
@@ -697,8 +789,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
     }
 
+    /// Returns whether the selected drive holds a present disk.
     fn drive_ready(&self) -> bool {
-        self.drives[self.drive_select].is_some()
+        self.reachable(self.drive_select).is_some()
     }
 
     /// Physical track slot (cylinder*2 + head) for the selected drive.
@@ -997,6 +1090,12 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         value
     }
 
+    /// Returns the media-change latch of the selected drive and clears it, as
+    /// a guest read of a read-to-clear change port does.
+    pub fn take_disk_changed(&mut self) -> bool {
+        core::mem::take(&mut self.disk_changed[self.drive_select])
+    }
+
     /// Reads the composite drive-status register (motor/ready, media change, and
     /// optionally the 3-mode indicator bits).
     pub fn read_drive_status(&self) -> u8 {
@@ -1040,10 +1139,14 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
     }
 
+    /// Starts `command`. The write clears the pending interrupt. Outside the
+    /// MSX it also clears the media-change latch of a selected drive with a
+    /// present disk.
     fn send_command(&mut self, command: u8, now: u64) {
-        // Writing a command clears the pending interrupt and the media-change latch.
         self.irq_pending = false;
-        self.disk_changed[self.drive_select] = false;
+        if PLATFORM != WD17XX_PLATFORM_MSX && self.presence.present(self.drive_select) {
+            self.disk_changed[self.drive_select] = false;
+        }
         self.command = command;
         self.command_type = CommandType::decode(command);
         self.clear_pio();
@@ -1314,7 +1417,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// The size code (N) and sector count of the selected drive's current track.
     fn current_format(&self) -> Option<(u8, usize)> {
-        let mounted = self.drives[self.drive_select].as_ref()?;
+        let mounted = self.reachable(self.drive_select)?;
         let image = mounted.image();
         let track_index = self.track_index();
         let sector = image.sector_at_index(track_index, 0)?;
@@ -1323,8 +1426,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Returns whether the selected track uses the configured recording density.
     fn density_matches(&self) -> bool {
-        self.drives[self.drive_select]
-            .as_ref()
+        self.reachable(self.drive_select)
             .and_then(|mounted| mounted.image().sector_at_index(self.track_index(), 0))
             .is_some_and(|sector| {
                 let medium_is_double_density = sector.mfm_flag & 0x40 == 0;
@@ -1337,7 +1439,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         // The WD179x matches a sector by its ID (track and record, optionally
         // side); the size code is never compared, so a track that mixes sector
         // sizes is read by ID alone and delivers the record's own byte count.
-        let sector = self.drives[self.drive_select].as_ref().and_then(|mounted| {
+        let sector = self.reachable(self.drive_select).and_then(|mounted| {
             mounted
                 .image()
                 .find_sector_id_near_track_index(
@@ -1363,8 +1465,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     fn start_write_sector(&mut self, now: u64) -> Wd17xxOutcome {
-        let write_protected = self.drives[self.drive_select]
-            .as_ref()
+        let write_protected = self
+            .reachable(self.drive_select)
             .is_some_and(|mounted| mounted.image().write_protected);
         if write_protected {
             self.complete_error(STATUS_WRITE_PROTECT | STATUS_WRITE_FAULT);
@@ -1373,7 +1475,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         let track_index = self.track_index();
         // The target record is matched by ID; its own size code sets the byte
         // count, so a mixed-size track writes each record at its true length.
-        let target_size_code = self.drives[self.drive_select].as_ref().and_then(|mounted| {
+        let target_size_code = self.reachable(self.drive_select).and_then(|mounted| {
             mounted
                 .image()
                 .find_sector_id_near_track_index(
@@ -1394,7 +1496,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     fn start_read_address(&mut self, now: u64) -> Wd17xxOutcome {
         let track_index = self.track_index();
-        let id = self.drives[self.drive_select].as_ref().and_then(|mounted| {
+        let id = self.reachable(self.drive_select).and_then(|mounted| {
             mounted
                 .image()
                 .sector_at_index(track_index, 0)
@@ -1423,7 +1525,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     fn start_read_track(&mut self, now: u64) -> Wd17xxOutcome {
         let track_index = self.track_index();
-        let bytes = self.drives[self.drive_select].as_ref().map(|mounted| {
+        let bytes = self.reachable(self.drive_select).map(|mounted| {
             let image = mounted.image();
             let count = image.sector_count(track_index);
             let mut track = Vec::new();
@@ -1447,10 +1549,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     fn start_write_track(&mut self, now: u64) -> Wd17xxOutcome {
-        let write_protected = self.drives[self.drive_select]
-            .as_ref()
+        let write_protected = self
+            .reachable(self.drive_select)
             .is_some_and(|mounted| mounted.image().write_protected);
-        if self.drives[self.drive_select].is_none() {
+        if self.reachable(self.drive_select).is_none() {
             self.complete_error(STATUS_RECORD_NOT_FOUND);
             return Wd17xxOutcome::default();
         }
@@ -1533,8 +1635,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             PendingTransfer::WriteSector => {
                 let track_index = self.track_index();
                 let (track_reg, side, sector_reg) = (self.track_reg, self.side, self.sector_reg);
-                let size_code = self.drives[self.drive_select]
-                    .as_ref()
+                let size_code = self
+                    .reachable(self.drive_select)
                     .and_then(|mounted| {
                         mounted
                             .image()
@@ -1548,8 +1650,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                     })
                     .unwrap_or(0);
                 let deleted_mark = self.command & CMD_DELETED_DATA_MARK != 0;
-                if let Some(mounted) = self.drives[self.drive_select].as_mut() {
+                if self.presence.present(self.drive_select) {
                     self.access.record();
+                }
+                if let Some(mounted) = self.reachable_mut(self.drive_select) {
                     mounted.write_sector_data(
                         track_index,
                         track_reg,
@@ -1598,7 +1702,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Parses an IBM-format Write Track byte stream and reformats the physical
     /// track. ID address marks (0xFE) are followed by C, H, R, N.
     fn write_track(&mut self, data: &[u8]) {
-        self.access.record();
+        if self.presence.present(self.drive_select) {
+            self.access.record();
+        }
         let mut chrn: Vec<(u8, u8, u8, u8)> = Vec::new();
         let mut index = 0;
         while index < data.len() {
@@ -1619,7 +1725,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
         let data_n = chrn[0].3;
         let track_index = self.track_index();
-        if let Some(mounted) = self.drives[self.drive_select].as_mut() {
+        if let Some(mounted) = self.reachable_mut(self.drive_select) {
             mounted.format_track(track_index, &chrn, data_n, 0xE5);
         }
     }
@@ -1635,6 +1741,24 @@ mod tests {
 
     /// Controller clock used by the PIO timing tests.
     const CPU_CLOCK_HZ: u32 = 4_000_000;
+
+    /// Machine cycle of the power-on.
+    const POWER_ON_CYCLE: u64 = 0;
+
+    /// Machine cycle of the runtime disk swaps.
+    const SWAP_CYCLE: u64 = 1_000;
+
+    /// Insert delay of the presence tests in machine cycles.
+    const DELAY_CYCLES: u64 = 500;
+
+    /// Machine cycle at which a disk swapped at [`SWAP_CYCLE`] arrives.
+    const ARRIVAL_CYCLE: u64 = SWAP_CYCLE + DELAY_CYCLES;
+
+    /// WD17xx command byte of READ SECTOR.
+    const COMMAND_READ_SECTOR: u8 = 0x80;
+
+    /// WD17xx command byte of RESTORE.
+    const COMMAND_RESTORE: u8 = 0x00;
 
     fn x1_read_fdc() -> Wd17xxFdc<WD17XX_PLATFORM_X1> {
         let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ);
@@ -1760,7 +1884,12 @@ mod tests {
     /// Builds a controller with the two-sector disk in drive 0.
     fn towns_fdc_with_disk() -> Wd17xxFdc<WD17XX_PLATFORM_FM_TOWNS> {
         let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ);
-        fdc.insert(0, MountedFloppy::new(two_sector_image(), None));
+        fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            POWER_ON_CYCLE,
+            DELAY_CYCLES,
+        );
         fdc
     }
 
@@ -1838,8 +1967,183 @@ mod tests {
         fdc.restore_state(state).expect("restore of the state");
         fdc.flush_all().expect("flush succeeds");
         fdc.eject(0);
-        fdc.insert(0, MountedFloppy::new(two_sector_image(), None));
+        fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            POWER_ON_CYCLE,
+            DELAY_CYCLES,
+        );
 
         assert!(!fdc.take_drive_access());
+    }
+
+    /// Builds an MSX controller with the two-sector disk in drive 0 from
+    /// power-on.
+    fn msx_fdc_with_disk() -> Wd17xxFdc<WD17XX_PLATFORM_MSX> {
+        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ);
+        fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            POWER_ON_CYCLE,
+            DELAY_CYCLES,
+        );
+        fdc
+    }
+
+    #[test]
+    fn power_on_disk_is_ready_without_a_disk_change() {
+        let mut fdc = towns_fdc_with_disk();
+        fdc.write_drive_control(CONTROL_MOTOR);
+
+        assert_eq!(fdc.read_status(POWER_ON_CYCLE) & STATUS_NOT_READY, 0);
+        let drive_status = fdc.read_drive_status();
+        assert_ne!(drive_status & DRIVE_STATUS_READY, 0);
+        assert_eq!(drive_status & DRIVE_STATUS_DISK_CHANGED, 0);
+        assert_eq!(fdc.arrival_cycle(), None);
+    }
+
+    #[test]
+    fn runtime_swap_empties_the_drive_until_the_arrival() {
+        let mut fdc = towns_fdc_with_disk();
+        fdc.write_drive_control(CONTROL_MOTOR);
+
+        let edges = fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            SWAP_CYCLE,
+            DELAY_CYCLES,
+        );
+        assert!(edges.removed(0));
+        assert!(!edges.arrived(0));
+        assert_eq!(fdc.arrival_cycle(), Some(ARRIVAL_CYCLE));
+        assert_ne!(fdc.read_status(SWAP_CYCLE) & STATUS_NOT_READY, 0);
+        let drive_status = fdc.read_drive_status();
+        assert_eq!(drive_status & DRIVE_STATUS_READY, 0);
+        assert_ne!(drive_status & DRIVE_STATUS_DISK_CHANGED, 0);
+        assert!(!fdc.drive_has_media(0));
+        assert!(fdc.read_sector_direct(0, 0, 0, 1).is_none());
+        assert!(fdc.drive_image_bytes(0).is_some());
+        assert_eq!(
+            fdc.media_manifest()
+                .expect("manifest of the mounted disk")
+                .bindings()
+                .len(),
+            1
+        );
+
+        assert!(fdc.complete_arrivals(ARRIVAL_CYCLE - 1).is_empty());
+        let edges = fdc.complete_arrivals(ARRIVAL_CYCLE);
+        assert!(edges.arrived(0));
+        assert_eq!(fdc.arrival_cycle(), None);
+        assert_eq!(fdc.read_status(ARRIVAL_CYCLE) & STATUS_NOT_READY, 0);
+        assert_ne!(fdc.read_drive_status() & DRIVE_STATUS_READY, 0);
+        assert!(fdc.read_sector_direct(0, 0, 0, 1).is_some());
+    }
+
+    #[test]
+    fn read_sector_on_a_disk_on_its_way_reports_not_ready() {
+        let mut fdc = towns_fdc_with_disk();
+        fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            SWAP_CYCLE,
+            DELAY_CYCLES,
+        );
+        fdc.write_sector_register(1);
+        fdc.write_command(COMMAND_READ_SECTOR, SWAP_CYCLE);
+        let task_cycle = fdc.next_task_cycle().expect("the read task is scheduled");
+        let outcome = fdc.run_task(task_cycle);
+        assert!(outcome.dma_read.is_none());
+        assert_ne!(fdc.read_status(task_cycle) & STATUS_NOT_READY, 0);
+    }
+
+    #[test]
+    fn command_clears_the_disk_change_only_with_a_present_disk() {
+        let mut fdc = towns_fdc_with_disk();
+        fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            SWAP_CYCLE,
+            DELAY_CYCLES,
+        );
+        fdc.write_command(COMMAND_RESTORE, SWAP_CYCLE);
+        assert_ne!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+
+        fdc.complete_arrivals(ARRIVAL_CYCLE);
+        assert_ne!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+        fdc.write_command(COMMAND_RESTORE, ARRIVAL_CYCLE);
+        assert_eq!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+    }
+
+    #[test]
+    fn runtime_insert_into_an_empty_drive_latches_the_change_at_the_arrival() {
+        let mut fdc: Wd17xxFdc<WD17XX_PLATFORM_FM_TOWNS> = Wd17xxFdc::new(CPU_CLOCK_HZ);
+        let edges = fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            SWAP_CYCLE,
+            DELAY_CYCLES,
+        );
+        assert!(edges.is_empty());
+        assert_eq!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+
+        fdc.complete_arrivals(ARRIVAL_CYCLE);
+        assert_ne!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+    }
+
+    #[test]
+    fn eject_during_the_arrival_cancels_it() {
+        let mut fdc = towns_fdc_with_disk();
+        fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            SWAP_CYCLE,
+            DELAY_CYCLES,
+        );
+        let edges = fdc.eject(0);
+        assert!(edges.is_empty());
+        assert_eq!(fdc.arrival_cycle(), None);
+        assert!(fdc.complete_arrivals(ARRIVAL_CYCLE).is_empty());
+        assert!(!fdc.drive_has_media(0));
+        assert!(fdc.drive_image_bytes(0).is_none());
+        assert_ne!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+    }
+
+    #[test]
+    fn state_restore_keeps_a_disk_on_its_way() {
+        let mut fdc = towns_fdc_with_disk();
+        fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            SWAP_CYCLE,
+            DELAY_CYCLES,
+        );
+        let state = fdc.capture_state().expect("capture of the state");
+        fdc.complete_arrivals(ARRIVAL_CYCLE);
+        fdc.restore_state(state).expect("restore of the state");
+
+        assert_eq!(fdc.arrival_cycle(), Some(ARRIVAL_CYCLE));
+        assert!(!fdc.drive_has_media(0));
+        fdc.complete_arrivals(ARRIVAL_CYCLE);
+        assert!(fdc.drive_has_media(0));
+    }
+
+    #[test]
+    fn msx_disk_change_clears_on_a_read_and_survives_commands() {
+        let mut fdc = msx_fdc_with_disk();
+        assert!(!fdc.take_disk_changed());
+
+        fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            SWAP_CYCLE,
+            DELAY_CYCLES,
+        );
+        fdc.complete_arrivals(ARRIVAL_CYCLE);
+        fdc.write_command(COMMAND_RESTORE, ARRIVAL_CYCLE);
+        assert_ne!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+
+        assert!(fdc.take_disk_changed());
+        assert!(!fdc.take_disk_changed());
     }
 }

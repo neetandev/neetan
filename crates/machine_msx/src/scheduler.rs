@@ -17,6 +17,8 @@ pub(crate) enum EventMsx {
     FdcTask,
     /// WD2793 PIO request or lost-data deadline.
     FdcPio,
+    /// Arrival of the floppy disks inserted while the machine runs.
+    FloppyArrival,
     /// Y8950 timer A.
     Y8950TimerA,
     /// Y8950 timer B.
@@ -25,7 +27,7 @@ pub(crate) enum EventMsx {
 
 impl EventMsx {
     /// Number of scheduled MSX event kinds.
-    const EVENT_COUNT: usize = 7;
+    const EVENT_COUNT: usize = 8;
     /// Scheduled MSX event kinds in slot order.
     const ALL: [Self; Self::EVENT_COUNT] = [
         Self::Scanline,
@@ -33,6 +35,7 @@ impl EventMsx {
         Self::LineInterrupt,
         Self::FdcTask,
         Self::FdcPio,
+        Self::FloppyArrival,
         Self::Y8950TimerA,
         Self::Y8950TimerB,
     ];
@@ -45,6 +48,7 @@ impl EventMsx {
             Self::LineInterrupt => common::trace_id::scheduled::msx::VIDEO_LINE_INTERRUPT,
             Self::FdcTask => common::trace_id::scheduled::msx::FDC_TASK,
             Self::FdcPio => common::trace_id::scheduled::msx::FDC_PIO,
+            Self::FloppyArrival => common::trace_id::scheduled::msx::FLOPPY_ARRIVAL,
             Self::Y8950TimerA => "msx.y8950.timer_a",
             Self::Y8950TimerB => "msx.y8950.timer_b",
         }

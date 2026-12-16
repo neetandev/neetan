@@ -533,6 +533,7 @@ impl<T: TraceSink> MsxBus<T> {
         self.completed_scanlines = state.completed_scanlines;
         self.vblank_count = state.vblank_count;
         self.frame_number = state.frame_number;
+        self.sync_floppy_arrival_event();
         Ok(())
     }
 
@@ -922,6 +923,7 @@ impl<T: TraceSink> MsxBus<T> {
                 }
                 EventMsx::FdcTask => self.run_fdc_task(self.current_cycle),
                 EventMsx::FdcPio => self.run_fdc_pio(self.current_cycle),
+                EventMsx::FloppyArrival => self.on_floppy_arrival(),
                 EventMsx::Y8950TimerA | EventMsx::Y8950TimerB => {
                     let timer_id = u32::from(event.kind == EventMsx::Y8950TimerB);
                     if let Some(msx_audio) = self.msx_audio.as_mut() {

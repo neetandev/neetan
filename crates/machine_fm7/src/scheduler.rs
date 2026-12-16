@@ -46,6 +46,8 @@ pub(crate) enum EventFm7 {
     RtcSecond,
     /// Joystick-port mouse nibble-sequence timeout.
     MouseTimeout,
+    /// Arrival of the floppy disks inserted while the machine runs.
+    FloppyArrival,
 }
 
 #[cfg(test)]
@@ -89,12 +91,13 @@ impl EventFm7 {
             Self::OpnTimerB => fm7::OPN_TIMER_B,
             Self::RtcSecond => fm7::RTC_SECOND,
             Self::MouseTimeout => fm7::MOUSE_TIMEOUT,
+            Self::FloppyArrival => fm7::FLOPPY_ARRIVAL,
         }
     }
 }
 
 /// Number of distinct FM-7 scheduler event kinds.
-const EVENT_COUNT: usize = 18;
+const EVENT_COUNT: usize = 19;
 
 impl EventFm7 {
     /// Event kinds indexed by their discriminant.
@@ -117,6 +120,7 @@ impl EventFm7 {
         EventFm7::OpnTimerB,
         EventFm7::RtcSecond,
         EventFm7::MouseTimeout,
+        EventFm7::FloppyArrival,
     ];
 
     /// The event's slot index in the scheduler's flat array.

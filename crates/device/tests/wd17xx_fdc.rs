@@ -14,6 +14,10 @@ type MsxWd17xxFdc = Wd17xxFdc<WD17XX_PLATFORM_MSX>;
 
 /// Controller clock used by the tests.
 const CPU_CLOCK_HZ: u32 = 16_000_000;
+/// Machine cycle of the power-on mounts.
+const POWER_ON_CYCLE: u64 = 0;
+/// Insert delay of the power-on mounts: the disk is present at once.
+const NO_INSERT_DELAY_CYCLES: u64 = 0;
 /// Number of sectors in the fixture track.
 const SECTORS_PER_TRACK: u8 = 8;
 /// Fixture sector size in bytes.
@@ -78,7 +82,12 @@ fn make_disk() -> D88Disk {
 fn make_controller() -> TownsWd17xxFdc {
     let mut fdc = TownsWd17xxFdc::new(CPU_CLOCK_HZ);
     let image = FloppyImage::from_d88(make_disk());
-    fdc.insert(0, MountedFloppy::new(image, None));
+    fdc.insert(
+        0,
+        MountedFloppy::new(image, None),
+        POWER_ON_CYCLE,
+        NO_INSERT_DELAY_CYCLES,
+    );
     // Enable IRQ and spin up the motor; select side 0.
     fdc.write_drive_control(IRQ_ENABLE | MOTOR);
     fdc
@@ -205,7 +214,12 @@ fn read_sector_matches_by_id_and_ignores_the_size_code() {
     // ID, so a track mixing sector sizes delivers each record's own length.
     let mut fdc = TownsWd17xxFdc::new(CPU_CLOCK_HZ);
     let image = FloppyImage::from_d88(make_mixed_size_disk());
-    fdc.insert(0, MountedFloppy::new(image, None));
+    fdc.insert(
+        0,
+        MountedFloppy::new(image, None),
+        POWER_ON_CYCLE,
+        NO_INSERT_DELAY_CYCLES,
+    );
     fdc.write_drive_control(IRQ_ENABLE | MOTOR);
 
     fdc.write_sector_register(6);
@@ -289,7 +303,12 @@ fn command_fe_is_a_noop() {
 fn irq_mask_disabled_suppresses_interrupt() {
     let mut fdc = TownsWd17xxFdc::new(CPU_CLOCK_HZ);
     let image = FloppyImage::from_d88(make_disk());
-    fdc.insert(0, MountedFloppy::new(image, None));
+    fdc.insert(
+        0,
+        MountedFloppy::new(image, None),
+        POWER_ON_CYCLE,
+        NO_INSERT_DELAY_CYCLES,
+    );
     // Motor on but IRQ mask cleared (bit0 = 0 -> disabled per errata).
     fdc.write_drive_control(MOTOR);
     fdc.write_command(0x00, 0); // Restore
@@ -335,7 +354,12 @@ fn side_select_bit_sets_head_one() {
 fn make_pio_controller() -> X1Wd17xxFdc {
     let mut fdc = X1Wd17xxFdc::new(CPU_CLOCK_HZ);
     let image = FloppyImage::from_d88(make_disk());
-    fdc.insert(0, MountedFloppy::new(image, None));
+    fdc.insert(
+        0,
+        MountedFloppy::new(image, None),
+        POWER_ON_CYCLE,
+        NO_INSERT_DELAY_CYCLES,
+    );
     fdc.set_motor(true);
     fdc.set_irq_enable(true);
     fdc.set_side(0);
@@ -443,6 +467,8 @@ fn make_msx_controller() -> MsxWd17xxFdc {
     controller.insert(
         0,
         MountedFloppy::new(FloppyImage::from_d88(make_disk()), None),
+        POWER_ON_CYCLE,
+        NO_INSERT_DELAY_CYCLES,
     );
     controller.set_irq_enable(true);
     controller.set_double_density(true);
@@ -493,7 +519,12 @@ fn msx_propagates_sector_crc_errors() {
         .expect("fixture sector exists")
         .status = 0xB0;
     let mut controller = MsxWd17xxFdc::new(CPU_CLOCK_HZ);
-    controller.insert(0, MountedFloppy::new(FloppyImage::from_d88(disk), None));
+    controller.insert(
+        0,
+        MountedFloppy::new(FloppyImage::from_d88(disk), None),
+        POWER_ON_CYCLE,
+        NO_INSERT_DELAY_CYCLES,
+    );
     controller.set_irq_enable(true);
     controller.set_motor(true);
     controller.write_command(0x80, 0);
@@ -529,7 +560,12 @@ fn write_protected_media_rejects_sector_writes() {
         }])],
     );
     let mut controller = MsxWd17xxFdc::new(CPU_CLOCK_HZ);
-    controller.insert(0, MountedFloppy::new(FloppyImage::from_d88(disk), None));
+    controller.insert(
+        0,
+        MountedFloppy::new(FloppyImage::from_d88(disk), None),
+        POWER_ON_CYCLE,
+        NO_INSERT_DELAY_CYCLES,
+    );
     controller.set_motor(true);
     controller.write_command(0xA0, 0);
     controller.run_task(0);

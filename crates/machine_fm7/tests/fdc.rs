@@ -5,7 +5,10 @@ mod harness;
 use std::path::PathBuf;
 
 use device::floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage};
-use harness::{build_bus_with_synthetic_roms, run_bus_cycles, synthetic_roms};
+use harness::{
+    build_bus_with_synthetic_roms, build_machine_with_synthetic_roms, park_main_cpu, park_sub_cpu,
+    run_bus_cycles, synthetic_roms,
+};
 use machine_fm7::{BootMode, Fm7Bus, Fm7Model};
 
 /// FDC register ports on the main CPU I/O page.
@@ -33,6 +36,13 @@ const CMD_READ_SECTOR: u8 = 0x80;
 /// Status register bits.
 const STATUS_BUSY: u8 = 0x01;
 const STATUS_DRQ: u8 = 0x02;
+const STATUS_NOT_READY: u8 = 0x80;
+
+/// Spindle speed of the 2D drive in revolutions per minute.
+const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
+
+/// Main-clock cycles the machine runs before the disk swap.
+const CYCLES_BEFORE_SWAP: u64 = 10_000;
 
 /// `0xFD1D` bit 7: motor request (write) / motor spinning (read).
 const MOTOR_BIT: u8 = 0x80;
@@ -205,6 +215,56 @@ fn unfitted_drive_never_reports_the_motor() {
     run_bus_cycles(&mut bus, 2_000_000);
     assert_eq!(bus.read_byte(FDC_DRIVE_MOTOR).0 & MOTOR_BIT, 0);
     assert_eq!(bus.read_byte(FDC_DRIVE_MOTOR).0 & 0x03, 0x02);
+}
+
+#[test]
+fn main_cpu_reset_during_the_arrival_keeps_the_disk_on_its_way() {
+    let mut machine = build_machine_with_synthetic_roms(BootMode::Dos, |roms| {
+        park_main_cpu(roms);
+        park_sub_cpu(roms);
+    });
+    machine.reset_main_cpu();
+    machine.reset_sub_cpu();
+    mount_and_select(&mut machine.bus, 0x10);
+    machine.run_for(CYCLES_BEFORE_SWAP);
+
+    let swap_cycle = machine.bus.current_cycle();
+    machine.bus.insert_floppy(
+        0,
+        synthetic_disk(vec![make_sector(1, 0x40)]),
+        PathBuf::from("swap.d88"),
+    );
+    let arrival = swap_cycle
+        + device::floppy_drive::insert_delay_cycles(
+            u64::from(machine.bus.cpu_clock_hz()),
+            FLOPPY_REVOLUTIONS_PER_MINUTE,
+        );
+    assert_ne!(
+        machine.bus.read_byte(FDC_STATUS_COMMAND).0 & STATUS_NOT_READY,
+        0
+    );
+
+    machine.reset_main_cpu();
+    assert!(machine.bus.current_cycle() < arrival);
+    assert_ne!(
+        machine.bus.read_byte(FDC_STATUS_COMMAND).0 & STATUS_NOT_READY,
+        0,
+        "the disk is on its way after the reset"
+    );
+
+    while machine.bus.current_cycle() < arrival {
+        machine.run_for(arrival - machine.bus.current_cycle());
+    }
+    assert_eq!(
+        machine.bus.read_byte(FDC_STATUS_COMMAND).0 & STATUS_NOT_READY,
+        0,
+        "the disk arrives after the reset"
+    );
+    machine.bus.write_byte(FDC_TRACK, 0);
+    machine.bus.write_byte(FDC_SECTOR, 1);
+    machine.bus.write_byte(FDC_STATUS_COMMAND, CMD_READ_SECTOR);
+    run_bus_cycles(&mut machine.bus, 100_000);
+    assert_eq!(machine.bus.read_byte(FDC_DATA).0, 0x40);
 }
 
 #[test]
