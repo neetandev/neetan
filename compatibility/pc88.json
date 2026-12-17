@@ -1,0 +1,16 @@
+{
+  "system": "pc88",
+  "games": [
+    {
+      "title": "Daiva Story 1: Flames of Vritra",
+      "title-original": "ディーヴァ ヴリトラの炎",
+      "developer": "T&E Soft",
+      "publisher": "T&E Soft",
+      "year": 1987,
+      "genre": "Strategy",
+      "machine": "PC8801MC",
+      "status": "working",
+      "version": "2026.12.5"
+    }
+  ]
+}
