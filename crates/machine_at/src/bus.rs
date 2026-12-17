@@ -795,25 +795,34 @@ impl<T: TraceSink> AtBus<T> {
             self.memory.set_a20(self.chipset.a20_enabled());
         }
         if effects.cpu_reset_pulse {
-            self.cpu_reset_pending = true;
-            // The reset vector fetch at 0xFFFFFFF0 needs A20 unmasked; the HLE
-            // POST re-establishes the post-POST A20 state afterwards.
-            self.memory.set_a20(true);
-            self.needs_full_reinit = true;
+            self.pulse_cpu_reset();
         }
     }
 
+    /// Pulses the CPU reset line.
+    ///
+    /// The reset opens the A20 mask of the CPU. The chipset gates, port 0x92
+    /// and the 8042 output port keep their values until the next gate write
+    /// drives the A20 line again.
+    pub(crate) fn pulse_cpu_reset(&mut self) {
+        self.cpu_reset_pending = true;
+        self.needs_full_reinit = true;
+        self.memory.set_a20(true);
+    }
+
     /// Applies an 8042 effect set to the bus.
+    ///
+    /// The 8042 drives its reset output before its Gate A20 output.
     pub(crate) fn apply_kbc_effects(&mut self, effects: device::i8042_kbc::KbcEffects) {
-        if effects.output_port_changed {
-            let chipset_effects = self.chipset.set_ext_gate_a20(self.kbc.a20_enabled());
-            self.apply_chipset_effects(chipset_effects);
-        }
         if effects.reset_pulse {
             let chipset_effects = self.chipset.kbc_reset_line(false);
             self.apply_chipset_effects(chipset_effects);
             // The line returns high after the pulse.
             let _ = self.chipset.kbc_reset_line(true);
+        }
+        if effects.output_port_changed {
+            let chipset_effects = self.chipset.set_ext_gate_a20(self.kbc.a20_enabled());
+            self.apply_chipset_effects(chipset_effects);
         }
         if effects.schedule_delivery {
             self.schedule_kbc_deliver();
@@ -1990,5 +1999,97 @@ mod tests {
 
         state.automation_audio_remainder = bus.automation_timebase().0;
         assert!(bus.restore_runtime_state(state).is_err());
+    }
+
+    /// Closes the 8042 Gate A20 through the output port and checks the gate.
+    fn bus_with_a20_gate_closed() -> AtBus<NoTrace> {
+        let mut bus = plain_bus();
+        Bus::io_write_byte(&mut bus, 0x64, 0xD1);
+        Bus::io_write_byte(&mut bus, 0x60, 0xDD);
+        assert!(!bus.chipset.a20_enabled(), "the gate is closed");
+        bus
+    }
+
+    /// Checks that a CPU reset opened the A20 mask and left every gate closed.
+    fn assert_reset_opens_the_a20_mask(bus: &mut AtBus<NoTrace>) {
+        assert!(bus.take_cpu_reset(), "the CPU reset is pending");
+        assert!(!bus.chipset.a20_enabled(), "the chipset gate stays closed");
+        assert!(!bus.kbc.a20_enabled(), "the 8042 output port stays closed");
+        assert_eq!(
+            Bus::io_read_byte(bus, 0x92) & 0x02,
+            0,
+            "the fast gate stays closed"
+        );
+        assert_eq!(bus.memory.apply_a20(0xFFFF_FFF0), 0xFFFF_FFF0);
+    }
+
+    #[test]
+    fn power_on_opens_the_a20_mask() {
+        let bus = plain_bus();
+        assert!(bus.chipset.a20_enabled());
+        assert_eq!(bus.memory.apply_a20(0xFFFF_FFF0), 0xFFFF_FFF0);
+    }
+
+    #[test]
+    fn port_92_reset_opens_the_a20_mask() {
+        let mut bus = bus_with_a20_gate_closed();
+        Bus::io_write_byte(&mut bus, 0x92, 0x01);
+        assert_reset_opens_the_a20_mask(&mut bus);
+    }
+
+    #[test]
+    fn keyboard_controller_reset_pulse_opens_the_a20_mask() {
+        let mut bus = bus_with_a20_gate_closed();
+        Bus::io_write_byte(&mut bus, 0x64, 0xFE);
+        assert_reset_opens_the_a20_mask(&mut bus);
+    }
+
+    #[test]
+    fn emulated_keyboard_reset_opens_the_a20_mask() {
+        let mut bus = bus_with_a20_gate_closed();
+        Bus::io_write_byte(&mut bus, 0x22, 0x1C);
+        Bus::io_write_byte(&mut bus, 0x23, 0x10);
+        Bus::io_write_byte(&mut bus, 0x64, 0xFE);
+        assert_reset_opens_the_a20_mask(&mut bus);
+    }
+
+    #[test]
+    fn gate_write_after_a_reset_drives_the_a20_mask_again() {
+        let mut bus = bus_with_a20_gate_closed();
+        Bus::io_write_byte(&mut bus, 0x92, 0x01);
+        assert_reset_opens_the_a20_mask(&mut bus);
+        Bus::io_write_byte(&mut bus, 0x92, 0x00);
+        assert_eq!(bus.memory.apply_a20(0xFFFF_FFF0), 0xFFEF_FFF0);
+    }
+
+    #[test]
+    fn unchanged_keyboard_gate_keeps_the_a20_mask_after_a_reset() {
+        let mut bus = bus_with_a20_gate_closed();
+        Bus::io_write_byte(&mut bus, 0x64, 0xFE);
+        assert_reset_opens_the_a20_mask(&mut bus);
+        Bus::io_write_byte(&mut bus, 0x64, 0xD1);
+        Bus::io_write_byte(&mut bus, 0x60, 0xDD);
+        assert_eq!(bus.memory.apply_a20(0xFFFF_FFF0), 0xFFFF_FFF0);
+        Bus::io_write_byte(&mut bus, 0x64, 0xD1);
+        Bus::io_write_byte(&mut bus, 0x60, 0xDF);
+        Bus::io_write_byte(&mut bus, 0x64, 0xD1);
+        Bus::io_write_byte(&mut bus, 0x60, 0xDD);
+        assert_eq!(bus.memory.apply_a20(0xFFFF_FFF0), 0xFFEF_FFF0);
+    }
+
+    #[test]
+    fn state_restore_keeps_the_a20_mask_of_a_reset() {
+        let mut bus = bus_with_a20_gate_closed();
+        Bus::io_write_byte(&mut bus, 0x92, 0x01);
+        assert_reset_opens_the_a20_mask(&mut bus);
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        let mut restored = plain_bus();
+        restored
+            .restore_runtime_state(state)
+            .expect("restore of the bus state");
+        assert!(!restored.chipset.a20_enabled());
+        assert_eq!(restored.memory.apply_a20(0xFFFF_FFF0), 0xFFFF_FFF0);
     }
 }

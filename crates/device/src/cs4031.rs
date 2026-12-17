@@ -97,6 +97,9 @@ pub struct KeybCommandAction {
     pub forward: bool,
     /// Pulse the CPU reset line.
     pub cpu_reset_pulse: bool,
+    /// The chipset drove the emulated Gate A20. The bus refreshes the A20
+    /// line after any reset pulse.
+    pub a20_changed: bool,
 }
 
 /// Disposition of a keyboard data byte after chipset interception.
@@ -106,6 +109,9 @@ pub struct KeybDataAction {
     pub forward: bool,
     /// Pulse the CPU reset line.
     pub cpu_reset_pulse: bool,
+    /// The chipset drove the emulated Gate A20. The bus refreshes the A20
+    /// line after any reset pulse.
+    pub a20_changed: bool,
 }
 
 /// CS4031 configuration and glue state.
@@ -296,10 +302,13 @@ impl Cs4031 {
     }
 
     /// Sets the external Gate A20 level driven by the 8042 output port bit 1.
+    ///
+    /// The chipset drives the A20 line only on a level change of the input.
     pub fn set_ext_gate_a20(&mut self, level: bool) -> Cs4031Effects {
+        let changed = self.ext_gate_a20 != level;
         self.ext_gate_a20 = level;
         Cs4031Effects {
-            a20_changed: true,
+            a20_changed: changed,
             ..Cs4031Effects::default()
         }
     }
@@ -375,22 +384,17 @@ impl Cs4031 {
         let blocking = self.registers[CS4031_REG_SOFT_RESET_GATEA20 as usize] & 0x80 != 0;
         self.keybc_d1_written = false;
         let mut cpu_reset_pulse = false;
-        match command {
+        let mut a20_changed = false;
+        let forward = match command {
             // Self-test: drive the emulated reset and Gate A20 high, always forward.
             0xAA => {
                 self.emulated_kbreset(true);
-                self.emulated_gatea20(true);
-                KeybCommandAction {
-                    forward: true,
-                    cpu_reset_pulse,
-                }
+                a20_changed = self.emulated_gatea20(true);
+                true
             }
             0xD1 => {
                 self.keybc_d1_written = true;
-                KeybCommandAction {
-                    forward: !blocking,
-                    cpu_reset_pulse,
-                }
+                !blocking
             }
             0xF0..=0xFE => {
                 if command & 0x01 == 0 {
@@ -399,31 +403,20 @@ impl Cs4031 {
                 }
                 if command & 0x02 == 0 {
                     self.emulated_gatea20(false);
-                    self.emulated_gatea20(true);
+                    a20_changed = self.emulated_gatea20(true);
                 }
-                KeybCommandAction {
-                    forward: !blocking,
-                    cpu_reset_pulse,
-                }
+                !blocking
             }
-            0xFF => {
-                if self.keybc_data_blocked {
-                    self.keybc_data_blocked = false;
-                    KeybCommandAction {
-                        forward: !blocking,
-                        cpu_reset_pulse,
-                    }
-                } else {
-                    KeybCommandAction {
-                        forward: true,
-                        cpu_reset_pulse,
-                    }
-                }
+            0xFF if self.keybc_data_blocked => {
+                self.keybc_data_blocked = false;
+                !blocking
             }
-            _ => KeybCommandAction {
-                forward: true,
-                cpu_reset_pulse,
-            },
+            _ => true,
+        };
+        KeybCommandAction {
+            forward,
+            cpu_reset_pulse,
+            a20_changed,
         }
     }
 
@@ -438,16 +431,18 @@ impl Cs4031 {
             self.keybc_data_blocked = true;
             self.keybc_d1_written = false;
             let cpu_reset_pulse = self.emulated_kbreset(data & 0x01 != 0);
-            self.emulated_gatea20(data & 0x02 != 0);
+            let a20_changed = self.emulated_gatea20(data & 0x02 != 0);
             KeybDataAction {
                 forward: false,
                 cpu_reset_pulse,
+                a20_changed,
             }
         } else {
             self.keybc_data_blocked = false;
             KeybDataAction {
                 forward: true,
                 cpu_reset_pulse: false,
+                a20_changed: false,
             }
         }
     }
@@ -458,9 +453,89 @@ impl Cs4031 {
     }
 
     /// Applies an emulated Gate A20 level (register 0x1C bit 5 gated).
-    fn emulated_gatea20(&mut self, level: bool) {
-        if self.registers[CS4031_REG_SOFT_RESET_GATEA20 as usize] & 0x20 != 0 {
+    ///
+    /// Returns whether the chipset drove the A20 line.
+    fn emulated_gatea20(&mut self, level: bool) -> bool {
+        let emulation = self.registers[CS4031_REG_SOFT_RESET_GATEA20 as usize] & 0x20 != 0;
+        if emulation {
             self.emu_gate_a20 = level;
         }
+        emulation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns a chipset with register 0x1C set to `value`.
+    fn chipset_with_gate_register(value: u8) -> Cs4031 {
+        let mut chipset = Cs4031::new();
+        chipset.write_config_address(CS4031_REG_SOFT_RESET_GATEA20);
+        chipset.write_config_data(value);
+        chipset
+    }
+
+    #[test]
+    fn external_gate_reports_only_a_level_change() {
+        let mut chipset = Cs4031::new();
+        assert!(chipset.set_ext_gate_a20(true).a20_changed);
+        assert!(!chipset.set_ext_gate_a20(true).a20_changed);
+        assert!(chipset.set_ext_gate_a20(false).a20_changed);
+        assert!(!chipset.set_ext_gate_a20(false).a20_changed);
+    }
+
+    #[test]
+    fn keyboard_filters_report_no_a20_change_without_the_emulated_gate() {
+        let mut chipset = chipset_with_gate_register(0x90);
+        assert!(!chipset.filter_keyboard_command(0xAA).a20_changed);
+        assert!(!chipset.filter_keyboard_command(0xFC).a20_changed);
+        chipset.filter_keyboard_command(0xD1);
+        assert!(!chipset.filter_keyboard_data(0x02).a20_changed);
+        assert!(!chipset.filter_keyboard_command(0x20).a20_changed);
+    }
+
+    #[test]
+    fn self_test_command_drives_the_emulated_gate_high() {
+        let mut chipset = chipset_with_gate_register(0x20);
+        let action = chipset.filter_keyboard_command(0xAA);
+        assert!(action.a20_changed);
+        assert!(!action.cpu_reset_pulse);
+        assert!(chipset.a20_enabled());
+    }
+
+    #[test]
+    fn pulse_command_drives_the_emulated_gate_only_with_bit_1_clear() {
+        let mut chipset = chipset_with_gate_register(0x30);
+        let reset_only = chipset.filter_keyboard_command(0xFE);
+        assert!(reset_only.cpu_reset_pulse);
+        assert!(!reset_only.a20_changed);
+
+        let reset_and_gate = chipset.filter_keyboard_command(0xFC);
+        assert!(reset_and_gate.cpu_reset_pulse);
+        assert!(reset_and_gate.a20_changed);
+        assert!(chipset.a20_enabled(), "the toggle ends with the gate high");
+
+        assert!(!chipset.filter_keyboard_command(0xD1).a20_changed);
+        assert!(!chipset.filter_keyboard_command(0x20).a20_changed);
+    }
+
+    #[test]
+    fn blocked_output_port_data_drives_the_emulated_gate() {
+        let mut chipset = chipset_with_gate_register(0xA0);
+        chipset.filter_keyboard_command(0xD1);
+        let open = chipset.filter_keyboard_data(0xDF);
+        assert!(open.a20_changed);
+        assert!(!open.forward);
+        assert!(chipset.a20_enabled());
+
+        chipset.filter_keyboard_command(0xD1);
+        assert!(chipset.filter_keyboard_data(0xDD).a20_changed);
+        assert!(!chipset.a20_enabled());
+
+        let unblocked = chipset.filter_keyboard_data(0xDF);
+        assert!(!unblocked.a20_changed);
+        assert!(unblocked.forward);
+        assert!(!chipset.a20_enabled());
     }
 }
