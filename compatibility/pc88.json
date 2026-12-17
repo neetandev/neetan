@@ -41,6 +41,17 @@
       "machine": "PC8801MC",
       "status": "working",
       "version": "2026.12.5"
+    },
+    {
+      "title": "Silpheed",
+      "title-original": "シルフィード",
+      "developer": "Game Arts",
+      "publisher": "Game Arts",
+      "year": 1986,
+      "genre": "Shooter",
+      "machine": "PC8801MC",
+      "status": "working",
+      "version": "2026.12.5"
     }
   ]
 }
