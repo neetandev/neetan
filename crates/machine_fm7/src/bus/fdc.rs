@@ -20,7 +20,7 @@ use common::{
     trace_id,
 };
 use device::{
-    floppy::FloppyImage,
+    floppy::{self, FloppyImage, MountedFloppy},
     floppy_drive,
     wd17xx_fdc::{WD17XX_PLATFORM_FM7, Wd17xxFdc},
 };
@@ -290,13 +290,24 @@ impl<T: TraceSink> Fm7Bus<T> {
         image: FloppyImage,
         backing: common::MediaBacking,
     ) {
+        self.insert_mounted_floppy(drive, floppy::mounted_from_backing(image, backing));
+    }
+
+    /// Mounts a mounted floppy into `drive`, with the arrival of
+    /// [`Self::insert_floppy_backed`].
+    pub fn insert_mounted_floppy(&mut self, drive: usize, mounted: MountedFloppy) {
         let delay_cycles = floppy_drive::insert_delay_cycles(
             u64::from(self.cpu_clock_hz()),
             FLOPPY_REVOLUTIONS_PER_MINUTE,
         );
         self.fdc
-            .insert_backed(drive, image, backing, self.current_cycle, delay_cycles);
+            .insert(drive, mounted, self.current_cycle, delay_cycles);
         self.sync_floppy_arrival_event();
+    }
+
+    /// Returns the floppy image mounted in `drive`, present or on its way.
+    pub fn mounted_floppy_image(&self, drive: usize) -> Option<&FloppyImage> {
+        self.fdc.mounted_image(drive)
     }
 
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
@@ -307,8 +318,17 @@ impl<T: TraceSink> Fm7Bus<T> {
     /// Ejects and flushes the floppy in `drive`. A disk on its way never
     /// arrives.
     pub fn eject_floppy(&mut self, drive: usize) {
-        self.fdc.eject(drive);
+        if let Some(mounted) = self.take_floppy(drive) {
+            mounted.eject();
+        }
+    }
+
+    /// Takes the floppy out of `drive` without a flush. A disk on its way
+    /// never arrives.
+    pub fn take_floppy(&mut self, drive: usize) -> Option<MountedFloppy> {
+        let (mounted, _) = self.fdc.take(drive);
         self.sync_floppy_arrival_event();
+        mounted
     }
 
     /// Makes the floppy disks on their way present.

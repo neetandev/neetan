@@ -14,7 +14,8 @@
     save-state restore-state! discard-state! call-with-saved-state
     key-down! key-up! key-tap! type-text!
     joystick-set! joystick-clear! mouse-move! mouse-button!
-    media-insert! media-eject! media-save! media-info media-create! media-format!
+    media-insert! media-eject! media-move! media-save! media-info media-create!
+    media-format!
     screen-available? screen-size screen-rgba screen-pixel screen-hash
     save-screenshot! screen-matches? screen-region-matches? wait-for-screen)
   (import (scheme base) (neetan internal 1) (neetan handles internal 1))
@@ -458,6 +459,14 @@
       (%raise-if-error
         (%media-eject (%machine-token "media-eject!" machine) type slot))
       (if #f #f))
+
+    (define (media-move! machine type from-slot to-slot)
+      (%require-symbol "media-move!" type)
+      (%require-count "media-move!" from-slot)
+      (%require-count "media-move!" to-slot)
+      (%raise-if-error
+        (%media-move (%machine-token "media-move!" machine)
+                     type from-slot to-slot)))
 
     (define (media-save! machine type slot artifact-path)
       (%require-symbol "media-save!" type)

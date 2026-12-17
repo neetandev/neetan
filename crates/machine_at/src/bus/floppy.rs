@@ -9,7 +9,10 @@
 //! mounted media, present or on its way.
 
 use common::TraceSink;
-use device::{floppy::FloppyImage, floppy_drive};
+use device::{
+    floppy::{self, FloppyImage, MountedFloppy},
+    floppy_drive,
+};
 
 use crate::{
     bus::AtBus,
@@ -54,20 +57,38 @@ impl<T: TraceSink> AtBus<T> {
         image: FloppyImage,
         backing: common::MediaBacking,
     ) -> Result<(), String> {
+        self.check_floppy_drive(drive)?;
+        self.insert_mounted_floppy(drive, floppy::mounted_from_backing(image, backing));
+        Ok(())
+    }
+
+    /// Returns an error for a floppy drive the controller lacks.
+    pub fn check_floppy_drive(&self, drive: usize) -> Result<(), String> {
         if drive >= FDC_DRIVE_COUNT {
             return Err(format!("AT floppy drive {drive} is not installed"));
         }
+        Ok(())
+    }
+
+    /// Mounts a mounted floppy into `drive`, with the arrival and the CMOS
+    /// drive types of [`Self::insert_floppy_backed`]. The drive passed
+    /// [`Self::check_floppy_drive`].
+    pub fn insert_mounted_floppy(&mut self, drive: usize, mounted: MountedFloppy) {
         let revolutions_per_minute =
-            Self::drive_revolutions_per_minute(Self::image_cmos_type(&image));
+            Self::drive_revolutions_per_minute(Self::image_cmos_type(mounted.image()));
         let delay_cycles = floppy_drive::insert_delay_cycles(
             u64::from(self.clocks.cpu_clock_hz),
             revolutions_per_minute,
         );
         self.fdc
-            .insert_drive_backed(drive, image, backing, self.current_cycle, delay_cycles);
+            .insert_mounted(drive, mounted, self.current_cycle, delay_cycles);
         self.update_cmos_floppy_types();
         self.sync_floppy_arrival_event();
-        Ok(())
+    }
+
+    /// Returns the floppy image mounted in `drive`, present or on its way.
+    pub fn mounted_floppy_image(&self, drive: usize) -> Option<&FloppyImage> {
+        self.fdc.mounted_image(drive)
     }
 
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
@@ -84,9 +105,18 @@ impl<T: TraceSink> AtBus<T> {
     /// Ejects and flushes the floppy in `drive`. A disk on its way never
     /// arrives.
     pub fn eject_floppy(&mut self, drive: usize) {
-        self.fdc.eject_drive(drive);
+        if let Some(mounted) = self.take_floppy(drive) {
+            mounted.eject();
+        }
+    }
+
+    /// Takes the floppy out of `drive` without a flush and refreshes the CMOS
+    /// drive types. A disk on its way never arrives.
+    pub fn take_floppy(&mut self, drive: usize) -> Option<MountedFloppy> {
+        let (mounted, _) = self.fdc.take_drive(drive);
         self.update_cmos_floppy_types();
         self.sync_floppy_arrival_event();
+        mounted
     }
 
     /// Flushes every mounted floppy to its backing file.

@@ -2341,6 +2341,19 @@ pub trait Machine {
     /// Ejects the floppy disk from the specified drive, flushing any dirty data first.
     fn eject_floppy(&mut self, drive: usize);
 
+    /// Moves the mounted floppy of drive `from` into the empty drive `to`.
+    ///
+    /// The disk keeps its in-memory image with all guest writes and its
+    /// backing. The source drive sees an eject and the target drive an
+    /// insert with the arrival delay of the drive. Returns the description
+    /// of the moved image. An empty source, an occupied target, equal drives
+    /// and a drive the machine lacks are errors that change nothing. The
+    /// default returns an error for machines without floppy drives.
+    #[cfg(feature = "std")]
+    fn move_floppy(&mut self, _from: usize, _to: usize) -> Result<String, String> {
+        Err("floppy disks are not supported on this machine".to_string())
+    }
+
     /// Inserts a cassette tape image into the machine's cassette deck.
     /// Reads the file, parses it by format, and loads it. Returns a description
     /// string on success.

@@ -380,3 +380,36 @@ fn fdc_not_ready_after_trait_eject() {
         "ST3 Ready bit should be clear after eject"
     );
 }
+
+#[test]
+fn move_floppy_hands_the_disk_to_the_empty_drive() {
+    let d88 = build_named_d88(b"MOVED", &[(1, &vec![0x3Cu8; 1024])], true);
+    let image = common::MediaImage {
+        name: "disk.d88",
+        bytes: &d88,
+    };
+    let mut machine = create_machine_vm();
+    let description = machine
+        .insert_floppy(1, image, common::MediaBacking::Ram)
+        .expect("insert");
+
+    assert_eq!(machine.move_floppy(1, 0), Ok(description));
+    assert!(machine.bus.floppy_disk(1).is_none());
+    let disk = machine.bus.floppy_disk(0).expect("drive 0 holds the disk");
+    assert_eq!(disk.name, "MOVED");
+    assert!(disk.write_protected);
+    assert_eq!(machine.floppy_image_bytes(0), Some(d88.clone()));
+
+    machine.bus.io_write_byte(0x92, 0x04);
+    machine.bus.io_write_byte(0x92, 0x00);
+    assert_eq!(machine.bus.io_read_byte(0x92) & 0x20, 0x20);
+
+    assert!(machine.move_floppy(1, 0).is_err());
+    assert!(machine.move_floppy(0, 0).is_err());
+    assert!(machine.move_floppy(0, 2).is_err());
+    machine
+        .insert_floppy(1, image, common::MediaBacking::Ram)
+        .expect("insert");
+    assert!(machine.move_floppy(0, 1).is_err());
+    assert_eq!(machine.bus.floppy_disk(0).expect("drive 0").name, "MOVED");
+}

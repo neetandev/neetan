@@ -593,6 +593,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         )
     }
 
+    /// Returns the floppy image mounted in `drive`, present or on its way.
+    pub fn mounted_image(&self, drive: usize) -> Option<&crate::floppy::FloppyImage> {
+        self.drives.get(drive)?.as_ref().map(MountedFloppy::image)
+    }
+
     /// Returns the current in-memory bytes of the floppy in `drive`, present
     /// or on its way.
     pub fn drive_image_bytes(&self, drive: usize) -> Option<Vec<u8>> {
@@ -605,15 +610,24 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Ejects a drive's floppy and flushes it. A disk on its way never
     /// arrives. Returns the presence changes.
     pub fn eject(&mut self, drive: usize) -> PresenceEdges {
-        if drive >= DRIVE_COUNT {
-            return PresenceEdges::default();
-        }
-        if let Some(mounted) = self.drives[drive].take() {
+        let (mounted, edges) = self.take(drive);
+        if let Some(mounted) = mounted {
             mounted.eject();
         }
+        edges
+    }
+
+    /// Takes the mounted floppy out of a drive without a flush. The drive
+    /// becomes empty and a disk on its way never arrives. Returns the mount
+    /// and the presence changes.
+    pub fn take(&mut self, drive: usize) -> (Option<MountedFloppy>, PresenceEdges) {
+        if drive >= DRIVE_COUNT {
+            return (None, PresenceEdges::default());
+        }
+        let mounted = self.drives[drive].take();
         let edges = self.presence.eject(drive);
         self.apply_presence_edges(edges, false);
-        edges
+        (mounted, edges)
     }
 
     /// Makes the disks on their way present once machine cycle `now` reached
@@ -1948,6 +1962,24 @@ mod tests {
             vec![Some(sectors)],
         );
         FloppyImage::from_d88(disk)
+    }
+
+    #[test]
+    fn a_taken_floppy_keeps_its_writes_in_another_drive() {
+        let mut fdc = towns_fdc_with_disk();
+        fdc.write_sector_register(2);
+        let outcome = run_command(&mut fdc, 0xA0);
+        assert_eq!(outcome.dma_write_len, Some(256));
+        fdc.on_write_dma_complete(0, &[0x5A; 256]);
+
+        let (mounted, _) = fdc.take(0);
+        let mounted = mounted.expect("drive 0 holds the disk");
+        assert!(fdc.mounted_image(0).is_none());
+        fdc.insert(1, mounted, SWAP_CYCLE, DELAY_CYCLES);
+
+        let image = fdc.mounted_image(1).expect("drive 1 holds the disk");
+        let sector = image.find_sector(0, 0, 2, 1).expect("sector 2");
+        assert!(sector.data.iter().all(|byte| *byte == 0x5A));
     }
 
     /// Builds a controller with the two-sector disk in drive 0.

@@ -588,13 +588,29 @@ impl<T: TraceSink> X68kBus<T> {
         image: FloppyImage,
         backing: common::MediaBacking,
     ) -> Result<(), String> {
+        self.check_floppy_drive(drive)?;
+        self.insert_mounted_floppy(drive, device::floppy::mounted_from_backing(image, backing));
+        Ok(())
+    }
+
+    /// Returns an error for a floppy drive the machine lacks.
+    pub fn check_floppy_drive(&self, drive: usize) -> Result<(), String> {
         if drive >= INSERTABLE_DRIVES {
             return Err(format!("X68000 drive {drive} is not installed"));
         }
+        Ok(())
+    }
+
+    /// Mounts a mounted floppy into `drive`. A disk that replaces another one
+    /// empties the drive first. A disk inserted while the machine runs
+    /// arrives after `floppy_drive::INSERT_DELAY_REVOLUTIONS` revolutions. A
+    /// disk mounted at power-on arrives at once. The drive passed
+    /// [`Self::check_floppy_drive`].
+    pub fn insert_mounted_floppy(&mut self, drive: usize, mounted: MountedFloppy) {
         if let Some(previous) = self.floppy_drives[drive].take() {
             previous.eject();
         }
-        self.floppy_drives[drive] = Some(device::floppy::mounted_from_backing(image, backing));
+        self.floppy_drives[drive] = Some(mounted);
         let delay_cycles = device::floppy_drive::insert_delay_cycles(
             self.cpu_clock_hz,
             FLOPPY_REVOLUTIONS_PER_MINUTE,
@@ -603,7 +619,6 @@ impl<T: TraceSink> X68kBus<T> {
         self.sync_floppy_arrival_event();
         self.sync_fdc_ready_lines();
         self.sync_fdd_interrupt();
-        Ok(())
     }
 
     /// Inserts the floppy disks that are on their way into their drives.
@@ -633,14 +648,28 @@ impl<T: TraceSink> X68kBus<T> {
 
     /// Ejects and flushes the floppy in `drive`.
     pub fn eject_floppy(&mut self, drive: usize) {
-        let Some(mounted) = self.floppy_drives.get_mut(drive).and_then(Option::take) else {
-            return;
-        };
-        mounted.eject();
+        if let Some(mounted) = self.take_floppy(drive) {
+            mounted.eject();
+        }
+    }
+
+    /// Takes the floppy out of `drive` without a flush. The drive becomes
+    /// empty and a disk on its way never arrives.
+    pub fn take_floppy(&mut self, drive: usize) -> Option<MountedFloppy> {
+        let mounted = self.floppy_drives.get_mut(drive).and_then(Option::take)?;
         self.fdd.eject(drive);
         self.sync_floppy_arrival_event();
         self.sync_fdc_ready_lines();
         self.sync_fdd_interrupt();
+        Some(mounted)
+    }
+
+    /// Returns the floppy image mounted in `drive`, present or on its way.
+    pub fn mounted_floppy_image(&self, drive: usize) -> Option<&FloppyImage> {
+        self.floppy_drives
+            .get(drive)?
+            .as_ref()
+            .map(MountedFloppy::image)
     }
 
     /// Flushes every mounted floppy to its backing file.

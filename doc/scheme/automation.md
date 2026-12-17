@@ -166,6 +166,17 @@ See the joystick-control table in the API index for the `control` vocabulary.
   zero-based `slot`. Floppy and hard disk images are read into memory. The guest
   writes to that copy and the fixture file stays unchanged.
 - `(media-eject! machine type slot)` -> unspecified. Ejects media from a slot.
+- `(media-move! machine type from-slot to-slot)` -> media alist. Moves the
+  floppy in `from-slot` to the empty `to-slot` of the same machine, like a
+  disk swap by hand. The disk keeps its in-memory image with all guest writes,
+  its format and its write protection. The guest sees an eject on
+  `from-slot` and an insert on `to-slot`, and the disk arrives after the
+  insert delay of the drive. `from-slot` is empty afterwards. A hard reset
+  mounts the disk in `to-slot`. The media alist reports the disk in
+  `to-slot` with its `source` unchanged. `type` is `floppy`. Equal slots, a
+  slot out of range, an empty `from-slot` and an occupied `to-slot` raise
+  `neetan/argument`. Other media types and a drive the model lacks raise
+  `neetan/unsupported`. An error leaves both slots unchanged.
 - `(media-save! machine type slot artifact-path)` -> artifact alist (`path`,
   `bytes`). Writes the current image of the floppy or hard disk in `slot`,
   guest writes included, to `artifact-path` beneath the artifact root. `type` is
@@ -226,6 +237,22 @@ See the joystick-control table in the API index for the `control` vocabulary.
   | MSX      | 2DD 720 KB (`\|2dd720\|`)                                      |
 
 See the media-type and slot-count table in the API index.
+
+### Disk swaps
+
+`media-move!` keeps a disk built in memory while a game asks for it in
+another drive. A game that writes its user disk in drive 2 and then boots
+from it in drive 1 needs no file on the host:
+
+```scheme
+(with-machine (machine '((model . pc8801mc)
+                         (media . ((floppy 0 "program.d88")))))
+  (media-create! machine 'floppy 1 '|2d|)
+  ;; ... let the game write the user disk in drive 2 ...
+  (media-eject! machine 'floppy 0)
+  (media-move! machine 'floppy 1 0)
+  (media-insert! machine 'floppy 1 "data-1.d88"))
+```
 
 ### Media checkpoints
 
