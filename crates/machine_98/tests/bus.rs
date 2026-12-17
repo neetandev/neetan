@@ -961,3 +961,31 @@ fn port_31_synthesizes_dip_switch_2_from_sdip_on_pc9821() {
     bus.io_write_byte(0x8F1F, 0x80);
     assert_eq!(bus.io_read_byte(0x851E), 0x42);
 }
+
+#[test]
+fn keyboard_reset_sends_held_key_with_irq1() {
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::High, 48000);
+    init_pic(&mut bus);
+    bus.io_write_byte(0x02, 0xFD);
+
+    // Reset the keyboard i8251 and write the mode word.
+    for value in [0x00, 0x00, 0x00, 0x40, 0x5E, 0x16] {
+        bus.io_write_byte(0x43, value);
+    }
+
+    bus.push_keyboard_scancode(0x34);
+    assert_eq!(bus.acknowledge_irq(), 0x09);
+    assert_eq!(bus.io_read_byte(0x41), 0x34);
+    bus.io_write_byte(0x00, 0x20);
+    assert!(!bus.has_irq());
+
+    // Pulse RST# the way the BIOS keyboard initialization does.
+    bus.io_write_byte(0x43, 0x3A);
+    assert!(!bus.has_irq());
+    bus.io_write_byte(0x43, 0x32);
+    assert!(bus.has_irq());
+    assert_eq!(bus.acknowledge_irq(), 0x09);
+    assert_eq!(bus.io_read_byte(0x41), 0x34);
+    bus.io_write_byte(0x00, 0x20);
+    assert!(!bus.has_irq());
+}
