@@ -26,6 +26,21 @@
       "machine": "PC8801MC",
       "status": "working",
       "version": "2026.12.5"
+    },
+    {
+      "title": "Popful Mail",
+      "title-original": "ぽっぷるメイル",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1991,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "Opening: Opening disk in drive 1 and Visual disk in drive 2. User disk: boot the Opening disk with HELP held, choose the backup and copy the Program disk in drive 1 to a blank disk in drive 2. Game: user disk or Program disk in drive 1 and Data disk 1 in drive 2.",
+        "ja": "オープニング: ドライブ1にオープニングディスク、ドライブ2にビジュアルディスク。ユーザーディスク: HELPキーを押しながらオープニングディスクを起動し、バックアップを選んでドライブ1のプログラムディスクをドライブ2の新しいディスクにコピーします。ゲーム: ドライブ1にユーザーディスクかプログラムディスク、ドライブ2にデータディスク1。"
+      },
+      "machine": "PC8801MC",
+      "status": "working",
+      "version": "2026.12.5"
     }
   ]
 }
