@@ -305,3 +305,113 @@ fn text_has_priority_over_graphics_and_graphics_shows_through() {
         "graphics through text 0"
     );
 }
+
+#[test]
+fn black_text_dots_hide_graphics() {
+    let mut renderer = Pc88Renderer::new(&[]);
+
+    // Graphics: every pixel pen 1 (blue) in 8-color mode.
+    let blue = vec![0xFFu8; PLANE_BYTES];
+    let red = vec![0u8; PLANE_BYTES];
+    let green = vec![0u8; PLANE_BYTES];
+
+    let codes = vec![0u8; 25 * 80];
+    let mut attrib = vec![0u8; 25 * 80];
+    attrib[0] = 0x01; // cell (0,0): color 0 (black), reverse: every dot set
+    attrib[1] = 0x00; // cell (0,1): color 0 (black), no dot set
+
+    let inputs = RenderInputs88 {
+        text_codes: &codes,
+        text_attrib: &attrib,
+        columns: 80,
+        rows: 25,
+        char_height: 8,
+        width_40col: false,
+        color_mode: true,
+        text_enabled: true,
+        background_rgb: [10, 20, 30],
+        graphics_enabled: true,
+        graphics_mode: GraphicsMode88::Color8,
+        line_400: false,
+        gvram_blue: &blue,
+        gvram_red: &red,
+        gvram_green: &green,
+        graphics_palette: graphics_palette(),
+        palette_mode: false,
+        plane_disable: 0,
+        width: 640,
+        height: 200,
+    };
+    renderer.render(&inputs);
+    let framebuffer = renderer.framebuffer();
+
+    assert_eq!(
+        pixel(framebuffer, 0, 0),
+        [0, 0, 0],
+        "black dot hides graphics"
+    );
+    assert_eq!(
+        pixel(framebuffer, 7, 7),
+        [0, 0, 0],
+        "black dot hides graphics"
+    );
+    assert_eq!(
+        pixel(framebuffer, 8, 0),
+        [0, 0, 255],
+        "graphics through an unset dot"
+    );
+}
+
+#[test]
+fn black_text_dots_take_the_background_in_analog_attribute_mode() {
+    let blue = vec![0xFFu8; PLANE_BYTES];
+    let red = vec![0u8; PLANE_BYTES];
+    let green = vec![0u8; PLANE_BYTES];
+
+    let codes = vec![0u8; 25 * 80];
+    let mut attrib = vec![0xE0u8; 25 * 80]; // color 7 (white)
+    attrib[0] = 0x01; // cell (0,0): color 0 (black), reverse: every dot set
+
+    let make = |mode, palette_mode| RenderInputs88 {
+        text_codes: &codes,
+        text_attrib: &attrib,
+        columns: 80,
+        rows: 25,
+        char_height: 8,
+        width_40col: false,
+        color_mode: true,
+        text_enabled: true,
+        background_rgb: [10, 20, 30],
+        graphics_enabled: true,
+        graphics_mode: mode,
+        line_400: false,
+        gvram_blue: &blue,
+        gvram_red: &red,
+        gvram_green: &green,
+        graphics_palette: graphics_palette(),
+        palette_mode,
+        plane_disable: 0,
+        width: 640,
+        height: 200,
+    };
+
+    let mut renderer = Pc88Renderer::new(&[]);
+    renderer.render(&make(GraphicsMode88::Attrib200, true));
+    assert_eq!(
+        pixel(renderer.framebuffer(), 0, 0),
+        [10, 20, 30],
+        "analog palette: background"
+    );
+    renderer.render(&make(GraphicsMode88::Attrib200, false));
+    assert_eq!(
+        pixel(renderer.framebuffer(), 0, 0),
+        [0, 0, 0],
+        "digital palette: black"
+    );
+    renderer.render(&make(GraphicsMode88::Color8, true));
+    assert_eq!(
+        pixel(renderer.framebuffer(), 0, 0),
+        [0, 0, 0],
+        "8-color mode: black"
+    );
+}

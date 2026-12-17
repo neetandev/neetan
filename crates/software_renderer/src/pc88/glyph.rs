@@ -6,7 +6,7 @@ use alloc::boxed::Box;
 /// Fixed 8-color GRB text palette plus a black entry at index 8.
 ///
 /// Color index bits follow the PC-88 GRB ordering: bit 0 blue, bit 1 red, bit 2
-/// green. Index 8 is the "no color attribute" cell, which draws black.
+/// green. Index 8 is [`TEXT_BLACK_PEN`].
 pub const TEXT_PALETTE: [[u8; 3]; 9] = [
     [0, 0, 0],       // 0: black
     [0, 0, 255],     // 1: blue
@@ -16,8 +16,12 @@ pub const TEXT_PALETTE: [[u8; 3]; 9] = [
     [0, 255, 255],   // 5: cyan
     [255, 255, 0],   // 6: yellow
     [255, 255, 255], // 7: white
-    [0, 0, 0],       // 8: no-color cell
+    [0, 0, 0],       // 8: black text dot
 ];
+
+/// Text-layer pen of a dot in the black color attribute. The dot is opaque and
+/// hides the graphics layer. Pen 0 is the transparent pen of an unset dot.
+pub const TEXT_BLACK_PEN: u8 = 8;
 
 /// Builds the 256-entry semigraphics block pattern (8 bytes per glyph). Each
 /// character code maps to a 2x4 block layout: bits 0-3 select the left half of
