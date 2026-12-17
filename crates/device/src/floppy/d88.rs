@@ -421,6 +421,38 @@ impl D88Disk {
         None
     }
 
+    /// Finds a sector by C/H/R/N near the provided physical track index. On
+    /// the track of the sector, a copy with a readable ID address mark wins
+    /// over a copy without one. A sector without any readable copy is still
+    /// returned.
+    pub fn find_readable_sector_near_track_index(
+        &self,
+        track_index: usize,
+        cylinder: u8,
+        head: u8,
+        record: u8,
+        size_code: u8,
+    ) -> Option<&D88Sector> {
+        let target =
+            self.find_target_track_index(track_index, cylinder, head, record, size_code)?;
+        let track = self.tracks.get(target)?.as_ref()?;
+        let mut matching = track.sectors.iter().filter(|sector| {
+            sector.cylinder == cylinder
+                && sector.head == head
+                && sector.record == record
+                && sector.size_code == size_code
+        });
+        let first = matching.next()?;
+        if first.defect() != SectorDefect::NoIdAddressMark {
+            return Some(first);
+        }
+        Some(
+            matching
+                .find(|sector| sector.defect() != SectorDefect::NoIdAddressMark)
+                .unwrap_or(first),
+        )
+    }
+
     /// Finds a sector by C/H/R on the given track index, ignoring the size code.
     pub fn find_sector_id_on_track_index(
         &self,
@@ -921,6 +953,56 @@ mod tests {
                 .unwrap()
                 .data[0],
             0xBB
+        );
+    }
+
+    #[test]
+    fn find_readable_sector_prefers_a_copy_with_a_readable_id_address_mark() {
+        let sector = |status: u8, fill: u8| D88Sector {
+            cylinder: 0,
+            head: 0,
+            record: 1,
+            size_code: 1,
+            sector_count: 2,
+            mfm_flag: 0x00,
+            deleted: 0x00,
+            status,
+            reserved: [0; 5],
+            data: vec![fill; 256],
+            source_offset: None,
+        };
+        let disk = D88Disk::from_tracks(
+            String::new(),
+            false,
+            D88MediaType::Disk2HD,
+            vec![Some(vec![
+                sector(D88_STATUS_NO_ID_ADDRESS_MARK, 0xEE),
+                sector(D88_STATUS_NORMAL, 0x11),
+            ])],
+        );
+        let unreadable = D88Disk::from_tracks(
+            String::new(),
+            false,
+            D88MediaType::Disk2HD,
+            vec![Some(vec![sector(D88_STATUS_NO_ID_ADDRESS_MARK, 0xEE)])],
+        );
+
+        assert_eq!(
+            disk.find_readable_sector_near_track_index(0, 0, 0, 1, 1)
+                .unwrap()
+                .data[0],
+            0x11
+        );
+        assert_eq!(
+            unreadable
+                .find_readable_sector_near_track_index(0, 0, 0, 1, 1)
+                .unwrap()
+                .defect(),
+            SectorDefect::NoIdAddressMark
+        );
+        assert!(
+            disk.find_readable_sector_near_track_index(0, 0, 0, 2, 1)
+                .is_none()
         );
     }
 

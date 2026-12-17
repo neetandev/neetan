@@ -1955,6 +1955,29 @@ impl FloppyController {
         data
     }
 
+    /// Reads the sector record matching C/H/R/N near the given track index.
+    /// A copy with a readable ID address mark wins over a copy without one.
+    /// A found sector records a drive access.
+    pub fn read_sector(
+        &self,
+        drive: usize,
+        track_index: usize,
+        c: u8,
+        h: u8,
+        r: u8,
+        n: u8,
+    ) -> Option<&D88Sector> {
+        let sector = self.reachable(drive).and_then(|mounted| {
+            mounted
+                .image()
+                .find_readable_sector_near_track_index(track_index, c, h, r, n)
+        });
+        if sector.is_some() {
+            self.access.record();
+        }
+        sector
+    }
+
     /// Returns the full sector record matching C/H/R/N near the given track
     /// index, exposing the deleted-data flag and FDC status byte alongside the
     /// data so a programmed-I/O read path can reproduce copy-protection results.

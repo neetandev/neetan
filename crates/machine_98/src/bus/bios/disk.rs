@@ -1,9 +1,19 @@
 //! INT 1Bh disk service (FDD + SASI HDD + IDE HDD).
 
 use common::{Cpu, MachineModel, SegmentRegister};
+use device::floppy::d88::SectorDefect;
 
 use super::super::Pc9801Bus;
 use crate::TraceSink;
+
+/// INT 1Bh floppy result of a sector whose ID field has a CRC error.
+const FDD_RESULT_ID_CRC_ERROR: u8 = 0xA0;
+
+/// INT 1Bh floppy result of a sector whose data field has a CRC error.
+const FDD_RESULT_DATA_CRC_ERROR: u8 = 0xB0;
+
+/// INT 1Bh floppy result of a sector without a data address mark.
+const FDD_RESULT_NO_DATA_ADDRESS_MARK: u8 = 0xF0;
 
 impl<T: TraceSink> Pc9801Bus<T> {
     pub(super) fn hle_int1bh(&mut self, cpu: &mut impl Cpu) {
@@ -209,43 +219,45 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 let mut current_r = r;
                 for _ in 0..sector_count {
                     let remaining = size - offset as usize;
-                    if let Some(data) = self
-                        .floppy
-                        .read_sector_data(drive, track_index, c, h, current_r, n_val)
-                        .map(<[u8]>::to_vec)
-                    {
-                        let transfer = remaining.min(data.len());
-                        if !is_diagnostic {
-                            for (j, &byte) in data.iter().take(transfer).enumerate() {
-                                self.write_mem_byte(buf_addr + offset + j as u32, byte);
-                            }
-                        }
-                        offset += transfer as u32;
-                    } else if multi_track && hd == 0 {
+                    let mut sector =
+                        self.fdd_read_sector(drive, track_index, c, h, current_r, n_val);
+                    if sector.is_none() && multi_track && hd == 0 {
                         // Head switch: try head 1 on same cylinder.
                         hd = 1;
                         h = 1;
                         track_index = (self.fdd_seek_cylinder[drive] as usize) * 2 + 1;
                         current_r = 1;
-                        if let Some(data) = self
-                            .floppy
-                            .read_sector_data(drive, track_index, c, h, current_r, n_val)
-                            .map(<[u8]>::to_vec)
-                        {
-                            let transfer = remaining.min(data.len());
-                            if !is_diagnostic {
-                                for (j, &byte) in data.iter().take(transfer).enumerate() {
-                                    self.write_mem_byte(buf_addr + offset + j as u32, byte);
-                                }
-                            }
-                            offset += transfer as u32;
-                        } else {
-                            // Diagnostic read returns 0x00 on error.
+                        sector = self.fdd_read_sector(drive, track_index, c, h, current_r, n_val);
+                    }
+                    let Some((data, defect)) = sector else {
+                        // Diagnostic read returns 0x00 on error.
+                        return if is_diagnostic { 0x00 } else { 0xE0 };
+                    };
+                    match defect {
+                        SectorDefect::NoIdAddressMark => {
                             return if is_diagnostic { 0x00 } else { 0xE0 };
                         }
-                    } else {
-                        return if is_diagnostic { 0x00 } else { 0xE0 };
+                        SectorDefect::IdCrcError if !is_diagnostic => {
+                            return FDD_RESULT_ID_CRC_ERROR;
+                        }
+                        SectorDefect::NoDataAddressMark if !is_diagnostic => {
+                            return FDD_RESULT_NO_DATA_ADDRESS_MARK;
+                        }
+                        SectorDefect::None
+                        | SectorDefect::IdCrcError
+                        | SectorDefect::DataCrcError
+                        | SectorDefect::NoDataAddressMark => {}
                     }
+                    let transfer = remaining.min(data.len());
+                    if !is_diagnostic {
+                        for (j, &byte) in data.iter().take(transfer).enumerate() {
+                            self.write_mem_byte(buf_addr + offset + j as u32, byte);
+                        }
+                        if defect == SectorDefect::DataCrcError {
+                            return FDD_RESULT_DATA_CRC_ERROR;
+                        }
+                    }
+                    offset += transfer as u32;
                     current_r += 1;
                 }
                 0x00
@@ -332,6 +344,21 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             _ => 0x40,
         }
+    }
+
+    /// Reads one floppy sector by C/H/R/N near a track index and returns its
+    /// data and its defect, or `None` when the disk holds no such sector.
+    fn fdd_read_sector(
+        &self,
+        drive: usize,
+        track_index: usize,
+        c: u8,
+        h: u8,
+        r: u8,
+        n: u8,
+    ) -> Option<(Vec<u8>, SectorDefect)> {
+        let sector = self.floppy.read_sector(drive, track_index, c, h, r, n)?;
+        Some((sector.data.clone(), sector.defect()))
     }
 
     fn fdd_buffer_segment_wraps(buffer_offset: u16, size: usize) -> bool {

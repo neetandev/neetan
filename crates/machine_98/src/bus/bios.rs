@@ -832,6 +832,161 @@ mod tests {
         assert_eq!(bus.read_byte(0x0002_2220), 0x00);
     }
 
+    /// Builds a 1024-byte sector of cylinder 0 filled with `fill`.
+    fn test_sector(head: u8, record: u8, status: u8, fill: u8) -> device::floppy::d88::D88Sector {
+        device::floppy::d88::D88Sector {
+            cylinder: 0,
+            head,
+            record,
+            size_code: 3,
+            sector_count: 3,
+            mfm_flag: 0x00,
+            deleted: 0x00,
+            status,
+            reserved: [0; 5],
+            data: vec![fill; 1024],
+            source_offset: None,
+        }
+    }
+
+    /// Builds a 2HD floppy from the sectors of track 0 (head 0) and track 1
+    /// (head 1).
+    fn test_floppy_from_tracks(
+        head_0: Vec<device::floppy::d88::D88Sector>,
+        head_1: Vec<device::floppy::d88::D88Sector>,
+    ) -> FloppyImage {
+        let disk = device::floppy::d88::D88Disk::from_tracks(
+            String::new(),
+            false,
+            device::floppy::d88::D88MediaType::Disk2HD,
+            vec![Some(head_0), Some(head_1)],
+        );
+        FloppyImage::from_d88(disk)
+    }
+
+    /// Builds a 2HD floppy whose track 0 holds the sectors R1 to R3, each
+    /// filled with its record number. Sector R2 carries `defect_status`.
+    /// Track 1 holds the sectors R1 to R3 of head 1 filled with 99h.
+    fn test_defect_floppy(defect_status: u8) -> FloppyImage {
+        test_floppy_from_tracks(
+            (1..=3u8)
+                .map(|record| {
+                    let status = if record == 2 { defect_status } else { 0x00 };
+                    test_sector(0, record, status, record)
+                })
+                .collect(),
+            (1..=3u8)
+                .map(|record| test_sector(1, record, 0x00, 0x99))
+                .collect(),
+        )
+    }
+
+    /// Reads three sectors from R1 of cylinder 0, head 0 with INT 1Bh and the
+    /// command `ah` into 2000:0000 and returns the result in AH.
+    fn int1bh_read_three_sectors(bus: &mut Pc9801Bus<NoTrace>, ah: u8) -> u8 {
+        let mut cpu = TestCpu::default();
+        cpu.set_ax(u16::from(ah) << 8 | 0x90);
+        cpu.set_bx(3 * 1024);
+        cpu.set_cx(0x0300);
+        cpu.set_dx(0x0001);
+        cpu.set_bp(0);
+        cpu.set_es(0x2000);
+        cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
+        bus.hle_int1bh(&mut cpu);
+        cpu.ah()
+    }
+
+    /// INT 1Bh read data with MF and seek.
+    const READ_DATA: u8 = 0x56;
+
+    /// INT 1Bh read data with MT, MF and seek.
+    const READ_DATA_MULTI_TRACK: u8 = 0xD6;
+
+    #[test]
+    fn int1bh_fdd_read_transfers_a_sector_with_a_data_crc_error_and_stops() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, test_defect_floppy(0xB0), None);
+
+        assert_eq!(int1bh_read_three_sectors(&mut bus, READ_DATA), 0xB0);
+        assert_eq!(bus.read_byte(0x0002_0000), 1);
+        assert_eq!(bus.read_byte(0x0002_0400), 2);
+        assert_eq!(bus.read_byte(0x0002_07FF), 2);
+        assert_eq!(bus.read_byte(0x0002_0800), 0);
+    }
+
+    #[test]
+    fn int1bh_fdd_multi_track_read_stops_at_a_data_crc_error_on_head_0() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, test_defect_floppy(0xB0), None);
+
+        assert_eq!(
+            int1bh_read_three_sectors(&mut bus, READ_DATA_MULTI_TRACK),
+            0xB0
+        );
+        assert_eq!(bus.read_byte(0x0002_0400), 2);
+        assert_eq!(bus.read_byte(0x0002_0800), 0);
+    }
+
+    #[test]
+    fn int1bh_fdd_read_stops_before_a_sector_with_an_id_crc_error() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, test_defect_floppy(0xA0), None);
+
+        assert_eq!(int1bh_read_three_sectors(&mut bus, READ_DATA), 0xA0);
+        assert_eq!(bus.read_byte(0x0002_0000), 1);
+        assert_eq!(bus.read_byte(0x0002_0400), 0);
+    }
+
+    #[test]
+    fn int1bh_fdd_read_stops_before_a_sector_without_a_data_address_mark() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, test_defect_floppy(0xF0), None);
+
+        assert_eq!(int1bh_read_three_sectors(&mut bus, READ_DATA), 0xF0);
+        assert_eq!(bus.read_byte(0x0002_0400), 0);
+    }
+
+    #[test]
+    fn int1bh_fdd_read_misses_a_sector_without_an_id_address_mark() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, test_defect_floppy(0xE0), None);
+
+        assert_eq!(int1bh_read_three_sectors(&mut bus, READ_DATA), 0xE0);
+        assert_eq!(bus.read_byte(0x0002_0400), 0);
+    }
+
+    #[test]
+    fn int1bh_fdd_multi_track_read_keeps_the_head_at_a_sector_without_an_id_address_mark() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, test_defect_floppy(0xE0), None);
+
+        assert_eq!(
+            int1bh_read_three_sectors(&mut bus, READ_DATA_MULTI_TRACK),
+            0xE0
+        );
+        assert_eq!(bus.read_byte(0x0002_0000), 1);
+        assert_eq!(bus.read_byte(0x0002_0400), 0);
+    }
+
+    #[test]
+    fn int1bh_fdd_read_takes_the_readable_copy_after_a_copy_without_an_id_address_mark() {
+        let mut bus = test_bus();
+        let floppy = test_floppy_from_tracks(
+            vec![
+                test_sector(0, 1, 0x00, 1),
+                test_sector(0, 2, 0xE0, 0xEE),
+                test_sector(0, 2, 0x00, 2),
+                test_sector(0, 3, 0x00, 3),
+            ],
+            Vec::new(),
+        );
+        bus.insert_floppy(0, floppy, None);
+
+        assert_eq!(int1bh_read_three_sectors(&mut bus, READ_DATA), 0x00);
+        assert_eq!(bus.read_byte(0x0002_0400), 2);
+        assert_eq!(bus.read_byte(0x0002_0800), 3);
+    }
+
     #[test]
     fn int1bh_fdd_command_takes_the_post_boot_statuses_so_a_disk_swap_reports() {
         let mut bus = test_bus();
