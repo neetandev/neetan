@@ -552,7 +552,7 @@ fn shift_status_ra() {
 
 #[test]
 fn kb_init_f() {
-    // Inject a key, then call AH=03h to reset the buffer.
+    // Inject a key press and release, then call AH=03h to reset the buffer.
     #[rustfmt::skip]
     let code = vec![
         0xFB,                   // STI
@@ -561,7 +561,7 @@ fn kb_init_f() {
         0xCD, 0x18,             // INT 18h
         0xF4,                   // HLT
     ];
-    let machine = boot_inject_run_f(&[0x1C], &code, INT18H_BUDGET);
+    let machine = boot_inject_run_f(&[0x1C, 0x9C], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
 
     assert_eq!(
@@ -582,7 +582,7 @@ fn kb_init_f() {
 
 #[test]
 fn kb_init_vm() {
-    // Inject a key, then call AH=03h to reset the buffer.
+    // Inject a key press and release, then call AH=03h to reset the buffer.
     #[rustfmt::skip]
     let code = vec![
         0xFB,                   // STI
@@ -591,7 +591,7 @@ fn kb_init_vm() {
         0xCD, 0x18,             // INT 18h
         0xF4,                   // HLT
     ];
-    let machine = boot_inject_run_vm(&[0x1C], &code, INT18H_BUDGET);
+    let machine = boot_inject_run_vm(&[0x1C, 0x9C], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
 
     assert_eq!(
@@ -618,7 +618,7 @@ fn kb_init_vx() {
         0xB4, 0x03, 0xCD, 0x18,
         0xF4,
     ];
-    let machine = boot_inject_run_vx(&[0x1C], &code, INT18H_BUDGET);
+    let machine = boot_inject_run_vx(&[0x1C, 0x9C], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
 
     assert_eq!(
@@ -645,7 +645,7 @@ fn kb_init_ra() {
         0xB4, 0x03, 0xCD, 0x18,
         0xF4,
     ];
-    let machine = boot_inject_run_ra(&[0x1C], &code, INT18H_BUDGET);
+    let machine = boot_inject_run_ra(&[0x1C, 0x9C], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
 
     assert_eq!(
@@ -668,11 +668,18 @@ fn kb_init_ra() {
 fn kb_init_clears_key_status_and_sets_table_pointers_f() {
     #[rustfmt::skip]
     let code = vec![
-        0xFB, 0xF4,
-        0xB4, 0x03, 0xCD, 0x18,
-        0xF4,
+        0xFB, 0xF4,             // STI; HLT (Enter make and break)
+        0x31, 0xC0,             // XOR AX, AX
+        0x8E, 0xC0,             // MOV ES, AX
+        0xBF, 0x29, 0x05,       // MOV DI, 0x0529
+        0xB9, 0x12, 0x00,       // MOV CX, 0x0012
+        0xB0, 0xA5,             // MOV AL, 0xA5
+        0xFC,                   // CLD
+        0xF3, 0xAA,             // REP STOSB (fill 0x0529..0x053A)
+        0xB4, 0x03, 0xCD, 0x18, // MOV AH, 0x03; INT 18h
+        0xF4,                   // HLT
     ];
-    let machine = boot_inject_run_f(&[0x1C], &code, INT18H_BUDGET);
+    let machine = boot_inject_run_f(&[0x1C, 0x9C], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
 
     // Key status area (0x0529..0x053B) should be cleared.
@@ -706,11 +713,18 @@ fn kb_init_clears_key_status_and_sets_table_pointers_f() {
 fn kb_init_clears_key_status_and_sets_table_pointers_vm() {
     #[rustfmt::skip]
     let code = vec![
-        0xFB, 0xF4,
-        0xB4, 0x03, 0xCD, 0x18,
-        0xF4,
+        0xFB, 0xF4,             // STI; HLT (Enter make and break)
+        0x31, 0xC0,             // XOR AX, AX
+        0x8E, 0xC0,             // MOV ES, AX
+        0xBF, 0x29, 0x05,       // MOV DI, 0x0529
+        0xB9, 0x12, 0x00,       // MOV CX, 0x0012
+        0xB0, 0xA5,             // MOV AL, 0xA5
+        0xFC,                   // CLD
+        0xF3, 0xAA,             // REP STOSB (fill 0x0529..0x053A)
+        0xB4, 0x03, 0xCD, 0x18, // MOV AH, 0x03; INT 18h
+        0xF4,                   // HLT
     ];
-    let machine = boot_inject_run_vm(&[0x1C], &code, INT18H_BUDGET);
+    let machine = boot_inject_run_vm(&[0x1C, 0x9C], &code, INT18H_BUDGET);
     let state = machine.inspection_state();
 
     // Key status area (0x0529..0x053B) should be cleared.

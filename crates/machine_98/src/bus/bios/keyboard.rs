@@ -5,6 +5,7 @@ use common::{Cpu, MachineModel};
 use super::{
     super::{KEYBOARD_ROM_OFFSET_F, KEYBOARD_ROM_OFFSET_VM, Pc9801Bus},
     iret_stack_base,
+    port_writes::BiosPort,
 };
 use crate::TraceSink;
 
@@ -22,6 +23,15 @@ const COPY_KEY_INTERRUPT_VECTOR: u8 = 0x05;
 
 /// INT 09h stub return value that raises no key interrupt.
 const NO_KEY_INTERRUPT: u8 = 0x00;
+
+/// Keyboard i8251 command that drives RST# low with TxD break (SBRK, ER, RTS, DTR).
+const KEYBOARD_RESET_ASSERT: u8 = 0x3A;
+
+/// Keyboard i8251 command that releases RST# and resets the keyboard (ER, RTS, DTR).
+const KEYBOARD_RESET_RELEASE: u8 = 0x32;
+
+/// Keyboard i8251 command that enables the receiver (ER, RxE, DTR).
+const KEYBOARD_RECEIVE_ENABLE: u8 = 0x16;
 
 impl<T: TraceSink> Pc9801Bus<T> {
     /// INT 09h keyboard interrupt. Buffers the scan code the ROM stub read
@@ -228,6 +238,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
         cpu.set_al(shift);
     }
 
+    /// INT 18h AH=03h: initializes the keyboard work area and queues the
+    /// keyboard reset. After the reset the keyboard sends the make codes of
+    /// its held keys, which set the cleared key status bits again.
     pub(super) fn int18h_kb_init(&mut self, _cpu: &mut impl Cpu) {
         // Clear keyboard buffer and key status area.
         self.memory.state.ram[0x0502..0x0522].fill(0);
@@ -246,6 +259,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.ram_write_u16(0x0526, 0x0502); // KB_BUF_TAIL
         self.ram_write_u16(0x05C6, keyboard_table); // KB_CODE_OFF
         self.ram_write_u16(0x05C8, 0xFD80); // KB_CODE_SEG
+
+        for command in [
+            KEYBOARD_RESET_ASSERT,
+            KEYBOARD_RESET_RELEASE,
+            KEYBOARD_RECEIVE_ENABLE,
+        ] {
+            self.bios_out(BiosPort::KeyboardCommand, command);
+        }
     }
 
     pub(super) fn int18h_key_state_sense(&mut self, cpu: &mut impl Cpu) {
