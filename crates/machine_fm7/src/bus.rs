@@ -169,6 +169,7 @@ pub(crate) struct Fm7BusState {
     scheduler: common::SchedulerState,
     current_cycle: u64,
     presented_frames: u64,
+    automation_audio_remainder: u64,
     wait_cycles: i64,
     clock_fast: bool,
     clock_reanchor_pending: bool,
@@ -525,6 +526,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             scheduler: self.scheduler.capture_state(),
             current_cycle: self.current_cycle,
             presented_frames: self.presented_frames,
+            automation_audio_remainder: self.automation_audio_remainder,
             wait_cycles: self.wait_cycles,
             clock_fast: self.clock_fast,
             clock_reanchor_pending: self.clock_reanchor_pending,
@@ -593,6 +595,8 @@ impl<T: TraceSink> Fm7Bus<T> {
             || state.scanline >= TOTAL_SCANLINES as u16
             || state.display_width != DISPLAY_WIDTH
             || state.display_height != DISPLAY_HEIGHT
+            // The fast main clock is the largest automation timebase.
+            || state.automation_audio_remainder >= u64::from(self.clocks.main_clock_hz)
         {
             return Err(save_state::StateValidationError::new(
                 "FM-7 machine state invariant is invalid",
@@ -624,6 +628,7 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.encoder = state.encoder;
         self.current_cycle = state.current_cycle;
         self.presented_frames = state.presented_frames;
+        self.automation_audio_remainder = state.automation_audio_remainder;
         self.wait_cycles = state.wait_cycles;
         self.clock_fast = state.clock_fast;
         self.clock_reanchor_pending = state.clock_reanchor_pending;
@@ -2141,5 +2146,19 @@ mod tests {
                 && access.value == Some(u64::from(OPEN_BUS))
                 && !access.handled
         }));
+    }
+
+    #[test]
+    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
+        let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.automation_audio_remainder = u64::from(bus.clocks.main_clock_hz) - 1;
+        bus.restore_runtime_state(state.clone())
+            .expect("a partial sample restores");
+
+        state.automation_audio_remainder = u64::from(bus.clocks.main_clock_hz);
+        assert!(bus.restore_runtime_state(state).is_err());
     }
 }

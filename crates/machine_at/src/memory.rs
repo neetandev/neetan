@@ -36,6 +36,7 @@ save_state::runtime_state! {
 #[derive(Clone)]
 pub(crate) struct AtMemoryState {
     ram: Vec<u8>,
+    a20_enabled: bool,
 }}
 
 /// Read resolution for a UMA region, precomputed from the chipset registers.
@@ -96,14 +97,17 @@ impl AtMemory {
         }
     }
 
-    /// Captures writable physical memory without ROM or derived decode tables.
+    /// Captures writable physical memory and the A20 line without ROM or derived
+    /// decode tables.
     pub(crate) fn capture_state(&self) -> AtMemoryState {
         AtMemoryState {
             ram: self.ram.clone(),
+            a20_enabled: self.a20_mask == !0,
         }
     }
 
-    /// Restores writable physical memory after validating its configured size.
+    /// Restores writable physical memory and the A20 line after validating the
+    /// configured size.
     pub(crate) fn restore_state(
         &mut self,
         state: AtMemoryState,
@@ -114,6 +118,7 @@ impl AtMemory {
             ));
         }
         self.ram = state.ram;
+        self.set_a20(state.a20_enabled);
         Ok(())
     }
 

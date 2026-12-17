@@ -188,6 +188,7 @@ pub(crate) struct TownsBusState {
     display_width: u32,
     display_height: u32,
     presented_frames: u64,
+    automation_audio_remainder: u64,
     model: u8,
     machine_id: (u8, u8),
     last_vsync_start_cycle: u64,
@@ -452,6 +453,7 @@ impl<T: TraceSink> TownsBus<T> {
             display_width: self.display_width,
             display_height: self.display_height,
             presented_frames: self.presented_frames,
+            automation_audio_remainder: self.automation_audio_remainder,
             model: match self.model {
                 TownsModel::FmTowns => 0,
                 TownsModel::FmTownsIICx => 1,
@@ -535,6 +537,12 @@ impl<T: TraceSink> TownsBus<T> {
                 .into());
             }
         }
+        if state.automation_audio_remainder >= self.automation_timebase().0 {
+            return Err(save_state::StateValidationError::new(
+                "FM Towns state has an audio remainder of a whole sample",
+            )
+            .into());
+        }
 
         let mut restored_dos = state.dos;
         if let Some(dos) = restored_dos.as_mut() {
@@ -598,6 +606,7 @@ impl<T: TraceSink> TownsBus<T> {
             self.display_width = state.display_width;
             self.display_height = state.display_height;
             self.presented_frames = state.presented_frames;
+            self.automation_audio_remainder = state.automation_audio_remainder;
             self.last_vsync_start_cycle = state.last_vsync_start_cycle;
             self.nmi_mask = state.nmi_mask;
             self.rs232c.state = state.rs232c;
@@ -2438,5 +2447,19 @@ mod tests {
         bus.eject_cdrom();
 
         assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
+        let mut bus = hle_bus();
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
+        bus.restore_runtime_state(state.clone())
+            .expect("a partial sample restores");
+
+        state.automation_audio_remainder = bus.automation_timebase().0;
+        assert!(bus.restore_runtime_state(state).is_err());
     }
 }

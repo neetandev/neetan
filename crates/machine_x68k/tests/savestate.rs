@@ -5,12 +5,15 @@ mod harness;
 #[path = "common/spc.rs"]
 mod spc;
 
-use common::{Machine, temporary::TemporaryFile};
-use harness::{
-    machine, machine_from_roms, patterned_sasi_hdf, patterned_scsi_hdf, read_byte, test_roms,
-    write_byte,
+use common::{
+    AutomatedMachine, CpuMode, Machine, RunRequest, RunTarget, StopReason,
+    temporary::TemporaryFile, tracing::ApplicationTraceSink,
 };
-use machine_x68k::{X68kMachine, X68kModel};
+use harness::{
+    machine, machine_from_roms, patterned_sasi_hdf, patterned_scsi_hdf, read_byte, scripted_roms,
+    test_roms, word_write_script, write_byte,
+};
+use machine_x68k::{X68kBus, X68kMachine, X68kModel};
 
 const SASI_DATA: u32 = 0xE96001;
 const SASI_STATUS: u32 = 0xE96003;
@@ -19,6 +22,8 @@ const MIDI_CONTROL: u32 = 0xEAFA03;
 const MIDI_RATE: u32 = 0xEAFA09;
 const MIDI_ENABLE: u32 = 0xEAFA0B;
 const MIDI_DATA: u32 = 0xEAFA0D;
+/// `addq.w #1,($2000).l` and `bra.s` back to it.
+const COUNTER_LOOP: [u16; 4] = [0x5279, 0x0000, 0x2000, 0x60F8];
 
 fn capture(machine: &mut impl Machine) -> common::MachineStateBlob {
     machine.capture_state().expect("capture must succeed")
@@ -214,4 +219,69 @@ fn model_and_rom_mismatches_are_rejected() {
     roms.ipl[0] ^= 0xFF;
     let mut wrong_rom = machine_from_roms(X68kModel::X68000Super, common::CpuMode::High, roms);
     assert!(wrong_rom.restore_state(&saved).is_err());
+}
+
+#[test]
+fn frame_boundary_state_restores_and_replays_exactly() {
+    let model = X68kModel::X68000;
+    let mut program = word_write_script(&[
+        // CRTC R00-R09: an 11-column, 4-raster frame with a 16x1 display.
+        (0xE80000, 10),
+        (0xE80002, 0),
+        (0xE80004, 0),
+        (0xE80006, 2),
+        (0xE80008, 3),
+        (0xE8000A, 0),
+        (0xE8000C, 0),
+        (0xE8000E, 1),
+        (0xE80010, 0),
+        (0xE80012, 3),
+    ]);
+    program.extend(COUNTER_LOOP);
+    let bus = X68kBus::new_with_trace_sink(
+        model,
+        CpuMode::High,
+        scripted_roms(model, &program),
+        48_000,
+        ApplicationTraceSink::default(),
+    )
+    .expect("build of the bus");
+    let mut machine = machine_x68k::build_automated_machine(model, CpuMode::High, bus);
+    assert_frame_boundary_replay(machine.as_mut());
+}
+
+/// Saves at several automation frame boundaries and checks that each state
+/// restores and continues bit-identically, the drained audio included.
+fn assert_frame_boundary_replay(machine: &mut dyn AutomatedMachine) {
+    for replay_frames in 1..=8 {
+        run_frames(machine, 1);
+        let snapshot = machine.capture_state().expect("capture succeeds");
+        run_frames(machine, replay_frames);
+        let expected_screen = machine.display_framebuffer().to_vec();
+        let expected = machine.capture_state().expect("expected capture succeeds");
+
+        machine
+            .restore_state(&snapshot)
+            .expect("a frame boundary state restores");
+        run_frames(machine, replay_frames);
+        let actual = machine.capture_state().expect("actual capture succeeds");
+
+        assert!(
+            machine.display_framebuffer() == expected_screen,
+            "the restored screen diverged from the original"
+        );
+        assert!(
+            actual.payload() == expected.payload(),
+            "the restored machine diverged from the original"
+        );
+    }
+}
+
+fn run_frames(machine: &mut dyn AutomatedMachine, frames: u64) {
+    let outcome = machine.run_automation(RunRequest {
+        target: RunTarget::Frames(frames),
+        max_ticks: 50_000_000,
+        audio_drain_interval_ticks: 1_000_000,
+    });
+    assert_eq!(outcome.stop_reason, StopReason::TargetReached);
 }

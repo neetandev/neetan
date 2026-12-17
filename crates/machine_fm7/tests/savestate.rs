@@ -2,8 +2,10 @@
 
 mod harness;
 
-use common::Machine;
-use machine_fm7::{BootMode, Fm7Machine};
+use common::{
+    AutomatedMachine, Machine, RunRequest, RunTarget, StopReason, tracing::ApplicationTraceSink,
+};
+use machine_fm7::{BootMode, Fm7Bus, Fm7Machine, Fm7Model};
 
 #[test]
 fn fm7_dual_cpu_handshake_replays_exactly() {
@@ -74,4 +76,61 @@ fn assert_exact_replay(machine: &mut Fm7Machine) {
 
     assert_eq!(actual_audio, expected_audio);
     assert_eq!(actual.payload(), expected.payload());
+}
+
+#[test]
+fn frame_boundary_state_restores_and_replays_exactly() {
+    for model in [Fm7Model::Fm7, Fm7Model::Fm77Av] {
+        let mut roms = harness::synthetic_roms(model);
+        match model {
+            Fm7Model::Fm7 => harness::park_main_cpu(&mut roms),
+            Fm7Model::Fm77Av => harness::park_main_cpu_av(&mut roms),
+        }
+        harness::park_sub_cpu(&mut roms);
+        let mut bus = Fm7Bus::new_with_trace_sink(
+            model,
+            BootMode::Basic,
+            48_000,
+            ApplicationTraceSink::default(),
+        );
+        bus.load_roms(&roms);
+        let mut machine = machine_fm7::build_automated_machine(model, bus);
+        assert_frame_boundary_replay(machine.as_mut());
+    }
+}
+
+/// Saves at several automation frame boundaries and checks that each state
+/// restores and continues bit-identically, the drained audio included.
+fn assert_frame_boundary_replay(machine: &mut dyn AutomatedMachine) {
+    for replay_frames in 1..=8 {
+        run_frames(machine, 1);
+        let snapshot = machine.capture_state().expect("capture succeeds");
+        run_frames(machine, replay_frames);
+        let expected_screen = machine.display_framebuffer().to_vec();
+        let expected = machine.capture_state().expect("expected capture succeeds");
+
+        machine
+            .restore_state(&snapshot)
+            .expect("a frame boundary state restores");
+        run_frames(machine, replay_frames);
+        let actual = machine.capture_state().expect("actual capture succeeds");
+
+        assert!(
+            machine.display_framebuffer() == expected_screen,
+            "the restored screen diverged from the original"
+        );
+        assert!(
+            actual.payload() == expected.payload(),
+            "the restored machine diverged from the original"
+        );
+    }
+}
+
+fn run_frames(machine: &mut dyn AutomatedMachine, frames: u64) {
+    let outcome = machine.run_automation(RunRequest {
+        target: RunTarget::Frames(frames),
+        max_ticks: 50_000_000,
+        audio_drain_interval_ticks: 1_000_000,
+    });
+    assert_eq!(outcome.stop_reason, StopReason::TargetReached);
 }

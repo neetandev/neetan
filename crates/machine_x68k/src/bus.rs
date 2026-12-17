@@ -241,6 +241,7 @@ pub(crate) struct X68kBusState {
     dmac_refresh_access_count: u8,
     current_cycle: u64,
     presented_frames: u64,
+    automation_audio_remainder: u64,
 }}
 
 /// Returns the CPU wait penalty of one bus access to the region, in whole
@@ -619,6 +620,7 @@ impl<T: TraceSink> X68kBus<T> {
             dmac_refresh_access_count: self.dmac_refresh_access_count,
             current_cycle: self.current_cycle,
             presented_frames: self.presented_frames,
+            automation_audio_remainder: self.automation_audio_remainder,
         })
     }
 
@@ -645,6 +647,12 @@ impl<T: TraceSink> X68kBus<T> {
         {
             return Err(save_state::StateValidationError::new(
                 "X68000 hardware or memory configuration differs",
+            )
+            .into());
+        }
+        if state.automation_audio_remainder >= self.automation_timebase().0 {
+            return Err(save_state::StateValidationError::new(
+                "X68000 state has an audio remainder of a whole sample",
             )
             .into());
         }
@@ -734,6 +742,7 @@ impl<T: TraceSink> X68kBus<T> {
             self.dmac_refresh_access_count = state.dmac_refresh_access_count;
             self.current_cycle = state.current_cycle;
             self.presented_frames = state.presented_frames;
+            self.automation_audio_remainder = state.automation_audio_remainder;
             Ok(())
         })();
 
@@ -2761,5 +2770,19 @@ mod tests {
             .unwrap_err();
         bus.m68000_write(access(0xBFFFFE, M68000AccessSize::Word, supervisor), 0)
             .unwrap_err();
+    }
+
+    #[test]
+    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
+        let mut bus = bus(X68kModel::X68000);
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
+        bus.restore_runtime_state(state.clone())
+            .expect("a partial sample restores");
+
+        state.automation_audio_remainder = bus.automation_timebase().0;
+        assert!(bus.restore_runtime_state(state).is_err());
     }
 }

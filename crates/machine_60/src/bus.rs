@@ -107,6 +107,7 @@ pub(crate) struct Pc6000BusState {
     sr_bitmap_x_offset: u8,
     sr_bitmap_y_offset: u8,
     presented_frames: u64,
+    automation_audio_remainder: u64,
 }}
 
 impl Pc6000Bus<NoTrace> {
@@ -509,6 +510,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             sr_bitmap_x_offset: self.sr_bitmap_x_offset,
             sr_bitmap_y_offset: self.sr_bitmap_y_offset,
             presented_frames: self.presented_frames,
+            automation_audio_remainder: self.automation_audio_remainder,
         })
     }
 
@@ -520,6 +522,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             || state.timer_hz_divider == 0
             || !matches!(state.sr_text_rows, 20 | 25)
             || state.background_color_bank > 7
+            || state.automation_audio_remainder >= self.automation_timebase().0
         {
             return Err(
                 save_state::StateValidationError::new("PC-6000 timing state is invalid").into(),
@@ -575,6 +578,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.sr_bitmap_x_offset = state.sr_bitmap_x_offset;
         self.sr_bitmap_y_offset = state.sr_bitmap_y_offset;
         self.presented_frames = state.presented_frames;
+        self.automation_audio_remainder = state.automation_audio_remainder;
         self.sync_floppy_arrival_event();
         self.render_frame();
         Ok(())
@@ -1663,5 +1667,19 @@ mod tests {
         bus.set_current_cycle(next);
         bus.process_events();
         assert!(!bus.cpu_stalled());
+    }
+
+    #[test]
+    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
+        let mut bus = Pc6000Bus::new(Pc6000Model::Pc6001, 48_000);
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
+        bus.restore_runtime_state(state.clone())
+            .expect("a partial sample restores");
+
+        state.automation_audio_remainder = bus.automation_timebase().0;
+        assert!(bus.restore_runtime_state(state).is_err());
     }
 }

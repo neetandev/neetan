@@ -172,6 +172,7 @@ pub(crate) struct X1BusState {
     dma_stall_deadline: u64,
     current_cycle: u64,
     presented_frames: u64,
+    automation_audio_remainder: u64,
     frame_start_cycle: u64,
     frame_number: u32,
     frame_params: FrameCrtcParams,
@@ -456,6 +457,7 @@ impl<T: TraceSink> X1Bus<T> {
             dma_stall_deadline: self.dma_stall_deadline,
             current_cycle: self.current_cycle,
             presented_frames: self.presented_frames,
+            automation_audio_remainder: self.automation_audio_remainder,
             frame_start_cycle: self.frame_start_cycle,
             frame_number: self.frame_number,
             frame_params: self.frame_params.clone(),
@@ -489,6 +491,7 @@ impl<T: TraceSink> X1Bus<T> {
                 .frame_params
                 .total_lines
                 .is_some_and(|lines| lines == 0 || lines > 1024)
+            || state.automation_audio_remainder >= self.automation_timebase().0
         {
             return Err(
                 save_state::StateValidationError::new("X1 state invariant is invalid").into(),
@@ -532,6 +535,7 @@ impl<T: TraceSink> X1Bus<T> {
         self.dma_stall_deadline = state.dma_stall_deadline;
         self.current_cycle = state.current_cycle;
         self.presented_frames = state.presented_frames;
+        self.automation_audio_remainder = state.automation_audio_remainder;
         self.frame_start_cycle = state.frame_start_cycle;
         self.frame_number = state.frame_number;
         self.frame_params = state.frame_params;
@@ -2196,5 +2200,19 @@ mod tests {
             charge_three(&mut base),
             3 * io_wait::VRAM_WAIT_SUM_80 / period
         );
+    }
+
+    #[test]
+    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
+        let mut bus = make_bus(X1Model::X1);
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
+        bus.restore_runtime_state(state.clone())
+            .expect("a partial sample restores");
+
+        state.automation_audio_remainder = bus.automation_timebase().0;
+        assert!(bus.restore_runtime_state(state).is_err());
     }
 }
