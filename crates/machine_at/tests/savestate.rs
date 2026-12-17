@@ -3,12 +3,41 @@
 #[path = "common/harness.rs"]
 mod harness;
 
-use common::{Bus, Machine};
+use common::{
+    AutomatedMachine, Bus, Machine, RunRequest, RunTarget, StopReason,
+    tracing::ApplicationTraceSink,
+};
 use device::{cdrom::CdImage, disk::HddImage, floppy::FloppyImage};
 use harness::{
-    machine_for_model, machine_with_roms, reset_vector_bios, run_millis, synthetic_roms,
+    machine_for_model, machine_with_roms, reset_vector_bios, roms_with_bios, run_millis,
+    synthetic_roms,
 };
 use machine_at::AtModel;
+
+/// Reset vector loop: `inc byte [0500h]` and `jmp short` back to it. It runs
+/// from the BIOS alias below 4 GiB, so every fetch depends on the A20 line.
+const COUNTER_LOOP: [u8; 6] = [0xFE, 0x06, 0x00, 0x05, 0xEB, 0xFA];
+/// Offset of the reset vector entry within the system BIOS image.
+const RESET_ENTRY_OFFSET: usize = 0xFFF0;
+/// Offset of the warm reset program within the system BIOS image.
+const WARM_RESET_PROGRAM_OFFSET: usize = 0xE000;
+/// Reset vector entry: `jmp far F000:E000`.
+const JUMP_TO_WARM_RESET_PROGRAM: [u8; 5] = [0xEA, 0x00, 0xE0, 0x00, 0xF0];
+/// On the first pass: sets the byte at 0500h, closes Gate A20 through the
+/// 8042 output port and pulses the CPU reset through port 92h. After the reset
+/// it increments the byte at 0501h in a loop.
+const WARM_RESET_PROGRAM: [u8; 34] = [
+    0x80, 0x3E, 0x00, 0x05, 0x00, // cmp byte [0500h],0
+    0x75, 0x15, // jne counter
+    0xC6, 0x06, 0x00, 0x05, 0x01, // mov byte [0500h],1
+    0xB0, 0xD1, 0xE6, 0x64, // mov al,D1h; out 64h,al
+    0xB0, 0xDD, 0xE6, 0x60, // mov al,DDh; out 60h,al
+    0xB0, 0x01, 0xE6, 0x92, // mov al,01h; out 92h,al
+    0xEB, 0xFE, // jmp $
+    0x90, 0x90, // nop; nop
+    0xFE, 0x06, 0x01, 0x05, // counter: inc byte [0501h]
+    0xEB, 0xFA, // jmp counter
+];
 
 fn capture(machine: &mut impl Machine) -> common::MachineStateBlob {
     machine.capture_state().expect("capture must succeed")
@@ -298,4 +327,108 @@ fn active_atapi_cd_playback_replays_exactly() {
     let actual = render(&mut machine);
 
     assert_eq!(expected, actual);
+}
+
+/// Saves before the first instruction, while the CPU fetches from the BIOS
+/// alias at the top of the address space, and checks the exact replay.
+#[test]
+fn power_on_state_restores_and_replays_exactly() {
+    let mut machine = machine_with_roms::<common::NoTrace>(
+        AtModel::At486Dx66,
+        roms_with_bios(reset_vector_bios(&COUNTER_LOOP)),
+    );
+    let snapshot = capture(&mut machine);
+    machine.run_for(100_000);
+    let expected = capture(&mut machine);
+
+    machine.restore_state(&snapshot).expect("restore succeeds");
+    machine.run_for(100_000);
+
+    assert_ne!(machine.bus.read_byte(0x500), 0, "the loop runs");
+    assert!(
+        capture(&mut machine).payload() == expected.payload(),
+        "the restored machine diverged from the original"
+    );
+}
+
+/// Saves right after a CPU reset that Gate A20 closed before, and checks
+/// that the reset fetch and the exact replay survive the restore.
+#[test]
+fn warm_reset_state_with_a20_gate_closed_restores_and_replays_exactly() {
+    let mut bios = vec![0u8; 0x1_0000];
+    bios[RESET_ENTRY_OFFSET..RESET_ENTRY_OFFSET + JUMP_TO_WARM_RESET_PROGRAM.len()]
+        .copy_from_slice(&JUMP_TO_WARM_RESET_PROGRAM);
+    bios[WARM_RESET_PROGRAM_OFFSET..WARM_RESET_PROGRAM_OFFSET + WARM_RESET_PROGRAM.len()]
+        .copy_from_slice(&WARM_RESET_PROGRAM);
+    let mut machine =
+        machine_with_roms::<common::NoTrace>(AtModel::At486Dx66, roms_with_bios(bios));
+    let mut steps = 0;
+    while machine.bus.read_byte(0x500) == 0 || machine.cpu.ip() != 0xFFF0 {
+        machine.run_for(1);
+        steps += 1;
+        assert!(steps < 100_000, "the program never reached the warm reset");
+    }
+    assert!(!machine.inspection_state().a20_enabled);
+
+    let snapshot = capture(&mut machine);
+    machine.run_for(100_000);
+    let expected = capture(&mut machine);
+
+    machine.restore_state(&snapshot).expect("restore succeeds");
+    machine.run_for(100_000);
+
+    assert_ne!(
+        machine.bus.read_byte(0x501),
+        0,
+        "the program runs after the reset"
+    );
+    assert!(
+        capture(&mut machine).payload() == expected.payload(),
+        "the restored machine diverged from the original"
+    );
+}
+
+#[test]
+fn frame_boundary_state_restores_and_replays_exactly() {
+    let mut machine = machine_with_roms::<ApplicationTraceSink>(
+        AtModel::At486Dx66,
+        roms_with_bios(reset_vector_bios(&COUNTER_LOOP)),
+    );
+    assert_frame_boundary_replay(&mut machine);
+}
+
+/// Saves at several automation frame boundaries and checks that each state
+/// restores and continues bit-identically, the drained audio included.
+fn assert_frame_boundary_replay(machine: &mut dyn AutomatedMachine) {
+    for replay_frames in 1..=8 {
+        run_frames(machine, 1);
+        let snapshot = machine.capture_state().expect("capture succeeds");
+        run_frames(machine, replay_frames);
+        let expected_screen = machine.display_framebuffer().to_vec();
+        let expected = machine.capture_state().expect("expected capture succeeds");
+
+        machine
+            .restore_state(&snapshot)
+            .expect("a frame boundary state restores");
+        run_frames(machine, replay_frames);
+        let actual = machine.capture_state().expect("actual capture succeeds");
+
+        assert!(
+            machine.display_framebuffer() == expected_screen,
+            "the restored screen diverged from the original"
+        );
+        assert!(
+            actual.payload() == expected.payload(),
+            "the restored machine diverged from the original"
+        );
+    }
+}
+
+fn run_frames(machine: &mut dyn AutomatedMachine, frames: u64) {
+    let outcome = machine.run_automation(RunRequest {
+        target: RunTarget::Frames(frames),
+        max_ticks: 50_000_000,
+        audio_drain_interval_ticks: 1_000_000,
+    });
+    assert_eq!(outcome.stop_reason, StopReason::TargetReached);
 }

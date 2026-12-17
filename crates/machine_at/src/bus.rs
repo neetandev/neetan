@@ -116,6 +116,7 @@ pub(crate) struct AtBusState {
     display_width: u32,
     display_height: u32,
     presented_frames: u64,
+    automation_audio_remainder: u64,
     last_vsync_start_cycle: u64,
     beeper: device::beeper::BeeperState,
     sound_blaster_16: device::sound_blaster_16::SoundBlaster16RuntimeState,
@@ -302,6 +303,10 @@ impl<T: TraceSink> AtBus<T> {
             tracer,
         };
         bus.memory.refresh_uma(&bus.chipset);
+        // The chipset GATEA20 input follows the 8042 output port, which leaves
+        // reset with its A20 line high.
+        let chipset_effects = bus.chipset.set_ext_gate_a20(bus.kbc.a20_enabled());
+        bus.apply_chipset_effects(chipset_effects);
         bus.reschedule_rtc_update();
         bus.schedule_next_vga_frame();
         bus
@@ -348,6 +353,7 @@ impl<T: TraceSink> AtBus<T> {
             display_width: self.display_width,
             display_height: self.display_height,
             presented_frames: self.presented_frames,
+            automation_audio_remainder: self.automation_audio_remainder,
             last_vsync_start_cycle: self.last_vsync_start_cycle,
             beeper: self.beeper.capture_state(),
             sound_blaster_16: self.sound_blaster_16.capture_state(),
@@ -405,6 +411,12 @@ impl<T: TraceSink> AtBus<T> {
                 save_state::StateValidationError::new("PC/AT MIDI configuration differs").into(),
             );
         }
+        if state.automation_audio_remainder >= self.automation_timebase().0 {
+            return Err(save_state::StateValidationError::new(
+                "PC/AT state has an audio remainder of a whole sample",
+            )
+            .into());
+        }
 
         #[cfg(feature = "mt32")]
         let mut mt32_prepared = false;
@@ -455,6 +467,7 @@ impl<T: TraceSink> AtBus<T> {
             self.display_width = state.display_width;
             self.display_height = state.display_height;
             self.presented_frames = state.presented_frames;
+            self.automation_audio_remainder = state.automation_audio_remainder;
             self.last_vsync_start_cycle = state.last_vsync_start_cycle;
             self.serial_mouse.restore_state(state.serial_mouse);
             self.timer2_gate = state.timer2_gate;
@@ -469,7 +482,6 @@ impl<T: TraceSink> AtBus<T> {
             self.bel_ticks_remaining = state.bel_ticks_remaining;
             self.needs_full_reinit = state.needs_full_reinit;
             self.memory.refresh_uma(&self.chipset);
-            self.memory.set_a20(self.chipset.a20_enabled());
             self.sync_floppy_arrival_event();
             Ok(())
         })();
@@ -1964,5 +1976,19 @@ mod tests {
         bus.eject_cdrom();
 
         assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
+        let mut bus = plain_bus();
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
+        bus.restore_runtime_state(state.clone())
+            .expect("a partial sample restores");
+
+        state.automation_audio_remainder = bus.automation_timebase().0;
+        assert!(bus.restore_runtime_state(state).is_err());
     }
 }

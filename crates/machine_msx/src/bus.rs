@@ -220,6 +220,7 @@ pub(crate) struct MsxBusState {
     scheduler: common::SchedulerState,
     current_cycle: u64,
     presented_frames: u64,
+    automation_audio_remainder: u64,
     wait_cycles: i64,
     scanline: u16,
     completed_scanlines: u64,
@@ -424,6 +425,7 @@ impl<T: TraceSink> MsxBus<T> {
             scheduler: self.scheduler.capture_state(),
             current_cycle: self.current_cycle,
             presented_frames: self.presented_frames,
+            automation_audio_remainder: self.automation_audio_remainder,
             wait_cycles: self.wait_cycles,
             scanline: self.scanline,
             completed_scanlines: self.completed_scanlines,
@@ -452,6 +454,12 @@ impl<T: TraceSink> MsxBus<T> {
             return Err(
                 save_state::StateValidationError::new("MSX timing configuration differs").into(),
             );
+        }
+        if state.automation_audio_remainder >= self.automation_timebase().0 {
+            return Err(save_state::StateValidationError::new(
+                "MSX state has an audio remainder of a whole sample",
+            )
+            .into());
         }
         match (&mut self.fdc, state.fdc) {
             (Some(fdc), Some(fdc_state)) => fdc.restore_state(fdc_state)?,
@@ -528,6 +536,7 @@ impl<T: TraceSink> MsxBus<T> {
         self.system_flags = state.system_flags;
         self.current_cycle = state.current_cycle;
         self.presented_frames = state.presented_frames;
+        self.automation_audio_remainder = state.automation_audio_remainder;
         self.wait_cycles = state.wait_cycles;
         self.scanline = state.scanline;
         self.completed_scanlines = state.completed_scanlines;
@@ -1649,5 +1658,19 @@ mod tests {
         let _ = view.io_read_byte(0x98);
         view.io_write_byte(0x98, 0);
         assert_eq!(view.drain_wait_cycles(), 0);
+    }
+
+    #[test]
+    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
+        let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
+        bus.restore_runtime_state(state.clone())
+            .expect("a partial sample restores");
+
+        state.automation_audio_remainder = bus.automation_timebase().0;
+        assert!(bus.restore_runtime_state(state).is_err());
     }
 }

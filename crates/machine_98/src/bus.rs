@@ -343,6 +343,7 @@ save_state::runtime_state! {
 pub(crate) struct Pc9801BusState {
     current_cycle: u64,
     presented_frames: u64,
+    automation_audio_remainder: u64,
     nmi_enabled: bool,
     memory: crate::Pc9801MemoryState,
     pic: device::i8259a_pic::I8259aPicState,
@@ -2182,6 +2183,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         Ok(Pc9801BusState {
             current_cycle: self.current_cycle,
             presented_frames: self.presented_frames,
+            automation_audio_remainder: self.automation_audio_remainder,
             nmi_enabled: self.nmi_enabled,
             memory: self.memory.state.clone(),
             pic: self.pic.capture_state(),
@@ -2356,6 +2358,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
             )
             .into());
         }
+        if state.automation_audio_remainder >= self.automation_timebase().0 {
+            return Err(save_state::StateValidationError::new(
+                "PC-98 state has an audio remainder of a whole sample",
+            )
+            .into());
+        }
         self.validate_bus_timing_state(&state)?;
         for sequencer_state in &state.fdc_sequencers {
             FdcSequencer::validate_state(sequencer_state)?;
@@ -2438,6 +2446,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
             self.current_cycle = state.current_cycle;
             self.presented_frames = state.presented_frames;
+            self.automation_audio_remainder = state.automation_audio_remainder;
             self.nmi_enabled = state.nmi_enabled;
             self.memory.restore_state(state.memory);
             self.scheduler.state = state.scheduler;
@@ -5652,5 +5661,19 @@ mod tests {
         bus.flush_all_hdds().expect("flush succeeds");
         bus.eject_cdrom();
         assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
+        let mut bus = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
+        bus.restore_runtime_state(state.clone())
+            .expect("a partial sample restores");
+
+        state.automation_audio_remainder = bus.automation_timebase().0;
+        assert!(bus.restore_runtime_state(state).is_err());
     }
 }
