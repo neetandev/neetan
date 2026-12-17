@@ -684,7 +684,7 @@ fn post_bios_state_f() {
         state.gdc_slave.draw_on_retrace,
         "Slave GDC draw on retrace without DIP SW 1-8"
     );
-    check!(f, state.memory.ram[0x055C], 0x00, "BDA DISK_EQUIP");
+    check!(f, state.memory.ram[0x055C], 0x03, "BDA DISK_EQUIP");
     check!(f, state.memory.ram[0x0584], 0x90, "BDA BOOT_DEVICE");
     check!(
         f,
@@ -694,7 +694,7 @@ fn post_bios_state_f() {
     );
     check!(f, state.memory.ram[0x05CA], 0x00, "BDA F2DD_MODE");
 
-    // === Memory: HLE booted the inserted 2DD halt disk ===
+    // === Memory: HLE booted the inserted 2HD halt disk ===
     check!(f, state.memory.ram[0x1FC00], 0xFA, "Boot sector byte 0");
     check!(f, state.memory.ram[0x1FC01], 0xF4, "Boot sector byte 1");
 

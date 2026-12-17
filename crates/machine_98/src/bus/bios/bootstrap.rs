@@ -65,8 +65,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
 
         let da_base: usize = if is_2hd { 0x90 } else { 0x70 };
-        if !is_2hd {
-            let equipped = self.floppy.fdc_1mb().state.drive_equipped & 0x0F;
+        let equipped = self.floppy.fdc_1mb().state.drive_equipped & 0x0F;
+        if is_2hd {
+            self.memory.state.ram[0x055C] |= equipped;
+            self.memory.state.ram[0x055D] &= !(equipped << 4);
+        } else {
             self.memory.state.ram[0x055C] &= !equipped;
             self.memory.state.ram[0x055D] |= equipped << 4;
             self.memory.state.ram[0x0494] = (equipped & 0x03) << 6;

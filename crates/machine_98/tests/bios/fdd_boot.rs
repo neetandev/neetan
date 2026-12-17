@@ -143,3 +143,31 @@ fn hle_bootstrap_pc9801f_2hd_128_byte_boot_sector_can_read_with_da90h() {
     assert_eq!(state.memory.ram[0x00701], 0xF4, "stage-two HLT copied");
     assert_eq!(state.memory.ram[0x00780], 0x44, "sector 4 copied");
 }
+
+#[test]
+fn hle_bootstrap_pc9801f_2hd_boot_records_1mb_drives_in_disk_equip() {
+    let mut machine = super::create_machine_f();
+    machine
+        .bus
+        .insert_floppy(0, make_2hd_128_byte_multi_sector_halt_boot_disk(), None);
+
+    const MAX_CYCLES: u64 = 500_000_000;
+    const CHECK_INTERVAL: u64 = 1_000_000;
+
+    let mut total_cycles = 0u64;
+    while !machine.cpu.halted() {
+        total_cycles += machine.run_for(CHECK_INTERVAL);
+        assert!(
+            total_cycles < MAX_CYCLES,
+            "Machine did not halt within {MAX_CYCLES} cycles"
+        );
+    }
+
+    let state = machine.inspection_state();
+    assert_eq!(state.memory.ram[0x0584], 0x90, "2HD boot device");
+    let disk_equip = super::read_ram_u16(&state.memory.ram, 0x055C);
+    assert_eq!(
+        disk_equip, 0x0003,
+        "DISK_EQUIP should list both 1MB drives after a 2HD boot (got {disk_equip:#06X})"
+    );
+}
