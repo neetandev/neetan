@@ -6,7 +6,8 @@
 
 use super::{
     ANK_FONT_OFFSET, GraphicsMode88, PC88_MAX_HEIGHT, PC88_PIXEL_BYTES, PC88_WIDTH, RenderInputs88,
-    glyph::TEXT_PALETTE, graphics,
+    glyph::{TEXT_BLACK_PEN, TEXT_PALETTE},
+    graphics,
 };
 
 const MAX_COLUMNS: usize = 80;
@@ -39,7 +40,8 @@ pub fn compose(
     );
 }
 
-/// Rasterizes the text layer into `text_pens` as pen indices (0 = transparent).
+/// Rasterizes the text layer into `text_pens` as pen indices (0 = transparent,
+/// [`TEXT_BLACK_PEN`] = opaque black).
 fn rasterize_text(
     inputs: &RenderInputs88<'_>,
     font_rom: &[u8],
@@ -64,7 +66,10 @@ fn rasterize_text(
             }
             let cell = cy * MAX_COLUMNS + cx;
             let attrib = inputs.text_attrib.get(cell).copied().unwrap_or(0);
-            let color = ((attrib >> 5) | color_mask) & 7;
+            let color = match ((attrib >> 5) | color_mask) & 7 {
+                0 => TEXT_BLACK_PEN,
+                color => color,
+            };
             let under_line = attrib & 0x08 != 0;
             let upper_line = attrib & 0x04 != 0;
             let secret = attrib & 0x02 != 0;
@@ -154,6 +159,13 @@ fn composite(
     } else {
         (text_palette, text_palette)
     };
+    // A black text dot takes the background color in the attribute modes with
+    // the analog palette, and black in the other modes.
+    let black_text = if !color8 && inputs.palette_mode {
+        background
+    } else {
+        TEXT_PALETTE[TEXT_BLACK_PEN as usize]
+    };
 
     for y in 0..height {
         // When the surface is taller than the text grid (a 400-line graphics mode
@@ -169,7 +181,9 @@ fn composite(
             } else {
                 0
             };
-            let rgb = if text_pen != 0 {
+            let rgb = if text_pen == TEXT_BLACK_PEN {
+                black_text
+            } else if text_pen != 0 {
                 text_layer[text_pen as usize]
             } else if inputs.graphics_enabled {
                 graph_layer[graph_pens[y * PC88_WIDTH + x] as usize]
