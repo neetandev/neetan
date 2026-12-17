@@ -94,6 +94,7 @@ pub(crate) struct Pc88VaBusState {
     display_width: u32,
     display_height: u32,
     presented_frames: u64,
+    automation_audio_remainder: u64,
     sub_memory: device::pc80s31k::Pc80s31kMemoryState,
     current_cycle: u64,
     sub_cycle: u64,
@@ -173,7 +174,8 @@ pub struct Pc88VaBus<T: TraceSink = NoTrace> {
     pub(crate) sub_cycle: u64,
     /// Right-shift converting elapsed main-clock units to sub-CPU T-states.
     pub(crate) sub_to_main_shift: u32,
-    /// Fractional main-unit remainder carried for an exact long-run clock ratio.
+    /// Main-clock units the sub CPU has not run yet: the remainder of the
+    /// clock-ratio conversion, plus the time a trace yield leaves unpaid.
     pub(crate) sub_clock_credit: u64,
     /// uPD765A floppy disk controller, driven by the sub-CPU via PIO.
     pub(crate) fdc: Upd765aFdc<UPD765_PLATFORM_STANDARD>,
@@ -303,6 +305,7 @@ impl<T: TraceSink> Pc88VaBus<T> {
             display_width: self.display_width,
             display_height: self.display_height,
             presented_frames: self.presented_frames,
+            automation_audio_remainder: self.automation_audio_remainder,
             sub_memory: self.sub_mem.capture_state(),
             current_cycle: self.current_cycle,
             sub_cycle: self.sub_cycle,
@@ -324,7 +327,8 @@ impl<T: TraceSink> Pc88VaBus<T> {
         &mut self,
         state: Pc88VaBusState,
     ) -> Result<(), save_state::SaveStateError> {
-        if state.sub_clock_credit >= (1u64 << self.sub_to_main_shift)
+        if state.sub_clock_credit > state.current_cycle
+            || state.automation_audio_remainder >= self.automation_timebase().0
             || state.display_width > software_renderer::va::VA_SURFACE_WIDTH as u32
             || state.display_height > software_renderer::va::VA_SURFACE_HEIGHT as u32
             || state.dma.selected_channel >= 4
@@ -360,6 +364,7 @@ impl<T: TraceSink> Pc88VaBus<T> {
         self.display_width = state.display_width;
         self.display_height = state.display_height;
         self.presented_frames = state.presented_frames;
+        self.automation_audio_remainder = state.automation_audio_remainder;
         self.current_cycle = state.current_cycle;
         self.sub_cycle = state.sub_cycle;
         self.sub_clock_credit = state.sub_clock_credit;
@@ -1348,5 +1353,34 @@ mod tests {
             .expect("restore of the bus state");
         assert_eq!(bus.line_doubling, LineDoubling::On);
         assert_eq!(gap_raster_pixel(&mut bus), sprite, "on after restore");
+    }
+
+    #[test]
+    fn state_restore_rejects_sub_clock_debt_beyond_the_elapsed_time() {
+        let mut bus = test_bus();
+        bus.current_cycle = 1_000;
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.sub_clock_credit = 1_000;
+        bus.restore_runtime_state(state.clone())
+            .expect("a debt of the whole elapsed time restores");
+
+        state.sub_clock_credit = 1_001;
+        assert!(bus.restore_runtime_state(state).is_err());
+    }
+
+    #[test]
+    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
+        let mut bus = test_bus();
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
+        bus.restore_runtime_state(state.clone())
+            .expect("a partial sample restores");
+
+        state.automation_audio_remainder = bus.automation_timebase().0;
+        assert!(bus.restore_runtime_state(state).is_err());
     }
 }

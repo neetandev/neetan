@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+use common::tracing::ApplicationTraceSink;
 use machine_88::{ClockSelect, LoadedRoms, Pc8801Bus, Pc8801Machine, Pc8801Model};
 
 /// Builds a PC-8801 machine, letting `configure` set up the bus (load ROMs)
@@ -57,4 +58,25 @@ pub fn build_machine_with_synthetic_roms(configure: impl FnOnce(&mut LoadedRoms)
     let mut roms = synthetic_roms();
     configure(&mut roms);
     build_machine_with_roms(&roms)
+}
+
+/// Builds an automation-driven machine from a `synthetic_roms()` set after
+/// letting `configure` patch in the bytes the test cares about.
+pub fn build_automated_machine_with_synthetic_roms(
+    clock_select: ClockSelect,
+    configure: impl FnOnce(&mut LoadedRoms),
+) -> Pc8801Machine<ApplicationTraceSink> {
+    let mut roms = synthetic_roms();
+    configure(&mut roms);
+    let mut bus = Pc8801Bus::new_with_trace_sink(
+        Pc8801Model::PC8801MC,
+        clock_select,
+        48_000,
+        ApplicationTraceSink::default(),
+    );
+    bus.set_cdrom_bios_bank(false);
+    bus.load_roms(&roms);
+    let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
+    let sub_cpu = cpu_z80::Z80::new(bus.sub_clock_hz());
+    Pc8801Machine::new(main_cpu, sub_cpu, bus)
 }
