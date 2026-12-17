@@ -2,7 +2,7 @@
 
 use common::{Cpu, MachineModel, SegmentRegister};
 use device::{
-    floppy::d88::SectorDefect,
+    floppy::d88::{D88Sector, SectorDefect},
     floppy_drive::TrackEncoding,
     upd765a_fdc::sequencer::{MAX_SIZE_CODE, data_field_read_bytes},
 };
@@ -240,7 +240,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                         current_r = 1;
                         sector = self.fdd_read_sector(drive, track_index, c, h, current_r, n_val);
                     }
-                    let Some((data, defect)) = sector else {
+                    let Some((defect, data)) = sector else {
                         return 0xE0;
                     };
                     match defect {
@@ -394,10 +394,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
             if offset == size {
                 break;
             }
-            let Some(sector) = self.floppy.read_sector_at_index(drive, track_index, slot) else {
+            let Some(defect) = self
+                .floppy
+                .sector_at_index(drive, track_index, slot)
+                .map(D88Sector::defect)
+            else {
                 break;
             };
-            let defect = sector.defect();
             if defect == SectorDefect::NoIdAddressMark {
                 continue;
             }
@@ -405,13 +408,20 @@ impl<T: TraceSink> Pc9801Bus<T> {
             if defect == SectorDefect::NoDataAddressMark {
                 return FDD_RESULT_NO_DATA_ADDRESS_MARK;
             }
+            let Some((sector, data)) = self.floppy.read_sector_at_index(
+                drive,
+                track_index,
+                slot,
+                &mut self.floppy_drives[drive],
+            ) else {
+                break;
+            };
+            let deleted_mark = sector.has_deleted_mark();
             id_crc_error |= defect == SectorDefect::IdCrcError;
             data_crc_error |= defect == SectorDefect::DataCrcError;
-            control_mark |= sector.has_deleted_mark();
+            control_mark |= deleted_mark;
             let length = field_length.min(size - offset);
-            let field =
-                data_field_read_bytes(&sector.data, sector.has_deleted_mark(), encoding, length)
-                    .into_owned();
+            let field = data_field_read_bytes(data, deleted_mark, encoding, length).into_owned();
             for (index, &byte) in field.iter().enumerate() {
                 self.write_mem_byte(buffer_address + (offset + index) as u32, byte);
             }
@@ -433,18 +443,37 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Reads one floppy sector by C/H/R/N near a track index and returns its
-    /// data and its defect, or `None` when the disk holds no such sector.
+    /// defect and the data the read returns, or `None` when the disk holds no
+    /// such sector. A sector with a defect that ends the read before its data
+    /// field gives no data.
     fn fdd_read_sector(
-        &self,
+        &mut self,
         drive: usize,
         track_index: usize,
         c: u8,
         h: u8,
         r: u8,
         n: u8,
-    ) -> Option<(Vec<u8>, SectorDefect)> {
-        let sector = self.floppy.read_sector(drive, track_index, c, h, r, n)?;
-        Some((sector.data.clone(), sector.defect()))
+    ) -> Option<(SectorDefect, Vec<u8>)> {
+        let (target, slot) =
+            self.floppy
+                .find_readable_sector_slot(drive, track_index, c, h, r, n)?;
+        let defect = self.floppy.sector_at_index(drive, target, slot)?.defect();
+        if matches!(
+            defect,
+            SectorDefect::NoIdAddressMark
+                | SectorDefect::IdCrcError
+                | SectorDefect::NoDataAddressMark
+        ) {
+            return Some((defect, Vec::new()));
+        }
+        let (_, data) = self.floppy.read_sector_at_index(
+            drive,
+            target,
+            slot,
+            &mut self.floppy_drives[drive],
+        )?;
+        Some((defect, data.to_vec()))
     }
 
     fn fdd_buffer_segment_wraps(buffer_offset: u16, size: usize) -> bool {

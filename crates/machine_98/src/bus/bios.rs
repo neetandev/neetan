@@ -1181,6 +1181,83 @@ mod tests {
         assert_eq!(bus.read_byte(0x0002_0400 + 100), 0);
     }
 
+    /// Builds an NFD R1 floppy whose track 0 holds the weak 256-byte sector
+    /// C0 H0 R1 N1, recorded with three copies of its data filled with A0h,
+    /// A1h and A2h.
+    fn test_weak_nfd_floppy() -> FloppyImage {
+        const COMMON_HEADER_SIZE: usize = 0x120;
+        const TRACK_TABLE_SIZE: usize = 164 * 4;
+        const TRACK_HEADER_SIZE: usize = 16;
+        const SECTOR_ENTRY_SIZE: usize = 16;
+        let track_offset = COMMON_HEADER_SIZE + TRACK_TABLE_SIZE;
+        let head_size = track_offset + TRACK_HEADER_SIZE + SECTOR_ENTRY_SIZE;
+        let mut bytes = vec![0u8; head_size];
+        bytes[..15].copy_from_slice(b"T98FDDIMAGE.R1\0");
+        bytes[0x110..0x114].copy_from_slice(&(head_size as u32).to_le_bytes());
+        bytes[COMMON_HEADER_SIZE..COMMON_HEADER_SIZE + 4]
+            .copy_from_slice(&(track_offset as u32).to_le_bytes());
+        bytes[track_offset] = 1;
+        let entry = track_offset + TRACK_HEADER_SIZE;
+        bytes[entry..entry + 5].copy_from_slice(&[0, 0, 1, 1, 1]);
+        bytes[entry + 10] = 2;
+        bytes[entry + 11] = 0x90;
+        for copy in 0..3u8 {
+            bytes.extend_from_slice(&[0xA0 + copy; 256]);
+        }
+        FloppyImage::from_nfd_bytes(&bytes).unwrap()
+    }
+
+    /// Runs the INT 1Bh read `ah` of 256 bytes from C0 H0 R1 N1 into
+    /// 2000:0000 and returns the first byte read.
+    fn int1bh_read_weak_sector(bus: &mut Pc9801Bus<NoTrace>, ah: u8) -> u8 {
+        let mut cpu = TestCpu::default();
+        cpu.set_ax(u16::from(ah) << 8 | 0x90);
+        cpu.set_bx(256);
+        cpu.set_cx(0x0100);
+        cpu.set_dx(0x0001);
+        cpu.set_bp(0);
+        cpu.set_es(0x2000);
+        cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
+        bus.hle_int1bh(&mut cpu);
+        bus.read_byte(0x0002_0000)
+    }
+
+    #[test]
+    fn int1bh_fdd_reads_of_a_weak_sector_return_its_recorded_copies_in_turn() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, test_weak_nfd_floppy(), None);
+
+        let first_bytes: Vec<u8> = [READ_DATA, 0x52, READ_DATA, 0x52]
+            .into_iter()
+            .map(|ah| int1bh_read_weak_sector(&mut bus, ah))
+            .collect();
+
+        assert_eq!(first_bytes, [0xA0, 0xA1, 0xA2, 0xA0]);
+    }
+
+    #[test]
+    fn int1bh_fdd_weak_sector_reads_replay_from_a_restored_bus_state() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, test_weak_nfd_floppy(), None);
+        assert_eq!(int1bh_read_weak_sector(&mut bus, READ_DATA), 0xA0);
+        let snapshot = bus.capture_runtime_state().unwrap();
+
+        let run = |bus: &mut Pc9801Bus<NoTrace>| -> (Vec<u8>, Vec<u8>) {
+            let first_bytes = [READ_DATA, 0x52]
+                .into_iter()
+                .map(|ah| int1bh_read_weak_sector(bus, ah))
+                .collect();
+            let payload = save_state::encode_runtime_state(&bus.capture_runtime_state().unwrap());
+            (first_bytes, payload)
+        };
+        let expected = run(&mut bus);
+        bus.restore_runtime_state(snapshot).unwrap();
+        let replayed = run(&mut bus);
+
+        assert_eq!(expected.0, [0xA1, 0xA2]);
+        assert_eq!(replayed, expected);
+    }
+
     #[test]
     fn int1bh_fdd_command_takes_the_post_boot_statuses_so_a_disk_swap_reports() {
         let mut bus = test_bus();

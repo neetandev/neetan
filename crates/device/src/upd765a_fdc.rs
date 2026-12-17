@@ -26,6 +26,7 @@ use crate::{
         FloppyImage, MountedFloppy,
         d88::{D88MediaType, D88Sector},
     },
+    floppy_drive::FloppyDrive,
     floppy_presence::{FloppyPresence, PresenceEdges},
 };
 
@@ -1955,10 +1956,10 @@ impl FloppyController {
         data
     }
 
-    /// Reads the sector record matching C/H/R/N near the given track index.
-    /// A copy with a readable ID address mark wins over a copy without one.
-    /// A found sector records a drive access.
-    pub fn read_sector(
+    /// Finds the sector matching C/H/R/N near the given track index and
+    /// returns its track index and its rotational slot. A copy with a
+    /// readable ID address mark wins over a copy without one.
+    pub fn find_readable_sector_slot(
         &self,
         drive: usize,
         track_index: usize,
@@ -1966,16 +1967,10 @@ impl FloppyController {
         h: u8,
         r: u8,
         n: u8,
-    ) -> Option<&D88Sector> {
-        let sector = self.reachable(drive).and_then(|mounted| {
-            mounted
-                .image()
-                .find_readable_sector_near_track_index(track_index, c, h, r, n)
-        });
-        if sector.is_some() {
-            self.access.record();
-        }
-        sector
+    ) -> Option<(usize, usize)> {
+        self.reachable(drive)?
+            .image()
+            .find_readable_sector_slot_near_track_index(track_index, c, h, r, n)
     }
 
     /// Returns the full sector record matching C/H/R/N near the given track
@@ -1997,19 +1992,22 @@ impl FloppyController {
         })
     }
 
-    /// Reads the sector record at the given rotational index on a track. A
-    /// found sector records a drive access.
+    /// Reads the sector at the given rotational index on a track and returns
+    /// its record and the data the read returns. A weak sector returns its
+    /// recorded copies in turn, counted by `floppy_drive`. A found sector
+    /// records a drive access.
     pub fn read_sector_at_index(
         &self,
         drive: usize,
         track_index: usize,
         sector_index: usize,
-    ) -> Option<&D88Sector> {
-        let sector = self.sector_at_index(drive, track_index, sector_index);
-        if sector.is_some() {
-            self.access.record();
-        }
-        sector
+        floppy_drive: &mut FloppyDrive,
+    ) -> Option<(&D88Sector, &[u8])> {
+        let image = self.reachable(drive)?.image();
+        let sector = image.sector_at_index(track_index, sector_index)?;
+        let data = image.read_sector_copy(track_index, sector_index, floppy_drive)?;
+        self.access.record();
+        Some((sector, data))
     }
 
     /// Returns the full sector record at the given rotational index on a track.

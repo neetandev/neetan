@@ -24,6 +24,8 @@ pub mod ibm_xdf;
 pub mod img;
 pub mod msx_dsk;
 pub mod nfd;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod two_d;
 pub mod xdf;
 
@@ -41,7 +43,7 @@ pub use geometry::FloppyGeometry;
 pub use msx_dsk::{MsxDskError, MsxDskGeometry};
 pub use nfd::{NfdExtra, NfdRevision};
 
-use crate::disk_backend::DiskBackend;
+use crate::{disk_backend::DiskBackend, floppy_drive::FloppyDrive};
 
 /// The original format of a loaded floppy image (used for serialization).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,6 +401,48 @@ impl FloppyImage {
         }
     }
 
+    /// Returns the recorded retry copies of the data of the sector at `slot`
+    /// of a track. Only an NFD R1 image records them, for a weak sector.
+    fn retry_copies(&self, track_index: usize, slot: usize) -> &[Vec<u8>] {
+        match self.nfd_extra() {
+            Some(NfdExtra {
+                revision: nfd::NfdRevisionExtra::R1(r1),
+                ..
+            }) => r1
+                .tracks
+                .get(track_index)
+                .and_then(Option::as_ref)
+                .and_then(|track| track.sectors.get(slot))
+                .map_or(&[], |sector| sector.retry_data.as_slice()),
+            _ => &[],
+        }
+    }
+
+    /// Returns the data a read of the sector at `slot` of a track returns. A
+    /// weak sector, recorded with retry copies of its data, returns its data
+    /// and the copies in turn. `drive` counts its reads of weak sectors.
+    pub fn read_sector_copy(
+        &self,
+        track_index: usize,
+        slot: usize,
+        drive: &mut FloppyDrive,
+    ) -> Option<&[u8]> {
+        let sector_count = self.disk.sector_count(track_index);
+        if sector_count == 0 {
+            return None;
+        }
+        let slot = slot % sector_count;
+        let sector = self.disk.sector_at_index(track_index, slot)?;
+        let retry_copies = self.retry_copies(track_index, slot);
+        if retry_copies.is_empty() {
+            return Some(&sector.data);
+        }
+        match drive.read_weak_copy(track_index, slot, 1 + retry_copies.len()) {
+            0 => Some(&sector.data),
+            copy => Some(&retry_copies[copy - 1]),
+        }
+    }
+
     /// Returns a mutable reference to the preserved NFD metadata, when this is
     /// an NFD image.
     fn nfd_extra_mut(&mut self) -> Option<&mut NfdExtra> {
@@ -426,7 +470,8 @@ impl FloppyImage {
     }
 
     /// Applies a guest sector write to the sector with the C/H/R/N near
-    /// `track_index`. See [`FloppyImage::write_sector_payload_at`].
+    /// `track_index`. A copy with a readable ID address mark wins over a copy
+    /// without one, as for a read. See [`FloppyImage::write_sector_payload_at`].
     #[allow(clippy::too_many_arguments)]
     pub fn write_sector_payload(
         &mut self,
@@ -438,7 +483,7 @@ impl FloppyImage {
         payload: &[u8],
         deleted_mark: bool,
     ) -> Option<SectorWriteBack> {
-        let (track, slot) = self.disk.find_sector_slot_near_track_index(
+        let (track, slot) = self.disk.find_readable_sector_slot_near_track_index(
             track_index,
             cylinder,
             head,
@@ -996,7 +1041,10 @@ impl Error for FloppyError {}
 mod tests {
     use common::temporary::TemporaryFile;
 
-    use super::*;
+    use super::{
+        test_support::{NFD_R1_SECTOR_BYTES, build_nfd_r1},
+        *,
+    };
 
     /// Verifies that every floppy type token parses, ignoring the case, and that an unknown token fails.
     #[test]
@@ -1388,51 +1436,87 @@ mod tests {
         }
     }
 
-    /// Constants and layout helpers shared by the NFD R1 mount tests.
-    const NFD_COMMON_HEADER_SIZE: usize = 0x120;
-    const NFD_R1_TRACK_TABLE_SIZE: usize = 164 * 4;
-    const NFD_R1_TRACK_HEADER_SIZE: usize = 16;
-    const NFD_SECTOR_ENTRY_SIZE: usize = 16;
-    const NFD_R1_FIXED_HEADER_END: usize = NFD_COMMON_HEADER_SIZE + NFD_R1_TRACK_TABLE_SIZE;
-
-    /// Builds a compact NFD R1 image: one track, one 256-byte sector with
-    /// `retry` retry copies, a "KEEP-TITLE" comment, and an optional
-    /// `additional_info_offset` written into a 16-byte header gap.
+    /// Builds the NFD R1 image of [`build_nfd_r1`] with `retry` retry copies
+    /// of the sector, every copy filled with A5h.
     fn build_mount_r1(retry: u8, additional_info_offset: u32) -> Vec<u8> {
-        let gap = if additional_info_offset != 0 { 16 } else { 0 };
-        let track_metadata_size = NFD_R1_TRACK_HEADER_SIZE + NFD_SECTOR_ENTRY_SIZE;
-        let head_size = NFD_R1_FIXED_HEADER_END + gap + track_metadata_size;
-        let sector_bytes = 256 * (1 + retry as usize);
-        let mut original = vec![0u8; head_size + sector_bytes];
+        let copies = vec![vec![0xA5; NFD_R1_SECTOR_BYTES]; 1 + usize::from(retry)];
+        build_nfd_r1(&copies, additional_info_offset)
+    }
 
-        original[..15].copy_from_slice(b"T98FDDIMAGE.R1\0");
-        original[0x10..0x1A].copy_from_slice(b"KEEP-TITLE");
-        original[0x110..0x114].copy_from_slice(&(head_size as u32).to_le_bytes());
+    /// A 5.25-inch dual mode drive at 360 rpm.
+    const TEST_DRIVE: crate::floppy_drive::DriveModel = crate::floppy_drive::DriveModel {
+        revolution_nanoseconds: 166_666_000,
+        spin_up_nanoseconds: 500_000_000,
+        coast_down_nanoseconds: 1_000_000_000,
+        high_density_bits_per_second: 500_000,
+        double_density_bits_per_second: 300_000,
+        rotor_step_time_nanoseconds: 3_000_000,
+        stepper_phase_count: 4,
+        stepper_steps_per_cylinder: 1,
+        step_settle_nanoseconds: 15_000_000,
+        head_load_settle_nanoseconds: 15_000_000,
+        last_cylinder: 83,
+    };
 
-        if gap != 0 {
-            original[NFD_R1_FIXED_HEADER_END..NFD_R1_FIXED_HEADER_END + 4]
-                .copy_from_slice(&additional_info_offset.to_le_bytes());
-        }
+    #[test]
+    fn sector_write_targets_the_copy_with_a_readable_id_address_mark() {
+        let sector = |status: u8| d88::D88Sector {
+            cylinder: 0,
+            head: 0,
+            record: 1,
+            size_code: 1,
+            sector_count: 2,
+            mfm_flag: 0x00,
+            deleted: 0x00,
+            status,
+            reserved: [0; 5],
+            data: vec![0xEE; 256],
+            source_offset: None,
+        };
+        let mut image = FloppyImage::from_d88(d88::D88Disk::from_tracks(
+            String::new(),
+            false,
+            d88::D88MediaType::Disk2HD,
+            vec![Some(vec![
+                sector(d88::D88_STATUS_NO_ID_ADDRESS_MARK),
+                sector(d88::D88_STATUS_NORMAL),
+            ])],
+        ));
 
-        let track_meta_offset = NFD_R1_FIXED_HEADER_END + gap;
-        original[NFD_COMMON_HEADER_SIZE..NFD_COMMON_HEADER_SIZE + 4]
-            .copy_from_slice(&(track_meta_offset as u32).to_le_bytes());
-        original[track_meta_offset..track_meta_offset + 2].copy_from_slice(&1u16.to_le_bytes());
+        assert!(
+            image
+                .write_sector_payload(0, 0, 0, 1, 1, &[0x77; 256], false)
+                .is_some()
+        );
 
-        let entry = track_meta_offset + NFD_R1_TRACK_HEADER_SIZE;
-        original[entry] = 0;
-        original[entry + 1] = 0;
-        original[entry + 2] = 1;
-        original[entry + 3] = 1;
-        original[entry + 10] = retry;
-        original[entry + 11] = 0x90;
+        assert_eq!(image.sector_at_index(0, 0).unwrap().data[0], 0xEE);
+        assert_eq!(image.sector_at_index(0, 1).unwrap().data[0], 0x77);
+    }
 
-        for copy in 0..=retry as usize {
-            let offset = head_size + copy * 256;
-            original[offset..offset + 256].fill(0xA5);
-        }
+    #[test]
+    fn weak_nfd_sector_returns_its_recorded_copies_in_turn() {
+        let copies: Vec<Vec<u8>> = (0..3u8)
+            .map(|copy| vec![0xA0 + copy; NFD_R1_SECTOR_BYTES])
+            .collect();
+        let image = FloppyImage::from_nfd_bytes(&build_nfd_r1(&copies, 0)).unwrap();
+        let mut drive = FloppyDrive::spinning(TEST_DRIVE);
 
-        original
+        let first_bytes: Vec<u8> = (0..4)
+            .map(|_| image.read_sector_copy(0, 0, &mut drive).unwrap()[0])
+            .collect();
+
+        assert_eq!(first_bytes, [0xA0, 0xA1, 0xA2, 0xA0]);
+        assert_eq!(drive.capture_state().weak_reads.get(&(0, 0)), Some(&4));
+    }
+
+    #[test]
+    fn sector_without_retry_copies_reads_its_data_without_a_weak_read() {
+        let image = FloppyImage::from_nfd_bytes(&build_mount_r1(0, 0)).unwrap();
+        let mut drive = FloppyDrive::spinning(TEST_DRIVE);
+
+        assert_eq!(image.read_sector_copy(0, 0, &mut drive).unwrap()[0], 0xA5);
+        assert_eq!(image.read_sector_copy(0, 0, &mut drive).unwrap()[0], 0xA5);
+        assert!(drive.capture_state().weak_reads.is_empty());
     }
 
     #[test]

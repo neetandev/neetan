@@ -801,6 +801,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.signal_floppy_presence_edges(interface, edges);
         self.update_floppy_motor();
         self.follow_fdc_spindles();
+        if let Some(floppy_drive) = self.floppy_drives.get_mut(drive) {
+            floppy_drive.change_medium();
+        }
         if install_fdd640k_hle {
             self.fdd640k_hle.install_rom();
             self.update_device_pages();
@@ -835,6 +838,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
     pub fn eject_floppy(&mut self, drive: usize) {
         let interface = self.floppy.port_interface();
         let edges = self.floppy.eject_drive(drive);
+        if let Some(floppy_drive) = self.floppy_drives.get_mut(drive) {
+            floppy_drive.change_medium();
+        }
         self.sync_floppy_arrival_event();
         self.signal_floppy_presence_edges(interface, edges);
         self.update_floppy_motor();
