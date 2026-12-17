@@ -587,6 +587,22 @@
       ]
     },
     {
+      "title": "Starship Rendezvous",
+      "title-original": "スターシップ・ランデブー",
+      "developer": "Arklight",
+      "publisher": "Scap Trust",
+      "year": 1988,
+      "genre": "Action",
+      "machine": "PC9801F",
+      "status": "working",
+      "version": "2026.12.5",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      }
+    },
+    {
       "title": "Tamashii no Mon - Dante Shinkyoku yori",
       "title-original": "魂の門 ダンテ「神曲」より",
       "developer": "Koei",
