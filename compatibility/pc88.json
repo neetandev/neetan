@@ -11,6 +11,21 @@
       "machine": "PC8801MC",
       "status": "working",
       "version": "2026.12.5"
+    },
+    {
+      "title": "Hydlide 3: The Space Memories",
+      "title-original": "ハイドライド3",
+      "developer": "T&E Soft",
+      "publisher": "T&E Soft",
+      "year": 1987,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "Drive 2 needs a user disk. To make one, hold ESC and press RETURN in the first menu, then put Disk B in drive 1 and a blank disk in drive 2.",
+        "ja": "ドライブ2にユーザーディスクが必要です。最初のメニューでESCキーを押しながらリターンキーを押し、ドライブ1にBディスク、ドライブ2に新品のディスクを入れると作成できます"
+      },
+      "machine": "PC8801MC",
+      "status": "working",
+      "version": "2026.12.5"
     }
   ]
 }
