@@ -48,6 +48,17 @@
       "version": "2026.12.3"
     },
     {
+      "title": "Fantasy Zone",
+      "title-original": "ファンタジーゾーン",
+      "developer": "Dempa",
+      "publisher": "Dempa",
+      "year": 1989,
+      "genre": "Shooter",
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.5"
+    },
+    {
       "title": "Genocide",
       "title-original": "ジェノサイド",
       "developer": "Zoom",
