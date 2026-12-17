@@ -585,6 +585,10 @@ impl<T: TraceSink> Machine for X68kMachine<T> {
         self.bus.eject_floppy(drive);
     }
 
+    fn floppy_inserted(&self, drive: usize) -> bool {
+        self.bus.mounted_floppy_image(drive).is_some()
+    }
+
     fn move_floppy(&mut self, from: usize, to: usize) -> Result<String, String> {
         let description = device::floppy::check_floppy_move(
             from,
@@ -841,6 +845,43 @@ mod tests {
         assert_eq!(machine.bus.current_cycle(), start_cycle + IDLE_BUDGET);
         assert_eq!(machine.cpu.save_state().pc, stopped_pc);
         assert_eq!(machine.bus.drain_wait_cycles(), 0);
+    }
+
+    #[test]
+    fn floppy_inserted_follows_a_guest_eject() {
+        let mut machine = X68kMachine::from_bus(
+            X68kModel::X68000,
+            CpuMode::High,
+            X68kBus::new(X68kModel::X68000, CpuMode::High, roms(), 48_000).unwrap(),
+        );
+        let bytes = device::floppy::blank_floppy_image_bytes(
+            device::floppy::FddType::D2,
+            device::floppy::FloppyContainer::D88,
+        );
+        let image = common::MediaImage {
+            name: "disk.d88",
+            bytes: &bytes,
+        };
+        machine
+            .insert_floppy(1, image, common::MediaBacking::Ram)
+            .expect("insert");
+        assert!(!machine.floppy_inserted(0));
+        assert!(machine.floppy_inserted(1));
+        assert!(!machine.floppy_inserted(4));
+
+        // The drive option control register ejects drive 1: EJT set, PRV clear.
+        machine
+            .bus
+            .m68000_write(
+                crate::bus::test_support::access(
+                    0xE94005,
+                    common::M68000AccessSize::Byte,
+                    common::M68000FunctionCode::SupervisorData,
+                ),
+                0x22,
+            )
+            .expect("register write");
+        assert!(!machine.floppy_inserted(1));
     }
 
     #[test]

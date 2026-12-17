@@ -121,7 +121,8 @@ impl Session {
     }
 
     /// Runs the machine until the audio engine holds its target buffer, or
-    /// at the fast forward rate while fast forward is held.
+    /// at the fast forward rate while fast forward is held. Then forgets the
+    /// floppies that the guest ejected.
     fn run_emulation(&mut self, host: &mut Host) {
         if self.overlay.is_some() {
             return;
@@ -137,9 +138,14 @@ impl Session {
 
         if self.fast_forward {
             self.run_emulation_fast_forward(host);
-            return;
+        } else {
+            self.run_emulation_audio_paced(host);
         }
+        self.forget_guest_ejected_floppies();
+    }
 
+    /// Runs the machine until the audio engine holds its target buffer.
+    fn run_emulation_audio_paced(&mut self, host: &mut Host) {
         let audio_engine = &mut host.audio_engine;
         for _ in 0..MAX_AUDIO_STEPS {
             let needed_frames = audio_engine.frames_needed() as u64;

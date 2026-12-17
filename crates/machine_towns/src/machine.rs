@@ -752,6 +752,10 @@ impl<const CPU_MODEL: u8, T: TraceSink> Machine for TownsMachine<CPU_MODEL, T> {
         self.refresh_boot_device();
     }
 
+    fn floppy_inserted(&self, drive: usize) -> bool {
+        self.bus.mounted_floppy_image(drive).is_some()
+    }
+
     fn move_floppy(&mut self, from: usize, to: usize) -> Result<String, String> {
         let description = device::floppy::check_floppy_move(
             from,

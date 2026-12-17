@@ -189,15 +189,12 @@ impl AutomationSession {
         StopReason::TargetReached
     }
 
-    /// Runs one bounded request on the active machine, then updates the guest
-    /// clock and the session budgets from its outcome.
+    /// Runs one bounded request on the active machine, then updates the mount
+    /// records, the guest clock and the session budgets from its outcome.
     pub(super) fn run_machine_step(&mut self, request: RunRequest) -> RunOutcome {
-        let outcome = self
-            .active
-            .as_mut()
-            .expect("machine present")
-            .machine
-            .run_automation(request);
+        let active = self.active.as_mut().expect("machine present");
+        let outcome = active.machine.run_automation(request);
+        Self::forget_guest_ejected_floppies(active);
         self.synchronize_guest_clock();
         self.consume_budget(&outcome);
         outcome

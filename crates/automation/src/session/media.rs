@@ -415,6 +415,15 @@ impl AutomationSession {
         active.mounts.remove(&(kind, slot));
     }
 
+    /// Drops the mount record of every floppy drive that the machine reports
+    /// empty. The guest of some machines ejects a disk by command.
+    pub(super) fn forget_guest_ejected_floppies(active: &mut ActiveMachine) {
+        let machine = &active.machine;
+        active
+            .mounts
+            .retain(|&(kind, slot), _| kind != MediaKind::Floppy || machine.floppy_inserted(slot));
+    }
+
     /// Ejects one mount from the active machine.
     fn eject_mount(&mut self, kind: MediaKind, slot: usize) {
         if let Some(active) = self.active.as_mut() {

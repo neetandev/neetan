@@ -80,6 +80,10 @@ name = "media"
 required-features = ["pc98"]
 
 [[test]]
+name = "guest_eject"
+required-features = ["pc98", "x68k"]
+
+[[test]]
 name = "reset_restore"
 required-features = ["pc98"]
 

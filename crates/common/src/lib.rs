@@ -2341,6 +2341,11 @@ pub trait Machine {
     /// Ejects the floppy disk from the specified drive, flushing any dirty data first.
     fn eject_floppy(&mut self, drive: usize);
 
+    /// Returns whether `drive` holds a floppy disk, present or on its way.
+    /// A drive the machine lacks holds none. The guest of some machines
+    /// ejects a disk by command, so the answer changes while the machine runs.
+    fn floppy_inserted(&self, drive: usize) -> bool;
+
     /// Moves the mounted floppy of drive `from` into the empty drive `to`.
     ///
     /// The disk keeps its in-memory image with all guest writes and its
@@ -2629,6 +2634,10 @@ mod tests {
         }
 
         fn eject_floppy(&mut self, _drive: usize) {}
+
+        fn floppy_inserted(&self, _drive: usize) -> bool {
+            false
+        }
 
         fn flush_floppies(&mut self) -> Result<(), FlushError> {
             Ok(())

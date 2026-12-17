@@ -329,6 +329,7 @@ impl AutomationSession {
             .machine
             .restore_state(&state.blob)
             .map_err(map_save_state_error)?;
+        Self::forget_guest_ejected_floppies(active);
         self.synchronize_guest_clock();
         self.release_all_controls();
         Ok(())
