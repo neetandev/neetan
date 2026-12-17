@@ -320,3 +320,42 @@ fn hle_int1ah_dos_chain_ra() {
         ax >> 8
     );
 }
+
+/// Segment of the vector header and the entry point of the sound BIOS.
+const SOUND_BIOS_SEGMENT: u16 = 0xCEE0;
+
+/// Test code: MOV AH, 00h / INT D2h / MOV [RESULT], SP / HLT / JMP to the HLT.
+#[rustfmt::skip]
+fn make_sound_bios_stack_test() -> Vec<u8> {
+    vec![
+        0xB4, 0x00,             // MOV AH, 0x00
+        0xCD, 0xD2,             // INT 0xD2
+        0x89, 0x26, 0x00, 0x06, // MOV [RESULT], SP
+        0xF4,                   // HLT
+        0xEB, 0xFD,             // JMP to the HLT
+    ]
+}
+
+#[test]
+fn sound_bios_stub_returns_from_int_d2h_with_a_balanced_stack() {
+    let mut machine = create_vm();
+    boot_to_halt!(machine);
+
+    let header = u32::from(SOUND_BIOS_SEGMENT) << 4;
+    assert_eq!(machine.bus.read_byte(header), 0x01);
+    assert_eq!(machine.bus.read_byte(header + 4), 0xD2);
+    let entry =
+        machine.bus.read_byte(header + 6) as u16 | (machine.bus.read_byte(header + 7) as u16) << 8;
+    machine.bus.write_word(0xD2 * 4, entry);
+    machine.bus.write_word(0xD2 * 4 + 2, SOUND_BIOS_SEGMENT);
+
+    write_bytes(&mut machine.bus, TEST_CODE, &make_sound_bios_stack_test());
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    machine.run_for(BUDGET);
+
+    let sp = machine.bus.read_byte(RESULT) as u16 | (machine.bus.read_byte(RESULT + 1) as u16) << 8;
+    assert_eq!(
+        sp, 0x4000,
+        "INT D2h through the sound BIOS stub must pop its frame"
+    );
+}

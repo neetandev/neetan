@@ -125,9 +125,10 @@ const SOUND_ROM_END: u32 = 0xCFFFF;
 const SOUND_ROM_SIZE: usize = 0x4000;
 /// Offset within sound ROM for the BIOS stub (INT D2h handler).
 const SOUND_ROM_STUB_OFFSET: usize = 0x2E00;
-/// Minimal BIOS stub installed when no full sound ROM is present.
-/// Sets up a far-return header and a RETF at the INT D2h entry point.
-const SOUND_ROM_STUB: [u8; 9] = [0x01, 0x00, 0x00, 0x00, 0xD2, 0x00, 0x08, 0x00, 0xCB];
+/// Minimal BIOS stub installed when no full sound ROM is present: the vector
+/// header (one entry, vector D2h, entry offset 0008h) and an IRET at the
+/// INT D2h entry point.
+const SOUND_ROM_STUB: [u8; 9] = [0x01, 0x00, 0x00, 0x00, 0xD2, 0x00, 0x08, 0x00, 0xCF];
 
 /// Stub BIOS ROM (96 KB) embedded at compile time.
 static STUB_BIOS_ROM: &[u8; BIOS_ROM_SIZE] = include_bytes!("../../../utils/bios/bios.rom");
