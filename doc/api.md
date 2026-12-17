@@ -248,9 +248,10 @@ Used by `mouse-button!`: `left`, `right`, `middle`.
 
 ### Media types and slot counts
 
-Used by `media-insert!`, `media-eject!`, `media-save!`, `media-info`,
-`media-create!`, and `media-format!`. Slots are zero-based. `media-save!`,
-`media-create!` and `media-format!` accept `floppy` and `hdd` only.
+Used by `media-insert!`, `media-eject!`, `media-move!`, `media-save!`,
+`media-info`, `media-create!`, and `media-format!`. Slots are zero-based.
+`media-save!`, `media-create!` and `media-format!` accept `floppy` and `hdd`
+only. `media-move!` accepts `floppy` only.
 
 ```text
 floppy/fdd        2 slots

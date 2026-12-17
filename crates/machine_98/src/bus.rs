@@ -784,19 +784,21 @@ impl<T: TraceSink> Pc9801Bus<T> {
         image: FloppyImage,
         backing: common::MediaBacking,
     ) {
+        self.insert_mounted_floppy(drive, device::floppy::mounted_from_backing(image, backing));
+    }
+
+    /// Inserts a mounted floppy into the specified drive (0-3), with the
+    /// ready line changes of [`Self::insert_floppy_backed`].
+    pub fn insert_mounted_floppy(&mut self, drive: usize, mounted: device::floppy::MountedFloppy) {
         let install_fdd640k_hle = self.machine_model == MachineModel::PC9801F;
         let interface = self.floppy.port_interface();
         let delay_cycles = device::floppy_drive::insert_delay_cycles(
             u64::from(self.clocks.cpu_clock_hz),
             FLOPPY_REVOLUTIONS_PER_MINUTE,
         );
-        let edges = self.floppy.insert_drive_backed(
-            drive,
-            image,
-            backing,
-            self.current_cycle,
-            delay_cycles,
-        );
+        let edges = self
+            .floppy
+            .insert_mounted(drive, mounted, self.current_cycle, delay_cycles);
         self.sync_floppy_arrival_event();
         self.signal_floppy_presence_edges(interface, edges);
         self.update_floppy_motor();
@@ -836,8 +838,16 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Ejects the floppy disk from the specified drive, flushing if dirty. A
     /// disk on its way never arrives.
     pub fn eject_floppy(&mut self, drive: usize) {
+        if let Some(mounted) = self.take_floppy(drive) {
+            mounted.eject();
+        }
+    }
+
+    /// Takes the floppy out of the specified drive without a flush, with the
+    /// ready line changes of an eject. A disk on its way never arrives.
+    pub fn take_floppy(&mut self, drive: usize) -> Option<device::floppy::MountedFloppy> {
         let interface = self.floppy.port_interface();
-        let edges = self.floppy.eject_drive(drive);
+        let (mounted, edges) = self.floppy.take_drive(drive);
         if let Some(floppy_drive) = self.floppy_drives.get_mut(drive) {
             floppy_drive.change_medium();
         }
@@ -846,6 +856,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.update_floppy_motor();
         self.follow_fdc_spindles();
         self.invalidate_floppy_drive_caches(drive);
+        mounted
     }
 
     /// Writes the floppy image back to its file if it has been modified.

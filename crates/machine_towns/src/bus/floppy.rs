@@ -9,7 +9,11 @@
 //! drops the DOS caches of the drive.
 
 use common::TraceSink;
-use device::{floppy::FloppyImage, floppy_drive, floppy_presence::PresenceEdges};
+use device::{
+    floppy::{self, FloppyImage, MountedFloppy},
+    floppy_drive,
+    floppy_presence::PresenceEdges,
+};
 
 use super::TownsBus;
 use crate::scheduler::EventTowns;
@@ -34,15 +38,26 @@ impl<T: TraceSink> TownsBus<T> {
         image: FloppyImage,
         backing: common::MediaBacking,
     ) {
+        self.insert_mounted_floppy(drive, floppy::mounted_from_backing(image, backing));
+    }
+
+    /// Mounts a mounted floppy into `drive`, with the arrival of
+    /// [`Self::insert_floppy_backed`].
+    pub(crate) fn insert_mounted_floppy(&mut self, drive: usize, mounted: MountedFloppy) {
         let delay_cycles = floppy_drive::insert_delay_cycles(
             u64::from(self.clocks.cpu_clock_hz),
             FLOPPY_REVOLUTIONS_PER_MINUTE,
         );
         let edges = self
             .fdc
-            .insert_backed(drive, image, backing, self.current_cycle, delay_cycles);
+            .insert(drive, mounted, self.current_cycle, delay_cycles);
         self.sync_floppy_arrival_event();
         self.signal_floppy_presence_edges(edges);
+    }
+
+    /// Returns the floppy image mounted in `drive`, present or on its way.
+    pub(crate) fn mounted_floppy_image(&self, drive: usize) -> Option<&FloppyImage> {
+        self.fdc.mounted_image(drive)
     }
 
     /// Returns whether the disk in `drive` is present. A disk on its way is
@@ -53,9 +68,18 @@ impl<T: TraceSink> TownsBus<T> {
 
     /// Ejects a drive's floppy, flushing it. A disk on its way never arrives.
     pub(crate) fn eject_floppy(&mut self, drive: usize) {
-        let edges = self.fdc.eject(drive);
+        if let Some(mounted) = self.take_floppy(drive) {
+            mounted.eject();
+        }
+    }
+
+    /// Takes a drive's floppy out without a flush. A disk on its way never
+    /// arrives.
+    pub(crate) fn take_floppy(&mut self, drive: usize) -> Option<MountedFloppy> {
+        let (mounted, edges) = self.fdc.take(drive);
         self.sync_floppy_arrival_event();
         self.signal_floppy_presence_edges(edges);
+        mounted
     }
 
     /// Makes the floppy disks on their way present.

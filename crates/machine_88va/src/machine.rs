@@ -658,6 +658,20 @@ impl<T: TraceSink> common::Machine for Pc88VaMachine<T> {
         Pc88VaMachine::eject_floppy(self, drive);
     }
 
+    fn move_floppy(&mut self, from: usize, to: usize) -> Result<String, String> {
+        let description = device::floppy::check_floppy_move(
+            from,
+            to,
+            usize::from(self.startup_capabilities().floppy_drives),
+            self.bus.mounted_floppy_image(from),
+            self.bus.mounted_floppy_image(to).is_some(),
+        )?;
+        if let Some(mounted) = self.bus.take_floppy(from) {
+            self.bus.insert_mounted_floppy(to, mounted);
+        }
+        Ok(description)
+    }
+
     fn flush_floppies(&mut self) -> Result<(), common::FlushError> {
         Pc88VaMachine::flush_floppies(self)
     }
@@ -790,5 +804,35 @@ mod tests {
 
         assert!(machine.bus.sub_cycle >= sub_cycle_before_resume + pending_tstates);
         assert!(machine.bus.sub_clock_credit < 1 << shift);
+    }
+
+    #[test]
+    fn move_floppy_hands_the_disk_to_the_empty_drive() {
+        let mut machine: Box<dyn common::Machine> =
+            super::build_untraced_machine(crate::bus::test_support::test_bus());
+        let bytes = device::floppy::blank_floppy_image_bytes(
+            device::floppy::FddType::D2,
+            device::floppy::FloppyContainer::D88,
+        );
+        let image = common::MediaImage {
+            name: "disk.d88",
+            bytes: &bytes,
+        };
+        let description = machine
+            .insert_floppy(1, image, common::MediaBacking::Ram)
+            .expect("insert");
+        assert_eq!(machine.move_floppy(1, 0), Ok(description));
+        assert_eq!(machine.floppy_image_bytes(0).as_ref(), Some(&bytes));
+        assert_eq!(machine.floppy_image_bytes(1), None);
+
+        assert!(machine.move_floppy(1, 0).is_err());
+        assert!(machine.move_floppy(0, 0).is_err());
+        assert!(machine.move_floppy(0, 2).is_err());
+        machine
+            .insert_floppy(1, image, common::MediaBacking::Ram)
+            .expect("insert");
+        assert!(machine.move_floppy(0, 1).is_err());
+        assert_eq!(machine.floppy_image_bytes(0).as_ref(), Some(&bytes));
+        assert_eq!(machine.floppy_image_bytes(1).as_ref(), Some(&bytes));
     }
 }

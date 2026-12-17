@@ -1,4 +1,4 @@
-//! Media insert, eject, save, info, creation, and formatting natives.
+//! Media insert, eject, move, save, info, creation, and formatting natives.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -87,8 +87,8 @@ fn parse_blank_format(kind: MediaKind, name: &str) -> Result<BlankFormat, String
     }
 }
 
-/// Registers the media insert, eject, save, info, creation, and formatting
-/// natives.
+/// Registers the media insert, eject, move, save, info, creation, and
+/// formatting natives.
 pub(super) fn register_media_natives(
     engine: &mut Engine,
     session: &Rc<RefCell<AutomationSession>>,
@@ -149,6 +149,29 @@ pub(super) fn register_media_natives(
         let path = context.to_str(args[3])?.to_owned();
         match media_save.borrow_mut().media_save(kind, slot, &path) {
             Ok(written) => artifact_alist(context, &path, Some(written_len(&written))),
+            Err(error) => op_error_value(context, &error),
+        }
+    })?;
+
+    let media_move = Rc::clone(session);
+    engine.register_library_fn(internal, "%media-move", 4..=4, move |context, args| {
+        if let Err(value) = machine_id(context, &media_move, args[0])? {
+            return Ok(value);
+        }
+        let kind = match media_kind_argument(context, args[1])? {
+            Ok(kind) => kind,
+            Err(value) => return Ok(value),
+        };
+        let from = match to_count(context, args[2])? {
+            Ok(slot) => slot as usize,
+            Err(value) => return Ok(value),
+        };
+        let to = match to_count(context, args[3])? {
+            Ok(slot) => slot as usize,
+            Err(value) => return Ok(value),
+        };
+        match media_move.borrow_mut().media_move(kind, from, to) {
+            Ok(mount) => media_mount_alist(context, &mount),
             Err(error) => op_error_value(context, &error),
         }
     })?;

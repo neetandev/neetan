@@ -264,13 +264,32 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         now: u64,
         delay_cycles: u64,
     ) -> PresenceEdges {
+        self.insert_mounted(
+            drive,
+            crate::floppy::mounted_from_backing(image, backing),
+            now,
+            delay_cycles,
+        )
+    }
+
+    /// Inserts a mounted AT floppy at machine cycle `now`. The disk in the
+    /// drive leaves first. The new disk is present at once at power-on or
+    /// with a zero `delay_cycles`, and arrives after `delay_cycles` otherwise.
+    /// Returns the presence changes.
+    pub fn insert_mounted(
+        &mut self,
+        drive: usize,
+        mounted: MountedFloppy,
+        now: u64,
+        delay_cycles: u64,
+    ) -> PresenceEdges {
         if drive >= AT_DRIVE_COUNT {
             return PresenceEdges::default();
         }
-        if let Some(mounted) = self.drives[drive].take() {
-            mounted.eject();
+        if let Some(previous) = self.drives[drive].take() {
+            previous.eject();
         }
-        self.drives[drive] = Some(crate::floppy::mounted_from_backing(image, backing));
+        self.drives[drive] = Some(mounted);
         let edges = self.presence.insert(drive, now, delay_cycles);
         self.apply_presence_edges(edges);
         edges
@@ -300,15 +319,24 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
     /// Ejects an AT floppy disk image. A disk on its way never arrives.
     /// Returns the presence changes.
     pub fn eject_drive(&mut self, drive: usize) -> PresenceEdges {
-        if drive >= AT_DRIVE_COUNT {
-            return PresenceEdges::default();
-        }
-        if let Some(mounted) = self.drives[drive].take() {
+        let (mounted, edges) = self.take_drive(drive);
+        if let Some(mounted) = mounted {
             mounted.eject();
         }
+        edges
+    }
+
+    /// Takes the mounted AT floppy out of a drive without a flush. The drive
+    /// becomes empty and a disk on its way never arrives. Returns the mount
+    /// and the presence changes.
+    pub fn take_drive(&mut self, drive: usize) -> (Option<MountedFloppy>, PresenceEdges) {
+        if drive >= AT_DRIVE_COUNT {
+            return (None, PresenceEdges::default());
+        }
+        let mounted = self.drives[drive].take();
         let edges = self.presence.eject(drive);
         self.apply_presence_edges(edges);
-        edges
+        (mounted, edges)
     }
 
     /// Flushes all dirty AT floppy images. Returns the errors of the failed

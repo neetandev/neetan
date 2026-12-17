@@ -506,6 +506,46 @@ fn fdc_disk_replacement_reports_not_ready_then_ready_change() {
 }
 
 #[test]
+fn fdc_floppy_move_reports_not_ready_on_the_source_then_ready_on_the_target() {
+    let bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::High, 48000);
+    let mut machine = machine_98::Pc9821Ap::new(cpu::I386::new(), bus);
+    initialize_pics(&mut machine.bus);
+    unmask_only_fdc_1mb_irq(&mut machine.bus);
+    machine.bus.insert_floppy(1, test_disk(0x55), None);
+    machine.bus.set_current_cycle(1000);
+    drain_fdc_interrupt_statuses(&mut machine.bus, 0x92);
+
+    common::Machine::move_floppy(&mut machine, 1, 0).expect("move");
+    machine.bus.set_current_cycle(2000);
+    assert!(
+        machine.bus.has_irq(),
+        "the removal from drive 1 raises the FDC interrupt"
+    );
+    assert_eq!(service_fdc_interrupt(&mut machine.bus), (0x13, 0xC9));
+    assert!(!machine.bus.floppy_present(1));
+
+    machine.bus.set_current_cycle(3000);
+    assert!(
+        !machine.bus.has_irq(),
+        "the disk is not spun up in drive 0 yet"
+    );
+    assert!(!machine.bus.floppy_present(0));
+
+    let spun_up_cycle = 2000 + u64::from(machine.bus.cpu_clock_hz());
+    machine.bus.set_current_cycle(spun_up_cycle);
+    machine.bus.set_current_cycle(spun_up_cycle + 1000);
+    assert!(
+        machine.bus.has_irq(),
+        "the spun up disk in drive 0 raises a second FDC interrupt"
+    );
+    assert_eq!(service_fdc_interrupt(&mut machine.bus), (0x13, 0xC0));
+    assert!(machine.bus.floppy_present(0));
+
+    machine.bus.set_current_cycle(spun_up_cycle + 2000);
+    assert!(!machine.bus.has_irq());
+}
+
+#[test]
 fn fdc_640k_forced_ready_reports_no_disk_swap() {
     let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
     initialize_pics(&mut bus);

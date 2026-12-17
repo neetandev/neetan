@@ -561,6 +561,20 @@ impl<T: TraceSink> common::Machine for MsxMachine<T> {
         self.bus.eject_floppy(drive);
     }
 
+    fn move_floppy(&mut self, from: usize, to: usize) -> Result<String, String> {
+        let description = device::floppy::check_floppy_move(
+            from,
+            to,
+            usize::from(self.startup_capabilities().floppy_drives),
+            self.bus.mounted_floppy_image(from),
+            self.bus.mounted_floppy_image(to).is_some(),
+        )?;
+        if let Some(mounted) = self.bus.take_floppy(from) {
+            self.bus.insert_mounted_floppy(to, mounted);
+        }
+        Ok(description)
+    }
+
     fn flush_floppies(&mut self) -> Result<(), common::FlushError> {
         self.bus.flush_floppies()
     }
@@ -761,5 +775,23 @@ mod tests {
             machine.capture_state().unwrap().payload(),
             snapshot.payload()
         );
+    }
+
+    #[test]
+    fn move_floppy_keeps_the_disk_of_the_single_drive() {
+        let mut machine = build_untraced_machine(MsxBus::new(MsxModel::Msx2, 48_000));
+        let bytes = device::floppy::blank_floppy_image_bytes(
+            device::floppy::FddType::Dd2Fmt720,
+            device::floppy::FloppyContainer::Raw,
+        );
+        let image = common::MediaImage {
+            name: "disk.dsk",
+            bytes: &bytes,
+        };
+        machine
+            .insert_floppy(0, image, common::MediaBacking::Ram)
+            .expect("insert");
+        assert!(machine.move_floppy(0, 1).is_err());
+        assert_eq!(machine.floppy_image_bytes(0).as_ref(), Some(&bytes));
     }
 }

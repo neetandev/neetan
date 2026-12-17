@@ -592,6 +592,37 @@ pub struct MountedFloppy {
     source_path: Option<save_state::MediaSourcePath>,
 }
 
+/// Returns the host description of a floppy image: its name and its format.
+pub fn floppy_description(image: &FloppyImage) -> String {
+    format!("{} ({})", image.name, image.format_name())
+}
+
+/// Checks a move of the floppy in drive `from` to drive `to` of a machine
+/// with `drive_count` drives. `source` is the image mounted in `from` and
+/// `target_occupied` tells whether `to` holds a disk. Returns the description
+/// of the source image.
+pub fn check_floppy_move(
+    from: usize,
+    to: usize,
+    drive_count: usize,
+    source: Option<&FloppyImage>,
+    target_occupied: bool,
+) -> Result<String, String> {
+    if from == to {
+        return Err(format!("floppy drive {from} cannot move to itself"));
+    }
+    if from >= drive_count || to >= drive_count {
+        return Err(format!(
+            "floppy drives {from} and {to} must be below the {drive_count} drives"
+        ));
+    }
+    let source = source.ok_or_else(|| format!("floppy drive {from} is empty"))?;
+    if target_occupied {
+        return Err(format!("floppy drive {to} holds a disk"));
+    }
+    Ok(floppy_description(source))
+}
+
 /// Builds a mount from a media backing.
 pub fn mounted_from_backing(image: FloppyImage, backing: common::MediaBacking) -> MountedFloppy {
     match backing {

@@ -7,7 +7,7 @@
 
 use common::TraceSink;
 use device::{
-    floppy::{D88MediaType, FloppyImage},
+    floppy::{self, D88MediaType, FloppyImage, MountedFloppy},
     floppy_drive,
     floppy_presence::PresenceEdges,
 };
@@ -49,19 +49,26 @@ impl<T: TraceSink> Pc8801Bus<T> {
         image: FloppyImage,
         backing: common::MediaBacking,
     ) {
+        self.insert_mounted_floppy(drive, floppy::mounted_from_backing(image, backing));
+    }
+
+    /// Mounts a mounted floppy into a drive, with the arrival of
+    /// [`Self::insert_floppy_backed`].
+    pub(crate) fn insert_mounted_floppy(&mut self, drive: usize, mounted: MountedFloppy) {
         let delay_cycles = floppy_drive::insert_delay_cycles(
             u64::from(self.clocks.main_clock_hz),
             self.floppy_revolutions_per_minute(drive),
         );
-        let edges = self.floppy.insert_drive_backed(
-            drive,
-            image,
-            backing,
-            self.current_cycle,
-            delay_cycles,
-        );
+        let edges = self
+            .floppy
+            .insert_mounted(drive, mounted, self.current_cycle, delay_cycles);
         self.sync_floppy_arrival_event();
         self.signal_floppy_presence_edges(edges);
+    }
+
+    /// Returns the floppy image mounted in a drive, present or on its way.
+    pub(crate) fn mounted_floppy_image(&self, drive: usize) -> Option<&FloppyImage> {
+        self.floppy.mounted_image(drive)
     }
 
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
@@ -72,9 +79,18 @@ impl<T: TraceSink> Pc8801Bus<T> {
     /// Ejects the floppy from a drive, flushing if dirty. A disk on its way
     /// never arrives.
     pub(crate) fn eject_floppy(&mut self, drive: usize) {
-        let edges = self.floppy.eject_drive(drive);
+        if let Some(mounted) = self.take_floppy(drive) {
+            mounted.eject();
+        }
+    }
+
+    /// Takes the floppy out of a drive without a flush, with the ready output
+    /// change of an eject. A disk on its way never arrives.
+    pub(crate) fn take_floppy(&mut self, drive: usize) -> Option<MountedFloppy> {
+        let (mounted, edges) = self.floppy.take_drive(drive);
         self.sync_floppy_arrival_event();
         self.signal_floppy_presence_edges(edges);
+        mounted
     }
 
     /// Makes the floppy disks on their way present and sets their ready

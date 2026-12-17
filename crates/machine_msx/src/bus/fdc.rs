@@ -13,7 +13,10 @@ use common::{
     TraceContext, TraceDeviceEvent, TraceEvent, TraceEventKey, TraceField, TraceSink, TraceValue,
     trace_id,
 };
-use device::{floppy::FloppyImage, floppy_drive};
+use device::{
+    floppy::{self, FloppyImage, MountedFloppy},
+    floppy_drive,
+};
 
 use super::{MsxBus, OPEN_BUS};
 use crate::{FirmwareRegion, scheduler::EventMsx};
@@ -199,7 +202,13 @@ impl<T: TraceSink> MsxBus<T> {
         image: FloppyImage,
         backing: common::MediaBacking,
     ) {
-        let digest = rom_loader::blake3_hex(&image.to_bytes());
+        self.insert_mounted_floppy(drive, floppy::mounted_from_backing(image, backing));
+    }
+
+    /// Mounts a mounted floppy in a built-in drive, with the arrival and the
+    /// automatic sound cartridge of [`Self::insert_floppy_backed`].
+    pub fn insert_mounted_floppy(&mut self, drive: usize, mounted: MountedFloppy) {
+        let digest = rom_loader::blake3_hex(&mounted.image_bytes());
         if let Some(mapper) = crate::sound_cartridge_for_disk_blake3(&digest)
             && !self.memory.cartridge_present(1)
         {
@@ -213,9 +222,17 @@ impl<T: TraceSink> MsxBus<T> {
         );
         let now = self.current_cycle;
         if let Some(controller) = self.fdc.as_mut() {
-            controller.insert_backed(drive, image, backing, now, delay_cycles);
+            controller.insert(drive, mounted, now, delay_cycles);
         }
         self.sync_floppy_arrival_event();
+    }
+
+    /// Returns the floppy image mounted in a built-in drive, present or on
+    /// its way.
+    pub fn mounted_floppy_image(&self, drive: usize) -> Option<&FloppyImage> {
+        self.fdc
+            .as_ref()
+            .and_then(|controller| controller.mounted_image(drive))
     }
 
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
@@ -227,10 +244,20 @@ impl<T: TraceSink> MsxBus<T> {
 
     /// Ejects and flushes a built-in floppy. A disk on its way never arrives.
     pub fn eject_floppy(&mut self, drive: usize) {
-        if let Some(controller) = self.fdc.as_mut() {
-            controller.eject(drive);
+        if let Some(mounted) = self.take_floppy(drive) {
+            mounted.eject();
         }
+    }
+
+    /// Takes a built-in floppy out of its drive without a flush. A disk on
+    /// its way never arrives.
+    pub fn take_floppy(&mut self, drive: usize) -> Option<MountedFloppy> {
+        let mounted = self
+            .fdc
+            .as_mut()
+            .and_then(|controller| controller.take(drive).0);
         self.sync_floppy_arrival_event();
+        mounted
     }
 
     /// Makes the floppy disks on their way present.

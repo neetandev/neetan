@@ -1,5 +1,5 @@
-//! Media mounting: startup and runtime insert, eject, save, capture, and the
-//! creation and formatting of blank floppy and hard disks.
+//! Media mounting: startup and runtime insert, eject, move, save, capture, and
+//! the creation and formatting of blank floppy and hard disks.
 
 use std::{
     collections::BTreeMap,
@@ -726,6 +726,71 @@ impl AutomationSession {
         }
         self.eject_mount(kind, slot);
         Ok(())
+    }
+
+    /// Moves the floppy mounted in slot `from` to the empty slot `to`. The
+    /// machine hands the mounted disk over with its in-memory image and its
+    /// guest writes. The guest sees an eject on `from` and an insert on `to`.
+    /// The mount record follows the disk, so a hard reset mounts it in `to`.
+    /// Every error leaves both slots unchanged.
+    pub fn media_move(
+        &mut self,
+        kind: MediaKind,
+        from: usize,
+        to: usize,
+    ) -> Result<MediaMount, OpError> {
+        let active = self.active.as_mut().ok_or(OpError::NoMachine)?;
+        match kind {
+            MediaKind::Floppy => {}
+            MediaKind::Hdd
+            | MediaKind::Cdrom
+            | MediaKind::Cartridge
+            | MediaKind::Cassette
+            | MediaKind::Printer => {
+                return Err(OpError::Unsupported(format!(
+                    "{} media cannot be moved",
+                    kind.symbol()
+                )));
+            }
+        }
+        for slot in [from, to] {
+            if slot >= kind.slot_count() {
+                return Err(OpError::Argument(format!(
+                    "{} slot {slot} is out of range, expected 0..{}",
+                    kind.symbol(),
+                    kind.slot_count()
+                )));
+            }
+        }
+        if from == to {
+            return Err(OpError::Argument(format!(
+                "{} slot {from} cannot move to itself",
+                kind.symbol()
+            )));
+        }
+        Self::check_media_supported(active, kind, from)?;
+        Self::check_media_supported(active, kind, to)?;
+        let mut mount = active.mounts.get(&(kind, from)).cloned().ok_or_else(|| {
+            OpError::Argument(format!(
+                "no {} media is mounted in slot {from}",
+                kind.symbol()
+            ))
+        })?;
+        if active.mounts.contains_key(&(kind, to)) {
+            return Err(OpError::Argument(format!(
+                "{} slot {to} holds media",
+                kind.symbol()
+            )));
+        }
+        let description = active
+            .machine
+            .move_floppy(from, to)
+            .map_err(OpError::Unsupported)?;
+        active.mounts.remove(&(kind, from));
+        mount.slot = to;
+        mount.description = description;
+        active.mounts.insert((kind, to), mount.clone());
+        Ok(mount)
     }
 
     /// Returns the mount in a slot, if one is present.

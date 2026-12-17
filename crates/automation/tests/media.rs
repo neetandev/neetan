@@ -1,5 +1,5 @@
-//! Media isolation, mount lifecycle, reset and restore semantics, media saves,
-//! and filesystem confinement.
+//! Media isolation, mount lifecycle, reset and restore semantics, media saves
+//! and moves, and filesystem confinement.
 //!
 //! Writable fixtures are mounted with a RAM backing, so the on-disk baseline
 //! must stay byte-identical on every termination path. Byte-level retention of
@@ -387,12 +387,12 @@ fn saved_media_mounts_as_a_checkpoint() {
 
 /// Runs `expression` on a PC-9801VM with `disk.d88` in floppy 0 and expects
 /// it to raise the error kind `kind`.
-fn assert_media_save_raises(tag: &str, expression: &str, kind: &str) {
+fn assert_media_raises(tag: &str, expression: &str, kind: &str) {
     let workspace = Workspace::new(tag);
     workspace.write("disk.d88", &minimal_d88(0x00));
     let script = format!(
         "(import (scheme base) (neetan automation 1) (neetan test 1))\n\
-         (test-suite \"Media save errors\"\n\
+         (test-suite \"Media errors\"\n\
          (test-case \"{tag}\"\n\
          (with-machine (machine '((model . pc9801vm) (media . ((floppy 0 \"disk.d88\")))))\n\
          (guard (condition ((error-object? condition)\n\
@@ -408,7 +408,7 @@ fn assert_media_save_raises(tag: &str, expression: &str, kind: &str) {
 
 #[test]
 fn media_save_rejects_a_mismatched_extension() {
-    assert_media_save_raises(
+    assert_media_raises(
         "save-extension",
         "(media-save! machine 'floppy 0 \"saved.hdm\")",
         "neetan/argument",
@@ -417,7 +417,7 @@ fn media_save_rejects_a_mismatched_extension() {
 
 #[test]
 fn media_save_rejects_an_empty_slot() {
-    assert_media_save_raises(
+    assert_media_raises(
         "save-empty",
         "(media-save! machine 'floppy 1 \"saved.d88\")",
         "neetan/argument",
@@ -426,7 +426,7 @@ fn media_save_rejects_an_empty_slot() {
 
 #[test]
 fn media_save_rejects_read_only_media() {
-    assert_media_save_raises(
+    assert_media_raises(
         "save-read-only",
         "(media-save! machine 'cdrom 0 \"saved.cue\")",
         "neetan/unsupported",
@@ -435,9 +435,132 @@ fn media_save_rejects_read_only_media() {
 
 #[test]
 fn media_save_rejects_a_path_escape() {
-    assert_media_save_raises(
+    assert_media_raises(
         "save-escape",
         "(media-save! machine 'floppy 0 \"../saved.d88\")",
         "neetan/path-escape",
+    );
+}
+
+#[test]
+fn media_move_keeps_the_formatted_image_of_a_floppy() {
+    let workspace = Workspace::new("move-blank");
+    let script = "(import (scheme base) (neetan automation 1) (neetan test 1))\n\
+         (test-suite \"Media move\"\n\
+         (test-case \"moves a formatted blank floppy\"\n\
+         (with-machine (machine '((model . pc9801vm)))\n\
+         (media-create! machine 'floppy 1 '|2hd|)\n\
+         (media-format! machine 'floppy 1)\n\
+         (media-save! machine 'floppy 1 \"before.d88\")\n\
+         (let ((info (media-move! machine 'floppy 1 0)))\n\
+           (if (not (= 0 (alist-ref info 'slot))) (fail \"slot\"))\n\
+           (if (not (equal? \"D88\" (alist-ref info 'format))) (fail \"format\")))\n\
+         (if (media-info machine 'floppy 1) (fail \"floppy 1 should be empty\"))\n\
+         (if (not (equal? \"blank:2hd.d88\" (alist-ref (media-info machine 'floppy 0) 'source)))\n\
+             (fail \"source\"))\n\
+         (run-frames! machine 3)\n\
+         (media-save! machine 'floppy 0 \"after.d88\"))))\n";
+    workspace.write("script.scm", script.as_bytes());
+    assert_completed_ok(&workspace.run("script.scm", 60));
+    let before = workspace.read("artifacts/before.d88");
+    assert_eq!(workspace.read("artifacts/after.d88"), before);
+    assert_ne!(before, vec![0u8; before.len()]);
+}
+
+#[test]
+fn media_move_keeps_the_source_of_a_fixture() {
+    let workspace = Workspace::new("move-fixture");
+    let baseline = minimal_d88(0x6B);
+    workspace.write("disk.d88", &baseline);
+    let script = "(import (scheme base) (neetan automation 1) (neetan test 1))\n\
+         (test-suite \"Media move\"\n\
+         (test-case \"moves a fixture floppy\"\n\
+         (with-machine (machine '((model . pc9801vm) (media . ((floppy 0 \"disk.d88\")))))\n\
+         (media-move! machine 'floppy 0 1)\n\
+         (if (media-info machine 'floppy 0) (fail \"floppy 0 should be empty\"))\n\
+         (if (not (equal? \"disk.d88\" (alist-ref (media-info machine 'floppy 1) 'source)))\n\
+             (fail \"source\"))\n\
+         (media-save! machine 'floppy 1 \"moved.d88\"))))\n";
+    workspace.write("script.scm", script.as_bytes());
+    assert_completed_ok(&workspace.run("script.scm", 60));
+    assert_eq!(workspace.read("artifacts/moved.d88"), baseline);
+    assert_eq!(workspace.read("disk.d88"), baseline);
+}
+
+#[test]
+fn media_move_is_kept_across_hard_reset() {
+    let workspace = Workspace::new("move-hard-reset");
+    let script = "(import (scheme base) (neetan automation 1) (neetan test 1))\n\
+         (test-suite \"Media move\"\n\
+         (test-case \"keeps the moved floppy across a hard reset\"\n\
+         (with-machine (machine '((model . pc9801vm)))\n\
+         (media-create! machine 'floppy 1 '|2hd|)\n\
+         (media-format! machine 'floppy 1)\n\
+         (media-save! machine 'floppy 1 \"before.d88\")\n\
+         (media-move! machine 'floppy 1 0)\n\
+         (reset! machine 'hard)\n\
+         (if (media-info machine 'floppy 1) (fail \"floppy 1 should stay empty\"))\n\
+         (media-save! machine 'floppy 0 \"after.d88\"))))\n";
+    workspace.write("script.scm", script.as_bytes());
+    assert_completed_ok(&workspace.run("script.scm", 60));
+    assert_eq!(
+        workspace.read("artifacts/after.d88"),
+        workspace.read("artifacts/before.d88")
+    );
+}
+
+#[test]
+fn media_move_rejects_the_same_slot() {
+    assert_media_raises(
+        "move-same",
+        "(media-move! machine 'floppy 0 0)",
+        "neetan/argument",
+    );
+}
+
+#[test]
+fn media_move_rejects_a_slot_out_of_range() {
+    assert_media_raises(
+        "move-range",
+        "(media-move! machine 'floppy 0 2)",
+        "neetan/argument",
+    );
+}
+
+#[test]
+fn media_move_rejects_an_empty_source() {
+    assert_media_raises(
+        "move-empty",
+        "(media-move! machine 'floppy 1 0)",
+        "neetan/argument",
+    );
+}
+
+#[test]
+fn media_move_rejects_an_occupied_target() {
+    assert_media_raises(
+        "move-occupied",
+        "(begin (media-insert! machine 'floppy 1 \"disk.d88\")\n\
+                (media-move! machine 'floppy 0 1))",
+        "neetan/argument",
+    );
+}
+
+#[test]
+fn media_move_rejects_a_hard_disk() {
+    assert_media_raises(
+        "move-hdd",
+        "(begin (media-create! machine 'hdd 0 'sasi20)\n\
+                (media-move! machine 'hdd 0 1))",
+        "neetan/unsupported",
+    );
+}
+
+#[test]
+fn media_move_rejects_a_single_slot_type() {
+    assert_media_raises(
+        "move-cdrom",
+        "(media-move! machine 'cdrom 0 0)",
+        "neetan/unsupported",
     );
 }

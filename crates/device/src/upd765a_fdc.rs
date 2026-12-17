@@ -1688,10 +1688,32 @@ impl FloppyController {
         now: u64,
         delay_cycles: u64,
     ) -> PresenceEdges {
-        if let Some(mounted) = self.drives[drive].take() {
-            mounted.eject();
+        self.insert_mounted(
+            drive,
+            crate::floppy::mounted_from_backing(image, backing),
+            now,
+            delay_cycles,
+        )
+    }
+
+    /// Inserts a mounted floppy into the specified drive (0-3) at machine
+    /// cycle `now`. The disk in the drive leaves first. The new disk is
+    /// present at once at power-on or with a zero `delay_cycles`, and arrives
+    /// after `delay_cycles` otherwise. Returns the presence changes.
+    pub fn insert_mounted(
+        &mut self,
+        drive: usize,
+        mounted: MountedFloppy,
+        now: u64,
+        delay_cycles: u64,
+    ) -> PresenceEdges {
+        if drive >= self.drives.len() {
+            return PresenceEdges::default();
         }
-        self.drives[drive] = Some(crate::floppy::mounted_from_backing(image, backing));
+        if let Some(previous) = self.drives[drive].take() {
+            previous.eject();
+        }
+        self.drives[drive] = Some(mounted);
         let edges = self.presence.insert(drive, now, delay_cycles);
         self.apply_presence_edges(edges);
         edges
@@ -1716,12 +1738,24 @@ impl FloppyController {
     /// Ejects the floppy disk from the specified drive, flushing if dirty. A
     /// disk on its way never arrives. Returns the presence changes.
     pub fn eject_drive(&mut self, drive: usize) -> PresenceEdges {
-        if let Some(mounted) = self.drives[drive].take() {
+        let (mounted, edges) = self.take_drive(drive);
+        if let Some(mounted) = mounted {
             mounted.eject();
         }
+        edges
+    }
+
+    /// Takes the mounted floppy out of the specified drive without a flush.
+    /// The drive becomes empty and a disk on its way never arrives. Returns
+    /// the mount and the presence changes.
+    pub fn take_drive(&mut self, drive: usize) -> (Option<MountedFloppy>, PresenceEdges) {
+        if drive >= self.drives.len() {
+            return (None, PresenceEdges::default());
+        }
+        let mounted = self.drives[drive].take();
         let edges = self.presence.eject(drive);
         self.apply_presence_edges(edges);
-        edges
+        (mounted, edges)
     }
 
     /// Flushes the floppy image to its source file. Returns the error of a
@@ -3205,6 +3239,27 @@ mod tests {
         );
 
         controller.eject_drive(0);
+    }
+
+    #[test]
+    fn a_taken_floppy_keeps_its_writes_in_another_drive() {
+        let mut controller = FloppyController::new();
+        controller.insert_drive(1, single_sector_floppy_image(0x11), None, 0, 0);
+        assert!(controller.write_sector_data(1, 0, 0, 0, 1, 0, &[0x22; 128], false));
+
+        let (mounted, _) = controller.take_drive(1);
+        let mounted = mounted.expect("drive 1 holds the disk");
+        assert!(controller.mounted_image(1).is_none());
+        controller.insert_mounted(0, mounted, 0, 0);
+
+        assert!(controller.is_drive_dirty(0));
+        assert!(
+            controller
+                .read_sector_data(0, 0, 0, 0, 1, 0)
+                .unwrap()
+                .iter()
+                .all(|byte| *byte == 0x22)
+        );
     }
 
     #[test]

@@ -549,6 +549,21 @@ impl<T: TraceSink> Machine for AtMachine<T> {
         self.bus.eject_floppy(drive);
     }
 
+    fn move_floppy(&mut self, from: usize, to: usize) -> Result<String, String> {
+        let description = device::floppy::check_floppy_move(
+            from,
+            to,
+            usize::from(self.startup_capabilities().floppy_drives),
+            self.bus.mounted_floppy_image(from),
+            self.bus.mounted_floppy_image(to).is_some(),
+        )?;
+        self.bus.check_floppy_drive(to)?;
+        if let Some(mounted) = self.bus.take_floppy(from) {
+            self.bus.insert_mounted_floppy(to, mounted);
+        }
+        Ok(description)
+    }
+
     fn flush_floppies(&mut self) -> Result<(), common::FlushError> {
         self.bus.flush_floppies()
     }
@@ -624,5 +639,45 @@ impl<T: TraceSink> Machine for AtMachine<T> {
 
     fn take_drive_activity(&mut self) -> common::DriveActivity {
         self.bus.take_drive_activity()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{AtBootDevice, AtBus, LoadedRoms, build_untraced_machine};
+
+    #[test]
+    fn move_floppy_hands_the_disk_to_the_empty_drive() {
+        let bus = AtBus::new(
+            50_000_000,
+            8 * 1024 * 1024,
+            LoadedRoms::hle_stub_set(),
+            48_000,
+        );
+        let mut machine = build_untraced_machine(bus, AtBootDevice::default());
+        let bytes = device::floppy::blank_floppy_image_bytes(
+            device::floppy::FddType::Hd2Fmt144,
+            device::floppy::FloppyContainer::Raw,
+        );
+        let image = common::MediaImage {
+            name: "disk.img",
+            bytes: &bytes,
+        };
+        let description = machine
+            .insert_floppy(1, image, common::MediaBacking::Ram)
+            .expect("insert");
+        assert_eq!(machine.move_floppy(1, 0), Ok(description));
+        assert_eq!(machine.floppy_image_bytes(0).as_ref(), Some(&bytes));
+        assert_eq!(machine.floppy_image_bytes(1), None);
+
+        assert!(machine.move_floppy(1, 0).is_err());
+        assert!(machine.move_floppy(0, 0).is_err());
+        assert!(machine.move_floppy(0, 2).is_err());
+        machine
+            .insert_floppy(1, image, common::MediaBacking::Ram)
+            .expect("insert");
+        assert!(machine.move_floppy(0, 1).is_err());
+        assert_eq!(machine.floppy_image_bytes(0).as_ref(), Some(&bytes));
+        assert_eq!(machine.floppy_image_bytes(1).as_ref(), Some(&bytes));
     }
 }
