@@ -1109,6 +1109,10 @@ impl<C: Pc98RuntimeCpu, T: TraceSink> common::Machine for Pc98Machine<C, T> {
         self.bus.eject_floppy(drive);
     }
 
+    fn floppy_inserted(&self, drive: usize) -> bool {
+        self.bus.floppy_disk(drive).is_some()
+    }
+
     fn move_floppy(&mut self, from: usize, to: usize) -> Result<String, String> {
         let description = device::floppy::check_floppy_move(
             from,

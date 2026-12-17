@@ -175,6 +175,7 @@ impl Session {
         self.runtime_snapshot = Some(snapshot);
         match restore_result {
             Ok(()) => {
+                self.forget_guest_ejected_floppies();
                 self.cycle_overshoot = 0;
                 self.mouse_dx = 0.0;
                 self.mouse_dy = 0.0;

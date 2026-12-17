@@ -32,6 +32,8 @@ pub(super) struct FakeMachine {
     pub(super) floppy_flush_error: Option<&'static str>,
     /// The drive activity since the last take.
     pub(super) drive_activity: DriveActivity,
+    /// Whether each floppy drive holds a disk.
+    pub(super) floppies_inserted: [bool; 2],
 }
 
 impl Machine for FakeMachine {
@@ -72,6 +74,9 @@ impl Machine for FakeMachine {
     }
 
     fn insert_floppy_from_path(&mut self, drive: usize, _path: &Path) -> Result<String, String> {
+        if let Some(inserted) = self.floppies_inserted.get_mut(drive) {
+            *inserted = true;
+        }
         self.log.borrow_mut().push(match drive {
             0 => "insert floppy 0",
             1 => "insert floppy 1",
@@ -81,11 +86,18 @@ impl Machine for FakeMachine {
     }
 
     fn eject_floppy(&mut self, drive: usize) {
+        if let Some(inserted) = self.floppies_inserted.get_mut(drive) {
+            *inserted = false;
+        }
         self.log.borrow_mut().push(match drive {
             0 => "eject floppy 0",
             1 => "eject floppy 1",
             _ => "eject floppy of another drive",
         });
+    }
+
+    fn floppy_inserted(&self, drive: usize) -> bool {
+        self.floppies_inserted.get(drive).copied().unwrap_or(false)
     }
 
     fn insert_cdrom(&mut self, _path: &Path) -> Result<String, String> {
@@ -187,5 +199,6 @@ pub(super) fn fake_machine(log: &CallLog) -> FakeMachine {
         hard_disk_flush_error: None,
         floppy_flush_error: None,
         drive_activity: DriveActivity::default(),
+        floppies_inserted: [false; 2],
     }
 }

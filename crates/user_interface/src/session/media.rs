@@ -28,6 +28,20 @@ impl Session {
         info!("Ejected FDD{}", drive + 1);
     }
 
+    /// Forgets the loaded image of every floppy drive that the machine reports
+    /// empty. The guest of some machines ejects a disk by command.
+    pub(super) fn forget_guest_ejected_floppies(&mut self) {
+        for (drive, index) in [&mut self.fdd1_index, &mut self.fdd2_index]
+            .into_iter()
+            .enumerate()
+        {
+            if index.is_some() && !self.machine.floppy_inserted(drive) {
+                *index = None;
+                info!("The guest ejected FDD{}", drive + 1);
+            }
+        }
+    }
+
     /// Writes the floppy disks back and inserts the configured floppy image
     /// `index` into `drive`.
     pub(super) fn select_floppy(&mut self, drive: usize, index: usize) -> Result<(), String> {
@@ -354,6 +368,31 @@ mod tests {
         assert_eq!(*log.borrow(), ["floppies", "eject floppy 1"]);
         assert_eq!(session.fdd1_index, Some(0));
         assert_eq!(session.fdd2_index, None);
+    }
+
+    /// Verifies that a floppy that the guest ejected leaves the loaded image of
+    /// its drive and keeps the other drive.
+    #[test]
+    fn a_guest_eject_forgets_the_loaded_image_of_its_drive() {
+        let log = CallLog::default();
+        let mut session = session_with_media(&log);
+        for (drive, index) in [(0, 1), (1, 0)] {
+            let choice = MediaChoice::Insert {
+                drive: Drive::Floppy(drive),
+                index,
+            };
+            assert!(session.apply_media_status(Status::Done(choice)));
+        }
+        session.forget_guest_ejected_floppies();
+        assert_eq!(session.fdd1_index, Some(1));
+        assert_eq!(session.fdd2_index, Some(0));
+
+        session.machine.eject_floppy(0);
+        session.forget_guest_ejected_floppies();
+        assert_eq!(session.fdd1_index, None);
+        assert_eq!(session.fdd2_index, Some(0));
+        assert_eq!(session.loaded_image(Drive::Floppy(0)), None);
+        assert_eq!(session.loaded_image(Drive::Floppy(1)), Some(0));
     }
 
     /// Verifies that an eject of the CD-ROM drive ejects its disc and closes.

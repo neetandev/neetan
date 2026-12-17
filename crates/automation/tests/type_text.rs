@@ -444,6 +444,10 @@ impl Machine for RecordingMachine {
         self.inner.eject_floppy(drive);
     }
 
+    fn floppy_inserted(&self, drive: usize) -> bool {
+        self.inner.floppy_inserted(drive)
+    }
+
     fn flush_floppies(&mut self) -> Result<(), FlushError> {
         self.inner.flush_floppies()
     }

@@ -1413,6 +1413,10 @@ mod tests {
 
         fn eject_floppy(&mut self, _drive: usize) {}
 
+        fn floppy_inserted(&self, _drive: usize) -> bool {
+            false
+        }
+
         fn flush_floppies(&mut self) -> Result<(), common::FlushError> {
             Ok(())
         }
