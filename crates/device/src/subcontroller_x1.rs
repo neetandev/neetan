@@ -1047,6 +1047,40 @@ mod tests {
     }
 
     #[test]
+    fn function_key_one_reports_its_code_with_the_function_flag() {
+        fn read_keydata(sub: &mut SubHle) -> (u8, u8) {
+            sub.write_mailbox(0xE6);
+            run_until_idle(sub, 0);
+            let modifier = sub.read_mailbox();
+            run_until_idle(sub, 0);
+            (modifier, sub.read_mailbox())
+        }
+
+        let mut sub = SubHle::new(false, CLOCK);
+        sub.key_down(0x70, false, 0);
+        assert_eq!(read_keydata(&mut sub), (0x3F, 0x71));
+        sub.key_up(0x70);
+
+        sub.key_down(VK_SHIFT, false, 0);
+        sub.key_down(0x70, false, 0);
+        assert_eq!(read_keydata(&mut sub), (0x3D, 0x76));
+    }
+
+    #[test]
+    fn shift_break_pulls_the_break_line_low() {
+        let mut sub = SubHle::new(false, CLOCK);
+        sub.key_down(0x13, false, 0);
+        assert!(!sub.break_low());
+        sub.key_up(0x13);
+
+        sub.key_down(VK_SHIFT, false, 0);
+        sub.key_down(0x13, false, 0);
+        assert!(sub.break_low());
+        sub.key_up(0x13);
+        assert!(!sub.break_low());
+    }
+
+    #[test]
     fn rtc_round_trips_through_bcd() {
         let mut sub = SubHle::new(false, CLOCK);
         sub.set_host_time(2023, 11, 25, 6, 12, 34, 56);

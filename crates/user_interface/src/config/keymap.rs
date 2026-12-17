@@ -712,6 +712,14 @@ pub fn x1_scancode_from_name(name: &str) -> Option<u8> {
         "kpminus" => 0x6D,
         "kpperiod" => 0x6E,
         "kpdivide" => 0x6F,
+        "f1" => 0x70,
+        "f2" => 0x71,
+        "f3" => 0x72,
+        "f4" => 0x73,
+        "f5" => 0x74,
+        "break" => 0x13,
+        "kana" => 0x15,
+        "xfer" => 0x1C,
         "semicolon" => 0x02,
         "apostrophe" => 0x01,
         "comma" => 0x04,
@@ -721,11 +729,12 @@ pub fn x1_scancode_from_name(name: &str) -> Option<u8> {
         "grave" => 0x0A,
         "leftbracket" => 0x0B,
         "rightbracket" => 0x0E,
-        "backslash" => 0x0C,
+        "backslash" | "yen" => 0x0C,
         "equals" => 0x0F,
+        "underscore" | "nonusbackslash" => 0x17,
         "shift" => 0x10,
         "ctrl" => 0x11,
-        "alt" => 0x12,
+        "alt" | "graph" => 0x12,
         "caps" => 0x14,
         _ => return None,
     })
@@ -986,4 +995,30 @@ pub fn parse_key_binding(
         Target::At => at_key_from_name(native_name),
     }?;
     Some((host, code))
+}
+
+#[cfg(all(test, feature = "x1"))]
+mod tests {
+    use super::x1_scancode_from_name;
+
+    #[test]
+    fn x1_names_cover_function_kana_break_and_xfer_keys() {
+        for (name, expected) in [
+            ("F1", 0x70),
+            ("f2", 0x71),
+            ("f3", 0x72),
+            ("f4", 0x73),
+            ("f5", 0x74),
+            ("Break", 0x13),
+            ("Kana", 0x15),
+            ("Xfer", 0x1C),
+            ("Graph", 0x12),
+            ("Yen", 0x0C),
+            ("Underscore", 0x17),
+            ("NonUsBackslash", 0x17),
+        ] {
+            assert_eq!(x1_scancode_from_name(name), Some(expected), "{name}");
+        }
+        assert_eq!(x1_scancode_from_name("f6"), None);
+    }
 }
