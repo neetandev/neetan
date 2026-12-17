@@ -2,6 +2,17 @@
   "system": "x1",
   "games": [
     {
+      "title": "Daiva Story 3: Trial of Nirvana",
+      "title-original": "ディーヴァ ニルヴァーナの試練",
+      "developer": "T&E Soft",
+      "publisher": "T&E Soft",
+      "year": 1987,
+      "genre": "Strategy",
+      "machine": "X1TURBO",
+      "status": "working",
+      "version": "2026.12.5"
+    },
+    {
       "title": "Euphory",
       "title-original": "ユーフォリー",
       "developer": "System Sacom",
