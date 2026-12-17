@@ -51,6 +51,21 @@
       ]
     },
     {
+      "title": "Panzer Division",
+      "title-original": "機甲師団",
+      "developer": "Artdink",
+      "publisher": "Artdink",
+      "year": 1990,
+      "genre": "Strategy",
+      "machine": "FMTowns",
+      "status": "working",
+      "version": "2026.12.5",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    },
+    {
       "title": "Power Dolls",
       "title-original": "パワードール",
       "developer": "Kogado Studio",
