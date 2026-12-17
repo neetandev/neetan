@@ -27,6 +27,21 @@
       "version": "2026.12.4"
     },
     {
+      "title": "Hydlide 3: The Space Memories",
+      "title-original": "ハイドライド3",
+      "developer": "T&E Soft",
+      "publisher": "T&E Soft",
+      "year": 1988,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "Drive 2 needs a user disk. ESC on the setup menu makes one.",
+        "ja": "ドライブ2にユーザーディスクが必要です。準備メニューでESCキーを押すと作成できます"
+      },
+      "machine": "X1TURBO",
+      "status": "working",
+      "version": "2026.12.5"
+    },
+    {
       "title": "Templo del Sol: Asteka II",
       "title-original": "太陽の神殿 アステカII",
       "developer": "Nihon Falcom",
