@@ -823,8 +823,15 @@ fn int1bh_fdd_sense_write_protected_ra() {
 }
 
 // ============================================================================
-// §12.2 FDD Diagnostic Read (AH=0x02 aliases AH=0x06)
+// §12.2 FDD Diagnostic Read (AH=0x02)
 // ============================================================================
+
+fn assert_fdd_diagnostic_read(ram: &[u8; 0xA0000]) {
+    assert_result_ah(ram, 0x00, "FDD diagnostic read");
+    let buffer = DATA_BUFFER as usize;
+    assert_eq!(ram[buffer], 0x01, "Diagnostic read starts with sector 1");
+    assert_eq!(ram[buffer + 1], 0xA5, "Diagnostic read transfers sector 1");
+}
 
 #[test]
 fn int1bh_fdd_diagnostic_read_f() {
@@ -845,11 +852,7 @@ fn int1bh_fdd_diagnostic_read_f() {
         INT1BH_BUDGET,
     );
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0x00, "FDD diagnostic read");
-    assert_eq!(
-        state.memory.ram[DATA_BUFFER as usize], 0x00,
-        "Diagnostic read buffer stays zero (DMA transfer does not complete during INT)"
-    );
+    assert_fdd_diagnostic_read(&state.memory.ram);
 }
 
 #[test]
@@ -871,11 +874,7 @@ fn int1bh_fdd_diagnostic_read_vm() {
         INT1BH_BUDGET,
     );
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0x00, "FDD diagnostic read");
-    assert_eq!(
-        state.memory.ram[DATA_BUFFER as usize], 0x00,
-        "Diagnostic read buffer stays zero (DMA transfer does not complete during INT)"
-    );
+    assert_fdd_diagnostic_read(&state.memory.ram);
 }
 
 // ============================================================================

@@ -1997,6 +1997,21 @@ impl FloppyController {
         })
     }
 
+    /// Reads the sector record at the given rotational index on a track. A
+    /// found sector records a drive access.
+    pub fn read_sector_at_index(
+        &self,
+        drive: usize,
+        track_index: usize,
+        sector_index: usize,
+    ) -> Option<&D88Sector> {
+        let sector = self.sector_at_index(drive, track_index, sector_index);
+        if sector.is_some() {
+            self.access.record();
+        }
+        sector
+    }
+
     /// Returns the full sector record at the given rotational index on a track.
     pub fn sector_at_index(
         &self,
