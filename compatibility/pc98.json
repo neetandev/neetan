@@ -245,6 +245,22 @@
       }
     },
     {
+      "title": "Gall Force: Eternal Story",
+      "title-original": "ガルフォース 創世の序曲",
+      "developer": "Session 61",
+      "publisher": "Scap Trust",
+      "year": 1987,
+      "genre": "Adventure",
+      "machine": "PC9801F",
+      "status": "working",
+      "version": "2026.12.5",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      }
+    },
+    {
       "title": "Hydlide 3 Special Version",
       "title-original": "ハイドライド3 スペシャルバージョン",
       "developer": "T&E Soft",
