@@ -68,6 +68,8 @@
 //! The fixed-delay profile ignores the disk rotation and the stepping. Each
 //! step completes after a fixed delay and a seek places the head at once.
 
+use std::borrow::Cow;
+
 use super::{
     CTRL_FORCED_READY, FdcCommand, FdcPhase, MSR_DIO, MSR_RQM, ST0_ABNORMAL_TERMINATION,
     ST0_EQUIPMENT_CHECK, ST0_HEAD_ADDRESS, ST0_NOT_READY, ST0_READY_LINE_CHANGED, ST0_SEEK_END,
@@ -128,7 +130,7 @@ const MFM_GAP_BYTE: u8 = 0x4E;
 const FM_GAP_BYTE: u8 = 0xFF;
 
 /// Size code limit of the sector length computation.
-const MAX_SIZE_CODE: u8 = 7;
+pub const MAX_SIZE_CODE: u8 = 7;
 
 /// Bytes of a sector with size code 0. Size code N holds this unit shifted
 /// left by N.
@@ -1773,29 +1775,15 @@ impl FdcSequencer {
 
         let length = Self::read_transfer_length(fdc);
         let recorded = sector.map_or(&[][..], |sector| sector.data.as_slice());
-        let padded;
-        let data = if recorded.len() >= length {
-            &recorded[..length]
-        } else {
-            let encoding = Self::command_encoding(fdc);
-            let deleted_mark = sector.is_some_and(D88Sector::has_deleted_mark);
-            let gap_byte = match encoding {
-                TrackEncoding::Mfm => MFM_GAP_BYTE,
-                TrackEncoding::Fm => FM_GAP_BYTE,
-            };
-            let mut field = recorded.to_vec();
-            field.extend_from_slice(&data_field_crc(encoding, deleted_mark, recorded));
-            field.resize(field.len().max(length), gap_byte);
-            field.truncate(length);
-            padded = field;
-            &padded[..]
-        };
+        let deleted_mark = sector.is_some_and(D88Sector::has_deleted_mark);
+        let data =
+            data_field_read_bytes(recorded, deleted_mark, Self::command_encoding(fdc), length);
         self.state.byte_count = length;
         self.state.byte_index = 0;
         if non_dma {
-            fdc.begin_pio_read(data);
+            fdc.begin_pio_read(&data);
         } else {
-            fdc.begin_execution_read(data);
+            fdc.begin_execution_read(&data);
         }
         self.schedule_data_byte(fdc, medium);
     }
@@ -2085,6 +2073,27 @@ impl FdcSequencer {
             .step_nanoseconds
             .saturating_add(self.latencies().interrupt_delay_nanoseconds);
     }
+}
+
+/// Returns the `length` bytes a read of a data field transfers: the recorded
+/// data, then the CRC of the field and the gap 3 fill bytes of the encoding.
+pub fn data_field_read_bytes(
+    recorded: &[u8],
+    deleted_mark: bool,
+    encoding: TrackEncoding,
+    length: usize,
+) -> Cow<'_, [u8]> {
+    if recorded.len() >= length {
+        return Cow::Borrowed(&recorded[..length]);
+    }
+    let gap_byte = match encoding {
+        TrackEncoding::Mfm => MFM_GAP_BYTE,
+        TrackEncoding::Fm => FM_GAP_BYTE,
+    };
+    let mut field = recorded.to_vec();
+    field.extend_from_slice(&data_field_crc(encoding, deleted_mark, recorded));
+    field.resize(length, gap_byte);
+    Cow::Owned(field)
 }
 
 /// Returns the CRC bytes that follow a data field on the track: the CRC of
