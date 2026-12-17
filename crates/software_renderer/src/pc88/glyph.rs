@@ -23,6 +23,16 @@ pub const TEXT_PALETTE: [[u8; 3]; 9] = [
 /// hides the graphics layer. Pen 0 is the transparent pen of an unset dot.
 pub const TEXT_BLACK_PEN: u8 = 8;
 
+/// Returns the pen of a text cell attribute. Color 0 gives [`TEXT_BLACK_PEN`].
+/// The monochrome text mode shows every other color as white.
+pub fn attribute_pen(attrib: u8, color_mode: bool) -> u8 {
+    match attrib >> 5 {
+        0 => TEXT_BLACK_PEN,
+        _ if !color_mode => 7,
+        color => color,
+    }
+}
+
 /// Builds the 256-entry semigraphics block pattern (8 bytes per glyph). Each
 /// character code maps to a 2x4 block layout: bits 0-3 select the left half of
 /// each of the four vertical bands, bits 4-7 the right half.
