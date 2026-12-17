@@ -433,24 +433,45 @@ impl D88Disk {
         record: u8,
         size_code: u8,
     ) -> Option<&D88Sector> {
+        let (target, slot) = self.find_readable_sector_slot_near_track_index(
+            track_index,
+            cylinder,
+            head,
+            record,
+            size_code,
+        )?;
+        self.sector_at_index(target, slot)
+    }
+
+    /// Finds a sector by C/H/R/N near the provided physical track index and
+    /// returns its track index and its rotational slot. On the track of the
+    /// sector, a copy with a readable ID address mark wins over a copy
+    /// without one.
+    pub fn find_readable_sector_slot_near_track_index(
+        &self,
+        track_index: usize,
+        cylinder: u8,
+        head: u8,
+        record: u8,
+        size_code: u8,
+    ) -> Option<(usize, usize)> {
         let target =
             self.find_target_track_index(track_index, cylinder, head, record, size_code)?;
         let track = self.tracks.get(target)?.as_ref()?;
-        let mut matching = track.sectors.iter().filter(|sector| {
+        let mut matching = track.sectors.iter().enumerate().filter(|(_, sector)| {
             sector.cylinder == cylinder
                 && sector.head == head
                 && sector.record == record
                 && sector.size_code == size_code
         });
-        let first = matching.next()?;
-        if first.defect() != SectorDefect::NoIdAddressMark {
-            return Some(first);
+        let (first, first_sector) = matching.next()?;
+        if first_sector.defect() != SectorDefect::NoIdAddressMark {
+            return Some((target, first));
         }
-        Some(
-            matching
-                .find(|sector| sector.defect() != SectorDefect::NoIdAddressMark)
-                .unwrap_or(first),
-        )
+        let slot = matching
+            .find(|(_, sector)| sector.defect() != SectorDefect::NoIdAddressMark)
+            .map_or(first, |(slot, _)| slot);
+        Some((target, slot))
     }
 
     /// Finds a sector by C/H/R on the given track index, ignoring the size code.

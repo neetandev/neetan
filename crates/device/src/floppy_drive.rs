@@ -29,6 +29,8 @@
 //! A disk inserted while the machine runs reaches the drive after
 //! [`INSERT_DELAY_REVOLUTIONS`] revolutions.
 
+use std::collections::BTreeMap;
+
 /// Spindle position units per revolution (32 fraction bits).
 pub const POSITION_UNITS_PER_REVOLUTION: u64 = 1 << 32;
 
@@ -138,6 +140,10 @@ pub struct FloppyDriveState {
     pub spindle: SpindleState,
     /// Head carriage state.
     pub carriage: CarriageState,
+    /// Reads of each weak sector of the medium, keyed by track index and
+    /// rotational slot. The count selects the recorded copy of the next read
+    /// of the sector.
+    pub weak_reads: BTreeMap<(u32, u32), u32>,
 }}
 
 /// Direction of a step pulse.
@@ -586,6 +592,7 @@ pub struct FloppyDrive {
     model: DriveModel,
     spindle: Spindle,
     carriage: CarriageState,
+    weak_reads: BTreeMap<(u32, u32), u32>,
 }
 
 impl FloppyDrive {
@@ -608,6 +615,7 @@ impl FloppyDrive {
                 last_step_nanoseconds: 0,
                 lag_start_nanoseconds: 0,
             },
+            weak_reads: BTreeMap::new(),
         }
     }
 
@@ -616,6 +624,7 @@ impl FloppyDrive {
         FloppyDriveState {
             spindle: self.spindle.state().clone(),
             carriage: self.carriage.clone(),
+            weak_reads: self.weak_reads.clone(),
         }
     }
 
@@ -654,6 +663,23 @@ impl FloppyDrive {
     pub fn restore_state(&mut self, state: FloppyDriveState) {
         self.spindle.restore_state(state.spindle);
         self.carriage = state.carriage;
+        self.weak_reads = state.weak_reads;
+    }
+
+    /// Counts a read of the weak sector at `slot` of track `track_index`
+    /// with `copies` recorded copies of its data and returns the copy the
+    /// read returns. The reads of each sector cycle through its copies.
+    pub fn read_weak_copy(&mut self, track_index: usize, slot: usize, copies: usize) -> usize {
+        let key = (track_index as u32, slot as u32);
+        let reads = self.weak_reads.entry(key).or_default();
+        let copy = *reads as usize % copies.max(1);
+        *reads = reads.wrapping_add(1);
+        copy
+    }
+
+    /// Forgets the weak sector reads of the medium after a media change.
+    pub fn change_medium(&mut self) {
+        self.weak_reads.clear();
     }
 
     /// Returns the spindle motor.
@@ -982,6 +1008,40 @@ mod tests {
             assert!(spindle.position_at(time) >= position);
             assert!(spindle.position_at(time - 1) < position);
         }
+    }
+
+    #[test]
+    fn weak_reads_cycle_through_the_copies_across_a_state_round_trip() {
+        let mut drive = FloppyDrive::spinning(FD1155D);
+        assert_eq!(drive.read_weak_copy(4, 2, 3), 0);
+        assert_eq!(drive.read_weak_copy(4, 2, 3), 1);
+
+        let encoded = save_state::encode_runtime_state(&drive.capture_state());
+        let decoded =
+            save_state::decode_runtime_state::<FloppyDriveState>(&encoded, 1 << 16).unwrap();
+        let mut restored = FloppyDrive::spinning(FD1155D);
+        restored.restore_state(decoded);
+
+        assert_eq!(restored.read_weak_copy(4, 2, 3), 2);
+        assert_eq!(restored.read_weak_copy(4, 2, 3), 0);
+    }
+
+    #[test]
+    fn alternating_reads_of_two_weak_sectors_cycle_each_sector_through_its_copies() {
+        let mut drive = FloppyDrive::spinning(FD1155D);
+        let copies: Vec<(usize, usize)> = (0..2)
+            .map(|_| (drive.read_weak_copy(0, 4, 2), drive.read_weak_copy(0, 5, 2)))
+            .collect();
+        assert_eq!(copies, [(0, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn media_change_restarts_the_weak_reads_at_the_first_copy() {
+        let mut drive = FloppyDrive::spinning(FD1155D);
+        assert_eq!(drive.read_weak_copy(0, 0, 2), 0);
+        drive.change_medium();
+        assert_eq!(drive.read_weak_copy(0, 0, 2), 0);
+        assert_eq!(drive.read_weak_copy(0, 0, 2), 1);
     }
 
     #[test]

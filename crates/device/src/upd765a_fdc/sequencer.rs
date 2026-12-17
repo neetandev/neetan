@@ -546,7 +546,7 @@ pub struct SequencerMedium<'a> {
 /// Drive and medium of the active data command.
 struct ActiveMedium<'a> {
     image: Option<&'a FloppyImage>,
-    drive: &'a FloppyDrive,
+    drive: &'a mut FloppyDrive,
     density: MediaDensity,
     ready: bool,
 }
@@ -817,13 +817,13 @@ impl FdcSequencer {
             DueItem::Seek(drive) => self.advance_seek(drive, fdc, medium.drives),
             DueItem::Data => {
                 let drive = fdc.current_drive();
-                let active = ActiveMedium {
+                let mut active = ActiveMedium {
                     image: medium.image,
-                    drive: &medium.drives[drive],
+                    drive: &mut medium.drives[drive],
                     density: medium.density,
                     ready: Self::ready_input(fdc, drive),
                 };
-                self.advance_data(fdc, &active)
+                self.advance_data(fdc, &mut active)
             }
         }
     }
@@ -832,7 +832,7 @@ impl FdcSequencer {
     fn advance_data<const PLATFORM: u8>(
         &mut self,
         fdc: &mut Upd765aFdc<PLATFORM>,
-        medium: &ActiveMedium<'_>,
+        medium: &mut ActiveMedium<'_>,
     ) -> SequencerAction {
         if self.state.step != SequencerStep::Interrupt && fdc.state.phase != FdcPhase::Execution {
             self.state.step = SequencerStep::Idle;
@@ -915,7 +915,7 @@ impl FdcSequencer {
         let drive = fdc.current_drive();
         let active = ActiveMedium {
             image: medium.image,
-            drive: &medium.drives[drive],
+            drive: &mut medium.drives[drive],
             density: medium.density,
             ready: Self::ready_input(fdc, drive),
         };
@@ -1706,7 +1706,7 @@ impl FdcSequencer {
     fn on_id_found<const PLATFORM: u8>(
         &mut self,
         fdc: &mut Upd765aFdc<PLATFORM>,
-        medium: &ActiveMedium<'_>,
+        medium: &mut ActiveMedium<'_>,
     ) {
         let now = self.state.step_nanoseconds;
         let sector = self.found_sector(medium);
@@ -1774,7 +1774,12 @@ impl FdcSequencer {
         }
 
         let length = Self::read_transfer_length(fdc);
-        let recorded = sector.map_or(&[][..], |sector| sector.data.as_slice());
+        let recorded = medium
+            .image
+            .and_then(|image| {
+                image.read_sector_copy(self.state.track_index, self.state.sector_slot, medium.drive)
+            })
+            .unwrap_or_default();
         let deleted_mark = sector.is_some_and(D88Sector::has_deleted_mark);
         let data =
             data_field_read_bytes(recorded, deleted_mark, Self::command_encoding(fdc), length);
@@ -2126,10 +2131,13 @@ fn data_field_crc(encoding: TrackEncoding, deleted_mark: bool, data: &[u8]) -> [
 mod tests {
     use super::*;
     use crate::{
-        floppy::d88::{
-            D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED,
-            D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
-            D88_STATUS_NO_ID_ADDRESS_MARK, D88_STATUS_NORMAL, D88Disk,
+        floppy::{
+            d88::{
+                D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED,
+                D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
+                D88_STATUS_NO_ID_ADDRESS_MARK, D88_STATUS_NORMAL, D88Disk,
+            },
+            test_support::{NFD_R1_SECTOR_BYTES, build_nfd_r1},
         },
         floppy_drive::DriveModel,
         upd765a_fdc::{CTRL_RESET, FdcAction, UPD765_PLATFORM_STANDARD},
@@ -3628,6 +3636,26 @@ mod tests {
             D88MediaType::Disk2HD,
             vec![Some(track)],
         ))
+    }
+
+    #[test]
+    fn read_data_of_a_weak_sector_returns_its_recorded_copies_in_turn() {
+        let copies: Vec<Vec<u8>> = (0..3u8)
+            .map(|copy| vec![0xA0 + copy; NFD_R1_SECTOR_BYTES])
+            .collect();
+        let image = FloppyImage::from_nfd_bytes(&build_nfd_r1(&copies, 0)).unwrap();
+        let mut drives = drives();
+        let mut medium = medium(Some(&image), &mut drives);
+        let first_bytes: Vec<u8> = (0..4)
+            .map(|_| {
+                let fdc =
+                    controller_with_command(SPECIFY_DMA, &[0x46, 0x00, 0, 0, 1, 1, 1, 0x1B, 0xFF]);
+                let run = run_dma(fdc, TIMING, &mut medium, 0, None, |_| 0x5A);
+                assert_eq!(run.bytes_read.len(), NFD_R1_SECTOR_BYTES);
+                run.bytes_read[0]
+            })
+            .collect();
+        assert_eq!(first_bytes, [0xA0, 0xA1, 0xA2, 0xA0]);
     }
 
     #[test]
