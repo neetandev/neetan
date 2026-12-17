@@ -1,12 +1,12 @@
 //! Port writes of the HLE BIOS that the ROM stub executes as guest OUT instructions.
 //!
-//! An HLE handler that programs the display hardware queues its port writes
-//! and leaves the device registers untouched. After the handler returns, the
-//! queue becomes a frame on the guest stack and the `port_write_iret` tail of
-//! the BIOS ROM executes every write with `OUT DX,AL`. A protected-mode or V86
-//! monitor that traps these ports sees the writes as it sees the writes of a
-//! real BIOS, and a monitor that virtualizes the display applies them to the
-//! virtual machine of the caller.
+//! An HLE handler that programs the display or keyboard hardware queues its
+//! port writes and leaves the device registers untouched. After the handler
+//! returns, the queue becomes a frame on the guest stack and the
+//! `port_write_iret` tail of the BIOS ROM executes every write with
+//! `OUT DX,AL`. A protected-mode or V86 monitor that traps these ports sees
+//! the writes as it sees the writes of a real BIOS, and a monitor that
+//! virtualizes the display applies them to the virtual machine of the caller.
 
 use common::{Cpu, SegmentRegister};
 
@@ -58,12 +58,14 @@ pub(super) enum BiosPort {
     PaletteAe = 15,
     /// Horizontal scan frequency register (I/O 09A8h).
     ScanFrequency = 16,
+    /// Keyboard i8251 command register (I/O 0043h).
+    KeyboardCommand = 17,
 }
 
 impl BiosPort {
     /// Every port in the order of the port table of the BIOS ROM.
     #[cfg(test)]
-    pub(super) const ALL: [BiosPort; 17] = [
+    pub(super) const ALL: [BiosPort; 18] = [
         BiosPort::SystemPpiControl,
         BiosPort::TextGdcParameter,
         BiosPort::TextGdcCommand,
@@ -81,6 +83,7 @@ impl BiosPort {
         BiosPort::PaletteAc,
         BiosPort::PaletteAe,
         BiosPort::ScanFrequency,
+        BiosPort::KeyboardCommand,
     ];
 
     /// Returns the I/O address of the port.
@@ -104,6 +107,7 @@ impl BiosPort {
             BiosPort::PaletteAc => 0x00AC,
             BiosPort::PaletteAe => 0x00AE,
             BiosPort::ScanFrequency => 0x09A8,
+            BiosPort::KeyboardCommand => 0x0043,
         }
     }
 
@@ -128,6 +132,7 @@ impl BiosPort {
             14 => BiosPort::PaletteAc,
             15 => BiosPort::PaletteAe,
             16 => BiosPort::ScanFrequency,
+            17 => BiosPort::KeyboardCommand,
             _ => return None,
         })
     }

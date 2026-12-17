@@ -305,11 +305,11 @@ timer_mask_iret:    imr_mask_tail 0x01  ; IR0, interval timer
 rs232c_mask_iret:   imr_mask_tail 0x10  ; IR4, RS-232C receive
 
 ; --- Port write tail ---
-; An HLE handler programs the display hardware with port writes that the stub
-; executes as guest OUT instructions after the HLE trap. A protected-mode or
-; V86 monitor that traps these ports observes every write, as it observes the
-; writes of a real BIOS. The HLE handler leaves this frame on the stack above
-; the IRET frame:
+; An HLE handler programs the display and keyboard hardware with port writes
+; that the stub executes as guest OUT instructions after the HLE trap. A
+; protected-mode or V86 monitor that traps these ports observes every write, as
+; it observes the writes of a real BIOS. The HLE handler leaves this frame on
+; the stack above the IRET frame:
 ;
 ;   SS:SP+0   number of port writes
 ;   SS:SP+2   one word per port write: AL = value, AH = port table index
@@ -352,6 +352,7 @@ port_table:
     dw 0x00AC                       ; 14: palette register ACh
     dw 0x00AE                       ; 15: palette register AEh
     dw 0x09A8                       ; 16: horizontal scan frequency
+    dw 0x0043                       ; 17: keyboard 8251 command
 
 ; --- HLE-dispatched interrupt handler stubs ---
 

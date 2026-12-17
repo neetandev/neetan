@@ -796,3 +796,27 @@ fn shift_does_not_update_msw6_in_text_vram_ra() {
         "SHIFT press should not update MSW6 LED bits in text VRAM"
     );
 }
+
+#[test]
+fn key_held_across_keyboard_init_keeps_status_bit_f() {
+    let code = [
+        0xFB, // STI
+        0xF4, // HLT (INT 09h of the Enter make code)
+        0xB4, 0x03, // MOV AH, 03h
+        0xCD, 0x18, // INT 18h
+        0xF4, // HLT (INT 09h of the make code the keyboard resends)
+        0xF4, // HLT
+    ];
+    let machine = boot_inject_run_f(&[0x1C], &code, KEYBOARD_BUDGET);
+    let state = machine.inspection_state();
+
+    assert_ne!(
+        state.memory.ram[KB_STATUS_START + 3] & 0x10,
+        0,
+        "Enter held across INT 18h AH=03h should set bit 4 in status group 3 again"
+    );
+    assert_eq!(
+        state.memory.ram[KB_COUNT], 1,
+        "the resent Enter make code should be the only buffered key"
+    );
+}
