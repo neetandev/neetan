@@ -67,13 +67,15 @@ impl<T: TraceSink> AtBus<T> {
             0x60 => {
                 let action = self.chipset.filter_keyboard_data(value);
                 if action.cpu_reset_pulse {
-                    self.cpu_reset_pending = true;
+                    self.pulse_cpu_reset();
+                }
+                if action.a20_changed {
+                    self.memory.set_a20(self.chipset.a20_enabled());
                 }
                 if action.forward {
                     let effects = self.kbc.write_data(value);
                     self.apply_kbc_effects(effects);
                 }
-                self.memory.set_a20(self.chipset.a20_enabled());
             }
             0x61 => {
                 let effects = self.chipset.write_port_b(value);
@@ -90,13 +92,15 @@ impl<T: TraceSink> AtBus<T> {
             0x64 => {
                 let action = self.chipset.filter_keyboard_command(value);
                 if action.cpu_reset_pulse {
-                    self.cpu_reset_pending = true;
+                    self.pulse_cpu_reset();
+                }
+                if action.a20_changed {
+                    self.memory.set_a20(self.chipset.a20_enabled());
                 }
                 if action.forward {
                     let effects = self.kbc.write_command(value);
                     self.apply_kbc_effects(effects);
                 }
-                self.memory.set_a20(self.chipset.a20_enabled());
             }
             0x70 => {
                 let address = self.chipset.write_rtc_nmi(value);

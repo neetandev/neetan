@@ -342,10 +342,11 @@ impl<T: TraceSink> AtBus<T> {
 
         // KBC and keyboard: self test (sets the system flag), command byte,
         // typematic rate and LEDs, keyboard re-enabled last. Every response
-        // is drained and consumed the way the polling real BIOS does. This
-        // runs before the CS4031 register file: the self-test command drives
-        // the chipset's emulated Gate A20 high, which must not latch (the
-        // real POST programs register 0x1C only afterwards).
+        // is drained and consumed the way the polling real BIOS does. The
+        // self-test command drives the chipset's emulated Gate A20 high when
+        // register 0x1C enables the emulated gate. On a cold boot the register
+        // is still clear. On a reboot it keeps its POST value, and the output
+        // port command after the register file closes the gate again.
         self.io_write(0x64, 0xAA);
         self.drain_kbc_output();
         self.io_write(0x64, 0x60);
@@ -381,12 +382,12 @@ impl<T: TraceSink> AtBus<T> {
 
         // CS4031: the captured post-POST register file (DRAM configuration,
         // shadow map, A/B routing to the VGA). The A20 gate ends disabled
-        // through the port 0x92 fast gate; the real BIOS never programs the
-        // KBC output port. The real BIOS derives the DMA clock divider from
-        // the CPU speed it measures during POST, so it follows the effective
-        // clock, not the model: 0x09 only on the DX2-66 in high cpu-mode
-        // (66 MHz), 0x0A everywhere else (verified against the real BIOS in
-        // both cpu-modes on both models).
+        // through the port 0x92 fast gate and the emulated gate. The real
+        // BIOS never programs the KBC output port. The real BIOS derives the
+        // DMA clock divider from the CPU speed it measures during POST, so it
+        // follows the effective clock, not the model: 0x09 only on the DX2-66
+        // in high cpu-mode (66 MHz), 0x0A everywhere else (verified against
+        // the real BIOS in both cpu-modes on both models).
         let dma_clock_divider: u8 = if self.clocks.cpu_clock_hz > 60_000_000 {
             0x09
         } else {
@@ -401,6 +402,12 @@ impl<T: TraceSink> AtBus<T> {
         self.io_write(0x61, PORT_B_POST);
         self.io_write(0x92, 0x02);
         self.io_write(0x92, 0x00);
+        // Register 0x1C enables the emulated Gate A20, which the self-test
+        // command above opened on a reboot. The output port command closes
+        // it. The chipset blocks the command, so the 8042 output port keeps
+        // its value.
+        self.io_write(0x64, 0xD1);
+        self.io_write(0x60, 0xDD);
         // The last CMOS access leaves NMI disabled (port 0x70 bit 7).
         self.io_write(0x70, 0x8D);
         let _ = self.io_read(0x71);
