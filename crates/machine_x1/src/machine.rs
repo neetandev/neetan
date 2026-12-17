@@ -420,6 +420,15 @@ impl<T: TraceSink> common::Machine for X1Machine<T> {
             HostKey::KpMinus => 0x6D,
             HostKey::KpPeriod => 0x6E,
             HostKey::KpDivide => 0x6F,
+            HostKey::F1 => 0x70,
+            HostKey::F2 => 0x71,
+            HostKey::F3 => 0x72,
+            HostKey::F4 => 0x73,
+            HostKey::F5 => 0x74,
+            HostKey::Pause => 0x13,
+            HostKey::NumLock => 0x15,
+            HostKey::International2 => 0x15,
+            HostKey::International4 => 0x1C,
             HostKey::Semicolon => 0x02,
             HostKey::Apostrophe => 0x01,
             HostKey::Comma => 0x04,
@@ -430,8 +439,10 @@ impl<T: TraceSink> common::Machine for X1Machine<T> {
             HostKey::LeftBracket => 0x0B,
             HostKey::RightBracket => 0x0E,
             HostKey::Backslash => 0x0C,
+            HostKey::International3 => 0x0C,
             HostKey::Equals => 0x0F,
             HostKey::NonUsBackslash => 0x17,
+            HostKey::International1 => 0x17,
             HostKey::LeftShift => 0x10,
             HostKey::RightShift => 0x10,
             HostKey::LeftControl => 0x11,
@@ -520,7 +531,7 @@ impl<T: TraceSink> common::Machine for X1Machine<T> {
 
 #[cfg(test)]
 mod tests {
-    use common::{Machine, TraceAccessKind, TraceEvent, TraceSink};
+    use common::{HostKey, KeyModifiers, Machine, TraceAccessKind, TraceEvent, TraceSink};
 
     use super::X1Machine;
     use crate::{bus::X1Bus, config::X1Model, rom::LoadedRoms};
@@ -638,6 +649,59 @@ mod tests {
 
         assert!(machine.restore_state(&corrupt).is_err());
         assert_eq!(machine.capture_state().unwrap().payload(), before);
+    }
+
+    #[test]
+    fn function_kana_break_and_xfer_keys_translate_to_sub_ids() {
+        let machine: Box<dyn common::Machine> =
+            super::build_untraced_machine(X1Bus::new(X1Model::X1, 48_000));
+        let modifiers = KeyModifiers::default();
+        for (key, expected) in [
+            (HostKey::F1, 0x70),
+            (HostKey::F2, 0x71),
+            (HostKey::F3, 0x72),
+            (HostKey::F4, 0x73),
+            (HostKey::F5, 0x74),
+            (HostKey::Pause, 0x13),
+            (HostKey::NumLock, 0x15),
+            (HostKey::International2, 0x15),
+            (HostKey::International4, 0x1C),
+            (HostKey::International1, 0x17),
+            (HostKey::International3, 0x0C),
+        ] {
+            assert_eq!(
+                machine.translate_host_key(key, modifiers),
+                Some(expected),
+                "{key:?}"
+            );
+        }
+        assert_eq!(machine.translate_host_key(HostKey::F6, modifiers), None);
+    }
+
+    #[test]
+    fn host_f1_reaches_the_sub_cpu_as_function_key_one() {
+        let model = X1Model::X1;
+        let roms = LoadedRoms {
+            model,
+            ipl: vec![0; model.ipl_rom_size()],
+            cgrom_8x8: vec![0; 0x0800],
+            ank: vec![0; 0x2000],
+            kanji: None,
+        };
+        let mut bus = X1Bus::new(model, 48_000);
+        bus.load_roms(&roms);
+        let mut machine = X1Machine::new(cpu_z80::Z80::new(bus.cpu_clock_hz()), bus);
+
+        machine.push_host_key(HostKey::F1, true, KeyModifiers::default());
+        machine.run_for(2_000);
+        machine.bus.io_write(0x1900, 0xE6);
+        machine.run_for(4_000);
+        let modifier = machine.bus.io_read(0x1900).0;
+        machine.run_for(2_000);
+        let keycode = machine.bus.io_read(0x1900).0;
+
+        assert_eq!(modifier, 0x3F);
+        assert_eq!(keycode, 0x71);
     }
 
     #[test]
