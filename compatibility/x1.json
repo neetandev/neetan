@@ -53,6 +53,21 @@
       "version": "2026.12.5"
     },
     {
+      "title": "Super Laydock: Mission Striker",
+      "title-original": "スーパーレイドック ミッションストライカー",
+      "developer": "T&E Soft",
+      "publisher": "T&E Soft",
+      "year": 1988,
+      "genre": "Shooter",
+      "machine": "X1TURBO",
+      "status": "working",
+      "version": "2026.12.5",
+      "notes": {
+        "en": "The name entry takes capital letters only. Hold SHIFT while you type the name.",
+        "ja": "名前入力は大文字のみ受け付けます。SHIFTキーを押しながら入力してください"
+      }
+    },
+    {
       "title": "Templo del Sol: Asteka II",
       "title-original": "太陽の神殿 アステカII",
       "developer": "Nihon Falcom",
