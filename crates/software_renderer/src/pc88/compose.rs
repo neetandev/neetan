@@ -6,7 +6,7 @@
 
 use super::{
     ANK_FONT_OFFSET, GraphicsMode88, PC88_MAX_HEIGHT, PC88_PIXEL_BYTES, PC88_WIDTH, RenderInputs88,
-    glyph::{TEXT_BLACK_PEN, TEXT_PALETTE},
+    glyph::{TEXT_BLACK_PEN, TEXT_PALETTE, attribute_pen},
     graphics,
 };
 
@@ -57,7 +57,9 @@ fn rasterize_text(
     let char_height = inputs.char_height.max(1) as usize;
     let columns = inputs.columns.min(MAX_COLUMNS as u32) as usize;
     let rows = inputs.rows as usize;
-    let color_mask = if inputs.color_mode { 0 } else { 7 };
+    // The 1bpp graphics modes take the color and the reverse of each text cell.
+    let attribute_graphics =
+        inputs.graphics_enabled && inputs.graphics_mode != GraphicsMode88::Color8;
 
     for cy in 0..rows {
         for cx in 0..columns {
@@ -66,14 +68,17 @@ fn rasterize_text(
             }
             let cell = cy * MAX_COLUMNS + cx;
             let attrib = inputs.text_attrib.get(cell).copied().unwrap_or(0);
-            let color = match ((attrib >> 5) | color_mask) & 7 {
-                0 => TEXT_BLACK_PEN,
-                color => color,
-            };
+            let color = attribute_pen(attrib, inputs.color_mode);
             let under_line = attrib & 0x08 != 0;
             let upper_line = attrib & 0x04 != 0;
             let secret = attrib & 0x02 != 0;
-            let reverse = attrib & 0x01 != 0;
+            // A reverse cell over the 1bpp graphics inverts the graphics behind
+            // it and draws its own dots in black.
+            let (reverse, color) = if attrib & 0x01 != 0 && attribute_graphics {
+                (false, TEXT_BLACK_PEN)
+            } else {
+                (attrib & 0x01 != 0, color)
+            };
 
             let code = if secret {
                 0
@@ -159,9 +164,10 @@ fn composite(
     } else {
         (text_palette, text_palette)
     };
-    // A black text dot takes the background color in the attribute modes with
-    // the analog palette, and black in the other modes.
-    let black_text = if !color8 && inputs.palette_mode {
+    // A black text dot or a black graphics dot of the attribute modes takes the
+    // background color in the attribute modes with the analog palette, and black
+    // in the other modes.
+    let black_pen = if !color8 && inputs.palette_mode {
         background
     } else {
         TEXT_PALETTE[TEXT_BLACK_PEN as usize]
@@ -182,11 +188,14 @@ fn composite(
                 0
             };
             let rgb = if text_pen == TEXT_BLACK_PEN {
-                black_text
+                black_pen
             } else if text_pen != 0 {
                 text_layer[text_pen as usize]
             } else if inputs.graphics_enabled {
-                graph_layer[graph_pens[y * PC88_WIDTH + x] as usize]
+                match graph_pens[y * PC88_WIDTH + x] {
+                    TEXT_BLACK_PEN => black_pen,
+                    graph_pen => graph_layer[graph_pen as usize],
+                }
             } else {
                 background
             };

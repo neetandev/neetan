@@ -1,18 +1,19 @@
 //! PC-88 graphics-layer rasterization into a per-pixel pen-index buffer.
 //!
-//! Each graphics mode reads the three
-//! 16 KiB GVRAM planes and emits a pen index per pixel (0-7). The composite pass
-//! turns pen indices into RGB. Plane addressing is linear: 80 bytes per scanline,
-//! 200 scanlines per plane.
+//! Each graphics mode reads the three 16 KiB GVRAM planes and emits a pen index
+//! per pixel: 0-7, and [`super::glyph::TEXT_BLACK_PEN`] for a black cell in the
+//! attribute modes. The composite pass turns pen indices into RGB. Plane
+//! addressing is linear: 80 bytes per scanline, 200 scanlines per plane.
 
-use super::{GraphicsMode88, PC88_WIDTH, RenderInputs88};
+use super::{GraphicsMode88, PC88_WIDTH, RenderInputs88, glyph::attribute_pen};
 
 const BYTES_PER_LINE: usize = PC88_WIDTH / 8;
 const LINES_PER_PLANE: usize = 200;
 const MAX_COLUMNS: usize = 80;
 
 /// Fills `pens` (640 x `height`) with the graphics-layer pen index per pixel.
-/// Pixels left at 0 are background/transparent for the composite pass.
+/// Pixels left at 0 are background/transparent for the composite pass. A set dot
+/// of a black cell in the attribute modes takes [`super::glyph::TEXT_BLACK_PEN`].
 pub fn rasterize(inputs: &RenderInputs88<'_>, pens: &mut [u8], height: usize) {
     pens[..PC88_WIDTH * height].fill(0);
     if !inputs.graphics_enabled {
@@ -87,9 +88,15 @@ fn rasterize_attrib(inputs: &RenderInputs88<'_>, pens: &mut [u8], height: usize,
                 value
             };
 
-            let cell = text_row * MAX_COLUMNS + column;
+            // A 40-column cell spans two columns and takes the even attribute.
+            let cell_column = if inputs.width_40col {
+                column & !1
+            } else {
+                column
+            };
+            let cell = text_row * MAX_COLUMNS + cell_column;
             let attrib = inputs.text_attrib.get(cell).copied().unwrap_or(0);
-            let color = (attrib >> 5) & 7;
+            let color = attribute_pen(attrib, inputs.color_mode);
             if attrib & 0x01 != 0 {
                 bits ^= 0xFF;
             }

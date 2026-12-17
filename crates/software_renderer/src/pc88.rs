@@ -53,7 +53,7 @@ pub struct RenderInputs88<'a> {
     pub char_height: u32,
     /// 40-column mode (each character doubled horizontally).
     pub width_40col: bool,
-    /// Color text mode; when false the text layer is forced to white.
+    /// Color text mode. When false every text color except black shows white.
     pub color_mode: bool,
     /// Whether the text layer is enabled (display active and not layer-disabled).
     pub text_enabled: bool,
