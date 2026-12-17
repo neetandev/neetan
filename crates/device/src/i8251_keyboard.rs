@@ -72,6 +72,12 @@ const DEFAULT_DATA: u8 = 0xFF;
 /// Maximum number of buffered keyboard scan codes.
 const RX_FIFO_CAPACITY: usize = 16;
 
+/// Bit of a scan code that marks a break code.
+const BREAK_CODE_BIT: u8 = 0x80;
+
+/// Number of bytes of the held key bitmap, one bit for each of the 128 key codes.
+const HELD_KEYS_BYTES: usize = 16;
+
 save_state::runtime_state! {
 /// Authoritative i8251A keyboard controller state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +97,8 @@ pub struct I8251KeyboardState {
     pub rx_fifo: VecDeque<u8>,
     /// Next write to port 0x43 is a mode word (true after reset).
     pub expect_mode: bool,
+    /// Keys the keyboard holds down, one bit for each key code.
+    pub held_keys: [u8; HELD_KEYS_BYTES],
 }}
 
 /// i8251A keyboard controller.
@@ -132,6 +140,7 @@ impl I8251Keyboard {
                 rx_ready: false,
                 rx_fifo: VecDeque::new(),
                 expect_mode: true,
+                held_keys: [0; HELD_KEYS_BYTES],
             },
         }
     }
@@ -191,11 +200,12 @@ impl I8251Keyboard {
     ///
     /// After reset, the first write is a mode word. Subsequent writes
     /// are command words until an internal reset (`CMD_IR`) occurs.
-    pub fn write_command(&mut self, value: u8) {
+    /// Returns whether a keyboard reset queued the make codes of held keys.
+    pub fn write_command(&mut self, value: u8) -> bool {
         if self.expect_mode {
             self.mode = value;
             self.expect_mode = false;
-            return;
+            return false;
         }
 
         let prev_command = self.command;
@@ -216,11 +226,45 @@ impl I8251Keyboard {
             self.status = 0x00;
             self.rx_ready = false;
             self.rx_fifo.clear();
+            return self.send_held_keys();
         }
+
+        false
     }
 
-    /// Pushes a scan code from the keyboard (for future input support).
+    /// Queues the make code of every held key, the way the keyboard reports
+    /// its keys after a reset. Returns whether a make code was queued.
+    fn send_held_keys(&mut self) -> bool {
+        let mut queued = false;
+        for code in 0..BREAK_CODE_BIT {
+            if self.is_key_held(code) {
+                self.queue_scancode(code);
+                queued = true;
+            }
+        }
+        queued
+    }
+
+    /// Returns whether the key with the make code `code` is held.
+    fn is_key_held(&self, code: u8) -> bool {
+        self.held_keys[usize::from(code >> 3)] & (1 << (code & 0x07)) != 0
+    }
+
+    /// Pushes a scan code from the keyboard and records whether its key is held.
     pub fn push_scancode(&mut self, code: u8) {
+        let key_code = code & !BREAK_CODE_BIT;
+        let byte = &mut self.held_keys[usize::from(key_code >> 3)];
+        let bit = 1 << (key_code & 0x07);
+        if code & BREAK_CODE_BIT != 0 {
+            *byte &= !bit;
+        } else {
+            *byte |= bit;
+        }
+        self.queue_scancode(code);
+    }
+
+    /// Appends a scan code to the receive FIFO and sets RxRDY.
+    fn queue_scancode(&mut self, code: u8) {
         if self.rx_fifo.len() >= RX_FIFO_CAPACITY {
             common::warn!("Keyboard RX FIFO overflow, dropping scan code {code:#04X}");
             return;
