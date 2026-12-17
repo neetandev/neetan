@@ -19,6 +19,9 @@ pub const MAX_COLUMNS: usize = 80;
 pub const MAX_ROWS: usize = 200;
 /// Maximum attribute strip pairs per row.
 pub const MAX_ATTRIBUTES: usize = 20;
+/// Expanded attribute that every frame starts with: white, no decoration. The
+/// global reverse flag is ORed into it.
+const DEFAULT_ATTRIBUTE: u8 = 0xE0;
 /// Captured DMA buffer size (matches the reference 120 bytes x 200 rows).
 const BUFFER_SIZE: usize = 120 * MAX_ROWS;
 /// Power-of-two index mask for the capture buffer (kept below `BUFFER_SIZE`).
@@ -165,7 +168,7 @@ impl Upd3301 {
                     .into_boxed_slice()
                     .try_into()
                     .unwrap(),
-                attrib_data: 0xE0,
+                attrib_data: DEFAULT_ATTRIBUTE,
                 attrib_mask: 0xFF,
             },
         };
@@ -180,7 +183,7 @@ impl Upd3301 {
         self.state.cursor_mode = -1;
         self.state.cursor_x = -1;
         self.state.cursor_y = -1;
-        self.state.attrib_data = 0xE0;
+        self.state.attrib_data = DEFAULT_ATTRIBUTE;
         self.state.attrib_mask = 0xFF;
         self.state.attribute_count = MAX_ATTRIBUTES as u8;
         self.state.columns = 80;
@@ -419,6 +422,7 @@ impl Upd3301 {
             }
 
             // Attributes.
+            self.state.attrib_data = DEFAULT_ATTRIBUTE | self.state.reverse;
             if self.state.display_mode & 4 != 0 {
                 self.expand_non_transparent(
                     rows,
@@ -677,6 +681,34 @@ mod tests {
         assert_eq!(crtc.text_expand()[3], b'D');
         // Color attribute high nibble preserved.
         assert_eq!(crtc.attrib_expand()[0] & 0xF0, 0xE0);
+    }
+
+    #[test]
+    fn every_frame_starts_with_the_default_attribute() {
+        // 4 columns, 1 row, 1-line cells, retrace 1, transparent color mode with
+        // one attribute strip that starts at column 2.
+        let mut crtc = Upd3301::new(false);
+        crtc.write_command(0x00); // RESET
+        crtc.write_parameter(4 - 2); // columns = 4
+        crtc.write_parameter(0); // rows = 1
+        crtc.write_parameter(0); // char height = 1
+        crtc.write_parameter(0); // vretrace = 1
+        crtc.write_parameter(2 << 5); // color, transparent, 1 attribute
+        crtc.write_command(0x20); // START DISPLAY
+
+        let mut row = vec![0u8; 80 + 2];
+        row[80] = 2; // column address
+        row[81] = 0x08; // color attribute: black
+        for _ in 0..2 {
+            crtc.start_frame();
+            for byte in &row {
+                crtc.push_dma_byte(*byte);
+            }
+            crtc.expand_buffer(false, false);
+
+            assert_eq!(crtc.attrib_expand()[0], 0xE0, "white before the strip");
+            assert_eq!(crtc.attrib_expand()[2] & 0xF0, 0x00, "black from the strip");
+        }
     }
 
     #[test]
