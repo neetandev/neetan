@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use common::Bus;
+use common::{Bus, tracing::ApplicationTraceSink};
 use machine_88va::{LoadedRoms, Pc88VaBus, Pc88VaMachine, Pc88VaModel};
 
 /// Deterministic filler bytes for synthetic ROM images.
@@ -40,6 +40,18 @@ pub fn machine() -> Pc88VaMachine {
 /// Builds a reset PC-88VA2 machine from an explicit ROM set.
 pub fn machine_from_roms(roms: LoadedRoms) -> Pc88VaMachine {
     let bus = Pc88VaBus::new(Pc88VaModel::PC88VA2, roms, 48_000);
+    let sub_cpu = cpu_z80::Z80::new(bus.clock_config().sub_clock_hz);
+    Pc88VaMachine::new(Pc88VaMachine::reset_cpu(), sub_cpu, bus)
+}
+
+/// Builds a reset automation-driven PC-88VA2 machine from an explicit ROM set.
+pub fn automated_machine_from_roms(roms: LoadedRoms) -> Pc88VaMachine<ApplicationTraceSink> {
+    let bus = Pc88VaBus::new_with_trace_sink(
+        Pc88VaModel::PC88VA2,
+        roms,
+        48_000,
+        ApplicationTraceSink::default(),
+    );
     let sub_cpu = cpu_z80::Z80::new(bus.clock_config().sub_clock_hz);
     Pc88VaMachine::new(Pc88VaMachine::reset_cpu(), sub_cpu, bus)
 }

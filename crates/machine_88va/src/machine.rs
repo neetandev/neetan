@@ -811,6 +811,39 @@ mod tests {
     }
 
     #[test]
+    fn main_trace_yield_state_restores_and_replays_exactly() {
+        let model = Pc88VaModel::PC88VA2;
+        let roms = LoadedRoms {
+            rom00: vec![0; 0x8_0000],
+            rom08: vec![0; 0x2_0000],
+            rom1: vec![0; 0x2_0000],
+            font: vec![0; 0x5_0000],
+            dictionary: vec![0; 0x8_0000],
+            subsys: vec![0; 0x2000],
+        };
+        let bus = Pc88VaBus::new_with_trace_sink(model, roms, 48_000, YieldOnMainFetch::default());
+        let sub_cpu = cpu_z80::Z80::new(bus.clock_config().sub_clock_hz);
+        let mut machine = Pc88VaMachine::new(reset_cpu(), sub_cpu, bus);
+        machine.bus.tracer_mut().arm();
+        machine.run_for(100);
+        let snapshot = common::Machine::capture_state(&mut machine).expect("capture succeeds");
+
+        machine.bus.tracer_mut().resume();
+        machine.run_for(5_000);
+        let expected = common::Machine::capture_state(&mut machine).expect("capture succeeds");
+
+        common::Machine::restore_state(&mut machine, &snapshot)
+            .expect("a state with sub CPU clock debt restores");
+        machine.run_for(5_000);
+        let actual = common::Machine::capture_state(&mut machine).expect("capture succeeds");
+
+        assert!(
+            actual.payload() == expected.payload(),
+            "the restored machine diverged from the original"
+        );
+    }
+
+    #[test]
     fn move_floppy_hands_the_disk_to_the_empty_drive() {
         let mut machine: Box<dyn common::Machine> =
             super::build_untraced_machine(crate::bus::test_support::test_bus());

@@ -833,6 +833,37 @@ mod tests {
     }
 
     #[test]
+    fn main_trace_yield_state_restores_and_replays_exactly() {
+        let model = Pc8801Model::PC8801MC;
+        let bus = Pc8801Bus::new_with_trace_sink(
+            model,
+            ClockSelect::EightMhz,
+            48_000,
+            YieldOnMainFetch::default(),
+        );
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
+        let sub_cpu = cpu_z80::Z80::new(bus.sub_clock_hz());
+        let mut machine = Pc8801Machine::new(main_cpu, sub_cpu, bus);
+        machine.bus.tracer_mut().arm();
+        machine.run_for(100);
+        let snapshot = common::Machine::capture_state(&mut machine).expect("capture succeeds");
+
+        machine.bus.tracer_mut().resume();
+        machine.run_for(5_000);
+        let expected = common::Machine::capture_state(&mut machine).expect("capture succeeds");
+
+        common::Machine::restore_state(&mut machine, &snapshot)
+            .expect("a state with sub CPU clock debt restores");
+        machine.run_for(5_000);
+        let actual = common::Machine::capture_state(&mut machine).expect("capture succeeds");
+
+        assert!(
+            actual.payload() == expected.payload(),
+            "the restored machine diverged from the original"
+        );
+    }
+
+    #[test]
     fn move_floppy_hands_the_disk_to_the_empty_drive() {
         let mut machine: Box<dyn common::Machine> = super::build_untraced_machine(Pc8801Bus::new(
             Pc8801Model::PC8801MC,

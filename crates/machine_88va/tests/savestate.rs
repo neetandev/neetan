@@ -3,7 +3,14 @@
 #[path = "common/harness.rs"]
 mod harness;
 
-use common::{Bus, Machine};
+use common::{
+    AutomatedMachine, Bus, Machine, RunRequest, RunTarget, StopReason,
+    tracing::ApplicationTraceSink,
+};
+use machine_88va::Pc88VaMachine;
+
+/// Sub CPU loop: `LD HL,4000H` then `INC (HL)`, `INC L` and `JR` back.
+const SUB_COUNTER_LOOP: [u8; 7] = [0x21, 0x00, 0x40, 0x34, 0x2C, 0x18, 0xFC];
 
 #[test]
 fn v30_z80_mailbox_and_graphics_replay_exactly() {
@@ -57,6 +64,39 @@ fn v30_z80_mailbox_and_graphics_replay_exactly() {
     );
 }
 
+/// Saves at several automation frame boundaries and checks that each state
+/// restores and continues bit-identically, the drained audio included.
+#[test]
+fn frame_boundary_state_restores_and_replays_exactly() {
+    let mut roms = harness::synthetic_roms();
+    roms.rom1.fill(0x90);
+    roms.subsys[..SUB_COUNTER_LOOP.len()].copy_from_slice(&SUB_COUNTER_LOOP);
+    let mut machine = harness::automated_machine_from_roms(roms);
+
+    for _ in 0..4 {
+        run_frames(&mut machine, 1);
+        let snapshot = machine.capture_state().expect("capture succeeds");
+        run_frames(&mut machine, 3);
+        let expected_screen = machine.display_framebuffer().to_vec();
+        let expected = machine.capture_state().expect("expected capture succeeds");
+
+        machine
+            .restore_state(&snapshot)
+            .expect("a frame boundary state restores");
+        run_frames(&mut machine, 3);
+        let actual = machine.capture_state().expect("actual capture succeeds");
+
+        assert!(
+            machine.display_framebuffer() == expected_screen,
+            "the restored screen diverged from the original"
+        );
+        assert!(
+            actual.payload() == expected.payload(),
+            "the restored machine diverged from the original"
+        );
+    }
+}
+
 #[test]
 fn corrupt_payload_and_rom_mismatch_are_rejected_transactionally() {
     let mut machine = harness::machine();
@@ -86,4 +126,13 @@ fn first_difference(actual: &[u8], expected: &[u8]) -> Option<usize> {
         .iter()
         .zip(expected)
         .position(|(actual, expected)| actual != expected)
+}
+
+fn run_frames(machine: &mut Pc88VaMachine<ApplicationTraceSink>, frames: u64) {
+    let outcome = machine.run_automation(RunRequest {
+        target: RunTarget::Frames(frames),
+        max_ticks: 50_000_000,
+        audio_drain_interval_ticks: 1_000_000,
+    });
+    assert_eq!(outcome.stop_reason, StopReason::TargetReached);
 }

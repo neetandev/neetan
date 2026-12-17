@@ -204,6 +204,7 @@ pub(crate) struct Pc8801BusState {
     display_width: u32,
     display_height: u32,
     presented_frames: u64,
+    automation_audio_remainder: u64,
     sub_memory: device::pc80s31k::Pc80s31kMemoryState,
     sub_cycle: u64,
     sub_clock_credit: u64,
@@ -350,8 +351,8 @@ pub struct Pc8801Bus<T: TraceSink = NoTrace> {
     /// Right-shift converting sub T-states to main-clock units (0 at 4 MHz main,
     /// 1 at 8 MHz main where one sub T-state is two main units).
     pub(crate) sub_to_main_shift: u32,
-    /// Carry of main-clock units not yet spent as whole sub T-states, keeping the
-    /// clock-ratio conversion exact across slices.
+    /// Main-clock units the sub CPU has not run yet: the remainder of the
+    /// clock-ratio conversion, plus the time a trace yield leaves unpaid.
     pub(crate) sub_clock_credit: u64,
     /// Disk sub-CPU uPD765A FDC (driven by programmed I/O, no DMA).
     pub(crate) fdc: Upd765aFdc<UPD765_PLATFORM_STANDARD>,
@@ -539,6 +540,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
             display_width: self.display_width,
             display_height: self.display_height,
             presented_frames: self.presented_frames,
+            automation_audio_remainder: self.automation_audio_remainder,
             sub_memory: self.sub_mem.capture_state(),
             sub_cycle: self.sub_cycle,
             sub_clock_credit: self.sub_clock_credit,
@@ -560,7 +562,8 @@ impl<T: TraceSink> Pc8801Bus<T> {
             || state.crtc_current_row >= device::upd3301_crtc::MAX_ROWS as u32
             || !(1..=PC88_WIDTH as u32).contains(&state.display_width)
             || !(1..=PC88_MAX_HEIGHT as u32).contains(&state.display_height)
-            || state.sub_clock_credit >= (1u64 << self.sub_to_main_shift)
+            || state.sub_clock_credit > state.current_cycle
+            || state.automation_audio_remainder >= self.automation_timebase().0
         {
             return Err(save_state::StateValidationError::new(
                 "PC-88 machine state invariant is invalid",
@@ -589,6 +592,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.vrtc_active = state.vertical_retrace_active;
         self.crtc_current_row = state.crtc_current_row;
         self.hireso = state.high_resolution;
+        self.recompute_crtc_timing();
         self.port30 = state.port30;
         self.port40 = state.port40;
         self.baud_rate = state.baud_rate;
@@ -613,6 +617,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.display_width = state.display_width;
         self.display_height = state.display_height;
         self.presented_frames = state.presented_frames;
+        self.automation_audio_remainder = state.automation_audio_remainder;
         self.sub_cycle = state.sub_cycle;
         self.sub_clock_credit = state.sub_clock_credit;
         self.fdc.state = state.fdc;
@@ -2798,5 +2803,34 @@ mod tests {
 
         // Port 0x99 identifies the board as a CD-ROM-equipped MC.
         assert_eq!(bus.io_read(0x99).0, 0xCD);
+    }
+
+    #[test]
+    fn state_restore_rejects_sub_clock_debt_beyond_the_elapsed_time() {
+        let mut bus = bus_8mhz();
+        bus.set_current_cycle(1_000);
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.sub_clock_credit = 1_000;
+        bus.restore_runtime_state(state.clone())
+            .expect("a debt of the whole elapsed time restores");
+
+        state.sub_clock_credit = 1_001;
+        assert!(bus.restore_runtime_state(state).is_err());
+    }
+
+    #[test]
+    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
+        let mut bus = bus_8mhz();
+        let mut state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
+        bus.restore_runtime_state(state.clone())
+            .expect("a partial sample restores");
+
+        state.automation_audio_remainder = bus.automation_timebase().0;
+        assert!(bus.restore_runtime_state(state).is_err());
     }
 }
