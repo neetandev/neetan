@@ -6,6 +6,10 @@ const NFD_R1_TRACK_HEADER_SIZE: usize = 16;
 const NFD_SECTOR_ENTRY_SIZE: usize = 16;
 const NFD_R1_FIXED_HEADER_END: usize = NFD_COMMON_HEADER_SIZE + NFD_R1_TRACK_TABLE_SIZE;
 
+/// Offsets of the header size, and of the special read count in a track header.
+const NFD_HEADER_SIZE_OFFSET: usize = 0x110;
+const NFD_R1_SPECIAL_READ_COUNT_OFFSET: usize = 2;
+
 /// Bytes of the one sector of [`build_nfd_r1`].
 pub(crate) const NFD_R1_SECTOR_BYTES: usize = 256;
 
@@ -49,4 +53,28 @@ pub(crate) fn build_nfd_r1(copies: &[Vec<u8>], additional_info_offset: u32) -> V
     }
 
     original
+}
+
+/// Builds the image of [`build_nfd_r1`] with special reads on its track. Each
+/// has the FDC command index, C/H/R/N, the disk BIOS result and the data.
+pub(crate) fn build_nfd_r1_special_reads(reads: &[(u8, [u8; 4], u8, Vec<u8>)]) -> Vec<u8> {
+    let mut image = build_nfd_r1(&[vec![0xA5; NFD_R1_SECTOR_BYTES]], 0);
+    let mut entries = Vec::new();
+    for (command, identifier, status, data) in reads {
+        let mut entry = [0u8; NFD_SECTOR_ENTRY_SIZE];
+        entry[0] = *command;
+        entry[1..5].copy_from_slice(identifier);
+        entry[5] = *status;
+        entry[10..14].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        entries.extend_from_slice(&entry);
+        image.extend_from_slice(data);
+    }
+    let head_size = image.len()
+        - NFD_R1_SECTOR_BYTES
+        - reads.iter().map(|(.., data)| data.len()).sum::<usize>();
+    image[NFD_R1_FIXED_HEADER_END + NFD_R1_SPECIAL_READ_COUNT_OFFSET] = reads.len() as u8;
+    image[NFD_HEADER_SIZE_OFFSET..NFD_HEADER_SIZE_OFFSET + 4]
+        .copy_from_slice(&((head_size + entries.len()) as u32).to_le_bytes());
+    image.splice(head_size..head_size, entries);
+    image
 }

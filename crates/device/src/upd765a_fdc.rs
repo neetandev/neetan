@@ -397,7 +397,7 @@ const CMD_FLAG_SK: u8 = 0x20;
 const CMD_INDEX_MASK: u8 = 0x1F;
 
 /// READ DIAGNOSTIC command index.
-const CMD_READ_DIAGNOSTIC: u8 = 0x02;
+pub const CMD_READ_DIAGNOSTIC: u8 = 0x02;
 
 /// SPECIFY command index.
 const CMD_SPECIFY: u8 = 0x03;
@@ -409,7 +409,7 @@ const CMD_SENSE_DRIVE_STATUS: u8 = 0x04;
 const CMD_WRITE_DATA: u8 = 0x05;
 
 /// READ DATA command index.
-const CMD_READ_DATA: u8 = 0x06;
+pub const CMD_READ_DATA: u8 = 0x06;
 
 /// RECALIBRATE command index.
 const CMD_RECALIBRATE: u8 = 0x07;
@@ -2007,6 +2007,24 @@ impl FloppyController {
             .find_readable_sector_slot_near_track_index(track_index, c, h, r, n)
     }
 
+    /// Finds the recorded special read of a track with the given FDC command
+    /// index and C/H/R/N and returns its slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_special_read_slot(
+        &self,
+        drive: usize,
+        track_index: usize,
+        command: u8,
+        c: u8,
+        h: u8,
+        r: u8,
+        n: u8,
+    ) -> Option<usize> {
+        self.reachable(drive)?
+            .image()
+            .find_special_read_slot(track_index, command, c, h, r, n)
+    }
+
     /// Returns the full sector record matching C/H/R/N near the given track
     /// index, exposing the deleted-data flag and FDC status byte alongside the
     /// data so a programmed-I/O read path can reproduce copy-protection results.
@@ -2026,10 +2044,10 @@ impl FloppyController {
         })
     }
 
-    /// Reads the sector at the given rotational index on a track and returns
-    /// its record and the data the read returns. A weak sector returns its
-    /// recorded copies in turn, counted by `floppy_drive`. A found sector
-    /// records a drive access.
+    /// Reads the sector at the given slot of a track, or the special read at
+    /// that slot, and returns its record and the data the read returns. A weak
+    /// sector returns its recorded copies in turn, counted by `floppy_drive`. A
+    /// found sector records a drive access.
     pub fn read_sector_at_index(
         &self,
         drive: usize,
@@ -2038,10 +2056,23 @@ impl FloppyController {
         floppy_drive: &mut FloppyDrive,
     ) -> Option<(&D88Sector, &[u8])> {
         let image = self.reachable(drive)?.image();
-        let sector = image.sector_at_index(track_index, sector_index)?;
+        let sector = image.sector_or_special_read(track_index, sector_index)?;
         let data = image.read_sector_copy(track_index, sector_index, floppy_drive)?;
         self.access.record();
         Some((sector, data))
+    }
+
+    /// Returns the full sector record at the given slot of a track, or of the
+    /// special read at that slot.
+    pub fn sector_or_special_read(
+        &self,
+        drive: usize,
+        track_index: usize,
+        slot: usize,
+    ) -> Option<&D88Sector> {
+        self.reachable(drive)?
+            .image()
+            .sector_or_special_read(track_index, slot)
     }
 
     /// Returns the full sector record at the given rotational index on a track.

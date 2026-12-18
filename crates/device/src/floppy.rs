@@ -41,6 +41,7 @@ use common::error;
 pub use d88::{D88Disk, D88Error, D88MediaType, D88Sector};
 pub use geometry::FloppyGeometry;
 pub use msx_dsk::{MsxDskError, MsxDskGeometry};
+use nfd::NfdR1TrackExtra;
 pub use nfd::{NfdExtra, NfdRevision};
 
 use crate::{disk_backend::DiskBackend, floppy_drive::FloppyDrive};
@@ -401,38 +402,82 @@ impl FloppyImage {
         }
     }
 
-    /// Returns the recorded retry copies of the data of the sector at `slot`
-    /// of a track. Only an NFD R1 image records them, for a weak sector.
-    fn retry_copies(&self, track_index: usize, slot: usize) -> &[Vec<u8>] {
+    /// Returns the preserved NFD R1 metadata of a track.
+    fn nfd_r1_track(&self, track_index: usize) -> Option<&NfdR1TrackExtra> {
         match self.nfd_extra() {
             Some(NfdExtra {
                 revision: nfd::NfdRevisionExtra::R1(r1),
                 ..
-            }) => r1
-                .tracks
-                .get(track_index)
-                .and_then(Option::as_ref)
-                .and_then(|track| track.sectors.get(slot))
-                .map_or(&[], |sector| sector.retry_data.as_slice()),
-            _ => &[],
+            }) => r1.tracks.get(track_index)?.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Returns the recorded retry copies of the data of the sector at `slot`
+    /// of a track. Only an NFD R1 image records them, for a weak sector.
+    fn retry_copies(&self, track_index: usize, slot: usize) -> &[Vec<u8>] {
+        self.nfd_r1_track(track_index)
+            .and_then(|track| track.sectors.get(slot))
+            .map_or(&[], |sector| sector.retry_data.as_slice())
+    }
+
+    /// Finds the recorded special read of a track with the given FDC command
+    /// index and C/H/R/N and returns its slot. Only an NFD R1 image records
+    /// special reads. The slots of the special reads follow the slots of the
+    /// sectors. A special read of a listed C/H/R is not found.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_special_read_slot(
+        &self,
+        track_index: usize,
+        command: u8,
+        cylinder: u8,
+        head: u8,
+        record: u8,
+        size_code: u8,
+    ) -> Option<usize> {
+        let index = self
+            .nfd_r1_track(track_index)?
+            .diag
+            .iter()
+            .position(|diag| {
+                diag.command() == command
+                    && diag.unlisted_sector.as_ref().is_some_and(|sector| {
+                        (
+                            sector.cylinder,
+                            sector.head,
+                            sector.record,
+                            sector.size_code,
+                        ) == (cylinder, head, record, size_code)
+                    })
+            })?;
+        Some(self.disk.sector_count(track_index) + index)
+    }
+
+    /// Returns the sector at `slot` of a track, or the sector of the special
+    /// read at `slot`.
+    pub fn sector_or_special_read(&self, track_index: usize, slot: usize) -> Option<&D88Sector> {
+        match slot.checked_sub(self.disk.sector_count(track_index)) {
+            Some(index) => self
+                .nfd_r1_track(track_index)?
+                .diag
+                .get(index)?
+                .unlisted_sector
+                .as_ref(),
+            None => self.disk.sector_at_index(track_index, slot),
         }
     }
 
     /// Returns the data a read of the sector at `slot` of a track returns. A
     /// weak sector, recorded with retry copies of its data, returns its data
-    /// and the copies in turn. `drive` counts its reads of weak sectors.
+    /// and the copies in turn. `drive` counts its reads of weak sectors. A
+    /// special read returns its recorded data.
     pub fn read_sector_copy(
         &self,
         track_index: usize,
         slot: usize,
         drive: &mut FloppyDrive,
     ) -> Option<&[u8]> {
-        let sector_count = self.disk.sector_count(track_index);
-        if sector_count == 0 {
-            return None;
-        }
-        let slot = slot % sector_count;
-        let sector = self.disk.sector_at_index(track_index, slot)?;
+        let sector = self.sector_or_special_read(track_index, slot)?;
         let retry_copies = self.retry_copies(track_index, slot);
         if retry_copies.is_empty() {
             return Some(&sector.data);

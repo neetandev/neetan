@@ -4,7 +4,10 @@ use common::{Cpu, MachineModel, SegmentRegister};
 use device::{
     floppy::d88::{D88Sector, SectorDefect},
     floppy_drive::TrackEncoding,
-    upd765a_fdc::sequencer::{MAX_SIZE_CODE, data_field_read_bytes},
+    upd765a_fdc::{
+        CMD_READ_DATA, CMD_READ_DIAGNOSTIC,
+        sequencer::{MAX_SIZE_CODE, data_field_read_bytes},
+    },
 };
 
 use super::super::Pc9801Bus;
@@ -348,12 +351,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Runs the INT 1Bh diagnostic read (02h), the READ DIAGNOSTIC of the
-    /// FDC. The read starts at the first sector after the index mark, whatever
-    /// DL holds, and transfers the data field of each sector in recording
-    /// order until BX bytes. Each field gives 128 bytes shifted left by the N
-    /// of CH. ID and data CRC errors and deleted data marks do not end the
-    /// read. The result reports them. The read ends at the last sector of the
-    /// track, the EOT of the command.
+    /// FDC. A read that the image records as a special read returns the
+    /// recorded data and result. Any other read starts at the first sector
+    /// after the index mark, whatever DL holds, and transfers the data field of
+    /// each sector in recording order until BX bytes. Each field gives 128
+    /// bytes shifted left by the N of CH. ID and data CRC errors and deleted
+    /// data marks do not end the read. The result reports them. The read ends
+    /// at the last sector of the track, the EOT of the command.
     fn int1bh_fdd_read_diagnostic(&mut self, cpu: &mut impl Cpu, drive: usize) -> u8 {
         if !self.floppy.has_drive(drive) {
             return 0x60;
@@ -380,23 +384,37 @@ impl<T: TraceSink> Pc9801Bus<T> {
             TrackEncoding::Fm
         };
         let track_index = usize::from(self.fdd_seek_cylinder[drive]) * 2 + usize::from(head);
-        let sector_count = self
-            .floppy
-            .drive(drive)
-            .map_or(0, |disk| disk.sector_count(track_index));
+        let special_slot = self.floppy.find_special_read_slot(
+            drive,
+            track_index,
+            CMD_READ_DIAGNOSTIC,
+            cpu.cl(),
+            cpu.dh(),
+            cpu.dl(),
+            cpu.ch(),
+        );
+        let slots = match special_slot {
+            Some(slot) => slot..slot + 1,
+            None => {
+                0..self
+                    .floppy
+                    .drive(drive)
+                    .map_or(0, |disk| disk.sector_count(track_index))
+            }
+        };
 
         let mut id_crc_error = false;
         let mut data_crc_error = false;
         let mut control_mark = false;
         let mut readable_sectors = 0;
         let mut offset = 0usize;
-        for slot in 0..sector_count {
+        for slot in slots {
             if offset == size {
                 break;
             }
             let Some(defect) = self
                 .floppy
-                .sector_at_index(drive, track_index, slot)
+                .sector_or_special_read(drive, track_index, slot)
                 .map(D88Sector::defect)
             else {
                 break;
@@ -444,8 +462,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Reads one floppy sector by C/H/R/N near a track index and returns its
     /// defect and the data the read returns, or `None` when the disk holds no
-    /// such sector. A sector with a defect that ends the read before its data
-    /// field gives no data.
+    /// such sector and records no such special read. A sector with a defect
+    /// that ends the read before its data field gives no data.
     fn fdd_read_sector(
         &mut self,
         drive: usize,
@@ -455,10 +473,18 @@ impl<T: TraceSink> Pc9801Bus<T> {
         r: u8,
         n: u8,
     ) -> Option<(SectorDefect, Vec<u8>)> {
-        let (target, slot) =
-            self.floppy
-                .find_readable_sector_slot(drive, track_index, c, h, r, n)?;
-        let defect = self.floppy.sector_at_index(drive, target, slot)?.defect();
+        let (target, slot) = self
+            .floppy
+            .find_readable_sector_slot(drive, track_index, c, h, r, n)
+            .or_else(|| {
+                self.floppy
+                    .find_special_read_slot(drive, track_index, CMD_READ_DATA, c, h, r, n)
+                    .map(|slot| (track_index, slot))
+            })?;
+        let defect = self
+            .floppy
+            .sector_or_special_read(drive, target, slot)?
+            .defect();
         if matches!(
             defect,
             SectorDefect::NoIdAddressMark
