@@ -918,6 +918,9 @@ impl MsxVdp {
         };
         let changed = self.registers[register] != masked;
         self.registers[register] = masked;
+        if register == 0 && !self.line_interrupt_enabled() {
+            self.statuses[1] &= !STATUS_LINE_INTERRUPT;
+        }
         if register == 13 {
             self.blink = masked & 0xF0 != 0;
             self.blink_frames_remaining = if masked & 0xF0 != 0 && masked & 0x0F != 0 {
@@ -1240,6 +1243,21 @@ mod tests {
             STATUS_LINE_INTERRUPT
         );
         assert!(!vdp.irq_pending());
+    }
+
+    #[test]
+    /// Disabling the line interrupt acknowledges a latched request.
+    fn disabling_the_line_interrupt_clears_the_latched_request() {
+        let mut vdp = MsxVdp::new(MsxVdpVersion::V9938, 0x20000);
+        write_register(&mut vdp, 0, REGISTER_ZERO_LINE_INTERRUPT_ENABLE);
+        vdp.enter_line_interrupt();
+        assert!(vdp.irq_pending());
+        write_register(&mut vdp, 0, 0);
+        assert!(!vdp.irq_pending());
+        write_register(&mut vdp, 0, REGISTER_ZERO_LINE_INTERRUPT_ENABLE);
+        assert!(!vdp.irq_pending());
+        write_register(&mut vdp, 15, 1);
+        assert_eq!(vdp.status_read() & STATUS_LINE_INTERRUPT, 0);
     }
 
     #[test]
