@@ -1256,9 +1256,10 @@ impl<T: TraceSink> MsxBus<T> {
             self.clock.fire_cycle_at_vdp_tick(vblank_tick),
         );
 
-        if self.vdp.version().is_v99x8() && self.vdp.line_interrupt_enabled() {
-            let phase = u64::from(self.vdp.interrupt_physical_line())
-                * crate::clock::VDP_TICKS_PER_SCANLINE
+        if self.vdp.line_interrupt_enabled()
+            && let Some(physical_line) = self.vdp.interrupt_physical_line()
+        {
+            let phase = u64::from(physical_line) * crate::clock::VDP_TICKS_PER_SCANLINE
                 + SCANLINE_LATCH_TICK;
             let tick = next_frame_phase(current_tick, frame_ticks, phase);
             self.scheduler.schedule(

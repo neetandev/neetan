@@ -179,6 +179,41 @@ fn vertical_retrace_follows_the_adjusted_display_window() {
 }
 
 #[test]
+/// An interrupt line at or past the counter reset matches neither the flag nor the interrupt.
+fn interrupt_line_past_the_counter_reset_never_matches() {
+    for (register_nine, reset_line) in [(0x00, 235u8), (0x80, 245)] {
+        for register_eighteen in [0x00, 0x70, 0x80] {
+            for scroll in [0u8, 30] {
+                for (display_line, expected) in
+                    [(0, 1), (reset_line - 1, 1), (reset_line, 0), (u8::MAX, 0)]
+                {
+                    let context = format!(
+                        "line {display_line}, scroll {scroll}, R#9 {register_nine:#04X}, \
+                         R#18 {register_eighteen:#04X}"
+                    );
+                    let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
+                    write_register(&mut bus, 0, 0x06);
+                    write_register(&mut bus, 9, register_nine);
+                    write_register(&mut bus, 18, register_eighteen);
+                    write_register(&mut bus, 23, scroll);
+                    write_register(&mut bus, 19, display_line.wrapping_add(scroll));
+                    let mut matches = 0;
+                    for line in 262..524u64 {
+                        run_bus_to(&mut bus, (line * 1_368 + 1_290).div_ceil(6));
+                        matches += read_status(&mut bus, 1) & 1;
+                    }
+                    assert_eq!(matches, expected, "flag, {context}");
+
+                    write_register(&mut bus, 0, 0x16);
+                    run_bus_to(&mut bus, 4 * FRAME_CYCLES);
+                    assert_eq!(bus.has_irq(), expected == 1, "interrupt, {context}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 /// A register write at the line interrupt cycle keeps the due line interrupt.
 fn register_write_at_the_line_interrupt_cycle_keeps_the_interrupt() {
     for (register, value) in [
