@@ -1,4 +1,4 @@
-use common::{HostKey, JoystickState, KeyModifiers, Machine};
+use common::{HostKey, JoystickState, Machine};
 use sdl3::keyboard::Scancode;
 
 /// A joystick input the keyboard fallback can drive.
@@ -197,18 +197,12 @@ pub(crate) fn host_key_from_scancode(scancode: Scancode) -> Option<HostKey> {
 
 /// What was injected for a held physical key, replayed verbatim on release.
 ///
-/// Latching the translation inputs (not the resolved native code) keeps the
-/// "press-time code is authoritative" guarantee: on release the same host key
-/// and press-time modifiers re-resolve to the identical native code.
+/// The release uses the host key or native code latched at press time and
+/// resolves to the same native code as the press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeldKey {
-    /// Resolved through the machine from this host key and press-time modifiers.
-    Host {
-        /// The neutral host key.
-        key: HostKey,
-        /// The modifier state captured at press time.
-        modifiers: KeyModifiers,
-    },
+    /// A neutral host key that the machine translates to its native code.
+    Host(HostKey),
     /// A raw native override code from a `key.*` config binding.
     Native(u8),
 }
@@ -250,7 +244,7 @@ impl KeyOverrides {
 /// Dispatches a held key press or release to the machine.
 fn dispatch_held_key(machine: &mut dyn Machine, held: HeldKey, pressed: bool) {
     match held {
-        HeldKey::Host { key, modifiers } => machine.push_host_key(key, pressed, modifiers),
+        HeldKey::Host(key) => machine.push_host_key(key, pressed),
         HeldKey::Native(code) => {
             machine.push_keyboard_scancode(if pressed { code } else { code | 0x80 });
         }
@@ -283,7 +277,6 @@ impl KeyboardForwardingState {
         scancode: Option<Scancode>,
         shortcut_modifier_active: bool,
         host_key: Option<HostKey>,
-        modifiers: KeyModifiers,
         native_override: Option<u8>,
         repeat: bool,
     ) {
@@ -314,7 +307,7 @@ impl KeyboardForwardingState {
         let held = match native_override {
             Some(code) => HeldKey::Native(code),
             None => match host_key {
-                Some(key) => HeldKey::Host { key, modifiers },
+                Some(key) => HeldKey::Host(key),
                 None => return,
             },
         };
@@ -384,7 +377,7 @@ impl KeyboardForwardingState {
 
 #[cfg(test)]
 mod tests {
-    use common::{FlushError, KeyModifiers, Machine, MediaBacking, MediaImage};
+    use common::{FlushError, Machine, MediaBacking, MediaImage};
     use sdl3::keyboard::Scancode;
 
     use super::{JoystickKey, KeyboardForwardingState};
@@ -489,14 +482,7 @@ mod tests {
         native: Option<u8>,
         shortcut: bool,
     ) {
-        state.handle_key_down(
-            Some(scancode),
-            shortcut,
-            None,
-            KeyModifiers::default(),
-            native,
-            false,
-        );
+        state.handle_key_down(Some(scancode), shortcut, None, native, false);
         state.apply_pending_actions(machine);
     }
 

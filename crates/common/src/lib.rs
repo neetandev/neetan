@@ -47,7 +47,7 @@ pub use dos::{
 };
 pub use drive_activity::{DriveAccessFlag, DriveActivity};
 pub use error::{Context, ContextError, Error, OptionContext, Result, StringError};
-pub use input::{HostKey, KeyModifiers};
+pub use input::HostKey;
 pub use inspect::{
     AddressSpaceClass, AddressSpaceDescriptor, AddressSpaceList, ByteOrder, DescriptorTableReading,
     InspectError, MachineInspector, ProcessorDescriptor, ProcessorList, ProtectedModeState,
@@ -2201,31 +2201,29 @@ pub trait Machine {
     /// lives in the application and is selected per machine family.
     fn push_keyboard_scancode(&mut self, code: u8);
 
-    /// Translates a host-side key plus modifier state into this machine's native
-    /// scan code.
+    /// Translates a host-side key into this machine's native scan code.
     ///
     /// Returns `None` for a key the machine has no scan code for. The default is
     /// `None` so that a default implementation never implies support. Machines
-    /// with a keyboard override this with their own key table. They ignore
-    /// `modifiers` and forward Shift and Control as their own key cells.
-    fn translate_host_key(&self, _key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
+    /// with a keyboard override this with their own key table. Shift and Control
+    /// are keys with their own scan codes.
+    fn translate_host_key(&self, _key: HostKey) -> Option<u8> {
         None
     }
 
-    /// Returns whether this machine can translate `key` with no modifiers held.
+    /// Returns whether this machine can translate `key`.
     fn supports_host_key(&self, key: HostKey) -> bool {
-        self.translate_host_key(key, KeyModifiers::default())
-            .is_some()
+        self.translate_host_key(key).is_some()
     }
 
-    /// Injects a host-side key press or release, resolving `modifiers`.
+    /// Injects a host-side key press or release.
     ///
     /// The key is translated to a native scan code and injected through
     /// [`push_keyboard_scancode`](Self::push_keyboard_scancode); a release sets
     /// bit 7, matching the shared host-side make/break convention. Keys the
     /// machine cannot translate are ignored.
-    fn push_host_key(&mut self, key: HostKey, pressed: bool, modifiers: KeyModifiers) {
-        if let Some(code) = self.translate_host_key(key, modifiers) {
+    fn push_host_key(&mut self, key: HostKey, pressed: bool) {
+        if let Some(code) = self.translate_host_key(key) {
             self.push_keyboard_scancode(if pressed { code } else { code | 0x80 });
         }
     }

@@ -7,7 +7,7 @@
 //! still while a PPI mailbox handshake is in flight, so the two cores make
 //! progress together.
 
-use common::{CpuZ80, HostKey, KeyModifiers, NoTrace, TraceSink};
+use common::{CpuZ80, HostKey, NoTrace, TraceSink};
 
 use crate::bus::{MainBusView, Pc8801Bus, SYNC_SLICE, SubBusView, TIGHT_SLICE};
 
@@ -452,7 +452,7 @@ impl<T: TraceSink> common::Machine for Pc8801Machine<T> {
         self.bus.set_key(cell >> 3, cell & 0x07, pressed);
     }
 
-    fn translate_host_key(&self, key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
+    fn translate_host_key(&self, key: HostKey) -> Option<u8> {
         Some(match key {
             HostKey::Kp0 => 0x00,
             HostKey::Kp1 => 0x01,

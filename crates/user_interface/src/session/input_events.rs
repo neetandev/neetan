@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use common::{KeyModifiers, info};
+use common::info;
 use sdl3::{
     event::Event,
     gamepad::{GamepadAxis, GamepadButton},
@@ -81,17 +81,12 @@ impl Session {
             self.handle_overlay_key(scancode, keymod, repeat, host);
             return;
         }
-        let modifiers = KeyModifiers {
-            shift: keymod.shift(),
-            ctrl: keymod.ctrl(),
-        };
         let host_key = scancode.and_then(host_key_from_scancode);
         let native_override = scancode.and_then(|scancode| self.key_overrides.get(scancode));
         self.keyboard_forwarding_state.handle_key_down(
             scancode,
             keymod.rctrl(),
             host_key,
-            modifiers,
             native_override,
             repeat,
         );

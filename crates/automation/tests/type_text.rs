@@ -15,8 +15,8 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use automation::{AutomationSession, OpError};
 use common::{
     AutomatedMachine, AutomationDescriptor, AutomationTimeline, CpuMode, FixedHostDateTime,
-    FlushError, HostKey, KeyModifiers, Machine, MediaBacking, MediaImage, RunOutcome, RunRequest,
-    TraceCatalog, temporary::TemporaryFolder,
+    FlushError, HostKey, Machine, MediaBacking, MediaImage, RunOutcome, RunRequest, TraceCatalog,
+    temporary::TemporaryFolder,
 };
 use harness::{
     build_fm7, build_msx, build_pc98, build_x68k, fixed_date_time, make_session, trace_sink,
@@ -42,9 +42,8 @@ type KeyLegend = (u8, Option<char>, Option<char>);
 struct KeyboardReference {
     /// Machine family name used in failure messages.
     family: &'static str,
-    /// Native code of the Shift key, or `None` for a keyboard that composes
-    /// the shifted code itself.
-    shift_code: Option<u8>,
+    /// Native code of the Shift key.
+    shift_code: u8,
     /// Every key that types a printable ASCII character.
     legends: Vec<KeyLegend>,
 }
@@ -65,12 +64,12 @@ impl KeyboardReference {
     /// Decodes the native codes of one typed character into the character the
     /// keyboard produces, or `None` for a sequence that is not one keystroke.
     fn decode(&self, codes: &[u8]) -> Option<char> {
-        match (codes, self.shift_code) {
-            ([code, release], _) if *release == code | RELEASE_FLAG => self.legend(*code)?.1,
-            ([shift, code, release, shift_release], Some(shift_code))
-                if *shift == shift_code
+        match codes {
+            [code, release] if *release == code | RELEASE_FLAG => self.legend(*code)?.1,
+            [shift, code, release, shift_release]
+                if *shift == self.shift_code
                     && *release == code | RELEASE_FLAG
-                    && *shift_release == shift_code | RELEASE_FLAG =>
+                    && *shift_release == self.shift_code | RELEASE_FLAG =>
             {
                 self.legend(*code)?.2
             }
@@ -128,7 +127,7 @@ fn pc98_reference() -> KeyboardReference {
     qwerty_letters(&mut legends, 0x10, 0x1D, 0x29);
     KeyboardReference {
         family: "pc98",
-        shift_code: Some(0x70),
+        shift_code: 0x70,
         legends,
     }
 }
@@ -156,7 +155,7 @@ fn pc88va_reference() -> KeyboardReference {
     qwerty_letters(&mut legends, 0x10, 0x1D, 0x29);
     KeyboardReference {
         family: "pc88va",
-        shift_code: Some(0x70),
+        shift_code: 0x70,
         legends,
     }
 }
@@ -190,7 +189,7 @@ fn pc88_reference() -> KeyboardReference {
     }
     KeyboardReference {
         family: "pc88",
-        shift_code: Some(0x46),
+        shift_code: 0x46,
         legends,
     }
 }
@@ -232,7 +231,7 @@ fn msx_reference() -> KeyboardReference {
     qwerty_letters(&mut legends, 0x10, 0x1D, 0x29);
     KeyboardReference {
         family: "msx",
-        shift_code: Some(0x70),
+        shift_code: 0x70,
         legends,
     }
 }
@@ -247,7 +246,7 @@ fn fm7_reference() -> KeyboardReference {
     qwerty_letters(&mut legends, 0x11, 0x1E, 0x2A);
     KeyboardReference {
         family: "fm7",
-        shift_code: Some(0x53),
+        shift_code: 0x53,
         legends,
     }
 }
@@ -260,7 +259,7 @@ fn towns_reference() -> KeyboardReference {
     qwerty_letters(&mut legends, 0x11, 0x1E, 0x2A);
     KeyboardReference {
         family: "towns",
-        shift_code: Some(0x53),
+        shift_code: 0x53,
         legends,
     }
 }
@@ -273,7 +272,7 @@ fn x68k_reference() -> KeyboardReference {
     qwerty_letters(&mut legends, 0x11, 0x1E, 0x2A);
     KeyboardReference {
         family: "x68k",
-        shift_code: Some(0x70),
+        shift_code: 0x70,
         legends,
     }
 }
@@ -342,7 +341,7 @@ fn x1_reference() -> KeyboardReference {
     }
     KeyboardReference {
         family: "x1",
-        shift_code: Some(0x10),
+        shift_code: 0x10,
         legends,
     }
 }
@@ -370,7 +369,7 @@ fn at_reference() -> KeyboardReference {
     qwerty_letters(&mut legends, 0x10, 0x1E, 0x2C);
     KeyboardReference {
         family: "at",
-        shift_code: Some(0x2A),
+        shift_code: 0x2A,
         legends,
     }
 }
@@ -431,7 +430,7 @@ fn pc60_reference() -> KeyboardReference {
     ];
     KeyboardReference {
         family: "pc60",
-        shift_code: Some(0x02),
+        shift_code: 0x02,
         legends,
     }
 }
@@ -468,8 +467,8 @@ impl Machine for RecordingMachine {
         self.inner.push_keyboard_scancode(code);
     }
 
-    fn translate_host_key(&self, key: HostKey, modifiers: KeyModifiers) -> Option<u8> {
-        self.inner.translate_host_key(key, modifiers)
+    fn translate_host_key(&self, key: HostKey) -> Option<u8> {
+        self.inner.translate_host_key(key)
     }
 
     fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {

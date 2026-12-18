@@ -5,7 +5,7 @@
 //! slice is kept tight, and tighter still while a PPI mailbox handshake is in
 //! flight, so the two cores make progress together.
 
-use common::{Bus, Cpu, CpuZ80, HostKey, KeyModifiers, NoTrace, TraceSink};
+use common::{Bus, Cpu, CpuZ80, HostKey, NoTrace, TraceSink};
 
 use crate::bus::{Pc88VaBus, SYNC_SLICE, SubBusView, TIGHT_SLICE};
 
@@ -505,7 +505,7 @@ impl<T: TraceSink> common::Machine for Pc88VaMachine<T> {
         self.bus.push_key_scancode(code);
     }
 
-    fn translate_host_key(&self, key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
+    fn translate_host_key(&self, key: HostKey) -> Option<u8> {
         Some(match key {
             HostKey::Escape => 0x00,
             HostKey::Digit1 => 0x01,

@@ -1,4 +1,4 @@
-//! Host-side physical key and modifier input types shared by the frontends.
+//! Host-side physical key identities and synthetic host key ids.
 
 /// Host-side physical key identity.
 ///
@@ -172,20 +172,6 @@ pub enum HostKey {
     International4,
     /// International key 5 (JIS muhenkan).
     International5,
-}
-
-/// Host modifier state accompanying a [`HostKey`] translation.
-///
-/// Only the modifiers a machine needs to fold a pre-composed key code are
-/// carried. The PC-6000 family resolves Shift and Control itself, so those two
-/// bits suffice; matrix machines forward Shift and Control as their own key
-/// cells and ignore this entirely.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct KeyModifiers {
-    /// Whether a Shift key is held.
-    pub shift: bool,
-    /// Whether a Control key is held.
-    pub ctrl: bool,
 }
 
 // PC/AT host key ids. A host forwards one set-1 make code per key event; the

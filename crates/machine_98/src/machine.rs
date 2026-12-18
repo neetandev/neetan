@@ -1,4 +1,4 @@
-use common::{Bus, Cpu, HostKey, KeyModifiers, unlikely};
+use common::{Bus, Cpu, HostKey, unlikely};
 
 use crate::{
     NoTrace, Pc98InspectionCpuState, Pc98InspectionState, Pc9801Bus, TraceSink, bus::Pc9801BusState,
@@ -952,7 +952,7 @@ impl<C: Pc98RuntimeCpu, T: TraceSink> common::Machine for Pc98Machine<C, T> {
         self.bus.display_dimensions()
     }
 
-    fn translate_host_key(&self, key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
+    fn translate_host_key(&self, key: HostKey) -> Option<u8> {
         Some(match key {
             HostKey::Escape => 0x00,
             HostKey::Digit1 => 0x01,

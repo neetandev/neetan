@@ -3,7 +3,7 @@
 //! A single-Z80 machine: one CPU driving one bus, paced by a monotonic
 //! `current_cycle` in main-clock units.
 
-use common::{CpuZ80, HostKey, KeyModifiers, NoTrace, TraceSink};
+use common::{CpuZ80, HostKey, NoTrace, TraceSink};
 
 use crate::bus::{MainBusView, X1Bus};
 
@@ -350,7 +350,7 @@ impl<T: TraceSink> common::Machine for X1Machine<T> {
         self.bus.push_keyboard_scancode(code);
     }
 
-    fn translate_host_key(&self, key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
+    fn translate_host_key(&self, key: HostKey) -> Option<u8> {
         Some(match key {
             HostKey::A => 0x41,
             HostKey::B => 0x42,
@@ -531,7 +531,7 @@ impl<T: TraceSink> common::Machine for X1Machine<T> {
 
 #[cfg(test)]
 mod tests {
-    use common::{HostKey, KeyModifiers, Machine, TraceAccessKind, TraceEvent, TraceSink};
+    use common::{HostKey, Machine, TraceAccessKind, TraceEvent, TraceSink};
 
     use super::X1Machine;
     use crate::{bus::X1Bus, config::X1Model, rom::LoadedRoms};
@@ -655,7 +655,6 @@ mod tests {
     fn function_kana_break_and_xfer_keys_translate_to_sub_ids() {
         let machine: Box<dyn common::Machine> =
             super::build_untraced_machine(X1Bus::new(X1Model::X1, 48_000));
-        let modifiers = KeyModifiers::default();
         for (key, expected) in [
             (HostKey::F1, 0x70),
             (HostKey::F2, 0x71),
@@ -669,13 +668,9 @@ mod tests {
             (HostKey::International1, 0x17),
             (HostKey::International3, 0x0C),
         ] {
-            assert_eq!(
-                machine.translate_host_key(key, modifiers),
-                Some(expected),
-                "{key:?}"
-            );
+            assert_eq!(machine.translate_host_key(key), Some(expected), "{key:?}");
         }
-        assert_eq!(machine.translate_host_key(HostKey::F6, modifiers), None);
+        assert_eq!(machine.translate_host_key(HostKey::F6), None);
     }
 
     #[test]
@@ -692,7 +687,7 @@ mod tests {
         bus.load_roms(&roms);
         let mut machine = X1Machine::new(cpu_z80::Z80::new(bus.cpu_clock_hz()), bus);
 
-        machine.push_host_key(HostKey::F1, true, KeyModifiers::default());
+        machine.push_host_key(HostKey::F1, true);
         machine.run_for(2_000);
         machine.bus.io_write(0x1900, 0xE6);
         machine.run_for(4_000);

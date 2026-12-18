@@ -3,7 +3,7 @@
 //! The main and display MC6809 CPUs share the machine bus and are interleaved
 //! according to their respective clock rates.
 
-use common::{Cpu6809, HostKey, KeyModifiers, NoTrace, TraceSink};
+use common::{Cpu6809, HostKey, NoTrace, TraceSink};
 
 use crate::bus::{Fm7Bus, MainBusView, SubBusView};
 
@@ -498,7 +498,7 @@ impl<T: TraceSink> common::Machine for Fm7Machine<T> {
         self.bus.push_keyboard_scancode(code);
     }
 
-    fn translate_host_key(&self, key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
+    fn translate_host_key(&self, key: HostKey) -> Option<u8> {
         Some(match key {
             HostKey::Escape => 0x01,
             HostKey::Digit1 => 0x02,
@@ -687,7 +687,7 @@ impl<T: TraceSink> common::Machine for Fm7Machine<T> {
 
 #[cfg(test)]
 mod tests {
-    use common::{HostKey, KeyModifiers, TraceAccessKind, TraceEvent, TraceSink};
+    use common::{HostKey, TraceAccessKind, TraceEvent, TraceSink};
 
     use super::Fm7Machine;
     use crate::{
@@ -871,11 +871,7 @@ mod tests {
             (HostKey::Space, 0x58),
             (HostKey::International4, 0x35),
         ] {
-            assert_eq!(
-                machine.translate_host_key(key, KeyModifiers::default()),
-                Some(expected),
-                "{key:?}"
-            );
+            assert_eq!(machine.translate_host_key(key), Some(expected), "{key:?}");
         }
     }
 }
