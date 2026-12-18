@@ -157,6 +157,28 @@ fn frame_flag_rises_at_the_adjusted_display_end() {
 }
 
 #[test]
+/// The vertical retrace status covers every line outside the adjusted display window.
+fn vertical_retrace_follows_the_adjusted_display_window() {
+    for (register_nine, neutral_start, lines) in [(0x00, 35, 192), (0x80, 25, 212)] {
+        for (register_eighteen, offset) in [(0x00, 0), (0x10, -1), (0x70, -7), (0x80, 8), (0xF0, 1)]
+        {
+            let start = (neutral_start + offset) as u64;
+            let mut bus = adjusted_display_bus(register_nine, register_eighteen);
+            for (cycle, retrace) in [
+                (vertical_phase_cycle(start - 1) - 1, 0x40),
+                (vertical_phase_cycle(start - 1), 0x00),
+                (vertical_phase_cycle(start + lines) - 1, 0x00),
+                (vertical_phase_cycle(start + lines), 0x40),
+            ] {
+                run_bus_to(&mut bus, cycle);
+                let context = format!("{lines} lines, R#18 {register_eighteen:#04X}, {cycle}");
+                assert_eq!(read_status(&mut bus, 2) & 0x40, retrace, "{context}");
+            }
+        }
+    }
+}
+
+#[test]
 /// A register write at the line interrupt cycle keeps the due line interrupt.
 fn register_write_at_the_line_interrupt_cycle_keeps_the_interrupt() {
     for (register, value) in [
