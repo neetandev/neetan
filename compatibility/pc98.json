@@ -770,6 +770,25 @@
       ]
     },
     {
+      "title": "Thexder",
+      "title-original": "テグザー",
+      "developer": "Game Arts",
+      "publisher": "Game Arts",
+      "year": 1986,
+      "genre": "Action",
+      "machine": "PC9801VM",
+      "status": "issues",
+      "version": "2026.12.6",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "broken",
+        "hle-os": "broken"
+      },
+      "features": [
+        "amd-98"
+      ]
+    },
+    {
       "title": "Travel Junction",
       "title-original": "トラベル☆ジャンクション",
       "developer": "COCKTAIL SOFT",
