@@ -260,8 +260,9 @@ fn write_sector_round_trips() {
 fn read_address_returns_chrn() {
     let mut fdc = make_controller();
     fdc.write_command(0xC0, 0); // Read Address
+    let id_field_cycle = fdc.next_task_cycle().expect("the command is scheduled");
     let id = fdc
-        .run_task(0)
+        .run_task(id_field_cycle)
         .dma_read
         .expect("read address yields ID bytes");
     assert_eq!(id.len(), 6);

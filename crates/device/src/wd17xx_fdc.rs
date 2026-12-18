@@ -112,10 +112,10 @@ const MAX_TRACK: i32 = 82;
 /// Force-interrupt acknowledge delay in nanoseconds.
 const FORCE_IRQ_DELAY_NS: u64 = 20_000;
 
-/// One synthesized 360 RPM revolution in nanoseconds.
-const REVOLUTION_NS: u128 = 166_000_000;
-/// One Sony 3.5-inch drive revolution at 300 RPM in nanoseconds.
-const MSX_REVOLUTION_NS: u128 = 200_000_000;
+/// One disk revolution at 360 RPM in nanoseconds.
+const REVOLUTION_360_RPM_NS: u128 = 166_000_000;
+/// One disk revolution at 300 RPM in nanoseconds.
+const REVOLUTION_300_RPM_NS: u128 = 200_000_000;
 /// Synthesized index-hole duration in nanoseconds.
 const INDEX_HOLE_NS: u128 = 2_000_000;
 /// Sony drive motor coast time after the motor latch is cleared.
@@ -221,6 +221,15 @@ const fn seek_step_delay_ns(platform: u8) -> u64 {
         WD17XX_PLATFORM_X1 => X1_SEEK_STEP_DELAY_NS,
         WD17XX_PLATFORM_FM7 => FM7_SEEK_STEP_DELAY_NS,
         WD17XX_PLATFORM_MSX => MSX_SEEK_STEP_DELAYS_NS[0],
+        _ => panic!("unsupported WD17xx platform"),
+    }
+}
+
+/// Duration of one disk revolution in the drives of the platform.
+const fn revolution_ns(platform: u8) -> u128 {
+    match platform {
+        WD17XX_PLATFORM_FM_TOWNS => REVOLUTION_360_RPM_NS,
+        WD17XX_PLATFORM_X1 | WD17XX_PLATFORM_FM7 | WD17XX_PLATFORM_MSX => REVOLUTION_300_RPM_NS,
         _ => panic!("unsupported WD17xx platform"),
     }
 }
@@ -858,13 +867,58 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         if self.cpu_clock_hz == 0 {
             return false;
         }
-        let now_ns = u128::from(now) * 1_000_000_000 / u128::from(self.cpu_clock_hz);
-        let revolution = if PLATFORM == WD17XX_PLATFORM_MSX {
-            MSX_REVOLUTION_NS
-        } else {
-            REVOLUTION_NS
-        };
-        (now_ns % revolution) < INDEX_HOLE_NS
+        self.elapsed_ns(now) % revolution_ns(PLATFORM) < INDEX_HOLE_NS
+    }
+
+    /// Converts a CPU cycle to nanoseconds.
+    fn elapsed_ns(&self, now: u64) -> u128 {
+        u128::from(now) * 1_000_000_000 / u128::from(self.cpu_clock_hz)
+    }
+
+    /// Number of ID fields on the track under the head.
+    fn id_field_count(&self) -> usize {
+        let track_index = self.track_index();
+        self.reachable(self.drive_select)
+            .map_or(0, |mounted| mounted.image().sector_count(track_index))
+    }
+
+    /// Angular position of an ID field as the time after the start of the index
+    /// hole. The fields divide the revolution after the index hole evenly.
+    fn id_field_position_ns(slot: usize, count: usize) -> u128 {
+        INDEX_HOLE_NS
+            + (revolution_ns(PLATFORM) - INDEX_HOLE_NS) * slot as u128 / count.max(1) as u128
+    }
+
+    /// Cycle at which the next ID field after `now` reaches the head, or `None`
+    /// on a track without ID fields.
+    fn next_id_field_cycle(&self, now: u64) -> Option<u64> {
+        let count = self.id_field_count();
+        if count == 0 || self.cpu_clock_hz == 0 {
+            return None;
+        }
+        let revolution = revolution_ns(PLATFORM);
+        let now_ns = self.elapsed_ns(now);
+        let position = now_ns % revolution;
+        let next_position = (0..count)
+            .map(|slot| Self::id_field_position_ns(slot, count))
+            .find(|&field_position| field_position > position)
+            .unwrap_or(revolution + Self::id_field_position_ns(0, count));
+        let field_ns = now_ns - position + next_position;
+        let cycle = (field_ns * u128::from(self.cpu_clock_hz)).div_ceil(1_000_000_000);
+        u64::try_from(cycle).ok()
+    }
+
+    /// Slot of the ID field that reached the head last.
+    fn id_field_under_head(&self, now: u64) -> usize {
+        let count = self.id_field_count();
+        if count == 0 || self.cpu_clock_hz == 0 {
+            return 0;
+        }
+        let position = self.elapsed_ns(now) % revolution_ns(PLATFORM);
+        (0..count)
+            .rev()
+            .find(|&slot| Self::id_field_position_ns(slot, count) <= position)
+            .unwrap_or(count - 1)
     }
 
     /// Writes the command register, decoding and starting the command.
@@ -1285,7 +1339,12 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         } else {
             self.sector_delay_cycles
         };
-        self.command_task_cycle = Some(now.saturating_add(delay));
+        let id_field_cycle = if self.command_type == CommandType::ReadAddress {
+            self.next_id_field_cycle(now)
+        } else {
+            None
+        };
+        self.command_task_cycle = Some(id_field_cycle.unwrap_or_else(|| now.saturating_add(delay)));
     }
 
     /// Runs the scheduled command task. For transfer commands the returned
@@ -1594,12 +1653,14 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.begin_write_transfer(length, PendingTransfer::WriteSector, now)
     }
 
+    /// Transfers the ID field under the head.
     fn start_read_address(&mut self, now: u64) -> Wd17xxOutcome {
         let track_index = self.track_index();
+        let slot = self.id_field_under_head(now);
         let id = self.reachable(self.drive_select).and_then(|mounted| {
             mounted
                 .image()
-                .sector_at_index(track_index, 0)
+                .sector_at_index(track_index, slot)
                 .map(|sector| {
                     (
                         sector.cylinder,
@@ -2503,6 +2564,91 @@ mod tests {
         );
 
         assert!(!fdc.take_drive_access());
+    }
+
+    /// WD17xx command byte of READ ADDRESS.
+    const COMMAND_READ_ADDRESS: u8 = 0xC0;
+
+    /// WD17xx command byte of WRITE TRACK.
+    const COMMAND_WRITE_TRACK: u8 = 0xF0;
+
+    /// Runs READ ADDRESS at `now` through the data register. Returns the ID
+    /// field and the cycle at which it reached the head.
+    fn read_address(fdc: &mut Wd17xxFdc<WD17XX_PLATFORM_X1>, now: u64) -> (Vec<u8>, u64) {
+        fdc.write_command(COMMAND_READ_ADDRESS, now);
+        let field_cycle = fdc.next_task_cycle().expect("the command is scheduled");
+        fdc.run_task(field_cycle);
+        let mut id = Vec::new();
+        while let Some(cycle) = fdc.next_drq_cycle() {
+            id.push(fdc.read_data_pio(cycle));
+        }
+        (id, field_cycle)
+    }
+
+    #[test]
+    fn read_address_returns_the_next_id_field_of_the_rotating_disk() {
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ);
+        fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            POWER_ON_CYCLE,
+            DELAY_CYCLES,
+        );
+
+        // At 4 MHz the index hole lasts 8000 cycles and a revolution 800000.
+        let expected = [(1, 8_000), (2, 404_000), (1, 808_000), (2, 1_204_000)];
+        let mut now = POWER_ON_CYCLE;
+        for (record, cycle) in expected {
+            let (id, field_cycle) = read_address(&mut fdc, now);
+            assert_eq!(id[..4], [0, 0, record, 1]);
+            assert_eq!(field_cycle, cycle);
+            assert!(!fdc.busy);
+            now = field_cycle + 10_000;
+        }
+    }
+
+    #[test]
+    fn read_address_finds_every_record_of_a_formatted_track_in_one_revolution() {
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ);
+        fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            POWER_ON_CYCLE,
+            DELAY_CYCLES,
+        );
+        let mut stream = vec![0x4E; 32];
+        for record in 1..=16 {
+            push_mfm_sector(&mut stream, record, WRITE_TRACK_DATA_MARK, &[0xFF; 256]);
+        }
+        stream.resize(fdc.write_track_buffer_len(), 0x4E);
+        fdc.write_command(COMMAND_WRITE_TRACK, POWER_ON_CYCLE);
+        let write_cycle = fdc.next_task_cycle().expect("the command is scheduled");
+        fdc.run_task(write_cycle);
+        fdc.on_write_dma_complete(write_cycle, &stream);
+
+        let mut now = 799_999;
+        for record in 1..=16 {
+            let (id, field_cycle) = read_address(&mut fdc, now);
+            assert_eq!(id[2], record);
+            assert!(field_cycle < 2 * 800_000);
+            now = field_cycle + 1_000;
+        }
+    }
+
+    #[test]
+    fn read_address_on_a_track_without_id_fields_reports_record_not_found() {
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ);
+        fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            POWER_ON_CYCLE,
+            DELAY_CYCLES,
+        );
+        fdc.position_head_direct(0, 5, 0);
+
+        let (id, cycle) = read_address(&mut fdc, POWER_ON_CYCLE);
+        assert!(id.is_empty());
+        assert_ne!(fdc.read_status(cycle) & STATUS_RECORD_NOT_FOUND, 0);
     }
 
     /// Builds an MSX controller with the two-sector disk in drive 0 from
