@@ -5,13 +5,23 @@ use common::TraceSink;
 use super::Pc6000Bus;
 use crate::config::Pc6000Model;
 
+/// Register offset of the PPI control word.
+const PPI_CONTROL_OFFSET: u8 = 3;
+/// Control word bit that marks a mode set.
+const PPI_MODE_SET_FLAG: u8 = 0x80;
+
 impl<T: TraceSink> Pc6000Bus<T> {
     /// Writes a byte and reports whether the hardware decoded the port.
     pub fn io_write(&mut self, port: u16, value: u8) -> bool {
         match port & 0xF0 {
             0x90 => {
-                let effect = self.ppi.write((port & 0x03) as u8, value);
+                let offset = (port & 0x03) as u8;
+                let effect = self.ppi.write(offset, value);
                 self.apply_ppi_effect(effect);
+                // A mode set resets the port A handshake.
+                if offset == PPI_CONTROL_OFFSET && value & PPI_MODE_SET_FLAG != 0 {
+                    self.sub.reset_latch();
+                }
                 // Blanking the CRT releases the video bus-request immediately.
                 if !self.ppi.crt_enabled() {
                     self.release_busreq();

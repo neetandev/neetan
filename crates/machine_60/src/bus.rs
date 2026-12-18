@@ -146,8 +146,17 @@ const KEY_SCAN_HZ: u64 = 250;
 /// Cassette byte delivery rate (1200 baud over a twelve-bit frame).
 const CASSETTE_BYTE_HZ: u64 = 100;
 
-/// Sub-controller command that triggers a joystick interrupt.
-const SUB_COMMAND_JOYSTICK_TRIGGER: u8 = 0x06;
+/// Delay between a query of the game keys and its answer, in microseconds.
+const GAME_KEY_REPLY_MICROSECONDS: u64 = 3_000;
+/// Delay before an answer tries an occupied latch again, in microseconds.
+const GAME_KEY_RETRY_MICROSECONDS: u64 = 100;
+
+/// Sub-controller command that switches between alphanumeric and kana keys.
+const SUB_COMMAND_TOGGLE_KANA: u8 = 0x04;
+/// Sub-controller command that switches between hiragana and katakana keys.
+const SUB_COMMAND_TOGGLE_KATAKANA: u8 = 0x05;
+/// Sub-controller command that queries the state of the game keys.
+const SUB_COMMAND_GAME_KEYS: u8 = 0x06;
 /// Sub-controller command that starts the cassette transport.
 const SUB_COMMAND_CASSETTE_PLAY: u8 = 0x19;
 /// Sub-controller command that stops the cassette transport.
@@ -269,7 +278,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             scheduler: Pc6000Scheduler::new(),
             interrupt: InterruptController::new(model.is_sr()),
             ppi: PpiLink::new(),
-            sub: SubHle::new(),
+            sub: SubHle::new(model.has_extended_keyboard()),
             sound,
             voice: Upd7752::new(sample_rate),
             serial: I8251Serial::new(),
@@ -416,6 +425,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
     pub fn eject_cassette(&mut self) {
         self.cassette.eject();
         self.cassette_active = false;
+        self.sub.release_cassette_byte();
         self.scheduler.cancel(Event60::CassetteByte);
     }
 
@@ -678,9 +688,10 @@ impl<T: TraceSink> Pc6000Bus<T> {
         display_dimensions(self.model)
     }
 
-    /// Injects a host keyboard event (bit 7 set marks a release).
+    /// Injects a host keyboard event: a key position, with bit 7 set for a
+    /// release. The sub-controller reports no key while the tape plays.
     pub fn push_keyboard_scancode(&mut self, code: u8) {
-        self.sub.push_scancode(code);
+        self.sub.push_scancode(code, !self.cassette_active);
     }
 
     /// Updates the joystick state read through the PSG port A.
@@ -894,6 +905,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
                     }
                     self.schedule_key_scan();
                 }
+                Event60::GameKeyReply => self.deliver_game_keys(),
                 Event60::CassetteByte => self.deliver_cassette_byte(),
                 Event60::FdcDrqByte => self.on_fdc_drq_byte(),
                 Event60::FdcSeekComplete => self.fdc.state.interrupt_pending = true,
@@ -1107,9 +1119,26 @@ impl<T: TraceSink> Pc6000Bus<T> {
             CassetteRead::EndOfTape => {
                 self.interrupt.set_sub_vector(CASSETTE_END_VECTOR);
                 self.cassette_active = false;
+                self.sub.release_cassette_byte();
                 self.cassette.set_motor(false);
             }
         }
+    }
+
+    /// Latches the state of the game keys and raises the joystick interrupt,
+    /// or tries again later when the latch holds an unread byte.
+    fn deliver_game_keys(&mut self) {
+        if self.sub.latch_game_keys() {
+            self.interrupt.raise(IrqSource::Joystick);
+        } else {
+            self.schedule_game_key_reply(GAME_KEY_RETRY_MICROSECONDS);
+        }
+    }
+
+    fn schedule_game_key_reply(&mut self, microseconds: u64) {
+        let delay = u64::from(self.clocks.main_clock_hz) * microseconds / 1_000_000;
+        self.scheduler
+            .schedule(Event60::GameKeyReply, self.current_cycle + delay);
     }
 
     fn schedule_timer(&mut self) {
@@ -1200,6 +1229,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             self.schedule_cassette_byte();
         } else {
             self.scheduler.cancel(Event60::CassetteByte);
+            self.sub.release_cassette_byte();
         }
     }
 
@@ -1220,8 +1250,20 @@ impl<T: TraceSink> Pc6000Bus<T> {
     fn apply_ppi_effect(&mut self, effect: PpiEffect) {
         match effect {
             PpiEffect::SetBank(window) => self.apply_bank_window(window),
-            PpiEffect::SubCommand(SUB_COMMAND_JOYSTICK_TRIGGER) => {
-                self.interrupt.raise(IrqSource::Joystick);
+            PpiEffect::SubCommand(SUB_COMMAND_TOGGLE_KANA)
+                if self.model.has_extended_keyboard() =>
+            {
+                self.sub.toggle_kana();
+            }
+            PpiEffect::SubCommand(SUB_COMMAND_TOGGLE_KATAKANA)
+                if self.model.has_extended_keyboard() =>
+            {
+                self.sub.toggle_katakana();
+            }
+            PpiEffect::SubCommand(SUB_COMMAND_GAME_KEYS) => {
+                if !self.scheduler.is_scheduled(Event60::GameKeyReply) {
+                    self.schedule_game_key_reply(GAME_KEY_REPLY_MICROSECONDS);
+                }
             }
             PpiEffect::SubCommand(SUB_COMMAND_CASSETTE_PLAY) => self.set_cassette_motor(true),
             PpiEffect::SubCommand(SUB_COMMAND_CASSETTE_STOP) => self.set_cassette_motor(false),
@@ -1484,6 +1526,8 @@ mod tests {
     /// System-latch byte that enables the cassette motor while keeping the timer
     /// disabled (bit 0 set), to isolate cassette interrupts.
     const MOTOR_ON_TIMER_OFF: u8 = SYSTEM_LATCH_CASSETTE_MOTOR | 0x01;
+    /// Vector of the answer to a query of the game keys.
+    const GAME_KEY_VECTOR: u8 = 0x16;
 
     fn fire_next_event(bus: &mut Pc6000Bus) -> Option<u8> {
         let next = bus
@@ -1508,9 +1552,9 @@ mod tests {
         bus.system_latch_write(MOTOR_ON_TIMER_OFF);
 
         assert_eq!(fire_next_event(&mut bus), Some(CASSETTE_DATA_VECTOR));
-        assert_eq!(bus.sub.current_keycode(), 0xA1);
+        assert_eq!(bus.sub.latch(), 0xA1);
         assert_eq!(fire_next_event(&mut bus), Some(CASSETTE_DATA_VECTOR));
-        assert_eq!(bus.sub.current_keycode(), 0xB2);
+        assert_eq!(bus.sub.latch(), 0xB2);
         assert_eq!(fire_next_event(&mut bus), Some(CASSETTE_END_VECTOR));
 
         assert!(!bus.cassette_active);
@@ -1544,7 +1588,7 @@ mod tests {
             Some(header_end + gap / 2 + gap)
         );
         assert_eq!(fire_next_event(&mut bus), Some(CASSETTE_DATA_VECTOR));
-        assert_eq!(bus.sub.current_keycode(), 0x55);
+        assert_eq!(bus.sub.latch(), 0x55);
     }
 
     #[test]
@@ -1558,7 +1602,7 @@ mod tests {
 
         bus.io_write(0x90, SUB_COMMAND_CASSETTE_PLAY);
         assert_eq!(fire_next_event(&mut bus), Some(CASSETTE_DATA_VECTOR));
-        assert_eq!(bus.sub.current_keycode(), 0x10);
+        assert_eq!(bus.sub.latch(), 0x10);
 
         bus.io_write(0x90, SUB_COMMAND_CASSETTE_STOP);
         assert!(!bus.cassette_active);
@@ -1566,7 +1610,7 @@ mod tests {
 
         bus.io_write(0x90, SUB_COMMAND_CASSETTE_PLAY);
         assert_eq!(fire_next_event(&mut bus), Some(CASSETTE_DATA_VECTOR));
-        assert_eq!(bus.sub.current_keycode(), 0x20);
+        assert_eq!(bus.sub.latch(), 0x20);
     }
 
     #[test]
@@ -1578,9 +1622,63 @@ mod tests {
         // Isolate the key-scan path from cassette delivery.
         bus.scheduler.cancel(Event60::CassetteByte);
 
-        bus.push_keyboard_scancode(0x41);
-        assert_eq!(fire_next_event(&mut bus), None);
-        assert_eq!(bus.sub.current_keycode(), 0x00);
+        // Hold the key for one second, longer than the delay of the key repeat.
+        bus.push_keyboard_scancode(0x0A);
+        while bus.current_cycle() < u64::from(bus.cpu_clock_hz()) {
+            assert_eq!(fire_next_event(&mut bus), None);
+        }
+        assert_eq!(bus.sub.latch(), 0x00);
+    }
+
+    /// Fires events until an interrupt arrives and returns its vector.
+    fn next_irq_vector(bus: &mut Pc6000Bus) -> u8 {
+        loop {
+            if let Some(vector) = fire_next_event(bus) {
+                return vector;
+            }
+        }
+    }
+
+    #[test]
+    fn a_game_key_answer_waits_for_the_read_of_a_tape_byte() {
+        let mut bus: Pc6000Bus = Pc6000Bus::new(Pc6000Model::Pc6001, 48_000);
+        bus.scheduler.cancel(Event60::Vrtc);
+        bus.insert_cassette("p6", &[0xA1]).expect("tape parses");
+        bus.system_latch_write(MOTOR_ON_TIMER_OFF);
+        assert_eq!(next_irq_vector(&mut bus), CASSETTE_DATA_VECTOR);
+
+        bus.io_write(0x90, SUB_COMMAND_GAME_KEYS);
+        let end = bus.current_cycle() + u64::from(bus.cpu_clock_hz()) / 200;
+        while bus.current_cycle() < end {
+            assert_eq!(fire_next_event(&mut bus), None);
+        }
+        assert_eq!(bus.io_read(0x90).0, 0xA1);
+        assert_eq!(next_irq_vector(&mut bus), GAME_KEY_VECTOR);
+        assert_eq!(bus.io_read(0x90).0, 0x00);
+    }
+
+    #[test]
+    fn an_unread_last_tape_byte_blocks_no_key_after_the_tape() {
+        const KEY_A: u8 = 0x0A;
+        const NORMAL_KEY_VECTOR: u8 = 0x02;
+        for queries_game_keys in [false, true] {
+            let mut bus: Pc6000Bus = Pc6000Bus::new(Pc6000Model::Pc6001, 48_000);
+            bus.scheduler.cancel(Event60::Vrtc);
+            bus.insert_cassette("p6", &[0xA1]).expect("tape parses");
+            bus.system_latch_write(MOTOR_ON_TIMER_OFF);
+            assert_eq!(next_irq_vector(&mut bus), CASSETTE_DATA_VECTOR);
+            assert_eq!(next_irq_vector(&mut bus), CASSETTE_END_VECTOR);
+
+            let expected = if queries_game_keys {
+                bus.io_write(0x90, SUB_COMMAND_GAME_KEYS);
+                (GAME_KEY_VECTOR, 0x00)
+            } else {
+                bus.push_keyboard_scancode(KEY_A);
+                (NORMAL_KEY_VECTOR, b'a')
+            };
+            assert_eq!(next_irq_vector(&mut bus), expected.0);
+            assert_eq!(bus.io_read(0x90).0, expected.1);
+        }
     }
 
     #[test]

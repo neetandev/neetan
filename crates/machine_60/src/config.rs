@@ -70,6 +70,18 @@ impl Pc6000Model {
         }
     }
 
+    /// Whether the keyboard has the MODE and CAPS keys and the sub-controller
+    /// takes the commands that switch the kana state (mkII and later).
+    pub const fn has_extended_keyboard(self) -> bool {
+        match self {
+            Pc6000Model::Pc6001 => false,
+            Pc6000Model::Pc6001Mk2
+            | Pc6000Model::Pc6601
+            | Pc6000Model::Pc6001Mk2Sr
+            | Pc6000Model::Pc6601Sr => true,
+        }
+    }
+
     /// Whether the machine has a non-intelligent built-in uPD765A floppy drive.
     pub const fn has_builtin_fdd(self) -> bool {
         match self {

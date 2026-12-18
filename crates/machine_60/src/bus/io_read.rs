@@ -9,11 +9,15 @@ impl<T: TraceSink> Pc6000Bus<T> {
     /// Reads a byte and reports whether the hardware decoded the port.
     pub fn io_read(&mut self, port: u16) -> (u8, bool) {
         match port & 0xF0 {
-            0x90 => (
-                self.ppi
-                    .read((port & 0x03) as u8, self.sub.current_keycode()),
-                true,
-            ),
+            0x90 => {
+                let offset = (port & 0x03) as u8;
+                let latch = if offset == 0 {
+                    self.sub.read_latch()
+                } else {
+                    self.sub.latch()
+                };
+                (self.ppi.read(offset, latch), true)
+            }
             0xA0 => (self.psg_read(port), true),
             0xB0 if !self.model.is_sr() && self.model.has_builtin_fdd() && port & 0xFF == 0xB2 => {
                 (self.fdc_read(port), true)

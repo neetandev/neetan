@@ -189,7 +189,7 @@ fn sr_joystick_trigger_uses_fixed_vector() {
     bus.io_write(0xB9, 0x80);
     bus.io_write(0x90, 0x06);
 
-    assert_eq!(bus.acknowledge_irq().vector, 0x16);
+    assert_eq!(next_irq_vector(bus), 0x16);
 }
 
 #[test]
