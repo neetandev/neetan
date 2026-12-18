@@ -593,6 +593,25 @@
       ]
     },
     {
+      "title": "Relics",
+      "title-original": "レリクス",
+      "developer": "Bothtec",
+      "publisher": "Bothtec",
+      "year": 1986,
+      "genre": "Action",
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.6",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      },
+      "features": [
+        "amd-98"
+      ]
+    },
+    {
       "title": "SimCity 2000",
       "title-original": "シムシティ2000",
       "developer": "Maxis",
