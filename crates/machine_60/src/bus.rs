@@ -537,7 +537,6 @@ impl<T: TraceSink> Pc6000Bus<T> {
         state: Pc6000BusState,
     ) -> Result<(), save_state::SaveStateError> {
         if state.scanline >= LINES_PER_FRAME as u16
-            || state.timer_hz_divider == 0
             || !matches!(state.sr_text_rows, 20 | 25)
             || state.background_color_bank > 7
             || state.automation_audio_remainder >= self.automation_timebase().0
@@ -1916,5 +1915,22 @@ mod tests {
 
         state.automation_audio_remainder = bus.automation_timebase().0;
         assert!(bus.restore_runtime_state(state).is_err());
+    }
+
+    #[test]
+    fn state_restore_accepts_a_timer_divider_of_zero() {
+        let mut bus: Pc6000Bus = Pc6000Bus::new(Pc6000Model::Pc6001Mk2, 48_000);
+        bus.io_write(0xF6, 0);
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+
+        let mut restored: Pc6000Bus = Pc6000Bus::new(Pc6000Model::Pc6001Mk2, 48_000);
+        assert_ne!(restored.timer_hz_div, 0);
+        restored
+            .restore_runtime_state(state)
+            .expect("a timer divider of zero restores");
+        assert_eq!(restored.timer_hz_div, 0);
+        assert_eq!(restored.timer_period(), bus.timer_period());
     }
 }
