@@ -108,13 +108,15 @@ SYSTEM_DISK_COLUMN equ 22       ; Text column of the system disk message
 
 ; Fills the image up to an offset with pseudo-random bits from a 32-bit linear
 ; congruential generator. Each bit is one draw and 43 percent of the bits are one.
-%macro noise_fill 2             ; %1 = end offset, %2 = seed
-    %assign %%state %2
+; All unused bytes of the image hold this noise. Many games read the ROM as a
+; noise source.
+%assign noise_state 0xEF8DE0C1
+%macro noise_fill 1             ; %1 = end offset
     %rep %1 - ($ - $$)
         %assign %%value 0
         %rep 8
-            %assign %%state (%%state * 1664525 + 1013904223) & 0xFFFFFFFF
-            %assign %%value (%%value << 1) | ((%%state >> 24) < 110)
+            %assign noise_state (noise_state * 1664525 + 1013904223) & 0xFFFFFFFF
+            %assign %%value (%%value << 1) | ((noise_state >> 24) < 110)
         %endrep
         db %%value
     %endrep
@@ -134,18 +136,12 @@ basic_entry:
 ; ===========================================================================
 ; Section 1: model-specific ROM data area
 ; ===========================================================================
-; The Rust HLE BIOS setup installs the NEC copyright marker here. Its offset
-; differs between BIOS generations.
+; The Rust HLE BIOS setup installs the NEC copyright marker at offset 0x0DD8 or
+; 0x0DE2. The offset differs between BIOS generations.
 
-    times 0x0DD8 - ($ - $$) db 0xFF
-
-; Highway Star reads the BASIC ROM as a noise source for its graphics.
-    times 0x1000 - ($ - $$) db 0xFF
-    noise_fill 0x8000, 0xACE1
+    noise_fill 0x0D38E
 
 ; DOS 3.3 probes these bytes at offset 0xD38E.
-    times 0x0D38E - ($ - $$) db 0xFF
-
 dos330_probe:
     mov  al, [es:di]
     test al, 0x10
@@ -159,14 +155,19 @@ dos330_probe:
     mov  byte [0x09D7], 0x70
     mov  byte [0x09D8], 0x71
 .done:
+    noise_fill 0x10E80
+
+; Function flags at F8E8:0000h-003Fh. FFh marks a model without flags.
+function_flags:
+    times 0x40 db 0xFF
+
+    noise_fill BIOS_BASE_OFF
 
 ; ===========================================================================
 ; Section 2: BIOS code region at offset 0x15800 (physical 0xFD800)
 ; ===========================================================================
 ; All interrupt handler stubs live here. IVT entries use segment 0xFD80
 ; with offsets relative to that segment base.
-
-    times BIOS_BASE_OFF - ($ - $$) db 0xFF
 
 ; --- Metadata header at fixed offset 0x15800 ---
 ; The Rust side reads these at BIOS_CODE_OFFSET + 0/2/4/6/8/10/12 to find entry
@@ -604,13 +605,19 @@ system_disk_message_end:
 ; CPU begins execution here at cold reset (FFFF:0000 = physical 0xFFFF0).
 ; FAR JMP to the ITF entry point stub.
 
-    times 0x17FF0 - ($ - $$) db 0xFF
+    noise_fill 0x17FF0
 
 reset_vector:
     jmp BIOS_CODE_SEG:itf_entry - BIOS_BASE_OFF
+    noise_fill 0x17FFE
+
+; IBM PC model byte at F000:FFFEh. DOS/16M extenders read it to find the machine
+; type. E1h makes them wait for an 8042 keyboard controller.
+pc_model_byte:
+    db 0xFF
 
 ; ===========================================================================
-; Pad to exactly 96 KB (98304 bytes)
+; Fill to exactly 96 KB (98304 bytes)
 ; ===========================================================================
 
-    times 0x18000 - ($ - $$) db 0xFF
+    noise_fill 0x18000

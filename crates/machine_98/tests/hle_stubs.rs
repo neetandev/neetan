@@ -360,25 +360,36 @@ fn sound_bios_stub_returns_from_int_d2h_with_a_balanced_stack() {
     );
 }
 
-/// Highway Star reads the BASIC ROM as a noise source for its graphics.
+/// Many games read the ROM as a noise source.
 #[test]
-fn basic_rom_area_serves_as_a_noise_source() {
-    const NOISE_START: u32 = 0xEC000;
-    const NOISE_LENGTH: u32 = 0x1800;
+fn unused_rom_bytes_serve_as_a_noise_source() {
+    const ROM_START: usize = 0xE8000;
+    const FUNCTION_FLAGS_SIZE: usize = 0x40;
 
     let mut machine = create_vm();
-    let bytes: Vec<u8> = (NOISE_START..NOISE_START + NOISE_LENGTH)
+    let rom: Vec<u8> = (ROM_START as u32..0x100000)
         .map(|address| machine.bus.read_byte(address))
         .collect();
 
-    let one_bits: u32 = bytes.iter().map(|byte| byte.count_ones()).sum();
-    let share = f64::from(one_bits) / f64::from(NOISE_LENGTH * 8);
+    for area in [
+        0xE8E10..0xF538E,
+        0xF53C0..0xF8E80,
+        0xF8EC0..0xFD800,
+        0xFF400..0xFFFF0,
+    ] {
+        let start = area.start;
+        let bytes = &rom[start - ROM_START..area.end - ROM_START];
+        let one_bits: u32 = bytes.iter().map(|byte| byte.count_ones()).sum();
+        let share = f64::from(one_bits) / (bytes.len() * 8) as f64;
+        assert!(
+            (0.42..=0.44).contains(&share),
+            "{start:#X}: share of one bits is {share}"
+        );
+    }
     assert!(
-        (0.42..=0.44).contains(&share),
-        "share of one bits is {share}"
+        rom.windows(FUNCTION_FLAGS_SIZE + 1)
+            .all(|window| window.iter().any(|&byte| byte != 0xFF)),
+        "only the function flags hold a run of FFh"
     );
-    assert!(
-        bytes.iter().any(|&byte| byte != bytes[0]),
-        "the area must not be constant"
-    );
+    assert_eq!(rom[0xFFFFE - ROM_START], 0xFF, "IBM PC model byte");
 }
