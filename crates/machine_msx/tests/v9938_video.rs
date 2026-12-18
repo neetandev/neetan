@@ -221,6 +221,47 @@ fn vertical_retrace_follows_the_adjusted_display_window() {
 }
 
 #[test]
+/// The line count bit sets picture end, retrace and counter limit in every display mode.
+fn line_count_bit_applies_to_every_display_mode() {
+    for (register_zero, register_one) in [
+        (0x00, 0x00),
+        (0x00, 0x08),
+        (0x00, 0x10),
+        (0x02, 0x00),
+        (0x04, 0x00),
+        (0x04, 0x10),
+        (0x06, 0x00),
+        (0x0E, 0x00),
+    ] {
+        for (register_nine, start, lines, reset_line) in
+            [(0x00, 35, 192, 235u8), (0x80, 25, 212, 245)]
+        {
+            let context = format!("R#0 {register_zero:#04X}, R#1 {register_one:#04X}, {lines}");
+            let mut bus = adjusted_display_bus(register_nine, 0x00);
+            write_register(&mut bus, 0, register_zero);
+            write_register(&mut bus, 1, register_one);
+            assert_eq!(bus.vdp_render_state().active_lines(), lines, "{context}");
+            let display_end = vertical_phase_cycle(262 + start + u64::from(lines));
+            run_bus_to(&mut bus, display_end - 1);
+            assert_eq!(bus.vdp_status() & 0x80, 0, "{context}");
+            assert_eq!(read_status(&mut bus, 2) & 0x40, 0, "{context}");
+            run_bus_to(&mut bus, display_end);
+            assert_eq!(bus.vdp_status() & 0x80, 0x80, "{context}");
+            assert_eq!(read_status(&mut bus, 2) & 0x40, 0x40, "{context}");
+
+            for (display_line, expected) in [(reset_line - 1, true), (reset_line, false)] {
+                write_register(&mut bus, 0, register_zero);
+                write_register(&mut bus, 19, display_line);
+                write_register(&mut bus, 0, register_zero | 0x10);
+                let end = bus.current_cycle() + 2 * FRAME_CYCLES;
+                run_bus_to(&mut bus, end);
+                assert_eq!(bus.has_irq(), expected, "line {display_line}, {context}");
+            }
+        }
+    }
+}
+
+#[test]
 /// An interrupt line at or past the counter reset matches neither the flag nor the interrupt.
 fn interrupt_line_past_the_counter_reset_never_matches() {
     for (register_nine, reset_line) in [(0x00, 235u8), (0x80, 245)] {

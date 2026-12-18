@@ -280,17 +280,7 @@ impl MsxVdpRenderState {
 
     /// Number of active display lines.
     pub const fn active_lines(self) -> u16 {
-        if self.version.is_v99x8()
-            && self.registers[9] & 0x80 != 0
-            && matches!(
-                self.display_mode(),
-                MsxVdpDisplayMode::Text2
-                    | MsxVdpDisplayMode::Graphics4
-                    | MsxVdpDisplayMode::Graphics5
-                    | MsxVdpDisplayMode::Graphics6
-                    | MsxVdpDisplayMode::Graphics7
-            )
-        {
+        if self.version.is_v99x8() && self.registers[9] & 0x80 != 0 {
             212
         } else {
             192
