@@ -823,6 +823,19 @@
       }
     },
     {
+      "title": "Youkai Tantei Chima Chima",
+      "title-original": "妖怪探偵ちまちま",
+      "developer": "Alex Bros",
+      "publisher": "Bothtec",
+      "year": 1985,
+      "genre": "Action",
+      "machine": "PC9801VM",
+      "status": "untested",
+      "features": [
+        "amd-98"
+      ]
+    },
+    {
       "title": "Ys",
       "title-original": "イース",
       "developer": "Nihon Falcom",
