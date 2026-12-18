@@ -340,14 +340,17 @@
       "publisher": "System Sacom",
       "year": 1986,
       "genre": "Action RPG",
-      "machine": "PC9801F",
+      "machine": "PC9801VM",
       "status": "working",
       "version": "2026.12.5",
       "environments": {
         "rom-bios": "working",
         "hle-bios": "working",
         "hle-os": "n/a"
-      }
+      },
+      "features": [
+        "amd-98"
+      ]
     },
     {
       "title": "Mujintou Monogatari",
