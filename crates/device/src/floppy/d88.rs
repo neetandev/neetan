@@ -21,6 +21,9 @@ const TRACK_MAX: usize = 164;
 /// D88 sector header size.
 const SECTOR_HEADER_SIZE: usize = 16;
 
+/// Largest size code with a defined sector length (16384 bytes).
+const MAX_SIZE_CODE: u8 = 7;
+
 /// D88 disk media type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum D88MediaType {
@@ -238,6 +241,14 @@ impl D88Disk {
     }
 
     /// Parses a D88 disk image from raw bytes.
+    ///
+    /// The size fields of the sector headers give the layout of a track. Some
+    /// dumps give a sector without a readable data field the size zero and
+    /// still store its slot. When the size fields lead past the end of the
+    /// track, a track whose area is filled exactly by slots of nominal length
+    /// for the size zero sectors parses with that layout. A track that fits
+    /// neither layout keeps the layout of the size fields, or gives an error
+    /// when that layout leads past the end of the image.
     #[allow(clippy::needless_range_loop)]
     pub fn from_bytes(data: &[u8]) -> Result<Self, D88Error> {
         if data.len() < HEADER_SIZE {
@@ -280,62 +291,29 @@ impl D88Disk {
             if offset == 0 {
                 continue;
             }
-            let mut pos = offset as usize;
-            let mut sectors = Vec::new();
-
-            // Read sectors until we run out of data or hit the next track.
+            let track_start = offset as usize;
             let track_end = Self::find_track_end(&track_offsets, offset, disk_size);
-
-            loop {
-                if pos + SECTOR_HEADER_SIZE > data.len() || pos >= track_end {
-                    break;
-                }
-
-                let c = data[pos];
-                let h = data[pos + 1];
-                let r = data[pos + 2];
-                let n = data[pos + 3];
-                let sector_count = u16::from_le_bytes([data[pos + 4], data[pos + 5]]);
-                let mfm_flag = data[pos + 6];
-                let deleted = data[pos + 7];
-                let status = data[pos + 8];
-                let mut reserved = [0u8; 5];
-                reserved.copy_from_slice(&data[pos + 9..pos + 14]);
-                let sector_data_size =
-                    u16::from_le_bytes([data[pos + 0x0E], data[pos + 0x0F]]) as usize;
-
-                let data_start = pos + SECTOR_HEADER_SIZE;
-                let data_end = data_start + sector_data_size;
-
-                if data_end > data.len() {
-                    return Err(D88Error::TruncatedSector {
-                        track: track_idx,
-                        offset: pos,
-                    });
-                }
-
-                let sector_data = data[data_start..data_end].to_vec();
-
-                sectors.push(D88Sector {
-                    cylinder: c,
-                    head: h,
-                    record: r,
-                    size_code: n,
-                    sector_count,
-                    mfm_flag,
-                    deleted,
-                    status,
-                    reserved,
-                    data: sector_data,
-                    source_offset: Some(data_start as u64),
-                });
-
-                pos = data_end;
-
-                if sectors.len() >= sector_count as usize && sector_count > 0 {
-                    break;
-                }
-            }
+            let sized_walk = Self::parse_track(data, track_start, track_end, false);
+            let fits_track = matches!(&sized_walk, Ok((_, walk_end)) if *walk_end <= track_end);
+            let slot_walk = if fits_track {
+                None
+            } else {
+                Self::parse_track(data, track_start, track_end, true)
+                    .ok()
+                    .filter(|(sectors, walk_end)| {
+                        *walk_end == track_end
+                            && sectors
+                                .first()
+                                .is_some_and(|first| first.sector_count as usize == sectors.len())
+                    })
+            };
+            let (sectors, _) = match slot_walk {
+                Some(walk) => walk,
+                None => sized_walk.map_err(|error_offset| D88Error::TruncatedSector {
+                    track: track_idx,
+                    offset: error_offset,
+                })?,
+            };
 
             if !sectors.is_empty() {
                 tracks[track_idx] = Some(D88Track { sectors });
@@ -348,6 +326,61 @@ impl D88Disk {
             media_type,
             tracks,
         })
+    }
+
+    /// Walks the sector headers of a track and returns its sectors and the
+    /// offset after the last one. The size field of a header gives the length
+    /// of the data that follows it. With `nominal_empty_slots`, a size field of
+    /// zero stands for a slot with the nominal length of the size code, and the
+    /// sector holds the bytes of the slot. Returns the offset of the header
+    /// whose data extends past the end of the image as the error.
+    fn parse_track(
+        data: &[u8],
+        track_start: usize,
+        track_end: usize,
+        nominal_empty_slots: bool,
+    ) -> Result<(Vec<D88Sector>, usize), usize> {
+        let mut pos = track_start;
+        let mut sectors = Vec::new();
+
+        while pos + SECTOR_HEADER_SIZE <= data.len() && pos < track_end {
+            let size_code = data[pos + 3];
+            let sector_count = u16::from_le_bytes([data[pos + 4], data[pos + 5]]);
+            let mut reserved = [0u8; 5];
+            reserved.copy_from_slice(&data[pos + 9..pos + 14]);
+            let size_field = u16::from_le_bytes([data[pos + 0x0E], data[pos + 0x0F]]) as usize;
+            let data_size = if size_field == 0 && nominal_empty_slots {
+                128usize << size_code.min(MAX_SIZE_CODE)
+            } else {
+                size_field
+            };
+
+            let data_start = pos + SECTOR_HEADER_SIZE;
+            let data_end = data_start + data_size;
+            let sector_data = data.get(data_start..data_end).ok_or(pos)?.to_vec();
+
+            sectors.push(D88Sector {
+                cylinder: data[pos],
+                head: data[pos + 1],
+                record: data[pos + 2],
+                size_code,
+                sector_count,
+                mfm_flag: data[pos + 6],
+                deleted: data[pos + 7],
+                status: data[pos + 8],
+                reserved,
+                data: sector_data,
+                source_offset: Some(data_start as u64),
+            });
+
+            pos = data_end;
+
+            if sectors.len() >= sector_count as usize && sector_count > 0 {
+                break;
+            }
+        }
+
+        Ok((sectors, pos))
     }
 
     /// Finds the sector matching the given C/H/R/N on the appropriate track.
@@ -1113,6 +1146,136 @@ mod tests {
 
         let serialized = disk.to_bytes();
         assert_eq!(serialized, image);
+    }
+
+    /// Builds an image with two tracks of 256 byte slots. The size field of
+    /// the second sector of track 0 is zero and its slot holds FFh bytes.
+    fn build_test_d88_with_zero_size_field() -> Vec<u8> {
+        let mut sectors = [[0xFFu8; 256]; 3];
+        sectors[0].fill(0x11);
+        sectors[2].fill(0x33);
+        let mut image = build_test_d88(
+            0x00,
+            &[
+                (0x26, 0, 1, 1, &sectors[0]),
+                (0x26, 0, 2, 1, &sectors[1]),
+                (0x26, 0, 3, 1, &sectors[2]),
+            ],
+        );
+        let second_header = HEADER_SIZE + SECTOR_HEADER_SIZE + 256;
+        image[second_header + 0x08] = D88_STATUS_ID_CRC_ERROR;
+        image[second_header + 0x0E..second_header + 0x10].fill(0);
+
+        let next_track = image.len() as u32;
+        image[0x24..0x28].copy_from_slice(&next_track.to_le_bytes());
+        let mut header = [0u8; SECTOR_HEADER_SIZE];
+        header[..5].copy_from_slice(&[0x26, 1, 1, 1, 1]);
+        header[0x0F] = 1;
+        image.extend_from_slice(&header);
+        image.extend_from_slice(&[0x44; 256]);
+        let disk_size = image.len() as u32;
+        image[0x1C..0x20].copy_from_slice(&disk_size.to_le_bytes());
+        image
+    }
+
+    #[test]
+    fn zero_size_field_with_a_stored_slot_keeps_all_sectors() {
+        let image = build_test_d88_with_zero_size_field();
+        let disk = D88Disk::from_bytes(&image).unwrap();
+
+        assert_eq!(disk.sector_count(0), 3);
+        assert_eq!(disk.sector_count(1), 1);
+        let sector = disk.sector_at_index(0, 1).unwrap();
+        assert_eq!(sector.record, 2);
+        assert_eq!(sector.defect(), SectorDefect::IdCrcError);
+        assert_eq!(sector.data, [0xFF; 256]);
+        let sector = disk.sector_at_index(0, 2).unwrap();
+        assert_eq!((sector.record, sector.data[0]), (3, 0x33));
+        let data_start = HEADER_SIZE + 2 * (SECTOR_HEADER_SIZE + 256) + SECTOR_HEADER_SIZE;
+        assert_eq!(sector.source_offset, Some(data_start as u64));
+    }
+
+    #[test]
+    fn saved_zero_size_field_records_the_slot_length() {
+        let image = build_test_d88_with_zero_size_field();
+        let disk = D88Disk::from_bytes(&image).unwrap();
+
+        let saved = disk.to_bytes();
+        let mut expected = image;
+        let second_header = HEADER_SIZE + SECTOR_HEADER_SIZE + 256;
+        expected[second_header + 0x0F] = 1;
+        assert_eq!(saved, expected);
+
+        let reloaded = D88Disk::from_bytes(&saved).unwrap();
+        assert_eq!(reloaded.sector_count(0), 3);
+        assert_eq!(
+            reloaded.sector_at_index(0, 1).unwrap().defect(),
+            SectorDefect::IdCrcError
+        );
+        assert_eq!(reloaded.to_bytes(), saved);
+    }
+
+    #[test]
+    fn zero_size_field_in_front_of_a_large_image_keeps_all_sectors() {
+        let mut image = build_test_d88_with_zero_size_field();
+        image.resize(image.len() + 0x11000, 0);
+        let disk_size = image.len() as u32;
+        image[0x1C..0x20].copy_from_slice(&disk_size.to_le_bytes());
+
+        let disk = D88Disk::from_bytes(&image).unwrap();
+        let records: Vec<u8> = (0..disk.sector_count(0))
+            .map(|slot| disk.sector_at_index(0, slot).unwrap().record)
+            .collect();
+        assert_eq!(records, [1, 2, 3]);
+
+        for slot in 0..3 {
+            image[HEADER_SIZE + slot * (SECTOR_HEADER_SIZE + 256) + 4] = 4;
+        }
+        let disk = D88Disk::from_bytes(&image).unwrap();
+        assert_eq!(disk.sector_at_index(0, 2).unwrap().data.len(), 0xFFFF);
+    }
+
+    #[test]
+    fn zero_size_field_without_a_stored_slot_holds_no_data() {
+        let image = build_test_d88(
+            0x00,
+            &[
+                (0, 0, 1, 1, &[0x11; 256]),
+                (0, 0, 2, 1, &[]),
+                (0, 0, 3, 1, &[0x33; 256]),
+            ],
+        );
+        let disk = D88Disk::from_bytes(&image).unwrap();
+
+        assert_eq!(disk.sector_count(0), 3);
+        assert!(disk.sector_at_index(0, 1).unwrap().data.is_empty());
+        assert_eq!(disk.sector_at_index(0, 2).unwrap().data, [0x33; 256]);
+        assert_eq!(disk.to_bytes(), image);
+    }
+
+    #[test]
+    fn truncated_track_is_rejected() {
+        let second_header = HEADER_SIZE + SECTOR_HEADER_SIZE + 256;
+
+        let mut short_slot = build_test_d88_with_zero_size_field();
+        short_slot.truncate(second_header + 2 * SECTOR_HEADER_SIZE + 256 + 128);
+        short_slot[0x24..0x28].fill(0);
+        let disk_size = short_slot.len() as u32;
+        short_slot[0x1C..0x20].copy_from_slice(&disk_size.to_le_bytes());
+        assert!(matches!(
+            D88Disk::from_bytes(&short_slot),
+            Err(D88Error::TruncatedSector { track: 0, offset })
+                if offset == second_header + SECTOR_HEADER_SIZE
+        ));
+
+        let mut missing_sector = build_test_d88_with_zero_size_field();
+        for slot in 0..3 {
+            missing_sector[HEADER_SIZE + slot * (SECTOR_HEADER_SIZE + 256) + 4] = 4;
+        }
+        assert!(matches!(
+            D88Disk::from_bytes(&missing_sector),
+            Err(D88Error::TruncatedSector { track: 0, .. })
+        ));
     }
 
     #[test]
