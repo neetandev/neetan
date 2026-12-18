@@ -1086,8 +1086,12 @@ impl<T: TraceSink> Pc6000Bus<T> {
         (u64::from(self.clocks.main_clock_hz) / CASSETTE_BYTE_HZ).max(1)
     }
 
+    /// Schedules the next cassette byte after the leader of its block.
     fn schedule_cassette_byte(&mut self) {
-        let fire = self.current_cycle + self.cassette_byte_period();
+        let leader_cycles = u64::from(self.cassette.leader_milliseconds())
+            * u64::from(self.clocks.main_clock_hz)
+            / 1000;
+        let fire = self.current_cycle + leader_cycles + self.cassette_byte_period();
         self.scheduler.schedule(Event60::CassetteByte, fire);
     }
 
@@ -1511,6 +1515,36 @@ mod tests {
 
         assert!(!bus.cassette_active);
         assert_eq!(bus.scheduler.next_event_cycle(), None);
+    }
+
+    #[test]
+    fn data_after_a_file_header_follows_the_leader() {
+        let mut bus: Pc6000Bus = Pc6000Bus::new(Pc6000Model::Pc6001, 48_000);
+        bus.scheduler.cancel(Event60::Vrtc);
+        bus.scheduler.cancel(Event60::KeyScan);
+        bus.scheduler.cancel(Event60::Scanline);
+        let mut image = vec![0xD3; 10];
+        image.extend_from_slice(b"GAME\0\0\x55");
+        bus.insert_cassette("cas", &image).expect("tape parses");
+        bus.system_latch_write(MOTOR_ON_TIMER_OFF);
+
+        for _ in 0..16 {
+            assert_eq!(fire_next_event(&mut bus), Some(CASSETTE_DATA_VECTOR));
+        }
+        let header_end = bus.current_cycle;
+        let gap = u64::from(bus.clocks.main_clock_hz) + bus.cassette_byte_period();
+        assert_eq!(bus.scheduler.next_event_cycle(), Some(header_end + gap));
+
+        // A restart of the motor inside the leader runs the whole leader again.
+        bus.set_current_cycle(header_end + gap / 2);
+        bus.system_latch_write(0x01);
+        bus.system_latch_write(MOTOR_ON_TIMER_OFF);
+        assert_eq!(
+            bus.scheduler.next_event_cycle(),
+            Some(header_end + gap / 2 + gap)
+        );
+        assert_eq!(fire_next_event(&mut bus), Some(CASSETTE_DATA_VECTOR));
+        assert_eq!(bus.sub.current_keycode(), 0x55);
     }
 
     #[test]
