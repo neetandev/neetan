@@ -141,8 +141,8 @@ const DIGITAL_GRAPHICS_PALETTE_BASE: usize = 8;
 /// Ref: undoc98 `io_dma.txt` (port 0x0439).
 const DMA_ACCESS_CTRL_20BIT: u8 = 0x04;
 
-/// System status register (port 0xF0 read) default for a minimal VM config.
-/// All bits clear = no sound board, no IDE interface installed.
+/// System status register (port 0xF0 read) default of the 80286 and later machines.
+/// All bits clear = built-in hard disk present, fast refresh, 80286/80386 CPU mode.
 /// Ref: undoc98 `io_cpu.txt` (port 0xF0)
 const SYSTEM_STATUS_DEFAULT: u8 = 0x00;
 

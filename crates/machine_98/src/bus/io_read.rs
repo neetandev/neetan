@@ -446,7 +446,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
             // System status register.
             // Bit 5: 1 = no built-in IDE HDD (PC-9821 only).
-            0xF0 => {
+            0xF0 if self.machine_model.has_system_status_port() => {
                 let mut status = SYSTEM_STATUS_DEFAULT;
                 if self.machine_model.has_ide() && !self.ide.has_any_hdd() {
                     status |= 0x20;
@@ -933,6 +933,23 @@ mod tests {
         // Only bit 0 matters.
         bus.io_write_byte(0xA6, 0xFE);
         assert_eq!(bus.io_read_byte(0xA6), 0x00);
+    }
+
+    #[test]
+    fn port_f0_read_returns_system_status_of_each_model() {
+        for (machine_model, expected) in [
+            (MachineModel::PC9801F, 0xFF),
+            (MachineModel::PC9801VM, 0xFF),
+            (MachineModel::PC9801VX, 0x00),
+            (MachineModel::PC9801RS, 0x00),
+            (MachineModel::PC9801RA, 0x00),
+            // Bit 5 reports the missing built-in hard disk.
+            (MachineModel::PC9821AS, 0x20),
+            (MachineModel::PC9821AP, 0x20),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48000);
+            assert_eq!(bus.io_read_byte(0xF0), expected, "{machine_model}");
+        }
     }
 
     #[test]
