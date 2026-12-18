@@ -321,18 +321,17 @@
       "publisher": "System Sacom",
       "year": 1985,
       "genre": "Action RPG",
-      "notes": {
-        "en": "There is no music, since it needs the AMD-98 sound board",
-        "ja": "音楽の再生にはAMD-98サウンドボードが必要なため、音楽は流れません"
-      },
-      "machine": "PC9801F",
-      "status": "issues",
+      "machine": "PC9801VM",
+      "status": "working",
       "version": "2026.12.6",
       "environments": {
-        "rom-bios": "issues",
-        "hle-bios": "issues",
+        "rom-bios": "working",
+        "hle-bios": "working",
         "hle-os": "n/a"
-      }
+      },
+      "features": [
+        "amd-98"
+      ]
     },
     {
       "title": "Märchen Veil II",
