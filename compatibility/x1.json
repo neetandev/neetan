@@ -122,6 +122,21 @@
       "machine": "X1TURBO",
       "status": "working",
       "version": "2026.12.5"
+    },
+    {
+      "title": "Xanadu",
+      "title-original": "ザナドゥ",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1985,
+      "genre": "Action RPG",
+      "machine": "X1",
+      "status": "working",
+      "version": "2026.12.5",
+      "notes": {
+        "en": "Drive 2 needs a player disk. To make one, boot Disk B with a blank disk in drive 2.",
+        "ja": "ドライブ2にプレイヤーディスクが必要です。ドライブ2にブランクディスクを入れてDisk Bを起動すると作成できます"
+      }
     }
   ]
 }
