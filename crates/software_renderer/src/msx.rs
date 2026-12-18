@@ -2,9 +2,7 @@
 
 use alloc::{boxed::Box, vec, vec::Vec};
 
-use device::video_msx::{
-    MsxSpriteLineStatus, MsxVdpDisplayMode, MsxVdpRenderState, MsxVdpVersion, signed_adjust,
-};
+use device::video_msx::{MsxSpriteLineStatus, MsxVdpDisplayMode, MsxVdpRenderState, MsxVdpVersion};
 
 /// Width of the physically visible MSX1 NTSC output.
 pub const MSX_SURFACE_WIDTH: usize = 284;
@@ -304,9 +302,8 @@ impl MsxRenderer {
         }
 
         let active_line = usize::try_from(physical_line_signed - active_start).unwrap();
-        let horizontal_adjust = i16::from(signed_adjust(inputs.state.register(18) & 0x0F)) * 2;
         let active_start_x = if self.version.is_v99x8() {
-            28i16 + horizontal_adjust
+            28i16 + inputs.state.horizontal_picture_offset() * 2
         } else {
             i16::try_from(MSX_ACTIVE_START_X).unwrap()
         };
@@ -1856,10 +1853,10 @@ mod tests {
 
             let first = yjk_rgba(yjk_color(15, 2, 8));
             let second = yjk_rgba(yjk_color(14, 2, 8));
-            assert_eq!(pixel(&renderer, 28, 17), first, "{register_zero:02X}");
-            assert_eq!(pixel(&renderer, 29, 17), first, "{register_zero:02X}");
-            assert_eq!(pixel(&renderer, 30, 17), second, "{register_zero:02X}");
-            assert_eq!(pixel(&renderer, 31, 17), second, "{register_zero:02X}");
+            assert_eq!(pixel(&renderer, 36, 17), first, "{register_zero:02X}");
+            assert_eq!(pixel(&renderer, 37, 17), first, "{register_zero:02X}");
+            assert_eq!(pixel(&renderer, 38, 17), second, "{register_zero:02X}");
+            assert_eq!(pixel(&renderer, 39, 17), second, "{register_zero:02X}");
         }
     }
 
@@ -1886,8 +1883,8 @@ mod tests {
         );
         renderer.present_latched_frame();
 
-        assert_eq!(pixel(&renderer, 30, 17), palette_rgba(0x664));
-        assert_eq!(pixel(&renderer, 31, 17), palette_rgba(0x664));
+        assert_eq!(pixel(&renderer, 38, 17), palette_rgba(0x664));
+        assert_eq!(pixel(&renderer, 39, 17), palette_rgba(0x664));
     }
 
     #[test]
@@ -1911,10 +1908,10 @@ mod tests {
             );
             renderer.present_latched_frame();
 
-            assert_eq!(pixel(&renderer, 28, 17), palette_rgba(0x777));
-            assert_eq!(pixel(&renderer, 30, 17), yjk_rgba(yjk_color(14, 0, 0)));
-            assert_eq!(pixel(&renderer, 32, 17), palette_rgba(0x627));
-            assert_eq!(pixel(&renderer, 34, 17), yjk_rgba(yjk_color(14, 0, 0)));
+            assert_eq!(pixel(&renderer, 36, 17), palette_rgba(0x777));
+            assert_eq!(pixel(&renderer, 38, 17), yjk_rgba(yjk_color(14, 0, 0)));
+            assert_eq!(pixel(&renderer, 40, 17), palette_rgba(0x627));
+            assert_eq!(pixel(&renderer, 42, 17), yjk_rgba(yjk_color(14, 0, 0)));
         }
     }
 
@@ -2119,6 +2116,37 @@ mod tests {
             write_register(&mut vdp, 25, 0x00);
             assert_eq!(active_line_edges(&vdp), (column(28), column(539)));
         }
+    }
+
+    #[test]
+    /// The YJK bit shifts picture, mask and sprites right by four dots in every mode.
+    fn yjk_shifts_the_whole_picture_right() {
+        for register_zero in [0x06, 0x0E] {
+            for (register_eighteen, offset) in [(0x00, 8), (0x07, -6), (0x08, 24)] {
+                let column = |neutral: usize| neutral.checked_add_signed(offset).unwrap();
+                let mut vdp = MsxVdp::new(MsxVdpVersion::V9958, 0x20000);
+                write_register(&mut vdp, 0, register_zero);
+                write_register(&mut vdp, 1, 0x40);
+                write_register(&mut vdp, 8, 0x02);
+                write_register(&mut vdp, 18, register_eighteen);
+                write_register(&mut vdp, 25, 0x08);
+                write_vram(&mut vdp, 0, &[0xF8; 256]);
+                assert_eq!(active_line_edges(&vdp), (column(28), column(539)));
+                write_register(&mut vdp, 25, 0x0A);
+                assert_eq!(active_line_edges(&vdp), (column(44), column(539)));
+            }
+        }
+
+        let mut vdp = MsxVdp::new(MsxVdpVersion::V9958, 0x20000);
+        write_register(&mut vdp, 0, 0x06);
+        write_register(&mut vdp, 1, 0x40);
+        write_register(&mut vdp, 5, 0x27);
+        write_register(&mut vdp, 6, 1);
+        write_register(&mut vdp, 25, 0x08);
+        write_vram(&mut vdp, 0x1200, &[0xFF, 4, 0, 0, 0xD8]);
+        write_vram(&mut vdp, 0x1000, &[2]);
+        write_vram(&mut vdp, 0x0800, &[0xFF]);
+        assert_eq!(active_line_edges(&vdp), (44, 59));
     }
 
     #[test]
