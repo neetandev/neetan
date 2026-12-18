@@ -15,12 +15,15 @@ the PC-98 font ROM (`fonts/font.rom`, 282 KiB).
 
 | Image offset      | Address  | Content                                                          |
 |-------------------|----------|------------------------------------------------------------------|
-| `00000h`-`00DD7h` | `E8000h` | N88-BASIC entry traps                                            |
-| `00DD8h`-`00FFFh` | `E8DD8h` | model-specific ROM data area                                     |
-| `01000h`-`07FFFh` | `E9000h` | pseudo-random bytes, Highway Star reads them as a noise source   |
-| `08000h`-`157FFh` | `F0000h` | model-specific ROM data area, DOS 3.3 probe code at `0D38Eh`     |
-| `15800h`-`17FEFh` | `FD800h` | code segment `FD80h`: entry point table, HLE stubs, vector table |
-| `17FF0h`-`17FFFh` | `FFFF0h` | reset vector                                                     |
+| `00000h`          | `E8000h` | N88-BASIC entry traps                                            |
+| `00DD8h`/`00DE2h` | `E8DD8h` | NEC copyright marker, installed by the machine setup             |
+| `0D38Eh`          | `F538Eh` | DOS 3.3 probe code                                               |
+| `10E80h`-`10EBFh` | `F8E80h` | function flags of the model                                      |
+| `15800h`          | `FD800h` | code segment `FD80h`: entry point table, HLE stubs, vector table |
+| `17FF0h`          | `FFFF0h` | reset vector                                                     |
+| `17FFEh`          | `FFFFEh` | IBM PC model byte, read by DOS/16M extenders                     |
+
+All unused bytes hold pseudo-random noise. Many games read the ROM as a noise source.
 
 ## Build
 
