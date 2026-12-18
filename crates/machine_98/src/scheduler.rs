@@ -4,11 +4,12 @@ use common::SchedulerState;
 use device::{
     sound_blaster_16::SoundboardSb16Timer, soundboard_14::Soundboard14Timer,
     soundboard_26k::Soundboard26kTimer, soundboard_86::Soundboard86Timer,
+    soundboard_amd98::SoundboardAmd98Timer,
 };
 use stack_vec::StackVec;
 
 /// Number of distinct PC-98 event kinds.
-const EVENT98_KIND_COUNT: usize = 27;
+const EVENT98_KIND_COUNT: usize = 28;
 
 /// Kinds of scheduled PC-98 events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -69,6 +70,8 @@ pub enum Event98 {
     GdcMasterDrawingComplete,
     /// The VSYNC interrupt request follows the rise of the GDC vertical sync.
     GdcVsyncInterrupt,
+    /// AMD-98 board timer expires.
+    Amd98Timer,
 }
 
 #[cfg(test)]
@@ -132,6 +135,7 @@ impl Event98 {
         Self::GdcDrawingStart,
         Self::GdcMasterDrawingComplete,
         Self::GdcVsyncInterrupt,
+        Self::Amd98Timer,
     ];
 
     const fn from_index(index: usize) -> Self {
@@ -168,6 +172,7 @@ impl Event98 {
             Self::GdcDrawingStart => pc98::GDC_DRAWING_START,
             Self::GdcMasterDrawingComplete => pc98::GDC_MASTER_DRAWING_COMPLETE,
             Self::GdcVsyncInterrupt => pc98::GDC_VSYNC_INTERRUPT,
+            Self::Amd98Timer => pc98::AMD98_TIMER,
         }
     }
 }
@@ -196,6 +201,12 @@ impl From<Soundboard26kTimer> for Event98 {
             Soundboard26kTimer::FmTimer2A => Self::FmTimer2A,
             Soundboard26kTimer::FmTimer2B => Self::FmTimer2B,
         }
+    }
+}
+
+impl From<SoundboardAmd98Timer> for Event98 {
+    fn from(_: SoundboardAmd98Timer) -> Self {
+        Self::Amd98Timer
     }
 }
 

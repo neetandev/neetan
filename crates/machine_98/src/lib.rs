@@ -25,7 +25,8 @@ use device::{
     i8259a_pic::I8259aPicState, palette::PaletteState, printer::PrinterState,
     sound_blaster_16::SoundBlaster16State, soundboard_14::Soundboard14State,
     soundboard_26k::Soundboard26kState, soundboard_86::Soundboard86State,
-    upd765a_fdc::Upd765aFdcState, upd7220_gdc::GdcState, upd52611_crtc::Upd52611CrtcState,
+    soundboard_amd98::SoundboardAmd98State, upd765a_fdc::Upd765aFdcState, upd7220_gdc::GdcState,
+    upd52611_crtc::Upd52611CrtcState,
 };
 pub use machine::{
     Pc98Machine, Pc98RuntimeCpu, Pc9801F, Pc9801Ra, Pc9801Rs, Pc9801Vm, Pc9801Vx, Pc9821Ap,
@@ -130,6 +131,8 @@ pub struct Pc98InspectionState {
     pub soundboard_86: Option<Soundboard86State>,
     /// Sound Blaster 16 (CT2720) snapshot, if installed.
     pub sound_blaster_16: Option<SoundBlaster16State>,
+    /// System Sacom AMD-98 (three AY-3-8910) snapshot, if installed.
+    pub soundboard_amd98: Option<SoundboardAmd98State>,
     /// I-O DATA GA-1280A graphics accelerator snapshot, if installed.
     pub ga1280a: Option<Ga1280aState>,
     /// Beeper device snapshot.

@@ -7,6 +7,7 @@ use device::{
     grcg,
     i8253_pit::{PIT_FLAG_I, WriteResult},
     sasi::{SasiAction, SasiPhase},
+    soundboard_amd98::SoundboardAmd98Psg,
     upd765a_fdc::{FdcAction, SeekTarget},
     upd7220_gdc,
 };
@@ -349,6 +350,29 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 {
                     self.memory.font_write(addr, value);
                 }
+            }
+
+            // AMD-98 PSG registers.
+            0xD8 if let Some(ref mut amd98) = self.soundboard_amd98 => {
+                amd98.write_address(SoundboardAmd98Psg::First, value);
+            }
+            0xD9 if let Some(ref mut amd98) = self.soundboard_amd98 => {
+                amd98.write_address(SoundboardAmd98Psg::Second, value);
+            }
+            0xDA if let Some(ref mut amd98) = self.soundboard_amd98 => {
+                amd98.write_data(SoundboardAmd98Psg::First, value, self.current_cycle);
+            }
+            0xDB if let Some(ref mut amd98) = self.soundboard_amd98 => {
+                amd98.write_data(SoundboardAmd98Psg::Second, value, self.current_cycle);
+            }
+            // AMD-98 timer counter and control word.
+            0xDC if let Some(ref mut amd98) = self.soundboard_amd98 => {
+                amd98.write_timer_counter(value, self.current_cycle);
+                self.process_soundboard_amd98_actions();
+            }
+            0xDE if let Some(ref mut amd98) = self.soundboard_amd98 => {
+                amd98.write_timer_control(value, self.current_cycle);
+                self.process_soundboard_amd98_actions();
             }
 
             // A20 gate disable + V30 CPU mode switch + CPU reset/shutdown.

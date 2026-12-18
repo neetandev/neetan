@@ -1,7 +1,7 @@
 use common::{
     TraceAccessKind, TraceAccessWidth, TraceAddressSpace, TraceContext, TraceEvent, debug, warn,
 };
-use device::ga1280a::is_ga1280a_port;
+use device::{ga1280a::is_ga1280a_port, soundboard_amd98::SoundboardAmd98Psg};
 
 use crate::{
     Pc9801Bus, TraceSink,
@@ -444,6 +444,19 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
             }
 
+            // AMD-98 PSG data and timer counter.
+            0xDA if let Some(ref amd98) = self.soundboard_amd98 => {
+                amd98.read_data(SoundboardAmd98Psg::First)
+            }
+            0xDB if let Some(ref amd98) = self.soundboard_amd98 => {
+                amd98.read_data(SoundboardAmd98Psg::Second)
+            }
+            0xDC if let Some(ref mut amd98) = self.soundboard_amd98 => {
+                amd98.read_timer_counter(self.current_cycle)
+            }
+            // The timer control word is write-only.
+            0xDE if self.soundboard_amd98.is_some() => 0xFF,
+
             // System status register.
             // Bit 5: 1 = no built-in IDE HDD (PC-9821 only).
             0xF0 if self.machine_model.has_system_status_port() => {
@@ -453,6 +466,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
                 status
             }
+            // AMD-98 board ID.
+            0xF0 if let Some(ref amd98) = self.soundboard_amd98 => amd98.board_id(),
             // A20 gate state: bit 0 = 1 when masked (disabled), 0 when unmasked (enabled).
             0xF2 => 0xFF - (self.a20_enabled as u8),
             // A20 line control status (386+ CPU port).

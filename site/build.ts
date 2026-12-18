@@ -62,7 +62,7 @@ const SYSTEMS: readonly SystemDefinition[] = [
     workingImplications: [["hle-bios", "rom-bios"]],
     cpuModeModels: ["PC9801F", "PC9801VM", "PC9801VX"],
     bootModes: [],
-    features: ["pegc", "ga-1280a", "mt32", "sc55"],
+    features: ["pegc", "ga-1280a", "amd-98", "mt32", "sc55"],
   },
   {
     id: "pc88va",

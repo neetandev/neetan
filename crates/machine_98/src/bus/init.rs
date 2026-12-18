@@ -227,6 +227,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             soundboard_26k: None,
             soundboard_86: None,
             sound_blaster_16: None,
+            soundboard_amd98: None,
             ga1280a: None,
             beeper: Beeper::new(machine_model.beeper_kind(), clocks.pit_clock_hz),
             rtc: Upd4990aRtc::new(),

@@ -485,6 +485,10 @@ where
             bus.install_sound_blaster_16();
             info!("Installed Sound Blaster 16 (CT2720, YMF262 OPL3 + CT1741 DSP)");
         }
+        config::SoundboardType::Amd98 => {
+            bus.install_soundboard_amd98();
+            info!("Installed System Sacom AMD-98 sound board (three AY-3-8910)");
+        }
     }
 
     // The PC-9801-26K sound BIOS ROM (CC000-CFFFF) is loaded only in real-BIOS

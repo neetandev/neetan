@@ -567,7 +567,7 @@ mod tests {
                 "Warning line 4: host key sc55-roms is ignored. Only the settings file and the \
              command line set host keys.",
                 "Warning line 5: invalid soundboard: unknown value '99', expected none, \
-             14, 26k, 86, 86+26k, sb16 or sb16+26k",
+             14, 26k, 86, 86+26k, sb16, sb16+26k or amd98",
                 "Warning line 6: duplicate key machine. It overrides line 2.",
                 "Warning line 7: invalid meta.year: 'nineteen' is not a year from 1970 to 2100",
                 "Warning line 8: text without a key",
