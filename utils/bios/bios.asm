@@ -529,7 +529,9 @@ vector_table:
 
 ; --- IPL call ---
 ; Far-calls the IPL at 1FC0:0000 on the BIOS stack at 0030:00EA. The IPL
-; starts with SS:SP at 0030:00E6 like on the NEC BIOS. The stack lies below
+; starts with SS:SP at 0030:00E6 and DS at 0000 like on the NEC BIOS. A program
+; that restarts the machine with a jump to FFFF:0000 leaves its own DS, and IPLs
+; read the BIOS data area without loading DS. The stack lies below
 ; linear 0400h and stays clear of the memory that loaders fill from 0060:0000
 ; upwards. An IPL that returns shows the system disk message and halts with
 ; interrupts disabled. The screen is set to 80x25 text with the simple
@@ -541,6 +543,7 @@ ipl_call:
     mov  ss, ax
     mov  sp, IPL_STACK_TOP
     xor  ax, ax
+    mov  ds, ax
     call IPL_SEG:0x0000
     mov  ax, 0x0A04                     ; CRT mode: 80x25, simple graphics
     int  0x18
