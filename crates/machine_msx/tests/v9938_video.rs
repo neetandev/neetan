@@ -109,7 +109,8 @@ fn late_line_interrupt_enable_does_not_consume_a_disabled_event() {
     write_register(&mut bus, 19, 0);
     run_bus_to(&mut bus, FIRST_LINE_INTERRUPT_CYCLE);
     assert!(!bus.has_irq());
-    assert_eq!(read_status(&mut bus, 1) & 1, 0);
+    assert_eq!(read_status(&mut bus, 1) & 1, 1);
+    assert!(!bus.has_irq());
 
     write_register(&mut bus, 0, 0x10);
     assert!(!bus.has_irq());
