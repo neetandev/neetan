@@ -64,6 +64,10 @@ const V99X8_TEXT_LINE_MATCH_TICKS: u64 = 316;
 const ACTIVE_192_START_LINE: i16 = 35;
 /// First active line in a 212-line Japanese NTSC frame.
 const ACTIVE_212_START_LINE: i16 = 25;
+/// Lines from the display start to the line counter reset in 192-line NTSC modes.
+const LINE_COUNTER_192_LINES: u16 = 235;
+/// Lines from the display start to the line counter reset in 212-line NTSC modes.
+const LINE_COUNTER_212_LINES: u16 = 245;
 /// Horizontal phase where vertical retrace changes.
 const V99X8_VERTICAL_PHASE_TICK: u64 = 202;
 /// Vertical-interrupt enable bit in control register one.
@@ -849,9 +853,12 @@ impl MsxVdp {
         if self.line_interrupt_enabled() {
             return 0;
         }
+        let Some(physical_line) = self.interrupt_physical_line() else {
+            return 0;
+        };
         let frame_ticks = V99X8_NTSC_LINES_PER_FRAME * V99X8_TICKS_PER_LINE;
-        let match_tick = u64::from(self.interrupt_physical_line()) * V99X8_TICKS_PER_LINE
-            + self.right_border_tick() as u64;
+        let match_tick =
+            u64::from(physical_line) * V99X8_TICKS_PER_LINE + self.right_border_tick() as u64;
         let match_ticks = if self.is_text_mode() {
             V99X8_TEXT_LINE_MATCH_TICKS
         } else {
@@ -888,10 +895,16 @@ impl MsxVdp {
         self.render_state().active_start_line()
     }
 
-    /// Physical line that matches the programmed interrupt line.
-    pub fn interrupt_physical_line(&self) -> u16 {
-        let display_line = self.registers[19].wrapping_sub(self.registers[23]);
-        (self.active_start_line() + u16::from(display_line)) % V99X8_NTSC_LINES_PER_FRAME as u16
+    /// Physical line that matches the programmed interrupt line before the line counter resets.
+    pub fn interrupt_physical_line(&self) -> Option<u16> {
+        let display_line = u16::from(self.registers[19].wrapping_sub(self.registers[23]));
+        let counter_lines = if self.active_lines() == 212 {
+            LINE_COUNTER_212_LINES
+        } else {
+            LINE_COUNTER_192_LINES
+        };
+        (display_line < counter_lines)
+            .then(|| (self.active_start_line() + display_line) % V99X8_NTSC_LINES_PER_FRAME as u16)
     }
 
     /// Whether line interrupts are enabled.
