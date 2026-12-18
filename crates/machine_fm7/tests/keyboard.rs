@@ -20,6 +20,8 @@ const SCANCODE_CAPS: u8 = 0x55;
 const SCANCODE_KANA: u8 = 0x5A;
 /// Physical scancode of the F1 key.
 const SCANCODE_F1: u8 = 0x5D;
+/// Physical scancodes of the left, centre and right space bars.
+const SPACE_BAR_SCANCODES: [u8; 3] = [0x57, 0x58, 0x35];
 /// Physical scancode of the BREAK key.
 const SCANCODE_BREAK: u8 = 0x5C;
 /// Release flag OR-ed into a scancode.
@@ -55,6 +57,16 @@ fn latches_unmodified_ascii_keycode() {
         "keycode high bit clear"
     );
     assert_eq!(bus.read_byte(0xFD01).0, 0x71, "unmodified Q latches 'q'");
+}
+
+#[test]
+fn every_space_bar_latches_a_space() {
+    for scancode in SPACE_BAR_SCANCODES {
+        let mut bus = build_bus_with_synthetic_roms(BootMode::Basic, |_| {});
+        press_and_latch(&mut bus, scancode);
+
+        assert_eq!(bus.read_byte(0xFD01).0, 0x20, "scancode {scancode:#04X}");
+    }
 }
 
 #[test]
