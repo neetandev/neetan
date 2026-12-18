@@ -36,6 +36,7 @@ We support the following sound cards via `--soundboard`:
 - PC-9801-86 + PC-9801-26k combo
 - Sound Blaster 16
 - Sound Blaster 16 + PC-9801-26k combo
+- System Sacom AMD-98
 - Roland MT-32 using the MPU-PC98II interface
 - Roland SC-55 using the MPU-PC98II interface
 
@@ -44,20 +45,20 @@ The MT-32 and SC-55 modules are configured separately via `--midi`; see
 
 ## Platform options
 
-| Option                       | Description                                                           | Default  |
-| ---------------------------- | --------------------------------------------------------------------- | -------- |
-| `--soundboard <TYPE>`        | Sound board: `none`, `14`, `26k`, `86`, `86+26k`, `sb16`, `sb16+26k`  | `86+26k` |
-| `--adpcm-ram [on\|off]`      | ADPCM RAM option for the PC-9801-86                                   | `on`     |
-| `--ems [on\|off]`            | Enable EMS expanded memory                                            | `on`     |
-| `--xms [on\|off]`            | Enable XMS extended memory                                            | `on`     |
-| `--force-gdc-clock <2.5\|5>` | Force GDC clock to 2.5 or 5 MHz (VX and later only)                   | auto     |
-| `--line-doubling <MODE>`     | Gap lines of 200-line graphics: `auto`, `on`, `off`                   | `auto`   |
-| `--graphicboard <TYPE>`      | Graphics accelerator board: `none`, `ga1280a`                         | `none`   |
-| `--pc98-roms <PATH>`         | Directory with the PC-98 ROM set (BIOS, font, sound), by content hash | -        |
-| `--bios [on\|off]`           | Boot the real BIOS from `--pc98-roms` instead of the HLE BIOS         | HLE BIOS |
-| `--boot-device <DEVICE>`     | Boot device: `auto`, `fdd1`, `fdd2`, `hdd1`, `hdd2`, `dos`            | `auto`   |
-| `--dos-version <3.10\|6.20>` | DOS version of NEETAN DOS                                             | `6.20`   |
-| `--printer <PATH>`           | Output file of the printer. The file must exist                       | -        |
+| Option                       | Description                                                                   | Default  |
+| ---------------------------- | ----------------------------------------------------------------------------- | -------- |
+| `--soundboard <TYPE>`        | Sound board: `none`, `14`, `26k`, `86`, `86+26k`, `sb16`, `sb16+26k`, `amd98` | `86+26k` |
+| `--adpcm-ram [on\|off]`      | ADPCM RAM option for the PC-9801-86                                           | `on`     |
+| `--ems [on\|off]`            | Enable EMS expanded memory                                                    | `on`     |
+| `--xms [on\|off]`            | Enable XMS extended memory                                                    | `on`     |
+| `--force-gdc-clock <2.5\|5>` | Force GDC clock to 2.5 or 5 MHz (VX and later only)                           | auto     |
+| `--line-doubling <MODE>`     | Gap lines of 200-line graphics: `auto`, `on`, `off`                           | `auto`   |
+| `--graphicboard <TYPE>`      | Graphics accelerator board: `none`, `ga1280a`                                 | `none`   |
+| `--pc98-roms <PATH>`         | Directory with the PC-98 ROM set (BIOS, font, sound), by content hash         | -        |
+| `--bios [on\|off]`           | Boot the real BIOS from `--pc98-roms` instead of the HLE BIOS                 | HLE BIOS |
+| `--boot-device <DEVICE>`     | Boot device: `auto`, `fdd1`, `fdd2`, `hdd1`, `hdd2`, `dos`                    | `auto`   |
+| `--dos-version <3.10\|6.20>` | DOS version of NEETAN DOS                                                     | `6.20`   |
+| `--printer <PATH>`           | Output file of the printer. The file must exist                               | -        |
 
 The floppy drives (`--fdd1`, `--fdd2`) read every format in
 [Floppy disk image formats](disk-images.md#floppy-disk-image-formats).

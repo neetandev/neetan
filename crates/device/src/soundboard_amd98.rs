@@ -61,20 +61,12 @@ const THIRD_PSG: usize = 2;
 
 /// Register that holds the tone and noise enables and the port directions.
 const REGISTER_MIXER: u8 = 0x07;
-/// Amplitude register of channel A.
-const REGISTER_AMPLITUDE_A: u8 = 0x08;
-/// Amplitude register of channel C.
-const REGISTER_AMPLITUDE_C: u8 = 0x0A;
 /// Register of parallel port A.
 const REGISTER_PORT_A: u8 = 0x0E;
 /// Register of parallel port B.
 const REGISTER_PORT_B: u8 = 0x0F;
 /// Upper address bits that an AY-3-8910 compares with zero.
 const ADDRESS_SELECT_MASK: u8 = 0xF0;
-/// First noise enable bit of the mixer register. Zero enables the noise.
-const MIXER_NOISE_SHIFT: u8 = 3;
-/// Fixed level and envelope bits of an amplitude register.
-const AMPLITUDE_MASK: u8 = 0x1F;
 
 /// BDIR control line of the third PSG.
 const CONTROL_BDIR: u8 = 0x01;
@@ -244,8 +236,6 @@ pub struct SoundboardAmd98State {
     pub third_psg_data: u8,
     /// Whether the volume register was written since power-on.
     pub volume_written: bool,
-    /// Whether the mixer register of the third PSG was written since power-on.
-    pub third_psg_mixer_written: bool,
     /// Count register of the timer. The counter loads it as a whole.
     pub timer_count_register: u16,
     /// CPU cycle at which the running count ends.
@@ -382,7 +372,6 @@ pub struct SoundboardAmd98 {
     pending_samples: Vec<[f32; 2]>,
     cpu_clock_hz: u32,
     sample_rate: u32,
-    noise_warning_issued: bool,
     drum_warning_issued: bool,
     /// Actions accumulated since the last `drain_actions()`.
     pending_actions: Vec<SoundboardAmd98Action>,
@@ -407,7 +396,6 @@ impl SoundboardAmd98 {
                 third_psg_bus_cycle: ThirdPsgBusCycle::from_control_lines(PORT_PULL_UP),
                 third_psg_data: PORT_PULL_UP,
                 volume_written: false,
-                third_psg_mixer_written: false,
                 timer_count_register: 0,
                 timer_fire_cycle: None,
                 timer_cycle_remainder: 0,
@@ -423,7 +411,6 @@ impl SoundboardAmd98 {
             pending_samples: Vec::with_capacity(sample_rate as usize / 10),
             cpu_clock_hz,
             sample_rate,
-            noise_warning_issued: false,
             drum_warning_issued: false,
             pending_actions: Vec::new(),
             action_buffer: Vec::new(),
@@ -759,37 +746,10 @@ impl SoundboardAmd98 {
         let previous_triggers = psg.port_b_output();
         psg.data_w(value);
         match psg.selected_register() {
-            REGISTER_MIXER => {
-                self.state.third_psg_mixer_written = true;
-                self.check_third_psg_noise();
-            }
-            REGISTER_AMPLITUDE_A..=REGISTER_AMPLITUDE_C => self.check_third_psg_noise(),
             REGISTER_PORT_A => self.state.volume_written = true,
             REGISTER_PORT_B => self.trigger_drums(value, previous_triggers),
             _ => {}
         }
-    }
-
-    /// Issues a warning the first time a channel of the third PSG plays noise.
-    fn check_third_psg_noise(&mut self) {
-        if !self.noise_warning_issued && self.third_psg_noise_is_audible() {
-            self.noise_warning_issued = true;
-            common::warn!(
-                "AMD-98: the game plays noise on the third PSG. The hi-hats, the claves and \
-                 the snare noise of the board are not emulated beyond the PSG itself."
-            );
-        }
-    }
-
-    /// Returns whether a written mixer value of the third PSG enables the noise of
-    /// a channel with an amplitude above zero.
-    fn third_psg_noise_is_audible(&self) -> bool {
-        let psg = &self.psgs[THIRD_PSG];
-        self.state.third_psg_mixer_written
-            && (0..3).any(|channel| {
-                psg.register(REGISTER_MIXER) & (1 << (MIXER_NOISE_SHIFT + channel)) == 0
-                    && psg.register(REGISTER_AMPLITUDE_A + channel) & AMPLITUDE_MASK != 0
-            })
     }
 
     /// Starts the drums whose trigger line rises and issues a warning the first
@@ -797,11 +757,7 @@ impl SoundboardAmd98 {
     fn trigger_drums(&mut self, value: u8, previous: u8) {
         if !self.drum_warning_issued && value & !DRUM_TRIGGER_MASK != 0 {
             self.drum_warning_issued = true;
-            common::warn!(
-                "AMD-98: the game sets bits 4 to 7 of the drum port ({value:02X}h). The hi-hats, \
-                 the claves and the snare noise of the board are not emulated beyond the PSG \
-                 itself."
-            );
+            common::warn!("AMD-98: the game sets unused bits of the drum port ({value:02X}h)");
         }
         if !self.psgs[THIRD_PSG].port_b_is_output() {
             return;
@@ -911,6 +867,11 @@ mod tests {
     const SAMPLE_RATE: u32 = 48_000;
     const CPU_CYCLES_PER_TIMER_TICK: u64 = 4;
 
+    /// Amplitude register of channel A.
+    const REGISTER_AMPLITUDE_A: u8 = 0x08;
+    /// Amplitude register of channel C.
+    const REGISTER_AMPLITUDE_C: u8 = 0x0A;
+
     fn new_board() -> SoundboardAmd98 {
         SoundboardAmd98::new(CPU_CLOCK, SAMPLE_RATE)
     }
@@ -986,7 +947,8 @@ mod tests {
         board.write_address(SoundboardAmd98Psg::First, 0x10);
         board.write_data(SoundboardAmd98Psg::First, 0x56, 0);
         assert_eq!(board.read_data(SoundboardAmd98Psg::First), OPEN_BUS);
-        assert_eq!(board.psgs[0].register(0x00), 0x12);
+        board.write_address(SoundboardAmd98Psg::First, 0x00);
+        assert_eq!(board.read_data(SoundboardAmd98Psg::First), 0x12);
     }
 
     #[test]
@@ -1009,11 +971,11 @@ mod tests {
         assert_eq!(board.psgs[THIRD_PSG].selected_register(), 0x04);
         strobe(&mut board, 0x5A, &[0x41, 0x40], 0);
         strobe(&mut board, 0xA5, &[0x40, 0x00], 0);
-        assert_eq!(board.psgs[THIRD_PSG].register(0x04), 0x5A);
+        assert_eq!(board.psgs[THIRD_PSG].data_r(), 0x5A);
 
         strobe(&mut board, 0x05, &[0x00, 0x40, 0x47, 0x40], 0);
         strobe(&mut board, 0x03, &[0x41, 0x40], 0);
-        assert_eq!(board.psgs[THIRD_PSG].register(0x05), 0x03);
+        assert_eq!(board.psgs[THIRD_PSG].data_r(), 0x03);
     }
 
     #[test]
@@ -1024,11 +986,11 @@ mod tests {
             write_third(&mut board, 0x04, 0x11, 0);
             strobe(&mut board, 0x04, &[select, select | 0x03, select], 0);
             strobe(&mut board, 0x22, &[0x41, 0x40], 0);
-            assert_eq!(board.psgs[THIRD_PSG].register(0x04), 0x11);
+            assert_eq!(board.psgs[THIRD_PSG].data_r(), 0x11);
 
             strobe(&mut board, 0x04, &[0x40, 0x43, 0x40], 0);
             strobe(&mut board, 0x33, &[select | 0x01, select], 0);
-            assert_eq!(board.psgs[THIRD_PSG].register(0x04), 0x33);
+            assert_eq!(board.psgs[THIRD_PSG].data_r(), 0x33);
         }
     }
 
@@ -1167,19 +1129,6 @@ mod tests {
                 .iter()
                 .all(|frame| *frame == [0.0; 2])
         );
-    }
-
-    #[test]
-    fn noise_warning_needs_a_written_noise_enable_and_an_amplitude() {
-        let mut board = new_board();
-        enable_third_psg(&mut board);
-        write_third(&mut board, REGISTER_AMPLITUDE_A, 0x0F, 0);
-        assert!(!board.noise_warning_issued);
-        write_third(&mut board, REGISTER_MIXER, 0xEF, 0);
-        write_third(&mut board, REGISTER_AMPLITUDE_A, 0x0F, 0);
-        assert!(!board.noise_warning_issued);
-        write_third(&mut board, REGISTER_AMPLITUDE_A + 1, 0x10, 0);
-        assert!(board.noise_warning_issued);
     }
 
     #[test]

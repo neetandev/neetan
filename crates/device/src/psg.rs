@@ -398,11 +398,6 @@ impl<const VARIANT: u8> Psg<VARIANT> {
         }
     }
 
-    /// Returns the last value written to a register.
-    pub fn register(&self, index: u8) -> u8 {
-        self.state.engine.regs.read(u32::from(index & 0x0F))
-    }
-
     /// Returns the currently selected register.
     pub const fn selected_register(&self) -> u8 {
         self.state.address

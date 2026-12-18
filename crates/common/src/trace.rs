@@ -374,6 +374,7 @@ pub mod trace_id {
             GDC_DRAWING_START => "pc98.gdc.drawing_start",
             GDC_MASTER_DRAWING_COMPLETE => "pc98.gdc.master_drawing_complete",
             GDC_VSYNC_INTERRUPT => "pc98.gdc.vsync_interrupt",
+            AMD98_TIMER => "pc98.amd98.timer",
         ]);
         scheduled_catalog!(at, AT, [
             PIT_CHANNEL0 => "at.pit.channel0",
@@ -1444,7 +1445,7 @@ mod tests {
             ("pc60", trace_id::scheduled::PC60, 12),
             ("pc88", trace_id::scheduled::PC88, 16),
             ("pc88va", trace_id::scheduled::PC88VA, 12),
-            ("pc98", trace_id::scheduled::PC98, 27),
+            ("pc98", trace_id::scheduled::PC98, 28),
             ("at", trace_id::scheduled::AT, 19),
             ("fm7", trace_id::scheduled::FM7, 19),
             ("msx", trace_id::scheduled::MSX, 6),

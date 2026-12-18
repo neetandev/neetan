@@ -686,6 +686,8 @@ pub enum SoundboardType {
     Sb16,
     /// Creative Sound Blaster 16 (CT2720) + .
     Sb16And26k,
+    /// System Sacom AMD-98 (three AY-3-8910).
+    Amd98,
 }
 
 impl fmt::Display for SoundboardType {
@@ -698,6 +700,7 @@ impl fmt::Display for SoundboardType {
             Self::Sb86And26k => f.write_str("86+26k"),
             Self::Sb16 => f.write_str("sb16"),
             Self::Sb16And26k => f.write_str("sb16+26k"),
+            Self::Amd98 => f.write_str("amd98"),
         }
     }
 }
@@ -714,8 +717,9 @@ impl FromStr for SoundboardType {
             "86+26k" => Ok(Self::Sb86And26k),
             "sb16" => Ok(Self::Sb16),
             "sb16+26k" => Ok(Self::Sb16And26k),
+            "amd98" => Ok(Self::Amd98),
             _ => Err(format!(
-                "unknown soundboard type '{s}', expected none, 14, 26k, 86, 86+26k, sb16 or sb16+26k"
+                "unknown soundboard type '{s}', expected none, 14, 26k, 86, 86+26k, sb16, sb16+26k or amd98"
             )),
         }
     }

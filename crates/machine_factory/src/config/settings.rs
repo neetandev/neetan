@@ -1010,6 +1010,10 @@ const SOUNDBOARD_CHOICES: &[Choice] = &[
         value: "sb16+26k",
         families: Families::ALL,
     },
+    Choice {
+        value: "amd98",
+        families: Families::ALL,
+    },
 ];
 
 /// MIDI devices.
@@ -2262,7 +2266,7 @@ mod tests {
     use common::{HleDosVersion, LineDoubling};
 
     use super::{
-        super::{first_system_config, systems::compiled_systems},
+        super::{SoundboardType, first_system_config, systems::compiled_systems},
         *,
     };
 
@@ -2603,6 +2607,15 @@ mod tests {
         assert!(soundboard.is_read_by(Target::Pc98, "PC9821AP"));
         let boot_device = find_setting("boot-device").expect("boot-device is a table key");
         assert_eq!(boot_device.choices_for(Target::Pc98).count(), 6);
+    }
+
+    /// Verifies that the sound board value `amd98` selects the AMD-98.
+    #[test]
+    fn soundboard_parses_the_amd98() {
+        let soundboard = find_setting("soundboard").expect("soundboard is a table key");
+        let mut config = first_system_config();
+        (soundboard.apply)(&mut config, "amd98").expect("board applies");
+        assert_eq!(config.soundboard, SoundboardType::Amd98);
     }
 
     /// Verifies that the DOS version parses and formats both values and rejects other versions.
