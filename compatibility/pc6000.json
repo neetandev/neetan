@@ -2,6 +2,21 @@
   "system": "pc6000",
   "games": [
     {
+      "title": "Eggy",
+      "title-original": "EGGY",
+      "developer": "Atsushi Aoki",
+      "publisher": "Bothtec",
+      "year": 1985,
+      "genre": "Action",
+      "machine": "PC6601",
+      "status": "working",
+      "version": "2026.12.6",
+      "notes": {
+        "en": "Pick BASIC mode 2 and answer 1 to \"How Many Pages?\".",
+        "ja": "BASICモードは2を選び、「How Many Pages?」には1と答えてください"
+      }
+    },
+    {
       "title": "Hydlide",
       "title-original": "ハイドライド",
       "developer": "T&E Soft",
