@@ -290,6 +290,16 @@ impl MsxVdpRenderState {
         }
     }
 
+    /// First active physical line after vertical adjustment.
+    pub fn active_start_line(self) -> u16 {
+        let base = if self.active_lines() == 212 {
+            ACTIVE_212_START_LINE
+        } else {
+            ACTIVE_192_START_LINE
+        };
+        (base + i16::from(signed_adjust(self.registers[18] >> 4))) as u16
+    }
+
     /// Whether V9958 YJK color decoding is enabled.
     pub const fn yjk_enabled(self) -> bool {
         matches!(self.version, MsxVdpVersion::V9958) && self.registers[25] & 0x08 != 0
@@ -824,17 +834,9 @@ impl MsxVdp {
         let horizontal_retrace =
             (line_tick - right_tick).rem_euclid(V99X8_TICKS_PER_LINE as i64) < blank_ticks;
 
-        let active_lines = if self.registers[9] & 0x80 != 0 {
-            212
-        } else {
-            192
-        };
-        let vertical_adjust = u64::from((self.registers[18] >> 4) ^ 0x07);
         let display_start =
-            (3 + 13 + 9 + if active_lines == 192 { 10 } else { 0 } + vertical_adjust)
-                * V99X8_TICKS_PER_LINE
-                + V99X8_VERTICAL_PHASE_TICK;
-        let display_end = display_start + active_lines * V99X8_TICKS_PER_LINE;
+            u64::from(self.active_start_line()) * V99X8_TICKS_PER_LINE + V99X8_VERTICAL_PHASE_TICK;
+        let display_end = display_start + u64::from(self.active_lines()) * V99X8_TICKS_PER_LINE;
         let vertical_retrace =
             frame_tick < display_start - V99X8_TICKS_PER_LINE || frame_tick >= display_end;
 
@@ -883,12 +885,7 @@ impl MsxVdp {
 
     /// First active physical line after vertical adjustment.
     pub fn active_start_line(&self) -> u16 {
-        let base = if self.active_lines() == 212 {
-            ACTIVE_212_START_LINE
-        } else {
-            ACTIVE_192_START_LINE
-        };
-        (base + i16::from(signed_adjust(self.registers[18] >> 4))).clamp(0, 261) as u16
+        self.render_state().active_start_line()
     }
 
     /// Physical line that matches the programmed interrupt line.

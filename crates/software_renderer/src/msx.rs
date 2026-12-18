@@ -282,14 +282,7 @@ impl MsxRenderer {
         row.fill(backdrop);
 
         let active_lines = inputs.state.active_lines();
-        let neutral_start = if active_lines == 212 {
-            25i16
-        } else {
-            i16::try_from(MSX_ACTIVE_START_LINE).unwrap()
-        };
-        let active_start = (neutral_start
-            + i16::from(signed_adjust(inputs.state.register(18) >> 4)))
-        .clamp(0, 261);
+        let active_start = i16::try_from(inputs.state.active_start_line()).unwrap();
         let active_end = active_start + i16::try_from(active_lines).unwrap();
         let physical_line_signed = i16::try_from(physical_line).unwrap();
         if physical_line_signed < active_start
