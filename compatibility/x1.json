@@ -79,6 +79,21 @@
       "version": "2026.12.5"
     },
     {
+      "title": "Hydlide II: Shine of Darkness",
+      "title-original": "ハイドライド II",
+      "developer": "T&E Soft",
+      "publisher": "T&E Soft",
+      "year": 1986,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "Drive 2 needs a data disk. The last entry of the setup menu makes one on the disk in drive 2.",
+        "ja": "ドライブ2にデータディスクが必要です。SET UPメニューの「DATA DISKをつくる」を選ぶと、ドライブ2のディスクに作成できます"
+      },
+      "machine": "X1",
+      "status": "working",
+      "version": "2026.12.6"
+    },
+    {
       "title": "Romancia",
       "title-original": "ロマンシア",
       "developer": "Nihon Falcom",
