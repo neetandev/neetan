@@ -376,7 +376,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     fn hle_write_byte(&mut self, cpu: &impl Cpu, seg: SegmentRegister, off: u32, value: u8) {
         let phys = self.hle_physical_address(cpu, seg, off, true);
-        self.memory.write_byte(phys, value);
+        self.write_byte_with_access_page(phys, value);
     }
 
     fn set_iret_cf(&mut self, cpu: &impl Cpu, error: bool) {
@@ -398,7 +398,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     fn read_mem_byte(&mut self, addr: u32) -> u8 {
         let phys = hle_page_translate_read(self.hle_cr0, self.hle_cr3, addr, &mut self.memory);
-        self.memory.read_byte(phys)
+        self.read_byte_with_access_page(phys)
     }
 
     fn read_mem_word(&mut self, addr: u32) -> u16 {
@@ -407,7 +407,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     fn write_mem_byte(&mut self, addr: u32, value: u8) {
         let phys = hle_page_translate_write(self.hle_cr0, self.hle_cr3, addr, &mut self.memory);
-        self.memory.write_byte(phys, value);
+        self.write_byte_with_access_page(phys, value);
     }
 
     fn write_mem_word(&mut self, addr: u32, value: u16) {

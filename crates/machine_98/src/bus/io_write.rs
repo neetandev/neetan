@@ -1286,7 +1286,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 let dma_result = self.dma.transfer_write_to_memory(0, &[byte]);
                 for (addr, b) in &dma_result.writes {
                     let addr = if mask_20bit { *addr & 0xF_FFFF } else { *addr };
-                    self.memory.write_byte(addr, *b);
+                    self.write_byte_with_access_page(addr, *b);
                 }
                 if matches!(action, SasiAction::ScheduleCompletion) || dma_result.terminal_count {
                     self.scheduler.schedule(
@@ -1307,7 +1307,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
                 let addr = dma_result.addresses[0];
                 let addr = if mask_20bit { addr & 0xF_FFFF } else { addr };
-                let byte = self.memory.read_byte(addr);
+                let byte = self.read_byte_with_access_page(addr);
                 let action = self.sasi.dma_write_byte(byte);
                 if matches!(action, SasiAction::ScheduleCompletion) {
                     self.scheduler.schedule(
