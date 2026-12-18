@@ -261,6 +261,25 @@
       }
     },
     {
+      "title": "Highway Star",
+      "title-original": "ハイウェイスター",
+      "developer": "Mark Flint",
+      "publisher": "System Sacom",
+      "year": 1986,
+      "genre": "Racing",
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.6",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      },
+      "features": [
+        "amd-98"
+      ]
+    },
+    {
       "title": "Hydlide 3 Special Version",
       "title-original": "ハイドライド3 スペシャルバージョン",
       "developer": "T&E Soft",
