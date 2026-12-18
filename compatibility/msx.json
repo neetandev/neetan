@@ -373,6 +373,21 @@
       "machine": "MSX2",
       "status": "working",
       "version": "2026.12.3"
+    },
+    {
+      "title": "Xanadu",
+      "title-original": "ザナドゥ",
+      "developer": "Nihon Falcom",
+      "publisher": "Sony",
+      "year": 1987,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "Hold Left Ctrl during the boot for the one drive mode. To make the user disk, hold Left Ctrl + F1 during the boot",
+        "ja": "起動するとき左CTRLキーを押しながらブートすると1ドライブモードになる。ユーザーディスクの作成は左CTRL+F1を押しながらブートする"
+      },
+      "machine": "MSX2",
+      "status": "working",
+      "version": "2026.12.6"
     }
   ]
 }
