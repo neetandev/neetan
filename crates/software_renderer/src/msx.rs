@@ -1593,6 +1593,8 @@ mod tests {
         write_register(&mut vdp, 2, 0x20);
         write_register(&mut vdp, 9, 0x0C);
         write_register(&mut vdp, 18, 0xFF);
+        vdp.start_frame();
+        vdp.start_frame();
         write_vram(&mut vdp, 0, &[0xA0]);
         write_vram(&mut vdp, 0x8000, &[0x30]);
         let mut renderer = MsxRenderer::new_for_version(MsxVdpVersion::V9938);

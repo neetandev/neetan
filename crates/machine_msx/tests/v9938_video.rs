@@ -127,13 +127,55 @@ fn vertical_phase_cycle(line: u64) -> u64 {
     (line * 1_368 + 202).div_ceil(6)
 }
 
-/// Returns a bus in a bitmap mode with one line count and display adjustment.
+/// Returns a bus at its second frame in a bitmap mode with one line count and display adjustment.
 fn adjusted_display_bus(register_nine: u8, register_eighteen: u8) -> MsxBus {
     let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
     write_register(&mut bus, 0, 0x06);
     write_register(&mut bus, 9, register_nine);
     write_register(&mut bus, 18, register_eighteen);
+    run_bus_to(&mut bus, FRAME_CYCLES);
+    read_status(&mut bus, 0);
     bus
+}
+
+#[test]
+/// A VBlank handler that alternates the vertical adjust gets one VBlank in each frame.
+fn alternating_vertical_adjust_keeps_one_vblank_per_frame() {
+    const FRAMES: u64 = 8;
+
+    for (register_nine, neutral_start, lines) in [(0x00, 35, 192), (0x80, 25, 212)] {
+        let mut bus = adjusted_display_bus(register_nine, 0x00);
+        let mut adjust = 0x00;
+        let mut vblank_cycles = Vec::new();
+        while bus.current_cycle() < (FRAMES + 1) * FRAME_CYCLES {
+            let next = bus.next_event_cycle().unwrap();
+            run_bus_to(&mut bus, next);
+            if bus.vdp_status() & 0x80 != 0 {
+                vblank_cycles.push(bus.current_cycle());
+                assert_eq!(read_status(&mut bus, 0) & 0x80, 0x80);
+                adjust ^= 0x80;
+                write_register(&mut bus, 18, adjust);
+            }
+        }
+        let expected: Vec<u64> = (1..=FRAMES)
+            .map(|frame| {
+                let offset = if frame % 2 == 0 { 8 } else { 0 };
+                vertical_phase_cycle(frame * 262 + neutral_start + offset + lines)
+            })
+            .collect();
+        assert_eq!(vblank_cycles, expected, "{lines} lines");
+    }
+}
+
+#[test]
+/// A vertical adjust write takes effect at the start of the next frame.
+fn vertical_adjust_write_takes_effect_at_the_next_frame() {
+    let mut bus = adjusted_display_bus(0x80, 0x00);
+    write_register(&mut bus, 18, 0x83);
+    assert_eq!(bus.vdp_render_state().active_start_line(), 25);
+    assert_eq!(bus.vdp_render_state().register(18), 0x83);
+    run_bus_to(&mut bus, 2 * FRAME_CYCLES);
+    assert_eq!(bus.vdp_render_state().active_start_line(), 33);
 }
 
 #[test]
@@ -142,7 +184,7 @@ fn frame_flag_rises_at_the_adjusted_display_end() {
     for (register_nine, neutral_start, lines) in [(0x00, 35, 192), (0x80, 25, 212)] {
         for (register_eighteen, offset) in [(0x00, 0), (0x10, -1), (0x70, -7), (0x80, 8), (0xF0, 1)]
         {
-            let start = (neutral_start + offset) as u64;
+            let start = 262 + (neutral_start + offset) as u64;
             let mut bus = adjusted_display_bus(register_nine, register_eighteen);
             run_bus_to(&mut bus, vertical_phase_cycle(start + lines) - 1);
             assert_eq!(bus.vdp_status() & 0x80, 0, "R#18 {register_eighteen:#04X}");
@@ -162,7 +204,7 @@ fn vertical_retrace_follows_the_adjusted_display_window() {
     for (register_nine, neutral_start, lines) in [(0x00, 35, 192), (0x80, 25, 212)] {
         for (register_eighteen, offset) in [(0x00, 0), (0x10, -1), (0x70, -7), (0x80, 8), (0xF0, 1)]
         {
-            let start = (neutral_start + offset) as u64;
+            let start = 262 + (neutral_start + offset) as u64;
             let mut bus = adjusted_display_bus(register_nine, register_eighteen);
             for (cycle, retrace) in [
                 (vertical_phase_cycle(start - 1) - 1, 0x40),

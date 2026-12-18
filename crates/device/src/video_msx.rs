@@ -64,6 +64,8 @@ const V99X8_TEXT_LINE_MATCH_TICKS: u64 = 316;
 const ACTIVE_192_START_LINE: i16 = 35;
 /// First active line in a 212-line Japanese NTSC frame.
 const ACTIVE_212_START_LINE: i16 = 25;
+/// Largest value of the vertical adjust field.
+const VERTICAL_ADJUST_MAXIMUM: u8 = 0x0F;
 /// Lines from the display start to the line counter reset in 192-line NTSC modes.
 const LINE_COUNTER_192_LINES: u16 = 235;
 /// Lines from the display start to the line counter reset in 212-line NTSC modes.
@@ -231,6 +233,7 @@ pub struct MsxVdpRenderState {
     palette: [u16; 16],
     field: bool,
     blink: bool,
+    frame_vertical_adjust: u8,
 }
 
 impl MsxVdpRenderState {
@@ -294,14 +297,14 @@ impl MsxVdpRenderState {
         }
     }
 
-    /// First active physical line after vertical adjustment.
+    /// First active physical line after the vertical adjustment of the current frame.
     pub fn active_start_line(self) -> u16 {
         let base = if self.active_lines() == 212 {
             ACTIVE_212_START_LINE
         } else {
             ACTIVE_192_START_LINE
         };
-        (base + i16::from(signed_adjust(self.registers[18] >> 4))) as u16
+        (base + i16::from(signed_adjust(self.frame_vertical_adjust))) as u16
     }
 
     /// Whether V9958 YJK color decoding is enabled.
@@ -387,6 +390,7 @@ pub struct MsxVdp {
     pending_cpu_access: Option<CpuVramAccess>,
     pending_cpu_access_tick: u64,
     command: V9938CommandEngine,
+    frame_vertical_adjust: u8,
 }
 
 save_state::runtime_state! {
@@ -412,6 +416,7 @@ pub struct MsxVdpState {
     pending_cpu_access: Option<u16>,
     pending_cpu_access_tick: u64,
     command: crate::video_msx::command::V9938CommandEngineState,
+    frame_vertical_adjust: u8,
 }}
 
 impl MsxVdp {
@@ -449,6 +454,7 @@ impl MsxVdp {
             pending_cpu_access: None,
             pending_cpu_access_tick: 0,
             command: V9938CommandEngine::new(),
+            frame_vertical_adjust: 0,
         }
     }
 
@@ -481,6 +487,7 @@ impl MsxVdp {
             }),
             pending_cpu_access_tick: self.pending_cpu_access_tick,
             command: self.command.capture_state(),
+            frame_vertical_adjust: self.frame_vertical_adjust,
         }
     }
 
@@ -503,6 +510,7 @@ impl MsxVdp {
             || state.vram.len() != self.vram.len()
             || state.address > V9938_VRAM_ADDRESS_MASK
             || state.palette.iter().any(|color| color & !0x0777 != 0)
+            || state.frame_vertical_adjust > VERTICAL_ADJUST_MAXIMUM
         {
             return Err(save_state::StateValidationError::new(
                 "MSX VDP configuration or state is invalid",
@@ -536,6 +544,7 @@ impl MsxVdp {
         self.last_display_active = state.last_display_active;
         self.pending_cpu_access = pending_cpu_access;
         self.pending_cpu_access_tick = state.pending_cpu_access_tick;
+        self.frame_vertical_adjust = state.frame_vertical_adjust;
         Ok(())
     }
 
@@ -557,6 +566,7 @@ impl MsxVdp {
             palette: self.palette,
             field: self.field,
             blink: self.blink,
+            frame_vertical_adjust: self.frame_vertical_adjust,
         }
     }
 
@@ -749,12 +759,13 @@ impl MsxVdp {
         }
     }
 
-    /// Advances field and blink state at the start of a frame.
+    /// Advances field and blink state and latches the vertical adjust at the start of a frame.
     pub fn start_frame(&mut self) {
         if !self.version.is_v99x8() {
             return;
         }
         self.field = !self.field;
+        self.frame_vertical_adjust = self.registers[18] >> 4;
         if self.blink_frames_remaining > 0 {
             self.blink_frames_remaining -= 1;
         }
@@ -1333,6 +1344,28 @@ mod tests {
         write_register(&mut vdp, 19, 226);
         let start = frame_ticks - V99X8_TICKS_PER_LINE + 1_282;
         assert_line_match_window(&mut vdp, start, 288);
+    }
+
+    #[test]
+    /// A state load keeps the latched vertical adjust apart from the pending register value.
+    fn state_load_keeps_the_latched_vertical_adjust() {
+        let mut vdp = MsxVdp::new(MsxVdpVersion::V9938, 0x20000);
+        write_register(&mut vdp, 18, 0x80);
+        vdp.start_frame();
+        write_register(&mut vdp, 18, 0x10);
+        let encoded = save_state::encode_runtime_state(&vdp.capture_state());
+
+        let mut restored = MsxVdp::new(MsxVdpVersion::V9938, 0x20000);
+        assert_eq!(restored.active_start_line(), 35);
+        let state: MsxVdpState = save_state::decode_runtime_state(&encoded, 0x20000).unwrap();
+        restored.restore_state(state).unwrap();
+        assert_eq!(restored.active_start_line(), 43);
+        restored.start_frame();
+        assert_eq!(restored.active_start_line(), 34);
+
+        let mut state = vdp.capture_state();
+        state.frame_vertical_adjust = 0x10;
+        assert!(restored.restore_state(state).is_err());
     }
 
     #[test]
