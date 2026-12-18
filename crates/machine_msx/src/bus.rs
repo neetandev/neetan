@@ -108,6 +108,8 @@ const KEYBOARD_CLICK_VOLUME: f32 = 127.0 / 504.0;
 const MSX_MIX_VOLUME: f32 = 0.75;
 /// Master tick at which every physical scanline is latched in HBlank.
 const SCANLINE_LATCH_TICK: u64 = 1_282;
+/// Master ticks in one NTSC frame.
+const NTSC_FRAME_TICKS: u64 = NTSC_TOTAL_SCANLINES as u64 * crate::clock::VDP_TICKS_PER_SCANLINE;
 /// Master tick within the line at which vertical blank begins.
 const VBLANK_LINE_TICK: u64 = 202;
 /// Last physical line included in the visible analog surface.
@@ -289,7 +291,8 @@ impl<T: TraceSink> MsxBus<T> {
             automation_audio_remainder: 0,
             tracer,
         };
-        bus.schedule_video_timing();
+        bus.schedule_vertical_blank();
+        bus.schedule_line_interrupt(0);
         bus
     }
 
@@ -902,8 +905,16 @@ impl<T: TraceSink> MsxBus<T> {
                     }
                     self.scanline = (self.scanline + 1) % NTSC_TOTAL_SCANLINES;
                     if self.scanline == 0 {
+                        let frame_start_tick = self.clock.vdp_tick_at(event.fire_cycle);
+                        let line_match_pending = self
+                            .vdp
+                            .line_match_frame_tick()
+                            .is_some_and(|phase| phase > frame_start_tick % NTSC_FRAME_TICKS);
                         self.vdp.start_frame();
-                        self.schedule_video_timing();
+                        self.schedule_vertical_blank();
+                        if !line_match_pending {
+                            self.schedule_line_interrupt(next_frame_start(frame_start_tick));
+                        }
                     }
                     self.completed_scanlines = self.completed_scanlines.wrapping_add(1);
                     let next_tick = self
@@ -919,12 +930,13 @@ impl<T: TraceSink> MsxBus<T> {
                     self.synchronize_vdp();
                     self.vdp.enter_vertical_blank();
                     self.vblank_count = self.vblank_count.wrapping_add(1);
-                    self.schedule_video_timing();
+                    self.schedule_vertical_blank();
                 }
                 EventMsx::LineInterrupt => {
                     self.synchronize_vdp();
                     self.vdp.enter_line_interrupt();
-                    self.schedule_video_timing();
+                    let match_tick = self.clock.vdp_tick_at(event.fire_cycle);
+                    self.schedule_line_interrupt(next_frame_start(match_tick));
                 }
                 EventMsx::FdcTask => self.run_fdc_task(self.current_cycle),
                 EventMsx::FdcPio => self.run_fdc_pio(self.current_cycle),
@@ -1199,8 +1211,7 @@ impl<T: TraceSink> MsxBus<T> {
     /// Advances asynchronous VDP work to the current CPU boundary.
     fn synchronize_vdp(&mut self) {
         let tick = self.clock.vdp_tick_at(self.current_cycle);
-        let frame_ticks = u64::from(NTSC_TOTAL_SCANLINES) * crate::clock::VDP_TICKS_PER_SCANLINE;
-        let line = ((tick % frame_ticks) / crate::clock::VDP_TICKS_PER_SCANLINE) as u16;
+        let line = ((tick % NTSC_FRAME_TICKS) / crate::clock::VDP_TICKS_PER_SCANLINE) as u16;
         let active_start = self.vdp.active_start_line();
         let active_end = active_start.saturating_add(self.vdp.active_lines());
         let display_active =
@@ -1238,30 +1249,33 @@ impl<T: TraceSink> MsxBus<T> {
     /// Applies VDP access effects to machine-owned event scheduling.
     fn apply_vdp_effects(&mut self, effects: MsxVdpEffects) {
         if effects.timing_changed {
-            self.schedule_video_timing();
+            self.schedule_vertical_blank();
+        }
+        if effects.line_match_changed {
+            self.schedule_line_interrupt(self.clock.vdp_tick_at(self.current_cycle) + 1);
         }
     }
 
-    /// Schedules the next VBlank and programmable line interrupt.
-    fn schedule_video_timing(&mut self) {
+    /// Schedules the next VBlank.
+    fn schedule_vertical_blank(&mut self) {
         let current_tick = self.clock.vdp_tick_at(self.current_cycle);
-        let frame_ticks = u64::from(NTSC_TOTAL_SCANLINES) * crate::clock::VDP_TICKS_PER_SCANLINE;
         let active_start = self.vdp.active_start_line();
         let vblank_line = active_start.saturating_add(self.vdp.active_lines());
         let vblank_phase =
             u64::from(vblank_line) * crate::clock::VDP_TICKS_PER_SCANLINE + VBLANK_LINE_TICK;
-        let vblank_tick = next_frame_phase(current_tick, frame_ticks, vblank_phase);
+        let vblank_tick = next_frame_phase(current_tick + 1, vblank_phase);
         self.scheduler.schedule(
             EventMsx::VBlank,
             self.clock.fire_cycle_at_vdp_tick(vblank_tick),
         );
+    }
 
+    /// Schedules the first enabled line interrupt at or after one master tick.
+    fn schedule_line_interrupt(&mut self, earliest_tick: u64) {
         if self.vdp.line_interrupt_enabled()
-            && let Some(physical_line) = self.vdp.interrupt_physical_line()
+            && let Some(phase) = self.vdp.line_match_frame_tick()
         {
-            let phase = u64::from(physical_line) * crate::clock::VDP_TICKS_PER_SCANLINE
-                + SCANLINE_LATCH_TICK;
-            let tick = next_frame_phase(current_tick, frame_ticks, phase);
+            let tick = next_frame_phase(earliest_tick, phase);
             self.scheduler.schedule(
                 EventMsx::LineInterrupt,
                 self.clock.fire_cycle_at_vdp_tick(tick),
@@ -1422,15 +1436,20 @@ impl<T: TraceSink> MsxBus<T> {
     }
 }
 
-/// Returns the next occurrence of one phase in a repeating frame.
-fn next_frame_phase(current_tick: u64, frame_ticks: u64, phase: u64) -> u64 {
-    let frame_start = current_tick / frame_ticks * frame_ticks;
+/// Returns the first occurrence of one frame phase at or after one master tick.
+fn next_frame_phase(earliest_tick: u64, phase: u64) -> u64 {
+    let frame_start = earliest_tick / NTSC_FRAME_TICKS * NTSC_FRAME_TICKS;
     let candidate = frame_start.saturating_add(phase);
-    if candidate > current_tick {
+    if candidate >= earliest_tick {
         candidate
     } else {
-        candidate.saturating_add(frame_ticks)
+        candidate.saturating_add(NTSC_FRAME_TICKS)
     }
+}
+
+/// Returns the first master tick of the frame that follows one master tick.
+fn next_frame_start(tick: u64) -> u64 {
+    (tick / NTSC_FRAME_TICKS + 1) * NTSC_FRAME_TICKS
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

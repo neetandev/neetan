@@ -220,6 +220,267 @@ fn vertical_retrace_follows_the_adjusted_display_window() {
     }
 }
 
+/// Display modes and adjustments that shift the right border, with its master tick.
+const RIGHT_BORDER_CASES: [(u8, u8, u8, u64); 8] = [
+    (0x06, 0x00, 0x00, 1_282),
+    (0x06, 0x07, 0x00, 1_254),
+    (0x06, 0x08, 0x00, 1_314),
+    (0x06, 0x00, 0x08, 1_298),
+    (0x06, 0x08, 0x08, 1_330),
+    (0x00, 0x00, 0x00, 1_254),
+    (0x00, 0x07, 0x00, 1_226),
+    (0x00, 0x08, 0x08, 1_302),
+];
+
+/// Returns the register one value of a right border case: Text 1 or a bitmap mode.
+fn right_border_register_one(register_zero: u8) -> u8 {
+    if register_zero == 0x00 { 0x10 } else { 0x00 }
+}
+
+#[test]
+/// The line interrupt and the polled line flag rise at the same right border cycle.
+fn line_interrupt_and_polled_flag_share_the_right_border() {
+    const MATCH_LINE: u64 = 262 + 35 + 10;
+
+    for (register_zero, register_eighteen, register_twenty_five, tick) in RIGHT_BORDER_CASES {
+        let context = format!(
+            "R#0 {register_zero:#04X}, R#18 {register_eighteen:#04X}, \
+             R#25 {register_twenty_five:#04X}"
+        );
+        let mut bus = MsxBus::new(MsxModel::Msx2Plus, 48_000);
+        write_register(&mut bus, 19, 10);
+        write_register(&mut bus, 0, register_zero | 0x10);
+        write_register(&mut bus, 1, right_border_register_one(register_zero));
+        write_register(&mut bus, 18, register_eighteen);
+        write_register(&mut bus, 25, register_twenty_five);
+        let cycle = (MATCH_LINE * 1_368 + tick).div_ceil(6);
+        run_bus_to(&mut bus, 262 * 1_368 / 6);
+        read_status(&mut bus, 1);
+        run_bus_to(&mut bus, cycle - 1);
+        assert!(!bus.has_irq(), "{context}");
+        run_bus_to(&mut bus, cycle);
+        assert!(bus.has_irq(), "{context}");
+
+        write_register(&mut bus, 0, register_zero);
+        run_bus_to(&mut bus, cycle + FRAME_CYCLES - 1);
+        assert_eq!(read_status(&mut bus, 1) & 1, 0, "{context}");
+        run_bus_to(&mut bus, cycle + FRAME_CYCLES);
+        assert_eq!(read_status(&mut bus, 1) & 1, 1, "{context}");
+    }
+}
+
+/// Runs to one cycle and returns every cycle at which an acknowledged line interrupt rose.
+fn line_interrupt_cycles(bus: &mut MsxBus, end: u64) -> Vec<u64> {
+    let mut cycles = Vec::new();
+    while bus.current_cycle() < end {
+        let next = bus.next_event_cycle().unwrap_or(end).min(end);
+        run_bus_to(bus, next);
+        if bus.has_irq() {
+            cycles.push(bus.current_cycle());
+            read_status(bus, 1);
+        }
+    }
+    cycles
+}
+
+/// Returns the cycle of one master tick within a scanline.
+fn line_tick_cycle(line: u64, tick: u64) -> u64 {
+    (line * 1_368 + tick).div_ceil(6)
+}
+
+/// Returns a bus at its second frame with an enabled interrupt on one display line.
+fn line_interrupt_bus(display_line: u8, setup: &[(u8, u8)]) -> MsxBus {
+    let mut bus = MsxBus::new(MsxModel::Msx2Plus, 48_000);
+    write_register(&mut bus, 19, display_line);
+    for (register, value) in setup {
+        write_register(&mut bus, *register, *value);
+    }
+    run_bus_to(&mut bus, FRAME_CYCLES);
+    read_status(&mut bus, 1);
+    bus
+}
+
+/// Asserts one interrupt a frame around a border shift: first at the old and then at the new tick.
+fn assert_border_shift_keeps_the_match(
+    setup: &[(u8, u8)],
+    (register, value): (u8, u8),
+    old_tick: u64,
+    new_tick: u64,
+) {
+    const MATCH_LINE: u64 = 262 + 35 + 10;
+
+    let old_cycle = line_tick_cycle(MATCH_LINE, old_tick);
+    let new_cycle = line_tick_cycle(MATCH_LINE, new_tick);
+    let first_write = old_cycle.min(new_cycle) - 3;
+    let last_write = old_cycle.max(new_cycle) + 3;
+    for write_cycle in first_write..=last_write {
+        let mut bus = line_interrupt_bus(10, setup);
+        let mut cycles = line_interrupt_cycles(&mut bus, write_cycle);
+        write_register(&mut bus, register, value);
+        cycles.extend(line_interrupt_cycles(&mut bus, 3 * FRAME_CYCLES));
+        assert_eq!(
+            cycles,
+            [old_cycle, new_cycle + FRAME_CYCLES],
+            "R#{register} {value:#04X} at {write_cycle}"
+        );
+    }
+}
+
+#[test]
+/// A horizontal adjust write keeps the pending line match and applies to the next one.
+fn horizontal_adjust_write_keeps_the_pending_line_interrupt() {
+    assert_border_shift_keeps_the_match(&[(0, 0x16)], (18, 0x01), 1_282, 1_278);
+    assert_border_shift_keeps_the_match(&[(0, 0x16)], (18, 0x07), 1_282, 1_254);
+    assert_border_shift_keeps_the_match(&[(0, 0x16), (18, 0x01)], (18, 0x00), 1_278, 1_282);
+}
+
+#[test]
+/// A YJK write keeps the pending line match and applies to the next one.
+fn yjk_write_keeps_the_pending_line_interrupt() {
+    assert_border_shift_keeps_the_match(&[(0, 0x16), (25, 0x08)], (25, 0x00), 1_298, 1_282);
+    assert_border_shift_keeps_the_match(&[(0, 0x16)], (25, 0x08), 1_282, 1_298);
+}
+
+#[test]
+/// A text mode switch keeps the pending line match and applies to the next one.
+fn text_mode_switch_keeps_the_pending_line_interrupt() {
+    assert_border_shift_keeps_the_match(&[(0, 0x10)], (1, 0x10), 1_282, 1_254);
+    assert_border_shift_keeps_the_match(&[(0, 0x10), (1, 0x10)], (1, 0x00), 1_254, 1_282);
+}
+
+#[test]
+/// The frame start keeps a line match that is pending in the last physical line.
+fn frame_start_keeps_the_pending_line_interrupt() {
+    const LAST_LINE: u64 = 262 + 261;
+
+    for (old_adjust, new_adjust, old_tick, new_tick) in [
+        (0x08, 0x00, 1_314, 1_282),
+        (0x08, 0x07, 1_314, 1_254),
+        (0x00, 0x08, 1_282, 1_314),
+        (0x07, 0x08, 1_254, 1_314),
+    ] {
+        let mut bus = line_interrupt_bus(226, &[(0, 0x16), (18, old_adjust)]);
+        write_register(&mut bus, 18, new_adjust);
+        assert_eq!(
+            line_interrupt_cycles(&mut bus, 3 * FRAME_CYCLES),
+            [
+                line_tick_cycle(LAST_LINE, old_tick),
+                line_tick_cycle(LAST_LINE + 262, new_tick),
+            ],
+            "R#18 {old_adjust:#04X} to {new_adjust:#04X}"
+        );
+    }
+}
+
+#[test]
+/// An interrupt line or scroll write recalculates the line match within the frame.
+fn interrupt_line_write_fires_at_the_later_line_of_the_same_frame() {
+    const FIRST_LINE: u64 = 262 + 35 + 10;
+    const LATER_LINE: u64 = 262 + 35 + 60;
+
+    for (register, value) in [(19, 60), (23, 206)] {
+        for (write_line, first) in [(FIRST_LINE - 5, false), (FIRST_LINE + 5, true)] {
+            let mut bus = line_interrupt_bus(10, &[(0, 0x16)]);
+            let mut cycles = line_interrupt_cycles(&mut bus, line_tick_cycle(write_line, 0));
+            write_register(&mut bus, register, value);
+            cycles.extend(line_interrupt_cycles(&mut bus, 2 * FRAME_CYCLES));
+            let mut expected = vec![line_tick_cycle(LATER_LINE, 1_282)];
+            if first {
+                expected.insert(0, line_tick_cycle(FIRST_LINE, 1_282));
+            }
+            assert_eq!(cycles, expected, "R#{register} at line {write_line}");
+        }
+    }
+}
+
+#[test]
+/// A line count write recalculates the line match until the display start in force before it.
+fn line_count_write_recalculates_the_match_before_the_display_start() {
+    const DISPLAY_START_TICK: u64 = 202;
+
+    for (old_value, new_value, old_start, new_start) in [
+        (0x00, 0x80, 262 + 35, 262 + 25),
+        (0x80, 0x00, 262 + 25, 262 + 35),
+    ] {
+        let display_start = line_tick_cycle(old_start, DISPLAY_START_TICK);
+        let mut write_cycles = vec![
+            line_tick_cycle(261, 1_300),
+            line_tick_cycle(262 + 20, 0),
+            display_start - 1,
+            display_start,
+            line_tick_cycle(262 + 36, 0),
+        ];
+        write_cycles.extend((262 + 25..262 + 35).map(|line| line_tick_cycle(line, 600)));
+        for write_cycle in write_cycles {
+            let first_start = if write_cycle < display_start {
+                new_start
+            } else {
+                old_start
+            };
+            let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
+            write_register(&mut bus, 19, 10);
+            write_register(&mut bus, 9, old_value);
+            write_register(&mut bus, 0, 0x16);
+            run_bus_to(&mut bus, line_tick_cycle(260, 0));
+            read_status(&mut bus, 1);
+            let mut cycles = line_interrupt_cycles(&mut bus, write_cycle);
+            write_register(&mut bus, 9, new_value);
+            cycles.extend(line_interrupt_cycles(&mut bus, 3 * FRAME_CYCLES));
+            assert_eq!(
+                cycles,
+                [
+                    line_tick_cycle(first_start + 10, 1_282),
+                    line_tick_cycle(new_start + 10 + 262, 1_282),
+                ],
+                "R#9 {new_value:#04X} at {write_cycle}"
+            );
+        }
+    }
+}
+
+#[test]
+/// The fastest line interrupt handler changes the line after the match and keeps the match line.
+fn line_interrupt_handler_write_starts_at_the_next_line() {
+    const HANDLER_ADDRESS: usize = 0x38;
+    const MATCH_ROW: usize = 35 + 10 - 18;
+    const ROW_BYTES: usize = 568 * 4;
+
+    for (register_zero, register_eighteen, register_twenty_five, _) in RIGHT_BORDER_CASES {
+        let mut program = vec![0x31, 0x00, 0xF0]; // LD SP,0xF000
+        for (register, value) in [
+            (25, register_twenty_five),
+            (18, register_eighteen),
+            (19, 10),
+            (1, right_border_register_one(register_zero)),
+            (0, register_zero | 0x10),
+        ] {
+            program.extend([0x3E, value, 0xD3, 0x99]); // LD A,value ; OUT (0x99),A
+            program.extend([0x3E, 0x80 | register, 0xD3, 0x99]); // LD A,register ; OUT (0x99),A
+        }
+        program.extend([0xED, 0x56]); // IM 1
+        program.extend([0x3E, 0x02, 0xD3, 0x99]); // LD A,0x02 ; OUT (0x99),A
+        program.extend([0x3E, 0x87, 0xFB, 0x76]); // LD A,0x87 ; EI ; HALT
+        assert!(program.len() <= HANDLER_ADDRESS);
+        program.resize(HANDLER_ADDRESS, 0x00);
+        program.extend([0xD3, 0x99, 0x76]); // OUT (0x99),A ; HALT
+
+        let mut bus = MsxBus::new(MsxModel::Msx2Plus, 48_000);
+        bus.load_synthetic_program(&program).unwrap();
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
+        let mut machine = MsxMachine::new(main_cpu, bus);
+        machine.run_for(FRAME_CYCLES);
+        let framebuffer = machine.bus.display_framebuffer();
+        let row = |index: usize| &framebuffer[index * ROW_BYTES..(index + 1) * ROW_BYTES];
+        let context = format!(
+            "R#0 {register_zero:#04X}, R#18 {register_eighteen:#04X}, \
+             R#25 {register_twenty_five:#04X}"
+        );
+        assert!(row(MATCH_ROW) == row(MATCH_ROW - 1), "{context}");
+        assert!(row(MATCH_ROW + 1) != row(MATCH_ROW), "{context}");
+        assert!(row(MATCH_ROW + 2) == row(MATCH_ROW + 1), "{context}");
+    }
+}
+
 #[test]
 /// The line count bit sets picture end, retrace and counter limit in every display mode.
 fn line_count_bit_applies_to_every_display_mode() {
