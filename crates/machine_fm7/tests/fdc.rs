@@ -36,6 +36,10 @@ const CMD_READ_SECTOR: u8 = 0x80;
 /// Status register bits.
 const STATUS_BUSY: u8 = 0x01;
 const STATUS_DRQ: u8 = 0x02;
+/// Cycles between two polls of the status register, below one byte period.
+const DRQ_POLL_CYCLES: u64 = 8;
+/// Polls until a missing data request fails a test.
+const DRQ_POLL_LIMIT: usize = 100_000;
 const STATUS_NOT_READY: u8 = 0x80;
 
 /// Spindle speed of the 2D drive in revolutions per minute.
@@ -90,6 +94,23 @@ fn mount_and_select(bus: &mut Fm7Bus, first_value: u8) {
     bus.write_byte(FDC_SIDE, 0x00); // side 0
 }
 
+/// Polls the status register until the controller requests a byte.
+fn wait_for_drq(bus: &mut Fm7Bus) {
+    for _ in 0..DRQ_POLL_LIMIT {
+        if bus.read_byte(FDC_STATUS_COMMAND).0 & STATUS_DRQ != 0 {
+            return;
+        }
+        run_bus_cycles(bus, DRQ_POLL_CYCLES);
+    }
+    panic!("FDC did not assert DRQ");
+}
+
+/// Polls for the next data request and reads its byte.
+fn read_ready_byte(bus: &mut Fm7Bus) -> u8 {
+    wait_for_drq(bus);
+    bus.read_byte(FDC_DATA).0
+}
+
 #[test]
 fn read_sector_streams_the_data_over_pio() {
     let mut bus = build_bus_with_synthetic_roms(BootMode::Dos, |_| {});
@@ -99,13 +120,7 @@ fn read_sector_streams_the_data_over_pio() {
     bus.write_byte(FDC_SECTOR, 1);
     bus.write_byte(FDC_STATUS_COMMAND, CMD_READ_SECTOR);
 
-    // Let the controller settle and stage the sector buffer.
-    run_bus_cycles(&mut bus, 100_000);
-
-    let status = bus.read_byte(FDC_STATUS_COMMAND).0;
-    assert_eq!(status & STATUS_DRQ, STATUS_DRQ, "DRQ should be asserted");
-
-    let data: Vec<u8> = (0..256).map(|_| bus.read_byte(FDC_DATA).0).collect();
+    let data: Vec<u8> = (0..256).map(|_| read_ready_byte(&mut bus)).collect();
     let expected: Vec<u8> = (0..256)
         .map(|index| 0x10u8.wrapping_add(index as u8))
         .collect();
@@ -139,7 +154,7 @@ fn drq_and_irq_mirror_into_fd1f() {
     bus.write_byte(FDC_TRACK, 0);
     bus.write_byte(FDC_SECTOR, 1);
     bus.write_byte(FDC_STATUS_COMMAND, CMD_READ_SECTOR);
-    run_bus_cycles(&mut bus, 100_000);
+    wait_for_drq(&mut bus);
 
     // Mid-transfer: DRQ is set, IRQ is not, and the low six bits read as one.
     let status = bus.read_byte(FDC_DRQ_IRQ).0;
@@ -149,7 +164,7 @@ fn drq_and_irq_mirror_into_fd1f() {
 
     // Drain the sector; completion raises the controller IRQ.
     for _ in 0..256 {
-        bus.read_byte(FDC_DATA);
+        read_ready_byte(&mut bus);
     }
     let status = bus.read_byte(FDC_DRQ_IRQ).0;
     assert_eq!(status & IRQ_BIT, IRQ_BIT, "IRQ should mirror on completion");
@@ -263,8 +278,7 @@ fn main_cpu_reset_during_the_arrival_keeps_the_disk_on_its_way() {
     machine.bus.write_byte(FDC_TRACK, 0);
     machine.bus.write_byte(FDC_SECTOR, 1);
     machine.bus.write_byte(FDC_STATUS_COMMAND, CMD_READ_SECTOR);
-    run_bus_cycles(&mut machine.bus, 100_000);
-    assert_eq!(machine.bus.read_byte(FDC_DATA).0, 0x40);
+    assert_eq!(read_ready_byte(&mut machine.bus), 0x40);
 }
 
 #[test]

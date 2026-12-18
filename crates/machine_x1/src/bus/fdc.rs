@@ -53,9 +53,13 @@ const CONTROL_MOTOR: u8 = 0x80;
 impl<T: TraceSink> X1Bus<T> {
     /// Reads an FDC port (`0x0FF8-0x0FFF`).
     pub(super) fn fdc_read(&mut self, port: u16) -> u8 {
-        let now = self.current_cycle;
+        let now = self.effective_cycle();
         match port {
-            FDC_STATUS_COMMAND => self.fdc.read_status(now),
+            FDC_STATUS_COMMAND => {
+                let value = self.fdc.read_status(now);
+                self.sync_fdc_schedule();
+                value
+            }
             FDC_TRACK => self.fdc.read_track_register(),
             FDC_SECTOR => self.fdc.read_sector_register(),
             FDC_DATA => {
@@ -112,7 +116,7 @@ impl<T: TraceSink> X1Bus<T> {
 
     /// Writes an FDC port (`0x0FF8-0x0FFF`).
     pub(super) fn fdc_write(&mut self, port: u16, value: u8) {
-        let now = self.current_cycle;
+        let now = self.effective_cycle();
         match port {
             FDC_STATUS_COMMAND => {
                 self.fdc.write_command(value, now);
@@ -134,7 +138,8 @@ impl<T: TraceSink> X1Bus<T> {
         }
     }
 
-    /// Schedules (or cancels) the controller's next command-completion task.
+    /// Schedules (or cancels) the controller's next command-completion task or
+    /// lost-data deadline.
     pub(super) fn sync_fdc_schedule(&mut self) {
         match self.fdc.next_task_cycle() {
             Some(cycle) => self.scheduler.schedule(EventX1::FdcSeekComplete, cycle),
@@ -143,9 +148,9 @@ impl<T: TraceSink> X1Bus<T> {
     }
 
     /// Runs the controller's scheduled command task (seek settle, sector fetch,
-    /// or the next record of a multi-sector transfer). Transfer commands stage
-    /// their bytes behind the DRQ line; the CPU-polled data register and the
-    /// turbo Z80 DMA both drain them from there.
+    /// the next record of a multi-sector transfer or a lost-data deadline).
+    /// Transfer commands stage their bytes behind the DRQ line; the CPU-polled
+    /// data register and the turbo Z80 DMA both drain them from there.
     pub(super) fn on_fdc_seek_complete(&mut self, now: u64) {
         let outcome = self.fdc.run_task(now);
         debug_assert!(outcome.dma_read.is_none() && outcome.dma_write_len.is_none());

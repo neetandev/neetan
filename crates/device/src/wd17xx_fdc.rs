@@ -196,6 +196,17 @@ const MSX_SEEK_STEP_DELAYS_NS: [u64; 4] = [6_000_000, 12_000_000, 20_000_000, 30
 /// Sony MSX rotational sector-search delay.
 const MSX_SECTOR_DELAY_NS: u64 = 15_000_000;
 
+/// Byte periods the host has to service the first data request of Write Sector.
+const WRITE_SECTOR_START_WINDOW_BYTES: u64 = 8;
+/// Byte periods the host has to service the first data request of Write Track.
+const WRITE_TRACK_START_WINDOW_BYTES: u64 = 3;
+/// Byte periods between the first and the second data request of Write Sector in
+/// double density: the gap, the sync bytes and the data mark.
+const WRITE_SECTOR_LEAD_IN_BYTES_DOUBLE_DENSITY: u64 = 36;
+/// Byte periods between the first and the second data request of Write Sector in
+/// single density: the gap, the sync bytes and the data mark.
+const WRITE_SECTOR_LEAD_IN_BYTES_SINGLE_DENSITY: u64 = 16;
+
 const fn seek_step_delay_ns(platform: u8) -> u64 {
     match platform {
         WD17XX_PLATFORM_FM_TOWNS => 300_000,
@@ -806,14 +817,22 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.irq_pending
     }
 
-    /// The cycle of the controller's next scheduled task, if any.
+    /// The cycle of the controller's next scheduled task, if any. Outside the
+    /// MSX the lost-data deadline of a running transfer counts as a task.
     pub fn next_task_cycle(&self) -> Option<u64> {
-        match (self.command_task_cycle, self.motor_off_cycle) {
-            (Some(command), Some(motor)) => Some(command.min(motor)),
-            (Some(command), None) => Some(command),
-            (None, Some(motor)) => Some(motor),
-            (None, None) => None,
-        }
+        let lost_data_cycle = if PLATFORM == WD17XX_PLATFORM_MSX {
+            None
+        } else {
+            self.lost_data_cycle()
+        };
+        [
+            self.command_task_cycle,
+            self.motor_off_cycle,
+            lost_data_cycle,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Returns whether the selected drive holds a present disk.
@@ -886,42 +905,55 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// data-rate slot has arrived. This is the wired line the X1 turbo feeds
     /// into the Z80 DMA ready input.
     pub fn drq_line(&mut self, now: u64) -> bool {
-        self.advance_pio_read(now);
-        self.advance_pio_write(now);
+        self.assert_due_drq(now);
         self.drq
+    }
+
+    /// Whether a read transfer still holds bytes for the host.
+    fn pio_read_active(&self) -> bool {
+        self.pio_read_index < self.pio_read_buffer.len()
+    }
+
+    /// Whether a write transfer still expects bytes from the host.
+    fn pio_write_active(&self) -> bool {
+        self.pio_write_accum.len() < self.pio_write_expected
     }
 
     /// The cycle of the next data-request slot while a transfer is staged.
     pub fn next_drq_cycle(&self) -> Option<u64> {
-        let read_staged = self.pio_read_index < self.pio_read_buffer.len();
-        let write_open =
-            self.pio_write_expected > 0 && self.pio_write_accum.len() < self.pio_write_expected;
-        (read_staged || write_open).then_some(self.pio_next_byte_cycle)
+        (self.pio_read_active() || self.pio_write_active()).then_some(self.pio_next_byte_cycle)
     }
 
-    /// Cycle of the next PIO assertion or lost-data deadline.
+    /// The cycle at which the current byte is lost unless the host services its
+    /// data request.
+    fn lost_data_cycle(&self) -> Option<u64> {
+        let slot = self.next_drq_cycle()?;
+        let window_bytes = if self.pio_write_active() && self.pio_write_accum.is_empty() {
+            match self.pending {
+                PendingTransfer::WriteTrack => WRITE_TRACK_START_WINDOW_BYTES,
+                _ => WRITE_SECTOR_START_WINDOW_BYTES,
+            }
+        } else {
+            1
+        };
+        Some(slot.saturating_add(window_bytes * self.pio_byte_period_cycles()))
+    }
+
+    /// Cycle of the next PIO assertion or lost-data deadline on the MSX.
     pub fn next_pio_event_cycle(&self) -> Option<u64> {
         if PLATFORM != WD17XX_PLATFORM_MSX {
             return None;
         }
-        let transfer_active = self.pio_read_index < self.pio_read_buffer.len()
-            || (self.pio_write_expected > 0
-                && self.pio_write_accum.len() < self.pio_write_expected);
-        transfer_active.then(|| {
-            if self.drq {
-                self.pio_next_byte_cycle
-                    .saturating_add(self.pio_byte_period_cycles())
-            } else {
-                self.pio_next_byte_cycle
-            }
-        })
+        if self.drq {
+            self.lost_data_cycle()
+        } else {
+            self.next_drq_cycle()
+        }
     }
 
     /// Advances an MSX PIO request or expires an unserviced request.
     pub fn run_pio_event(&mut self, now: u64) {
-        self.advance_pio_read(now);
-        self.advance_pio_write(now);
-        self.expire_unserviced_drq(now);
+        self.advance_pio(now);
     }
 
     /// Number of CPU cycles between successive PIO data bytes, from the WD1793
@@ -941,45 +973,46 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.pio_next_byte_cycle = self.pio_next_byte_cycle.saturating_add(cycles);
     }
 
-    /// Re-asserts DRQ once the current byte's data-rate period has elapsed. Until
-    /// then a read transfer holds DRQ clear so status polls observe the gap.
-    fn advance_pio_read(&mut self, now: u64) {
-        if !self.drq
-            && self.pio_read_index < self.pio_read_buffer.len()
-            && now >= self.pio_next_byte_cycle
-        {
+    /// Brings a PIO transfer up to `now`: unserviced bytes are lost and DRQ
+    /// asserts for the byte of the current data-rate slot.
+    fn advance_pio(&mut self, now: u64) {
+        self.expire_unserviced_drq(now);
+        self.assert_due_drq(now);
+    }
+
+    /// Asserts DRQ once the data-rate slot of the current byte has arrived. Until
+    /// then DRQ stays clear and status polls observe the gap.
+    fn assert_due_drq(&mut self, now: u64) {
+        if self.next_drq_cycle().is_some_and(|slot| now >= slot) {
             self.drq = true;
         }
     }
 
-    /// Completes an MSX transfer when its DRQ service window expires.
+    /// Drops every byte whose service window ended by `now` and flags LOST DATA.
+    /// The disk keeps rotating: a read delivers the following bytes, a write
+    /// records a zero byte, and the command ends with the last byte of the data
+    /// field. A write whose first byte is missing ends at once and leaves the
+    /// disk unchanged.
     fn expire_unserviced_drq(&mut self, now: u64) {
-        if PLATFORM == WD17XX_PLATFORM_MSX
-            && self.drq
-            && now
-                >= self
-                    .pio_next_byte_cycle
-                    .saturating_add(self.pio_byte_period_cycles())
-        {
-            self.drq = false;
-            self.pio_read_buffer.clear();
-            self.pio_read_index = 0;
-            self.pio_write_accum.clear();
-            self.pio_write_expected = 0;
-            self.complete_error(STATUS_LOST_DATA);
+        while let Some(deadline) = self.lost_data_cycle() {
+            if now < deadline {
+                break;
+            }
+            if self.pio_read_active() {
+                self.status |= STATUS_LOST_DATA;
+                self.take_read_byte(deadline);
+            } else if self.pio_write_accum.is_empty() {
+                self.complete_error(STATUS_LOST_DATA);
+            } else {
+                self.status |= STATUS_LOST_DATA;
+                self.accept_write_byte(0, deadline);
+            }
         }
     }
 
-    /// Reads the next PIO data byte during a read transfer, advancing the buffer.
-    /// A byte is only delivered once DRQ has re-asserted for the current data-rate
-    /// slot. Taking it drops DRQ until the next slot. When the last byte is taken
-    /// the command completes.
-    pub fn read_data_pio(&mut self, now: u64) -> u8 {
-        self.advance_pio_read(now);
-        self.expire_unserviced_drq(now);
-        if !self.drq || self.pio_read_index >= self.pio_read_buffer.len() {
-            return self.data_reg;
-        }
+    /// Transfers the current byte of a read into the data register and drops DRQ
+    /// until the next slot. The last byte completes the sector.
+    fn take_read_byte(&mut self, now: u64) -> u8 {
         let byte = self.pio_read_buffer[self.pio_read_index];
         self.pio_read_index += 1;
         self.data_reg = byte;
@@ -990,7 +1023,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         // host happened to read it.
         self.advance_pio_byte_cycle();
 
-        if self.pio_read_index >= self.pio_read_buffer.len() {
+        if !self.pio_read_active() {
             let length = self.pio_read_buffer.len();
             self.pio_read_buffer.clear();
             self.pio_read_index = 0;
@@ -999,41 +1032,57 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         byte
     }
 
-    /// Re-asserts DRQ once the current byte's data-rate slot has arrived while
-    /// a write transfer waits for data.
-    fn advance_pio_write(&mut self, now: u64) {
-        if !self.drq
-            && self.pio_write_expected > 0
-            && self.pio_write_accum.len() < self.pio_write_expected
-            && now >= self.pio_next_byte_cycle
-        {
-            self.drq = true;
+    /// Byte periods between the first and the second data request of a write. The
+    /// first byte is requested ahead of the field that records it.
+    fn write_lead_in_bytes(&self) -> u64 {
+        if self.pending == PendingTransfer::WriteTrack {
+            WRITE_TRACK_START_WINDOW_BYTES
+        } else if self.double_density {
+            WRITE_SECTOR_LEAD_IN_BYTES_DOUBLE_DENSITY
+        } else {
+            WRITE_SECTOR_LEAD_IN_BYTES_SINGLE_DENSITY
+        }
+    }
+
+    /// Appends a byte to a write transfer and drops DRQ until the next slot. The
+    /// last byte commits the buffered data.
+    fn accept_write_byte(&mut self, value: u8, now: u64) {
+        let slots = if self.pio_write_accum.is_empty() {
+            self.write_lead_in_bytes()
+        } else {
+            1
+        };
+        self.pio_write_accum.push(value);
+        self.drq = false;
+        for _ in 0..slots {
+            self.advance_pio_byte_cycle();
+        }
+        if !self.pio_write_active() {
+            let data = core::mem::take(&mut self.pio_write_accum);
+            self.pio_write_expected = 0;
+            self.on_write_dma_complete(now, &data);
+        }
+    }
+
+    /// Reads the data register over the PIO path. A byte of a running read
+    /// transfer is delivered once DRQ has asserted for its data-rate slot.
+    pub fn read_data_pio(&mut self, now: u64) -> u8 {
+        self.advance_pio(now);
+        if self.drq && self.pio_read_active() {
+            self.take_read_byte(now)
+        } else {
+            self.data_reg
         }
     }
 
     /// Writes the data register over the PIO path. The byte is always latched
-    /// into the data register (a Type I SEEK reads its target track from here),
-    /// and, while a write-sector transfer is in progress, it is also appended to
-    /// the transfer buffer. Accepting a byte drops DRQ until the next data-rate
-    /// slot; when the expected byte count is reached the buffered data is
-    /// committed.
+    /// into the data register (a Type I SEEK reads its target track from here).
+    /// A write transfer accepts it once DRQ has asserted for its data-rate slot.
     pub fn write_data_pio(&mut self, value: u8, now: u64) {
         self.data_reg = value;
-        self.advance_pio_write(now);
-        self.expire_unserviced_drq(now);
-        if !self.drq
-            || self.pio_write_expected == 0
-            || self.pio_write_accum.len() >= self.pio_write_expected
-        {
-            return;
-        }
-        self.pio_write_accum.push(value);
-        self.drq = false;
-        self.advance_pio_byte_cycle();
-        if self.pio_write_accum.len() >= self.pio_write_expected {
-            let data = core::mem::take(&mut self.pio_write_accum);
-            self.pio_write_expected = 0;
-            self.on_write_dma_complete(now, &data);
+        self.advance_pio(now);
+        if self.drq && self.pio_write_active() {
+            self.accept_write_byte(value, now);
         }
     }
 
@@ -1083,9 +1132,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Reads the status register.
     pub fn read_status(&mut self, now: u64) -> u8 {
-        self.advance_pio_read(now);
-        self.advance_pio_write(now);
-        self.expire_unserviced_drq(now);
+        self.advance_pio(now);
         let mut value = self.status;
 
         if self.drive_ready() {
@@ -1190,7 +1237,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
 
         if self.command_type == CommandType::ForceInterrupt {
-            // Abort any running command immediately.
+            // Abort any running command immediately. An idle controller switches
+            // to the Type I status, which holds no result bits of a transfer.
+            if !self.busy {
+                self.status = 0;
+            }
             self.busy = false;
             self.status &= !STATUS_BUSY;
             self.pending = PendingTransfer::None;
@@ -1242,6 +1293,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             }
         }
         if self.command_task_cycle.is_none() {
+            self.expire_unserviced_drq(now);
             return Wd17xxOutcome::default();
         }
         self.command_task_cycle = None;
@@ -1718,11 +1770,12 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
     }
 
+    /// Ends a transfer command. LOST DATA of a dropped byte stays set.
     fn finish_transfer(&mut self, extra_status: u8) {
         self.busy = false;
         self.pending = PendingTransfer::None;
         self.drq = false;
-        self.status = extra_status;
+        self.status = extra_status | (self.status & STATUS_LOST_DATA);
         self.raise_irq();
     }
 
@@ -1839,6 +1892,12 @@ mod tests {
 
     /// WD17xx command byte of READ SECTOR.
     const COMMAND_READ_SECTOR: u8 = 0x80;
+
+    /// WD17xx command byte of FORCE INTERRUPT without an interrupt condition.
+    const COMMAND_FORCE_INTERRUPT: u8 = 0xD0;
+
+    /// WD17xx command byte of WRITE SECTOR.
+    const COMMAND_WRITE_SECTOR: u8 = 0xA0;
 
     /// WD17xx command byte of RESTORE.
     const COMMAND_RESTORE: u8 = 0x00;
@@ -1980,6 +2039,117 @@ mod tests {
         let image = fdc.mounted_image(1).expect("drive 1 holds the disk");
         let sector = image.find_sector(0, 0, 2, 1).expect("sector 2");
         assert!(sector.data.iter().all(|byte| *byte == 0x5A));
+    }
+
+    /// Builds an X1 controller with the two-sector disk in drive 0 and runs
+    /// `command` on sector 1 up to the start of its data transfer at cycle 0.
+    fn x1_transfer(command: u8) -> Wd17xxFdc<WD17XX_PLATFORM_X1> {
+        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ);
+        fdc.insert(
+            0,
+            MountedFloppy::new(two_sector_image(), None),
+            POWER_ON_CYCLE,
+            DELAY_CYCLES,
+        );
+        fdc.write_sector_register(1);
+        fdc.write_command(command, 0);
+        fdc.run_task(0);
+        fdc
+    }
+
+    /// Runs the scheduled tasks of `fdc` until none is left and returns the
+    /// cycle of the last one.
+    fn run_scheduled_tasks(fdc: &mut Wd17xxFdc<WD17XX_PLATFORM_X1>) -> u64 {
+        let mut last = 0;
+        while let Some(cycle) = fdc.next_task_cycle() {
+            fdc.run_task(cycle);
+            last = cycle;
+        }
+        last
+    }
+
+    #[test]
+    fn an_unserviced_read_ends_with_lost_data_after_the_sector() {
+        let mut fdc = x1_transfer(COMMAND_READ_SECTOR);
+        fdc.set_irq_enable(true);
+        let period = fdc.pio_byte_period_cycles();
+
+        assert_eq!(fdc.next_task_cycle(), Some(2 * period));
+        assert_eq!(run_scheduled_tasks(&mut fdc), 257 * period);
+        assert!(fdc.irq_line());
+        assert_eq!(
+            fdc.read_status(257 * period) & (STATUS_BUSY | STATUS_DRQ | STATUS_LOST_DATA),
+            STATUS_LOST_DATA
+        );
+    }
+
+    #[test]
+    fn a_force_interrupt_on_an_idle_controller_clears_lost_data() {
+        let mut fdc = x1_transfer(COMMAND_READ_SECTOR);
+        let end = run_scheduled_tasks(&mut fdc);
+        assert_ne!(fdc.read_status(end) & STATUS_LOST_DATA, 0);
+
+        fdc.track_pos[0] = 5;
+        fdc.write_command(COMMAND_FORCE_INTERRUPT, end);
+        assert_eq!(fdc.read_status(end) & STATUS_TRACK00, 0);
+    }
+
+    #[test]
+    fn a_late_read_loses_only_the_bytes_that_passed() {
+        let mut fdc = x1_transfer(COMMAND_READ_SECTOR);
+        let period = fdc.pio_byte_period_cycles();
+
+        fdc.read_data_pio(5 * period);
+        assert_eq!(fdc.pio_read_index, 5);
+        assert_eq!(
+            fdc.read_status(5 * period) & (STATUS_BUSY | STATUS_DRQ | STATUS_LOST_DATA),
+            STATUS_BUSY | STATUS_LOST_DATA
+        );
+    }
+
+    #[test]
+    fn an_unserviced_multi_sector_read_continues_with_the_next_record() {
+        let mut fdc = x1_transfer(COMMAND_READ_SECTOR | CMD_MULTI_SECTOR);
+        run_scheduled_tasks(&mut fdc);
+        assert_eq!(fdc.read_sector_register(), 2);
+        assert!(!fdc.busy);
+        assert_eq!(fdc.status, STATUS_LOST_DATA);
+    }
+
+    #[test]
+    fn a_write_without_its_first_byte_leaves_the_sector_unchanged() {
+        let mut fdc = x1_transfer(COMMAND_WRITE_SECTOR);
+        let period = fdc.pio_byte_period_cycles();
+
+        assert_eq!(
+            run_scheduled_tasks(&mut fdc),
+            (1 + WRITE_SECTOR_START_WINDOW_BYTES) * period
+        );
+        assert!(!fdc.busy);
+        assert_eq!(fdc.status, STATUS_LOST_DATA);
+        let image = fdc.mounted_image(0).expect("drive 0 holds the disk");
+        let sector = image.find_sector(0, 0, 1, 1).expect("sector 1");
+        assert!(sector.data.iter().all(|byte| *byte == 1));
+    }
+
+    #[test]
+    fn a_write_records_zeros_for_the_bytes_the_host_misses() {
+        let mut fdc = x1_transfer(COMMAND_WRITE_SECTOR);
+        let period = fdc.pio_byte_period_cycles();
+
+        fdc.write_data_pio(0xAA, 3 * period);
+        fdc.write_data_pio(
+            0xBB,
+            (1 + WRITE_SECTOR_LEAD_IN_BYTES_DOUBLE_DENSITY) * period,
+        );
+        run_scheduled_tasks(&mut fdc);
+
+        assert!(!fdc.busy);
+        assert_eq!(fdc.status, STATUS_LOST_DATA);
+        let image = fdc.mounted_image(0).expect("drive 0 holds the disk");
+        let sector = image.find_sector(0, 0, 1, 1).expect("sector 1");
+        assert_eq!(sector.data[..2], [0xAA, 0xBB]);
+        assert!(sector.data[2..].iter().all(|byte| *byte == 0));
     }
 
     /// Builds a controller with the two-sector disk in drive 0.

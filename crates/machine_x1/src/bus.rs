@@ -1414,6 +1414,14 @@ impl<T: TraceSink> X1Bus<T> {
         self.wait_cycles += cycles;
     }
 
+    /// The current cycle plus the wait cycles the CPU has not drained yet. A DMA
+    /// transfer runs ahead of `current_cycle` by the bus time it has taken, and
+    /// the floppy controller runs on this time base.
+    pub(crate) fn effective_cycle(&self) -> u64 {
+        self.current_cycle
+            .wrapping_add(self.wait_cycles.max(0) as u64)
+    }
+
     fn horizontal_period_cycles(&self) -> u64 {
         if self.frame_params.hires {
             HORIZONTAL_PERIOD_CYCLES_HIRES

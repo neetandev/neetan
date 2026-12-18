@@ -92,6 +92,7 @@ impl<T: TraceSink> Fm7Bus<T> {
         match port {
             PORT_FDC_STATUS_COMMAND => {
                 let value = self.fdc.read_status(now);
+                self.sync_fdc_schedule();
                 self.sync_fdc_interrupt();
                 value
             }
@@ -242,7 +243,8 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.fdc.set_motor(false);
     }
 
-    /// Schedules (or cancels) the controller's next command-completion task.
+    /// Schedules (or cancels) the controller's next command-completion task or
+    /// lost-data deadline.
     pub(crate) fn sync_fdc_schedule(&mut self) {
         match self.fdc.next_task_cycle() {
             Some(cycle) => self.scheduler.schedule(EventFm7::FdcSeekComplete, cycle),
