@@ -64,6 +64,9 @@ const V99X8_TEXT_LINE_MATCH_TICKS: u64 = 316;
 const ACTIVE_192_START_LINE: i16 = 35;
 /// First active line in a 212-line Japanese NTSC frame.
 const ACTIVE_212_START_LINE: i16 = 25;
+/// Master tick in the last line of a frame at which the settings of the next frame are latched.
+const V99X8_FRAME_START_TICK: u64 = (V99X8_NTSC_LINES_PER_FRAME - 1) * V99X8_TICKS_PER_LINE
+    + (V99X8_GRAPHICS_LEFT_TICK + V99X8_GRAPHICS_WIDTH_TICKS) as u64;
 /// Dots by which the YJK bit shifts the picture to the right.
 const YJK_PICTURE_OFFSET: i16 = 4;
 /// Master ticks of one dot in a 256-dot line.
@@ -361,8 +364,10 @@ impl MsxVdpRenderState {
 /// Effects of a CPU-visible VDP access on machine scheduling.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MsxVdpEffects {
-    /// Display or interrupt timing registers changed.
+    /// Vertical display timing changed.
     pub timing_changed: bool,
+    /// The line match was enabled, disabled or recalculated.
+    pub line_match_changed: bool,
     /// Command scheduling state changed.
     pub command_changed: bool,
 }
@@ -395,6 +400,7 @@ pub struct MsxVdp {
     pending_cpu_access_tick: u64,
     command: V9938CommandEngine,
     frame_vertical_adjust: u8,
+    line_match_frame_tick: Option<u64>,
 }
 
 save_state::runtime_state! {
@@ -421,6 +427,7 @@ pub struct MsxVdpState {
     pending_cpu_access_tick: u64,
     command: crate::video_msx::command::V9938CommandEngineState,
     frame_vertical_adjust: u8,
+    line_match_frame_tick: Option<u64>,
 }}
 
 impl MsxVdp {
@@ -434,7 +441,7 @@ impl MsxVdp {
         if matches!(version, MsxVdpVersion::V9958) {
             statuses[1] = STATUS_V9958_IDENTIFICATION;
         }
-        Self {
+        let mut vdp = Self {
             version,
             vram: vec![0; vram_size],
             registers: [0; V9938_REGISTER_COUNT],
@@ -459,7 +466,10 @@ impl MsxVdp {
             pending_cpu_access_tick: 0,
             command: V9938CommandEngine::new(),
             frame_vertical_adjust: 0,
-        }
+            line_match_frame_tick: None,
+        };
+        vdp.latch_line_match();
+        vdp
     }
 
     /// Captures the complete VDP runtime state.
@@ -492,6 +502,7 @@ impl MsxVdp {
             pending_cpu_access_tick: self.pending_cpu_access_tick,
             command: self.command.capture_state(),
             frame_vertical_adjust: self.frame_vertical_adjust,
+            line_match_frame_tick: self.line_match_frame_tick,
         }
     }
 
@@ -515,6 +526,9 @@ impl MsxVdp {
             || state.address > V9938_VRAM_ADDRESS_MASK
             || state.palette.iter().any(|color| color & !0x0777 != 0)
             || state.frame_vertical_adjust > VERTICAL_ADJUST_MAXIMUM
+            || state
+                .line_match_frame_tick
+                .is_some_and(|tick| tick >= V99X8_NTSC_LINES_PER_FRAME * V99X8_TICKS_PER_LINE)
         {
             return Err(save_state::StateValidationError::new(
                 "MSX VDP configuration or state is invalid",
@@ -549,6 +563,7 @@ impl MsxVdp {
         self.pending_cpu_access = pending_cpu_access;
         self.pending_cpu_access_tick = state.pending_cpu_access_tick;
         self.frame_vertical_adjust = state.frame_vertical_adjust;
+        self.line_match_frame_tick = state.line_match_frame_tick;
         Ok(())
     }
 
@@ -763,13 +778,14 @@ impl MsxVdp {
         }
     }
 
-    /// Advances field and blink state and latches the vertical adjust at the start of a frame.
+    /// Advances field and blink state and latches vertical adjust and line match for a new frame.
     pub fn start_frame(&mut self) {
         if !self.version.is_v99x8() {
             return;
         }
         self.field = !self.field;
         self.frame_vertical_adjust = self.registers[18] >> 4;
+        self.latch_line_match();
         if self.blink_frames_remaining > 0 {
             self.blink_frames_remaining -= 1;
         }
@@ -868,12 +884,10 @@ impl MsxVdp {
         if self.line_interrupt_enabled() {
             return 0;
         }
-        let Some(physical_line) = self.interrupt_physical_line() else {
+        let Some(match_tick) = self.line_match_frame_tick() else {
             return 0;
         };
         let frame_ticks = V99X8_NTSC_LINES_PER_FRAME * V99X8_TICKS_PER_LINE;
-        let match_tick =
-            u64::from(physical_line) * V99X8_TICKS_PER_LINE + self.right_border_tick() as u64;
         let match_ticks = if self.is_text_mode() {
             V99X8_TEXT_LINE_MATCH_TICKS
         } else {
@@ -910,8 +924,28 @@ impl MsxVdp {
         self.render_state().active_start_line()
     }
 
+    /// Latched master tick within the frame at which the line counter matches the interrupt line.
+    pub const fn line_match_frame_tick(&self) -> Option<u64> {
+        self.line_match_frame_tick
+    }
+
+    /// Latches the line match position from the current registers.
+    fn latch_line_match(&mut self) {
+        self.line_match_frame_tick = self.interrupt_physical_line().map(|physical_line| {
+            u64::from(physical_line) * V99X8_TICKS_PER_LINE + self.right_border_tick() as u64
+        });
+    }
+
+    /// Whether the beam is between the frame start and the display start.
+    fn is_before_display_start(&self) -> bool {
+        let frame_tick = self.last_tick % (V99X8_NTSC_LINES_PER_FRAME * V99X8_TICKS_PER_LINE);
+        let display_start =
+            u64::from(self.active_start_line()) * V99X8_TICKS_PER_LINE + V99X8_VERTICAL_PHASE_TICK;
+        frame_tick < display_start || frame_tick >= V99X8_FRAME_START_TICK
+    }
+
     /// Physical line that matches the programmed interrupt line before the line counter resets.
-    pub fn interrupt_physical_line(&self) -> Option<u16> {
+    fn interrupt_physical_line(&self) -> Option<u16> {
         let display_line = u16::from(self.registers[19].wrapping_sub(self.registers[23]));
         let counter_lines = if self.active_lines() == 212 {
             LINE_COUNTER_212_LINES
@@ -971,7 +1005,8 @@ impl MsxVdp {
         } else {
             value & V9958_REGISTER_MASKS[register - 25]
         };
-        let changed = self.registers[register] != masked;
+        let before_display_start = self.is_before_display_start();
+        let changed_bits = self.registers[register] ^ masked;
         self.registers[register] = masked;
         if register == 0 && !self.line_interrupt_enabled() {
             self.statuses[1] &= !STATUS_LINE_INTERRUPT;
@@ -987,8 +1022,18 @@ impl MsxVdp {
         if register == 16 {
             self.palette_first_stored = false;
         }
+        let line_interrupt_toggled =
+            register == 0 && changed_bits & REGISTER_ZERO_LINE_INTERRUPT_ENABLE != 0;
+        let line_count_changed = register == 9 && changed_bits & 0x80 != 0;
+        let line_match_recalculated = (line_interrupt_toggled && self.line_interrupt_enabled())
+            || (line_count_changed && before_display_start)
+            || (matches!(register, 19 | 23) && changed_bits != 0);
+        if line_match_recalculated {
+            self.latch_line_match();
+        }
         MsxVdpEffects {
-            timing_changed: changed && matches!(register, 0 | 1 | 9 | 18 | 19 | 23),
+            timing_changed: line_count_changed,
+            line_match_changed: line_interrupt_toggled || line_match_recalculated,
             command_changed: false,
         }
     }
@@ -1331,11 +1376,15 @@ mod tests {
 
         write_register(&mut vdp, 23, 10);
         write_register(&mut vdp, 18, 0x01);
-        let scrolled = 125 * V99X8_TICKS_PER_LINE + 1_278;
+        let scrolled = 125 * V99X8_TICKS_PER_LINE + 1_282;
+        assert_line_match_window(&mut vdp, scrolled + 2 * frame_ticks, 288);
+        vdp.start_frame();
+        let scrolled = scrolled + frame_ticks - 4;
         assert_line_match_window(&mut vdp, scrolled + 2 * frame_ticks, 288);
 
         let mut text = MsxVdp::new(MsxVdpVersion::V9938, 0x20000);
         write_register(&mut text, 1, 0x10);
+        text.start_frame();
         let start = 35 * V99X8_TICKS_PER_LINE + 1_254;
         assert_line_match_window(&mut text, start, 316);
     }
@@ -1383,6 +1432,34 @@ mod tests {
 
         let mut state = vdp.capture_state();
         state.frame_vertical_adjust = 0x10;
+        assert!(restored.restore_state(state).is_err());
+    }
+
+    #[test]
+    /// A state load keeps the latched line match apart from the pending right border.
+    fn state_load_keeps_the_latched_line_match() {
+        const MATCH_LINE_TICK: u64 = 35 * V99X8_TICKS_PER_LINE;
+
+        let mut vdp = MsxVdp::new(MsxVdpVersion::V9958, 0x20000);
+        write_register(&mut vdp, 18, 0x01);
+        let encoded = save_state::encode_runtime_state(&vdp.capture_state());
+        let state: MsxVdpState = save_state::decode_runtime_state(&encoded, 0x20000).unwrap();
+
+        let mut restored = MsxVdp::new(MsxVdpVersion::V9958, 0x20000);
+        write_register(&mut restored, 19, 100);
+        restored.restore_state(state).unwrap();
+        assert_eq!(
+            restored.line_match_frame_tick(),
+            Some(MATCH_LINE_TICK + 1_282)
+        );
+        restored.start_frame();
+        assert_eq!(
+            restored.line_match_frame_tick(),
+            Some(MATCH_LINE_TICK + 1_278)
+        );
+
+        let mut state = vdp.capture_state();
+        state.line_match_frame_tick = Some(V99X8_NTSC_LINES_PER_FRAME * V99X8_TICKS_PER_LINE);
         assert!(restored.restore_state(state).is_err());
     }
 
