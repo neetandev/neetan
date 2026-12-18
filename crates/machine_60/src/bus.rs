@@ -117,12 +117,16 @@ impl Pc6000Bus<NoTrace> {
     }
 }
 
-/// Timer base divider for the periodic interrupt frequency.
+/// Timer base divider of the mkII timer, also used by the SR compatible mode.
 const TIMER_BASE_DIVIDER: u64 = 4;
+/// Timer base divider of the native SR mode.
+const TIMER_BASE_DIVIDER_SR: u64 = 0x80;
 /// Timer base frequency numerator: 487.5 Hz scaled by two to stay integral.
 const TIMER_BASE_FREQ_X2: u64 = 975;
 /// Power-on timer rate divider.
 const TIMER_DEFAULT_HZ_DIV: u64 = 3;
+/// Power-on timer rate divider of the SR models.
+const TIMER_DEFAULT_HZ_DIV_SR: u64 = 0x7F;
 
 /// Vertical retrace / frame rate.
 const VRTC_HZ: u64 = 60;
@@ -301,7 +305,11 @@ impl<T: TraceSink> Pc6000Bus<T> {
             current_cycle: 0,
             timer_enabled: false,
             timer_irq_masked: false,
-            timer_hz_div: TIMER_DEFAULT_HZ_DIV,
+            timer_hz_div: if model.is_sr() {
+                TIMER_DEFAULT_HZ_DIV_SR
+            } else {
+                TIMER_DEFAULT_HZ_DIV
+            },
             joystick_directions: 0x3F,
             system_latch: 0,
             bgcol_bank: 0,
@@ -1040,7 +1048,8 @@ impl<T: TraceSink> Pc6000Bus<T> {
         render_sr(&inputs, &mut self.framebuffer);
     }
 
-    /// Applies the SR video mode register (port 0xC8).
+    /// Applies the SR video mode register (port 0xC8). A running timer finishes
+    /// its period and uses the rate of the new mode from the next tick on.
     fn set_sr_mode_register(&mut self, value: u8) {
         self.sr_text_mode = value & 0x08 != 0;
         self.sr_text_rows = if value & 0x04 != 0 { 20 } else { 25 };
@@ -1079,10 +1088,16 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
+    /// Cycles between two timer ticks at the current rate and mode.
     fn timer_period(&self) -> u64 {
         let clock = u64::from(self.clocks.main_clock_hz);
         // period = clock / (487.5 * base / (hz_div + 1))
-        let denominator = TIMER_BASE_FREQ_X2 * TIMER_BASE_DIVIDER;
+        let base_divider = if self.model.is_sr() && !self.sr_compat {
+            TIMER_BASE_DIVIDER_SR
+        } else {
+            TIMER_BASE_DIVIDER
+        };
+        let denominator = TIMER_BASE_FREQ_X2 * base_divider;
         (clock * 2 * (self.timer_hz_div + 1) / denominator).max(1)
     }
 
@@ -1537,6 +1552,94 @@ mod tests {
         bus.set_current_cycle(next);
         bus.process_events();
         bus.has_irq().then(|| bus.acknowledge_irq().vector)
+    }
+
+    /// Ticks of the 487.5 Hz timer in two seconds.
+    const TIMER_TICKS_IN_TWO_SECONDS: usize = 975;
+
+    /// Creates a bus whose scheduler holds no periodic event.
+    fn bus_without_periodic_events(model: Pc6000Model) -> Pc6000Bus {
+        let mut bus = Pc6000Bus::new(model, 48_000);
+        bus.scheduler.cancel(Event60::Vrtc);
+        bus.scheduler.cancel(Event60::KeyScan);
+        bus.scheduler.cancel(Event60::Scanline);
+        bus
+    }
+
+    /// Runs the scheduled events of two seconds and counts the timer interrupts.
+    fn timer_ticks_in_two_seconds(bus: &mut Pc6000Bus) -> usize {
+        let end = bus.current_cycle + 2 * u64::from(bus.clocks.main_clock_hz);
+        let mut ticks = 0;
+        while let Some(next) = bus
+            .scheduler
+            .next_event_cycle()
+            .filter(|&cycle| cycle <= end)
+        {
+            bus.set_current_cycle(next);
+            bus.process_events();
+            while bus.has_irq() {
+                assert_eq!(bus.acknowledge_irq().source, Some(IrqSource::Timer));
+                ticks += 1;
+            }
+        }
+        bus.set_current_cycle(end);
+        ticks
+    }
+
+    #[test]
+    fn timer_runs_at_the_base_rate_after_power_on() {
+        for model in [
+            Pc6000Model::Pc6001,
+            Pc6000Model::Pc6001Mk2,
+            Pc6000Model::Pc6601,
+            Pc6000Model::Pc6001Mk2Sr,
+            Pc6000Model::Pc6601Sr,
+        ] {
+            let mut bus = bus_without_periodic_events(model);
+            bus.io_write(0xB0, 0x00);
+            assert_eq!(
+                timer_ticks_in_two_seconds(&mut bus),
+                TIMER_TICKS_IN_TWO_SECONDS,
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn running_timer_takes_the_rate_of_a_new_sr_mode_at_the_next_tick() {
+        let mut bus = bus_without_periodic_events(Pc6000Model::Pc6001Mk2Sr);
+        bus.io_write(0xC8, 0x01);
+        bus.io_write(0xF6, 0x03);
+        bus.io_write(0xB0, 0x00);
+        assert_eq!(
+            timer_ticks_in_two_seconds(&mut bus),
+            TIMER_TICKS_IN_TWO_SECONDS
+        );
+
+        let next_tick = bus.scheduler.next_event_cycle();
+        bus.io_write(0xC8, 0x00);
+        assert_eq!(bus.scheduler.next_event_cycle(), next_tick);
+
+        // The divider 3 gives 32 times the base rate in the native SR mode.
+        let native_ticks = 32 * TIMER_TICKS_IN_TWO_SECONDS;
+        let ticks = timer_ticks_in_two_seconds(&mut bus);
+        assert!(
+            ticks.abs_diff(native_ticks) < native_ticks / 100,
+            "{ticks} ticks"
+        );
+    }
+
+    #[test]
+    fn sr_timer_ignores_the_ports_beside_the_system_latch() {
+        for model in [Pc6000Model::Pc6001Mk2Sr, Pc6000Model::Pc6601Sr] {
+            let mut bus = bus_without_periodic_events(model);
+            bus.io_write(0xB0, 0x00);
+            for port in 0xB1..=0xB7 {
+                bus.io_write(port, 0xFF);
+            }
+            assert!(bus.timer_enabled, "{model}");
+            assert!(!bus.cassette_active, "{model}");
+        }
     }
 
     #[test]
