@@ -1185,24 +1185,41 @@ mod tests {
     /// C0 H0 R1 N1, recorded with three copies of its data filled with A0h,
     /// A1h and A2h.
     fn test_weak_nfd_floppy() -> FloppyImage {
+        test_nfd_floppy(&[])
+    }
+
+    /// Builds the floppy of [`test_weak_nfd_floppy`] with special reads on
+    /// track 0. Each has the FDC command index, C/H/R/N, the disk BIOS result
+    /// and the fill byte of its 256 bytes of data.
+    fn test_nfd_floppy(special_reads: &[(u8, [u8; 4], u8, u8)]) -> FloppyImage {
         const COMMON_HEADER_SIZE: usize = 0x120;
         const TRACK_TABLE_SIZE: usize = 164 * 4;
         const TRACK_HEADER_SIZE: usize = 16;
         const SECTOR_ENTRY_SIZE: usize = 16;
         let track_offset = COMMON_HEADER_SIZE + TRACK_TABLE_SIZE;
-        let head_size = track_offset + TRACK_HEADER_SIZE + SECTOR_ENTRY_SIZE;
+        let entry_count = 1 + special_reads.len();
+        let head_size = track_offset + TRACK_HEADER_SIZE + entry_count * SECTOR_ENTRY_SIZE;
         let mut bytes = vec![0u8; head_size];
         bytes[..15].copy_from_slice(b"T98FDDIMAGE.R1\0");
         bytes[0x110..0x114].copy_from_slice(&(head_size as u32).to_le_bytes());
         bytes[COMMON_HEADER_SIZE..COMMON_HEADER_SIZE + 4]
             .copy_from_slice(&(track_offset as u32).to_le_bytes());
         bytes[track_offset] = 1;
+        bytes[track_offset + 2] = special_reads.len() as u8;
         let entry = track_offset + TRACK_HEADER_SIZE;
         bytes[entry..entry + 5].copy_from_slice(&[0, 0, 1, 1, 1]);
         bytes[entry + 10] = 2;
         bytes[entry + 11] = 0x90;
         for copy in 0..3u8 {
             bytes.extend_from_slice(&[0xA0 + copy; 256]);
+        }
+        for (index, (command, identifier, status, fill)) in special_reads.iter().enumerate() {
+            let entry = entry + (1 + index) * SECTOR_ENTRY_SIZE;
+            bytes[entry] = *command;
+            bytes[entry + 1..entry + 5].copy_from_slice(identifier);
+            bytes[entry + 5] = *status;
+            bytes[entry + 10..entry + 14].copy_from_slice(&256u32.to_le_bytes());
+            bytes.extend_from_slice(&[*fill; 256]);
         }
         FloppyImage::from_nfd_bytes(&bytes).unwrap()
     }
@@ -1233,6 +1250,31 @@ mod tests {
             .collect();
 
         assert_eq!(first_bytes, [0xA0, 0xA1, 0xA2, 0xA0]);
+    }
+
+    #[test]
+    fn int1bh_fdd_special_reads_of_unlisted_ids_return_their_recorded_data_and_result() {
+        let mut bus = test_bus();
+        let image = test_nfd_floppy(&[
+            (0x06, [0, 0, 0xF5, 3], 0xB0, 0xC5),
+            (0x02, [0, 0, 0xF6, 3], 0x00, 0xC6),
+        ]);
+        bus.insert_floppy(0, image, None);
+        let mut read = |ah: u8, record: u8| {
+            let mut cpu = TestCpu::default();
+            cpu.set_ax(u16::from(ah) << 8 | 0x90);
+            cpu.set_bx(256);
+            cpu.set_cx(0x0300);
+            cpu.set_dx(u16::from(record));
+            cpu.set_es(0x2000);
+            cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
+            bus.hle_int1bh(&mut cpu);
+            (cpu.ah(), bus.read_byte(0x0002_00FF))
+        };
+
+        assert_eq!(read(READ_DATA, 0xF5), (0xB0, 0xC5));
+        assert_eq!(read(0x52, 0xF6), (0x00, 0xC6));
+        assert_eq!(read(READ_DATA, 0xF6).0, 0xE0);
     }
 
     #[test]

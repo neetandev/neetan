@@ -1454,11 +1454,13 @@ impl FdcSequencer {
 
     /// Searches the ID fields that pass under the head from `now` for the
     /// sector of the active command. READ ID and READ DIAGNOSTIC take the
-    /// first readable ID. The search ends with No Data, or Missing Address
-    /// Mark when no readable ID passed at all, after `index_pulses` index
-    /// pulses. The head reads no ID before it settles after a step. Without a
-    /// disk the index sensor gives no pulses, and the search waits until a
-    /// reset.
+    /// first readable ID. A read the image records as a special read takes the
+    /// sector of that read, placed after the sectors of the track. READ
+    /// DIAGNOSTIC takes it as its first sector only. The search ends with No
+    /// Data, or Missing Address Mark when no readable ID passed at all, after
+    /// `index_pulses` index pulses. The head reads no ID before it settles
+    /// after a step. Without a disk the index sensor gives no pulses, and the
+    /// search waits until a reset.
     fn search<const PLATFORM: u8>(
         &mut self,
         now: u64,
@@ -1480,22 +1482,35 @@ impl FdcSequencer {
         let any_id = read_id || diagnostic;
 
         let target = (fdc.state.c, fdc.state.h, fdc.state.r, fdc.state.n);
-        let track_index = if any_id {
-            physical_track
-        } else {
-            medium
-                .image
-                .and_then(|image| {
-                    image.find_sector_slot_near_track_index(
-                        physical_track,
-                        target.0,
-                        target.1,
-                        target.2,
-                        target.3,
-                    )
-                })
-                .map_or(physical_track, |(track, _)| track)
-        };
+        let target_track = medium.image.filter(|_| !any_id).and_then(|image| {
+            image
+                .find_sector_slot_near_track_index(
+                    physical_track,
+                    target.0,
+                    target.1,
+                    target.2,
+                    target.3,
+                )
+                .map(|(track, _)| track)
+        });
+        let track_index = target_track.unwrap_or(physical_track);
+        let special_slot = medium
+            .image
+            .filter(|_| {
+                fdc.state.active_command == FdcCommand::ReadData
+                    && target_track.is_none()
+                    && self.state.diagnostic_sectors == 0
+            })
+            .and_then(|image| {
+                image.find_special_read_slot(
+                    physical_track,
+                    fdc.state.command,
+                    target.0,
+                    target.1,
+                    target.2,
+                    target.3,
+                )
+            });
 
         let start_position = self.position_at(medium.drive, now);
         let settled = now
@@ -1519,10 +1534,11 @@ impl FdcSequencer {
         {
             self.state.bytes_per_second = bytes_per_second;
             let count = image.sector_count(track_index);
-            let mut identifiers = Vec::with_capacity(count);
-            let mut recorded = Vec::with_capacity(count);
-            for slot in 0..count {
-                let Some(sector) = image.sector_at_index(track_index, slot) else {
+            let slots: Vec<usize> = (0..count).chain(special_slot).collect();
+            let mut identifiers = Vec::with_capacity(slots.len());
+            let mut recorded = Vec::with_capacity(slots.len());
+            for &slot in &slots {
+                let Some(sector) = image.sector_or_special_read(track_index, slot) else {
                     break;
                 };
                 identifiers.push((
@@ -1542,7 +1558,8 @@ impl FdcSequencer {
             let placements = layout.sectors();
             'search: for revolution in first_revolution..=first_revolution + index_pulses {
                 let revolution_position = revolution * POSITION_UNITS_PER_REVOLUTION;
-                for (slot, placement) in placements.iter().enumerate() {
+                for (index, placement) in placements.iter().enumerate() {
+                    let slot = slots[index];
                     if revolution == first_revolution && slot < first_slot {
                         continue;
                     }
@@ -1554,13 +1571,17 @@ impl FdcSequencer {
                     if mark >= deadline {
                         break 'search;
                     }
-                    let (identifier, readable) = identifiers[slot];
+                    let (identifier, readable) = identifiers[index];
                     if !readable {
                         target_unreadable |= identifier == target;
                         continue;
                     }
                     id_seen = true;
-                    if any_id || identifier == target {
+                    let matches = match special_slot {
+                        Some(special_slot) => slot == special_slot,
+                        None => any_id || identifier == target,
+                    };
+                    if matches {
                         found = Some((
                             FoundSector {
                                 slot,
@@ -1689,9 +1710,9 @@ impl FdcSequencer {
 
     /// Returns the found sector of the active command.
     fn found_sector<'a>(&self, medium: &ActiveMedium<'a>) -> Option<&'a D88Sector> {
-        medium
-            .image
-            .and_then(|image| image.sector_at_index(self.state.track_index, self.state.sector_slot))
+        medium.image.and_then(|image| {
+            image.sector_or_special_read(self.state.track_index, self.state.sector_slot)
+        })
     }
 
     /// Returns whether the data address mark of a sector differs from the
@@ -2137,7 +2158,7 @@ mod tests {
                 D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
                 D88_STATUS_NO_ID_ADDRESS_MARK, D88_STATUS_NORMAL, D88Disk,
             },
-            test_support::{NFD_R1_SECTOR_BYTES, build_nfd_r1},
+            test_support::{NFD_R1_SECTOR_BYTES, build_nfd_r1, build_nfd_r1_special_reads},
         },
         floppy_drive::DriveModel,
         upd765a_fdc::{CTRL_RESET, FdcAction, UPD765_PLATFORM_STANDARD},
@@ -3656,6 +3677,50 @@ mod tests {
             })
             .collect();
         assert_eq!(first_bytes, [0xA0, 0xA1, 0xA2, 0xA0]);
+    }
+
+    #[test]
+    fn special_reads_of_unlisted_ids_return_their_recorded_data_and_result() {
+        const READ_DATA: u8 = 0x46;
+        const READ_DIAGNOSTIC: u8 = 0x42;
+        let image = FloppyImage::from_nfd_bytes(&build_nfd_r1_special_reads(&[
+            (0x06, [0, 0, 0xF5, 3], 0xB0, vec![0xC5; 256]),
+            (0x02, [0, 0, 0xF6, 3], 0x00, vec![0xC6; 256]),
+            (0x02, [0, 0, 0xF7, 3], 0x00, vec![0xC7; 256]),
+            (0x06, [0, 0, 0xF8, 3], 0xC0, vec![0xC8; 256]),
+            (0x06, [0, 0, 0xF9, 3], 0x00, vec![0xC9; 2 * 1024]),
+        ]))
+        .unwrap();
+        // Opcode, R, data byte, ST0 to ST2 of the result.
+        let cases = [
+            (
+                READ_DATA,
+                0xF5,
+                Some(0xC5),
+                [0x40, ST1_DATA_ERROR, ST2_DATA_ERROR],
+            ),
+            (READ_DIAGNOSTIC, 0xF6, Some(0xC6), [0x00, 0x00, 0x00]),
+            (READ_DATA, 0xF6, None, [0x40, ST1_NO_DATA, 0x00]),
+            (READ_DATA, 0xF8, None, [0x40, ST1_NO_DATA, 0x00]),
+            (READ_DATA, 0xF9, None, [0x40, ST1_NO_DATA, 0x00]),
+        ];
+        for (opcode, record, byte, status) in cases {
+            let command = [opcode, 0x00, 0, 0, record, 3, 8, 0x35, 0xFF];
+            let run = run_command(&image, TIMING, &command, Some(256));
+            let case = format!("opcode {opcode:#04X} record {record:#04X}");
+            let expected = byte.map_or(Vec::new(), |byte| vec![byte; 256]);
+            assert_eq!(run.bytes_read, expected, "{case}");
+            let mut fdc = run.fdc;
+            assert_eq!(result_bytes(&mut fdc)[..3], status, "{case}");
+        }
+
+        // The second sector of READ DIAGNOSTIC is the listed one, also when a
+        // special read matches the incremented R.
+        let command = [READ_DIAGNOSTIC, 0x00, 0, 0, 0xF6, 3, 2, 0x35, 0xFF];
+        let run = run_command(&image, TIMING, &command, None);
+        assert_eq!(run.bytes_read.len(), 2 * 1024);
+        assert_eq!(run.bytes_read[0], 0xC6);
+        assert_eq!(run.bytes_read[1024], 0xA5);
     }
 
     #[test]

@@ -11,7 +11,11 @@ use std::fmt;
 
 use common::warn;
 
-use super::d88::{D88Disk, D88MediaType, D88Sector, SectorDefect};
+use super::d88::{
+    D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED, D88_STATUS_ID_CRC_ERROR,
+    D88_STATUS_NO_DATA_ADDRESS_MARK, D88_STATUS_NORMAL, D88Disk, D88MediaType, D88Sector,
+    SectorDefect,
+};
 use crate::upd765a_fdc::ST2_CONTROL_MARK;
 
 const NFD_R0_MAGIC: &[u8; 15] = b"T98FDDIMAGE.R0\0";
@@ -28,6 +32,19 @@ const DIAG_ENTRY_SIZE: usize = 16;
 /// flDDAM value of a sector with a deleted data address mark (NP21W
 /// fdd_head_nfd.h).
 const NFD_DELETED_MARK: u8 = 0x01;
+
+/// Mask of the disk BIOS result code in byStatus. The low nibble holds detail
+/// bits.
+const RESULT_CODE_MASK: u8 = 0xF0;
+
+/// Result codes of a special read that found its ID.
+const FOUND_ID_RESULTS: [u8; 5] = [
+    D88_STATUS_NORMAL,
+    D88_STATUS_DELETED,
+    D88_STATUS_ID_CRC_ERROR,
+    D88_STATUS_DATA_CRC_ERROR,
+    D88_STATUS_NO_DATA_ADDRESS_MARK,
+];
 
 /// ST0 bits of the drive unit and the head, the bits a clean read keeps.
 const ST0_UNIT_AND_HEAD: u8 = 0x07;
@@ -259,6 +276,16 @@ pub struct NfdDiagExtra {
     pub entry: [u8; DIAG_ENTRY_SIZE],
     /// Raw payload: dwDataLen * (1 + byRetry) bytes.
     pub payload: Vec<u8>,
+    /// Sector the special read found, when the sector list of the track lacks
+    /// its C/H/R.
+    pub unlisted_sector: Option<D88Sector>,
+}
+
+impl NfdDiagExtra {
+    /// Returns the FDC command index of the special read.
+    pub(crate) fn command(&self) -> u8 {
+        self.entry[0]
+    }
 }
 
 impl NfdExtra {
@@ -690,7 +717,12 @@ fn parse_r1(data: &[u8]) -> Result<(D88Disk, Box<NfdExtra>), NfdError> {
 
             let payload = data[data_offset..data_offset + total_diag_size].to_vec();
             data_offset += total_diag_size;
-            diag.push(NfdDiagExtra { entry, payload });
+            let unlisted_sector = unlisted_sector(&entry, &payload[..dw_data_len], &sectors);
+            diag.push(NfdDiagExtra {
+                entry,
+                payload,
+                unlisted_sector,
+            });
         }
 
         expected_metadata_offset +=
@@ -729,6 +761,44 @@ fn parse_r1(data: &[u8]) -> Result<(D88Disk, Box<NfdExtra>), NfdError> {
 
     let disk = D88Disk::from_tracks(String::new(), write_protected, media_type, track_sectors);
     Ok((disk, extra))
+}
+
+/// Returns the sector of a special read whose C/H/R the sector list of the
+/// track lacks: copy protections hide sectors between the listed ones. A read
+/// that found no ID gives no sector. The recorded data must fit one data field.
+fn unlisted_sector(
+    entry: &[u8; DIAG_ENTRY_SIZE],
+    data: &[u8],
+    sectors: &[D88Sector],
+) -> Option<D88Sector> {
+    let [_, cylinder, head, record, size_code, status, _, _, st2, ..] = *entry;
+    let listed = sectors
+        .iter()
+        .any(|sector| (sector.cylinder, sector.head, sector.record) == (cylinder, head, record));
+    let field_size = 128usize << size_code.min(7);
+    if listed
+        || !FOUND_ID_RESULTS.contains(&(status & RESULT_CODE_MASK))
+        || !(1..=field_size).contains(&data.len())
+    {
+        return None;
+    }
+    Some(D88Sector {
+        cylinder,
+        head,
+        record,
+        size_code,
+        sector_count: sectors.len() as u16,
+        mfm_flag: sectors.first().map_or(0x00, |sector| sector.mfm_flag),
+        deleted: if st2 & ST2_CONTROL_MARK != 0 {
+            NFD_DELETED_MARK
+        } else {
+            0x00
+        },
+        status,
+        reserved: [0u8; 5],
+        data: data.to_vec(),
+        source_offset: None,
+    })
 }
 
 /// Writes the common NFD header fields shared by both revisions. The caller
