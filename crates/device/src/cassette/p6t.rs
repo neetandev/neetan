@@ -1,22 +1,29 @@
 //! Tagged-container cassette parser for `.p6t` images.
 //!
 //! A `.p6t` file stores the demodulated tape bytes followed by a tag table that
-//! describes how the bytes split into blocks and the baud rate of each. The
-//! table opens with a `P6` magic and version, then one record per block giving
-//! the block's baud rate, the silence and the pilot tone before the block, and
-//! its `(offset, length)` slice into the leading data region.
+//! describes how the bytes split into blocks and the baud rate of each. The last
+//! four bytes of the file hold the offset of the table. All numbers are little
+//! endian. The table holds these fields in order:
 //!
-//! The table is best-effort metadata: if the magic is absent or any record is
-//! inconsistent with the data region, the whole image is treated as a raw byte
-//! stream so the tape still plays.
+//! - the `P6` magic and the version byte,
+//! - the number of blocks,
+//! - the autostart flag, the BASIC mode and the number of pages,
+//! - the length of the autostart command and its bytes,
+//! - the length of the extended information and its bytes,
+//! - one record per block with the block's baud rate, the silence and the pilot
+//!   tone before the block, and its `(offset, length)` slice into the data region
+//!   before the table.
+//!
+//! An image with a missing or inconsistent table is treated as a raw byte stream.
 
 use super::{NormalizedTape, TapeBlock};
 
-/// Signature that introduces the tag table: `P6` then version `2.2` and three
-/// reserved zero bytes.
-const TABLE_MAGIC: [u8; 7] = [b'P', b'6', 0x02, 0x02, 0x00, 0x00, 0x00];
-/// Bytes of header that follow the magic before the first record.
-const HEADER_LEN: usize = TABLE_MAGIC.len() + 4;
+/// Signature that opens the tag table: `P6` and version 2.
+const TABLE_MAGIC: [u8; 3] = [b'P', b'6', 0x02];
+/// Size of the trailer that holds the table offset.
+const TRAILER_LEN: usize = 4;
+/// Size of the autostart flag, the BASIC mode and the page count.
+const START_SETTINGS_LEN: usize = 3;
 /// A block record opens with `TI`.
 const RECORD_MAGIC: [u8; 2] = *b"TI";
 /// Size of one block record.
@@ -34,20 +41,30 @@ pub(super) fn parse(data: &[u8]) -> NormalizedTape {
 
 /// Parses the tag table into blocks, or returns `None` to fall back to raw.
 fn parse_tagged(data: &[u8]) -> Option<NormalizedTape> {
-    let table_start = find_magic(data)?;
-    let region = &data[..table_start];
+    let (body, trailer) = data.split_at_checked(data.len().checked_sub(TRAILER_LEN)?)?;
+    let (region, mut table) = body.split_at_checked(read_u32(trailer, 0) as usize)?;
+
+    if take(&mut table, TABLE_MAGIC.len())? != TABLE_MAGIC {
+        return None;
+    }
+    let block_count = take(&mut table, 1)?[0];
+    take(&mut table, START_SETTINGS_LEN)?;
+    skip_sized_field(&mut table)?;
+    skip_sized_field(&mut table)?;
 
     let mut blocks = Vec::new();
-    let mut cursor = table_start + HEADER_LEN;
-    while data.get(cursor..cursor + RECORD_MAGIC.len()) == Some(&RECORD_MAGIC) {
-        let record = data.get(cursor..cursor + RECORD_LEN)?;
+    for _ in 0..block_count {
+        let record = take(&mut table, RECORD_LEN)?;
+        if !record.starts_with(&RECORD_MAGIC) {
+            return None;
+        }
         let baud = u32::from(read_u16(record, RECORD_BAUD));
         let leader_milliseconds = u32::from(read_u16(record, RECORD_SILENCE_MILLISECONDS))
             + u32::from(read_u16(record, RECORD_PILOT_MILLISECONDS));
         let offset = read_u32(record, RECORD_OFFSET) as usize;
         let length = read_u32(record, RECORD_LENGTH) as usize;
 
-        let bytes = region.get(offset..offset + length)?;
+        let bytes = region.get(offset..offset.checked_add(length)?)?;
         if !bytes.is_empty() {
             blocks.push(TapeBlock {
                 baud,
@@ -55,7 +72,6 @@ fn parse_tagged(data: &[u8]) -> Option<NormalizedTape> {
                 bytes: bytes.to_vec(),
             });
         }
-        cursor += RECORD_LEN;
     }
 
     if blocks.is_empty() {
@@ -64,9 +80,18 @@ fn parse_tagged(data: &[u8]) -> Option<NormalizedTape> {
     Some(NormalizedTape { blocks })
 }
 
-fn find_magic(data: &[u8]) -> Option<usize> {
-    data.windows(TABLE_MAGIC.len())
-        .position(|window| window == TABLE_MAGIC)
+/// Splits the next `length` bytes off the front of `table`.
+fn take<'a>(table: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
+    let (field, rest) = table.split_at_checked(length)?;
+    *table = rest;
+    Some(field)
+}
+
+/// Skips a field that opens with its 16-bit length.
+fn skip_sized_field(table: &mut &[u8]) -> Option<()> {
+    let length = read_u16(take(table, 2)?, 0);
+    take(table, usize::from(length))?;
+    Some(())
 }
 
 fn read_u16(record: &[u8], at: usize) -> u16 {
@@ -95,18 +120,41 @@ mod tests {
         bytes
     }
 
+    /// Builds an image from the data region, the autostart command, the
+    /// extended information and the block records.
+    fn image(region: &[u8], command: &[u8], extended: &[u8], records: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = region.to_vec();
+        bytes.extend_from_slice(&TABLE_MAGIC);
+        bytes.push(records.len() as u8);
+        bytes.extend_from_slice(&[u8::from(!command.is_empty()), 4, 2]);
+        for field in [command, extended] {
+            bytes.extend_from_slice(&(field.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(field);
+        }
+        for record in records {
+            bytes.extend_from_slice(record);
+        }
+        bytes.extend_from_slice(&(region.len() as u32).to_le_bytes());
+        bytes
+    }
+
+    fn assert_raw(image: &[u8]) {
+        let bytes: Vec<u8> = parse(image)
+            .blocks
+            .into_iter()
+            .flat_map(|block| block.bytes)
+            .collect();
+        assert_eq!(bytes, image);
+    }
+
     #[test]
     fn tag_table_splits_into_blocks() {
-        let mut image = Vec::new();
-        // Data region: a 4-byte header block then a 3-byte data block.
-        image.extend_from_slice(&[0xD3, 0xD3, 0x41, 0x42, 0x10, 0x20, 0x30]);
-        image.extend_from_slice(&TABLE_MAGIC);
-        image.extend_from_slice(&[0, 0, 0, 0]); // header tail
-        image.extend_from_slice(&record(600, 3400, 3000, 0, 4));
-        image.extend_from_slice(&record(1200, 0, 600, 4, 3));
-        image.extend_from_slice(&7u32.to_le_bytes()); // trailer
-
-        let tape = parse(&image);
+        let tape = parse(&image(
+            &[0xD3, 0xD3, 0x41, 0x42, 0x10, 0x20, 0x30],
+            &[],
+            &[],
+            &[record(600, 3400, 3000, 0, 4), record(1200, 0, 600, 4, 3)],
+        ));
         assert_eq!(tape.blocks.len(), 2);
         assert_eq!(tape.blocks[0].baud, 600);
         assert_eq!(tape.blocks[0].leader_milliseconds, 6400);
@@ -117,20 +165,58 @@ mod tests {
     }
 
     #[test]
+    fn autostart_command_precedes_three_blocks() {
+        let tape = parse(&image(
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+            b"cload\nrun\r",
+            &[0xAA, 0xBB],
+            &[
+                record(1200, 3400, 3400, 0, 1),
+                record(1200, 0, 50, 1, 2),
+                record(1200, 3400, 3000, 3, 3),
+            ],
+        ));
+        assert_eq!(tape.blocks.len(), 3);
+        assert_eq!(tape.blocks[0].leader_milliseconds, 6800);
+        assert_eq!(tape.blocks[0].bytes, vec![0x01]);
+        assert_eq!(tape.blocks[1].leader_milliseconds, 50);
+        assert_eq!(tape.blocks[1].bytes, vec![0x02, 0x03]);
+        assert_eq!(tape.blocks[2].leader_milliseconds, 6400);
+        assert_eq!(tape.blocks[2].bytes, vec![0x04, 0x05, 0x06]);
+    }
+
+    #[test]
     fn missing_table_falls_back_to_raw() {
-        let tape = parse(&[0x01, 0x02, 0x03]);
-        assert_eq!(tape.blocks.len(), 1);
-        assert_eq!(tape.blocks[0].bytes, vec![0x01, 0x02, 0x03]);
+        assert_raw(&[]);
+        assert_raw(&[0x01, 0x02, 0x03]);
+        assert_raw(&[0x01, 0x02, 0x03, 0x04, 0x05]);
+        assert_raw(&[0xFF; 16]);
+    }
+
+    #[test]
+    fn truncated_table_falls_back_to_raw() {
+        let region = [0xAA, 0xBB];
+        let complete = image(&region, b"run\r", &[0x01], &[record(1200, 0, 0, 0, 2)]);
+        assert_eq!(parse(&complete).blocks[0].bytes, region);
+
+        let table_end = complete.len() - TRAILER_LEN;
+        for end in region.len()..table_end {
+            let mut truncated = complete[..end].to_vec();
+            truncated.extend_from_slice(&complete[table_end..]);
+            assert_raw(&truncated);
+        }
     }
 
     #[test]
     fn out_of_range_record_falls_back_to_raw() {
-        let mut image = vec![0xAA, 0xBB];
-        image.extend_from_slice(&TABLE_MAGIC);
-        image.extend_from_slice(&[0, 0, 0, 0]);
-        image.extend_from_slice(&record(1200, 0, 0, 0, 999)); // length past the region
-        let tape = parse(&image);
-        assert_eq!(tape.blocks.len(), 1);
-        assert_eq!(tape.blocks[0].bytes.len(), image.len());
+        let region = [0xAA, 0xBB];
+        for (offset, length) in [(0, 3), (3, 0), (1, u32::MAX), (u32::MAX, u32::MAX)] {
+            assert_raw(&image(
+                &region,
+                &[],
+                &[],
+                &[record(1200, 0, 0, offset, length)],
+            ));
+        }
     }
 }
