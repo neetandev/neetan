@@ -881,6 +881,17 @@ impl MachineModel {
         }
     }
 
+    /// Returns whether this machine has the system status register (port 0xF0 read). The
+    /// 80286 and later machines have it.
+    pub const fn has_system_status_port(self) -> bool {
+        match self {
+            Self::PC9801F | Self::PC9801VM => false,
+            Self::PC9801VX | Self::PC9801RS | Self::PC9801RA | Self::PC9821AS | Self::PC9821AP => {
+                true
+            }
+        }
+    }
+
     /// Returns whether this machine has the 386+ A20/NMI control port (0xF6).
     pub const fn has_a20_nmi_port(self) -> bool {
         match self {
