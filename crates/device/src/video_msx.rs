@@ -1073,13 +1073,9 @@ impl MsxVdp {
     }
 }
 
-/// Decodes one four-bit signed adjustment value.
+/// Decodes one display-adjust nibble: 0 to 7 shift left or up, 8 to 15 shift right or down.
 pub const fn signed_adjust(value: u8) -> i8 {
-    if value & 0x08 != 0 {
-        (value | 0xF0) as i8
-    } else {
-        value as i8
-    }
+    ((value & 0x0F) ^ 0x07) as i8 - 7
 }
 
 #[cfg(test)]

@@ -1599,7 +1599,7 @@ mod tests {
         write_register(&mut vdp, 1, 0x40);
         write_register(&mut vdp, 2, 0x20);
         write_register(&mut vdp, 9, 0x0C);
-        write_register(&mut vdp, 18, 0x11);
+        write_register(&mut vdp, 18, 0xFF);
         write_vram(&mut vdp, 0, &[0xA0]);
         write_vram(&mut vdp, 0x8000, &[0x30]);
         let mut renderer = MsxRenderer::new_for_version(MsxVdpVersion::V9938);
@@ -2006,6 +2006,33 @@ mod tests {
             let (left, right) = active_line_edges(&vdp);
             assert_ne!(left, 44);
             assert_eq!(right - left, 539 - 44);
+        }
+    }
+
+    #[test]
+    /// The horizontal adjust shifts borders, mask and sprites left up to 7 and right from 8.
+    fn horizontal_adjust_shifts_the_whole_picture() {
+        for (register_eighteen, offset) in
+            [(0x00, 0), (0x01, -2), (0x07, -14), (0x08, 16), (0x0F, 2)]
+        {
+            let column = |neutral: usize| neutral.checked_add_signed(offset).unwrap();
+            let mut vdp = MsxVdp::new(MsxVdpVersion::V9958, 0x20000);
+            write_register(&mut vdp, 0, 0x06);
+            write_register(&mut vdp, 1, 0x40);
+            write_register(&mut vdp, 5, 0x27);
+            write_register(&mut vdp, 6, 1);
+            write_register(&mut vdp, 18, register_eighteen);
+            write_vram(&mut vdp, 0x1200, &[0xFF, 4, 0, 0, 0xD8]);
+            write_vram(&mut vdp, 0x1000, &[2]);
+            write_vram(&mut vdp, 0x0800, &[0xFF]);
+            assert_eq!(active_line_edges(&vdp), (column(36), column(51)));
+            write_register(&mut vdp, 25, 0x02);
+            assert_eq!(active_line_edges(&vdp), (column(44), column(51)));
+
+            write_vram(&mut vdp, 0, &[0x22; 128]);
+            assert_eq!(active_line_edges(&vdp), (column(44), column(539)));
+            write_register(&mut vdp, 25, 0x00);
+            assert_eq!(active_line_edges(&vdp), (column(28), column(539)));
         }
     }
 
