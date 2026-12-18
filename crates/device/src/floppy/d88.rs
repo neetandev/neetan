@@ -507,18 +507,30 @@ impl D88Disk {
         Some((target, slot))
     }
 
-    /// Finds a sector by C/H/R on the given track index, ignoring the size code.
-    pub fn find_sector_id_on_track_index(
+    /// Finds the first sector that `accepts` takes, searching outward from the
+    /// provided physical track index, and returns its track index and its
+    /// rotational slot.
+    pub fn find_slot_near_track_index(
         &self,
         track_index: usize,
-        cylinder: u8,
-        head: u8,
-        record: u8,
-    ) -> Option<&D88Sector> {
-        let track = self.tracks.get(track_index)?.as_ref()?;
-        track.sectors.iter().find(|sector| {
-            sector.cylinder == cylinder && sector.head == head && sector.record == record
-        })
+        accepts: impl Fn(&D88Sector) -> bool,
+    ) -> Option<(usize, usize)> {
+        if track_index >= self.tracks.len() {
+            return None;
+        }
+        (0..self.tracks.len())
+            .flat_map(|distance| {
+                [
+                    track_index.checked_add(distance),
+                    track_index.checked_sub(distance),
+                ]
+            })
+            .flatten()
+            .find_map(|index| {
+                let track = self.tracks.get(index)?.as_ref()?;
+                let slot = track.sectors.iter().position(&accepts)?;
+                Some((index, slot))
+            })
     }
 
     /// Finds a sector by C/H/R near the provided physical track index, ignoring
@@ -531,30 +543,10 @@ impl D88Disk {
         head: u8,
         record: u8,
     ) -> Option<&D88Sector> {
-        if track_index >= self.tracks.len() {
-            return None;
-        }
-        if let Some(sector) =
-            self.find_sector_id_on_track_index(track_index, cylinder, head, record)
-        {
-            return Some(sector);
-        }
-        for distance in 1..self.tracks.len() {
-            if let Some(upper) = track_index.checked_add(distance)
-                && upper < self.tracks.len()
-                && let Some(sector) =
-                    self.find_sector_id_on_track_index(upper, cylinder, head, record)
-            {
-                return Some(sector);
-            }
-            if let Some(lower) = track_index.checked_sub(distance)
-                && let Some(sector) =
-                    self.find_sector_id_on_track_index(lower, cylinder, head, record)
-            {
-                return Some(sector);
-            }
-        }
-        None
+        let (index, slot) = self.find_slot_near_track_index(track_index, |sector| {
+            sector.cylinder == cylinder && sector.head == head && sector.record == record
+        })?;
+        self.sector_at_index(index, slot)
     }
 
     /// Returns the sector at the given rotational index on the specified track.

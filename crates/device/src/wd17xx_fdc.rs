@@ -22,7 +22,10 @@
 use common::DriveAccessFlag;
 
 use crate::{
-    floppy::{FormatDataField, MountedFloppy},
+    floppy::{
+        FormatDataField, MountedFloppy,
+        d88::{D88Sector, SectorDefect},
+    },
     floppy_presence::{FloppyPresence, PresenceEdges},
 };
 
@@ -77,6 +80,11 @@ const SELECT_MODEB: u8 = 0x80;
 
 /// Command byte flag selecting multi-sector transfer (read/write sector).
 const CMD_MULTI_SECTOR: u8 = 0x10;
+/// Read and write sector flag that compares the head number of the ID field
+/// with [`CMD_SIDE_NUMBER`].
+const CMD_SIDE_COMPARE: u8 = 0x02;
+/// Read and write sector flag that holds the expected side number.
+const CMD_SIDE_NUMBER: u8 = 0x08;
 /// Force-interrupt flag requesting an immediate interrupt.
 const CMD_FORCE_IRQ: u8 = 0x08;
 /// Write sector flag a0 selecting the deleted data address mark.
@@ -1494,13 +1502,41 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
     }
 
-    /// The size code (N) and sector count of the selected drive's current track.
-    fn current_format(&self) -> Option<(u8, usize)> {
-        let mounted = self.reachable(self.drive_select)?;
-        let image = mounted.image();
+    /// Returns whether the ID field of a sector matches the track register,
+    /// the sector register and, with the side compare flag of the command, the
+    /// side number. The size code is never compared. A sector without data
+    /// never matches.
+    fn id_matches(&self, sector: &D88Sector) -> bool {
+        let side = u8::from(self.command & CMD_SIDE_NUMBER != 0);
+        !sector.data.is_empty()
+            && sector.cylinder == self.track_reg
+            && sector.record == self.sector_reg
+            && (self.command & CMD_SIDE_COMPARE == 0 || sector.head & 1 == side)
+    }
+
+    /// Finds the sector of a read or write sector command and returns its track
+    /// index and its slot. A sector with a readable ID address mark wins over a
+    /// sector without one. A dump can store a logical track at another track
+    /// index. The search then continues on the nearby tracks and also requires
+    /// the selected side as the head number.
+    fn find_command_sector(&self) -> Option<(usize, usize)> {
+        let image = self.reachable(self.drive_select)?.image();
         let track_index = self.track_index();
-        let sector = image.sector_at_index(track_index, 0)?;
-        Some((sector.size_code, image.sector_count(track_index)))
+        let matching_slot = |accepts: fn(&D88Sector) -> bool| {
+            (0..image.sector_count(track_index)).find(|&slot| {
+                image
+                    .sector_at_index(track_index, slot)
+                    .is_some_and(|sector| self.id_matches(sector) && accepts(sector))
+            })
+        };
+        matching_slot(|sector| sector.defect() != SectorDefect::NoIdAddressMark)
+            .or_else(|| matching_slot(|_| true))
+            .map(|slot| (track_index, slot))
+            .or_else(|| {
+                image.find_slot_near_track_index(track_index, |sector| {
+                    self.id_matches(sector) && sector.head == self.side
+                })
+            })
     }
 
     /// Returns whether the selected track uses the configured recording density.
@@ -1514,19 +1550,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     fn start_read_sector(&mut self, now: u64) -> Wd17xxOutcome {
-        let track_index = self.track_index();
-        // The WD179x matches a sector by its ID (track and record, optionally
-        // side); the size code is never compared, so a track that mixes sector
-        // sizes is read by ID alone and delivers the record's own byte count.
-        let sector = self.reachable(self.drive_select).and_then(|mounted| {
-            mounted
+        // A track that mixes sector sizes delivers the byte count of each record.
+        let sector = self.find_command_sector().and_then(|(track_index, slot)| {
+            self.reachable(self.drive_select)?
                 .image()
-                .find_sector_id_near_track_index(
-                    track_index,
-                    self.track_reg,
-                    self.side,
-                    self.sector_reg,
-                )
+                .sector_at_index(track_index, slot)
                 .map(|sector| (sector.data.clone(), sector.status))
         });
         match sector {
@@ -1551,18 +1579,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.complete_error(STATUS_WRITE_PROTECT | STATUS_WRITE_FAULT);
             return Wd17xxOutcome::default();
         }
-        let track_index = self.track_index();
-        // The target record is matched by ID; its own size code sets the byte
-        // count, so a mixed-size track writes each record at its true length.
-        let target_size_code = self.reachable(self.drive_select).and_then(|mounted| {
-            mounted
+        // The size code of the target record sets the byte count.
+        let target_size_code = self.find_command_sector().and_then(|(track_index, slot)| {
+            self.reachable(self.drive_select)?
                 .image()
-                .find_sector_id_near_track_index(
-                    track_index,
-                    self.track_reg,
-                    self.side,
-                    self.sector_reg,
-                )
+                .sector_at_index(track_index, slot)
                 .map(|sector| sector.size_code)
         });
         let Some(size_code) = target_size_code else {
@@ -1712,36 +1733,15 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     pub fn on_write_dma_complete(&mut self, now: u64, data: &[u8]) {
         match self.pending {
             PendingTransfer::WriteSector => {
-                let track_index = self.track_index();
-                let (track_reg, side, sector_reg) = (self.track_reg, self.side, self.sector_reg);
-                let size_code = self
-                    .reachable(self.drive_select)
-                    .and_then(|mounted| {
-                        mounted
-                            .image()
-                            .find_sector_id_near_track_index(
-                                track_index,
-                                track_reg,
-                                side,
-                                sector_reg,
-                            )
-                            .map(|sector| sector.size_code)
-                    })
-                    .unwrap_or(0);
+                let target = self.find_command_sector();
                 let deleted_mark = self.command & CMD_DELETED_DATA_MARK != 0;
                 if self.presence.present(self.drive_select) {
                     self.access.record();
                 }
-                if let Some(mounted) = self.reachable_mut(self.drive_select) {
-                    mounted.write_sector_data(
-                        track_index,
-                        track_reg,
-                        side,
-                        sector_reg,
-                        size_code,
-                        data,
-                        deleted_mark,
-                    );
+                if let Some((track_index, slot)) = target
+                    && let Some(mounted) = self.reachable_mut(self.drive_select)
+                {
+                    mounted.write_sector_at(track_index, slot, data, deleted_mark);
                 }
                 if self.command & CMD_MULTI_SECTOR != 0 && self.advance_multi_sector() {
                     self.pending = PendingTransfer::None;
@@ -1759,10 +1759,16 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     /// Advances to the next record for a multi-sector transfer. Returns true when
-    /// another sector remains on the track.
+    /// the track holds a record with a higher number.
     fn advance_multi_sector(&mut self) -> bool {
-        let count = self.current_format().map(|(_, count)| count).unwrap_or(0);
-        if usize::from(self.sector_reg) < count {
+        let track_index = self.track_index();
+        let higher_record = self.reachable(self.drive_select).is_some_and(|mounted| {
+            let image = mounted.image();
+            (0..image.sector_count(track_index))
+                .filter_map(|slot| image.sector_at_index(track_index, slot))
+                .any(|sector| sector.record > self.sector_reg)
+        });
+        if higher_record {
             self.sector_reg = self.sector_reg.wrapping_add(1);
             true
         } else {
@@ -2114,6 +2120,135 @@ mod tests {
         assert_eq!(fdc.read_sector_register(), 2);
         assert!(!fdc.busy);
         assert_eq!(fdc.status, STATUS_LOST_DATA);
+    }
+
+    /// Builds an X1 controller with a disk whose ID fields hold the head
+    /// number A6h and the records F2h to F5h.
+    fn x1_fdc_with_unusual_ids() -> Wd17xxFdc<WD17XX_PLATFORM_X1> {
+        let sectors = (0xF2..=0xF5)
+            .map(|record| D88Sector {
+                cylinder: 0xE2,
+                head: 0xA6,
+                record,
+                size_code: 1,
+                sector_count: 4,
+                mfm_flag: 0x00,
+                deleted: 0x00,
+                status: 0x00,
+                reserved: [0; 5],
+                data: vec![record; 256],
+                source_offset: None,
+            })
+            .collect();
+        let disk = D88Disk::from_tracks(
+            String::new(),
+            false,
+            D88MediaType::Disk2D,
+            vec![None, Some(sectors)],
+        );
+        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ);
+        fdc.insert(
+            0,
+            MountedFloppy::new(FloppyImage::from_d88(disk), None),
+            POWER_ON_CYCLE,
+            DELAY_CYCLES,
+        );
+        fdc.set_side(1);
+        fdc.write_track_register(0xE2);
+        fdc.write_sector_register(0xF2);
+        fdc
+    }
+
+    #[test]
+    fn only_the_side_compare_flag_checks_the_head_number() {
+        let mut fdc = x1_fdc_with_unusual_ids();
+        fdc.write_command(COMMAND_READ_SECTOR, 0);
+        fdc.run_task(0);
+        assert_eq!(fdc.pio_read_buffer, [0xF2; 256]);
+        run_scheduled_tasks(&mut fdc);
+
+        fdc.write_command(COMMAND_READ_SECTOR | CMD_SIDE_COMPARE, 0);
+        fdc.run_task(0);
+        assert_eq!(fdc.pio_read_buffer, [0xF2; 256]);
+        run_scheduled_tasks(&mut fdc);
+
+        fdc.write_command(COMMAND_READ_SECTOR | CMD_SIDE_COMPARE | CMD_SIDE_NUMBER, 0);
+        fdc.run_task(0);
+        assert!(!fdc.busy);
+        assert_eq!(fdc.status, STATUS_RECORD_NOT_FOUND);
+    }
+
+    #[test]
+    fn a_command_skips_sectors_without_data() {
+        let mut sectors: Vec<D88Sector> = (0..2)
+            .map(|slot| two_sector_image().sector_at_index(0, slot).unwrap().clone())
+            .collect();
+        sectors[0].head = 1;
+        sectors[0].data.clear();
+        sectors[1].record = 1;
+        let mut empty = sectors[0].clone();
+        empty.record = 3;
+        sectors.push(empty.clone());
+        empty.head = 0;
+        empty.record = 4;
+        let disk = D88Disk::from_tracks(
+            String::new(),
+            false,
+            D88MediaType::Disk2HD,
+            vec![Some(sectors), None, Some(vec![empty])],
+        );
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ);
+        fdc.insert(
+            0,
+            MountedFloppy::new(FloppyImage::from_d88(disk), None),
+            POWER_ON_CYCLE,
+            DELAY_CYCLES,
+        );
+        fdc.write_sector_register(1);
+        fdc.write_command(COMMAND_READ_SECTOR, 0);
+        fdc.run_task(0);
+        assert_eq!(fdc.pio_read_buffer, [2; 256]);
+        run_scheduled_tasks(&mut fdc);
+
+        for record in [3, 4] {
+            for command in [COMMAND_READ_SECTOR, COMMAND_WRITE_SECTOR] {
+                fdc.write_sector_register(record);
+                fdc.write_command(command, 0);
+                fdc.run_task(0);
+                assert!(!fdc.busy);
+                assert_eq!(fdc.status, STATUS_RECORD_NOT_FOUND);
+            }
+        }
+    }
+
+    #[test]
+    fn the_nearby_track_search_respects_the_side_compare_flag() {
+        let compare_side_one = CMD_SIDE_COMPARE | CMD_SIDE_NUMBER;
+        let fdc = x1_transfer(COMMAND_READ_SECTOR | compare_side_one);
+        assert!(!fdc.busy);
+        assert_eq!(fdc.status, STATUS_RECORD_NOT_FOUND);
+        let fdc = x1_transfer(COMMAND_READ_SECTOR | CMD_SIDE_COMPARE);
+        assert_eq!(fdc.pio_read_buffer, [1; 256]);
+    }
+
+    #[test]
+    fn a_multi_sector_read_reaches_records_above_the_sector_count() {
+        let mut fdc = x1_fdc_with_unusual_ids();
+        fdc.write_command(COMMAND_READ_SECTOR | CMD_MULTI_SECTOR, 0);
+        run_scheduled_tasks(&mut fdc);
+        assert!(!fdc.busy);
+        assert_eq!(fdc.read_sector_register(), 0xF5);
+    }
+
+    #[test]
+    fn a_write_reaches_a_sector_with_an_unusual_head_number() {
+        let mut fdc = x1_fdc_with_unusual_ids();
+        fdc.write_command(COMMAND_WRITE_SECTOR, 0);
+        fdc.run_task(0);
+        fdc.on_write_dma_complete(0, &[0x5A; 256]);
+        let image = fdc.mounted_image(0).expect("drive 0 holds the disk");
+        let sector = image.sector_at_index(1, 0).expect("record F2h");
+        assert_eq!(sector.data, [0x5A; 256]);
     }
 
     #[test]
