@@ -49,6 +49,10 @@ const TEXT_GLYPH_WIDTH: usize = 6;
 const GRAPHICS_GLYPH_WIDTH: usize = 8;
 /// Left margin inside the active area in Text 1 mode.
 const TEXT_ACTIVE_MARGIN_LEFT: usize = 6;
+/// Bytes of the name table that the Text 1 name base selects.
+const TEXT_ONE_NAME_TABLE_SIZE: usize = 0x0400;
+/// Name base bits that select one of the four Text 1 tables in a 4 KiB block.
+const TEXT_ONE_TABLE_SELECT: usize = 0x0C00;
 /// Left margin inside the active area in Text 2 mode.
 const TEXT_TWO_ACTIVE_MARGIN_LEFT: usize = 16;
 /// Multicolor source pixels represented by one output block.
@@ -573,7 +577,7 @@ fn draw_text_one(inputs: &RenderInputsMsx<'_>, line: usize, backdrop: u16, outpu
     for column in 0..TEXT_COLUMNS {
         let character = usize::from(read_vram(
             inputs.vram,
-            name_base + row * TEXT_COLUMNS + column,
+            text_one_name_address(name_base, row * TEXT_COLUMNS + column),
             mask,
         ));
         let pattern = read_vram(
@@ -590,6 +594,12 @@ fn draw_text_one(inputs: &RenderInputsMsx<'_>, line: usize, backdrop: u16, outpu
             &mut output[start..start + TEXT_GLYPH_WIDTH],
         );
     }
+}
+
+/// Returns the Text 1 name address, which wraps to the start of the 4 KiB block after 1 KiB.
+const fn text_one_name_address(name_base: usize, offset: usize) -> usize {
+    let table_bits = (name_base & TEXT_ONE_TABLE_SELECT) | (TEXT_ONE_NAME_TABLE_SIZE - 1);
+    (name_base & !TEXT_ONE_TABLE_SELECT) | ((offset + TEXT_ONE_TABLE_SELECT) & table_bits)
 }
 
 /// Draws one Graphics 2 or Graphics 3 scanline.
@@ -1979,6 +1989,86 @@ mod tests {
         let first = (0..width).find(|x| pixel(&renderer, *x, 17) != backdrop);
         let last = (0..width).rfind(|x| pixel(&renderer, *x, 17) != backdrop);
         (first.unwrap(), last.unwrap())
+    }
+
+    #[test]
+    /// The 212-line height shows the rows past line 192 in the character and block modes.
+    fn tall_display_draws_the_extra_lines_of_the_character_modes() {
+        const FIRST_TALL_LINE: u16 = 25;
+        const LAST_DISPLAY_LINE: u16 = 211;
+
+        for (register_zero, register_one, name_address, cells, edges) in [
+            (
+                0x00,
+                0x40,
+                0x1B40,
+                [(0x000B, 0xFF), (0x2000, 0x20)],
+                (28, 43),
+            ),
+            (
+                0x02,
+                0x40,
+                0x1B40,
+                [(0x180B, 0xFF), (0x380B, 0x20)],
+                (28, 43),
+            ),
+            (
+                0x04,
+                0x40,
+                0x1B40,
+                [(0x180B, 0xFF), (0x380B, 0x20)],
+                (28, 43),
+            ),
+            (
+                0x00,
+                0x48,
+                0x1B40,
+                [(0x000C, 0x22), (0x000C, 0x22)],
+                (28, 43),
+            ),
+            (
+                0x00,
+                0x50,
+                0x1010,
+                [(0x000B, 0xFC), (0x000B, 0xFC)],
+                (40, 51),
+            ),
+        ] {
+            let mut vdp = MsxVdp::new(MsxVdpVersion::V9938, 0x20000);
+            write_register(&mut vdp, 0, register_zero);
+            write_register(&mut vdp, 1, register_one);
+            write_register(&mut vdp, 2, 0x06);
+            let color_table = if register_zero == 0 { 0x80 } else { 0xFF };
+            write_register(&mut vdp, 3, color_table);
+            write_register(&mut vdp, 4, if register_zero == 0 { 0x00 } else { 0x03 });
+            write_register(&mut vdp, 7, 0x20);
+            write_register(&mut vdp, 8, 0x02);
+            write_register(&mut vdp, 9, 0x80);
+            write_vram(&mut vdp, name_address, &[1]);
+            for (address, value) in cells {
+                write_vram(&mut vdp, address, &[value]);
+            }
+            let mut renderer = MsxRenderer::new_for_version(MsxVdpVersion::V9938);
+            let physical_line = FIRST_TALL_LINE + LAST_DISPLAY_LINE;
+            renderer.latch_scanline(
+                &RenderInputsMsx {
+                    vram: vdp.vram(),
+                    state: vdp.render_state(),
+                },
+                physical_line,
+            );
+            renderer.present_latched_frame();
+            let row = usize::from(physical_line - MSX_VISIBLE_START_LINE);
+            let width = renderer.dimensions().0 as usize;
+            let backdrop = palette_rgba(0x000);
+            let first = (0..width).find(|x| pixel(&renderer, *x, row) != backdrop);
+            let last = (0..width).rfind(|x| pixel(&renderer, *x, row) != backdrop);
+            assert_eq!(
+                (first, last),
+                (Some(edges.0), Some(edges.1)),
+                "R#0 {register_zero:#04X}, R#1 {register_one:#04X}"
+            );
+        }
     }
 
     #[test]
