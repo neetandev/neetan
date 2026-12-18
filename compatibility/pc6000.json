@@ -2,6 +2,21 @@
   "system": "pc6000",
   "games": [
     {
+      "title": "Hydlide",
+      "title-original": "ハイドライド",
+      "developer": "T&E Soft",
+      "publisher": "T&E Soft",
+      "year": 1985,
+      "genre": "Action RPG",
+      "machine": "PC6001MK2",
+      "status": "working",
+      "version": "2026.12.6",
+      "notes": {
+        "en": "Pick BASIC mode 5 and answer 2 to \"How Many Pages?\".",
+        "ja": "BASICモードは5を選び、「How Many Pages?」には2と答えてください"
+      }
+    },
+    {
       "title": "Ijimekko Game",
       "title-original": "いじめっこ・ゲーム",
       "developer": "Afoxai",
