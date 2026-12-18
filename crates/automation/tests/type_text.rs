@@ -241,6 +241,8 @@ fn msx_reference() -> KeyboardReference {
 /// `vm/fm7/keyboard_tables.h`, normal and shift tables).
 fn fm7_reference() -> KeyboardReference {
     let mut legends = jis_scan_code_symbols(Some('"'));
+    legends.retain(|&(code, _, _)| code != 0x35);
+    legends.push((0x58, Some(' '), Some(' ')));
     jis_digits(&mut legends, 0x02);
     qwerty_letters(&mut legends, 0x11, 0x1E, 0x2A);
     KeyboardReference {

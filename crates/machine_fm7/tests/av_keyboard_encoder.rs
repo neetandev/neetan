@@ -62,6 +62,8 @@ const REPEAT_ENABLE: u8 = 0x00;
 const SCANCODE_Q: u8 = 0x11;
 /// Physical scancode of the left SHIFT key.
 const SCANCODE_SHIFT_LEFT: u8 = 0x53;
+/// Physical scancode of the centre space bar.
+const SCANCODE_SPACE_CENTRE: u8 = 0x58;
 /// Physical scancode of the INS key (standard keycode 0x012, 16beta 0x110).
 const SCANCODE_INS: u8 = 0x48;
 /// Release flag OR-ed into a scancode.
@@ -299,6 +301,14 @@ fn scan_mode_reports_raw_make_and_break_codes() {
     assert_eq!(
         collect_latched_keycodes(&mut bus, window),
         vec![SCANCODE_Q | RELEASE]
+    );
+
+    bus.push_keyboard_scancode(SCANCODE_SPACE_CENTRE);
+    bus.push_keyboard_scancode(SCANCODE_SPACE_CENTRE | RELEASE);
+    assert_eq!(
+        collect_latched_keycodes(&mut bus, window),
+        vec![0x58, 0xD8],
+        "the centre space bar reports its make and break codes"
     );
 
     // Modifier keys report their scancodes too in scan mode.

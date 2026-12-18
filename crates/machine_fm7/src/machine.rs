@@ -552,7 +552,10 @@ impl<T: TraceSink> common::Machine for Fm7Machine<T> {
             HostKey::Period => 0x32,
             HostKey::Slash => 0x33,
             HostKey::NonUsBackslash => 0x34,
-            HostKey::Space => 0x35,
+            HostKey::International5 => 0x57,
+            HostKey::Application => 0x57,
+            HostKey::Space => 0x58,
+            HostKey::International4 => 0x35,
             HostKey::KpMultiply => 0x36,
             HostKey::KpDivide => 0x37,
             HostKey::KpPlus => 0x38,
@@ -684,7 +687,7 @@ impl<T: TraceSink> common::Machine for Fm7Machine<T> {
 
 #[cfg(test)]
 mod tests {
-    use common::{TraceAccessKind, TraceEvent, TraceSink};
+    use common::{HostKey, KeyModifiers, TraceAccessKind, TraceEvent, TraceSink};
 
     use super::Fm7Machine;
     use crate::{
@@ -854,5 +857,25 @@ mod tests {
         assert!(machine.move_floppy(0, 1).is_err());
         assert_eq!(machine.floppy_image_bytes(0).as_ref(), Some(&bytes));
         assert_eq!(machine.floppy_image_bytes(1).as_ref(), Some(&bytes));
+    }
+
+    #[test]
+    fn host_space_row_translates_to_the_three_space_bars() {
+        let machine: Box<dyn common::Machine> = super::build_untraced_machine(
+            crate::Fm7Model::Fm77Av,
+            crate::bus::Fm7Bus::new(crate::Fm7Model::Fm77Av, crate::BootMode::Basic, 48_000),
+        );
+        for (key, expected) in [
+            (HostKey::International5, 0x57),
+            (HostKey::Application, 0x57),
+            (HostKey::Space, 0x58),
+            (HostKey::International4, 0x35),
+        ] {
+            assert_eq!(
+                machine.translate_host_key(key, KeyModifiers::default()),
+                Some(expected),
+                "{key:?}"
+            );
+        }
     }
 }

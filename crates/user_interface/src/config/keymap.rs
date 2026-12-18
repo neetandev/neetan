@@ -799,7 +799,9 @@ pub fn fm7_scancode_from_name(name: &str) -> Option<u8> {
         "period" => 0x32,
         "slash" => 0x33,
         "underscore" | "nonusbackslash" => 0x34,
-        "space" => 0x35,
+        "space" => 0x58,
+        "henkan" | "convert" | "xfer" => 0x35,
+        "muhenkan" | "nfer" => 0x57,
         "kpmultiply" => 0x36,
         "kpdivide" => 0x37,
         "kpplus" => 0x38,
@@ -997,10 +999,29 @@ pub fn parse_key_binding(
     Some((host, code))
 }
 
-#[cfg(all(test, feature = "x1"))]
+#[cfg(all(test, any(feature = "fm7", feature = "x1")))]
 mod tests {
+    #[cfg(feature = "fm7")]
+    use super::fm7_scancode_from_name;
+    #[cfg(feature = "x1")]
     use super::x1_scancode_from_name;
 
+    #[cfg(feature = "fm7")]
+    #[test]
+    fn fm7_names_cover_the_three_space_bars() {
+        for (name, expected) in [
+            ("Muhenkan", 0x57),
+            ("nfer", 0x57),
+            ("Space", 0x58),
+            ("Henkan", 0x35),
+            ("convert", 0x35),
+            ("Xfer", 0x35),
+        ] {
+            assert_eq!(fm7_scancode_from_name(name), Some(expected), "{name}");
+        }
+    }
+
+    #[cfg(feature = "x1")]
     #[test]
     fn x1_names_cover_function_kana_break_and_xfer_keys() {
         for (name, expected) in [
