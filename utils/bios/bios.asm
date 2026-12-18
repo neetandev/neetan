@@ -106,6 +106,20 @@ SYSTEM_DISK_COLUMN equ 22       ; Text column of the system disk message
     iret
 %endmacro
 
+; Fills the image up to an offset with pseudo-random bits from a 32-bit linear
+; congruential generator. Each bit is one draw and 43 percent of the bits are one.
+%macro noise_fill 2             ; %1 = end offset, %2 = seed
+    %assign %%state %2
+    %rep %1 - ($ - $$)
+        %assign %%value 0
+        %rep 8
+            %assign %%state (%%state * 1664525 + 1013904223) & 0xFFFFFFFF
+            %assign %%value (%%value << 1) | ((%%state >> 24) < 110)
+        %endrep
+        db %%value
+    %endrep
+%endmacro
+
 ; ===========================================================================
 ; Section 0: HLE ROM entry traps
 ; ===========================================================================
@@ -124,6 +138,10 @@ basic_entry:
 ; differs between BIOS generations.
 
     times 0x0DD8 - ($ - $$) db 0xFF
+
+; Highway Star reads the BASIC ROM as a noise source for its graphics.
+    times 0x1000 - ($ - $$) db 0xFF
+    noise_fill 0x8000, 0xACE1
 
 ; DOS 3.3 probes these bytes at offset 0xD38E.
     times 0x0D38E - ($ - $$) db 0xFF

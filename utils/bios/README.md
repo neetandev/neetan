@@ -16,7 +16,9 @@ the PC-98 font ROM (`fonts/font.rom`, 282 KiB).
 | Image offset      | Address  | Content                                                          |
 |-------------------|----------|------------------------------------------------------------------|
 | `00000h`-`00DD7h` | `E8000h` | N88-BASIC entry traps                                            |
-| `00DD8h`-`157FFh` | `E8DD8h` | model-specific ROM data area, DOS 3.3 probe code at `0D38Eh`     |
+| `00DD8h`-`00FFFh` | `E8DD8h` | model-specific ROM data area                                     |
+| `01000h`-`07FFFh` | `E9000h` | pseudo-random bytes, Highway Star reads them as a noise source   |
+| `08000h`-`157FFh` | `F0000h` | model-specific ROM data area, DOS 3.3 probe code at `0D38Eh`     |
 | `15800h`-`17FEFh` | `FD800h` | code segment `FD80h`: entry point table, HLE stubs, vector table |
 | `17FF0h`-`17FFFh` | `FFFF0h` | reset vector                                                     |
 
