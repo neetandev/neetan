@@ -359,3 +359,26 @@ fn sound_bios_stub_returns_from_int_d2h_with_a_balanced_stack() {
         "INT D2h through the sound BIOS stub must pop its frame"
     );
 }
+
+/// Highway Star reads the BASIC ROM as a noise source for its graphics.
+#[test]
+fn basic_rom_area_serves_as_a_noise_source() {
+    const NOISE_START: u32 = 0xEC000;
+    const NOISE_LENGTH: u32 = 0x1800;
+
+    let mut machine = create_vm();
+    let bytes: Vec<u8> = (NOISE_START..NOISE_START + NOISE_LENGTH)
+        .map(|address| machine.bus.read_byte(address))
+        .collect();
+
+    let one_bits: u32 = bytes.iter().map(|byte| byte.count_ones()).sum();
+    let share = f64::from(one_bits) / f64::from(NOISE_LENGTH * 8);
+    assert!(
+        (0.42..=0.44).contains(&share),
+        "share of one bits is {share}"
+    );
+    assert!(
+        bytes.iter().any(|&byte| byte != bytes[0]),
+        "the area must not be constant"
+    );
+}
