@@ -27,6 +27,10 @@ const HANDSHAKE_BITS: u8 = 0xA8;
 /// set enables the display, clear blanks it.
 const PORT_C_CRT_ENABLE_BIT: u8 = 1;
 
+/// Control word bit that marks a mode set. A word without it sets or clears
+/// one port C bit.
+pub(super) const CONTROL_MODE_SET_FLAG: u8 = 0x80;
+
 /// PPI plus the handshake shadow exposed on port C.
 pub(crate) struct PpiLink {
     ppi: I8255,
@@ -94,6 +98,12 @@ impl PpiLink {
     }
 
     fn control_write(&mut self, value: u8) -> PpiEffect {
+        // A mode set keeps the CRT enable and bank select outputs.
+        if value & CONTROL_MODE_SET_FLAG != 0 {
+            self.port_c_shadow |= HANDSHAKE_BITS;
+            return PpiEffect::None;
+        }
+
         // The control word's bit set/reset form drives the port C handshake.
         let bit = (value >> 1) & 0x07;
         if value & 0x01 != 0 {
@@ -135,6 +145,24 @@ mod tests {
             ppi.write(3, 0x04),
             PpiEffect::SetBank(BankWindow::CharacterGenerator)
         );
+    }
+
+    #[test]
+    fn mode_set_keeps_the_port_c_outputs() {
+        let mut ppi = PpiLink::new();
+        for low_bits in 0x00..=0x7F {
+            for crt_word in [0x02, 0x03] {
+                ppi.write(3, crt_word);
+                let port_c = ppi.read(2, 0);
+                let crt_enabled = ppi.crt_enabled();
+                assert_eq!(
+                    ppi.write(3, CONTROL_MODE_SET_FLAG | low_bits),
+                    PpiEffect::None
+                );
+                assert_eq!(ppi.read(2, 0), port_c);
+                assert_eq!(ppi.crt_enabled(), crt_enabled);
+            }
+        }
     }
 
     #[test]
