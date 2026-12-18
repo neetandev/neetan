@@ -2,6 +2,17 @@
   "system": "x1",
   "games": [
     {
+      "title": "Alpha",
+      "title-original": "アルファ",
+      "developer": "Square",
+      "publisher": "Square",
+      "year": 1986,
+      "genre": "Adventure",
+      "machine": "X1TURBO",
+      "status": "working",
+      "version": "2026.12.6"
+    },
+    {
       "title": "Cruise Chaser Blassty",
       "title-original": "クルーズチェイサー ブラスティー",
       "developer": "Square",
