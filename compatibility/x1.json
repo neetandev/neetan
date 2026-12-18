@@ -96,6 +96,17 @@
       "machine": "X1",
       "status": "working",
       "version": "2026.12.4"
+    },
+    {
+      "title": "Ultima IV: Quest of the Avatar",
+      "title-original": "ウルティマ IV",
+      "developer": "Origin Systems",
+      "publisher": "Pony Canyon",
+      "year": 1987,
+      "genre": "RPG",
+      "machine": "X1TURBO",
+      "status": "working",
+      "version": "2026.12.5"
     }
   ]
 }
