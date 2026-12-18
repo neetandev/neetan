@@ -1083,6 +1083,7 @@ impl<T: TraceSink> MsxBus<T> {
                 (true, IoWriteEffect::None)
             }
             VDP_CONTROL_PORT => {
+                self.process_events();
                 self.synchronize_vdp();
                 let effects = self.vdp.timed_control_write(value);
                 self.apply_vdp_effects(effects);
@@ -1094,6 +1095,7 @@ impl<T: TraceSink> MsxBus<T> {
                 (true, IoWriteEffect::None)
             }
             VDP_INDIRECT_PORT if self.model.vdp_version().is_v99x8() => {
+                self.process_events();
                 self.synchronize_vdp();
                 let effects = self.vdp.indirect_write(value);
                 self.apply_vdp_effects(effects);
