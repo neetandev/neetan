@@ -110,10 +110,6 @@ const MSX_MIX_VOLUME: f32 = 0.75;
 const SCANLINE_LATCH_TICK: u64 = 1_282;
 /// Master tick within the line at which vertical blank begins.
 const VBLANK_LINE_TICK: u64 = 202;
-/// First active line in a 192-line Japanese NTSC frame.
-const ACTIVE_192_START_LINE: i16 = 35;
-/// First active line in a 212-line Japanese NTSC frame.
-const ACTIVE_212_START_LINE: i16 = 25;
 /// Last physical line included in the visible analog surface.
 const LAST_VISIBLE_LINE: u16 = 257;
 /// Deterministic RTC seed used until the host clock is installed.
@@ -1203,7 +1199,7 @@ impl<T: TraceSink> MsxBus<T> {
         let tick = self.clock.vdp_tick_at(self.current_cycle);
         let frame_ticks = u64::from(NTSC_TOTAL_SCANLINES) * crate::clock::VDP_TICKS_PER_SCANLINE;
         let line = ((tick % frame_ticks) / crate::clock::VDP_TICKS_PER_SCANLINE) as u16;
-        let active_start = self.active_start_line();
+        let active_start = self.vdp.active_start_line();
         let active_end = active_start.saturating_add(self.vdp.active_lines());
         let display_active =
             self.vdp.display_enabled() && (active_start..active_end).contains(&line);
@@ -1244,21 +1240,11 @@ impl<T: TraceSink> MsxBus<T> {
         }
     }
 
-    /// Returns the first active physical line after vertical adjustment.
-    fn active_start_line(&self) -> u16 {
-        let base = if self.vdp.active_lines() == 212 {
-            ACTIVE_212_START_LINE
-        } else {
-            ACTIVE_192_START_LINE
-        };
-        (base + i16::from(self.vdp.vertical_adjust())).clamp(0, 261) as u16
-    }
-
     /// Schedules the next VBlank and programmable line interrupt.
     fn schedule_video_timing(&mut self) {
         let current_tick = self.clock.vdp_tick_at(self.current_cycle);
         let frame_ticks = u64::from(NTSC_TOTAL_SCANLINES) * crate::clock::VDP_TICKS_PER_SCANLINE;
-        let active_start = self.active_start_line();
+        let active_start = self.vdp.active_start_line();
         let vblank_line = active_start.saturating_add(self.vdp.active_lines());
         let vblank_phase =
             u64::from(vblank_line) * crate::clock::VDP_TICKS_PER_SCANLINE + VBLANK_LINE_TICK;
@@ -1269,13 +1255,8 @@ impl<T: TraceSink> MsxBus<T> {
         );
 
         if self.vdp.version().is_v99x8() && self.vdp.line_interrupt_enabled() {
-            let display_line = self
-                .vdp
-                .interrupt_line()
-                .wrapping_sub(self.vdp.vertical_scroll());
-            let physical_line = (u32::from(active_start) + u32::from(display_line))
-                % u32::from(NTSC_TOTAL_SCANLINES);
-            let phase = u64::from(physical_line) * crate::clock::VDP_TICKS_PER_SCANLINE
+            let phase = u64::from(self.vdp.interrupt_physical_line())
+                * crate::clock::VDP_TICKS_PER_SCANLINE
                 + SCANLINE_LATCH_TICK;
             let tick = next_frame_phase(current_tick, frame_ticks, phase);
             self.scheduler.schedule(

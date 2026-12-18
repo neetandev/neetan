@@ -56,6 +56,14 @@ const V99X8_TEXT_LEFT_TICK: i64 = 294;
 const V99X8_GRAPHICS_WIDTH_TICKS: i64 = 1_024;
 /// Horizontal width of text modes in master ticks.
 const V99X8_TEXT_WIDTH_TICKS: i64 = 960;
+/// Time from the right border to the next left border in graphics modes.
+const V99X8_GRAPHICS_LINE_MATCH_TICKS: u64 = 288;
+/// Time from the right border to the next left border in text modes.
+const V99X8_TEXT_LINE_MATCH_TICKS: u64 = 316;
+/// First active line in a 192-line Japanese NTSC frame.
+const ACTIVE_192_START_LINE: i16 = 35;
+/// First active line in a 212-line Japanese NTSC frame.
+const ACTIVE_212_START_LINE: i16 = 25;
 /// Horizontal phase where vertical retrace changes.
 const V99X8_VERTICAL_PHASE_TICK: u64 = 202;
 /// Vertical-interrupt enable bit in control register one.
@@ -612,10 +620,10 @@ impl MsxVdp {
             return 0xFF;
         }
         self.command.prepare_status(selected, &mut self.statuses);
-        let value = if selected == 2 {
-            self.statuses[selected] | self.beam_status()
-        } else {
-            self.statuses[selected]
+        let value = match selected {
+            1 => self.statuses[selected] | self.line_match_status(),
+            2 => self.statuses[selected] | self.beam_status(),
+            _ => self.statuses[selected],
         };
         match selected {
             0 => {
@@ -806,21 +814,8 @@ impl MsxVdp {
 
         let frame_ticks = V99X8_NTSC_LINES_PER_FRAME * V99X8_TICKS_PER_LINE;
         let frame_tick = self.last_tick % frame_ticks;
-        let mode = MsxVdpDisplayMode::decode(self.registers[0], self.registers[1]);
-        let text_mode = matches!(mode, MsxVdpDisplayMode::Text1 | MsxVdpDisplayMode::Text2);
-        let horizontal_adjust = i64::from((self.registers[18] & 0x0F) ^ 0x07);
-        let left_tick = if text_mode {
-            V99X8_TEXT_LEFT_TICK
-        } else {
-            V99X8_GRAPHICS_LEFT_TICK
-        } + (horizontal_adjust - 7) * 4;
-        let right_tick = left_tick
-            + if text_mode {
-                V99X8_TEXT_WIDTH_TICKS
-            } else {
-                V99X8_GRAPHICS_WIDTH_TICKS
-            };
-        let blank_ticks = if text_mode {
+        let right_tick = self.right_border_tick();
+        let blank_ticks = if self.is_text_mode() {
             V99X8_TEXT_BLANK_TICKS
         } else {
             V99X8_GRAPHICS_BLANK_TICKS
@@ -847,19 +842,59 @@ impl MsxVdp {
             | (u8::from(vertical_retrace) * STATUS_VERTICAL_RETRACE)
     }
 
+    /// Returns the line-match flag of the beam position while line interrupts are disabled.
+    fn line_match_status(&self) -> u8 {
+        if self.line_interrupt_enabled() {
+            return 0;
+        }
+        let frame_ticks = V99X8_NTSC_LINES_PER_FRAME * V99X8_TICKS_PER_LINE;
+        let match_tick = u64::from(self.interrupt_physical_line()) * V99X8_TICKS_PER_LINE
+            + self.right_border_tick() as u64;
+        let match_ticks = if self.is_text_mode() {
+            V99X8_TEXT_LINE_MATCH_TICKS
+        } else {
+            V99X8_GRAPHICS_LINE_MATCH_TICKS
+        };
+        let elapsed = (self.last_tick % frame_ticks + frame_ticks - match_tick) % frame_ticks;
+        u8::from(elapsed < match_ticks) * STATUS_LINE_INTERRUPT
+    }
+
+    /// Whether the display mode is one of the text modes.
+    fn is_text_mode(&self) -> bool {
+        let mode = MsxVdpDisplayMode::decode(self.registers[0], self.registers[1]);
+        matches!(mode, MsxVdpDisplayMode::Text1 | MsxVdpDisplayMode::Text2)
+    }
+
+    /// Master tick within a line at which the right border starts.
+    fn right_border_tick(&self) -> i64 {
+        let horizontal_adjust = i64::from((self.registers[18] & 0x0F) ^ 0x07);
+        let (left_tick, width_ticks) = if self.is_text_mode() {
+            (V99X8_TEXT_LEFT_TICK, V99X8_TEXT_WIDTH_TICKS)
+        } else {
+            (V99X8_GRAPHICS_LEFT_TICK, V99X8_GRAPHICS_WIDTH_TICKS)
+        };
+        left_tick + (horizontal_adjust - 7) * 4 + width_ticks
+    }
+
     /// Current CPU VRAM address.
     pub const fn address(&self) -> u32 {
         self.address
     }
 
-    /// Current programmable interrupt line.
-    pub const fn interrupt_line(&self) -> u8 {
-        self.registers[19]
+    /// First active physical line after vertical adjustment.
+    pub fn active_start_line(&self) -> u16 {
+        let base = if self.active_lines() == 212 {
+            ACTIVE_212_START_LINE
+        } else {
+            ACTIVE_192_START_LINE
+        };
+        (base + i16::from(signed_adjust(self.registers[18] >> 4))).clamp(0, 261) as u16
     }
 
-    /// Current vertical scroll value.
-    pub const fn vertical_scroll(&self) -> u8 {
-        self.registers[23]
+    /// Physical line that matches the programmed interrupt line.
+    pub fn interrupt_physical_line(&self) -> u16 {
+        let display_line = self.registers[19].wrapping_sub(self.registers[23]);
+        (self.active_start_line() + u16::from(display_line)) % V99X8_NTSC_LINES_PER_FRAME as u16
     }
 
     /// Whether line interrupts are enabled.
@@ -870,11 +905,6 @@ impl MsxVdp {
     /// Current active-line count.
     pub const fn active_lines(&self) -> u16 {
         self.render_state().active_lines()
-    }
-
-    /// Signed vertical adjustment in scanlines.
-    pub const fn vertical_adjust(&self) -> i8 {
-        signed_adjust(self.registers[18] >> 4)
     }
 
     /// Whether the display is enabled.
@@ -1228,14 +1258,21 @@ mod tests {
     }
 
     #[test]
-    /// A disabled line interrupt cannot leave a latched request.
+    /// A disabled line interrupt reports the line match and leaves no latched request.
     fn disabled_line_interrupt_does_not_latch() {
         let mut vdp = MsxVdp::new(MsxVdpVersion::V9938, 0x20000);
+        let match_tick = 35 * V99X8_TICKS_PER_LINE + 1_282;
+        vdp.advance_to(match_tick, true);
         vdp.enter_line_interrupt();
         write_register(&mut vdp, 15, 1);
-        assert_eq!(vdp.status_read() & STATUS_LINE_INTERRUPT, 0);
+        assert_eq!(
+            vdp.status_read() & STATUS_LINE_INTERRUPT,
+            STATUS_LINE_INTERRUPT
+        );
+        assert!(!vdp.irq_pending());
         write_register(&mut vdp, 0, REGISTER_ZERO_LINE_INTERRUPT_ENABLE);
         assert!(!vdp.irq_pending());
+        assert_eq!(vdp.status_read() & STATUS_LINE_INTERRUPT, 0);
         vdp.enter_line_interrupt();
         assert!(vdp.irq_pending());
         assert_eq!(
@@ -1243,6 +1280,53 @@ mod tests {
             STATUS_LINE_INTERRUPT
         );
         assert!(!vdp.irq_pending());
+    }
+
+    /// Asserts the flag edges around one line match of a disabled line interrupt.
+    fn assert_line_match_window(vdp: &mut MsxVdp, start: u64, length: u64) {
+        write_register(vdp, 15, 1);
+        for (tick, expected) in [
+            (start - 1, 0),
+            (start, STATUS_LINE_INTERRUPT),
+            (start + length - 1, STATUS_LINE_INTERRUPT),
+            (start + length, 0),
+        ] {
+            vdp.advance_to(tick, true);
+            assert_eq!(vdp.status_read() & STATUS_LINE_INTERRUPT, expected);
+            assert_eq!(vdp.status_read() & STATUS_LINE_INTERRUPT, expected);
+            assert!(!vdp.irq_pending());
+        }
+    }
+
+    #[test]
+    /// The polled line flag spans the right border through the next left border.
+    fn disabled_line_interrupt_flag_follows_the_beam() {
+        let frame_ticks = V99X8_NTSC_LINES_PER_FRAME * V99X8_TICKS_PER_LINE;
+        let mut vdp = MsxVdp::new(MsxVdpVersion::V9938, 0x20000);
+        write_register(&mut vdp, 19, 100);
+        let start = 135 * V99X8_TICKS_PER_LINE + 1_282;
+        assert_line_match_window(&mut vdp, start, 288);
+        assert_line_match_window(&mut vdp, start + frame_ticks, 288);
+
+        write_register(&mut vdp, 23, 10);
+        write_register(&mut vdp, 18, 0x01);
+        let scrolled = 125 * V99X8_TICKS_PER_LINE + 1_278;
+        assert_line_match_window(&mut vdp, scrolled + 2 * frame_ticks, 288);
+
+        let mut text = MsxVdp::new(MsxVdpVersion::V9938, 0x20000);
+        write_register(&mut text, 1, 0x10);
+        let start = 35 * V99X8_TICKS_PER_LINE + 1_254;
+        assert_line_match_window(&mut text, start, 316);
+    }
+
+    #[test]
+    /// The polled line flag of the last physical line reaches into the next frame.
+    fn disabled_line_interrupt_flag_wraps_at_the_frame_end() {
+        let frame_ticks = V99X8_NTSC_LINES_PER_FRAME * V99X8_TICKS_PER_LINE;
+        let mut vdp = MsxVdp::new(MsxVdpVersion::V9938, 0x20000);
+        write_register(&mut vdp, 19, 226);
+        let start = frame_ticks - V99X8_TICKS_PER_LINE + 1_282;
+        assert_line_match_window(&mut vdp, start, 288);
     }
 
     #[test]
