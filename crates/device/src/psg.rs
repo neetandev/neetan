@@ -241,8 +241,18 @@ impl AyEngine {
 /// Internal divider between the input clock and the generator tick rate.
 const CLOCK_DIVIDER: u32 = 8;
 
+/// Level of one channel at maximum amplitude.
+pub const CHANNEL_PEAK: f32 = 16382.0;
+
 /// Sum of the three channel peaks, used to normalize the mixed output.
-const MIX_PEAK: f32 = 3.0 * 16382.0;
+const MIX_PEAK: f32 = 3.0 * CHANNEL_PEAK;
+
+/// Timing of one uninterrupted run of native output samples.
+struct SampleRun {
+    sample_count: usize,
+    ticks_per_sample: f64,
+    min_audible_tone_period: u32,
+}
 
 /// AY-3-8910 specialization selector for [`Psg`].
 pub const PSG_VARIANT_AY_3_8910: u8 = 0;
@@ -388,6 +398,11 @@ impl<const VARIANT: u8> Psg<VARIANT> {
         }
     }
 
+    /// Returns the last value written to a register.
+    pub fn register(&self, index: u8) -> u8 {
+        self.state.engine.regs.read(u32::from(index & 0x0F))
+    }
+
     /// Returns the currently selected register.
     pub const fn selected_register(&self) -> u8 {
         self.state.address
@@ -489,14 +504,41 @@ impl<const VARIANT: u8> Psg<VARIANT> {
 
     /// Buffers native output samples elapsed through `current_cycle`.
     pub fn sync(&mut self, current_cycle: u64) {
+        let Some(run) = self.begin_run(current_cycle) else {
+            return;
+        };
+        self.state.pending_samples.reserve(run.sample_count);
+        for _ in 0..run.sample_count {
+            let channels = self.next_channels(&run);
+            self.state
+                .pending_samples
+                .push(channels[0] + channels[1] + channels[2]);
+        }
+    }
+
+    /// Passes the separate channel levels of every native output sample elapsed
+    /// through `current_cycle` to `emit`. Each level is in the range from zero to
+    /// [`CHANNEL_PEAK`]. These samples bypass the buffered mono mix.
+    pub fn render_channels(&mut self, current_cycle: u64, mut emit: impl FnMut([i32; 3])) {
+        let Some(run) = self.begin_run(current_cycle) else {
+            return;
+        };
+        for _ in 0..run.sample_count {
+            emit(self.next_channels(&run));
+        }
+    }
+
+    /// Advances the output position to `current_cycle` and returns the run of
+    /// samples on the way.
+    fn begin_run(&mut self, current_cycle: u64) -> Option<SampleRun> {
         let frame_cycles = current_cycle.saturating_sub(self.state.frame_start_cycle);
+        self.state.frame_start_cycle = current_cycle;
         if frame_cycles == 0
             || self.state.sample_rate == 0
             || self.state.cpu_clock_hz == 0
             || self.state.input_clock_denominator == 0
         {
-            self.state.frame_start_cycle = current_cycle;
-            return;
+            return None;
         }
 
         let exact_samples = frame_cycles as f64 * f64::from(self.state.sample_rate)
@@ -506,24 +548,27 @@ impl<const VARIANT: u8> Psg<VARIANT> {
         self.state.sample_remainder = exact_samples - sample_count as f64;
         let input_clock_hz =
             self.state.input_clock_numerator as f64 / f64::from(self.state.input_clock_denominator);
-        let ticks_per_sample =
-            input_clock_hz / f64::from(CLOCK_DIVIDER) / f64::from(self.state.sample_rate);
-        let min_audible_tone_period =
-            (input_clock_hz / (4.0 * f64::from(self.state.sample_rate))) as u32;
+        Some(SampleRun {
+            sample_count,
+            ticks_per_sample: input_clock_hz
+                / f64::from(CLOCK_DIVIDER)
+                / f64::from(self.state.sample_rate),
+            min_audible_tone_period: (input_clock_hz / (4.0 * f64::from(self.state.sample_rate)))
+                as u32,
+        })
+    }
 
-        self.state.pending_samples.reserve(sample_count);
-        for _ in 0..sample_count {
-            self.state.clock_accumulator += ticks_per_sample;
-            while self.state.clock_accumulator >= 1.0 {
-                self.state.engine.clock();
-                self.state.clock_accumulator -= 1.0;
-            }
-            let channels = self.state.engine.output::<VARIANT>(min_audible_tone_period);
-            self.state
-                .pending_samples
-                .push(channels[0] + channels[1] + channels[2]);
+    /// Clocks the generators over one output sample and returns the channel levels.
+    #[inline(always)]
+    fn next_channels(&mut self, run: &SampleRun) -> [i32; 3] {
+        self.state.clock_accumulator += run.ticks_per_sample;
+        while self.state.clock_accumulator >= 1.0 {
+            self.state.engine.clock();
+            self.state.clock_accumulator -= 1.0;
         }
-        self.state.frame_start_cycle = current_cycle;
+        self.state
+            .engine
+            .output::<VARIANT>(run.min_audible_tone_period)
     }
 }
 
@@ -649,6 +694,23 @@ mod tests {
         );
         assert_eq!(rational_count, integer_count);
         assert_eq!(rational_output, integer_output);
+    }
+
+    #[test]
+    fn separate_channels_sum_to_the_mono_mix() {
+        let mut mono = Ay38910::new();
+        for (register, value) in [(0, 0x40), (2, 0x55), (7, 0x2C), (8, 15), (9, 12), (10, 9)] {
+            mono.address_w(register);
+            mono.data_w(value);
+        }
+        mono.configure_audio(2_000_000, 8_000_000, 48_000);
+        let mut separate = mono.clone();
+        let mut sums = Vec::new();
+        separate.render_channels(80_000, |channels| sums.push(channels.iter().sum::<i32>()));
+        mono.sync(80_000);
+        assert_eq!(sums.len(), 480);
+        assert_eq!(sums, mono.state.pending_samples);
+        assert!(separate.state.pending_samples.is_empty());
     }
 
     #[test]

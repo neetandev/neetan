@@ -113,6 +113,7 @@ pub mod sound_blaster_16;
 pub mod soundboard_14;
 pub mod soundboard_26k;
 pub mod soundboard_86;
+pub mod soundboard_amd98;
 pub mod soundboard_fm7;
 pub mod soundboard_ii;
 pub mod soundboard_opm;

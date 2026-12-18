@@ -429,6 +429,11 @@ impl I8253Pit {
         }
     }
 
+    /// Returns the count period of a channel in PIT ticks.
+    pub fn period_ticks(&self, channel: usize) -> u64 {
+        count_period(&self.channels[channel])
+    }
+
     /// Returns the timer 0 reload period expressed in CPU cycles.
     pub fn timer0_period_cycles(&self, cpu_clock_hz: u32, pit_clock_hz: u32) -> u64 {
         let ch = &self.channels[0];
