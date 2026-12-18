@@ -3,12 +3,12 @@
 //! A `.p6t` file stores the demodulated tape bytes followed by a tag table that
 //! describes how the bytes split into blocks and the baud rate of each. The
 //! table opens with a `P6` magic and version, then one record per block giving
-//! the block's baud rate and its `(offset, length)` slice into the leading data
-//! region.
+//! the block's baud rate, the silence and the pilot tone before the block, and
+//! its `(offset, length)` slice into the leading data region.
 //!
 //! The table is best-effort metadata: if the magic is absent or any record is
-//! inconsistent with the data region, the whole image is treated as one raw
-//! block so the tape still plays.
+//! inconsistent with the data region, the whole image is treated as a raw byte
+//! stream so the tape still plays.
 
 use super::{NormalizedTape, TapeBlock};
 
@@ -23,11 +23,13 @@ const RECORD_MAGIC: [u8; 2] = *b"TI";
 const RECORD_LEN: usize = 33;
 /// Byte offsets of the fields within a record.
 const RECORD_BAUD: usize = 19;
+const RECORD_SILENCE_MILLISECONDS: usize = 21;
+const RECORD_PILOT_MILLISECONDS: usize = 23;
 const RECORD_OFFSET: usize = 25;
 const RECORD_LENGTH: usize = 29;
 
 pub(super) fn parse(data: &[u8]) -> NormalizedTape {
-    parse_tagged(data).unwrap_or_else(|| NormalizedTape::from_raw(data.to_vec()))
+    parse_tagged(data).unwrap_or_else(|| NormalizedTape::from_raw(data))
 }
 
 /// Parses the tag table into blocks, or returns `None` to fall back to raw.
@@ -40,6 +42,8 @@ fn parse_tagged(data: &[u8]) -> Option<NormalizedTape> {
     while data.get(cursor..cursor + RECORD_MAGIC.len()) == Some(&RECORD_MAGIC) {
         let record = data.get(cursor..cursor + RECORD_LEN)?;
         let baud = u32::from(read_u16(record, RECORD_BAUD));
+        let leader_milliseconds = u32::from(read_u16(record, RECORD_SILENCE_MILLISECONDS))
+            + u32::from(read_u16(record, RECORD_PILOT_MILLISECONDS));
         let offset = read_u32(record, RECORD_OFFSET) as usize;
         let length = read_u32(record, RECORD_LENGTH) as usize;
 
@@ -47,6 +51,7 @@ fn parse_tagged(data: &[u8]) -> Option<NormalizedTape> {
         if !bytes.is_empty() {
             blocks.push(TapeBlock {
                 baud,
+                leader_milliseconds,
                 bytes: bytes.to_vec(),
             });
         }
@@ -76,11 +81,15 @@ fn read_u32(record: &[u8], at: usize) -> u32 {
 mod tests {
     use super::*;
 
-    fn record(baud: u16, offset: u32, length: u32) -> Vec<u8> {
+    fn record(baud: u16, silence: u16, pilot: u16, offset: u32, length: u32) -> Vec<u8> {
         let mut bytes = vec![0u8; RECORD_LEN];
         bytes[0] = b'T';
         bytes[1] = b'I';
         bytes[RECORD_BAUD..RECORD_BAUD + 2].copy_from_slice(&baud.to_le_bytes());
+        bytes[RECORD_SILENCE_MILLISECONDS..RECORD_SILENCE_MILLISECONDS + 2]
+            .copy_from_slice(&silence.to_le_bytes());
+        bytes[RECORD_PILOT_MILLISECONDS..RECORD_PILOT_MILLISECONDS + 2]
+            .copy_from_slice(&pilot.to_le_bytes());
         bytes[RECORD_OFFSET..RECORD_OFFSET + 4].copy_from_slice(&offset.to_le_bytes());
         bytes[RECORD_LENGTH..RECORD_LENGTH + 4].copy_from_slice(&length.to_le_bytes());
         bytes
@@ -93,15 +102,17 @@ mod tests {
         image.extend_from_slice(&[0xD3, 0xD3, 0x41, 0x42, 0x10, 0x20, 0x30]);
         image.extend_from_slice(&TABLE_MAGIC);
         image.extend_from_slice(&[0, 0, 0, 0]); // header tail
-        image.extend_from_slice(&record(600, 0, 4));
-        image.extend_from_slice(&record(1200, 4, 3));
+        image.extend_from_slice(&record(600, 3400, 3000, 0, 4));
+        image.extend_from_slice(&record(1200, 0, 600, 4, 3));
         image.extend_from_slice(&7u32.to_le_bytes()); // trailer
 
         let tape = parse(&image);
         assert_eq!(tape.blocks.len(), 2);
         assert_eq!(tape.blocks[0].baud, 600);
+        assert_eq!(tape.blocks[0].leader_milliseconds, 6400);
         assert_eq!(tape.blocks[0].bytes, vec![0xD3, 0xD3, 0x41, 0x42]);
         assert_eq!(tape.blocks[1].baud, 1200);
+        assert_eq!(tape.blocks[1].leader_milliseconds, 600);
         assert_eq!(tape.blocks[1].bytes, vec![0x10, 0x20, 0x30]);
     }
 
@@ -117,7 +128,7 @@ mod tests {
         let mut image = vec![0xAA, 0xBB];
         image.extend_from_slice(&TABLE_MAGIC);
         image.extend_from_slice(&[0, 0, 0, 0]);
-        image.extend_from_slice(&record(1200, 0, 999)); // length past the region
+        image.extend_from_slice(&record(1200, 0, 0, 0, 999)); // length past the region
         let tape = parse(&image);
         assert_eq!(tape.blocks.len(), 1);
         assert_eq!(tape.blocks[0].bytes.len(), image.len());
