@@ -1,5 +1,5 @@
 use common::Bus as _;
-use machine_msx::{MainBusView, MsxBus, MsxModel};
+use machine_msx::{MainBusView, MsxBus, MsxMachine, MsxModel};
 
 /// VDP VRAM data port.
 const VDP_DATA_PORT: u16 = 0x98;
@@ -120,6 +120,86 @@ fn late_line_interrupt_enable_does_not_consume_a_disabled_event() {
     assert!(bus.has_irq());
     assert_eq!(read_status(&mut bus, 1) & 1, 1);
     assert!(!bus.has_irq());
+}
+
+#[test]
+/// A register write at the line interrupt cycle keeps the due line interrupt.
+fn register_write_at_the_line_interrupt_cycle_keeps_the_interrupt() {
+    for (register, value) in [
+        (0, 0x12),
+        (1, 0x40),
+        (9, 0x80),
+        (18, 0x10),
+        (19, 5),
+        (23, 5),
+    ] {
+        for delay in 0..12 {
+            let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
+            write_register(&mut bus, 0, 0x10);
+            run_bus_to(&mut bus, FIRST_LINE_INTERRUPT_CYCLE - 1);
+            assert!(!bus.has_irq());
+
+            bus.set_current_cycle(FIRST_LINE_INTERRUPT_CYCLE + delay);
+            write_register(&mut bus, register, value);
+            bus.process_events();
+            assert!(bus.has_irq(), "register {register} delay {delay}");
+        }
+    }
+}
+
+#[test]
+/// A register write at the VBlank cycle keeps the due vertical interrupt.
+fn register_write_at_the_vblank_cycle_keeps_the_interrupt() {
+    for (register, value) in [
+        (0, 0x16),
+        (1, 0x60),
+        (9, 0x00),
+        (18, 0x10),
+        (19, 5),
+        (23, 5),
+    ] {
+        for delay in 0..12 {
+            let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
+            write_register(&mut bus, 0, 0x06);
+            write_register(&mut bus, 1, 0x20);
+            write_register(&mut bus, 9, 0x80);
+            run_bus_to(&mut bus, FIRST_212_LINE_VBLANK_CYCLE - 1);
+            assert!(!bus.has_irq());
+
+            bus.set_current_cycle(FIRST_212_LINE_VBLANK_CYCLE + delay);
+            write_register(&mut bus, register, value);
+            bus.process_events();
+            assert!(bus.has_irq(), "register {register} delay {delay}");
+        }
+    }
+}
+
+#[test]
+/// A program that rewrites the mode register around the line match never loses the interrupt.
+fn program_write_across_the_line_interrupt_keeps_the_interrupt() {
+    const FIRST_SLED_NOPS: usize = 1_612;
+
+    for nops in FIRST_SLED_NOPS..FIRST_SLED_NOPS + 20 {
+        let mut program = vec![
+            0xF3, // DI
+            0x3E, 0x10, // LD A,0x10
+            0xD3, 0x99, // OUT (0x99),A
+            0x3E, 0x80, // LD A,0x80
+            0xD3, 0x99, // OUT (0x99),A
+            0x3E, 0x12, // LD A,0x12
+            0xD3, 0x99, // OUT (0x99),A
+            0x3E, 0x80, // LD A,0x80
+        ];
+        program.resize(program.len() + nops, 0x00);
+        program.extend([0xD3, 0x99, 0x76]); // OUT (0x99),A ; HALT
+
+        let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
+        bus.load_synthetic_program(&program).unwrap();
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
+        let mut machine = MsxMachine::new(main_cpu, bus);
+        machine.run_for(FIRST_LINE_INTERRUPT_CYCLE + 3 * 228);
+        assert!(machine.bus.has_irq(), "{nops} NOPs");
+    }
 }
 
 #[test]
