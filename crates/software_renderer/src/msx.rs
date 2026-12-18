@@ -357,10 +357,12 @@ impl MsxRenderer {
         if inputs.state.horizontal_mask_enabled() && horizontal_scroll_applies(inputs.state, mode) {
             let mask_width = 8 * source_width / MSX_ACTIVE_WIDTH;
             source[..mask_width.saturating_sub(fine_scroll)].fill(backdrop);
+            sprites[..mask_width].fill(TRANSPARENT_SPRITE_PIXEL);
         }
         let output_active_width = if self.version.is_v99x8() { 512 } else { 256 };
         let horizontal_scale = output_active_width / source_width;
-        for (source_x, color) in source.iter().copied().enumerate().take(source_width) {
+        let visible_width = source_width - fine_scroll;
+        for (source_x, color) in source.iter().copied().enumerate().take(visible_width) {
             for scale in 0..horizontal_scale {
                 let destination = active_start_x
                     + i16::try_from((source_x + fine_scroll) * horizontal_scale + scale).unwrap();
@@ -1964,6 +1966,64 @@ mod tests {
         assert_eq!(pixel(&renderer, 42, 17), palette_rgba(0x000));
         assert_eq!(pixel(&renderer, 44, 17), palette_rgba(0x611));
         assert_eq!(pixel(&renderer, 46, 17), palette_rgba(0x611));
+    }
+
+    /// Renders the first active line and returns its first and last non-backdrop columns.
+    fn active_line_edges(vdp: &MsxVdp) -> (usize, usize) {
+        let mut renderer = MsxRenderer::new_for_version(MsxVdpVersion::V9958);
+        renderer.latch_scanline(
+            &RenderInputsMsx {
+                vram: vdp.vram(),
+                state: vdp.render_state(),
+            },
+            MSX_ACTIVE_START_LINE,
+        );
+        renderer.present_latched_frame();
+        let width = renderer.dimensions().0 as usize;
+        let backdrop = palette_rgba(0x000);
+        let first = (0..width).find(|x| pixel(&renderer, *x, 17) != backdrop);
+        let last = (0..width).rfind(|x| pixel(&renderer, *x, 17) != backdrop);
+        (first.unwrap(), last.unwrap())
+    }
+
+    #[test]
+    /// Fine scrolling shifts the left edge and keeps the right border fixed.
+    fn fine_scroll_ends_at_the_fixed_right_border() {
+        for mode in [0x06, 0x0A] {
+            let mut vdp = MsxVdp::new(MsxVdpVersion::V9958, 0x20000);
+            write_register(&mut vdp, 0, mode);
+            write_register(&mut vdp, 1, 0x40);
+            write_vram(&mut vdp, 0, &[0x22; 256]);
+            assert_eq!(active_line_edges(&vdp), (28, 539));
+
+            write_register(&mut vdp, 27, 7);
+            assert_eq!(active_line_edges(&vdp), (42, 539));
+
+            write_register(&mut vdp, 25, 0x02);
+            assert_eq!(active_line_edges(&vdp), (44, 539));
+
+            write_register(&mut vdp, 18, 0x03);
+            let (left, right) = active_line_edges(&vdp);
+            assert_ne!(left, 44);
+            assert_eq!(right - left, 539 - 44);
+        }
+    }
+
+    #[test]
+    /// The left mask covers sprites in the first eight dots.
+    fn left_mask_covers_sprites() {
+        let mut vdp = MsxVdp::new(MsxVdpVersion::V9958, 0x20000);
+        write_register(&mut vdp, 0, 0x06);
+        write_register(&mut vdp, 1, 0x40);
+        write_register(&mut vdp, 5, 0x27);
+        write_register(&mut vdp, 6, 1);
+        write_vram(&mut vdp, 0x1200, &[0xFF, 4, 0, 0, 0xD8]);
+        write_vram(&mut vdp, 0x1000, &[2]);
+        write_vram(&mut vdp, 0x0800, &[0xFF]);
+        assert_eq!(active_line_edges(&vdp), (36, 51));
+
+        write_register(&mut vdp, 25, 0x02);
+        assert_eq!(active_line_edges(&vdp), (44, 51));
     }
 
     #[test]
