@@ -44,6 +44,21 @@
         "en": "Pick BASIC mode 5 and answer 1 to \"How Many Pages?\".",
         "ja": "BASICモードは5を選び、「How Many Pages?」には1と答えてください"
       }
+    },
+    {
+      "title": "The Portopia Serial Murder Case",
+      "title-original": "ポートピア連続殺人事件",
+      "developer": "Yuji Horii",
+      "publisher": "Enix",
+      "year": 1983,
+      "genre": "Adventure",
+      "machine": "PC6601",
+      "status": "working",
+      "version": "2026.12.6",
+      "notes": {
+        "en": "Pick BASIC mode 2 and answer 1 to \"How Many Pages?\".",
+        "ja": "BASICモードは2を選び、「How Many Pages?」には1と答えてください"
+      }
     }
   ]
 }
