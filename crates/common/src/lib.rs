@@ -2206,10 +2206,8 @@ pub trait Machine {
     ///
     /// Returns `None` for a key the machine has no scan code for. The default is
     /// `None` so that a default implementation never implies support. Machines
-    /// with a keyboard override this with their own key table. Matrix machines
-    /// ignore `modifiers` and forward Shift and Control as their own key cells;
-    /// only machines that resolve a pre-composed code (the PC-6000 family) fold
-    /// the modifiers.
+    /// with a keyboard override this with their own key table. They ignore
+    /// `modifiers` and forward Shift and Control as their own key cells.
     fn translate_host_key(&self, _key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
         None
     }

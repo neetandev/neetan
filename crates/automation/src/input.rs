@@ -156,8 +156,7 @@ pub enum KeyboardLayout {
     Pc88,
     /// PC-88VA keyboard: the PC-98 key codes with the PC-8801 character set.
     Pc88Va,
-    /// PC-6001 sub-controller. A letter key types the capital letter and
-    /// Shift selects the small letter.
+    /// PC-6001 keyboard. It has no `|`, `~` and `` ` `` and no braces.
     Pc6000,
     /// JIS keyboard of the MSX, FM-7, FM Towns and X68000. Shift + `@` types
     /// `` ` `` and Shift + `^` types `~`.
@@ -183,11 +182,6 @@ impl KeyboardLayout {
             _ => return None,
         };
         Some(layout)
-    }
-
-    /// Whether Shift selects the capital letters.
-    fn shift_types_capitals(self) -> bool {
-        !matches!(self, Self::Pc6000)
     }
 
     /// The symbol strokes of this layout as `(character, shift, key)` entries.
@@ -315,15 +309,22 @@ const PC88_SYMBOLS: &[(char, bool, HostKey)] = &[
     ('_', true, HostKey::International1),
 ];
 
-/// Symbol strokes of the PC-6001 sub-controller codes.
+/// Symbol strokes of the PC-6001 keyboard.
 const PC6000_SYMBOLS: &[(char, bool, HostKey)] = &[
     ('-', false, HostKey::Minus),
-    ('=', true, HostKey::Digit0),
+    ('=', true, HostKey::Minus),
     ('^', false, HostKey::Equals),
+    ('\\', false, HostKey::Backslash),
+    ('@', false, HostKey::Grave),
     ('[', false, HostKey::LeftBracket),
-    (']', false, HostKey::RightBracket),
     (';', false, HostKey::Semicolon),
-    (':', true, HostKey::Period),
+    ('+', true, HostKey::Semicolon),
+    (':', false, HostKey::Apostrophe),
+    ('*', true, HostKey::Apostrophe),
+    (']', false, HostKey::RightBracket),
+    ('<', true, HostKey::Comma),
+    ('>', true, HostKey::Period),
+    ('_', true, HostKey::NonUsBackslash),
 ];
 
 /// Symbol strokes of the OADG 106-key keyboard, whose set-1 scan codes follow
@@ -362,7 +363,7 @@ pub fn is_text_character(character: char) -> bool {
 /// that the keyboard of the layout cannot type.
 pub fn char_to_stroke(layout: KeyboardLayout, character: char) -> Option<CharStroke> {
     if let Some(key) = letter_key(character.to_ascii_lowercase()) {
-        let shift = character.is_ascii_uppercase() == layout.shift_types_capitals();
+        let shift = character.is_ascii_uppercase();
         return Some(CharStroke { shift, key });
     }
     let (shift, key) = match character {

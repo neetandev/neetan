@@ -35,6 +35,24 @@ The `--pc6000-phase` option sets the initial composite artifact-color phase; it 
 the fake-color pair that Mode 4 titles rely on. The phase can also be cycled at
 runtime with `Right Ctrl + P`.
 
+## Keyboard
+
+The host keyboard maps to the key positions of the JIS keyboard of the machine. These keys
+have a special name or place:
+
+| Machine key | Host key               | Function                                          |
+| ----------- | ---------------------- | ------------------------------------------------- |
+| KANA        | NumLock, Katakana      | Switches between alphanumeric and kana characters |
+| PAGE        | PageUp, PageDown       | Switches the page, with Shift hiragana / katakana |
+| GRAPH       | Left Alt, Right Alt    | Types the graphic characters                      |
+| STOP        | Pause                  | Stops a program                                   |
+| DEL         | Backspace, Delete      | Deletes a character                               |
+| MODE        | End                    | Mode key, from the PC-6001mkII on                 |
+| CAPS        | Caps Lock              | Caps key, from the PC-6001mkII on                 |
+| `@` `:` `_` | `` ` `` `'` Non-US `\` | Symbol keys of the JIS layout                     |
+
+The keys can be remapped, see [Key bindings](configuration.md#key-bindings).
+
 ## ROM set
 
 The PC-6000 targets need a real ROM set, pointed to by `--pc6000-roms`. ROMs are

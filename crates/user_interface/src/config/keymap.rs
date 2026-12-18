@@ -502,43 +502,91 @@ pub fn pc88_matrix_code_from_name(name: &str) -> Option<u8> {
     })
 }
 
-/// First function-key id on the PC-6001 wire encoding (F1). Function keys are
-/// sent as ids 0x60-0x69 so the release bit (0x80) stays free for every key.
+/// Positions in the PC-6001 key matrix.
 #[cfg(feature = "pc60")]
-const PC60_FUNCTION_KEY_BASE: u8 = 0x60;
+const PC60_KEY_POSITION_COUNT: u8 = 80;
 
-/// Maps a key name to a PC-6001 keycode for `key.*` config overrides. Normal
-/// keys use their character code; function keys use the wire ids F1-F5.
-/// A `0xNN` hex literal binds a raw keycode directly.
+/// Maps a PC-6001 key name to its position `row * 8 + column` in the key
+/// matrix. Values mirror the PC-6001 machine's own host-key translation. A
+/// `0xNN` hex literal binds a position directly.
 #[cfg(feature = "pc60")]
-pub fn pc60_keycode_from_name(name: &str) -> Option<u8> {
-    if let Some(code) = raw_hex_code(name) {
-        return Some(code);
+pub fn pc60_key_position_from_name(name: &str) -> Option<u8> {
+    if let Some(position) = raw_hex_code(name) {
+        return (position < PC60_KEY_POSITION_COUNT).then_some(position);
     }
-    let lower = name.to_ascii_lowercase();
-    if lower.len() == 1 {
-        let character = lower.as_bytes()[0];
-        if character.is_ascii_lowercase() {
-            return Some(character - b'a' + b'A');
-        }
-        if character.is_ascii_digit() || (0x20..=0x5F).contains(&character) {
-            return Some(character);
-        }
-    }
-    Some(match lower.as_str() {
-        "space" => 0x20,
-        "return" | "enter" => 0x0D,
-        "backspace" | "bs" => 0x08,
-        "tab" => 0x09,
-        "up" => 0x1E,
-        "down" => 0x1F,
-        "left" => 0x1D,
-        "right" => 0x1C,
-        "f1" => PC60_FUNCTION_KEY_BASE,
-        "f2" => PC60_FUNCTION_KEY_BASE + 1,
-        "f3" => PC60_FUNCTION_KEY_BASE + 2,
-        "f4" => PC60_FUNCTION_KEY_BASE + 3,
-        "f5" => PC60_FUNCTION_KEY_BASE + 4,
+    Some(match name.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => 0x01,
+        "shift" => 0x02,
+        "graph" | "grph" => 0x03,
+        "1" => 0x08,
+        "q" => 0x09,
+        "a" => 0x0A,
+        "z" => 0x0B,
+        "k" => 0x0C,
+        "i" => 0x0D,
+        "8" => 0x0E,
+        "," | "comma" => 0x0F,
+        "2" => 0x10,
+        "w" => 0x11,
+        "s" => 0x12,
+        "x" => 0x13,
+        "l" => 0x14,
+        "o" => 0x15,
+        "9" => 0x16,
+        "." | "period" => 0x17,
+        "3" => 0x18,
+        "e" => 0x19,
+        "d" => 0x1A,
+        "c" => 0x1B,
+        ";" | "semicolon" => 0x1C,
+        "p" => 0x1D,
+        "f1" => 0x1E,
+        "/" | "slash" => 0x1F,
+        "4" => 0x20,
+        "r" => 0x21,
+        "f" => 0x22,
+        "v" => 0x23,
+        ":" | "colon" => 0x24,
+        "@" | "at" => 0x25,
+        "f2" => 0x26,
+        "_" | "underscore" => 0x27,
+        "5" => 0x28,
+        "t" => 0x29,
+        "g" => 0x2A,
+        "b" => 0x2B,
+        "]" | "rightbracket" => 0x2C,
+        "[" | "leftbracket" => 0x2D,
+        "f3" => 0x2E,
+        "space" => 0x2F,
+        "6" => 0x30,
+        "y" => 0x31,
+        "h" => 0x32,
+        "n" => 0x33,
+        "-" | "minus" => 0x34,
+        "^" | "caret" => 0x35,
+        "f4" => 0x36,
+        "0" => 0x37,
+        "7" => 0x38,
+        "u" => 0x39,
+        "j" => 0x3A,
+        "m" => 0x3B,
+        "\\" | "yen" => 0x3D,
+        "f5" => 0x3E,
+        "return" | "enter" => 0x40,
+        "stop" => 0x41,
+        "up" => 0x42,
+        "down" => 0x43,
+        "right" => 0x44,
+        "left" => 0x45,
+        "tab" => 0x46,
+        "esc" | "escape" => 0x47,
+        "kana" => 0x48,
+        "ins" | "insert" => 0x49,
+        "del" | "delete" | "backspace" | "bs" => 0x4A,
+        "page" => 0x4B,
+        "home" => 0x4C,
+        "mode" => 0x4D,
+        "caps" | "capslock" => 0x4E,
         _ => return None,
     })
 }
@@ -976,7 +1024,7 @@ pub fn parse_key_binding(
     let host = Scancode::from_name(host_name)?;
     let code = match target {
         #[cfg(feature = "pc60")]
-        Target::Pc60 => pc60_keycode_from_name(native_name),
+        Target::Pc60 => pc60_key_position_from_name(native_name),
         #[cfg(feature = "pc88")]
         Target::Pc88 => pc88_matrix_code_from_name(native_name),
         #[cfg(feature = "pc88va")]
@@ -999,10 +1047,12 @@ pub fn parse_key_binding(
     Some((host, code))
 }
 
-#[cfg(all(test, any(feature = "fm7", feature = "x1")))]
+#[cfg(all(test, any(feature = "fm7", feature = "x1", feature = "pc60")))]
 mod tests {
     #[cfg(feature = "fm7")]
     use super::fm7_scancode_from_name;
+    #[cfg(feature = "pc60")]
+    use super::pc60_key_position_from_name;
     #[cfg(feature = "x1")]
     use super::x1_scancode_from_name;
 
@@ -1018,6 +1068,30 @@ mod tests {
             ("Xfer", 0x35),
         ] {
             assert_eq!(fm7_scancode_from_name(name), Some(expected), "{name}");
+        }
+    }
+
+    #[cfg(feature = "pc60")]
+    #[test]
+    fn pc60_names_are_key_positions() {
+        for (name, expected) in [
+            ("A", Some(0x0A)),
+            ("5", Some(0x28)),
+            ("F5", Some(0x3E)),
+            ("Colon", Some(0x24)),
+            (";", Some(0x1C)),
+            ("Space", Some(0x2F)),
+            ("Bs", Some(0x4A)),
+            ("Shift", Some(0x02)),
+            ("Graph", Some(0x03)),
+            ("Kana", Some(0x48)),
+            ("Stop", Some(0x41)),
+            ("0x4E", Some(0x4E)),
+            ("0x50", None),
+            ("!", None),
+            ("=", None),
+        ] {
+            assert_eq!(pc60_key_position_from_name(name), expected, "{name}");
         }
     }
 

@@ -18,6 +18,8 @@ pub(crate) enum Event60 {
     CassetteByte,
     /// Periodic keyboard matrix scan.
     KeyScan,
+    /// The sub-controller answers a query of the game keys.
+    GameKeyReply,
     /// uPD765A non-DMA data-rate byte pacing tick.
     FdcDrqByte,
     /// uPD765A seek/recalibrate completion interrupt.
@@ -63,6 +65,7 @@ impl Event60 {
             Self::Vrtc => pc60::VIDEO_VRTC,
             Self::CassetteByte => pc60::CASSETTE_BYTE,
             Self::KeyScan => pc60::KEYBOARD_SCAN,
+            Self::GameKeyReply => pc60::GAME_KEY_REPLY,
             Self::FdcDrqByte => pc60::FDC_DRQ,
             Self::FdcSeekComplete => pc60::FDC_SEEK_COMPLETE,
             Self::FmTimerA => pc60::FM_TIMER_A,
@@ -75,7 +78,7 @@ impl Event60 {
     }
 }
 
-const EVENT_COUNT: usize = 12;
+const EVENT_COUNT: usize = 13;
 
 impl Event60 {
     const ALL: [Event60; EVENT_COUNT] = [
@@ -83,6 +86,7 @@ impl Event60 {
         Event60::Vrtc,
         Event60::CassetteByte,
         Event60::KeyScan,
+        Event60::GameKeyReply,
         Event60::FdcDrqByte,
         Event60::FdcSeekComplete,
         Event60::FmTimerA,
@@ -145,6 +149,11 @@ impl Pc6000Scheduler {
     /// Cancels any pending schedule for `kind`.
     pub(crate) fn cancel(&mut self, kind: Event60) {
         self.state.cancel(kind.index());
+    }
+
+    /// Whether `kind` is scheduled.
+    pub(crate) fn is_scheduled(&self, kind: Event60) -> bool {
+        self.state.is_scheduled(kind.index())
     }
 
     /// Returns the earliest scheduled fire cycle, if any event is pending.

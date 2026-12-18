@@ -375,21 +375,64 @@ fn at_reference() -> KeyboardReference {
     }
 }
 
-/// PC-6001 sub-controller codes. The code is the character itself; the set
-/// follows the key scan of the PC-6001 keyboard (MAME `pc6001.cpp`,
-/// `check_keyboard_press`), where a letter key types the capital letter and
-/// Shift selects the small letter.
+/// PC-6001 key matrix positions as `row * 8 + column` with the legends of the
+/// keyboard (the yen key types 5Ch).
 fn pc60_reference() -> KeyboardReference {
-    let characters = ('A'..='Z')
-        .chain('a'..='z')
-        .chain('0'..='9')
-        .chain("!\"#$%&'()= -,.;:/?[]^".chars());
+    let legends = vec![
+        (0x08, Some('1'), Some('!')),
+        (0x09, Some('q'), Some('Q')),
+        (0x0A, Some('a'), Some('A')),
+        (0x0B, Some('z'), Some('Z')),
+        (0x0C, Some('k'), Some('K')),
+        (0x0D, Some('i'), Some('I')),
+        (0x0E, Some('8'), Some('(')),
+        (0x0F, Some(','), Some('<')),
+        (0x10, Some('2'), Some('"')),
+        (0x11, Some('w'), Some('W')),
+        (0x12, Some('s'), Some('S')),
+        (0x13, Some('x'), Some('X')),
+        (0x14, Some('l'), Some('L')),
+        (0x15, Some('o'), Some('O')),
+        (0x16, Some('9'), Some(')')),
+        (0x17, Some('.'), Some('>')),
+        (0x18, Some('3'), Some('#')),
+        (0x19, Some('e'), Some('E')),
+        (0x1A, Some('d'), Some('D')),
+        (0x1B, Some('c'), Some('C')),
+        (0x1C, Some(';'), Some('+')),
+        (0x1D, Some('p'), Some('P')),
+        (0x1F, Some('/'), Some('?')),
+        (0x20, Some('4'), Some('$')),
+        (0x21, Some('r'), Some('R')),
+        (0x22, Some('f'), Some('F')),
+        (0x23, Some('v'), Some('V')),
+        (0x24, Some(':'), Some('*')),
+        (0x25, Some('@'), None),
+        (0x27, None, Some('_')),
+        (0x28, Some('5'), Some('%')),
+        (0x29, Some('t'), Some('T')),
+        (0x2A, Some('g'), Some('G')),
+        (0x2B, Some('b'), Some('B')),
+        (0x2C, Some(']'), None),
+        (0x2D, Some('['), None),
+        (0x2F, Some(' '), Some(' ')),
+        (0x30, Some('6'), Some('&')),
+        (0x31, Some('y'), Some('Y')),
+        (0x32, Some('h'), Some('H')),
+        (0x33, Some('n'), Some('N')),
+        (0x34, Some('-'), Some('=')),
+        (0x35, Some('^'), None),
+        (0x37, Some('0'), None),
+        (0x38, Some('7'), Some('\'')),
+        (0x39, Some('u'), Some('U')),
+        (0x3A, Some('j'), Some('J')),
+        (0x3B, Some('m'), Some('M')),
+        (0x3D, Some('\\'), None),
+    ];
     KeyboardReference {
         family: "pc60",
-        shift_code: None,
-        legends: characters
-            .map(|character| (character as u8, Some(character), None))
-            .collect(),
+        shift_code: Some(0x02),
+        legends,
     }
 }
 

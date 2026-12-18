@@ -354,128 +354,85 @@ impl<T: TraceSink> common::Machine for Pc6000Machine<T> {
         self.bus.push_keyboard_scancode(code);
     }
 
-    /// Maps a host key plus modifier state to its PC-6001 firmware keycode.
-    ///
-    /// Letters carry their uppercase ASCII code, digits and punctuation their
-    /// ASCII code, and the function keys F1-F5 the wire ids 0x60-0x64. The
-    /// PC-6001 sub-controller expects a pre-composed code, so Control folds a
-    /// letter to its control code (0x01-0x1A) and Shift selects the shifted code.
-    /// Control takes precedence over Shift, matching the real key scan.
-    fn translate_host_key(&self, key: HostKey, modifiers: KeyModifiers) -> Option<u8> {
-        const PC60_FUNCTION_KEY_BASE: u8 = 0x60;
-        let base = match key {
-            HostKey::A => b'A',
-            HostKey::B => b'B',
-            HostKey::C => b'C',
-            HostKey::D => b'D',
-            HostKey::E => b'E',
-            HostKey::F => b'F',
-            HostKey::G => b'G',
-            HostKey::H => b'H',
-            HostKey::I => b'I',
-            HostKey::J => b'J',
-            HostKey::K => b'K',
-            HostKey::L => b'L',
-            HostKey::M => b'M',
-            HostKey::N => b'N',
-            HostKey::O => b'O',
-            HostKey::P => b'P',
-            HostKey::Q => b'Q',
-            HostKey::R => b'R',
-            HostKey::S => b'S',
-            HostKey::T => b'T',
-            HostKey::U => b'U',
-            HostKey::V => b'V',
-            HostKey::W => b'W',
-            HostKey::X => b'X',
-            HostKey::Y => b'Y',
-            HostKey::Z => b'Z',
-            HostKey::Digit0 => b'0',
-            HostKey::Digit1 => b'1',
-            HostKey::Digit2 => b'2',
-            HostKey::Digit3 => b'3',
-            HostKey::Digit4 => b'4',
-            HostKey::Digit5 => b'5',
-            HostKey::Digit6 => b'6',
-            HostKey::Digit7 => b'7',
-            HostKey::Digit8 => b'8',
-            HostKey::Digit9 => b'9',
-            HostKey::Space => b' ',
-            HostKey::Minus => b'-',
-            HostKey::Comma => b',',
-            HostKey::Period => b'.',
-            HostKey::Slash => b'/',
-            HostKey::Semicolon => b';',
-            HostKey::LeftBracket => b'[',
-            HostKey::RightBracket => b']',
-            HostKey::Equals => b'^',
-            HostKey::Return | HostKey::KpEnter => 0x0D,
-            HostKey::Backspace | HostKey::Delete => 0x08,
-            HostKey::Tab => 0x09,
-            HostKey::Right => 0x1C,
-            HostKey::Left => 0x1D,
-            HostKey::Up => 0x1E,
-            HostKey::Down => 0x1F,
-            HostKey::F1 => PC60_FUNCTION_KEY_BASE,
-            HostKey::F2 => PC60_FUNCTION_KEY_BASE + 1,
-            HostKey::F3 => PC60_FUNCTION_KEY_BASE + 2,
-            HostKey::F4 => PC60_FUNCTION_KEY_BASE + 3,
-            HostKey::F5 => PC60_FUNCTION_KEY_BASE + 4,
+    /// Maps a host key to its position `row * 8 + column` in the key matrix. The
+    /// PC-6001 has no MODE and no CAPS key.
+    fn translate_host_key(&self, key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
+        let extended = self.bus.model().has_extended_keyboard();
+        Some(match key {
+            HostKey::LeftControl | HostKey::RightControl => 0x01,
+            HostKey::LeftShift | HostKey::RightShift => 0x02,
+            HostKey::LeftAlt | HostKey::RightAlt => 0x03,
+            HostKey::Digit1 => 0x08,
+            HostKey::Q => 0x09,
+            HostKey::A => 0x0A,
+            HostKey::Z => 0x0B,
+            HostKey::K => 0x0C,
+            HostKey::I => 0x0D,
+            HostKey::Digit8 => 0x0E,
+            HostKey::Comma => 0x0F,
+            HostKey::Digit2 => 0x10,
+            HostKey::W => 0x11,
+            HostKey::S => 0x12,
+            HostKey::X => 0x13,
+            HostKey::L => 0x14,
+            HostKey::O => 0x15,
+            HostKey::Digit9 => 0x16,
+            HostKey::Period => 0x17,
+            HostKey::Digit3 => 0x18,
+            HostKey::E => 0x19,
+            HostKey::D => 0x1A,
+            HostKey::C => 0x1B,
+            HostKey::Semicolon => 0x1C,
+            HostKey::P => 0x1D,
+            HostKey::F1 => 0x1E,
+            HostKey::Slash => 0x1F,
+            HostKey::Digit4 => 0x20,
+            HostKey::R => 0x21,
+            HostKey::F => 0x22,
+            HostKey::V => 0x23,
+            HostKey::Apostrophe => 0x24,
+            HostKey::Grave => 0x25,
+            HostKey::F2 => 0x26,
+            HostKey::NonUsBackslash | HostKey::International1 => 0x27,
+            HostKey::Digit5 => 0x28,
+            HostKey::T => 0x29,
+            HostKey::G => 0x2A,
+            HostKey::B => 0x2B,
+            HostKey::RightBracket => 0x2C,
+            HostKey::LeftBracket => 0x2D,
+            HostKey::F3 => 0x2E,
+            HostKey::Space => 0x2F,
+            HostKey::Digit6 => 0x30,
+            HostKey::Y => 0x31,
+            HostKey::H => 0x32,
+            HostKey::N => 0x33,
+            HostKey::Minus => 0x34,
+            HostKey::Equals => 0x35,
+            HostKey::F4 => 0x36,
+            HostKey::Digit0 => 0x37,
+            HostKey::Digit7 => 0x38,
+            HostKey::U => 0x39,
+            HostKey::J => 0x3A,
+            HostKey::M => 0x3B,
+            HostKey::Backslash | HostKey::International3 => 0x3D,
+            HostKey::F5 => 0x3E,
+            HostKey::Return | HostKey::KpEnter => 0x40,
+            HostKey::Pause => 0x41,
+            HostKey::Up => 0x42,
+            HostKey::Down => 0x43,
+            HostKey::Right => 0x44,
+            HostKey::Left => 0x45,
+            HostKey::Tab => 0x46,
+            HostKey::Escape => 0x47,
+            HostKey::NumLock | HostKey::International2 => 0x48,
+            HostKey::Insert => 0x49,
+            HostKey::Backspace | HostKey::Delete => 0x4A,
+            HostKey::PageUp | HostKey::PageDown => 0x4B,
+            HostKey::Home => 0x4C,
+            HostKey::End if extended => 0x4D,
+            HostKey::CapsLock if extended => 0x4E,
             _ => return None,
-        };
-        if modifiers.ctrl && (0x40..=0x5F).contains(&base) {
-            return Some(base & 0x1F);
-        }
-        if modifiers.shift {
-            return Some(match key {
-                HostKey::A => b'a',
-                HostKey::B => b'b',
-                HostKey::C => b'c',
-                HostKey::D => b'd',
-                HostKey::E => b'e',
-                HostKey::F => b'f',
-                HostKey::G => b'g',
-                HostKey::H => b'h',
-                HostKey::I => b'i',
-                HostKey::J => b'j',
-                HostKey::K => b'k',
-                HostKey::L => b'l',
-                HostKey::M => b'm',
-                HostKey::N => b'n',
-                HostKey::O => b'o',
-                HostKey::P => b'p',
-                HostKey::Q => b'q',
-                HostKey::R => b'r',
-                HostKey::S => b's',
-                HostKey::T => b't',
-                HostKey::U => b'u',
-                HostKey::V => b'v',
-                HostKey::W => b'w',
-                HostKey::X => b'x',
-                HostKey::Y => b'y',
-                HostKey::Z => b'z',
-                HostKey::Digit1 => b'!',
-                HostKey::Digit2 => b'"',
-                HostKey::Digit3 => b'#',
-                HostKey::Digit4 => b'$',
-                HostKey::Digit5 => b'%',
-                HostKey::Digit6 => b'&',
-                HostKey::Digit7 => b'\'',
-                HostKey::Digit8 => b'(',
-                HostKey::Digit9 => b')',
-                HostKey::Digit0 => b'=',
-                HostKey::Comma => b';',
-                HostKey::Period => b':',
-                HostKey::Slash => b'?',
-                HostKey::F1 => PC60_FUNCTION_KEY_BASE + 5,
-                HostKey::F2 => PC60_FUNCTION_KEY_BASE + 6,
-                HostKey::F3 => PC60_FUNCTION_KEY_BASE + 7,
-                HostKey::F4 => PC60_FUNCTION_KEY_BASE + 8,
-                HostKey::F5 => PC60_FUNCTION_KEY_BASE + 9,
-                _ => base,
-            });
-        }
-        Some(base)
+        })
     }
 
     fn set_joystick(&mut self, index: usize, state: common::JoystickState) {
@@ -583,74 +540,37 @@ mod tests {
     }
 
     #[test]
-    fn translate_host_key_folds_shift_and_control() {
-        let bus = Pc6000Bus::new(Pc6000Model::Pc6001, 48_000);
-        let machine = Pc6000Machine::new(cpu_z80::Z80::new(bus.cpu_clock_hz()), bus);
-        let none = KeyModifiers::default();
-        let shift = KeyModifiers {
-            shift: true,
-            ctrl: false,
-        };
-        let control = KeyModifiers {
-            shift: false,
-            ctrl: true,
-        };
-        let both = KeyModifiers {
-            shift: true,
-            ctrl: true,
-        };
-
-        // Letters carry uppercase ASCII; Shift lowercases and Control folds to a
-        // control code, with Control taking precedence over Shift.
-        assert_eq!(machine.translate_host_key(HostKey::A, none), Some(b'A'));
-        assert_eq!(machine.translate_host_key(HostKey::A, shift), Some(b'a'));
-        assert_eq!(machine.translate_host_key(HostKey::A, control), Some(0x01));
-        assert_eq!(machine.translate_host_key(HostKey::C, control), Some(0x03));
-        assert_eq!(machine.translate_host_key(HostKey::A, both), Some(0x01));
-
-        // Shifted number row and punctuation carry their symbols.
-        assert_eq!(
-            machine.translate_host_key(HostKey::Digit1, shift),
-            Some(b'!')
-        );
-        assert_eq!(
-            machine.translate_host_key(HostKey::Digit2, shift),
-            Some(b'"')
-        );
-        assert_eq!(
-            machine.translate_host_key(HostKey::Digit7, shift),
-            Some(b'\'')
-        );
-        assert_eq!(
-            machine.translate_host_key(HostKey::Digit0, shift),
-            Some(b'=')
-        );
-        assert_eq!(
-            machine.translate_host_key(HostKey::Comma, shift),
-            Some(b';')
-        );
-        assert_eq!(
-            machine.translate_host_key(HostKey::Period, shift),
-            Some(b':')
-        );
-        assert_eq!(
-            machine.translate_host_key(HostKey::Slash, shift),
-            Some(b'?')
-        );
-
-        // Shifted F1 carries the upper wire id; the base is the lower id.
-        assert_eq!(machine.translate_host_key(HostKey::F1, none), Some(0x60));
-        assert_eq!(machine.translate_host_key(HostKey::F1, shift), Some(0x65));
-
-        // The physical '=' key resolves to the PC-6001 caret code.
-        assert_eq!(
-            machine.translate_host_key(HostKey::Equals, none),
-            Some(b'^')
-        );
-
-        // Bare modifiers stay no-key.
-        assert_eq!(machine.translate_host_key(HostKey::LeftShift, none), None);
-        assert_eq!(machine.translate_host_key(HostKey::LeftControl, none), None);
+    fn host_keys_translate_to_matrix_positions() {
+        let base = machine_with_boot(Pc6000Model::Pc6001, vec![0x00; 0x1000]);
+        let extended = machine_with_boot(Pc6000Model::Pc6001Mk2, vec![0x00; 0x1000]);
+        for (key, position) in [
+            (HostKey::A, 0x0A),
+            (HostKey::F1, 0x1E),
+            (HostKey::Apostrophe, 0x24),
+            (HostKey::Space, 0x2F),
+            (HostKey::LeftShift, 0x02),
+            (HostKey::RightControl, 0x01),
+            (HostKey::LeftAlt, 0x03),
+            (HostKey::Pause, 0x41),
+            (HostKey::NumLock, 0x48),
+            (HostKey::International2, 0x48),
+        ] {
+            for machine in [&base, &extended] {
+                assert_eq!(
+                    machine.translate_host_key(key, KeyModifiers::default()),
+                    Some(position),
+                    "{key:?}"
+                );
+            }
+        }
+        for (key, position) in [(HostKey::End, 0x4D), (HostKey::CapsLock, 0x4E)] {
+            assert!(!base.supports_host_key(key), "{key:?}");
+            assert_eq!(
+                extended.translate_host_key(key, KeyModifiers::default()),
+                Some(position),
+                "{key:?}"
+            );
+        }
     }
 
     #[test]
@@ -853,14 +773,14 @@ mod tests {
             machine.run_for(20_000);
             let initial = machine.capture_state().unwrap();
 
-            machine.push_keyboard_scancode(0x41);
+            machine.push_keyboard_scancode(0x0A);
             machine.run_for(30_000);
             let mut expected_audio = vec![0.0; 2048];
             machine.generate_audio_samples(1.0, &mut expected_audio);
             let expected = machine.capture_state().unwrap();
 
             machine.restore_state(&initial).unwrap();
-            machine.push_keyboard_scancode(0x41);
+            machine.push_keyboard_scancode(0x0A);
             machine.run_for(30_000);
             let mut replayed_audio = vec![0.0; 2048];
             machine.generate_audio_samples(1.0, &mut replayed_audio);
