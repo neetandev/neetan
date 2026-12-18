@@ -29,6 +29,21 @@
         "en": "Answer 2 to \"How Many Pages?\".",
         "ja": "「How Many Pages?」には2と答えてください"
       }
+    },
+    {
+      "title": "Mappy",
+      "title-original": "マッピー",
+      "developer": "Dempa",
+      "publisher": "Dempa",
+      "year": 1986,
+      "genre": "Action",
+      "machine": "PC6001MK2SR",
+      "status": "working",
+      "version": "2026.12.6",
+      "notes": {
+        "en": "Pick BASIC mode 5 and answer 1 to \"How Many Pages?\".",
+        "ja": "BASICモードは5を選び、「How Many Pages?」には1と答えてください"
+      }
     }
   ]
 }
