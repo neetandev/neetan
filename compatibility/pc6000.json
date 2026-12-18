@@ -1,0 +1,19 @@
+{
+  "system": "pc6000",
+  "games": [
+    {
+      "title": "Ijimekko Game",
+      "title-original": "いじめっこ・ゲーム",
+      "developer": "Afoxai",
+      "year": 1983,
+      "genre": "Action",
+      "machine": "PC6001",
+      "status": "working",
+      "version": "2026.12.6",
+      "notes": {
+        "en": "Answer 2 to \"How Many Pages?\".",
+        "ja": "「How Many Pages?」には2と答えてください"
+      }
+    }
+  ]
+}
