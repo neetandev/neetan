@@ -315,6 +315,26 @@
       }
     },
     {
+      "title": "Märchen Veil I",
+      "title-original": "メルヘンヴェール I",
+      "developer": "ALU",
+      "publisher": "System Sacom",
+      "year": 1985,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "There is no music, since it needs the AMD-98 sound board",
+        "ja": "音楽の再生にはAMD-98サウンドボードが必要なため、音楽は流れません"
+      },
+      "machine": "PC9801F",
+      "status": "issues",
+      "version": "2026.12.6",
+      "environments": {
+        "rom-bios": "issues",
+        "hle-bios": "issues",
+        "hle-os": "n/a"
+      }
+    },
+    {
       "title": "Märchen Veil II",
       "title-original": "メルヘンヴェール II",
       "developer": "ALU",
