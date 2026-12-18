@@ -219,6 +219,7 @@ const GENRES: Readonly<Record<string, { readonly ja: string }>> = {
   "First-person shooter": { ja: "FPS" },
   "Mahjong": { ja: "麻雀" },
   "Puzzle": { ja: "パズル" },
+  "Racing": { ja: "レース" },
   "RPG": { ja: "RPG" },
   "Shooter": { ja: "シューティング" },
   "Simulation": { ja: "シミュレーション" },
