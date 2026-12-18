@@ -122,6 +122,40 @@ fn late_line_interrupt_enable_does_not_consume_a_disabled_event() {
     assert!(!bus.has_irq());
 }
 
+/// Returns the first cycle at which one scanline passes the vertical phase.
+fn vertical_phase_cycle(line: u64) -> u64 {
+    (line * 1_368 + 202).div_ceil(6)
+}
+
+/// Returns a bus in a bitmap mode with one line count and display adjustment.
+fn adjusted_display_bus(register_nine: u8, register_eighteen: u8) -> MsxBus {
+    let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
+    write_register(&mut bus, 0, 0x06);
+    write_register(&mut bus, 9, register_nine);
+    write_register(&mut bus, 18, register_eighteen);
+    bus
+}
+
+#[test]
+/// The frame flag rises at the display end, shifted up to 7 and down from 8 by the adjust.
+fn frame_flag_rises_at_the_adjusted_display_end() {
+    for (register_nine, neutral_start, lines) in [(0x00, 35, 192), (0x80, 25, 212)] {
+        for (register_eighteen, offset) in [(0x00, 0), (0x10, -1), (0x70, -7), (0x80, 8), (0xF0, 1)]
+        {
+            let start = (neutral_start + offset) as u64;
+            let mut bus = adjusted_display_bus(register_nine, register_eighteen);
+            run_bus_to(&mut bus, vertical_phase_cycle(start + lines) - 1);
+            assert_eq!(bus.vdp_status() & 0x80, 0, "R#18 {register_eighteen:#04X}");
+            run_bus_to(&mut bus, vertical_phase_cycle(start + lines));
+            assert_eq!(
+                bus.vdp_status() & 0x80,
+                0x80,
+                "R#18 {register_eighteen:#04X}"
+            );
+        }
+    }
+}
+
 #[test]
 /// A register write at the line interrupt cycle keeps the due line interrupt.
 fn register_write_at_the_line_interrupt_cycle_keeps_the_interrupt() {
