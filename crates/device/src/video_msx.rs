@@ -64,6 +64,10 @@ const V99X8_TEXT_LINE_MATCH_TICKS: u64 = 316;
 const ACTIVE_192_START_LINE: i16 = 35;
 /// First active line in a 212-line Japanese NTSC frame.
 const ACTIVE_212_START_LINE: i16 = 25;
+/// Dots by which the YJK bit shifts the picture to the right.
+const YJK_PICTURE_OFFSET: i16 = 4;
+/// Master ticks of one dot in a 256-dot line.
+const V99X8_TICKS_PER_DOT: i64 = 4;
 /// Largest value of the vertical adjust field.
 const VERTICAL_ADJUST_MAXIMUM: u8 = 0x0F;
 /// Lines from the display start to the line counter reset in 192-line NTSC modes.
@@ -295,6 +299,16 @@ impl MsxVdpRenderState {
             ACTIVE_192_START_LINE
         };
         (base + i16::from(signed_adjust(self.frame_vertical_adjust))) as u16
+    }
+
+    /// Horizontal picture offset in dots, positive to the right.
+    pub const fn horizontal_picture_offset(self) -> i16 {
+        let yjk_offset = if self.yjk_enabled() {
+            YJK_PICTURE_OFFSET
+        } else {
+            0
+        };
+        signed_adjust(self.registers[18] & 0x0F) as i16 + yjk_offset
     }
 
     /// Whether V9958 YJK color decoding is enabled.
@@ -877,13 +891,13 @@ impl MsxVdp {
 
     /// Master tick within a line at which the right border starts.
     fn right_border_tick(&self) -> i64 {
-        let horizontal_adjust = i64::from((self.registers[18] & 0x0F) ^ 0x07);
+        let picture_offset = i64::from(self.render_state().horizontal_picture_offset());
         let (left_tick, width_ticks) = if self.is_text_mode() {
             (V99X8_TEXT_LEFT_TICK, V99X8_TEXT_WIDTH_TICKS)
         } else {
             (V99X8_GRAPHICS_LEFT_TICK, V99X8_GRAPHICS_WIDTH_TICKS)
         };
-        left_tick + (horizontal_adjust - 7) * 4 + width_ticks
+        left_tick + picture_offset * V99X8_TICKS_PER_DOT + width_ticks
     }
 
     /// Current CPU VRAM address.
@@ -1085,7 +1099,7 @@ impl MsxVdp {
 }
 
 /// Decodes one display-adjust nibble: 0 to 7 shift left or up, 8 to 15 shift right or down.
-pub const fn signed_adjust(value: u8) -> i8 {
+const fn signed_adjust(value: u8) -> i8 {
     ((value & 0x0F) ^ 0x07) as i8 - 7
 }
 
@@ -1324,6 +1338,20 @@ mod tests {
         write_register(&mut text, 1, 0x10);
         let start = 35 * V99X8_TICKS_PER_LINE + 1_254;
         assert_line_match_window(&mut text, start, 316);
+    }
+
+    #[test]
+    /// The YJK bit of the V9958 delays the right border by four dots.
+    fn yjk_shifts_the_polled_line_flag() {
+        for (version, right_border) in
+            [(MsxVdpVersion::V9938, 1_282), (MsxVdpVersion::V9958, 1_298)]
+        {
+            let mut vdp = MsxVdp::new(version, 0x20000);
+            write_register(&mut vdp, 25, 0x08);
+            write_register(&mut vdp, 19, 100);
+            let start = 135 * V99X8_TICKS_PER_LINE + right_border;
+            assert_line_match_window(&mut vdp, start, 288);
+        }
     }
 
     #[test]
