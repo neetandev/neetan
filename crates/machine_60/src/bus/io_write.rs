@@ -42,6 +42,8 @@ impl<T: TraceSink> Pc6000Bus<T> {
                     // off its leader before CLOAD ever starts.
                     0xB1 if self.model.has_builtin_fdd() => self.fdc_write(port, value),
                     0xB2 | 0xB3 if self.model.has_builtin_fdd() => {}
+                    // The SR models decode the system latch at 0xB0 only.
+                    0xB1..=0xB7 if self.model.is_sr() => return false,
                     0xB8..=0xBF if self.model.is_sr() => {
                         self.interrupt.set_sr_vector((port & 0x07) as usize, value);
                     }
