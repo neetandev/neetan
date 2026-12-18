@@ -2,6 +2,21 @@
   "system": "x1",
   "games": [
     {
+      "title": "Cruise Chaser Blassty",
+      "title-original": "クルーズチェイサー ブラスティー",
+      "developer": "Square",
+      "publisher": "Square",
+      "year": 1986,
+      "genre": "RPG",
+      "machine": "X1",
+      "status": "working",
+      "version": "2026.12.5",
+      "notes": {
+        "en": "The game takes capital letters only. Hold SHIFT while you type a letter.",
+        "ja": "文字入力は大文字のみ受け付けます。SHIFTキーを押しながら入力してください"
+      }
+    },
+    {
       "title": "Daiva Story 3: Trial of Nirvana",
       "title-original": "ディーヴァ ニルヴァーナの試練",
       "developer": "T&E Soft",
