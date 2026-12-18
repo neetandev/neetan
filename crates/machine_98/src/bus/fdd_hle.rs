@@ -226,7 +226,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     for (index, &byte) in data.iter().take(copy_len).enumerate() {
                         let address =
                             self.fdd640k_buffer_address(es, bp, (offset + index) as u32, true);
-                        self.memory.write_byte(address, byte);
+                        self.write_byte_with_access_page(address, byte);
                     }
                 }
                 offset += data.len().min(transfer_bytes - offset);
@@ -243,7 +243,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                         for (index, &byte) in data.iter().take(copy_len).enumerate() {
                             let address =
                                 self.fdd640k_buffer_address(es, bp, (offset + index) as u32, true);
-                            self.memory.write_byte(address, byte);
+                            self.write_byte_with_access_page(address, byte);
                         }
                     }
                     offset += data.len().min(transfer_bytes - offset);
@@ -329,7 +329,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             let mut data = vec![0u8; sector_size];
             for (index, byte) in data.iter_mut().enumerate() {
                 let address = self.fdd640k_buffer_address(es, bp, offset + index as u32, false);
-                *byte = self.memory.read_byte(address);
+                *byte = self.read_byte_with_access_page(address);
             }
 
             if !self.floppy.write_sector_data(
@@ -429,10 +429,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
             let h_addr = self.fdd640k_buffer_address(es, bp, base + 1, false);
             let r_addr = self.fdd640k_buffer_address(es, bp, base + 2, false);
             let n_addr = self.fdd640k_buffer_address(es, bp, base + 3, false);
-            let c = self.memory.read_byte(c_addr);
-            let h = self.memory.read_byte(h_addr);
-            let r = self.memory.read_byte(r_addr);
-            let n = self.memory.read_byte(n_addr);
+            let c = self.read_byte_with_access_page(c_addr);
+            let h = self.read_byte_with_access_page(h_addr);
+            let r = self.read_byte_with_access_page(r_addr);
+            let n = self.read_byte_with_access_page(n_addr);
             chrn.push((c, h, r, n));
         }
 

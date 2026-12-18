@@ -597,6 +597,9 @@ const SECTOR_BYTES: usize = 1024;
 /// Physical address of the DMA buffer of the timing tests.
 const DMA_BUFFER: u32 = 0x20000;
 
+/// Physical address of the blue plane of the graphics VRAM.
+const GRAPHICS_VRAM: u32 = 0xA8000;
+
 /// Builds a 2HD disk with eight 1024-byte sectors on cylinder 0 head 0. Every
 /// byte of sector R holds R.
 fn eight_sector_disk() -> FloppyImage {
@@ -739,6 +742,20 @@ fn rotational_read_data_moves_one_byte_every_16_us() {
     for offset in 0..SECTOR_BYTES as u32 {
         assert_eq!(bus.read_byte(DMA_BUFFER + offset), 2);
     }
+}
+
+#[test]
+fn fdc_dma_reaches_the_graphics_vram_page_of_the_access_page_register() {
+    let mut bus = rotational_bus();
+    setup_dma_for_read(&mut bus, GRAPHICS_VRAM, SECTOR_BYTES as u16);
+    bus.io_write_byte(0xA6, 0x01);
+    issue_read_data(&mut bus, 0, 2, 2);
+    wait_for_fdc_result(&mut bus);
+    read_fdc_results(&mut bus);
+
+    assert_eq!(bus.read_byte(GRAPHICS_VRAM), 2);
+    bus.io_write_byte(0xA6, 0x00);
+    assert_eq!(bus.read_byte(GRAPHICS_VRAM), 0);
 }
 
 #[test]

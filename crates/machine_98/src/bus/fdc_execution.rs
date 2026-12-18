@@ -428,13 +428,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if reading {
             let value = self.floppy.interface_fdc_mut(interface).read_data();
             if !step.verify {
-                self.memory.write_byte(address, value);
+                self.write_byte_with_access_page(address, value);
             }
         } else {
             let value = if step.verify {
                 self.floppy.interface_fdc_mut(interface).state.data_latch
             } else {
-                self.memory.read_byte(address)
+                self.read_byte_with_access_page(address)
             };
             self.floppy.interface_fdc_mut(interface).write_data(value);
         }
