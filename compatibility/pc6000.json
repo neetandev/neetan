@@ -46,6 +46,21 @@
       }
     },
     {
+      "title": "Lizard Quest",
+      "title-original": "LIZARD QUEST",
+      "developer": "Taro Kondo",
+      "publisher": "Micom BASIC Magazine",
+      "year": 1987,
+      "genre": "RPG",
+      "machine": "PC6001MK2SR",
+      "status": "working",
+      "version": "2026.12.6",
+      "notes": {
+        "en": "Pick BASIC mode 6.",
+        "ja": "BASICモードは6を選んでください"
+      }
+    },
+    {
       "title": "Mappy",
       "title-original": "マッピー",
       "developer": "Dempa",
