@@ -118,6 +118,26 @@ const ENTRY_PROBE_IPL: &[u8] = &[
     0xF4,                   // HLT
 ];
 
+/// DS value the restarting IPL leaves to the BIOS.
+const RESTART_DATA_SEGMENT: u16 = 0x0196;
+
+/// IPL that counts its runs at 0000:1000h. The first run loads DS and jumps to
+/// the reset vector. The second run records DS at 0000:1002h and halts.
+#[rustfmt::skip]
+const RESTARTING_IPL: &[u8] = &[
+    0x31, 0xC0,                         // XOR AX, AX
+    0x8E, 0xC0,                         // MOV ES, AX
+    0x26, 0xFE, 0x06, 0x00, 0x10,       // INC BYTE ES:[1000h]
+    0x26, 0x80, 0x3E, 0x00, 0x10, 0x02, // CMP BYTE ES:[1000h], 2
+    0x74, 0x0A,                         // JE second_run
+    0xB8, RESTART_DATA_SEGMENT as u8, (RESTART_DATA_SEGMENT >> 8) as u8, // MOV AX, 0196h
+    0x8E, 0xD8,                         // MOV DS, AX
+    0xEA, 0x00, 0x00, 0xFF, 0xFF,       // JMP FFFF:0000
+    0x26, 0x8C, 0x1E, 0x02, 0x10,       // second_run: MOV ES:[1002h], DS
+    0xFA,                               // CLI
+    0xF4,                               // HLT
+];
+
 /// Text row of the system disk message.
 const MESSAGE_ROW: u32 = 12;
 
@@ -411,6 +431,21 @@ fn ipl_entry_has_interrupts_enabled_and_a_far_return_address() {
     assert_ipl_entry_state(create_machine_vx(), "VX");
     assert_ipl_entry_state(create_machine_ra(), "RA");
     assert_ipl_entry_state(create_machine_pc9821as(), "9821AS");
+}
+
+#[test]
+fn ipl_starts_with_ds_zero_after_a_jump_to_the_reset_vector() {
+    let mut machine = create_machine_vm();
+    machine
+        .bus
+        .insert_floppy(0, make_boot_disk(RESTARTING_IPL), None);
+    assert_halted_in_ipl(&mut machine, RESTARTING_IPL.len(), 0x90, "VM restart");
+    assert_eq!(read_word(&mut machine, ENTRY_RECORD), 2, "runs of the IPL");
+    assert_eq!(
+        read_word(&mut machine, ENTRY_RECORD + 2),
+        0x0000,
+        "DS at the second IPL entry"
+    );
 }
 
 #[test]
