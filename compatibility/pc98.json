@@ -134,6 +134,25 @@
       }
     },
     {
+      "title": "Dome",
+      "title-original": "ドーム",
+      "developer": "System Sacom",
+      "publisher": "System Sacom",
+      "year": 1988,
+      "genre": "Adventure",
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.6",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "amd-98"
+      ]
+    },
+    {
       "title": "Doom",
       "title-original": "ドゥーム",
       "developer": "id Software",
