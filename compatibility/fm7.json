@@ -73,6 +73,21 @@
       "version": "2026.12.3"
     },
     {
+      "title": "Silpheed",
+      "title-original": "シルフィード",
+      "developer": "Game Arts",
+      "publisher": "Game Arts",
+      "year": 1988,
+      "genre": "Shooter",
+      "machine": "FM77AV",
+      "status": "working",
+      "version": "2026.12.6",
+      "notes": {
+        "en": "Disk B must be in drive 2 at boot. Without it the game stops at the logo.",
+        "ja": "起動時にドライブ2へディスクBを入れておく必要があります。入っていないとロゴ画面で止まります"
+      }
+    },
+    {
       "title": "Ys",
       "title-original": "イース",
       "developer": "Nihon Falcom",
