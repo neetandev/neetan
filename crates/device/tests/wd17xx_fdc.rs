@@ -38,6 +38,8 @@ const STATUS_BUSY: u8 = 0x01;
 const STATUS_DRQ: u8 = 0x02;
 /// Status track-zero bit.
 const STATUS_TRACK00: u8 = 0x04;
+/// Byte periods between the first two data requests of a double density write.
+const LEAD_IN_BYTES: u64 = 36;
 /// Status lost-data bit.
 const STATUS_LOST_DATA: u8 = 0x04;
 /// Status CRC-error bit.
@@ -380,9 +382,9 @@ fn pio_read_sector_streams_bytes_via_data_register() {
     // initial data latency.
     assert_eq!(fdc.read_status(0) & STATUS_DRQ, 0);
 
-    // Bytes arrive off the rotating disk at the fixed data rate; step a full
-    // FM byte period (the slower rate) per byte.
-    let byte_period = u64::from(CPU_CLOCK_HZ) / 15_625;
+    // Bytes arrive off the rotating disk at the fixed data rate; step one
+    // double density byte period per byte.
+    let byte_period = u64::from(CPU_CLOCK_HZ) / 31_250;
     let mut now = 0u64;
     let mut bytes = Vec::new();
     for _ in 0..SECTOR_SIZE {
@@ -412,11 +414,12 @@ fn pio_write_sector_round_trips_via_data_register() {
     // DRQ holds off until the first data-rate slot, then paces the bytes.
     assert!(!fdc.drq());
 
-    let byte_period = u64::from(CPU_CLOCK_HZ) / 15_625;
+    let byte_period = u64::from(CPU_CLOCK_HZ) / 31_250;
     let mut now = 0u64;
     let new_data = vec![0xABu8; SECTOR_SIZE];
-    for &byte in &new_data {
-        now += byte_period;
+    for (index, &byte) in new_data.iter().enumerate() {
+        // The second byte is due at the start of the data field.
+        now += byte_period * if index == 1 { LEAD_IN_BYTES } else { 1 };
         assert_ne!(
             fdc.read_status(now) & STATUS_DRQ,
             0,

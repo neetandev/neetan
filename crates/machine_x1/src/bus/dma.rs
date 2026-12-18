@@ -27,16 +27,6 @@ struct X1DmaBusAdapter<'a, T: TraceSink> {
     deadline: u64,
 }
 
-impl<T: TraceSink> X1DmaBusAdapter<'_, T> {
-    /// The current cycle including wait cycles pending from this instruction
-    /// boundary, so ready sampling sees the stolen time.
-    fn effective_cycle(&self) -> u64 {
-        self.bus
-            .current_cycle
-            .wrapping_add(self.bus.wait_cycles.max(0) as u64)
-    }
-}
-
 impl<T: TraceSink> Z80DmaBus for X1DmaBusAdapter<'_, T> {
     fn read_memory(&mut self, address: u16) -> u8 {
         self.bus.memory.read(address)
@@ -64,7 +54,7 @@ impl<T: TraceSink> Z80DmaBus for X1DmaBusAdapter<'_, T> {
     }
 
     fn ready_line(&mut self) -> bool {
-        let now = self.effective_cycle();
+        let now = self.bus.effective_cycle();
         self.bus.fdc.drq_line(now)
     }
 
@@ -82,7 +72,7 @@ impl<T: TraceSink> Z80DmaBus for X1DmaBusAdapter<'_, T> {
         // force-ready grant, so a large block (which ignores FDC flow control)
         // is still sliced across runs. The remaining bytes transfer on the next
         // instruction / DmaTick; throughput and per-byte timing are unchanged.
-        self.effective_cycle() < self.deadline
+        self.bus.effective_cycle() < self.deadline
     }
 }
 
@@ -111,7 +101,7 @@ impl<T: TraceSink> X1Bus<T> {
             let Some(next_request) = adapter.bus.fdc.next_drq_cycle() else {
                 break;
             };
-            let now = adapter.effective_cycle();
+            let now = adapter.bus.effective_cycle();
             if next_request <= now {
                 break;
             }
@@ -136,8 +126,7 @@ impl<T: TraceSink> X1Bus<T> {
     }
 
     /// Keeps a pacing event scheduled at the next FDC data-request slot while
-    /// the controller is armed, so transfers progress when the CPU is halted
-    /// and in bus-driven tests without a CPU.
+    /// the controller is armed, so transfers progress when the CPU is halted.
     pub(crate) fn sync_dma_tick(&mut self) {
         if !self.model.has_dma() {
             return;
@@ -154,7 +143,7 @@ impl<T: TraceSink> X1Bus<T> {
     /// Refreshes the controller's sampled ready-line level from the FDC
     /// data-request line (level-sensed, checked on control accesses).
     pub(crate) fn refresh_dma_ready_line(&mut self) {
-        let level = self.fdc.drq_line(self.current_cycle);
+        let level = self.fdc.drq_line(self.effective_cycle());
         self.dma.set_ready_line(level);
     }
 }
