@@ -775,6 +775,25 @@
         "hle-bios": "working",
         "hle-os": "working"
       }
+    },
+    {
+      "title": "Zone",
+      "title-original": "ゾーン",
+      "developer": "Mark Flint",
+      "publisher": "System Sacom",
+      "year": 1985,
+      "genre": "Action",
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.6",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      },
+      "features": [
+        "amd-98"
+      ]
     }
   ]
 }
