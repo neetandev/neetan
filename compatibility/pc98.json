@@ -44,6 +44,25 @@
       }
     },
     {
+      "title": "Brown's Run",
+      "title-original": "ブラウンズラン",
+      "developer": "Mark Flint",
+      "publisher": "System Sacom",
+      "year": 1985,
+      "genre": "Action",
+      "machine": "PC9801VM",
+      "status": "issues",
+      "version": "2026.12.6",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "broken"
+      },
+      "features": [
+        "amd-98"
+      ]
+    },
+    {
       "title": "Chaos Angels",
       "title-original": "カオスエンジェルズ",
       "developer": "ASCII",
