@@ -2,7 +2,7 @@
 //!
 //! One Z80 drives one bus paced by a monotonic cycle in normal CPU T-states.
 
-use common::{CpuZ80, HostKey, KeyModifiers, NoTrace, TraceSink};
+use common::{CpuZ80, HostKey, NoTrace, TraceSink};
 
 use crate::{MainBusView, MsxBus};
 
@@ -349,7 +349,7 @@ impl<T: TraceSink> common::Machine for MsxMachine<T> {
         self.bus.display_dimensions()
     }
 
-    fn translate_host_key(&self, key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
+    fn translate_host_key(&self, key: HostKey) -> Option<u8> {
         Some(match key {
             HostKey::Escape => 0x00,
             HostKey::Digit1 => 0x01,

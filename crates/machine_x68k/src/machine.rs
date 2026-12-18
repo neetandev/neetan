@@ -1,8 +1,6 @@
 //! Runnable X68000 CPU and motherboard.
 
-use common::{
-    Bus, CpuM68000, CpuMode, HostKey, JoystickState, KeyModifiers, Machine, NoTrace, TraceSink,
-};
+use common::{Bus, CpuM68000, CpuMode, HostKey, JoystickState, Machine, NoTrace, TraceSink};
 use cpu_68k::M68000;
 
 use crate::{LoadedRoms, X68kBus, X68kModel, X68kStorageController};
@@ -429,7 +427,7 @@ impl<T: TraceSink> Machine for X68kMachine<T> {
     }
 
     /// Maps a host key to the X68000 native scan code.
-    fn translate_host_key(&self, key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
+    fn translate_host_key(&self, key: HostKey) -> Option<u8> {
         Some(match key {
             HostKey::Escape => 0x01,
             HostKey::Digit1 => 0x02,

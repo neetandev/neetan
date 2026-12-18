@@ -713,12 +713,6 @@ impl Mod {
         self.0 & 0x0003 != 0
     }
 
-    /// Returns `true` if either Ctrl key is held.
-    #[inline]
-    pub const fn ctrl(&self) -> bool {
-        self.0 & 0x00C0 != 0
-    }
-
     /// Returns `true` if the Left Ctrl key specifically is held.
     #[inline]
     pub const fn lctrl(&self) -> bool {

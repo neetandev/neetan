@@ -3,7 +3,7 @@
 //! A single-Z80 machine: one CPU driving one bus, paced by a monotonic
 //! `current_cycle` in main-clock units.
 
-use common::{CpuZ80, HostKey, KeyModifiers, NoTrace, TraceSink};
+use common::{CpuZ80, HostKey, NoTrace, TraceSink};
 
 use crate::{
     bus::{MainBusView, Pc6000Bus},
@@ -356,7 +356,7 @@ impl<T: TraceSink> common::Machine for Pc6000Machine<T> {
 
     /// Maps a host key to its position `row * 8 + column` in the key matrix. The
     /// PC-6001 has no MODE and no CAPS key.
-    fn translate_host_key(&self, key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
+    fn translate_host_key(&self, key: HostKey) -> Option<u8> {
         let extended = self.bus.model().has_extended_keyboard();
         Some(match key {
             HostKey::LeftControl | HostKey::RightControl => 0x01,
@@ -556,20 +556,12 @@ mod tests {
             (HostKey::International2, 0x48),
         ] {
             for machine in [&base, &extended] {
-                assert_eq!(
-                    machine.translate_host_key(key, KeyModifiers::default()),
-                    Some(position),
-                    "{key:?}"
-                );
+                assert_eq!(machine.translate_host_key(key), Some(position), "{key:?}");
             }
         }
         for (key, position) in [(HostKey::End, 0x4D), (HostKey::CapsLock, 0x4E)] {
             assert!(!base.supports_host_key(key), "{key:?}");
-            assert_eq!(
-                extended.translate_host_key(key, KeyModifiers::default()),
-                Some(position),
-                "{key:?}"
-            );
+            assert_eq!(extended.translate_host_key(key), Some(position), "{key:?}");
         }
     }
 

@@ -1,8 +1,6 @@
 //! PC/AT machine: an i486 main CPU on the full 32-bit memory map.
 
-use common::{
-    Bus, Cpu, HostKey, KeyModifiers, Machine, NoTrace, StartupCapabilities, TraceSink, unlikely,
-};
+use common::{Bus, Cpu, HostKey, Machine, NoTrace, StartupCapabilities, TraceSink, unlikely};
 
 use crate::{AtInspectionState, bus::AtBus, config::AtBootDevice};
 
@@ -393,7 +391,7 @@ impl<T: TraceSink> Machine for AtMachine<T> {
         self.bus.display_dimensions()
     }
 
-    fn translate_host_key(&self, key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
+    fn translate_host_key(&self, key: HostKey) -> Option<u8> {
         Some(match key {
             HostKey::Escape => 0x01,
             HostKey::Digit1 => 0x02,

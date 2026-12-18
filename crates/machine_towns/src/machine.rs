@@ -5,7 +5,7 @@
 //! MX and the 386-based CX; the physical address width is fixed at 32 bits for
 //! both.
 
-use common::{Bus, Cpu, HostKey, JoystickState, KeyModifiers, Machine, NoTrace, TraceSink};
+use common::{Bus, Cpu, HostKey, JoystickState, Machine, NoTrace, TraceSink};
 
 use crate::{
     bus::TownsBus,
@@ -608,7 +608,7 @@ impl<const CPU_MODEL: u8, T: TraceSink> Machine for TownsMachine<CPU_MODEL, T> {
         self.bus.push_key_scancode(code);
     }
 
-    fn translate_host_key(&self, key: HostKey, _modifiers: KeyModifiers) -> Option<u8> {
+    fn translate_host_key(&self, key: HostKey) -> Option<u8> {
         Some(match key {
             HostKey::Escape => 0x01,
             HostKey::Digit1 => 0x02,
