@@ -228,6 +228,12 @@ impl<T: TraceSink> AtBus<T> {
         self.schedule_fdc_interrupt();
     }
 
+    /// Ends a data command whose sector the disk does not have.
+    fn complete_fdc_missing_sector(&mut self, drive: usize) {
+        let (st1, st2) = self.fdc.missing_sector_status(self.fdc.drive(drive));
+        self.fdc.complete_error(0, st1, st2);
+    }
+
     fn handle_fdc_read_data(&mut self) {
         let drive = self.fdc.current_drive();
         self.trace_fdc_read(drive, self.fdc.current_track_index());
@@ -254,8 +260,7 @@ impl<T: TraceSink> AtBus<T> {
                 .read_sector_data(drive, track_index, c, h, r, n)
                 .map(<[u8]>::to_vec)
             else {
-                self.fdc
-                    .complete_error(0x00, ST1_MISSING_ADDRESS_MARK, 0x00);
+                self.complete_fdc_missing_sector(drive);
                 break;
             };
 
@@ -339,8 +344,7 @@ impl<T: TraceSink> AtBus<T> {
                 .read_sector_data(drive, track_index, c, h, r, n)
                 .is_none()
             {
-                self.fdc
-                    .complete_error(0x00, ST1_MISSING_ADDRESS_MARK, 0x00);
+                self.complete_fdc_missing_sector(drive);
                 break;
             }
 
@@ -426,8 +430,7 @@ impl<T: TraceSink> AtBus<T> {
                 .read_sector_data(drive, track_index, c, h, r, n)
                 .map(<[u8]>::to_vec)
             else {
-                self.fdc
-                    .complete_error(0x00, ST1_MISSING_ADDRESS_MARK, 0x00);
+                self.complete_fdc_missing_sector(drive);
                 break;
             };
 

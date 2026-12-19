@@ -9,6 +9,7 @@
 //! image lookups, DMA transfers, and scheduling interrupts.
 
 mod at;
+mod missing_sector;
 pub mod sequencer;
 mod x68k;
 
@@ -20,6 +21,7 @@ use std::{
 use at::{AT_DRIVE_COUNT, AT_DRIVES_READY_MASK};
 pub use at::{DorEffect, FdcDataRate};
 use common::{DriveAccessFlag, warn};
+pub use missing_sector::missing_sector_status;
 
 use crate::{
     floppy::{

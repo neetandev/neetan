@@ -34,6 +34,8 @@ const BDA_FLOPPY_MOTOR: u32 = 0x43F;
 const BDA_FLOPPY_MOTOR_COUNT: u32 = 0x440;
 /// BIOS data area: diskette status of the last operation.
 const BDA_FLOPPY_STATUS: u32 = 0x441;
+/// BIOS data area: ST1 of the last operation.
+const BDA_FLOPPY_ST1: u32 = 0x443;
 /// BIOS data area: drive 0 media state.
 const BDA_FLOPPY_MEDIA_STATE_0: u32 = 0x490;
 /// BIOS data area: drive 0 current track.
@@ -169,8 +171,9 @@ fn read_multi_sector_stops_at_track_end() {
     }]);
     boot_and_run(&mut machine, &script, &[], INT13H_BUDGET);
 
-    assert_slot(&machine, 0, 0x0202, true, "read stops at track end");
-    assert_eq!(read_ram_u8(&machine, BDA_FLOPPY_STATUS), 0x02, "40:41");
+    assert_slot(&machine, 0, 0x0402, true, "read stops at track end");
+    assert_eq!(read_ram_u8(&machine, BDA_FLOPPY_STATUS), 0x04, "40:41");
+    assert_eq!(read_ram_u8(&machine, BDA_FLOPPY_ST1), 0x04, "40:43");
     for (index, unit) in [88u16, 89].into_iter().enumerate() {
         assert_pattern_unit(
             &machine,
@@ -190,7 +193,7 @@ fn read_multi_sector_stops_at_track_end() {
 }
 
 #[test]
-fn read_past_cylinder_end_returns_address_mark() {
+fn read_past_cylinder_end_returns_sector_not_found() {
     let mut machine = create_machine_dx50();
     machine
         .bus
@@ -207,12 +210,12 @@ fn read_past_cylinder_end_returns_address_mark() {
     }]);
     boot_and_run(&mut machine, &script, &[], INT13H_BUDGET);
 
-    assert_slot(&machine, 0, 0x0201, true, "read past cylinder end");
-    assert_eq!(read_ram_u8(&machine, BDA_FLOPPY_STATUS), 0x02, "40:41");
+    assert_slot(&machine, 0, 0x0401, true, "read past cylinder end");
+    assert_eq!(read_ram_u8(&machine, BDA_FLOPPY_STATUS), 0x04, "40:41");
 }
 
 #[test]
-fn read_invalid_chs_returns_address_mark() {
+fn read_invalid_chs_returns_the_status_of_the_searched_track() {
     let mut machine = create_machine_dx50();
     machine
         .bus
@@ -244,7 +247,7 @@ fn read_invalid_chs_returns_address_mark() {
             es: buffer_segment,
             bx: 0,
         },
-        // Cylinder 80 of an 80-cylinder disk.
+        // Cylinder 80 of an 80-cylinder disk. The track has no ID.
         Int13hCall {
             ax: 0x0201,
             cx: 0x5001,
@@ -255,10 +258,11 @@ fn read_invalid_chs_returns_address_mark() {
     ]);
     boot_and_run(&mut machine, &script, &[], INT13H_BUDGET);
 
-    assert_slot(&machine, 0, 0x0200, true, "sector 19");
-    assert_slot(&machine, 1, 0x0200, true, "sector 0");
-    assert_slot(&machine, 2, 0x0200, true, "head 2");
+    assert_slot(&machine, 0, 0x0400, true, "sector 19");
+    assert_slot(&machine, 1, 0x0400, true, "sector 0");
+    assert_slot(&machine, 2, 0x0400, true, "head 2");
     assert_slot(&machine, 3, 0x0200, true, "cylinder 80");
+    assert_eq!(read_ram_u8(&machine, BDA_FLOPPY_ST1), 0x01, "40:43");
 }
 
 #[test]
@@ -461,7 +465,7 @@ fn verify_valid_and_invalid() {
     boot_and_run(&mut machine, &script, &[], INT13H_BUDGET);
 
     assert_slot(&machine, 0, 0x0002, false, "verify two sectors");
-    assert_slot(&machine, 1, 0x0200, true, "verify missing sector");
+    assert_slot(&machine, 1, 0x0400, true, "verify missing sector");
     for offset in 0..8u32 {
         assert_eq!(
             read_ram_u8(&machine, DATA_BUFFER + offset),
@@ -518,7 +522,7 @@ fn format_track_rewrites_sector_ids() {
 
     assert_slot(&machine, 0, 0x0005, false, "format");
     assert_slot(&machine, 1, 0x0001, false, "surviving sector");
-    assert_slot(&machine, 2, 0x0200, true, "formatted-away sector");
+    assert_slot(&machine, 2, 0x0400, true, "formatted-away sector");
     for offset in 0..8u32 {
         assert_eq!(
             read_ram_u8(&machine, DATA_BUFFER + 0x400 + offset),
@@ -562,7 +566,7 @@ fn last_status_returns_without_clearing() {
         .expect("insert pattern floppy");
     let buffer_segment = (DATA_BUFFER >> 4) as u16;
     let script = int13h_script(&[
-        // Provoke an address-mark error.
+        // Provoke a sector-not-found error.
         Int13hCall {
             ax: 0x0201,
             cx: 0x0013,
@@ -588,10 +592,10 @@ fn last_status_returns_without_clearing() {
     ]);
     boot_and_run(&mut machine, &script, &[], INT13H_BUDGET);
 
-    assert_slot(&machine, 0, 0x0200, true, "provoked error");
-    assert_slot(&machine, 1, 0x0200, true, "status returned");
-    assert_slot(&machine, 2, 0x0200, true, "status returned again");
-    assert_eq!(read_ram_u8(&machine, BDA_FLOPPY_STATUS), 0x02, "40:41");
+    assert_slot(&machine, 0, 0x0400, true, "provoked error");
+    assert_slot(&machine, 1, 0x0400, true, "status returned");
+    assert_slot(&machine, 2, 0x0400, true, "status returned again");
+    assert_eq!(read_ram_u8(&machine, BDA_FLOPPY_STATUS), 0x04, "40:41");
 }
 
 /// Boots a pattern floppy of `size` and checks the AH=08h register file for
@@ -960,7 +964,7 @@ fn mode_1232k_reads_fail_per_sector() {
     // media by the drive type (1.44M class) and then cannot address the
     // 1024-byte sectors, exactly like the real controller.
     assert_slot(&machine, 0, 0x0600, true, "changed media");
-    assert_slot(&machine, 1, 0x0200, true, "3-mode media is not addressable");
+    assert_slot(&machine, 1, 0x0400, true, "3-mode media is not addressable");
     assert_eq!(
         read_ram_u8(&machine, BDA_FLOPPY_MEDIA_STATE_0),
         0x17,

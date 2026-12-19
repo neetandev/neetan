@@ -256,7 +256,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
                     }
                 }
                 None => {
-                    self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+                    self.complete_missing_sector(drive);
                     self.dmac.advance(Self::FDC_DMA_CHANNEL, transferred);
                     self.finish_dma_command();
                     return;
@@ -313,7 +313,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
                 .find_sector(drive, track_index, c, h, r, n)
                 .is_none()
             {
-                self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+                self.complete_missing_sector(drive);
                 self.dmac.advance(Self::FDC_DMA_CHANNEL, transferred);
                 self.finish_dma_command();
                 return;
@@ -392,6 +392,12 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         found
     }
 
+    /// Ends a data command whose sector the disk does not have.
+    fn complete_missing_sector(&mut self, drive: usize) {
+        let (st1, st2) = self.fdc.missing_sector_status(self.floppy.drive(drive));
+        self.fdc.complete_error(0, st1, st2);
+    }
+
     /// Starts the search for a sector the disk does not have. The FIFO is empty
     /// during the search, and the DRQ event fires at the second index pulse.
     fn begin_missing_sector_search(&mut self, drive: usize) {
@@ -423,7 +429,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         let drive = self.fdc.current_drive();
         if self.sector_search_active() {
             if !self.load_current_sector(drive) {
-                self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+                self.complete_missing_sector(drive);
                 return;
             }
             if self.fdc.state.tc {
@@ -849,7 +855,7 @@ mod tests {
                 if terminal_count && first_record == 2 {
                     assert_eq!(result_bytes, [0, 0, 0, 0, 0, 3, SIZE_CODE_256]);
                 } else {
-                    assert_eq!(result_bytes, [0x40, 0x01, 0, 0, 0, 3, SIZE_CODE_256]);
+                    assert_eq!(result_bytes, [0x40, 0x04, 0, 0, 0, 3, SIZE_CODE_256]);
                     assert!((revolution..=2 * revolution).contains(&elapsed));
                 }
                 if first_record == 2 && command != READ_DATA {
@@ -1177,7 +1183,7 @@ mod tests {
 
         let result = read_result(&mut bus);
         assert_eq!(result[0] & 0x40, 0x40, "ST0 abnormal termination");
-        assert_eq!(result[1] & 0x01, 0x01, "ST1 missing address mark");
+        assert_eq!(result[1], 0x04, "ST1 no data");
     }
 
     #[test]
@@ -1232,7 +1238,7 @@ mod tests {
 
             assert_eq!(
                 read_result(&mut bus),
-                [0x40, 0x01, 0, 0, 0, 9, SIZE_CODE_1024]
+                [0x40, 0x04, 0, 0, 0, 9, SIZE_CODE_1024]
             );
             let transferred = HD_SECTOR_SIZE * (sector_count - 1);
             assert_eq!(

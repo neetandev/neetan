@@ -235,6 +235,12 @@ impl<T: TraceSink> Pc8801Bus<T> {
         found
     }
 
+    /// Ends a data command whose sector the disk does not have.
+    fn complete_missing_sector(&mut self, drive: usize) {
+        let (st1, st2) = self.fdc.missing_sector_status(self.floppy.drive(drive));
+        self.fdc.complete_error(0, st1, st2);
+    }
+
     /// Starts the search for a sector the disk does not have. The FIFO is empty
     /// during the search, and the DRQ event fires at the second index pulse.
     fn begin_missing_sector_search(&mut self, drive: usize) {
@@ -266,7 +272,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
         let drive = self.fdc.current_drive();
         if self.sector_search_active() {
             if !self.load_current_sector(drive, context) {
-                self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+                self.complete_missing_sector(drive);
                 return;
             }
             if self.fdc.state.tc {
@@ -829,7 +835,7 @@ mod tests {
                 if terminal_count && first_record == 2 {
                     assert_eq!(result_bytes, [0, 0, 0, 0, 0, 3, SIZE_CODE_256]);
                 } else {
-                    assert_eq!(result_bytes, [0x40, 0x01, 0, 0, 0, 3, SIZE_CODE_256]);
+                    assert_eq!(result_bytes, [0x40, 0x04, 0, 0, 0, 3, SIZE_CODE_256]);
                     assert!((revolution..=2 * revolution).contains(&elapsed));
                 }
                 if first_record == 2 && command != READ_DATA {

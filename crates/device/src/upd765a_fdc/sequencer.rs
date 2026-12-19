@@ -74,8 +74,8 @@ use super::{
     CTRL_FORCED_READY, FdcCommand, FdcPhase, MSR_DIO, MSR_RQM, ST0_ABNORMAL_TERMINATION,
     ST0_EQUIPMENT_CHECK, ST0_NOT_READY, ST0_READY_LINE_CHANGED, ST0_SEEK_END, ST1_DATA_ERROR,
     ST1_END_OF_CYLINDER, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST1_NOT_WRITABLE, ST1_OVERRUN,
-    ST2_BAD_CYLINDER, ST2_CONTROL_MARK, ST2_DATA_ERROR, ST2_MISSING_DATA_ADDRESS_MARK,
-    ST2_WRONG_CYLINDER, SeekTarget, Upd765aFdc,
+    ST2_CONTROL_MARK, ST2_DATA_ERROR, ST2_MISSING_DATA_ADDRESS_MARK, SeekTarget, Upd765aFdc,
+    missing_sector::{identifier_readable, recorded_in_mfm, search_status, sector_identifier},
 };
 use crate::{
     floppy::{
@@ -145,12 +145,6 @@ const MAX_FORMAT_SECTORS: usize = 255;
 /// Highest slot of a sector on a track. The image formats count the sectors
 /// of a track in 16 bits.
 const MAX_SECTOR_SLOT: usize = u16::MAX as usize;
-
-/// D88 recording density flag of a single density (FM) sector.
-const D88_SINGLE_DENSITY_FLAG: u8 = 0x40;
-
-/// ST2 bits of a cylinder mismatch with cylinder FFh.
-const ST2_BAD_CYLINDER_MISMATCH: u8 = ST2_WRONG_CYLINDER | ST2_BAD_CYLINDER;
 
 /// Nanoseconds per second.
 const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
@@ -1307,7 +1301,7 @@ impl FdcSequencer {
     ) -> Option<(TrackEncoding, u32)> {
         let image = medium.image?;
         let first = image.sector_at_index(track_index, 0)?;
-        let encoding = if first.mfm_flag & D88_SINGLE_DENSITY_FLAG == 0 {
+        let encoding = if recorded_in_mfm(first) {
             TrackEncoding::Mfm
         } else {
             TrackEncoding::Fm
@@ -1521,9 +1515,7 @@ impl FdcSequencer {
             0
         };
 
-        let mut id_seen = false;
-        let mut target_unreadable = false;
-        let mut st2 = 0;
+        let mut passed_identifiers = Vec::new();
         let mut found = None;
         if let (Some(image), Some((encoding, bytes_per_second))) =
             (medium.image, Self::readable_track(fdc, medium, track_index))
@@ -1537,10 +1529,7 @@ impl FdcSequencer {
                 let Some(sector) = image.sector_or_special_read(track_index, slot) else {
                     break;
                 };
-                identifiers.push((
-                    Self::sector_identifier(sector),
-                    sector.defect() != SectorDefect::NoIdAddressMark,
-                ));
+                identifiers.push((sector_identifier(sector), identifier_readable(sector)));
                 recorded.push(RecordedSector {
                     size_code: sector.size_code,
                     data_length: sector.data.len(),
@@ -1568,11 +1557,10 @@ impl FdcSequencer {
                         break 'search;
                     }
                     let (identifier, readable) = identifiers[index];
+                    passed_identifiers.push((identifier, readable));
                     if !readable {
-                        target_unreadable |= identifier == target;
                         continue;
                     }
-                    id_seen = true;
                     let matches = match special_slot {
                         Some(special_slot) => slot == special_slot,
                         None => any_id || identifier == target,
@@ -1587,24 +1575,13 @@ impl FdcSequencer {
                         ));
                         break 'search;
                     }
-                    if identifier.0 != target.0 {
-                        st2 |= if identifier.0 == 0xFF {
-                            ST2_BAD_CYLINDER_MISMATCH
-                        } else {
-                            ST2_WRONG_CYLINDER
-                        };
-                    }
                 }
             }
         }
 
         let Some((sector, placement)) = found else {
             (self.state.completion_st1, self.state.completion_st2) =
-                if id_seen && !target_unreadable {
-                    (ST1_NO_DATA, st2)
-                } else {
-                    (ST1_MISSING_ADDRESS_MARK, 0)
-                };
+                search_status(passed_identifiers, target);
             self.schedule_at_position(medium.drive, SequencerStep::SearchEnd, deadline);
             return;
         };
@@ -1621,16 +1598,6 @@ impl FdcSequencer {
         self.state.crc_end_position =
             self.state.data_end_position + self.cell_position(medium.drive, CRC_BYTES);
         self.schedule_at_position(medium.drive, SequencerStep::IdFound, id_end);
-    }
-
-    /// Returns the C, H, R and N of the ID field of a sector.
-    fn sector_identifier(sector: &D88Sector) -> (u8, u8, u8, u8) {
-        (
-            sector.cylinder,
-            sector.head,
-            sector.record,
-            sector.size_code,
-        )
     }
 
     /// Returns whether the active command is READ DIAGNOSTIC.
@@ -1677,13 +1644,13 @@ impl FdcSequencer {
                         .sector_at_index(track_index, slot)
                         .map(|sector| (slot, sector))
                 })
-                .find(|(_, sector)| sector.defect() != SectorDefect::NoIdAddressMark)
+                .find(|(_, sector)| identifier_readable(sector))
         });
         let Some((slot, sector)) = found else {
             self.schedule_completion(fdc, now, true, 0, ST1_MISSING_ADDRESS_MARK, 0);
             return;
         };
-        let (cylinder, head, record, size_code) = Self::sector_identifier(sector);
+        let (cylinder, head, record, size_code) = sector_identifier(sector);
         fdc.provide_read_id(cylinder, head, record, size_code);
         fdc.state.crcn = ((slot + 1) % count) as u8;
         self.complete_read_id(fdc, now, sector.defect());
@@ -1731,7 +1698,7 @@ impl FdcSequencer {
         let command = fdc.state.active_command;
         if command == FdcCommand::ReadId {
             if let Some(sector) = sector {
-                let (cylinder, head, record, size_code) = Self::sector_identifier(sector);
+                let (cylinder, head, record, size_code) = sector_identifier(sector);
                 fdc.provide_read_id(cylinder, head, record, size_code);
             }
             self.complete_read_id(fdc, now, defect);
@@ -1744,7 +1711,7 @@ impl FdcSequencer {
 
         let diagnostic = Self::reads_diagnostic(fdc);
         if diagnostic {
-            let identifier = sector.map(Self::sector_identifier);
+            let identifier = sector.map(sector_identifier);
             if identifier != Some((fdc.state.c, fdc.state.h, fdc.state.r, fdc.state.n)) {
                 self.state.accumulated_st1 |= ST1_NO_DATA;
             }
@@ -2144,7 +2111,10 @@ mod tests {
             test_support::{NFD_R1_SECTOR_BYTES, build_nfd_r1, build_nfd_r1_special_reads},
         },
         floppy_drive::DriveModel,
-        upd765a_fdc::{CTRL_RESET, FdcAction, ST0_HEAD_ADDRESS, UPD765_PLATFORM_STANDARD},
+        upd765a_fdc::{
+            CTRL_RESET, FdcAction, ST0_HEAD_ADDRESS, ST2_BAD_CYLINDER, ST2_WRONG_CYLINDER,
+            UPD765_PLATFORM_STANDARD,
+        },
     };
 
     type Controller = Upd765aFdc<UPD765_PLATFORM_STANDARD>;
