@@ -79,6 +79,19 @@
       "version": "2026.12.4"
     },
     {
+      "title": "Final Shot",
+      "developer": "ASCII",
+      "publisher": "ASCII",
+      "genre": "Shooter",
+      "notes": {
+        "en": "Needs the emulator setting \"Keyboard mode\" (x1-keyboard) set to B.",
+        "ja": "エミュレーターの設定「キーボードモード」(x1-keyboard)をBにしてください"
+      },
+      "machine": "X1TURBO",
+      "status": "working",
+      "version": "2026.12.6"
+    },
+    {
       "title": "Galaxian",
       "title-original": "ギャラクシアン",
       "developer": "Dempa",
