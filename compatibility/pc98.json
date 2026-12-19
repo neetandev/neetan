@@ -283,6 +283,22 @@
       }
     },
     {
+      "title": "Flappy Plus",
+      "title-original": "フラッピーPLUS",
+      "developer": "dB-Soft",
+      "publisher": "dB-Soft",
+      "year": 1990,
+      "genre": "Puzzle",
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.6",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
       "title": "Gall Force: Eternal Story",
       "title-original": "ガルフォース 創世の序曲",
       "developer": "Session 61",
