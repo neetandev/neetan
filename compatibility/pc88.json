@@ -96,6 +96,21 @@
       "version": "2026.12.5"
     },
     {
+      "title": "Snatcher",
+      "title-original": "スナッチャー",
+      "developer": "Konami",
+      "publisher": "Konami",
+      "year": 1988,
+      "genre": "Adventure",
+      "notes": {
+        "en": "The game starts with the system disk in drive 1 and scenario disk 1 in drive 2.",
+        "ja": "ドライブ1にシステムディスク、ドライブ2にシナリオディスク1を入れて起動します"
+      },
+      "machine": "PC8801MC",
+      "status": "working",
+      "version": "2026.12.7"
+    },
+    {
       "title": "Xanadu",
       "title-original": "ザナドゥ",
       "developer": "Nihon Falcom",
