@@ -185,6 +185,7 @@ fn dma_write_persists_sector_data() {
     pump_until_result(&mut bus);
     let result = read_result7(&mut bus);
     assert_eq!(result[0], 0x00);
+    assert_eq!(&result[3..7], &[1, 0, 1, 2], "C/H/R/N after EOT");
 
     // Read the sector back through the FDC.
     program_dma_channel2(&mut bus, 0x4000, 512, true);

@@ -1159,23 +1159,21 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.state.sector_hd_us = self.state.hd_us;
     }
 
-    /// Ends a sector and advances C/H/R using the selected platform behavior.
-    /// At EOT a multi-track command on head 0 goes on with head 1, and H gets
-    /// its lowest bit complemented. Returns `true` when EOT ends the command.
+    /// Ends a sector and advances C/H/R. At EOT a multi-track command on head 0
+    /// goes on with head 1, and H gets its lowest bit complemented. C advances
+    /// when EOT ends the command. Returns `true` in that case.
     pub fn advance_sector(&mut self) -> bool {
         self.note_sector_transfer();
         if self.state.r == self.state.eot {
             let command_ends = self.at_last_sector();
-            if !command_ends || PLATFORM == UPD765_PLATFORM_STANDARD {
-                self.state.r = 1;
-                if self.state.mt {
-                    self.state.h ^= 1;
-                }
+            self.state.r = 1;
+            if self.state.mt {
+                self.state.h ^= 1;
             }
-            if !command_ends {
-                self.state.hd_us |= HD_US_HEAD_BIT;
-            } else if PLATFORM == UPD765_PLATFORM_STANDARD {
+            if command_ends {
                 self.state.c = self.state.c.wrapping_add(1);
+            } else {
+                self.state.hd_us |= HD_US_HEAD_BIT;
             }
             return command_ends;
         }
@@ -1283,11 +1281,6 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             // Sense Drive Status: return ST3.
             CMD_SENSE_DRIVE_STATUS => {
                 let drive = (self.state.params[0] & HD_US_DRIVE_MASK) as usize;
-                let head = if PLATFORM != UPD765_PLATFORM_X68K {
-                    (self.state.params[0] >> HD_US_HEAD_SHIFT) & 0x01
-                } else {
-                    0
-                };
                 let track0 = if self.state.track_zero_lines & (1 << drive) != 0 {
                     ST3_TRACK_0
                 } else {
@@ -1309,12 +1302,8 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 } else {
                     0
                 };
-                self.state.result[0] = (head << HD_US_HEAD_SHIFT)
-                    | (drive as u8)
-                    | track0
-                    | ready
-                    | two_side
-                    | write_protect;
+                self.state.result[0] =
+                    (self.state.params[0] & HD_US_MASK) | track0 | ready | two_side | write_protect;
                 self.enter_result(1);
                 FdcAction::None
             }
@@ -2367,17 +2356,30 @@ mod tests {
         assert_eq!(fdc.state.phase, FdcPhase::Idle);
     }
 
-    /// The standard uPD765 path advances CHRN after reaching EOT.
-    #[test]
-    fn standard_fdc_advances_result_position_past_eot() {
-        let mut fdc = StandardUpd765aFdc::new();
-        fdc.state.c = 4;
-        fdc.state.h = 0;
-        fdc.state.r = 8;
-        fdc.state.eot = 8;
+    fn assert_result_position_advances_past_eot<const PLATFORM: u8>() {
+        for (mt, hd_us, expected, command_ends) in [
+            (false, 0x00, (5, 0, 1), true),
+            (true, 0x00, (4, 1, 1), false),
+            (true, HD_US_HEAD_BIT, (5, 1, 1), true),
+        ] {
+            let mut fdc = Upd765aFdc::<PLATFORM>::new();
+            fdc.state.mt = mt;
+            fdc.state.hd_us = hd_us;
+            fdc.state.c = 4;
+            fdc.state.h = 0;
+            fdc.state.r = 8;
+            fdc.state.eot = 8;
 
-        assert!(fdc.advance_sector());
-        assert_eq!((fdc.state.c, fdc.state.h, fdc.state.r), (5, 0, 1));
+            assert_eq!(fdc.advance_sector(), command_ends);
+            assert_eq!((fdc.state.c, fdc.state.h, fdc.state.r), expected);
+        }
+    }
+
+    #[test]
+    fn every_platform_advances_the_result_position_past_eot() {
+        assert_result_position_advances_past_eot::<UPD765_PLATFORM_STANDARD>();
+        assert_result_position_advances_past_eot::<UPD765_PLATFORM_X68K>();
+        assert_result_position_advances_past_eot::<UPD765_PLATFORM_ISA_AT>();
     }
 
     /// The selected head decides whether a multi-track transfer goes on.
@@ -2466,19 +2468,6 @@ mod tests {
                 3
             ]
         );
-    }
-
-    /// The X68000 uPD72065 path retains the final CHRN at EOT.
-    #[test]
-    fn x68k_fdc_retains_result_position_at_eot() {
-        let mut fdc = X68kUpd765aFdc::new();
-        fdc.state.c = 4;
-        fdc.state.h = 0;
-        fdc.state.r = 8;
-        fdc.state.eot = 8;
-
-        assert!(fdc.advance_sector());
-        assert_eq!((fdc.state.c, fdc.state.h, fdc.state.r), (4, 0, 8));
     }
 
     #[test]

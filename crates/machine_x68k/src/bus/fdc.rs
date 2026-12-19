@@ -1219,7 +1219,7 @@ mod tests {
             .map(|_| read_register(&mut machine.bus, 0xE94003))
             .collect();
         assert_eq!(&result[..3], &[0, 0, 0]);
-        assert_eq!(&result[3..], &[0, 0, 2, SECTOR_SIZE_CODE]);
+        assert_eq!(&result[3..], &[1, 0, 1, SECTOR_SIZE_CODE]);
     }
 
     /// Writes the bytes of an FDC command to the data register.
