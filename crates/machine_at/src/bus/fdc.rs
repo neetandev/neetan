@@ -418,6 +418,7 @@ impl<T: TraceSink> AtBus<T> {
         let data_n = self.fdc.chip().state.n;
         let sector_count = self.fdc.chip().state.eot as usize;
         let fill_byte = self.fdc.chip().state.dtl;
+        let mfm = self.fdc.chip().state.mf;
 
         let mut chrn: StackVec<(u8, u8, u8, u8), FORMAT_TRACK_MAX_SECTORS> = StackVec::new();
         for _ in 0..sector_count.min(FORMAT_TRACK_MAX_SECTORS) {
@@ -430,7 +431,7 @@ impl<T: TraceSink> AtBus<T> {
         }
 
         self.fdc
-            .format_track(drive, track_index, &chrn, data_n, fill_byte);
+            .format_track(drive, track_index, &chrn, data_n, fill_byte, mfm);
         self.fdc.chip_mut().complete_success();
     }
 

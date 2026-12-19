@@ -561,6 +561,7 @@ impl<T: TraceSink> AtBus<T> {
             &identifiers,
             sector_size_code,
             FORMAT_FILL_BYTE,
+            true,
         );
 
         self.floppy_operation_epilogue(

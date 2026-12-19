@@ -436,8 +436,15 @@ impl<T: TraceSink> Pc9801Bus<T> {
             chrn.push((c, h, r, n));
         }
 
-        self.floppy
-            .format_track(drive, track_index, &chrn, (cx >> 8) as u8, dx as u8);
+        let mfm_recording = function_code & 0x40 != 0;
+        self.floppy.format_track(
+            drive,
+            track_index,
+            &chrn,
+            (cx >> 8) as u8,
+            dx as u8,
+            mfm_recording,
+        );
         0x00
     }
 

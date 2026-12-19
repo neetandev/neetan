@@ -10,6 +10,7 @@
 
 mod at;
 mod missing_sector;
+mod read_id;
 mod sector_outcome;
 pub mod sequencer;
 mod x68k;
@@ -2114,7 +2115,8 @@ impl FloppyController {
 
     /// Formats a track on the specified drive. Replaces the track's sectors
     /// with new ones described by `chrn` entries, filled with `fill_byte`.
-    /// Formatting a mounted disk records a drive access.
+    /// `mfm` names the recording mode of the track. Formatting a mounted disk
+    /// records a drive access.
     pub fn format_track(
         &mut self,
         drive: usize,
@@ -2122,9 +2124,10 @@ impl FloppyController {
         chrn: &[(u8, u8, u8, u8)],
         data_n: u8,
         fill_byte: u8,
+        mfm: bool,
     ) {
         if let Some(mounted) = self.reachable_mut(drive) {
-            mounted.format_track(track_index, chrn, data_n, fill_byte, &[]);
+            mounted.format_track(track_index, chrn, data_n, fill_byte, mfm, &[]);
             self.access.record();
         }
     }
@@ -3416,7 +3419,7 @@ mod tests {
         assert!(controller.take_drive_access());
         assert!(controller.write_sector_at(0, 0, 0, &[0x33; 128], false));
         assert!(controller.take_drive_access());
-        controller.format_track(0, 0, &[(0, 0, 1, 0)], 0, 0xE5);
+        controller.format_track(0, 0, &[(0, 0, 1, 0)], 0, 0xE5, true);
         assert!(controller.take_drive_access());
     }
 

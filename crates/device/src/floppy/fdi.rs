@@ -723,7 +723,7 @@ mod tests {
         let (mut disk, header) = from_bytes(&image).unwrap();
         assert!(is_representable(&disk, &header));
 
-        disk.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5);
+        disk.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, true);
         assert!(!is_representable(&disk, &header));
     }
 
@@ -732,7 +732,7 @@ mod tests {
     fn extra_track_is_not_representable() {
         let image = build_image(MEDIA_CODE_2HD, &FddType::Hd2.geometry());
         let (mut disk, header) = from_bytes(&image).unwrap();
-        disk.format_track(154, &[(77, 0, 1, 3)], 3, 0xE5);
+        disk.format_track(154, &[(77, 0, 1, 3)], 3, 0xE5, true);
         assert!(!is_representable(&disk, &header));
     }
 

@@ -5,14 +5,12 @@ use super::{
 };
 use crate::floppy::{
     FloppyImage,
-    d88::{D88Sector, SectorDefect},
+    d88::{D88_SINGLE_DENSITY_FLAG, D88Sector, SectorDefect},
 };
 
 /// C, H, R and N of an ID field.
 pub type SectorIdentifier = (u8, u8, u8, u8);
 
-/// D88 recording flag of a sector recorded in FM.
-const D88_SINGLE_DENSITY_FLAG: u8 = 0x40;
 /// Cylinder number that marks a bad track.
 const BAD_TRACK_CYLINDER: u8 = 0xFF;
 

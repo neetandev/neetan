@@ -506,11 +506,13 @@ impl FloppyImage {
         chrn: &[(u8, u8, u8, u8)],
         data_n: u8,
         fill_byte: u8,
+        mfm: bool,
     ) {
-        self.disk.format_track(track_index, chrn, data_n, fill_byte);
+        self.disk
+            .format_track(track_index, chrn, data_n, fill_byte, mfm);
         let media_type = self.disk.media_type;
         if let Some(extra) = self.nfd_extra_mut() {
-            extra.reset_track(track_index, chrn.len(), media_type);
+            extra.reset_track(track_index, chrn.len(), media_type, mfm);
         }
     }
 
@@ -847,13 +849,14 @@ impl MountedFloppy {
         chrn: &[(u8, u8, u8, u8)],
         data_n: u8,
         fill_byte: u8,
+        mfm: bool,
         data_fields: &[FormatDataField<'_>],
     ) {
         if self.read_only {
             return;
         }
         self.image
-            .format_track(track_index, chrn, data_n, fill_byte);
+            .format_track(track_index, chrn, data_n, fill_byte, mfm);
         for field in data_fields {
             self.image.write_sector_payload_at(
                 track_index,
@@ -1257,7 +1260,7 @@ mod tests {
         let identity = mounted.identity();
 
         // Re-format track 0 with two sectors instead of one.
-        mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5, &[]);
+        mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5, true, &[]);
 
         // After format_track + re-emit + reparse, source_offsets should be
         // populated again, and a subsequent sector write reaches the file.
@@ -1320,7 +1323,7 @@ mod tests {
 
         // HDM can only represent 1024-byte sectors. Formatting a track as
         // 256-byte sectors must not silently rewrite the file as zeroed HDM.
-        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, &[]);
+        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, true, &[]);
 
         assert!(mounted.is_dirty());
         let raw = std::fs::read(&path).unwrap();
@@ -1369,7 +1372,7 @@ mod tests {
         let image = FloppyImage::from_fdi_bytes(&original).unwrap();
         let mut mounted = MountedFloppy::new(image, Some(path.clone()));
         let chrn: Vec<(u8, u8, u8, u8)> = (1..=8).map(|record| (0, 1, record, 3)).collect();
-        mounted.format_track(1, &chrn, 3, 0xE5, &[]);
+        mounted.format_track(1, &chrn, 3, 0xE5, true, &[]);
         assert!(!mounted.is_dirty());
 
         let pattern = [0x5Au8; 1024];
@@ -1427,7 +1430,7 @@ mod tests {
                 deleted_mark: false,
             })
             .collect();
-        mounted.format_track(1, &chrn, 3, 0xE5, &fields);
+        mounted.format_track(1, &chrn, 3, 0xE5, true, &fields);
         assert!(!mounted.is_dirty());
         mounted.flush().expect("flush succeeds");
         drop(mounted);
@@ -1455,7 +1458,7 @@ mod tests {
         let image = FloppyImage::from_fdi_bytes(&original).unwrap();
         let mut mounted = MountedFloppy::new(image, Some(path.clone()));
 
-        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, &[]);
+        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, true, &[]);
 
         assert!(mounted.is_dirty());
         let raw = std::fs::read(&path).unwrap();
@@ -1603,7 +1606,7 @@ mod tests {
         let image = FloppyImage::from_nfd_bytes(&original).unwrap();
         let mut mounted = MountedFloppy::new(image, Some(path.clone()));
 
-        mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5, &[]);
+        mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5, true, &[]);
 
         assert!(!mounted.is_dirty());
         mounted.flush().expect("flush succeeds");
@@ -1625,7 +1628,7 @@ mod tests {
         let image = FloppyImage::from_nfd_bytes(&original).unwrap();
         let mut mounted = MountedFloppy::new(image, Some(path.clone()));
 
-        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, &[]);
+        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, true, &[]);
 
         assert!(mounted.is_dirty());
         let raw = std::fs::read(&path).unwrap();
@@ -1693,7 +1696,7 @@ mod tests {
         // After a successful format_track + replace_atomic + reparse,
         // dirty must be false. Pins down the success-path post-condition
         // for the planned restructure of the assignment site.
-        mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5, &[]);
+        mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5, true, &[]);
         assert!(
             !mounted.is_dirty(),
             "successful format_track must clear dirty"

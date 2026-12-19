@@ -79,6 +79,9 @@ impl fmt::Display for D88Error {
     }
 }
 
+/// Recording flag of a sector recorded in FM.
+pub const D88_SINGLE_DENSITY_FLAG: u8 = 0x40;
+
 /// D88 deleted flag value of a sector recorded with a deleted data address
 /// mark.
 pub const D88_DELETED_MARK: u8 = 0x10;
@@ -673,19 +676,21 @@ impl D88Disk {
     ///
     /// Each entry in `chrn` is a `(cylinder, head, record, size_code)` tuple
     /// describing one sector. The data area of each sector is filled with
-    /// `fill_byte`.
+    /// `fill_byte`. `mfm` names the recording mode of the track.
     pub fn format_track(
         &mut self,
         track_index: usize,
         chrn: &[(u8, u8, u8, u8)],
         data_n: u8,
         fill_byte: u8,
+        mfm: bool,
     ) {
         if track_index >= self.tracks.len() {
             self.tracks.resize_with(track_index + 1, || None);
         }
         let sector_size = 128usize << (data_n as usize).min(7);
         let sector_count = chrn.len() as u16;
+        let mfm_flag = if mfm { 0x00 } else { D88_SINGLE_DENSITY_FLAG };
         let sectors = chrn
             .iter()
             .map(|&(c, h, r, n)| D88Sector {
@@ -694,7 +699,7 @@ impl D88Disk {
                 record: r,
                 size_code: n,
                 sector_count,
-                mfm_flag: 0x00,
+                mfm_flag,
                 deleted: 0x00,
                 status: 0x00,
                 reserved: [0u8; 5],
@@ -1410,7 +1415,7 @@ mod tests {
         let image = build_test_d88(0x10, &[(0, 0, 1, 0, &[0xAA; 128])]);
         let mut disk = D88Disk::from_bytes(&image).unwrap();
 
-        disk.format_track(0, &[(0, 0, 1, 0)], 0, 0xE5);
+        disk.format_track(0, &[(0, 0, 1, 0)], 0, 0xE5, true);
         let sector = disk.sector_at_index(0, 0).unwrap();
         assert!(sector.source_offset.is_none());
     }

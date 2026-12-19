@@ -328,6 +328,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 let buf_size = cpu.bx() as usize;
                 let sector_count = buf_size / 4;
                 let track_index = (self.fdd_seek_cylinder[drive] as usize) * 2 + hd as usize;
+                let mfm_recording = ah & 0x40 != 0;
 
                 let mut chrn = Vec::with_capacity(sector_count);
                 for i in 0..sector_count {
@@ -338,8 +339,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     let n = self.read_mem_byte(base + 3);
                     chrn.push((c, h, r, n));
                 }
-                self.floppy
-                    .format_track(drive, track_index, &chrn, n_val, fill_byte);
+                self.floppy.format_track(
+                    drive,
+                    track_index,
+                    &chrn,
+                    n_val,
+                    fill_byte,
+                    mfm_recording,
+                );
                 0x00
             }
             0x0E => {

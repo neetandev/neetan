@@ -291,7 +291,7 @@ fn mounted_dim_format_track_updates_flags() {
 
     // Format absent track 1 with the standard 2HD layout and non-blank fill.
     let chrn: Vec<(u8, u8, u8, u8)> = (1..=8).map(|record| (0, 1, record, 3)).collect();
-    mounted.format_track(1, &chrn, 3, 0x00, &[]);
+    mounted.format_track(1, &chrn, 3, 0x00, true, &[]);
     assert!(!mounted.is_dirty());
 
     let raw = std::fs::read(&path).unwrap();
@@ -311,7 +311,7 @@ fn incompatible_format_stays_dirty_and_leaves_file_unchanged() {
     let mut mounted = MountedFloppy::new(image, Some(path.clone()));
 
     // 256-byte sectors cannot be represented by a 2HD DIM.
-    mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0x00, &[]);
+    mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0x00, true, &[]);
     assert!(mounted.is_dirty());
     assert_eq!(std::fs::read(&path).unwrap(), data);
 
