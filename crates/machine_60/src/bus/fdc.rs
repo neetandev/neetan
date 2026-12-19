@@ -254,6 +254,12 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
+    /// Ends a data command whose sector the disk does not have.
+    fn complete_missing_sector(&mut self, drive: usize) {
+        let (st1, st2) = self.fdc.missing_sector_status(self.floppy.drive(drive));
+        self.fdc.complete_error(0, st1, st2);
+    }
+
     /// Emits an FDC read device trace event for the active command sector.
     fn trace_fdc_read(&mut self, drive: usize) {
         if !T::ENABLED
@@ -318,7 +324,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
         match self.load_current_read_sector(drive) {
             ReadLoad::Loaded => self.schedule_drq_byte(),
-            ReadLoad::Missing => self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0),
+            ReadLoad::Missing => self.complete_missing_sector(drive),
             ReadLoad::Done => {}
         }
     }
@@ -444,7 +450,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
         let drive = self.fdc.current_drive();
         match self.load_current_read_sector(drive) {
             ReadLoad::Loaded | ReadLoad::Done => {}
-            ReadLoad::Missing => self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0),
+            ReadLoad::Missing => self.complete_missing_sector(drive),
         }
     }
 
@@ -557,7 +563,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
         if self.begin_current_write_sector(drive) {
             self.schedule_drq_byte();
         } else {
-            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+            self.complete_missing_sector(drive);
         }
     }
 
@@ -582,7 +588,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.fdc.advance_sector();
         let drive = self.fdc.current_drive();
         if !self.begin_current_write_sector(drive) {
-            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+            self.complete_missing_sector(drive);
         }
     }
 
@@ -1080,7 +1086,7 @@ mod tests {
                 assert!(!bus.fdc.pio_active());
                 assert_eq!(
                     read_result(&mut bus),
-                    [0x40, 0x01, 0, 0, 0, 2, SIZE_CODE_256]
+                    [0x40, 0x04, 0, 0, 0, 2, SIZE_CODE_256]
                 );
             }
         }

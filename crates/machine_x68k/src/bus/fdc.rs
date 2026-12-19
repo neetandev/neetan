@@ -220,7 +220,7 @@ impl<T: TraceSink> X68kBus<T> {
             _ => self.load_fdc_scan_sector(drive),
         };
         if !loaded {
-            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+            self.complete_fdc_missing_sector(drive);
         }
         self.sync_fdc_interrupt();
     }
@@ -324,7 +324,7 @@ impl<T: TraceSink> X68kBus<T> {
             return;
         }
         if !self.load_fdc_read_sector(drive) {
-            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+            self.complete_fdc_missing_sector(drive);
             return;
         }
         self.schedule_fdc_byte_event();
@@ -342,7 +342,7 @@ impl<T: TraceSink> X68kBus<T> {
             return;
         }
         if !self.begin_fdc_write_sector(drive) {
-            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+            self.complete_fdc_missing_sector(drive);
             return;
         }
         self.schedule_fdc_byte_event();
@@ -372,7 +372,7 @@ impl<T: TraceSink> X68kBus<T> {
             return;
         }
         if !self.load_fdc_scan_sector(drive) {
-            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+            self.complete_fdc_missing_sector(drive);
             return;
         }
         self.schedule_fdc_byte_event();
@@ -426,6 +426,14 @@ impl<T: TraceSink> X68kBus<T> {
             .current_cycle
             .wrapping_add(self.wait_cycles.max(0) as u64);
         self.scheduler.schedule(EventX68k::Fdc, effective + cycles);
+    }
+
+    /// Ends a data command whose sector the disk does not have.
+    fn complete_fdc_missing_sector(&mut self, drive: usize) {
+        let (st1, st2) = self
+            .fdc
+            .missing_sector_status(self.inserted_floppy(drive).map(MountedFloppy::image));
+        self.fdc.complete_error(0, st1, st2);
     }
 
     /// Loads the sector named by C/H/R/N into the read FIFO.
@@ -737,7 +745,7 @@ mod tests {
     use common::{Bus, CpuMode, M68000AccessSize, M68000FunctionCode};
     use device::{
         floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage},
-        upd765a_fdc::{ST0_ABNORMAL_TERMINATION, ST1_MISSING_ADDRESS_MARK, ST2_SCAN_NOT_SATISFIED},
+        upd765a_fdc::{ST0_ABNORMAL_TERMINATION, ST1_NO_DATA, ST2_SCAN_NOT_SATISFIED},
     };
 
     use crate::{
@@ -784,7 +792,7 @@ mod tests {
             record: 1,
             size_code: SECTOR_SIZE_CODE,
             sector_count: 1,
-            mfm_flag: 0x40,
+            mfm_flag: 0x00,
             deleted: 0x00,
             status: 0x00,
             reserved: [0; 5],
@@ -808,7 +816,7 @@ mod tests {
                 record,
                 size_code: SECTOR_SIZE_CODE,
                 sector_count: 2,
-                mfm_flag: 0x40,
+                mfm_flag: 0x00,
                 deleted: 0x00,
                 status: 0x00,
                 reserved: [0; 5],
@@ -1286,7 +1294,7 @@ mod tests {
             dma_read_of_two_sector_disk(3, 3),
             [
                 ST0_ABNORMAL_TERMINATION,
-                ST1_MISSING_ADDRESS_MARK,
+                ST1_NO_DATA,
                 0,
                 0,
                 0,
@@ -1429,7 +1437,7 @@ mod tests {
     #[test]
     fn missing_sector_ends_read_and_write_without_a_data_request() {
         const READ_DATA: u8 = 0x46;
-        const FAILED: [u8; 3] = [ST0_ABNORMAL_TERMINATION, ST1_MISSING_ADDRESS_MARK, 0];
+        const FAILED: [u8; 3] = [ST0_ABNORMAL_TERMINATION, ST1_NO_DATA, 0];
 
         for command in [READ_DATA, 0x45, 0x49] {
             for (first_record, terminal_count, expected_status) in
@@ -1483,10 +1491,7 @@ mod tests {
     fn scan_searches_the_next_sector_with_the_next_data_request() {
         for (terminal_count, expected_status) in [
             (true, [0, 0, ST2_SCAN_NOT_SATISFIED]),
-            (
-                false,
-                [ST0_ABNORMAL_TERMINATION, ST1_MISSING_ADDRESS_MARK, 0],
-            ),
+            (false, [ST0_ABNORMAL_TERMINATION, ST1_NO_DATA, 0]),
         ] {
             let mut bus = bus(X68kModel::X68000);
             bus.insert_floppy(0, two_sector_disk(), None).unwrap();

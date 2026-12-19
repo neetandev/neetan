@@ -10,6 +10,7 @@
 //! `tests/bios/int13h_floppy.rs`.
 
 use common::{Cpu, SegmentRegister, TraceSink};
+use device::upd765a_fdc::{ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, missing_sector_status};
 
 use super::{AtBus, BIOS_CODE_SEGMENT, METADATA_DISKETTE_PARAMETER_TABLE};
 use crate::{
@@ -42,12 +43,13 @@ const EQUIPMENT_FLOPPY_INSTALLED: u16 = 0x0001;
 const STATUS_OK: u8 = 0x00;
 /// Diskette status: invalid function or parameter.
 const STATUS_BAD_COMMAND: u8 = 0x01;
-/// Diskette status: address mark not found. The controller reports this for
-/// every sector search that fails, so it also covers requests past the end
-/// of the track or media.
+/// Diskette status: address mark not found. The track has no readable ID.
 const STATUS_ADDRESS_MARK: u8 = 0x02;
 /// Diskette status: write attempted on a protected disk.
 const STATUS_WRITE_PROTECT: u8 = 0x03;
+/// Diskette status: sector not found. The track has IDs, but not the one of the
+/// sector.
+const STATUS_SECTOR_NOT_FOUND: u8 = 0x04;
 /// Diskette status: media changed.
 const STATUS_MEDIA_CHANGE: u8 = 0x06;
 /// Diskette status: DMA transfer would cross a 64 KiB boundary.
@@ -100,8 +102,6 @@ const DATA_RATE_MASK: u8 = 0xC0;
 const ST0_ABNORMAL_TERMINATION: u8 = 0x40;
 /// FDC status register 0: seek end, set by a completed recalibrate or seek.
 const ST0_SEEK_END: u8 = 0x20;
-/// FDC status register 1: missing address mark.
-const ST1_MISSING_ADDRESS_MARK: u8 = 0x01;
 /// ST0 of the Sense Interrupt Status that ends a controller reset: the
 /// invalid-command code (bits 7:6 set) with no drive selected.
 const RESET_SENSE_ST0: u8 = 0xC0;
@@ -364,13 +364,13 @@ impl<T: TraceSink> AtBus<T> {
         let mut transferred: Vec<u8> = Vec::with_capacity(byte_count);
         let mut record = cpu.cl();
         let mut sectors_done: u8 = 0;
-        let mut status = STATUS_OK;
+        let mut missing_sector = false;
         while sectors_done < sector_count {
             // The controller searches the track for the requested record; a
             // record past the end of the track (or record zero) is never
             // found, so multi-sector runs stop at the end of the track.
             if record == 0 || record > sectors_per_track {
-                status = STATUS_ADDRESS_MARK;
+                missing_sector = true;
                 break;
             }
             match kind {
@@ -383,7 +383,7 @@ impl<T: TraceSink> AtBus<T> {
                         record,
                         sector_size_code,
                     ) else {
-                        status = STATUS_ADDRESS_MARK;
+                        missing_sector = true;
                         break;
                     };
                     transferred.extend_from_slice(data);
@@ -405,7 +405,7 @@ impl<T: TraceSink> AtBus<T> {
                         false,
                     );
                     if !written {
-                        status = STATUS_ADDRESS_MARK;
+                        missing_sector = true;
                         break;
                     }
                     transferred.extend_from_slice(&sector_data);
@@ -438,18 +438,30 @@ impl<T: TraceSink> AtBus<T> {
             }
         }
 
-        let (st0, st1) = if status == STATUS_OK {
-            ((head << 2) | drive as u8, 0)
-        } else {
-            (
-                ST0_ABNORMAL_TERMINATION | (head << 2) | drive as u8,
-                ST1_MISSING_ADDRESS_MARK,
-            )
-        };
+        let selected_head = head & 1;
+        let mut st0 = (selected_head << 2) | drive as u8;
+        let (mut st1, mut st2) = (0, 0);
+        let mut status = STATUS_OK;
+        if missing_sector {
+            st0 |= ST0_ABNORMAL_TERMINATION;
+            (st1, st2) = self
+                .fdc
+                .drive(drive)
+                .map_or((ST1_MISSING_ADDRESS_MARK, 0), |image| {
+                    let searched_track = usize::from(cylinder) * 2 + usize::from(selected_head);
+                    let target = (cylinder, head, record, sector_size_code);
+                    missing_sector_status(image, searched_track, true, target)
+                });
+            status = if st1 & ST1_NO_DATA != 0 {
+                STATUS_SECTOR_NOT_FOUND
+            } else {
+                STATUS_ADDRESS_MARK
+            };
+        }
         self.floppy_operation_epilogue(
             drive,
             cylinder,
-            [st0, st1, 0, cylinder, head, record, sector_size_code],
+            [st0, st1, st2, cylinder, head, record, sector_size_code],
         );
         (status, sectors_done)
     }

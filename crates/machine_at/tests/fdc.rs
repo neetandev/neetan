@@ -198,6 +198,25 @@ fn dma_write_persists_sector_data() {
 }
 
 #[test]
+fn missing_sector_reports_no_data() {
+    // READ DATA, WRITE DATA and SCAN EQUAL of sector 19 on an 18 sector track.
+    for command in [0x46, 0x45, 0x51] {
+        let mut bus = build_bus();
+        bus.insert_floppy(0, patterned_1440k(), None).unwrap();
+        bus.io_write_byte(0x3F2, DOR_RUNNING);
+        pump_one_millisecond(&mut bus);
+        bus.io_write_byte(0x3F7, 0x00);
+
+        program_dma_channel2(&mut bus, 0x3000, 512, command == 0x46);
+        for byte in [command, 0x00, 0, 0, 19, 2, 36, 0x1B, 0x01] {
+            bus.io_write_byte(0x3F5, byte);
+        }
+        pump_until_result(&mut bus);
+        assert_eq!(read_result7(&mut bus), [0x40, 0x04, 0x00, 0, 0, 19, 2]);
+    }
+}
+
+#[test]
 fn dir_media_change_clears_on_seek() {
     let mut bus = build_bus();
     bus.io_write_byte(0x3F2, DOR_RUNNING);
