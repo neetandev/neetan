@@ -23,6 +23,7 @@ use common::{
 use device::{
     floppy::{self, FloppyImage, MountedFloppy},
     floppy_drive,
+    wd17xx_fdc::{FixedDelayTiming, FixedSeek, Wd17xxTiming},
 };
 
 use super::{OPEN_BUS, X1Bus};
@@ -44,6 +45,16 @@ const FDC_CONTROL_MFM: u16 = 0x0FFD;
 /// Spindle speed of the 5.25-inch 2D drive in revolutions per minute. The
 /// 2D drive spins at 300 rpm.
 const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
+
+/// Timing of the MB8877 and its drives. A seek takes the default step rate of
+/// the WD1793 family. The sector delay covers the head settle and the wait for
+/// the addressed record. Titles that stream artwork off the disk pace
+/// themselves on this delay.
+pub(super) const FDC_TIMING: Wd17xxTiming = Wd17xxTiming::FixedDelay(FixedDelayTiming {
+    seek: FixedSeek::WholeSeek(6_000_000),
+    sector_delay_nanoseconds: 15_000_000,
+    revolution_nanoseconds: 200_000_000,
+});
 
 /// Control-latch bit fields at `0x0FFC`.
 const CONTROL_DRIVE_MASK: u8 = 0x03;
@@ -68,11 +79,11 @@ impl<T: TraceSink> X1Bus<T> {
                 value
             }
             FDC_CONTROL_FM if self.model.is_turbo() => {
-                self.fdc.set_double_density(false);
+                self.fdc.set_double_density(false, now);
                 OPEN_BUS
             }
             FDC_CONTROL_MFM if self.model.is_turbo() => {
-                self.fdc.set_double_density(true);
+                self.fdc.set_double_density(true, now);
                 OPEN_BUS
             }
             _ => OPEN_BUS,
@@ -130,9 +141,10 @@ impl<T: TraceSink> X1Bus<T> {
                 self.sync_fdc_schedule();
             }
             FDC_CONTROL_FM => {
-                self.fdc.select_drive((value & CONTROL_DRIVE_MASK) as usize);
-                self.fdc.set_side(u8::from(value & CONTROL_SIDE != 0));
-                self.fdc.set_motor(value & CONTROL_MOTOR != 0);
+                self.fdc
+                    .select_drive((value & CONTROL_DRIVE_MASK) as usize, now);
+                self.fdc.set_side(u8::from(value & CONTROL_SIDE != 0), now);
+                self.fdc.set_motor(value & CONTROL_MOTOR != 0, now);
             }
             _ => {}
         }

@@ -238,9 +238,9 @@ impl<T: TraceSink> MsxBus<T> {
         let fdc = match model.disk_controller() {
             MsxDiskController::None => None,
             MsxDiskController::SonyWd2793 => {
-                let mut controller = Wd17xxFdc::new(model.main_clock_hz());
+                let mut controller = Wd17xxFdc::new(model.main_clock_hz(), fdc::FDC_TIMING);
                 controller.set_irq_enable(true);
-                controller.set_double_density(true);
+                controller.set_double_density(true, 0);
                 Some(controller)
             }
         };
