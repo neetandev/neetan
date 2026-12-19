@@ -81,7 +81,7 @@ use super::{
     ST0_EQUIPMENT_CHECK, ST0_NOT_READY, ST0_READY_LINE_CHANGED, ST0_SEEK_END, ST1_DATA_ERROR,
     ST1_END_OF_CYLINDER, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST1_NOT_WRITABLE, ST1_OVERRUN,
     ST2_CONTROL_MARK, ST2_DATA_ERROR, ST2_MISSING_DATA_ADDRESS_MARK, SeekTarget, Upd765aFdc,
-    missing_sector::{identifier_readable, recorded_in_mfm, search_status, sector_identifier},
+    missing_sector::{identifier_readable, search_status, sector_identifier},
 };
 use crate::{
     floppy::{
@@ -91,6 +91,7 @@ use crate::{
     floppy_drive::{
         CRC_BYTES, DriveModel, FloppyDrive, MAX_STATE_TIME_OR_POSITION, MediaDensity,
         POSITION_UNITS_PER_REVOLUTION, RecordedSector, StepDirection, TrackEncoding, TrackLayout,
+        disk_access::{DiskTrack, DriveWait, HeadLoad, index_position, recorded_encoding},
     },
 };
 
@@ -404,11 +405,9 @@ pub enum SequencerStep {
     Complete = 9,
     /// The interrupt rises.
     Interrupt = 10,
-    /// The head load time of a data command ends.
+    /// The head load time of a data command ends, or the disk a command waits
+    /// for arrives.
     HeadLoad = 11,
-    /// The command waits for an index pulse or an ID field that never comes:
-    /// the drive holds no disk or its spindle stopped.
-    AwaitIndex = 12,
     /// The index pulse that ends an ID search without the searched ID
     /// arrives, or the ID that ends the search for a missing data address
     /// mark.
@@ -459,17 +458,8 @@ save_state::runtime_state! {
 pub struct FdcSequencerState {
     /// Step that runs next.
     pub step: SequencerStep,
-    /// Drive time at which the step is due in nanoseconds.
-    pub step_nanoseconds: u64,
-    /// Spindle position at which a rotational step is due.
-    pub step_position: u64,
-    /// Whether the step is due at [`FdcSequencerState::step_position`], so
-    /// that its time follows the spindle speed.
-    pub step_follows_spindle: bool,
-    /// Step that waits in [`SequencerStep::AwaitIndex`] until the spindle
-    /// reaches [`FdcSequencerState::step_position`]. Idle while the command
-    /// waits for a disk.
-    pub awaited_step: SequencerStep,
+    /// Wait that ends when the step is due.
+    pub wait: DriveWait,
     /// Track whose sectors the search and the transfer use.
     pub track_index: usize,
     /// Slot of the found sector on that track.
@@ -514,14 +504,10 @@ pub struct FdcSequencerState {
     pub double_density: bool,
     /// Seek of each drive.
     pub seek_slots: [SeekSlotState; DRIVE_COUNT],
-    /// Whether the head load signal is active.
-    pub head_loaded: bool,
-    /// Drive whose head is loaded.
-    pub head_drive: u8,
+    /// Loaded head and its settle time.
+    pub head: HeadLoad,
     /// Drive time at which the head unloads in nanoseconds.
     pub head_unload_nanoseconds: u64,
-    /// Drive time at which the head settles after it loaded, in nanoseconds.
-    pub head_settle_until_nanoseconds: u64,
     /// Whether the ready polling after a reset release is due.
     pub reset_poll_pending: bool,
     /// Drive time of the ready polling after a reset release in nanoseconds.
@@ -586,12 +572,6 @@ pub enum SequencerAction {
     Interrupt,
 }
 
-/// One ID field found by a search.
-struct FoundSector {
-    slot: usize,
-    revolution_position: u64,
-}
-
 /// Execution phase sequencer of one controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FdcSequencer {
@@ -607,10 +587,7 @@ impl FdcSequencer {
             timing,
             state: FdcSequencerState {
                 step: SequencerStep::Idle,
-                step_nanoseconds: 0,
-                step_position: 0,
-                step_follows_spindle: false,
-                awaited_step: SequencerStep::Idle,
+                wait: DriveWait::at_time(0),
                 track_index: 0,
                 sector_slot: 0,
                 bytes_per_second: 0,
@@ -630,10 +607,8 @@ impl FdcSequencer {
                 status_busy_until_nanoseconds: 0,
                 double_density: false,
                 seek_slots: std::array::from_fn(|_| Self::idle_seek_slot()),
-                head_loaded: false,
-                head_drive: 0,
+                head: HeadLoad::unloaded(),
                 head_unload_nanoseconds: 0,
-                head_settle_until_nanoseconds: 0,
                 reset_poll_pending: false,
                 reset_poll_nanoseconds: 0,
                 tick_origin_nanoseconds: 0,
@@ -664,28 +639,22 @@ impl FdcSequencer {
     pub fn validate_state(
         state: &FdcSequencerState,
     ) -> Result<(), save_state::StateValidationError> {
-        let step_uses_byte_cells = |step: SequencerStep| {
-            matches!(
-                step,
-                SequencerStep::IdFound
-                    | SequencerStep::DataByte
-                    | SequencerStep::SectorEnd
-                    | SequencerStep::FormatIdByte
-            )
-        };
-        let uses_byte_cells =
-            step_uses_byte_cells(state.step) || step_uses_byte_cells(state.awaited_step);
-        let formatting = state.step == SequencerStep::FormatIdByte
-            || state.awaited_step == SequencerStep::FormatIdByte;
+        let uses_byte_cells = matches!(
+            state.step,
+            SequencerStep::IdFound
+                | SequencerStep::DataByte
+                | SequencerStep::SectorEnd
+                | SequencerStep::FormatIdByte
+        );
+        let formatting = state.step == SequencerStep::FormatIdByte;
         if state.byte_index > state.byte_count
             || (uses_byte_cells && state.bytes_per_second == 0)
             || (formatting
                 && (!state.byte_count.is_multiple_of(FORMAT_ID_BYTES)
                     || state.byte_count > MAX_FORMAT_SECTORS * FORMAT_ID_BYTES))
-            || state.step_nanoseconds > MAX_STATE_TIME_OR_POSITION
+            || !state.wait.within_state_limits()
             || state.status_busy_until_nanoseconds > MAX_STATE_TIME_OR_POSITION
             || state.crc_end_position > MAX_STATE_TIME_OR_POSITION
-            || state.step_position > MAX_STATE_TIME_OR_POSITION
             || state.data_start_position > state.data_end_position
             || state.data_end_position > state.crc_end_position
         {
@@ -701,9 +670,12 @@ impl FdcSequencer {
                 || (slot.step == SeekStep::Tick && slot.step_period_nanoseconds == 0)
         };
         if state.seek_slots.iter().any(slot_invalid)
-            || usize::from(state.head_drive) >= DRIVE_COUNT
+            || state
+                .head
+                .loaded_drive
+                .is_some_and(|drive| drive >= DRIVE_COUNT)
             || state.head_unload_nanoseconds > MAX_STATE_TIME_OR_POSITION
-            || state.head_settle_until_nanoseconds > MAX_STATE_TIME_OR_POSITION
+            || state.head.settle_until_nanoseconds > MAX_STATE_TIME_OR_POSITION
             || state.reset_poll_nanoseconds > MAX_STATE_TIME_OR_POSITION
             || state.tick_origin_nanoseconds > MAX_STATE_TIME_OR_POSITION
         {
@@ -731,8 +703,8 @@ impl FdcSequencer {
         self.reset_data_state();
         self.state.double_density = density == MediaDensity::Double;
         self.state.step = SequencerStep::Start;
-        self.state.step_nanoseconds =
-            now.saturating_add(self.latencies().execution_start_nanoseconds);
+        self.state.wait =
+            DriveWait::at_time(now.saturating_add(self.latencies().execution_start_nanoseconds));
     }
 
     /// Clears the state of the data command and keeps the seeks, the head,
@@ -741,10 +713,8 @@ impl FdcSequencer {
         let mut fresh = Self::new(self.timing).state;
         fresh.status_busy_until_nanoseconds = self.state.status_busy_until_nanoseconds;
         fresh.seek_slots = self.state.seek_slots.clone();
-        fresh.head_loaded = self.state.head_loaded;
-        fresh.head_drive = self.state.head_drive;
+        fresh.head = self.state.head.clone();
         fresh.head_unload_nanoseconds = self.state.head_unload_nanoseconds;
-        fresh.head_settle_until_nanoseconds = self.state.head_settle_until_nanoseconds;
         fresh.reset_poll_pending = self.state.reset_poll_pending;
         fresh.reset_poll_nanoseconds = self.state.reset_poll_nanoseconds;
         fresh.tick_origin_nanoseconds = self.state.tick_origin_nanoseconds;
@@ -784,12 +754,10 @@ impl FdcSequencer {
                 consider(slot.due_nanoseconds, DueItem::Seek(drive));
             }
         }
-        if !matches!(
-            self.state.step,
-            SequencerStep::Idle | SequencerStep::AwaitIndex
-        ) && self.state.step_nanoseconds != u64::MAX
+        if self.state.step != SequencerStep::Idle
+            && let Some(due) = self.state.wait.due()
         {
-            consider(self.state.step_nanoseconds, DueItem::Data);
+            consider(due, DueItem::Data);
         }
         next
     }
@@ -835,9 +803,8 @@ impl FdcSequencer {
             self.state.step = SequencerStep::Idle;
             return SequencerAction::None;
         }
-        self.state.step_follows_spindle = false;
         match self.state.step {
-            SequencerStep::Idle | SequencerStep::AwaitIndex => SequencerAction::None,
+            SequencerStep::Idle => SequencerAction::None,
             SequencerStep::Start => {
                 self.begin_command(fdc, medium);
                 SequencerAction::None
@@ -863,12 +830,12 @@ impl FdcSequencer {
             SequencerStep::FormatIdByte => self.offer_format_byte(fdc, medium),
             SequencerStep::FormatEnd => {
                 let track_index = Self::physical_track_index(fdc, medium);
-                let at = self.state.step_nanoseconds;
+                let at = self.state.wait.time_nanoseconds;
                 self.schedule_completion(fdc, at, false, 0, 0, 0);
                 SequencerAction::FormatTrack { track_index }
             }
             SequencerStep::SearchEnd => {
-                let at = self.state.step_nanoseconds;
+                let at = self.state.wait.time_nanoseconds;
                 let (st1, st2) = (self.state.completion_st1, self.state.completion_st2);
                 self.schedule_completion(fdc, at, true, 0, st1, st2);
                 SequencerAction::None
@@ -878,7 +845,7 @@ impl FdcSequencer {
                 SequencerAction::None
             }
             SequencerStep::DiagnosticIndex => {
-                let now = self.state.step_nanoseconds;
+                let now = self.state.wait.time_nanoseconds;
                 self.search(now, fdc, medium, DIAGNOSTIC_SEARCH_INDEX_PULSES);
                 SequencerAction::None
             }
@@ -904,9 +871,7 @@ impl FdcSequencer {
         fdc: &mut Upd765aFdc,
         medium: &mut SequencerMedium<'_>,
     ) {
-        if fdc.state.phase != FdcPhase::Execution
-            || (self.fixed_delay() && self.state.step != SequencerStep::AwaitIndex)
-        {
+        if fdc.state.phase != FdcPhase::Execution || (self.fixed_delay() && !self.state.wait.held) {
             return;
         }
         let drive = fdc.current_drive();
@@ -916,19 +881,11 @@ impl FdcSequencer {
             density: medium.density,
             ready: Self::ready_input(fdc, drive),
         };
-        if self.state.step == SequencerStep::AwaitIndex {
-            let awaited = self.state.awaited_step;
-            if awaited == SequencerStep::Idle {
-                self.state.step_nanoseconds = now;
-                self.begin_first_step(fdc, &active);
-            } else {
-                self.state.awaited_step = SequencerStep::Idle;
-                let position = self.state.step_position;
-                self.schedule_at_position(active.drive, awaited, position);
-            }
-        } else if self.state.step_follows_spindle {
-            let (step, position) = (self.state.step, self.state.step_position);
-            self.schedule_at_position(active.drive, step, position);
+        if self.state.wait.awaits_disk() {
+            self.state.wait = DriveWait::at_time(now);
+            self.begin_first_step(fdc, &active);
+        } else {
+            self.state.wait.follow(active.drive.spindle());
         }
     }
 
@@ -1106,8 +1063,8 @@ impl FdcSequencer {
             Some(direction) => {
                 drives[drive].step_pulse(now, direction);
                 slot.due_nanoseconds = now.saturating_add(slot.step_period_nanoseconds);
-                if STEP_PULSE_UNLOADS_HEAD && usize::from(self.state.head_drive) == drive {
-                    self.state.head_loaded = false;
+                if STEP_PULSE_UNLOADS_HEAD && self.state.head.loaded_on(drive) {
+                    self.state.head.unload();
                 }
             }
             None => {
@@ -1167,9 +1124,7 @@ impl FdcSequencer {
 
     /// Returns whether the head is loaded on `drive` at `now`.
     fn head_loaded_on(&self, drive: usize, now: u64) -> bool {
-        self.state.head_loaded
-            && usize::from(self.state.head_drive) == drive
-            && now < self.state.head_unload_nanoseconds
+        self.state.head.loaded_on(drive) && now < self.state.head_unload_nanoseconds
     }
 
     /// Returns the head load time of the active command.
@@ -1234,18 +1189,6 @@ impl FdcSequencer {
         self.timing.profile == ExecutionProfile::FixedDelay
     }
 
-    /// Returns the drive time at which the spindle reaches `position`. The
-    /// fixed-delay profile reaches every position at the current step.
-    fn time_at(&self, drive: &FloppyDrive, position: u64) -> u64 {
-        if self.fixed_delay() {
-            return self.state.step_nanoseconds;
-        }
-        drive
-            .spindle()
-            .time_at_position(position)
-            .unwrap_or(u64::MAX)
-    }
-
     /// Returns the spindle position at `now`. The fixed-delay profile keeps
     /// the spindle at the index.
     fn position_at(&self, drive: &FloppyDrive, now: u64) -> u64 {
@@ -1262,26 +1205,21 @@ impl FdcSequencer {
             .cell_position(cell, self.state.bytes_per_second)
     }
 
-    /// Schedules a step at the time the spindle reaches `position`.
-    /// A position the stopped spindle never reaches makes the command wait
-    /// for the rotation.
+    /// Schedules a step at the time the spindle reaches `position`. The
+    /// fixed-delay profile reaches every position at the current step.
     fn schedule_at_position(&mut self, drive: &FloppyDrive, step: SequencerStep, position: u64) {
-        self.state.step_position = position;
-        self.state.step_follows_spindle = true;
-        let time = self.time_at(drive, position);
-        if time == u64::MAX {
-            self.state.awaited_step = step;
-            self.state.step = SequencerStep::AwaitIndex;
-            return;
-        }
-        self.state.step_nanoseconds = time;
+        self.state.wait = if self.fixed_delay() {
+            DriveWait::reached(position, self.state.wait.time_nanoseconds)
+        } else {
+            DriveWait::at_position(drive.spindle(), position)
+        };
         self.state.step = step;
     }
 
     /// Makes the command wait for a disk: the index sensor gives no pulses.
     fn await_disk(&mut self) {
-        self.state.awaited_step = SequencerStep::Idle;
-        self.state.step = SequencerStep::AwaitIndex;
+        self.state.wait = DriveWait::for_disk();
+        self.state.step = SequencerStep::HeadLoad;
     }
 
     /// Returns the track under the selected head of the drive, on the
@@ -1292,31 +1230,20 @@ impl FdcSequencer {
         cylinder * 2 + usize::from(fdc.selected_head())
     }
 
-    /// Returns the recording mode and bytes per second of a track when the
-    /// controller can read its address marks.
-    fn readable_track(
+    /// Returns the disk when the controller can read the address marks of a
+    /// track.
+    fn readable_image<'a>(
         fdc: &Upd765aFdc,
-        medium: &ActiveMedium<'_>,
+        medium: &ActiveMedium<'a>,
         track_index: usize,
-    ) -> Option<(TrackEncoding, u32)> {
+    ) -> Option<&'a FloppyImage> {
         let image = medium.image?;
-        let first = image.sector_at_index(track_index, 0)?;
-        let encoding = if recorded_in_mfm(first) {
-            TrackEncoding::Mfm
-        } else {
-            TrackEncoding::Fm
-        };
+        let encoding = recorded_encoding(image, track_index)?;
         let disk_density = match image.media_type {
             D88MediaType::Disk2HD => MediaDensity::High,
             D88MediaType::Disk2DD | D88MediaType::Disk2D => MediaDensity::Double,
         };
-        if medium.density != disk_density || fdc.state.mf != (encoding == TrackEncoding::Mfm) {
-            return None;
-        }
-        Some((
-            encoding,
-            medium.drive.bytes_per_second(disk_density, encoding),
-        ))
+        (medium.density == disk_density && encoding == Self::command_encoding(fdc)).then_some(image)
     }
 
     /// Returns the completion latency of the active command.
@@ -1343,7 +1270,7 @@ impl FdcSequencer {
         st2: u8,
     ) {
         self.state.step = SequencerStep::Complete;
-        self.state.step_nanoseconds = at.saturating_add(self.completion_latency(fdc));
+        self.state.wait = DriveWait::at_time(at.saturating_add(self.completion_latency(fdc)));
         self.state.abnormal = abnormal;
         self.state.completion_st0 = st0;
         self.state.completion_st1 = st1;
@@ -1360,7 +1287,7 @@ impl FdcSequencer {
     /// that loads waits the head load time of the controller, and the drive
     /// reads after its settle time from the start of the load.
     fn begin_command(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
-        let now = self.state.step_nanoseconds;
+        let now = self.state.wait.time_nanoseconds;
         let command = fdc.state.active_command;
         if !medium.ready {
             self.schedule_completion(fdc, now, true, ST0_NOT_READY, 0, 0);
@@ -1376,16 +1303,13 @@ impl FdcSequencer {
         let head_load = if self.head_loaded_on(drive, now) {
             0
         } else {
-            self.state.head_settle_until_nanoseconds =
-                now.saturating_add(medium.drive.head_load_settle_nanoseconds());
+            self.state.head.load(drive, now, medium.drive);
             self.head_load_nanoseconds(fdc)
         };
-        self.state.head_loaded = true;
-        self.state.head_drive = drive as u8;
         self.state.head_unload_nanoseconds = NEVER;
         if head_load > 0 {
             self.state.step = SequencerStep::HeadLoad;
-            self.state.step_nanoseconds = now.saturating_add(head_load);
+            self.state.wait = DriveWait::at_time(now.saturating_add(head_load));
             return;
         }
         self.begin_first_step(fdc, medium);
@@ -1394,7 +1318,7 @@ impl FdcSequencer {
     /// Starts the first step of a command with the head loaded: the ID
     /// search, or the wait for the index of FORMAT TRACK and READ DIAGNOSTIC.
     fn begin_first_step(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
-        let now = self.state.step_nanoseconds;
+        let now = self.state.wait.time_nanoseconds;
         match fdc.state.active_command {
             FdcCommand::ReadData if fdc.is_read_track() => {
                 self.await_next_index(medium, now, SequencerStep::DiagnosticIndex);
@@ -1423,8 +1347,7 @@ impl FdcSequencer {
         let next_index = if self.fixed_delay() {
             0
         } else {
-            let position = self.position_at(medium.drive, now);
-            (position / POSITION_UNITS_PER_REVOLUTION + 1) * POSITION_UNITS_PER_REVOLUTION
+            index_position(self.position_at(medium.drive, now), 1)
         };
         self.state.data_start_position = next_index;
         self.state.data_end_position = next_index;
@@ -1493,12 +1416,11 @@ impl FdcSequencer {
             });
 
         let start_position = self.position_at(medium.drive, now);
-        let settled = now
-            .max(medium.drive.settle_until())
-            .max(self.state.head_settle_until_nanoseconds);
+        let settled = now.max(self.state.head.readable_at(medium.drive));
         let readable_position = self.position_at(medium.drive, settled);
-        let first_revolution = start_position / POSITION_UNITS_PER_REVOLUTION;
-        let deadline = (first_revolution + index_pulses) * POSITION_UNITS_PER_REVOLUTION;
+        let deadline = index_position(start_position, index_pulses);
+        // The fixed-delay profile searches from position 0. Its first revolution
+        // lies below POSITION_UNITS_PER_REVOLUTION.
         let first_slot = if self.fixed_delay() && diagnostic {
             self.state.diagnostic_slot
         } else {
@@ -1506,88 +1428,53 @@ impl FdcSequencer {
         };
 
         let mut passed_identifiers = Vec::new();
-        let mut found = None;
-        if let (Some(image), Some((encoding, bytes_per_second))) =
-            (medium.image, Self::readable_track(fdc, medium, track_index))
-        {
-            self.state.bytes_per_second = bytes_per_second;
-            let count = image.sector_count(track_index);
-            let slots: Vec<usize> = (0..count).chain(special_slot).collect();
-            let mut identifiers = Vec::with_capacity(slots.len());
-            let mut recorded = Vec::with_capacity(slots.len());
-            for &slot in &slots {
-                let Some(sector) = image.sector_or_special_read(track_index, slot) else {
-                    break;
-                };
-                identifiers.push((sector_identifier(sector), identifier_readable(sector)));
-                recorded.push(RecordedSector {
-                    size_code: sector.size_code,
-                    data_length: sector.data.len(),
-                });
-            }
-            let cells_per_revolution = medium
-                .drive
-                .spindle()
-                .cells_per_revolution(bytes_per_second);
-            let layout = TrackLayout::standard(encoding, &recorded, cells_per_revolution);
-            let placements = layout.sectors();
-            'search: for revolution in first_revolution..=first_revolution + index_pulses {
-                let revolution_position = revolution * POSITION_UNITS_PER_REVOLUTION;
-                for (index, placement) in placements.iter().enumerate() {
-                    let slot = slots[index];
-                    if revolution == first_revolution && slot < first_slot {
-                        continue;
-                    }
-                    let mark = revolution_position
-                        + self.cell_position(medium.drive, placement.id_address_mark);
-                    if mark < start_position.max(readable_position) {
-                        continue;
-                    }
-                    if mark >= deadline {
-                        break 'search;
-                    }
-                    let (identifier, readable) = identifiers[index];
-                    passed_identifiers.push((identifier, readable));
-                    if !readable {
-                        continue;
-                    }
-                    let matches = match special_slot {
-                        Some(special_slot) => slot == special_slot,
-                        None => any_id || identifier == target,
-                    };
-                    if matches {
-                        found = Some((
-                            FoundSector {
-                                slot,
-                                revolution_position,
-                            },
-                            *placement,
-                        ));
-                        break 'search;
-                    }
-                }
-            }
+        let track = Self::readable_image(fdc, medium, track_index).and_then(|image| {
+            DiskTrack::new(
+                image,
+                track_index,
+                special_slot,
+                medium.drive,
+                medium.density,
+            )
+        });
+        if let Some(track) = &track {
+            self.state.bytes_per_second = track.nominal_bytes_per_second();
         }
+        let found = track.and_then(|track| {
+            let from = start_position.max(readable_position);
+            track.find_id(medium.drive.spindle(), from, deadline, |passing| {
+                if passing.id_address_mark < POSITION_UNITS_PER_REVOLUTION
+                    && passing.slot < first_slot
+                {
+                    return false;
+                }
+                let identifier = sector_identifier(passing.sector);
+                let readable = identifier_readable(passing.sector);
+                passed_identifiers.push((identifier, readable));
+                readable
+                    && match special_slot {
+                        Some(special_slot) => passing.slot == special_slot,
+                        None => any_id || identifier == target,
+                    }
+            })
+        });
 
-        let Some((sector, placement)) = found else {
+        let Some(passing) = found else {
             (self.state.completion_st1, self.state.completion_st2) =
                 search_status(passed_identifiers, target);
             self.schedule_at_position(medium.drive, SequencerStep::SearchEnd, deadline);
             return;
         };
 
-        let base = sector.revolution_position;
-        let id_end = base + self.cell_position(medium.drive, placement.id_end);
         let field_cells = Self::field_length(fdc) as u32;
         self.state.track_index = track_index;
-        self.state.sector_slot = sector.slot;
-        self.state.data_start_position =
-            base + self.cell_position(medium.drive, placement.data_start);
+        self.state.sector_slot = passing.slot;
+        self.state.data_start_position = passing.data_start;
         self.state.data_end_position =
             self.state.data_start_position + self.cell_position(medium.drive, field_cells);
         self.state.crc_end_position =
             self.state.data_end_position + self.cell_position(medium.drive, CRC_BYTES);
-        self.schedule_at_position(medium.drive, SequencerStep::IdFound, id_end);
+        self.schedule_at_position(medium.drive, SequencerStep::IdFound, passing.id_end);
     }
 
     /// Returns whether the active command is READ DIAGNOSTIC.
@@ -1621,9 +1508,7 @@ impl FdcSequencer {
         medium: &ActiveMedium<'_>,
         track_index: usize,
     ) {
-        let readable = medium
-            .image
-            .filter(|_| Self::readable_track(fdc, medium, track_index).is_some());
+        let readable = Self::readable_image(fdc, medium, track_index);
         let count = readable.map_or(0, |image| image.sector_count(track_index));
         let first = usize::from(fdc.state.crcn);
         let found = readable.and_then(|image| {
@@ -1673,7 +1558,7 @@ impl FdcSequencer {
     /// Acts on the ID field of the found sector after its CRC and starts the
     /// transfer of its data field.
     fn on_id_found(&mut self, fdc: &mut Upd765aFdc, medium: &mut ActiveMedium<'_>) {
-        let now = self.state.step_nanoseconds;
+        let now = self.state.wait.time_nanoseconds;
         let sector = self.found_sector(medium);
         let defect = sector.map_or(SectorDefect::None, D88Sector::defect);
         let command = fdc.state.active_command;
@@ -1725,7 +1610,12 @@ impl FdcSequencer {
                 TrackEncoding::Mfm => MFM_DATA_MARK_SEARCH_BYTES,
                 TrackEncoding::Fm => FM_DATA_MARK_SEARCH_BYTES,
             };
-            let search_end = self.state.step_position + self.cell_position(medium.drive, window);
+            let id_end = self
+                .state
+                .wait
+                .position
+                .unwrap_or_else(|| self.position_at(medium.drive, now));
+            let search_end = id_end + self.cell_position(medium.drive, window);
             self.schedule_at_position(medium.drive, SequencerStep::SearchEnd, search_end);
             return;
         }
@@ -1817,7 +1707,7 @@ impl FdcSequencer {
         fdc: &mut Upd765aFdc,
         medium: &ActiveMedium<'_>,
     ) -> SequencerAction {
-        let now = self.state.step_nanoseconds;
+        let now = self.state.wait.time_nanoseconds;
         if fdc.state.tc {
             let crc_end = self.state.crc_end_position;
             self.schedule_at_position(medium.drive, SequencerStep::SectorEnd, crc_end);
@@ -1840,13 +1730,14 @@ impl FdcSequencer {
     /// READ DATA and SCAN with R at the sector. A Data Error replaces the
     /// verdict of SCAN.
     fn end_sector(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) -> SequencerAction {
-        let now = self.state.step_nanoseconds;
+        let now = self.state.wait.time_nanoseconds;
         if !fdc.state.tc && !self.bytes_serviced(fdc) {
             self.schedule_completion(fdc, now, true, 0, ST1_OVERRUN, 0);
             return SequencerAction::None;
         }
         if fdc.state.active_command == FdcCommand::WriteData {
             self.state.step = SequencerStep::SectorStored;
+            self.state.wait = DriveWait::at_time(now);
             return SequencerAction::StoreSector {
                 track_index: self.state.track_index,
                 slot: self.state.sector_slot,
@@ -1881,7 +1772,7 @@ impl FdcSequencer {
     /// Ends the command at a terminal count or at EOT, or searches the next
     /// sector.
     fn decide_after_sector(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
-        let now = self.state.step_nanoseconds;
+        let now = self.state.wait.time_nanoseconds;
         if fdc.state.active_command == FdcCommand::Scan {
             self.decide_after_scan_sector(fdc, medium);
         } else if fdc.state.tc {
@@ -1903,7 +1794,7 @@ impl FdcSequencer {
     /// sector. In the fixed-delay profile a skipped sector takes no time. A step
     /// of R past 255 ends the command there with the error of a missing sector.
     fn decide_after_scan_sector(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
-        let now = self.state.step_nanoseconds;
+        let now = self.state.wait.time_nanoseconds;
         if fdc.state.tc || fdc.scan_ends_at_sector() {
             let verdict = fdc.end_scan_at_sector(false);
             self.schedule_completion(fdc, now, false, 0, 0, verdict);
@@ -1922,7 +1813,7 @@ impl FdcSequencer {
     /// reads the next ID that passes the head with R advanced by one. The
     /// datasheet counts the sectors against EOT and ignores MT and SK.
     fn decide_after_diagnostic_sector(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
-        let now = self.state.step_nanoseconds;
+        let now = self.state.wait.time_nanoseconds;
         self.state.diagnostic_sectors = self.state.diagnostic_sectors.wrapping_add(1);
         if fdc.state.tc {
             fdc.advance_sector();
@@ -2013,7 +1904,7 @@ impl FdcSequencer {
         fdc: &mut Upd765aFdc,
         medium: &ActiveMedium<'_>,
     ) -> SequencerAction {
-        let now = self.state.step_nanoseconds;
+        let now = self.state.wait.time_nanoseconds;
         if !self.bytes_serviced(fdc) {
             self.schedule_completion(fdc, now, true, 0, ST1_OVERRUN, 0);
             return SequencerAction::None;
@@ -2040,17 +1931,14 @@ impl FdcSequencer {
         } else {
             fdc.complete_success_with_status(st1, st2);
         }
-        if self.state.head_loaded && self.state.head_unload_nanoseconds == NEVER {
-            self.state.head_unload_nanoseconds = self
-                .state
-                .step_nanoseconds
-                .saturating_add(self.head_unload_nanoseconds(fdc));
+        let now = self.state.wait.time_nanoseconds;
+        if self.state.head.loaded_drive.is_some() && self.state.head_unload_nanoseconds == NEVER {
+            self.state.head_unload_nanoseconds =
+                now.saturating_add(self.head_unload_nanoseconds(fdc));
         }
         self.state.step = SequencerStep::Interrupt;
-        self.state.step_nanoseconds = self
-            .state
-            .step_nanoseconds
-            .saturating_add(self.latencies().interrupt_delay_nanoseconds);
+        self.state.wait =
+            DriveWait::at_time(now.saturating_add(self.latencies().interrupt_delay_nanoseconds));
     }
 }
 
@@ -2113,7 +2001,7 @@ mod tests {
             },
             test_support::{NFD_R1_SECTOR_BYTES, build_nfd_r1, build_nfd_r1_special_reads},
         },
-        floppy_drive::DriveModel,
+        floppy_drive::FD1155D,
         upd765a_fdc::{
             CTRL_RESET, FdcAction, ST0_HEAD_ADDRESS, ST2_BAD_CYLINDER, ST2_WRONG_CYLINDER,
         },
@@ -2143,17 +2031,11 @@ mod tests {
     /// A 5.25-inch drive at 360 rpm whose head reads at once after a step or
     /// a head load.
     const DRIVE: DriveModel = DriveModel {
-        revolution_nanoseconds: 166_666_000,
         spin_up_nanoseconds: 0,
         coast_down_nanoseconds: 0,
-        high_density_bits_per_second: 500_000,
-        double_density_bits_per_second: 300_000,
-        rotor_step_time_nanoseconds: 3_000_000,
-        stepper_phase_count: 4,
-        stepper_steps_per_cylinder: 1,
         step_settle_nanoseconds: 0,
         head_load_settle_nanoseconds: 0,
-        last_cylinder: 83,
+        ..FD1155D
     };
 
     /// Settle time of the head of [`SETTLING_DRIVE`].
@@ -2658,7 +2540,7 @@ mod tests {
                     SequencerAction::None
                 );
             }
-            assert_eq!(sequencer.state.step, SequencerStep::AwaitIndex);
+            assert!(sequencer.state.wait.held);
             assert_eq!(fdc.state.phase, FdcPhase::Execution);
             sequencer.assert_reset(&mut fdc);
             fdc.write_control(0x80);
@@ -3329,10 +3211,10 @@ mod tests {
             let now = sequencer.next_due().expect("the search runs");
             sequencer.advance(now, &mut fdc, &mut coasting);
         }
-        let at_full_speed = sequencer.state.step_nanoseconds;
+        let at_full_speed = sequencer.state.wait.time_nanoseconds;
         coasting.drives[0].stop_motor(1_000_000);
         sequencer.follow_spindle(1_000_000, &mut fdc, &mut coasting);
-        let coasting = sequencer.state.step_nanoseconds;
+        let coasting = sequencer.state.wait.time_nanoseconds;
         assert!(
             coasting > at_full_speed,
             "the coasting disk brings the ID later"
@@ -3348,7 +3230,7 @@ mod tests {
         sequencer.advance(sequencer.next_due().unwrap(), &mut fdc, &mut stopping);
         stopping.drives[0].stop_motor(1_000_000);
         sequencer.follow_spindle(1_000_000, &mut fdc, &mut stopping);
-        assert_eq!(sequencer.state.step, SequencerStep::AwaitIndex);
+        assert!(sequencer.state.wait.held);
         assert_eq!(sequencer.next_due(), None);
         stopping.drives[0].start_motor(50_000_000);
         sequencer.follow_spindle(50_000_000, &mut fdc, &mut stopping);
@@ -3370,7 +3252,7 @@ mod tests {
         while let Some(now) = sequencer.next_due() {
             sequencer.advance(now, &mut fdc, &mut empty);
         }
-        assert_eq!(sequencer.state.step, SequencerStep::AwaitIndex);
+        assert!(sequencer.state.wait.held);
         let mut loaded = medium(Some(&image), &mut drives);
         sequencer.follow_spindle(200_000_000, &mut fdc, &mut loaded);
         let interrupt = run_to_interrupt(&mut sequencer, &mut fdc, &mut loaded);
@@ -3456,14 +3338,18 @@ mod tests {
             ..valid.clone()
         };
         let awaiting_a_byte_without_rate = FdcSequencerState {
-            step: SequencerStep::AwaitIndex,
-            awaited_step: SequencerStep::DataByte,
+            step: SequencerStep::DataByte,
+            wait: DriveWait {
+                time_nanoseconds: 0,
+                position: Some(0),
+                held: true,
+            },
             bytes_per_second: 0,
             ..valid.clone()
         };
         let far_step = FdcSequencerState {
             step: SequencerStep::Complete,
-            step_nanoseconds: MAX_STATE_TIME_OR_POSITION + 1,
+            wait: DriveWait::at_time(MAX_STATE_TIME_OR_POSITION + 1),
             ..valid.clone()
         };
         let far_position = FdcSequencerState {
@@ -3501,7 +3387,10 @@ mod tests {
             ..idle_slot.clone()
         });
         let head_on_drive_4 = FdcSequencerState {
-            head_drive: 4,
+            head: HeadLoad {
+                loaded_drive: Some(4),
+                settle_until_nanoseconds: 0,
+            },
             ..valid.clone()
         };
         let far_reset_poll = FdcSequencerState {

@@ -1124,6 +1124,7 @@ mod tests {
         test_support::{NFD_R1_SECTOR_BYTES, build_nfd_r1},
         *,
     };
+    use crate::floppy_drive::FD1155D;
 
     /// Verifies that every floppy type token parses, ignoring the case, and that an unknown token fails.
     #[test]
@@ -1522,21 +1523,6 @@ mod tests {
         build_nfd_r1(&copies, additional_info_offset)
     }
 
-    /// A 5.25-inch dual mode drive at 360 rpm.
-    const TEST_DRIVE: crate::floppy_drive::DriveModel = crate::floppy_drive::DriveModel {
-        revolution_nanoseconds: 166_666_000,
-        spin_up_nanoseconds: 500_000_000,
-        coast_down_nanoseconds: 1_000_000_000,
-        high_density_bits_per_second: 500_000,
-        double_density_bits_per_second: 300_000,
-        rotor_step_time_nanoseconds: 3_000_000,
-        stepper_phase_count: 4,
-        stepper_steps_per_cylinder: 1,
-        step_settle_nanoseconds: 15_000_000,
-        head_load_settle_nanoseconds: 15_000_000,
-        last_cylinder: 83,
-    };
-
     #[test]
     fn sector_write_targets_the_copy_with_a_readable_id_address_mark() {
         let sector = |status: u8| d88::D88Sector {
@@ -1578,7 +1564,7 @@ mod tests {
             .map(|copy| vec![0xA0 + copy; NFD_R1_SECTOR_BYTES])
             .collect();
         let image = FloppyImage::from_nfd_bytes(&build_nfd_r1(&copies, 0)).unwrap();
-        let mut drive = FloppyDrive::spinning(TEST_DRIVE);
+        let mut drive = FloppyDrive::spinning(FD1155D);
 
         let first_bytes: Vec<u8> = (0..4)
             .map(|_| image.read_sector_copy(0, 0, &mut drive).unwrap()[0])
@@ -1591,7 +1577,7 @@ mod tests {
     #[test]
     fn sector_without_retry_copies_reads_its_data_without_a_weak_read() {
         let image = FloppyImage::from_nfd_bytes(&build_mount_r1(0, 0)).unwrap();
-        let mut drive = FloppyDrive::spinning(TEST_DRIVE);
+        let mut drive = FloppyDrive::spinning(FD1155D);
 
         assert_eq!(image.read_sector_copy(0, 0, &mut drive).unwrap()[0], 0xA5);
         assert_eq!(image.read_sector_copy(0, 0, &mut drive).unwrap()[0], 0xA5);

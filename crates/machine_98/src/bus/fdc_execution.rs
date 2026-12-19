@@ -21,7 +21,10 @@ use common::{
     TraceValue, trace_id,
 };
 use device::{
-    floppy_drive::{DriveModel, MediaDensity},
+    floppy_drive::{
+        FD1155D, MediaDensity,
+        disk_access::{clock_cycles_to_nanoseconds, nanoseconds_to_clock_cycle},
+    },
     upd765a_fdc::{
         FdcCommand, FdcPhase, FloppyController, SeekTarget,
         sequencer::{
@@ -31,42 +34,6 @@ use device::{
 };
 
 use crate::{Pc9801Bus, TraceSink, scheduler::Event98};
-
-/// Nanoseconds per second.
-const NANOSECONDS_PER_SECOND: u128 = 1_000_000_000;
-
-/// NEC FD1155D 5.25-inch dual mode drive of the PC-9801.
-///
-/// - Revolution: the median measured on a PC-9801VM2 (360.01 rpm).
-/// - Spin-up 500 ms and coast-down 1 s: assumed typical values of a
-///   5.25-inch drive.
-/// - Rotor step time 2.9 ms: fitted to a PC-9801VM2. Steps 3 ms apart arrive.
-///   From rest, 40 steps 2 ms apart end after 29 cylinders and 40 steps 1 ms
-///   apart outward after 15 cylinders. Inward at 1 ms the PC-9801VM2 ends
-///   after 11 cylinders and the model after 15.
-/// - Phase count 4: assumed. It sets the pull-out limit to a lag of 2 steps.
-///   The run-on after the loss of synchronism and the restart from the stop
-///   position are a rule fitted to the measured end cylinders.
-/// - One step per cylinder: assumed.
-/// - Step settle 15 ms: assumed. A PC-9801VM2 reads 19 ms after the last
-///   step, which bounds it from above.
-/// - Head load settle 12 ms: bounded by a PC-9801VM2 with HLT=01h. Its first
-///   READ ID after a seek misses an ID 11.1 ms after the start of the head
-///   load and reads an ID 12.9 ms after it.
-/// - Last cylinder 83: an assumption.
-pub(crate) const FD1155D: DriveModel = DriveModel {
-    revolution_nanoseconds: 166_666_000,
-    spin_up_nanoseconds: 500_000_000,
-    coast_down_nanoseconds: 1_000_000_000,
-    high_density_bits_per_second: 500_000,
-    double_density_bits_per_second: 300_000,
-    rotor_step_time_nanoseconds: 2_900_000,
-    stepper_phase_count: 4,
-    stepper_steps_per_cylinder: 1,
-    step_settle_nanoseconds: 15_000_000,
-    head_load_settle_nanoseconds: 12_000_000,
-    last_cylinder: 83,
-};
 
 /// Fixed delay of the PC-9821 models from the last command byte to the
 /// execution step, and from the result phase to the interrupt.
@@ -120,8 +87,8 @@ impl FloppyTiming {
         match self {
             Self::Rotational => SequencerTiming::upd765a(&FD1155D),
             Self::FixedDelay => SequencerTiming::fixed_delay(
-                cycles_nanoseconds(FIXED_DELAY_CYCLES, cpu_clock_hz),
-                cycles_nanoseconds(FIXED_SEEK_DELAY_CYCLES, cpu_clock_hz),
+                clock_cycles_to_nanoseconds(FIXED_DELAY_CYCLES, cpu_clock_hz),
+                clock_cycles_to_nanoseconds(FIXED_SEEK_DELAY_CYCLES, cpu_clock_hz),
             ),
         }
     }
@@ -152,11 +119,6 @@ impl MotorWiring {
             | MachineModel::PC9821AP => Self::EnabledByEmton,
         }
     }
-}
-
-/// Returns the drive time of a CPU cycle count in nanoseconds.
-fn cycles_nanoseconds(cycles: u64, cpu_clock_hz: u32) -> u64 {
-    (u128::from(cycles) * NANOSECONDS_PER_SECOND / u128::from(cpu_clock_hz)) as u64
 }
 
 impl<T: TraceSink> Pc9801Bus<T> {
@@ -206,7 +168,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .min();
         match next_due {
             Some(due) => {
-                let cycle = self.nanoseconds_cycle(due);
+                let cycle = nanoseconds_to_clock_cycle(due, self.clocks.cpu_clock_hz);
                 self.scheduler.schedule(Event98::FdcExecution, cycle);
             }
             None => self.scheduler.cancel(Event98::FdcExecution),
@@ -216,7 +178,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Returns the drive time of the current CPU cycle.
     fn fdc_now(&self) -> u64 {
-        cycles_nanoseconds(self.current_cycle, self.clocks.cpu_clock_hz)
+        clock_cycles_to_nanoseconds(self.current_cycle, self.clocks.cpu_clock_hz)
     }
 
     /// Starts SEEK or RECALIBRATE of an interface on a drive.
@@ -469,13 +431,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             fdc,
             density,
         );
-    }
-
-    /// Returns the first CPU cycle at or after a drive time in nanoseconds.
-    fn nanoseconds_cycle(&self, nanoseconds: u64) -> u64 {
-        let cycles = (u128::from(nanoseconds) * u128::from(self.clocks.cpu_clock_hz))
-            .div_ceil(NANOSECONDS_PER_SECOND);
-        u64::try_from(cycles).unwrap_or(u64::MAX)
     }
 
     /// Emits an FDC read device trace event for the active command sector.

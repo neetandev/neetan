@@ -161,6 +161,11 @@ pub struct D88Sector {
 }
 
 impl D88Sector {
+    /// Returns whether the sector is recorded in MFM.
+    pub fn recorded_in_mfm(&self) -> bool {
+        self.mfm_flag & D88_SINGLE_DENSITY_FLAG == 0
+    }
+
     /// Returns whether the data field carries a deleted data address mark.
     pub fn has_deleted_mark(&self) -> bool {
         self.deleted != 0

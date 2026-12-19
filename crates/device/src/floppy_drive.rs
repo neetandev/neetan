@@ -29,7 +29,12 @@
 //! A disk inserted while the machine runs reaches the drive after
 //! [`INSERT_DELAY_REVOLUTIONS`] revolutions.
 
+pub mod disk_access;
+mod models;
+
 use std::collections::BTreeMap;
+
+pub use models::FD1155D;
 
 /// Spindle position units per revolution (32 fraction bits).
 pub const POSITION_UNITS_PER_REVOLUTION: u64 = 1 << 32;
@@ -906,21 +911,6 @@ mod tests {
     use super::*;
 
     const HIGH_DENSITY_MFM_BYTES_PER_SECOND: u32 = 62_500;
-
-    /// A 5.25-inch dual mode drive at 360 rpm.
-    const FD1155D: DriveModel = DriveModel {
-        revolution_nanoseconds: 166_666_000,
-        spin_up_nanoseconds: 500_000_000,
-        coast_down_nanoseconds: 1_000_000_000,
-        high_density_bits_per_second: 500_000,
-        double_density_bits_per_second: 300_000,
-        rotor_step_time_nanoseconds: 3_000_000,
-        stepper_phase_count: 4,
-        stepper_steps_per_cylinder: 1,
-        step_settle_nanoseconds: 15_000_000,
-        head_load_settle_nanoseconds: 15_000_000,
-        last_cylinder: 83,
-    };
 
     fn uniform_sectors(count: usize, size_code: u8) -> Vec<RecordedSector> {
         vec![
