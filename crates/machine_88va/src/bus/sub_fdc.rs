@@ -32,7 +32,9 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             if self.fdc.pio_sector_done() && self.fdc.at_last_sector() {
                 // The CPU consumed the final byte of the last (EOT) sector: the
                 // uPD765A terminates into the result phase at once, without a
-                // further DRQ tick or a host terminal-count pulse.
+                // further DRQ tick or a host terminal-count pulse. C/H/R name the
+                // sector after the last one.
+                self.fdc.advance_sector();
                 self.fdc.complete_success();
             } else {
                 self.schedule_drq_byte();

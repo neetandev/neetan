@@ -103,7 +103,7 @@ fn pio_read_streams_a_sector() {
 
     let result: Vec<u8> = (0..7).map(|_| bus.io_read(0xDD).0).collect();
     assert_eq!(result[0] & 0xC0, 0x00, "normal termination");
-    assert_eq!(result[5], 1, "result reports the last sector read");
+    assert_eq!(result[3..6], [1, 0, 1], "C/H/R name the next cylinder");
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn pio_read_continues_across_two_sectors() {
     }
 
     let result: Vec<u8> = (0..7).map(|_| bus.io_read(0xDD).0).collect();
-    assert_eq!(result[5], 2, "result reports sector 2 at EOT");
+    assert_eq!(result[3..6], [1, 0, 1], "C/H/R name the next cylinder");
 }
 
 #[test]

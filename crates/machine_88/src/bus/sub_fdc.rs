@@ -33,7 +33,9 @@ impl<T: TraceSink> Pc8801Bus<T> {
             if self.fdc.pio_sector_done() && self.fdc.at_last_sector() {
                 // The CPU consumed the final byte of the last (EOT) sector: the
                 // uPD765A terminates into the result phase at once, without a
-                // further DRQ tick or a host terminal-count pulse.
+                // further DRQ tick or a host terminal-count pulse. C/H/R name the
+                // sector after the last one.
+                self.fdc.advance_sector();
                 self.fdc.complete_success();
             } else {
                 self.schedule_drq_byte();
@@ -527,6 +529,81 @@ mod tests {
         assert!(matches!(bus.fdc.state.phase, FdcPhase::Result));
         let result_bytes: Vec<u8> = (0..7).map(|_| bus.sub_io_read(0xFB).0).collect();
         assert_eq!(result_bytes[5], 1);
+    }
+
+    #[test]
+    fn pio_multi_track_read_to_the_end_of_side_1_reports_the_next_cylinder() {
+        let mut bus =
+            Pc8801Bus::<common::NoTrace>::new(Pc8801Model::PC8801MC, ClockSelect::FourMhz, 48_000);
+        let mut side_1_sector = sector(1, 1, 0x80);
+        side_1_sector.head = 1;
+        let image = FloppyImage::from_d88(D88Disk::from_tracks(
+            String::from("MULTI-TRACK"),
+            false,
+            D88MediaType::Disk2D,
+            vec![Some(vec![sector(1, 1, 0)]), Some(vec![side_1_sector])],
+        ));
+        bus.insert_floppy(0, image, None);
+        bus.sub_io_write(0xF4, 0x00);
+
+        bus.sub_io_write(0xFB, 0xC6);
+        for byte in [0x00, 0x00, 0x00, 0x01, SIZE_CODE_256, 0x01, 0x1B, 0xFF] {
+            bus.sub_io_write(0xFB, byte);
+        }
+        for first_value in [0x00, 0x80] {
+            for index in 0..SECTOR_SIZE {
+                assert_eq!(
+                    read_ready_pio_byte(&mut bus),
+                    (index as u8).wrapping_add(first_value)
+                );
+            }
+        }
+
+        assert!(matches!(bus.fdc.state.phase, FdcPhase::Result));
+        let result_bytes: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+        assert_eq!(result_bytes, [0x04, 0x00, 0x00, 1, 0, 1, SIZE_CODE_256]);
+    }
+
+    /// The IDs of side 1 carry H = 0 and the ID of side 0 carries H = 1, the
+    /// value H takes at the end of the command.
+    #[test]
+    fn pio_multi_track_command_on_side_1_with_h_0_ends_on_side_1() {
+        let mut bus =
+            Pc8801Bus::<common::NoTrace>::new(Pc8801Model::PC8801MC, ClockSelect::FourMhz, 48_000);
+        let mut side_0_sector = sector(1, 1, 0x00);
+        side_0_sector.head = 1;
+        let side_0_data = side_0_sector.data.clone();
+        let image = FloppyImage::from_d88(D88Disk::from_tracks(
+            String::from("SIDE-1-H-0"),
+            false,
+            D88MediaType::Disk2D,
+            vec![Some(vec![side_0_sector]), Some(vec![sector(1, 1, 0x80)])],
+        ));
+        bus.insert_floppy(0, image, None);
+        bus.sub_io_write(0xF4, 0x00);
+
+        for command in [0xC6, 0xC5] {
+            bus.sub_io_write(0xFB, command);
+            for byte in [0x04, 0x00, 0x00, 0x01, SIZE_CODE_256, 0x01, 0x1B, 0xFF] {
+                bus.sub_io_write(0xFB, byte);
+            }
+            for index in 0..SECTOR_SIZE {
+                if command == 0xC6 {
+                    let expected = (index as u8).wrapping_add(0x80);
+                    assert_eq!(read_ready_pio_byte(&mut bus), expected);
+                } else {
+                    write_ready_pio_byte(&mut bus, 0x5A);
+                }
+            }
+
+            assert!(matches!(bus.fdc.state.phase, FdcPhase::Result));
+            let result_bytes: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+            assert_eq!(result_bytes, [0x04, 0x00, 0x00, 1, 1, 1, SIZE_CODE_256]);
+        }
+        let side_0 = bus.floppy.sector_at_index(0, 0, 0).unwrap();
+        assert_eq!(side_0.data, side_0_data);
+        let side_1 = bus.floppy.sector_at_index(0, 1, 0).unwrap();
+        assert_eq!(side_1.data, vec![0x5A; SECTOR_SIZE]);
     }
 
     #[test]

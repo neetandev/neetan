@@ -236,6 +236,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             return;
         }
 
+        self.fdc.note_sector_transfer();
         self.fdc_read.dma_transfer_index += 1;
 
         if self.fdc_read.dma_transfer_index < self.fdc_read.dma_data.len() {
@@ -408,6 +409,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             return;
         }
         if self.fdc.at_last_sector() {
+            self.fdc.advance_sector();
             self.fdc.complete_success_with_status(end.st1, end.st2);
             return;
         }
@@ -811,7 +813,7 @@ mod tests {
         }
 
         let result: Vec<u8> = (0..7).map(|_| bus.fdc_read(0xDD)).collect();
-        assert_eq!(result[5], 2, "result reports sector 2 at EOT");
+        assert_eq!(result[3..6], [1, 0, 1], "C/H/R name the next cylinder");
     }
 
     #[test]
@@ -847,7 +849,7 @@ mod tests {
 
         let result = read_result(&mut bus);
         assert_eq!(result[0] & 0xC0, 0x00, "normal termination");
-        assert_eq!(result[5], 2, "result reports sector 2 at EOT");
+        assert_eq!(result[3..6], [1, 0, 1], "C/H/R name the next cylinder");
 
         let first_sector = read_dma_sector(&mut bus, 0xD0);
         let second_sector = read_dma_sector(&mut bus, 0xD1);

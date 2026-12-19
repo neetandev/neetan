@@ -72,9 +72,9 @@ use std::borrow::Cow;
 
 use super::{
     CTRL_FORCED_READY, FdcCommand, FdcPhase, MSR_DIO, MSR_RQM, ST0_ABNORMAL_TERMINATION,
-    ST0_EQUIPMENT_CHECK, ST0_HEAD_ADDRESS, ST0_NOT_READY, ST0_READY_LINE_CHANGED, ST0_SEEK_END,
-    ST1_DATA_ERROR, ST1_END_OF_CYLINDER, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST1_NOT_WRITABLE,
-    ST1_OVERRUN, ST2_BAD_CYLINDER, ST2_CONTROL_MARK, ST2_DATA_ERROR, ST2_MISSING_DATA_ADDRESS_MARK,
+    ST0_EQUIPMENT_CHECK, ST0_NOT_READY, ST0_READY_LINE_CHANGED, ST0_SEEK_END, ST1_DATA_ERROR,
+    ST1_END_OF_CYLINDER, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST1_NOT_WRITABLE, ST1_OVERRUN,
+    ST2_BAD_CYLINDER, ST2_CONTROL_MARK, ST2_DATA_ERROR, ST2_MISSING_DATA_ADDRESS_MARK,
     ST2_WRONG_CYLINDER, SeekTarget, Upd765aFdc,
 };
 use crate::{
@@ -470,8 +470,6 @@ pub struct FdcSequencerState {
     /// reaches [`FdcSequencerState::step_position`]. Idle while the command
     /// waits for a disk.
     pub awaited_step: SequencerStep,
-    /// Whether a multi-track transfer switched to the other head.
-    pub head_switched: bool,
     /// Track whose sectors the search and the transfer use.
     pub track_index: usize,
     /// Slot of the found sector on that track.
@@ -613,7 +611,6 @@ impl FdcSequencer {
                 step_position: 0,
                 step_follows_spindle: false,
                 awaited_step: SequencerStep::Idle,
-                head_switched: false,
                 track_index: 0,
                 sector_slot: 0,
                 bytes_per_second: 0,
@@ -865,7 +862,7 @@ impl FdcSequencer {
             }
             SequencerStep::FormatIdByte => self.offer_format_byte(fdc, medium),
             SequencerStep::FormatEnd => {
-                let track_index = Self::physical_track_index(fdc, medium, false);
+                let track_index = Self::physical_track_index(fdc, medium);
                 let at = self.state.step_nanoseconds;
                 self.schedule_completion(fdc, at, false, 0, 0, 0);
                 SequencerAction::FormatTrack { track_index }
@@ -1291,15 +1288,14 @@ impl FdcSequencer {
     }
 
     /// Returns the track under the selected head of the drive, on the
-    /// cylinder where its carriage comes to rest, with the other head after a
-    /// multi-track head switch. The head reads no ID before it rests there.
+    /// cylinder where its carriage comes to rest. The head reads no ID before
+    /// it rests there.
     fn physical_track_index<const PLATFORM: u8>(
         fdc: &Upd765aFdc<PLATFORM>,
         medium: &ActiveMedium<'_>,
-        head_switched: bool,
     ) -> usize {
         let cylinder = usize::from(medium.drive.resting_cylinder());
-        cylinder * 2 + usize::from(fdc.selected_head() ^ u8::from(head_switched))
+        cylinder * 2 + usize::from(fdc.selected_head())
     }
 
     /// Returns the recording mode and bytes per second of a track when the
@@ -1472,7 +1468,7 @@ impl FdcSequencer {
             self.await_disk();
             return;
         }
-        let physical_track = Self::physical_track_index(fdc, medium, self.state.head_switched);
+        let physical_track = Self::physical_track_index(fdc, medium);
         let read_id = fdc.state.active_command == FdcCommand::ReadId;
         if read_id && self.fixed_delay() {
             self.read_id_in_sequence(now, fdc, medium, physical_track);
@@ -1921,12 +1917,10 @@ impl FdcSequencer {
         medium: &ActiveMedium<'_>,
     ) {
         let now = self.state.step_nanoseconds;
-        let at_end_of_track = fdc.state.r == fdc.state.eot;
-        let on_last_head = !fdc.state.mt || fdc.state.h & 0x01 == 1;
         if fdc.state.tc {
             fdc.advance_sector();
             self.schedule_completion(fdc, now, false, 0, 0, 0);
-        } else if at_end_of_track && on_last_head {
+        } else if fdc.at_last_sector() {
             if fdc.state.mt {
                 fdc.state.h ^= 1;
                 fdc.state.r = 1;
@@ -1934,9 +1928,6 @@ impl FdcSequencer {
             self.schedule_completion(fdc, now, true, 0, ST1_END_OF_CYLINDER, 0);
         } else {
             fdc.advance_sector();
-            if at_end_of_track {
-                self.state.head_switched = !self.state.head_switched;
-            }
             self.search(now, fdc, medium, ID_SEARCH_INDEX_PULSES);
         }
     }
@@ -2070,8 +2061,7 @@ impl FdcSequencer {
         SequencerAction::TransferByte
     }
 
-    /// Enters the result phase. ST0 reports the head selected at this time,
-    /// which is the other head after a multi-track head switch.
+    /// Enters the result phase.
     fn complete<const PLATFORM: u8>(&mut self, fdc: &mut Upd765aFdc<PLATFORM>) {
         let st1 = self.state.completion_st1 | self.state.accumulated_st1;
         let st2 = self.state.completion_st2 | self.state.accumulated_st2;
@@ -2080,13 +2070,6 @@ impl FdcSequencer {
         } else {
             fdc.complete_success_with_status(st1, st2);
         }
-        let selected_head = fdc.selected_head() ^ u8::from(self.state.head_switched);
-        let head_address = if selected_head == 0 {
-            0
-        } else {
-            ST0_HEAD_ADDRESS
-        };
-        fdc.state.result[0] = (fdc.state.result[0] & !ST0_HEAD_ADDRESS) | head_address;
         if self.state.head_loaded && self.state.head_unload_nanoseconds == NEVER {
             self.state.head_unload_nanoseconds = self
                 .state
@@ -2161,7 +2144,7 @@ mod tests {
             test_support::{NFD_R1_SECTOR_BYTES, build_nfd_r1, build_nfd_r1_special_reads},
         },
         floppy_drive::DriveModel,
-        upd765a_fdc::{CTRL_RESET, FdcAction, UPD765_PLATFORM_STANDARD},
+        upd765a_fdc::{CTRL_RESET, FdcAction, ST0_HEAD_ADDRESS, UPD765_PLATFORM_STANDARD},
     };
 
     type Controller = Upd765aFdc<UPD765_PLATFORM_STANDARD>;
@@ -2524,7 +2507,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_track_switch_from_head_1_to_head_0_reports_head_0() {
+    fn multi_track_read_of_head_1_with_h_0_ends_on_head_1() {
         let mut image = patterned_disk();
         for slot in 0..8 {
             image.sector_at_index_mut(0, slot).unwrap().head = 1;
@@ -2537,16 +2520,27 @@ mod tests {
             TIMING,
             &mut medium(Some(&image), &mut drives),
             0,
-            Some(2 * SECTOR_BYTES),
+            None,
             |_| 0,
         );
+        assert_eq!(run.bytes_read.len(), SECTOR_BYTES);
         assert_eq!(
             run.bytes_read[0],
             pattern_byte(TRACK_BYTES + 7 * SECTOR_BYTES)
         );
-        assert_eq!(run.bytes_read[SECTOR_BYTES], pattern_byte(0));
         let mut fdc = run.fdc;
-        assert_eq!(result_bytes(&mut fdc), [0x00, 0x00, 0x00, 0, 1, 2, 3]);
+        assert_eq!(
+            result_bytes(&mut fdc),
+            [
+                0x40 | ST0_HEAD_ADDRESS,
+                ST1_END_OF_CYLINDER,
+                0x00,
+                0,
+                1,
+                1,
+                3
+            ]
+        );
     }
 
     #[test]
