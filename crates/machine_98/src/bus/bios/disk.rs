@@ -3,9 +3,9 @@
 use common::{Cpu, MachineModel, SegmentRegister};
 use device::{
     floppy::d88::{D88Sector, SectorDefect},
-    floppy_drive::TrackEncoding,
+    floppy_drive::{MediaDensity, TrackEncoding, disk_access::recorded_density},
     upd765a_fdc::{
-        CMD_READ_DATA, CMD_READ_DIAGNOSTIC,
+        CMD_READ_DATA, CMD_READ_DIAGNOSTIC, ST1_NO_DATA, missing_sector_status,
         sequencer::{MAX_SIZE_CODE, data_field_read_bytes},
     },
 };
@@ -18,6 +18,13 @@ const FDD_RESULT_ID_CRC_ERROR: u8 = 0xA0;
 
 /// INT 1Bh floppy result of a sector whose data field has a CRC error.
 const FDD_RESULT_DATA_CRC_ERROR: u8 = 0xB0;
+
+/// INT 1Bh floppy result of a track with readable ID fields that has no sector
+/// of the requested C/H/R/N.
+const FDD_RESULT_NO_DATA: u8 = 0xC0;
+
+/// INT 1Bh floppy result of a track without a readable ID address mark.
+const FDD_RESULT_MISSING_ADDRESS_MARK: u8 = 0xE0;
 
 /// INT 1Bh floppy result of a sector without a data address mark.
 const FDD_RESULT_NO_DATA_ADDRESS_MARK: u8 = 0xF0;
@@ -192,10 +199,19 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
                 // The terminal count ends a transfer inside its last sector.
                 // The FDC writes 00h to the rest of that sector. If no sector
-                // was written at all, the starting sector didn't exist - return
-                // 0xE0. Otherwise the FDC reached EOT and reports success for
+                // was written at all, the starting sector didn't exist.
+                // Otherwise the FDC reached EOT and reports success for
                 // whatever was transferred.
-                if offset == 0 { 0xE0 } else { 0x00 }
+                if offset == 0 {
+                    self.fdd_missing_sector_result(
+                        cpu,
+                        drive,
+                        track_index,
+                        (c, h, current_r, n_val),
+                    )
+                } else {
+                    0x00
+                }
             }
             0x02 => self.int1bh_fdd_read_diagnostic(cpu, drive),
             0x06 => {
@@ -244,10 +260,17 @@ impl<T: TraceSink> Pc9801Bus<T> {
                         sector = self.fdd_read_sector(drive, track_index, c, h, current_r, n_val);
                     }
                     let Some((defect, data)) = sector else {
-                        return 0xE0;
+                        return self.fdd_missing_sector_result(
+                            cpu,
+                            drive,
+                            track_index,
+                            (c, h, current_r, n_val),
+                        );
                     };
                     match defect {
-                        SectorDefect::NoIdAddressMark => return 0xE0,
+                        SectorDefect::NoIdAddressMark => {
+                            return FDD_RESULT_MISSING_ADDRESS_MARK;
+                        }
                         SectorDefect::IdCrcError => return FDD_RESULT_ID_CRC_ERROR,
                         SectorDefect::NoDataAddressMark => {
                             return FDD_RESULT_NO_DATA_ADDRESS_MARK;
@@ -296,7 +319,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                         cpu.set_ch(sector.size_code);
                         0x00
                     } else {
-                        0xE0
+                        FDD_RESULT_MISSING_ADDRESS_MARK
                     }
                 }
             }
@@ -507,6 +530,37 @@ impl<T: TraceSink> Pc9801Bus<T> {
             &mut self.floppy_drives[drive],
         )?;
         Some((defect, data.to_vec()))
+    }
+
+    /// Returns the INT 1Bh result of a read or write whose sector C/H/R/N the
+    /// track does not have. The FDC reads the ID fields of a track only with
+    /// the density of the device type in AL and the recording mode in the MF
+    /// bit of AH.
+    fn fdd_missing_sector_result(
+        &self,
+        cpu: &impl Cpu,
+        drive: usize,
+        track_index: usize,
+        target: (u8, u8, u8, u8),
+    ) -> u8 {
+        let density = match cpu.al() & 0xF0 {
+            0x10 | 0x50 | 0x70 => MediaDensity::Double,
+            _ => MediaDensity::High,
+        };
+        let mfm = cpu.ah() & 0x40 != 0;
+        let no_data = self
+            .floppy
+            .drive(drive)
+            .filter(|image| recorded_density(image) == density)
+            .is_some_and(|image| {
+                let (st1, _) = missing_sector_status(image, track_index, mfm, target);
+                st1 & ST1_NO_DATA != 0
+            });
+        if no_data {
+            FDD_RESULT_NO_DATA
+        } else {
+            FDD_RESULT_MISSING_ADDRESS_MARK
+        }
     }
 
     fn fdd_buffer_segment_wraps(buffer_offset: u16, size: usize) -> bool {

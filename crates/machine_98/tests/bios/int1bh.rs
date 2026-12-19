@@ -1269,7 +1269,7 @@ fn int1bh_fdd_read_sector_not_found_f() {
         INT1BH_BUDGET,
     );
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0xE0, "FDD read sector not found");
+    assert_result_ah(&state.memory.ram, 0xC0, "FDD read sector not found");
 }
 
 #[test]
@@ -1292,7 +1292,7 @@ fn int1bh_fdd_read_sector_not_found_vm() {
         INT1BH_BUDGET,
     );
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0xE0, "FDD read sector not found");
+    assert_result_ah(&state.memory.ram, 0xC0, "FDD read sector not found");
 }
 
 #[test]
@@ -1314,7 +1314,7 @@ fn int1bh_fdd_read_sector_not_found_vx() {
         INT1BH_BUDGET,
     );
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0xE0, "FDD read sector not found");
+    assert_result_ah(&state.memory.ram, 0xC0, "FDD read sector not found");
 }
 
 #[test]
@@ -1336,7 +1336,7 @@ fn int1bh_fdd_read_sector_not_found_ra() {
         INT1BH_BUDGET,
     );
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0xE0, "FDD read sector not found");
+    assert_result_ah(&state.memory.ram, 0xC0, "FDD read sector not found");
 }
 
 // ============================================================================
@@ -1869,7 +1869,7 @@ fn int1bh_fdd_write_sector_not_found_vx() {
         INT1BH_BUDGET,
     );
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0xE0, "FDD write sector not found");
+    assert_result_ah(&state.memory.ram, 0xC0, "FDD write sector not found");
 }
 
 // ============================================================================
