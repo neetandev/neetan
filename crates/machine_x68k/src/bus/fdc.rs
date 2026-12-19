@@ -132,22 +132,28 @@ impl<T: TraceSink> X68kBus<T> {
         }
     }
 
-    /// Ends the active transfer when DMAC channel 0 exhausts its count.
+    /// Ends the active transfer when DMAC channel 0 exhausts its count. C/H/R
+    /// name the sector after the last one that transferred at least one byte.
     pub(super) fn on_fdc_terminal_count(&mut self) {
         self.fdc.signal_terminal_count();
         if !self.fdc.execution_active() {
             return;
         }
         match self.fdc.state.active_command {
-            FdcCommand::ReadData | FdcCommand::ReadId | FdcCommand::None => {
+            FdcCommand::ReadData => {
+                if self.fdc.state.exec_index > 0 {
+                    self.fdc.advance_sector();
+                }
                 self.fdc.complete_success();
             }
             FdcCommand::WriteData => {
                 if self.fdc.state.exec_index > 0 {
                     self.flush_fdc_write_sector();
+                    self.fdc.advance_sector();
                 }
                 self.fdc.complete_success();
             }
+            FdcCommand::ReadId | FdcCommand::None => self.fdc.complete_success(),
             FdcCommand::FormatTrack => self.flush_fdc_format(),
             FdcCommand::Scan => self.complete_fdc_scan_verdict(),
         }
@@ -176,10 +182,6 @@ impl<T: TraceSink> X68kBus<T> {
 
     /// Handles a drained read sector: continue to the next or finish at EOT.
     fn advance_fdc_read(&mut self) {
-        if self.fdc.state.tc {
-            self.fdc.complete_success();
-            return;
-        }
         if self.fdc.advance_sector() {
             self.fdc.complete_success();
             return;
@@ -193,7 +195,7 @@ impl<T: TraceSink> X68kBus<T> {
     /// Handles a filled write sector: persist it, then continue or finish.
     fn advance_fdc_write(&mut self) {
         self.flush_fdc_write_sector();
-        if self.fdc.state.tc || self.fdc.advance_sector() {
+        if self.fdc.advance_sector() {
             self.fdc.complete_success();
             return;
         }
@@ -1233,6 +1235,71 @@ mod tests {
     fn drain_fdc_result(bus: &mut X68kBus) {
         for _ in 0..7 {
             read_register(bus, 0xE94003);
+        }
+    }
+
+    /// The terminal count arrives inside of sector 1, after its last byte with
+    /// sector 2 loaded and inside of the last sector of the track.
+    #[test]
+    fn terminal_count_reports_the_sector_after_the_final_one() {
+        const READ_DATA: u8 = 0x46;
+        const WRITE_DATA: u8 = 0x45;
+
+        for command in [READ_DATA, WRITE_DATA] {
+            for (byte_count, end_of_track, expected_cylinder, expected_record) in
+                [(3, 2, 0, 2), (SECTOR_BYTES, 2, 0, 2), (3, 1, 1, 1)]
+            {
+                let mut bus = bus(X68kModel::X68000);
+                bus.insert_floppy(0, two_sector_disk(), None).unwrap();
+                bus.set_fdc_forced_ready(true);
+                write_fdc_command(
+                    &mut bus,
+                    &[
+                        command,
+                        0x00,
+                        0x00,
+                        0x00,
+                        0x01,
+                        SECTOR_SIZE_CODE,
+                        end_of_track,
+                        0x1B,
+                        0xFF,
+                    ],
+                );
+                for _ in 0..byte_count {
+                    if command == READ_DATA {
+                        read_register(&mut bus, 0xE94003);
+                    } else {
+                        write_register(&mut bus, 0xE94003, 0x5A);
+                    }
+                }
+                assert!(bus.fdc.execution_active());
+
+                bus.on_fdc_terminal_count();
+                let result_bytes: [u8; 7] =
+                    std::array::from_fn(|_| read_register(&mut bus, 0xE94003));
+                assert_eq!(
+                    result_bytes,
+                    [
+                        0,
+                        0,
+                        0,
+                        expected_cylinder,
+                        0,
+                        expected_record,
+                        SECTOR_SIZE_CODE
+                    ]
+                );
+                let second_sector = bus.floppy_drives[0]
+                    .as_ref()
+                    .and_then(|mounted| {
+                        mounted
+                            .image()
+                            .find_sector_near_track_index(0, 0, 0, 2, SECTOR_SIZE_CODE)
+                    })
+                    .expect("sector 2");
+                assert_eq!(second_sector.data[0], 0x80);
+            }
         }
     }
 
