@@ -25,6 +25,21 @@
       "version": "2026.12.5"
     },
     {
+      "title": "Genghis Khan",
+      "title-original": "蒼き狼と白き牝鹿・ジンギスカン",
+      "developer": "Koei",
+      "publisher": "Koei",
+      "year": 1987,
+      "genre": "Strategy",
+      "notes": {
+        "en": "Saving needs a Disk D. Entry 2 of the start menu makes one on a blank disk in drive 2.",
+        "ja": "セーブにはディスクDが必要です。スタートメニューの「2:ディスクDを作成する」を選ぶと、ドライブ2のブランクディスクに作成できます"
+      },
+      "machine": "PC8801MC",
+      "status": "working",
+      "version": "2026.12.7"
+    },
+    {
       "title": "Hydlide 3: The Space Memories",
       "title-original": "ハイドライド3",
       "developer": "T&E Soft",
