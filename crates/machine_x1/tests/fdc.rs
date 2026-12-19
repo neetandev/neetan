@@ -26,12 +26,21 @@ const CMD_WRITE_MULTI_SECTOR: u8 = 0xB0;
 /// Status register bits.
 const STATUS_BUSY: u8 = 0x01;
 const STATUS_DRQ: u8 = 0x02;
-const STATUS_LOST_DATA: u8 = 0x04;
+const STATUS_RECORD_NOT_FOUND: u8 = 0x10;
 
 /// Cycles between two polls of the status register, below one byte period.
 const DRQ_POLL_CYCLES: u64 = 32;
-/// Polls until a missing data request fails a test.
-const DRQ_POLL_LIMIT: usize = 10_000;
+/// Polls until a missing data request fails a test. They last longer than the
+/// spin-up of the drive and one revolution.
+const DRQ_POLL_LIMIT: usize = 100_000;
+
+/// Machine cycles that cover the spin-up of the drive, the wait for the
+/// sectors of a command and their transfer.
+const SECTOR_ACCESS_CYCLES: u64 = 4_000_000;
+
+/// Machine cycles that cover a multi-sector command. It searches for the record
+/// after the last one until the fifth index pulse.
+const MULTI_SECTOR_CYCLES: u64 = 2 * SECTOR_ACCESS_CYCLES;
 
 /// Builds a 256-byte sector whose data ramps from `first_value`.
 fn make_sector(record: u8, sector_count: u16, first_value: u8) -> D88Sector {
@@ -41,7 +50,7 @@ fn make_sector(record: u8, sector_count: u16, first_value: u8) -> D88Sector {
         record,
         size_code: 1,
         sector_count,
-        mfm_flag: 0x40,
+        mfm_flag: 0x00,
         deleted: 0x00,
         status: 0x00,
         reserved: [0; 5],
@@ -105,7 +114,8 @@ fn read_sector_streams_the_data_over_pio() {
         .collect();
     assert_eq!(data, expected);
 
-    // The transfer completes: DRQ and BUSY drop once the last byte is read.
+    // The command ends once the CRC bytes passed the head.
+    run_bus_cycles(bus, SECTOR_ACCESS_CYCLES);
     let status = bus.io_read(FDC_STATUS_COMMAND).0;
     assert_eq!(status & (STATUS_DRQ | STATUS_BUSY), 0);
 }
@@ -250,7 +260,7 @@ fn turbo_read_sector_transfers_over_dma() {
     bus.io_write(FDC_TRACK, 0);
     bus.io_write(FDC_SECTOR, 1);
     bus.io_write(FDC_STATUS_COMMAND, CMD_READ_SECTOR);
-    run_idle_loop(&mut machine, 100_000);
+    run_idle_loop(&mut machine, SECTOR_ACCESS_CYCLES);
     let bus = &mut machine.bus;
 
     // The DMA moved the whole sector into work RAM; the bytes match the PIO test's
@@ -306,7 +316,7 @@ fn turbo_dma_with_io_destination_streams_into_bitmap_vram() {
     bus.io_write(FDC_TRACK, 0);
     bus.io_write(FDC_SECTOR, 1);
     bus.io_write(FDC_STATUS_COMMAND, CMD_READ_SECTOR);
-    run_idle_loop(&mut machine, 100_000);
+    run_idle_loop(&mut machine, SECTOR_ACCESS_CYCLES);
     let bus = &mut machine.bus;
 
     let data: Vec<u8> = (0..256)
@@ -341,7 +351,7 @@ fn turbo_dma_end_of_block_raises_its_interrupt() {
     bus.io_write(FDC_TRACK, 0);
     bus.io_write(FDC_SECTOR, 1);
     bus.io_write(FDC_STATUS_COMMAND, CMD_READ_SECTOR);
-    run_idle_loop(&mut machine, 100_000);
+    run_idle_loop(&mut machine, SECTOR_ACCESS_CYCLES);
     let bus = &mut machine.bus;
 
     // The end-of-block interrupt vectors through the DMA's programmed vector.
@@ -356,8 +366,6 @@ const LARGE_SECTOR_SIZE: usize = 512;
 const MULTI_SECTOR_SIZE: usize = 2 * LARGE_SECTOR_SIZE;
 /// Work RAM address of the two-sector transfer.
 const MULTI_SECTOR_BUFFER: u16 = 0x8000;
-/// Run budget that spans a whole two-sector transfer.
-const MULTI_SECTOR_BUDGET: u64 = 600_000;
 
 /// Direction of a DMA transfer between the FDC and work RAM.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -417,7 +425,7 @@ fn run_multi_sector_dma(command: u8, direction: DmaDirection) -> machine_x1::X1M
     bus.io_write(FDC_TRACK, 0);
     bus.io_write(FDC_SECTOR, 1);
     bus.io_write(FDC_STATUS_COMMAND, command);
-    run_idle_loop(&mut machine, MULTI_SECTOR_BUDGET);
+    run_idle_loop(&mut machine, MULTI_SECTOR_CYCLES);
     machine
 }
 
@@ -431,7 +439,7 @@ fn turbo_continuous_dma_reads_every_byte_of_a_multi_sector_transfer() {
     assert!(data[..LARGE_SECTOR_SIZE].iter().all(|&byte| byte == 0x11));
     assert!(data[LARGE_SECTOR_SIZE..].iter().all(|&byte| byte == 0x22));
     let status = machine.bus.io_read(FDC_STATUS_COMMAND).0;
-    assert_eq!(status & (STATUS_LOST_DATA | STATUS_DRQ | STATUS_BUSY), 0);
+    assert_eq!(status, STATUS_RECORD_NOT_FOUND);
 }
 
 #[test]
@@ -439,7 +447,7 @@ fn turbo_continuous_dma_writes_every_byte_of_a_multi_sector_transfer() {
     let mut machine = run_multi_sector_dma(CMD_WRITE_MULTI_SECTOR, DmaDirection::MemoryToFdc);
 
     let status = machine.bus.io_read(FDC_STATUS_COMMAND).0;
-    assert_eq!(status & (STATUS_LOST_DATA | STATUS_DRQ | STATUS_BUSY), 0);
+    assert_eq!(status, STATUS_RECORD_NOT_FOUND);
     let expected: Vec<u8> = (0..LARGE_SECTOR_SIZE).map(|offset| offset as u8).collect();
     let image = machine
         .bus

@@ -510,7 +510,7 @@ impl<T: TraceSink> X1Bus<T> {
         self.memory.restore_state(state.memory)?;
         self.ctc.restore_state(state.ctc)?;
         self.sound_ctc.restore_state(state.sound_ctc)?;
-        self.fdc.restore_state(state.fdc)?;
+        self.fdc.restore_state(state.fdc, state.current_cycle)?;
         self.dma.restore_state(state.dma)?;
         self.sio.restore_state(state.sio)?;
         self.cassette.restore_state(state.cassette)?;

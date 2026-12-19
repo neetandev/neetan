@@ -589,7 +589,7 @@ impl<T: TraceSink> TownsBus<T> {
             self.rtc.restore_state(state.rtc)?;
             self.keyboard.restore_state(state.keyboard)?;
             self.cdc.restore_state(state.cdc)?;
-            self.fdc.restore_state(state.fdc)?;
+            self.fdc.restore_state(state.fdc, state.current_cycle)?;
             self.scsi.restore_state(state.scsi)?;
             self.beeper.restore_state(state.beeper)?;
             self.fm.restore_state(state.fm)?;
@@ -1274,8 +1274,8 @@ impl<T: TraceSink> TownsBus<T> {
                     self.trace_fdc_read();
                 }
             }
-            0x02 => self.fdc.write_track_register(value),
-            0x04 => self.fdc.write_sector_register(value),
+            0x02 => self.fdc.write_track_register(value, self.current_cycle),
+            0x04 => self.fdc.write_sector_register(value, self.current_cycle),
             0x06 => self.fdc.write_data_register(value),
             0x08 => self.fdc.write_drive_control(value, self.current_cycle),
             0x0C => self.fdc.write_drive_select(value, self.current_cycle),

@@ -8,13 +8,17 @@
 //! BIOS polls instead.
 //!
 //! Registers live at `0x0FF8-0x0FFB`; `0x0FFC` is the drive/side/motor control
-//! latch. On the turbo, reads of `0x0FFC`/`0x0FFD` select FM / MFM density.
+//! latch. On the turbo, reads of `0x0FFC`/`0x0FFD` select FM / MFM recording and
+//! reads of `0x0FFE`/`0x0FFF` select 2HD / 2D and 2DD media.
+//!
+//! The drives follow the physical model of a 5.25-inch drive. A command waits
+//! for the head and for the sectors on the turning disk.
 //!
 //! A disk that replaces another one empties the drive first. A disk inserted
 //! while the machine runs arrives after
 //! `floppy_drive::INSERT_DELAY_REVOLUTIONS` revolutions of the drive. The
 //! MB8877 status reads not ready while the selected drive holds no present
-//! disk.
+//! disk and while its motor is off and the disk does not turn.
 
 use common::{
     TraceContext, TraceDeviceEvent, TraceEvent, TraceEventKey, TraceField, TraceSink, TraceValue,
@@ -22,8 +26,8 @@ use common::{
 };
 use device::{
     floppy::{self, FloppyImage, MountedFloppy},
-    floppy_drive,
-    wd17xx_fdc::{FixedDelayTiming, FixedSeek, Wd17xxTiming},
+    floppy_drive::{self, FD1155D_300_RPM, MediaDensity},
+    wd17xx_fdc::{RotationalTiming, Wd17xxTiming},
 };
 
 use super::{OPEN_BUS, X1Bus};
@@ -41,20 +45,18 @@ const FDC_DATA: u16 = 0x0FFB;
 const FDC_CONTROL_FM: u16 = 0x0FFC;
 /// MFM density select (read).
 const FDC_CONTROL_MFM: u16 = 0x0FFD;
+/// 2HD media select (read).
+const FDC_CONTROL_2HD: u16 = 0x0FFE;
+/// 2D and 2DD media select (read).
+const FDC_CONTROL_2D: u16 = 0x0FFF;
 
 /// Spindle speed of the 5.25-inch 2D drive in revolutions per minute. The
 /// 2D drive spins at 300 rpm.
 const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
 
-/// Timing of the MB8877 and its drives. A seek takes the default step rate of
-/// the WD1793 family. The sector delay covers the head settle and the wait for
-/// the addressed record. Titles that stream artwork off the disk pace
-/// themselves on this delay.
-pub(super) const FDC_TIMING: Wd17xxTiming = Wd17xxTiming::FixedDelay(FixedDelayTiming {
-    seek: FixedSeek::WholeSeek(6_000_000),
-    sector_delay_nanoseconds: 15_000_000,
-    revolution_nanoseconds: 200_000_000,
-});
+/// Timing of the MB8877 with 5.25-inch drives at 300 rpm.
+pub(super) const FDC_TIMING: Wd17xxTiming =
+    Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD1155D_300_RPM));
 
 /// Control-latch bit fields at `0x0FFC`.
 const CONTROL_DRIVE_MASK: u8 = 0x03;
@@ -80,10 +82,22 @@ impl<T: TraceSink> X1Bus<T> {
             }
             FDC_CONTROL_FM if self.model.is_turbo() => {
                 self.fdc.set_double_density(false, now);
+                self.sync_fdc_schedule();
                 OPEN_BUS
             }
             FDC_CONTROL_MFM if self.model.is_turbo() => {
                 self.fdc.set_double_density(true, now);
+                self.sync_fdc_schedule();
+                OPEN_BUS
+            }
+            FDC_CONTROL_2HD if self.model.is_turbo() => {
+                self.fdc.set_media_density(MediaDensity::High, now);
+                self.sync_fdc_schedule();
+                OPEN_BUS
+            }
+            FDC_CONTROL_2D if self.model.is_turbo() => {
+                self.fdc.set_media_density(MediaDensity::Double, now);
+                self.sync_fdc_schedule();
                 OPEN_BUS
             }
             _ => OPEN_BUS,
@@ -134,8 +148,14 @@ impl<T: TraceSink> X1Bus<T> {
                 self.trace_fdc_read_command(value);
                 self.sync_fdc_schedule();
             }
-            FDC_TRACK => self.fdc.write_track_register(value),
-            FDC_SECTOR => self.fdc.write_sector_register(value),
+            FDC_TRACK => {
+                self.fdc.write_track_register(value, now);
+                self.sync_fdc_schedule();
+            }
+            FDC_SECTOR => {
+                self.fdc.write_sector_register(value, now);
+                self.sync_fdc_schedule();
+            }
             FDC_DATA => {
                 self.fdc.write_data_pio(value, now);
                 self.sync_fdc_schedule();
@@ -145,6 +165,7 @@ impl<T: TraceSink> X1Bus<T> {
                     .select_drive((value & CONTROL_DRIVE_MASK) as usize, now);
                 self.fdc.set_side(u8::from(value & CONTROL_SIDE != 0), now);
                 self.fdc.set_motor(value & CONTROL_MOTOR != 0, now);
+                self.sync_fdc_schedule();
             }
             _ => {}
         }
@@ -200,6 +221,7 @@ impl<T: TraceSink> X1Bus<T> {
         self.fdc
             .insert(drive, mounted, self.current_cycle, delay_cycles);
         self.sync_floppy_arrival_event();
+        self.sync_fdc_schedule();
     }
 
     /// Returns the floppy image mounted in `drive`, present or on its way.
@@ -225,6 +247,7 @@ impl<T: TraceSink> X1Bus<T> {
     pub fn take_floppy(&mut self, drive: usize) -> Option<MountedFloppy> {
         let (mounted, _) = self.fdc.take(drive);
         self.sync_floppy_arrival_event();
+        self.sync_fdc_schedule();
         mounted
     }
 
@@ -232,6 +255,7 @@ impl<T: TraceSink> X1Bus<T> {
     pub(super) fn on_floppy_arrival(&mut self) {
         self.fdc.complete_arrivals(self.current_cycle);
         self.sync_floppy_arrival_event();
+        self.sync_fdc_schedule();
     }
 
     /// Arms the floppy arrival event at the arrival cycle of the disks on
@@ -271,6 +295,12 @@ mod tests {
     /// MB8877 status bit of a drive without a present disk.
     const STATUS_NOT_READY: u8 = 0x80;
 
+    /// MB8877 status bit of a search that found no sector.
+    const STATUS_RECORD_NOT_FOUND: u8 = 0x10;
+
+    /// MB8877 command byte of FORCE INTERRUPT without an interrupt condition.
+    const COMMAND_FORCE_INTERRUPT: u8 = 0xD0;
+
     /// MB8877 command byte of READ SECTOR.
     const COMMAND_READ_SECTOR: u8 = 0x80;
 
@@ -301,17 +331,23 @@ mod tests {
         bus.scheduler.capture_state().fire_cycles[EventX1::FloppyArrival as usize]
     }
 
+    /// Runs the issued command to the start of its data transfer or to its end.
+    fn run_to_transfer(bus: &mut X1Bus) {
+        while bus.fdc.next_drq_cycle().is_none() {
+            let Some(task_cycle) = bus.fdc.next_task_cycle() else {
+                return;
+            };
+            bus.set_current_cycle(task_cycle);
+            bus.process_events();
+        }
+    }
+
     /// Reads sector 1 of drive 0 and returns its first byte, or `None` when
     /// the command transfers no data.
     fn read_first_byte(bus: &mut X1Bus) -> Option<u8> {
         bus.fdc_write(FDC_SECTOR, 1);
         bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_READ_SECTOR);
-        let task_cycle = bus
-            .fdc
-            .next_task_cycle()
-            .expect("the read sector task is scheduled");
-        bus.set_current_cycle(task_cycle);
-        bus.process_events();
+        run_to_transfer(bus);
         let first_byte_cycle = bus.fdc.next_drq_cycle()?;
         bus.set_current_cycle(first_byte_cycle);
         Some(bus.fdc_read(FDC_DATA))
@@ -381,6 +417,11 @@ mod tests {
 
     /// Builds a 2D disk whose single 256-byte sector on track 0 holds `fill`.
     fn filled_image(fill: u8) -> FloppyImage {
+        filled_image_of(D88MediaType::Disk2D, fill)
+    }
+
+    /// Builds the disk of [`filled_image`] with a media type.
+    fn filled_image_of(media_type: D88MediaType, fill: u8) -> FloppyImage {
         let sector = D88Sector {
             cylinder: 0,
             head: 0,
@@ -397,9 +438,28 @@ mod tests {
         FloppyImage::from_d88(D88Disk::from_tracks(
             String::new(),
             false,
-            D88MediaType::Disk2D,
+            media_type,
             vec![Some(vec![sector])],
         ))
+    }
+
+    #[test]
+    fn the_turbo_reads_a_2hd_disk_only_after_the_2hd_select() {
+        let mut bus = X1Bus::new(X1Model::X1Turbo, 48_000);
+        let image = filled_image_of(D88MediaType::Disk2HD, 0x5A);
+        bus.insert_floppy_backed(0, image, common::MediaBacking::Ram);
+        bus.fdc_write(FDC_CONTROL_FM, CONTROL_MOTOR);
+
+        bus.fdc_read(FDC_CONTROL_2HD);
+        assert_eq!(read_first_byte(&mut bus), Some(0x5A));
+
+        bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_FORCE_INTERRUPT);
+        bus.fdc_read(FDC_CONTROL_2D);
+        assert_eq!(read_first_byte(&mut bus), None);
+        assert_ne!(
+            bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_RECORD_NOT_FOUND,
+            0
+        );
     }
 
     #[test]
@@ -411,11 +471,7 @@ mod tests {
         bus.fdc_write(FDC_STATUS_COMMAND, 0x80);
         assert!(bus.take_drive_activity().is_idle());
 
-        let task_cycle = bus
-            .fdc
-            .next_task_cycle()
-            .expect("the read sector task is scheduled");
-        bus.on_fdc_seek_complete(task_cycle);
+        run_to_transfer(&mut bus);
         assert_eq!(
             bus.take_drive_activity(),
             common::DriveActivity {

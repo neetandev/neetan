@@ -20,10 +20,12 @@
 //! drive reads not ready until the disk arrives. A removal and a runtime
 //! arrival latch the media change of the drive.
 
+mod rotational;
 mod timing;
 
 use common::DriveAccessFlag;
-pub use timing::{FixedDelayTiming, FixedSeek, Wd17xxTiming};
+use rotational::{RotationalEngine, RotationalState};
+pub use timing::{FixedDelayTiming, FixedSeek, RotationalTiming, Wd17xxLatencies, Wd17xxTiming};
 
 use crate::{
     floppy::{
@@ -51,6 +53,8 @@ const STATUS_LOST_DATA: u8 = 0x04;
 const STATUS_CRC_ERROR: u8 = 0x08;
 /// Type II and III status record-not-found bit.
 const STATUS_RECORD_NOT_FOUND: u8 = 0x10;
+/// Type I status seek-error bit.
+const STATUS_SEEK_ERROR: u8 = 0x10;
 /// Write-command status write-fault bit.
 const STATUS_WRITE_FAULT: u8 = 0x20;
 /// Write-command status write-protect bit.
@@ -90,6 +94,8 @@ const CMD_MULTI_SECTOR: u8 = 0x10;
 const CMD_SIDE_COMPARE: u8 = 0x02;
 /// Read and write sector flag that holds the expected side number.
 const CMD_SIDE_NUMBER: u8 = 0x08;
+/// Type I flag that verifies the track number after the steps.
+const CMD_VERIFY: u8 = 0x04;
 /// Force-interrupt flag requesting an immediate interrupt.
 const CMD_FORCE_IRQ: u8 = 0x08;
 /// Write sector flag a0 selecting the deleted data address mark.
@@ -242,6 +248,7 @@ pub struct Wd17xxFdcState {
     pio_cycle_remainder: u64,
     transfer_result_status: u8,
     presence: FloppyPresence,
+    rotational: Option<RotationalState>,
     media: save_state::MediaManifest,
 }}
 
@@ -276,6 +283,8 @@ pub struct Wd17xxFdc<const PLATFORM: u8> {
     /// Presence of the disks in the drives. A disk on its way stays out of
     /// reach of the commands and the direct sector accessors.
     presence: FloppyPresence,
+    /// Physical drives, which exist with [`Wd17xxTiming::Rotational`].
+    rotational: Option<RotationalEngine>,
 
     irq_pending: bool,
     command_task_cycle: Option<u64>,
@@ -304,6 +313,9 @@ fn ns_to_cycles(ns: u64, cpu_clock_hz: u32) -> u64 {
 }
 
 impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
+    /// Whether the machine transfers the data of a record as one block.
+    const TRANSFERS_BLOCKS: bool = PLATFORM == WD17XX_PLATFORM_FM_TOWNS;
+
     /// Creates a controller with all drives empty.
     pub fn new(cpu_clock_hz: u32, timing: Wd17xxTiming) -> Self {
         Self {
@@ -328,6 +340,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             last_step_dir: 1,
             disk_changed: [false; DRIVE_COUNT],
             presence: FloppyPresence::new(),
+            rotational: match timing {
+                Wd17xxTiming::FixedDelay(_) => None,
+                Wd17xxTiming::Rotational(timing) => Some(RotationalEngine::new(timing)),
+            },
             irq_pending: false,
             command_task_cycle: None,
             motor_off_cycle: None,
@@ -348,8 +364,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Returns the delays of [`Wd17xxTiming::FixedDelay`].
     fn fixed_delay(&self) -> &FixedDelayTiming {
-        let Wd17xxTiming::FixedDelay(timing) = &self.timing;
-        timing
+        match &self.timing {
+            Wd17xxTiming::FixedDelay(timing) => timing,
+            Wd17xxTiming::Rotational(_) => unreachable!("the timing has no fixed delays"),
+        }
     }
 
     /// Returns whether a Type I command passes the cylinders one by one.
@@ -429,18 +447,25 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             pio_cycle_remainder: self.pio_cycle_remainder,
             transfer_result_status: self.transfer_result_status,
             presence: self.presence.clone(),
+            rotational: self
+                .rotational
+                .as_ref()
+                .map(RotationalEngine::capture_state),
             media: self.media_manifest()?,
         })
     }
 
-    /// Restores controller electronics while retaining mounted floppy resources.
+    /// Restores the controller electronics at machine cycle `now` while retaining
+    /// mounted floppy resources.
     pub fn restore_state(
         &mut self,
         state: Wd17xxFdcState,
+        now: u64,
     ) -> Result<(), save_state::StateValidationError> {
         state.media.verify_current(&self.media_manifest()?)?;
         state.presence.validate(self.mounted_mask())?;
         if state.drive_select >= DRIVE_COUNT
+            || state.rotational.is_some() != self.rotational.is_some()
             || state.side > 1
             || state.pio_read_index > state.pio_read_buffer.len()
             || state.pio_write_accumulator.len() > state.pio_write_expected
@@ -448,6 +473,16 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             return Err(save_state::StateValidationError::new(
                 "WD17xx state invariant is invalid",
             ));
+        }
+        if let (Some(engine), Some(rotational)) = (&self.rotational, &state.rotational) {
+            let transfers_bytes = state.pio_read_index < state.pio_read_buffer.len()
+                || state.pio_write_accumulator.len() < state.pio_write_expected;
+            engine.validate_state(
+                rotational,
+                state.drive_select,
+                self.drive_time(now),
+                transfers_bytes,
+            )?;
         }
         let command_type = match state.command_type {
             0 => CommandType::Restore,
@@ -517,6 +552,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.pio_cycle_remainder = state.pio_cycle_remainder;
         self.transfer_result_status = state.transfer_result_status;
         self.presence = state.presence;
+        if let (Some(engine), Some(rotational)) = (&mut self.rotational, state.rotational) {
+            engine.restore_state(rotational);
+        }
         Ok(())
     }
 
@@ -563,6 +601,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.pio_next_byte_cycle = 0;
         self.pio_cycle_remainder = 0;
         self.transfer_result_status = 0;
+        if let Some(engine) = &mut self.rotational {
+            engine.reset();
+        }
     }
 
     /// Inserts a mounted floppy into a drive at machine cycle `now`. The disk
@@ -585,6 +626,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.drives[drive] = Some(mounted);
         let edges = self.presence.insert(drive, now, delay_cycles);
         self.apply_presence_edges(edges, FloppyPresence::is_power_on(now));
+        if drive == self.drive_select {
+            self.continue_access(now);
+        }
         edges
     }
 
@@ -640,6 +684,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         let mounted = self.drives[drive].take();
         let edges = self.presence.eject(drive);
         self.apply_presence_edges(edges, false);
+        self.hold_without_disk();
         (mounted, edges)
     }
 
@@ -648,6 +693,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     pub fn complete_arrivals(&mut self, now: u64) -> PresenceEdges {
         let edges = self.presence.complete_arrivals(now);
         self.apply_presence_edges(edges, false);
+        if edges.arrived(self.drive_select) {
+            self.continue_access(now);
+        }
         edges
     }
 
@@ -807,7 +855,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
         self.drive_select = drive;
         self.side = head & 1;
-        self.track_pos[drive] = i32::from(cylinder);
+        match &mut self.rotational {
+            Some(engine) => engine.place_head(drive, cylinder),
+            None => self.track_pos[drive] = i32::from(cylinder),
+        }
         self.track_reg = cylinder;
         if self.presence.present(drive) {
             self.disk_changed[drive] = false;
@@ -831,6 +882,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.command_task_cycle,
             self.motor_off_cycle,
             lost_data_cycle,
+            self.step_cycle(),
         ]
         .into_iter()
         .flatten()
@@ -838,19 +890,40 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     /// Returns whether the selected drive holds a present disk.
-    fn drive_ready(&self) -> bool {
+    fn disk_present(&self) -> bool {
         self.reachable(self.drive_select).is_some()
+    }
+
+    /// Returns whether the selected drive reports ready: it holds a present
+    /// disk, and the spindle of a physical drive is powered or still turns.
+    fn drive_ready(&self, now: u64) -> bool {
+        self.disk_present() && (self.rotational.is_none() || self.spindle_turns(now))
     }
 
     /// Physical track slot (cylinder*2 + head) for the selected drive.
     fn track_index(&self) -> usize {
-        let track = self.track_pos[self.drive_select].max(0) as usize;
+        let track = match &self.rotational {
+            Some(engine) => usize::from(engine.drive(self.drive_select).resting_cylinder()),
+            None => self.track_pos[self.drive_select].max(0) as usize,
+        };
         track * 2 + self.side as usize
+    }
+
+    /// Returns whether the selected drive reports its head on track 0.
+    fn head_at_track_zero(&self, now: u64) -> bool {
+        if self.rotational.is_some() {
+            self.track_zero_sensor(now)
+        } else {
+            self.track_pos[self.drive_select] == 0
+        }
     }
 
     fn index_hole(&self, now: u64) -> bool {
         if self.cpu_clock_hz == 0 {
             return false;
+        }
+        if self.rotational.is_some() {
+            return self.index_sensor(now);
         }
         self.elapsed_ns(now) % self.revolution_ns() < INDEX_HOLE_NS
     }
@@ -915,9 +988,13 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.track_reg
     }
 
-    /// Writes the track register.
-    pub fn write_track_register(&mut self, value: u8) {
+    /// Writes the track register at machine cycle `now`.
+    pub fn write_track_register(&mut self, value: u8, now: u64) {
+        let changed = self.track_reg != value;
         self.track_reg = value;
+        if changed {
+            self.continue_access(now);
+        }
     }
 
     /// Reads the sector register.
@@ -925,9 +1002,13 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.sector_reg
     }
 
-    /// Writes the sector register.
-    pub fn write_sector_register(&mut self, value: u8) {
+    /// Writes the sector register at machine cycle `now`.
+    pub fn write_sector_register(&mut self, value: u8, now: u64) {
+        let changed = self.sector_reg != value;
         self.sector_reg = value;
+        if changed {
+            self.continue_access(now);
+        }
     }
 
     /// Reads the data register latch. For the CPU-polled PIO transfer path use
@@ -967,7 +1048,13 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// The cycle of the next data-request slot while a transfer is staged.
     pub fn next_drq_cycle(&self) -> Option<u64> {
-        (self.pio_read_active() || self.pio_write_active()).then_some(self.pio_next_byte_cycle)
+        if !self.pio_read_active() && !self.pio_write_active() {
+            None
+        } else if self.rotational.is_some() {
+            self.data_request_cycle(0)
+        } else {
+            Some(self.pio_next_byte_cycle)
+        }
     }
 
     /// The cycle at which the current byte is lost unless the host services its
@@ -982,6 +1069,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         } else {
             1
         };
+        if self.rotational.is_some() {
+            return self.data_request_cycle(window_bytes);
+        }
         Some(slot.saturating_add(window_bytes * self.pio_byte_period_cycles()))
     }
 
@@ -1010,8 +1100,12 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         (u64::from(self.cpu_clock_hz) / bytes_per_second).max(1)
     }
 
-    /// Advances the byte clock without accumulating integer division drift.
+    /// Advances the byte clock of the fixed delay timing without accumulating
+    /// integer division drift.
     fn advance_pio_byte_cycle(&mut self) {
+        if self.rotational.is_some() {
+            return;
+        }
         let bytes_per_second = if self.double_density { 31_250 } else { 15_625 };
         let numerator = u64::from(self.cpu_clock_hz).saturating_add(self.pio_cycle_remainder);
         let cycles = (numerator / bytes_per_second).max(1);
@@ -1048,7 +1142,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 self.status |= STATUS_LOST_DATA;
                 self.take_read_byte(deadline);
             } else if self.pio_write_accum.is_empty() {
-                self.complete_error(STATUS_LOST_DATA);
+                self.complete_error(STATUS_LOST_DATA, deadline);
             } else {
                 self.status |= STATUS_LOST_DATA;
                 self.accept_write_byte(0, deadline);
@@ -1132,9 +1226,13 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
     }
 
-    /// Selects the head of the drives. Fixed delays do not depend on the cycle.
-    pub fn set_side(&mut self, side: u8, _now: u64) {
-        self.side = side & 0x01;
+    /// Selects the head of the drives at machine cycle `now`.
+    pub fn set_side(&mut self, side: u8, now: u64) {
+        let side = side & 0x01;
+        if self.side != side {
+            self.side = side;
+            self.continue_access(now);
+        }
     }
 
     /// Returns the selected head.
@@ -1142,15 +1240,16 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.side
     }
 
-    /// Switches the motor of the drives on or off. Fixed delays do not depend on
-    /// the cycle.
-    pub fn set_motor(&mut self, on: bool, _now: u64) {
+    /// Switches the motor of the drives on or off at machine cycle `now`.
+    pub fn set_motor(&mut self, on: bool, now: u64) {
         self.motor_on = on;
         self.motor_off_cycle = None;
+        self.switch_spindles(on, now);
     }
 
-    /// Switches a running motor off at a delay after machine cycle `now`. The
-    /// next [`Self::set_motor`] cancels the delay.
+    /// Switches a running motor off at a delay after machine cycle `now`. A
+    /// second call while the delay runs starts the delay again. The next
+    /// [`Self::set_motor`] cancels the delay.
     pub fn stop_motor_after(&mut self, delay_nanoseconds: u64, now: u64) {
         if self.motor_on {
             let delay = ns_to_cycles(delay_nanoseconds, self.cpu_clock_hz);
@@ -1158,15 +1257,20 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
     }
 
-    /// Selects MFM (double density) or FM recording. Fixed delays do not depend on
-    /// the cycle.
-    pub fn set_double_density(&mut self, double_density: bool, _now: u64) {
-        self.double_density = double_density;
+    /// Selects MFM (double density) or FM recording at machine cycle `now`.
+    pub fn set_double_density(&mut self, double_density: bool, now: u64) {
+        if self.double_density != double_density {
+            self.double_density = double_density;
+            self.continue_access(now);
+        }
     }
 
-    /// Selects the media density. Fixed delays do not depend on the cycle.
-    pub fn set_media_density(&mut self, media_density: MediaDensity, _now: u64) {
-        self.media_density = media_density;
+    /// Selects the media density at machine cycle `now`.
+    pub fn set_media_density(&mut self, media_density: MediaDensity, now: u64) {
+        if self.media_density != media_density {
+            self.media_density = media_density;
+            self.continue_access(now);
+        }
     }
 
     /// Enables or disables the completion interrupt.
@@ -1174,10 +1278,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.irq_enable = enable;
     }
 
-    /// Selects the active drive. Fixed delays do not depend on the cycle.
-    pub fn select_drive(&mut self, drive: usize, _now: u64) {
-        if drive < DRIVE_COUNT {
+    /// Selects the active drive at machine cycle `now`.
+    pub fn select_drive(&mut self, drive: usize, now: u64) {
+        if drive < DRIVE_COUNT && self.drive_select != drive {
             self.drive_select = drive;
+            self.continue_access(now);
         }
     }
 
@@ -1186,19 +1291,19 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.advance_pio(now);
         let mut value = self.status;
 
-        if self.drive_ready() {
+        if self.drive_ready(now) {
             value &= !STATUS_NOT_READY;
         } else {
             value |= STATUS_NOT_READY;
         }
 
         if self.command_type.is_type1() || self.command_type == CommandType::ForceInterrupt {
-            if self.track_pos[self.drive_select] == 0 && self.command_type.is_type1() {
+            if self.head_at_track_zero(now) && self.command_type.is_type1() {
                 value |= STATUS_TRACK00;
             } else if self.command_type.is_type1() {
                 value &= !STATUS_TRACK00;
             }
-            if self.drive_ready() && self.index_hole(now) {
+            if self.disk_present() && self.index_hole(now) {
                 value |= STATUS_INDEX;
             } else {
                 value &= !STATUS_INDEX;
@@ -1231,7 +1336,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         if self.disk_changed[self.drive_select] {
             value |= DRIVE_STATUS_DISK_CHANGED;
         }
-        if self.motor_on && self.drive_ready() {
+        if self.motor_on && self.disk_present() {
             value |= DRIVE_STATUS_READY;
         }
         value
@@ -1279,12 +1384,15 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.command = command;
         self.command_type = CommandType::decode(command);
         self.clear_pio();
+        if let Some(engine) = &mut self.rotational {
+            engine.cancel_command();
+        }
 
         if command == CMD_UNKNOWN_FE {
             // Undocumented; the SYSROM issues it at startup. Behave like a
             // no-op force-interrupt.
             self.command_type = CommandType::ForceInterrupt;
-            self.busy = false;
+            self.clear_busy(now);
             self.status &= !STATUS_BUSY;
             self.command_task_cycle = None;
             self.pending = PendingTransfer::None;
@@ -1297,7 +1405,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             if !self.busy {
                 self.status = 0;
             }
-            self.busy = false;
+            self.clear_busy(now);
             self.status &= !STATUS_BUSY;
             self.pending = PendingTransfer::None;
             if command & CMD_FORCE_IRQ != 0 {
@@ -1319,6 +1427,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.status = STATUS_BUSY;
         self.pending = PendingTransfer::None;
         self.transfer_result_status = 0;
+        if self.rotational.is_some() {
+            self.command_task_cycle = None;
+            self.start_command(now);
+            return;
+        }
         let delay = if self.command_type.is_type1() {
             self.seek_delay_cycles()
         } else {
@@ -1340,9 +1453,17 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         if self.motor_off_cycle.is_some_and(|cycle| cycle <= now) {
             self.motor_off_cycle = None;
             self.motor_on = false;
+            self.switch_spindles(false, now);
             if self.command_task_cycle.is_none_or(|cycle| cycle > now) {
                 return Wd17xxOutcome::default();
             }
+        }
+        if self.rotational.is_some() && self.command_task_cycle.is_none() {
+            if self.step_cycle().is_some_and(|cycle| cycle <= now) {
+                return self.run_step(now);
+            }
+            self.expire_unserviced_drq(now);
+            return Wd17xxOutcome::default();
         }
         if self.command_task_cycle.is_none() {
             self.expire_unserviced_drq(now);
@@ -1352,9 +1473,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
         if !self.command_type.is_type1()
             && self.command_type != CommandType::ForceInterrupt
-            && !self.drive_ready()
+            && !self.drive_ready(now)
         {
-            self.complete_error(STATUS_NOT_READY);
+            self.complete_error(STATUS_NOT_READY, now);
             return Wd17xxOutcome::default();
         }
         if PLATFORM == WD17XX_PLATFORM_MSX
@@ -1362,7 +1483,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             && self.command_type != CommandType::ForceInterrupt
             && !self.motor_on
         {
-            self.complete_error(STATUS_RECORD_NOT_FOUND);
+            self.complete_error(STATUS_RECORD_NOT_FOUND, now);
             return Wd17xxOutcome::default();
         }
         if PLATFORM == WD17XX_PLATFORM_MSX
@@ -1376,7 +1497,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             )
             && !self.density_matches()
         {
-            self.complete_error(STATUS_RECORD_NOT_FOUND);
+            self.complete_error(STATUS_RECORD_NOT_FOUND, now);
             return Wd17xxOutcome::default();
         }
 
@@ -1440,7 +1561,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             CommandType::ReadTrack => self.start_read_track(now),
             CommandType::WriteTrack => self.start_write_track(now),
             CommandType::ForceInterrupt => {
-                self.busy = false;
+                self.clear_busy(now);
                 self.status &= !STATUS_BUSY;
                 if self.command & CMD_FORCE_IRQ != 0 {
                     self.raise_irq();
@@ -1465,6 +1586,15 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.command_task_cycle = Some(now.saturating_add(self.seek_delay_cycles()));
     }
 
+    /// Starts the access to the next record of a multi-sector transfer.
+    fn schedule_next_record(&mut self, now: u64) {
+        if self.rotational.is_some() {
+            self.begin_access(now);
+        } else {
+            self.command_task_cycle = Some(now.saturating_add(self.sector_delay_cycles()));
+        }
+    }
+
     fn apply_step(&mut self, direction: i32) {
         let current = self.track_pos[self.drive_select];
         self.track_pos[self.drive_select] = (current + direction).clamp(0, MAX_TRACK);
@@ -1476,10 +1606,21 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     fn finish_type1(&mut self, now: u64) {
-        let _ = now;
-        self.busy = false;
-        self.status = 0;
+        self.end_command(0, now);
+    }
+
+    /// Ends the running command with the given status.
+    fn end_command(&mut self, status: u8, now: u64) {
+        self.clear_busy(now);
+        self.pending = PendingTransfer::None;
+        self.status = status;
         self.raise_irq();
+    }
+
+    /// Turns the controller idle at cycle `now`.
+    fn clear_busy(&mut self, now: u64) {
+        self.busy = false;
+        self.note_idle(now);
     }
 
     fn raise_irq(&mut self) {
@@ -1499,7 +1640,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         now: u64,
     ) -> Wd17xxOutcome {
         self.pending = pending;
-        if PLATFORM == WD17XX_PLATFORM_FM_TOWNS {
+        if Self::TRANSFERS_BLOCKS {
             Wd17xxOutcome {
                 dma_read: Some(bytes),
                 dma_write_len: None,
@@ -1525,7 +1666,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         now: u64,
     ) -> Wd17xxOutcome {
         self.pending = pending;
-        if PLATFORM == WD17XX_PLATFORM_FM_TOWNS {
+        if Self::TRANSFERS_BLOCKS {
             Wd17xxOutcome {
                 dma_read: None,
                 dma_write_len: Some(length),
@@ -1578,6 +1719,28 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             })
     }
 
+    /// Returns the track index and the slot of the sector that a read or write
+    /// sector command transfers.
+    fn transferred_sector(&self) -> Option<(usize, usize)> {
+        match &self.rotational {
+            Some(engine) => Some(engine.found_sector()),
+            None => self.find_command_sector(),
+        }
+    }
+
+    /// Returns the status bits of a write to a protected disk, or `None` when
+    /// the selected drive writes.
+    fn write_protect_error(&self) -> Option<u8> {
+        let mounted = self.reachable(self.drive_select)?;
+        mounted
+            .image()
+            .write_protected
+            .then_some(match &self.rotational {
+                Some(_) => STATUS_WRITE_PROTECT,
+                None => STATUS_WRITE_PROTECT | STATUS_WRITE_FAULT,
+            })
+    }
+
     /// Returns whether the selected track uses the configured recording density.
     fn density_matches(&self) -> bool {
         self.reachable(self.drive_select)
@@ -1590,7 +1753,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     fn start_read_sector(&mut self, now: u64) -> Wd17xxOutcome {
         // A track that mixes sector sizes delivers the byte count of each record.
-        let sector = self.find_command_sector().and_then(|(track_index, slot)| {
+        let sector = self.transferred_sector().and_then(|(track_index, slot)| {
             self.reachable(self.drive_select)?
                 .image()
                 .sector_at_index(track_index, slot)
@@ -1604,29 +1767,26 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 self.begin_read_transfer(bytes, PendingTransfer::ReadSector { length }, now)
             }
             None => {
-                self.complete_error(STATUS_RECORD_NOT_FOUND);
+                self.complete_error(STATUS_RECORD_NOT_FOUND, now);
                 Wd17xxOutcome::default()
             }
         }
     }
 
     fn start_write_sector(&mut self, now: u64) -> Wd17xxOutcome {
-        let write_protected = self
-            .reachable(self.drive_select)
-            .is_some_and(|mounted| mounted.image().write_protected);
-        if write_protected {
-            self.complete_error(STATUS_WRITE_PROTECT | STATUS_WRITE_FAULT);
+        if let Some(error) = self.write_protect_error() {
+            self.complete_error(error, now);
             return Wd17xxOutcome::default();
         }
         // The size code of the target record sets the byte count.
-        let target_size_code = self.find_command_sector().and_then(|(track_index, slot)| {
+        let target_size_code = self.transferred_sector().and_then(|(track_index, slot)| {
             self.reachable(self.drive_select)?
                 .image()
                 .sector_at_index(track_index, slot)
                 .map(|sector| sector.size_code)
         });
         let Some(size_code) = target_size_code else {
-            self.complete_error(STATUS_RECORD_NOT_FOUND);
+            self.complete_error(STATUS_RECORD_NOT_FOUND, now);
             return Wd17xxOutcome::default();
         };
         let length = 128usize << (size_code as usize).min(7);
@@ -1635,8 +1795,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Transfers the ID field under the head.
     fn start_read_address(&mut self, now: u64) -> Wd17xxOutcome {
-        let track_index = self.track_index();
-        let slot = self.id_field_under_head(now);
+        let (track_index, slot) = match &self.rotational {
+            Some(engine) => engine.found_sector(),
+            None => (self.track_index(), self.id_field_under_head(now)),
+        };
         let id = self.reachable(self.drive_select).and_then(|mounted| {
             mounted
                 .image()
@@ -1658,7 +1820,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 self.begin_read_transfer(vec![c, h, r, n, 0, 0], PendingTransfer::ReadAddress, now)
             }
             None => {
-                self.complete_error(STATUS_RECORD_NOT_FOUND);
+                self.complete_error(STATUS_RECORD_NOT_FOUND, now);
                 Wd17xxOutcome::default()
             }
         }
@@ -1683,22 +1845,19 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 self.begin_read_transfer(track, PendingTransfer::ReadTrack, now)
             }
             _ => {
-                self.complete_error(STATUS_LOST_DATA);
+                self.complete_error(STATUS_LOST_DATA, now);
                 Wd17xxOutcome::default()
             }
         }
     }
 
     fn start_write_track(&mut self, now: u64) -> Wd17xxOutcome {
-        let write_protected = self
-            .reachable(self.drive_select)
-            .is_some_and(|mounted| mounted.image().write_protected);
-        if self.reachable(self.drive_select).is_none() {
-            self.complete_error(STATUS_RECORD_NOT_FOUND);
+        if !self.disk_present() {
+            self.complete_error(STATUS_RECORD_NOT_FOUND, now);
             return Wd17xxOutcome::default();
         }
-        if write_protected {
-            self.complete_error(STATUS_WRITE_PROTECT | STATUS_WRITE_FAULT);
+        if let Some(error) = self.write_protect_error() {
+            self.complete_error(error, now);
             return Wd17xxOutcome::default();
         }
         // The whole raw track buffer is pulled in; the layout is parsed once the
@@ -1707,8 +1866,12 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.begin_write_transfer(length, PendingTransfer::WriteTrack, now)
     }
 
-    /// Raw byte count for a Write Track buffer, sized to the selected 3-mode media.
+    /// Raw byte count for a Write Track buffer: the bytes of one revolution of a
+    /// physical drive, or a size for the selected 3-mode media.
     fn write_track_buffer_len(&self) -> usize {
+        if let Some(length) = self.field_length() {
+            return length;
+        }
         // 2HD 1.44 MB streams the largest track; smaller media transfers fewer
         // bytes but the DMA count bounds the actual transfer.
         match (self.media_density, self.mode_b) {
@@ -1719,12 +1882,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     /// Completes a command with status error bits.
-    fn complete_error(&mut self, error_bits: u8) {
-        self.busy = false;
-        self.pending = PendingTransfer::None;
+    fn complete_error(&mut self, error_bits: u8, now: u64) {
         self.clear_pio();
-        self.status = error_bits;
-        self.raise_irq();
+        self.end_command(error_bits, now);
     }
 
     /// Clears staged PIO data and the DRQ line.
@@ -1740,30 +1900,14 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// is the number of bytes the DMA channel actually accepted.
     pub fn on_read_dma_complete(&mut self, now: u64, bytes_transferred: usize) {
         match self.pending {
-            PendingTransfer::ReadSector { length } => {
-                if bytes_transferred < length {
-                    // The DMA count was exhausted mid-sector.
-                    self.busy = false;
-                    self.pending = PendingTransfer::None;
-                    self.status = STATUS_LOST_DATA;
-                    self.raise_irq();
-                    return;
-                }
-                if self.transfer_result_status != 0 {
-                    self.finish_transfer(self.transfer_result_status);
-                    return;
-                }
-                if self.command & CMD_MULTI_SECTOR != 0 && self.advance_multi_sector() {
-                    self.pending = PendingTransfer::None;
-                    self.command_task_cycle = Some(now.saturating_add(self.sector_delay_cycles()));
-                    return;
-                }
-                self.finish_transfer(self.transfer_result_status);
+            PendingTransfer::ReadSector { length } if bytes_transferred < length => {
+                // The DMA count was exhausted mid-sector.
+                self.end_command(STATUS_LOST_DATA, now);
             }
-            PendingTransfer::ReadAddress | PendingTransfer::ReadTrack => {
-                self.finish_transfer(0);
-            }
-            _ => {}
+            PendingTransfer::ReadSector { .. }
+            | PendingTransfer::ReadAddress
+            | PendingTransfer::ReadTrack => self.end_record(now),
+            PendingTransfer::None | PendingTransfer::WriteSector | PendingTransfer::WriteTrack => {}
         }
     }
 
@@ -1772,7 +1916,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     pub fn on_write_dma_complete(&mut self, now: u64, data: &[u8]) {
         match self.pending {
             PendingTransfer::WriteSector => {
-                let target = self.find_command_sector();
+                let target = self.transferred_sector();
                 let deleted_mark = self.command & CMD_DELETED_DATA_MARK != 0;
                 if self.presence.present(self.drive_select) {
                     self.access.record();
@@ -1782,24 +1926,57 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 {
                     mounted.write_sector_at(track_index, slot, data, deleted_mark);
                 }
-                if self.command & CMD_MULTI_SECTOR != 0 && self.advance_multi_sector() {
-                    self.pending = PendingTransfer::None;
-                    self.command_task_cycle = Some(now.saturating_add(self.sector_delay_cycles()));
-                    return;
-                }
-                self.finish_transfer(0);
+                self.end_record(now);
             }
             PendingTransfer::WriteTrack => {
                 self.write_track(data);
-                self.finish_transfer(0);
+                self.end_record(now);
             }
-            _ => {}
+            PendingTransfer::None
+            | PendingTransfer::ReadSector { .. }
+            | PendingTransfer::ReadAddress
+            | PendingTransfer::ReadTrack => {}
         }
     }
 
+    /// Ends the record after its last byte was transferred. The record on a
+    /// physical drive ends once its CRC passed the head.
+    fn end_record(&mut self, now: u64) {
+        if self.rotational.is_some() {
+            self.await_record_end();
+        } else {
+            self.complete_record(now);
+        }
+    }
+
+    /// Continues a multi-sector transfer with the next record or ends the
+    /// command.
+    fn complete_record(&mut self, now: u64) {
+        let sector_transfer = matches!(
+            self.pending,
+            PendingTransfer::ReadSector { .. } | PendingTransfer::WriteSector
+        );
+        if sector_transfer
+            && self.transfer_result_status == 0
+            && self.command & CMD_MULTI_SECTOR != 0
+            && self.advance_multi_sector()
+        {
+            self.pending = PendingTransfer::None;
+            self.schedule_next_record(now);
+            return;
+        }
+        self.finish_transfer(self.transfer_result_status, now);
+    }
+
     /// Advances to the next record for a multi-sector transfer. Returns true when
-    /// the track holds a record with a higher number.
+    /// the track holds a record with a higher number. A physical drive always
+    /// searches the next record.
     fn advance_multi_sector(&mut self) -> bool {
+        if let Some(engine) = &mut self.rotational {
+            engine.follow_record();
+            self.sector_reg = self.sector_reg.wrapping_add(1);
+            return true;
+        }
         let track_index = self.track_index();
         let higher_record = self.reachable(self.drive_select).is_some_and(|mounted| {
             let image = mounted.image();
@@ -1816,12 +1993,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     /// Ends a transfer command. LOST DATA of a dropped byte stays set.
-    fn finish_transfer(&mut self, extra_status: u8) {
-        self.busy = false;
-        self.pending = PendingTransfer::None;
+    fn finish_transfer(&mut self, extra_status: u8, now: u64) {
         self.drq = false;
-        self.status = extra_status | (self.status & STATUS_LOST_DATA);
-        self.raise_irq();
+        self.end_command(extra_status | (self.status & STATUS_LOST_DATA), now);
     }
 
     /// Reformats the physical track from a Write Track byte stream and stores
@@ -2093,7 +2267,7 @@ mod tests {
     #[test]
     fn a_taken_floppy_keeps_its_writes_in_another_drive() {
         let mut fdc = towns_fdc_with_disk();
-        fdc.write_sector_register(2);
+        fdc.write_sector_register(2, 0);
         let outcome = run_command(&mut fdc, 0xA0);
         assert_eq!(outcome.dma_write_len, Some(256));
         fdc.on_write_dma_complete(0, &[0x5A; 256]);
@@ -2118,7 +2292,7 @@ mod tests {
             POWER_ON_CYCLE,
             DELAY_CYCLES,
         );
-        fdc.write_sector_register(1);
+        fdc.write_sector_register(1, 0);
         fdc.write_command(command, 0);
         fdc.run_task(0);
         fdc
@@ -2215,8 +2389,8 @@ mod tests {
             DELAY_CYCLES,
         );
         fdc.set_side(1, POWER_ON_CYCLE);
-        fdc.write_track_register(0xE2);
-        fdc.write_sector_register(0xF2);
+        fdc.write_track_register(0xE2, 0);
+        fdc.write_sector_register(0xF2, 0);
         fdc
     }
 
@@ -2265,7 +2439,7 @@ mod tests {
             POWER_ON_CYCLE,
             DELAY_CYCLES,
         );
-        fdc.write_sector_register(1);
+        fdc.write_sector_register(1, 0);
         fdc.write_command(COMMAND_READ_SECTOR, 0);
         fdc.run_task(0);
         assert_eq!(fdc.pio_read_buffer, [2; 256]);
@@ -2273,7 +2447,7 @@ mod tests {
 
         for record in [3, 4] {
             for command in [COMMAND_READ_SECTOR, COMMAND_WRITE_SECTOR] {
-                fdc.write_sector_register(record);
+                fdc.write_sector_register(record, 0);
                 fdc.write_command(command, 0);
                 fdc.run_task(0);
                 assert!(!fdc.busy);
@@ -2371,7 +2545,7 @@ mod tests {
         let mut fdc = towns_fdc_with_disk();
         assert!(!fdc.take_drive_access());
 
-        fdc.write_sector_register(1);
+        fdc.write_sector_register(1, 0);
         let outcome = run_command(&mut fdc, 0x80);
         let bytes = outcome.dma_read.expect("read sector transfers data");
         fdc.on_read_dma_complete(0, bytes.len());
@@ -2388,7 +2562,7 @@ mod tests {
     fn write_sector_and_write_track_record_drive_access() {
         let mut fdc = towns_fdc_with_disk();
 
-        fdc.write_sector_register(2);
+        fdc.write_sector_register(2, 0);
         let outcome = run_command(&mut fdc, 0xA0);
         assert_eq!(outcome.dma_write_len, Some(256));
         assert!(!fdc.take_drive_access());
@@ -2553,7 +2727,8 @@ mod tests {
         run_command(&mut fdc, 0xD8);
         fdc.read_status(0);
         let state = fdc.capture_state().expect("capture of the state");
-        fdc.restore_state(state).expect("restore of the state");
+        fdc.restore_state(state, POWER_ON_CYCLE)
+            .expect("restore of the state");
         fdc.flush_all().expect("flush succeeds");
         fdc.eject(0);
         fdc.insert(
@@ -2723,7 +2898,7 @@ mod tests {
             SWAP_CYCLE,
             DELAY_CYCLES,
         );
-        fdc.write_sector_register(1);
+        fdc.write_sector_register(1, 0);
         fdc.write_command(COMMAND_READ_SECTOR, SWAP_CYCLE);
         let task_cycle = fdc.next_task_cycle().expect("the read task is scheduled");
         let outcome = fdc.run_task(task_cycle);
@@ -2794,7 +2969,8 @@ mod tests {
         );
         let state = fdc.capture_state().expect("capture of the state");
         fdc.complete_arrivals(ARRIVAL_CYCLE);
-        fdc.restore_state(state).expect("restore of the state");
+        fdc.restore_state(state, POWER_ON_CYCLE)
+            .expect("restore of the state");
 
         assert_eq!(fdc.arrival_cycle(), Some(ARRIVAL_CYCLE));
         assert!(!fdc.drive_has_media(0));

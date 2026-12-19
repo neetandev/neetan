@@ -8,11 +8,14 @@ use super::{
     FloppyDrive, MAX_STATE_TIME_OR_POSITION, MediaDensity, NANOSECONDS_PER_SECOND,
     POSITION_UNITS_PER_REVOLUTION, RecordedSector, Spindle, TrackEncoding, TrackLayout,
 };
-use crate::floppy::{FloppyImage, d88::D88Sector};
+use crate::floppy::{
+    FloppyImage,
+    d88::{D88MediaType, D88Sector},
+};
 
 /// Returns the drive time of a cycle count of a clock at `clock_hz`.
-pub fn clock_cycles_to_nanoseconds(cycles: u64, clock_hz: u32) -> u64 {
-    (u128::from(cycles) * NANOSECONDS_PER_SECOND / u128::from(clock_hz)) as u64
+pub const fn clock_cycles_to_nanoseconds(cycles: u64, clock_hz: u32) -> u64 {
+    (cycles as u128 * NANOSECONDS_PER_SECOND / clock_hz as u128) as u64
 }
 
 /// Returns the first cycle of a clock at `clock_hz` at or after a drive time.
@@ -24,6 +27,14 @@ pub fn nanoseconds_to_clock_cycle(nanoseconds: u64, clock_hz: u32) -> u64 {
 /// Returns the position of the index pulse `pulses` after `position`.
 pub fn index_position(position: u64, pulses: u64) -> u64 {
     (position / POSITION_UNITS_PER_REVOLUTION + pulses) * POSITION_UNITS_PER_REVOLUTION
+}
+
+/// Returns the density for which a disk was recorded.
+pub fn recorded_density(image: &FloppyImage) -> MediaDensity {
+    match image.media_type {
+        D88MediaType::Disk2HD => MediaDensity::High,
+        D88MediaType::Disk2DD | D88MediaType::Disk2D => MediaDensity::Double,
+    }
 }
 
 /// Returns the recording mode of a track, or `None` without sectors.
@@ -173,10 +184,16 @@ pub struct PassingId<'a> {
     pub sector: &'a D88Sector,
     /// Position of the ID address mark.
     pub id_address_mark: u64,
+    /// Position of the first byte of the ID field.
+    pub id_field: u64,
     /// Position after the CRC of the ID field.
     pub id_end: u64,
     /// Position of the first data byte.
     pub data_start: u64,
+    /// Position after the last data byte.
+    pub data_end: u64,
+    /// Position after the CRC of the data field.
+    pub crc_end: u64,
 }
 
 /// Recorded track of a disk with the layout of the standard format.
@@ -259,8 +276,11 @@ impl<'a> DiskTrack<'a> {
                     slot,
                     sector,
                     id_address_mark,
+                    id_field: position(placement.id_field),
                     id_end: position(placement.id_end),
                     data_start: position(placement.data_start),
+                    data_end: position(placement.data_end),
+                    crc_end: position(placement.crc_end),
                 };
                 if accept(&passing) {
                     return Some(passing);

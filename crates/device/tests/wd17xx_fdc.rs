@@ -141,7 +141,7 @@ fn seek_updates_track_register() {
 #[test]
 fn read_sector_returns_data_and_completes() {
     let mut fdc = make_controller();
-    fdc.write_sector_register(3);
+    fdc.write_sector_register(3, 0);
     fdc.write_command(0x80, 0); // Read single sector
     let outcome = fdc.run_task(0);
     let data = outcome.dma_read.expect("read sector yields DMA data");
@@ -159,7 +159,7 @@ fn read_sector_returns_data_and_completes() {
 #[test]
 fn short_dma_read_sets_lost_data() {
     let mut fdc = make_controller();
-    fdc.write_sector_register(1);
+    fdc.write_sector_register(1, 0);
     fdc.write_command(0x80, 0);
     let outcome = fdc.run_task(0);
     let data = outcome.dma_read.unwrap();
@@ -176,7 +176,7 @@ fn short_dma_read_sets_lost_data() {
 #[test]
 fn missing_sector_reports_record_not_found() {
     let mut fdc = make_controller();
-    fdc.write_sector_register(99); // No such record on the track.
+    fdc.write_sector_register(99, 0); // No such record on the track.
     fdc.write_command(0x80, 0);
     let outcome = fdc.run_task(0);
     assert!(outcome.dma_read.is_none());
@@ -239,7 +239,7 @@ fn read_sector_matches_by_id_and_ignores_the_size_code() {
     );
     fdc.write_drive_control(IRQ_ENABLE | MOTOR, 0);
 
-    fdc.write_sector_register(6);
+    fdc.write_sector_register(6, 0);
     fdc.write_command(0x80, 0); // Read single sector
     let outcome = fdc.run_task(0);
     let data = outcome.dma_read.expect("the 512-byte record is found");
@@ -255,7 +255,7 @@ fn read_sector_matches_by_id_and_ignores_the_size_code() {
 #[test]
 fn write_sector_round_trips() {
     let mut fdc = make_controller();
-    fdc.write_sector_register(4);
+    fdc.write_sector_register(4, 0);
     fdc.write_command(0xA0, 0); // Write single sector
     let outcome = fdc.run_task(0);
     assert_eq!(outcome.dma_write_len, Some(SECTOR_SIZE));
@@ -265,7 +265,7 @@ fn write_sector_round_trips() {
     assert!(fdc.irq_line());
 
     // Read it back.
-    fdc.write_sector_register(4);
+    fdc.write_sector_register(4, 0);
     fdc.write_command(0x80, 0);
     let read = fdc.run_task(0).dma_read.unwrap();
     assert_eq!(read, new_data);
@@ -292,7 +292,7 @@ fn read_address_returns_chrn() {
 #[test]
 fn force_interrupt_clears_busy() {
     let mut fdc = make_controller();
-    fdc.write_sector_register(1);
+    fdc.write_sector_register(1, 0);
     fdc.write_command(0x80, 0); // start a command (BUSY)
     fdc.write_command(0xD0, 0); // Force Interrupt, no IRQ
     let status = fdc.read_status(0);
@@ -360,7 +360,7 @@ fn side_select_bit_sets_head_one() {
     // Side bit high should select side 1 (errata: 0 = side 0, 1 = side 1).
     fdc.write_drive_control(IRQ_ENABLE | MOTOR | SIDE_ONE, 0);
     // The single-track fixture has no head-1 track, so a read finds no sector.
-    fdc.write_sector_register(1);
+    fdc.write_sector_register(1, 0);
     fdc.write_command(0x80, 0);
     let outcome = fdc.run_task(0);
     assert!(
@@ -388,7 +388,7 @@ fn make_pio_controller() -> X1Wd17xxFdc {
 #[test]
 fn pio_read_sector_streams_bytes_via_data_register() {
     let mut fdc = make_pio_controller();
-    fdc.write_sector_register(3);
+    fdc.write_sector_register(3, 0);
     fdc.write_command(0x80, 0); // Read single sector
     let outcome = fdc.run_task(0);
     // PIO mode stages the data internally instead of requesting a DMA block.
@@ -423,7 +423,7 @@ fn pio_read_sector_streams_bytes_via_data_register() {
 #[test]
 fn pio_write_sector_round_trips_via_data_register() {
     let mut fdc = make_pio_controller();
-    fdc.write_sector_register(4);
+    fdc.write_sector_register(4, 0);
     fdc.write_command(0xA0, 0); // Write single sector
     let outcome = fdc.run_task(0);
     assert!(outcome.dma_write_len.is_none(), "PIO does not request DMA");
@@ -447,7 +447,7 @@ fn pio_write_sector_round_trips_via_data_register() {
     assert!(fdc.irq_line());
 
     // Read it back over the DMA-free PIO path.
-    fdc.write_sector_register(4);
+    fdc.write_sector_register(4, 0);
     fdc.write_command(0x80, now);
     fdc.run_task(now);
     let mut read = Vec::new();
@@ -463,7 +463,7 @@ fn pio_data_register_write_latches_seek_target() {
     let mut fdc = make_pio_controller();
 
     // Leave a stale, nonzero value in the data register by reading a sector.
-    fdc.write_sector_register(3);
+    fdc.write_sector_register(3, 0);
     fdc.write_command(0x80, 0);
     fdc.run_task(0);
     let stale = fdc.read_data_pio(0);
@@ -594,7 +594,7 @@ fn write_protected_media_rejects_sector_writes() {
 #[test]
 fn multi_sector_read_advances_until_the_end_of_the_track() {
     let mut controller = make_controller();
-    controller.write_sector_register(1);
+    controller.write_sector_register(1, 0);
     controller.write_command(0x90, 0);
     for record in 1..=SECTORS_PER_TRACK {
         let outcome = controller.run_task(0);
@@ -626,7 +626,7 @@ fn read_and_write_track_use_hardware_commands() {
     format_stream[..5].copy_from_slice(&[0xFE, 0, 0, 1, SIZE_CODE]);
     controller.on_write_dma_complete(0, &format_stream);
 
-    controller.write_sector_register(1);
+    controller.write_sector_register(1, 0);
     controller.write_command(0x80, 0);
     let data = controller
         .run_task(0)

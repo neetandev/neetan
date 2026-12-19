@@ -86,12 +86,14 @@ use super::{
 use crate::{
     floppy::{
         FloppyImage,
-        d88::{D88MediaType, D88Sector, SectorDefect},
+        d88::{D88Sector, SectorDefect},
     },
     floppy_drive::{
         CRC_BYTES, DriveModel, FloppyDrive, MAX_STATE_TIME_OR_POSITION, MediaDensity,
         POSITION_UNITS_PER_REVOLUTION, RecordedSector, StepDirection, TrackEncoding, TrackLayout,
-        disk_access::{DiskTrack, DriveWait, HeadLoad, index_position, recorded_encoding},
+        disk_access::{
+            DiskTrack, DriveWait, HeadLoad, index_position, recorded_density, recorded_encoding,
+        },
     },
 };
 
@@ -1239,11 +1241,8 @@ impl FdcSequencer {
     ) -> Option<&'a FloppyImage> {
         let image = medium.image?;
         let encoding = recorded_encoding(image, track_index)?;
-        let disk_density = match image.media_type {
-            D88MediaType::Disk2HD => MediaDensity::High,
-            D88MediaType::Disk2DD | D88MediaType::Disk2D => MediaDensity::Double,
-        };
-        (medium.density == disk_density && encoding == Self::command_encoding(fdc)).then_some(image)
+        (medium.density == recorded_density(image) && encoding == Self::command_encoding(fdc))
+            .then_some(image)
     }
 
     /// Returns the completion latency of the active command.
@@ -1997,7 +1996,7 @@ mod tests {
             d88::{
                 D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED,
                 D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
-                D88_STATUS_NO_ID_ADDRESS_MARK, D88_STATUS_NORMAL, D88Disk,
+                D88_STATUS_NO_ID_ADDRESS_MARK, D88_STATUS_NORMAL, D88Disk, D88MediaType,
             },
             test_support::{NFD_R1_SECTOR_BYTES, build_nfd_r1, build_nfd_r1_special_reads},
         },

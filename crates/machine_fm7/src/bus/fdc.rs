@@ -185,8 +185,8 @@ impl<T: TraceSink> Fm7Bus<T> {
                 self.sync_fdc_schedule();
                 self.sync_fdc_interrupt();
             }
-            PORT_FDC_TRACK => self.fdc.write_track_register(value),
-            PORT_FDC_SECTOR => self.fdc.write_sector_register(value),
+            PORT_FDC_TRACK => self.fdc.write_track_register(value, now),
+            PORT_FDC_SECTOR => self.fdc.write_sector_register(value, now),
             PORT_FDC_DATA => {
                 self.fdc.write_data_pio(value, now);
                 self.sync_fdc_schedule();
