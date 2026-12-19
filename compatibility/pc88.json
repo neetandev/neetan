@@ -54,6 +54,22 @@
       "version": "2026.12.5"
     },
     {
+      "title": "Xanadu",
+      "title-original": "ザナドゥ",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1985,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "This is the PC-8001mkIISR version and needs the n80sr boot mode. The game uses a player disk in drive 2. To make one, boot Disk B with a blank disk in drive 2.",
+        "ja": "PC-8001mkIISR版のため、ブートモードn80srが必要です。ドライブ2のプレイヤーディスクを使用します。ドライブ2にブランクディスクを入れてDisk Bを起動すると作成できます"
+      },
+      "machine": "PC8801MC",
+      "boot-mode": "n80sr",
+      "status": "working",
+      "version": "2026.12.6"
+    },
+    {
       "title": "Ys",
       "title-original": "イース",
       "developer": "Nihon Falcom",
