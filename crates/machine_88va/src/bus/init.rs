@@ -63,7 +63,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             mouse: MouseVa::default(),
             joystick_port_a: 0xFF,
             joystick_port_b: 0xFF,
-            joystick_selected: false,
+            joystick_selected: true,
             keyboard: KeyboardVa::default(),
             cgrom: CgromVa::default(),
             renderer,

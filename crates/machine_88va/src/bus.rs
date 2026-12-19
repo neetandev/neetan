@@ -145,9 +145,9 @@ pub struct Pc88VaBus<T: TraceSink = NoTrace> {
     /// Joystick trigger lines for the OPN port B read (register 0x0F), active
     /// low: bit0 trigger1, bit1 trigger2; bits 7:2 = 1.
     pub(crate) joystick_port_b: u8,
-    /// Which device the shared mouse/joystick port (SSG 0x0E/0x0F) reports. The
-    /// VA connects either a mouse or a joypad at a time, not both; this picks which,
-    /// switched by whichever device last got input.
+    /// Selects the device on the shared mouse/joystick port (SSG 0x0E/0x0F): the
+    /// joystick when set, the mouse when clear. The joystick is connected at power
+    /// on. Each input connects its own device.
     pub(crate) joystick_selected: bool,
     /// HLE keyboard: a scancode FIFO raising master IRQ1.
     pub(crate) keyboard: KeyboardVa,
