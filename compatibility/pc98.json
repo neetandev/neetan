@@ -631,6 +631,22 @@
       ]
     },
     {
+      "title": "Revival Xanadu",
+      "title-original": "リバイバルザナドゥ",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1995,
+      "genre": "Action RPG",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.6",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
       "title": "SimCity 2000",
       "title-original": "シムシティ2000",
       "developer": "Maxis",
