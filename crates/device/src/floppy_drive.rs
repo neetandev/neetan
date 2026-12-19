@@ -34,7 +34,7 @@ mod models;
 
 use std::collections::BTreeMap;
 
-pub use models::FD1155D;
+pub use models::{FD1155D, FD1155D_300_RPM};
 
 /// Spindle position units per revolution (32 fraction bits).
 pub const POSITION_UNITS_PER_REVOLUTION: u64 = 1 << 32;
@@ -455,6 +455,12 @@ impl Spindle {
         self.state.motor_on
     }
 
+    /// Returns whether the motor is powered or the disk still turns at `now`.
+    pub fn turns_at(&self, now: u64) -> bool {
+        let elapsed = now.saturating_sub(self.state.reference_nanoseconds);
+        self.state.motor_on || self.speed_after(elapsed) > 0
+    }
+
     /// Returns the spindle position at drive time `now`.
     pub fn position_at(&self, now: u64) -> u64 {
         let elapsed = now.saturating_sub(self.state.reference_nanoseconds);
@@ -604,13 +610,33 @@ impl FloppyDrive {
     /// Creates a drive whose spindle turns at full speed from drive time zero
     /// and whose head stands on cylinder 0.
     pub fn spinning(model: DriveModel) -> Self {
-        Self {
+        Self::with_spindle(
             model,
-            spindle: Spindle::at_speed(
+            Spindle::at_speed(
                 model.revolution_nanoseconds,
                 model.spin_up_nanoseconds,
                 model.coast_down_nanoseconds,
             ),
+        )
+    }
+
+    /// Creates a drive with a spindle at standstill and its head on cylinder 0.
+    pub fn stopped(model: DriveModel) -> Self {
+        Self::with_spindle(
+            model,
+            Spindle::stopped(
+                model.revolution_nanoseconds,
+                model.spin_up_nanoseconds,
+                model.coast_down_nanoseconds,
+            ),
+        )
+    }
+
+    /// Creates a drive with the given spindle and its head on cylinder 0.
+    fn with_spindle(model: DriveModel, spindle: Spindle) -> Self {
+        Self {
+            model,
+            spindle,
             carriage: CarriageState {
                 rotor_step: 0,
                 phase_step: 0,
@@ -685,6 +711,11 @@ impl FloppyDrive {
     /// Forgets the weak sector reads of the medium after a media change.
     pub fn change_medium(&mut self) {
         self.weak_reads.clear();
+    }
+
+    /// Returns the drive model.
+    pub fn model(&self) -> &DriveModel {
+        &self.model
     }
 
     /// Returns the spindle motor.

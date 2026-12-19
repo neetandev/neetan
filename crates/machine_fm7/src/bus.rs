@@ -620,7 +620,7 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.scheduler.restore_state(state.scheduler)?;
         self.psg.restore_state(state.psg)?;
         self.beeper.restore_state(state.beeper)?;
-        self.fdc.restore_state(state.fdc)?;
+        self.fdc.restore_state(state.fdc, state.current_cycle)?;
         self.cassette.restore_state(state.cassette)?;
         self.renderer.restore_state(state.renderer)?;
         self.interrupts = state.interrupts;

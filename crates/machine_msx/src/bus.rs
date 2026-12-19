@@ -461,7 +461,7 @@ impl<T: TraceSink> MsxBus<T> {
             .into());
         }
         match (&mut self.fdc, state.fdc) {
-            (Some(fdc), Some(fdc_state)) => fdc.restore_state(fdc_state)?,
+            (Some(fdc), Some(fdc_state)) => fdc.restore_state(fdc_state, state.current_cycle)?,
             (None, None) => {}
             _ => {
                 return Err(

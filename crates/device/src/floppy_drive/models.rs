@@ -34,3 +34,13 @@ pub const FD1155D: DriveModel = DriveModel {
     head_load_settle_nanoseconds: 12_000_000,
     last_cylinder: 83,
 };
+
+/// [`FD1155D`] mechanism that turns the disk at 300 rpm for 250 kbit/s in
+/// double density MFM. One revolution holds 6250 bytes. High density turns at
+/// 300 rpm too, and a track formatted for 360 rpm leaves a longer gap ahead of
+/// the index pulse.
+pub const FD1155D_300_RPM: DriveModel = DriveModel {
+    revolution_nanoseconds: 200_000_000,
+    double_density_bits_per_second: 250_000,
+    ..FD1155D
+};

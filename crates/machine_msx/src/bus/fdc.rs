@@ -142,8 +142,8 @@ impl<T: TraceSink> MsxBus<T> {
                     ));
                 }
             }
-            FDC_TRACK => controller.write_track_register(value),
-            FDC_SECTOR => controller.write_sector_register(value),
+            FDC_TRACK => controller.write_track_register(value, now),
+            FDC_SECTOR => controller.write_sector_register(value, now),
             FDC_DATA => controller.write_data_pio(value, now),
             FDC_SIDE => controller.set_side(value, now),
             FDC_DRIVE_CONTROL => {
