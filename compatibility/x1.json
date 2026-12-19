@@ -127,6 +127,21 @@
       "version": "2026.12.5"
     },
     {
+      "title": "Sorcerian",
+      "title-original": "ソーサリアン",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1988,
+      "genre": "RPG",
+      "notes": {
+        "en": "Needs the emulator setting \"Keyboard mode\" (x1-keyboard) set to B. The user disk and the scenario disks go into drive 2.",
+        "ja": "エミュレーターの設定「キーボードモード」(x1-keyboard)をBにしてください。ユーザーディスクとシナリオディスクはドライブ2に入れます"
+      },
+      "machine": "X1TURBO",
+      "status": "working",
+      "version": "2026.12.6"
+    },
+    {
       "title": "Super Laydock: Mission Striker",
       "title-original": "スーパーレイドック ミッションストライカー",
       "developer": "T&E Soft",
