@@ -10,6 +10,7 @@
 
 mod at;
 mod missing_sector;
+mod sector_outcome;
 pub mod sequencer;
 mod x68k;
 
@@ -22,6 +23,7 @@ use at::{AT_DRIVE_COUNT, AT_DRIVES_READY_MASK};
 pub use at::{DorEffect, FdcDataRate};
 use common::{DriveAccessFlag, warn};
 pub use missing_sector::missing_sector_status;
+pub use sector_outcome::{SectorCommand, SectorOutcome, find_sector_outcome, sector_outcome};
 
 use crate::{
     floppy::{
@@ -237,6 +239,11 @@ pub struct Upd765aFdcState {
     pub scan_condition_held: bool,
     /// Whether all compared bytes of the current SCAN sector are equal.
     pub scan_bytes_equal: bool,
+    /// Handling of the current sector by the active data command.
+    pub sector_outcome: SectorOutcome,
+    /// Whether the active command skipped a sector because of its data address
+    /// mark. ST2 reports it as Control Mark.
+    pub mark_skipped: bool,
     /// Last byte that passed through the data register in either direction.
     pub data_latch: u8,
 }}
@@ -355,6 +362,11 @@ pub const ST1_OVERRUN: u8 = 0x10;
 
 /// ST1 bit 5: DE (Data Error) - CRC error in the ID or data field.
 pub const ST1_DATA_ERROR: u8 = 0x20;
+
+/// Bytes of an MFM track from the end of a data field to the end of the next
+/// ID field: the data CRC, the gap 3 of a 256-byte format, the sync bytes, the
+/// ID address mark, the ID and its CRC.
+pub const SECTOR_ID_DISTANCE_BYTES: u64 = 2 + 54 + 12 + 4 + 4 + 2;
 
 /// ST2 bit 0: MD (Missing Address Mark in Data Field).
 pub const ST2_MISSING_DATA_ADDRESS_MARK: u8 = 0x01;
@@ -547,6 +559,8 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 exec_pio: false,
                 exec_dma: false,
                 scan_condition_held: false,
+                sector_outcome: SectorOutcome::default(),
+                mark_skipped: false,
                 scan_bytes_equal: false,
                 data_latch: 0,
             },
@@ -1107,24 +1121,39 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         false
     }
 
+    /// Returns whether a SCAN ends at the current sector: the sector meets the
+    /// condition, its mark or its defect ends the command, or it is the last
+    /// one.
+    pub fn scan_ends_at_sector(&self) -> bool {
+        (self.execution_sector_done() && self.scan_sector_satisfied())
+            || self.state.sector_outcome.ends_command
+            || self.at_last_sector()
+    }
+
     /// Completes a SCAN with the verdict of the current sector. C/H/R keep the
-    /// sector of a hit and of a partial comparison. They advance past a
-    /// completely compared sector without a hit.
+    /// sector of a hit, of a partial comparison and of a mark or a defect that
+    /// ends the command. They advance past any other completely compared sector.
+    /// An error of the sector replaces the verdict.
     pub fn complete_scan(&mut self) {
-        let sector_done = self.execution_sector_done();
-        if sector_done && self.scan_sector_satisfied() {
-            let st2 = if self.state.scan_bytes_equal {
-                ST2_SCAN_EQUAL_HIT
-            } else {
-                0
-            };
-            self.complete_success_with_status(0, st2);
+        let outcome = self.state.sector_outcome;
+        if outcome.abnormal {
+            self.end_command_at_sector();
             return;
         }
-        if sector_done {
+        let sector_done = self.execution_sector_done();
+        let verdict = if !sector_done || !self.scan_sector_satisfied() {
+            ST2_SCAN_NOT_SATISFIED
+        } else if self.state.scan_bytes_equal {
+            ST2_SCAN_EQUAL_HIT
+        } else {
+            0
+        };
+        if outcome.ends_command {
+            self.note_sector_transfer();
+        } else if sector_done && !self.scan_sector_satisfied() {
             self.advance_scan_sector();
         }
-        self.complete_success_with_status(0, ST2_SCAN_NOT_SATISFIED);
+        self.complete_success_with_status(outcome.st1, outcome.st2 | verdict);
     }
 
     /// Compares one SCAN byte pair under the active condition. A byte of 0xFF
@@ -1155,7 +1184,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         // ST0: normal termination (IC=00), head, drive.
         self.state.result[0] = self.state.sector_hd_us & HD_US_MASK;
         self.state.result[1] = st1;
-        self.state.result[2] = st2;
+        self.state.result[2] = st2 | self.skipped_mark_status();
         self.state.result[3] = self.state.c;
         self.state.result[4] = self.state.h;
         self.state.result[5] = self.state.r;
@@ -1172,13 +1201,22 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.state.result[0] =
             ST0_ABNORMAL_TERMINATION | st0_extra | (self.state.hd_us & HD_US_MASK);
         self.state.result[1] = st1;
-        self.state.result[2] = st2;
+        self.state.result[2] = st2 | self.skipped_mark_status();
         self.state.result[3] = self.state.c;
         self.state.result[4] = self.state.h;
         self.state.result[5] = self.state.r;
         self.state.result[6] = self.state.n;
         self.state.interrupt_pending = true;
         self.enter_result(7);
+    }
+
+    /// Returns the ST2 bits of the sectors the active command skipped.
+    fn skipped_mark_status(&self) -> u8 {
+        if self.state.mark_skipped {
+            ST2_CONTROL_MARK
+        } else {
+            0
+        }
     }
 
     /// Returns whether the current sector is the last one this command will
@@ -1512,10 +1550,13 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.poll_ready_lines();
     }
 
-    /// Selects the head and the drive of a data command.
+    /// Selects the head and the drive of a data command, which has not met a
+    /// sector yet.
     fn select_head_and_drive(&mut self, hd_us: u8) {
         self.state.hd_us = hd_us;
         self.state.sector_hd_us = hd_us;
+        self.state.sector_outcome = SectorOutcome::default();
+        self.state.mark_skipped = false;
     }
 
     /// Extracts C/H/R/N/EOT/GPL/DTL from data command parameters.

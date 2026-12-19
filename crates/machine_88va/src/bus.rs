@@ -515,7 +515,6 @@ impl<T: TraceSink> Pc88VaBus<T> {
                 }
                 Event88Va::FdcTcClear => {
                     self.tc_active = false;
-                    self.fdc.state.tc = false;
                 }
                 Event88Va::OpnaTimerA => {
                     self.soundboard.timer_expired(0, self.current_cycle);

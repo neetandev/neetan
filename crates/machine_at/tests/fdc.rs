@@ -3,7 +3,13 @@
 //! polling drain, and CMOS floppy drive types.
 
 use common::Bus;
-use device::floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage};
+use device::floppy::{
+    D88Disk, D88MediaType, D88Sector, FloppyImage,
+    d88::{
+        D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED, D88_STATUS_ID_CRC_ERROR,
+        D88_STATUS_NO_DATA_ADDRESS_MARK, D88_STATUS_NO_ID_ADDRESS_MARK,
+    },
+};
 use machine_at::{AtBus, LoadedRoms};
 
 /// DOR value: reset released, IRQ/DMA gate on, drive 0 selected, motor 0 on.
@@ -223,10 +229,12 @@ fn partial_write_fills_the_sector_with_zeros() {
         pump_until_result(&mut bus);
         assert_eq!(read_result7(&mut bus), [0, 0, 0, 0, 0, next_record, 2]);
 
-        program_dma_channel2(&mut bus, 0x4000, 1024, true);
-        issue_read(&mut bus, 0, 0, 5);
-        pump_until_result(&mut bus);
-        read_result7(&mut bus);
+        for (address, record) in [(0x4000, 5), (0x4200, 6)] {
+            program_dma_channel2(&mut bus, address, 512, true);
+            issue_read(&mut bus, 0, 0, record);
+            pump_until_result(&mut bus);
+            read_result7(&mut bus);
+        }
         for (range, expected) in [(0..100, written), (100..512, filled), (512..1024, 0x05)] {
             for offset in range {
                 assert_eq!(bus.read_byte(0x4000 + offset), expected, "byte {offset}");
@@ -439,6 +447,81 @@ fn scan_compares_the_sector_size_and_passes_an_empty_sector() {
         pump_until_result(&mut bus);
         let result = read_result7(&mut bus);
         assert_eq!(result[..6], expected);
+    }
+}
+
+/// Sector 2 of three sectors carries a data address mark and a D88 status. The
+/// DMA count covers three sectors. The host sends 0x22, the content of sector 2,
+/// for a WRITE DATA and 0x22 or 0x33, the content of sector 3, for a SCAN EQUAL.
+#[test]
+fn command_follows_the_mark_and_the_defect_of_a_sector() {
+    const DELETED: (u8, u8) = (D88_DELETED_MARK, D88_STATUS_DELETED);
+    const DATA_CRC: (u8, u8) = (0, D88_STATUS_DATA_CRC_ERROR);
+    const ID_CRC: (u8, u8) = (0, D88_STATUS_ID_CRC_ERROR);
+    const NO_DATA_MARK: (u8, u8) = (0, D88_STATUS_NO_DATA_ADDRESS_MARK);
+    const NO_ID_MARK: (u8, u8) = (0, D88_STATUS_NO_ID_ADDRESS_MARK);
+
+    for (mark, command, first_record, host, read_values, expected) in [
+        (DELETED, 0x46, 1, 0, vec![0x11, 0x22], [0, 0, 0x40, 0, 0, 2]),
+        (DELETED, 0x66, 1, 0, vec![0x11, 0x33], [0, 0, 0x40, 1, 0, 1]),
+        (DELETED, 0x4C, 2, 0, vec![0x22, 0x33], [0, 0, 0x40, 0, 0, 3]),
+        (
+            DATA_CRC,
+            0x46,
+            1,
+            0,
+            vec![0x11, 0x22],
+            [0x40, 0x20, 0x20, 0, 0, 2],
+        ),
+        (ID_CRC, 0x46, 1, 0, vec![0x11], [0x40, 0x20, 0, 0, 0, 2]),
+        (ID_CRC, 0x45, 2, 0x22, vec![], [0x40, 0x20, 0, 0, 0, 2]),
+        (
+            NO_DATA_MARK,
+            0x46,
+            1,
+            0,
+            vec![0x11],
+            [0x40, 0x01, 0x01, 0, 0, 2],
+        ),
+        (NO_ID_MARK, 0x46, 1, 0, vec![0x11], [0x40, 0x01, 0, 0, 0, 2]),
+        (DELETED, 0x51, 1, 0x33, vec![], [0, 0, 0x44, 0, 0, 2]),
+        (DELETED, 0x51, 1, 0x22, vec![], [0, 0, 0x48, 0, 0, 2]),
+        (DELETED, 0x71, 1, 0x33, vec![], [0, 0, 0x48, 0, 0, 3]),
+        (DELETED, 0x71, 1, 0x22, vec![], [0, 0, 0x44, 1, 0, 1]),
+        (DATA_CRC, 0x51, 1, 0x22, vec![], [0x40, 0x20, 0x20, 0, 0, 2]),
+    ] {
+        let reads = matches!(command & 0x1F, 0x06 | 0x0C);
+        let track = [0x11, 0x22, 0x33].map(|value| vec![value; 1024]);
+        let mut image = image_1024(1, track.to_vec());
+        let marked = image.sector_at_index_mut(0, 1).expect("sector 2");
+        (marked.deleted, marked.status) = mark;
+        let mut bus = build_bus();
+        bus.insert_floppy(0, image, None).unwrap();
+        bus.io_write_byte(0x3F2, DOR_RUNNING);
+        pump_one_millisecond(&mut bus);
+        bus.io_write_byte(0x3F7, 0x00);
+
+        for offset in 0..3072 {
+            bus.write_byte(0x3000 + offset, host);
+        }
+        program_dma_channel2(&mut bus, 0x3000, 3072, reads);
+        for byte in [command, 0, 0, 0, first_record, 3, 3, 0x1B, 1] {
+            bus.io_write_byte(0x3F5, byte);
+        }
+        pump_until_result(&mut bus);
+        let result = read_result7(&mut bus);
+        assert_eq!(
+            result[..6],
+            expected,
+            "{mark:X?} {command:#04X} {host:#04X}"
+        );
+        for (index, &value) in (0..).zip(&read_values) {
+            assert_eq!(bus.read_byte(0x3000 + index * 1024), value);
+        }
+        if reads {
+            let end = 0x3000 + read_values.len() as u32 * 1024;
+            assert_eq!(bus.read_byte(end), 0, "{mark:X?} {command:#04X}");
+        }
     }
 }
 

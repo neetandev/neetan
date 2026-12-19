@@ -237,6 +237,22 @@ impl<T: TraceSink> AtBus<T> {
         self.fdc.complete_error(0, st1, st2);
     }
 
+    /// Starts the sector named by C/H/R/N and returns the data that a read or a
+    /// SCAN of it uses. Returns `None` when the command ends before the data
+    /// field.
+    fn begin_fdc_sector(&mut self, drive: usize) -> Option<Vec<u8>> {
+        let Some((sector, outcome)) = self.fdc.command_sector(self.fdc.drive(drive)) else {
+            self.complete_fdc_missing_sector(drive);
+            return None;
+        };
+        let data = outcome.read_data(sector);
+        if !self.fdc.begin_sector(outcome) {
+            return None;
+        }
+        self.fdc.record_drive_access();
+        Some(data)
+    }
+
     fn handle_fdc_read_data(&mut self) {
         let drive = self.fdc.current_drive();
         self.trace_fdc_read(drive, self.fdc.current_track_index());
@@ -251,22 +267,7 @@ impl<T: TraceSink> AtBus<T> {
             return;
         }
 
-        loop {
-            let track_index = self.fdc.current_track_index();
-            let c = self.fdc.state.c;
-            let h = self.fdc.state.h;
-            let r = self.fdc.state.r;
-            let n = self.fdc.state.n;
-
-            let Some(data) = self
-                .fdc
-                .read_sector_data(drive, track_index, c, h, r, n)
-                .map(<[u8]>::to_vec)
-            else {
-                self.complete_fdc_missing_sector(drive);
-                break;
-            };
-
+        while let Some(data) = self.begin_fdc_sector(drive) {
             let dma_result = self.dma.transfer_write_to_memory(FDC_DMA_CHANNEL, &data);
             for (address, byte) in &dma_result.writes {
                 self.memory.write_physical(*address, *byte);
@@ -274,11 +275,11 @@ impl<T: TraceSink> AtBus<T> {
 
             if dma_result.terminal_count {
                 self.fdc.signal_terminal_count();
-                self.fdc.advance_sector();
-                self.fdc.complete_success();
+            }
+            if self.fdc.end_command_at_sector() {
                 break;
             }
-            if self.fdc.advance_sector() {
+            if self.fdc.advance_sector() || dma_result.terminal_count {
                 self.fdc.complete_success();
                 break;
             }
@@ -342,12 +343,7 @@ impl<T: TraceSink> AtBus<T> {
             let n = self.fdc.state.n;
             let sector_size = 128usize << (n as usize).min(7);
 
-            if self
-                .fdc
-                .read_sector_data(drive, track_index, c, h, r, n)
-                .is_none()
-            {
-                self.complete_fdc_missing_sector(drive);
+            if self.begin_fdc_sector(drive).is_none() {
                 break;
             }
 
@@ -433,22 +429,7 @@ impl<T: TraceSink> AtBus<T> {
         }
 
         let mut empty_sectors = 0;
-        loop {
-            let track_index = self.fdc.current_track_index();
-            let c = self.fdc.state.c;
-            let h = self.fdc.state.h;
-            let r = self.fdc.state.r;
-            let n = self.fdc.state.n;
-
-            let Some(data) = self
-                .fdc
-                .read_sector_data(drive, track_index, c, h, r, n)
-                .map(<[u8]>::to_vec)
-            else {
-                self.complete_fdc_missing_sector(drive);
-                break;
-            };
-
+        while let Some(data) = self.begin_fdc_sector(drive) {
             self.fdc.begin_scan_sector(&data);
             let dma_result = self
                 .dma
@@ -458,11 +439,10 @@ impl<T: TraceSink> AtBus<T> {
                 self.fdc.write_data(host_byte);
             }
 
-            let hit = self.fdc.execution_sector_done() && self.fdc.scan_sector_satisfied();
             if dma_result.terminal_count {
                 self.fdc.signal_terminal_count();
             }
-            if hit || dma_result.terminal_count || self.fdc.at_last_sector() {
+            if dma_result.terminal_count || self.fdc.scan_ends_at_sector() {
                 self.fdc.complete_scan();
                 break;
             }

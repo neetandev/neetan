@@ -14,8 +14,8 @@ use common::{
 use device::{
     floppy::d88::SectorDefect,
     upd765a_fdc::{
-        FdcAction, FdcCommand, FdcPhase, ST0_NOT_READY, ST1_DATA_ERROR, ST1_MISSING_ADDRESS_MARK,
-        ST1_NOT_WRITABLE, ST2_CONTROL_MARK, ST2_DATA_ERROR, ST2_MISSING_DATA_ADDRESS_MARK,
+        FdcAction, FdcCommand, FdcPhase, ST0_NOT_READY, ST1_MISSING_ADDRESS_MARK, ST1_NOT_WRITABLE,
+        ST2_CONTROL_MARK, SectorCommand, SectorOutcome, sector_outcome,
     },
 };
 
@@ -26,20 +26,6 @@ use crate::scheduler::Event60;
 /// interrupt, modelling the head-settle latency the disk BIOS expects before it
 /// issues Sense Interrupt Status.
 const SEEK_INTERRUPT_DELAY_CYCLES: u64 = 2000;
-
-save_state::runtime_state! {
-/// How the current read sector should terminate once its data has drained.
-#[derive(Clone, Copy, Default)]
-struct FdcSectorEnd {
-    /// ST1 bits to report.
-    st1: u8,
-    /// ST2 bits to report.
-    st2: u8,
-    /// Whether the command ends with abnormal termination (IC=01).
-    abnormal: bool,
-    /// Whether the command must end after this sector even before EOT.
-    terminate: bool,
-}}
 
 /// Outcome of loading the sector named by the current command.
 enum ReadLoad {
@@ -56,7 +42,7 @@ save_state::runtime_state! {
 #[derive(Clone, Default)]
 pub(crate) struct FdcReadState {
     /// Termination status computed for the sector currently draining.
-    end: FdcSectorEnd,
+    end: SectorOutcome,
     /// Next physical sector index for a READ TRACK transfer.
     phys_index: usize,
     /// Sectors still to transfer for a READ TRACK.
@@ -344,10 +330,10 @@ impl<T: TraceSink> Pc6000Bus<T> {
                 return ReadLoad::Missing;
             };
             let data = sector.data.clone();
-            let end = self.sector_end_for(sector.has_deleted_mark(), sector.defect());
+            let end = self.read_outcome(sector.has_deleted_mark(), sector.defect());
 
             // SK set skips a deleted-mark mismatch instead of flagging it.
-            if end.st2 & ST2_CONTROL_MARK != 0 && self.fdc.state.sk {
+            if end.skipped {
                 if self.fdc.advance_sector() {
                     self.fdc.complete_success();
                     return ReadLoad::Done;
@@ -406,7 +392,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             return true;
         }
         let end = self.fdc_read.end;
-        if end.terminate {
+        if end.ends_command {
             self.fdc.note_sector_transfer();
             if end.abnormal {
                 self.fdc.complete_error(0, end.st1, end.st2);
@@ -454,33 +440,27 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
-    /// Computes how a read sector should terminate given its data address
-    /// mark and its recorded defect, relative to whether the command is READ
-    /// DELETED DATA.
-    fn sector_end_for(&self, deleted_mark: bool, defect: SectorDefect) -> FdcSectorEnd {
-        let mut end = FdcSectorEnd::default();
-
-        // A deleted-data address mark that does not match the command type raises
-        // the control mark; the command still reads this sector then stops.
-        if deleted_mark != self.fdc.is_read_deleted() {
-            end.st2 |= ST2_CONTROL_MARK;
-            end.terminate = true;
-        }
-
-        let (st1, st2) = match defect {
-            SectorDefect::None => return end,
-            SectorDefect::IdCrcError => (ST1_DATA_ERROR, 0),
-            SectorDefect::DataCrcError => (ST1_DATA_ERROR, ST2_DATA_ERROR),
-            SectorDefect::NoIdAddressMark => (ST1_MISSING_ADDRESS_MARK, 0),
-            SectorDefect::NoDataAddressMark => {
-                (ST1_MISSING_ADDRESS_MARK, ST2_MISSING_DATA_ADDRESS_MARK)
-            }
+    /// Returns how the active read command handles a sector with the given data
+    /// address mark and recorded defect. The data of a sector with any defect
+    /// transfers, and the status reports the mark and the defect together.
+    fn read_outcome(&self, deleted_mark: bool, defect: SectorDefect) -> SectorOutcome {
+        let reads_deleted = self.fdc.is_read_deleted();
+        let command = if reads_deleted {
+            SectorCommand::ReadDeletedData
+        } else {
+            SectorCommand::ReadData
         };
-        end.st1 |= st1;
-        end.st2 |= st2;
-        end.abnormal = true;
-        end.terminate = true;
-        end
+        let skip = self.fdc.state.sk;
+        let mark_outcome = sector_outcome(command, skip, deleted_mark, SectorDefect::None);
+        let defect_outcome = sector_outcome(command, skip, reads_deleted, defect);
+        SectorOutcome {
+            st1: mark_outcome.st1 | defect_outcome.st1,
+            st2: mark_outcome.st2 | defect_outcome.st2,
+            skipped: mark_outcome.skipped,
+            rejected: false,
+            ends_command: mark_outcome.ends_command || defect_outcome.ends_command,
+            abnormal: defect_outcome.abnormal,
+        }
     }
 
     /// Begins a READ TRACK (READ DIAGNOSTIC): transfers every sector on the track
@@ -522,7 +502,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
         let data = sector.data.clone();
         // The result registers reflect the most recently read sector's ID.
         self.fdc.provide_read_id(c, h, r, n);
-        let end = self.sector_end_for(deleted_mark, defect);
+        let end = self.read_outcome(deleted_mark, defect);
         self.fdc_read.track_st1 |= end.st1;
         self.fdc_read.track_st2 |= end.st2;
         self.begin_read_transfer(&data);

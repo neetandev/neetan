@@ -70,6 +70,11 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
         self.access.take()
     }
 
+    /// Records a sector data transfer.
+    pub fn record_drive_access(&self) {
+        self.access.record();
+    }
+
     /// Reads the AT Digital Output Register.
     pub fn read_dor(&self) -> u8 {
         self.dor
