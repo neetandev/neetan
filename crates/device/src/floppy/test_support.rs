@@ -1,5 +1,10 @@
 //! Shared test-only image builders for the floppy modules.
 
+use super::{
+    FloppyImage,
+    d88::{D88_SINGLE_DENSITY_FLAG, D88Disk, D88MediaType, D88Sector},
+};
+
 const NFD_COMMON_HEADER_SIZE: usize = 0x120;
 const NFD_R1_TRACK_TABLE_SIZE: usize = 164 * 4;
 const NFD_R1_TRACK_HEADER_SIZE: usize = 16;
@@ -77,4 +82,54 @@ pub(crate) fn build_nfd_r1_special_reads(reads: &[(u8, [u8; 4], u8, Vec<u8>)]) -
         .copy_from_slice(&((head_size + entries.len()) as u32).to_le_bytes());
     image.splice(head_size..head_size, entries);
     image
+}
+
+/// Sector of a test track: whether it is recorded in MFM, its R, its N and the
+/// byte that fills it.
+pub(crate) type ModeSector = (bool, u8, u8, u8);
+
+/// Builds a 2HD disk from the sectors of each track in recording order. Every
+/// sector has C 0 and H 0.
+pub(crate) fn build_mode_tracks(tracks: &[&[ModeSector]]) -> FloppyImage {
+    let tracks = tracks
+        .iter()
+        .map(|sectors| {
+            let track = sectors
+                .iter()
+                .map(|&(mfm, record, size_code, fill)| D88Sector {
+                    cylinder: 0,
+                    head: 0,
+                    record,
+                    size_code,
+                    sector_count: sectors.len() as u16,
+                    mfm_flag: if mfm { 0x00 } else { D88_SINGLE_DENSITY_FLAG },
+                    deleted: 0x00,
+                    status: 0x00,
+                    reserved: [0; 5],
+                    data: vec![fill; 128 << size_code],
+                    source_offset: None,
+                })
+                .collect();
+            (!sectors.is_empty()).then_some(track)
+        })
+        .collect();
+    FloppyImage::from_d88(D88Disk::from_tracks(
+        String::new(),
+        false,
+        D88MediaType::Disk2HD,
+        tracks,
+    ))
+}
+
+/// Builds a 2HD disk whose track 0 holds the given sectors in recording order.
+pub(crate) fn build_mode_track(sectors: &[ModeSector]) -> FloppyImage {
+    build_mode_tracks(&[sectors])
+}
+
+/// Builds the track of a measurement on a PC-9801VM2: three FM sectors after the
+/// index and seven MFM sectors. Each sector holds its record number.
+pub(crate) fn build_mixed_track() -> FloppyImage {
+    let fm = (0x21..=0x23).map(|record| (false, record, 0, record));
+    let mfm = (2..=8).map(|record| (true, record, 3, record));
+    build_mode_track(&fm.chain(mfm).collect::<Vec<_>>())
 }

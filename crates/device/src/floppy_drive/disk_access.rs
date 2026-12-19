@@ -37,14 +37,17 @@ pub fn recorded_density(image: &FloppyImage) -> MediaDensity {
     }
 }
 
-/// Returns the recording mode of a track, or `None` without sectors.
-pub fn recorded_encoding(image: &FloppyImage, track_index: usize) -> Option<TrackEncoding> {
-    let first = image.sector_at_index(track_index, 0)?;
-    Some(if first.recorded_in_mfm() {
-        TrackEncoding::Mfm
-    } else {
-        TrackEncoding::Fm
-    })
+/// Returns the recording mode, the size code and the data length of a sector.
+pub fn recorded_sector(sector: &D88Sector) -> RecordedSector {
+    RecordedSector {
+        encoding: if sector.recorded_in_mfm() {
+            TrackEncoding::Mfm
+        } else {
+            TrackEncoding::Fm
+        },
+        size_code: sector.size_code,
+        data_length: sector.data.len(),
+    }
 }
 
 save_state::runtime_state! {
@@ -196,12 +199,13 @@ pub struct PassingId<'a> {
     pub crc_end: u64,
 }
 
-/// Recorded track of a disk with the layout of the standard format.
+/// Recorded track of a disk with the layout of the standard format. Each sector
+/// takes the time of its own recording mode.
 #[derive(Debug)]
 pub struct DiskTrack<'a> {
     sectors: Vec<(usize, &'a D88Sector)>,
     layout: TrackLayout,
-    nominal_bytes_per_second: u32,
+    cells_per_second: u32,
 }
 
 impl<'a> DiskTrack<'a> {
@@ -215,7 +219,9 @@ impl<'a> DiskTrack<'a> {
         drive: &FloppyDrive,
         density: MediaDensity,
     ) -> Option<Self> {
-        let encoding = recorded_encoding(image, track_index)?;
+        if image.sector_count(track_index) == 0 {
+            return None;
+        }
         let sectors: Vec<(usize, &D88Sector)> = (0..image.sector_count(track_index))
             .chain(special_slot)
             .map_while(|slot| {
@@ -226,25 +232,16 @@ impl<'a> DiskTrack<'a> {
             .collect();
         let recorded: Vec<RecordedSector> = sectors
             .iter()
-            .map(|(_, sector)| RecordedSector {
-                size_code: sector.size_code,
-                data_length: sector.data.len(),
-            })
+            .map(|(_, sector)| recorded_sector(sector))
             .collect();
-        let nominal_bytes_per_second = drive.bytes_per_second(density, encoding);
-        let cells_per_revolution = drive
-            .spindle()
-            .cells_per_revolution(nominal_bytes_per_second);
+        let cells_per_second =
+            drive.bytes_per_second(density, TrackLayout::cell_encoding(&recorded));
+        let cells_per_revolution = drive.spindle().cells_per_revolution(cells_per_second);
         Some(Self {
             sectors,
-            layout: TrackLayout::standard(encoding, &recorded, cells_per_revolution),
-            nominal_bytes_per_second,
+            layout: TrackLayout::standard(&recorded, cells_per_revolution),
+            cells_per_second,
         })
-    }
-
-    /// Returns the bytes per second of the data rate.
-    pub fn nominal_bytes_per_second(&self) -> u32 {
-        self.nominal_bytes_per_second
     }
 
     /// Passes the ID fields whose address mark lies at or after the position
@@ -262,7 +259,7 @@ impl<'a> DiskTrack<'a> {
         for revolution in revolutions {
             let position = |cell: u32| {
                 revolution * POSITION_UNITS_PER_REVOLUTION
-                    + spindle.cell_position(cell, self.nominal_bytes_per_second)
+                    + spindle.cell_position(cell, self.cells_per_second)
             };
             for (&(slot, sector), placement) in self.sectors.iter().zip(self.layout.sectors()) {
                 let id_address_mark = position(placement.id_address_mark);

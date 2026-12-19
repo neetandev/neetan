@@ -23,7 +23,9 @@ use std::{
 pub use at::{AtFloppyController, AtFloppyControllerState, DorEffect, FdcDataRate};
 use common::DriveAccessFlag;
 pub use missing_sector::missing_sector_status;
-pub use sector_outcome::{SectorCommand, SectorOutcome, find_sector_outcome, sector_outcome};
+pub use sector_outcome::{
+    SectorCommand, SectorOutcome, find_sector_outcome, find_sector_slot, sector_outcome,
+};
 
 use crate::{
     floppy::{
@@ -1901,29 +1903,6 @@ impl FloppyController {
         self.effective_fdc_media() & 0x01 != 0
     }
 
-    /// Checks whether the FDC interface data rate and recording density match
-    /// the disk in the specified drive.
-    pub fn density_matches(&self, drive: usize) -> bool {
-        let track_index = self.active_fdc().current_track_index();
-        let Some(mounted) = self.reachable(drive) else {
-            return true;
-        };
-        let image = mounted.image();
-        let Some(sector) = image.sector_at_index(track_index, 0) else {
-            return true;
-        };
-
-        let fdc_expects_2hd = self.effective_fdc_media() & 0x02 != 0;
-        let disk_is_2hd = image.media_type == D88MediaType::Disk2HD;
-        if fdc_expects_2hd != disk_is_2hd {
-            return false;
-        }
-
-        let fdc_mf = self.active_fdc().state.mf;
-        let sector_is_mfm = sector.mfm_flag & 0x40 == 0;
-        fdc_mf == sector_is_mfm
-    }
-
     /// Returns whether a drive has a disk present.
     pub fn has_drive(&self, drive: usize) -> bool {
         self.reachable(drive).is_some()
@@ -2000,25 +1979,6 @@ impl FloppyController {
         self.reachable(drive)?
             .image()
             .find_special_read_slot(track_index, command, c, h, r, n)
-    }
-
-    /// Returns the full sector record matching C/H/R/N near the given track
-    /// index, exposing the deleted-data flag and FDC status byte alongside the
-    /// data so a programmed-I/O read path can reproduce copy-protection results.
-    pub fn find_sector(
-        &self,
-        drive: usize,
-        track_index: usize,
-        c: u8,
-        h: u8,
-        r: u8,
-        n: u8,
-    ) -> Option<&D88Sector> {
-        self.reachable(drive).and_then(|mounted| {
-            mounted
-                .image()
-                .find_sector_near_track_index(track_index, c, h, r, n)
-        })
     }
 
     /// Reads the sector at the given slot of a track, or the special read at
@@ -2130,21 +2090,6 @@ impl FloppyController {
             mounted.format_track(track_index, chrn, data_n, fill_byte, mfm, &[]);
             self.access.record();
         }
-    }
-
-    /// Returns the sector ID (C, H, R, N) at the given rotational index on a track.
-    pub fn read_id_at_index(
-        &self,
-        drive: usize,
-        track_index: usize,
-        sector_index: usize,
-    ) -> Option<(u8, u8, u8, u8)> {
-        self.reachable(drive).and_then(|mounted| {
-            mounted
-                .image()
-                .sector_at_index(track_index, sector_index)
-                .map(|s| (s.cylinder, s.head, s.record, s.size_code))
-        })
     }
 
     /// Returns the number of sectors on a track for the specified drive.
@@ -3428,9 +3373,7 @@ mod tests {
         let mut controller = FloppyController::new();
         controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
 
-        assert!(controller.find_sector(0, 0, 0, 0, 1, 0).is_some());
         assert!(controller.sector_at_index(0, 0, 0).is_some());
-        assert!(controller.read_id_at_index(0, 0, 0).is_some());
         assert_eq!(controller.boot_sector_size_code(0), Some(0));
         assert!(controller.read_sector_data(0, 0, 0, 0, 9, 0).is_none());
         assert!(!controller.write_sector_data(1, 0, 0, 0, 1, 0, &[0; 128], false));

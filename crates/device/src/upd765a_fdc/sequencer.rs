@@ -19,13 +19,14 @@
 //! stopped spindle, no index pulse comes and the command waits until a disk
 //! arrives, the motor starts or a reset ends it.
 //!
-//! The search compares C, H, R and N of each ID with the command and takes
-//! the first match that passes the head, so of two equal IDs the nearer one
-//! answers. The data field holds 128 bytes shifted left by the N of the
-//! command. Its bytes follow the data rate from the first cell of the field,
-//! also past the end of the revolution when the field is longer than the
-//! track. Bytes past the recorded data read as the CRC of the field and then
-//! as gap bytes.
+//! The search sees only the ID fields in the recording mode of the command. The
+//! fields in the other mode pass the head and take their time. The search
+//! compares C, H, R and N of each ID with the command and takes the first match
+//! that passes the head, so of two equal IDs the nearer one answers. The data
+//! field holds 128 bytes shifted left by the N of the command. Its bytes follow
+//! the data rate from the first cell of the field, also past the end of the
+//! revolution when the field is longer than the track. Bytes past the recorded
+//! data read as the CRC of the field and then as gap bytes.
 //!
 //! Each sector of the image carries its data address mark and the defect its
 //! D88 status records. A data address mark of the other type than the
@@ -82,6 +83,7 @@ use super::{
     ST1_END_OF_CYLINDER, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST1_NOT_WRITABLE, ST1_OVERRUN,
     ST2_CONTROL_MARK, ST2_DATA_ERROR, ST2_MISSING_DATA_ADDRESS_MARK, SeekTarget, Upd765aFdc,
     missing_sector::{identifier_readable, search_status, sector_identifier},
+    sector_outcome::find_search_track,
 };
 use crate::{
     floppy::{
@@ -91,9 +93,7 @@ use crate::{
     floppy_drive::{
         CRC_BYTES, DriveModel, FloppyDrive, MAX_STATE_TIME_OR_POSITION, MediaDensity,
         POSITION_UNITS_PER_REVOLUTION, RecordedSector, StepDirection, TrackEncoding, TrackLayout,
-        disk_access::{
-            DiskTrack, DriveWait, HeadLoad, index_position, recorded_density, recorded_encoding,
-        },
+        disk_access::{DiskTrack, DriveWait, HeadLoad, index_position, recorded_density},
     },
 };
 
@@ -1232,17 +1232,11 @@ impl FdcSequencer {
         cylinder * 2 + usize::from(fdc.selected_head())
     }
 
-    /// Returns the disk when the controller can read the address marks of a
-    /// track.
-    fn readable_image<'a>(
-        fdc: &Upd765aFdc,
-        medium: &ActiveMedium<'a>,
-        track_index: usize,
-    ) -> Option<&'a FloppyImage> {
-        let image = medium.image?;
-        let encoding = recorded_encoding(image, track_index)?;
-        (medium.density == recorded_density(image) && encoding == Self::command_encoding(fdc))
-            .then_some(image)
+    /// Returns the disk when its density fits the data rate of the controller.
+    fn readable_image<'a>(medium: &ActiveMedium<'a>) -> Option<&'a FloppyImage> {
+        medium
+            .image
+            .filter(|image| medium.density == recorded_density(image))
     }
 
     /// Returns the completion latency of the active command.
@@ -1384,17 +1378,10 @@ impl FdcSequencer {
         let any_id = read_id || diagnostic;
 
         let target = (fdc.state.c, fdc.state.h, fdc.state.r, fdc.state.n);
-        let target_track = medium.image.filter(|_| !any_id).and_then(|image| {
-            image
-                .find_sector_slot_near_track_index(
-                    physical_track,
-                    target.0,
-                    target.1,
-                    target.2,
-                    target.3,
-                )
-                .map(|(track, _)| track)
-        });
+        let target_track = medium
+            .image
+            .filter(|_| !any_id)
+            .and_then(|image| find_search_track(image, physical_track, target, fdc.state.mf));
         let track_index = target_track.unwrap_or(physical_track);
         let special_slot = medium
             .image
@@ -1427,7 +1414,7 @@ impl FdcSequencer {
         };
 
         let mut passed_identifiers = Vec::new();
-        let track = Self::readable_image(fdc, medium, track_index).and_then(|image| {
+        let track = Self::readable_image(medium).and_then(|image| {
             DiskTrack::new(
                 image,
                 track_index,
@@ -1436,12 +1423,12 @@ impl FdcSequencer {
                 medium.density,
             )
         });
-        if let Some(track) = &track {
-            self.state.bytes_per_second = track.nominal_bytes_per_second();
-        }
         let found = track.and_then(|track| {
             let from = start_position.max(readable_position);
             track.find_id(medium.drive.spindle(), from, deadline, |passing| {
+                if passing.sector.recorded_in_mfm() != fdc.state.mf {
+                    return false;
+                }
                 if passing.id_address_mark < POSITION_UNITS_PER_REVOLUTION
                     && passing.slot < first_slot
                 {
@@ -1465,6 +1452,9 @@ impl FdcSequencer {
             return;
         };
 
+        self.state.bytes_per_second = medium
+            .drive
+            .bytes_per_second(medium.density, Self::command_encoding(fdc));
         let field_cells = Self::field_length(fdc) as u32;
         self.state.track_index = track_index;
         self.state.sector_slot = passing.slot;
@@ -1498,8 +1488,9 @@ impl FdcSequencer {
         }
     }
 
-    /// Serves READ ID in the fixed-delay profile: the readable IDs of a track
-    /// follow one another in recording order, one per command.
+    /// Serves READ ID in the fixed-delay profile: the readable IDs of a track in
+    /// the recording mode of the command follow one another in recording order,
+    /// one per command.
     fn read_id_in_sequence(
         &mut self,
         now: u64,
@@ -1507,7 +1498,7 @@ impl FdcSequencer {
         medium: &ActiveMedium<'_>,
         track_index: usize,
     ) {
-        let readable = Self::readable_image(fdc, medium, track_index);
+        let readable = Self::readable_image(medium);
         let count = readable.map_or(0, |image| image.sector_count(track_index));
         let first = usize::from(fdc.state.crcn);
         let found = readable.and_then(|image| {
@@ -1518,7 +1509,9 @@ impl FdcSequencer {
                         .sector_at_index(track_index, slot)
                         .map(|sector| (slot, sector))
                 })
-                .find(|(_, sector)| identifier_readable(sector))
+                .find(|(_, sector)| {
+                    sector.recorded_in_mfm() == fdc.state.mf && identifier_readable(sector)
+                })
         });
         let Some((slot, sector)) = found else {
             self.schedule_completion(fdc, now, true, 0, ST1_MISSING_ADDRESS_MARK, 0);
@@ -1830,9 +1823,9 @@ impl FdcSequencer {
     /// transfer with the size code and the gap 3 of the command.
     fn format_layout(&self, fdc: &Upd765aFdc, medium: &ActiveMedium<'_>) -> TrackLayout {
         let size_code = fdc.state.n.min(MAX_SIZE_CODE);
-        let encoding = Self::command_encoding(fdc);
         let recorded = vec![
             RecordedSector {
+                encoding: Self::command_encoding(fdc),
                 size_code,
                 data_length: SECTOR_LENGTH_UNIT << size_code,
             };
@@ -1842,12 +1835,7 @@ impl FdcSequencer {
             .drive
             .spindle()
             .cells_per_revolution(self.state.bytes_per_second);
-        TrackLayout::with_gap3(
-            encoding,
-            &recorded,
-            u32::from(fdc.state.gpl),
-            cells_per_revolution,
-        )
+        TrackLayout::with_gap3(&recorded, u32::from(fdc.state.gpl), cells_per_revolution)
     }
 
     /// Returns the recording mode the MF bit of the command selects.
@@ -1998,7 +1986,10 @@ mod tests {
                 D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
                 D88_STATUS_NO_ID_ADDRESS_MARK, D88_STATUS_NORMAL, D88Disk, D88MediaType,
             },
-            test_support::{NFD_R1_SECTOR_BYTES, build_nfd_r1, build_nfd_r1_special_reads},
+            test_support::{
+                ModeSector, NFD_R1_SECTOR_BYTES, build_mixed_track, build_mode_track,
+                build_mode_tracks, build_nfd_r1, build_nfd_r1_special_reads,
+            },
         },
         floppy_drive::FD1155D,
         upd765a_fdc::{
@@ -4394,5 +4385,186 @@ mod tests {
                 3
             ]
         );
+    }
+
+    #[test]
+    fn read_id_of_a_mixed_track_returns_only_the_ids_of_its_mode() {
+        let image = build_mixed_track();
+        for (opcode, size_code, records) in [
+            (0x0A, 0, vec![0x21, 0x22, 0x23, 0x21, 0x22, 0x23, 0x21]),
+            (0x4A, 3, vec![2, 3, 4, 5, 6, 7, 8, 2, 3]),
+        ] {
+            for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
+                let mut drives = drives();
+                let mut medium = medium(Some(&image), &mut drives);
+                let mut fdc = specified_controller(SPECIFY_DMA);
+                let mut start = 0;
+                for &record in &records {
+                    fdc.write_data(opcode);
+                    fdc.write_data(0x00);
+                    let run = run_dma(fdc, timing, &mut medium, start, None, |_| 0);
+                    start = run.interrupt;
+                    fdc = run.fdc;
+                    assert_eq!(result_bytes(&mut fdc), [0, 0, 0, 0, 0, record, size_code]);
+                }
+                if timing == TIMING {
+                    assert!(start > DRIVE.revolution_nanoseconds);
+                    assert!(start < 3 * DRIVE.revolution_nanoseconds);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_data_of_a_mixed_track_transfers_the_sector_at_the_rate_of_its_mode() {
+        let image = build_mixed_track();
+        for (opcode, record, size_code, first_byte_cell, cells_per_byte) in [
+            (0x46, 5, 3, 1286 + 3 * SECTOR_PITCH_CELLS + 48 + 1, 1),
+            (0x06, 0x22, 0, 534 + 50 + 2, 2),
+        ] {
+            let length = SECTOR_LENGTH_UNIT << size_code;
+            let run = run_command(
+                &image,
+                TIMING,
+                &[
+                    opcode,
+                    0x00,
+                    0,
+                    0,
+                    record,
+                    size_code,
+                    record + 1,
+                    0x1B,
+                    0x80,
+                ],
+                Some(length),
+            );
+            assert_eq!(run.bytes_read, vec![record; length]);
+            assert_time(run.byte_times[0], cell_time(first_byte_cell), "first byte");
+            assert_time(
+                run.byte_times[1],
+                cell_time(first_byte_cell + cells_per_byte),
+                "second byte",
+            );
+            let mut fdc = run.fdc;
+            assert_eq!(
+                result_bytes(&mut fdc),
+                [0, 0, 0, 0, 0, record + 1, size_code]
+            );
+        }
+    }
+
+    #[test]
+    fn missing_sector_status_follows_the_ids_of_the_mode() {
+        let mixed = build_mixed_track();
+        let mfm_only = build_mode_track(&[(true, 5, 3, 5)]);
+        for (image, opcode, record, size_code, expected_st1) in [
+            (&mixed, 0x46, 0x22, 0, ST1_NO_DATA),
+            (&mixed, 0x06, 5, 3, ST1_NO_DATA),
+            (&mfm_only, 0x06, 5, 3, ST1_MISSING_ADDRESS_MARK),
+        ] {
+            let command = [opcode, 0, 0, 0, record, size_code, record, 0x1B, 0x80];
+            let run = run_command(image, TIMING, &command, None);
+            assert!(run.bytes_read.is_empty());
+            let mut fdc = run.fdc;
+            assert_eq!(result_bytes(&mut fdc)[..3], [0x40, expected_st1, 0x00]);
+        }
+    }
+
+    #[test]
+    fn equal_ids_in_both_modes_answer_the_command_of_their_mode() {
+        let image = build_mode_track(&[(false, 1, 1, 0xF1), (true, 1, 1, 0x31), (true, 2, 1, 0)]);
+        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
+            for (mode, slot, fill) in [(0x00, 0, 0xF1), (0x40, 1, 0x31)] {
+                let read = [mode | 0x06, 0, 0, 0, 1, 1, 2, 0x1B, 0xFF];
+                let run = run_command(&image, timing, &read, Some(256));
+                assert_eq!(run.bytes_read, [fill; 256]);
+
+                let write = [mode | 0x05, 0, 0, 0, 1, 1, 2, 0x1B, 0xFF];
+                let run = run_command(&image, timing, &write, Some(256));
+                assert_eq!(run.stored.len(), 1);
+                assert_eq!(run.stored[0].slot, slot);
+
+                let scan = [mode | 0x11, 0, 0, 0, 1, 1, 1, 0x1B, 1];
+                let mut drives = drives();
+                let run = run_dma(
+                    controller_with_command(SPECIFY_DMA, &scan),
+                    timing,
+                    &mut medium(Some(&image), &mut drives),
+                    0,
+                    None,
+                    |_| fill,
+                );
+                let mut fdc = run.fdc;
+                assert_eq!(result_bytes(&mut fdc)[..3], [0x00, 0x00, 0x08]);
+            }
+        }
+    }
+
+    #[test]
+    fn multi_sector_read_of_a_mixed_track_passes_the_sectors_of_the_other_mode() {
+        let image = build_mode_track(&[
+            (true, 1, 1, 0x31),
+            (false, 2, 1, 0xF2),
+            (true, 2, 1, 0x32),
+            (false, 3, 1, 0xF3),
+        ]);
+        let command = [0x46, 0, 0, 0, 1, 1, 3, 0x1B, 0xFF];
+        let run = run_command(&image, TIMING, &command, None);
+        assert_eq!(run.bytes_read, [[0x31; 256], [0x32; 256]].concat());
+        let mut fdc = run.fdc;
+        assert_eq!(
+            result_bytes(&mut fdc),
+            [0x40, ST1_NO_DATA, 0x00, 0, 0, 3, 1]
+        );
+    }
+
+    #[test]
+    fn read_diagnostic_of_a_mixed_track_starts_with_the_first_sector_of_the_mode() {
+        let image = build_mixed_track();
+        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
+            for (opcode, first_record, size_code) in [(0x42, 2, 3), (0x02, 0x21, 0)] {
+                let length = SECTOR_LENGTH_UNIT << size_code;
+                let command = [opcode, 0, 0, 0, first_record, size_code, 2, 0x1B, 0x80];
+                let run = run_command(&image, timing, &command, None);
+                let expected = [vec![first_record; length], vec![first_record + 1; length]];
+                assert_eq!(run.bytes_read, expected.concat());
+                let mut fdc = run.fdc;
+                assert_eq!(result_bytes(&mut fdc)[..3], [0x40, ST1_END_OF_CYLINDER, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn neighbor_track_is_searched_only_for_an_id_missing_in_both_modes() {
+        let neighbor: &[ModeSector] = &[(true, 1, 1, 0x32)];
+        let cases: [(&[ModeSector], Option<u8>); 3] = [
+            (&[(false, 1, 1, 0xF1)], Some(ST1_MISSING_ADDRESS_MARK)),
+            (
+                &[(false, 1, 1, 0xF1), (true, 5, 1, 0x35)],
+                Some(ST1_NO_DATA),
+            ),
+            (&[(false, 2, 1, 0xF2), (true, 5, 1, 0x35)], None),
+        ];
+        for (under_the_head, expected_st1) in cases {
+            let image = build_mode_tracks(&[under_the_head, &[], neighbor]);
+            for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
+                for opcode in [0x46, 0x45] {
+                    let command = [opcode, 0, 0, 0, 1, 1, 1, 0x1B, 0xFF];
+                    let run = run_command(&image, timing, &command, Some(256));
+                    let found = expected_st1.is_none();
+                    let read = if found && opcode == 0x46 { 256 } else { 0 };
+                    assert_eq!(run.bytes_read, vec![0x32; read]);
+                    let stored = usize::from(found && opcode == 0x45);
+                    assert_eq!(run.stored.len(), stored);
+                    let mut fdc = run.fdc;
+                    let result = result_bytes(&mut fdc);
+                    match expected_st1 {
+                        Some(st1) => assert_eq!(result[..3], [0x40, st1, 0x00]),
+                        None => assert_eq!(result[..3], [0x00, 0x00, 0x00]),
+                    }
+                }
+            }
+        }
     }
 }

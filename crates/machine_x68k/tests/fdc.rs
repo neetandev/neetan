@@ -129,7 +129,7 @@ fn d88_writes_flush_back_into_the_source_container() {
         record: 1,
         size_code: SECTOR_SIZE_CODE,
         sector_count: 1,
-        mfm_flag: 0x40,
+        mfm_flag: 0x00,
         deleted: 0x00,
         status: 0x00,
         reserved: [0; 5],

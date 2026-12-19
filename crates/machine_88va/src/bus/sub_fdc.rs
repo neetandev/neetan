@@ -317,14 +317,8 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         let mut address = self.dmac.address(Self::FDC_DMA_CHANNEL);
         let mut transferred = 0usize;
         loop {
-            let track_index = self.fdc.current_track_index();
-            let (c, h, r, n) = (
-                self.fdc.state.c,
-                self.fdc.state.h,
-                self.fdc.state.r,
-                self.fdc.state.n,
-            );
             let image = self.floppy.drive(drive);
+            let found = self.fdc.command_sector_slot(image);
             let Some((_, outcome)) = self.fdc.command_sector(image) else {
                 self.complete_missing_sector(drive);
                 break;
@@ -343,8 +337,10 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
                 transferred += 1;
             }
             let deleted_mark = self.fdc.is_write_deleted();
-            self.floppy
-                .write_sector_data(drive, track_index, c, h, r, n, &sector, deleted_mark);
+            if let Some((track_index, slot)) = found {
+                self.floppy
+                    .write_sector_at(drive, track_index, slot, &sector, deleted_mark);
+            }
             let command_ended = self.fdc.advance_sector();
             if remaining == 0 || command_ended {
                 self.fdc.complete_success();
@@ -651,17 +647,13 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             return;
         }
         let drive = self.fdc.current_drive();
-        let track_index = self.fdc.current_track_index();
-        let (c, h, r, n) = (
-            self.fdc.state.c,
-            self.fdc.state.h,
-            self.fdc.state.r,
-            self.fdc.state.n,
-        );
+        let found = self.fdc.command_sector_slot(self.floppy.drive(drive));
         let data = self.fdc.take_pio_write_buf().to_vec();
         let deleted_mark = self.fdc.is_write_deleted();
-        self.floppy
-            .write_sector_data(drive, track_index, c, h, r, n, &data, deleted_mark);
+        if let Some((track_index, slot)) = found {
+            self.floppy
+                .write_sector_at(drive, track_index, slot, &data, deleted_mark);
+        }
     }
 
     fn start_pio_format(&mut self) {
@@ -812,8 +804,8 @@ mod tests {
     use device::floppy::{
         D88Disk, D88MediaType, D88Sector, FloppyImage,
         d88::{
-            D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED,
-            D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
+            D88_DELETED_MARK, D88_SINGLE_DENSITY_FLAG, D88_STATUS_DATA_CRC_ERROR,
+            D88_STATUS_DELETED, D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
             D88_STATUS_NO_ID_ADDRESS_MARK,
         },
     };
@@ -2162,5 +2154,41 @@ mod tests {
         bus.insert_floppy(0, hd_track0_image(8), None);
 
         assert!(bus.take_drive_activity().is_idle());
+    }
+
+    /// Sector 1 is on the track in FM and in MFM. Each command reads and writes
+    /// the copy of its recording mode.
+    #[test]
+    fn dma_of_a_mixed_track_answers_in_the_recording_mode_of_the_command() {
+        let mut fm_sector = hd_sector(1, 2);
+        fm_sector.mfm_flag = D88_SINGLE_DENSITY_FLAG;
+        fm_sector.data.fill(0xF1);
+        let image = FloppyImage::from_d88(D88Disk::from_tracks(
+            String::from("MIXED"),
+            false,
+            D88MediaType::Disk2HD,
+            vec![Some(vec![fm_sector, hd_sector(1, 2)])],
+        ));
+        let mut bus = test_bus();
+        bus.insert_floppy(0, image, None);
+
+        for (mode, slot, first_value) in [(0x00, 0, 0xF1), (0x40, 1, 0x20)] {
+            setup_dma(&mut bus, DMA_TARGET, HD_SECTOR_SIZE as u16);
+            issue_data_command(&mut bus, mode | 0x06, 0, 0, 1, SIZE_CODE_1024, 1);
+            assert_eq!(bus.read_byte(DMA_TARGET), first_value);
+            assert_eq!(read_result(&mut bus)[..3], [0, 0, 0]);
+
+            let written_value = 0x50 + slot as u8;
+            for index in 0..HD_SECTOR_SIZE as u32 {
+                bus.write_byte(DMA_TARGET + index, written_value);
+            }
+            setup_dma(&mut bus, DMA_TARGET, HD_SECTOR_SIZE as u16);
+            issue_data_command(&mut bus, mode | 0x05, 0, 0, 1, SIZE_CODE_1024, 1);
+            assert_eq!(read_result(&mut bus)[..3], [0, 0, 0]);
+            let written = bus.floppy.sector_at_index(0, 0, slot).unwrap();
+            assert_eq!(written.data, [written_value; HD_SECTOR_SIZE]);
+        }
+        let fm_sector = bus.floppy.sector_at_index(0, 0, 0).unwrap();
+        assert_eq!(fm_sector.data, [0x50; HD_SECTOR_SIZE]);
     }
 }

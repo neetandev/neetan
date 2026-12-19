@@ -308,17 +308,14 @@ impl<T: TraceSink> AtBus<T> {
             return;
         }
 
-        let track_index = self.fdc.chip().current_track_index();
-        let rotation = self.fdc.chip().state.crcn as usize;
-        match self.fdc.read_id_at_index(drive, track_index, rotation) {
-            Some((c, h, r, n)) => {
-                let count = self.fdc.sector_count(drive, track_index);
+        let identifier = self
+            .fdc
+            .chip()
+            .identifier_in_sequence(self.fdc.drive(drive));
+        match identifier {
+            Some(((c, h, r, n), next)) => {
                 self.fdc.chip_mut().provide_read_id(c, h, r, n);
-                self.fdc.chip_mut().state.crcn = if count > 0 {
-                    ((rotation + 1) % count) as u8
-                } else {
-                    0
-                };
+                self.fdc.chip_mut().state.crcn = next;
                 self.fdc.chip_mut().complete_success();
             }
             None => self
@@ -351,12 +348,8 @@ impl<T: TraceSink> AtBus<T> {
         }
 
         loop {
-            let track_index = self.fdc.chip().current_track_index();
-            let c = self.fdc.chip().state.c;
-            let h = self.fdc.chip().state.h;
-            let r = self.fdc.chip().state.r;
-            let n = self.fdc.chip().state.n;
-            let sector_size = 128usize << (n as usize).min(7);
+            let found = self.fdc.chip().command_sector_slot(self.fdc.drive(drive));
+            let sector_size = 128usize << usize::from(self.fdc.chip().state.n).min(7);
 
             if self.begin_fdc_sector(drive).is_none() {
                 break;
@@ -367,22 +360,16 @@ impl<T: TraceSink> AtBus<T> {
                 .transfer_read_from_memory(FDC_DMA_CHANNEL, sector_size);
             // Zeros fill the rest of a sector after the terminal count. A sector
             // without a transferred byte keeps its data.
-            if !dma_result.addresses.is_empty() {
+            if let Some((track_index, slot)) = found
+                && !dma_result.addresses.is_empty()
+            {
                 let mut sector_data = vec![0; sector_size];
                 for (byte, &address) in sector_data.iter_mut().zip(&dma_result.addresses) {
                     *byte = self.memory.read_physical(address);
                 }
                 let deleted_mark = self.fdc.chip().is_write_deleted();
-                self.fdc.write_sector_data(
-                    drive,
-                    track_index,
-                    c,
-                    h,
-                    r,
-                    n,
-                    &sector_data,
-                    deleted_mark,
-                );
+                self.fdc
+                    .write_sector_at(drive, track_index, slot, &sector_data, deleted_mark);
             }
 
             if dma_result.terminal_count {
