@@ -165,6 +165,16 @@ fn dma_execution_fifo_serves_bytes_without_ndm() {
 }
 
 #[test]
+fn sense_drive_status_reports_the_head_of_the_command() {
+    let mut fdc = X68kUpd765aFdc::new();
+    for head_and_drive in [0x01u8, 0x05] {
+        fdc.write_data(0x04);
+        fdc.write_data(head_and_drive);
+        assert_eq!(fdc.read_data() & 0x07, head_and_drive);
+    }
+}
+
+#[test]
 fn ready_mask_reflects_motor_and_media() {
     let mut fdc = X68kUpd765aFdc::new();
     fdc.set_drive_ready_mask(0x02);
