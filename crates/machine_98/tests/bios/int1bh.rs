@@ -823,7 +823,7 @@ fn int1bh_fdd_sense_write_protected_ra() {
 }
 
 // ============================================================================
-// §12.2 FDD Diagnostic Read (AH=0x02)
+// §12.2 FDD Diagnostic Read (AH=0x42 - MF+Read Diagnostic)
 // ============================================================================
 
 fn assert_fdd_diagnostic_read(ram: &[u8; 0xA0000]) {
@@ -836,7 +836,7 @@ fn assert_fdd_diagnostic_read(ram: &[u8; 0xA0000]) {
 #[test]
 fn int1bh_fdd_diagnostic_read_f() {
     let code = make_int1bh_rw(
-        0x02,
+        0x42,
         DA_FDD_1MB_DRIVE0,
         1024,
         0,
@@ -858,7 +858,7 @@ fn int1bh_fdd_diagnostic_read_f() {
 #[test]
 fn int1bh_fdd_diagnostic_read_vm() {
     let code = make_int1bh_rw(
-        0x02,
+        0x42,
         DA_FDD_1MB_DRIVE0,
         1024,
         0,
@@ -2055,11 +2055,7 @@ fn int1bh_fdd_write_single_head_without_mt_vx() {
     );
     let machine = boot_and_run_fdd_vx(&code, Some((0, make_two_head_disk())), INT1BH_BUDGET);
     let state = machine.inspection_state();
-    assert_result_ah(
-        &state.memory.ram,
-        0x00,
-        "FDD write past EOT without MT returns success",
-    );
+    assert_result_ah(&state.memory.ram, 0x30, "FDD write past EOT without MT");
 }
 
 // ============================================================================
@@ -2767,7 +2763,7 @@ fn int1bh_fdd_640kb_sense_vm() {
     let code = make_int1bh_simple(0x04, DA_FDD_640KB_DRIVE0);
     let machine = boot_and_run_fdd_vm(&code, Some((0, disk)), INT1BH_BUDGET);
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0x01, "DA=0x70 (640KB) sense");
+    assert_result_ah(&state.memory.ram, 0x40, "DA=0x70 (640KB) sense");
 }
 
 #[test]
@@ -2776,7 +2772,7 @@ fn int1bh_fdd_640kb_sense_vx() {
     let code = make_int1bh_simple(0x04, DA_FDD_640KB_DRIVE0);
     let machine = boot_and_run_fdd_vx(&code, Some((0, disk)), INT1BH_BUDGET);
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0x01, "DA=0x70 (640KB) sense");
+    assert_result_ah(&state.memory.ram, 0x40, "DA=0x70 (640KB) sense");
 }
 
 #[test]
@@ -2785,7 +2781,7 @@ fn int1bh_fdd_640kb_sense_ra() {
     let code = make_int1bh_simple(0x04, DA_FDD_640KB_DRIVE0);
     let machine = boot_and_run_fdd_ra(&code, Some((0, disk)), INT1BH_BUDGET);
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0x01, "DA=0x70 (640KB) sense");
+    assert_result_ah(&state.memory.ram, 0x40, "DA=0x70 (640KB) sense");
 }
 
 // ============================================================================

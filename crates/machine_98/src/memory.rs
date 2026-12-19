@@ -293,6 +293,38 @@ pub(crate) const MEMORY_CLASS_TABLE_SIZE: usize = 4;
 /// Mask that limits a memory class to the entries of a table indexed by memory class.
 pub(crate) const MEMORY_CLASS_INDEX_MASK: usize = 3;
 
+/// Format table of the 1 MB floppy density. Each size code has eight bytes:
+/// the EOT and the gap length of a read or write, then the EOT and the gap
+/// length of a format, first for MFM and then for FM.
+#[rustfmt::skip]
+pub(crate) const FORMAT_TABLE_2HD: [u8; 32] = [
+    0x00, 0x00, 0x00, 0x00, 0x1A, 0x07, 0x1A, 0x1B,
+    0x1A, 0x0E, 0x1A, 0x36, 0x0F, 0x0E, 0x0F, 0x2A,
+    0x0F, 0x1B, 0x0F, 0x54, 0x08, 0x1B, 0x08, 0x3A,
+    0x08, 0x35, 0x08, 0x74, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Format table of the 640 KB floppy density. Each size code has eight bytes:
+/// the EOT and the gap length of a read or write, then the EOT and the gap
+/// length of a format, first for MFM and then for FM.
+#[rustfmt::skip]
+pub(crate) const FORMAT_TABLE_2DD: [u8; 32] = [
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10, 0x1B,
+    0x10, 0x0E, 0x10, 0x36, 0x09, 0x0E, 0x09, 0x2A,
+    0x09, 0x2A, 0x09, 0x50, 0x05, 0x1B, 0x05, 0x3A,
+    0x05, 0x35, 0x05, 0x74, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Format table of the 1.44 MB floppy density in the layout of the other
+/// format tables. It has only the MFM entry of 512-byte sectors.
+#[rustfmt::skip]
+pub(crate) const FORMAT_TABLE_1440K: [u8; 32] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x12, 0x1B, 0x12, 0x54, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 /// Returns true when the graphics board of `machine_model` decodes E0000h-E7FFFh while the E
 /// plane is disabled. On the other models the board decodes the area only while the E plane is
 /// enabled.
@@ -624,21 +656,6 @@ impl Pc9801Memory {
         const BIOS_SEG_PHYS: usize = 0xFD800;
         const ROM_BASE: usize = 0xE8000;
 
-        #[rustfmt::skip]
-        const FDFMT_2HD: [u8; 32] = [
-            0x00, 0x00, 0x00, 0x00, 0x1A, 0x07, 0x1A, 0x1B,
-            0x1A, 0x0E, 0x1A, 0x36, 0x0F, 0x0E, 0x0F, 0x2A,
-            0x0F, 0x1B, 0x0F, 0x54, 0x08, 0x1B, 0x08, 0x3A,
-            0x08, 0x35, 0x08, 0x74, 0x00, 0x00, 0x00, 0x00,
-        ];
-        #[rustfmt::skip]
-        const FDFMT_2DD: [u8; 32] = [
-            0x00, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10, 0x1B,
-            0x10, 0x0E, 0x10, 0x36, 0x09, 0x0E, 0x09, 0x2A,
-            0x09, 0x2A, 0x09, 0x50, 0x05, 0x1B, 0x05, 0x3A,
-            0x05, 0x35, 0x05, 0x74, 0x00, 0x00, 0x00, 0x00,
-        ];
-
         let write_ind = |rom: &mut [u8], ind_off: usize, data_off: u16| {
             for i in (0..8).step_by(2) {
                 let dest = BIOS_SEG_PHYS + ind_off + i - ROM_BASE;
@@ -694,11 +711,11 @@ impl Pc9801Memory {
             };
 
         let dest = BIOS_SEG_PHYS + f2hd_data - ROM_BASE;
-        self.rom[dest..dest + 32].copy_from_slice(&FDFMT_2HD);
+        self.rom[dest..dest + 32].copy_from_slice(&FORMAT_TABLE_2HD);
         write_ind(&mut *self.rom, f2hd_ind, f2hd_data as u16);
 
         let dest = BIOS_SEG_PHYS + f2dd_data - ROM_BASE;
-        self.rom[dest..dest + 32].copy_from_slice(&FDFMT_2DD);
+        self.rom[dest..dest + 32].copy_from_slice(&FORMAT_TABLE_2DD);
         write_ind(&mut *self.rom, f2dd_ind, f2dd_data as u16);
     }
 

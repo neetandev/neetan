@@ -1,4 +1,5 @@
 use common::{CpuMode, MachineModel};
+use device::floppy::d88::D88_SINGLE_DENSITY_FLAG;
 
 macro_rules! boot_to_halt {
     ($machine:expr) => {{
@@ -90,6 +91,9 @@ fn build_2hd_d88(tracks: &TrackList<'_>, write_protected: bool) -> Vec<u8> {
             header[2] = record;
             header[3] = n;
             header[4..6].copy_from_slice(&num_sectors.to_le_bytes());
+            if n == 0 {
+                header[6] = D88_SINGLE_DENSITY_FLAG;
+            }
             let data_size = data.len() as u16;
             header[0x0E..0x10].copy_from_slice(&data_size.to_le_bytes());
             image.extend_from_slice(&header);
