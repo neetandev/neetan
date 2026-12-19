@@ -10,7 +10,10 @@
 //! `tests/bios/int13h_floppy.rs`.
 
 use common::{Cpu, SegmentRegister, TraceSink};
-use device::upd765a_fdc::{ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, missing_sector_status};
+use device::upd765a_fdc::{
+    ST1_DATA_ERROR, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, SectorCommand, find_sector_outcome,
+    missing_sector_status,
+};
 
 use super::{AtBus, BIOS_CODE_SEGMENT, METADATA_DISKETTE_PARAMETER_TABLE};
 use crate::{
@@ -43,7 +46,8 @@ const EQUIPMENT_FLOPPY_INSTALLED: u16 = 0x0001;
 const STATUS_OK: u8 = 0x00;
 /// Diskette status: invalid function or parameter.
 const STATUS_BAD_COMMAND: u8 = 0x01;
-/// Diskette status: address mark not found. The track has no readable ID.
+/// Diskette status: address mark not found. The track has no readable ID, or
+/// the sector lacks an address mark.
 const STATUS_ADDRESS_MARK: u8 = 0x02;
 /// Diskette status: write attempted on a protected disk.
 const STATUS_WRITE_PROTECT: u8 = 0x03;
@@ -54,6 +58,8 @@ const STATUS_SECTOR_NOT_FOUND: u8 = 0x04;
 const STATUS_MEDIA_CHANGE: u8 = 0x06;
 /// Diskette status: DMA transfer would cross a 64 KiB boundary.
 const STATUS_DMA_BOUNDARY: u8 = 0x09;
+/// Diskette status: CRC error in the ID or the data of a sector.
+const STATUS_CRC_ERROR: u8 = 0x10;
 /// Diskette status: unsupported track or media combination.
 const STATUS_UNSUPPORTED_COMBINATION: u8 = 0x0C;
 /// Diskette status: drive timeout, no media present.
@@ -304,8 +310,8 @@ impl<T: TraceSink> AtBus<T> {
         self.set_iret_cf(cpu, status != STATUS_OK);
     }
 
-    /// AH=02h/03h/04h: runs the shared transfer core. AL returns the sector
-    /// count actually transferred, zero when the operation failed early.
+    /// AH=02h/03h/04h: runs the shared transfer core. AL returns the count of
+    /// the sectors passed without an error, zero when the operation failed early.
     fn int13h_transfer(&mut self, cpu: &mut impl Cpu, kind: TransferKind) {
         let (status, transferred) = self.floppy_transfer(cpu, kind);
         cpu.set_al(transferred);
@@ -314,7 +320,9 @@ impl<T: TraceSink> AtBus<T> {
 
     /// The shared read/write/verify core: validates the request, establishes
     /// the media, moves whole sectors and maintains the diskette BDA state.
-    /// Returns the status byte and the sectors transferred.
+    /// A read and a verify skip the sectors with a deleted data address mark.
+    /// Returns the status byte and the sectors passed, which include the skipped
+    /// ones.
     fn floppy_transfer(&mut self, cpu: &mut impl Cpu, kind: TransferKind) -> (u8, u8) {
         let drive = usize::from(cpu.dl());
         if drive >= FLOPPY_DRIVE_COUNT {
@@ -364,29 +372,49 @@ impl<T: TraceSink> AtBus<T> {
         let mut transferred: Vec<u8> = Vec::with_capacity(byte_count);
         let mut record = cpu.cl();
         let mut sectors_done: u8 = 0;
-        let mut missing_sector = false;
+        let command = match kind {
+            TransferKind::Read | TransferKind::Verify => SectorCommand::ReadData,
+            TransferKind::Write => SectorCommand::WriteData,
+        };
+        // ST1 and ST2 of the sector that ended the transfer with an error.
+        let mut error_status = None;
+        let mut skipped_st2 = 0;
         while sectors_done < sector_count {
+            let target = (cylinder, head, record, sector_size_code);
             // The controller searches the track for the requested record; a
             // record past the end of the track (or record zero) is never
             // found, so multi-sector runs stop at the end of the track.
-            if record == 0 || record > sectors_per_track {
-                missing_sector = true;
+            let found = if record == 0 || record > sectors_per_track {
+                None
+            } else {
+                self.fdc.drive(drive).and_then(|image| {
+                    find_sector_outcome(image, track_index, target, command, true)
+                })
+            };
+            let Some((sector, outcome)) = found else {
+                let searched_track = usize::from(cylinder) * 2 + usize::from(head & 1);
+                error_status = Some(
+                    self.fdc
+                        .drive(drive)
+                        .map_or((ST1_MISSING_ADDRESS_MARK, 0), |image| {
+                            missing_sector_status(image, searched_track, true, target)
+                        }),
+                );
                 break;
+            };
+            if outcome.rejected {
+                error_status = Some((outcome.st1, outcome.st2));
+                break;
+            }
+            if outcome.skipped {
+                skipped_st2 |= outcome.st2;
+                record += 1;
+                continue;
             }
             match kind {
                 TransferKind::Read | TransferKind::Verify => {
-                    let Some(data) = self.fdc.read_sector_data(
-                        drive,
-                        track_index,
-                        cylinder,
-                        head,
-                        record,
-                        sector_size_code,
-                    ) else {
-                        missing_sector = true;
-                        break;
-                    };
-                    transferred.extend_from_slice(data);
+                    transferred.extend_from_slice(&sector.data);
+                    self.fdc.record_drive_access();
                 }
                 TransferKind::Write => {
                     let offset = usize::from(sectors_done) * sector_bytes;
@@ -394,7 +422,7 @@ impl<T: TraceSink> AtBus<T> {
                     for (index, byte) in sector_data.iter_mut().enumerate() {
                         *byte = self.read_mem_byte(buffer_linear + (offset + index) as u32);
                     }
-                    let written = self.fdc.write_sector_data(
+                    self.fdc.write_sector_data(
                         drive,
                         track_index,
                         cylinder,
@@ -404,12 +432,12 @@ impl<T: TraceSink> AtBus<T> {
                         &sector_data,
                         false,
                     );
-                    if !written {
-                        missing_sector = true;
-                        break;
-                    }
                     transferred.extend_from_slice(&sector_data);
                 }
+            }
+            if outcome.abnormal {
+                error_status = Some((outcome.st1, outcome.st2));
+                break;
             }
             sectors_done += 1;
             record += 1;
@@ -438,32 +466,34 @@ impl<T: TraceSink> AtBus<T> {
             }
         }
 
-        let selected_head = head & 1;
-        let mut st0 = (selected_head << 2) | drive as u8;
-        let (mut st1, mut st2) = (0, 0);
-        let mut status = STATUS_OK;
-        if missing_sector {
+        let mut st0 = ((head & 1) << 2) | drive as u8;
+        let (st1, st2) = error_status.unwrap_or_default();
+        let status = if error_status.is_none() {
+            STATUS_OK
+        } else {
             st0 |= ST0_ABNORMAL_TERMINATION;
-            (st1, st2) = self
-                .fdc
-                .drive(drive)
-                .map_or((ST1_MISSING_ADDRESS_MARK, 0), |image| {
-                    let searched_track = usize::from(cylinder) * 2 + usize::from(selected_head);
-                    let target = (cylinder, head, record, sector_size_code);
-                    missing_sector_status(image, searched_track, true, target)
-                });
-            status = if st1 & ST1_NO_DATA != 0 {
+            if st1 & ST1_DATA_ERROR != 0 {
+                STATUS_CRC_ERROR
+            } else if st1 & ST1_NO_DATA != 0 {
                 STATUS_SECTOR_NOT_FOUND
             } else {
                 STATUS_ADDRESS_MARK
-            };
-        }
+            }
+        };
         self.floppy_operation_epilogue(
             drive,
             cylinder,
-            [st0, st1, st2, cylinder, head, record, sector_size_code],
+            [
+                st0,
+                st1,
+                st2 | skipped_st2,
+                cylinder,
+                head,
+                record,
+                sector_size_code,
+            ],
         );
-        (status, sectors_done)
+        (status, record - cpu.cl())
     }
 
     /// AH=05h: formats one track from the caller's identifier list.

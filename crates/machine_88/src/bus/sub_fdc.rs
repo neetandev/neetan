@@ -13,7 +13,8 @@ use common::{
 use device::{
     floppy::D88MediaType,
     upd765a_fdc::{
-        FdcAction, FdcCommand, ST0_NOT_READY, ST1_MISSING_ADDRESS_MARK, ST1_NOT_WRITABLE,
+        FdcAction, FdcCommand, SECTOR_ID_DISTANCE_BYTES, ST0_NOT_READY, ST1_MISSING_ADDRESS_MARK,
+        ST1_NOT_WRITABLE,
     },
 };
 
@@ -33,7 +34,11 @@ impl<T: TraceSink> Pc8801Bus<T> {
             return value;
         }
         if self.fdc.pio_active() && self.fdc.state.exec_reading {
-            if self.fdc.pio_sector_done() && self.fdc.at_last_sector() {
+            if !self.fdc.pio_sector_done() {
+                self.schedule_drq_byte();
+            } else if self.fdc.end_command_at_sector() {
+                return value;
+            } else if self.fdc.at_last_sector() {
                 // The CPU consumed the final byte of the last (EOT) sector: the
                 // uPD765A terminates into the result phase at once, without a
                 // further DRQ tick or a host terminal-count pulse. C/H/R name the
@@ -157,82 +162,78 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.start_pio_transfer(drive, true, context);
     }
 
-    /// Loads the sector named by the current FDC C/H/R/N into the PIO FIFO.
-    fn load_current_read_sector(&mut self, drive: usize, context: TraceContext) -> bool {
+    /// Emits an FDC read device trace event for the active command sector.
+    fn trace_fdc_read(&mut self, drive: usize, context: TraceContext) {
         let track_index = self.fdc.current_track_index();
-        let (c, h, r, n) = (
-            self.fdc.state.c,
-            self.fdc.state.h,
-            self.fdc.state.r,
-            self.fdc.state.n,
-        );
-        match self.floppy.read_sector_data(drive, track_index, c, h, r, n) {
-            Some(data) => {
-                if T::ENABLED
-                    && self.tracer.interested(TraceEventKey::Device {
-                        device: trace_id::device::PC88_FDC,
-                        action: trace_id::action::READ,
-                    })
-                {
-                    self.tracer.trace(
-                        context,
-                        TraceEvent::Device(TraceDeviceEvent {
-                            device: trace_id::device::PC88_FDC,
-                            action: trace_id::action::READ,
-                            fields: &[
-                                TraceField {
-                                    name: trace_id::field::DRIVE,
-                                    value: TraceValue::Unsigned(drive as u64),
-                                },
-                                TraceField {
-                                    name: trace_id::field::TRACK_INDEX,
-                                    value: TraceValue::Unsigned(track_index as u64),
-                                },
-                                TraceField {
-                                    name: trace_id::field::CYLINDER,
-                                    value: TraceValue::Unsigned(u64::from(c)),
-                                },
-                                TraceField {
-                                    name: trace_id::field::HEAD,
-                                    value: TraceValue::Unsigned(u64::from(h)),
-                                },
-                                TraceField {
-                                    name: trace_id::field::RECORD,
-                                    value: TraceValue::Unsigned(u64::from(r)),
-                                },
-                                TraceField {
-                                    name: trace_id::field::SIZE_CODE,
-                                    value: TraceValue::Unsigned(u64::from(n)),
-                                },
-                            ],
-                        }),
-                    );
-                }
-                let data = data.to_vec();
-                self.fdc.begin_pio_read(&data);
-                true
-            }
-            None => false,
+        let state = &self.fdc.state;
+        if T::ENABLED
+            && self.tracer.interested(TraceEventKey::Device {
+                device: trace_id::device::PC88_FDC,
+                action: trace_id::action::READ,
+            })
+        {
+            self.tracer.trace(
+                context,
+                TraceEvent::Device(TraceDeviceEvent {
+                    device: trace_id::device::PC88_FDC,
+                    action: trace_id::action::READ,
+                    fields: &[
+                        TraceField {
+                            name: trace_id::field::DRIVE,
+                            value: TraceValue::Unsigned(drive as u64),
+                        },
+                        TraceField {
+                            name: trace_id::field::TRACK_INDEX,
+                            value: TraceValue::Unsigned(track_index as u64),
+                        },
+                        TraceField {
+                            name: trace_id::field::CYLINDER,
+                            value: TraceValue::Unsigned(u64::from(state.c)),
+                        },
+                        TraceField {
+                            name: trace_id::field::HEAD,
+                            value: TraceValue::Unsigned(u64::from(state.h)),
+                        },
+                        TraceField {
+                            name: trace_id::field::RECORD,
+                            value: TraceValue::Unsigned(u64::from(state.r)),
+                        },
+                        TraceField {
+                            name: trace_id::field::SIZE_CODE,
+                            value: TraceValue::Unsigned(u64::from(state.n)),
+                        },
+                    ],
+                }),
+            );
         }
     }
 
-    /// Loads the read sector or arms the write sector named by the current FDC
-    /// C/H/R/N. Returns `false` when the disk does not have it.
-    fn load_current_sector(&mut self, drive: usize, context: TraceContext) -> bool {
-        if self.fdc.state.exec_reading {
-            return self.load_current_read_sector(drive, context);
-        }
-        let track_index = self.fdc.current_track_index();
-        let state = &self.fdc.state;
-        let found = self
-            .floppy
-            .find_sector(drive, track_index, state.c, state.h, state.r, state.n)
-            .is_some();
-        if found {
+    /// Starts the sector named by the current FDC C/H/R/N: loads the read
+    /// sector into the PIO FIFO or arms the FIFO for the write sector. A
+    /// skipped sector takes no byte. Returns `false` when the command ended
+    /// before the data field.
+    fn begin_current_sector(&mut self, drive: usize, context: TraceContext) -> bool {
+        let image = self.floppy.drive(drive);
+        let Some((sector, outcome)) = self.fdc.command_sector(image) else {
+            self.complete_missing_sector(drive);
+            return false;
+        };
+        if !self.fdc.state.exec_reading {
             let sector_size = self.fdc_sector_size();
+            if !self.fdc.begin_sector(outcome) {
+                return false;
+            }
             self.fdc.begin_pio_write(sector_size);
+            return true;
         }
-        found
+        let data = outcome.read_data(sector);
+        if !self.fdc.begin_sector(outcome) {
+            return false;
+        }
+        self.floppy.record_drive_access();
+        self.trace_fdc_read(drive, context);
+        self.fdc.begin_pio_read(&data);
+        true
     }
 
     /// Ends a data command whose sector the disk does not have.
@@ -241,19 +242,41 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.fdc.complete_error(0, st1, st2);
     }
 
-    /// Starts the search for a sector the disk does not have. The FIFO is empty
-    /// during the search, and the DRQ event fires at the second index pulse.
-    fn begin_missing_sector_search(&mut self, drive: usize) {
+    /// Starts the sector named by the current FDC C/H/R/N when the command
+    /// transfers its data. Starts the search for any other sector. Returns
+    /// whether the transfer started.
+    fn begin_sector_or_search(&mut self, drive: usize, context: TraceContext) -> bool {
+        let image = self.floppy.drive(drive);
+        match self.fdc.command_sector(image) {
+            Some((_, outcome)) if outcome.transfers_data() => {
+                self.begin_current_sector(drive, context)
+            }
+            Some(_) => {
+                let cycles = self.drq_byte_cycles * SECTOR_ID_DISTANCE_BYTES;
+                self.begin_sector_search(self.current_cycle + cycles);
+                false
+            }
+            None => {
+                let revolution_cycles = u64::from(self.clocks.main_clock_hz) * 60
+                    / self.floppy_revolutions_per_minute(drive);
+                let next_index_pulse = self.current_cycle.next_multiple_of(revolution_cycles);
+                self.begin_sector_search(next_index_pulse + revolution_cycles);
+                false
+            }
+        }
+    }
+
+    /// Starts a search that ends at `end_cycle`: at the ID field of a sector
+    /// without a data transfer, or at the second index pulse for a sector the
+    /// disk does not have. The FIFO is empty during the search, and the DRQ
+    /// event fires at its end.
+    fn begin_sector_search(&mut self, end_cycle: u64) {
         if self.fdc.state.exec_reading {
             self.fdc.begin_pio_read(&[]);
         } else {
             self.fdc.begin_pio_write(0);
         }
-        let revolution_cycles =
-            u64::from(self.clocks.main_clock_hz) * 60 / self.floppy_revolutions_per_minute(drive);
-        let next_index_pulse = self.current_cycle.next_multiple_of(revolution_cycles);
-        self.scheduler
-            .schedule(Event88::FdcDrqByte, next_index_pulse + revolution_cycles);
+        self.scheduler.schedule(Event88::FdcDrqByte, end_cycle);
         self.update_next_event_cycle();
     }
 
@@ -265,29 +288,27 @@ impl<T: TraceSink> Pc8801Bus<T> {
             && self.fdc.state.active_command != FdcCommand::FormatTrack
     }
 
-    /// Goes on with the next sector after a finished one, or ends a search for
-    /// a missing sector. A latched terminal count ends the command at a found
+    /// Goes on with the next sector after a finished one, or ends the search
+    /// for a sector. A latched terminal count ends the command at a found
     /// sector.
     fn advance_pio_sector(&mut self, context: TraceContext) {
         let drive = self.fdc.current_drive();
+        let terminal_count = self.fdc.state.tc;
         if self.sector_search_active() {
-            if !self.load_current_sector(drive, context) {
-                self.complete_missing_sector(drive);
+            if !self.begin_current_sector(drive, context) {
                 return;
             }
-            if self.fdc.state.tc {
-                self.fdc.complete_success();
-                return;
-            }
-            if !self.fdc.pio_sector_done() {
+            if !terminal_count && !self.fdc.pio_sector_done() {
                 return;
             }
         }
-        if self.fdc.advance_sector() {
+        if self.fdc.end_command_at_sector() {
+            return;
+        }
+        let ends_before_data = terminal_count && !self.fdc.state.sector_outcome.skipped;
+        if ends_before_data || self.fdc.advance_sector() || terminal_count {
             self.fdc.complete_success();
-        } else if !self.load_current_sector(drive, context) {
-            self.begin_missing_sector_search(drive);
-        } else if self.fdc.pio_sector_done() {
+        } else if self.begin_sector_or_search(drive, context) && self.fdc.pio_sector_done() {
             self.schedule_drq_byte();
         }
     }
@@ -312,10 +333,8 @@ impl<T: TraceSink> Pc8801Bus<T> {
     /// Starts the transfer of the first sector or the search for it.
     fn start_pio_transfer(&mut self, drive: usize, reading: bool, context: TraceContext) {
         self.fdc.state.exec_reading = reading;
-        if self.load_current_sector(drive, context) {
+        if self.begin_sector_or_search(drive, context) {
             self.schedule_drq_byte();
-        } else {
-            self.begin_missing_sector_search(drive);
         }
     }
 
@@ -335,9 +354,9 @@ impl<T: TraceSink> Pc8801Bus<T> {
     }
 
     /// Ends a PIO transfer at the terminal count. The final sector is the last
-    /// one that transferred at least one byte, and C/H/R name the sector after
-    /// it. Zeros fill the rest of a written final sector. The search for the
-    /// first sector goes on.
+    /// one that transferred at least one byte. Its mark or its defect ends the
+    /// command at it. Otherwise C/H/R name the sector after it. Zeros fill the
+    /// rest of a written final sector. The search for the first sector goes on.
     fn end_pio_transfer(&mut self) {
         if self.fdc.state.active_command == FdcCommand::FormatTrack {
             self.flush_pio_format();
@@ -349,6 +368,9 @@ impl<T: TraceSink> Pc8801Bus<T> {
         if self.fdc.state.exec_index > 0 {
             if !self.fdc.state.exec_reading && !self.fdc.pio_sector_done() {
                 self.flush_pio_write_sector();
+            }
+            if self.fdc.end_command_at_sector() {
+                return;
             }
             self.fdc.advance_sector();
         }
@@ -482,7 +504,14 @@ impl<T: TraceSink> Pc8801Bus<T> {
 #[cfg(test)]
 mod tests {
     use device::{
-        floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage},
+        floppy::{
+            D88Disk, D88MediaType, D88Sector, FloppyImage,
+            d88::{
+                D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED,
+                D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
+                D88_STATUS_NO_ID_ADDRESS_MARK,
+            },
+        },
         upd765a_fdc::FdcPhase,
     };
 
@@ -546,6 +575,24 @@ mod tests {
             false,
             D88MediaType::Disk2D,
             vec![Some(vec![sector(1, 2, 0), sector(2, 2, 0x80)])],
+        ))
+    }
+
+    /// Builds a disk with the given sectors on its first track. Sector 2 has the
+    /// given deleted flag and D88 status.
+    fn marked_image((deleted, status): (u8, u8), records: &[u8]) -> FloppyImage {
+        let mut sectors: Vec<D88Sector> = records
+            .iter()
+            .map(|&record| sector(record, records.len() as u16, record * 0x40))
+            .collect();
+        for sector in sectors.iter_mut().filter(|sector| sector.record == 2) {
+            (sector.deleted, sector.status) = (deleted, status);
+        }
+        FloppyImage::from_d88(D88Disk::from_tracks(
+            String::from("MARKS"),
+            false,
+            D88MediaType::Disk2D,
+            vec![Some(sectors)],
         ))
     }
 
@@ -895,6 +942,120 @@ mod tests {
             }
             let result_bytes: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
             assert_eq!(result_bytes, expected_result);
+        }
+    }
+
+    /// Sector 2 of three sectors carries a data address mark and a D88 status.
+    /// The state restores into a new bus with the same disk inside of every read
+    /// sector.
+    #[test]
+    fn pio_command_follows_the_mark_and_the_defect_of_a_sector() {
+        const DELETED: (u8, u8) = (D88_DELETED_MARK, D88_STATUS_DELETED);
+        const DATA_CRC: (u8, u8) = (0, D88_STATUS_DATA_CRC_ERROR);
+        const ID_CRC: (u8, u8) = (0, D88_STATUS_ID_CRC_ERROR);
+        const NO_DATA_MARK: (u8, u8) = (0, D88_STATUS_NO_DATA_ADDRESS_MARK);
+        const NO_ID_MARK: (u8, u8) = (0, D88_STATUS_NO_ID_ADDRESS_MARK);
+
+        for (mark, command, first_record, read_records, expected) in [
+            (DELETED, 0x46, 1, vec![1, 2], [0, 0, 0x40, 0, 0, 2]),
+            (DELETED, 0x66, 1, vec![1, 3], [0, 0, 0x40, 1, 0, 1]),
+            (DELETED, 0x66, 2, vec![3], [0, 0, 0x40, 1, 0, 1]),
+            (DELETED, 0x4C, 2, vec![2, 3], [0, 0, 0x40, 0, 0, 3]),
+            (DATA_CRC, 0x46, 1, vec![1, 2], [0x40, 0x20, 0x20, 0, 0, 2]),
+            (ID_CRC, 0x46, 1, vec![1], [0x40, 0x20, 0, 0, 0, 2]),
+            (ID_CRC, 0x45, 2, vec![], [0x40, 0x20, 0, 0, 0, 2]),
+            (NO_DATA_MARK, 0x46, 1, vec![1], [0x40, 0x01, 0x01, 0, 0, 2]),
+            (NO_ID_MARK, 0x46, 1, vec![1], [0x40, 0x01, 0, 0, 0, 2]),
+        ] {
+            let new_bus = || {
+                Pc8801Bus::<common::NoTrace>::new(
+                    Pc8801Model::PC8801MC,
+                    ClockSelect::FourMhz,
+                    48_000,
+                )
+            };
+            let mut bus = new_bus();
+            bus.insert_floppy(0, marked_image(mark, &[1, 2, 3]), None);
+            bus.sub_io_write(0xF4, 0x00);
+            bus.sub_io_write(0xFB, command);
+            for byte in [0, 0, 0, first_record, SIZE_CODE_256, 3, 0x1B, 0xFF] {
+                bus.sub_io_write(0xFB, byte);
+            }
+
+            let mut data = Vec::new();
+            while bus.fdc.pio_active() {
+                let event_cycle = bus.next_event_cycle().expect("DRQ event");
+                bus.set_current_cycle(event_cycle);
+                if bus.fdc.pio_byte_ready() {
+                    assert!(bus.fdc.state.exec_reading, "a write requests no byte");
+                    data.push(bus.sub_io_read(0xFB).0);
+                    if data.len() % SECTOR_SIZE == 100 {
+                        let state = bus
+                            .capture_runtime_state()
+                            .expect("capture of the bus state");
+                        let floppy = bus.floppy;
+                        bus = new_bus();
+                        bus.floppy = floppy;
+                        bus.restore_runtime_state(state)
+                            .expect("restore of the bus state");
+                    }
+                }
+            }
+            let expected_data: Vec<u8> = read_records
+                .iter()
+                .flat_map(|&record| sector(record, 3, record * 0x40).data)
+                .collect();
+            assert!(data == expected_data, "{mark:X?} {command:#04X}");
+            let result: [u8; 6] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+            assert_eq!(result, expected, "{mark:X?} {command:#04X}");
+        }
+    }
+
+    /// Sector 2 is defective or has a deleted mark. A terminal count inside of
+    /// it reports its status. A terminal count in the gap before it ends the
+    /// command normally after sector 1. Before the first sector of the command,
+    /// the terminal count takes effect after the skipped sector.
+    #[test]
+    fn pio_terminal_count_reports_only_a_started_sector() {
+        const GAP_BYTES: u64 = 20;
+        const DELETED: (u8, u8) = (D88_DELETED_MARK, D88_STATUS_DELETED);
+        const DATA_CRC: (u8, u8) = (0, D88_STATUS_DATA_CRC_ERROR);
+        const ID_CRC: (u8, u8) = (0, D88_STATUS_ID_CRC_ERROR);
+        const ALL: &[u8] = &[1, 2, 3];
+
+        for (mark, command, records, first_record, byte_count, expected) in [
+            (DATA_CRC, 0x46, ALL, 1, 259, [0x40, 0x20, 0x20, 0, 0, 2]),
+            (DELETED, 0x46, ALL, 1, 259, [0, 0, 0x40, 0, 0, 2]),
+            (DELETED, 0x66, ALL, 1, 256, [0, 0, 0, 0, 0, 2]),
+            (ID_CRC, 0x46, ALL, 1, 256, [0, 0, 0, 0, 0, 2]),
+            (DELETED, 0x66, ALL, 2, 0, [0, 0, 0x40, 0, 0, 3]),
+            (DELETED, 0x66, &[2], 2, 0, [0, 0, 0x40, 0, 0, 3]),
+        ] {
+            let mut bus = Pc8801Bus::<common::NoTrace>::new(
+                Pc8801Model::PC8801MC,
+                ClockSelect::FourMhz,
+                48_000,
+            );
+            bus.insert_floppy(0, marked_image(mark, records), None);
+            bus.sub_io_write(0xF4, 0x00);
+            bus.sub_io_write(0xFB, command);
+            for byte in [0, 0, 0, first_record, SIZE_CODE_256, 3, 0x1B, 0xFF] {
+                bus.sub_io_write(0xFB, byte);
+            }
+            for _ in 0..byte_count {
+                read_ready_pio_byte(&mut bus);
+            }
+            if byte_count % SECTOR_SIZE == 0 {
+                bus.set_current_cycle(bus.current_cycle + GAP_BYTES * bus.drq_byte_cycles);
+            }
+            bus.sub_io_read(0xF8);
+            for _ in 0..SECTOR_ID_DISTANCE_BYTES {
+                bus.set_current_cycle(bus.current_cycle + bus.drq_byte_cycles);
+            }
+            let label = format!("{mark:X?} {command:#04X} {records:?} {first_record}");
+            assert!(!bus.fdc.pio_active(), "{label}");
+            let result: [u8; 6] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+            assert_eq!(result, expected, "{label}");
         }
     }
 

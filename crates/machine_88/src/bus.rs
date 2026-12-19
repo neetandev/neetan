@@ -1007,7 +1007,6 @@ impl<T: TraceSink> Pc8801Bus<T> {
                 Event88::FdcSeekComplete => self.fdc.state.interrupt_pending = true,
                 Event88::FdcTcClear => {
                     self.tc_active = false;
-                    self.fdc.state.tc = false;
                 }
                 Event88::FmTimerA => {
                     self.soundboard_ii.timer_expired(0, event.fire_cycle);

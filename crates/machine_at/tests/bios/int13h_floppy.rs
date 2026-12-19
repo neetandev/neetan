@@ -3,7 +3,13 @@
 //! side-by-side captures against the real ct486 ROM set.
 
 use common::NoTrace;
-use device::floppy::FloppyImage;
+use device::floppy::{
+    FloppyImage,
+    d88::{
+        D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED, D88_STATUS_ID_CRC_ERROR,
+        D88_STATUS_NO_DATA_ADDRESS_MARK, D88_STATUS_NO_ID_ADDRESS_MARK,
+    },
+};
 use machine_at::AtMachine;
 
 use super::{
@@ -34,6 +40,8 @@ const BDA_FLOPPY_MOTOR: u32 = 0x43F;
 const BDA_FLOPPY_MOTOR_COUNT: u32 = 0x440;
 /// BIOS data area: diskette status of the last operation.
 const BDA_FLOPPY_STATUS: u32 = 0x441;
+/// BIOS data area: the FDC result bytes of the last operation, ST0 first.
+const BDA_FLOPPY_ST0: u32 = 0x442;
 /// BIOS data area: ST1 of the last operation.
 const BDA_FLOPPY_ST1: u32 = 0x443;
 /// BIOS data area: drive 0 media state.
@@ -190,6 +198,82 @@ fn read_multi_sector_stops_at_track_end() {
         );
     }
     assert_eq!(read_ram_u8(&machine, BDA_FLOPPY_TRACK_0), 2, "40:94");
+}
+
+/// Sector 4 of the track carries a data address mark and a D88 status. A read
+/// and a verify skip a deleted sector and count it in AL. The result holds AX,
+/// ST0, ST1, ST2 and the record number after the call.
+#[test]
+fn transfer_follows_the_mark_and_the_defect_of_a_sector() {
+    const DELETED: (u8, u8) = (D88_DELETED_MARK, D88_STATUS_DELETED);
+    const DATA_CRC: (u8, u8) = (0, D88_STATUS_DATA_CRC_ERROR);
+    const ID_CRC: (u8, u8) = (0, D88_STATUS_ID_CRC_ERROR);
+    const NO_DATA_MARK: (u8, u8) = (0, D88_STATUS_NO_DATA_ADDRESS_MARK);
+    const NO_ID_MARK: (u8, u8) = (0, D88_STATUS_NO_ID_ADDRESS_MARK);
+
+    for (mark, ax, record, read_records, expected_ax, fdc_result) in [
+        (DELETED, 0x0201, 4, vec![5], 0x0002, [0, 0, 0x40, 6]),
+        (DELETED, 0x0203, 3, vec![3, 5, 6], 0x0004, [0, 0, 0x40, 7]),
+        (DELETED, 0x0403, 3, vec![], 0x0004, [0, 0, 0x40, 7]),
+        (DELETED, 0x0303, 3, vec![], 0x0003, [0, 0, 0, 6]),
+        (DATA_CRC, 0x0201, 4, vec![4], 0x1000, [0x40, 0x20, 0x20, 4]),
+        (
+            DATA_CRC,
+            0x0203,
+            3,
+            vec![3, 4],
+            0x1001,
+            [0x40, 0x20, 0x20, 4],
+        ),
+        (DATA_CRC, 0x0403, 3, vec![], 0x1001, [0x40, 0x20, 0x20, 4]),
+        (ID_CRC, 0x0203, 3, vec![3], 0x1001, [0x40, 0x20, 0, 4]),
+        (ID_CRC, 0x0303, 3, vec![], 0x1001, [0x40, 0x20, 0, 4]),
+        (
+            NO_DATA_MARK,
+            0x0203,
+            3,
+            vec![3],
+            0x0201,
+            [0x40, 0x01, 0x01, 4],
+        ),
+        (NO_ID_MARK, 0x0203, 3, vec![3], 0x0201, [0x40, 0x01, 0, 4]),
+    ] {
+        let label = format!("{mark:X?} AX={ax:04X}");
+        let mut image = make_pattern_floppy(FLOPPY_1440K_SIZE);
+        let marked = image.sector_at_index_mut(0, 3).expect("sector 4");
+        (marked.deleted, marked.status) = mark;
+        let mut machine = create_machine_dx50();
+        machine
+            .bus
+            .insert_floppy(0, image, None)
+            .expect("insert pattern floppy");
+        let script = int13h_script(&[Int13hCall {
+            ax,
+            cx: record,
+            dx: 0x0000,
+            es: (DATA_BUFFER >> 4) as u16,
+            bx: 0,
+        }]);
+        boot_and_run(&mut machine, &script, &[], INT13H_BUDGET);
+
+        assert_slot(&machine, 0, expected_ax, expected_ax >> 8 != 0, &label);
+        assert_eq!(
+            read_ram_u8(&machine, BDA_FLOPPY_STATUS),
+            (expected_ax >> 8) as u8,
+            "{label}: 40:41"
+        );
+        assert_eq!(
+            [0, 1, 2, 5].map(|offset| read_ram_u8(&machine, BDA_FLOPPY_ST0 + offset)),
+            fdc_result,
+            "{label}: 40:42"
+        );
+        let mut address = DATA_BUFFER;
+        for record in read_records {
+            assert_pattern_unit(&machine, address, record - 1, &label);
+            address += SECTOR_SIZE as u32;
+        }
+        assert_eq!(read_ram_u16(&machine, address), 0, "{label}: buffer end");
+    }
 }
 
 #[test]
