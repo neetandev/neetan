@@ -184,8 +184,12 @@ pub struct Upd765aFdcState {
     pub gpl: u8,
     /// Data length (used when N=0).
     pub dtl: u8,
-    /// Head/drive select byte (params[0] for data commands).
+    /// Head/drive select byte. A data command sets it from params[0], and a
+    /// multi-track transfer sets the head bit when it goes on with side 1.
     pub hd_us: u8,
+    /// Head/drive select byte of the last processed sector, which ST0 reports
+    /// after a normal termination.
+    pub sector_hd_us: u8,
     /// Current rotational sector counter for READ ID.
     pub crcn: u8,
     /// Specify SRT (Step Rate Time).
@@ -444,6 +448,12 @@ const CMD_SCAN_HIGH_OR_EQUAL: u8 = 0x1D;
 /// Mask for drive number (US bits 1-0) from HD/US parameter byte.
 const HD_US_DRIVE_MASK: u8 = 0x03;
 
+/// Head select bit (HD) of the HD/US parameter byte.
+const HD_US_HEAD_BIT: u8 = 0x04;
+
+/// Mask for the head and the drive number from HD/US parameter byte.
+const HD_US_MASK: u8 = HD_US_HEAD_BIT | HD_US_DRIVE_MASK;
+
 /// Mask for head select (HD bit 2) from HD/US parameter byte.
 const HD_US_HEAD_SHIFT: u8 = 2;
 
@@ -508,6 +518,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 gpl: 0,
                 dtl: 0,
                 hd_us: 0,
+                sector_hd_us: 0,
                 crcn: 0,
                 srt: 0,
                 hut: 0,
@@ -778,6 +789,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         // RQM gating; the external DMA controller paces the transfer.
         if self.state.phase == FdcPhase::Execution && self.state.exec_dma && self.state.exec_reading
         {
+            self.note_sector_transfer();
             let value = self
                 .state
                 .exec_buf
@@ -798,6 +810,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             if self.state.status & MSR_RQM == 0 {
                 return (0xFF, false);
             }
+            self.note_sector_transfer();
             let value = self
                 .state
                 .exec_buf
@@ -880,6 +893,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 // sector byte on either the PIO or the DMA-paced path.
                 if (self.state.exec_pio || self.state.exec_dma) && !self.state.exec_reading {
                     if self.state.exec_index < self.state.exec_len {
+                        self.note_sector_transfer();
                         if self.state.active_command == FdcCommand::Scan {
                             let disk_byte = self.state.exec_buf[self.state.exec_index];
                             if !Self::scan_byte_holds(self.state.command, disk_byte, value) {
@@ -1100,10 +1114,8 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
     /// given ST1/ST2 status bits set. Used for conditions the host inspects
     /// without the command failing, such as a deleted-data control mark.
     pub fn complete_success_with_status(&mut self, st1: u8, st2: u8) {
-        let drive = self.state.hd_us & HD_US_DRIVE_MASK;
-        let head = (self.state.hd_us >> HD_US_HEAD_SHIFT) & 0x01;
         // ST0: normal termination (IC=00), head, drive.
-        self.state.result[0] = (head << HD_US_HEAD_SHIFT) | drive;
+        self.state.result[0] = self.state.sector_hd_us & HD_US_MASK;
         self.state.result[1] = st1;
         self.state.result[2] = st2;
         self.state.result[3] = self.state.c;
@@ -1116,12 +1128,11 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
 
     /// Completes a data command with error, filling the 7-byte result buffer.
     /// `st0_extra`, `st1`, `st2` are OR'd into the corresponding status bytes.
+    /// ST0 reports the selected head, the side on which the error occurred.
     pub fn complete_error(&mut self, st0_extra: u8, st1: u8, st2: u8) {
-        let drive = self.state.hd_us & HD_US_DRIVE_MASK;
-        let head = (self.state.hd_us >> HD_US_HEAD_SHIFT) & 0x01;
         // ST0: abnormal termination (IC=01) | extra flags | head/drive.
         self.state.result[0] =
-            ST0_ABNORMAL_TERMINATION | st0_extra | (head << HD_US_HEAD_SHIFT) | drive;
+            ST0_ABNORMAL_TERMINATION | st0_extra | (self.state.hd_us & HD_US_MASK);
         self.state.result[1] = st1;
         self.state.result[2] = st2;
         self.state.result[3] = self.state.c;
@@ -1133,39 +1144,40 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
     }
 
     /// Returns whether the current sector is the last one this command will
-    /// transfer, i.e. a following [`Upd765aFdc::advance_sector`] would report the
-    /// command should end. Lets the PIO read path terminate into the result phase
-    /// the moment the final byte is consumed, mirroring the hardware, without
-    /// mutating C/H/R.
+    /// transfer: the sector at EOT, on side 1 for a multi-track command. Lets
+    /// the PIO read path terminate into the result phase the moment the final
+    /// byte is consumed, mirroring the hardware.
     pub fn at_last_sector(&self) -> bool {
         if self.state.r != self.state.eot {
             return false;
         }
-        let head = (self.state.hd_us >> HD_US_HEAD_SHIFT) & 0x01;
-        !self.state.mt || head == 1
+        !self.state.mt || self.selected_head() == 1
     }
 
-    /// Advances C/H/R for the result phase using the selected platform behavior.
-    /// Returns `true` when EOT ends the command without an MT continuation.
+    /// Records the selected head as the head of the last processed sector.
+    pub fn note_sector_transfer(&mut self) {
+        self.state.sector_hd_us = self.state.hd_us;
+    }
+
+    /// Ends a sector and advances C/H/R using the selected platform behavior.
+    /// At EOT a multi-track command on head 0 goes on with head 1, and H gets
+    /// its lowest bit complemented. Returns `true` when EOT ends the command.
     pub fn advance_sector(&mut self) -> bool {
+        self.note_sector_transfer();
         if self.state.r == self.state.eot {
-            if PLATFORM == UPD765_PLATFORM_STANDARD {
+            let command_ends = self.at_last_sector();
+            if !command_ends || PLATFORM == UPD765_PLATFORM_STANDARD {
                 self.state.r = 1;
                 if self.state.mt {
                     self.state.h ^= 1;
-                    if self.state.h == 1 {
-                        return false;
-                    }
                 }
+            }
+            if !command_ends {
+                self.state.hd_us |= HD_US_HEAD_BIT;
+            } else if PLATFORM == UPD765_PLATFORM_STANDARD {
                 self.state.c = self.state.c.wrapping_add(1);
-                return true;
             }
-            if self.state.mt && self.state.h == 0 {
-                self.state.h = 1;
-                self.state.r = 1;
-                return false;
-            }
-            return true;
+            return command_ends;
         }
         self.state.r += 1;
         false
@@ -1207,7 +1219,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.state.command == CMD_WRITE_DELETED_DATA
     }
 
-    /// Returns the head number from the current command parameters.
+    /// Returns the physical head the controller selects.
     pub fn selected_head(&self) -> u8 {
         (self.state.hd_us >> HD_US_HEAD_SHIFT) & HD_US_HEAD_MASK
     }
@@ -1222,7 +1234,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         equipped && (self.state.control & CTRL_FORCED_READY != 0 || has_disk)
     }
 
-    /// Returns the track index for the current command (cylinder*2 + head).
+    /// Returns the track index under the selected head (cylinder*2 + head).
     pub fn current_track_index(&self) -> usize {
         let cylinder = self.state.drive_cylinder[self.current_drive()] as usize;
         cylinder * 2 + usize::from(self.selected_head())
@@ -1348,7 +1360,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
 
             // READ ID.
             CMD_READ_ID => {
-                self.state.hd_us = self.state.params[0];
+                self.select_head_and_drive(self.state.params[0]);
                 self.state.active_command = FdcCommand::ReadId;
                 self.state.phase = FdcPhase::Execution;
                 self.set_phase_status(MSR_CB);
@@ -1372,7 +1384,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
 
             // FORMAT TRACK (WRITE ID).
             CMD_WRITE_ID => {
-                self.state.hd_us = self.state.params[0];
+                self.select_head_and_drive(self.state.params[0]);
                 self.state.n = self.state.params[1];
                 self.state.eot = self.state.params[2]; // SC (sector count)
                 self.state.gpl = self.state.params[3];
@@ -1388,7 +1400,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             // only when scan support is enabled (uPD72065); the PC-98 path
             // keeps failing them with "not ready".
             CMD_SCAN_EQUAL | CMD_SCAN_LOW_OR_EQUAL | CMD_SCAN_HIGH_OR_EQUAL => {
-                self.state.hd_us = self.state.params[0];
+                self.select_head_and_drive(self.state.params[0]);
                 self.extract_data_params();
                 if PLATFORM == UPD765_PLATFORM_STANDARD {
                     self.complete_error(ST0_NOT_READY, 0x00, 0x00);
@@ -1464,9 +1476,15 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.poll_ready_lines();
     }
 
+    /// Selects the head and the drive of a data command.
+    fn select_head_and_drive(&mut self, hd_us: u8) {
+        self.state.hd_us = hd_us;
+        self.state.sector_hd_us = hd_us;
+    }
+
     /// Extracts C/H/R/N/EOT/GPL/DTL from data command parameters.
     fn extract_data_params(&mut self) {
-        self.state.hd_us = self.state.params[0];
+        self.select_head_and_drive(self.state.params[0]);
         self.state.c = self.state.params[1];
         self.state.h = self.state.params[2];
         self.state.r = self.state.params[3];
@@ -2360,6 +2378,94 @@ mod tests {
 
         assert!(fdc.advance_sector());
         assert_eq!((fdc.state.c, fdc.state.h, fdc.state.r), (5, 0, 1));
+    }
+
+    /// The selected head decides whether a multi-track transfer goes on.
+    #[test]
+    fn multi_track_continues_from_head_0_to_head_1_for_any_h() {
+        let mut fdc = StandardUpd765aFdc::new();
+        fdc.state.drive_cylinder[0] = 4;
+        for byte in [0xC6, 0x00, 4, 2, 8, 3, 8, 0x1B, 0xFF] {
+            fdc.write_data(byte);
+        }
+
+        assert!(!fdc.advance_sector());
+        assert_eq!((fdc.state.c, fdc.state.h, fdc.state.r), (4, 3, 1));
+        assert_eq!(fdc.current_track_index(), 4 * 2 + 1);
+
+        fdc.state.r = 8;
+        assert!(fdc.advance_sector());
+        assert_eq!((fdc.state.c, fdc.state.h, fdc.state.r), (5, 2, 1));
+        assert_eq!(fdc.current_track_index(), 4 * 2 + 1);
+    }
+
+    /// Returns a controller in the execution phase of a multi-track READ DATA
+    /// on cylinder 4 that starts at R = EOT = 8 of side 0.
+    fn multi_track_read_at_end_of_side_0() -> StandardUpd765aFdc {
+        let mut fdc = StandardUpd765aFdc::new();
+        fdc.state.drive_cylinder[1] = 4;
+        for byte in [0xC6, 0x01, 4, 0, 8, 3, 8, 0x1B, 0xFF] {
+            fdc.write_data(byte);
+        }
+        fdc.begin_execution_read(&[0x00]);
+        fdc.read_data();
+        fdc
+    }
+
+    fn result_bytes(fdc: &mut StandardUpd765aFdc) -> [u8; 7] {
+        std::array::from_fn(|_| fdc.read_data())
+    }
+
+    #[test]
+    fn multi_track_read_that_ends_on_side_1_reports_side_1() {
+        let mut fdc = multi_track_read_at_end_of_side_0();
+        assert!(!fdc.at_last_sector());
+        assert!(!fdc.advance_sector());
+        assert_eq!(fdc.current_track_index(), 4 * 2 + 1);
+        for _ in 1..8 {
+            fdc.begin_execution_read(&[0x00]);
+            fdc.read_data();
+            assert!(!fdc.advance_sector());
+        }
+        fdc.begin_execution_read(&[0x00]);
+        fdc.read_data();
+        assert!(fdc.at_last_sector());
+        assert!(fdc.advance_sector());
+        fdc.complete_success();
+        assert_eq!(
+            result_bytes(&mut fdc),
+            [ST0_HEAD_ADDRESS | 0x01, 0, 0, 5, 0, 1, 3]
+        );
+    }
+
+    /// The terminal count arrives after the last byte of side 0, with the
+    /// first sector of side 1 loaded and no byte of it transferred.
+    #[test]
+    fn multi_track_read_that_ends_on_side_0_reports_side_0() {
+        let mut fdc = multi_track_read_at_end_of_side_0();
+        assert!(!fdc.advance_sector());
+        fdc.begin_execution_read(&[0x00]);
+        fdc.complete_success();
+        assert_eq!(result_bytes(&mut fdc), [0x01, 0, 0, 4, 1, 1, 3]);
+    }
+
+    #[test]
+    fn multi_track_read_error_on_side_1_reports_side_1() {
+        let mut fdc = multi_track_read_at_end_of_side_0();
+        assert!(!fdc.advance_sector());
+        fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+        assert_eq!(
+            result_bytes(&mut fdc),
+            [
+                ST0_ABNORMAL_TERMINATION | ST0_HEAD_ADDRESS | 0x01,
+                ST1_MISSING_ADDRESS_MARK,
+                0,
+                4,
+                1,
+                1,
+                3
+            ]
+        );
     }
 
     /// The X68000 uPD72065 path retains the final CHRN at EOT.

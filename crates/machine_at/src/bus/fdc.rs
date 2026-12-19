@@ -230,8 +230,7 @@ impl<T: TraceSink> AtBus<T> {
 
     fn handle_fdc_read_data(&mut self) {
         let drive = self.fdc.current_drive();
-        let track_index = self.fdc.current_track_index();
-        self.trace_fdc_read(drive, track_index);
+        self.trace_fdc_read(drive, self.fdc.current_track_index());
 
         if !self.fdc.has_drive(drive) {
             self.fdc.complete_error(ST0_NOT_READY, 0x00, 0x00);
@@ -244,6 +243,7 @@ impl<T: TraceSink> AtBus<T> {
         }
 
         loop {
+            let track_index = self.fdc.current_track_index();
             let c = self.fdc.state.c;
             let h = self.fdc.state.h;
             let r = self.fdc.state.r;
@@ -311,7 +311,6 @@ impl<T: TraceSink> AtBus<T> {
 
     fn handle_fdc_write_data(&mut self) {
         let drive = self.fdc.current_drive();
-        let track_index = self.fdc.current_track_index();
 
         if !self.fdc.has_drive(drive) {
             self.fdc.complete_error(ST0_NOT_READY, 0x00, 0x00);
@@ -328,6 +327,7 @@ impl<T: TraceSink> AtBus<T> {
         }
 
         loop {
+            let track_index = self.fdc.current_track_index();
             let c = self.fdc.state.c;
             let h = self.fdc.state.h;
             let r = self.fdc.state.r;
@@ -403,7 +403,6 @@ impl<T: TraceSink> AtBus<T> {
 
     fn handle_fdc_scan(&mut self) {
         let drive = self.fdc.current_drive();
-        let track_index = self.fdc.current_track_index();
 
         if !self.fdc.has_drive(drive) {
             self.fdc.complete_error(ST0_NOT_READY, 0x00, 0x00);
@@ -416,6 +415,7 @@ impl<T: TraceSink> AtBus<T> {
         }
 
         loop {
+            let track_index = self.fdc.current_track_index();
             let c = self.fdc.state.c;
             let h = self.fdc.state.h;
             let r = self.fdc.state.r;
