@@ -2,6 +2,18 @@
   "system": "pc88",
   "games": [
     {
+      "title": "Aoki Ookami to Shiroki Mejika",
+      "title-original": "蒼き狼と白き牝鹿",
+      "developer": "Koei",
+      "publisher": "Koei",
+      "year": 1985,
+      "genre": "Strategy",
+      "machine": "PC8801MC",
+      "boot-mode": "v1s",
+      "status": "working",
+      "version": "2026.12.6"
+    },
+    {
       "title": "Daiva Story 1: Flames of Vritra",
       "title-original": "ディーヴァ ヴリトラの炎",
       "developer": "T&E Soft",
