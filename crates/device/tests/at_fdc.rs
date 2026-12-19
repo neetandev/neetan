@@ -2,13 +2,8 @@
 
 use device::{
     floppy::FloppyImage,
-    upd765a_fdc::{
-        FdcAction, FdcDataRate, FdcPhase, ST0_READY_LINE_CHANGED, UPD765_PLATFORM_ISA_AT,
-        Upd765aFdc,
-    },
+    upd765a_fdc::{AtFloppyController, FdcAction, FdcDataRate, FdcPhase, ST0_READY_LINE_CHANGED},
 };
-
-type AtUpd765aFdc = Upd765aFdc<UPD765_PLATFORM_ISA_AT>;
 
 /// DOR value: reset released, IRQ/DMA gate on, drive 0 selected, motor 0 on.
 const DOR_RUNNING: u8 = 0x1C;
@@ -31,23 +26,23 @@ fn image_360k() -> FloppyImage {
     FloppyImage::from_img_bytes(&vec![0u8; 368_640]).unwrap()
 }
 
-fn running_fdc() -> AtUpd765aFdc {
-    let mut fdc = AtUpd765aFdc::new();
+fn running_fdc() -> AtFloppyController {
+    let mut fdc = AtFloppyController::new();
     fdc.write_dor(DOR_RUNNING);
     fdc
 }
 
 #[test]
 fn power_on_holds_reset() {
-    let mut fdc = AtUpd765aFdc::new();
+    let mut fdc = AtFloppyController::new();
     assert_eq!(fdc.read_main_status(), 0x00);
     assert_eq!(fdc.write_data(0x03), FdcAction::None);
-    assert_eq!(fdc.state.phase, FdcPhase::Idle);
+    assert_eq!(fdc.chip().state.phase, FdcPhase::Idle);
 }
 
 #[test]
 fn dor_reset_edges() {
-    let mut fdc = AtUpd765aFdc::new();
+    let mut fdc = AtFloppyController::new();
 
     let effect = fdc.write_dor(DOR_RUNNING);
     assert!(effect.reset_released);
@@ -56,21 +51,21 @@ fn dor_reset_edges() {
 
     // Start a command, then assert reset: the command is aborted.
     fdc.write_data(0x06);
-    assert_eq!(fdc.state.phase, FdcPhase::Command);
+    assert_eq!(fdc.chip().state.phase, FdcPhase::Command);
     let effect = fdc.write_dor(DOR_RUNNING & !0x04);
     assert!(effect.reset_started);
-    assert_eq!(fdc.state.phase, FdcPhase::Idle);
+    assert_eq!(fdc.chip().state.phase, FdcPhase::Idle);
     assert_eq!(fdc.read_main_status(), 0x00, "MSR reads 0 while held");
 }
 
 #[test]
 fn reset_preserves_head_positions_and_motor_bits() {
     let mut fdc = running_fdc();
-    fdc.state.drive_cylinder[0] = 33;
+    fdc.chip_mut().state.drive_cylinder[0] = 33;
 
     fdc.write_dor(DOR_RUNNING & !0x04);
     fdc.write_dor(DOR_RUNNING);
-    assert_eq!(fdc.state.drive_cylinder[0], 33);
+    assert_eq!(fdc.chip().state.drive_cylinder[0], 33);
     assert!(fdc.motor_on(0));
 }
 
@@ -78,33 +73,33 @@ fn reset_preserves_head_positions_and_motor_bits() {
 fn reset_polling_yields_four_sense_results_then_invalid() {
     let mut fdc = running_fdc();
     fdc.raise_reset_polling_status();
-    assert!(fdc.state.interrupt_pending);
+    assert!(fdc.chip().state.interrupt_pending);
 
     for drive in 0..4u8 {
         fdc.write_data(0x08);
-        let st0 = fdc.read_data();
-        let pcn = fdc.read_data();
+        let st0 = fdc.chip_mut().read_data();
+        let pcn = fdc.chip_mut().read_data();
         assert_eq!(st0, ST0_READY_LINE_CHANGED | drive, "drive {drive}");
         assert_eq!(pcn, 0);
     }
 
     // Fifth sense: invalid command status.
     fdc.write_data(0x08);
-    assert_eq!(fdc.read_data(), 0x80);
+    assert_eq!(fdc.chip_mut().read_data(), 0x80);
 }
 
 #[test]
 fn irq_gate_follows_dor_bit3() {
     let mut fdc = running_fdc();
     assert!(fdc.irq_enabled());
-    fdc.state.tc = false;
-    fdc.state.interrupt_pending = true;
+    fdc.chip_mut().state.tc = false;
+    fdc.chip_mut().state.interrupt_pending = true;
 
     let effect = fdc.write_dor(DOR_RUNNING & !0x08);
     assert!(effect.irq_gate_dropped);
     assert!(!fdc.irq_enabled());
-    assert!(fdc.state.tc);
-    assert!(!fdc.state.interrupt_pending);
+    assert!(fdc.chip().state.tc);
+    assert!(!fdc.chip().state.interrupt_pending);
 }
 
 #[test]
@@ -167,10 +162,10 @@ fn ccr_rate_matching_per_media() {
 fn dsr_soft_reset_is_self_clearing() {
     let mut fdc = running_fdc();
     fdc.write_data(0x06);
-    assert_eq!(fdc.state.phase, FdcPhase::Command);
+    assert_eq!(fdc.chip().state.phase, FdcPhase::Command);
 
     assert!(fdc.write_dsr(0x80));
-    assert_eq!(fdc.state.phase, FdcPhase::Idle);
+    assert_eq!(fdc.chip().state.phase, FdcPhase::Idle);
     assert_ne!(fdc.read_main_status(), 0x00, "reset is not held");
 
     // While DOR holds reset, DSR bit 7 does not release anything.
@@ -186,7 +181,7 @@ fn drives_report_ready_without_media() {
     // SENSE DRIVE STATUS on empty drive 0: RY set (ready line strapped).
     fdc.write_data(0x04);
     fdc.write_data(0x00);
-    let st3 = fdc.read_data();
+    let st3 = fdc.chip_mut().read_data();
     assert_ne!(st3 & 0x20, 0, "ST3 RY strapped active on AT");
 }
 
@@ -200,6 +195,6 @@ fn write_protection_reported_from_image() {
 
     fdc.write_data(0x04);
     fdc.write_data(0x00);
-    let st3 = fdc.read_data();
+    let st3 = fdc.chip_mut().read_data();
     assert_ne!(st3 & 0x40, 0, "ST3 WP follows the image");
 }

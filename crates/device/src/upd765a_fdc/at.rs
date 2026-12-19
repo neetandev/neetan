@@ -1,12 +1,14 @@
 use std::path::PathBuf;
 
-use super::{CTRL_RESET, ST0_READY_LINE_CHANGED, UPD765_PLATFORM_ISA_AT, Upd765aFdc};
+use common::{DriveAccessFlag, warn};
+
+use super::{CTRL_RESET, FdcAction, ST0_READY_LINE_CHANGED, Upd765aFdc, Upd765aFdcState};
 use crate::{
     floppy::{
         FloppyImage, MountedFloppy,
         d88::{D88MediaType, D88Sector},
     },
-    floppy_presence::PresenceEdges,
+    floppy_presence::{FloppyPresence, PresenceEdges},
 };
 
 /// AT DOR bits 0-1 select the drive.
@@ -22,9 +24,9 @@ const DSR_SOFT_RESET: u8 = 0x80;
 /// AT CCR and DSR bits 0-1 select the data rate.
 const RATE_SELECT_MASK: u8 = 0x03;
 /// Number of drive slots on the AT controller.
-pub(super) const AT_DRIVE_COUNT: usize = 2;
+const AT_DRIVE_COUNT: usize = 2;
 /// Bitmask of the two equipped, permanently ready AT drives.
-pub(super) const AT_DRIVES_READY_MASK: u8 = 0x03;
+const AT_DRIVES_READY_MASK: u8 = 0x03;
 
 /// FDC data rate selected through the AT CCR or DSR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +65,169 @@ pub struct DorEffect {
     pub irq_gate_raised: bool,
 }
 
-impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
+save_state::runtime_state! {
+/// Authoritative PC/AT floppy controller state.
+#[derive(Clone)]
+pub struct AtFloppyControllerState {
+    electronics: Upd765aFdcState,
+    dor: u8,
+    rate: u8,
+    disk_change: [bool; AT_DRIVE_COUNT],
+    reset_held: bool,
+    standby: bool,
+    presence: FloppyPresence,
+    media: save_state::MediaManifest,
+}}
+
+/// PC/AT floppy controller with one uPD765A, the AT registers and the drives.
+pub struct AtFloppyController {
+    /// uPD765A behind the AT registers.
+    chip: Upd765aFdc,
+    /// Mounted floppy disks.
+    drives: [Option<MountedFloppy>; AT_DRIVE_COUNT],
+    /// Digital Output Register.
+    dor: u8,
+    /// Data rate selected through the CCR or DSR.
+    rate: FdcDataRate,
+    /// Disk-change latches of the drives.
+    disk_change: [bool; AT_DRIVE_COUNT],
+    /// Whether the warning for the non-DMA mode was given.
+    warned_non_dma: bool,
+    /// Presence of the disks in the drives.
+    presence: FloppyPresence,
+    /// Sticky flag of a sector data transfer on any drive, recorded by the
+    /// sector read, write and format accessors.
+    access: DriveAccessFlag,
+}
+
+impl Default for AtFloppyController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AtFloppyController {
+    /// Creates a new floppy controller that the DOR holds in reset.
+    pub fn new() -> Self {
+        let mut chip = Upd765aFdc::new();
+        chip.state.drive_has_disk = AT_DRIVES_READY_MASK;
+        chip.scan_supported = true;
+        chip.reset_held = true;
+        Self {
+            chip,
+            drives: [None, None],
+            dor: 0,
+            rate: FdcDataRate::Rate250Kbps,
+            disk_change: [false; AT_DRIVE_COUNT],
+            warned_non_dma: false,
+            presence: FloppyPresence::new(),
+            access: DriveAccessFlag::new(),
+        }
+    }
+
+    /// Captures controller electronics, AT glue, and mounted media bindings.
+    pub fn capture_mounted_state(
+        &self,
+    ) -> Result<AtFloppyControllerState, save_state::StateValidationError> {
+        Ok(AtFloppyControllerState {
+            electronics: self.chip.state.clone(),
+            dor: self.dor,
+            rate: match self.rate {
+                FdcDataRate::Rate500Kbps => 0,
+                FdcDataRate::Rate300Kbps => 1,
+                FdcDataRate::Rate250Kbps => 2,
+                FdcDataRate::Rate1Mbps => 3,
+            },
+            disk_change: self.disk_change,
+            reset_held: self.chip.reset_held,
+            standby: self.chip.standby,
+            presence: self.presence.clone(),
+            media: self.mounted_media_manifest()?,
+        })
+    }
+
+    /// Restores controller electronics and AT glue while retaining media
+    /// contents. The presence state must match the mounted media.
+    pub fn restore_mounted_state(
+        &mut self,
+        state: AtFloppyControllerState,
+    ) -> Result<(), save_state::StateValidationError> {
+        state.electronics.validate_runtime_state()?;
+        state
+            .media
+            .verify_current(&self.mounted_media_manifest()?)?;
+        let mounted_mask = self
+            .drives
+            .iter()
+            .enumerate()
+            .filter(|(_, mounted)| mounted.is_some())
+            .fold(0u8, |mask, (drive, _)| mask | (1u8 << drive));
+        state.presence.validate(mounted_mask)?;
+        let rate = match state.rate {
+            0 => FdcDataRate::Rate500Kbps,
+            1 => FdcDataRate::Rate300Kbps,
+            2 => FdcDataRate::Rate250Kbps,
+            3 => FdcDataRate::Rate1Mbps,
+            _ => {
+                return Err(save_state::StateValidationError::new(
+                    "floppy data rate is invalid",
+                ));
+            }
+        };
+        self.chip.state = state.electronics;
+        self.dor = state.dor;
+        self.rate = rate;
+        self.disk_change = state.disk_change;
+        self.chip.reset_held = state.reset_held;
+        self.chip.standby = state.standby;
+        self.presence = state.presence;
+        Ok(())
+    }
+
+    /// Returns stable identities for mounted floppy slots.
+    pub fn mounted_media_manifest(
+        &self,
+    ) -> Result<save_state::MediaManifest, save_state::StateValidationError> {
+        let mut bindings = Vec::new();
+        for (drive_index, mounted) in self.drives.iter().enumerate() {
+            let Some(mounted) = mounted else {
+                continue;
+            };
+            bindings.push(save_state::MediaBinding {
+                identifier: save_state::MediaBindingId::new(format!("floppy-{drive_index}"))?,
+                slot: save_state::MediaSlot::new(save_state::MediaKind::Floppy, drive_index as u32),
+                source_path: mounted.source_path().cloned(),
+                media_type: mounted.image().format_name().to_owned(),
+                identity: mounted.identity(),
+                geometry: None,
+                write_protected: mounted.image().write_protected,
+                backend_generation: None,
+            });
+        }
+        save_state::MediaManifest::new(bindings)
+    }
+
+    /// Returns a reference to the uPD765A.
+    pub fn chip(&self) -> &Upd765aFdc {
+        &self.chip
+    }
+
+    /// Returns a mutable reference to the uPD765A.
+    pub fn chip_mut(&mut self) -> &mut Upd765aFdc {
+        &mut self.chip
+    }
+
+    /// Writes the data register (command/parameter bytes).
+    /// Returns an [`FdcAction`] indicating what the bus should do.
+    pub fn write_data(&mut self, value: u8) -> FdcAction {
+        let action = self.chip.write_data(value);
+        if action != FdcAction::None && self.chip.state.nd && !self.warned_non_dma {
+            warn!("AT FDC: non-DMA mode requested; only the DMA path is implemented");
+            self.warned_non_dma = true;
+        }
+        action
+    }
+
     /// Returns whether a sector data transfer happened since the last call
     /// and clears the record.
     pub fn take_drive_access(&self) -> bool {
@@ -88,16 +252,16 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
 
         if previous & DOR_NOT_RESET != 0 && value & DOR_NOT_RESET == 0 {
             self.perform_at_reset();
-            self.reset_held = true;
+            self.chip.reset_held = true;
             effect.reset_started = true;
         }
         if previous & DOR_NOT_RESET == 0 && value & DOR_NOT_RESET != 0 {
-            self.reset_held = false;
+            self.chip.reset_held = false;
             effect.reset_released = true;
         }
         if previous & DOR_IRQ_DMA_ENABLE != 0 && value & DOR_IRQ_DMA_ENABLE == 0 {
-            self.state.tc = true;
-            self.state.interrupt_pending = false;
+            self.chip.state.tc = true;
+            self.chip.state.interrupt_pending = false;
             effect.irq_gate_dropped = true;
         }
         if previous & DOR_IRQ_DMA_ENABLE == 0 && value & DOR_IRQ_DMA_ENABLE != 0 {
@@ -109,10 +273,10 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
 
     /// Reads the AT main status register.
     pub fn read_main_status(&self) -> u8 {
-        if self.reset_held {
+        if self.chip.reset_held {
             0
         } else {
-            self.read_status()
+            self.chip.read_status()
         }
     }
 
@@ -136,7 +300,7 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
     /// Writes the AT Data Rate Select Register.
     pub fn write_dsr(&mut self, value: u8) -> bool {
         self.rate = FdcDataRate::from_select_bits(value);
-        if value & DSR_SOFT_RESET != 0 && !self.reset_held {
+        if value & DSR_SOFT_RESET != 0 && !self.chip.reset_held {
             self.perform_at_reset();
             return true;
         }
@@ -165,10 +329,10 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
 
     /// Loads the four AT ready-change statuses raised after reset.
     pub fn raise_reset_polling_status(&mut self) {
-        for drive in 0..self.state.drive_st0.len() {
-            self.state.drive_st0[drive] = ST0_READY_LINE_CHANGED | drive as u8;
+        for drive in 0..self.chip.state.drive_st0.len() {
+            self.chip.state.drive_st0[drive] = ST0_READY_LINE_CHANGED | drive as u8;
         }
-        self.state.interrupt_pending = true;
+        self.chip.state.interrupt_pending = true;
     }
 
     /// Returns whether the AT IRQ and DRQ outputs are enabled.
@@ -228,7 +392,7 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
             let mask = 1u8 << drive;
             if edges.removed(drive) {
                 self.disk_change[drive] = true;
-                self.state.drive_write_protected &= !mask;
+                self.chip.state.drive_write_protected &= !mask;
             }
             if edges.arrived(drive) {
                 self.disk_change[drive] = true;
@@ -236,9 +400,9 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
                     mounted.image().write_protected || mounted.is_read_only()
                 });
                 if write_protected {
-                    self.state.drive_write_protected |= mask;
+                    self.chip.state.drive_write_protected |= mask;
                 } else {
-                    self.state.drive_write_protected &= !mask;
+                    self.chip.state.drive_write_protected &= !mask;
                 }
             }
         }
@@ -483,9 +647,9 @@ impl Upd765aFdc<UPD765_PLATFORM_ISA_AT> {
     }
 
     fn perform_at_reset(&mut self) {
-        self.write_control(CTRL_RESET);
-        self.write_control(0);
-        self.state.drive_has_disk = AT_DRIVES_READY_MASK;
+        self.chip.write_control(CTRL_RESET);
+        self.chip.write_control(0);
+        self.chip.state.drive_has_disk = AT_DRIVES_READY_MASK;
     }
 }
 
@@ -494,8 +658,6 @@ mod tests {
     use common::temporary::TemporaryFile;
 
     use super::*;
-
-    type AtUpd765aFdc = Upd765aFdc<UPD765_PLATFORM_ISA_AT>;
 
     /// Machine cycle of the power-on.
     const POWER_ON_CYCLE: u64 = 0;
@@ -533,8 +695,8 @@ mod tests {
 
     /// Builds a controller with a power-on disk filled with 0x11 in drive 0,
     /// the drive 0 motor on and its disk-change latch cleared by a step.
-    fn controller_with_settled_disk() -> AtUpd765aFdc {
-        let mut fdc = AtUpd765aFdc::new();
+    fn controller_with_settled_disk() -> AtFloppyController {
+        let mut fdc = AtFloppyController::new();
         fdc.insert_drive(
             0,
             filled_1440k(0x11),
@@ -549,7 +711,7 @@ mod tests {
     }
 
     /// Asserts that drive 0 reports no present disk to the guest.
-    fn assert_drive_hidden(fdc: &AtUpd765aFdc) {
+    fn assert_drive_hidden(fdc: &AtFloppyController) {
         assert!(!fdc.has_drive(0));
         assert!(fdc.drive(0).is_none());
         assert!(fdc.read_sector_data(0, 0, 0, 0, 1, 2).is_none());
@@ -561,7 +723,7 @@ mod tests {
 
     #[test]
     fn power_on_insert_is_present_and_latches_disk_change() {
-        let mut fdc = AtUpd765aFdc::new();
+        let mut fdc = AtFloppyController::new();
         let edges = fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
         assert!(edges.arrived(0));
         assert!(fdc.has_drive(0));
@@ -615,7 +777,7 @@ mod tests {
 
     #[test]
     fn arrival_into_an_empty_drive_latches_disk_change() {
-        let mut fdc = AtUpd765aFdc::new();
+        let mut fdc = AtFloppyController::new();
         fdc.write_dor(DOR_DRIVE_0_MOTOR_ON);
         fdc.insert_drive(
             0,
@@ -655,17 +817,17 @@ mod tests {
 
     #[test]
     fn write_protect_line_follows_the_present_disk() {
-        let mut fdc = AtUpd765aFdc::new();
+        let mut fdc = AtFloppyController::new();
         let mut image = image_1440k();
         image.write_protected = true;
         fdc.insert_drive(0, image, None, RUNTIME_CYCLE, INSERT_DELAY_CYCLES);
-        assert_eq!(fdc.state.drive_write_protected & DRIVE_0_MASK, 0);
+        assert_eq!(fdc.chip.state.drive_write_protected & DRIVE_0_MASK, 0);
         assert!(!fdc.is_write_protected(0));
         fdc.complete_arrivals(ARRIVAL_CYCLE);
-        assert_ne!(fdc.state.drive_write_protected & DRIVE_0_MASK, 0);
+        assert_ne!(fdc.chip.state.drive_write_protected & DRIVE_0_MASK, 0);
         assert!(fdc.is_write_protected(0));
         fdc.eject_drive(0);
-        assert_eq!(fdc.state.drive_write_protected & DRIVE_0_MASK, 0);
+        assert_eq!(fdc.chip.state.drive_write_protected & DRIVE_0_MASK, 0);
     }
 
     #[test]
@@ -698,7 +860,7 @@ mod tests {
 
     #[test]
     fn sector_read_records_drive_access_until_taken() {
-        let mut fdc = AtUpd765aFdc::new();
+        let mut fdc = AtFloppyController::new();
         fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
         assert!(!fdc.take_drive_access());
 
@@ -709,7 +871,7 @@ mod tests {
 
     #[test]
     fn sector_write_and_format_record_drive_access() {
-        let mut fdc = AtUpd765aFdc::new();
+        let mut fdc = AtFloppyController::new();
         fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
 
         assert!(fdc.write_sector_data(0, 0, 0, 0, 1, 2, &[0x22; 512], false));
@@ -720,7 +882,7 @@ mod tests {
 
     #[test]
     fn metadata_queries_and_missing_sectors_record_no_drive_access() {
-        let mut fdc = AtUpd765aFdc::new();
+        let mut fdc = AtFloppyController::new();
         fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
         fdc.write_ccr(0);
 
@@ -741,7 +903,7 @@ mod tests {
     fn media_handling_and_state_record_no_drive_access() {
         let image = image_1440k();
         let file = TemporaryFile::new("at_fdc_access", "image.img", &vec![0u8; 1_474_560]);
-        let mut fdc = AtUpd765aFdc::new();
+        let mut fdc = AtFloppyController::new();
         fdc.insert_drive(
             0,
             image,

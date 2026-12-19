@@ -44,7 +44,7 @@ impl<T: TraceSink> AtBus<T> {
         match port {
             0x3F2 => self.fdc.read_dor(),
             0x3F4 => self.fdc.read_main_status(),
-            0x3F5 => self.fdc.read_data(),
+            0x3F5 => self.fdc.chip_mut().read_data(),
             0x3F7 => self.fdc.read_dir(),
             _ => super::OPEN_BUS_BYTE,
         }
@@ -63,7 +63,7 @@ impl<T: TraceSink> AtBus<T> {
                 }
             }
             0x3F5 => {
-                let cylinders_before = self.fdc.state.drive_cylinder;
+                let cylinders_before = self.fdc.chip().state.drive_cylinder;
                 let action = self.fdc.write_data(value);
                 self.on_fdc_action(action, cylinders_before);
             }
@@ -88,7 +88,10 @@ impl<T: TraceSink> AtBus<T> {
         }
         // Re-opening the gate delivers an interrupt that completed while the
         // gate was closed.
-        if effect.irq_gate_raised && self.fdc.irq_enabled() && self.fdc.take_interrupt_pending() {
+        if effect.irq_gate_raised
+            && self.fdc.irq_enabled()
+            && self.fdc.chip_mut().take_interrupt_pending()
+        {
             self.raise_irq(IRQ_FDC);
         }
     }
@@ -108,7 +111,7 @@ impl<T: TraceSink> AtBus<T> {
         match action {
             FdcAction::None | FdcAction::ReadyChangeInterrupt => {}
             FdcAction::StartSeek { drive, target } => {
-                self.fdc.complete_seek_at_once(drive, target);
+                self.fdc.chip_mut().complete_seek_at_once(drive, target);
                 self.schedule_fdc_seek_interrupt(cylinders_before);
             }
             FdcAction::StartReadData
@@ -122,12 +125,12 @@ impl<T: TraceSink> AtBus<T> {
     /// Defers the seek/recalibrate completion by the stepped distance
     /// at the SPECIFY step rate time (milliseconds per step = 16 - SRT).
     fn schedule_fdc_seek_interrupt(&mut self, cylinders_before: [u8; 4]) {
-        self.fdc.state.interrupt_pending = false;
-        let drive = (self.fdc.state.params[0] & 0x03) as usize;
-        self.fdc.defer_drive_status(drive);
+        self.fdc.chip_mut().state.interrupt_pending = false;
+        let drive = (self.fdc.chip().state.params[0] & 0x03) as usize;
+        self.fdc.chip_mut().defer_drive_status(drive);
         self.fdc.clear_disk_change_on_step(drive);
-        let steps = cylinders_before[drive].abs_diff(self.fdc.state.drive_cylinder[drive]);
-        let step_milliseconds = 16 - u64::from(self.fdc.state.srt & 0x0F);
+        let steps = cylinders_before[drive].abs_diff(self.fdc.chip().state.drive_cylinder[drive]);
+        let step_milliseconds = 16 - u64::from(self.fdc.chip().state.srt & 0x0F);
         let cycles =
             u64::from(steps).max(1) * step_milliseconds * u64::from(self.clocks.cpu_clock_hz)
                 / 1000;
@@ -161,10 +164,10 @@ impl<T: TraceSink> AtBus<T> {
             self.fdc_reset_poll_pending = false;
             self.fdc.raise_reset_polling_status();
         }
-        if self.fdc.has_waiting_drive_status() {
-            self.fdc.release_waiting_drive_statuses();
+        if self.fdc.chip().has_waiting_drive_status() {
+            self.fdc.chip_mut().release_waiting_drive_statuses();
         }
-        if self.fdc.irq_enabled() && self.fdc.take_interrupt_pending() {
+        if self.fdc.irq_enabled() && self.fdc.chip_mut().take_interrupt_pending() {
             self.raise_irq(IRQ_FDC);
         }
     }
@@ -180,7 +183,7 @@ impl<T: TraceSink> AtBus<T> {
         {
             return;
         }
-        let state = &self.fdc.state;
+        let state = &self.fdc.chip().state;
         self.tracer.trace(
             TraceContext::main_cpu(
                 self.current_cycle,
@@ -220,7 +223,7 @@ impl<T: TraceSink> AtBus<T> {
     }
 
     pub(super) fn handle_fdc_execution(&mut self) {
-        match self.fdc.state.active_command {
+        match self.fdc.chip().state.active_command {
             FdcCommand::ReadData => self.handle_fdc_read_data(),
             FdcCommand::ReadId => self.handle_fdc_read_id(),
             FdcCommand::WriteData => self.handle_fdc_write_data(),
@@ -233,20 +236,20 @@ impl<T: TraceSink> AtBus<T> {
 
     /// Ends a data command whose sector the disk does not have.
     fn complete_fdc_missing_sector(&mut self, drive: usize) {
-        let (st1, st2) = self.fdc.missing_sector_status(self.fdc.drive(drive));
-        self.fdc.complete_error(0, st1, st2);
+        let (st1, st2) = self.fdc.chip().missing_sector_status(self.fdc.drive(drive));
+        self.fdc.chip_mut().complete_error(0, st1, st2);
     }
 
     /// Starts the sector named by C/H/R/N and returns the data that a read or a
     /// SCAN of it uses. Returns `None` when the command ends before the data
     /// field.
     fn begin_fdc_sector(&mut self, drive: usize) -> Option<Vec<u8>> {
-        let Some((sector, outcome)) = self.fdc.command_sector(self.fdc.drive(drive)) else {
+        let Some((sector, outcome)) = self.fdc.chip().command_sector(self.fdc.drive(drive)) else {
             self.complete_fdc_missing_sector(drive);
             return None;
         };
         let data = outcome.read_data(sector);
-        if !self.fdc.begin_sector(outcome) {
+        if !self.fdc.chip_mut().begin_sector(outcome) {
             return None;
         }
         self.fdc.record_drive_access();
@@ -254,15 +257,18 @@ impl<T: TraceSink> AtBus<T> {
     }
 
     fn handle_fdc_read_data(&mut self) {
-        let drive = self.fdc.current_drive();
-        self.trace_fdc_read(drive, self.fdc.current_track_index());
+        let drive = self.fdc.chip().current_drive();
+        self.trace_fdc_read(drive, self.fdc.chip().current_track_index());
 
         if !self.fdc.has_drive(drive) {
-            self.fdc.complete_error(ST0_NOT_READY, 0x00, 0x00);
+            self.fdc
+                .chip_mut()
+                .complete_error(ST0_NOT_READY, 0x00, 0x00);
             return;
         }
         if !self.fdc.data_rate_matches(drive) {
             self.fdc
+                .chip_mut()
                 .complete_error(0x00, ST1_MISSING_ADDRESS_MARK, 0x00);
             return;
         }
@@ -274,73 +280,82 @@ impl<T: TraceSink> AtBus<T> {
             }
 
             if dma_result.terminal_count {
-                self.fdc.signal_terminal_count();
+                self.fdc.chip_mut().signal_terminal_count();
             }
-            if self.fdc.end_command_at_sector() {
+            if self.fdc.chip_mut().end_command_at_sector() {
                 break;
             }
-            if self.fdc.advance_sector() || dma_result.terminal_count {
-                self.fdc.complete_success();
+            if self.fdc.chip_mut().advance_sector() || dma_result.terminal_count {
+                self.fdc.chip_mut().complete_success();
                 break;
             }
         }
     }
 
     fn handle_fdc_read_id(&mut self) {
-        let drive = self.fdc.current_drive();
+        let drive = self.fdc.chip().current_drive();
 
         if !self.fdc.has_drive(drive) {
-            self.fdc.complete_error(ST0_NOT_READY, 0x00, 0x00);
+            self.fdc
+                .chip_mut()
+                .complete_error(ST0_NOT_READY, 0x00, 0x00);
             return;
         }
         if !self.fdc.data_rate_matches(drive) {
             self.fdc
+                .chip_mut()
                 .complete_error(0x00, ST1_MISSING_ADDRESS_MARK, 0x00);
             return;
         }
 
-        let track_index = self.fdc.current_track_index();
-        let rotation = self.fdc.state.crcn as usize;
+        let track_index = self.fdc.chip().current_track_index();
+        let rotation = self.fdc.chip().state.crcn as usize;
         match self.fdc.read_id_at_index(drive, track_index, rotation) {
             Some((c, h, r, n)) => {
                 let count = self.fdc.sector_count(drive, track_index);
-                self.fdc.provide_read_id(c, h, r, n);
-                self.fdc.state.crcn = if count > 0 {
+                self.fdc.chip_mut().provide_read_id(c, h, r, n);
+                self.fdc.chip_mut().state.crcn = if count > 0 {
                     ((rotation + 1) % count) as u8
                 } else {
                     0
                 };
-                self.fdc.complete_success();
+                self.fdc.chip_mut().complete_success();
             }
             None => self
                 .fdc
+                .chip_mut()
                 .complete_error(0x00, ST1_MISSING_ADDRESS_MARK, 0x00),
         }
     }
 
     fn handle_fdc_write_data(&mut self) {
-        let drive = self.fdc.current_drive();
+        let drive = self.fdc.chip().current_drive();
 
         if !self.fdc.has_drive(drive) {
-            self.fdc.complete_error(ST0_NOT_READY, 0x00, 0x00);
+            self.fdc
+                .chip_mut()
+                .complete_error(ST0_NOT_READY, 0x00, 0x00);
             return;
         }
         if self.fdc.is_write_protected(drive) {
-            self.fdc.complete_error(0x00, ST1_NOT_WRITABLE, 0x00);
+            self.fdc
+                .chip_mut()
+                .complete_error(0x00, ST1_NOT_WRITABLE, 0x00);
             return;
         }
         if !self.fdc.data_rate_matches(drive) {
             self.fdc
+                .chip_mut()
                 .complete_error(0x00, ST1_MISSING_ADDRESS_MARK, 0x00);
             return;
         }
 
         loop {
-            let track_index = self.fdc.current_track_index();
-            let c = self.fdc.state.c;
-            let h = self.fdc.state.h;
-            let r = self.fdc.state.r;
-            let n = self.fdc.state.n;
+            let track_index = self.fdc.chip().current_track_index();
+            let c = self.fdc.chip().state.c;
+            let h = self.fdc.chip().state.h;
+            let r = self.fdc.chip().state.r;
+            let n = self.fdc.chip().state.n;
             let sector_size = 128usize << (n as usize).min(7);
 
             if self.begin_fdc_sector(drive).is_none() {
@@ -357,7 +372,7 @@ impl<T: TraceSink> AtBus<T> {
                 for (byte, &address) in sector_data.iter_mut().zip(&dma_result.addresses) {
                     *byte = self.memory.read_physical(address);
                 }
-                let deleted_mark = self.fdc.is_write_deleted();
+                let deleted_mark = self.fdc.chip().is_write_deleted();
                 self.fdc.write_sector_data(
                     drive,
                     track_index,
@@ -371,34 +386,38 @@ impl<T: TraceSink> AtBus<T> {
             }
 
             if dma_result.terminal_count {
-                self.fdc.signal_terminal_count();
-                self.fdc.advance_sector();
-                self.fdc.complete_success();
+                self.fdc.chip_mut().signal_terminal_count();
+                self.fdc.chip_mut().advance_sector();
+                self.fdc.chip_mut().complete_success();
                 break;
             }
-            if self.fdc.advance_sector() {
-                self.fdc.complete_success();
+            if self.fdc.chip_mut().advance_sector() {
+                self.fdc.chip_mut().complete_success();
                 break;
             }
         }
     }
 
     fn handle_fdc_format_track(&mut self) {
-        let drive = self.fdc.current_drive();
-        let track_index = self.fdc.current_track_index();
+        let drive = self.fdc.chip().current_drive();
+        let track_index = self.fdc.chip().current_track_index();
 
         if !self.fdc.has_drive(drive) {
-            self.fdc.complete_error(ST0_NOT_READY, 0x00, 0x00);
+            self.fdc
+                .chip_mut()
+                .complete_error(ST0_NOT_READY, 0x00, 0x00);
             return;
         }
         if self.fdc.is_write_protected(drive) {
-            self.fdc.complete_error(0x00, ST1_NOT_WRITABLE, 0x00);
+            self.fdc
+                .chip_mut()
+                .complete_error(0x00, ST1_NOT_WRITABLE, 0x00);
             return;
         }
 
-        let data_n = self.fdc.state.n;
-        let sector_count = self.fdc.state.eot as usize;
-        let fill_byte = self.fdc.state.dtl;
+        let data_n = self.fdc.chip().state.n;
+        let sector_count = self.fdc.chip().state.eot as usize;
+        let fill_byte = self.fdc.chip().state.dtl;
 
         let mut chrn: StackVec<(u8, u8, u8, u8), FORMAT_TRACK_MAX_SECTORS> = StackVec::new();
         for _ in 0..sector_count.min(FORMAT_TRACK_MAX_SECTORS) {
@@ -412,41 +431,44 @@ impl<T: TraceSink> AtBus<T> {
 
         self.fdc
             .format_track(drive, track_index, &chrn, data_n, fill_byte);
-        self.fdc.complete_success();
+        self.fdc.chip_mut().complete_success();
     }
 
     fn handle_fdc_scan(&mut self) {
-        let drive = self.fdc.current_drive();
+        let drive = self.fdc.chip().current_drive();
 
         if !self.fdc.has_drive(drive) {
-            self.fdc.complete_error(ST0_NOT_READY, 0x00, 0x00);
+            self.fdc
+                .chip_mut()
+                .complete_error(ST0_NOT_READY, 0x00, 0x00);
             return;
         }
         if !self.fdc.data_rate_matches(drive) {
             self.fdc
+                .chip_mut()
                 .complete_error(0x00, ST1_MISSING_ADDRESS_MARK, 0x00);
             return;
         }
 
         let mut empty_sectors = 0;
         while let Some(data) = self.begin_fdc_sector(drive) {
-            self.fdc.begin_scan_sector(&data);
+            self.fdc.chip_mut().begin_scan_sector(&data);
             let dma_result = self
                 .dma
-                .transfer_read_from_memory(FDC_DMA_CHANNEL, self.fdc.state.exec_len);
+                .transfer_read_from_memory(FDC_DMA_CHANNEL, self.fdc.chip().state.exec_len);
             for &address in &dma_result.addresses {
                 let host_byte = self.memory.read_physical(address);
                 self.fdc.write_data(host_byte);
             }
 
             if dma_result.terminal_count {
-                self.fdc.signal_terminal_count();
+                self.fdc.chip_mut().signal_terminal_count();
             }
-            if dma_result.terminal_count || self.fdc.scan_ends_at_sector() {
-                self.fdc.complete_scan();
+            if dma_result.terminal_count || self.fdc.chip().scan_ends_at_sector() {
+                self.fdc.chip_mut().complete_scan();
                 break;
             }
-            self.fdc.advance_scan_sector();
+            self.fdc.chip_mut().advance_scan_sector();
 
             empty_sectors = if dma_result.addresses.is_empty() {
                 empty_sectors + 1

@@ -16,7 +16,7 @@ use device::{
     opn_fm::{FmTimerAction, OpnFm, Ym2203},
     psg::Ay38910,
     subcontroller_pc6000::SubHle,
-    upd765a_fdc::{FloppyController, UPD765_PLATFORM_STANDARD, Upd765aFdc},
+    upd765a_fdc::{FloppyController, Upd765aFdc},
     upd7752::Upd7752,
 };
 use fdc::FdcReadState;
@@ -206,7 +206,7 @@ pub struct Pc6000Bus<T: TraceSink = NoTrace> {
     cassette: CassetteDeck,
     cassette_active: bool,
     /// Built-in non-intelligent uPD765A, driven directly by the main CPU.
-    fdc: Upd765aFdc<UPD765_PLATFORM_STANDARD>,
+    fdc: Upd765aFdc,
     /// Mounted floppy drives backing the built-in FDC.
     floppy: FloppyController,
     /// Whether the built-in drive motor is running.

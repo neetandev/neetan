@@ -136,7 +136,7 @@ pub fn find_sector_outcome(
     Some((sector, outcome))
 }
 
-impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
+impl Upd765aFdc {
     /// Returns the sector C/H/R/N near the track under the selected head of
     /// `image` and its handling by the active data command. READ TRACK transfers
     /// every sector.
