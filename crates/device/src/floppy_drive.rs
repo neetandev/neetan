@@ -169,7 +169,7 @@ pub enum MediaDensity {
     Double,
 }
 
-/// Recording mode of a track.
+/// Recording mode of a sector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackEncoding {
     /// Frequency modulation (single density).
@@ -239,6 +239,12 @@ impl TrackEncoding {
         }
     }
 
+    /// Returns the cells one recorded byte takes when a cell holds one byte of
+    /// `cell_encoding`.
+    fn cells_per_byte(self, cell_encoding: Self) -> u32 {
+        self.bits_per_byte() / cell_encoding.bits_per_byte()
+    }
+
     /// Returns the standard format gap 3 for a sector size code.
     pub fn standard_gap3(self, size_code: u8) -> u32 {
         match self {
@@ -261,6 +267,8 @@ impl TrackEncoding {
 /// One sector as recorded on a track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordedSector {
+    /// Recording mode of all fields of the sector.
+    pub encoding: TrackEncoding,
     /// Size code N of the ID field.
     pub size_code: u8,
     /// Bytes of the data field.
@@ -284,51 +292,79 @@ pub struct SectorPlacement {
     pub crc_end: u32,
 }
 
-/// Byte cells of the sectors of one track.
+/// Byte cells of the sectors of one track. A cell holds one byte of the mode
+/// [`TrackLayout::cell_encoding`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackLayout {
     sectors: Vec<SectorPlacement>,
 }
 
 impl TrackLayout {
-    /// Derives the layout of a track formatted with the standard gap 3 of its
-    /// largest sector size. The gap 3 shrinks evenly when the sectors do not
-    /// fit in one revolution with it. Gap 4b takes the rest of the revolution.
-    pub fn standard(
-        encoding: TrackEncoding,
-        sectors: &[RecordedSector],
-        cells_per_revolution: u32,
-    ) -> Self {
-        let largest_size_code = sectors
-            .iter()
-            .map(|sector| sector.size_code)
-            .max()
-            .unwrap_or(0);
-        let standard_gap3 = encoding.standard_gap3(largest_size_code);
-        let fixed_bytes = Self::recorded_bytes(encoding, sectors, 0);
-        let free_bytes = u64::from(cells_per_revolution).saturating_sub(fixed_bytes);
-        let fitting_gap3 = match sectors.len() {
-            0 => standard_gap3,
-            count => (free_bytes / count as u64).min(u64::from(u32::MAX)) as u32,
+    /// Returns the recording mode whose bytes the cells of a track count: FM
+    /// for a track of FM sectors only, MFM for any other track.
+    pub fn cell_encoding(sectors: &[RecordedSector]) -> TrackEncoding {
+        if !sectors.is_empty()
+            && sectors
+                .iter()
+                .all(|sector| sector.encoding == TrackEncoding::Fm)
+        {
+            TrackEncoding::Fm
+        } else {
+            TrackEncoding::Mfm
+        }
+    }
+
+    /// Derives the layout of a track formatted with the standard gap 3. Each
+    /// recording mode takes the gap 3 of its largest sector size. The gap 3
+    /// shrinks evenly when the sectors do not fit in one revolution with it.
+    /// Gap 4b takes the rest of the revolution.
+    pub fn standard(sectors: &[RecordedSector], cells_per_revolution: u32) -> Self {
+        let cell_encoding = Self::cell_encoding(sectors);
+        let standard_gap3 = |encoding: TrackEncoding| {
+            let largest_size_code = sectors
+                .iter()
+                .filter(|sector| sector.encoding == encoding)
+                .map(|sector| sector.size_code)
+                .max()
+                .unwrap_or(0);
+            encoding.standard_gap3(largest_size_code) * encoding.cells_per_byte(cell_encoding)
         };
-        Self::with_gap3(
-            encoding,
+        let fm_gap3 = standard_gap3(TrackEncoding::Fm);
+        let mfm_gap3 = standard_gap3(TrackEncoding::Mfm);
+        let fixed_cells = Self::recorded_cells(sectors, |_| 0);
+        let free_cells = u64::from(cells_per_revolution).saturating_sub(fixed_cells);
+        let fitting_gap3 =
+            (free_cells / sectors.len().max(1) as u64).min(u64::from(u32::MAX)) as u32;
+        Self::with_gap3_cells(
             sectors,
-            standard_gap3.min(fitting_gap3),
+            |sector| match sector.encoding {
+                TrackEncoding::Fm => fm_gap3.min(fitting_gap3),
+                TrackEncoding::Mfm => mfm_gap3.min(fitting_gap3),
+            },
             cells_per_revolution,
         )
     }
 
-    /// Derives the layout of a track formatted with the given gap 3. When the
-    /// sectors do not fit in one revolution, all cells scale into it.
-    pub fn with_gap3(
-        encoding: TrackEncoding,
+    /// Derives the layout of a track formatted with the given gap 3 in bytes.
+    /// When the sectors do not fit in one revolution, all cells scale into it.
+    pub fn with_gap3(sectors: &[RecordedSector], gap3: u32, cells_per_revolution: u32) -> Self {
+        let cell_encoding = Self::cell_encoding(sectors);
+        Self::with_gap3_cells(
+            sectors,
+            |sector| gap3 * sector.encoding.cells_per_byte(cell_encoding),
+            cells_per_revolution,
+        )
+    }
+
+    /// Derives the layout of a track with the gap 3 that `gap3` returns in
+    /// cells for each sector.
+    fn with_gap3_cells(
         sectors: &[RecordedSector],
-        gap3: u32,
+        gap3: impl Fn(&RecordedSector) -> u32,
         cells_per_revolution: u32,
     ) -> Self {
-        let fields = encoding.field_bytes();
-        let total = Self::recorded_bytes(encoding, sectors, gap3);
+        let cell_encoding = Self::cell_encoding(sectors);
+        let total = Self::recorded_cells(sectors, &gap3);
         let scale = |cell: u64| -> u32 {
             if total > u64::from(cells_per_revolution) {
                 (cell * u64::from(cells_per_revolution) / total) as u32
@@ -336,15 +372,18 @@ impl TrackLayout {
                 cell as u32
             }
         };
-        let mut cell = u64::from(encoding.preamble_bytes());
+        let mut cell = Self::preamble_cells(sectors);
         let mut placements = Vec::with_capacity(sectors.len());
         for sector in sectors {
-            let id_address_mark = cell + u64::from(fields.sync);
-            let id_field = id_address_mark + u64::from(fields.address_mark);
-            let id_end = id_field + u64::from(fields.id + CRC_BYTES);
-            let data_start = id_end + u64::from(fields.gap2 + fields.sync + fields.address_mark);
-            let data_end = data_start + sector.data_length as u64;
-            let crc_end = data_end + u64::from(CRC_BYTES);
+            let fields = sector.encoding.field_bytes();
+            let cells_per_byte = u64::from(sector.encoding.cells_per_byte(cell_encoding));
+            let cells = |bytes: u32| u64::from(bytes) * cells_per_byte;
+            let id_address_mark = cell + cells(fields.sync);
+            let id_field = id_address_mark + cells(fields.address_mark);
+            let id_end = id_field + cells(fields.id + CRC_BYTES);
+            let data_start = id_end + cells(fields.gap2 + fields.sync + fields.address_mark);
+            let data_end = data_start + sector.data_length as u64 * cells_per_byte;
+            let crc_end = data_end + cells(CRC_BYTES);
             placements.push(SectorPlacement {
                 id_address_mark: scale(id_address_mark),
                 id_field: scale(id_field),
@@ -353,7 +392,7 @@ impl TrackLayout {
                 data_end: scale(data_end),
                 crc_end: scale(crc_end),
             });
-            cell = crc_end + u64::from(gap3);
+            cell = crc_end + u64::from(gap3(sector));
         }
         Self {
             sectors: placements,
@@ -365,15 +404,34 @@ impl TrackLayout {
         &self.sectors
     }
 
-    /// Returns the bytes of a track from the index to the end of the last
-    /// gap 3, with the given gap 3 after each sector.
-    fn recorded_bytes(encoding: TrackEncoding, sectors: &[RecordedSector], gap3: u32) -> u64 {
-        let fields = encoding.field_bytes();
-        let per_sector = u64::from(
-            2 * fields.sync + 2 * fields.address_mark + fields.id + 2 * CRC_BYTES + fields.gap2,
-        ) + u64::from(gap3);
-        let data: u64 = sectors.iter().map(|sector| sector.data_length as u64).sum();
-        u64::from(encoding.preamble_bytes()) + per_sector * sectors.len() as u64 + data
+    /// Returns the cells from the index to the first sector. The fields ahead
+    /// of the first sector have its recording mode.
+    fn preamble_cells(sectors: &[RecordedSector]) -> u64 {
+        sectors.first().map_or(0, |first| {
+            let cells_per_byte = first.encoding.cells_per_byte(Self::cell_encoding(sectors));
+            u64::from(first.encoding.preamble_bytes() * cells_per_byte)
+        })
+    }
+
+    /// Returns the cells of a track from the index to the end of the last
+    /// gap 3, with the gap 3 that `gap3` returns in cells for each sector.
+    fn recorded_cells(sectors: &[RecordedSector], gap3: impl Fn(&RecordedSector) -> u32) -> u64 {
+        let cell_encoding = Self::cell_encoding(sectors);
+        let recorded: u64 = sectors
+            .iter()
+            .map(|sector| {
+                let fields = sector.encoding.field_bytes();
+                let field_bytes = 2 * fields.sync
+                    + 2 * fields.address_mark
+                    + fields.id
+                    + 2 * CRC_BYTES
+                    + fields.gap2;
+                let cells_per_byte = u64::from(sector.encoding.cells_per_byte(cell_encoding));
+                (u64::from(field_bytes) + sector.data_length as u64) * cells_per_byte
+                    + u64::from(gap3(sector))
+            })
+            .sum();
+        Self::preamble_cells(sectors) + recorded
     }
 }
 
@@ -943,9 +1001,14 @@ mod tests {
 
     const HIGH_DENSITY_MFM_BYTES_PER_SECOND: u32 = 62_500;
 
-    fn uniform_sectors(count: usize, size_code: u8) -> Vec<RecordedSector> {
+    fn uniform_sectors(
+        encoding: TrackEncoding,
+        count: usize,
+        size_code: u8,
+    ) -> Vec<RecordedSector> {
         vec![
             RecordedSector {
+                encoding,
                 size_code,
                 data_length: 128 << size_code,
             };
@@ -1248,7 +1311,7 @@ mod tests {
 
     #[test]
     fn layout_of_eight_1024_byte_sectors_matches_the_pc9801vm2() {
-        let layout = TrackLayout::standard(TrackEncoding::Mfm, &uniform_sectors(8, 3), 10_416);
+        let layout = TrackLayout::standard(&uniform_sectors(TrackEncoding::Mfm, 8, 3), 10_416);
         let sectors = layout.sectors();
         assert_eq!(sectors.len(), 8);
         assert_eq!(sectors[0].id_address_mark, 158);
@@ -1266,7 +1329,7 @@ mod tests {
 
     #[test]
     fn layout_of_fifteen_512_byte_sectors_uses_gap3_84() {
-        let layout = TrackLayout::standard(TrackEncoding::Mfm, &uniform_sectors(15, 2), 10_416);
+        let layout = TrackLayout::standard(&uniform_sectors(TrackEncoding::Mfm, 15, 2), 10_416);
         let sectors = layout.sectors();
         assert_eq!(
             sectors[1].id_address_mark - sectors[0].id_address_mark,
@@ -1279,19 +1342,22 @@ mod tests {
     fn layout_of_mixed_sizes_follows_each_data_length() {
         let sectors = [
             RecordedSector {
+                encoding: TrackEncoding::Mfm,
                 size_code: 1,
                 data_length: 256,
             },
             RecordedSector {
+                encoding: TrackEncoding::Mfm,
                 size_code: 3,
                 data_length: 1024,
             },
             RecordedSector {
+                encoding: TrackEncoding::Mfm,
                 size_code: 0,
                 data_length: 128,
             },
         ];
-        let layout = TrackLayout::standard(TrackEncoding::Mfm, &sectors, 10_416);
+        let layout = TrackLayout::standard(&sectors, 10_416);
         let placed = layout.sectors();
         assert_eq!(placed[0].data_end - placed[0].data_start, 256);
         assert_eq!(placed[1].data_end - placed[1].data_start, 1024);
@@ -1301,7 +1367,7 @@ mod tests {
 
     #[test]
     fn layout_of_an_odd_count_shrinks_gap3_to_fit() {
-        let layout = TrackLayout::standard(TrackEncoding::Mfm, &uniform_sectors(9, 3), 10_416);
+        let layout = TrackLayout::standard(&uniform_sectors(TrackEncoding::Mfm, 9, 3), 10_416);
         let sectors = layout.sectors();
         assert_eq!(sectors.len(), 9);
         assert!(sectors[8].crc_end <= 10_416);
@@ -1311,7 +1377,7 @@ mod tests {
 
     #[test]
     fn layout_of_an_overfull_track_scales_into_one_revolution() {
-        let layout = TrackLayout::standard(TrackEncoding::Mfm, &uniform_sectors(12, 3), 10_416);
+        let layout = TrackLayout::standard(&uniform_sectors(TrackEncoding::Mfm, 12, 3), 10_416);
         let sectors = layout.sectors();
         assert!(sectors[11].crc_end <= 10_416);
         for pair in sectors.windows(2) {
@@ -1321,10 +1387,42 @@ mod tests {
 
     #[test]
     fn fm_layout_of_26_128_byte_sectors_fits_a_high_density_revolution() {
-        let layout = TrackLayout::standard(TrackEncoding::Fm, &uniform_sectors(26, 0), 5_208);
+        let layout = TrackLayout::standard(&uniform_sectors(TrackEncoding::Fm, 26, 0), 5_208);
         let sectors = layout.sectors();
         assert_eq!(sectors[0].id_address_mark, 79);
         assert_eq!(sectors[1].id_address_mark - sectors[0].id_address_mark, 188);
         assert!(sectors[25].crc_end < 5_208);
+    }
+
+    #[test]
+    fn layout_of_a_mixed_track_gives_each_sector_the_time_of_its_mode() {
+        let sectors = [
+            uniform_sectors(TrackEncoding::Fm, 3, 0),
+            uniform_sectors(TrackEncoding::Mfm, 7, 3),
+        ]
+        .concat();
+        let layout = TrackLayout::standard(&sectors, 10_416);
+        let placed = layout.sectors();
+        let id_marks: Vec<u32> = placed.iter().map(|sector| sector.id_address_mark).collect();
+        assert_eq!(id_marks[..4], [2 * 79, 2 * 267, 2 * 455, 1286]);
+        for pair in id_marks[3..].windows(2) {
+            assert_eq!(pair[1] - pair[0], 1202);
+        }
+        assert_eq!(placed[0].data_end - placed[0].data_start, 2 * 128);
+        assert_eq!(placed[3].data_end - placed[3].data_start, 1024);
+        assert!(placed[9].crc_end <= 10_416);
+    }
+
+    #[test]
+    fn layout_of_a_mixed_track_shrinks_gap3_to_fit() {
+        let sectors = [
+            uniform_sectors(TrackEncoding::Fm, 2, 0),
+            uniform_sectors(TrackEncoding::Mfm, 26, 1),
+        ]
+        .concat();
+        let layout = TrackLayout::standard(&sectors, 10_416);
+        let placed = layout.sectors();
+        assert!(placed[27].crc_end <= 10_416);
+        assert_eq!(placed[27].data_end - placed[27].data_start, 256);
     }
 }

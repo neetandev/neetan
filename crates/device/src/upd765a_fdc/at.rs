@@ -2,7 +2,10 @@ use std::path::PathBuf;
 
 use common::{DriveAccessFlag, warn};
 
-use super::{CTRL_RESET, FdcAction, ST0_READY_LINE_CHANGED, Upd765aFdc, Upd765aFdcState};
+use super::{
+    CTRL_RESET, FdcAction, ST0_READY_LINE_CHANGED, Upd765aFdc, Upd765aFdcState,
+    sector_outcome::find_sector_slot,
+};
 use crate::{
     floppy::{
         FloppyImage, MountedFloppy,
@@ -534,8 +537,8 @@ impl AtFloppyController {
             .is_some_and(|mounted| mounted.image().write_protected)
     }
 
-    /// Reads AT sector data by C/H/R/N near a track index. A found sector
-    /// records a drive access.
+    /// Reads the data of an MFM sector by C/H/R/N near a track index. A found
+    /// sector records a drive access.
     pub fn read_sector_data(
         &self,
         drive: usize,
@@ -548,13 +551,10 @@ impl AtFloppyController {
         let data = self
             .reachable(drive)
             .and_then(|mounted| {
-                mounted.image().find_sector_near_track_index(
-                    track_index,
-                    cylinder,
-                    head,
-                    record,
-                    size_code,
-                )
+                let image = mounted.image();
+                let target = (cylinder, head, record, size_code);
+                let (found_track, slot) = find_sector_slot(image, track_index, target, true)?;
+                image.sector_at_index(found_track, slot)
             })
             .map(|sector| sector.data.as_slice())?;
         self.access.record();
@@ -572,30 +572,18 @@ impl AtFloppyController {
             .and_then(|mounted| mounted.image().sector_at_index(track_index, sector_index))
     }
 
-    /// Writes AT sector data and its data address mark, deleted or normal, by
-    /// C/H/R/N near a track index. A successful write records a drive access.
-    #[allow(clippy::too_many_arguments)]
-    pub fn write_sector_data(
+    /// Writes AT sector data and its data address mark, deleted or normal, to
+    /// the sector in a slot of a track. A successful write records a drive access.
+    pub fn write_sector_at(
         &mut self,
         drive: usize,
         track_index: usize,
-        cylinder: u8,
-        head: u8,
-        record: u8,
-        size_code: u8,
+        slot: usize,
         data: &[u8],
         deleted_mark: bool,
     ) -> bool {
         let written = match self.reachable_mut(drive) {
-            Some(mounted) => mounted.write_sector_data(
-                track_index,
-                cylinder,
-                head,
-                record,
-                size_code,
-                data,
-                deleted_mark,
-            ),
+            Some(mounted) => mounted.write_sector_at(track_index, slot, data, deleted_mark),
             None => false,
         };
         if written {
@@ -628,31 +616,6 @@ impl AtFloppyController {
         }
     }
 
-    /// Returns an AT sector identifier at a rotational track index.
-    pub fn read_id_at_index(
-        &self,
-        drive: usize,
-        track_index: usize,
-        sector_index: usize,
-    ) -> Option<(u8, u8, u8, u8)> {
-        self.sector_at_index(drive, track_index, sector_index)
-            .map(|sector| {
-                (
-                    sector.cylinder,
-                    sector.head,
-                    sector.record,
-                    sector.size_code,
-                )
-            })
-    }
-
-    /// Returns the number of sectors on an AT floppy track.
-    pub fn sector_count(&self, drive: usize, track_index: usize) -> usize {
-        self.reachable(drive)
-            .map(|mounted| mounted.image().sector_count(track_index))
-            .unwrap_or(0)
-    }
-
     fn perform_at_reset(&mut self) {
         self.chip.write_control(CTRL_RESET);
         self.chip.write_control(0);
@@ -665,6 +628,7 @@ mod tests {
     use common::temporary::TemporaryFile;
 
     use super::*;
+    use crate::floppy::test_support::build_mode_track;
 
     /// Machine cycle of the power-on.
     const POWER_ON_CYCLE: u64 = 0;
@@ -722,8 +686,6 @@ mod tests {
         assert!(!fdc.has_drive(0));
         assert!(fdc.drive(0).is_none());
         assert!(fdc.read_sector_data(0, 0, 0, 0, 1, 2).is_none());
-        assert!(fdc.read_id_at_index(0, 0, 0).is_none());
-        assert_eq!(fdc.sector_count(0, 0), 0);
         assert!(fdc.disk_changed(0));
         assert_ne!(fdc.read_dir() & DIR_DISK_CHANGE, 0);
     }
@@ -877,11 +839,22 @@ mod tests {
     }
 
     #[test]
+    fn sector_read_finds_only_mfm_sectors() {
+        for (mfm, expected) in [(false, None), (true, Some(0x31))] {
+            let image = build_mode_track(&[(mfm, 1, 2, 0x31)]);
+            let mut fdc = AtFloppyController::new();
+            fdc.insert_drive(0, image, None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
+            let data = fdc.read_sector_data(0, 0, 0, 0, 1, 2);
+            assert_eq!(data.map(|data| data[0]), expected);
+        }
+    }
+
+    #[test]
     fn sector_write_and_format_record_drive_access() {
         let mut fdc = AtFloppyController::new();
         fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
 
-        assert!(fdc.write_sector_data(0, 0, 0, 0, 1, 2, &[0x22; 512], false));
+        assert!(fdc.write_sector_at(0, 0, 0, &[0x22; 512], false));
         assert!(fdc.take_drive_access());
         fdc.format_track(0, 0, &[(0, 0, 1, 2)], 2, 0xF6, true);
         assert!(fdc.take_drive_access());
@@ -898,10 +871,8 @@ mod tests {
         assert!(!fdc.is_write_protected(0));
         assert!(fdc.data_rate_matches(0));
         assert!(fdc.sector_at_index(0, 0, 0).is_some());
-        assert!(fdc.read_id_at_index(0, 0, 0).is_some());
-        assert_eq!(fdc.sector_count(0, 0), 18);
         assert!(fdc.read_sector_data(0, 0, 0, 0, 30, 2).is_none());
-        assert!(!fdc.write_sector_data(1, 0, 0, 0, 1, 2, &[0; 512], false));
+        assert!(!fdc.write_sector_at(1, 0, 0, &[0; 512], false));
         fdc.format_track(1, 0, &[(0, 0, 1, 2)], 2, 0xF6, true);
         assert!(!fdc.take_drive_access());
     }
@@ -918,7 +889,7 @@ mod tests {
             POWER_ON_CYCLE,
             INSERT_DELAY_CYCLES,
         );
-        assert!(fdc.write_sector_data(0, 0, 0, 0, 1, 2, &[0x22; 512], false));
+        assert!(fdc.write_sector_at(0, 0, 0, &[0x22; 512], false));
         assert!(fdc.take_drive_access());
         fdc.flush_all_drives().expect("flush succeeds");
         let state = fdc.capture_mounted_state().unwrap();

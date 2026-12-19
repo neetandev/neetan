@@ -321,14 +321,8 @@ impl<T: TraceSink> Pc6000Bus<T> {
     /// skipping deleted-mark mismatches when the SK flag is set.
     fn load_current_read_sector(&mut self, drive: usize) -> ReadLoad {
         loop {
-            let track_index = self.fdc.current_track_index();
-            let (c, h, r, n) = (
-                self.fdc.state.c,
-                self.fdc.state.h,
-                self.fdc.state.r,
-                self.fdc.state.n,
-            );
-            let Some(sector) = self.floppy.find_sector(drive, track_index, c, h, r, n) else {
+            let image = self.floppy.drive(drive);
+            let Some(sector) = self.fdc.first_recorded_sector(image) else {
                 return ReadLoad::Missing;
             };
             let data = sector.data.clone();
@@ -466,10 +460,10 @@ impl<T: TraceSink> Pc6000Bus<T> {
     }
 
     /// Begins a READ TRACK (READ DIAGNOSTIC): transfers every sector on the track
-    /// in physical order, regardless of the requested C/H/R.
+    /// that the recording mode of the command finds, in physical order and
+    /// regardless of the requested C/H/R.
     fn start_read_track(&mut self, drive: usize) {
-        let track_index = self.fdc.current_track_index();
-        let available = self.floppy.sector_count(drive, track_index);
+        let available = self.read_track_slots(drive).len();
         let count = (self.fdc.state.eot as usize).min(available);
         if count == 0 {
             self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
@@ -486,11 +480,21 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
+    /// Returns the slots of the sectors that READ TRACK transfers.
+    fn read_track_slots(&self, drive: usize) -> Vec<usize> {
+        self.floppy.drive(drive).map_or_else(Vec::new, |image| {
+            image.slots_in_mode(self.fdc.current_track_index(), self.fdc.state.mf)
+        })
+    }
+
     /// Loads the physical sector at the current READ TRACK index into the FIFO.
     fn load_read_track_sector(&mut self, drive: usize) -> bool {
         let track_index = self.fdc.current_track_index();
-        let index = self.fdc_read.phys_index;
-        let Some(sector) = self.floppy.sector_at_index(drive, track_index, index) else {
+        let slots = self.read_track_slots(drive);
+        let Some(sector) = slots
+            .get(self.fdc_read.phys_index)
+            .and_then(|&slot| self.floppy.sector_at_index(drive, track_index, slot))
+        else {
             return false;
         };
         let (c, h, r, n) = (
@@ -552,11 +556,9 @@ impl<T: TraceSink> Pc6000Bus<T> {
     /// Arms the FIFO for the write sector named by the current FDC C/H/R/N.
     /// Returns `false` when the disk does not have it.
     fn begin_current_write_sector(&mut self, drive: usize) -> bool {
-        let track_index = self.fdc.current_track_index();
-        let state = &self.fdc.state;
         let found = self
-            .floppy
-            .find_sector(drive, track_index, state.c, state.h, state.r, state.n)
+            .fdc
+            .command_sector_slot(self.floppy.drive(drive))
             .is_some();
         if found {
             let sector_size = self.fdc_sector_size();
@@ -649,17 +651,13 @@ impl<T: TraceSink> Pc6000Bus<T> {
             return;
         }
         let drive = self.fdc.current_drive();
-        let track_index = self.fdc.current_track_index();
-        let (c, h, r, n) = (
-            self.fdc.state.c,
-            self.fdc.state.h,
-            self.fdc.state.r,
-            self.fdc.state.n,
-        );
+        let found = self.fdc.command_sector_slot(self.floppy.drive(drive));
         let data = self.fdc.take_pio_write_buf().to_vec();
         let deleted_mark = self.fdc.is_write_deleted();
-        self.floppy
-            .write_sector_data(drive, track_index, c, h, r, n, &data, deleted_mark);
+        if let Some((track_index, slot)) = found {
+            self.floppy
+                .write_sector_at(drive, track_index, slot, &data, deleted_mark);
+        }
     }
 
     fn start_pio_format(&mut self) {
@@ -701,17 +699,11 @@ impl<T: TraceSink> Pc6000Bus<T> {
             self.complete_no_disk();
             return;
         }
-        let track_index = self.fdc.current_track_index();
-        let crcn = self.fdc.state.crcn as usize;
-        match self.floppy.read_id_at_index(drive, track_index, crcn) {
-            Some((c, h, r, n)) => {
-                let sector_count = self.floppy.sector_count(drive, track_index);
+        let image = self.floppy.drive(drive);
+        match self.fdc.identifier_in_sequence(image) {
+            Some(((c, h, r, n), next)) => {
                 self.fdc.provide_read_id(c, h, r, n);
-                self.fdc.state.crcn = if sector_count > 0 {
-                    ((crcn + 1) % sector_count) as u8
-                } else {
-                    0
-                };
+                self.fdc.state.crcn = next;
                 self.fdc.complete_success();
             }
             None => self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0),
@@ -730,7 +722,10 @@ mod tests {
     use device::{
         floppy::{
             D88Disk, D88MediaType, D88Sector, FloppyImage,
-            d88::{D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED},
+            d88::{
+                D88_DELETED_MARK, D88_SINGLE_DENSITY_FLAG, D88_STATUS_DATA_CRC_ERROR,
+                D88_STATUS_DELETED,
+            },
         },
         upd765a_fdc::FdcPhase,
     };
@@ -1390,5 +1385,53 @@ mod tests {
         bus.insert_floppy(0, image_with_sectors("NEW", vec![sector(1, 1, 0)]), None);
 
         assert!(bus.take_drive_activity().is_idle());
+    }
+
+    /// Sector 1 is on the track in FM and in MFM. Each command reads and writes
+    /// the copy of its recording mode. READ ID and READ TRACK pass the sectors of
+    /// the other mode.
+    #[test]
+    fn mixed_track_answers_in_the_recording_mode_of_the_command() {
+        let mut fm_sector = sector(1, 3, 0x40);
+        fm_sector.mfm_flag = D88_SINGLE_DENSITY_FLAG;
+        let mut bus = bus_with_disk(image_with_sectors(
+            "MIXED",
+            vec![fm_sector, sector(1, 3, 0x80), sector(2, 3, 0xC0)],
+        ));
+        specify_non_dma_mode(&mut bus);
+
+        for (mode, records, first_values) in [
+            (0x00, [1, 1, 1], vec![0x40]),
+            (0x40, [1, 2, 1], vec![0x80, 0xC0]),
+        ] {
+            bus.fdc.state.crcn = 0;
+            for record in records {
+                bus.fdc_write(0xDD, mode | 0x0A);
+                bus.fdc_write(0xDD, 0x00);
+                assert_eq!(
+                    read_result(&mut bus),
+                    [0, 0, 0, 0, 0, record, SIZE_CODE_256]
+                );
+            }
+            // READ DATA of sector 1 and READ TRACK of up to 3 sectors.
+            for (command, end_of_track, sectors) in [(0x06, 1, 1), (0x02, 3, first_values.len())] {
+                bus.fdc_write(0xDD, mode | command);
+                for byte in [0, 0, 0, 1, SIZE_CODE_256, end_of_track, 0x1B, 0xFF] {
+                    bus.fdc_write(0xDD, byte);
+                }
+                for &first_value in &first_values[..sectors] {
+                    let data: Vec<u8> = (0..SECTOR_SIZE)
+                        .map(|_| read_ready_byte(&mut bus))
+                        .collect();
+                    assert_sector_pattern(&data, first_value);
+                }
+                assert_eq!(read_result(&mut bus)[..3], [0, 0, 0]);
+            }
+        }
+
+        write_sector_one(&mut bus, 0x11);
+        let data = |slot| &bus.floppy.sector_at_index(0, 0, slot).unwrap().data;
+        assert_sector_pattern(data(0), 0x40);
+        assert_sector_pattern(data(1), 0x11);
     }
 }

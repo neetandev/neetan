@@ -439,17 +439,13 @@ impl<T: TraceSink> Pc8801Bus<T> {
             return;
         }
         let drive = self.fdc.current_drive();
-        let track_index = self.fdc.current_track_index();
-        let (c, h, r, n) = (
-            self.fdc.state.c,
-            self.fdc.state.h,
-            self.fdc.state.r,
-            self.fdc.state.n,
-        );
+        let found = self.fdc.command_sector_slot(self.floppy.drive(drive));
         let data = self.fdc.take_pio_write_buf().to_vec();
         let deleted_mark = self.fdc.is_write_deleted();
-        self.floppy
-            .write_sector_data(drive, track_index, c, h, r, n, &data, deleted_mark);
+        if let Some((track_index, slot)) = found {
+            self.floppy
+                .write_sector_at(drive, track_index, slot, &data, deleted_mark);
+        }
     }
 
     fn start_pio_format(&mut self) {
@@ -594,13 +590,16 @@ impl<T: TraceSink> Pc8801Bus<T> {
 
 #[cfg(test)]
 mod tests {
-    use device::floppy::{
-        D88Disk, D88MediaType, D88Sector, FloppyImage,
-        d88::{
-            D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED,
-            D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
-            D88_STATUS_NO_ID_ADDRESS_MARK,
+    use device::{
+        floppy::{
+            D88Disk, D88MediaType, D88Sector, FloppyImage,
+            d88::{
+                D88_DELETED_MARK, D88_SINGLE_DENSITY_FLAG, D88_STATUS_DATA_CRC_ERROR,
+                D88_STATUS_DELETED, D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
+                D88_STATUS_NO_ID_ADDRESS_MARK,
+            },
         },
+        upd765a_fdc::ST1_NO_DATA,
     };
 
     use super::*;
@@ -1646,5 +1645,102 @@ mod tests {
         bus.insert_floppy(0, single_sector_image(), None);
 
         assert!(bus.take_drive_activity().is_idle());
+    }
+
+    /// Sector 1 is on the track in FM and in MFM. Each command reads and writes
+    /// the copy of its recording mode, and READ ID returns only the IDs of it.
+    #[test]
+    fn mixed_track_answers_in_the_recording_mode_of_the_command() {
+        let mut fm_sector = sector(1, 3, 0x40);
+        fm_sector.mfm_flag = D88_SINGLE_DENSITY_FLAG;
+        let image = FloppyImage::from_d88(D88Disk::from_tracks(
+            String::from("MIXED"),
+            false,
+            D88MediaType::Disk2D,
+            vec![Some(vec![fm_sector, sector(1, 3, 0x80), sector(2, 3, 0)])],
+        ));
+        let mut bus =
+            Pc8801Bus::<common::NoTrace>::new(Pc8801Model::PC8801MC, ClockSelect::FourMhz, 48_000);
+        bus.insert_floppy(0, image, None);
+        bus.sub_io_write(0xF4, 0x00);
+
+        for (mode, slot, first_value, records) in
+            [(0x00, 0, 0x40, [1, 1, 1]), (0x40, 1, 0x80, [1, 2, 1])]
+        {
+            for record in records {
+                bus.sub_io_write(0xFB, mode | 0x0A);
+                bus.sub_io_write(0xFB, 0x00);
+                finish_read_id(&mut bus);
+                let result: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+                assert_eq!(result, [0, 0, 0, 0, 0, record, SIZE_CODE_256]);
+            }
+            let other_data = bus
+                .floppy
+                .sector_at_index(0, 0, 1 - slot)
+                .unwrap()
+                .data
+                .clone();
+            for command in [0x06, 0x05] {
+                bus.sub_io_write(0xFB, mode | command);
+                for byte in [0, 0, 0, 1, SIZE_CODE_256, 1, 0x1B, 0xFF] {
+                    bus.sub_io_write(0xFB, byte);
+                }
+                for index in 0..SECTOR_SIZE {
+                    if command == 0x06 {
+                        let expected = sector(1, 3, first_value).data[index];
+                        assert_eq!(read_ready_pio_byte(&mut bus), expected);
+                    } else {
+                        write_ready_pio_byte(&mut bus, 0x5A);
+                    }
+                }
+                let result: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+                assert_eq!(result[..3], [0, 0, 0]);
+            }
+            let written = bus.floppy.sector_at_index(0, 0, slot).unwrap();
+            assert_eq!(written.data, [0x5A; SECTOR_SIZE]);
+            let other = bus.floppy.sector_at_index(0, 0, 1 - slot).unwrap();
+            assert_eq!(other.data, other_data);
+        }
+    }
+
+    /// Track 0 has sector 1 in FM and track 2 has the same ID in MFM. An MFM
+    /// command on track 0 does not find the sector.
+    #[test]
+    fn id_in_the_other_mode_under_the_head_hides_the_neighbor_track() {
+        let mut fm_sector = sector(1, 1, 0x40);
+        fm_sector.mfm_flag = D88_SINGLE_DENSITY_FLAG;
+        for (track, expected_st1) in [
+            (vec![fm_sector.clone()], ST1_MISSING_ADDRESS_MARK),
+            (vec![fm_sector, sector(5, 2, 0)], ST1_NO_DATA),
+        ] {
+            let image = FloppyImage::from_d88(D88Disk::from_tracks(
+                String::from("NEIGHBOR"),
+                false,
+                D88MediaType::Disk2D,
+                vec![Some(track), None, Some(vec![sector(1, 1, 0x80)])],
+            ));
+            let mut bus = Pc8801Bus::<common::NoTrace>::new(
+                Pc8801Model::PC8801MC,
+                ClockSelect::FourMhz,
+                48_000,
+            );
+            bus.insert_floppy(0, image, None);
+            bus.sub_io_write(0xF4, 0x00);
+
+            for opcode in [0x46, 0x45] {
+                bus.sub_io_write(0xFB, opcode);
+                for byte in [0, 0, 0, 1, SIZE_CODE_256, 1, 0x1B, 0xFF] {
+                    bus.sub_io_write(0xFB, byte);
+                }
+                while bus.fdc.state.phase == FdcPhase::Execution {
+                    let event_cycle = bus.next_event_cycle().expect("end of the search");
+                    bus.set_current_cycle(event_cycle);
+                }
+                let result: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+                assert_eq!(result[..3], [0x40, expected_st1, 0x00]);
+            }
+            let neighbor = bus.floppy.sector_at_index(0, 2, 0).unwrap();
+            assert_eq!(neighbor.data, sector(1, 1, 0x80).data);
+        }
     }
 }

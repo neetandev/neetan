@@ -6,8 +6,8 @@ use common::Bus;
 use device::floppy::{
     D88Disk, D88MediaType, D88Sector, FloppyImage,
     d88::{
-        D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED, D88_STATUS_ID_CRC_ERROR,
-        D88_STATUS_NO_DATA_ADDRESS_MARK, D88_STATUS_NO_ID_ADDRESS_MARK,
+        D88_DELETED_MARK, D88_SINGLE_DENSITY_FLAG, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED,
+        D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK, D88_STATUS_NO_ID_ADDRESS_MARK,
     },
 };
 use machine_at::{AtBus, LoadedRoms};
@@ -654,4 +654,46 @@ fn cmos_floppy_types_follow_mounted_media() {
         .fold(0u16, u16::wrapping_add);
     let stored = (u16::from(bus.cmos_byte(0x2E)) << 8) | u16::from(bus.cmos_byte(0x2F));
     assert_eq!(checksum, stored);
+}
+
+/// Sector 1 is on the track in FM and in MFM. Each command reads and writes the
+/// copy of its recording mode, and READ ID returns only the IDs of it.
+#[test]
+fn mixed_track_answers_in_the_recording_mode_of_the_command() {
+    let track = [0xF1, 0x11, 0x22].map(|value| vec![value; 1024]);
+    let mut image = image_1024(1, track.to_vec());
+    for (slot, record) in [1, 1, 2].into_iter().enumerate() {
+        image.sector_at_index_mut(0, slot).unwrap().record = record;
+    }
+    image.sector_at_index_mut(0, 0).unwrap().mfm_flag = D88_SINGLE_DENSITY_FLAG;
+    let mut bus = build_bus();
+    bus.insert_floppy(0, image, None).unwrap();
+    bus.io_write_byte(0x3F2, DOR_RUNNING);
+    pump_one_millisecond(&mut bus);
+    bus.io_write_byte(0x3F7, 0x00);
+
+    // Four IDs end the sequence of two MFM IDs at its start.
+    for (mode, value, records) in [(0x40, 0x11, [1, 2, 1, 2]), (0x00, 0xF1, [1, 1, 1, 1])] {
+        for record in records {
+            bus.io_write_byte(0x3F5, mode | 0x0A);
+            bus.io_write_byte(0x3F5, 0x00);
+            pump_until_result(&mut bus);
+            assert_eq!(read_result7(&mut bus), [0, 0, 0, 0, 0, record, 3]);
+        }
+        // READ DATA, WRITE DATA of another value and READ DATA again.
+        for (command, host) in [(0x06, value), (0x05, value + 1), (0x06, value + 1)] {
+            if command == 0x05 {
+                for offset in 0..1024 {
+                    bus.write_byte(0x3000 + offset, host);
+                }
+            }
+            program_dma_channel2(&mut bus, 0x3000, 1024, command == 0x06);
+            for byte in [mode | command, 0, 0, 0, 1, 3, 1, 0x1B, 0xFF] {
+                bus.io_write_byte(0x3F5, byte);
+            }
+            pump_until_result(&mut bus);
+            assert_eq!(read_result7(&mut bus)[..3], [0, 0, 0]);
+            assert_eq!(bus.read_byte(0x3000), host);
+        }
+    }
 }

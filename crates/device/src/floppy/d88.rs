@@ -462,28 +462,6 @@ impl D88Disk {
         None
     }
 
-    /// Finds a sector by C/H/R/N near the provided physical track index. On
-    /// the track of the sector, a copy with a readable ID address mark wins
-    /// over a copy without one. A sector without any readable copy is still
-    /// returned.
-    pub fn find_readable_sector_near_track_index(
-        &self,
-        track_index: usize,
-        cylinder: u8,
-        head: u8,
-        record: u8,
-        size_code: u8,
-    ) -> Option<&D88Sector> {
-        let (target, slot) = self.find_readable_sector_slot_near_track_index(
-            track_index,
-            cylinder,
-            head,
-            record,
-            size_code,
-        )?;
-        self.sector_at_index(target, slot)
-    }
-
     /// Finds a sector by C/H/R/N near the provided physical track index and
     /// returns its track index and its rotational slot. On the track of the
     /// sector, a copy with a readable ID address mark wins over a copy
@@ -580,28 +558,6 @@ impl D88Disk {
         }
         let idx = sector_index % track.sectors.len();
         Some(&mut track.sectors[idx])
-    }
-
-    /// Locates a sector by C/H/R/N near `track_index`, returning its resolved
-    /// track index and rotational slot within that track.
-    pub fn find_sector_slot_near_track_index(
-        &self,
-        track_index: usize,
-        cylinder: u8,
-        head: u8,
-        record: u8,
-        size_code: u8,
-    ) -> Option<(usize, usize)> {
-        let target =
-            self.find_target_track_index(track_index, cylinder, head, record, size_code)?;
-        let track = self.tracks.get(target)?.as_ref()?;
-        let slot = track.sectors.iter().position(|sector| {
-            sector.cylinder == cylinder
-                && sector.head == head
-                && sector.record == record
-                && sector.size_code == size_code
-        })?;
-        Some((target, slot))
     }
 
     /// Finds the sector matching C/H/R/N on the given track index, returning a mutable reference.
@@ -804,6 +760,19 @@ impl D88Disk {
             .unwrap_or(0)
     }
 
+    /// Returns the slots of the sectors on a track that are recorded in MFM or in
+    /// FM.
+    pub fn slots_in_mode(&self, track_index: usize, mfm: bool) -> Vec<usize> {
+        let sectors = self
+            .tracks
+            .get(track_index)
+            .and_then(Option::as_ref)
+            .map_or(&[][..], |track| track.sectors.as_slice());
+        (0..sectors.len())
+            .filter(|&slot| sectors[slot].recorded_in_mfm() == mfm)
+            .collect()
+    }
+
     fn find_track_end(offsets: &[u32; TRACK_MAX], current: u32, disk_size: u32) -> usize {
         let mut end = disk_size;
         for &off in offsets {
@@ -818,6 +787,7 @@ impl D88Disk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::floppy::test_support::build_mode_track;
 
     /// Builds a minimal D88 image with one track (track 0) containing
     /// the given sectors.
@@ -1044,21 +1014,16 @@ mod tests {
         );
 
         assert_eq!(
-            disk.find_readable_sector_near_track_index(0, 0, 0, 1, 1)
-                .unwrap()
-                .data[0],
-            0x11
+            disk.find_readable_sector_slot_near_track_index(0, 0, 0, 1, 1),
+            Some((0, 1))
         );
         assert_eq!(
-            unreadable
-                .find_readable_sector_near_track_index(0, 0, 0, 1, 1)
-                .unwrap()
-                .defect(),
-            SectorDefect::NoIdAddressMark
+            unreadable.find_readable_sector_slot_near_track_index(0, 0, 0, 1, 1),
+            Some((0, 0))
         );
-        assert!(
-            disk.find_readable_sector_near_track_index(0, 0, 0, 2, 1)
-                .is_none()
+        assert_eq!(
+            disk.find_readable_sector_slot_near_track_index(0, 0, 0, 2, 1),
+            None
         );
     }
 
@@ -1423,5 +1388,16 @@ mod tests {
         disk.format_track(0, &[(0, 0, 1, 0)], 0, 0xE5, true);
         let sector = disk.sector_at_index(0, 0).unwrap();
         assert!(sector.source_offset.is_none());
+    }
+
+    #[test]
+    fn slots_in_mode_hide_the_sectors_of_the_other_mode() {
+        let mixed = build_mode_track(&[(false, 1, 0, 0), (true, 1, 3, 0), (true, 2, 3, 0)]);
+        assert_eq!(mixed.slots_in_mode(0, false), [0]);
+        assert_eq!(mixed.slots_in_mode(0, true), [1, 2]);
+        let single = build_mode_track(&[(true, 1, 0, 0), (true, 2, 0, 0)]);
+        assert_eq!(single.slots_in_mode(0, true), [0, 1]);
+        assert!(single.slots_in_mode(0, false).is_empty());
+        assert!(single.slots_in_mode(1, true).is_empty());
     }
 }

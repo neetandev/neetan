@@ -12,7 +12,7 @@
 use common::{Cpu, SegmentRegister, TraceSink};
 use device::upd765a_fdc::{
     ST1_DATA_ERROR, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, SectorCommand, find_sector_outcome,
-    missing_sector_status,
+    find_sector_slot, missing_sector_status,
 };
 
 use super::{AtBus, BIOS_CODE_SEGMENT, METADATA_DISKETTE_PARAMETER_TABLE};
@@ -388,7 +388,7 @@ impl<T: TraceSink> AtBus<T> {
                 None
             } else {
                 self.fdc.drive(drive).and_then(|image| {
-                    find_sector_outcome(image, track_index, target, command, true)
+                    find_sector_outcome(image, track_index, target, command, true, true)
                 })
             };
             let Some((sector, outcome)) = found else {
@@ -422,16 +422,14 @@ impl<T: TraceSink> AtBus<T> {
                     for (index, byte) in sector_data.iter_mut().enumerate() {
                         *byte = self.read_mem_byte(buffer_linear + (offset + index) as u32);
                     }
-                    self.fdc.write_sector_data(
-                        drive,
-                        track_index,
-                        cylinder,
-                        head,
-                        record,
-                        sector_size_code,
-                        &sector_data,
-                        false,
-                    );
+                    let found = self
+                        .fdc
+                        .drive(drive)
+                        .and_then(|image| find_sector_slot(image, track_index, target, true));
+                    if let Some((found_track, slot)) = found {
+                        self.fdc
+                            .write_sector_at(drive, found_track, slot, &sector_data, false);
+                    }
                     transferred.extend_from_slice(&sector_data);
                 }
             }

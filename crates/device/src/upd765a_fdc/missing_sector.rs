@@ -62,20 +62,16 @@ pub(super) fn search_status(
 }
 
 /// Returns ST1 and ST2 of a search for `target` on a track that does not have
-/// it. The controller reads no ID of a track in the other recording mode. The
-/// first sector names the mode of the track.
+/// it. The controller reads only the IDs in the recording mode of the command.
 pub fn missing_sector_status(
     image: &FloppyImage,
     track_index: usize,
     mfm: bool,
     target: SectorIdentifier,
 ) -> (u8, u8) {
-    let mode_matches = image
-        .sector_at_index(track_index, 0)
-        .is_some_and(|first| first.recorded_in_mfm() == mfm);
     let identifiers = (0..image.sector_count(track_index))
-        .filter(|_| mode_matches)
         .filter_map(|slot| image.sector_at_index(track_index, slot))
+        .filter(|sector| sector.recorded_in_mfm() == mfm)
         .map(|sector| (sector_identifier(sector), identifier_readable(sector)));
     search_status(identifiers, target)
 }
@@ -158,6 +154,18 @@ mod tests {
                 (ST1_NO_DATA, WRONG),
             ),
             (vec![((2, 0, 1, 1), FM, 0)], (ST1_MISSING_ADDRESS_MARK, 0)),
+            (
+                vec![(TARGET, FM, 0), ((2, 0, 1, 1), 0, 0)],
+                (ST1_NO_DATA, 0),
+            ),
+            (
+                vec![((2, 0, 1, 1), 0, 0), ((5, 0, 2, 1), FM, 0)],
+                (ST1_NO_DATA, 0),
+            ),
+            (
+                vec![((2, 0, 1, 1), FM, 0), ((2, 0, 2, 1), 0, NO_MARK)],
+                (ST1_MISSING_ADDRESS_MARK, 0),
+            ),
             (
                 vec![((2, 0, 1, 1), 0, NO_MARK)],
                 (ST1_MISSING_ADDRESS_MARK, 0),

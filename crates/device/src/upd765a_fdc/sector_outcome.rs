@@ -5,7 +5,8 @@
 
 use super::{
     FdcCommand, ST1_DATA_ERROR, ST1_MISSING_ADDRESS_MARK, ST2_CONTROL_MARK, ST2_DATA_ERROR,
-    ST2_MISSING_DATA_ADDRESS_MARK, Upd765aFdc, missing_sector::identifier_readable,
+    ST2_MISSING_DATA_ADDRESS_MARK, Upd765aFdc,
+    missing_sector::{SectorIdentifier, identifier_readable, sector_identifier},
 };
 use crate::floppy::{
     FloppyImage,
@@ -119,24 +120,112 @@ pub fn sector_outcome(
     outcome
 }
 
+/// Returns the index of the track on which a command in MFM or FM searches the
+/// ID C/H/R/N. The track under the head wins when it holds the ID in any mode.
+/// Otherwise it is the nearest track that holds the ID in the mode of the
+/// command.
+pub(super) fn find_search_track(
+    image: &FloppyImage,
+    track_index: usize,
+    target: SectorIdentifier,
+    mfm: bool,
+) -> Option<usize> {
+    let under_the_head = (0..image.sector_count(track_index))
+        .filter_map(|slot| image.sector_at_index(track_index, slot))
+        .any(|sector| sector_identifier(sector) == target);
+    if under_the_head {
+        return Some(track_index);
+    }
+    image
+        .find_slot_near_track_index(track_index, |sector| {
+            sector.recorded_in_mfm() == mfm && sector_identifier(sector) == target
+        })
+        .map(|(found_track, _)| found_track)
+}
+
+/// Returns the track index and the slot of each sector with the ID C/H/R/N near a
+/// track of `image` that a command in MFM or FM can find, in recording order.
+fn sector_slots(
+    image: &FloppyImage,
+    track_index: usize,
+    target: SectorIdentifier,
+    mfm: bool,
+) -> Vec<(usize, usize)> {
+    let Some(found_track) = find_search_track(image, track_index, target, mfm) else {
+        return Vec::new();
+    };
+    image
+        .slots_in_mode(found_track, mfm)
+        .into_iter()
+        .filter(|&slot| {
+            image
+                .sector_at_index(found_track, slot)
+                .is_some_and(|sector| sector_identifier(sector) == target)
+        })
+        .map(|slot| (found_track, slot))
+        .collect()
+}
+
+/// Returns the track index and the slot of the sector with the ID C/H/R/N near a
+/// track of `image` that a command in MFM or FM finds. A copy with a readable ID
+/// address mark wins over a copy without one.
+pub fn find_sector_slot(
+    image: &FloppyImage,
+    track_index: usize,
+    target: SectorIdentifier,
+    mfm: bool,
+) -> Option<(usize, usize)> {
+    sector_slots(image, track_index, target, mfm)
+        .into_iter()
+        .min_by_key(|&(found_track, slot)| {
+            !image
+                .sector_at_index(found_track, slot)
+                .is_some_and(identifier_readable)
+        })
+}
+
 /// Returns the sector with the ID C/H/R/N near a track of `image` and its
-/// handling by a command. A sector without a readable ID address mark counts as
-/// missing.
+/// handling by a command in MFM or FM. A sector without a readable ID address
+/// mark counts as missing.
 pub fn find_sector_outcome(
     image: &FloppyImage,
     track_index: usize,
-    (c, h, r, n): (u8, u8, u8, u8),
+    target: SectorIdentifier,
     command: SectorCommand,
     skip: bool,
+    mfm: bool,
 ) -> Option<(&D88Sector, SectorOutcome)> {
+    let (found_track, slot) = find_sector_slot(image, track_index, target, mfm)?;
     let sector = image
-        .find_readable_sector_near_track_index(track_index, c, h, r, n)
+        .sector_at_index(found_track, slot)
         .filter(|sector| identifier_readable(sector))?;
     let outcome = sector_outcome(command, skip, sector.has_deleted_mark(), sector.defect());
     Some((sector, outcome))
 }
 
 impl Upd765aFdc {
+    /// Returns the first recorded sector C/H/R/N near the track under the
+    /// selected head of `image`. It needs no readable ID address mark.
+    pub fn first_recorded_sector<'a>(
+        &self,
+        image: Option<&'a FloppyImage>,
+    ) -> Option<&'a D88Sector> {
+        let image = image?;
+        let state = &self.state;
+        let target = (state.c, state.h, state.r, state.n);
+        let slots = sector_slots(image, self.current_track_index(), target, state.mf);
+        let &(track_index, slot) = slots.first()?;
+        image.sector_at_index(track_index, slot)
+    }
+
+    /// Returns the track index and the slot of the sector C/H/R/N near the track
+    /// under the selected head of `image`.
+    pub fn command_sector_slot(&self, image: Option<&FloppyImage>) -> Option<(usize, usize)> {
+        let state = &self.state;
+        let target = (state.c, state.h, state.r, state.n);
+        find_sector_slot(image?, self.current_track_index(), target, state.mf)
+    }
+
     /// Returns the sector C/H/R/N near the track under the selected head of
     /// `image` and its handling by the active data command. READ TRACK transfers
     /// every sector.
@@ -144,14 +233,12 @@ impl Upd765aFdc {
         &self,
         image: Option<&'a FloppyImage>,
     ) -> Option<(&'a D88Sector, SectorOutcome)> {
-        let image = image?;
-        let track_index = self.current_track_index();
-        let state = &self.state;
         if self.is_read_track() {
-            return image
-                .find_sector_near_track_index(track_index, state.c, state.h, state.r, state.n)
+            return self
+                .first_recorded_sector(image)
                 .map(|sector| (sector, SectorOutcome::default()));
         }
+        let state = &self.state;
         let command = match state.active_command {
             FdcCommand::WriteData => SectorCommand::WriteData,
             FdcCommand::Scan => SectorCommand::Scan,
@@ -159,7 +246,14 @@ impl Upd765aFdc {
             _ => SectorCommand::ReadData,
         };
         let target = (state.c, state.h, state.r, state.n);
-        find_sector_outcome(image, track_index, target, command, state.sk)
+        find_sector_outcome(
+            image?,
+            self.current_track_index(),
+            target,
+            command,
+            state.sk,
+            state.mf,
+        )
     }
 
     /// Starts a sector with the given handling. Returns `false` when it ends

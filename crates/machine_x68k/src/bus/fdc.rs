@@ -365,32 +365,11 @@ impl<T: TraceSink> X68kBus<T> {
             self.fdc.complete_error(ST0_NOT_READY, 0, 0);
             return;
         }
-        let track_index = self.fdc.current_track_index();
-        let rotation = self.fdc.state.crcn as usize;
-        let identifier = self.inserted_floppy(drive).and_then(|mounted| {
-            mounted
-                .image()
-                .sector_at_index(track_index, rotation)
-                .map(|sector| {
-                    (
-                        sector.cylinder,
-                        sector.head,
-                        sector.record,
-                        sector.size_code,
-                    )
-                })
-        });
-        match identifier {
-            Some((c, h, r, n)) => {
-                let count = self
-                    .inserted_floppy(drive)
-                    .map_or(0, |mounted| mounted.image().sector_count(track_index));
+        let image = self.inserted_floppy(drive).map(MountedFloppy::image);
+        match self.fdc.identifier_in_sequence(image) {
+            Some(((c, h, r, n), next)) => {
                 self.fdc.provide_read_id(c, h, r, n);
-                self.fdc.state.crcn = if count > 0 {
-                    ((rotation + 1) % count) as u8
-                } else {
-                    0
-                };
+                self.fdc.state.crcn = next;
                 self.fdc.complete_success();
             }
             None => self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0),
@@ -451,13 +430,14 @@ impl<T: TraceSink> X68kBus<T> {
     /// sector records a floppy access.
     fn flush_fdc_write_sector(&mut self) {
         let drive = self.fdc.current_drive();
-        let track_index = self.fdc.current_track_index();
-        let state = &self.fdc.state;
-        let (c, h, r, n) = (state.c, state.h, state.r, state.n);
+        let image = self.inserted_floppy(drive).map(MountedFloppy::image);
+        let Some((track_index, slot)) = self.fdc.command_sector_slot(image) else {
+            return;
+        };
         let data = self.fdc.execution_write_buf().to_vec();
         let deleted_mark = self.fdc.is_write_deleted();
         if let Some(mounted) = self.inserted_floppy_mut(drive)
-            && mounted.write_sector_data(track_index, c, h, r, n, &data, deleted_mark)
+            && mounted.write_sector_at(track_index, slot, &data, deleted_mark)
         {
             self.floppy_access.record();
         }
@@ -709,8 +689,8 @@ mod tests {
         floppy::{
             D88Disk, D88MediaType, D88Sector, FloppyImage,
             d88::{
-                D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED,
-                D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
+                D88_DELETED_MARK, D88_SINGLE_DENSITY_FLAG, D88_STATUS_DATA_CRC_ERROR,
+                D88_STATUS_DELETED, D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
                 D88_STATUS_NO_ID_ADDRESS_MARK,
             },
         },
@@ -1948,5 +1928,51 @@ mod tests {
         bus.eject_floppy(0);
 
         assert!(bus.take_drive_activity().is_idle());
+    }
+
+    /// Sector 1 is on the track in FM and in MFM. Each command reads and writes
+    /// the copy of its recording mode, and READ ID returns only the IDs of it.
+    #[test]
+    fn mixed_track_answers_in_the_recording_mode_of_the_command() {
+        let track = [0xF1, 0x11, 0x22].map(|value| vec![value; SECTOR_BYTES]);
+        let mut image = disk_with_track(track.to_vec());
+        for (slot, record) in [1, 1, 2].into_iter().enumerate() {
+            image.sector_at_index_mut(0, slot).unwrap().record = record;
+        }
+        image.sector_at_index_mut(0, 0).unwrap().mfm_flag = D88_SINGLE_DENSITY_FLAG;
+        let mut bus = bus(X68kModel::X68000);
+        bus.insert_floppy(0, image, None).unwrap();
+        bus.set_fdc_forced_ready(true);
+
+        for (mode, slot, value, records) in [(0x00, 0, 0xF1, [1, 1, 1]), (0x40, 1, 0x11, [1, 2, 1])]
+        {
+            bus.fdc.state.crcn = 0;
+            for record in records {
+                write_fdc_command(&mut bus, &[mode | 0x0A, 0]);
+                let result: [u8; 7] = std::array::from_fn(|_| read_register(&mut bus, 0xE94003));
+                assert_eq!(result, [0, 0, 0, 0, 0, record, SECTOR_SIZE_CODE]);
+            }
+            for command in [0x06, 0x05] {
+                write_fdc_command(
+                    &mut bus,
+                    &[mode | command, 0, 0, 0, 1, SECTOR_SIZE_CODE, 1, 0x1B, 0xFF],
+                );
+                for _ in 0..SECTOR_BYTES {
+                    if command == 0x06 {
+                        assert_eq!(read_register(&mut bus, 0xE94003), value);
+                    } else {
+                        write_register(&mut bus, 0xE94003, value + 1);
+                    }
+                }
+                bus.on_fdc_terminal_count();
+                let result: [u8; 7] = std::array::from_fn(|_| read_register(&mut bus, 0xE94003));
+                assert_eq!(result[..3], [0, 0, 0]);
+            }
+            let image = bus.mounted_floppy_image(0).unwrap();
+            let written = image.sector_at_index(0, slot).unwrap();
+            assert_eq!(written.data, [value + 1; SECTOR_BYTES]);
+        }
+        let image = bus.mounted_floppy_image(0).unwrap();
+        assert_eq!(image.sector_at_index(0, 0).unwrap().data[0], 0xF2);
     }
 }

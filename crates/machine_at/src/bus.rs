@@ -1967,10 +1967,7 @@ mod tests {
         bus.insert_hdd(0, one_cylinder_hdd(), Some(hdd_file.path().to_path_buf()))
             .expect("insert succeeds");
         bus.insert_cdrom(data_disc()).expect("insert succeeds");
-        assert!(
-            bus.fdc
-                .write_sector_data(0, 0, 0, 0, 1, 2, &[0x22; 512], false)
-        );
+        assert!(bus.fdc.write_sector_at(0, 0, 0, &[0x22; 512], false));
         assert!(bus.ide.write_sector(0, 1, &[0x33; 512]));
         assert!(!bus.take_drive_activity().is_idle());
 
