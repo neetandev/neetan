@@ -119,8 +119,12 @@ impl<T: TraceSink> X68kBus<T> {
         }
     }
 
-    /// Serves one data-rate DRQ tick: one DMAC channel-0 external request.
+    /// Serves one data-rate DRQ tick: one DMAC channel-0 external request. The
+    /// tick after a finished sector loads the next one first.
     pub(super) fn on_fdc_drq(&mut self) {
+        if self.fdc.execution_active() && self.fdc.execution_sector_done() {
+            self.load_next_fdc_sector();
+        }
         if !self.fdc.execution_active() {
             return;
         }
@@ -164,10 +168,10 @@ impl<T: TraceSink> X68kBus<T> {
     fn after_fdc_data_access(&mut self) {
         if self.fdc.execution_active() && self.fdc.execution_sector_done() {
             match self.fdc.state.active_command {
-                FdcCommand::ReadData => self.advance_fdc_read(),
+                FdcCommand::ReadData => self.finish_fdc_read_sector(),
                 FdcCommand::WriteData => self.advance_fdc_write(),
                 FdcCommand::FormatTrack => self.flush_fdc_format(),
-                FdcCommand::Scan => self.advance_fdc_scan(),
+                FdcCommand::Scan => self.finish_fdc_scan_sector(),
                 FdcCommand::ReadId | FdcCommand::None => {}
             }
         }
@@ -180,16 +184,41 @@ impl<T: TraceSink> X68kBus<T> {
         }
     }
 
-    /// Handles a drained read sector: continue to the next or finish at EOT.
-    fn advance_fdc_read(&mut self) {
-        if self.fdc.advance_sector() {
+    /// Handles a drained read sector. The last one ends the command.
+    fn finish_fdc_read_sector(&mut self) {
+        if self.fdc.at_last_sector() {
+            self.fdc.advance_sector();
             self.fdc.complete_success();
-            return;
         }
+    }
+
+    /// Advances a READ or SCAN past its finished sector and loads the next one.
+    fn load_next_fdc_sector(&mut self) {
         let drive = self.fdc.current_drive();
-        if !self.load_fdc_read_sector(drive) {
+        let loaded = match self.fdc.state.active_command {
+            FdcCommand::ReadData => {
+                if self.fdc.advance_sector() {
+                    self.fdc.complete_success();
+                    true
+                } else {
+                    self.load_fdc_read_sector(drive)
+                }
+            }
+            FdcCommand::Scan => {
+                if self.step_fdc_scan() {
+                    self.fdc
+                        .complete_success_with_status(0, ST2_SCAN_NOT_SATISFIED);
+                    true
+                } else {
+                    self.load_fdc_scan_sector(drive)
+                }
+            }
+            _ => return,
+        };
+        if !loaded {
             self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
         }
+        self.sync_fdc_interrupt();
     }
 
     /// Handles a filled write sector: persist it, then continue or finish.
@@ -203,26 +232,22 @@ impl<T: TraceSink> X68kBus<T> {
         self.fdc.begin_execution_write(length);
     }
 
-    /// Handles a fully compared scan sector: verdict, step, or continue.
-    fn advance_fdc_scan(&mut self) {
-        if self.fdc.scan_sector_satisfied() {
+    /// Handles a fully compared scan sector. A satisfied condition or the last
+    /// sector ends the command.
+    fn finish_fdc_scan_sector(&mut self) {
+        if self.fdc.scan_sector_satisfied() || self.fdc.at_last_sector() {
             self.complete_fdc_scan_verdict();
-            return;
-        }
-        for _ in 0..self.fdc.scan_step() {
-            if self.fdc.advance_sector() {
-                self.fdc
-                    .complete_success_with_status(0, ST2_SCAN_NOT_SATISFIED);
-                return;
-            }
-        }
-        let drive = self.fdc.current_drive();
-        if !self.load_fdc_scan_sector(drive) {
-            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
         }
     }
 
-    /// Completes a SCAN with the current sector's verdict.
+    /// Advances C/H/R by the scan step. Returns `true` when the step passes the
+    /// last sector.
+    fn step_fdc_scan(&mut self) -> bool {
+        (0..self.fdc.scan_step()).any(|_| self.fdc.advance_sector())
+    }
+
+    /// Completes a SCAN with the current sector's verdict. C/H/R advance past a
+    /// fully compared sector that missed the condition.
     fn complete_fdc_scan_verdict(&mut self) {
         let satisfied = self.fdc.scan_sector_satisfied() && self.fdc.execution_sector_done();
         if satisfied {
@@ -233,6 +258,9 @@ impl<T: TraceSink> X68kBus<T> {
             };
             self.fdc.complete_success_with_status(0, st2);
         } else {
+            if self.fdc.execution_sector_done() {
+                self.step_fdc_scan();
+            }
             self.fdc
                 .complete_success_with_status(0, ST2_SCAN_NOT_SATISFIED);
         }
@@ -688,7 +716,10 @@ impl<T: TraceSink> X68kBus<T> {
 #[cfg(test)]
 mod tests {
     use common::{Bus, CpuMode, M68000AccessSize, M68000FunctionCode};
-    use device::floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage};
+    use device::{
+        floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage},
+        upd765a_fdc::{ST0_ABNORMAL_TERMINATION, ST1_MISSING_ADDRESS_MARK, ST2_SCAN_NOT_SATISFIED},
+    };
 
     use crate::{
         X68kMachine, X68kModel,
@@ -1153,11 +1184,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn boot_chain_dma_reads_multiple_sectors_and_reports_terminal_chrn() {
+    /// Reads the two sector disk by DMA from sector 1 up to `end_of_track` with
+    /// a transfer count of `sector_count` sectors. Checks the data of both
+    /// sectors and returns the result bytes.
+    fn dma_read_of_two_sector_disk(end_of_track: u8, sector_count: usize) -> [u8; 7] {
         let buffer = 0x0000_2000u32;
-        let transfer_bytes = SECTOR_BYTES * 2;
-        let mtc = transfer_bytes as u16;
+        let mtc = (SECTOR_BYTES * sector_count) as u16;
         let writes: [(u32, u8); 27] = [
             (0xE94007, 0x80),
             (0xE84004, 0x00),
@@ -1181,7 +1213,7 @@ mod tests {
             (0xE94003, 0x00),
             (0xE94003, 0x01),
             (0xE94003, SECTOR_SIZE_CODE),
-            (0xE94003, 0x02),
+            (0xE94003, end_of_track),
             (0xE94003, 0x1B),
             (0xE94003, 0xFF),
             (0xE9C001, 0x0F),
@@ -1217,11 +1249,32 @@ mod tests {
                 );
             }
         }
-        let result: Vec<u8> = (0..7)
-            .map(|_| read_register(&mut machine.bus, 0xE94003))
-            .collect();
-        assert_eq!(&result[..3], &[0, 0, 0]);
-        assert_eq!(&result[3..], &[1, 0, 1, SECTOR_SIZE_CODE]);
+        std::array::from_fn(|_| read_register(&mut machine.bus, 0xE94003))
+    }
+
+    /// The disk has no sector 3. Only a transfer that requests it fails.
+    #[test]
+    fn boot_chain_dma_reads_multiple_sectors_and_reports_terminal_chrn() {
+        assert_eq!(
+            dma_read_of_two_sector_disk(2, 2),
+            [0, 0, 0, 1, 0, 1, SECTOR_SIZE_CODE]
+        );
+        assert_eq!(
+            dma_read_of_two_sector_disk(3, 2),
+            [0, 0, 0, 0, 0, 3, SECTOR_SIZE_CODE]
+        );
+        assert_eq!(
+            dma_read_of_two_sector_disk(3, 3),
+            [
+                ST0_ABNORMAL_TERMINATION,
+                ST1_MISSING_ADDRESS_MARK,
+                0,
+                0,
+                0,
+                3,
+                SECTOR_SIZE_CODE
+            ]
+        );
     }
 
     /// Writes the bytes of an FDC command to the data register.
@@ -1238,7 +1291,7 @@ mod tests {
         }
     }
 
-    /// The terminal count arrives inside of sector 1, after its last byte with
+    /// The terminal count arrives inside of sector 1, after its last byte, with
     /// sector 2 loaded and inside of the last sector of the track.
     #[test]
     fn terminal_count_reports_the_sector_after_the_final_one() {
@@ -1246,9 +1299,18 @@ mod tests {
         const WRITE_DATA: u8 = 0x45;
 
         for command in [READ_DATA, WRITE_DATA] {
-            for (byte_count, end_of_track, expected_cylinder, expected_record) in
-                [(3, 2, 0, 2), (SECTOR_BYTES, 2, 0, 2), (3, 1, 1, 1)]
-            {
+            for (
+                byte_count,
+                next_sector_requested,
+                end_of_track,
+                expected_cylinder,
+                expected_record,
+            ) in [
+                (3, false, 2, 0, 2),
+                (SECTOR_BYTES, false, 2, 0, 2),
+                (SECTOR_BYTES, true, 2, 0, 2),
+                (3, false, 1, 1, 1),
+            ] {
                 let mut bus = bus(X68kModel::X68000);
                 bus.insert_floppy(0, two_sector_disk(), None).unwrap();
                 bus.set_fdc_forced_ready(true);
@@ -1272,6 +1334,9 @@ mod tests {
                     } else {
                         write_register(&mut bus, 0xE94003, 0x5A);
                     }
+                }
+                if next_sector_requested {
+                    bus.on_fdc_drq();
                 }
                 assert!(bus.fdc.execution_active());
 
@@ -1300,6 +1365,80 @@ mod tests {
                     .expect("sector 2");
                 assert_eq!(second_sector.data[0], 0x80);
             }
+        }
+    }
+
+    /// No byte is ready after the last byte of sector 1. The next data request
+    /// loads sector 2, also after a restore of the state.
+    #[test]
+    fn gap_between_two_read_sectors_offers_no_byte() {
+        const STATUS_REQUEST_FOR_MASTER: u8 = 0x80;
+
+        let mut bus = bus(X68kModel::X68000);
+        bus.insert_floppy(0, two_sector_disk(), None).unwrap();
+        bus.set_fdc_forced_ready(true);
+        write_fdc_command(
+            &mut bus,
+            &[0x46, 0, 0, 0, 1, SECTOR_SIZE_CODE, 2, 0x1B, 0xFF],
+        );
+        for _ in 0..SECTOR_BYTES {
+            read_register(&mut bus, 0xE94003);
+        }
+        assert_eq!(
+            read_register(&mut bus, 0xE94001) & STATUS_REQUEST_FOR_MASTER,
+            0
+        );
+        assert_eq!(read_register(&mut bus, 0xE94003), 0xFF);
+        assert_eq!(bus.fdc.state.r, 1);
+
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        bus.on_fdc_drq();
+        assert_eq!(bus.fdc.state.r, 2);
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        assert_eq!(bus.fdc.state.r, 1);
+        bus.on_fdc_drq();
+        assert_eq!(bus.fdc.state.r, 2);
+        assert_eq!(read_register(&mut bus, 0xE94003), 0x80);
+    }
+
+    /// SCAN EQUAL compares both sectors of a disk without sector 3. The terminal
+    /// count ends it without a hit. The next data request finds no sector.
+    #[test]
+    fn scan_searches_the_next_sector_with_the_next_data_request() {
+        for (terminal_count, expected_status) in [
+            (true, [0, 0, ST2_SCAN_NOT_SATISFIED]),
+            (
+                false,
+                [ST0_ABNORMAL_TERMINATION, ST1_MISSING_ADDRESS_MARK, 0],
+            ),
+        ] {
+            let mut bus = bus(X68kModel::X68000);
+            bus.insert_floppy(0, two_sector_disk(), None).unwrap();
+            bus.set_fdc_forced_ready(true);
+            write_fdc_command(
+                &mut bus,
+                &[0x51, 0, 0, 0, 1, SECTOR_SIZE_CODE, 3, 0x1B, 0x01],
+            );
+            for record in 1..=2 {
+                assert_eq!(bus.fdc.state.r, record);
+                for _ in 0..SECTOR_BYTES {
+                    write_register(&mut bus, 0xE94003, 0x5A);
+                }
+                if record == 1 {
+                    bus.on_fdc_drq();
+                }
+            }
+            if terminal_count {
+                bus.on_fdc_terminal_count();
+            } else {
+                bus.on_fdc_drq();
+            }
+            let result_bytes: [u8; 7] = std::array::from_fn(|_| read_register(&mut bus, 0xE94003));
+            assert_eq!(result_bytes[..3], expected_status);
+            assert_eq!(result_bytes[3..], [0, 0, 3, SECTOR_SIZE_CODE]);
         }
     }
 
