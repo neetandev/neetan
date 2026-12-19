@@ -147,7 +147,7 @@ impl<T: TraceSink> Pc88VaBus<T> {
 
     /// Returns the spindle speed of a drive in the mode the drive mode latch
     /// selects.
-    fn floppy_revolutions_per_minute(&self, drive: usize) -> u64 {
+    pub(super) fn floppy_revolutions_per_minute(&self, drive: usize) -> u64 {
         match self.pc88_drive_media_type(drive) {
             D88MediaType::Disk2HD => FLOPPY_2HD_REVOLUTIONS_PER_MINUTE,
             D88MediaType::Disk2D | D88MediaType::Disk2DD => FLOPPY_2D_REVOLUTIONS_PER_MINUTE,
