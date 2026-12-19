@@ -392,9 +392,9 @@ impl TspState {
             hsyncmode
         };
 
-        let (dot_clock, sysp4displines_base, sysp4vsyncexlines) = match mode {
-            HsyncMode::Khz24_8 => (20_854_022u64, 402u64, 25u64),
-            HsyncMode::Khz15_98 => (14_189_837, 202, 37),
+        let dot_clock = match mode {
+            HsyncMode::Khz24_8 => 20_854_022u64,
+            HsyncMode::Khz15_98 => 14_189_837,
         };
 
         if vs < 4 {
@@ -414,10 +414,10 @@ impl TspState {
         let width = (lbl + 1 + lbr + had + 1 + rbr + rbl + 1 + hs + 1) * 4;
         let height = tbl + tbr + vad + bbr + bbl + vs;
 
-        let mut sysp4displines = sysp4displines_base;
-        if sysp4displines + sysp4vsyncexlines >= height {
-            sysp4displines = height - sysp4vsyncexlines - 4;
-        }
+        // The system-port-4 bit clears after the top blank and sets two lines
+        // after the last picture line.
+        let sysp4vsyncexlines = tbl + tbr;
+        let sysp4displines = vad + 2;
 
         let hclock = dot_clock / width;
         let frame = u64::from(main_clock_hz) * height / hclock;
@@ -478,6 +478,62 @@ mod tests {
         let mut default_tsp = TspState::new();
         default_tsp.update_clock(MAIN_CLOCK_HZ, HsyncMode::Khz24_8);
         assert!(shorter < default_tsp.dispclock + default_tsp.vsyncclock);
+    }
+
+    /// Covers the SYNC parameter sets of the PC-88VA technical manual, page 72.
+    #[test]
+    fn system_port_vsync_sets_between_display_end_and_frame_end() {
+        const SYNC_PARAMETERS: [(HsyncMode, &[u8; 14]); 6] = [
+            // 15.98 kHz, 200 and 204 lines.
+            (
+                HsyncMode::Khz15_98,
+                b"\xC1\x57\x1C\x00\x9F\x00\x10\x0F\x25\x00\xC8\x00\x0F\x08",
+            ),
+            (
+                HsyncMode::Khz15_98,
+                b"\xC1\x57\x1C\x00\x9F\x00\x10\x0F\x23\x00\xCC\x00\x0D\x08",
+            ),
+            // 15.73 kHz interlace, 200 and 204 lines for each field.
+            (
+                HsyncMode::Khz15_98,
+                b"\xC1\x47\x1C\x00\x9F\x00\x12\x11\x24\x00\xC8\x00\x17\x04",
+            ),
+            (
+                HsyncMode::Khz15_98,
+                b"\xC1\x47\x1C\x00\x9F\x00\x12\x11\x22\x00\xCC\x00\x15\x04",
+            ),
+            // 24.8 kHz, 400 and 408 lines.
+            (
+                HsyncMode::Khz24_8,
+                b"\xC1\x57\x10\x00\x9F\x00\x10\x0F\x19\x00\x90\x40\x07\x08",
+            ),
+            (
+                HsyncMode::Khz24_8,
+                b"\xC1\x57\x10\x00\x9F\x00\x10\x0F\x19\x00\x98\x40\x07\x08",
+            ),
+        ];
+
+        let mut tsp = TspState::new();
+        for (mode, parameters) in SYNC_PARAMETERS {
+            tsp.write_command(CMD_SYNC);
+            for byte in parameters {
+                tsp.write_parameter(*byte);
+            }
+            tsp.update_clock(MAIN_CLOCK_HZ, mode);
+            let vsync_set = tsp.sysp4vsyncextension + tsp.sysp4dispclock;
+            assert!(vsync_set > tsp.dispclock, "{parameters:02X?}");
+            assert!(
+                vsync_set < tsp.dispclock + tsp.vsyncclock,
+                "{parameters:02X?}"
+            );
+        }
+
+        // 24.8 kHz with 408 lines: h = 25 + 408 + 7 + 8 = 448,
+        // frame = 7_987_200 * 448 / 24826 = 144_133. The bit sets at line 435.
+        const FRAME: u64 = 144_133;
+        assert_eq!(tsp.dispclock + tsp.vsyncclock, FRAME);
+        assert_eq!(tsp.sysp4vsyncextension, FRAME * 25 / 448);
+        assert_eq!(tsp.sysp4dispclock, FRAME * 410 / 448);
     }
 
     #[test]
