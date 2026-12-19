@@ -5,7 +5,7 @@ use super::{
 };
 use crate::floppy::{
     FloppyImage,
-    d88::{D88_SINGLE_DENSITY_FLAG, D88Sector, SectorDefect},
+    d88::{D88Sector, SectorDefect},
 };
 
 /// C, H, R and N of an ID field.
@@ -13,11 +13,6 @@ pub type SectorIdentifier = (u8, u8, u8, u8);
 
 /// Cylinder number that marks a bad track.
 const BAD_TRACK_CYLINDER: u8 = 0xFF;
-
-/// Returns whether a sector is recorded in MFM.
-pub(super) fn recorded_in_mfm(sector: &D88Sector) -> bool {
-    sector.mfm_flag & D88_SINGLE_DENSITY_FLAG == 0
-}
 
 /// Returns the ID field of a sector.
 pub(super) fn sector_identifier(sector: &D88Sector) -> SectorIdentifier {
@@ -77,7 +72,7 @@ pub fn missing_sector_status(
 ) -> (u8, u8) {
     let mode_matches = image
         .sector_at_index(track_index, 0)
-        .is_some_and(|first| recorded_in_mfm(first) == mfm);
+        .is_some_and(|first| first.recorded_in_mfm() == mfm);
     let identifiers = (0..image.sector_count(track_index))
         .filter(|_| mode_matches)
         .filter_map(|slot| image.sector_at_index(track_index, slot))
@@ -106,7 +101,9 @@ impl Upd765aFdc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::floppy::d88::{D88_STATUS_NO_ID_ADDRESS_MARK, D88Disk, D88MediaType};
+    use crate::floppy::d88::{
+        D88_SINGLE_DENSITY_FLAG, D88_STATUS_NO_ID_ADDRESS_MARK, D88Disk, D88MediaType,
+    };
 
     /// Wanted sector of the searches.
     const TARGET: SectorIdentifier = (2, 0, 9, 1);

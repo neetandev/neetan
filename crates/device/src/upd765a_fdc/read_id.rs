@@ -2,7 +2,7 @@
 
 use super::{
     Upd765aFdc,
-    missing_sector::{SectorIdentifier, recorded_in_mfm, sector_identifier},
+    missing_sector::{SectorIdentifier, sector_identifier},
 };
 use crate::{
     floppy::{FloppyImage, d88::D88MediaType},
@@ -30,7 +30,7 @@ impl Upd765aFdc {
         let sectors: Vec<_> = (0..image.sector_count(track_index))
             .filter_map(|slot| image.sector_at_index(track_index, slot))
             .collect();
-        if recorded_in_mfm(sectors.first()?) != self.state.mf {
+        if sectors.first()?.recorded_in_mfm() != self.state.mf {
             return None;
         }
         let encoding = if self.state.mf {
