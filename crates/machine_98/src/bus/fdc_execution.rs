@@ -378,6 +378,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 let fdc = self.floppy.interface_fdc_mut(interface);
                 let data_size_code = fdc.state.n;
                 let fill_byte = fdc.state.dtl;
+                let mfm = fdc.state.mf;
                 let identifiers: Vec<(u8, u8, u8, u8)> = fdc
                     .execution_write_buf()
                     .as_chunks::<FORMAT_ID_BYTES>()
@@ -391,6 +392,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     &identifiers,
                     data_size_code,
                     fill_byte,
+                    mfm,
                 );
             }
             SequencerAction::Interrupt => {

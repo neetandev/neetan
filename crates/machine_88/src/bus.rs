@@ -1004,7 +1004,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
                 Event88::CrtcVline => self.on_vline(event.fire_cycle),
                 Event88::CrtcVsync => self.on_vsync(event.fire_cycle),
                 Event88::FdcDrqByte => self.on_fdc_drq_byte(event.fire_cycle),
-                Event88::FdcSeekComplete => self.fdc.state.interrupt_pending = true,
+                Event88::FdcSeekComplete => self.on_fdc_seek_complete(),
                 Event88::FdcTcClear => {
                     self.tc_active = false;
                 }

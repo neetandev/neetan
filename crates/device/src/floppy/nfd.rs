@@ -350,8 +350,10 @@ impl NfdExtra {
         track_index: usize,
         sector_count: usize,
         media_type: D88MediaType,
+        mfm: bool,
     ) {
         let pda = pda_from_media_type(media_type);
+        let mfm_byte = u8::from(mfm);
         match &mut self.revision {
             NfdRevisionExtra::R0(r0) => {
                 if track_index >= r0.tracks.len() {
@@ -359,7 +361,7 @@ impl NfdExtra {
                 }
                 r0.tracks[track_index] = (0..sector_count)
                     .map(|_| NfdR0SectorExtra {
-                        mfm_byte: 1,
+                        mfm_byte,
                         fdc_status: [0; 3],
                         pda,
                         reserved: [0; 5],
@@ -374,7 +376,7 @@ impl NfdExtra {
                     header_reserved: [0; 12],
                     sectors: (0..sector_count)
                         .map(|_| NfdR1SectorExtra {
-                            mfm_byte: 1,
+                            mfm_byte,
                             fdc_status: [0; 3],
                             pda,
                             reserved: [0; 4],
@@ -1253,7 +1255,7 @@ mod tests {
         let original = build_minimal_r0(0xAB);
         let (mut disk, _) = from_bytes(&original).unwrap();
         let chrn: Vec<(u8, u8, u8, u8)> = (1..=27u8).map(|r| (0, 0, r, 1)).collect();
-        disk.format_track(0, &chrn, 1, 0xE5);
+        disk.format_track(0, &chrn, 1, 0xE5, true);
         assert!(r0_reemit_error(&disk).is_some());
     }
 
@@ -1444,8 +1446,8 @@ mod tests {
         let (mut disk, mut extra) = from_bytes(&original).unwrap();
 
         // Format track 0 (which had retries and a diag entry).
-        disk.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5);
-        extra.reset_track(0, 1, disk.media_type);
+        disk.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, false);
+        extra.reset_track(0, 1, disk.media_type, false);
 
         let serialized = to_bytes_r1(&disk, Some(&extra));
         let (reparsed, reparsed_extra) = from_bytes(&serialized).unwrap();
@@ -1463,6 +1465,7 @@ mod tests {
         }
         let s = reparsed.find_sector(0, 0, 1, 1).unwrap();
         assert!(s.data.iter().all(|&b| b == 0xE5));
+        assert_eq!(s.mfm_flag, 0x40, "the track was formatted in FM");
     }
 
     #[test]

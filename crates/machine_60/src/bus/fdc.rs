@@ -684,13 +684,14 @@ impl<T: TraceSink> Pc6000Bus<T> {
         let track_index = self.fdc.current_track_index();
         let data_n = self.fdc.state.n;
         let fill_byte = self.fdc.state.dtl;
+        let mfm = self.fdc.state.mf;
         let ids = self.fdc.take_pio_write_buf().to_vec();
         let mut chrn: Vec<(u8, u8, u8, u8)> = Vec::with_capacity(ids.len() / 4);
         for entry in ids.as_chunks::<4>().0 {
             chrn.push((entry[0], entry[1], entry[2], entry[3]));
         }
         self.floppy
-            .format_track(drive, track_index, &chrn, data_n, fill_byte);
+            .format_track(drive, track_index, &chrn, data_n, fill_byte, mfm);
         self.fdc.complete_success();
     }
 

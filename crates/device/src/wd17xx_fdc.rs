@@ -1869,9 +1869,17 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             })
             .collect();
         let data_n = chrn[0].3;
+        let double_density = self.double_density;
         let track_index = self.track_index();
         if let Some(mounted) = self.reachable_mut(self.drive_select) {
-            mounted.format_track(track_index, &chrn, data_n, 0xE5, &data_fields);
+            mounted.format_track(
+                track_index,
+                &chrn,
+                data_n,
+                0xE5,
+                double_density,
+                &data_fields,
+            );
         }
     }
 }

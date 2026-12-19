@@ -13,8 +13,8 @@ use common::{
 use device::{
     floppy::D88MediaType,
     upd765a_fdc::{
-        FdcAction, FdcCommand, SECTOR_ID_DISTANCE_BYTES, ST0_NOT_READY, ST1_MISSING_ADDRESS_MARK,
-        ST1_NOT_WRITABLE,
+        FdcAction, FdcCommand, FdcPhase, SECTOR_ID_DISTANCE_BYTES, ST0_NOT_READY,
+        ST1_MISSING_ADDRESS_MARK, ST1_NOT_WRITABLE,
     },
 };
 
@@ -98,8 +98,12 @@ impl<T: TraceSink> Pc8801Bus<T> {
         }
     }
 
-    /// Releases the next PIO byte slot at a data-rate DRQ tick.
+    /// Releases the next PIO byte slot at a data-rate DRQ tick, or ends READ ID.
     pub(crate) fn on_fdc_drq_byte(&mut self, _fire_cycle: u64) {
+        if self.read_id_active() {
+            self.complete_read_id();
+            return;
+        }
         if self.fdc.pio_active()
             && self.fdc.state.active_command != FdcCommand::FormatTrack
             && self.fdc.pio_sector_done()
@@ -261,13 +265,21 @@ impl<T: TraceSink> Pc8801Bus<T> {
                 false
             }
             None => {
-                let revolution_cycles = u64::from(self.clocks.main_clock_hz) * 60
-                    / self.floppy_revolutions_per_minute(drive);
-                let next_index_pulse = self.current_cycle.next_multiple_of(revolution_cycles);
-                self.begin_sector_search(next_index_pulse + revolution_cycles);
+                self.begin_sector_search(self.second_index_pulse(drive));
                 false
             }
         }
+    }
+
+    /// Returns the main-clock cycles of one revolution of a drive.
+    fn revolution_cycles(&self, drive: usize) -> u64 {
+        u64::from(self.clocks.main_clock_hz) * 60 / self.floppy_revolutions_per_minute(drive)
+    }
+
+    /// Returns the cycle of the second index pulse of a drive from now on.
+    fn second_index_pulse(&self, drive: usize) -> u64 {
+        let revolution_cycles = self.revolution_cycles(drive);
+        self.current_cycle.next_multiple_of(revolution_cycles) + revolution_cycles
     }
 
     /// Starts a search that ends at `end_cycle`: at the ID field of a sector
@@ -473,40 +485,76 @@ impl<T: TraceSink> Pc8801Bus<T> {
         let track_index = self.fdc.current_track_index();
         let data_n = self.fdc.state.n;
         let fill_byte = self.fdc.state.dtl;
+        let mfm = self.fdc.state.mf;
         let ids = self.fdc.take_pio_write_buf().to_vec();
         let mut chrn: Vec<(u8, u8, u8, u8)> = Vec::with_capacity(ids.len() / 4);
         for entry in ids.as_chunks::<4>().0 {
             chrn.push((entry[0], entry[1], entry[2], entry[3]));
         }
         self.floppy
-            .format_track(drive, track_index, &chrn, data_n, fill_byte);
+            .format_track(drive, track_index, &chrn, data_n, fill_byte, mfm);
         self.fdc.complete_success();
     }
 
+    /// Starts READ ID. It ends when the next ID field has passed the head, or
+    /// at the second index pulse on a track without a readable ID field. The
+    /// interrupt of an earlier seek waits until the host has read the result.
     fn handle_read_id(&mut self) {
         let drive = self.fdc.current_drive();
         if !self.floppy.has_drive(drive) {
             self.complete_no_disk();
             return;
         }
-        if !self.pc88_density_matches(drive) {
-            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
-            return;
-        }
-        let track_index = self.fdc.current_track_index();
-        let crcn = self.fdc.state.crcn as usize;
-        match self.floppy.read_id_at_index(drive, track_index, crcn) {
-            Some((c, h, r, n)) => {
-                let sector_count = self.floppy.sector_count(drive, track_index);
+        let end_cycle = match self.next_identifier(drive) {
+            Some(((c, h, r, n), end_cycle)) => {
                 self.fdc.provide_read_id(c, h, r, n);
-                self.fdc.state.crcn = if sector_count > 0 {
-                    ((crcn + 1) % sector_count) as u8
-                } else {
-                    0
-                };
-                self.fdc.complete_success();
+                end_cycle
             }
-            None => self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0),
+            None => {
+                self.fdc.state.sector_outcome.abnormal = true;
+                self.second_index_pulse(drive)
+            }
+        };
+        self.fdc.state.interrupt_pending = false;
+        self.scheduler.schedule(Event88::FdcDrqByte, end_cycle);
+        self.update_next_event_cycle();
+    }
+
+    /// Ends READ ID with the ID field that its start provided, or with a missing
+    /// address mark on a track without a readable ID field.
+    fn complete_read_id(&mut self) {
+        let drive = self.fdc.current_drive();
+        if !self.floppy.has_drive(drive) {
+            self.complete_no_disk();
+        } else if !self.fdc.state.sector_outcome.abnormal && self.next_identifier(drive).is_some() {
+            self.fdc.complete_success();
+        } else {
+            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+        }
+    }
+
+    /// Returns C/H/R/N of the next ID field that the active READ ID can read,
+    /// and the cycle at which the field has passed the head.
+    fn next_identifier(&self, drive: usize) -> Option<((u8, u8, u8, u8), u64)> {
+        let image = self
+            .floppy
+            .drive(drive)
+            .filter(|_| self.pc88_density_matches(drive))?;
+        self.fdc
+            .next_identifier(image, self.current_cycle, self.revolution_cycles(drive))
+    }
+
+    /// Returns whether READ ID waits for an ID field or for the index pulse.
+    fn read_id_active(&self) -> bool {
+        self.fdc.state.phase == FdcPhase::Execution
+            && self.fdc.state.active_command == FdcCommand::ReadId
+    }
+
+    /// Raises the interrupt of a finished seek. During READ ID the interrupt
+    /// waits until the host has read the result of the command.
+    pub(crate) fn on_fdc_seek_complete(&mut self) {
+        if !self.read_id_active() {
+            self.fdc.state.interrupt_pending = true;
         }
     }
 
@@ -546,16 +594,13 @@ impl<T: TraceSink> Pc8801Bus<T> {
 
 #[cfg(test)]
 mod tests {
-    use device::{
-        floppy::{
-            D88Disk, D88MediaType, D88Sector, FloppyImage,
-            d88::{
-                D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED,
-                D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
-                D88_STATUS_NO_ID_ADDRESS_MARK,
-            },
+    use device::floppy::{
+        D88Disk, D88MediaType, D88Sector, FloppyImage,
+        d88::{
+            D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED,
+            D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_DATA_ADDRESS_MARK,
+            D88_STATUS_NO_ID_ADDRESS_MARK,
         },
-        upd765a_fdc::FdcPhase,
     };
 
     use super::*;
@@ -660,6 +705,14 @@ mod tests {
             }
         }
         panic!("FDC did not release a PIO byte slot");
+    }
+
+    /// Advances to the result phase of READ ID.
+    fn finish_read_id(bus: &mut Pc8801Bus<common::NoTrace>) {
+        while bus.fdc.state.phase == FdcPhase::Execution {
+            let event_cycle = bus.next_event_cycle().expect("end of READ ID");
+            bus.set_current_cycle(event_cycle);
+        }
     }
 
     #[test]
@@ -1471,6 +1524,101 @@ mod tests {
         assert!(bus.take_drive_activity().floppy);
     }
 
+    /// The MFM track holds the sectors 1, 3 and 2 in this order. A seek of
+    /// drive 1 ends during the execution of the first READ ID and between the
+    /// command bytes of the second one. Its interrupt follows the result. The
+    /// state restores inside of every command. The drive mode latch fits the disk
+    /// only after the start of the last command.
+    #[test]
+    fn read_id_returns_the_next_id_of_the_recording_mode() {
+        let mut bus =
+            Pc8801Bus::<common::NoTrace>::new(Pc8801Model::PC8801MC, ClockSelect::FourMhz, 48_000);
+        let revolution = u64::from(bus.clocks.main_clock_hz) / 5;
+        bus.insert_floppy(0, marked_image((0, 0), &[1, 3, 2]), None);
+        bus.sub_io_write(0xF4, 0x00);
+        bus.set_current_cycle(revolution / 2);
+
+        for (command, seek_lead, expected_record) in [
+            (0x0A, Some(0), None),
+            (0x4A, Some(SEEK_INTERRUPT_DELAY_CYCLES), Some(1)),
+            (0x4A, None, Some(3)),
+            (0x4A, None, Some(2)),
+            (0x4A, None, Some(1)),
+        ] {
+            if seek_lead.is_some() {
+                for byte in [0x0F, 0x01, 0x02] {
+                    bus.sub_io_write(0xFB, byte);
+                }
+            }
+            bus.sub_io_write(0xFB, command);
+            bus.set_current_cycle(bus.current_cycle + seek_lead.unwrap_or(0));
+            let start = bus.current_cycle;
+            bus.sub_io_write(0xFB, 0x00);
+            let state = bus
+                .capture_runtime_state()
+                .expect("capture of the bus state");
+            bus.restore_runtime_state(state)
+                .expect("restore of the bus state");
+            while bus.fdc.state.phase == FdcPhase::Execution {
+                assert_eq!(
+                    bus.sub_io_read(0xFA).0 & 0x90,
+                    0x10,
+                    "busy without a request"
+                );
+                assert!(!bus.sub_irq_pending());
+                let event_cycle = bus.next_event_cycle().expect("end of READ ID");
+                bus.set_current_cycle(event_cycle);
+            }
+            let elapsed = bus.current_cycle - start;
+            assert!(bus.sub_irq_pending());
+            let result: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+            if let Some(record) = expected_record {
+                assert_eq!(result, [0, 0, 0, 0, 0, record, SIZE_CODE_256]);
+                assert!((1..revolution).contains(&elapsed));
+            } else {
+                assert_eq!(result[..3], [0x40, 0x01, 0]);
+                assert_eq!(bus.current_cycle, 2 * revolution);
+            }
+            if seek_lead.is_some() {
+                assert!(bus.sub_irq_pending(), "the seek of drive 1 ended");
+                bus.sub_io_write(0xFB, 0x08);
+                assert_eq!([0; 2].map(|_: u8| bus.sub_io_read(0xFB).0), [0x21, 0x02]);
+            }
+        }
+
+        bus.sub_io_write(0xF4, 0x01);
+        bus.sub_io_write(0xFB, 0x4A);
+        bus.sub_io_write(0xFB, 0x00);
+        bus.sub_io_write(0xF4, 0x00);
+        finish_read_id(&mut bus);
+        let result: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+        assert_eq!(result[..3], [0x40, 0x01, 0]);
+    }
+
+    #[test]
+    fn read_id_in_fm_reads_a_track_formatted_in_fm() {
+        let mut bus =
+            Pc8801Bus::<common::NoTrace>::new(Pc8801Model::PC8801MC, ClockSelect::FourMhz, 48_000);
+        bus.insert_floppy(0, single_sector_image(), None);
+        bus.sub_io_write(0xF4, 0x00);
+
+        for byte in [0x0D, 0x00, SIZE_CODE_256, 0x02, 0x1B, 0xE5] {
+            bus.sub_io_write(0xFB, byte);
+        }
+        for byte in [0, 0, 7, SIZE_CODE_256, 0, 0, 8, SIZE_CODE_256] {
+            write_ready_pio_byte(&mut bus, byte);
+        }
+        for _ in 0..7 {
+            bus.sub_io_read(0xFB);
+        }
+
+        bus.sub_io_write(0xFB, 0x0A);
+        bus.sub_io_write(0xFB, 0x00);
+        finish_read_id(&mut bus);
+        let result: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+        assert_eq!(result, [0, 0, 0, 0, 0, 7, SIZE_CODE_256]);
+    }
+
     #[test]
     fn read_id_seek_media_handling_and_state_record_no_floppy_activity() {
         let mut bus =
@@ -1480,7 +1628,7 @@ mod tests {
 
         bus.sub_io_write(0xFB, 0x4A);
         bus.sub_io_write(0xFB, 0x00);
-        assert!(matches!(bus.fdc.state.phase, FdcPhase::Result));
+        finish_read_id(&mut bus);
         let result_bytes: Vec<u8> = (0..7).map(|_| bus.sub_io_read(0xFB).0).collect();
         assert_eq!(result_bytes[0] & 0xC0, 0x00);
         for byte in [0x0F, 0x00, 0x02] {

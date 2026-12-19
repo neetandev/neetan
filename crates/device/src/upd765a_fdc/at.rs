@@ -604,8 +604,8 @@ impl AtFloppyController {
         written
     }
 
-    /// Formats an AT floppy track. Formatting a mounted disk records a drive
-    /// access.
+    /// Formats an AT floppy track in the recording mode `mfm` names. Formatting
+    /// a mounted disk records a drive access.
     pub fn format_track(
         &mut self,
         drive: usize,
@@ -613,9 +613,17 @@ impl AtFloppyController {
         identifiers: &[(u8, u8, u8, u8)],
         data_size_code: u8,
         fill_byte: u8,
+        mfm: bool,
     ) {
         if let Some(mounted) = self.reachable_mut(drive) {
-            mounted.format_track(track_index, identifiers, data_size_code, fill_byte, &[]);
+            mounted.format_track(
+                track_index,
+                identifiers,
+                data_size_code,
+                fill_byte,
+                mfm,
+                &[],
+            );
             self.access.record();
         }
     }
@@ -875,7 +883,7 @@ mod tests {
 
         assert!(fdc.write_sector_data(0, 0, 0, 0, 1, 2, &[0x22; 512], false));
         assert!(fdc.take_drive_access());
-        fdc.format_track(0, 0, &[(0, 0, 1, 2)], 2, 0xF6);
+        fdc.format_track(0, 0, &[(0, 0, 1, 2)], 2, 0xF6, true);
         assert!(fdc.take_drive_access());
     }
 
@@ -894,7 +902,7 @@ mod tests {
         assert_eq!(fdc.sector_count(0, 0), 18);
         assert!(fdc.read_sector_data(0, 0, 0, 0, 30, 2).is_none());
         assert!(!fdc.write_sector_data(1, 0, 0, 0, 1, 2, &[0; 512], false));
-        fdc.format_track(1, 0, &[(0, 0, 1, 2)], 2, 0xF6);
+        fdc.format_track(1, 0, &[(0, 0, 1, 2)], 2, 0xF6, true);
         assert!(!fdc.take_drive_access());
     }
 

@@ -470,6 +470,7 @@ impl<T: TraceSink> X68kBus<T> {
         let track_index = self.fdc.current_track_index();
         let data_n = self.fdc.state.n;
         let fill_byte = self.fdc.state.dtl;
+        let mfm = self.fdc.state.mf;
         let received = self.fdc.state.exec_index & !3;
         let identifiers = self.fdc.execution_write_buf()[..received].to_vec();
         let chrn: Vec<(u8, u8, u8, u8)> = identifiers
@@ -481,7 +482,7 @@ impl<T: TraceSink> X68kBus<T> {
         if !chrn.is_empty()
             && let Some(mounted) = self.inserted_floppy_mut(drive)
         {
-            mounted.format_track(track_index, &chrn, data_n, fill_byte, &[]);
+            mounted.format_track(track_index, &chrn, data_n, fill_byte, mfm, &[]);
             self.floppy_access.record();
         }
         self.fdc.complete_success();

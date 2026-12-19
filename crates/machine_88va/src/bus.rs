@@ -505,13 +505,8 @@ impl<T: TraceSink> Pc88VaBus<T> {
                 Event88Va::Sysp4Vsync => self.on_sysp4_vsync(),
                 Event88Va::SgpComplete => self.on_sgp_complete(),
                 Event88Va::FdcDrqByte => self.on_fdc_drq_byte(event.fire_cycle),
-                Event88Va::FdcSeekComplete => {
-                    self.fdc.state.interrupt_pending = true;
-                    self.update_main_fdc_irq();
-                }
-                Event88Va::FdcResultComplete => {
-                    self.fdc.state.interrupt_pending = true;
-                    self.update_main_fdc_irq();
+                Event88Va::FdcSeekComplete | Event88Va::FdcResultComplete => {
+                    self.raise_delayed_fdc_interrupt();
                 }
                 Event88Va::FdcTcClear => {
                     self.tc_active = false;
