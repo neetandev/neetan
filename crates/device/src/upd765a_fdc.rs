@@ -1177,8 +1177,16 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             }
             return command_ends;
         }
-        self.state.r += 1;
+        self.state.r = self.state.r.wrapping_add(1);
         false
+    }
+
+    /// Returns whether the head and C/H/R still name the first sector of the
+    /// data command.
+    pub fn at_first_sector(&self) -> bool {
+        let state = &self.state;
+        (state.hd_us ^ state.params[0]) & HD_US_MASK == 0
+            && [state.c, state.h, state.r] == state.params[1..4]
     }
 
     /// Returns whether the current command is SPECIFY.
@@ -2438,6 +2446,14 @@ mod tests {
             result_bytes(&mut fdc),
             [ST0_HEAD_ADDRESS | 0x01, 0, 0, 5, 0, 1, 3]
         );
+    }
+
+    #[test]
+    fn sector_number_wraps_after_255() {
+        let mut fdc = multi_track_read_at_end_of_side_0();
+        fdc.state.r = 0xFF;
+        assert!(!fdc.advance_sector());
+        assert_eq!(fdc.state.r, 0);
     }
 
     /// The terminal count arrives after the last byte of side 0, with the

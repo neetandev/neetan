@@ -147,11 +147,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             return value;
         }
         // The CPU consumed the final byte of the current sector.
-        if self.fdc.is_read_track() {
-            self.finish_read_track_sector();
-        } else {
-            self.finish_read_sector();
-        }
+        self.finish_read_sector();
         value
     }
 
@@ -195,11 +191,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
     pub(super) fn on_fdc_drq_byte(&mut self) {
         if self.dma_read_active() {
             if self.fdc_read.dma_transfer_index >= self.fdc_read.dma_data.len() {
-                if self.fdc.is_read_track() {
-                    self.advance_read_track();
-                } else {
-                    self.advance_pio_read();
-                }
+                self.advance_read();
                 if !self.dma_read_active() {
                     return;
                 }
@@ -208,11 +200,11 @@ impl<T: TraceSink> Pc6000Bus<T> {
             return;
         }
 
-        if self.fdc.pio_active() && self.fdc.state.exec_reading && self.fdc.pio_sector_done() {
-            if self.fdc.is_read_track() {
-                self.advance_read_track();
-            } else {
-                self.advance_pio_read();
+        if self.fdc.pio_active() && self.fdc.pio_sector_done() {
+            if self.fdc.state.active_command == FdcCommand::WriteData {
+                self.advance_pio_write_sector();
+            } else if self.fdc.state.exec_reading {
+                self.advance_read();
             }
         }
         self.fdc.pio_release_byte();
@@ -248,11 +240,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             .dma_read_indices
             .push(self.fdc_read.dma_data.len());
         self.fdc_read.dma_pages.push(self.fdc_read.dma_data.clone());
-        if self.fdc.is_read_track() {
-            self.finish_read_track_sector();
-        } else {
-            self.finish_read_sector();
-        }
+        self.finish_read_sector();
     }
 
     /// Completes a data command issued to a drive with no disk. While the motor
@@ -367,7 +355,8 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
-    /// Starts the transfer of a read sector and records a drive access.
+    /// Starts the transfer of a read sector and records a drive access. The
+    /// next DRQ tick ends a sector with an empty data field.
     fn begin_read_transfer(&mut self, data: &[u8]) {
         self.floppy.record_drive_access();
         if self.fdc.state.nd {
@@ -376,6 +365,9 @@ impl<T: TraceSink> Pc6000Bus<T> {
             self.fdc_read.dma_data.clear();
             self.fdc_read.dma_data.extend_from_slice(data);
             self.fdc_read.dma_transfer_index = 0;
+        }
+        if data.is_empty() {
+            self.schedule_drq_byte();
         }
     }
 
@@ -397,32 +389,58 @@ impl<T: TraceSink> Pc6000Bus<T> {
         data[*read_index]
     }
 
-    /// Completes a drained read sector, applying any deleted-mark / CRC status.
-    fn finish_read_sector(&mut self) {
+    /// Ends the read command when the current sector is its last one, applying
+    /// any deleted-mark / CRC status. Returns `false` when more sectors follow.
+    fn end_read_at_final_sector(&mut self) -> bool {
+        if self.fdc.is_read_track() {
+            if self.fdc_read.phys_remaining > 1 {
+                return false;
+            }
+            self.complete_read_track();
+            return true;
+        }
         let end = self.fdc_read.end;
         if end.terminate {
+            self.fdc.note_sector_transfer();
             if end.abnormal {
                 self.fdc.complete_error(0, end.st1, end.st2);
             } else {
                 self.fdc.complete_success_with_status(end.st1, end.st2);
             }
-            return;
+            return true;
         }
-        if self.fdc.at_last_sector() {
-            self.fdc.advance_sector();
-            self.fdc.complete_success_with_status(end.st1, end.st2);
-            return;
+        if !self.fdc.at_last_sector() {
+            return false;
         }
-        // More sectors to read: the next DRQ tick advances the C/H/R cursor.
-        self.schedule_drq_byte();
+        self.fdc.advance_sector();
+        self.fdc.complete_success_with_status(end.st1, end.st2);
+        true
     }
 
-    /// Handles a drained read sector: continue to the next sector or finish at EOT.
-    fn advance_pio_read(&mut self) {
-        if self.fdc.advance_sector() {
-            self.fdc.complete_success();
+    /// Completes a drained read sector. The next DRQ tick goes on with the next
+    /// sector.
+    fn finish_read_sector(&mut self) {
+        if !self.end_read_at_final_sector() {
+            self.schedule_drq_byte();
+        }
+    }
+
+    /// Goes on with the next read sector on a DRQ tick. A sector with an empty
+    /// data field ends here.
+    fn advance_read(&mut self) {
+        if self.end_read_at_final_sector() {
             return;
         }
+        if self.fdc.is_read_track() {
+            self.advance_read_track();
+        } else {
+            self.advance_pio_read();
+        }
+    }
+
+    /// Advances C/H/R and loads the next READ DATA sector.
+    fn advance_pio_read(&mut self) {
+        self.fdc.advance_sector();
         let drive = self.fdc.current_drive();
         match self.load_current_read_sector(drive) {
             ReadLoad::Loaded | ReadLoad::Done => {}
@@ -505,18 +523,9 @@ impl<T: TraceSink> Pc6000Bus<T> {
         true
     }
 
-    /// Completes the current READ TRACK sector, ending the command at the count.
-    fn finish_read_track_sector(&mut self) {
-        if self.fdc_read.phys_remaining <= 1 {
-            self.complete_read_track();
-        } else {
-            self.schedule_drq_byte();
-        }
-    }
-
     /// Advances READ TRACK to the next physical sector on a DRQ tick.
     fn advance_read_track(&mut self) {
-        self.fdc_read.phys_remaining = self.fdc_read.phys_remaining.saturating_sub(1);
+        self.fdc_read.phys_remaining -= 1;
         self.fdc_read.phys_index += 1;
         let drive = self.fdc.current_drive();
         if !self.load_read_track_sector(drive) {
@@ -545,23 +554,50 @@ impl<T: TraceSink> Pc6000Bus<T> {
             self.fdc.complete_error(0, ST1_NOT_WRITABLE, 0);
             return;
         }
-        let sector_size = self.fdc_sector_size();
-        self.fdc.begin_pio_write(sector_size);
-        self.schedule_drq_byte();
+        if self.begin_current_write_sector(drive) {
+            self.schedule_drq_byte();
+        } else {
+            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+        }
     }
 
-    /// Handles a full write sector: persist it, then continue or finish at EOT.
+    /// Arms the FIFO for the write sector named by the current FDC C/H/R/N.
+    /// Returns `false` when the disk does not have it.
+    fn begin_current_write_sector(&mut self, drive: usize) -> bool {
+        let track_index = self.fdc.current_track_index();
+        let state = &self.fdc.state;
+        let found = self
+            .floppy
+            .find_sector(drive, track_index, state.c, state.h, state.r, state.n)
+            .is_some();
+        if found {
+            let sector_size = self.fdc_sector_size();
+            self.fdc.begin_pio_write(sector_size);
+        }
+        found
+    }
+
+    /// Goes on with the write sector after a finished one.
+    fn advance_pio_write_sector(&mut self) {
+        self.fdc.advance_sector();
+        let drive = self.fdc.current_drive();
+        if !self.begin_current_write_sector(drive) {
+            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+        }
+    }
+
+    /// Handles a full write sector: persist it, then finish at EOT. The next
+    /// DRQ tick goes on with the next sector.
     fn advance_pio_write(&mut self) {
         self.flush_pio_write_sector();
         if self.fdc.state.active_command == FdcCommand::FormatTrack {
             return;
         }
-        if self.fdc.advance_sector() {
+        if self.fdc.at_last_sector() {
+            self.fdc.advance_sector();
             self.fdc.complete_success();
             return;
         }
-        let sector_size = self.fdc_sector_size();
-        self.fdc.begin_pio_write(sector_size);
         self.schedule_drq_byte();
     }
 
@@ -649,7 +685,10 @@ impl<T: TraceSink> Pc6000Bus<T> {
 #[cfg(test)]
 mod tests {
     use common::DriveActivity;
-    use device::floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage};
+    use device::{
+        floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage},
+        upd765a_fdc::FdcPhase,
+    };
 
     use super::{OPEN_BUS, Pc6000Bus};
     use crate::{config::Pc6000Model, scheduler::Event60};
@@ -860,6 +899,120 @@ mod tests {
         assert_eq!(bus.fdc_read(0xD2), OPEN_BUS);
     }
 
+    /// A track lists the first data value of each sector, and `None` is an empty
+    /// data field with the given D88 status. READ DATA and READ TRACK treat an
+    /// empty sector like one with data in both transfer modes.
+    #[test]
+    fn read_processes_a_sector_with_an_empty_data_field() {
+        const FIRST: Option<u8> = Some(0);
+        const SECOND: Option<u8> = Some(0x80);
+        const NO_DATA_ADDRESS_MARK: u8 = 0xF0;
+
+        for (command, track, empty_status, end_of_track, expected_data, expected_result) in [
+            (
+                0x46,
+                vec![FIRST, None, SECOND],
+                0,
+                3,
+                vec![0, 0x80],
+                [0, 0, 0, 1, 0, 1],
+            ),
+            (
+                0x46,
+                vec![FIRST, None, SECOND],
+                NO_DATA_ADDRESS_MARK,
+                3,
+                vec![0],
+                [0x40, 1, 1, 0, 0, 2],
+            ),
+            (
+                0x46,
+                vec![FIRST, None],
+                NO_DATA_ADDRESS_MARK,
+                2,
+                vec![0],
+                [0x40, 1, 1, 0, 0, 2],
+            ),
+            (
+                0x46,
+                vec![None, FIRST],
+                NO_DATA_ADDRESS_MARK,
+                2,
+                vec![],
+                [0x40, 1, 1, 0, 0, 1],
+            ),
+            (
+                0x42,
+                vec![FIRST, None, SECOND],
+                0,
+                3,
+                vec![0, 0x80],
+                [0, 0, 0, 0, 0, 3],
+            ),
+            (
+                0x42,
+                vec![FIRST, SECOND, None],
+                0,
+                3,
+                vec![0, 0x80],
+                [0, 0, 0, 0, 0, 3],
+            ),
+            (
+                0x42,
+                vec![FIRST, None, SECOND],
+                0,
+                2,
+                vec![0],
+                [0, 0, 0, 0, 0, 2],
+            ),
+            (0x42, vec![None], 0, 1, vec![], [0, 0, 0, 0, 0, 1]),
+        ] {
+            for dma_mode in [false, true] {
+                let sectors = (1..)
+                    .zip(&track)
+                    .map(|(record, first_value)| {
+                        let sector_count = track.len() as u16;
+                        let mut sector = sector(record, sector_count, first_value.unwrap_or(0));
+                        if first_value.is_none() {
+                            sector.data.clear();
+                            sector.status = empty_status;
+                        }
+                        sector
+                    })
+                    .collect();
+                let mut bus = bus_with_disk(image_with_sectors("EMPTY", sectors));
+                if dma_mode {
+                    specify_dma_mode(&mut bus);
+                } else {
+                    specify_non_dma_mode(&mut bus);
+                }
+                bus.fdc_write(0xDD, command);
+                for byte in [0, 0, 0, 1, SIZE_CODE_256, end_of_track, 0x1B, 0xFF] {
+                    bus.fdc_write(0xDD, byte);
+                }
+
+                if !dma_mode {
+                    for &first_value in &expected_data {
+                        let data: Vec<u8> = (0..SECTOR_SIZE)
+                            .map(|_| read_ready_byte(&mut bus))
+                            .collect();
+                        assert_sector_pattern(&data, first_value);
+                    }
+                }
+                if bus.fdc.state.phase != FdcPhase::Result {
+                    pump_until_result_phase(&mut bus, expected_data.len());
+                }
+                assert_eq!(read_result(&mut bus)[..6], expected_result);
+                if dma_mode {
+                    assert_eq!(bus.fdc_read.dma_pages.len(), expected_data.len());
+                    for (port, &first_value) in (0xD0..).zip(&expected_data) {
+                        assert_sector_pattern(&read_dma_sector(&mut bus, port), first_value);
+                    }
+                }
+            }
+        }
+    }
+
     /// Writes sector 1 of drive 0 in non-DMA mode with a pattern that starts
     /// at `first_value` and drains the result phase.
     fn write_sector_one(bus: &mut Pc6000Bus, first_value: u8) {
@@ -893,6 +1046,43 @@ mod tests {
         issue_read(&mut bus, 1);
         for value in 0..SECTOR_SIZE {
             assert_eq!(read_ready_byte(&mut bus), 0xA0u8.wrapping_add(value as u8));
+        }
+    }
+
+    /// The disk has no sector 2. READ DATA, WRITE DATA and WRITE DELETED DATA
+    /// end with the same error and request no byte of that sector.
+    #[test]
+    fn missing_sector_ends_read_and_write_without_a_data_request() {
+        const READ_DATA: u8 = 0x46;
+
+        for command in [READ_DATA, 0x45, 0x49] {
+            for first_record in [2, 1] {
+                let mut bus = bus_with_disk(image_with_sectors("ONE", vec![sector(1, 1, 0)]));
+                specify_non_dma_mode(&mut bus);
+                bus.fdc_write(0xDD, command);
+                for byte in [0, 0, 0, first_record, SIZE_CODE_256, 3, 0x1B, 0xFF] {
+                    bus.fdc_write(0xDD, byte);
+                }
+                if first_record == 1 {
+                    for _ in 0..SECTOR_SIZE {
+                        pump_next_event(&mut bus);
+                        assert!(bus.fdc.pio_byte_ready());
+                        if command == READ_DATA {
+                            bus.fdc_read(0xDD);
+                        } else {
+                            bus.fdc_write(0xDD, 0x5A);
+                        }
+                    }
+                    assert!(bus.fdc.pio_active());
+                    pump_next_event(&mut bus);
+                }
+
+                assert!(!bus.fdc.pio_active());
+                assert_eq!(
+                    read_result(&mut bus),
+                    [0x40, 0x01, 0, 0, 0, 2, SIZE_CODE_256]
+                );
+            }
         }
     }
 

@@ -29,6 +29,9 @@ impl<T: TraceSink> Pc8801Bus<T> {
     /// Reads an FDC data byte (port 0xFB), then advances the PIO read sequence.
     pub(crate) fn read_fdc_data(&mut self) -> u8 {
         let value = self.fdc.read_data();
+        if self.sector_search_active() {
+            return value;
+        }
         if self.fdc.pio_active() && self.fdc.state.exec_reading {
             if self.fdc.pio_sector_done() && self.fdc.at_last_sector() {
                 // The CPU consumed the final byte of the last (EOT) sector: the
@@ -49,6 +52,9 @@ impl<T: TraceSink> Pc8801Bus<T> {
     pub(crate) fn write_fdc_data(&mut self, value: u8) {
         let was_pio_write = self.fdc.pio_active() && !self.fdc.state.exec_reading;
         let action = self.fdc.write_data(value);
+        if self.sector_search_active() && was_pio_write {
+            return;
+        }
         if was_pio_write {
             if self.fdc.pio_sector_done() {
                 self.advance_pio_write();
@@ -81,7 +87,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
                 self.update_next_event_cycle();
             }
             FdcAction::StartReadData => self.start_pio_read(context),
-            FdcAction::StartWriteData => self.start_pio_write(),
+            FdcAction::StartWriteData => self.start_pio_write(context),
             FdcAction::StartReadId => self.handle_read_id(),
             FdcAction::StartFormatTrack => self.start_pio_format(),
             FdcAction::StartScan => unreachable!("SCAN commands are disabled on this FDC"),
@@ -90,8 +96,11 @@ impl<T: TraceSink> Pc8801Bus<T> {
 
     /// Releases the next PIO byte slot at a data-rate DRQ tick.
     pub(crate) fn on_fdc_drq_byte(&mut self, _fire_cycle: u64) {
-        if self.fdc.pio_active() && self.fdc.state.exec_reading && self.fdc.pio_sector_done() {
-            self.advance_pio_read(TraceContext::scheduler_main(
+        if self.fdc.pio_active()
+            && self.fdc.state.active_command != FdcCommand::FormatTrack
+            && self.fdc.pio_sector_done()
+        {
+            self.advance_pio_sector(TraceContext::scheduler_main(
                 self.current_cycle,
                 Some(u64::from(self.cpu_clock_hz())),
             ));
@@ -145,11 +154,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
             self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
             return;
         }
-        if !self.load_current_read_sector(drive, context) {
-            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
-            return;
-        }
-        self.schedule_drq_byte();
+        self.start_pio_transfer(drive, true, context);
     }
 
     /// Loads the sector named by the current FDC C/H/R/N into the PIO FIFO.
@@ -211,19 +216,77 @@ impl<T: TraceSink> Pc8801Bus<T> {
         }
     }
 
-    /// Handles a drained read sector: continue to the next sector or finish at EOT.
-    fn advance_pio_read(&mut self, context: TraceContext) {
+    /// Loads the read sector or arms the write sector named by the current FDC
+    /// C/H/R/N. Returns `false` when the disk does not have it.
+    fn load_current_sector(&mut self, drive: usize, context: TraceContext) -> bool {
+        if self.fdc.state.exec_reading {
+            return self.load_current_read_sector(drive, context);
+        }
+        let track_index = self.fdc.current_track_index();
+        let state = &self.fdc.state;
+        let found = self
+            .floppy
+            .find_sector(drive, track_index, state.c, state.h, state.r, state.n)
+            .is_some();
+        if found {
+            let sector_size = self.fdc_sector_size();
+            self.fdc.begin_pio_write(sector_size);
+        }
+        found
+    }
+
+    /// Starts the search for a sector the disk does not have. The FIFO is empty
+    /// during the search, and the DRQ event fires at the second index pulse.
+    fn begin_missing_sector_search(&mut self, drive: usize) {
+        if self.fdc.state.exec_reading {
+            self.fdc.begin_pio_read(&[]);
+        } else {
+            self.fdc.begin_pio_write(0);
+        }
+        let revolution_cycles =
+            u64::from(self.clocks.main_clock_hz) * 60 / self.floppy_revolutions_per_minute(drive);
+        let next_index_pulse = self.current_cycle.next_multiple_of(revolution_cycles);
+        self.scheduler
+            .schedule(Event88::FdcDrqByte, next_index_pulse + revolution_cycles);
+        self.update_next_event_cycle();
+    }
+
+    /// Returns whether a READ DATA or WRITE DATA searches a sector. The data
+    /// register requests no byte during the search.
+    fn sector_search_active(&self) -> bool {
+        self.fdc.pio_active()
+            && self.fdc.state.exec_len == 0
+            && self.fdc.state.active_command != FdcCommand::FormatTrack
+    }
+
+    /// Goes on with the next sector after a finished one, or ends a search for
+    /// a missing sector. A latched terminal count ends the command at a found
+    /// sector.
+    fn advance_pio_sector(&mut self, context: TraceContext) {
+        let drive = self.fdc.current_drive();
+        if self.sector_search_active() {
+            if !self.load_current_sector(drive, context) {
+                self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+                return;
+            }
+            if self.fdc.state.tc {
+                self.fdc.complete_success();
+                return;
+            }
+            if !self.fdc.pio_sector_done() {
+                return;
+            }
+        }
         if self.fdc.advance_sector() {
             self.fdc.complete_success();
-            return;
-        }
-        let drive = self.fdc.current_drive();
-        if !self.load_current_read_sector(drive, context) {
-            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+        } else if !self.load_current_sector(drive, context) {
+            self.begin_missing_sector_search(drive);
+        } else if self.fdc.pio_sector_done() {
+            self.schedule_drq_byte();
         }
     }
 
-    fn start_pio_write(&mut self) {
+    fn start_pio_write(&mut self, context: TraceContext) {
         let drive = self.fdc.current_drive();
         if !self.floppy.has_drive(drive) {
             self.complete_no_disk();
@@ -237,36 +300,48 @@ impl<T: TraceSink> Pc8801Bus<T> {
             self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
             return;
         }
-        let sector_size = self.fdc_sector_size();
-        self.fdc.begin_pio_write(sector_size);
-        self.schedule_drq_byte();
+        self.start_pio_transfer(drive, false, context);
     }
 
-    /// Handles a full write sector: persist it, then continue or finish at EOT.
+    /// Starts the transfer of the first sector or the search for it.
+    fn start_pio_transfer(&mut self, drive: usize, reading: bool, context: TraceContext) {
+        self.fdc.state.exec_reading = reading;
+        if self.load_current_sector(drive, context) {
+            self.schedule_drq_byte();
+        } else {
+            self.begin_missing_sector_search(drive);
+        }
+    }
+
+    /// Handles a full write sector: persist it, then finish at EOT. The next
+    /// DRQ tick goes on with the next sector.
     fn advance_pio_write(&mut self) {
         self.flush_pio_write_sector();
         if self.fdc.state.active_command == FdcCommand::FormatTrack {
             return;
         }
-        if self.fdc.advance_sector() {
+        if self.fdc.at_last_sector() {
+            self.fdc.advance_sector();
             self.fdc.complete_success();
             return;
         }
-        let sector_size = self.fdc_sector_size();
-        self.fdc.begin_pio_write(sector_size);
         self.schedule_drq_byte();
     }
 
     /// Ends a PIO transfer at the terminal count. The final sector is the last
     /// one that transferred at least one byte, and C/H/R name the sector after
-    /// it. Zeros fill the rest of a written final sector.
+    /// it. Zeros fill the rest of a written final sector. The search for the
+    /// first sector goes on.
     fn end_pio_transfer(&mut self) {
         if self.fdc.state.active_command == FdcCommand::FormatTrack {
             self.flush_pio_format();
             return;
         }
+        if self.sector_search_active() && self.fdc.at_first_sector() {
+            return;
+        }
         if self.fdc.state.exec_index > 0 {
-            if !self.fdc.state.exec_reading {
+            if !self.fdc.state.exec_reading && !self.fdc.pio_sector_done() {
                 self.flush_pio_write_sector();
             }
             self.fdc.advance_sector();
@@ -692,6 +767,129 @@ mod tests {
             scheduler_context,
             TraceContext::scheduler_main(scheduler_context.tick, Some(main_clock_hz))
         );
+    }
+
+    /// The disk has no sector 3. READ DATA, WRITE DATA and WRITE DELETED DATA
+    /// search it for one to two revolutions of 200 ms without a data request.
+    /// A terminal count during the search ends a started transfer normally. The
+    /// search for the first sector ignores it. The state restores before the
+    /// search ends.
+    #[test]
+    fn pio_search_for_a_missing_sector_ends_at_the_second_index_pulse() {
+        const READ_DATA: u8 = 0x46;
+
+        for command in [READ_DATA, 0x45, 0x49] {
+            for (first_record, terminal_count) in [(3, false), (3, true), (2, false), (2, true)] {
+                let mut bus = Pc8801Bus::<common::NoTrace>::new(
+                    Pc8801Model::PC8801MC,
+                    ClockSelect::FourMhz,
+                    48_000,
+                );
+                let revolution = u64::from(bus.clocks.main_clock_hz) / 5;
+                bus.insert_floppy(0, two_sector_image(), None);
+                bus.sub_io_write(0xF4, 0x00);
+
+                bus.sub_io_write(0xFB, command);
+                for byte in [0, 0, 0, first_record, SIZE_CODE_256, 4, 0x1B, 0xFF] {
+                    bus.sub_io_write(0xFB, byte);
+                }
+                if first_record == 2 {
+                    for _ in 0..SECTOR_SIZE {
+                        if command == READ_DATA {
+                            read_ready_pio_byte(&mut bus);
+                        } else {
+                            write_ready_pio_byte(&mut bus, 0x5A);
+                        }
+                    }
+                }
+
+                let state = bus
+                    .capture_runtime_state()
+                    .expect("capture of the bus state");
+                bus.restore_runtime_state(state)
+                    .expect("restore of the bus state");
+                let start = bus.current_cycle;
+                while bus.fdc.pio_active() {
+                    let event_cycle = bus.next_event_cycle().expect("search event");
+                    bus.set_current_cycle(event_cycle);
+                    assert!(!bus.fdc.pio_byte_ready());
+                    if bus.current_cycle - start > revolution / 2 && bus.fdc.pio_active() {
+                        if command == READ_DATA {
+                            bus.sub_io_read(0xFB);
+                        } else {
+                            bus.sub_io_write(0xFB, 0xA5);
+                        }
+                        if terminal_count {
+                            bus.sub_io_read(0xF8);
+                        }
+                    }
+                }
+                let elapsed = bus.current_cycle - start;
+                let result_bytes: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+                if terminal_count && first_record == 2 {
+                    assert_eq!(result_bytes, [0, 0, 0, 0, 0, 3, SIZE_CODE_256]);
+                } else {
+                    assert_eq!(result_bytes, [0x40, 0x01, 0, 0, 0, 3, SIZE_CODE_256]);
+                    assert!((revolution..=2 * revolution).contains(&elapsed));
+                }
+                if first_record == 2 && command != READ_DATA {
+                    let written = bus.floppy.sector_at_index(0, 0, 1).unwrap();
+                    assert_eq!(written.data, vec![0x5A; SECTOR_SIZE]);
+                }
+            }
+        }
+    }
+
+    /// Sector 2 has an empty data field. The read goes on with sector 3.
+    /// A terminal count right after the command ends a read of sector 2 normally.
+    #[test]
+    fn pio_read_goes_on_after_an_empty_sector() {
+        let mut empty_sector = sector(2, 3, 0);
+        empty_sector.data.clear();
+        let image = FloppyImage::from_d88(D88Disk::from_tracks(
+            String::from("EMPTY"),
+            false,
+            D88MediaType::Disk2D,
+            vec![Some(vec![
+                sector(1, 3, 0),
+                empty_sector,
+                sector(3, 3, 0x80),
+            ])],
+        ));
+        for (first_record, expected_result) in [
+            (1, [0, 0, 0, 1, 0, 1, SIZE_CODE_256]),
+            (2, [0, 0, 0, 0, 0, 2, SIZE_CODE_256]),
+        ] {
+            let mut bus = Pc8801Bus::<common::NoTrace>::new(
+                Pc8801Model::PC8801MC,
+                ClockSelect::FourMhz,
+                48_000,
+            );
+            bus.insert_floppy(0, image.clone(), None);
+            bus.sub_io_write(0xF4, 0x00);
+
+            bus.sub_io_write(0xFB, 0x46);
+            for byte in [0, 0, 0, first_record, SIZE_CODE_256, 3, 0x1B, 0xFF] {
+                bus.sub_io_write(0xFB, byte);
+            }
+            if first_record == 1 {
+                for first_value in [0, 0x80u8] {
+                    for index in 0..SECTOR_SIZE {
+                        let expected = first_value.wrapping_add(index as u8);
+                        assert_eq!(read_ready_pio_byte(&mut bus), expected);
+                    }
+                }
+            } else {
+                bus.sub_io_read(0xF8);
+                while bus.fdc.pio_active() {
+                    assert!(!bus.fdc.pio_byte_ready());
+                    let event_cycle = bus.next_event_cycle().expect("DRQ event");
+                    bus.set_current_cycle(event_cycle);
+                }
+            }
+            let result_bytes: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+            assert_eq!(result_bytes, expected_result);
+        }
     }
 
     #[test]
