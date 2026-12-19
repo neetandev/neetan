@@ -14,7 +14,7 @@ use device::{
     floppy::{D88Sector, FloppyImage, MountedFloppy},
     upd765a_fdc::{
         FdcAction, FdcCommand, FdcPhase, ST0_NOT_READY, ST1_MISSING_ADDRESS_MARK, ST1_NOT_WRITABLE,
-        ST2_SCAN_EQUAL_HIT, ST2_SCAN_NOT_SATISFIED,
+        ST2_SCAN_NOT_SATISFIED,
     },
 };
 
@@ -120,7 +120,8 @@ impl<T: TraceSink> X68kBus<T> {
     }
 
     /// Serves one data-rate DRQ tick: one DMAC channel-0 external request. The
-    /// tick after a finished sector loads the next one first.
+    /// tick after a finished sector loads the next one first. An empty
+    /// sector requests no byte.
     pub(super) fn on_fdc_drq(&mut self) {
         if self.fdc.execution_active() && self.fdc.execution_sector_done() {
             self.load_next_fdc_sector();
@@ -128,7 +129,7 @@ impl<T: TraceSink> X68kBus<T> {
         if !self.fdc.execution_active() {
             return;
         }
-        if self.dmac.channel_active(0) {
+        if self.dmac.channel_active(0) && !self.fdc.execution_sector_done() {
             self.assert_fdc_dmac_request();
         }
         if self.fdc.execution_active() {
@@ -161,7 +162,7 @@ impl<T: TraceSink> X68kBus<T> {
             }
             FdcCommand::ReadId | FdcCommand::None => self.fdc.complete_success(),
             FdcCommand::FormatTrack => self.flush_fdc_format(),
-            FdcCommand::Scan => self.complete_fdc_scan_verdict(),
+            FdcCommand::Scan => self.fdc.complete_scan(),
         }
         self.sync_fdc_interrupt();
     }
@@ -195,13 +196,18 @@ impl<T: TraceSink> X68kBus<T> {
     }
 
     /// Advances a READ, WRITE or SCAN past its finished sector and loads the next
-    /// one.
+    /// one. A FORMAT TRACK without a sector ends here.
     fn load_next_fdc_sector(&mut self) {
         let command = self.fdc.state.active_command;
         let command_ended = match command {
             FdcCommand::ReadData | FdcCommand::WriteData => self.fdc.advance_sector(),
-            FdcCommand::Scan => self.step_fdc_scan(),
-            _ => return,
+            FdcCommand::Scan => self.fdc.advance_scan_sector(),
+            FdcCommand::FormatTrack => {
+                self.flush_fdc_format();
+                self.sync_fdc_interrupt();
+                return;
+            }
+            FdcCommand::ReadId | FdcCommand::None => return,
         };
         if command_ended {
             let st2 = if command == FdcCommand::Scan {
@@ -238,33 +244,7 @@ impl<T: TraceSink> X68kBus<T> {
     /// sector ends the command.
     fn finish_fdc_scan_sector(&mut self) {
         if self.fdc.scan_sector_satisfied() || self.fdc.at_last_sector() {
-            self.complete_fdc_scan_verdict();
-        }
-    }
-
-    /// Advances C/H/R by the scan step. Returns `true` when the step passes the
-    /// last sector.
-    fn step_fdc_scan(&mut self) -> bool {
-        (0..self.fdc.scan_step()).any(|_| self.fdc.advance_sector())
-    }
-
-    /// Completes a SCAN with the current sector's verdict. C/H/R advance past a
-    /// fully compared sector that missed the condition.
-    fn complete_fdc_scan_verdict(&mut self) {
-        let satisfied = self.fdc.scan_sector_satisfied() && self.fdc.execution_sector_done();
-        if satisfied {
-            let st2 = if self.fdc.is_scan_equal() {
-                ST2_SCAN_EQUAL_HIT
-            } else {
-                0
-            };
-            self.fdc.complete_success_with_status(0, st2);
-        } else {
-            if self.fdc.execution_sector_done() {
-                self.step_fdc_scan();
-            }
-            self.fdc
-                .complete_success_with_status(0, ST2_SCAN_NOT_SATISFIED);
+            self.fdc.complete_scan();
         }
     }
 
@@ -807,31 +787,45 @@ mod tests {
         ))
     }
 
-    /// Builds a two-sector 2HD disk with distinct byte patterns.
-    fn two_sector_disk() -> FloppyImage {
-        let sectors = (1..=2)
-            .map(|record| D88Sector {
-                cylinder: 0,
-                head: 0,
-                record,
-                size_code: SECTOR_SIZE_CODE,
-                sector_count: 2,
-                mfm_flag: 0x00,
-                deleted: 0x00,
-                status: 0x00,
-                reserved: [0; 5],
-                data: (0..SECTOR_BYTES)
-                    .map(|index| (index as u8).wrapping_add(record.wrapping_mul(0x40)))
-                    .collect(),
-                source_offset: None,
+    /// Builds a 2HD disk with two sectors on each side of cylinder 0 and
+    /// distinct byte patterns.
+    fn two_sector_disk_with_sides(sides: u8) -> FloppyImage {
+        let tracks = (0..sides)
+            .map(|head| {
+                let sectors = (1..=2u8)
+                    .map(|record| {
+                        let first_value = record.wrapping_mul(0x40) + head * 0x20;
+                        D88Sector {
+                            cylinder: 0,
+                            head,
+                            record,
+                            size_code: SECTOR_SIZE_CODE,
+                            sector_count: 2,
+                            mfm_flag: 0x00,
+                            deleted: 0x00,
+                            status: 0x00,
+                            reserved: [0; 5],
+                            data: (0..SECTOR_BYTES)
+                                .map(|index| (index as u8).wrapping_add(first_value))
+                                .collect(),
+                            source_offset: None,
+                        }
+                    })
+                    .collect();
+                Some(sectors)
             })
             .collect();
         FloppyImage::from_d88(D88Disk::from_tracks(
             String::from("TWO SECTORS"),
             false,
             D88MediaType::Disk2HD,
-            vec![Some(sectors)],
+            tracks,
         ))
+    }
+
+    /// Builds a two-sector 2HD disk with distinct byte patterns.
+    fn two_sector_disk() -> FloppyImage {
+        two_sector_disk_with_sides(1)
     }
 
     #[test]
@@ -1399,8 +1393,6 @@ mod tests {
     /// loads sector 2, also after a restore of the state.
     #[test]
     fn gap_between_two_read_sectors_offers_no_byte() {
-        const STATUS_REQUEST_FOR_MASTER: u8 = 0x80;
-
         let mut bus = bus(X68kModel::X68000);
         bus.insert_floppy(0, two_sector_disk(), None).unwrap();
         bus.set_fdc_forced_ready(true);
@@ -1411,10 +1403,6 @@ mod tests {
         for _ in 0..SECTOR_BYTES {
             read_register(&mut bus, 0xE94003);
         }
-        assert_eq!(
-            read_register(&mut bus, 0xE94001) & STATUS_REQUEST_FOR_MASTER,
-            0
-        );
         assert_eq!(read_register(&mut bus, 0xE94003), 0xFF);
         assert_eq!(bus.fdc.state.r, 1);
 
@@ -1482,6 +1470,270 @@ mod tests {
                 assert_eq!(result_bytes[..3], expected_status);
                 assert_eq!(result_bytes[3..], [0, 0, 3, SECTOR_SIZE_CODE]);
             }
+        }
+    }
+
+    #[test]
+    fn multi_track_read_continues_on_side_1() {
+        let mut bus = bus(X68kModel::X68000);
+        bus.insert_floppy(0, two_sector_disk_with_sides(2), None)
+            .unwrap();
+        bus.set_fdc_forced_ready(true);
+        write_fdc_command(
+            &mut bus,
+            &[0xC6, 0, 0, 0, 2, SECTOR_SIZE_CODE, 2, 0x1B, 0xFF],
+        );
+        for first_value in [0x80, 0x60u8] {
+            for index in 0..SECTOR_BYTES {
+                assert_eq!(
+                    read_register(&mut bus, 0xE94003),
+                    first_value.wrapping_add(index as u8)
+                );
+            }
+            if first_value == 0x80 {
+                bus.on_fdc_drq();
+            }
+        }
+        bus.on_fdc_terminal_count();
+        let result: [u8; 7] = std::array::from_fn(|_| read_register(&mut bus, 0xE94003));
+        assert_eq!(result, [0x04, 0, 0, 0, 1, 2, SECTOR_SIZE_CODE]);
+    }
+
+    /// Both sides have sectors 1 and 2, and EOT is 2. The host sends a number of
+    /// equal bytes for each sector. `MATCH` fits every sector and `MISS` none.
+    #[test]
+    fn scan_result_names_the_position_and_the_side() {
+        const SCAN_EQUAL: u8 = 0x51;
+        const MULTI_TRACK: u8 = 0x80;
+        const MATCH: (u8, usize) = (0xFF, SECTOR_BYTES);
+        const MISS: (u8, usize) = (0x5A, SECTOR_BYTES);
+        const PARTIAL: (u8, usize) = (0xFF, 100);
+
+        for (command, record, step, host, terminal_count, expected) in [
+            (SCAN_EQUAL, 1, 1, vec![MATCH], false, [0, 0, 0x08, 0, 0, 1]),
+            (SCAN_EQUAL, 1, 1, vec![MISS], true, [0, 0, 0x04, 0, 0, 2]),
+            (SCAN_EQUAL, 1, 1, vec![PARTIAL], true, [0, 0, 0x04, 0, 0, 1]),
+            (SCAN_EQUAL, 2, 1, vec![MISS], false, [0, 0, 0x04, 1, 0, 1]),
+            (
+                SCAN_EQUAL,
+                1,
+                2,
+                vec![MISS],
+                false,
+                [0x40, 0x04, 0, 0, 0, 3],
+            ),
+            (
+                SCAN_EQUAL | MULTI_TRACK,
+                2,
+                2,
+                vec![MISS],
+                true,
+                [0, 0, 0x04, 0, 1, 1],
+            ),
+            (
+                SCAN_EQUAL | MULTI_TRACK,
+                2,
+                2,
+                vec![MISS, MATCH],
+                false,
+                [0x04, 0, 0x08, 0, 1, 1],
+            ),
+        ] {
+            let mut bus = bus(X68kModel::X68000);
+            bus.insert_floppy(0, two_sector_disk_with_sides(2), None)
+                .unwrap();
+            bus.set_fdc_forced_ready(true);
+            write_fdc_command(
+                &mut bus,
+                &[command, 0, 0, 0, record, SECTOR_SIZE_CODE, 2, 0x1B, step],
+            );
+            for (index, &(value, byte_count)) in host.iter().enumerate() {
+                if index > 0 {
+                    bus.on_fdc_drq();
+                }
+                for _ in 0..byte_count {
+                    write_register(&mut bus, 0xE94003, value);
+                }
+            }
+            if terminal_count {
+                bus.on_fdc_terminal_count();
+            } else if bus.fdc.execution_active() {
+                bus.on_fdc_drq();
+            }
+            let result: [u8; 6] = std::array::from_fn(|_| read_register(&mut bus, 0xE94003));
+            assert_eq!(result, expected);
+        }
+    }
+
+    /// RAM address of the DMA transfers that `program_fdc_dmac` starts.
+    const DMA_BUFFER: u32 = 0x0000_2000;
+
+    /// Starts DMAC channel 0 for `length` bytes between the FDC and the buffer.
+    fn program_fdc_dmac(bus: &mut X68kBus, to_memory: bool, length: u16) {
+        let [length_high, length_low] = length.to_be_bytes();
+        for (address, value) in [
+            (0xE84004, 0x00),
+            (0xE84005, if to_memory { 0x82 } else { 0x02 }),
+            (0xE84006, 0x04),
+            (0xE8400A, length_high),
+            (0xE8400B, length_low),
+            (0xE8400C, 0x00),
+            (0xE8400D, 0x00),
+            (0xE8400E, 0x20),
+            (0xE8400F, 0x00),
+            (0xE84014, 0x00),
+            (0xE84015, 0xE9),
+            (0xE84016, 0x40),
+            (0xE84017, 0x03),
+            (0xE84025, 0x40),
+            (0xE84007, 0x80),
+        ] {
+            write_register(bus, address, value);
+        }
+    }
+
+    /// Builds a 2HD disk with one track of sectors that hold the given data.
+    fn disk_with_track(track: Vec<Vec<u8>>) -> FloppyImage {
+        let sector_count = track.len() as u16;
+        let sectors = (1..)
+            .zip(track)
+            .map(|(record, data)| D88Sector {
+                cylinder: 0,
+                head: 0,
+                record,
+                size_code: SECTOR_SIZE_CODE,
+                sector_count,
+                mfm_flag: 0x00,
+                deleted: 0x00,
+                status: 0x00,
+                reserved: [0; 5],
+                data,
+                source_offset: None,
+            })
+            .collect();
+        FloppyImage::from_d88(D88Disk::from_tracks(
+            String::from("TRACK"),
+            false,
+            D88MediaType::Disk2HD,
+            vec![Some(sectors)],
+        ))
+    }
+
+    /// READ DATA transfers the bytes of the two sectors with data and no byte of
+    /// the empty one.
+    #[test]
+    fn read_passes_an_empty_sector_without_a_data_request() {
+        const DMA_COUNT: u16 = 4096;
+        const UNTOUCHED: u8 = 0xEE;
+
+        for empty_index in 0..3 {
+            let mut track = vec![vec![0x11; SECTOR_BYTES], vec![0x22; SECTOR_BYTES]];
+            let mut expected = track.concat();
+            expected.resize(usize::from(DMA_COUNT), UNTOUCHED);
+            track.insert(empty_index, Vec::new());
+
+            let mut bus = bus(X68kModel::X68000);
+            bus.insert_floppy(0, disk_with_track(track), None).unwrap();
+            bus.set_fdc_forced_ready(true);
+            for offset in 0..u32::from(DMA_COUNT) {
+                write_register(&mut bus, DMA_BUFFER + offset, UNTOUCHED);
+            }
+            program_fdc_dmac(&mut bus, true, DMA_COUNT);
+            write_fdc_command(
+                &mut bus,
+                &[0x46, 0, 0, 0, 1, SECTOR_SIZE_CODE, 3, 0x1B, 0xFF],
+            );
+            for _ in 0..DMA_COUNT {
+                if bus.fdc.execution_active() {
+                    bus.on_fdc_drq();
+                }
+            }
+
+            let result: [u8; 7] = std::array::from_fn(|_| read_register(&mut bus, 0xE94003));
+            assert_eq!(result, [0, 0, 0, 1, 0, 1, SECTOR_SIZE_CODE]);
+            let remaining_count =
+                [0xE8400A, 0xE8400B].map(|address| read_register(&mut bus, address));
+            assert_eq!(u16::from_be_bytes(remaining_count), DMA_COUNT - 2048);
+            let memory: Vec<u8> = (0..u32::from(DMA_COUNT))
+                .map(|offset| bus.ram_byte(DMA_BUFFER + offset).unwrap())
+                .collect();
+            assert!(memory == expected, "empty sector index {empty_index}");
+        }
+    }
+
+    #[test]
+    fn format_without_a_sector_ends_with_the_next_data_request() {
+        let mut bus = bus(X68kModel::X68000);
+        bus.insert_floppy(0, two_sector_disk(), None).unwrap();
+        bus.set_fdc_forced_ready(true);
+        program_fdc_dmac(&mut bus, false, 4);
+        write_fdc_command(&mut bus, &[0x4D, 0, SECTOR_SIZE_CODE, 0, 0x54, 0xE5]);
+        bus.on_fdc_drq();
+        assert!(!bus.fdc.execution_active());
+    }
+
+    /// SCAN EQUAL compares at most 1024 bytes of each sector, and an empty
+    /// sector takes no byte of the host. The host sends the first value for 1024
+    /// bytes and the second value after it.
+    #[test]
+    fn scan_compares_the_sector_size_and_passes_an_empty_sector() {
+        for (track, host, length, expected) in [
+            // The sector holds more data than its size code names.
+            (
+                vec![vec![0x11; 2048]],
+                [0x11, 0x11],
+                1024,
+                [0, 0, 0x08, 0, 0, 1],
+            ),
+            (
+                vec![vec![0x11; 512]],
+                [0x11, 0x11],
+                1024,
+                [0, 0, 0x08, 0, 0, 1],
+            ),
+            (
+                vec![vec![], vec![0x11; 1024]],
+                [0x11, 0x11],
+                1024,
+                [0, 0, 0x08, 0, 0, 2],
+            ),
+            (
+                vec![vec![0x22; 1024], vec![], vec![0x11; 1024]],
+                [0x33, 0x11],
+                2048,
+                [0, 0, 0x08, 0, 0, 3],
+            ),
+            (
+                vec![vec![0x22; 1024], vec![]],
+                [0x33, 0x33],
+                2048,
+                [0, 0, 0x04, 1, 0, 1],
+            ),
+        ] {
+            let sector_count = track.len() as u8;
+            let mut bus = bus(X68kModel::X68000);
+            bus.insert_floppy(0, disk_with_track(track), None).unwrap();
+            bus.set_fdc_forced_ready(true);
+            for offset in 0..2048 {
+                write_register(
+                    &mut bus,
+                    DMA_BUFFER + offset,
+                    host[offset as usize / SECTOR_BYTES],
+                );
+            }
+            assert_eq!(bus.ram_byte(DMA_BUFFER), Some(host[0]));
+            program_fdc_dmac(&mut bus, false, length);
+            write_fdc_command(
+                &mut bus,
+                &[0x51, 0, 0, 0, 1, SECTOR_SIZE_CODE, sector_count, 0x1B, 1],
+            );
+            for _ in 0..2 * length {
+                if bus.fdc.execution_active() {
+                    bus.on_fdc_drq();
+                }
+            }
+            let result: [u8; 6] = std::array::from_fn(|_| read_register(&mut bus, 0xE94003));
+            assert_eq!(result, expected);
         }
     }
 

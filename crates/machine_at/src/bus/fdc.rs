@@ -11,7 +11,6 @@ use common::{
 };
 use device::upd765a_fdc::{
     DorEffect, FdcAction, FdcCommand, ST0_NOT_READY, ST1_MISSING_ADDRESS_MARK, ST1_NOT_WRITABLE,
-    ST2_SCAN_EQUAL_HIT, ST2_SCAN_NOT_SATISFIED,
 };
 use stack_vec::StackVec;
 
@@ -34,6 +33,10 @@ const FDC_RESET_POLL_MICROS: u64 = 8;
 
 /// Maximum sector IDs accepted by one FORMAT TRACK command.
 const FORMAT_TRACK_MAX_SECTORS: usize = 40;
+
+/// Number of consecutive SCAN sectors without a compared byte that ends the
+/// command. The sector number has wrapped by then.
+const SCAN_MAX_EMPTY_SECTORS: usize = 256;
 
 impl<T: TraceSink> AtBus<T> {
     /// Reads one FDC register (ports 0x3F0-0x3F5 and 0x3F7).
@@ -429,6 +432,7 @@ impl<T: TraceSink> AtBus<T> {
             return;
         }
 
+        let mut empty_sectors = 0;
         loop {
             let track_index = self.fdc.current_track_index();
             let c = self.fdc.state.c;
@@ -448,38 +452,29 @@ impl<T: TraceSink> AtBus<T> {
             self.fdc.begin_scan_sector(&data);
             let dma_result = self
                 .dma
-                .transfer_read_from_memory(FDC_DMA_CHANNEL, data.len());
+                .transfer_read_from_memory(FDC_DMA_CHANNEL, self.fdc.state.exec_len);
             for &address in &dma_result.addresses {
                 let host_byte = self.memory.read_physical(address);
                 self.fdc.write_data(host_byte);
             }
 
-            if self.fdc.scan_sector_satisfied() {
-                let st2 = if self.fdc.is_scan_equal() {
-                    ST2_SCAN_EQUAL_HIT
-                } else {
-                    0
-                };
-                self.fdc.complete_success_with_status(0, st2);
-                break;
-            }
+            let hit = self.fdc.execution_sector_done() && self.fdc.scan_sector_satisfied();
             if dma_result.terminal_count {
                 self.fdc.signal_terminal_count();
-                self.fdc
-                    .complete_success_with_status(0, ST2_SCAN_NOT_SATISFIED);
+            }
+            if hit || dma_result.terminal_count || self.fdc.at_last_sector() {
+                self.fdc.complete_scan();
                 break;
             }
+            self.fdc.advance_scan_sector();
 
-            let mut ended = false;
-            for _ in 0..self.fdc.scan_step() {
-                if self.fdc.advance_sector() {
-                    ended = true;
-                    break;
-                }
-            }
-            if ended {
-                self.fdc
-                    .complete_success_with_status(0, ST2_SCAN_NOT_SATISFIED);
+            empty_sectors = if dma_result.addresses.is_empty() {
+                empty_sectors + 1
+            } else {
+                0
+            };
+            if empty_sectors == SCAN_MAX_EMPTY_SECTORS {
+                self.complete_fdc_missing_sector(drive);
                 break;
             }
         }

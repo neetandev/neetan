@@ -235,6 +235,8 @@ pub struct Upd765aFdcState {
     pub exec_dma: bool,
     /// Whether the current SCAN sector still satisfies its condition.
     pub scan_condition_held: bool,
+    /// Whether all compared bytes of the current SCAN sector are equal.
+    pub scan_bytes_equal: bool,
     /// Last byte that passed through the data register in either direction.
     pub data_latch: u8,
 }}
@@ -545,6 +547,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 exec_pio: false,
                 exec_dma: false,
                 scan_condition_held: false,
+                scan_bytes_equal: false,
                 data_latch: 0,
             },
             drives: [None, None],
@@ -898,9 +901,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                         self.note_sector_transfer();
                         if self.state.active_command == FdcCommand::Scan {
                             let disk_byte = self.state.exec_buf[self.state.exec_index];
-                            if !Self::scan_byte_holds(self.state.command, disk_byte, value) {
-                                self.state.scan_condition_held = false;
-                            }
+                            self.compare_scan_byte(disk_byte, value);
                         } else {
                             self.state.exec_buf[self.state.exec_index] = value;
                         }
@@ -1050,8 +1051,12 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
 
     /// Begins a SCAN comparison for one sector: loads the recorded disk bytes
     /// and arms the FIFO so host bytes written to the data register are
-    /// compared against them under the active SCAN condition.
+    /// compared against them under the active SCAN condition. The comparison
+    /// ends at the sector size N names. An empty sector never meets the
+    /// condition.
     pub fn begin_scan_sector(&mut self, sector: &[u8]) {
+        let sector_size = 128usize << self.state.n.min(7);
+        let sector = &sector[..sector.len().min(sector_size)];
         self.state.exec_buf.clear();
         self.state.exec_buf.extend_from_slice(sector);
         self.state.exec_index = 0;
@@ -1059,7 +1064,8 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         self.state.exec_reading = false;
         self.state.exec_dma = true;
         self.state.exec_pio = false;
-        self.state.scan_condition_held = true;
+        self.state.scan_condition_held = !sector.is_empty();
+        self.state.scan_bytes_equal = !sector.is_empty();
         self.state.phase = FdcPhase::Execution;
         self.set_phase_status(MSR_CB);
     }
@@ -1089,22 +1095,52 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
         if self.state.dtl & 0x03 == 2 { 2 } else { 1 }
     }
 
-    /// Returns whether the active SCAN command is SCAN EQUAL.
-    pub fn is_scan_equal(&self) -> bool {
-        self.state.command == CMD_SCAN_EQUAL
+    /// Advances C/H/R past a compared SCAN sector without a hit. R advances by
+    /// the scan step, also past EOT. The sector at EOT advances like a sector of
+    /// the other data commands. Returns `true` when it ends the command.
+    pub fn advance_scan_sector(&mut self) -> bool {
+        if self.state.r == self.state.eot {
+            return self.advance_sector();
+        }
+        self.note_sector_transfer();
+        self.state.r = self.state.r.wrapping_add(self.scan_step());
+        false
     }
 
-    /// Evaluates one SCAN byte pair; a host byte of 0xFF always matches.
-    fn scan_byte_holds(command: u8, disk_byte: u8, host_byte: u8) -> bool {
-        if host_byte == 0xFF {
-            return true;
+    /// Completes a SCAN with the verdict of the current sector. C/H/R keep the
+    /// sector of a hit and of a partial comparison. They advance past a
+    /// completely compared sector without a hit.
+    pub fn complete_scan(&mut self) {
+        let sector_done = self.execution_sector_done();
+        if sector_done && self.scan_sector_satisfied() {
+            let st2 = if self.state.scan_bytes_equal {
+                ST2_SCAN_EQUAL_HIT
+            } else {
+                0
+            };
+            self.complete_success_with_status(0, st2);
+            return;
         }
-        match command {
+        if sector_done {
+            self.advance_scan_sector();
+        }
+        self.complete_success_with_status(0, ST2_SCAN_NOT_SATISFIED);
+    }
+
+    /// Compares one SCAN byte pair under the active condition. A byte of 0xFF
+    /// on either side masks the comparison and counts as equal.
+    fn compare_scan_byte(&mut self, disk_byte: u8, host_byte: u8) {
+        if disk_byte == 0xFF || host_byte == 0xFF {
+            return;
+        }
+        let holds = match self.state.command {
             CMD_SCAN_EQUAL => disk_byte == host_byte,
             CMD_SCAN_LOW_OR_EQUAL => disk_byte <= host_byte,
             CMD_SCAN_HIGH_OR_EQUAL => disk_byte >= host_byte,
             _ => false,
-        }
+        };
+        self.state.scan_condition_held &= holds;
+        self.state.scan_bytes_equal &= disk_byte == host_byte;
     }
 
     /// Completes a data command successfully, filling the 7-byte result buffer.
@@ -1408,6 +1444,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 self.state.active_command = FdcCommand::Scan;
                 self.state.tc = false;
                 self.state.scan_condition_held = true;
+                self.state.scan_bytes_equal = true;
                 self.state.phase = FdcPhase::Execution;
                 self.set_phase_status(MSR_CB);
                 FdcAction::StartScan
@@ -2608,6 +2645,36 @@ mod tests {
     }
 
     #[test]
+    fn scan_step_advances_the_position_past_a_sector_without_a_hit() {
+        const SIDE_0: u8 = 0x00;
+        const SIDE_1: u8 = HD_US_HEAD_BIT;
+
+        for (mt, side, step, record, command_ends, position, next_side) in [
+            (false, SIDE_0, 1, 5, false, (4, 0, 6), SIDE_0),
+            (false, SIDE_0, 2, 5, false, (4, 0, 7), SIDE_0),
+            (false, SIDE_0, 2, 7, false, (4, 0, 9), SIDE_0),
+            (true, SIDE_0, 2, 7, false, (4, 0, 9), SIDE_0),
+            (false, SIDE_0, 1, 8, true, (5, 0, 1), SIDE_0),
+            (false, SIDE_0, 2, 8, true, (5, 0, 1), SIDE_0),
+            (true, SIDE_0, 1, 8, false, (4, 1, 1), SIDE_1),
+            (true, SIDE_0, 2, 8, false, (4, 1, 1), SIDE_1),
+            (true, SIDE_1, 2, 8, true, (5, 1, 1), SIDE_1),
+        ] {
+            let mut fdc = X68kUpd765aFdc::new();
+            fdc.state.mt = mt;
+            fdc.state.hd_us = side;
+            (fdc.state.c, fdc.state.h, fdc.state.r) = (4, 0, record);
+            fdc.state.eot = 8;
+            fdc.state.dtl = step;
+
+            assert_eq!(fdc.advance_scan_sector(), command_ends);
+            assert_eq!((fdc.state.c, fdc.state.h, fdc.state.r), position);
+            assert_eq!(fdc.state.hd_us, next_side);
+            assert_eq!(fdc.state.sector_hd_us, side);
+        }
+    }
+
+    #[test]
     fn scan_comparison_tracks_condition_per_sector() {
         let mut fdc = X68kUpd765aFdc::new();
 
@@ -2632,33 +2699,41 @@ mod tests {
         assert!(!fdc.scan_sector_satisfied());
     }
 
+    /// The rows name the two disk bytes, the two host bytes and ST2. A byte of
+    /// 0xFF on either side masks the comparison and counts as equal.
     #[test]
-    fn scan_low_and_high_conditions_compare_disk_against_host() {
-        assert!(StandardUpd765aFdc::scan_byte_holds(
-            CMD_SCAN_LOW_OR_EQUAL,
-            0x10,
-            0x20
-        ));
-        assert!(!StandardUpd765aFdc::scan_byte_holds(
-            CMD_SCAN_LOW_OR_EQUAL,
-            0x21,
-            0x20
-        ));
-        assert!(StandardUpd765aFdc::scan_byte_holds(
-            CMD_SCAN_HIGH_OR_EQUAL,
-            0x21,
-            0x20
-        ));
-        assert!(!StandardUpd765aFdc::scan_byte_holds(
-            CMD_SCAN_HIGH_OR_EQUAL,
-            0x10,
-            0x20
-        ));
-        assert!(StandardUpd765aFdc::scan_byte_holds(
-            CMD_SCAN_HIGH_OR_EQUAL,
-            0x00,
-            0xFF
-        ));
+    fn scan_status_reports_an_equal_sector_and_a_missed_condition() {
+        const HIT: u8 = ST2_SCAN_EQUAL_HIT;
+        const MISSED: u8 = ST2_SCAN_NOT_SATISFIED;
+
+        for (command, disk, host, expected_st2) in [
+            (CMD_SCAN_EQUAL, [0x10, 0x20], [0x10, 0x20], HIT),
+            (CMD_SCAN_EQUAL, [0x10, 0x20], [0x10, 0x21], MISSED),
+            (CMD_SCAN_LOW_OR_EQUAL, [0x10, 0x20], [0x10, 0x20], HIT),
+            (CMD_SCAN_LOW_OR_EQUAL, [0x10, 0x20], [0x11, 0x20], 0),
+            (CMD_SCAN_LOW_OR_EQUAL, [0x10, 0x20], [0x0F, 0x20], MISSED),
+            (CMD_SCAN_HIGH_OR_EQUAL, [0x10, 0x20], [0x10, 0x20], HIT),
+            (CMD_SCAN_HIGH_OR_EQUAL, [0x10, 0x20], [0x0F, 0x20], 0),
+            (CMD_SCAN_HIGH_OR_EQUAL, [0x10, 0x20], [0x11, 0x20], MISSED),
+            (CMD_SCAN_EQUAL, [0x10, 0xFF], [0xFF, 0x20], HIT),
+            (CMD_SCAN_LOW_OR_EQUAL, [0x10, 0xFF], [0xFF, 0x20], HIT),
+            (CMD_SCAN_HIGH_OR_EQUAL, [0x10, 0xFF], [0xFF, 0x20], HIT),
+        ] {
+            let mut fdc = X68kUpd765aFdc::new();
+            fdc.write_data(command);
+            for parameter in [0, 0, 0, 1, 0, 8, 0x74, 1] {
+                fdc.write_data(parameter);
+            }
+            fdc.begin_scan_sector(&disk);
+            for value in host {
+                fdc.write_data(value);
+            }
+            fdc.complete_scan();
+            assert_eq!(
+                fdc.state.result[2], expected_st2,
+                "{command:#04X} {disk:02X?} {host:02X?}"
+            );
+        }
     }
 
     #[test]
