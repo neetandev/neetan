@@ -823,6 +823,26 @@
       }
     },
     {
+      "title": "Xanadu",
+      "title-original": "ザナドゥ",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1985,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "Drive 2 needs a player disk. Hold COPY during the boot with a blank disk in drive 2 to make one.",
+        "ja": "ドライブ2にプレイヤーディスクが必要です。ドライブ2に空のディスクを入れ、COPYキーを押しながら起動すると作成できます"
+      },
+      "machine": "PC9801F",
+      "status": "working",
+      "version": "2026.12.6",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      }
+    },
+    {
       "title": "Youkai Tantei Chima Chima",
       "title-original": "妖怪探偵ちまちま",
       "developer": "Alex Bros",
