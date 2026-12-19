@@ -139,14 +139,15 @@
       "status": "untested"
     },
     {
-      "title": "Orteus",
+      "title": "Olteus",
       "title-original": "オルテウス",
       "developer": "Winky Soft",
       "publisher": "Winky Soft",
       "year": 1987,
+      "genre": "Shooter",
       "machine": "PC88VA2",
       "status": "working",
-      "version": "2026.12.3"
+      "version": "2026.12.7"
     },
     {
       "title": "R-Type",
