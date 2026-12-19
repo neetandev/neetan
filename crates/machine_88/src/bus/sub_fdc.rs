@@ -105,10 +105,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.tc_active = true;
         self.fdc.signal_terminal_count();
         if self.fdc.pio_active() {
-            if !self.fdc.state.exec_reading {
-                self.end_pio_write();
-            }
-            self.fdc.complete_success();
+            self.end_pio_transfer();
         }
         // TC pulse width ~50 us.
         let pulse = (u64::from(self.clocks.main_clock_hz) / 20_000).max(1);
@@ -260,15 +257,21 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.schedule_drq_byte();
     }
 
-    /// Ends a PIO write at the terminal count. Zeros fill the rest of a sector
-    /// that got at least one byte. A sector without a byte keeps its data.
-    fn end_pio_write(&mut self) {
+    /// Ends a PIO transfer at the terminal count. The final sector is the last
+    /// one that transferred at least one byte, and C/H/R name the sector after
+    /// it. Zeros fill the rest of a written final sector.
+    fn end_pio_transfer(&mut self) {
         if self.fdc.state.active_command == FdcCommand::FormatTrack {
             self.flush_pio_format();
-        } else if self.fdc.state.exec_index > 0 {
-            self.flush_pio_write_sector();
+            return;
+        }
+        if self.fdc.state.exec_index > 0 {
+            if !self.fdc.state.exec_reading {
+                self.flush_pio_write_sector();
+            }
             self.fdc.advance_sector();
         }
+        self.fdc.complete_success();
     }
 
     /// Persists the accumulated PIO write bytes to the target sector.
@@ -518,28 +521,64 @@ mod tests {
         );
     }
 
+    /// The terminal count arrives inside of sector 1, after its last byte, with
+    /// sector 2 loaded and inside of the last sector of the track.
     #[test]
-    fn pio_read_terminal_count_after_sector_completes_current_sector() {
-        let mut bus =
-            Pc8801Bus::<common::NoTrace>::new(Pc8801Model::PC8801MC, ClockSelect::FourMhz, 48_000);
-        bus.insert_floppy(0, two_sector_image(), None);
-        bus.sub_io_write(0xF4, 0x00);
+    fn pio_read_terminal_count_reports_the_sector_after_the_final_one() {
+        for (byte_count, next_sector_loaded, end_of_track, expected_cylinder, expected_record) in [
+            (3, false, 2, 0, 2),
+            (SECTOR_SIZE, false, 2, 0, 2),
+            (SECTOR_SIZE, true, 2, 0, 2),
+            (3, false, 1, 1, 1),
+        ] {
+            let mut bus = Pc8801Bus::<common::NoTrace>::new(
+                Pc8801Model::PC8801MC,
+                ClockSelect::FourMhz,
+                48_000,
+            );
+            bus.insert_floppy(0, two_sector_image(), None);
+            bus.sub_io_write(0xF4, 0x00);
 
-        bus.sub_io_write(0xFB, 0x46);
-        for byte in [0x00, 0x00, 0x00, 0x01, SIZE_CODE_256, 0x02, 0x1B, 0xFF] {
-            bus.sub_io_write(0xFB, byte);
+            bus.sub_io_write(0xFB, 0x46);
+            for byte in [
+                0x00,
+                0x00,
+                0x00,
+                0x01,
+                SIZE_CODE_256,
+                end_of_track,
+                0x1B,
+                0xFF,
+            ] {
+                bus.sub_io_write(0xFB, byte);
+            }
+            for expected_index in 0..byte_count {
+                assert_eq!(read_ready_pio_byte(&mut bus), expected_index as u8);
+            }
+            while next_sector_loaded && bus.fdc.pio_sector_done() {
+                let event_cycle = bus.next_event_cycle().expect("DRQ event");
+                bus.set_current_cycle(event_cycle);
+            }
+            assert_eq!(bus.fdc.state.r, 1 + u8::from(next_sector_loaded));
+            assert!(bus.fdc.pio_active());
+
+            bus.sub_io_read(0xF8);
+            assert!(matches!(bus.fdc.state.phase, FdcPhase::Result));
+            let result_bytes: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+            assert_eq!(
+                result_bytes,
+                [
+                    0,
+                    0,
+                    0,
+                    expected_cylinder,
+                    0,
+                    expected_record,
+                    SIZE_CODE_256
+                ]
+            );
+            assert!(bus.take_drive_activity().floppy);
         }
-
-        for expected_index in 0..SECTOR_SIZE {
-            assert_eq!(read_ready_pio_byte(&mut bus), expected_index as u8);
-        }
-        assert_eq!(bus.fdc.state.r, 1);
-        assert!(bus.fdc.pio_sector_done());
-
-        bus.sub_io_read(0xF8);
-        assert!(matches!(bus.fdc.state.phase, FdcPhase::Result));
-        let result_bytes: Vec<u8> = (0..7).map(|_| bus.sub_io_read(0xFB).0).collect();
-        assert_eq!(result_bytes[5], 1);
     }
 
     #[test]
