@@ -25,6 +25,21 @@
       "version": "2026.12.5"
     },
     {
+      "title": "DIOS",
+      "title-original": "ディオス",
+      "developer": "Zain Soft",
+      "publisher": "Zain Soft",
+      "year": 1990,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "Disk A makes a user disk from its menu on a blank 2D disk in drive 2. The game then starts with the user disk in drive 1 and the CD-ROM.",
+        "ja": "Disk Aのメニューから、ドライブ2のブランクディスク（2D）にユーザーディスクを作成します。その後、ドライブ1にユーザーディスク、CD-ROMドライブにCD-ROMを入れてゲームを開始します"
+      },
+      "machine": "PC8801MC",
+      "status": "working",
+      "version": "2026.12.7"
+    },
+    {
       "title": "Genghis Khan",
       "title-original": "蒼き狼と白き牝鹿・ジンギスカン",
       "developer": "Koei",
