@@ -591,7 +591,6 @@ impl<T: TraceSink> Pc88VaBus<T> {
         self.update_next_event_cycle();
     }
 
-    /// Renders one frame into the renderer's framebuffer at VSYNC.
     /// Applies a sprite-table write produced by a TSP command (CURDEF cursor
     /// enable or a SPRDEF stream byte) into text VRAM.
     fn apply_tsp_mem_effect(&mut self, effect: Option<TspMemEffect>) {
@@ -621,6 +620,7 @@ impl<T: TraceSink> Pc88VaBus<T> {
         }
     }
 
+    /// Renders one frame into the renderer's framebuffer at VSYNC.
     fn render_frame(&mut self) {
         let inputs = RenderInputsVa {
             text_vram: self.memory.text_vram(),
@@ -694,8 +694,6 @@ impl<T: TraceSink> Pc88VaBus<T> {
                 let mode = self.hsyncmode();
                 self.tsp.update_clock(self.clocks.main_clock_hz, mode);
                 self.tsp.vsync = 0;
-                self.render_frame();
-                self.trace_presentation();
                 self.tsp.frame_phase = FramePhase::Vsync;
                 self.scheduler
                     .schedule(Event88Va::TspFrame, self.current_cycle + self.tsp.dispclock);
@@ -708,6 +706,10 @@ impl<T: TraceSink> Pc88VaBus<T> {
             }
             FramePhase::Vsync => {
                 self.tsp.vsync = 0x40;
+                // The picture holds every write of the display period and uses the
+                // blink counters of this frame.
+                self.render_frame();
+                self.trace_presentation();
                 self.tsp.tick_blink();
                 self.video.tick_blink();
                 self.tsp.frame_phase = FramePhase::DisplayStart;
@@ -1300,8 +1302,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn line_doubling_selects_gap_raster_and_survives_state_restore() {
+    /// Builds a bus that shows one sprite dot at the top left of a 200-line picture.
+    fn sprite_bus() -> super::Pc88VaBus {
         let mut bus = test_bus();
         bus.sysport.dipsw &= !DIPSW_24KHZ;
         bus.tsp.screenlines = 200;
@@ -1322,7 +1324,31 @@ mod tests {
             text_vram[SPRITE_TABLE + index * 2..][..2].copy_from_slice(&word.to_le_bytes());
         }
         text_vram[SPRITE_PATTERN] = 0x10;
+        bus
+    }
 
+    #[test]
+    fn write_during_the_display_period_shows_in_the_same_frame() {
+        let mut bus = sprite_bus();
+        bus.on_tsp_frame();
+        assert_eq!(
+            pixel(bus.display_framebuffer(), 0, 0),
+            va_color_to_rgba(SPRITE_COLOR)
+        );
+
+        bus.on_tsp_frame();
+        assert_eq!(bus.tsp.vsync, 0, "display period");
+        bus.memory.text_vram_mut()[SPRITE_PATTERN] = 0x00;
+        bus.on_tsp_frame();
+        assert_eq!(
+            pixel(bus.display_framebuffer(), 0, 0),
+            va_color_to_rgba(BACKDROP_COLOR)
+        );
+    }
+
+    #[test]
+    fn line_doubling_selects_gap_raster_and_survives_state_restore() {
+        let mut bus = sprite_bus();
         let sprite = va_color_to_rgba(SPRITE_COLOR);
         let backdrop = va_color_to_rgba(BACKDROP_COLOR);
         let gap_raster_pixel = |bus: &mut super::Pc88VaBus| -> u32 {
