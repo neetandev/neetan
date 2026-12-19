@@ -198,6 +198,44 @@ fn dma_write_persists_sector_data() {
 }
 
 #[test]
+fn partial_write_fills_the_sector_with_zeros() {
+    // WRITE DATA and WRITE DELETED DATA of 100 bytes to sector 5. A verify
+    // transfer of 1024 bytes sends no byte and leaves both sectors untouched.
+    for (command, dma_mode, length, next_record, written, filled) in [
+        (0x45, 0x4A, 100, 6, 0xC3, 0x00),
+        (0x49, 0x4A, 100, 6, 0xC3, 0x00),
+        (0x45, 0x42, 1024, 7, 0x04, 0x04),
+    ] {
+        let mut bus = build_bus();
+        bus.insert_floppy(0, patterned_1440k(), None).unwrap();
+        bus.io_write_byte(0x3F2, DOR_RUNNING);
+        pump_one_millisecond(&mut bus);
+        bus.io_write_byte(0x3F7, 0x00);
+
+        for offset in 0..512 {
+            bus.write_byte(0x3000 + offset, 0xC3);
+        }
+        program_dma_channel2(&mut bus, 0x3000, length, false);
+        bus.io_write_byte(0x0B, dma_mode);
+        for byte in [command, 0x00, 0, 0, 5, 2, 18, 0x1B, 0xFF] {
+            bus.io_write_byte(0x3F5, byte);
+        }
+        pump_until_result(&mut bus);
+        assert_eq!(read_result7(&mut bus), [0, 0, 0, 0, 0, next_record, 2]);
+
+        program_dma_channel2(&mut bus, 0x4000, 1024, true);
+        issue_read(&mut bus, 0, 0, 5);
+        pump_until_result(&mut bus);
+        read_result7(&mut bus);
+        for (range, expected) in [(0..100, written), (100..512, filled), (512..1024, 0x05)] {
+            for offset in range {
+                assert_eq!(bus.read_byte(0x4000 + offset), expected, "byte {offset}");
+            }
+        }
+    }
+}
+
+#[test]
 fn missing_sector_reports_no_data() {
     // READ DATA, WRITE DATA and SCAN EQUAL of sector 19 on an 18 sector track.
     for command in [0x46, 0x45, 0x51] {
