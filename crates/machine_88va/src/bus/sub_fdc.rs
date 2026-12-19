@@ -111,7 +111,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         self.fdc.signal_terminal_count();
         if self.fdc.pio_active() {
             if !self.fdc.state.exec_reading {
-                self.flush_pio_write_sector();
+                self.end_pio_write();
             }
             self.fdc.complete_success();
         }
@@ -407,6 +407,17 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         self.schedule_drq_byte();
     }
 
+    /// Ends a PIO write at the terminal count. Zeros fill the rest of a sector
+    /// that got at least one byte. A sector without a byte keeps its data.
+    fn end_pio_write(&mut self) {
+        if self.fdc.state.active_command == FdcCommand::FormatTrack {
+            self.flush_pio_format();
+        } else if self.fdc.state.exec_index > 0 {
+            self.flush_pio_write_sector();
+            self.fdc.advance_sector();
+        }
+    }
+
     /// Persists the accumulated PIO write bytes to the target sector.
     fn flush_pio_write_sector(&mut self) {
         if self.fdc.state.active_command == FdcCommand::FormatTrack {
@@ -660,6 +671,34 @@ mod tests {
         let result_bytes: Vec<u8> = (0..7).map(|_| bus.sub_io_read(0xFB).0).collect();
         assert_eq!(result_bytes[5], 1);
         assert!(bus.take_drive_activity().floppy);
+    }
+
+    #[test]
+    fn pio_write_terminal_count_fills_only_a_started_sector_with_zeros() {
+        for byte_count in [SECTOR_SIZE, 3] {
+            let mut bus = test_bus();
+            bus.insert_floppy(0, two_sector_image(), None);
+            bus.sub_io_write(0xF4, 0x00);
+
+            bus.sub_io_write(0xFB, 0x45);
+            for byte in [0x00, 0x00, 0x00, 0x01, SIZE_CODE_256, 0x02, 0x1B, 0xFF] {
+                bus.sub_io_write(0xFB, byte);
+            }
+            for _ in 0..byte_count {
+                write_ready_pio_byte(&mut bus, 0x5A);
+            }
+            bus.sub_io_read(0xF8);
+
+            assert!(matches!(bus.fdc.state.phase, FdcPhase::Result));
+            let result_bytes: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+            assert_eq!(result_bytes, [0x00, 0x00, 0x00, 0, 0, 2, SIZE_CODE_256]);
+            let mut expected = vec![0x5A; byte_count];
+            expected.resize(SECTOR_SIZE, 0x00);
+            let written = bus.floppy.sector_at_index(0, 0, 0).unwrap();
+            assert_eq!(written.data, expected);
+            let next = bus.floppy.sector_at_index(0, 0, 1).unwrap();
+            assert_eq!(next.data, sector(2, 2, 0x80).data);
+        }
     }
 
     #[test]
