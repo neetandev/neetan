@@ -117,7 +117,7 @@ fn joystick_directions_read_active_low_on_port_a() {
         },
     );
 
-    // No mouse strobe has happened, so the joystick owns SSG port A (0x0E).
+    // The joystick owns SSG port A (0x0E).
     machine.bus.io_write_byte(0x044, 0x0E);
     let port_a = machine.bus.io_read_byte(0x045);
     assert_eq!(port_a & 0x01, 0, "up reads active low");
@@ -148,7 +148,7 @@ fn joystick_triggers_read_active_low_on_port_b() {
 #[test]
 fn mouse_and_joystick_swap_ownership_of_the_shared_port() {
     // The VA connects one device at a time; the port reports whichever device
-    // last received input. An idle mouse must not look like joystick movement.
+    // last received input.
     let mut machine = machine();
 
     // Pressing a joystick direction selects the joystick on the shared port.
@@ -192,11 +192,23 @@ fn mouse_and_joystick_swap_ownership_of_the_shared_port() {
 }
 
 #[test]
-fn idle_mouse_reads_zero_nibbles_not_joystick_lines() {
-    // Regression: with the mouse selected (the default) and no movement, every
-    // nibble must read zero. If the idle joystick lines (0xF) leaked onto the
-    // port the driver would decode a phantom -1 delta and the cursor would drift.
+fn new_machine_reads_an_idle_joystick_port() {
     let mut machine = machine();
+
+    machine.bus.io_write_byte(0x044, 0x0E);
+    assert_eq!(machine.bus.io_read_byte(0x045), 0xFF, "no held direction");
+    machine.bus.io_write_byte(0x044, 0x0F);
+    assert_eq!(machine.bus.io_read_byte(0x045), 0xFF, "no pressed button");
+}
+
+#[test]
+fn unmoved_mouse_reads_zero_nibbles() {
+    // A nibble of 0xF would decode as a delta of -1 and let the cursor drift.
+    let mut machine = machine();
+
+    // A button press connects the mouse to the shared port.
+    machine.set_mouse_buttons(true, false, false);
+    machine.set_mouse_buttons(false, false, false);
 
     machine.bus.io_write_byte(0x044, 0x0E);
     for level in [1, 0, 1, 0] {

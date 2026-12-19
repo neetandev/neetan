@@ -6,7 +6,8 @@
 //! mask in system port 0x032 bit 7 (set = masked). The mouse and joystick share
 //! SSG registers 0x0E (data nibble / directions) and 0x0F (buttons / triggers):
 //! the VA connects one device at a time, so the port reports either the mouse or
-//! the joystick, picked by whichever device last got input.
+//! the joystick, picked by whichever device last got input. The joystick is
+//! connected at power on. Its idle lines read 0xFF.
 
 use common::JoystickState;
 use device::opn_fm::FmTimerAction;
@@ -24,7 +25,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
     }
 
     /// Reads the addressed OPNA low-bank register (port 0x045). SSG registers
-    /// 0x0E/0x0F return the mouse nibble and buttons.
+    /// 0x0E/0x0F return the lines of the selected mouse or joystick.
     pub(crate) fn read_opn_data(&mut self) -> u8 {
         self.update_joyport();
         self.soundboard.read_data(self.current_cycle)
