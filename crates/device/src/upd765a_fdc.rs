@@ -1,8 +1,8 @@
 //! uPD765-compatible floppy disk controllers.
 //!
-//! The shared command engine is specialized at compile time for a standard
-//! uPD765A, the X68000 uPD72065, or the IBM PC/AT front end. Platform-specific
-//! registers and behavior live in the same type.
+//! [`Upd765aFdc`] is the command engine of the uPD765A and of the uPD72065.
+//! [`FloppyController`] puts two chips behind the registers and drives of the
+//! PC-98, [`AtFloppyController`] one chip behind those of the IBM PC/AT.
 //!
 //! The FDC communicates with the bus via [`FdcAction`] return values
 //! from [`Upd765aFdc::write_data`]. The bus is responsible for disk
@@ -19,9 +19,8 @@ use std::{
     path::PathBuf,
 };
 
-use at::{AT_DRIVE_COUNT, AT_DRIVES_READY_MASK};
-pub use at::{DorEffect, FdcDataRate};
-use common::{DriveAccessFlag, warn};
+pub use at::{AtFloppyController, AtFloppyControllerState, DorEffect, FdcDataRate};
+use common::DriveAccessFlag;
 pub use missing_sector::missing_sector_status;
 pub use sector_outcome::{SectorCommand, SectorOutcome, find_sector_outcome, sector_outcome};
 
@@ -33,31 +32,6 @@ use crate::{
     floppy_drive::FloppyDrive,
     floppy_presence::{FloppyPresence, PresenceEdges},
 };
-
-/// Standard uPD765A platform selector for [`Upd765aFdc`].
-pub const UPD765_PLATFORM_STANDARD: u8 = 0;
-/// Sharp X68000 uPD72065 platform selector for [`Upd765aFdc`].
-pub const UPD765_PLATFORM_X68K: u8 = 1;
-/// IBM PC/AT ISA platform selector for [`Upd765aFdc`].
-pub const UPD765_PLATFORM_ISA_AT: u8 = 2;
-
-save_state::runtime_state! {
-/// Authoritative state of a platform-specialized uPD765 controller.
-#[derive(Clone)]
-pub struct Upd765aMountedState {
-    electronics: Upd765aFdcState,
-    dor: u8,
-    rate: u8,
-    disk_change: [bool; AT_DRIVE_COUNT],
-    reset_held: bool,
-    standby: bool,
-    presence: FloppyPresence,
-    media: save_state::MediaManifest,
-}}
-
-type StandardUpd765aFdc = Upd765aFdc<UPD765_PLATFORM_STANDARD>;
-#[cfg(test)]
-type X68kUpd765aFdc = Upd765aFdc<UPD765_PLATFORM_X68K>;
 
 save_state::runtime_state_enum! {
 /// FDC command processing phase.
@@ -266,38 +240,36 @@ impl Upd765aFdcState {
     }
 }
 
-/// uPD765-compatible FDC specialized for a host platform.
-pub struct Upd765aFdc<const PLATFORM: u8> {
+/// uPD765-compatible FDC.
+pub struct Upd765aFdc {
     /// Embedded state for save/restore.
     pub state: Upd765aFdcState,
-    drives: [Option<MountedFloppy>; AT_DRIVE_COUNT],
-    dor: u8,
-    rate: FdcDataRate,
-    disk_change: [bool; AT_DRIVE_COUNT],
+    /// Maximum number of step pulses of RECALIBRATE.
+    recalibrate_step_limit: u8,
+    /// Whether the two side line of an equipped drive is active.
+    two_side_line: bool,
+    /// Whether the SCAN commands execute.
+    scan_supported: bool,
+    /// Whether the host holds the reset input active.
     reset_held: bool,
-    warned_non_dma: bool,
+    /// Whether the chip is in standby.
     standby: bool,
-    /// Presence of the disks in the AT drives.
-    presence: FloppyPresence,
-    /// Sticky flag of a sector data transfer on any drive, recorded by the AT
-    /// sector read, write and format accessors.
-    access: DriveAccessFlag,
 }
 
-impl<const PLATFORM: u8> Deref for Upd765aFdc<PLATFORM> {
+impl Deref for Upd765aFdc {
     type Target = Upd765aFdcState;
     fn deref(&self) -> &Self::Target {
         &self.state
     }
 }
 
-impl<const PLATFORM: u8> DerefMut for Upd765aFdc<PLATFORM> {
+impl DerefMut for Upd765aFdc {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.state
     }
 }
 
-impl<const PLATFORM: u8> Default for Upd765aFdc<PLATFORM> {
+impl Default for Upd765aFdc {
     fn default() -> Self {
         Self::new()
     }
@@ -484,6 +456,12 @@ const CTRL_RESET: u8 = 0x80;
 /// Ref: undoc98 `io_fdd.txt`
 const CTRL_FORCED_READY: u8 = 0x40;
 
+/// Step pulses of one RECALIBRATE on the uPD765A.
+const UPD765A_RECALIBRATE_STEP_LIMIT: u8 = 77;
+
+/// Step pulses of one RECALIBRATE on the uPD72065.
+const UPD72065_RECALIBRATE_STEP_LIMIT: u8 = 255;
+
 /// Default drive equipment bitmask: 2 built-in drives equipped (bits 0-1).
 const DEFAULT_DRIVE_EQUIPPED: u8 = 0x03;
 
@@ -492,17 +470,10 @@ const CMD_PARAMS: [u8; 32] = [
     0, 0, 8, 2, 1, 8, 8, 1, 0, 8, 1, 0, 8, 5, 0, 2, 0, 8, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0,
 ];
 
-impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
-    /// Creates a new FDC in idle state with RQM set.
+impl Upd765aFdc {
+    /// Creates a new uPD765A in idle state with RQM set.
     /// 2 built-in drives (0 and 1) are equipped by default.
     pub fn new() -> Self {
-        assert!(
-            matches!(
-                PLATFORM,
-                UPD765_PLATFORM_STANDARD | UPD765_PLATFORM_X68K | UPD765_PLATFORM_ISA_AT
-            ),
-            "unsupported uPD765 platform"
-        );
         Self {
             state: Upd765aFdcState {
                 phase: FdcPhase::Idle,
@@ -542,11 +513,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 nd: false,
                 tc: false,
                 drive_equipped: DEFAULT_DRIVE_EQUIPPED,
-                drive_has_disk: if PLATFORM == UPD765_PLATFORM_ISA_AT {
-                    AT_DRIVES_READY_MASK
-                } else {
-                    0
-                },
+                drive_has_disk: 0,
                 drive_write_protected: 0,
                 drive_ready_line: 0,
                 track_zero_lines: 0x0F,
@@ -564,98 +531,23 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 scan_bytes_equal: false,
                 data_latch: 0,
             },
-            drives: [None, None],
-            dor: 0,
-            rate: FdcDataRate::Rate250Kbps,
-            disk_change: [false; AT_DRIVE_COUNT],
-            reset_held: PLATFORM == UPD765_PLATFORM_ISA_AT,
-            warned_non_dma: false,
+            recalibrate_step_limit: UPD765A_RECALIBRATE_STEP_LIMIT,
+            two_side_line: true,
+            scan_supported: false,
+            reset_held: false,
             standby: false,
-            presence: FloppyPresence::new(),
-            access: DriveAccessFlag::new(),
         }
     }
 
-    /// Captures controller electronics, AT glue, and mounted media bindings.
-    pub fn capture_mounted_state(
-        &self,
-    ) -> Result<Upd765aMountedState, save_state::StateValidationError> {
-        Ok(Upd765aMountedState {
-            electronics: self.state.clone(),
-            dor: self.dor,
-            rate: match self.rate {
-                FdcDataRate::Rate500Kbps => 0,
-                FdcDataRate::Rate300Kbps => 1,
-                FdcDataRate::Rate250Kbps => 2,
-                FdcDataRate::Rate1Mbps => 3,
-            },
-            disk_change: self.disk_change,
-            reset_held: self.reset_held,
-            standby: self.standby,
-            presence: self.presence.clone(),
-            media: self.mounted_media_manifest()?,
-        })
-    }
-
-    /// Restores controller electronics and AT glue while retaining media
-    /// contents. The presence state must match the mounted media.
-    pub fn restore_mounted_state(
-        &mut self,
-        state: Upd765aMountedState,
-    ) -> Result<(), save_state::StateValidationError> {
-        state.electronics.validate_runtime_state()?;
-        state
-            .media
-            .verify_current(&self.mounted_media_manifest()?)?;
-        let mounted_mask = self
-            .drives
-            .iter()
-            .enumerate()
-            .filter(|(_, mounted)| mounted.is_some())
-            .fold(0u8, |mask, (drive, _)| mask | (1u8 << drive));
-        state.presence.validate(mounted_mask)?;
-        let rate = match state.rate {
-            0 => FdcDataRate::Rate500Kbps,
-            1 => FdcDataRate::Rate300Kbps,
-            2 => FdcDataRate::Rate250Kbps,
-            3 => FdcDataRate::Rate1Mbps,
-            _ => {
-                return Err(save_state::StateValidationError::new(
-                    "floppy data rate is invalid",
-                ));
-            }
-        };
-        self.state = state.electronics;
-        self.dor = state.dor;
-        self.rate = rate;
-        self.disk_change = state.disk_change;
-        self.reset_held = state.reset_held;
-        self.standby = state.standby;
-        self.presence = state.presence;
-        Ok(())
-    }
-
-    /// Returns stable identities for mounted floppy slots.
-    pub fn mounted_media_manifest(
-        &self,
-    ) -> Result<save_state::MediaManifest, save_state::StateValidationError> {
-        let mut bindings = Vec::new();
-        for (drive_index, mounted) in self.drives.iter().enumerate() {
-            let Some(mounted) = mounted else {
-                continue;
-            };
-            bindings.push(save_state::MediaBinding {
-                identifier: save_state::MediaBindingId::new(format!("floppy-{drive_index}"))?,
-                slot: save_state::MediaSlot::new(save_state::MediaKind::Floppy, drive_index as u32),
-                source_path: mounted.source_path().cloned(),
-                media_type: mounted.image().format_name().to_owned(),
-                identity: mounted.identity(),
-                geometry: None,
-                write_protected: mounted.image().write_protected,
-                backend_generation: None,
-            });
+    /// Creates a new uPD72065 in idle state with RQM set.
+    /// 2 built-in drives (0 and 1) are equipped by default.
+    pub fn new_upd72065() -> Self {
+        Self {
+            recalibrate_step_limit: UPD72065_RECALIBRATE_STEP_LIMIT,
+            two_side_line: false,
+            scan_supported: true,
+            ..Self::new()
         }
-        save_state::MediaManifest::new(bindings)
     }
 
     /// Returns and clears the interrupt pending flag.
@@ -800,7 +692,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
     /// Reads the data register (FIFO). Also returns whether draining the result
     /// phase let the ready polling report a ready line change.
     pub fn read_data_reporting(&mut self) -> (u8, bool) {
-        if PLATFORM == UPD765_PLATFORM_ISA_AT && self.reset_held {
+        if self.reset_held {
             return (0xFF, false);
         }
 
@@ -867,14 +759,12 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
     /// Writes the data register (command/parameter bytes).
     /// Returns an [`FdcAction`] indicating what the bus should do.
     pub fn write_data(&mut self, value: u8) -> FdcAction {
-        if (PLATFORM == UPD765_PLATFORM_ISA_AT && self.reset_held)
-            || (PLATFORM == UPD765_PLATFORM_X68K && self.standby)
-        {
+        if self.reset_held || self.standby {
             return FdcAction::None;
         }
 
         self.state.data_latch = value;
-        let action = match self.state.phase {
+        match self.state.phase {
             FdcPhase::Idle => {
                 self.state.interrupt_pending = false;
                 let cmd_index = (value & CMD_INDEX_MASK) as usize;
@@ -928,16 +818,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 FdcAction::None
             }
             FdcPhase::Result => FdcAction::None,
-        };
-        if PLATFORM == UPD765_PLATFORM_ISA_AT
-            && action != FdcAction::None
-            && self.state.nd
-            && !self.warned_non_dma
-        {
-            warn!("AT FDC: non-DMA mode requested; only the DMA path is implemented");
-            self.warned_non_dma = true;
         }
-        action
     }
 
     /// Returns whether the last control register write raised the reset
@@ -1376,7 +1257,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
                 } else {
                     0x00
                 };
-                let two_side = if equipped && PLATFORM != UPD765_PLATFORM_X68K {
+                let two_side = if equipped && self.two_side_line {
                     ST3_TWO_SIDE
                 } else {
                     0
@@ -1475,7 +1356,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             CMD_SCAN_EQUAL | CMD_SCAN_LOW_OR_EQUAL | CMD_SCAN_HIGH_OR_EQUAL => {
                 self.select_head_and_drive(self.state.params[0]);
                 self.extract_data_params();
-                if PLATFORM == UPD765_PLATFORM_STANDARD {
+                if !self.scan_supported {
                     self.complete_error(ST0_NOT_READY, 0x00, 0x00);
                     return FdcAction::None;
                 }
@@ -1522,11 +1403,7 @@ impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
             }
             SeekTarget::TrackZero => {
                 let position = self.state.drive_cylinder[drive];
-                let limit = if PLATFORM == UPD765_PLATFORM_X68K {
-                    u8::MAX
-                } else {
-                    77
-                };
+                let limit = self.recalibrate_step_limit;
                 if !equipped {
                     self.state.drive_cylinder[drive] = 0;
                     self.state.drive_st0[drive] = ST0_ABNORMAL_TERMINATION
@@ -1615,9 +1492,9 @@ pub struct FloppyControllerState {
 /// PC-98 floppy controller with two interfaces and four retained drives.
 pub struct FloppyController {
     /// 1MB FDC (ports 0x90/0x92/0x94).
-    fdc_1mb: StandardUpd765aFdc,
+    fdc_1mb: Upd765aFdc,
     /// 640KB FDC (ports 0xC8/0xCA/0xCC).
-    fdc_640k: StandardUpd765aFdc,
+    fdc_640k: Upd765aFdc,
     /// Which FDC (0=1MB, 1=640K) is currently executing a command.
     active_interface: u8,
     /// Mounted floppy disks (up to 4 drives, shared between both FDCs).
@@ -1643,8 +1520,8 @@ impl FloppyController {
     /// Creates a new floppy controller with both FDCs in idle state.
     pub fn new() -> Self {
         Self {
-            fdc_1mb: StandardUpd765aFdc::new(),
-            fdc_640k: StandardUpd765aFdc::new(),
+            fdc_1mb: Upd765aFdc::new(),
+            fdc_640k: Upd765aFdc::new(),
             active_interface: 0,
             drives: [None, None, None, None],
             fdc_media: FDC_MEDIA_DEFAULT,
@@ -1887,30 +1764,27 @@ impl FloppyController {
     }
 
     /// Returns a reference to the 1MB FDC.
-    pub fn fdc_1mb(&self) -> &Upd765aFdc<UPD765_PLATFORM_STANDARD> {
+    pub fn fdc_1mb(&self) -> &Upd765aFdc {
         &self.fdc_1mb
     }
 
     /// Returns a mutable reference to the 1MB FDC.
-    pub fn fdc_1mb_mut(&mut self) -> &mut Upd765aFdc<UPD765_PLATFORM_STANDARD> {
+    pub fn fdc_1mb_mut(&mut self) -> &mut Upd765aFdc {
         &mut self.fdc_1mb
     }
 
     /// Returns a reference to the 640KB FDC.
-    pub fn fdc_640k(&self) -> &Upd765aFdc<UPD765_PLATFORM_STANDARD> {
+    pub fn fdc_640k(&self) -> &Upd765aFdc {
         &self.fdc_640k
     }
 
     /// Returns a mutable reference to the 640KB FDC.
-    pub fn fdc_640k_mut(&mut self) -> &mut Upd765aFdc<UPD765_PLATFORM_STANDARD> {
+    pub fn fdc_640k_mut(&mut self) -> &mut Upd765aFdc {
         &mut self.fdc_640k
     }
 
     /// Returns the FDC of an interface (0=1MB, 1=640K).
-    pub fn interface_fdc_mut(
-        &mut self,
-        interface: u8,
-    ) -> &mut Upd765aFdc<UPD765_PLATFORM_STANDARD> {
+    pub fn interface_fdc_mut(&mut self, interface: u8) -> &mut Upd765aFdc {
         if interface == 0 {
             &mut self.fdc_1mb
         } else {
@@ -1923,10 +1797,7 @@ impl FloppyController {
         &mut self,
         interface: u8,
         drive: usize,
-    ) -> (
-        &mut Upd765aFdc<UPD765_PLATFORM_STANDARD>,
-        Option<&FloppyImage>,
-    ) {
+    ) -> (&mut Upd765aFdc, Option<&FloppyImage>) {
         let image = if self.presence.present(drive) {
             self.drives[drive].as_ref().map(MountedFloppy::image)
         } else {
@@ -1947,7 +1818,7 @@ impl FloppyController {
     }
 
     /// Returns a reference to the FDC for the currently active interface.
-    pub fn active_fdc(&self) -> &Upd765aFdc<UPD765_PLATFORM_STANDARD> {
+    pub fn active_fdc(&self) -> &Upd765aFdc {
         if self.active_interface == 0 {
             &self.fdc_1mb
         } else {
@@ -1956,7 +1827,7 @@ impl FloppyController {
     }
 
     /// Returns a mutable reference to the FDC for the currently active interface.
-    pub fn active_fdc_mut(&mut self) -> &mut Upd765aFdc<UPD765_PLATFORM_STANDARD> {
+    pub fn active_fdc_mut(&mut self) -> &mut Upd765aFdc {
         if self.active_interface == 0 {
             &mut self.fdc_1mb
         } else {
@@ -2439,18 +2310,17 @@ mod tests {
 
     #[test]
     fn initial_state() {
-        let fdc = StandardUpd765aFdc::new();
+        let fdc = Upd765aFdc::new();
         assert_eq!(fdc.read_status(), MSR_RQM);
         assert_eq!(fdc.state.phase, FdcPhase::Idle);
     }
 
-    fn assert_result_position_advances_past_eot<const PLATFORM: u8>() {
+    fn assert_result_position_advances_past_eot(fdc: &mut Upd765aFdc) {
         for (mt, hd_us, expected, command_ends) in [
             (false, 0x00, (5, 0, 1), true),
             (true, 0x00, (4, 1, 1), false),
             (true, HD_US_HEAD_BIT, (5, 1, 1), true),
         ] {
-            let mut fdc = Upd765aFdc::<PLATFORM>::new();
             fdc.state.mt = mt;
             fdc.state.hd_us = hd_us;
             fdc.state.c = 4;
@@ -2465,15 +2335,15 @@ mod tests {
 
     #[test]
     fn every_platform_advances_the_result_position_past_eot() {
-        assert_result_position_advances_past_eot::<UPD765_PLATFORM_STANDARD>();
-        assert_result_position_advances_past_eot::<UPD765_PLATFORM_X68K>();
-        assert_result_position_advances_past_eot::<UPD765_PLATFORM_ISA_AT>();
+        assert_result_position_advances_past_eot(&mut Upd765aFdc::new());
+        assert_result_position_advances_past_eot(&mut Upd765aFdc::new_upd72065());
+        assert_result_position_advances_past_eot(AtFloppyController::new().chip_mut());
     }
 
     /// The selected head decides whether a multi-track transfer goes on.
     #[test]
     fn multi_track_continues_from_head_0_to_head_1_for_any_h() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_cylinder[0] = 4;
         for byte in [0xC6, 0x00, 4, 2, 8, 3, 8, 0x1B, 0xFF] {
             fdc.write_data(byte);
@@ -2491,8 +2361,8 @@ mod tests {
 
     /// Returns a controller in the execution phase of a multi-track READ DATA
     /// on cylinder 4 that starts at R = EOT = 8 of side 0.
-    fn multi_track_read_at_end_of_side_0() -> StandardUpd765aFdc {
-        let mut fdc = StandardUpd765aFdc::new();
+    fn multi_track_read_at_end_of_side_0() -> Upd765aFdc {
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_cylinder[1] = 4;
         for byte in [0xC6, 0x01, 4, 0, 8, 3, 8, 0x1B, 0xFF] {
             fdc.write_data(byte);
@@ -2502,7 +2372,7 @@ mod tests {
         fdc
     }
 
-    fn result_bytes(fdc: &mut StandardUpd765aFdc) -> [u8; 7] {
+    fn result_bytes(fdc: &mut Upd765aFdc) -> [u8; 7] {
         std::array::from_fn(|_| fdc.read_data())
     }
 
@@ -2568,7 +2438,7 @@ mod tests {
 
     #[test]
     fn specify_stores_params() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         // Specify: command 0x03, params: SRT/HUT=0xCF, HLT/ND=0x02
         let action = fdc.write_data(0x03);
         assert_eq!(action, FdcAction::None);
@@ -2586,7 +2456,7 @@ mod tests {
 
     #[test]
     fn recalibrate_starts_a_seek_and_completes_at_once() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_cylinder[0] = 10;
 
         let action = fdc.write_data(0x07); // Recalibrate
@@ -2616,7 +2486,7 @@ mod tests {
     fn recalibrate_default_limit_is_unchanged_for_normal_positions() {
         // PC-98 regression pin: recalibrating from any cylinder within the
         // default 77-step limit reaches track 0 with the unchanged ST0.
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_cylinder[1] = 77;
 
         fdc.write_data(0x07);
@@ -2628,7 +2498,7 @@ mod tests {
 
     #[test]
     fn recalibrate_over_limit_sets_equipment_check() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_cylinder[0] = 100;
 
         fdc.write_data(0x07);
@@ -2643,7 +2513,7 @@ mod tests {
 
     #[test]
     fn recalibrate_of_a_unit_without_a_drive_sets_equipment_check() {
-        let mut fdc = X68kUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new_upd72065();
         fdc.state.drive_equipped = 0x03;
 
         fdc.write_data(0x07);
@@ -2661,7 +2531,7 @@ mod tests {
     fn scan_disabled_keeps_not_ready_error() {
         // PC-98 regression pin: with scan support disabled the SCAN commands
         // keep failing with abnormal termination and Not Ready.
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.write_data(0x11);
         for parameter in [0x00u8, 0, 0, 1, 3, 8, 0x74, 1] {
             fdc.write_data(parameter);
@@ -2672,7 +2542,7 @@ mod tests {
 
     #[test]
     fn scan_enabled_starts_execution() {
-        let mut fdc = X68kUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new_upd72065();
 
         fdc.write_data(0x11);
         let mut action = FdcAction::None;
@@ -2701,7 +2571,7 @@ mod tests {
             (true, SIDE_0, 2, 8, false, (4, 1, 1), SIDE_1),
             (true, SIDE_1, 2, 8, true, (5, 1, 1), SIDE_1),
         ] {
-            let mut fdc = X68kUpd765aFdc::new();
+            let mut fdc = Upd765aFdc::new_upd72065();
             fdc.state.mt = mt;
             fdc.state.hd_us = side;
             (fdc.state.c, fdc.state.h, fdc.state.r) = (4, 0, record);
@@ -2717,7 +2587,7 @@ mod tests {
 
     #[test]
     fn scan_comparison_tracks_condition_per_sector() {
-        let mut fdc = X68kUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new_upd72065();
 
         fdc.write_data(0x11);
         for parameter in [0x00u8, 0, 0, 1, 0, 8, 0x74, 1] {
@@ -2760,7 +2630,7 @@ mod tests {
             (CMD_SCAN_LOW_OR_EQUAL, [0x10, 0xFF], [0xFF, 0x20], HIT),
             (CMD_SCAN_HIGH_OR_EQUAL, [0x10, 0xFF], [0xFF, 0x20], HIT),
         ] {
-            let mut fdc = X68kUpd765aFdc::new();
+            let mut fdc = Upd765aFdc::new_upd72065();
             fdc.write_data(command);
             for parameter in [0, 0, 0, 1, 0, 8, 0x74, 1] {
                 fdc.write_data(parameter);
@@ -2779,7 +2649,7 @@ mod tests {
 
     #[test]
     fn dma_execution_read_serves_bytes_without_ndm() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.write_data(0x06);
         for parameter in [0x00u8, 0, 0, 1, 0, 8, 0x74, 0xFF] {
             fdc.write_data(parameter);
@@ -2794,7 +2664,7 @@ mod tests {
 
     #[test]
     fn dma_execution_write_accumulates_bytes() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.write_data(0x05);
         for parameter in [0x00u8, 0, 0, 1, 0, 8, 0x74, 0xFF] {
             fdc.write_data(parameter);
@@ -2809,7 +2679,7 @@ mod tests {
 
     #[test]
     fn seek_starts_a_seek_and_completes_at_once() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         let action = fdc.write_data(0x0F); // Seek
         assert_eq!(action, FdcAction::None);
         fdc.write_data(0x01); // Drive 1
@@ -2830,7 +2700,7 @@ mod tests {
 
     #[test]
     fn sense_interrupt_after_recalibrate() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x0F;
         fdc.write_data(0x07);
         fdc.write_data(0x02); // Drive 2
@@ -2852,7 +2722,7 @@ mod tests {
 
     #[test]
     fn deferred_seek_keeps_drive_busy_until_sense_interrupt_status_takes_it() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.write_data(CMD_SEEK);
         fdc.write_data(0x01);
         fdc.write_data(42);
@@ -2876,7 +2746,7 @@ mod tests {
 
     #[test]
     fn drive_busy_bits_of_running_seeks_stay_set_through_other_commands() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x0F;
         for byte in [CMD_SEEK, 0x00, 76] {
             fdc.write_data(byte);
@@ -2915,7 +2785,7 @@ mod tests {
 
     #[test]
     fn sense_drive_status_reports_the_track_zero_signal() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_cylinder[0] = 0;
         fdc.set_track_zero_line(0, false);
         fdc.write_data(CMD_SENSE_DRIVE_STATUS);
@@ -2933,7 +2803,7 @@ mod tests {
 
     #[test]
     fn sense_interrupt_consumes_one_drive_status_and_retains_the_others() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_st0[0] = ST0_SEEK_END;
         fdc.state.drive_st0[1] = ST0_READY_LINE_CHANGED | 0x01;
         fdc.state.interrupt_pending = true;
@@ -2954,7 +2824,7 @@ mod tests {
 
     #[test]
     fn sense_interrupt_without_pending_irq_returns_invalid_st0() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
 
         let action = fdc.write_data(0x08);
         assert_eq!(action, FdcAction::None);
@@ -2965,7 +2835,7 @@ mod tests {
     }
 
     /// Issues SENSE INTERRUPT STATUS and returns ST0, draining the PCN byte.
-    fn sense_interrupt_st0(fdc: &mut StandardUpd765aFdc) -> u8 {
+    fn sense_interrupt_st0(fdc: &mut Upd765aFdc) -> u8 {
         fdc.write_data(0x08);
         let st0 = fdc.read_data();
         if st0 != ST0_INVALID_COMMAND {
@@ -2976,7 +2846,7 @@ mod tests {
 
     #[test]
     fn ready_line_change_raises_interrupt_reported_by_sense() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x03;
 
         assert!(fdc.signal_ready_line_change(1, true));
@@ -2993,7 +2863,7 @@ mod tests {
 
     #[test]
     fn disk_swap_reports_not_ready_before_ready() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x03;
         fdc.latch_ready_line(0, true);
 
@@ -3012,7 +2882,7 @@ mod tests {
 
     #[test]
     fn swap_back_before_sense_reports_one_not_ready() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x01;
         fdc.latch_ready_line(0, true);
 
@@ -3030,7 +2900,7 @@ mod tests {
 
     #[test]
     fn latched_ready_line_reports_nothing() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x01;
         fdc.latch_ready_line(0, true);
         assert!(!fdc.state.interrupt_pending);
@@ -3039,7 +2909,7 @@ mod tests {
 
     #[test]
     fn ready_line_change_waits_for_idle_and_ignores_unequipped() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x01;
 
         assert!(!fdc.signal_ready_line_change(1, true));
@@ -3060,7 +2930,7 @@ mod tests {
 
     #[test]
     fn specify_reports_pending_ready_line_change() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x01;
         fdc.write_data(0x03);
         fdc.signal_ready_line_change(0, true);
@@ -3071,7 +2941,7 @@ mod tests {
 
     #[test]
     fn forced_ready_holds_ready_line_change() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x01;
         fdc.latch_ready_line(0, true);
         fdc.write_control(CTRL_FORCED_READY);
@@ -3083,7 +2953,7 @@ mod tests {
 
     #[test]
     fn reset_drops_unreported_ready_line_change() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x01;
         fdc.write_data(0x04);
         fdc.signal_ready_line_change(0, true);
@@ -3096,7 +2966,7 @@ mod tests {
 
     #[test]
     fn read_data_returns_start_read_data() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         // READ DATA: 0x46 = MT=0, MF=1, SK=0, cmd=0x06
         let action = fdc.write_data(0x46);
         assert_eq!(action, FdcAction::None);
@@ -3117,7 +2987,7 @@ mod tests {
 
     #[test]
     fn read_id_returns_start_read_id() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         // READ ID: 0x4A = MF=1, cmd=0x0A
         let action = fdc.write_data(0x4A);
         assert_eq!(action, FdcAction::None);
@@ -3129,7 +2999,7 @@ mod tests {
 
     #[test]
     fn write_data_returns_start_write_data() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         // WRITE DATA: 0x45 = MT=0, MF=1, SK=0, cmd=0x05
         let action = fdc.write_data(0x45);
         assert_eq!(action, FdcAction::None);
@@ -3149,7 +3019,7 @@ mod tests {
 
     #[test]
     fn complete_success_fills_result() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         // Simulate a READ DATA that entered execution.
         fdc.state.phase = FdcPhase::Execution;
         fdc.state.hd_us = 0x00;
@@ -3181,7 +3051,7 @@ mod tests {
 
     #[test]
     fn complete_success_with_status_keeps_normal_termination() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.phase = FdcPhase::Execution;
         fdc.state.hd_us = 0x00;
         fdc.state.r = 1;
@@ -3197,7 +3067,7 @@ mod tests {
 
     #[test]
     fn read_diagnostic_is_recognised_as_read_track() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.write_data(0x42); // READ DIAGNOSTIC (READ TRACK), MFM
         for byte in [0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x1B, 0xFF] {
             fdc.write_data(byte);
@@ -3209,7 +3079,7 @@ mod tests {
 
     #[test]
     fn complete_error_sets_abnormal() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.phase = FdcPhase::Execution;
         fdc.state.hd_us = 0x01; // Drive 1
         fdc.state.c = 5;
@@ -3226,7 +3096,7 @@ mod tests {
 
     #[test]
     fn sense_drive_status_equipped() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x03; // Drives 0 and 1 equipped.
         fdc.state.control = 0x40; // Forced ready.
         fdc.write_data(0x04); // Sense Drive Status
@@ -3240,7 +3110,7 @@ mod tests {
 
     #[test]
     fn sense_drive_status_equipped_no_disk_not_ready() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x01; // Drive 0 equipped.
         // drive_has_disk = 0 (no disk), control = 0 (no FRY).
         fdc.write_data(0x04); // Sense Drive Status
@@ -3258,7 +3128,7 @@ mod tests {
 
     #[test]
     fn sense_drive_status_equipped_with_disk_ready() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x01; // Drive 0 equipped.
         fdc.state.drive_has_disk = 0x01; // Disk inserted in drive 0.
         // control = 0 (no FRY).
@@ -3272,7 +3142,7 @@ mod tests {
 
     #[test]
     fn sense_drive_status_forced_ready_no_disk() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x01; // Drive 0 equipped.
         // drive_has_disk = 0 (no disk).
         fdc.state.control = CTRL_FORCED_READY; // FRY set.
@@ -3286,7 +3156,7 @@ mod tests {
 
     #[test]
     fn sense_drive_status_not_equipped() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_equipped = 0x00; // No drives equipped.
         fdc.write_data(0x04); // Sense Drive Status
         fdc.write_data(0x00); // Drive 0
@@ -3302,7 +3172,7 @@ mod tests {
 
     #[test]
     fn write_control_reset() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_st0[0] = 0x20;
 
         // Rising edge of bit 7 triggers reset.
@@ -3313,7 +3183,7 @@ mod tests {
 
     #[test]
     fn current_track_index() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_cylinder[2] = 10;
         fdc.state.hd_us = 0x06; // head=1, drive=2
         assert_eq!(fdc.current_track_index(), 10 * 2 + 1);
@@ -3366,7 +3236,7 @@ mod tests {
 
     #[test]
     fn pio_read_streams_sector_bytes_with_drq_pacing() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         let sector = [0x11u8, 0x22, 0x33];
         fdc.begin_pio_read(&sector);
 
@@ -3388,7 +3258,7 @@ mod tests {
 
     #[test]
     fn pio_read_before_drq_does_not_consume_byte() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         let sector = [0x11u8, 0x22];
         fdc.begin_pio_read(&sector);
 
@@ -3403,7 +3273,7 @@ mod tests {
 
     #[test]
     fn pio_write_accepts_sector_bytes() {
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.nd = true;
         fdc.begin_pio_write(3);
         assert_eq!(fdc.read_status(), MSR_EXM | MSR_CB);
@@ -3422,7 +3292,7 @@ mod tests {
     fn pio_fields_do_not_affect_dma_read_data_path() {
         // With exec_pio false (the DMA path), read_data behaves exactly as before:
         // 0xFF outside the result phase, result bytes inside it.
-        let mut fdc = StandardUpd765aFdc::new();
+        let mut fdc = Upd765aFdc::new();
         fdc.state.phase = FdcPhase::Execution;
         assert_eq!(fdc.read_data(), 0xFF, "DMA execution serves no data bytes");
 

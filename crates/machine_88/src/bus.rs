@@ -27,7 +27,7 @@ use device::{
     palette_pc88::{BACKGROUND_PEN, Pc88Palette},
     pc80s31k::{Pc80s31kMemory, Pc80s31kPpiLink},
     soundboard_ii::SoundboardII,
-    upd765a_fdc::{FloppyController, UPD765_PLATFORM_STANDARD, Upd765aFdc},
+    upd765a_fdc::{FloppyController, Upd765aFdc},
     upd3301_crtc::{STATUS_DISPLAY_ENABLE, STATUS_UNDERRUN, Upd3301},
     upd4990a_rtc::Upd4990aRtc,
 };
@@ -355,7 +355,7 @@ pub struct Pc8801Bus<T: TraceSink = NoTrace> {
     /// clock-ratio conversion, plus the time a trace yield leaves unpaid.
     pub(crate) sub_clock_credit: u64,
     /// Disk sub-CPU uPD765A FDC (driven by programmed I/O, no DMA).
-    pub(crate) fdc: Upd765aFdc<UPD765_PLATFORM_STANDARD>,
+    pub(crate) fdc: Upd765aFdc,
     /// Floppy drive store (reused for mounting and sector access).
     pub(crate) floppy: FloppyController,
     /// Linked main and disk-side PPI mailbox.

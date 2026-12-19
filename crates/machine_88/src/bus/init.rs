@@ -10,7 +10,7 @@ use device::{
     palette_pc88::Pc88Palette,
     pc80s31k::{Pc80s31kMemory, Pc80s31kPpiLink},
     soundboard_ii::SoundboardII,
-    upd765a_fdc::{FloppyController, UPD765_PLATFORM_STANDARD, Upd765aFdc},
+    upd765a_fdc::{FloppyController, Upd765aFdc},
     upd3301_crtc::Upd3301,
     upd4990a_rtc::Upd4990aRtc,
 };
@@ -156,7 +156,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
             sub_cycle: 0,
             sub_to_main_shift,
             sub_clock_credit: 0,
-            fdc: Upd765aFdc::<UPD765_PLATFORM_STANDARD>::new(),
+            fdc: Upd765aFdc::new(),
             floppy: FloppyController::new(),
             ppi_link: Pc80s31kPpiLink::new(),
             drive_mode: 0,

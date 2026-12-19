@@ -33,7 +33,7 @@ use device::{
     mouse_serial::SerialMouse,
     mpu401::Mpu401,
     sound_blaster_16::{SB16_PLATFORM_ISA_AT, SoundBlaster16},
-    upd765a_fdc::{UPD765_PLATFORM_ISA_AT, Upd765aFdc},
+    upd765a_fdc::AtFloppyController,
     vga::{RetraceStatus, Vga, VgaRenderMode as DeviceVgaRenderMode},
 };
 use software_renderer::{
@@ -105,7 +105,7 @@ pub(crate) struct AtBusState {
     pic: device::i8259a_pic::I8259aPicState,
     pit: device::i8253_pit::I8253PitState,
     dma: device::at_dma::AtDmaState,
-    fdc: device::upd765a_fdc::Upd765aMountedState,
+    fdc: device::upd765a_fdc::AtFloppyControllerState,
     fdc_reset_poll_pending: bool,
     ide: device::ide::AtIdeControllerState,
     ide_secondary: device::ide::AtAtapiControllerState,
@@ -160,7 +160,7 @@ pub struct AtBus<T: TraceSink = NoTrace> {
     /// Dual-8237 DMA front-end.
     pub(crate) dma: AtDma,
     /// AT floppy disk controller with its two drives.
-    pub(crate) fdc: Upd765aFdc<UPD765_PLATFORM_ISA_AT>,
+    pub(crate) fdc: AtFloppyController,
     /// Whether the next FDC interrupt event delivers the reset polling drain.
     pub(crate) fdc_reset_poll_pending: bool,
     /// IDE primary channel with up to two hard drives.
@@ -262,7 +262,7 @@ impl<T: TraceSink> AtBus<T> {
             pic: I8259aPic::new_zeroed(),
             pit: I8253Pit::new_zeroed(),
             dma: AtDma::new(),
-            fdc: Upd765aFdc::new(),
+            fdc: AtFloppyController::new(),
             fdc_reset_poll_pending: false,
             ide: AtIdeController::new(),
             ide_secondary: AtAtapiController::new(sample_rate),
@@ -1883,7 +1883,7 @@ mod tests {
         for byte in [0x0F, 0x00, 5] {
             Bus::io_write_byte(&mut bus, 0x3F5, byte);
         }
-        assert_eq!(bus.fdc.state.drive_cylinder[0], 5);
+        assert_eq!(bus.fdc.chip().state.drive_cylinder[0], 5);
         assert!(bus.take_drive_activity().is_idle());
     }
 

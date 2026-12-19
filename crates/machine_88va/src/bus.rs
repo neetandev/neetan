@@ -33,7 +33,7 @@ use device::{
     soundboard_ii::SoundboardII,
     system_port_pc88va::SysPortVa,
     tsp_pc88va::{FramePhase, HsyncMode, Sysp4Phase, TspMemEffect, TspState},
-    upd765a_fdc::{FloppyController, UPD765_PLATFORM_STANDARD, Upd765aFdc},
+    upd765a_fdc::{FloppyController, Upd765aFdc},
     upd4990a_rtc::Upd4990aRtc,
     upd71071_dma::Upd71071Dma,
     video_pc88va::VideoVa,
@@ -178,7 +178,7 @@ pub struct Pc88VaBus<T: TraceSink = NoTrace> {
     /// clock-ratio conversion, plus the time a trace yield leaves unpaid.
     pub(crate) sub_clock_credit: u64,
     /// uPD765A floppy disk controller, driven by the sub-CPU via PIO.
-    pub(crate) fdc: Upd765aFdc<UPD765_PLATFORM_STANDARD>,
+    pub(crate) fdc: Upd765aFdc,
     /// Mounted floppy images.
     pub(crate) floppy: FloppyController,
     /// Linked main and disk-side PPI mailbox.

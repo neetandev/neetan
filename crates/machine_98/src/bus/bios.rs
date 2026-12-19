@@ -20,7 +20,7 @@ mod serial_rs232c;
 mod timer;
 
 use common::{Cpu, CpuAccess, SegmentRegister, inspect::capture_x86_snapshot, warn};
-use device::upd765a_fdc::{UPD765_PLATFORM_STANDARD, Upd765aFdc};
+use device::upd765a_fdc::Upd765aFdc;
 pub(super) use graphics::{PRXDUPD_5MHZ_ALLOWED, PRXDUPD_ADDRESS};
 pub(super) use port_writes::PORT_WRITE_CAPACITY;
 
@@ -425,7 +425,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.memory.state.ram[addr + 1] = bytes[1];
     }
 
-    fn fdc_drain_results(fdc: &mut Upd765aFdc<UPD765_PLATFORM_STANDARD>, dest: &mut [u8]) -> usize {
+    fn fdc_drain_results(fdc: &mut Upd765aFdc, dest: &mut [u8]) -> usize {
         let mut count = 0;
         while count < dest.len() {
             let status = fdc.read_status();

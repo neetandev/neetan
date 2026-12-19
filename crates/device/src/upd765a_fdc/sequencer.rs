@@ -791,10 +791,10 @@ impl FdcSequencer {
     /// Runs the item that is due at `now`, if any, and returns the action of
     /// the machine. A data command step stops when the controller left the
     /// execution phase, for example after a reset.
-    pub fn advance<const PLATFORM: u8>(
+    pub fn advance(
         &mut self,
         now: u64,
-        fdc: &mut Upd765aFdc<PLATFORM>,
+        fdc: &mut Upd765aFdc,
         medium: &mut SequencerMedium<'_>,
     ) -> SequencerAction {
         let Some((due, item)) = self.next_item() else {
@@ -820,9 +820,9 @@ impl FdcSequencer {
     }
 
     /// Runs the due step of the data command.
-    fn advance_data<const PLATFORM: u8>(
+    fn advance_data(
         &mut self,
-        fdc: &mut Upd765aFdc<PLATFORM>,
+        fdc: &mut Upd765aFdc,
         medium: &mut ActiveMedium<'_>,
     ) -> SequencerAction {
         if self.state.step != SequencerStep::Interrupt && fdc.state.phase != FdcPhase::Execution {
@@ -892,10 +892,10 @@ impl FdcSequencer {
     /// takes the time at which the spindle now reaches it, and waits for the
     /// rotation when the spindle stops before it. A command that waits for a
     /// disk starts its search.
-    pub fn follow_spindle<const PLATFORM: u8>(
+    pub fn follow_spindle(
         &mut self,
         now: u64,
-        fdc: &mut Upd765aFdc<PLATFORM>,
+        fdc: &mut Upd765aFdc,
         medium: &mut SequencerMedium<'_>,
     ) {
         if fdc.state.phase != FdcPhase::Execution
@@ -931,10 +931,10 @@ impl FdcSequencer {
     /// `density`. A drive that is not ready ends the seek with Not Ready. The
     /// controller turns idle and polls the ready lines. Returns
     /// [`SequencerAction::Interrupt`] when the polling reported a change.
-    pub fn start_seek<const PLATFORM: u8>(
+    pub fn start_seek(
         &mut self,
         now: u64,
-        fdc: &mut Upd765aFdc<PLATFORM>,
+        fdc: &mut Upd765aFdc,
         drive: usize,
         target: SeekTarget,
         density: MediaDensity,
@@ -950,10 +950,10 @@ impl FdcSequencer {
     }
 
     /// Fills the seek slot of a drive for SEEK or RECALIBRATE.
-    fn schedule_seek<const PLATFORM: u8>(
+    fn schedule_seek(
         &mut self,
         now: u64,
-        fdc: &mut Upd765aFdc<PLATFORM>,
+        fdc: &mut Upd765aFdc,
         drive: usize,
         target: SeekTarget,
         density: MediaDensity,
@@ -1014,7 +1014,7 @@ impl FdcSequencer {
 
     /// Returns whether the RDY input of the controller is active for a drive.
     /// The forced ready signal holds it active on all four unit selects.
-    fn ready_input<const PLATFORM: u8>(fdc: &Upd765aFdc<PLATFORM>, drive: usize) -> bool {
+    fn ready_input(fdc: &Upd765aFdc, drive: usize) -> bool {
         fdc.state.control & CTRL_FORCED_READY != 0 || fdc.drive_ready(drive)
     }
 
@@ -1031,10 +1031,10 @@ impl FdcSequencer {
     /// status per drive: the Seek End status replaces an untaken ready line
     /// change of the drive. It waits while the controller is busy with a
     /// command and follows when the controller turns idle.
-    fn advance_seek<const PLATFORM: u8>(
+    fn advance_seek(
         &mut self,
         drive: usize,
-        fdc: &mut Upd765aFdc<PLATFORM>,
+        fdc: &mut Upd765aFdc,
         drives: &mut [FloppyDrive; DRIVE_COUNT],
     ) -> SequencerAction {
         let slot = self.state.seek_slots[drive].clone();
@@ -1062,11 +1062,11 @@ impl FdcSequencer {
 
     /// Runs one tick of a seek: it compares the head position with the
     /// target, then sends a step pulse or ends the seek.
-    fn seek_tick<const PLATFORM: u8>(
+    fn seek_tick(
         &mut self,
         drive: usize,
         now: u64,
-        fdc: &mut Upd765aFdc<PLATFORM>,
+        fdc: &mut Upd765aFdc,
         drives: &mut [FloppyDrive; DRIVE_COUNT],
     ) {
         let slot = &mut self.state.seek_slots[drive];
@@ -1113,7 +1113,7 @@ impl FdcSequencer {
 
     /// Holds the controller in reset: every operation ends, the head unloads,
     /// and the ready polling stops with every drive reported as not ready.
-    pub fn assert_reset<const PLATFORM: u8>(&mut self, fdc: &mut Upd765aFdc<PLATFORM>) {
+    pub fn assert_reset(&mut self, fdc: &mut Upd765aFdc) {
         let busy = self.state.status_busy_until_nanoseconds;
         let origin = self.state.tick_origin_nanoseconds;
         self.state = Self::new(self.timing).state;
@@ -1136,10 +1136,7 @@ impl FdcSequencer {
     /// Polls the ready lines after a reset release. Every drive whose RDY
     /// input is active reports a ready line change. The forced ready signal
     /// holds RDY active on all four unit selects.
-    fn poll_after_reset<const PLATFORM: u8>(
-        &mut self,
-        fdc: &mut Upd765aFdc<PLATFORM>,
-    ) -> SequencerAction {
+    fn poll_after_reset(&mut self, fdc: &mut Upd765aFdc) -> SequencerAction {
         self.state.reset_poll_pending = false;
         fdc.state.ready_polling_held = false;
         let forced_ready = fdc.state.control & CTRL_FORCED_READY != 0;
@@ -1170,7 +1167,7 @@ impl FdcSequencer {
     }
 
     /// Returns the head load time of the active command.
-    fn head_load_nanoseconds<const PLATFORM: u8>(&self, fdc: &Upd765aFdc<PLATFORM>) -> u64 {
+    fn head_load_nanoseconds(&self, fdc: &Upd765aFdc) -> u64 {
         let units = match fdc.state.hlt & 0x7F {
             0 => UPD765A_HEAD_LOAD_ZERO_UNITS,
             value => u64::from(value),
@@ -1179,7 +1176,7 @@ impl FdcSequencer {
     }
 
     /// Returns the head unload time of the active command.
-    fn head_unload_nanoseconds<const PLATFORM: u8>(&self, fdc: &Upd765aFdc<PLATFORM>) -> u64 {
+    fn head_unload_nanoseconds(&self, fdc: &Upd765aFdc) -> u64 {
         let units = match fdc.state.hut & 0x0F {
             0 => UPD765A_HEAD_UNLOAD_ZERO_UNITS,
             value => u64::from(value),
@@ -1191,11 +1188,11 @@ impl FdcSequencer {
     /// write at `now` that started a command or produced a result. The
     /// latency follows the controller clock of `density`, the data rate
     /// selected at this time.
-    pub fn note_data_write<const PLATFORM: u8>(
+    pub fn note_data_write(
         &mut self,
         now: u64,
         phase_before: FdcPhase,
-        fdc: &Upd765aFdc<PLATFORM>,
+        fdc: &Upd765aFdc,
         density: MediaDensity,
     ) {
         let latencies = self.timing.latencies(density);
@@ -1284,18 +1281,15 @@ impl FdcSequencer {
     /// Returns the track under the selected head of the drive, on the
     /// cylinder where its carriage comes to rest. The head reads no ID before
     /// it rests there.
-    fn physical_track_index<const PLATFORM: u8>(
-        fdc: &Upd765aFdc<PLATFORM>,
-        medium: &ActiveMedium<'_>,
-    ) -> usize {
+    fn physical_track_index(fdc: &Upd765aFdc, medium: &ActiveMedium<'_>) -> usize {
         let cylinder = usize::from(medium.drive.resting_cylinder());
         cylinder * 2 + usize::from(fdc.selected_head())
     }
 
     /// Returns the recording mode and bytes per second of a track when the
     /// controller can read its address marks.
-    fn readable_track<const PLATFORM: u8>(
-        fdc: &Upd765aFdc<PLATFORM>,
+    fn readable_track(
+        fdc: &Upd765aFdc,
         medium: &ActiveMedium<'_>,
         track_index: usize,
     ) -> Option<(TrackEncoding, u32)> {
@@ -1320,7 +1314,7 @@ impl FdcSequencer {
     }
 
     /// Returns the completion latency of the active command.
-    fn completion_latency<const PLATFORM: u8>(&self, fdc: &Upd765aFdc<PLATFORM>) -> u64 {
+    fn completion_latency(&self, fdc: &Upd765aFdc) -> u64 {
         match fdc.state.active_command {
             FdcCommand::WriteData | FdcCommand::FormatTrack => {
                 self.latencies().write_completion_nanoseconds
@@ -1333,9 +1327,9 @@ impl FdcSequencer {
 
     /// Schedules the result phase `at` plus the completion latency with the
     /// given status bits.
-    fn schedule_completion<const PLATFORM: u8>(
+    fn schedule_completion(
         &mut self,
-        fdc: &Upd765aFdc<PLATFORM>,
+        fdc: &Upd765aFdc,
         at: u64,
         abnormal: bool,
         st0: u8,
@@ -1352,11 +1346,7 @@ impl FdcSequencer {
 
     /// Ends a command the sequencer does not run, such as SCAN, with
     /// abnormal termination.
-    fn end_unsupported_command<const PLATFORM: u8>(
-        &mut self,
-        fdc: &Upd765aFdc<PLATFORM>,
-        now: u64,
-    ) {
+    fn end_unsupported_command(&mut self, fdc: &Upd765aFdc, now: u64) {
         self.schedule_completion(fdc, now, true, 0, 0, 0);
     }
 
@@ -1364,11 +1354,7 @@ impl FdcSequencer {
     /// loaded on the drive, and starts the first step of the command. A head
     /// that loads waits the head load time of the controller, and the drive
     /// reads after its settle time from the start of the load.
-    fn begin_command<const PLATFORM: u8>(
-        &mut self,
-        fdc: &mut Upd765aFdc<PLATFORM>,
-        medium: &ActiveMedium<'_>,
-    ) {
+    fn begin_command(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
         let now = self.state.step_nanoseconds;
         let command = fdc.state.active_command;
         if !medium.ready {
@@ -1402,11 +1388,7 @@ impl FdcSequencer {
 
     /// Starts the first step of a command with the head loaded: the ID
     /// search, or the wait for the index of FORMAT TRACK and READ DIAGNOSTIC.
-    fn begin_first_step<const PLATFORM: u8>(
-        &mut self,
-        fdc: &mut Upd765aFdc<PLATFORM>,
-        medium: &ActiveMedium<'_>,
-    ) {
+    fn begin_first_step(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
         let now = self.state.step_nanoseconds;
         match fdc.state.active_command {
             FdcCommand::ReadData if fdc.is_read_track() => {
@@ -1451,10 +1433,10 @@ impl FdcSequencer {
     /// `index_pulses` index pulses. The head reads no ID before it settles
     /// after a step. Without a disk the index sensor gives no pulses, and the
     /// search waits until a reset.
-    fn search<const PLATFORM: u8>(
+    fn search(
         &mut self,
         now: u64,
-        fdc: &mut Upd765aFdc<PLATFORM>,
+        fdc: &mut Upd765aFdc,
         medium: &ActiveMedium<'_>,
         index_pulses: u64,
     ) {
@@ -1601,20 +1583,20 @@ impl FdcSequencer {
     }
 
     /// Returns whether the active command is READ DIAGNOSTIC.
-    fn reads_diagnostic<const PLATFORM: u8>(fdc: &Upd765aFdc<PLATFORM>) -> bool {
+    fn reads_diagnostic(fdc: &Upd765aFdc) -> bool {
         fdc.state.active_command == FdcCommand::ReadData && fdc.is_read_track()
     }
 
     /// Returns the bytes of the data field the size code of the command
     /// names. The datasheet reads and writes 128 bytes shifted left by N,
     /// with N limited to 7.
-    fn field_length<const PLATFORM: u8>(fdc: &Upd765aFdc<PLATFORM>) -> usize {
+    fn field_length(fdc: &Upd765aFdc) -> usize {
         SECTOR_LENGTH_UNIT << fdc.state.n.min(MAX_SIZE_CODE)
     }
 
     /// Returns the bytes a read transfers to the host. With N = 0 the
     /// datasheet transfers DTL bytes of the 128-byte field.
-    fn read_transfer_length<const PLATFORM: u8>(fdc: &Upd765aFdc<PLATFORM>) -> usize {
+    fn read_transfer_length(fdc: &Upd765aFdc) -> usize {
         if fdc.state.n == 0 {
             usize::from(fdc.state.dtl).min(SECTOR_LENGTH_UNIT)
         } else {
@@ -1624,10 +1606,10 @@ impl FdcSequencer {
 
     /// Serves READ ID in the fixed-delay profile: the readable IDs of a track
     /// follow one another in recording order, one per command.
-    fn read_id_in_sequence<const PLATFORM: u8>(
+    fn read_id_in_sequence(
         &mut self,
         now: u64,
-        fdc: &mut Upd765aFdc<PLATFORM>,
+        fdc: &mut Upd765aFdc,
         medium: &ActiveMedium<'_>,
         track_index: usize,
     ) {
@@ -1658,12 +1640,7 @@ impl FdcSequencer {
 
     /// Schedules the completion of READ ID. An ID with a CRC error ends with
     /// Data Error.
-    fn complete_read_id<const PLATFORM: u8>(
-        &mut self,
-        fdc: &Upd765aFdc<PLATFORM>,
-        now: u64,
-        defect: SectorDefect,
-    ) {
+    fn complete_read_id(&mut self, fdc: &Upd765aFdc, now: u64, defect: SectorDefect) {
         if defect == SectorDefect::IdCrcError {
             self.schedule_completion(fdc, now, true, 0, ST1_DATA_ERROR, 0);
         } else {
@@ -1681,17 +1658,13 @@ impl FdcSequencer {
     /// Returns whether the data address mark of a sector differs from the
     /// mark the active read command expects: READ DELETED DATA expects a
     /// deleted mark, READ DATA and READ DIAGNOSTIC a normal one.
-    fn control_mark<const PLATFORM: u8>(fdc: &Upd765aFdc<PLATFORM>, sector: &D88Sector) -> bool {
+    fn control_mark(fdc: &Upd765aFdc, sector: &D88Sector) -> bool {
         sector.has_deleted_mark() != fdc.is_read_deleted()
     }
 
     /// Acts on the ID field of the found sector after its CRC and starts the
     /// transfer of its data field.
-    fn on_id_found<const PLATFORM: u8>(
-        &mut self,
-        fdc: &mut Upd765aFdc<PLATFORM>,
-        medium: &mut ActiveMedium<'_>,
-    ) {
+    fn on_id_found(&mut self, fdc: &mut Upd765aFdc, medium: &mut ActiveMedium<'_>) {
         let now = self.state.step_nanoseconds;
         let sector = self.found_sector(medium);
         let defect = sector.map_or(SectorDefect::None, D88Sector::defect);
@@ -1780,11 +1753,7 @@ impl FdcSequencer {
     /// Schedules the cell of the next data byte, or the end of the data field
     /// after the last byte. The bytes follow the data rate from the first
     /// cell of the data field, also past the end of a revolution.
-    fn schedule_data_byte<const PLATFORM: u8>(
-        &mut self,
-        fdc: &Upd765aFdc<PLATFORM>,
-        medium: &ActiveMedium<'_>,
-    ) {
+    fn schedule_data_byte(&mut self, fdc: &Upd765aFdc, medium: &ActiveMedium<'_>) {
         if self.state.byte_index >= self.state.byte_count {
             let crc_end = self.state.crc_end_position;
             self.schedule_at_position(medium.drive, SequencerStep::SectorEnd, crc_end);
@@ -1806,15 +1775,15 @@ impl FdcSequencer {
     }
 
     /// Returns whether the host serviced every byte offered so far.
-    fn bytes_serviced<const PLATFORM: u8>(&self, fdc: &Upd765aFdc<PLATFORM>) -> bool {
+    fn bytes_serviced(&self, fdc: &Upd765aFdc) -> bool {
         fdc.state.exec_index >= self.state.byte_index
     }
 
     /// Offers the due data byte, or ends the data field at a terminal count or
     /// an overrun.
-    fn offer_data_byte<const PLATFORM: u8>(
+    fn offer_data_byte(
         &mut self,
-        fdc: &mut Upd765aFdc<PLATFORM>,
+        fdc: &mut Upd765aFdc,
         medium: &ActiveMedium<'_>,
     ) -> SequencerAction {
         let now = self.state.step_nanoseconds;
@@ -1838,11 +1807,7 @@ impl FdcSequencer {
     /// Ends the data field after its CRC. The controller checks the CRC of a
     /// read also after a terminal count. A Data Error or a Control Mark ends
     /// READ DATA with R at the sector.
-    fn end_sector<const PLATFORM: u8>(
-        &mut self,
-        fdc: &mut Upd765aFdc<PLATFORM>,
-        medium: &ActiveMedium<'_>,
-    ) -> SequencerAction {
+    fn end_sector(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) -> SequencerAction {
         let now = self.state.step_nanoseconds;
         if !fdc.state.tc && !self.bytes_serviced(fdc) {
             self.schedule_completion(fdc, now, true, 0, ST1_OVERRUN, 0);
@@ -1878,11 +1843,7 @@ impl FdcSequencer {
 
     /// Ends the command at a terminal count or at EOT, or searches the next
     /// sector.
-    fn decide_after_sector<const PLATFORM: u8>(
-        &mut self,
-        fdc: &mut Upd765aFdc<PLATFORM>,
-        medium: &ActiveMedium<'_>,
-    ) {
+    fn decide_after_sector(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
         let now = self.state.step_nanoseconds;
         if fdc.state.tc {
             fdc.advance_sector();
@@ -1902,11 +1863,7 @@ impl FdcSequencer {
     /// Ends READ DIAGNOSTIC at a terminal count or after EOT sectors, or
     /// reads the next ID that passes the head with R advanced by one. The
     /// datasheet counts the sectors against EOT and ignores MT and SK.
-    fn decide_after_diagnostic_sector<const PLATFORM: u8>(
-        &mut self,
-        fdc: &mut Upd765aFdc<PLATFORM>,
-        medium: &ActiveMedium<'_>,
-    ) {
+    fn decide_after_diagnostic_sector(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
         let now = self.state.step_nanoseconds;
         self.state.diagnostic_sectors = self.state.diagnostic_sectors.wrapping_add(1);
         if fdc.state.tc {
@@ -1923,11 +1880,7 @@ impl FdcSequencer {
 
     /// Returns the layout FORMAT TRACK records: one sector per ID of the
     /// transfer with the size code and the gap 3 of the command.
-    fn format_layout<const PLATFORM: u8>(
-        &self,
-        fdc: &Upd765aFdc<PLATFORM>,
-        medium: &ActiveMedium<'_>,
-    ) -> TrackLayout {
+    fn format_layout(&self, fdc: &Upd765aFdc, medium: &ActiveMedium<'_>) -> TrackLayout {
         let size_code = fdc.state.n.min(MAX_SIZE_CODE);
         let encoding = Self::command_encoding(fdc);
         let recorded = vec![
@@ -1950,7 +1903,7 @@ impl FdcSequencer {
     }
 
     /// Returns the recording mode the MF bit of the command selects.
-    fn command_encoding<const PLATFORM: u8>(fdc: &Upd765aFdc<PLATFORM>) -> TrackEncoding {
+    fn command_encoding(fdc: &Upd765aFdc) -> TrackEncoding {
         if fdc.state.mf {
             TrackEncoding::Mfm
         } else {
@@ -1959,11 +1912,7 @@ impl FdcSequencer {
     }
 
     /// Starts the ID transfer of FORMAT TRACK at the index pulse.
-    fn begin_format<const PLATFORM: u8>(
-        &mut self,
-        fdc: &mut Upd765aFdc<PLATFORM>,
-        medium: &ActiveMedium<'_>,
-    ) {
+    fn begin_format(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
         self.state.bytes_per_second = medium
             .drive
             .bytes_per_second(medium.density, Self::command_encoding(fdc));
@@ -1980,11 +1929,7 @@ impl FdcSequencer {
 
     /// Schedules the cell of the next ID byte of FORMAT TRACK, or the index
     /// pulse that ends it after the last one.
-    fn schedule_format_byte<const PLATFORM: u8>(
-        &mut self,
-        fdc: &Upd765aFdc<PLATFORM>,
-        medium: &ActiveMedium<'_>,
-    ) {
+    fn schedule_format_byte(&mut self, fdc: &Upd765aFdc, medium: &ActiveMedium<'_>) {
         let index_position = self.state.data_start_position;
         if self.state.byte_index >= self.state.byte_count {
             let next_index = if self.fixed_delay() {
@@ -2005,9 +1950,9 @@ impl FdcSequencer {
 
     /// Offers the due ID byte of FORMAT TRACK, or ends the transfer at a
     /// terminal count or an overrun.
-    fn offer_format_byte<const PLATFORM: u8>(
+    fn offer_format_byte(
         &mut self,
-        fdc: &mut Upd765aFdc<PLATFORM>,
+        fdc: &mut Upd765aFdc,
         medium: &ActiveMedium<'_>,
     ) -> SequencerAction {
         let now = self.state.step_nanoseconds;
@@ -2029,7 +1974,7 @@ impl FdcSequencer {
     }
 
     /// Enters the result phase.
-    fn complete<const PLATFORM: u8>(&mut self, fdc: &mut Upd765aFdc<PLATFORM>) {
+    fn complete(&mut self, fdc: &mut Upd765aFdc) {
         let st1 = self.state.completion_st1 | self.state.accumulated_st1;
         let st2 = self.state.completion_st2 | self.state.accumulated_st2;
         if self.state.abnormal {
@@ -2113,11 +2058,8 @@ mod tests {
         floppy_drive::DriveModel,
         upd765a_fdc::{
             CTRL_RESET, FdcAction, ST0_HEAD_ADDRESS, ST2_BAD_CYLINDER, ST2_WRONG_CYLINDER,
-            UPD765_PLATFORM_STANDARD,
         },
     };
-
-    type Controller = Upd765aFdc<UPD765_PLATFORM_STANDARD>;
 
     /// Bytes of an HDM image: 77 cylinders, 2 heads, 8 sectors of 1024 bytes.
     const HDM_IMAGE_BYTES: usize = 77 * 2 * 8 * 1024;
@@ -2227,8 +2169,8 @@ mod tests {
 
     /// Returns a controller in DMA or non-DMA mode after SPECIFY, with disks
     /// in drives 0 and 1.
-    fn specified_controller(specify: u8) -> Controller {
-        let mut fdc = Controller::new();
+    fn specified_controller(specify: u8) -> Upd765aFdc {
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_has_disk = 0x03;
         for byte in [0x03, 0xAF, specify] {
             fdc.write_data(byte);
@@ -2238,7 +2180,7 @@ mod tests {
 
     /// Returns a controller in DMA or non-DMA mode after SPECIFY and the given
     /// data command bytes.
-    fn controller_with_command(specify: u8, command: &[u8]) -> Controller {
+    fn controller_with_command(specify: u8, command: &[u8]) -> Upd765aFdc {
         let mut fdc = specified_controller(specify);
         for &byte in command {
             fdc.write_data(byte);
@@ -2247,7 +2189,7 @@ mod tests {
         fdc
     }
 
-    fn result_bytes(fdc: &mut Controller) -> Vec<u8> {
+    fn result_bytes(fdc: &mut Upd765aFdc) -> Vec<u8> {
         (0..7).map(|_| fdc.read_data()).collect()
     }
 
@@ -2262,7 +2204,7 @@ mod tests {
 
     /// Everything a DMA run of the sequencer produced.
     struct DmaRun {
-        fdc: Controller,
+        fdc: Upd765aFdc,
         bytes_read: Vec<u8>,
         byte_times: Vec<u64>,
         stored: Vec<StoredSector>,
@@ -2274,7 +2216,7 @@ mod tests {
     /// at once like a DMA controller. A write takes its bytes from `source`.
     /// The terminal count follows the byte `terminal_count_after` names.
     fn run_dma(
-        mut fdc: Controller,
+        mut fdc: Upd765aFdc,
         timing: SequencerTiming,
         medium: &mut SequencerMedium<'_>,
         start: u64,
@@ -2336,7 +2278,7 @@ mod tests {
     /// its interrupt. The host reads each offered byte unless `skipped_byte`
     /// names it, and asserts the terminal count after the last byte. Returns
     /// the bytes read and the time of the interrupt.
-    fn run_non_dma_read(skipped_byte: Option<usize>) -> (Controller, Vec<u8>, u64) {
+    fn run_non_dma_read(skipped_byte: Option<usize>) -> (Upd765aFdc, Vec<u8>, u64) {
         let image = patterned_disk();
         let mut drives = drives();
         let mut medium = medium(Some(&image), &mut drives);
@@ -2399,7 +2341,7 @@ mod tests {
 
     #[test]
     fn status_reads_busy_until_the_decode_passed() {
-        let mut fdc = Controller::new();
+        let mut fdc = Upd765aFdc::new();
         let mut sequencer = FdcSequencer::new(TIMING);
         let phase_before = fdc.state.phase;
         fdc.write_data(0x04);
@@ -2535,7 +2477,7 @@ mod tests {
                 decode_and_completion_cycles * NANOSECONDS_PER_SECOND / clock_hz
             );
 
-            let mut fdc = Controller::new();
+            let mut fdc = Upd765aFdc::new();
             let mut sequencer = FdcSequencer::new(timing);
             fdc.write_data(0x04);
             sequencer.note_data_write(0, FdcPhase::Idle, &fdc, density);
@@ -2706,8 +2648,8 @@ mod tests {
 
     /// Returns a controller after SPECIFY with a step rate, HLT = 1 and DMA
     /// mode, with disks in drives 0 and 1.
-    fn controller_with_step_rate(step_rate: u8) -> Controller {
-        let mut fdc = Controller::new();
+    fn controller_with_step_rate(step_rate: u8) -> Upd765aFdc {
+        let mut fdc = Upd765aFdc::new();
         fdc.state.drive_has_disk = 0x03;
         for byte in [0x03, (step_rate << 4) | 0x0F, SPECIFY_DMA] {
             fdc.write_data(byte);
@@ -2718,7 +2660,7 @@ mod tests {
     /// Writes SEEK, or RECALIBRATE when `cylinder` is `None`, for a drive at
     /// `now` and starts it in the sequencer.
     fn write_seek(
-        fdc: &mut Controller,
+        fdc: &mut Upd765aFdc,
         sequencer: &mut FdcSequencer,
         drives: &mut [FloppyDrive; DRIVE_COUNT],
         now: u64,
@@ -2744,7 +2686,7 @@ mod tests {
     /// returns the time of the interrupt.
     fn run_to_interrupt(
         sequencer: &mut FdcSequencer,
-        fdc: &mut Controller,
+        fdc: &mut Upd765aFdc,
         medium: &mut SequencerMedium<'_>,
     ) -> u64 {
         while let Some(now) = sequencer.next_due() {
@@ -2756,7 +2698,7 @@ mod tests {
     }
 
     /// Takes the ST0 and PCN of SENSE INTERRUPT STATUS.
-    fn sense_interrupt(fdc: &mut Controller) -> (u8, u8) {
+    fn sense_interrupt(fdc: &mut Upd765aFdc) -> (u8, u8) {
         fdc.write_data(0x08);
         let status = fdc.read_data();
         let cylinder = if status == 0x80 { 0 } else { fdc.read_data() };
@@ -3048,7 +2990,7 @@ mod tests {
         let mut fdc = controller_with_step_rate(0x0B);
         let mut sequencer = FdcSequencer::new(timing);
         let mut now = 0;
-        let read_id = |fdc: &mut Controller,
+        let read_id = |fdc: &mut Upd765aFdc,
                        sequencer: &mut FdcSequencer,
                        drives: &mut [FloppyDrive; DRIVE_COUNT],
                        start: u64|

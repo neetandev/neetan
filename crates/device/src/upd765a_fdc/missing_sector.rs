@@ -87,7 +87,7 @@ pub fn missing_sector_status(
     search_status(identifiers, target)
 }
 
-impl<const PLATFORM: u8> Upd765aFdc<PLATFORM> {
+impl Upd765aFdc {
     /// Returns ST1 and ST2 of the active command when the track under the
     /// selected head of `image` does not have the sector C/H/R/N. A drive
     /// without a disk gives Missing Address Mark.

@@ -1,4 +1,4 @@
-use super::{CTRL_RESET, UPD765_PLATFORM_X68K, Upd765aFdc};
+use super::{CTRL_RESET, Upd765aFdc};
 
 /// X68000 auxiliary command that resets the command engine.
 const AUXILIARY_RESET: u8 = 0x36;
@@ -7,7 +7,7 @@ const AUXILIARY_SET_STANDBY: u8 = 0x35;
 /// X68000 auxiliary command that leaves standby.
 const AUXILIARY_RESET_STANDBY: u8 = 0x34;
 
-impl Upd765aFdc<UPD765_PLATFORM_X68K> {
+impl Upd765aFdc {
     /// Writes the X68000 auxiliary command register.
     pub fn write_auxiliary_command(&mut self, value: u8) {
         match value {
