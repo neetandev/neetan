@@ -445,7 +445,13 @@ mod tests {
     use common::{Bus, Cpu, CpuMode, CpuType, MachineModel, NoTrace, SegmentRegister};
     use device::{
         disk::{HddFormat, HddGeometry, HddImage},
-        floppy::FloppyImage,
+        floppy::{
+            FloppyImage,
+            d88::{
+                D88_SINGLE_DENSITY_FLAG, D88_STATUS_NO_ID_ADDRESS_MARK, D88Disk, D88MediaType,
+                D88Sector,
+            },
+        },
     };
 
     use super::{
@@ -816,7 +822,7 @@ mod tests {
         bus.insert_floppy(0, test_hdm_floppy(0xA5), None);
 
         let mut cpu = TestCpu::default();
-        cpu.set_ax(0x0690);
+        cpu.set_ax(0x4690);
         cpu.set_bx(0);
         cpu.set_cx(0x0300);
         cpu.set_dx(0x0001);
@@ -833,7 +839,7 @@ mod tests {
     }
 
     /// Builds a 1024-byte sector of cylinder 0 filled with `fill`.
-    fn test_sector(head: u8, record: u8, status: u8, fill: u8) -> device::floppy::d88::D88Sector {
+    fn test_sector(head: u8, record: u8, status: u8, fill: u8) -> D88Sector {
         test_sector_with_size(head, record, 3, status, fill)
     }
 
@@ -845,8 +851,8 @@ mod tests {
         size_code: u8,
         status: u8,
         fill: u8,
-    ) -> device::floppy::d88::D88Sector {
-        device::floppy::d88::D88Sector {
+    ) -> D88Sector {
+        D88Sector {
             cylinder: 0,
             head,
             record,
@@ -863,17 +869,54 @@ mod tests {
 
     /// Builds a 2HD floppy from the sectors of track 0 (head 0) and track 1
     /// (head 1).
-    fn test_floppy_from_tracks(
-        head_0: Vec<device::floppy::d88::D88Sector>,
-        head_1: Vec<device::floppy::d88::D88Sector>,
+    fn test_floppy_from_tracks(head_0: Vec<D88Sector>, head_1: Vec<D88Sector>) -> FloppyImage {
+        test_floppy_of_media(D88MediaType::Disk2HD, head_0, head_1)
+    }
+
+    /// Builds a floppy of the given media type from the sectors of track 0
+    /// (head 0) and track 1 (head 1).
+    fn test_floppy_of_media(
+        media_type: D88MediaType,
+        head_0: Vec<D88Sector>,
+        head_1: Vec<D88Sector>,
     ) -> FloppyImage {
-        let disk = device::floppy::d88::D88Disk::from_tracks(
+        FloppyImage::from_d88(D88Disk::from_tracks(
             String::new(),
             false,
-            device::floppy::d88::D88MediaType::Disk2HD,
+            media_type,
             vec![Some(head_0), Some(head_1)],
-        );
-        FloppyImage::from_d88(disk)
+        ))
+    }
+
+    /// Builds the sectors `records` of one track, each filled with its record
+    /// number.
+    fn test_track(
+        head: u8,
+        records: impl IntoIterator<Item = u8>,
+        size_code: u8,
+    ) -> Vec<D88Sector> {
+        records
+            .into_iter()
+            .map(|record| test_sector_with_size(head, record, size_code, 0x00, record))
+            .collect()
+    }
+
+    /// Returns the sectors of `track` recorded in FM.
+    fn recorded_in_fm(mut track: Vec<D88Sector>) -> Vec<D88Sector> {
+        for sector in &mut track {
+            sector.mfm_flag = D88_SINGLE_DENSITY_FLAG;
+        }
+        track
+    }
+
+    /// Returns `track` with the ID address mark of `record` missing.
+    fn without_id_mark(mut track: Vec<D88Sector>, record: u8) -> Vec<D88Sector> {
+        for sector in &mut track {
+            if sector.record == record {
+                sector.status = D88_STATUS_NO_ID_ADDRESS_MARK;
+            }
+        }
+        track
     }
 
     /// Builds a 2HD floppy whose track 0 holds the sectors R1 to R3, each
@@ -893,19 +936,30 @@ mod tests {
         )
     }
 
-    /// Reads three sectors from R1 of cylinder 0, head 0 with INT 1Bh and the
-    /// command `ah` into 2000:0000 and returns the result in AH.
-    fn int1bh_read_three_sectors(bus: &mut Pc9801Bus<NoTrace>, ah: u8) -> u8 {
+    /// Runs the INT 1Bh floppy call AH, AL for `bytes` bytes of the sector
+    /// C/H/R/N with the buffer 2000:0000 and returns the result in AH.
+    fn int1bh_floppy_call(
+        bus: &mut Pc9801Bus<NoTrace>,
+        (ah, al): (u8, u8),
+        (cylinder, head, record, size_code): (u8, u8, u8, u8),
+        bytes: u16,
+    ) -> u8 {
         let mut cpu = TestCpu::default();
-        cpu.set_ax(u16::from(ah) << 8 | 0x90);
-        cpu.set_bx(3 * 1024);
-        cpu.set_cx(0x0300);
-        cpu.set_dx(0x0001);
+        cpu.set_ax(u16::from(ah) << 8 | u16::from(al));
+        cpu.set_bx(bytes);
+        cpu.set_cx(u16::from(size_code) << 8 | u16::from(cylinder));
+        cpu.set_dx(u16::from(head) << 8 | u16::from(record));
         cpu.set_bp(0);
         cpu.set_es(0x2000);
         cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
         bus.hle_int1bh(&mut cpu);
         cpu.ah()
+    }
+
+    /// Reads three sectors from R1 of cylinder 0, head 0 with INT 1Bh and the
+    /// command `ah` into 2000:0000 and returns the result in AH.
+    fn int1bh_read_three_sectors(bus: &mut Pc9801Bus<NoTrace>, ah: u8) -> u8 {
+        int1bh_floppy_call(bus, (ah, 0x90), (0, 0, 1, 3), 3 * 1024)
     }
 
     /// INT 1Bh read data with MF and seek.
@@ -999,26 +1053,6 @@ mod tests {
         assert_eq!(bus.read_byte(0x0002_0800), 3);
     }
 
-    /// Runs an INT 1Bh call for one sector of `size_code` on head 0 and returns
-    /// the result in AH.
-    fn int1bh_single_sector(
-        bus: &mut Pc9801Bus<NoTrace>,
-        (ah, al): (u8, u8),
-        cylinder: u8,
-        record: u8,
-        size_code: u8,
-    ) -> u8 {
-        let mut cpu = TestCpu::default();
-        cpu.set_ax(u16::from(ah) << 8 | u16::from(al));
-        cpu.set_bx(128 << size_code);
-        cpu.set_cx(u16::from(size_code) << 8 | u16::from(cylinder));
-        cpu.set_dx(u16::from(record));
-        cpu.set_es(0x2000);
-        cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
-        bus.hle_int1bh(&mut cpu);
-        cpu.ah()
-    }
-
     #[test]
     fn int1bh_fdd_missing_sector_result_follows_the_readable_ids_of_the_track() {
         let mut bus = test_bus();
@@ -1034,8 +1068,501 @@ mod tests {
                 ("FM command on an MFM track", (fm, 0x90), 0, 9, 3, 0xE0),
                 ("640 KB access to a 2HD disk", (mfm, 0x10), 0, 9, 3, 0xE0),
             ] {
-                let result = int1bh_single_sector(&mut bus, command, cylinder, record, size_code);
+                let sector = (cylinder, 0, record, size_code);
+                let result = int1bh_floppy_call(&mut bus, command, sector, 128 << size_code);
                 assert_eq!(result, expected, "function {function:#04X}, {name}");
+            }
+        }
+    }
+
+    /// Row of a table test of the INT 1Bh floppy read and write.
+    struct TransferCase {
+        /// Description of the row.
+        name: &'static str,
+        /// Disk in drive 0.
+        floppy: FloppyImage,
+        /// AH without the function code, and AL.
+        command: (u8, u8),
+        /// Head and record of the first sector.
+        first: (u8, u8),
+        /// Number of bytes in BX.
+        bytes: u16,
+        /// Result in AH.
+        result: u8,
+        /// Number of sectors that the call transfers.
+        transferred: usize,
+    }
+
+    /// Runs the read and the write of a case on `machine_model`. The buffer of
+    /// the write holds zeros. The sectors of the disk hold no zeros.
+    fn check_transfer_case(machine_model: MachineModel, case: &TransferCase) {
+        let (modifiers, device) = case.command;
+        let (head, record) = case.first;
+        let size_code = [0, 1]
+            .iter()
+            .find_map(|&track| case.floppy.sector_at_index(track, 0))
+            .expect("the disk holds a sector")
+            .size_code;
+        for function in [0x05, 0x06] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48000);
+            bus.initialize_post_boot_state();
+            bus.insert_floppy(0, case.floppy.clone(), None);
+            let result = int1bh_floppy_call(
+                &mut bus,
+                (modifiers | function, device),
+                (0, head, record, size_code),
+                case.bytes,
+            );
+            let transferred = if function == 0x05 {
+                let floppy = bus.floppy.drive(0).expect("the disk is inserted");
+                [0, 1]
+                    .iter()
+                    .flat_map(|&track| {
+                        (0..floppy.sector_count(track))
+                            .filter_map(move |slot| floppy.sector_at_index(track, slot))
+                    })
+                    .filter(|sector| sector.data[0] == 0)
+                    .count()
+            } else {
+                (0..0x8000)
+                    .step_by(128 << size_code)
+                    .take_while(|&offset| bus.read_byte(0x0002_0000 + offset) != 0)
+                    .count()
+            };
+            assert_eq!(
+                (result, transferred),
+                (case.result, case.transferred),
+                "{machine_model:?}, function {function:#04X}, {}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_transfer_ends_at_the_last_sector_of_the_format_table() {
+        let high = || test_floppy_from_tracks(test_track(0, 1..=8, 3), test_track(1, 1..=8, 3));
+        let double = || {
+            let tracks = (test_track(0, 1..=10, 2), test_track(1, 1..=9, 2));
+            test_floppy_of_media(D88MediaType::Disk2DD, tracks.0, tracks.1)
+        };
+        let fm = || test_floppy_from_tracks(recorded_in_fm(test_track(0, 1..=8, 2)), Vec::new());
+        let drive_320k = |records, size_code| {
+            let track = test_track(0, 1..=records, size_code);
+            test_floppy_of_media(D88MediaType::Disk2D, track, Vec::new())
+        };
+        for machine_model in [
+            MachineModel::PC9801F,
+            MachineModel::PC9801VM,
+            MachineModel::PC9801RA,
+        ] {
+            for (name, floppy, command, first, bytes, result, transferred) in [
+                ("up to the EOT", high(), (0x50, 0x90), (0, 7), 2048, 0x00, 2),
+                ("past the EOT", high(), (0x50, 0x90), (0, 7), 3072, 0x30, 2),
+                ("one byte past", high(), (0x50, 0x90), (0, 8), 1025, 0x30, 1),
+                ("start past", high(), (0x50, 0x90), (0, 9), 1024, 0xC0, 0),
+                ("MT to head 1", high(), (0xD0, 0x90), (0, 7), 3072, 0x00, 3),
+                ("MT head 1", high(), (0xD0, 0x90), (1, 7), 3072, 0x30, 2),
+                ("FM past the EOT", fm(), (0x10, 0x90), (0, 8), 1024, 0x30, 1),
+                ("640 KB past", double(), (0x50, 0x50), (0, 9), 1024, 0x30, 1),
+                ("640 KB R10", double(), (0x50, 0x50), (0, 10), 512, 0x00, 1),
+                (
+                    "320 KB, 256 bytes",
+                    drive_320k(16, 1),
+                    (0x10, 0x50),
+                    (0, 15),
+                    512,
+                    0x00,
+                    2,
+                ),
+                (
+                    "320 KB, 512 bytes",
+                    drive_320k(9, 2),
+                    (0x10, 0x50),
+                    (0, 8),
+                    1024,
+                    0x00,
+                    2,
+                ),
+            ] {
+                let case = TransferCase {
+                    name,
+                    floppy,
+                    command,
+                    first,
+                    bytes,
+                    result,
+                    transferred,
+                };
+                check_transfer_case(machine_model, &case);
+            }
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_transfer_of_a_1440k_disk_ends_at_sector_18() {
+        for machine_model in [MachineModel::PC9801RA, MachineModel::PC9821AS] {
+            for device in [0x30, 0xB0] {
+                for (name, modifiers, record, sectors, result, transferred) in [
+                    ("R9 to R10", 0x50, 9, 2, 0x00, 2),
+                    ("R15 to R16", 0x50, 15, 2, 0x00, 2),
+                    ("R17 to R18", 0x50, 17, 2, 0x00, 2),
+                    ("R18 and one sector", 0x50, 18, 2, 0x30, 1),
+                    ("MT R9 to R11", 0xD0, 9, 3, 0x00, 3),
+                    ("MT R15 to R17", 0xD0, 15, 3, 0x00, 3),
+                    ("MT R18 to head 1 R1", 0xD0, 18, 2, 0x00, 2),
+                ] {
+                    // Head 1 holds only R1. A head change before the last two
+                    // sectors of a transfer ends it with an error.
+                    let floppy =
+                        test_floppy_from_tracks(test_track(0, 1..=18, 2), test_track(1, 1..=1, 2));
+                    let case = TransferCase {
+                        name,
+                        floppy,
+                        command: (modifiers, device),
+                        first: (0, record),
+                        bytes: sectors * 512,
+                        result,
+                        transferred,
+                    };
+                    check_transfer_case(machine_model, &case);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_transfer_needs_the_density_and_mode_of_the_track() {
+        let high = || test_floppy_from_tracks(test_track(0, 1..=8, 3), test_track(1, 1..=8, 3));
+        let fm = || test_floppy_from_tracks(recorded_in_fm(test_track(0, 1..=8, 2)), Vec::new());
+        let double =
+            || test_floppy_of_media(D88MediaType::Disk2DD, test_track(0, 1..=9, 2), Vec::new());
+        for (name, floppy, command, result, transferred) in [
+            ("1 MB call, 2HD", high(), (0x50, 0x90), 0x00, 1),
+            ("640 KB call, 2HD", high(), (0x50, 0x10), 0xE0, 0),
+            ("640 KB call, 2DD", double(), (0x50, 0x10), 0x00, 1),
+            ("1 MB call, 2DD", double(), (0x50, 0x90), 0xE0, 0),
+            ("F0h call, 2HD", high(), (0x50, 0xF0), 0x00, 1),
+            ("F0h call, 2DD", double(), (0x50, 0xF0), 0xE0, 0),
+            ("FM call, MFM track", high(), (0x10, 0x90), 0xE0, 0),
+            ("MT FM call, MFM track", high(), (0x90, 0x90), 0xE0, 0),
+            ("MFM call, FM track", fm(), (0x50, 0x90), 0xE0, 0),
+            ("FM call, FM track", fm(), (0x10, 0x90), 0x00, 1),
+        ] {
+            let case = TransferCase {
+                name,
+                floppy,
+                command,
+                first: (0, 1),
+                bytes: 0,
+                result,
+                transferred,
+            };
+            check_transfer_case(MachineModel::PC9801RA, &case);
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_transfer_takes_the_sectors_in_the_mode_of_the_call() {
+        // An FM sector R9 in front of the MFM sectors R1 to R8.
+        let mixed = || {
+            let mut track = recorded_in_fm(test_track(0, 9..=9, 3));
+            track.extend(test_track(0, 1..=8, 3));
+            test_floppy_from_tracks(track, Vec::new())
+        };
+        let short = || test_floppy_from_tracks(test_track(0, 1..=26, 0), Vec::new());
+        let short_fm =
+            || test_floppy_from_tracks(recorded_in_fm(test_track(0, 1..=26, 0)), Vec::new());
+        for (name, floppy, modifiers, record, result, transferred) in [
+            ("MFM call, MFM sector", mixed(), 0x50, 1, 0x00, 1),
+            ("MFM call, FM sector", mixed(), 0x50, 9, 0xC0, 0),
+            ("FM call, FM sector", mixed(), 0x10, 9, 0x00, 1),
+            ("FM call, MFM sector", mixed(), 0x10, 1, 0xC0, 0),
+            ("FM call, N0 marked MFM", short(), 0x10, 1, 0x00, 1),
+            ("MFM call, N0 marked MFM", short(), 0x50, 1, 0x00, 1),
+            ("FM call, N0 marked FM", short_fm(), 0x10, 1, 0x00, 1),
+            ("MFM call, N0 marked FM", short_fm(), 0x50, 1, 0xE0, 0),
+        ] {
+            let case = TransferCase {
+                name,
+                floppy,
+                command: (modifiers, 0x90),
+                first: (0, record),
+                bytes: 0,
+                result,
+                transferred,
+            };
+            check_transfer_case(MachineModel::PC9801RA, &case);
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_read_takes_the_copy_in_the_mode_of_the_call() {
+        let mut fm = recorded_in_fm(test_track(0, 1..=1, 3));
+        fm[0].data.fill(0xEE);
+        fm.extend(test_track(0, 1..=1, 3));
+        let floppy = test_floppy_from_tracks(fm, Vec::new());
+        // 06h reads the sector, 02h reads the first sector of the track.
+        for (ah, expected) in [(0x56, 1), (0x16, 0xEE), (0x52, 1), (0x12, 0xEE)] {
+            let mut bus = test_bus();
+            bus.insert_floppy(0, floppy.clone(), None);
+            let result = int1bh_floppy_call(&mut bus, (ah, 0x90), (0, 0, 1, 3), 1024);
+            assert_eq!(
+                (result, bus.read_byte(0x0002_0000)),
+                (0x00, expected),
+                "AH={ah:#04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_transfer_takes_the_eot_from_the_table_of_the_pointer() {
+        // 3000:0000 locates the table of unit 0 at 3000:0010. Its EOT for
+        // 1024 bytes differs from the BIOS table. The PC-9801F ignores it.
+        let high = || test_floppy_from_tracks(test_track(0, 1..=8, 3), Vec::new());
+        let double =
+            || test_floppy_of_media(D88MediaType::Disk2DD, test_track(0, 1..=5, 3), Vec::new());
+        for (machine_model, floppy, device, pointer, record, result) in [
+            (MachineModel::PC9801RA, high(), 0x90, 0x05F8, 4, 0x00),
+            (MachineModel::PC9801RA, high(), 0x90, 0x05F8, 5, 0x30),
+            (MachineModel::PC9801F, high(), 0x90, 0x05F8, 5, 0x00),
+            (MachineModel::PC9801F, high(), 0x90, 0x05F8, 8, 0x30),
+            (MachineModel::PC9801F, double(), 0x50, 0x05CC, 3, 0x00),
+            (MachineModel::PC9801F, double(), 0x50, 0x05CC, 5, 0x30),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48000);
+            bus.initialize_post_boot_state();
+            bus.insert_floppy(0, floppy, None);
+            write_bus_dword(&mut bus, pointer, 0x3000_0000);
+            write_bus_word(&mut bus, 0x0003_0000, 0x0010);
+            let end_of_track = if device == 0x50 { 3 } else { 5 };
+            bus.write_byte(0x0003_0010 + 3 * 8, end_of_track);
+
+            let sector = (0, 0, record, 3);
+            assert_eq!(
+                int1bh_floppy_call(&mut bus, (0x56, device), sector, 2048),
+                result,
+                "{machine_model:?}, {device:#04X}, R{record}"
+            );
+        }
+    }
+
+    /// Boots a machine with the floppies in drive 0 and drive 1 and the hard
+    /// disk.
+    fn test_boot(
+        machine_model: MachineModel,
+        floppies: impl IntoIterator<Item = FloppyImage>,
+        hard_disk: Option<HddImage>,
+    ) -> Pc9801Bus<NoTrace> {
+        let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48000);
+        bus.initialize_post_boot_state();
+        for (drive, floppy) in floppies.into_iter().enumerate() {
+            bus.insert_floppy(drive, floppy, None);
+        }
+        if let Some(hard_disk) = hard_disk {
+            bus.insert_hdd(0, hard_disk, None);
+        }
+        bus.hle_bootstrap(&mut TestCpu::default());
+        bus
+    }
+
+    #[test]
+    fn hle_bootstrap_of_a_1440k_disk_stores_its_device_type() {
+        let disk = |sectors| {
+            test_floppy_from_tracks(test_track(0, 1..=sectors, 2), test_track(1, 1..=sectors, 2))
+        };
+        for (machine_model, sectors, device) in [
+            (MachineModel::PC9801F, 18, 0x90),
+            (MachineModel::PC9801RA, 15, 0x90),
+            (MachineModel::PC9801RA, 18, 0x30),
+            (MachineModel::PC9821AS, 18, 0x30),
+        ] {
+            let bus = test_boot(machine_model, [disk(sectors)], None);
+            assert_eq!(bus.memory.state.ram[0x0584], device, "{machine_model:?}");
+        }
+
+        let mut bus = test_boot(MachineModel::PC9821AS, [disk(18)], None);
+        let device = bus.memory.state.ram[0x0584];
+        let result = int1bh_floppy_call(&mut bus, (0x76, device), (0, 0, 1, 2), 18 * 512);
+        assert_eq!(result, 0x00);
+        assert_eq!(bus.read_byte(0x0002_0000 + 17 * 512), 18);
+    }
+
+    #[test]
+    fn hle_bootstrap_unmasks_the_640k_interrupt_for_the_disks_it_boots_or_lists() {
+        let empty_double = || {
+            let mut track = test_track(0, 1..=9, 2);
+            for sector in &mut track {
+                sector.data.fill(0);
+            }
+            test_floppy_of_media(D88MediaType::Disk2DD, track, Vec::new())
+        };
+        let unformatted_double =
+            || test_floppy_of_media(D88MediaType::Disk2DD, Vec::new(), Vec::new());
+        let high = || test_floppy_from_tracks(test_track(0, 1..=8, 3), Vec::new());
+        let hard_disk = || {
+            let geometry = HddGeometry {
+                cylinders: 153,
+                heads: 4,
+                sectors_per_track: 33,
+                sector_size: 256,
+            };
+            let data = vec![0xF4; geometry.total_bytes() as usize];
+            Some(HddImage::from_raw(geometry, HddFormat::Thd, data))
+        };
+        // The HLE DOS boots without another device and stores its drive A:.
+        for (name, floppies, hard_disk, device, equipment, mask) in [
+            (
+                "2HD",
+                vec![empty_double(), high()],
+                None,
+                0x91,
+                0x0003,
+                0xF7,
+            ),
+            (
+                "hard disk",
+                vec![empty_double()],
+                hard_disk(),
+                0x80,
+                0x3100,
+                0xFB,
+            ),
+            (
+                "unformatted",
+                vec![unformatted_double()],
+                hard_disk(),
+                0x80,
+                0x3100,
+                0xFB,
+            ),
+            ("DOS", vec![empty_double()], None, 0x70, 0x3000, 0xFB),
+        ] {
+            let bus = test_boot(MachineModel::PC9801RA, floppies, hard_disk);
+            assert_eq!(bus.dos.is_some(), name == "DOS", "{name}");
+            assert_eq!(bus.memory.state.ram[0x0584], device, "{name}");
+            assert_eq!(bus.ram_read_u16(0x055C), equipment, "{name}");
+            assert_eq!(bus.memory.state.ram[0x0494], 0x00, "{name}");
+            assert_eq!(bus.pic.state.chips[1].imr, mask, "{name}");
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_multi_track_transfer_changes_the_head_only_after_the_last_sector() {
+        let good = |head| test_track(head, 1..=8, 3);
+        for (name, head_0, head_1, record, sectors, result, transferred) in [
+            ("no R1", test_track(0, 2..=8, 3), good(1), 1, 1, 0xC0, 0),
+            ("no R8", test_track(0, 1..=7, 3), good(1), 7, 3, 0xC0, 1),
+            ("head 0 unformatted", Vec::new(), good(1), 1, 1, 0xE0, 0),
+            (
+                "head 0 in FM",
+                recorded_in_fm(good(0)),
+                good(1),
+                1,
+                1,
+                0xE0,
+                0,
+            ),
+            ("head 1 unformatted", good(0), Vec::new(), 8, 2, 0xE0, 1),
+        ] {
+            let case = TransferCase {
+                name,
+                floppy: test_floppy_from_tracks(head_0, head_1),
+                command: (0xD0, 0x90),
+                first: (0, record),
+                bytes: sectors * 1024,
+                result,
+                transferred,
+            };
+            check_transfer_case(MachineModel::PC9801RA, &case);
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_transfer_stops_before_a_sector_without_an_id_address_mark() {
+        let track = || without_id_mark(test_track(0, 1..=8, 3), 3);
+        let unreadable = || without_id_mark(test_track(0, 1..=1, 3), 1);
+        for (name, head_0, modifiers, record, sectors, result, transferred) in [
+            ("first sector", track(), 0x50, 3, 1, 0xE0, 0),
+            ("second sector", track(), 0x50, 2, 3, 0xE0, 1),
+            ("MT second sector", track(), 0xD0, 2, 3, 0xE0, 1),
+            ("later sectors", track(), 0x50, 4, 2, 0x00, 2),
+            ("no readable ID", unreadable(), 0x50, 1, 1, 0xE0, 0),
+        ] {
+            let case = TransferCase {
+                name,
+                floppy: test_floppy_from_tracks(head_0, test_track(1, 1..=8, 3)),
+                command: (modifiers, 0x90),
+                first: (0, record),
+                bytes: sectors * 1024,
+                result,
+                transferred,
+            };
+            check_transfer_case(MachineModel::PC9801RA, &case);
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_diagnostic_read_needs_a_readable_id() {
+        let good = |head| test_track(head, 1..=2, 3);
+        let one_missing = || without_id_mark(good(0), 1);
+        let all_missing = || without_id_mark(one_missing(), 2);
+        for (name, head_0, command, result) in [
+            ("good track", good(0), (0x52, 0x90), 0x00),
+            ("unformatted track", Vec::new(), (0x52, 0x90), 0xE0),
+            ("MT, unformatted track", Vec::new(), (0xD2, 0x90), 0xE0),
+            ("all ID marks missing", all_missing(), (0x52, 0x90), 0xE0),
+            ("one ID mark missing", one_missing(), (0x52, 0x90), 0x00),
+            ("FM call, MFM track", good(0), (0x12, 0x90), 0xE0),
+            (
+                "MFM call, FM track",
+                recorded_in_fm(good(0)),
+                (0x52, 0x90),
+                0xE0,
+            ),
+            (
+                "FM call, FM track",
+                recorded_in_fm(good(0)),
+                (0x12, 0x90),
+                0x00,
+            ),
+            ("640 KB call, 2HD", good(0), (0x52, 0x10), 0xE0),
+        ] {
+            let mut bus = test_bus();
+            bus.insert_floppy(0, test_floppy_from_tracks(head_0, good(1)), None);
+            assert_eq!(
+                int1bh_floppy_call(&mut bus, command, (0, 0, 1, 3), 1024),
+                result,
+                "{name}"
+            );
+            let transferred = bus.read_byte(0x0002_0000) != 0;
+            assert_eq!(transferred, result == 0x00, "{name}");
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_640k_calls_need_the_interrupt_after_a_2dd_boot() {
+        let high = || test_floppy_from_tracks(test_track(0, 1..=8, 3), Vec::new());
+        let double =
+            || test_floppy_of_media(D88MediaType::Disk2DD, test_track(0, 1..=9, 2), Vec::new());
+        for (machine_model, floppy, mask, rejected) in [
+            (MachineModel::PC9801F, high(), 0xFD, false),
+            (MachineModel::PC9801F, double(), 0xFD, false),
+            (MachineModel::PC9801VM, high(), 0xF7, true),
+            (MachineModel::PC9801VM, double(), 0xFB, false),
+            (MachineModel::PC9801RA, high(), 0xF7, true),
+            (MachineModel::PC9801RA, double(), 0xFB, false),
+        ] {
+            let mut bus = test_boot(machine_model, [floppy], None);
+            assert_eq!(bus.pic.state.chips[1].imr, mask, "{machine_model:?}");
+            for function in 0x00..=0x0E {
+                let sector = (0, 0, 1, 2);
+                let result = int1bh_floppy_call(&mut bus, (0x50 | function, 0x70), sector, 4);
+                let undefined = matches!(function, 0x08 | 0x09 | 0x0B | 0x0C);
+                assert_eq!(
+                    result == 0x40,
+                    rejected || undefined,
+                    "{machine_model:?}, mask {mask:#04X}, function {function:#04X}"
+                );
             }
         }
     }
@@ -1048,16 +1575,7 @@ mod tests {
         record: u8,
         transfer_bytes: u16,
     ) -> u8 {
-        let mut cpu = TestCpu::default();
-        cpu.set_ax(0x5290);
-        cpu.set_bx(transfer_bytes);
-        cpu.set_cx(u16::from(size_code) << 8);
-        cpu.set_dx(u16::from(record));
-        cpu.set_bp(0);
-        cpu.set_es(0x2000);
-        cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
-        bus.hle_int1bh(&mut cpu);
-        cpu.ah()
+        int1bh_floppy_call(bus, (0x52, 0x90), (0, 0, record, size_code), transfer_bytes)
     }
 
     #[test]
@@ -1130,7 +1648,7 @@ mod tests {
     }
 
     /// Builds a sector of 1024 bytes with a deleted data address mark.
-    fn test_deleted_sector(record: u8) -> device::floppy::d88::D88Sector {
+    fn test_deleted_sector(record: u8) -> D88Sector {
         let mut sector = test_sector(0, record, 0x10, record);
         sector.deleted = device::floppy::d88::D88_DELETED_MARK;
         sector
@@ -1353,7 +1871,7 @@ mod tests {
         );
 
         let mut cpu = TestCpu::default();
-        cpu.set_ax(0x0690);
+        cpu.set_ax(0x4690);
         cpu.set_bx(0);
         cpu.set_cx(0x0300);
         cpu.set_dx(0x0001);

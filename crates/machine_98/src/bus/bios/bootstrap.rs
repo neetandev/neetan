@@ -1,6 +1,6 @@
 //! Bootstrap entry point invoked from the master HLE dispatcher.
 
-use common::Cpu;
+use common::{Cpu, MachineModel};
 use device::floppy::D88MediaType;
 
 use super::{
@@ -8,7 +8,9 @@ use super::{
         BootDevice, Pc9801Bus,
         dos_adapter::{DosDiskIo, DosMemoryAccess},
     },
-    boot_sector_has_signature, iret_stack_base,
+    boot_sector_has_signature,
+    disk::{SLAVE_PIC_MASK_FDC_1MB, SLAVE_PIC_MASK_FDC_640K},
+    iret_stack_base,
 };
 use crate::TraceSink;
 
@@ -17,6 +19,12 @@ const BIOS_CODE_SEGMENT: u16 = 0xFD80;
 
 /// ROM offset of the BIOS code region and its metadata header.
 const BIOS_CODE_OFFSET: usize = 0x15800;
+
+/// Sectors per track of a 1.44 MB disk.
+const SECTORS_PER_TRACK_1440K: usize = 18;
+
+/// Size code of the 512-byte sectors of a 1.44 MB disk.
+const SECTOR_SIZE_CODE_1440K: u8 = 2;
 
 /// Metadata header slot with the offset of the ROM entry that far-calls the
 /// IPL at 1FC0:0000. When the IPL returns, the entry shows the system disk
@@ -31,14 +39,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if !self.floppy.has_drive(drive) {
             return false;
         }
-        let Some(n) = self.floppy.boot_sector_size_code(drive) else {
-            return false;
-        };
-
         let is_2hd = self
             .floppy
             .drive(drive)
             .is_some_and(|d| d.media_type == D88MediaType::Disk2HD);
+        self.select_floppy_interface(is_2hd);
+        let Some(n) = self.floppy.boot_sector_size_code(drive) else {
+            return false;
+        };
 
         // Load the entire IPL block, not a single sector.
         let total_bytes: usize = if is_2hd { 0x400 } else { 0x200 };
@@ -64,17 +72,66 @@ impl<T: TraceSink> Pc9801Bus<T> {
             return false;
         }
 
-        let da_base: usize = if is_2hd { 0x90 } else { 0x70 };
+        let device_type = if !is_2hd {
+            0x70
+        } else if self.boots_as_1440k(drive) {
+            0x30
+        } else {
+            0x90
+        };
+        self.try_boot_from_data(cpu, &boot_data, device_type | drive as u8)
+    }
+
+    /// Returns whether the BIOS boots the 2HD disk in a drive as a 1.44 MB
+    /// disk. The PC-9801F has no 1.44 MB access.
+    fn boots_as_1440k(&self, drive: usize) -> bool {
+        match self.machine_model {
+            MachineModel::PC9801F => false,
+            MachineModel::PC9801VM
+            | MachineModel::PC9801VX
+            | MachineModel::PC9801RS
+            | MachineModel::PC9801RA
+            | MachineModel::PC9821AS
+            | MachineModel::PC9821AP => self.floppy.drive(drive).is_some_and(|image| {
+                image.sector_count(0) == SECTORS_PER_TRACK_1440K
+                    && (0..SECTORS_PER_TRACK_1440K).all(|slot| {
+                        image
+                            .sector_at_index(0, slot)
+                            .is_some_and(|sector| sector.size_code == SECTOR_SIZE_CODE_1440K)
+                    })
+            }),
+        }
+    }
+
+    /// Selects the 1 MB or the 640 KB interface of the floppy drives for the
+    /// disk in a drive. The equipment word lists the drives of the selected
+    /// interface, and the slave PIC takes only the interrupt of its FDC. The
+    /// state stays when the disk does not boot. The PC-9801F keeps its
+    /// interrupt mask.
+    fn select_floppy_interface(&mut self, is_2hd: bool) {
         let equipped = self.floppy.fdc_1mb().state.drive_equipped & 0x0F;
-        if is_2hd {
+        let (unmasked, masked) = if is_2hd {
             self.memory.state.ram[0x055C] |= equipped;
             self.memory.state.ram[0x055D] &= !(equipped << 4);
+            (SLAVE_PIC_MASK_FDC_1MB, SLAVE_PIC_MASK_FDC_640K)
         } else {
             self.memory.state.ram[0x055C] &= !equipped;
             self.memory.state.ram[0x055D] |= equipped << 4;
-            self.memory.state.ram[0x0494] = (equipped & 0x03) << 6;
+            (SLAVE_PIC_MASK_FDC_640K, SLAVE_PIC_MASK_FDC_1MB)
+        };
+        match self.machine_model {
+            MachineModel::PC9801F => {}
+            MachineModel::PC9801VM
+            | MachineModel::PC9801VX
+            | MachineModel::PC9801RS
+            | MachineModel::PC9801RA
+            | MachineModel::PC9821AS
+            | MachineModel::PC9821AP => {
+                let mask = &mut self.pic.state.chips[1].imr;
+                *mask = (*mask & !unmasked) | masked;
+                self.pic.invalidate_irq_cache();
+            }
         }
-        self.try_boot_from_data(cpu, &boot_data, (da_base | drive) as u8)
     }
 
     fn try_boot_from_data(
