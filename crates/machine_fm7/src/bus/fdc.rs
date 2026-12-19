@@ -22,7 +22,7 @@ use common::{
 use device::{
     floppy::{self, FloppyImage, MountedFloppy},
     floppy_drive,
-    wd17xx_fdc::{WD17XX_PLATFORM_FM7, Wd17xxFdc},
+    wd17xx_fdc::{FixedDelayTiming, FixedSeek, WD17XX_PLATFORM_FM7, Wd17xxFdc, Wd17xxTiming},
 };
 
 use super::{Fm7Bus, OPEN_BUS};
@@ -70,6 +70,15 @@ const IRQ_STATUS_BIT: u8 = 0x40;
 /// spins at 300 rpm.
 const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
 
+/// Timing of the MB8877 and its drives. A seek takes the step period of rate 0
+/// at the 1 MHz controller clock of the 2D drives. The sector delay covers the
+/// head settle and the wait for the addressed record.
+const FDC_TIMING: Wd17xxTiming = Wd17xxTiming::FixedDelay(FixedDelayTiming {
+    seek: FixedSeek::WholeSeek(6_000_000),
+    sector_delay_nanoseconds: 15_000_000,
+    revolution_nanoseconds: 200_000_000,
+});
+
 /// Motor spin-up delay before the controller sees the motor, in microseconds.
 const MOTOR_SPIN_UP_MICROS: u64 = 300_000;
 /// Motor spin-down delay after the motor request clears, in microseconds.
@@ -77,7 +86,7 @@ const MOTOR_SPIN_DOWN_MICROS: u64 = 50_000;
 
 /// Builds the MB8877 controller with the FM-7 wiring.
 pub(super) fn new_fdc(cpu_clock_hz: u32) -> Wd17xxFdc<WD17XX_PLATFORM_FM7> {
-    let mut fdc = Wd17xxFdc::new(cpu_clock_hz);
+    let mut fdc = Wd17xxFdc::new(cpu_clock_hz, FDC_TIMING);
     // The real WD1793 always asserts its interrupt line on command completion;
     // the FM-7 gates delivery to the CPU with the `0xFD02` bit 4 mask instead. So
     // the chip output stays enabled and `0xFD1F` bit 6 reports the raw line.
@@ -185,11 +194,12 @@ impl<T: TraceSink> Fm7Bus<T> {
             }
             PORT_FDC_SIDE => {
                 self.fdc_side = value & SIDE_SELECT_MASK;
-                self.fdc.set_side(self.fdc_side);
+                self.fdc.set_side(self.fdc_side, now);
             }
             PORT_FDC_DRIVE_MOTOR => {
                 self.fdc_drive_select = value & DRIVE_SELECT_MASK;
-                self.fdc.select_drive(usize::from(self.fdc_drive_select));
+                self.fdc
+                    .select_drive(usize::from(self.fdc_drive_select), now);
                 self.request_fdc_motor(value & MOTOR_REQUEST_BIT != 0);
             }
             PORT_FDC_UNUSED | PORT_FDC_DRQ_IRQ => {}
@@ -234,13 +244,13 @@ impl<T: TraceSink> Fm7Bus<T> {
     /// Handles the motor spin-up event: the controller now sees the motor.
     pub(crate) fn on_fdc_motor_on(&mut self) {
         self.fdc_motor_on = true;
-        self.fdc.set_motor(true);
+        self.fdc.set_motor(true, self.current_cycle);
     }
 
     /// Handles the motor spin-down event: the controller now sees the motor stop.
     pub(crate) fn on_fdc_motor_off(&mut self) {
         self.fdc_motor_on = false;
-        self.fdc.set_motor(false);
+        self.fdc.set_motor(false, self.current_cycle);
     }
 
     /// Schedules (or cancels) the controller's next command-completion task or

@@ -16,6 +16,7 @@ use common::{
 use device::{
     floppy::{self, FloppyImage, MountedFloppy},
     floppy_drive,
+    wd17xx_fdc::{FixedDelayTiming, FixedSeek, Wd17xxTiming},
 };
 
 use super::{MsxBus, OPEN_BUS};
@@ -45,6 +46,17 @@ const DRIVE_CONTROL_NO_DISK_CHANGE: u8 = 0x04;
 /// Spindle speed of the Sony 3.5-inch 2DD drive in revolutions per minute.
 /// The 2DD drive spins at 300 rpm.
 const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
+
+/// Timing of the WD2793 and its drives. The step periods belong to the rates 0
+/// to 3. The sector delay covers the wait for the addressed record.
+pub(super) const FDC_TIMING: Wd17xxTiming = Wd17xxTiming::FixedDelay(FixedDelayTiming {
+    seek: FixedSeek::EachStep([6_000_000, 12_000_000, 20_000_000, 30_000_000]),
+    sector_delay_nanoseconds: 15_000_000,
+    revolution_nanoseconds: 200_000_000,
+});
+
+/// Time the drive motor keeps running after the motor latch clears.
+const MOTOR_OFF_DELAY_NANOSECONDS: u64 = 4_000_000_000;
 
 impl<T: TraceSink> MsxBus<T> {
     /// Returns whether the disk ROM exposes an FDC register at this address.
@@ -133,7 +145,7 @@ impl<T: TraceSink> MsxBus<T> {
             FDC_TRACK => controller.write_track_register(value),
             FDC_SECTOR => controller.write_sector_register(value),
             FDC_DATA => controller.write_data_pio(value, now),
-            FDC_SIDE => controller.set_side(value),
+            FDC_SIDE => controller.set_side(value, now),
             FDC_DRIVE_CONTROL => {
                 self.fdc_drive_control = value;
                 let selected_drive = match value & DRIVE_CONTROL_SELECT_MASK {
@@ -141,8 +153,12 @@ impl<T: TraceSink> MsxBus<T> {
                     1 => 1,
                     _ => 3,
                 };
-                controller.select_drive(selected_drive);
-                controller.set_msx_motor(value & DRIVE_CONTROL_MOTOR != 0, now);
+                controller.select_drive(selected_drive, now);
+                if value & DRIVE_CONTROL_MOTOR != 0 {
+                    controller.set_motor(true, now);
+                } else {
+                    controller.stop_motor_after(MOTOR_OFF_DELAY_NANOSECONDS, now);
+                }
             }
             _ => {}
         }

@@ -37,7 +37,7 @@ use device::{
     timer_towns::{TIMER_CLOCK_HZ, TownsTimer},
     upd71071_dma::Upd71071Dma,
     video_towns::TownsVideo,
-    wd17xx_fdc::{WD17XX_PLATFORM_FM_TOWNS, Wd17xxFdc},
+    wd17xx_fdc::{FixedDelayTiming, FixedSeek, WD17XX_PLATFORM_FM_TOWNS, Wd17xxFdc, Wd17xxTiming},
 };
 use software_renderer::{RenderInputsTowns, TownsRenderer};
 
@@ -100,6 +100,14 @@ const IRQ_FDC: u8 = 6;
 
 /// The MB8877 FDC drives DMA channel 0 of the main uPD71071.
 const FDC_DMA_CHANNEL: usize = 0;
+
+/// Timing of the MB8877 and its drives. A seek takes one delay. The index
+/// pulses follow a disk at 360 rpm.
+const FDC_TIMING: Wd17xxTiming = Wd17xxTiming::FixedDelay(FixedDelayTiming {
+    seek: FixedSeek::WholeSeek(300_000),
+    sector_delay_nanoseconds: 200_000,
+    revolution_nanoseconds: 166_000_000,
+});
 
 /// FM Towns SCSI interrupt line into the slave PIC (slave IR0 = IRQ 8).
 const IRQ_SCSI: u8 = 8;
@@ -353,7 +361,7 @@ impl<T: TraceSink> TownsBus<T> {
             rtc,
             keyboard: TownsKeyboard::new(),
             cdc: TownsCdController::new(clocks.sample_rate, clocks.cpu_clock_hz),
-            fdc: Wd17xxFdc::new(clocks.cpu_clock_hz),
+            fdc: Wd17xxFdc::new(clocks.cpu_clock_hz, FDC_TIMING),
             scsi: TownsScsiController::new(clocks.cpu_clock_hz),
             beeper: Beeper::new(BeeperKind::PitDriven, TIMER_CLOCK_HZ),
             buzzer_memio: false,
@@ -1269,8 +1277,8 @@ impl<T: TraceSink> TownsBus<T> {
             0x02 => self.fdc.write_track_register(value),
             0x04 => self.fdc.write_sector_register(value),
             0x06 => self.fdc.write_data_register(value),
-            0x08 => self.fdc.write_drive_control(value),
-            0x0C => self.fdc.write_drive_select(value),
+            0x08 => self.fdc.write_drive_control(value, self.current_cycle),
+            0x0C => self.fdc.write_drive_select(value, self.current_cycle),
             _ => {}
         }
         self.refresh_fdc_irq();

@@ -11,21 +11,26 @@
 //! DRQ handshake), selected by the `PLATFORM` const generic.
 //!
 //! Command decode and status assembly follow the WD1793 model. Machine-specific
-//! transfer behavior, timing, and composite drive-status register are selected
-//! at compile time so host quirks do not leak into one another.
+//! transfer behavior and composite drive-status register are selected at compile
+//! time so host quirks do not leak into one another. The [`Wd17xxTiming`] holds
+//! the timing of the controller and its drives.
 //!
 //! The controller owns the presence of the disks in its drives. A disk on its
 //! way is out of reach of the commands and the direct sector accessors. The
 //! drive reads not ready until the disk arrives. A removal and a runtime
 //! arrival latch the media change of the drive.
 
+mod timing;
+
 use common::DriveAccessFlag;
+pub use timing::{FixedDelayTiming, FixedSeek, Wd17xxTiming};
 
 use crate::{
     floppy::{
         FormatDataField, MountedFloppy,
         d88::{D88Sector, SectorDefect},
     },
+    floppy_drive::MediaDensity,
     floppy_presence::{FloppyPresence, PresenceEdges},
 };
 
@@ -112,14 +117,8 @@ const MAX_TRACK: i32 = 82;
 /// Force-interrupt acknowledge delay in nanoseconds.
 const FORCE_IRQ_DELAY_NS: u64 = 20_000;
 
-/// One disk revolution at 360 RPM in nanoseconds.
-const REVOLUTION_360_RPM_NS: u128 = 166_000_000;
-/// One disk revolution at 300 RPM in nanoseconds.
-const REVOLUTION_300_RPM_NS: u128 = 200_000_000;
 /// Synthesized index-hole duration in nanoseconds.
 const INDEX_HOLE_NS: u128 = 2_000_000;
-/// Sony drive motor coast time after the motor latch is cleared.
-const MSX_MOTOR_OFF_NS: u64 = 4_000_000_000;
 
 /// The high-nibble decode of a WD1793 command byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,25 +184,6 @@ pub const WD17XX_PLATFORM_FM7: u8 = 2;
 /// Sony MSX host platform selector for [`Wd17xxFdc`].
 pub const WD17XX_PLATFORM_MSX: u8 = 3;
 
-/// Sharp X1 per-step head seek delay: the WD1793-family default step rate.
-const X1_SEEK_STEP_DELAY_NS: u64 = 6_000_000;
-/// Sharp X1 sector-access delay: head settle plus the rotational latency until
-/// the addressed record passes under the head. Titles that stream artwork off
-/// the disk pace themselves on this latency, so a realistic value is required
-/// for their timing to hold together.
-const X1_SECTOR_DELAY_NS: u64 = 15_000_000;
-
-/// Fujitsu FM-7 per-step head seek delay: the MB8877 rate-0 step time at the
-/// 1 MHz controller clock used by the 2D drives (6 ms per step).
-const FM7_SEEK_STEP_DELAY_NS: u64 = 6_000_000;
-/// Fujitsu FM-7 sector-access delay: head settle plus the rotational latency
-/// until the addressed record passes under the head of the 300 rpm 2D drive.
-const FM7_SECTOR_DELAY_NS: u64 = 15_000_000;
-/// Sony MSX WD2793 seek rates selected by command bits zero and one.
-const MSX_SEEK_STEP_DELAYS_NS: [u64; 4] = [6_000_000, 12_000_000, 20_000_000, 30_000_000];
-/// Sony MSX rotational sector-search delay.
-const MSX_SECTOR_DELAY_NS: u64 = 15_000_000;
-
 /// Byte periods the host has to service the first data request of Write Sector.
 const WRITE_SECTOR_START_WINDOW_BYTES: u64 = 8;
 /// Byte periods the host has to service the first data request of Write Track.
@@ -214,35 +194,6 @@ const WRITE_SECTOR_LEAD_IN_BYTES_DOUBLE_DENSITY: u64 = 36;
 /// Byte periods between the first and the second data request of Write Sector in
 /// single density: the gap, the sync bytes and the data mark.
 const WRITE_SECTOR_LEAD_IN_BYTES_SINGLE_DENSITY: u64 = 16;
-
-const fn seek_step_delay_ns(platform: u8) -> u64 {
-    match platform {
-        WD17XX_PLATFORM_FM_TOWNS => 300_000,
-        WD17XX_PLATFORM_X1 => X1_SEEK_STEP_DELAY_NS,
-        WD17XX_PLATFORM_FM7 => FM7_SEEK_STEP_DELAY_NS,
-        WD17XX_PLATFORM_MSX => MSX_SEEK_STEP_DELAYS_NS[0],
-        _ => panic!("unsupported WD17xx platform"),
-    }
-}
-
-/// Duration of one disk revolution in the drives of the platform.
-const fn revolution_ns(platform: u8) -> u128 {
-    match platform {
-        WD17XX_PLATFORM_FM_TOWNS => REVOLUTION_360_RPM_NS,
-        WD17XX_PLATFORM_X1 | WD17XX_PLATFORM_FM7 | WD17XX_PLATFORM_MSX => REVOLUTION_300_RPM_NS,
-        _ => panic!("unsupported WD17xx platform"),
-    }
-}
-
-const fn sector_delay_ns(platform: u8) -> u64 {
-    match platform {
-        WD17XX_PLATFORM_FM_TOWNS => 200_000,
-        WD17XX_PLATFORM_X1 => X1_SECTOR_DELAY_NS,
-        WD17XX_PLATFORM_FM7 => FM7_SECTOR_DELAY_NS,
-        WD17XX_PLATFORM_MSX => MSX_SECTOR_DELAY_NS,
-        _ => panic!("unsupported WD17xx platform"),
-    }
-}
 
 /// The command currently awaiting its DMA transfer to finish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,7 +268,7 @@ pub struct Wd17xxFdc<const PLATFORM: u8> {
     double_density: bool,
     irq_enable: bool,
     mode_b: bool,
-    hi_speed: bool,
+    media_density: MediaDensity,
     select_bits: u8,
     track_pos: [i32; DRIVE_COUNT],
     last_step_dir: i32,
@@ -341,8 +292,7 @@ pub struct Wd17xxFdc<const PLATFORM: u8> {
     transfer_result_status: u8,
 
     cpu_clock_hz: u32,
-    seek_step_delay_cycles: u64,
-    sector_delay_cycles: u64,
+    timing: Wd17xxTiming,
     force_irq_delay_cycles: u64,
 
     /// Sticky flag of a sector or track data transfer on any drive.
@@ -355,9 +305,7 @@ fn ns_to_cycles(ns: u64, cpu_clock_hz: u32) -> u64 {
 
 impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Creates a controller with all drives empty.
-    pub fn new(cpu_clock_hz: u32) -> Self {
-        let seek_step_delay_ns = seek_step_delay_ns(PLATFORM);
-        let sector_delay_ns = sector_delay_ns(PLATFORM);
+    pub fn new(cpu_clock_hz: u32, timing: Wd17xxTiming) -> Self {
         Self {
             drives: [None, None, None, None],
             command: 0,
@@ -374,7 +322,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             double_density: true,
             irq_enable: false,
             mode_b: false,
-            hi_speed: false,
+            media_density: MediaDensity::Double,
             select_bits: 0,
             track_pos: [0; DRIVE_COUNT],
             last_step_dir: 1,
@@ -392,11 +340,44 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             pio_cycle_remainder: 0,
             transfer_result_status: 0,
             cpu_clock_hz,
-            seek_step_delay_cycles: ns_to_cycles(seek_step_delay_ns, cpu_clock_hz).max(1),
-            sector_delay_cycles: ns_to_cycles(sector_delay_ns, cpu_clock_hz).max(1),
+            timing,
             force_irq_delay_cycles: ns_to_cycles(FORCE_IRQ_DELAY_NS, cpu_clock_hz).max(1),
             access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Returns the delays of [`Wd17xxTiming::FixedDelay`].
+    fn fixed_delay(&self) -> &FixedDelayTiming {
+        let Wd17xxTiming::FixedDelay(timing) = &self.timing;
+        timing
+    }
+
+    /// Returns whether a Type I command passes the cylinders one by one.
+    fn steps_each_cylinder(&self) -> bool {
+        matches!(self.fixed_delay().seek, FixedSeek::EachStep(_))
+    }
+
+    /// Delay of the running Type I command up to its next head movement.
+    fn seek_delay_cycles(&self) -> u64 {
+        let delay = match self.fixed_delay().seek {
+            FixedSeek::WholeSeek(delay) => delay,
+            FixedSeek::EachStep(periods) => periods[usize::from(self.command & 0x03)],
+        };
+        ns_to_cycles(delay, self.cpu_clock_hz).max(1)
+    }
+
+    /// Delay up to the start of a transfer.
+    fn sector_delay_cycles(&self) -> u64 {
+        ns_to_cycles(
+            self.fixed_delay().sector_delay_nanoseconds,
+            self.cpu_clock_hz,
+        )
+        .max(1)
+    }
+
+    /// Time between two index pulses.
+    fn revolution_ns(&self) -> u128 {
+        u128::from(self.fixed_delay().revolution_nanoseconds)
     }
 
     /// Returns whether a sector or track data transfer happened since the
@@ -431,7 +412,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             double_density: self.double_density,
             irq_enable: self.irq_enable,
             mode_b: self.mode_b,
-            high_speed: self.hi_speed,
+            high_speed: self.media_density == MediaDensity::High,
             select_bits: self.select_bits,
             track_position: self.track_pos,
             last_step_direction: self.last_step_dir,
@@ -515,7 +496,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.double_density = state.double_density;
         self.irq_enable = state.irq_enable;
         self.mode_b = state.mode_b;
-        self.hi_speed = state.high_speed;
+        self.media_density = if state.high_speed {
+            MediaDensity::High
+        } else {
+            MediaDensity::Double
+        };
         self.select_bits = state.select_bits;
         self.track_pos = state.track_position;
         self.last_step_dir = state.last_step_direction;
@@ -867,7 +852,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         if self.cpu_clock_hz == 0 {
             return false;
         }
-        self.elapsed_ns(now) % revolution_ns(PLATFORM) < INDEX_HOLE_NS
+        self.elapsed_ns(now) % self.revolution_ns() < INDEX_HOLE_NS
     }
 
     /// Converts a CPU cycle to nanoseconds.
@@ -884,9 +869,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Angular position of an ID field as the time after the start of the index
     /// hole. The fields divide the revolution after the index hole evenly.
-    fn id_field_position_ns(slot: usize, count: usize) -> u128 {
-        INDEX_HOLE_NS
-            + (revolution_ns(PLATFORM) - INDEX_HOLE_NS) * slot as u128 / count.max(1) as u128
+    fn id_field_position_ns(&self, slot: usize, count: usize) -> u128 {
+        INDEX_HOLE_NS + (self.revolution_ns() - INDEX_HOLE_NS) * slot as u128 / count.max(1) as u128
     }
 
     /// Cycle at which the next ID field after `now` reaches the head, or `None`
@@ -896,13 +880,13 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         if count == 0 || self.cpu_clock_hz == 0 {
             return None;
         }
-        let revolution = revolution_ns(PLATFORM);
+        let revolution = self.revolution_ns();
         let now_ns = self.elapsed_ns(now);
         let position = now_ns % revolution;
         let next_position = (0..count)
-            .map(|slot| Self::id_field_position_ns(slot, count))
+            .map(|slot| self.id_field_position_ns(slot, count))
             .find(|&field_position| field_position > position)
-            .unwrap_or(revolution + Self::id_field_position_ns(0, count));
+            .unwrap_or(revolution + self.id_field_position_ns(0, count));
         let field_ns = now_ns - position + next_position;
         let cycle = (field_ns * u128::from(self.cpu_clock_hz)).div_ceil(1_000_000_000);
         u64::try_from(cycle).ok()
@@ -914,10 +898,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         if count == 0 || self.cpu_clock_hz == 0 {
             return 0;
         }
-        let position = self.elapsed_ns(now) % revolution_ns(PLATFORM);
+        let position = self.elapsed_ns(now) % self.revolution_ns();
         (0..count)
             .rev()
-            .find(|&slot| Self::id_field_position_ns(slot, count) <= position)
+            .find(|&slot| self.id_field_position_ns(slot, count) <= position)
             .unwrap_or(count - 1)
     }
 
@@ -1148,8 +1132,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
     }
 
-    /// Selects the head/side directly (X1 control-register path).
-    pub fn set_side(&mut self, side: u8) {
+    /// Selects the head of the drives. Fixed delays do not depend on the cycle.
+    pub fn set_side(&mut self, side: u8, _now: u64) {
         self.side = side & 0x01;
     }
 
@@ -1158,35 +1142,40 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.side
     }
 
-    /// Enables or disables the motor directly (X1 control-register path).
-    pub fn set_motor(&mut self, on: bool) {
+    /// Switches the motor of the drives on or off. Fixed delays do not depend on
+    /// the cycle.
+    pub fn set_motor(&mut self, on: bool, _now: u64) {
         self.motor_on = on;
         self.motor_off_cycle = None;
     }
 
-    /// Updates the Sony motor latch with its mechanical coast delay.
-    pub fn set_msx_motor(&mut self, on: bool, now: u64) {
-        if on {
-            self.motor_on = true;
-            self.motor_off_cycle = None;
-        } else if self.motor_on {
-            let delay = ns_to_cycles(MSX_MOTOR_OFF_NS, self.cpu_clock_hz);
+    /// Switches a running motor off at a delay after machine cycle `now`. The
+    /// next [`Self::set_motor`] cancels the delay.
+    pub fn stop_motor_after(&mut self, delay_nanoseconds: u64, now: u64) {
+        if self.motor_on {
+            let delay = ns_to_cycles(delay_nanoseconds, self.cpu_clock_hz);
             self.motor_off_cycle = Some(now.saturating_add(delay));
         }
     }
 
-    /// Selects single/double density directly (X1 control-register path).
-    pub fn set_double_density(&mut self, double_density: bool) {
+    /// Selects MFM (double density) or FM recording. Fixed delays do not depend on
+    /// the cycle.
+    pub fn set_double_density(&mut self, double_density: bool, _now: u64) {
         self.double_density = double_density;
     }
 
-    /// Enables or disables the completion interrupt directly (X1 path).
+    /// Selects the media density. Fixed delays do not depend on the cycle.
+    pub fn set_media_density(&mut self, media_density: MediaDensity, _now: u64) {
+        self.media_density = media_density;
+    }
+
+    /// Enables or disables the completion interrupt.
     pub fn set_irq_enable(&mut self, enable: bool) {
         self.irq_enable = enable;
     }
 
-    /// Selects the active drive directly (X1 control-register path).
-    pub fn select_drive(&mut self, drive: usize) {
+    /// Selects the active drive. Fixed delays do not depend on the cycle.
+    pub fn select_drive(&mut self, drive: usize, _now: u64) {
         if drive < DRIVE_COUNT {
             self.drive_select = drive;
         }
@@ -1249,29 +1238,33 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     /// Writes the composite drive-control register (IRQ mask, density, side, and
-    /// motor), applying the host's IRQ-mask and side-select polarities.
-    pub fn write_drive_control(&mut self, value: u8) {
-        let irq_bit = value & CONTROL_IRQ_ENABLE != 0;
-        self.irq_enable = irq_bit;
-        self.double_density = value & CONTROL_DOUBLE_DENSITY != 0;
-        let side_bit = value & CONTROL_SIDE_ONE != 0;
-        self.side = u8::from(side_bit);
-        self.motor_on = value & CONTROL_MOTOR != 0;
+    /// motor) at machine cycle `now`, applying the host's IRQ-mask and side-select
+    /// polarities.
+    pub fn write_drive_control(&mut self, value: u8, now: u64) {
+        self.set_irq_enable(value & CONTROL_IRQ_ENABLE != 0);
+        self.set_double_density(value & CONTROL_DOUBLE_DENSITY != 0, now);
+        self.set_side(u8::from(value & CONTROL_SIDE_ONE != 0), now);
+        self.set_motor(value & CONTROL_MOTOR != 0, now);
     }
 
     /// Writes the drive-select register (drive index plus the MODEB/HISPD density
-    /// latch sampled on a 0 -> nonzero transition).
-    pub fn write_drive_select(&mut self, value: u8) {
+    /// latch sampled on a 0 -> nonzero transition) at machine cycle `now`.
+    pub fn write_drive_select(&mut self, value: u8, now: u64) {
         let select = value & SELECT_DRIVE_MASK;
         // The MODEB / HISPD density latch samples on a 0 -> nonzero transition of
         // the drive-select bits.
         if self.select_bits == 0 && select != 0 {
             self.mode_b = value & SELECT_MODEB != 0;
-            self.hi_speed = value & SELECT_HISPD != 0;
+            let media_density = if value & SELECT_HISPD != 0 {
+                MediaDensity::High
+            } else {
+                MediaDensity::Double
+            };
+            self.set_media_density(media_density, now);
         }
         self.select_bits = select;
         if select != 0 {
-            self.drive_select = select.trailing_zeros() as usize;
+            self.select_drive(select.trailing_zeros() as usize, now);
         }
     }
 
@@ -1327,17 +1320,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.pending = PendingTransfer::None;
         self.transfer_result_status = 0;
         let delay = if self.command_type.is_type1() {
-            if PLATFORM == WD17XX_PLATFORM_MSX {
-                ns_to_cycles(
-                    MSX_SEEK_STEP_DELAYS_NS[usize::from(command & 0x03)],
-                    self.cpu_clock_hz,
-                )
-                .max(1)
-            } else {
-                self.seek_step_delay_cycles
-            }
+            self.seek_delay_cycles()
         } else {
-            self.sector_delay_cycles
+            self.sector_delay_cycles()
         };
         let id_field_cycle = if self.command_type == CommandType::ReadAddress {
             self.next_id_field_cycle(now)
@@ -1397,7 +1382,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
         match self.command_type {
             CommandType::Restore => {
-                if PLATFORM == WD17XX_PLATFORM_MSX && self.track_pos[self.drive_select] > 0 {
+                if self.steps_each_cylinder() && self.track_pos[self.drive_select] > 0 {
                     self.apply_step(-1);
                     self.track_reg = self.track_pos[self.drive_select] as u8;
                     if self.track_pos[self.drive_select] > 0 {
@@ -1414,7 +1399,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             }
             CommandType::Seek => {
                 let target = i32::from(self.data_reg);
-                if PLATFORM == WD17XX_PLATFORM_MSX {
+                if self.steps_each_cylinder() {
                     let target = target.clamp(0, MAX_TRACK);
                     if self.track_pos[self.drive_select] != target {
                         self.step_towards(target);
@@ -1468,21 +1453,16 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     fn step_towards(&mut self, target: i32) {
         let current = self.track_pos[self.drive_select];
         self.last_step_dir = if target >= current { 1 } else { -1 };
-        if PLATFORM == WD17XX_PLATFORM_MSX {
+        if self.steps_each_cylinder() {
             self.track_pos[self.drive_select] = (current + self.last_step_dir).clamp(0, MAX_TRACK);
         } else {
             self.track_pos[self.drive_select] = target.clamp(0, MAX_TRACK);
         }
     }
 
-    /// Schedules another Sony Type I head step at the selected rate.
+    /// Schedules another head step of a Type I command at the selected rate.
     fn schedule_next_type1_step(&mut self, now: u64) {
-        let delay = ns_to_cycles(
-            MSX_SEEK_STEP_DELAYS_NS[usize::from(self.command & 0x03)],
-            self.cpu_clock_hz,
-        )
-        .max(1);
-        self.command_task_cycle = Some(now.saturating_add(delay));
+        self.command_task_cycle = Some(now.saturating_add(self.seek_delay_cycles()));
     }
 
     fn apply_step(&mut self, direction: i32) {
@@ -1731,12 +1711,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     fn write_track_buffer_len(&self) -> usize {
         // 2HD 1.44 MB streams the largest track; smaller media transfers fewer
         // bytes but the DMA count bounds the actual transfer.
-        if self.hi_speed && self.mode_b {
-            12_934
-        } else if self.hi_speed {
-            10_416
-        } else {
-            6_198
+        match (self.media_density, self.mode_b) {
+            (MediaDensity::High, true) => 12_934,
+            (MediaDensity::High, false) => 10_416,
+            (MediaDensity::Double, _) => 6_198,
         }
     }
 
@@ -1777,7 +1755,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 }
                 if self.command & CMD_MULTI_SECTOR != 0 && self.advance_multi_sector() {
                     self.pending = PendingTransfer::None;
-                    self.command_task_cycle = Some(now.saturating_add(self.sector_delay_cycles));
+                    self.command_task_cycle = Some(now.saturating_add(self.sector_delay_cycles()));
                     return;
                 }
                 self.finish_transfer(self.transfer_result_status);
@@ -1806,7 +1784,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 }
                 if self.command & CMD_MULTI_SECTOR != 0 && self.advance_multi_sector() {
                     self.pending = PendingTransfer::None;
-                    self.command_task_cycle = Some(now.saturating_add(self.sector_delay_cycles));
+                    self.command_task_cycle = Some(now.saturating_add(self.sector_delay_cycles()));
                     return;
                 }
                 self.finish_transfer(0);
@@ -1953,6 +1931,20 @@ mod tests {
     /// Controller clock used by the PIO timing tests.
     const CPU_CLOCK_HZ: u32 = 4_000_000;
 
+    /// Fixed delay timing with one delay for a whole seek.
+    const TIMING: Wd17xxTiming = Wd17xxTiming::FixedDelay(FixedDelayTiming {
+        seek: FixedSeek::WholeSeek(6_000_000),
+        sector_delay_nanoseconds: 15_000_000,
+        revolution_nanoseconds: 200_000_000,
+    });
+
+    /// Fixed delay timing with a delay for each step.
+    const STEPPED_TIMING: Wd17xxTiming = Wd17xxTiming::FixedDelay(FixedDelayTiming {
+        seek: FixedSeek::EachStep([6_000_000, 12_000_000, 20_000_000, 30_000_000]),
+        sector_delay_nanoseconds: 15_000_000,
+        revolution_nanoseconds: 200_000_000,
+    });
+
     /// Machine cycle of the power-on.
     const POWER_ON_CYCLE: u64 = 0;
 
@@ -1978,7 +1970,7 @@ mod tests {
     const COMMAND_RESTORE: u8 = 0x00;
 
     fn x1_read_fdc() -> Wd17xxFdc<WD17XX_PLATFORM_X1> {
-        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ);
+        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ, TIMING);
         // Put the controller in the state a Read Sector command leaves it in so
         // the status register mirrors DRQ for the PIO poll loop.
         fdc.command_type = CommandType::ReadSector;
@@ -2026,7 +2018,7 @@ mod tests {
 
     #[test]
     fn msx_seek_moves_one_track_per_selected_step_period() {
-        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_MSX>::new(CPU_CLOCK_HZ);
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_MSX>::new(CPU_CLOCK_HZ, STEPPED_TIMING);
         fdc.write_data_register(3);
         fdc.write_command(0x13, 0);
         assert_eq!(fdc.next_task_cycle(), Some(120_000));
@@ -2043,7 +2035,7 @@ mod tests {
 
     #[test]
     fn msx_immediate_force_interrupt_has_no_synthetic_delay() {
-        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_MSX>::new(CPU_CLOCK_HZ);
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_MSX>::new(CPU_CLOCK_HZ, STEPPED_TIMING);
         fdc.set_irq_enable(true);
         fdc.write_command(0xD8, 123);
         assert!(fdc.irq_line());
@@ -2051,10 +2043,10 @@ mod tests {
     }
 
     #[test]
-    fn msx_motor_coasts_for_four_seconds() {
-        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_MSX>::new(CPU_CLOCK_HZ);
-        fdc.set_msx_motor(true, 0);
-        fdc.set_msx_motor(false, 10);
+    fn a_delayed_motor_stop_keeps_the_motor_on_until_the_delay_ends() {
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_MSX>::new(CPU_CLOCK_HZ, STEPPED_TIMING);
+        fdc.set_motor(true, 0);
+        fdc.stop_motor_after(4_000_000_000, 10);
         assert_eq!(fdc.next_task_cycle(), Some(16_000_010));
         fdc.run_task(16_000_009);
         assert!(fdc.motor_on);
@@ -2064,7 +2056,7 @@ mod tests {
 
     #[test]
     fn pio_fractional_cycles_do_not_accumulate_transfer_drift() {
-        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_MSX>::new(3_579_545);
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_MSX>::new(3_579_545, STEPPED_TIMING);
         fdc.pio_next_byte_cycle = 0;
         for _ in 0..31_250 {
             fdc.advance_pio_byte_cycle();
@@ -2119,7 +2111,7 @@ mod tests {
     /// Builds an X1 controller with the two-sector disk in drive 0 and runs
     /// `command` on sector 1 up to the start of its data transfer at cycle 0.
     fn x1_transfer(command: u8) -> Wd17xxFdc<WD17XX_PLATFORM_X1> {
-        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ);
+        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ, TIMING);
         fdc.insert(
             0,
             MountedFloppy::new(two_sector_image(), None),
@@ -2215,14 +2207,14 @@ mod tests {
             D88MediaType::Disk2D,
             vec![None, Some(sectors)],
         );
-        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ);
+        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ, TIMING);
         fdc.insert(
             0,
             MountedFloppy::new(FloppyImage::from_d88(disk), None),
             POWER_ON_CYCLE,
             DELAY_CYCLES,
         );
-        fdc.set_side(1);
+        fdc.set_side(1, POWER_ON_CYCLE);
         fdc.write_track_register(0xE2);
         fdc.write_sector_register(0xF2);
         fdc
@@ -2266,7 +2258,7 @@ mod tests {
             D88MediaType::Disk2HD,
             vec![Some(sectors), None, Some(vec![empty])],
         );
-        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ);
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ, TIMING);
         fdc.insert(
             0,
             MountedFloppy::new(FloppyImage::from_d88(disk), None),
@@ -2358,7 +2350,7 @@ mod tests {
 
     /// Builds a controller with the two-sector disk in drive 0.
     fn towns_fdc_with_disk() -> Wd17xxFdc<WD17XX_PLATFORM_FM_TOWNS> {
-        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ);
+        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ, TIMING);
         fdc.insert(
             0,
             MountedFloppy::new(two_sector_image(), None),
@@ -2595,7 +2587,7 @@ mod tests {
 
     #[test]
     fn read_address_returns_the_next_id_field_of_the_rotating_disk() {
-        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ);
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ, TIMING);
         fdc.insert(
             0,
             MountedFloppy::new(two_sector_image(), None),
@@ -2617,7 +2609,7 @@ mod tests {
 
     #[test]
     fn read_address_finds_every_record_of_a_formatted_track_in_one_revolution() {
-        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ);
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ, TIMING);
         fdc.insert(
             0,
             MountedFloppy::new(two_sector_image(), None),
@@ -2645,7 +2637,7 @@ mod tests {
 
     #[test]
     fn read_address_on_a_track_without_id_fields_reports_record_not_found() {
-        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ);
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ, TIMING);
         fdc.insert(
             0,
             MountedFloppy::new(two_sector_image(), None),
@@ -2662,7 +2654,7 @@ mod tests {
     /// Builds an MSX controller with the two-sector disk in drive 0 from
     /// power-on.
     fn msx_fdc_with_disk() -> Wd17xxFdc<WD17XX_PLATFORM_MSX> {
-        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ);
+        let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ, STEPPED_TIMING);
         fdc.insert(
             0,
             MountedFloppy::new(two_sector_image(), None),
@@ -2675,7 +2667,7 @@ mod tests {
     #[test]
     fn power_on_disk_is_ready_without_a_disk_change() {
         let mut fdc = towns_fdc_with_disk();
-        fdc.write_drive_control(CONTROL_MOTOR);
+        fdc.write_drive_control(CONTROL_MOTOR, POWER_ON_CYCLE);
 
         assert_eq!(fdc.read_status(POWER_ON_CYCLE) & STATUS_NOT_READY, 0);
         let drive_status = fdc.read_drive_status();
@@ -2687,7 +2679,7 @@ mod tests {
     #[test]
     fn runtime_swap_empties_the_drive_until_the_arrival() {
         let mut fdc = towns_fdc_with_disk();
-        fdc.write_drive_control(CONTROL_MOTOR);
+        fdc.write_drive_control(CONTROL_MOTOR, POWER_ON_CYCLE);
 
         let edges = fdc.insert(
             0,
@@ -2759,7 +2751,7 @@ mod tests {
 
     #[test]
     fn runtime_insert_into_an_empty_drive_latches_the_change_at_the_arrival() {
-        let mut fdc: Wd17xxFdc<WD17XX_PLATFORM_FM_TOWNS> = Wd17xxFdc::new(CPU_CLOCK_HZ);
+        let mut fdc: Wd17xxFdc<WD17XX_PLATFORM_FM_TOWNS> = Wd17xxFdc::new(CPU_CLOCK_HZ, TIMING);
         let edges = fdc.insert(
             0,
             MountedFloppy::new(two_sector_image(), None),

@@ -304,7 +304,7 @@ impl<T: TraceSink> X1Bus<T> {
                 None
             },
             sound_ctc: Z80Ctc::new(),
-            fdc: Wd17xxFdc::new(clocks.main_clock_hz),
+            fdc: Wd17xxFdc::new(clocks.main_clock_hz, fdc::FDC_TIMING),
             dma: Z80Dma::new(),
             sio: Z80Sio::new(),
             mouse: MouseX1::new(),
