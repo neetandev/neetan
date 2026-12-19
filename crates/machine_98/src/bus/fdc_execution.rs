@@ -836,6 +836,23 @@ mod tests {
         );
     }
 
+    /// The DMA sends a value that fits no sector for sector 1 and the mask byte
+    /// for sector 2.
+    #[test]
+    fn controller_scan_compares_memory_with_the_disk() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
+        bus.insert_floppy(0, patterned_disk(), None);
+        for offset in 0..u32::from(TRANSFER_BYTES) {
+            let value = if offset < 1024 { 0x5A } else { 0xFF };
+            bus.write_byte(DMA_BUFFER + offset, value);
+        }
+
+        start_transfer_of_two_sectors(&mut bus, 0x4A, 0x51);
+        let (_, result, _) = finish_transfer(&mut bus);
+        assert_eq!(result, [0x00, 0x00, 0x08, 0, 0, 2, 3]);
+        assert!(bus.take_drive_activity().floppy);
+    }
+
     #[test]
     fn read_id_media_handling_and_state_record_no_floppy_activity() {
         let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);

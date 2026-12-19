@@ -291,16 +291,17 @@ impl Upd71071Dma {
         self.state.channels[channel].terminal_count = true;
     }
 
-    /// Records a completed block transfer of `bytes` on a channel: advances the
-    /// current address, exhausts the count to its terminal value, and latches
-    /// terminal count. Consumers that stream a whole device operation in one go
+    /// Records a block transfer of `bytes` on a channel, at most
+    /// [`Upd71071Dma::transfer_length`]: advances the current address, lowers the
+    /// count by one for each byte, and latches terminal count when the count ran
+    /// out. Consumers that stream a whole device operation in one go
     /// (rather than driving [`transfer_write_to_memory`]) use this to resync the
     /// register state.
     pub fn advance(&mut self, channel: usize, bytes: usize) {
         let channel = &mut self.state.channels[channel];
         channel.current_address = channel.current_address.wrapping_add(bytes as u32);
-        channel.current_count = 0xFFFF;
-        channel.terminal_count = true;
+        channel.terminal_count |= bytes > usize::from(channel.current_count);
+        channel.current_count = channel.current_count.wrapping_sub(bytes as u16);
     }
 
     /// Performs a device-to-memory transfer: consumes `data` and returns the
@@ -461,10 +462,10 @@ mod tests {
         assert_eq!(dma.transfer_length(2), 0x9A);
     }
 
-    /// `advance` moves the address forward by the transferred byte count (32-bit
-    /// wrap), exhausts the count, and latches terminal count.
+    /// `advance` adds the transferred bytes to the address (32-bit wrap), lowers
+    /// the count by them, and latches terminal count when the count runs out.
     #[test]
-    fn advance_moves_address_and_exhausts_count() {
+    fn advance_updates_address_and_count() {
         let mut dma = Upd71071Dma::new();
         dma.write(0x01, 0x02);
         dma.write(0x04, 0xFE);
@@ -476,6 +477,12 @@ mod tests {
 
         dma.advance(2, 4);
         assert_eq!(dma.address(2), 0x0000_0002); // wrapped within 32 bits
+        assert_eq!(dma.state.channels[2].current_count, 0x03FB);
+        assert!(!dma.terminal_count(2));
+
+        dma.advance(2, 0x03FC);
+        assert_eq!(dma.address(2), 0x0000_03FE);
+        assert_eq!(dma.state.channels[2].current_count, 0xFFFF);
         assert!(dma.terminal_count(2));
     }
 

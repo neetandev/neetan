@@ -248,8 +248,6 @@ pub struct Upd765aFdc {
     recalibrate_step_limit: u8,
     /// Whether the two side line of an equipped drive is active.
     two_side_line: bool,
-    /// Whether the SCAN commands execute.
-    scan_supported: bool,
     /// Whether the host holds the reset input active.
     reset_held: bool,
     /// Whether the chip is in standby.
@@ -533,7 +531,6 @@ impl Upd765aFdc {
             },
             recalibrate_step_limit: UPD765A_RECALIBRATE_STEP_LIMIT,
             two_side_line: true,
-            scan_supported: false,
             reset_held: false,
             standby: false,
         }
@@ -545,7 +542,6 @@ impl Upd765aFdc {
         Self {
             recalibrate_step_limit: UPD72065_RECALIBRATE_STEP_LIMIT,
             two_side_line: false,
-            scan_supported: true,
             ..Self::new()
         }
     }
@@ -950,19 +946,27 @@ impl Upd765aFdc {
     /// ends at the sector size N names. An empty sector never meets the
     /// condition.
     pub fn begin_scan_sector(&mut self, sector: &[u8]) {
+        let sector = self.arm_scan_comparison(sector);
+        self.begin_execution_write(sector.len());
+        self.state.exec_buf.copy_from_slice(sector);
+    }
+
+    /// Begins a SCAN comparison for one sector like
+    /// [`Upd765aFdc::begin_scan_sector`] in non-DMA (PIO) mode. RQM stays clear
+    /// until the bus releases the first byte slot.
+    pub fn begin_pio_scan_sector(&mut self, sector: &[u8]) {
+        let sector = self.arm_scan_comparison(sector);
+        self.begin_pio_write(sector.len());
+        self.state.exec_buf.copy_from_slice(sector);
+    }
+
+    /// Resets the verdict for a new SCAN sector and returns the bytes to
+    /// compare.
+    fn arm_scan_comparison<'a>(&mut self, sector: &'a [u8]) -> &'a [u8] {
         let sector_size = 128usize << self.state.n.min(7);
-        let sector = &sector[..sector.len().min(sector_size)];
-        self.state.exec_buf.clear();
-        self.state.exec_buf.extend_from_slice(sector);
-        self.state.exec_index = 0;
-        self.state.exec_len = sector.len();
-        self.state.exec_reading = false;
-        self.state.exec_dma = true;
-        self.state.exec_pio = false;
         self.state.scan_condition_held = !sector.is_empty();
         self.state.scan_bytes_equal = !sector.is_empty();
-        self.state.phase = FdcPhase::Execution;
-        self.set_phase_status(MSR_CB);
+        &sector[..sector.len().min(sector_size)]
     }
 
     /// Returns whether a DMA-paced execution-phase byte transfer is armed.
@@ -1011,16 +1015,29 @@ impl Upd765aFdc {
             || self.at_last_sector()
     }
 
-    /// Completes a SCAN with the verdict of the current sector. C/H/R keep the
-    /// sector of a hit, of a partial comparison and of a mark or a defect that
-    /// ends the command. They advance past any other completely compared sector.
-    /// An error of the sector replaces the verdict.
+    /// Completes a SCAN with the verdict of the current sector. An error of the
+    /// sector replaces the verdict.
     pub fn complete_scan(&mut self) {
         let outcome = self.state.sector_outcome;
         if outcome.abnormal {
             self.end_command_at_sector();
             return;
         }
+        let verdict = self.end_scan_at_sector(outcome.ends_command);
+        self.complete_success_with_status(outcome.st1, outcome.st2 | verdict);
+    }
+
+    /// Completes a SCAN at a terminal count before the first byte of a sector.
+    /// C/H/R name that sector.
+    pub fn complete_scan_before_data(&mut self) {
+        self.complete_success_with_status(0, ST2_SCAN_NOT_SATISFIED);
+    }
+
+    /// Ends a SCAN at the current sector and returns the ST2 bits of its
+    /// verdict. C/H/R keep the sector of a hit, of a partial comparison and of a
+    /// mark that ends the command. They advance past any other completely
+    /// compared sector.
+    fn end_scan_at_sector(&mut self, mark_ends_command: bool) -> u8 {
         let sector_done = self.execution_sector_done();
         let verdict = if !sector_done || !self.scan_sector_satisfied() {
             ST2_SCAN_NOT_SATISFIED
@@ -1029,12 +1046,12 @@ impl Upd765aFdc {
         } else {
             0
         };
-        if outcome.ends_command {
+        if mark_ends_command {
             self.note_sector_transfer();
         } else if sector_done && !self.scan_sector_satisfied() {
             self.advance_scan_sector();
         }
-        self.complete_success_with_status(outcome.st1, outcome.st2 | verdict);
+        verdict
     }
 
     /// Compares one SCAN byte pair under the active condition. A byte of 0xFF
@@ -1350,16 +1367,9 @@ impl Upd765aFdc {
                 FdcAction::StartFormatTrack
             }
 
-            // SCAN EQUAL / SCAN LOW OR EQUAL / SCAN HIGH OR EQUAL. Executed
-            // only when scan support is enabled (uPD72065); the PC-98 path
-            // keeps failing them with "not ready".
+            // SCAN EQUAL / SCAN LOW OR EQUAL / SCAN HIGH OR EQUAL.
             CMD_SCAN_EQUAL | CMD_SCAN_LOW_OR_EQUAL | CMD_SCAN_HIGH_OR_EQUAL => {
-                self.select_head_and_drive(self.state.params[0]);
                 self.extract_data_params();
-                if !self.scan_supported {
-                    self.complete_error(ST0_NOT_READY, 0x00, 0x00);
-                    return FdcAction::None;
-                }
                 self.state.active_command = FdcCommand::Scan;
                 self.state.tc = false;
                 self.state.scan_condition_held = true;
@@ -2528,31 +2538,25 @@ mod tests {
     }
 
     #[test]
-    fn scan_disabled_keeps_not_ready_error() {
-        // PC-98 regression pin: with scan support disabled the SCAN commands
-        // keep failing with abnormal termination and Not Ready.
-        let mut fdc = Upd765aFdc::new();
-        fdc.write_data(0x11);
-        for parameter in [0x00u8, 0, 0, 1, 3, 8, 0x74, 1] {
-            fdc.write_data(parameter);
+    fn scan_commands_start_the_execution_phase() {
+        for mut fdc in [Upd765aFdc::new(), Upd765aFdc::new_upd72065()] {
+            for command in [
+                CMD_SCAN_EQUAL,
+                CMD_SCAN_LOW_OR_EQUAL,
+                CMD_SCAN_HIGH_OR_EQUAL,
+            ] {
+                fdc.write_data(command);
+                let mut action = FdcAction::None;
+                for parameter in [0x00u8, 0, 0, 1, 3, 8, 0x74, 1] {
+                    action = fdc.write_data(parameter);
+                }
+                assert_eq!(action, FdcAction::StartScan);
+                assert_eq!(fdc.state.phase, FdcPhase::Execution);
+                assert_eq!(fdc.state.active_command, FdcCommand::Scan);
+                assert_eq!(fdc.scan_step(), 1);
+                fdc.reset();
+            }
         }
-        assert_eq!(fdc.state.phase, FdcPhase::Result);
-        assert_eq!(fdc.read_data(), ST0_ABNORMAL_TERMINATION | ST0_NOT_READY);
-    }
-
-    #[test]
-    fn scan_enabled_starts_execution() {
-        let mut fdc = Upd765aFdc::new_upd72065();
-
-        fdc.write_data(0x11);
-        let mut action = FdcAction::None;
-        for parameter in [0x00u8, 0, 0, 1, 3, 8, 0x74, 1] {
-            action = fdc.write_data(parameter);
-        }
-        assert_eq!(action, FdcAction::StartScan);
-        assert_eq!(fdc.state.phase, FdcPhase::Execution);
-        assert_eq!(fdc.state.active_command, FdcCommand::Scan);
-        assert_eq!(fdc.scan_step(), 1);
     }
 
     #[test]

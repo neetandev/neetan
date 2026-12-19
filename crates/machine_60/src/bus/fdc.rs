@@ -138,7 +138,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
     }
 
     /// Writes an FDC data byte (port 0xDD): a command/parameter byte, or a PIO
-    /// data byte during a write/format execution phase.
+    /// data byte during a write/format/SCAN execution phase.
     fn write_fdc_data(&mut self, value: u8) {
         let was_pio_write = self.fdc.pio_active() && !self.fdc.state.exec_reading;
         let action = self.fdc.write_data(value);
@@ -169,7 +169,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             FdcAction::StartWriteData => self.start_pio_write(),
             FdcAction::StartReadId => self.handle_read_id(),
             FdcAction::StartFormatTrack => self.start_pio_format(),
-            FdcAction::StartScan => unreachable!("SCAN commands are disabled on this FDC"),
+            FdcAction::StartScan => self.start_pio_scan(),
         }
     }
 
@@ -189,6 +189,8 @@ impl<T: TraceSink> Pc6000Bus<T> {
         if self.fdc.pio_active() && self.fdc.pio_sector_done() {
             if self.fdc.state.active_command == FdcCommand::WriteData {
                 self.advance_pio_write_sector();
+            } else if self.fdc.state.active_command == FdcCommand::Scan {
+                self.advance_pio_scan();
             } else if self.fdc.state.exec_reading {
                 self.advance_read();
             }
@@ -572,9 +574,62 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
-    /// Handles a full write sector: persist it, then finish at EOT. The next
-    /// DRQ tick goes on with the next sector.
+    /// Starts a SCAN. The CPU writes the compare bytes to the data register in
+    /// both transfer modes.
+    fn start_pio_scan(&mut self) {
+        let drive = self.fdc.current_drive();
+        if !self.floppy.has_drive(drive) {
+            self.complete_no_disk();
+            return;
+        }
+        if self.begin_current_scan_sector(drive) {
+            self.schedule_drq_byte();
+        }
+    }
+
+    /// Arms the comparison with the sector named by the current FDC C/H/R/N. A
+    /// skipped sector takes no byte. Returns `false` when the command ended
+    /// before the data field.
+    fn begin_current_scan_sector(&mut self, drive: usize) -> bool {
+        let Some((sector, outcome)) = self.fdc.command_sector(self.floppy.drive(drive)) else {
+            self.complete_missing_sector(drive);
+            return false;
+        };
+        let data = outcome.read_data(sector);
+        if !self.fdc.begin_sector(outcome) {
+            return false;
+        }
+        self.floppy.record_drive_access();
+        self.fdc.begin_pio_scan_sector(&data);
+        true
+    }
+
+    /// Goes on with the next SCAN sector on a DRQ tick. The next tick ends a
+    /// sector without data.
+    fn advance_pio_scan(&mut self) {
+        if self.fdc.scan_ends_at_sector() {
+            self.fdc.complete_scan();
+            return;
+        }
+        self.fdc.advance_scan_sector();
+        let drive = self.fdc.current_drive();
+        if self.begin_current_scan_sector(drive) && self.fdc.pio_sector_done() {
+            self.schedule_drq_byte();
+        }
+    }
+
+    /// Handles a full write sector: persist it, then finish at EOT. A fully
+    /// compared SCAN sector can end its command. The next DRQ tick goes on with
+    /// the next sector.
     fn advance_pio_write(&mut self) {
+        if self.fdc.state.active_command == FdcCommand::Scan {
+            if self.fdc.scan_ends_at_sector() {
+                self.fdc.complete_scan();
+            } else {
+                self.schedule_drq_byte();
+            }
+            return;
+        }
         self.flush_pio_write_sector();
         if self.fdc.state.active_command == FdcCommand::FormatTrack {
             return;
@@ -672,7 +727,10 @@ impl<T: TraceSink> Pc6000Bus<T> {
 mod tests {
     use common::DriveActivity;
     use device::{
-        floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage},
+        floppy::{
+            D88Disk, D88MediaType, D88Sector, FloppyImage,
+            d88::{D88_DELETED_MARK, D88_STATUS_DATA_CRC_ERROR, D88_STATUS_DELETED},
+        },
         upd765a_fdc::FdcPhase,
     };
 
@@ -1106,6 +1164,129 @@ mod tests {
                 assert_eq!(
                     read_result(&mut bus),
                     [0x40, 0x04, 0, 0, 0, 2, SIZE_CODE_256]
+                );
+            }
+        }
+    }
+
+    /// The rows name the mark of sector 2, the command, R, EOT, STP, the host
+    /// value of each compared sector and the result. `MATCH` fits every sector
+    /// and `MISS` none. Sector 2 of side 0 has the given deleted flag and D88
+    /// status.
+    #[test]
+    fn scan_result_names_the_verdict_and_the_position() {
+        const NORMAL: (u8, u8) = (0, 0);
+        const DELETED: (u8, u8) = (D88_DELETED_MARK, D88_STATUS_DELETED);
+        const DATA_CRC: (u8, u8) = (0, D88_STATUS_DATA_CRC_ERROR);
+        const MATCH: u8 = 0xFF;
+        const MISS: u8 = 0x5A;
+
+        for (mark, command, record, end_of_track, step, host, expected) in [
+            (
+                NORMAL,
+                0x51,
+                1,
+                3,
+                1,
+                vec![MISS, MATCH],
+                [0, 0, 0x08, 0, 0, 2],
+            ),
+            (NORMAL, 0x51, 3, 3, 1, vec![MISS], [0, 0, 0x04, 1, 0, 1]),
+            (NORMAL, 0x51, 2, 3, 2, vec![MISS], [0x40, 0x04, 0, 0, 0, 4]),
+            (
+                NORMAL,
+                0xD1,
+                3,
+                3,
+                2,
+                vec![MISS, MATCH],
+                [0x04, 0, 0x08, 0, 1, 1],
+            ),
+            (
+                DELETED,
+                0x51,
+                1,
+                3,
+                1,
+                vec![MISS, MISS],
+                [0, 0, 0x44, 0, 0, 2],
+            ),
+            (
+                DELETED,
+                0x51,
+                1,
+                3,
+                1,
+                vec![MISS, MATCH],
+                [0, 0, 0x48, 0, 0, 2],
+            ),
+            (
+                DELETED,
+                0x71,
+                1,
+                3,
+                1,
+                vec![MISS, MISS],
+                [0, 0, 0x44, 1, 0, 1],
+            ),
+            (
+                DATA_CRC,
+                0x51,
+                2,
+                3,
+                1,
+                vec![MATCH],
+                [0x40, 0x20, 0x20, 0, 0, 2],
+            ),
+        ] {
+            for dma_mode in [false, true] {
+                let mut track: Vec<D88Sector> =
+                    (1..=3).map(|record| sector(record, 3, 0)).collect();
+                let mut side_1 = track.clone();
+                for sector in &mut side_1 {
+                    sector.head = 1;
+                }
+                (track[1].deleted, track[1].status) = mark;
+                let mut bus = bus_with_disk(FloppyImage::from_d88(D88Disk::from_tracks(
+                    String::from("SCAN"),
+                    false,
+                    D88MediaType::Disk2D,
+                    vec![Some(track), Some(side_1)],
+                )));
+                if dma_mode {
+                    specify_dma_mode(&mut bus);
+                } else {
+                    specify_non_dma_mode(&mut bus);
+                }
+                for byte in [
+                    command,
+                    0,
+                    0,
+                    0,
+                    record,
+                    SIZE_CODE_256,
+                    end_of_track,
+                    0x1B,
+                    step,
+                ] {
+                    bus.fdc_write(0xDD, byte);
+                }
+                for &value in &host {
+                    for _ in 0..SECTOR_SIZE {
+                        while !bus.fdc.pio_byte_ready() {
+                            pump_next_event(&mut bus);
+                        }
+                        bus.fdc_write(0xDD, value);
+                    }
+                }
+                while bus.fdc.pio_active() {
+                    pump_next_event(&mut bus);
+                    assert!(!bus.fdc.pio_byte_ready());
+                }
+                assert_eq!(
+                    read_result(&mut bus)[..6],
+                    expected,
+                    "{mark:X?} {command:#04X} {host:X?}"
                 );
             }
         }

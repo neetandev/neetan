@@ -40,6 +40,12 @@
 //! readable address mark never matches, and the search for its sector ends
 //! with Missing Address Mark, the result the D88 status records.
 //!
+//! SCAN takes the marks and the defects of READ DATA. It requests the host
+//! bytes like WRITE DATA, three byte cells ahead of the disk byte they compare
+//! with, and completes with the latency of READ DATA. The verdict falls after
+//! the data CRC. Bytes past the recorded data compare like they read, and a
+//! sector without recorded data never meets the condition.
+//!
 //! READ DIAGNOSTIC waits for the index pulse and then reads every readable
 //! ID that passes, one sector after the other. An ID other than the C, H, R
 //! and N of the command sets No Data, a CRC error sets Data Error, and the
@@ -1344,8 +1350,7 @@ impl FdcSequencer {
         self.state.completion_st2 = st2;
     }
 
-    /// Ends a command the sequencer does not run, such as SCAN, with
-    /// abnormal termination.
+    /// Ends a command the sequencer does not run with abnormal termination.
     fn end_unsupported_command(&mut self, fdc: &Upd765aFdc, now: u64) {
         self.schedule_completion(fdc, now, true, 0, 0, 0);
     }
@@ -1394,13 +1399,16 @@ impl FdcSequencer {
             FdcCommand::ReadData if fdc.is_read_track() => {
                 self.await_next_index(medium, now, SequencerStep::DiagnosticIndex);
             }
-            FdcCommand::ReadData | FdcCommand::ReadId | FdcCommand::WriteData => {
+            FdcCommand::ReadData
+            | FdcCommand::ReadId
+            | FdcCommand::WriteData
+            | FdcCommand::Scan => {
                 self.search(now, fdc, medium, ID_SEARCH_INDEX_PULSES);
             }
             FdcCommand::FormatTrack => {
                 self.await_next_index(medium, now, SequencerStep::FormatIndex);
             }
-            FdcCommand::Scan | FdcCommand::None => self.end_unsupported_command(fdc, now),
+            FdcCommand::None => self.end_unsupported_command(fdc, now),
         }
     }
 
@@ -1677,7 +1685,7 @@ impl FdcSequencer {
             self.complete_read_id(fdc, now, defect);
             return;
         }
-        if !matches!(command, FdcCommand::ReadData | FdcCommand::WriteData) {
+        if command == FdcCommand::None {
             self.end_unsupported_command(fdc, now);
             return;
         }
@@ -1724,13 +1732,21 @@ impl FdcSequencer {
         if sector.is_some_and(|sector| Self::control_mark(fdc, sector)) {
             self.state.accumulated_st2 |= ST2_CONTROL_MARK;
             if fdc.state.sk && !diagnostic {
+                if command == FdcCommand::Scan {
+                    Self::begin_scan_comparison(fdc, &[]);
+                }
                 let data_start = self.state.data_start_position;
                 self.schedule_at_position(medium.drive, SequencerStep::SectorSkipped, data_start);
                 return;
             }
         }
 
-        let length = Self::read_transfer_length(fdc);
+        let scanning = command == FdcCommand::Scan;
+        let length = if scanning {
+            Self::field_length(fdc)
+        } else {
+            Self::read_transfer_length(fdc)
+        };
         let recorded = medium
             .image
             .and_then(|image| {
@@ -1742,12 +1758,27 @@ impl FdcSequencer {
             data_field_read_bytes(recorded, deleted_mark, Self::command_encoding(fdc), length);
         self.state.byte_count = length;
         self.state.byte_index = 0;
-        if non_dma {
+        if scanning {
+            Self::begin_scan_comparison(fdc, &data);
+            if recorded.is_empty() {
+                fdc.state.scan_condition_held = false;
+            }
+        } else if non_dma {
             fdc.begin_pio_read(&data);
         } else {
             fdc.begin_execution_read(&data);
         }
         self.schedule_data_byte(fdc, medium);
+    }
+
+    /// Arms the comparison of a SCAN sector in the transfer mode of the
+    /// controller.
+    fn begin_scan_comparison(fdc: &mut Upd765aFdc, data: &[u8]) {
+        if fdc.state.nd {
+            fdc.begin_pio_scan_sector(data);
+        } else {
+            fdc.begin_scan_sector(data);
+        }
     }
 
     /// Schedules the cell of the next data byte, or the end of the data field
@@ -1806,7 +1837,8 @@ impl FdcSequencer {
 
     /// Ends the data field after its CRC. The controller checks the CRC of a
     /// read also after a terminal count. A Data Error or a Control Mark ends
-    /// READ DATA with R at the sector.
+    /// READ DATA and SCAN with R at the sector. A Data Error replaces the
+    /// verdict of SCAN.
     fn end_sector(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) -> SequencerAction {
         let now = self.state.step_nanoseconds;
         if !fdc.state.tc && !self.bytes_serviced(fdc) {
@@ -1834,7 +1866,12 @@ impl FdcSequencer {
         if crc_error {
             self.schedule_completion(fdc, now, true, 0, ST1_DATA_ERROR, ST2_DATA_ERROR);
         } else if sector.is_some_and(|sector| Self::control_mark(fdc, sector)) {
-            self.schedule_completion(fdc, now, false, 0, 0, 0);
+            let verdict = if fdc.state.active_command == FdcCommand::Scan {
+                fdc.end_scan_at_sector(true)
+            } else {
+                0
+            };
+            self.schedule_completion(fdc, now, false, 0, 0, verdict);
         } else {
             self.decide_after_sector(fdc, medium);
         }
@@ -1845,7 +1882,9 @@ impl FdcSequencer {
     /// sector.
     fn decide_after_sector(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
         let now = self.state.step_nanoseconds;
-        if fdc.state.tc {
+        if fdc.state.active_command == FdcCommand::Scan {
+            self.decide_after_scan_sector(fdc, medium);
+        } else if fdc.state.tc {
             fdc.advance_sector();
             self.schedule_completion(fdc, now, false, 0, 0, 0);
         } else if fdc.at_last_sector() {
@@ -1858,6 +1897,25 @@ impl FdcSequencer {
             fdc.advance_sector();
             self.search(now, fdc, medium, ID_SEARCH_INDEX_PULSES);
         }
+    }
+
+    /// Ends SCAN at a terminal count, at a hit or at EOT, or searches the next
+    /// sector. In the fixed-delay profile a skipped sector takes no time. A step
+    /// of R past 255 ends the command there with the error of a missing sector.
+    fn decide_after_scan_sector(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
+        let now = self.state.step_nanoseconds;
+        if fdc.state.tc || fdc.scan_ends_at_sector() {
+            let verdict = fdc.end_scan_at_sector(false);
+            self.schedule_completion(fdc, now, false, 0, 0, verdict);
+            return;
+        }
+        let record = fdc.state.r;
+        fdc.advance_scan_sector();
+        if self.fixed_delay() && record != fdc.state.eot && fdc.state.r < record {
+            self.schedule_completion(fdc, now, true, 0, ST1_NO_DATA, 0);
+            return;
+        }
+        self.search(now, fdc, medium, ID_SEARCH_INDEX_PULSES);
     }
 
     /// Ends READ DIAGNOSTIC at a terminal count or after EOT sectors, or
@@ -3807,6 +3865,221 @@ mod tests {
         assert_eq!(
             result_bytes(&mut fdc),
             [0x40, ST1_DATA_ERROR, ST2_DATA_ERROR, 0, 0, 1, 3]
+        );
+    }
+
+    /// The rows name the deleted flag and the D88 status of sector 2, the
+    /// command, R, STP, the number of host bytes that fit no sector, the
+    /// terminal count, the number of transferred bytes and the result. All
+    /// further host bytes fit every sector. EOT is 8.
+    #[test]
+    fn scan_result_names_the_verdict_and_the_position() {
+        const NORMAL: (u8, u8) = (0x00, D88_STATUS_NORMAL);
+        const DELETED: (u8, u8) = (D88_DELETED_MARK, D88_STATUS_DELETED);
+        const DATA_CRC: (u8, u8) = (0x00, D88_STATUS_DATA_CRC_ERROR);
+        const ONE: usize = SECTOR_BYTES;
+        const ALL: usize = usize::MAX;
+
+        for (mark, command, record, step, misses, terminal_count, bytes, expected) in [
+            (
+                NORMAL,
+                0x51,
+                1,
+                1,
+                ONE,
+                None,
+                2 * ONE,
+                [0, 0, 0x08, 0, 0, 2, 3],
+            ),
+            (NORMAL, 0x51, 8, 1, ALL, None, ONE, [0, 0, 0x04, 1, 0, 1, 3]),
+            (
+                NORMAL,
+                0x51,
+                1,
+                1,
+                ALL,
+                Some(ONE),
+                ONE,
+                [0, 0, 0x04, 0, 0, 2, 3],
+            ),
+            (
+                NORMAL,
+                0x51,
+                1,
+                1,
+                0,
+                Some(ONE),
+                ONE,
+                [0, 0, 0x08, 0, 0, 1, 3],
+            ),
+            (
+                NORMAL,
+                0x51,
+                1,
+                1,
+                0,
+                Some(100),
+                100,
+                [0, 0, 0x04, 0, 0, 1, 3],
+            ),
+            (
+                NORMAL,
+                0x51,
+                7,
+                2,
+                ALL,
+                None,
+                ONE,
+                [0x40, 0x04, 0, 0, 0, 9, 3],
+            ),
+            (
+                NORMAL,
+                0xD1,
+                8,
+                2,
+                ONE,
+                None,
+                2 * ONE,
+                [0x04, 0, 0x08, 0, 1, 1, 3],
+            ),
+            (
+                DELETED,
+                0x51,
+                1,
+                1,
+                ALL,
+                None,
+                2 * ONE,
+                [0, 0, 0x44, 0, 0, 2, 3],
+            ),
+            (DELETED, 0x51, 2, 1, 0, None, ONE, [0, 0, 0x48, 0, 0, 2, 3]),
+            (
+                DELETED,
+                0x71,
+                1,
+                1,
+                ONE,
+                None,
+                2 * ONE,
+                [0, 0, 0x48, 0, 0, 3, 3],
+            ),
+            (
+                DATA_CRC,
+                0x51,
+                2,
+                1,
+                0,
+                None,
+                ONE,
+                [0x40, 0x20, 0x20, 0, 0, 2, 3],
+            ),
+        ] {
+            let image = disk_with_sector(1, mark.0, mark.1);
+            let mut drives = drives();
+            let command = [command, 0x00, 0, 0, record, 3, 8, 0x35, step];
+            let run = run_dma(
+                controller_with_command(SPECIFY_DMA, &command),
+                TIMING,
+                &mut medium(Some(&image), &mut drives),
+                0,
+                terminal_count,
+                |index| if index < misses { 0x5A } else { 0xFF },
+            );
+            let case = format!("{mark:X?} {command:X?} {misses}");
+            assert_eq!(run.byte_times.len(), bytes, "{case}");
+            assert!(run.stored.is_empty(), "{case}");
+            let mut fdc = run.fdc;
+            assert_eq!(result_bytes(&mut fdc), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn scan_of_a_sector_without_recorded_data_never_hits() {
+        let image = track_disk(&[(1, 3, Vec::new())]);
+        let mut drives = drives();
+        let run = run_dma(
+            controller_with_command(SPECIFY_DMA, &[0x51, 0x00, 0, 0, 1, 3, 1, 0x35, 1]),
+            TIMING,
+            &mut medium(Some(&image), &mut drives),
+            0,
+            None,
+            |_| 0xFF,
+        );
+        let mut fdc = run.fdc;
+        assert_eq!(result_bytes(&mut fdc), [0, 0, 0x04, 1, 0, 1, 3]);
+    }
+
+    /// Runs a non-DMA SCAN of sector 1 that hits. The host writes each requested
+    /// byte or leaves one of them out.
+    #[test]
+    fn non_dma_scan_completes_like_a_read_or_overruns() {
+        for skipped_byte in [None, Some(100)] {
+            let image = patterned_disk();
+            let mut drives = drives();
+            let mut medium = medium(Some(&image), &mut drives);
+            let mut fdc =
+                controller_with_command(SPECIFY_NON_DMA, &[0x51, 0x00, 0, 0, 1, 3, 8, 0x35, 1]);
+            let mut sequencer = FdcSequencer::new(TIMING);
+            sequencer.start(0, MediaDensity::High);
+
+            let mut request_times = Vec::new();
+            let mut interrupt = None;
+            while let Some(now) = sequencer.next_due() {
+                match sequencer.advance(now, &mut fdc, &mut medium) {
+                    SequencerAction::TransferByte => {
+                        assert_eq!(fdc.read_status() & (MSR_RQM | MSR_DIO), MSR_RQM);
+                        if skipped_byte != Some(request_times.len()) {
+                            fdc.write_data(pattern_byte(request_times.len()));
+                        }
+                        request_times.push(now);
+                    }
+                    SequencerAction::Interrupt => interrupt = Some(now),
+                    _ => {}
+                }
+            }
+            let interrupt = interrupt.expect("an interrupt");
+            let lead = u64::from(LATENCIES.write_request_lead_bytes);
+            let first_request = id_mark_cell(0) + ID_MARK_TO_DATA_CELLS - lead;
+            assert_time(request_times[0], cell_time(first_request), "first request");
+            let completion = LATENCIES.read_completion_nanoseconds;
+            if let Some(skipped_byte) = skipped_byte {
+                assert_eq!(request_times.len(), skipped_byte + 1);
+                let overrun = first_request + skipped_byte as u64 + 1;
+                assert_time(interrupt, cell_time(overrun) + completion, "overrun");
+                assert_eq!(
+                    result_bytes(&mut fdc),
+                    [0x40, ST1_OVERRUN, 0x00, 0, 0, 1, 3]
+                );
+            } else {
+                assert_eq!(request_times.len(), SECTOR_BYTES);
+                let crc_end = id_mark_cell(0) + ID_MARK_TO_CRC_END_CELLS;
+                assert_time(interrupt, cell_time(crc_end) + completion, "hit");
+                assert_eq!(result_bytes(&mut fdc), [0, 0, 0x08, 0, 0, 1, 3]);
+            }
+        }
+    }
+
+    /// The track has the deleted records 0 to 255. A step of 2 from record 2
+    /// never reaches the odd EOT.
+    #[test]
+    fn fixed_delay_scan_of_only_skipped_sectors_ends_with_an_error() {
+        let sectors: Vec<(u8, u8, Vec<u8>)> =
+            (0..=u8::MAX).map(|record| (record, 3, vec![0])).collect();
+        let mut image = track_disk(&sectors);
+        for slot in 0..sectors.len() {
+            image.sector_at_index_mut(0, slot).unwrap().deleted = D88_DELETED_MARK;
+        }
+        let run = run_command(
+            &image,
+            SequencerTiming::fixed_delay(10, 20),
+            &[0x71, 0x00, 0, 0, 2, 3, 5, 0x35, 2],
+            None,
+        );
+        assert!(run.byte_times.is_empty());
+        let mut fdc = run.fdc;
+        assert_eq!(
+            result_bytes(&mut fdc),
+            [0x40, ST1_NO_DATA, ST2_CONTROL_MARK, 0, 0, 0, 3]
         );
     }
 

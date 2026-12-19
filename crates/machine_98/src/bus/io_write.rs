@@ -1079,8 +1079,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
             FdcAction::StartReadData
             | FdcAction::StartReadId
             | FdcAction::StartWriteData
-            | FdcAction::StartFormatTrack => self.start_fdc_execution(interface),
-            FdcAction::StartScan => unreachable!("SCAN commands are disabled on this FDC"),
+            | FdcAction::StartFormatTrack
+            | FdcAction::StartScan => self.start_fdc_execution(interface),
         }
     }
 
