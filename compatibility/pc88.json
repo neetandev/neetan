@@ -52,6 +52,21 @@
       "machine": "PC8801MC",
       "status": "working",
       "version": "2026.12.5"
+    },
+    {
+      "title": "Ys",
+      "title-original": "イース",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1987,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "Saving needs a user disk in drive 2. F5 formats a blank disk for it in the game.",
+        "ja": "セーブにはドライブ2のユーザーディスクが必要です。ゲーム中にF5キーを押すとブランクディスクをフォーマットできます"
+      },
+      "machine": "PC8801MC",
+      "status": "working",
+      "version": "2026.12.6"
     }
   ]
 }
