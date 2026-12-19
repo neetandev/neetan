@@ -351,14 +351,25 @@ impl<T: TraceSink> AtBus<T> {
             let dma_result = self
                 .dma
                 .transfer_read_from_memory(FDC_DMA_CHANNEL, sector_size);
-            let mut sector_data = Vec::with_capacity(dma_result.addresses.len());
-            for &address in &dma_result.addresses {
-                sector_data.push(self.memory.read_physical(address));
+            // Zeros fill the rest of a sector after the terminal count. A sector
+            // without a transferred byte keeps its data.
+            if !dma_result.addresses.is_empty() {
+                let mut sector_data = vec![0; sector_size];
+                for (byte, &address) in sector_data.iter_mut().zip(&dma_result.addresses) {
+                    *byte = self.memory.read_physical(address);
+                }
+                let deleted_mark = self.fdc.is_write_deleted();
+                self.fdc.write_sector_data(
+                    drive,
+                    track_index,
+                    c,
+                    h,
+                    r,
+                    n,
+                    &sector_data,
+                    deleted_mark,
+                );
             }
-
-            let deleted_mark = self.fdc.is_write_deleted();
-            self.fdc
-                .write_sector_data(drive, track_index, c, h, r, n, &sector_data, deleted_mark);
 
             if dma_result.terminal_count {
                 self.fdc.signal_terminal_count();
