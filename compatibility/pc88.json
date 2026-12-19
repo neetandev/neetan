@@ -55,6 +55,21 @@
       "version": "2026.12.5"
     },
     {
+      "title": "Mirrors",
+      "title-original": "ミラーズ",
+      "developer": "Soft Studio Wing",
+      "publisher": "Soft Studio Wing",
+      "year": 1990,
+      "genre": "Adventure",
+      "notes": {
+        "en": "The game boots from the CD-ROM. A new game needs a blank disk in each drive and writes its main disk and game disk to them.",
+        "ja": "CD-ROMから起動します。ゲームを最初から始めるには、両方のドライブにブランクディスクが必要です。メインディスクとゲームディスクが作成されます"
+      },
+      "machine": "PC8801MC",
+      "status": "working",
+      "version": "2026.12.7"
+    },
+    {
       "title": "Popful Mail",
       "title-original": "ぽっぷるメイル",
       "developer": "Nihon Falcom",
