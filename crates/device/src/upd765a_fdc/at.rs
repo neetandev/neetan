@@ -111,7 +111,6 @@ impl AtFloppyController {
     pub fn new() -> Self {
         let mut chip = Upd765aFdc::new();
         chip.state.drive_has_disk = AT_DRIVES_READY_MASK;
-        chip.scan_supported = true;
         chip.reset_held = true;
         Self {
             chip,

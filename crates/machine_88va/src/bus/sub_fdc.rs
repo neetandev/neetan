@@ -25,6 +25,10 @@ use crate::scheduler::Event88Va;
 /// expects before issuing Sense Interrupt Status.
 const SEEK_INTERRUPT_DELAY_CYCLES: u64 = 2000;
 
+/// Number of consecutive DMA SCAN sectors without a compared byte that ends the
+/// command. The sector number has wrapped by then.
+const SCAN_MAX_EMPTY_SECTORS: usize = 256;
+
 impl<T: common::TraceSink> Pc88VaBus<T> {
     /// Reads an FDC data byte (port 0xFB), then advances the PIO read sequence.
     pub(crate) fn read_fdc_data(&mut self) -> u8 {
@@ -54,7 +58,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
     }
 
     /// Writes an FDC data byte (port 0xFB): a command/parameter byte, or a PIO
-    /// data byte during a write/format execution phase.
+    /// data byte during a write/format/SCAN execution phase.
     pub(crate) fn write_fdc_data(&mut self, value: u8) {
         let was_pio_write = self.fdc.pio_active() && !self.fdc.state.exec_reading;
         let action = self.fdc.write_data(value);
@@ -104,7 +108,13 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             }
             FdcAction::StartReadId => self.handle_read_id(),
             FdcAction::StartFormatTrack => self.start_pio_format(),
-            FdcAction::StartScan => unreachable!("SCAN commands are disabled on this FDC"),
+            FdcAction::StartScan => {
+                if self.fdc_dma_mode {
+                    self.start_dma_scan();
+                } else {
+                    self.start_pio_read();
+                }
+            }
         }
     }
 
@@ -340,6 +350,65 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         self.finish_dma_command();
     }
 
+    /// Performs a native-mode SCAN as a block DMA transfer: compares the bytes
+    /// from memory at the channel-2 address with the sectors until a sector ends
+    /// the command or the programmed count is reached.
+    fn start_dma_scan(&mut self) {
+        let drive = self.fdc.current_drive();
+        if !self.floppy.has_drive(drive) {
+            self.complete_no_disk();
+            self.finish_dma_command();
+            return;
+        }
+        if !self.pc88_density_matches(drive) {
+            self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+            self.finish_dma_command();
+            return;
+        }
+
+        let mut remaining = self.dmac.transfer_length(Self::FDC_DMA_CHANNEL);
+        let mut address = self.dmac.address(Self::FDC_DMA_CHANNEL);
+        let mut transferred = 0usize;
+        let mut empty_sectors = 0;
+        loop {
+            let image = self.floppy.drive(drive);
+            let Some((sector, outcome)) = self.fdc.command_sector(image) else {
+                self.complete_missing_sector(drive);
+                break;
+            };
+            let data = outcome.read_data(sector);
+            if !self.fdc.begin_sector(outcome) {
+                break;
+            }
+            self.floppy.record_drive_access();
+            self.fdc.begin_scan_sector(&data);
+            empty_sectors = if self.fdc.execution_sector_done() {
+                empty_sectors + 1
+            } else {
+                0
+            };
+            while remaining > 0 && !self.fdc.execution_sector_done() {
+                let host_byte = self.memory.read_byte(address);
+                self.fdc.write_data(host_byte);
+                address = address.wrapping_add(1);
+                remaining -= 1;
+                transferred += 1;
+            }
+            if remaining == 0 || self.fdc.scan_ends_at_sector() {
+                self.fdc.complete_scan();
+                break;
+            }
+            self.fdc.advance_scan_sector();
+            if empty_sectors == SCAN_MAX_EMPTY_SECTORS {
+                self.complete_missing_sector(drive);
+                break;
+            }
+        }
+        self.dmac.advance(Self::FDC_DMA_CHANNEL, transferred);
+        self.finish_dma_command();
+    }
+
+    /// Starts READ DATA or SCAN.
     fn start_pio_read(&mut self) {
         let drive = self.fdc.current_drive();
         if !self.floppy.has_drive(drive) {
@@ -350,20 +419,20 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
             return;
         }
-        self.start_pio_transfer(drive, true);
+        self.start_pio_transfer(drive);
     }
 
     /// Starts the sector named by the current FDC C/H/R/N: loads the read
-    /// sector into the PIO FIFO or arms the FIFO for the write sector. A
-    /// skipped sector takes no byte. Returns `false` when the command ended
-    /// before the data field.
+    /// sector into the PIO FIFO, arms the FIFO for the write sector or arms the
+    /// comparison of a SCAN. A skipped sector takes no byte. Returns `false`
+    /// when the command ended before the data field.
     fn begin_current_sector(&mut self, drive: usize) -> bool {
         let image = self.floppy.drive(drive);
         let Some((sector, outcome)) = self.fdc.command_sector(image) else {
             self.complete_missing_sector(drive);
             return false;
         };
-        if !self.fdc.state.exec_reading {
+        if self.fdc.state.active_command == FdcCommand::WriteData {
             let sector_size = self.fdc_sector_size();
             if !self.fdc.begin_sector(outcome) {
                 return false;
@@ -376,7 +445,11 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             return false;
         }
         self.floppy.record_drive_access();
-        self.fdc.begin_pio_read(&data);
+        if self.fdc.state.active_command == FdcCommand::Scan {
+            self.fdc.begin_pio_scan_sector(&data);
+        } else {
+            self.fdc.begin_pio_read(&data);
+        }
         true
     }
 
@@ -422,7 +495,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         self.update_next_event_cycle();
     }
 
-    /// Returns whether a READ DATA or WRITE DATA searches a sector. The data
+    /// Returns whether a READ DATA, WRITE DATA or SCAN searches a sector. The data
     /// register requests no byte during the search.
     fn sector_search_active(&self) -> bool {
         self.fdc.pio_active()
@@ -443,6 +516,10 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             if !terminal_count && !self.fdc.pio_sector_done() {
                 return;
             }
+        }
+        if self.fdc.state.active_command == FdcCommand::Scan {
+            self.advance_pio_scan(drive);
+            return;
         }
         if self.fdc.end_command_at_sector() {
             return;
@@ -469,20 +546,46 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
             return;
         }
-        self.start_pio_transfer(drive, false);
+        self.start_pio_transfer(drive);
+    }
+
+    /// Ends a SCAN at the current sector or goes on with the next one. A
+    /// latched terminal count ends the command at the first sector.
+    fn advance_pio_scan(&mut self, drive: usize) {
+        let outcome = self.fdc.state.sector_outcome;
+        let terminal_count = self.fdc.state.tc;
+        if terminal_count && !outcome.skipped && !outcome.ends_command {
+            self.fdc.complete_scan_before_data();
+        } else if terminal_count || self.fdc.scan_ends_at_sector() {
+            self.fdc.complete_scan();
+        } else {
+            self.fdc.advance_scan_sector();
+            if self.begin_sector_or_search(drive) && self.fdc.pio_sector_done() {
+                self.schedule_drq_byte();
+            }
+        }
     }
 
     /// Starts the transfer of the first sector or the search for it.
-    fn start_pio_transfer(&mut self, drive: usize, reading: bool) {
-        self.fdc.state.exec_reading = reading;
+    fn start_pio_transfer(&mut self, drive: usize) {
+        self.fdc.state.exec_reading = self.fdc.state.active_command == FdcCommand::ReadData;
         if self.begin_sector_or_search(drive) {
             self.schedule_drq_byte();
         }
     }
 
-    /// Handles a full write sector: persist it, then finish at EOT. The next
-    /// DRQ tick goes on with the next sector.
+    /// Handles a full write sector: persist it, then finish at EOT. A fully
+    /// compared SCAN sector can end its command. The next DRQ tick goes on with
+    /// the next sector.
     fn advance_pio_write(&mut self) {
+        if self.fdc.state.active_command == FdcCommand::Scan {
+            if self.fdc.scan_ends_at_sector() {
+                self.fdc.complete_scan();
+            } else {
+                self.schedule_drq_byte();
+            }
+            return;
+        }
         self.flush_pio_write_sector();
         if self.fdc.state.active_command == FdcCommand::FormatTrack {
             return;
@@ -498,13 +601,22 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
     /// Ends a PIO transfer at the terminal count. The final sector is the last
     /// one that transferred at least one byte. Its mark or its defect ends the
     /// command at it. Otherwise C/H/R name the sector after it. Zeros fill the
-    /// rest of a written final sector. The search for the first sector goes on.
+    /// rest of a written final sector. A SCAN ends with the verdict of its final
+    /// sector. The search for the first sector goes on.
     fn end_pio_transfer(&mut self) {
         if self.fdc.state.active_command == FdcCommand::FormatTrack {
             self.flush_pio_format();
             return;
         }
         if self.sector_search_active() && self.fdc.at_first_sector() {
+            return;
+        }
+        if self.fdc.state.active_command == FdcCommand::Scan {
+            if self.fdc.state.exec_index > 0 {
+                self.fdc.complete_scan();
+            } else {
+                self.fdc.complete_scan_before_data();
+            }
             return;
         }
         if self.fdc.state.exec_index > 0 {
@@ -1110,6 +1222,199 @@ mod tests {
         }
     }
 
+    /// Builds a disk with sectors 1 to 3 on both sides of cylinder 0. Sector 2 of
+    /// side 0 has the given deleted flag and D88 status.
+    fn scan_image((deleted, status): (u8, u8)) -> FloppyImage {
+        let mut track: Vec<D88Sector> = (1..=3).map(|record| sector(record, 3, 0)).collect();
+        let mut side_1 = track.clone();
+        for sector in &mut side_1 {
+            sector.head = 1;
+        }
+        (track[1].deleted, track[1].status) = (deleted, status);
+        FloppyImage::from_d88(D88Disk::from_tracks(
+            String::from("SCAN"),
+            false,
+            D88MediaType::Disk2D,
+            vec![Some(track), Some(side_1)],
+        ))
+    }
+
+    /// The rows name the mark of sector 2, the command, R, EOT, STP, the value
+    /// and the number of the host bytes of each compared sector, whether a
+    /// terminal count follows and the result. `MATCH` fits every sector and
+    /// `MISS` none.
+    #[test]
+    fn pio_scan_result_names_the_verdict_and_the_position() {
+        const NORMAL: (u8, u8) = (0, 0);
+        const DELETED: (u8, u8) = (D88_DELETED_MARK, D88_STATUS_DELETED);
+        const DATA_CRC: (u8, u8) = (0, D88_STATUS_DATA_CRC_ERROR);
+        const MATCH: (u8, usize) = (0xFF, SECTOR_SIZE);
+        const MISS: (u8, usize) = (0x5A, SECTOR_SIZE);
+        const PARTIAL: (u8, usize) = (0xFF, 100);
+
+        for (mark, command, record, end_of_track, step, host, terminal_count, expected) in [
+            (
+                NORMAL,
+                0x51,
+                1,
+                3,
+                1,
+                vec![MISS, MATCH],
+                false,
+                [0, 0, 0x08, 0, 0, 2],
+            ),
+            (
+                NORMAL,
+                0x51,
+                3,
+                3,
+                1,
+                vec![MISS],
+                false,
+                [0, 0, 0x04, 1, 0, 1],
+            ),
+            (
+                NORMAL,
+                0x51,
+                1,
+                3,
+                1,
+                vec![MISS],
+                true,
+                [0, 0, 0x04, 0, 0, 2],
+            ),
+            (
+                NORMAL,
+                0x51,
+                1,
+                3,
+                1,
+                vec![MATCH],
+                false,
+                [0, 0, 0x08, 0, 0, 1],
+            ),
+            (
+                NORMAL,
+                0x51,
+                1,
+                3,
+                1,
+                vec![PARTIAL],
+                true,
+                [0, 0, 0x04, 0, 0, 1],
+            ),
+            (DELETED, 0x71, 2, 3, 1, vec![], true, [0, 0, 0x44, 0, 0, 3]),
+            (
+                NORMAL,
+                0x51,
+                2,
+                3,
+                2,
+                vec![MISS],
+                false,
+                [0x40, 0x04, 0, 0, 0, 4],
+            ),
+            (
+                NORMAL,
+                0xD1,
+                3,
+                3,
+                2,
+                vec![MISS, MATCH],
+                false,
+                [0x04, 0, 0x08, 0, 1, 1],
+            ),
+            (
+                DELETED,
+                0x51,
+                1,
+                3,
+                1,
+                vec![MISS, MISS],
+                false,
+                [0, 0, 0x44, 0, 0, 2],
+            ),
+            (
+                DELETED,
+                0x51,
+                1,
+                3,
+                1,
+                vec![MISS, MATCH],
+                false,
+                [0, 0, 0x48, 0, 0, 2],
+            ),
+            (
+                DELETED,
+                0x71,
+                1,
+                3,
+                1,
+                vec![MISS, MISS],
+                false,
+                [0, 0, 0x44, 1, 0, 1],
+            ),
+            (
+                DATA_CRC,
+                0x51,
+                2,
+                3,
+                1,
+                vec![MATCH],
+                false,
+                [0x40, 0x20, 0x20, 0, 0, 2],
+            ),
+        ] {
+            let mut bus = test_bus();
+            bus.insert_floppy(0, scan_image(mark), None);
+            bus.sub_io_write(0xF4, 0x00);
+            bus.sub_io_write(0xFB, command);
+            for byte in [0, 0, 0, record, SIZE_CODE_256, end_of_track, 0x1B, step] {
+                bus.sub_io_write(0xFB, byte);
+            }
+            for &(value, byte_count) in &host {
+                for _ in 0..byte_count {
+                    write_ready_pio_byte(&mut bus, value);
+                }
+            }
+            if terminal_count {
+                bus.sub_io_read(0xF8);
+            }
+            while bus.fdc.pio_active() {
+                let event_cycle = bus.next_event_cycle().expect("DRQ event");
+                bus.set_current_cycle(event_cycle);
+                assert!(!bus.fdc.pio_byte_ready());
+            }
+            let result: [u8; 6] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+            assert_eq!(result, expected, "{mark:X?} {command:#04X} {host:X?}");
+            assert!(!bus.floppy.is_drive_dirty(0));
+        }
+    }
+
+    /// A terminal count in the gap before sector 2 and one before its first byte
+    /// end a SCAN at sector 2 without the status of that sector.
+    #[test]
+    fn pio_scan_terminal_count_before_the_next_sector_reports_its_position() {
+        for loaded in [false, true] {
+            let mut bus = test_bus();
+            bus.insert_floppy(0, scan_image((0, D88_STATUS_DATA_CRC_ERROR)), None);
+            bus.sub_io_write(0xF4, 0x00);
+            for byte in [0x51, 0, 0, 0, 1, SIZE_CODE_256, 3, 0x1B, 1] {
+                bus.sub_io_write(0xFB, byte);
+            }
+            for _ in 0..SECTOR_SIZE {
+                write_ready_pio_byte(&mut bus, 0x5A);
+            }
+            while loaded && bus.fdc.pio_sector_done() {
+                let event_cycle = bus.next_event_cycle().expect("DRQ event");
+                bus.set_current_cycle(event_cycle);
+            }
+            bus.sub_io_read(0xF8);
+            let result: [u8; 6] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+            assert_eq!(result, [0, 0, 0x04, 0, 0, 2]);
+        }
+    }
+
     #[test]
     fn pio_format_track_completes_after_streamed_id_bytes() {
         let mut bus = test_bus();
@@ -1458,6 +1763,200 @@ mod tests {
             );
             assert!(!bus.floppy.is_drive_dirty(0));
         }
+    }
+
+    /// The rows name the mark of sector 2, the command, R, EOT, STP, the host
+    /// value of the first 1024 bytes and of the rest, the DMA length, the result
+    /// and the number of transferred bytes. `MATCH` fits every sector and `MISS`
+    /// none. The DMA status reports a terminal count only for a full transfer.
+    #[test]
+    fn dma_scan_result_names_the_verdict_and_the_position() {
+        const DELETED: (u8, u8) = (D88_DELETED_MARK, D88_STATUS_DELETED);
+        const NORMAL: (u8, u8) = (0, 0);
+        const MATCH: u8 = 0xFF;
+        const MISS: u8 = 0x5A;
+
+        for (mark, command, record, end_of_track, step, host, length, expected, transferred) in [
+            (
+                NORMAL,
+                0x51,
+                1,
+                3,
+                1,
+                [MATCH, MATCH],
+                4096,
+                [0, 0, 0x08, 0, 0, 1],
+                1024,
+            ),
+            (
+                NORMAL,
+                0x51,
+                1,
+                3,
+                1,
+                [MISS, MATCH],
+                4096,
+                [0, 0, 0x08, 0, 0, 2],
+                2048,
+            ),
+            (
+                NORMAL,
+                0x51,
+                3,
+                3,
+                1,
+                [MISS, MISS],
+                4096,
+                [0, 0, 0x04, 1, 0, 1],
+                1024,
+            ),
+            (
+                NORMAL,
+                0x51,
+                1,
+                3,
+                1,
+                [MISS, MISS],
+                1024,
+                [0, 0, 0x04, 0, 0, 2],
+                1024,
+            ),
+            (
+                NORMAL,
+                0x51,
+                1,
+                3,
+                1,
+                [MATCH, MISS],
+                100,
+                [0, 0, 0x04, 0, 0, 1],
+                100,
+            ),
+            (
+                NORMAL,
+                0x51,
+                2,
+                3,
+                2,
+                [MISS, MISS],
+                4096,
+                [0x40, 0x04, 0, 0, 0, 4],
+                1024,
+            ),
+            (
+                NORMAL,
+                0xD1,
+                3,
+                3,
+                1,
+                [MISS, MATCH],
+                4096,
+                [0x04, 0, 0x08, 0, 1, 1],
+                2048,
+            ),
+            (
+                DELETED,
+                0x51,
+                1,
+                3,
+                1,
+                [MISS, MISS],
+                4096,
+                [0, 0, 0x44, 0, 0, 2],
+                2048,
+            ),
+            (
+                DELETED,
+                0x71,
+                1,
+                3,
+                1,
+                [MISS, MISS],
+                4096,
+                [0, 0, 0x44, 1, 0, 1],
+                2048,
+            ),
+        ] {
+            let mut track: Vec<D88Sector> = (1..=3).map(|record| hd_sector(record, 3)).collect();
+            let mut side_1 = track.clone();
+            for sector in &mut side_1 {
+                sector.head = 1;
+            }
+            (track[1].deleted, track[1].status) = mark;
+            let image = FloppyImage::from_d88(D88Disk::from_tracks(
+                String::from("SCAN"),
+                false,
+                D88MediaType::Disk2HD,
+                vec![Some(track), Some(side_1)],
+            ));
+            let mut bus = test_bus();
+            bus.insert_floppy(0, image, None);
+            for offset in 0..4096 {
+                let value = host[usize::from(offset >= HD_SECTOR_SIZE as u32)];
+                bus.write_byte(DMA_TARGET + offset, value);
+            }
+            setup_dma(&mut bus, DMA_TARGET, length);
+            for byte in [
+                command,
+                0,
+                0,
+                0,
+                record,
+                SIZE_CODE_1024,
+                end_of_track,
+                0x1B,
+                step,
+            ] {
+                bus.io_write(0x1BA, byte);
+            }
+            fire_fdc_completion(&mut bus, Event88Va::FdcResultComplete);
+            assert!(bus.fdc.state.interrupt_pending);
+            assert_eq!(
+                read_result(&mut bus)[..6],
+                expected,
+                "{mark:X?} {command:#04X}"
+            );
+            assert_eq!(
+                bus.dmac
+                    .address(Pc88VaBus::<common::NoTrace>::FDC_DMA_CHANNEL),
+                DMA_TARGET + transferred
+            );
+            let count = u16::from_le_bytes([bus.io_read(0x162).0, bus.io_read(0x163).0]);
+            assert_eq!(count, (length - 1).wrapping_sub(transferred as u16));
+            let terminal_count = u32::from(length) == transferred;
+            assert_eq!(bus.io_read(0x16B).0, u8::from(terminal_count) << 2);
+        }
+    }
+
+    /// The track has the empty records 0 to 255. A step of 2 from record 2 never
+    /// reaches the odd EOT.
+    #[test]
+    fn dma_scan_of_only_empty_sectors_ends_with_an_error() {
+        let sectors = (0..=u8::MAX)
+            .map(|record| D88Sector {
+                data: Vec::new(),
+                ..hd_sector(record, 256)
+            })
+            .collect();
+        let mut bus = test_bus();
+        bus.insert_floppy(
+            0,
+            FloppyImage::from_d88(D88Disk::from_tracks(
+                String::from("EMPTY"),
+                false,
+                D88MediaType::Disk2HD,
+                vec![Some(sectors)],
+            )),
+            None,
+        );
+        setup_dma(&mut bus, DMA_TARGET, 1024);
+        for byte in [0x51, 0, 0, 0, 2, SIZE_CODE_1024, 5, 0x1B, 2] {
+            bus.io_write(0x1BA, byte);
+        }
+        assert_eq!(
+            read_result(&mut bus),
+            [0x40, 0x04, 0, 0, 0, 2, SIZE_CODE_1024]
+        );
     }
 
     #[test]

@@ -163,7 +163,13 @@ impl<T: TraceSink> X68kBus<T> {
             }
             FdcCommand::ReadId | FdcCommand::None => self.fdc.complete_success(),
             FdcCommand::FormatTrack => self.flush_fdc_format(),
-            FdcCommand::Scan => self.fdc.complete_scan(),
+            FdcCommand::Scan => {
+                if self.fdc.state.exec_index > 0 || self.fdc.state.sector_outcome.skipped {
+                    self.fdc.complete_scan();
+                } else {
+                    self.fdc.complete_scan_before_data();
+                }
+            }
         }
         self.sync_fdc_interrupt();
     }
@@ -1717,6 +1723,39 @@ mod tests {
                 let end = DMA_BUFFER + (read_values.len() * SECTOR_BYTES) as u32;
                 assert_eq!(bus.ram_byte(end), Some(0), "{mark:X?} {command:#04X}");
             }
+        }
+    }
+
+    /// Sector 2 of three sectors carries a data address mark and a D88 status.
+    /// The terminal count follows the load of sector 2, before its first byte.
+    #[test]
+    fn scan_terminal_count_before_the_first_byte_hides_the_status_of_the_sector() {
+        const DELETED: (u8, u8) = (D88_DELETED_MARK, D88_STATUS_DELETED);
+        const DATA_CRC: (u8, u8) = (0, D88_STATUS_DATA_CRC_ERROR);
+
+        for (mark, command, expected) in [
+            (DATA_CRC, 0x51, [0, 0, 0x04, 0, 0, 2]),
+            (DELETED, 0x51, [0, 0, 0x04, 0, 0, 2]),
+            (DELETED, 0x71, [0, 0, 0x44, 0, 0, 3]),
+        ] {
+            let track = [0x11, 0x22, 0x33].map(|value| vec![value; SECTOR_BYTES]);
+            let mut image = disk_with_track(track.to_vec());
+            let marked = image.sector_at_index_mut(0, 1).expect("sector 2");
+            (marked.deleted, marked.status) = mark;
+            let mut bus = bus(X68kModel::X68000);
+            bus.insert_floppy(0, image, None).unwrap();
+            bus.set_fdc_forced_ready(true);
+            write_fdc_command(
+                &mut bus,
+                &[command, 0, 0, 0, 1, SECTOR_SIZE_CODE, 3, 0x1B, 1],
+            );
+            for _ in 0..SECTOR_BYTES {
+                write_register(&mut bus, 0xE94003, 0x5A);
+            }
+            bus.on_fdc_drq();
+            bus.on_fdc_terminal_count();
+            let result: [u8; 6] = std::array::from_fn(|_| read_register(&mut bus, 0xE94003));
+            assert_eq!(result, expected, "{mark:X?} {command:#04X}");
         }
     }
 
