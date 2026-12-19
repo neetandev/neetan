@@ -905,6 +905,45 @@ mod tests {
         assert_eq!(bus.fdc_read(0xD2), OPEN_BUS);
     }
 
+    #[test]
+    fn multi_track_read_to_the_end_of_side_1_reports_the_next_cylinder() {
+        for dma_mode in [false, true] {
+            let mut side_1_sector = sector(1, 1, 0x80);
+            side_1_sector.head = 1;
+            let mut bus = bus_with_disk(FloppyImage::from_d88(D88Disk::from_tracks(
+                String::from("MULTI-TRACK"),
+                false,
+                D88MediaType::Disk2D,
+                vec![Some(vec![sector(1, 1, 0)]), Some(vec![side_1_sector])],
+            )));
+            if dma_mode {
+                specify_dma_mode(&mut bus);
+            } else {
+                specify_non_dma_mode(&mut bus);
+            }
+            bus.fdc_write(0xDD, 0xC6);
+            for byte in [0, 0, 0, 1, SIZE_CODE_256, 1, 0x1B, 0xFF] {
+                bus.fdc_write(0xDD, byte);
+            }
+
+            if dma_mode {
+                pump_until_result_phase(&mut bus, 2);
+            } else {
+                for first_value in [0, 0x80] {
+                    let data: Vec<u8> = (0..SECTOR_SIZE)
+                        .map(|_| read_ready_byte(&mut bus))
+                        .collect();
+                    assert_sector_pattern(&data, first_value);
+                }
+            }
+            assert_eq!(read_result(&mut bus), [0x04, 0, 0, 1, 0, 1, SIZE_CODE_256]);
+            if dma_mode {
+                assert_sector_pattern(&read_dma_sector(&mut bus, 0xD0), 0);
+                assert_sector_pattern(&read_dma_sector(&mut bus, 0xD1), 0x80);
+            }
+        }
+    }
+
     /// A track lists the first data value of each sector, and `None` is an empty
     /// data field with the given D88 status. READ DATA and READ TRACK treat an
     /// empty sector like one with data in both transfer modes.

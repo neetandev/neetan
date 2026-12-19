@@ -3,7 +3,7 @@
 //! polling drain, and CMOS floppy drive types.
 
 use common::Bus;
-use device::floppy::FloppyImage;
+use device::floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage};
 use machine_at::{AtBus, LoadedRoms};
 
 /// DOR value: reset released, IRQ/DMA gate on, drive 0 selected, motor 0 on.
@@ -233,6 +233,232 @@ fn partial_write_fills_the_sector_with_zeros() {
             }
         }
     }
+}
+
+#[test]
+fn multi_track_read_continues_on_side_1() {
+    let mut bus = build_bus();
+    bus.insert_floppy(0, patterned_1440k(), None).unwrap();
+    bus.io_write_byte(0x3F2, DOR_RUNNING);
+    pump_one_millisecond(&mut bus);
+    bus.io_write_byte(0x3F7, 0x00);
+
+    program_dma_channel2(&mut bus, 0x2000, 1024, true);
+    for byte in [0xC6, 0x00, 0, 0, 18, 2, 18, 0x1B, 0xFF] {
+        bus.io_write_byte(0x3F5, byte);
+    }
+    pump_until_result(&mut bus);
+    assert_eq!(read_result7(&mut bus), [0x04, 0, 0, 0, 1, 2, 2]);
+    for (address, expected) in [(0x2000, 17), (0x21FF, 17), (0x2200, 18), (0x23FF, 18)] {
+        assert_eq!(bus.read_byte(address), expected);
+    }
+}
+
+#[test]
+fn scan_result_names_the_position_and_the_side() {
+    const SCAN_EQUAL: u8 = 0x51;
+    const MULTI_TRACK: u8 = 0x80;
+    // The host value fits every sector or none.
+    const MATCH: u8 = 0xFF;
+    const MISS: u8 = 0x5A;
+
+    // The host sends the first value for 512 bytes and the second value after it.
+    for (command, record, end_of_track, step, length, host, expected) in [
+        (
+            SCAN_EQUAL,
+            6,
+            18,
+            1,
+            512,
+            [MATCH, MISS],
+            [0, 0, 0x08, 0, 0, 6],
+        ),
+        (
+            SCAN_EQUAL,
+            6,
+            18,
+            1,
+            512,
+            [MISS, MISS],
+            [0, 0, 0x04, 0, 0, 7],
+        ),
+        (
+            SCAN_EQUAL,
+            6,
+            18,
+            1,
+            100,
+            [MATCH, MATCH],
+            [0, 0, 0x04, 0, 0, 6],
+        ),
+        (
+            SCAN_EQUAL,
+            6,
+            6,
+            1,
+            512,
+            [MISS, MISS],
+            [0, 0, 0x04, 1, 0, 1],
+        ),
+        (
+            SCAN_EQUAL,
+            6,
+            6,
+            1,
+            1024,
+            [MISS, MISS],
+            [0, 0, 0x04, 1, 0, 1],
+        ),
+        (
+            SCAN_EQUAL,
+            17,
+            18,
+            2,
+            1024,
+            [MISS, MISS],
+            [0x40, 0x04, 0, 0, 0, 19],
+        ),
+        (
+            SCAN_EQUAL | MULTI_TRACK,
+            18,
+            18,
+            2,
+            512,
+            [MISS, MISS],
+            [0, 0, 0x04, 0, 1, 1],
+        ),
+        (
+            SCAN_EQUAL | MULTI_TRACK,
+            18,
+            18,
+            2,
+            1024,
+            [MISS, MATCH],
+            [0x04, 0, 0x08, 0, 1, 1],
+        ),
+    ] {
+        let mut bus = build_bus();
+        bus.insert_floppy(0, patterned_1440k(), None).unwrap();
+        bus.io_write_byte(0x3F2, DOR_RUNNING);
+        pump_one_millisecond(&mut bus);
+        bus.io_write_byte(0x3F7, 0x00);
+
+        for offset in 0..1024 {
+            bus.write_byte(0x3000 + offset, host[offset as usize / 512]);
+        }
+        program_dma_channel2(&mut bus, 0x3000, length, false);
+        for byte in [command, 0, 0, 0, record, 2, end_of_track, 0x1B, step] {
+            bus.io_write_byte(0x3F5, byte);
+        }
+        pump_until_result(&mut bus);
+        let result = read_result7(&mut bus);
+        assert_eq!(result[..6], expected);
+    }
+}
+
+/// Builds a 2HD disk with one track of 1024-byte sectors that hold the given
+/// data. The records count up from `first_record`.
+fn image_1024(first_record: u8, track: Vec<Vec<u8>>) -> FloppyImage {
+    let sector_count = track.len() as u16;
+    let sectors = (first_record..=u8::MAX)
+        .zip(track)
+        .map(|(record, data)| D88Sector {
+            cylinder: 0,
+            head: 0,
+            record,
+            size_code: 3,
+            sector_count,
+            mfm_flag: 0x00,
+            deleted: 0x00,
+            status: 0x00,
+            reserved: [0; 5],
+            data,
+            source_offset: None,
+        })
+        .collect();
+    FloppyImage::from_d88(D88Disk::from_tracks(
+        String::from("SCAN"),
+        false,
+        D88MediaType::Disk2HD,
+        vec![Some(sectors)],
+    ))
+}
+
+/// SCAN EQUAL compares at most 1024 bytes of each sector, and an empty sector
+/// takes no byte of the host. The host sends the first value for 1024 bytes and
+/// the second value after it.
+#[test]
+fn scan_compares_the_sector_size_and_passes_an_empty_sector() {
+    for (track, host, length, expected) in [
+        // The sector holds more data than its size code names.
+        (
+            vec![vec![0x11; 2048]],
+            [0x11, 0x11],
+            1024,
+            [0, 0, 0x08, 0, 0, 1],
+        ),
+        (
+            vec![vec![0x11; 512]],
+            [0x11, 0x11],
+            1024,
+            [0, 0, 0x08, 0, 0, 1],
+        ),
+        (
+            vec![vec![], vec![0x11; 1024]],
+            [0x11, 0x11],
+            1024,
+            [0, 0, 0x08, 0, 0, 2],
+        ),
+        (
+            vec![vec![0x22; 1024], vec![], vec![0x11; 1024]],
+            [0x33, 0x11],
+            2048,
+            [0, 0, 0x08, 0, 0, 3],
+        ),
+        (
+            vec![vec![0x22; 1024], vec![]],
+            [0x33, 0x33],
+            2048,
+            [0, 0, 0x04, 1, 0, 1],
+        ),
+    ] {
+        let sector_count = track.len() as u8;
+        let mut bus = build_bus();
+        bus.insert_floppy(0, image_1024(1, track), None).unwrap();
+        bus.io_write_byte(0x3F2, DOR_RUNNING);
+        pump_one_millisecond(&mut bus);
+        bus.io_write_byte(0x3F7, 0x00);
+
+        for offset in 0..2048 {
+            bus.write_byte(0x3000 + offset, host[offset as usize / 1024]);
+        }
+        program_dma_channel2(&mut bus, 0x3000, length, false);
+        for byte in [0x51, 0, 0, 0, 1, 3, sector_count, 0x1B, 1] {
+            bus.io_write_byte(0x3F5, byte);
+        }
+        pump_until_result(&mut bus);
+        let result = read_result7(&mut bus);
+        assert_eq!(result[..6], expected);
+    }
+}
+
+/// The track has the empty records 0 to 255. A step of 2 from record 2 never
+/// reaches the odd EOT.
+#[test]
+fn scan_of_only_empty_sectors_ends_with_an_error() {
+    let mut bus = build_bus();
+    bus.insert_floppy(0, image_1024(0, vec![Vec::new(); 256]), None)
+        .unwrap();
+    bus.io_write_byte(0x3F2, DOR_RUNNING);
+    pump_one_millisecond(&mut bus);
+    bus.io_write_byte(0x3F7, 0x00);
+
+    program_dma_channel2(&mut bus, 0x3000, 1024, false);
+    for byte in [0x51, 0, 0, 0, 2, 3, 5, 0x1B, 2] {
+        bus.io_write_byte(0x3F5, byte);
+    }
+    pump_until_result(&mut bus);
+    assert_eq!(read_result7(&mut bus), [0x40, 0x04, 0x00, 0, 0, 2, 3]);
 }
 
 #[test]

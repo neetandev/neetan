@@ -799,6 +799,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pio_multi_track_read_to_the_end_of_side_1_reports_the_next_cylinder() {
+        let mut bus = test_bus();
+        let mut side_1_sector = sector(1, 1, 0x80);
+        side_1_sector.head = 1;
+        let image = FloppyImage::from_d88(D88Disk::from_tracks(
+            String::from("MULTI-TRACK"),
+            false,
+            D88MediaType::Disk2D,
+            vec![Some(vec![sector(1, 1, 0)]), Some(vec![side_1_sector])],
+        ));
+        bus.insert_floppy(0, image, None);
+        bus.sub_io_write(0xF4, 0x00);
+
+        bus.sub_io_write(0xFB, 0xC6);
+        for byte in [0x00, 0x00, 0x00, 0x01, SIZE_CODE_256, 0x01, 0x1B, 0xFF] {
+            bus.sub_io_write(0xFB, byte);
+        }
+        for first_value in [0x00, 0x80] {
+            for index in 0..SECTOR_SIZE {
+                assert_eq!(
+                    read_ready_pio_byte(&mut bus),
+                    (index as u8).wrapping_add(first_value)
+                );
+            }
+        }
+
+        assert!(matches!(bus.fdc.state.phase, FdcPhase::Result));
+        let result_bytes: [u8; 7] = std::array::from_fn(|_| bus.sub_io_read(0xFB).0);
+        assert_eq!(result_bytes, [0x04, 0x00, 0x00, 1, 0, 1, SIZE_CODE_256]);
+    }
+
     /// The disk has no sector 3. READ DATA, WRITE DATA and WRITE DELETED DATA
     /// search it for one to two revolutions of 200 ms without a data request.
     /// A terminal count during the search ends a started transfer normally. The

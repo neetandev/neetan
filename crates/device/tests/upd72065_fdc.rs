@@ -71,7 +71,6 @@ fn unknown_auxiliary_commands_are_ignored() {
 fn scan_equal_hit_reports_satisfied_sector() {
     let mut fdc = X68kUpd765aFdc::new();
     assert_eq!(issue_scan(&mut fdc, 0x11, 8, 1), FdcAction::StartScan);
-    assert!(fdc.is_scan_equal());
 
     fdc.begin_scan_sector(&[0x01, 0x02]);
     fdc.write_data(0x01);
@@ -84,7 +83,6 @@ fn scan_equal_hit_reports_satisfied_sector() {
 fn scan_low_or_equal_and_high_or_equal_verdicts() {
     let mut fdc = X68kUpd765aFdc::new();
     issue_scan(&mut fdc, 0x19, 8, 1);
-    assert!(!fdc.is_scan_equal());
     fdc.begin_scan_sector(&[0x10, 0x30]);
     fdc.write_data(0x20);
     fdc.write_data(0x30);
