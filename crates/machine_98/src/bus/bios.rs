@@ -999,6 +999,47 @@ mod tests {
         assert_eq!(bus.read_byte(0x0002_0800), 3);
     }
 
+    /// Runs an INT 1Bh call for one sector of `size_code` on head 0 and returns
+    /// the result in AH.
+    fn int1bh_single_sector(
+        bus: &mut Pc9801Bus<NoTrace>,
+        (ah, al): (u8, u8),
+        cylinder: u8,
+        record: u8,
+        size_code: u8,
+    ) -> u8 {
+        let mut cpu = TestCpu::default();
+        cpu.set_ax(u16::from(ah) << 8 | u16::from(al));
+        cpu.set_bx(128 << size_code);
+        cpu.set_cx(u16::from(size_code) << 8 | u16::from(cylinder));
+        cpu.set_dx(u16::from(record));
+        cpu.set_es(0x2000);
+        cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
+        bus.hle_int1bh(&mut cpu);
+        cpu.ah()
+    }
+
+    #[test]
+    fn int1bh_fdd_missing_sector_result_follows_the_readable_ids_of_the_track() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, test_defect_floppy(0x00), None);
+
+        for function in [0x05, 0x06] {
+            let mfm = 0x50 | function;
+            let fm = 0x10 | function;
+            for (name, command, cylinder, record, size_code, expected) in [
+                ("other record", (mfm, 0x90), 0, 9, 3, 0xC0),
+                ("other size code", (mfm, 0x90), 0, 1, 1, 0xC0),
+                ("unformatted track", (mfm, 0x90), 1, 1, 3, 0xE0),
+                ("FM command on an MFM track", (fm, 0x90), 0, 9, 3, 0xE0),
+                ("640 KB access to a 2HD disk", (mfm, 0x10), 0, 9, 3, 0xE0),
+            ] {
+                let result = int1bh_single_sector(&mut bus, command, cylinder, record, size_code);
+                assert_eq!(result, expected, "function {function:#04X}, {name}");
+            }
+        }
+    }
+
     /// Runs the INT 1Bh diagnostic read with MF and seek on cylinder 0,
     /// head 0 into 2000:0000 and returns the result in AH.
     fn int1bh_read_diagnostic(
@@ -1274,7 +1315,7 @@ mod tests {
 
         assert_eq!(read(READ_DATA, 0xF5), (0xB0, 0xC5));
         assert_eq!(read(0x52, 0xF6), (0x00, 0xC6));
-        assert_eq!(read(READ_DATA, 0xF6).0, 0xE0);
+        assert_eq!(read(READ_DATA, 0xF6).0, 0xC0);
     }
 
     #[test]
