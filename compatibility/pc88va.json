@@ -23,6 +23,20 @@
       "version": "2026.12.8"
     },
     {
+      "title": "Anzu Fly!",
+      "title-original": "あんずFLY",
+      "publisher": "Pussy Cat",
+      "year": 1991,
+      "genre": "Adventure",
+      "notes": {
+        "en": "Needs the emulator setting \"Text lines\" (line-count) set to 25. Boot from the PC-Engine 1.1 system disk, then enter the commands B: and START VA.",
+        "ja": "エミュレーターの設定「テキスト行数」(line-count)を25にしてください。PC-Engine 1.1のシステムディスクから起動し、B: と START VA のコマンドを入力します"
+      },
+      "machine": "PC88VA2",
+      "status": "working",
+      "version": "2026.12.8"
+    },
+    {
       "title": "Art of War",
       "title-original": "アート・オブ・ウォー",
       "machine": "PC88VA2",
