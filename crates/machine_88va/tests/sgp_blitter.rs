@@ -143,6 +143,96 @@ fn bitblt_applies_the_xor_raster_op() {
 }
 
 #[test]
+fn bitblt_xor_of_an_expanded_source_writes_the_set_color() {
+    let mut machine = machine();
+    select_sysm(&mut machine, 0);
+
+    let source = 0x2000;
+    let destination = 0x3000;
+    put_words(&mut machine, source, &[0x00A0]);
+    put_words(&mut machine, destination, &[0x1234, 0x5678, 0x9ABC, 0xDEF0]);
+
+    let mut program = vec![0x0006, 0x1F2E];
+    program.extend(bitblt_program(
+        &block(0, 0, 4, 1, 2, source),
+        &block(3, 0, 4, 1, 8, destination),
+        0x0106,
+    ));
+    run_program(&mut machine, &program);
+
+    assert_eq!(
+        read_bytes(&mut machine, destination, 8),
+        vec![0x2E, 0x1F, 0x78, 0x56, 0x2E, 0x1F, 0xF0, 0xDE]
+    );
+}
+
+#[test]
+fn bitblt_opaque_xor_of_an_expanded_source_combines_with_the_destination() {
+    let mut machine = machine();
+    select_sysm(&mut machine, 0);
+
+    let source = 0x2000;
+    let destination = 0x3000;
+    put_words(&mut machine, source, &[0x00A0]);
+    put_bytes(&mut machine, destination, &[0x11, 0x22, 0x33, 0x44]);
+
+    let mut program = vec![0x0006, 0x0F0F];
+    program.extend(bitblt_program(
+        &block(0, 0, 4, 1, 2, source),
+        &block(2, 0, 4, 1, 4, destination),
+        0x0006,
+    ));
+    run_program(&mut machine, &program);
+
+    assert_eq!(
+        read_bytes(&mut machine, destination, 4),
+        vec![0x1E, 0x22, 0x3C, 0x44]
+    );
+}
+
+#[test]
+fn bitblt_or_of_an_expanded_source_keeps_the_destination_bits() {
+    let mut machine = machine();
+    select_sysm(&mut machine, 0);
+
+    let source = 0x2000;
+    let destination = 0x3000;
+    put_words(&mut machine, source, &[0x00A0]);
+    put_bytes(&mut machine, destination, &[0x10, 0x20, 0x30, 0x40]);
+
+    let mut program = vec![0x0006, 0x0F0F];
+    program.extend(bitblt_program(
+        &block(0, 0, 4, 1, 2, source),
+        &block(2, 0, 4, 1, 4, destination),
+        0x0107,
+    ));
+    run_program(&mut machine, &program);
+
+    assert_eq!(
+        read_bytes(&mut machine, destination, 4),
+        vec![0x1F, 0x20, 0x3F, 0x40]
+    );
+}
+
+#[test]
+fn line_applies_the_xor_raster_op_after_a_1bpp_source() {
+    let mut machine = machine();
+    select_sysm(&mut machine, 0);
+
+    let destination = 0x3000;
+    put_bytes(&mut machine, destination, &[0x0F, 0xF0]);
+
+    let mut program = vec![0x0004];
+    program.extend_from_slice(&block(0, 0, 2, 1, 2, 0x2000));
+    program.extend_from_slice(&[0x0006, 0xFFFF, 0x0009, 0x0006]);
+    program.extend_from_slice(&block(2, 0, 2, 1, 2, destination));
+    program.push(0x0001);
+    run_program(&mut machine, &program);
+
+    assert_eq!(read_bytes(&mut machine, destination, 2), vec![0xF0, 0x0F]);
+}
+
+#[test]
 fn bitblt_source_transparency_skips_zero_pixels() {
     let mut machine = machine();
     select_sysm(&mut machine, 0);
