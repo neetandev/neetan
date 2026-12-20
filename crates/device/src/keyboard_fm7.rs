@@ -8,9 +8,9 @@
 //! keycode path and instead reports a level-tracked pressed state that the bus
 //! turns into the main CPU FIRQ.
 //!
-//! The base FM-7 keyboard is modeled here. The FM-77AV serial encoder
-//! (`0xD431`/`0xD432`, LEDs, programmable repeat, RTC) lives in the [`encoder`]
-//! submodule and is driven from the bus.
+//! The base FM-7 keyboard is modeled here. The auto-repeat state of both machines
+//! and the FM-77AV serial encoder (`0xD431`/`0xD432`, LEDs, programmable repeat,
+//! RTC) live in the [`encoder`] submodule and are driven from the bus.
 
 pub mod encoder;
 mod keytables;
@@ -37,6 +37,10 @@ impl KeycodeTableSet {
     }
 }
 
+/// Physical scancode of the main row 1 key.
+const SCANCODE_DIGIT_1: u8 = 0x02;
+/// Physical scancode of the main row 0 key.
+const SCANCODE_DIGIT_0: u8 = 0x0B;
 /// Physical scancode of the CTRL key.
 const SCANCODE_CTRL: u8 = 0x52;
 /// Physical scancode of the left SHIFT key.
@@ -172,26 +176,23 @@ impl Fm7Keyboard {
     /// distinguishes a make from a break. Modifier keys only update internal
     /// state; other keys enqueue their keycode on press, translated through
     /// `table_set`. The translated modes emit make codes only, so a release
-    /// enqueues nothing.
-    pub fn push(&mut self, scancode: u8, pressed: bool, table_set: KeycodeTableSet) {
+    /// enqueues nothing. Returns whether the event enqueued a keycode.
+    pub fn push(&mut self, scancode: u8, pressed: bool, table_set: KeycodeTableSet) -> bool {
         if Self::is_modifier(scancode) {
             self.set_modifier(scancode, pressed);
-            return;
+            return false;
         }
         if !pressed {
             if self.held_scancode == Some(scancode) {
                 self.held_scancode = None;
             }
-            return;
+            return false;
         }
         if self.held_scancode == Some(scancode) {
-            return;
+            return false;
         }
         self.held_scancode = Some(scancode);
-        let code = self.translate(scancode, table_set);
-        if code != 0 {
-            self.fifo.push(code);
-        }
+        self.enqueue_keycode(scancode, table_set)
     }
 
     /// Applies a key event in the FM-77AV raw scancode mode: every key,
@@ -323,19 +324,33 @@ impl Fm7Keyboard {
         self.break_pressed
     }
 
-    /// Whether `scancode` is a key the FM-77AV encoder may auto-repeat: a
-    /// non-modifier key within the repeatable range.
-    pub fn is_repeatable(scancode: u8) -> bool {
-        !Self::is_modifier(scancode) && encoder::is_repeatable_scancode(scancode)
+    /// Whether `scancode` is a key that selects the input mode. These are the
+    /// modifier keys except BREAK.
+    pub fn is_mode_key(scancode: u8) -> bool {
+        Self::is_modifier(scancode) && scancode != SCANCODE_BREAK
     }
 
-    /// Re-enqueues the translated keycode for `scancode`, used by the FM-77AV
-    /// encoder to generate an auto-repeat keystroke.
-    pub fn enqueue_repeat(&mut self, scancode: u8, table_set: KeycodeTableSet) {
+    /// The auto-repeat setting that a press of `scancode` selects: CTRL+SHIFT+0
+    /// selects off and CTRL+SHIFT+1 selects on.
+    pub fn repeat_setting(&self, scancode: u8) -> Option<bool> {
+        if !self.ctrl || !(self.shift_left || self.shift_right) {
+            return None;
+        }
+        match scancode {
+            SCANCODE_DIGIT_0 => Some(false),
+            SCANCODE_DIGIT_1 => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Enqueues the keycode of `scancode` for the current modifier state,
+    /// translated through `table_set`. Returns whether the key has a keycode.
+    pub fn enqueue_keycode(&mut self, scancode: u8, table_set: KeycodeTableSet) -> bool {
         let code = self.translate(scancode, table_set);
         if code != 0 {
             self.fifo.push(code);
         }
+        code != 0
     }
 }
 

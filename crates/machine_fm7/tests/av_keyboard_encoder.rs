@@ -57,6 +57,8 @@ const LED_CAPS_OFF: u8 = 0x01;
 const LED_KANA_ON: u8 = 0x02;
 /// Repeat-type argument enabling auto-repeat.
 const REPEAT_ENABLE: u8 = 0x00;
+/// Repeat-type argument disabling auto-repeat.
+const REPEAT_DISABLE: u8 = 0x01;
 
 /// Physical scancode of the `Q` key (repeatable, latches `q` = 0x71).
 const SCANCODE_Q: u8 = 0x11;
@@ -238,14 +240,14 @@ fn observation_window(bus: &Fm7Bus) -> u64 {
 #[test]
 fn auto_repeat_generates_extra_keycodes() {
     let mut bus = build_av_bus();
-    // Without repeat a single press latches exactly one keycode.
+    // The default first delay is longer than the window, which holds only the
+    // keycode of the press.
     bus.push_keyboard_scancode(SCANCODE_Q);
     let window = observation_window(&bus);
     assert_eq!(count_latched_keycodes(&mut bus, window), 1);
     bus.push_keyboard_scancode(SCANCODE_Q | RELEASE);
 
-    // Enable repeat with short timing (100 ms delay, 20 ms interval).
-    send_command(&mut bus, &[CMD_SET_REPEAT_TYPE, REPEAT_ENABLE]);
+    // Short timing (100 ms delay, 20 ms interval).
     send_command(&mut bus, &[CMD_SET_REPEAT_TIME, 10, 2]);
 
     bus.push_keyboard_scancode(SCANCODE_Q);
@@ -266,6 +268,45 @@ fn auto_repeat_generates_extra_keycodes() {
         0,
         "release cancels repeat"
     );
+}
+
+#[test]
+fn repeat_type_command_ends_a_running_repeat() {
+    let mut bus = build_av_bus();
+    let window = observation_window(&bus);
+    send_command(&mut bus, &[CMD_SET_REPEAT_TIME, 10, 5]);
+    bus.push_keyboard_scancode(SCANCODE_Q);
+    assert!(count_latched_keycodes(&mut bus, window) > 1);
+
+    send_command(&mut bus, &[CMD_SET_REPEAT_TYPE, REPEAT_DISABLE]);
+    count_latched_keycodes(&mut bus, window);
+    assert_eq!(count_latched_keycodes(&mut bus, window), 0);
+
+    // The held key stays silent until its next press.
+    send_command(&mut bus, &[CMD_SET_REPEAT_TYPE, REPEAT_ENABLE]);
+    assert_eq!(count_latched_keycodes(&mut bus, window), 0);
+    bus.push_keyboard_scancode(SCANCODE_Q | RELEASE);
+    bus.push_keyboard_scancode(SCANCODE_Q);
+    assert!(count_latched_keycodes(&mut bus, window) > 1);
+}
+
+#[test]
+fn scan_mode_has_no_repeat() {
+    let mut bus = build_av_bus();
+    let window = observation_window(&bus);
+    send_command(&mut bus, &[CMD_SET_REPEAT_TIME, 10, 5]);
+    bus.push_keyboard_scancode(SCANCODE_Q);
+    assert!(count_latched_keycodes(&mut bus, window) > 1);
+
+    // The change to the scan mode ends the running repeat.
+    send_command(&mut bus, &[CMD_SET_MODE, MODE_SCAN]);
+    count_latched_keycodes(&mut bus, window);
+    assert_eq!(count_latched_keycodes(&mut bus, window), 0);
+    bus.push_keyboard_scancode(SCANCODE_Q | RELEASE);
+    count_latched_keycodes(&mut bus, window);
+
+    bus.push_keyboard_scancode(SCANCODE_Q);
+    assert_eq!(collect_latched_keycodes(&mut bus, window), vec![SCANCODE_Q]);
 }
 
 /// Collects the key bytes latched over `cycles`, draining each as it appears.

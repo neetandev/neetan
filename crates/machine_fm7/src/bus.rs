@@ -231,7 +231,8 @@ pub struct Fm7Bus<T: TraceSink = NoTrace> {
     memory: Fm7Memory,
     interrupts: MainInterrupts,
     keyboard: Fm7Keyboard,
-    /// FM-77AV serial keyboard encoder and its embedded RTC; inert on the FM-7.
+    /// Key auto-repeat state, and the FM-77AV serial keyboard encoder with its
+    /// embedded RTC.
     encoder: KeyboardEncoder,
     /// Event scheduler in main-clock cycles.
     pub(crate) scheduler: Fm7Scheduler,
@@ -1055,24 +1056,24 @@ impl<T: TraceSink> Fm7Bus<T> {
     /// latch on the next keyboard latch tick; the BREAK key updates the main FIRQ
     /// immediately because it bypasses the keycode path. The FM-77AV encoder
     /// selects the reporting mode: raw scan mode enqueues physical make/break
-    /// scancodes, the translated modes enqueue keycodes from their table set.
+    /// scancodes, the translated modes enqueue keycodes from their table set and
+    /// auto-repeat a held key.
     pub fn push_keyboard_scancode(&mut self, code: u8) {
         let pressed = code & 0x80 == 0;
         let scancode = code & 0x7F;
         if self.model.has_mmr() && self.encoder.scancode_mode() == ScancodeMode::Scan {
             self.keyboard.push_scan(scancode, pressed);
         } else {
-            self.keyboard
+            let enqueued = self
+                .keyboard
                 .push(scancode, pressed, self.keycode_table_set());
+            self.update_auto_repeat(scancode, pressed, enqueued);
         }
         self.interrupts.set_break(
             self.keyboard.break_pressed(),
             TraceContext::main_cpu(self.current_cycle, Some(u64::from(self.cpu_clock_hz()))),
             &mut self.tracer,
         );
-        if self.model.has_mmr() {
-            self.update_auto_repeat(scancode, pressed);
-        }
     }
 
     /// Whether the sub CPU keyboard FIRQ line is asserted. The sub CPU handles the
@@ -1565,7 +1566,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             .schedule(EventFm7::RtcSecond, self.current_cycle + period);
     }
 
-    /// Arms the FM-77AV auto-repeat timer `delay_ms` milliseconds out, replacing
+    /// Arms the key auto-repeat timer `delay_ms` milliseconds out, replacing
     /// any previously pending repeat.
     fn schedule_keyboard_repeat(&mut self, delay_ms: u64) {
         let delay = self.micros_to_main_cycles(delay_ms * MICROS_PER_MILLI);
@@ -1617,26 +1618,29 @@ impl<T: TraceSink> Fm7Bus<T> {
         }
     }
 
-    /// Generates one FM-77AV auto-repeat keystroke and re-arms the repeat timer.
+    /// Generates one auto-repeat keystroke and re-arms the repeat timer.
     fn on_keyboard_repeat(&mut self) {
         if let Some(scancode) = self.encoder.repeat_scancode() {
             self.keyboard
-                .enqueue_repeat(scancode, self.keycode_table_set());
+                .enqueue_keycode(scancode, self.keycode_table_set());
             let interval = self.encoder.repeat_interval_ms();
             self.schedule_keyboard_repeat(interval);
         }
     }
 
-    /// Starts or stops the FM-77AV encoder auto-repeat timer for a key event.
-    fn update_auto_repeat(&mut self, scancode: u8, pressed: bool) {
-        if pressed {
-            if self.encoder.auto_repeat_active() && Fm7Keyboard::is_repeatable(scancode) {
-                self.encoder.arm_repeat(scancode);
-                let delay = self.encoder.repeat_delay_ms();
-                self.schedule_keyboard_repeat(delay);
+    /// Updates the auto-repeat for a key event of a translated mode. `enqueued`
+    /// tells whether the event enqueued a keycode.
+    fn update_auto_repeat(&mut self, scancode: u8, pressed: bool, enqueued: bool) {
+        if enqueued {
+            if self.encoder.start_repeat(scancode) {
+                self.schedule_keyboard_repeat(self.encoder.repeat_delay_ms());
             }
-        } else if self.encoder.cancel_repeat_if(scancode) {
-            self.scheduler.cancel(EventFm7::KeyboardRepeat);
+        } else if pressed && let Some(enabled) = self.keyboard.repeat_setting(scancode) {
+            self.encoder.set_repeat_enabled(enabled);
+        } else if Fm7Keyboard::is_mode_key(scancode)
+            || (!pressed && self.encoder.repeat_scancode() == Some(scancode))
+        {
+            self.encoder.stop_repeat();
         }
     }
 
