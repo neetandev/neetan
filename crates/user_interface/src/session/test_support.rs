@@ -201,6 +201,7 @@ pub(super) fn session_with(machine: FakeMachine) -> Session {
         runtime_snapshot: None,
         cpu_hz: 8_000_000.0,
         cycle_overshoot: 0,
+        cycle_fraction: 0.0,
         mouse_dx: 0.0,
         mouse_dy: 0.0,
         mouse_left: false,

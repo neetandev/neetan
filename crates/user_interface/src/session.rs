@@ -60,6 +60,8 @@ pub(crate) struct Session {
     cpu_hz: f64,
     /// Tracks CPU cycle overshoot from previous audio steps for precise timing.
     cycle_overshoot: u64,
+    /// The fraction of a cycle that the audio steps owe the machine.
+    cycle_fraction: f64,
     /// Accumulated mouse X delta since last frame sync (sub-pixel).
     mouse_dx: f32,
     /// Accumulated mouse Y delta since last frame sync (sub-pixel).
@@ -224,6 +226,7 @@ impl Session {
             runtime_snapshot: None,
             cpu_hz,
             cycle_overshoot: 0,
+            cycle_fraction: 0.0,
             mouse_dx: 0.0,
             mouse_dy: 0.0,
             mouse_left: false,

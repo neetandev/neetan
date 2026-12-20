@@ -66,6 +66,7 @@ impl Session {
         self.machine = machine;
         self.cpu_hz = self.machine.cpu_clock_hz();
         self.cycle_overshoot = 0;
+        self.cycle_fraction = 0.0;
         self.keyboard_forwarding_state
             .press_held_keys(self.machine.as_mut());
         self.machine
@@ -180,8 +181,7 @@ impl Session {
             if needed_frames == 0 {
                 break;
             }
-            let cycles = (needed_frames as f64 * self.cpu_hz / SAMPLE_RATE).round() as u64;
-            self.run_audio_step(cycles);
+            self.run_audio_step(needed_frames);
             audio_engine.push_samples(self.machine.as_mut());
 
             if self.machine.shutdown_requested() {
@@ -192,16 +192,22 @@ impl Session {
         }
     }
 
-    /// Runs the machine for one audio step of `cycles`. The cycles that earlier
-    /// steps ran past their budget count toward this step, and the cycles this
-    /// step runs past its budget count toward the next steps.
-    fn run_audio_step(&mut self, cycles: u64) {
+    /// Runs the machine for an audio step of `frames` and returns the cycles of
+    /// the step. The fraction of a cycle carries to the next step. The cycles
+    /// that earlier steps ran past their budget count toward this step, and the
+    /// cycles this step runs past its budget count toward the next steps.
+    fn run_audio_step(&mut self, frames: u64) -> u64 {
+        let exact_cycles = frames as f64 * self.cpu_hz / SAMPLE_RATE + self.cycle_fraction;
+        let cycles = exact_cycles.floor();
+        self.cycle_fraction = exact_cycles - cycles;
+        let cycles = cycles as u64;
         if self.cycle_overshoot >= cycles {
             self.cycle_overshoot -= cycles;
-            return;
+            return cycles;
         }
         let budget = cycles - self.cycle_overshoot;
         self.cycle_overshoot = self.machine.run_for(budget).saturating_sub(budget);
+        cycles
     }
 
     /// Runs the machine at the fast forward rate for the time since the last
@@ -214,17 +220,10 @@ impl Session {
         self.last_emulation_tick = Instant::now();
 
         let target_cycles = (elapsed.as_secs_f64() * self.cpu_hz * FAST_FORWARD_FACTOR) as u64;
-        let chunk_cycles =
-            (audio_engine::STEP_FRAMES as f64 * self.cpu_hz / SAMPLE_RATE).round() as u64;
-        if chunk_cycles == 0 {
-            return;
-        }
-
         let mut ran = 0u64;
         while ran < target_cycles {
-            self.run_audio_step(chunk_cycles);
+            ran += self.run_audio_step(audio_engine::STEP_FRAMES as u64);
             host.audio_engine.discard_samples(self.machine.as_mut());
-            ran += chunk_cycles;
 
             if self.machine.shutdown_requested() {
                 info!("Guest triggered system shutdown");
@@ -268,16 +267,17 @@ mod tests {
     /// the following audio steps.
     #[test]
     fn audio_steps_carry_the_cycles_run_past_the_budget() {
-        const STEP_CYCLES: u64 = 20_000;
+        const STEP_FRAMES: u64 = 240;
+        const STEP_CYCLES: u64 = 40_000;
         const STEPS: u64 = 1_000;
-        for overshoot_cycles in [7, 25_000] {
+        for overshoot_cycles in [7, 50_000] {
             let ran_cycles = Rc::new(Cell::new(0));
             let mut machine = fake_machine(&CallLog::default());
             machine.overshoot_cycles = overshoot_cycles;
             machine.ran_cycles = Some(Rc::clone(&ran_cycles));
             let mut session = session_with(machine);
             for _ in 0..STEPS {
-                session.run_audio_step(STEP_CYCLES);
+                session.run_audio_step(STEP_FRAMES);
             }
             let expected = STEP_CYCLES * STEPS;
             assert!(
@@ -286,6 +286,26 @@ mod tests {
                 ran_cycles.get()
             );
         }
+    }
+
+    /// Verifies that the audio steps of one hour run the exact cycles of one hour
+    /// on a clock whose step is a fraction of a cycle.
+    #[test]
+    fn audio_steps_carry_the_fraction_of_a_cycle() {
+        const CPU_CLOCK_HZ: u64 = 3_579_545;
+        const STEP_FRAMES: u64 = 240;
+        const STEPS_PER_HOUR: u64 = 720_000;
+        let ran_cycles = Rc::new(Cell::new(0));
+        let mut machine = fake_machine(&CallLog::default());
+        machine.ran_cycles = Some(Rc::clone(&ran_cycles));
+        let mut session = session_with(machine);
+        session.cpu_hz = CPU_CLOCK_HZ as f64;
+        let stepped_cycles: u64 = (0..STEPS_PER_HOUR)
+            .map(|_| session.run_audio_step(STEP_FRAMES))
+            .sum();
+        let expected = CPU_CLOCK_HZ * 3_600;
+        assert!(stepped_cycles.abs_diff(expected) <= 1, "{stepped_cycles}");
+        assert_eq!(ran_cycles.get(), stepped_cycles);
     }
 
     /// Verifies that the new machine takes over the battery-backed memory.
