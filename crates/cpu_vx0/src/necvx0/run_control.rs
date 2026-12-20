@@ -126,7 +126,8 @@ impl NecVx0 {
     /// requests a reset. A yield request ends the run at the next instruction boundary or halt,
     /// also past the budget up to `YIELD_OVERRUN_LIMIT` clocks. Time that passes on the bus
     /// between two runs counts as halted clocks when the first run ends with the CPU halted
-    /// and no wake up pending.
+    /// and no wake up pending. After a yield stop the CPU samples the interrupt inputs of the
+    /// boundary again. The handler of the yield may change them together with the flags.
     pub(super) fn run_on_bus<B: common::Bus>(&mut self, cycles_to_run: u64, bus: &mut B) -> u64 {
         let start_cycle = bus.current_cycle();
         bus.drain_wait_cycles();
@@ -136,6 +137,9 @@ impl NecVx0 {
             && self.halted_with_idle_bus()
         {
             self.fast_forward_halted(start_cycle - return_cycle);
+        }
+        if bridge.take_yield_stop() {
+            self.resample_boundary(bus.has_irq(), bus.has_nmi());
         }
         let mut consumed = 0;
         loop {
@@ -162,6 +166,7 @@ impl NecVx0 {
                 break;
             }
             if bridge.yield_latched() && self.instruction_boundary() {
+                bridge.set_yield_stop();
                 break;
             }
         }
@@ -174,27 +179,34 @@ impl NecVx0 {
         consumed
     }
 
-    /// Returns true when the CPU is halted with an idle bus and neither a transfer nor a
-    /// prefetch can start.
+    /// Returns true when the CPU is halted with an idle bus, has announced the halt on the bus
+    /// and can start neither a transfer nor a prefetch.
     const fn halted_with_idle_bus(&self) -> bool {
         self.halted
             && matches!(self.t_state, TState::TIdle)
+            && matches!(self.halt_phase, TState::TIdle)
+            && self.halt_bus_earliest.is_none()
             && !self.request_pending
             && self.prefetch_suspended
     }
 
-    /// Returns true when an interrupt input or a latched request asks a halted CPU to wake up.
+    /// Returns true when an interrupt input or a latched request asks a halted CPU to wake up or
+    /// a wake up is scheduled.
     /// A pending INTR counts also with interrupts disabled.
     fn halt_wake_pending<B: common::Bus>(&self, bus: &B) -> bool {
-        self.nmi_pending || self.trap_pending || bus.has_nmi() || bus.has_irq()
+        self.halt_wake_clock.is_some()
+            || self.nmi_pending
+            || self.trap_pending
+            || bus.has_nmi()
+            || bus.has_irq()
     }
 
     /// Runs `clocks` clocks of a halted CPU with an idle bus, INTR low and no hold. Once a clock
     /// changes nothing but the clock counter, every further clock does the same and only adds
-    /// to the counter. The core reads the clock counter only as the difference to a stored
-    /// clock of an event, which an idle clock never records. A clock that leaves the halted
-    /// state with an idle bus ends the fast forward. At most `FAST_FORWARD_CLOCK_LIMIT` clocks
-    /// run, the rest only add to the counter.
+    /// to the counter. The core reads the clock counter only against a stored clock of an event,
+    /// which an idle clock never records without a wake up. Every clock runs while a wake up is
+    /// scheduled. A clock that leaves the halted state with an idle bus ends the fast forward.
+    /// At most `FAST_FORWARD_CLOCK_LIMIT` clocks run, the rest only add to the counter.
     fn fast_forward_halted(&mut self, clocks: u64) {
         let mut remaining = clocks;
         for _ in 0..clocks.min(FAST_FORWARD_CLOCK_LIMIT) {
@@ -206,7 +218,7 @@ impl NecVx0 {
             }
             let mut settled = before;
             settled.clocks = self.clocks;
-            if settled == *self {
+            if settled == *self && self.halt_wake_clock.is_none() {
                 break;
             }
         }
@@ -219,7 +231,10 @@ mod tests {
     use common::Cpu as _;
 
     use super::{SystemBusHost, YIELD_OVERRUN_LIMIT};
-    use crate::{TState, necvx0::test_support::*};
+    use crate::{
+        TState,
+        necvx0::{FlushWait, test_support::*},
+    };
 
     /// Cycles of periodic maskable interrupts up to `total`.
     fn periodic_interrupts(first: u64, period: u64, total: u64) -> Vec<u64> {
@@ -737,6 +752,99 @@ mod tests {
                 "{model:?}: no acknowledge after the request is withdrawn"
             );
             assert_eq!((cpu.cs(), cpu.ip()), (CODE_SEGMENT, 10), "{model:?}");
+        }
+    }
+
+    #[test]
+    fn interrupt_at_every_clock_of_a_jump_chain_takes_its_vector() {
+        // STI; 20 JMP NEAR to the next instruction; HLT
+        let mut program = vec![0xFB];
+        program.extend_from_slice(&[0xE9, 0x00, 0x00].repeat(20));
+        program.push(0xF4);
+        for model in MODELS {
+            for waits in 0..=2 {
+                for clock in 1..=100 {
+                    let (mut cpu, mut bus) = setup(model, &program);
+                    bus.set_vector(0xFF, SECOND_HANDLER_SEGMENT);
+                    bus.waits.fetch = waits;
+                    bus.interrupts.raise(clock, IRQ_VECTOR);
+                    run_to_halt(&mut cpu, &mut bus);
+                    let context = format!("{model:?} waits {waits} clock {clock}");
+                    assert_eq!(cpu.cs(), HANDLER_SEGMENT, "{context}");
+                    assert_eq!(cpu.sp(), STACK_POINTER - 6, "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interrupt_withdrawn_at_a_yield_stop_leaves_the_jump_target() {
+        // JMP NEAR +3 and LOOP +3, each before 3 INC BX and HLT
+        let jumps: [&[u8]; 2] = [&[0xE9, 0x03, 0x00], &[0xE2, 0x03]];
+        for model in MODELS {
+            let mut pending_flushes = 0;
+            for jump in jumps {
+                for (lead, waits) in (0..4).flat_map(|lead| (0..3).map(move |waits| (lead, waits)))
+                {
+                    let mut program = vec![0x90; lead];
+                    program.extend_from_slice(jump);
+                    program.extend_from_slice(&[0x43, 0x43, 0x43, 0xF4]);
+                    for clock in 1..40 {
+                        let (mut cpu, mut bus) = setup(model, &program);
+                        bus.waits.fetch = waits;
+                        cpu.set_flags(cpu.flags() | 0x0200);
+                        cpu.set_cx(5);
+                        let counter = cpu.bx();
+                        bus.interrupts.raise(clock, IRQ_VECTOR);
+                        cpu.run_for(clock, &mut bus);
+                        if cpu.halted() {
+                            continue;
+                        }
+                        cpu.bus_bridge.latch_yield();
+                        cpu.run_for(LONG_RUN, &mut bus);
+                        if !bus.interrupts.acknowledge_cycles.is_empty() {
+                            continue;
+                        }
+                        pending_flushes += u32::from(cpu.flush_wait != FlushWait::None);
+                        bus.interrupts.withdraw();
+                        run_to_halt(&mut cpu, &mut bus);
+                        let context = format!(
+                            "{model:?} jump {jump:02X?} lead {lead} waits {waits} clock {clock}"
+                        );
+                        assert_eq!(cpu.bx(), counter, "{context}");
+                        assert_eq!(usize::from(cpu.ip()), program.len(), "{context}");
+                    }
+                }
+            }
+            assert!(
+                pending_flushes != 0,
+                "{model:?}: a stop with a pending flush"
+            );
+        }
+    }
+
+    #[test]
+    fn interrupt_flag_set_at_a_yield_stop_decides_the_pending_interrupt() {
+        // MOV DX,TRAP_PORT; OUT DX,AL; INC BX; HLT
+        let program = [0xBA, 0xF0, 0x07, 0xEE, 0x43, 0xF4];
+        for model in MODELS {
+            for enabled in [false, true] {
+                let (mut cpu, mut bus) = setup(model, &program);
+                bus.yield_port = Some(TRAP_PORT);
+                bus.irq_on_yield = Some(IRQ_VECTOR);
+                let before = cpu.flags() & !0x0200;
+                cpu.set_flags(before | if enabled { 0 } else { 0x0200 });
+                let counter = cpu.bx();
+                cpu.run_for(LONG_RUN, &mut bus);
+                assert_eq!(bus.yields, 1, "{model:?}");
+                cpu.set_flags(before | if enabled { 0x0200 } else { 0 });
+                cpu.run_for(40, &mut bus);
+                let context = format!("{model:?} enabled {enabled}");
+                let acknowledges = bus.interrupts.acknowledge_cycles.len();
+                assert_eq!(acknowledges, usize::from(enabled), "{context}");
+                let increments = cpu.bx().wrapping_sub(counter);
+                assert_eq!(increments, u16::from(!enabled), "{context}");
+            }
         }
     }
 

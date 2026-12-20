@@ -70,7 +70,7 @@ class Token:
 
 
 def tokenize(path, first_line, lines):
-    """Splits body lines into tokens. Fails on any unknown character and on any comment."""
+    """Splits body lines into tokens. Skips comments and fails on any unknown character."""
     tokens = []
     for offset, line in enumerate(lines):
         number = first_line + offset
@@ -82,7 +82,7 @@ def tokenize(path, first_line, lines):
                 fail("%s:%d" % (path, number), "unknown token at %r" % stripped[position:position + 20])
             kind = match.lastgroup
             if kind == "comment":
-                fail("%s:%d" % (path, number), "comment inside a body")
+                break
             if kind == "number":
                 kind = number_kind("%s:%d" % (path, number), match.group("number"))
                 tokens.append(Token(kind, match.group("number"), number))
@@ -205,6 +205,7 @@ class SymbolTable:
         "prefixCount": ("uint8_t", "self.prefix_count"),
         "wordSize": ("bool", "self.word_size"),
         "busyPin": ("bool", "self.busy_pin"),
+        "instruction_trap_": ("bool", "self.instruction_trap"),
     }
 
     # Reg enumerators that index the register file `r`.
@@ -237,7 +238,7 @@ class SymbolTable:
         "jumpFar": ("void", ["uint16_t"], "jump_far", "mut"),
         "extendByte": ("uint16_t", ["uint16_t"], "extend_byte", "static"),
         "suspendPrefetch": ("void", [], "suspend_prefetch", "mut"),
-        "prefetchFlushReady": ("bool", ["bool=true"], "prefetch_flush_ready", "mut"),
+        "prefetchFlushReady": ("bool", ["bool", "bool"], "prefetch_flush_ready", "mut"),
         "flushPrefetch": ("void", ["bool=false", "bool=false", "bool=true"], "flush_prefetch", "mut"),
         "readPc": ("uint16_t", [], "read_pc", "mut"),
         "writeByteReg": ("void", ["unsigned", "uint16_t"], "write_byte_reg", "mut"),
@@ -249,12 +250,13 @@ class SymbolTable:
         "directionStep": ("uint16_t", [], "direction_step", "ref"),
         # The C++ parameter is unsigned. The generated code passes Reg enumerators only.
         "writeSegment": ("void", ["reg", "uint16_t", "bool=false"], "write_segment", "mut"),
-        "interruptPending": ("bool", [], "interrupt_pending", "ref"),
+        "interruptPending": ("bool", ["bool=false"], "interrupt_pending", "ref"),
+        "repeatFlagsMatch": ("bool", [], "repeat_flags_match", "ref"),
         "repeatCondition": ("bool", ["bool"], "repeat_condition", "mut"),
         "writeFlags": ("void", ["uint16_t"], "write_flags", "mut"),
         "aluCarry": ("bool", [], "alu_carry", "ref"),
         "opcodeCondition": ("bool", [], "opcode_condition", "ref"),
-        "model": ("enum:Model", [], "model", "ref"),
+        "isV30": ("bool", [], "is_v30", "ref"),
         "requestInterruptAcknowledge": ("void", [], "request_interrupt_acknowledge", "mut"),
         "nonnegativeResult": ("bool", [], "nonnegative_result", "ref"),
         "decrementLoopCounter": ("bool", [], "decrement_loop_counter", "mut"),
@@ -264,7 +266,6 @@ class SymbolTable:
         "requestOprLatch": ("void", [], "request_opr_latch", "mut"),
         "leaveEmulation": ("void", [], "leave_emulation", "mut"),
         "enterEmulation": ("void", [], "enter_emulation", "mut"),
-        "deferInterrupt": ("void", [], "defer_interrupt", "mut"),
         "beginDecimalString": ("void", [], "begin_decimal_string", "mut"),
         "accumulateDecimalZero": ("void", [], "accumulate_decimal_zero", "mut"),
     }
@@ -284,7 +285,6 @@ class SymbolTable:
                         "Shr", "Sar", "Rol12", "Div", "Mul", "AdjustDecimal", "AdjustAscii", "BitMask", "Inc",
                         "Dec", "Not", "Neg", "Inc2", "Dec2", "MulDiv", "Pass"}),
         "Segment": ("Segment", {"ES", "Io", "SS", "Default"}),
-        "Model": ("NecVx0Model", {"V20", "V30"}),
     }
 
     # C declaration type -> C type
@@ -1054,7 +1054,7 @@ DEBUG_FUNCTIONS = [
     "const char* GeneratedCpu::microcodeDisassembly(uint16_t address) const {",
     "    const auto index = debugWordIndex(address & 0x7fff);",
     "    if (index == 0xffff) { return \"\"; }",
-    "    if (model_ == Model::V20) {",
+    "    if (!isV30()) {",
     "        switch (index) {",
     "        case 0x1dc: return \"1DC: A -> tmpC                      ---  IC=SUSP, EC=INTA, SR=None\";",
     "        case 0x1dd: return \"1DD: OPR -> A                       F--  --\";",
@@ -1069,7 +1069,7 @@ DEBUG_FUNCTIONS = [
     "uint16_t GeneratedCpu::microcodeListingLine(uint16_t address) const {",
     "    const auto index = debugWordIndex(address);",
     "    if (index == 0xffff) { return 0xffff; }",
-    "    const unsigned gap = model_ == Model::V20 ? 0x1e0 : 0x1dc;",
+    "    const unsigned gap = isV30() ? 0x1dc : 0x1e0;",
     "    return uint16_t(index + (index >= gap ? 4 : 0));",
     "}",
     "",

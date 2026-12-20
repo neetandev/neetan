@@ -431,9 +431,9 @@ const PC9821_GRCG_REGISTER_WRITES: IoWriteTiming = IoWriteTiming {
 /// measured on a PC-9801VM2.
 const PC9801VM_KANJI_DOT_READ_NANOSECONDS: u64 = 900;
 
-/// Number of interrupt acknowledge cycles of the PC-9801VM that take the I/O wait states:
-/// both.
-const PC9801VM_INTERRUPT_ACKNOWLEDGE_IO_CYCLES: i64 = 2;
+/// Number of interrupt acknowledge cycles of the PC-9801VM that take the I/O wait states, fitted
+/// to the interrupt entry time of a PC-9801VM2.
+const PC9801VM_INTERRUPT_ACKNOWLEDGE_IO_CYCLES: i64 = 1;
 
 /// Duration of a write to port 5Fh on the PC-9801VM: the standard I/O cycle, as measured on a
 /// PC-9801VM2.
@@ -525,8 +525,8 @@ const STROBE_REFRESH: DramRefresh = DramRefresh {
 /// Timing of the PC-9801VX at 9.8304 MHz in the 5/10 MHz clock lineage: the timing of the
 /// PC-9801VM at 9.8304 MHz with main memory without wait states, the refresh strobe and the
 /// display memory write floor of the PC-9801VX, RS and RA. The I/O, display memory, open bus,
-/// kanji dot read, interrupt acknowledge and VSYNC interrupt timing measured on a PC-9801VM2
-/// is an estimate on this model. The EGC takes the GRCG timing, also an estimate.
+/// kanji dot read, interrupt acknowledge and VSYNC interrupt timing measured on or fitted to a
+/// PC-9801VM2 is an estimate on this model. The EGC takes the GRCG timing, also an estimate.
 const PC9801VX_HIGH_SPEED_TIMING: BusTiming = BusTiming {
     main_memory_nanoseconds: NO_WAIT_MAIN_MEMORY_NANOSECONDS,
     display_memory: PC9801VX_RS_RA_DISPLAY_MEMORY_TIMING,
@@ -537,8 +537,8 @@ const PC9801VX_HIGH_SPEED_TIMING: BusTiming = BusTiming {
 /// Timing of the PC-9801VX at 7.9872 MHz in the 8 MHz clock lineage: the timing of the
 /// PC-9801VM at 7.991992 MHz with main memory without wait states, the refresh strobe and the
 /// display memory write floor of the PC-9801VX, RS and RA. The I/O, display memory, open bus,
-/// kanji dot read, interrupt acknowledge and VSYNC interrupt timing measured on a PC-9801VM2
-/// is an estimate on this model. The EGC takes the GRCG timing, also an estimate.
+/// kanji dot read, interrupt acknowledge and VSYNC interrupt timing measured on or fitted to a
+/// PC-9801VM2 is an estimate on this model. The EGC takes the GRCG timing, also an estimate.
 const PC9801VX_LOW_SPEED_TIMING: BusTiming = BusTiming {
     main_memory_nanoseconds: NO_WAIT_MAIN_MEMORY_NANOSECONDS,
     display_memory: PC9801VX_RS_RA_DISPLAY_MEMORY_TIMING,
@@ -553,8 +553,9 @@ const WAIT_PORT_WRITE_NANOSECONDS: u64 = 600;
 /// Timing of the PC-9801RS and RA in the 8 MHz clock lineage: the timing of the PC-9801VM at
 /// 7.991992 MHz with main memory without wait states, the refresh strobe, the wait port 5Fh and
 /// the display memory write floor of the PC-9801VX, RS and RA. The I/O, display memory, open
-/// bus, kanji dot read, interrupt acknowledge and VSYNC interrupt timing measured on a
-/// PC-9801VM2 is an estimate on these models. The EGC takes the GRCG timing, also an estimate.
+/// bus, kanji dot read, interrupt acknowledge and VSYNC interrupt timing measured on or fitted
+/// to a PC-9801VM2 is an estimate on these models. The EGC takes the GRCG timing, also an
+/// estimate.
 const PC9801RS_RA_TIMING: BusTiming = BusTiming {
     main_memory_nanoseconds: NO_WAIT_MAIN_MEMORY_NANOSECONDS,
     display_memory: PC9801VX_RS_RA_DISPLAY_MEMORY_TIMING,
@@ -1474,7 +1475,7 @@ mod tests {
                     },
                 },
                 kanji_dot_read_nanoseconds: 900,
-                interrupt_acknowledge_io_cycles: 2,
+                interrupt_acknowledge_io_cycles: 1,
                 wait_port_write_nanoseconds: 0,
                 vsync_interrupt_delay_nanoseconds: 2_500,
                 refresh,
@@ -2593,7 +2594,7 @@ mod tests {
         assert_eq!(vm.io_port_write_extra_wait_cycles, [0, 2]);
         assert_eq!(vm.io_port_write_recovery_clocks, [0, 2]);
         assert_eq!(vm.kanji_read_extra_wait_cycles, [0, 4]);
-        assert_eq!(vm.interrupt_acknowledge_wait_cycles, 6);
+        assert_eq!(vm.interrupt_acknowledge_wait_cycles, 3);
         assert_eq!(vm.vsync_interrupt_delay_clocks, 25);
         assert_eq!(vm.wait_port_wait_cycles, 0);
         assert_eq!(
@@ -2619,7 +2620,7 @@ mod tests {
         assert_eq!(vm_low.io_cycle_wait_cycles, 2);
         assert_eq!(vm_low.io_port_write_extra_wait_cycles, [0, 3]);
         assert_eq!(vm_low.kanji_read_extra_wait_cycles, [0, 4]);
-        assert_eq!(vm_low.interrupt_acknowledge_wait_cycles, 4);
+        assert_eq!(vm_low.interrupt_acknowledge_wait_cycles, 2);
         assert_eq!(vm_low.vsync_interrupt_delay_clocks, 20);
         assert_eq!(
             vm_low.refresh,
@@ -3537,12 +3538,12 @@ mod tests {
     }
 
     #[test]
-    fn interrupt_acknowledge_takes_the_io_waits_of_both_cycles() {
+    fn interrupt_acknowledge_takes_the_io_waits_of_one_cycle() {
         for (machine_model, cpu_mode, wait_cycles) in [
-            (MachineModel::PC9801VM, CpuMode::High, 6),
-            (MachineModel::PC9801VM, CpuMode::Low, 4),
-            (MachineModel::PC9801VX, CpuMode::High, 8),
-            (MachineModel::PC9801F, CpuMode::High, 4),
+            (MachineModel::PC9801VM, CpuMode::High, 3),
+            (MachineModel::PC9801VM, CpuMode::Low, 2),
+            (MachineModel::PC9801VX, CpuMode::High, 4),
+            (MachineModel::PC9801F, CpuMode::High, 2),
         ] {
             let mut bus = bus(machine_model, cpu_mode);
             let acknowledge = waits_of(&mut bus, |bus| {

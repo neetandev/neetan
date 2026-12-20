@@ -10,13 +10,12 @@ pub trait Host {
     /// Advances the system by one CPU clock. Called first in every clock.
     fn tick(&mut self);
 
-    /// Sets the LOCK output. Called after `tick` in every clock with the level of the LOCK
-    /// prefix and the interrupt acknowledge lock, and again in T2 of every interrupt
-    /// acknowledge cycle.
+    /// Sets the LOCK output. Called at the end of every clock with the level of the LOCK prefix
+    /// and the interrupt acknowledge lock.
     fn set_lock(&mut self, locked: bool);
 
-    /// Reports the passive or halt bus status. Called after `set_lock` in every clock, with
-    /// true while the bus is idle or the CPU is halted.
+    /// Reports the passive or halt bus status. Called after `tick` in every clock, with true
+    /// while the bus is idle.
     fn set_passive_or_halt(&mut self, passive: bool);
 
     /// Returns the INTR input. Called after `set_passive_or_halt` in every clock.
