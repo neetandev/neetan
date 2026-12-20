@@ -96,6 +96,20 @@ fn lone_read_disarms_so_a_later_write_sets_busy_immediately() {
     assert!(bus.sub_busy(), "an unpaired write sets busy immediately");
 }
 
+/// The sub CPU runs in slices and can clear the flag before the delay of an
+/// earlier CLR ends. The read is the last access, and the flag stays clear.
+#[test]
+fn a_read_after_a_clr_write_keeps_busy_clear() {
+    let mut bus = build_bus_with_synthetic_roms(BootMode::Basic, |_| {});
+
+    sub_read(&mut bus, 0xD40A);
+    sub_write(&mut bus, 0xD40A, 0x00);
+    sub_read(&mut bus, 0xD40A);
+
+    run_bus_cycles(&mut bus, 64);
+    assert!(!bus.sub_busy());
+}
+
 #[test]
 fn attention_raises_and_read_clears_main_firq() {
     let mut bus = build_bus_with_synthetic_roms(BootMode::Basic, |_| {});
