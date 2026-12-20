@@ -10,6 +10,10 @@ const STATE_XL: u8 = 1;
 const STATE_YH: u8 = 2;
 const STATE_YL: u8 = 3;
 
+/// Largest movement per axis and latch. The readout negates the movement, and
+/// the negated value has to fit into a signed byte.
+const DELTA_LIMIT: i32 = 127;
+
 save_state::runtime_state! {
 /// Mouse interface state.
 #[derive(Clone)]
@@ -18,9 +22,9 @@ pub struct MouseVa {
     accum_x: i32,
     /// Accumulated vertical movement since the last latch.
     accum_y: i32,
-    /// Latched horizontal delta, clamped to [-128, 127].
+    /// Latched horizontal delta, clamped to [-127, 127].
     latch_x: i32,
-    /// Latched vertical delta, clamped to [-128, 127].
+    /// Latched vertical delta, clamped to [-127, 127].
     latch_y: i32,
     /// Nibble phase (XH/XL/YH/YL).
     state: u8,
@@ -85,8 +89,8 @@ impl MouseVa {
     }
 
     fn latch(&mut self) {
-        self.latch_x = self.accum_x.clamp(-128, 127);
-        self.latch_y = self.accum_y.clamp(-128, 127);
+        self.latch_x = self.accum_x.clamp(-DELTA_LIMIT, DELTA_LIMIT);
+        self.latch_y = self.accum_y.clamp(-DELTA_LIMIT, DELTA_LIMIT);
         self.accum_x = 0;
         self.accum_y = 0;
     }
@@ -117,5 +121,34 @@ impl MouseVa {
             value &= !0x02;
         }
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MouseVa;
+
+    /// Latches the accumulated movement and reads both axes as signed bytes.
+    fn read_movement(mouse: &mut MouseVa) -> (i8, i8) {
+        let mut nibbles = [0u8; 4];
+        for (phase, nibble) in nibbles.iter_mut().enumerate() {
+            mouse.strobe((phase as u8 + 1) & 0x01);
+            *nibble = mouse.data_nibble();
+        }
+        (
+            ((nibbles[0] << 4) | nibbles[1]) as i8,
+            ((nibbles[2] << 4) | nibbles[3]) as i8,
+        )
+    }
+
+    #[test]
+    fn large_movements_keep_their_direction() {
+        let mut mouse = MouseVa::default();
+
+        mouse.push_delta(-128, -300);
+        assert_eq!(read_movement(&mut mouse), (127, 127));
+
+        mouse.push_delta(128, 300);
+        assert_eq!(read_movement(&mut mouse), (-127, -127));
     }
 }
