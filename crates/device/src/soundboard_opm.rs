@@ -34,6 +34,12 @@ impl SoundBoardOpm {
         self.core.restore_state(state)
     }
 
+    /// Returns the constant delay between a register write and its sound in
+    /// output frames.
+    pub fn output_delay_frames(&self) -> usize {
+        self.core.output_delay_frames()
+    }
+
     /// Advances the chip clock to `current_cycle`.
     pub fn sync(&mut self, current_cycle: u64) {
         self.core.sync(current_cycle);

@@ -435,6 +435,19 @@ pub struct SoundBlaster16<const PLATFORM: u8> {
     action_buffer: Vec<SoundboardSb16Action>,
 }
 
+/// Creates a primed stereo resampler from the OPL3 rate to the output rate.
+fn create_opl3_resampler(native_rate: u32, sample_rate: u32) -> ResamplerFir {
+    let mut resampler = ResamplerFir::new_from_hz(
+        2,
+        native_rate,
+        sample_rate,
+        RESAMPLER_LATENCY,
+        RESAMPLER_ATTENUATION,
+    );
+    resampler.prime();
+    resampler
+}
+
 impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
     /// Creates a new SB16 sound board specialized for `PLATFORM`.
     pub fn new(cpu_clock_hz: u32, sample_rate: u32) -> Self {
@@ -442,13 +455,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         opl3.reset();
 
         let opl3_native_rate = opl3.sample_rate(YMF262_CLOCK);
-        let opl3_resampler = ResamplerFir::new_from_hz(
-            2,
-            opl3_native_rate,
-            sample_rate,
-            RESAMPLER_LATENCY,
-            RESAMPLER_ATTENUATION,
-        );
+        let opl3_resampler = create_opl3_resampler(opl3_native_rate, sample_rate);
         let opl3_resample_output_size = opl3_resampler.buffer_size_output();
 
         let pcm_resampler = ResamplerFir::new_from_hz(
@@ -1363,10 +1370,8 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
 
         // Ensure the resampler receives enough input to fill the output.
         let output_frames = output.len() / 2;
-        let min_native = (output_frames as u64 * u64::from(self.opl3_native_rate))
-            .div_ceil(u64::from(self.sample_rate))
-            + 1;
-        let total_native = total_from_timing.max(min_native as usize);
+        let total_native =
+            total_from_timing.max(self.opl3_resampler.required_input_frames(output_frames));
         let remaining_native = total_native - pending_count;
 
         if remaining_native > 0 {
@@ -1379,76 +1384,74 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         }
 
         // OPL3 resampling and mixing
-        if total_native > 0 {
-            let total_interleaved = total_native * 2;
-            if self.opl3_resample_input.len() < total_interleaved {
-                self.opl3_resample_input.resize(total_interleaved, 0.0);
-            }
-
-            // OPL3 has 4 outputs: 0+2 = left, 1+3 = right
-            const OPL3_SCALE: f32 = 1.0 / 32768.0;
-            let fm_vol_left = mixer_volume_scale(self.state.mixer.registers[0x34]);
-            let fm_vol_right = mixer_volume_scale(self.state.mixer.registers[0x35]);
-            let master_left = mixer_volume_scale(self.state.mixer.registers[0x30]);
-            let master_right = mixer_volume_scale(self.state.mixer.registers[0x31]);
-
-            for i in 0..pending_count {
-                let s = &self.opl3_pending_native[i];
-                let left = (s.data[0] + s.data[2]) as f32 * OPL3_SCALE;
-                let right = (s.data[1] + s.data[3]) as f32 * OPL3_SCALE;
-                self.opl3_resample_input[i * 2] = left * fm_vol_left * master_left;
-                self.opl3_resample_input[i * 2 + 1] = right * fm_vol_right * master_right;
-            }
-            for i in 0..remaining_native {
-                let s = &self.opl3_native_buffer[i];
-                let left = (s.data[0] + s.data[2]) as f32 * OPL3_SCALE;
-                let right = (s.data[1] + s.data[3]) as f32 * OPL3_SCALE;
-                let j = pending_count + i;
-                self.opl3_resample_input[j * 2] = left * fm_vol_left * master_left;
-                self.opl3_resample_input[j * 2 + 1] = right * fm_vol_right * master_right;
-            }
-
-            let mut input_offset = 0;
-            let mut output_offset = 0;
-            let sample_count = output.len();
-            while input_offset < total_interleaved && output_offset < sample_count {
-                // Cap the resampler's output to the samples still needed so it
-                // never produces (and then discards) more than fits.
-                let out_len = (sample_count - output_offset).min(self.opl3_resample_output.len());
-                let Ok((consumed, produced)) = self.opl3_resampler.resample(
-                    &self.opl3_resample_input[input_offset..total_interleaved],
-                    &mut self.opl3_resample_output[..out_len],
-                ) else {
-                    break;
-                };
-                for (out, &resampled) in output[output_offset..output_offset + produced]
-                    .iter_mut()
-                    .zip(&self.opl3_resample_output[..produced])
-                {
-                    *out += resampled * volume;
-                }
-                input_offset += consumed;
-                output_offset += produced;
-                if consumed == 0 && produced == 0 {
-                    break;
-                }
-            }
-
-            // Carry the native samples the resampler has not consumed yet into
-            // the next call instead of discarding them, so the OPL3 sample
-            // stream stays continuous across audio-frame boundaries.
-            let consumed_native = input_offset / 2;
-            let mut carried = Vec::with_capacity(total_native - consumed_native);
-            for i in consumed_native..total_native {
-                let sample = if i < pending_count {
-                    self.opl3_pending_native[i]
-                } else {
-                    self.opl3_native_buffer[i - pending_count]
-                };
-                carried.push(sample);
-            }
-            self.opl3_pending_native = carried;
+        let total_interleaved = total_native * 2;
+        if self.opl3_resample_input.len() < total_interleaved {
+            self.opl3_resample_input.resize(total_interleaved, 0.0);
         }
+
+        // OPL3 has 4 outputs: 0+2 = left, 1+3 = right
+        const OPL3_SCALE: f32 = 1.0 / 32768.0;
+        let fm_vol_left = mixer_volume_scale(self.state.mixer.registers[0x34]);
+        let fm_vol_right = mixer_volume_scale(self.state.mixer.registers[0x35]);
+        let master_left = mixer_volume_scale(self.state.mixer.registers[0x30]);
+        let master_right = mixer_volume_scale(self.state.mixer.registers[0x31]);
+
+        for i in 0..pending_count {
+            let s = &self.opl3_pending_native[i];
+            let left = (s.data[0] + s.data[2]) as f32 * OPL3_SCALE;
+            let right = (s.data[1] + s.data[3]) as f32 * OPL3_SCALE;
+            self.opl3_resample_input[i * 2] = left * fm_vol_left * master_left;
+            self.opl3_resample_input[i * 2 + 1] = right * fm_vol_right * master_right;
+        }
+        for i in 0..remaining_native {
+            let s = &self.opl3_native_buffer[i];
+            let left = (s.data[0] + s.data[2]) as f32 * OPL3_SCALE;
+            let right = (s.data[1] + s.data[3]) as f32 * OPL3_SCALE;
+            let j = pending_count + i;
+            self.opl3_resample_input[j * 2] = left * fm_vol_left * master_left;
+            self.opl3_resample_input[j * 2 + 1] = right * fm_vol_right * master_right;
+        }
+
+        let mut input_offset = 0;
+        let mut output_offset = 0;
+        let sample_count = output.len();
+        while output_offset < sample_count {
+            // Cap the resampler's output to the samples still needed so it
+            // never produces (and then discards) more than fits.
+            let out_len = (sample_count - output_offset).min(self.opl3_resample_output.len());
+            let Ok((consumed, produced)) = self.opl3_resampler.resample(
+                &self.opl3_resample_input[input_offset..total_interleaved],
+                &mut self.opl3_resample_output[..out_len],
+            ) else {
+                break;
+            };
+            for (out, &resampled) in output[output_offset..output_offset + produced]
+                .iter_mut()
+                .zip(&self.opl3_resample_output[..produced])
+            {
+                *out += resampled * volume;
+            }
+            input_offset += consumed;
+            output_offset += produced;
+            if consumed == 0 && produced == 0 {
+                break;
+            }
+        }
+
+        // Carry the native samples the resampler has not consumed yet into
+        // the next call, which keeps the sample stream of the chip
+        // continuous across audio-frame boundaries.
+        let consumed_native = input_offset / 2;
+        let mut carried = Vec::with_capacity(total_native - consumed_native);
+        for i in consumed_native..total_native {
+            let sample = if i < pending_count {
+                self.opl3_pending_native[i]
+            } else {
+                self.opl3_native_buffer[i - pending_count]
+            };
+            carried.push(sample);
+        }
+        self.opl3_pending_native = carried;
 
         // PCM mixing from DSP ring buffer
         if self.state.dsp.speaker_enabled && self.state.dsp.pcm_buffered > 0 {
@@ -1514,12 +1517,6 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             }
         }
 
-        // When the OPL3 block ran it already replaced opl3_pending_native with the
-        // carried (unconsumed) tail; only clear it when there were no samples to
-        // resample this call.
-        if total_native == 0 {
-            self.opl3_pending_native.clear();
-        }
         self.state.audio_frame_start_cycle = current_cycle;
         self.state.fm_sync_cursor = current_cycle;
     }
@@ -1596,13 +1593,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         self.opl3 = Ymf262::new();
         self.opl3.reset();
         self.opl3_native_rate = self.opl3.sample_rate(YMF262_CLOCK);
-        self.opl3_resampler = ResamplerFir::new_from_hz(
-            2,
-            self.opl3_native_rate,
-            sample_rate,
-            RESAMPLER_LATENCY,
-            RESAMPLER_ATTENUATION,
-        );
+        self.opl3_resampler = create_opl3_resampler(self.opl3_native_rate, sample_rate);
         self.opl3_resample_output
             .resize(self.opl3_resampler.buffer_size_output(), 0.0);
 
@@ -1629,6 +1620,94 @@ mod tests {
 
     fn make_sb16() -> SoundBlaster16<SB16_PLATFORM_PC98> {
         SoundBlaster16::new(8_000_000, 48000)
+    }
+
+    /// Returns the output frames between an OPL3 key-on and the first audible
+    /// sample after `warmup_frames` audio frames of 60 Hz.
+    fn opl3_key_on_delay(warmup_frames: u64) -> usize {
+        const CPU_CLOCK_HZ: u64 = 8_000_000;
+        const SAMPLE_RATE: u64 = 48_000;
+        const FRAME_CYCLES: u64 = 133_333;
+        let mut sb16 = make_sb16();
+        let mut cycle = 0;
+        let mut written_frames = 0;
+        let mut next_frame = |sb16: &mut SoundBlaster16<SB16_PLATFORM_PC98>| {
+            cycle += FRAME_CYCLES;
+            let frames = cycle * SAMPLE_RATE / CPU_CLOCK_HZ - written_frames;
+            written_frames += frames;
+            let mut output = vec![0.0f32; frames as usize * 2];
+            sb16.generate_samples(cycle, CPU_CLOCK_HZ as u32, 1.0, &mut output);
+            output
+        };
+        for _ in 0..warmup_frames {
+            next_frame(&mut sb16);
+        }
+        // A silent modulator and a carrier with a full level and the fastest
+        // attack on channel 0.
+        let key_on_cycle = warmup_frames * FRAME_CYCLES;
+        for (register, value) in [
+            (0x40, 0x3F),
+            (0x23, 0x21),
+            (0x43, 0x00),
+            (0x63, 0xF0),
+            (0x83, 0x0F),
+            (0xC0, 0x30),
+            (0xA0, 0x98),
+            (0xB0, 0x35),
+        ] {
+            sb16.write_opl3_address_lo(register, key_on_cycle);
+            sb16.write_opl3_data(value, key_on_cycle);
+        }
+        let mut output = Vec::new();
+        for _ in 0..10 {
+            output.extend(next_frame(&mut sb16));
+        }
+        output
+            .iter()
+            .position(|sample| sample.abs() > 0.01)
+            .expect("the note is audible")
+            / 2
+    }
+
+    #[test]
+    fn an_opl3_step_without_elapsed_time_plays_the_buffered_samples() {
+        const CPU_CLOCK_HZ: u32 = 8_000_000;
+        const BUFFER_CYCLES: u64 = 40_000;
+        let mut sb16 = make_sb16();
+        for (register, value) in [
+            (0x40, 0x3F),
+            (0x23, 0x21),
+            (0x43, 0x00),
+            (0x63, 0xF0),
+            (0x83, 0x0F),
+            (0xC0, 0x30),
+            (0xA0, 0x98),
+            (0xB0, 0x35),
+        ] {
+            sb16.write_opl3_address_lo(register, 0);
+            sb16.write_opl3_data(value, 0);
+        }
+        let peaks = [1, 2, 4, 4].map(|end| {
+            let mut output = [0.0f32; 480];
+            sb16.generate_samples(end * BUFFER_CYCLES, CPU_CLOCK_HZ, 1.0, &mut output);
+            output
+                .iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        });
+        assert!(peaks[1] > 0.01);
+        assert!((peaks[3] - peaks[1]).abs() < peaks[1] * 0.1, "{peaks:?}");
+    }
+
+    #[test]
+    fn opl3_output_delay_is_constant_over_the_playing_time() {
+        let expected = opl3_key_on_delay(0);
+        for warmup_frames in [1, 60, 3_600] {
+            let delay = opl3_key_on_delay(warmup_frames);
+            assert!(
+                delay.abs_diff(expected) <= 2,
+                "{delay} frames instead of {expected} after {warmup_frames} audio frames"
+            );
+        }
     }
 
     #[test]

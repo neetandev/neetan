@@ -631,6 +631,38 @@ impl ResamplerFir {
         ))
     }
 
+    /// Fills the filter history of a new or reset resampler with silence. An input
+    /// stream in real time then always covers an output stream in real time, and
+    /// the output lags the input by [`Self::primed_delay`].
+    pub fn prime(&mut self) {
+        let silence = vec![0.0; self.primed_frames() * self.resources.channels];
+        self.resample(&silence, &mut [])
+            .expect("the silence holds whole frames");
+    }
+
+    /// Returns the constant delay of a primed resampler in output frames.
+    pub fn primed_delay(&self) -> usize {
+        ((self.primed_frames() - self.delay()) as f64 / self.resources.ratio).round() as usize
+    }
+
+    /// Returns the silent frames of [`Self::prime`]: the filter length and one
+    /// spare frame for the rounding of the read position.
+    fn primed_frames(&self) -> usize {
+        self.resources.taps + 1
+    }
+
+    /// Returns the number of input frames [`Self::resample`] still needs to produce
+    /// `output_frames` output frames. The buffered input frames are already
+    /// subtracted. One spare frame covers the rounding of the read position.
+    pub fn required_input_frames(&self, output_frames: usize) -> usize {
+        let Some(advances) = output_frames.checked_sub(1) else {
+            return 0;
+        };
+        let last_position = self.state.position + self.resources.ratio * advances as f64;
+        (last_position as usize + self.resources.taps + 1)
+            .saturating_sub(self.state.available_frames)
+    }
+
     /// Returns the algorithmic delay (latency) of the resampler in input samples.
     ///
     /// For the polyphase FIR resampler, this equals half the filter length due to the
@@ -907,6 +939,30 @@ mod tests {
         let mut output = vec![0.0f32; resampler.buffer_size_output()];
         let result = resampler.resample(&input, &mut output);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn required_input_frames_fill_the_output_without_a_growing_backlog() {
+        for (input_rate, output_rate) in [(62_500, 48_000), (55_467, 44_100), (22_050, 48_000)] {
+            let mut resampler = ResamplerFir::new_from_hz(
+                1,
+                input_rate,
+                output_rate,
+                Latency::Sample64,
+                Attenuation::Db60,
+            );
+            let mut output = vec![0.0f32; 800];
+            for frames in [800, 1, 799, 64, 333].into_iter().cycle().take(5_000) {
+                let required = resampler.required_input_frames(frames);
+                let input = vec![0.0f32; required];
+                let (consumed, produced) = resampler
+                    .resample(&input, &mut output[..frames])
+                    .expect("mono buffers are valid");
+                assert_eq!((consumed, produced), (required, frames));
+                assert!(resampler.state.available_frames <= resampler.resources.taps + 2);
+            }
+            assert_eq!(resampler.required_input_frames(0), 0);
+        }
     }
 
     #[test]
