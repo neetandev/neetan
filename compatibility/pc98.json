@@ -925,6 +925,22 @@
       }
     },
     {
+      "title": "Virgin Angel",
+      "title-original": "Virgin Angel",
+      "developer": "Crystal Soft",
+      "publisher": "Crystal Soft",
+      "year": 1995,
+      "genre": "Adventure",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.7",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
       "title": "Wizardry III: Legacy of Llylgamyn",
       "title-original": "ウィザードリィ3",
       "developer": "Sir-Tech",
