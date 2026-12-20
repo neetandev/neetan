@@ -25,9 +25,10 @@ Left Ctrl.
 
 ## Hard reset
 
-`Right Ctrl + R` restarts the machine. Keys held during the reset stay held on the
-restarted machine. Some games ask for a key held at boot, for example Ctrl on the
-MSX. Hold Left Ctrl, press `Right Ctrl + R` and release Left Ctrl after the boot.
+`Right Ctrl + R` restarts the machine. The disks in the drives stay inserted and an
+empty drive stays empty. Keys held during the reset stay held on the restarted
+machine. Some games ask for a key held at boot, for example Ctrl on the MSX.
+Hold Left Ctrl, press `Right Ctrl + R` and release Left Ctrl after the boot.
 
 ## Mouse
 

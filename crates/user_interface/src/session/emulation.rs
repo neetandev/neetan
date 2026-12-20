@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use common::{info, warn};
+use common::{Machine, info, warn};
 
 use super::{Session, SessionExit};
 use crate::{
@@ -36,9 +36,9 @@ impl Session {
     }
 
     /// Flushes the media of the machine, creates the machine again and
-    /// inserts the first image of every drive. The keys, mouse buttons and
-    /// joystick controls the host holds stay held on the new machine. A failed
-    /// flush is logged.
+    /// inserts the current image of every drive. An empty drive stays empty.
+    /// The keys, mouse buttons and joystick controls the host holds stay held
+    /// on the new machine. A failed flush is logged.
     pub(super) fn hard_reset(&mut self, host: &mut Host) {
         let result = super::flush_machine_media(self.machine.as_mut());
         self.keep_flush_result(result);
@@ -59,41 +59,9 @@ impl Session {
             machine.install_text_extractor(Box::new(text_extractor::ClipboardExtractor::new()));
         }
 
-        let mut fdd1_index = None;
-        if let Some(entry) = self.fdd1_entries.first() {
-            match machine.insert_floppy_from_path(0, &entry.path) {
-                Ok(desc) => {
-                    info!("Re-inserted FDD1: {desc} from {}", entry.path.display());
-                    fdd1_index = Some(0);
-                }
-                Err(error) => warn!("Hard reset failed to re-insert FDD1: {error}"),
-            }
-        }
-        let mut fdd2_index = None;
-        if let Some(entry) = self.fdd2_entries.first() {
-            match machine.insert_floppy_from_path(1, &entry.path) {
-                Ok(desc) => {
-                    info!("Re-inserted FDD2: {desc} from {}", entry.path.display());
-                    fdd2_index = Some(0);
-                }
-                Err(error) => warn!("Hard reset failed to re-insert FDD2: {error}"),
-            }
-        }
-        let mut cdrom_index = None;
-        if let Some(entry) = self.cdrom_entries.first() {
-            match machine.insert_cdrom(&entry.path) {
-                Ok(desc) => {
-                    info!("Re-inserted CD-ROM: {desc} from {}", entry.path.display());
-                    cdrom_index = Some(0);
-                }
-                Err(error) => warn!("Hard reset failed to re-insert CD-ROM: {error}"),
-            }
-        }
+        self.insert_current_media(machine.as_mut());
 
         self.machine = machine;
-        self.fdd1_index = fdd1_index;
-        self.fdd2_index = fdd2_index;
-        self.cdrom_index = cdrom_index;
         self.cpu_hz = self.machine.cpu_clock_hz();
         self.cycle_overshoot = 0;
         self.keyboard_forwarding_state
@@ -103,6 +71,57 @@ impl Session {
         self.update_joystick(host);
         host.audio_engine.reset_buffer();
         info!("Hard reset complete");
+    }
+
+    /// Inserts the current image of every drive into `machine`. A drive without
+    /// a current image stays empty. A failed insert is logged and leaves the
+    /// drive without a current image.
+    ///
+    /// The first insert attaches the CD-ROM drive on some machines. With
+    /// configured images and no current disc, the first image is inserted and
+    /// ejected, and the machine starts with an empty drive.
+    fn insert_current_media(&mut self, machine: &mut dyn Machine) {
+        for (drive, entries, current) in [
+            (0, &self.fdd1_entries, &mut self.fdd1_index),
+            (1, &self.fdd2_entries, &mut self.fdd2_index),
+        ] {
+            let Some(entry) = current.and_then(|index| entries.get(index)) else {
+                continue;
+            };
+            let number = drive + 1;
+            match machine.insert_floppy_from_path(drive, &entry.path) {
+                Ok(description) => info!(
+                    "Re-inserted FDD{number}: {description} from {}",
+                    entry.path.display()
+                ),
+                Err(error) => {
+                    warn!("Hard reset failed to re-insert FDD{number}: {error}");
+                    *current = None;
+                }
+            }
+        }
+
+        let Some(entry) = self
+            .cdrom_index
+            .and_then(|index| self.cdrom_entries.get(index))
+            .or(self.cdrom_entries.first())
+        else {
+            return;
+        };
+        match machine.insert_cdrom(&entry.path) {
+            Ok(_) if self.cdrom_index.is_none() => {
+                machine.eject_cdrom();
+                info!("The CD-ROM drive stays empty");
+            }
+            Ok(description) => info!(
+                "Re-inserted CD-ROM: {description} from {}",
+                entry.path.display()
+            ),
+            Err(error) => {
+                warn!("Hard reset failed to re-insert CD-ROM: {error}");
+                self.cdrom_index = None;
+            }
+        }
     }
 
     /// Starts or stops fast forward. Fast forward pauses the audio.
@@ -206,6 +225,109 @@ impl Session {
                 self.request_exit(SessionExit::GuestShutdown);
                 return;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::super::test_support::{CallLog, fake_machine, session_with};
+    use crate::media_dialog::ImageEntry;
+
+    /// A session with two images for each drive and the second image of each
+    /// drive as the current one.
+    fn session_with_second_images() -> super::Session {
+        let mut session = session_with(fake_machine(&CallLog::default()));
+        session.fdd1_entries = vec![
+            ImageEntry::new(PathBuf::from("first-a.d88")),
+            ImageEntry::new(PathBuf::from("first-b.d88")),
+        ];
+        session.fdd2_entries = vec![
+            ImageEntry::new(PathBuf::from("second-a.d88")),
+            ImageEntry::new(PathBuf::from("second-b.d88")),
+        ];
+        session.cdrom_entries = vec![
+            ImageEntry::new(PathBuf::from("disc-a.cue")),
+            ImageEntry::new(PathBuf::from("disc-b.cue")),
+        ];
+        session.fdd1_index = Some(1);
+        session.fdd2_index = Some(1);
+        session.cdrom_index = Some(1);
+        session
+    }
+
+    /// Verifies that the current image of each drive goes into the same drive
+    /// of the new machine.
+    #[test]
+    fn the_current_image_of_each_drive_goes_into_the_new_machine() {
+        let log = CallLog::default();
+        let mut session = session_with_second_images();
+        let mut machine = fake_machine(&log);
+        session.insert_current_media(&mut machine);
+        assert_eq!(
+            *log.borrow(),
+            ["insert floppy 0", "insert floppy 1", "insert cdrom"]
+        );
+        assert_eq!(
+            machine.inserted_paths,
+            ["first-b.d88", "second-b.d88", "disc-b.cue"].map(PathBuf::from)
+        );
+        assert_eq!(session.fdd1_index, Some(1));
+        assert_eq!(session.fdd2_index, Some(1));
+        assert_eq!(session.cdrom_index, Some(1));
+    }
+
+    /// Verifies that an empty drive stays empty.
+    #[test]
+    fn an_empty_drive_stays_empty() {
+        let log = CallLog::default();
+        let mut session = session_with_second_images();
+        session.fdd1_index = None;
+        session.cdrom_index = None;
+        let mut machine = fake_machine(&log);
+        session.insert_current_media(&mut machine);
+        assert_eq!(
+            *log.borrow(),
+            ["insert floppy 1", "insert cdrom", "eject cdrom"]
+        );
+        assert_eq!(session.fdd1_index, None);
+        assert_eq!(session.fdd2_index, Some(1));
+        assert_eq!(session.cdrom_index, None);
+    }
+
+    /// Verifies that the CD-ROM drive is left alone without configured images.
+    #[test]
+    fn no_configured_disc_leaves_the_cdrom_drive_alone() {
+        let log = CallLog::default();
+        let mut session = session_with_second_images();
+        session.cdrom_entries.clear();
+        session.cdrom_index = None;
+        let mut machine = fake_machine(&log);
+        session.insert_current_media(&mut machine);
+        assert_eq!(*log.borrow(), ["insert floppy 0", "insert floppy 1"]);
+        assert_eq!(session.cdrom_index, None);
+    }
+
+    /// Verifies that a failed insert leaves its drive without a current image
+    /// and keeps the other drives.
+    #[test]
+    fn a_failed_insert_leaves_its_drive_empty() {
+        for (unreadable, expected) in [
+            ("first-b.d88", [None, Some(1), Some(1)]),
+            ("second-b.d88", [Some(1), None, Some(1)]),
+            ("disc-b.cue", [Some(1), Some(1), None]),
+        ] {
+            let mut session = session_with_second_images();
+            let mut machine = fake_machine(&CallLog::default());
+            machine.unreadable_image = Some(unreadable);
+            session.insert_current_media(&mut machine);
+            assert_eq!(
+                [session.fdd1_index, session.fdd2_index, session.cdrom_index],
+                expected,
+                "{unreadable}"
+            );
         }
     }
 }
