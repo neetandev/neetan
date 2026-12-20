@@ -8,6 +8,7 @@ of the box experience. Our prime emulator for the PC-98 does not need any
 BIOS or OS files to run the vast majority of the games for that system.
 
 [Website](https://neetandev.github.io/neetan/) |
+[Discord](https://discord.gg/zgDrJXT6p) |
 [Download](https://github.com/neetandev/neetan/releases) |
 [Documentation](#documentation) |
 [Building](#building) |
