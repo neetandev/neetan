@@ -3,7 +3,7 @@
 mod harness;
 
 use common::Bus;
-use harness::{build_bus_with_synthetic_roms, run_bus_cycles};
+use harness::{build_av_bus_with_synthetic_roms, build_bus_with_synthetic_roms, run_bus_cycles};
 use machine_fm7::{BootMode, Fm7Bus, SubBusView};
 
 /// Physical scancode of the `Q` key.
@@ -12,6 +12,12 @@ const SCANCODE_Q: u8 = 0x11;
 const SCANCODE_A: u8 = 0x1E;
 /// Physical scancode of the `1` key.
 const SCANCODE_ONE: u8 = 0x02;
+/// Physical scancode of the `0` key.
+const SCANCODE_ZERO: u8 = 0x0B;
+/// Physical scancode of the CTRL key.
+const SCANCODE_CTRL: u8 = 0x52;
+/// Physical scancode of the GRAPH key.
+const SCANCODE_GRAPH: u8 = 0x56;
 /// Physical scancode of the left SHIFT key.
 const SCANCODE_SHIFT: u8 = 0x53;
 /// Physical scancode of the CAPS key.
@@ -29,6 +35,13 @@ const RELEASE: u8 = 0x80;
 
 /// Main-clock cycles that comfortably exceed one 20 ms keyboard latch period.
 const ONE_LATCH_PERIOD: u64 = 40_000;
+
+/// Poll step for collecting latched keycodes. It is shorter than a latch period.
+const POLL_STEP_CYCLES: u64 = 8_000;
+/// A hold time below the 700 ms first repeat delay, in milliseconds.
+const BEFORE_FIRST_REPEAT_MS: u64 = 690;
+/// A further hold time that spans four repeats, in milliseconds.
+const FOUR_REPEATS_MS: u64 = 280;
 
 /// `0xFD02` mask bit enabling the keyboard interrupt.
 const KEYBOARD_IRQ_ENABLE: u8 = 0x01;
@@ -195,4 +208,127 @@ fn break_key_drives_the_main_firq() {
         0x02,
         "0xFD04 bit 1 high once released"
     );
+}
+
+/// Builds an FM-7 bus and an FM-77AV bus with synthetic ROMs.
+fn build_both_buses() -> [Fm7Bus; 2] {
+    [
+        build_bus_with_synthetic_roms(BootMode::Basic, |_| {}),
+        build_av_bus_with_synthetic_roms(BootMode::Basic, |_| {}),
+    ]
+}
+
+/// Collects the key bytes latched over `milliseconds`, draining each as it
+/// appears on the sub FIRQ line.
+fn collect_keycodes(bus: &mut Fm7Bus, milliseconds: u64) -> Vec<u8> {
+    let end = bus.current_cycle() + u64::from(bus.cpu_clock_hz()) * milliseconds / 1_000;
+    let mut codes = Vec::new();
+    while bus.current_cycle() < end {
+        run_bus_cycles(bus, POLL_STEP_CYCLES);
+        if bus.sub_has_firq() {
+            codes.push(sub_read(bus, 0xD401));
+        }
+    }
+    codes
+}
+
+/// Presses `scancode` together with CTRL and SHIFT and releases all three.
+fn tap_with_ctrl_shift(bus: &mut Fm7Bus, scancode: u8) {
+    for code in [SCANCODE_CTRL, SCANCODE_SHIFT, scancode] {
+        bus.push_keyboard_scancode(code);
+    }
+    for code in [scancode, SCANCODE_SHIFT, SCANCODE_CTRL] {
+        bus.push_keyboard_scancode(code | RELEASE);
+    }
+}
+
+#[test]
+fn held_key_repeats_after_power_on() {
+    for mut bus in build_both_buses() {
+        bus.push_keyboard_scancode(SCANCODE_Q);
+        assert_eq!(collect_keycodes(&mut bus, BEFORE_FIRST_REPEAT_MS), [0x71]);
+        assert_eq!(collect_keycodes(&mut bus, FOUR_REPEATS_MS), [0x71; 4]);
+
+        bus.push_keyboard_scancode(SCANCODE_Q | RELEASE);
+        assert!(collect_keycodes(&mut bus, 1_000).is_empty());
+    }
+}
+
+#[test]
+fn function_key_does_not_repeat() {
+    for mut bus in build_both_buses() {
+        bus.push_keyboard_scancode(SCANCODE_F1);
+        assert_eq!(collect_keycodes(&mut bus, 1_000), [0x01]);
+    }
+}
+
+#[test]
+fn ctrl_shift_digit_switches_the_repeat() {
+    for mut bus in build_both_buses() {
+        tap_with_ctrl_shift(&mut bus, SCANCODE_ZERO);
+        assert!(collect_keycodes(&mut bus, 100).is_empty(), "no keycode");
+        bus.push_keyboard_scancode(SCANCODE_Q);
+        assert_eq!(collect_keycodes(&mut bus, 1_000), [0x71], "repeat off");
+        bus.push_keyboard_scancode(SCANCODE_Q | RELEASE);
+
+        tap_with_ctrl_shift(&mut bus, SCANCODE_ONE);
+        assert!(collect_keycodes(&mut bus, 100).is_empty(), "no keycode");
+        bus.push_keyboard_scancode(SCANCODE_Q);
+        assert!(collect_keycodes(&mut bus, 1_000).len() > 1, "repeat on");
+    }
+}
+
+#[test]
+fn mode_key_ends_the_repeat() {
+    for mode_key in [
+        SCANCODE_SHIFT,
+        SCANCODE_CTRL,
+        SCANCODE_GRAPH,
+        SCANCODE_CAPS,
+        SCANCODE_KANA,
+    ] {
+        for event in [mode_key, mode_key | RELEASE] {
+            let mut bus = build_bus_with_synthetic_roms(BootMode::Basic, |_| {});
+            bus.push_keyboard_scancode(SCANCODE_Q);
+            assert!(collect_keycodes(&mut bus, 1_000).len() > 1);
+
+            bus.push_keyboard_scancode(event);
+            collect_keycodes(&mut bus, 40);
+            assert!(
+                collect_keycodes(&mut bus, 1_000).is_empty(),
+                "event {event:#04X}"
+            );
+        }
+    }
+}
+
+#[test]
+fn another_key_takes_over_the_repeat() {
+    for mut bus in build_both_buses() {
+        bus.push_keyboard_scancode(SCANCODE_Q);
+        collect_keycodes(&mut bus, 1_000);
+
+        // The new key waits for its own first delay.
+        bus.push_keyboard_scancode(SCANCODE_A);
+        let codes = collect_keycodes(&mut bus, BEFORE_FIRST_REPEAT_MS);
+        assert_eq!(codes.last(), Some(&0x61));
+        assert_eq!(codes.iter().filter(|&&code| code == 0x61).count(), 1);
+        assert_eq!(collect_keycodes(&mut bus, FOUR_REPEATS_MS), [0x61; 4]);
+
+        // The first key stays silent after the release of the second key.
+        bus.push_keyboard_scancode(SCANCODE_A | RELEASE);
+        collect_keycodes(&mut bus, 40);
+        assert!(collect_keycodes(&mut bus, 1_000).is_empty());
+    }
+}
+
+#[test]
+fn function_key_ends_the_repeat_of_another_key() {
+    let mut bus = build_bus_with_synthetic_roms(BootMode::Basic, |_| {});
+    bus.push_keyboard_scancode(SCANCODE_Q);
+    collect_keycodes(&mut bus, 1_000);
+
+    bus.push_keyboard_scancode(SCANCODE_F1);
+    assert_eq!(collect_keycodes(&mut bus, 1_000).last(), Some(&0x01));
+    assert!(collect_keycodes(&mut bus, 1_000).is_empty());
 }

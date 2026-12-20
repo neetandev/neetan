@@ -1,4 +1,8 @@
-//! FM-77AV serial keyboard encoder and its embedded real-time clock.
+//! FM-7 and FM-77AV key auto-repeat, and the FM-77AV serial keyboard encoder with
+//! its embedded real-time clock.
+//!
+//! The keyboard controller of both machines repeats a held key. The FM-77AV can
+//! also program the repeat through the command protocol.
 //!
 //! The FM-77AV places an intelligent keyboard controller on the sub bus at
 //! `0xD431` (data) and `0xD432` (status). The host drives it with a small command
@@ -87,8 +91,8 @@ const DEFAULT_REPEAT_DELAY_MS: u64 = 700;
 /// Default interval between auto-repeats, in milliseconds.
 const DEFAULT_REPEAT_INTERVAL_MS: u64 = 70;
 
-/// First scancode that never auto-repeats. Codes at or above this (the modifier
-/// keys and BREAK) are excluded from repeat generation.
+/// First scancode that never auto-repeats. BREAK and the PF keys have codes at or
+/// above this.
 const REPEAT_SCANCODE_LIMIT: u8 = 0x5C;
 
 /// Packed byte 2 low bits: day-of-month BCD (tens in bits 5-4, ones in bits 3-0).
@@ -203,8 +207,8 @@ impl ByteFifo {
 }
 
 save_state::runtime_state! {
-/// FM-77AV keyboard encoder: the command handshake, configuration state, and the
-/// embedded real-time clock.
+/// Keyboard encoder: the auto-repeat of both machines, and the command handshake,
+/// configuration state, and embedded real-time clock of the FM-77AV.
 #[derive(Clone)]
 pub struct KeyboardEncoder {
     /// Whether response data is waiting to be read (drives status bit 7).
@@ -283,8 +287,8 @@ impl KeyboardEncoder {
 
 impl KeyboardEncoder {
     /// Creates an encoder in its power-on state: ready to accept a command, no
-    /// response pending, standard scancode mode, LEDs off, and default repeat
-    /// timing.
+    /// response pending, standard scancode mode, LEDs off, and auto-repeat on with
+    /// the default timing.
     pub fn new() -> Self {
         Self {
             receive_ready: false,
@@ -297,7 +301,7 @@ impl KeyboardEncoder {
             caps_led_on: false,
             kana_led_on: false,
             insert_led_on: false,
-            repeat_enabled: false,
+            repeat_enabled: true,
             repeat_delay_ms: DEFAULT_REPEAT_DELAY_MS,
             repeat_interval_ms: DEFAULT_REPEAT_INTERVAL_MS,
             repeat_scancode: None,
@@ -446,7 +450,8 @@ impl KeyboardEncoder {
         self.receive_ready = true;
     }
 
-    /// Applies the scancode-mode argument, ignoring out-of-range values.
+    /// Applies the scancode-mode argument, ignoring out-of-range values. The raw
+    /// scancode mode has no auto-repeat and ends a running one.
     fn apply_scancode_mode(&mut self, mode: u8) {
         self.scancode_mode = match mode {
             0 => ScancodeMode::Standard,
@@ -454,6 +459,9 @@ impl KeyboardEncoder {
             2 => ScancodeMode::Scan,
             _ => self.scancode_mode,
         };
+        if self.scancode_mode == ScancodeMode::Scan {
+            self.stop_repeat();
+        }
     }
 
     /// Applies the LED selector: bit 1 chooses KANA or CAPS, and the addressed LED
@@ -481,7 +489,7 @@ impl KeyboardEncoder {
 
     /// Enables auto-repeat when the argument selects it, disabling it otherwise.
     fn apply_repeat_type(&mut self, mode: u8) {
-        self.repeat_enabled = mode == REPEAT_TYPE_ENABLE;
+        self.set_repeat_enabled(mode == REPEAT_TYPE_ENABLE);
     }
 
     /// Sets the auto-repeat first-delay and interval from their count arguments.
@@ -636,10 +644,12 @@ impl KeyboardEncoder {
         self.scancode_mode
     }
 
-    /// Whether auto-repeat should generate keystrokes: enabled and not in the raw
-    /// scancode mode, which suppresses repeat.
-    pub fn auto_repeat_active(&self) -> bool {
-        self.repeat_enabled && self.scancode_mode != ScancodeMode::Scan
+    /// Switches auto-repeat on or off. Switching it off ends a running repeat.
+    pub fn set_repeat_enabled(&mut self, enabled: bool) {
+        self.repeat_enabled = enabled;
+        if !enabled {
+            self.stop_repeat();
+        }
     }
 
     /// The configured delay before the first auto-repeat, in milliseconds.
@@ -652,25 +662,22 @@ impl KeyboardEncoder {
         self.repeat_interval_ms
     }
 
-    /// Records `scancode` as the key now repeating.
-    pub fn arm_repeat(&mut self, scancode: u8) {
-        self.repeat_scancode = Some(scancode);
+    /// Ends the repeat of the previous key and selects `scancode` as the repeating
+    /// key. Returns whether the key repeats.
+    pub fn start_repeat(&mut self, scancode: u8) -> bool {
+        let repeats = self.repeat_enabled && scancode < REPEAT_SCANCODE_LIMIT;
+        self.repeat_scancode = repeats.then_some(scancode);
+        repeats
+    }
+
+    /// Ends a running repeat.
+    pub fn stop_repeat(&mut self) {
+        self.repeat_scancode = None;
     }
 
     /// The scancode currently repeating, if any.
     pub fn repeat_scancode(&self) -> Option<u8> {
         self.repeat_scancode
-    }
-
-    /// Cancels auto-repeat when `scancode` matches the repeating key, returning
-    /// whether it was cancelled.
-    pub fn cancel_repeat_if(&mut self, scancode: u8) -> bool {
-        if self.repeat_scancode == Some(scancode) {
-            self.repeat_scancode = None;
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -678,11 +685,6 @@ impl Default for KeyboardEncoder {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Whether `scancode` is eligible for auto-repeat: below the modifier/BREAK range.
-pub fn is_repeatable_scancode(scancode: u8) -> bool {
-    scancode < REPEAT_SCANCODE_LIMIT
 }
 
 /// Converts a binary value (0-99) to packed binary-coded decimal.
