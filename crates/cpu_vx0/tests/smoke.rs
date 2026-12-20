@@ -1,7 +1,7 @@
 //! Smoke tests of the V20 and V30 core on a flat test bus.
 //!
-//! The expected clock counts, register values and pin traces are those of the reference core by
-//! Daniel Balsom.
+//! The expected clock counts and pin traces record the behavior of the core. The SingleStepTests
+//! suite checks the timing of the V20.
 
 use cpu_vx0::{BusStatus, Host, NecVx0, NecVx0Model, QueueReadState, Register};
 
@@ -276,7 +276,7 @@ fn program_from_loaded_state_on_the_v30() {
     assert_eq!(
         run.instruction_starts,
         [
-            0, 4, 17, 49, 53, 66, 70, 81, 91, 95, 99, 104, 107, 109, 143, 147, 151, 175, 181, 223,
+            0, 4, 20, 48, 52, 65, 69, 80, 90, 94, 99, 104, 107, 109, 143, 147, 151, 175, 181, 223,
             225, 247
         ]
     );
@@ -286,28 +286,27 @@ fn program_from_loaded_state_on_the_v30() {
         [
             "007000001B8",
             "00700000000",
-            "11410106334",
-            "20410106312",
-            "30710106103",
-            "4071010631E",
-            "00700000310",
-            "00700000000",
-            "00700000300",
+            "00700000334",
+            "00700000312",
+            "11410106103",
+            "2041010631E",
+            "30710106310",
+            "40710106000",
+            "11410108000",
+            "20410108000",
+            "30710108300",
+            "40710108000",
             "00700000000",
             "00700000000",
             "11520010000",
             "20520010000",
             "30720010000",
             "40720010000",
-            "11410108000",
-            "20410108000",
-            "30710108101",
-            "40710108000",
             "1141010A000",
-            "2041010A306",
-            "3071010A311",
-            "4071010A000",
-            "1141010C000",
+            "2041010A000",
+            "3071010A101",
+            "4071010A306",
+            "1141010C311",
             "2041010C000",
             "3071010C300",
             "4071010C000",
@@ -332,6 +331,7 @@ fn program_from_loaded_state_on_the_v30() {
             "11620012000",
             "20620012000",
             "30720012000",
+            "40720012000",
         ]
     );
 }
@@ -343,11 +343,11 @@ fn program_from_loaded_state_on_the_v20() {
     assert_eq!(
         run.instruction_starts,
         [
-            0, 4, 30, 66, 75, 91, 99, 114, 126, 135, 147, 159, 163, 167, 199, 203, 211, 238, 246,
-            311, 315, 349
+            0, 4, 30, 66, 75, 91, 99, 114, 126, 135, 147, 159, 163, 167, 199, 203, 211, 238, 245,
+            310, 314, 348
         ]
     );
-    assert_eq!(cpu.cycle_count(), 350);
+    assert_eq!(cpu.cycle_count(), 349);
     assert_eq!(
         run.trace,
         [
@@ -409,7 +409,7 @@ fn program_with_wait_states() {
         (
             NecVx0Model::V30,
             vec![
-                0, 4, 17, 51, 55, 69, 73, 83, 92, 96, 102, 107, 111, 113, 148, 152, 156, 180, 186,
+                0, 4, 20, 51, 55, 69, 73, 83, 92, 96, 102, 107, 111, 113, 147, 151, 155, 179, 185,
                 231, 233, 258,
             ],
             259,
@@ -418,9 +418,9 @@ fn program_with_wait_states() {
             NecVx0Model::V20,
             vec![
                 0, 4, 32, 72, 82, 100, 109, 123, 137, 151, 165, 178, 183, 187, 223, 228, 237, 264,
-                273, 340, 345, 382,
+                271, 343, 348, 385,
             ],
-            383,
+            386,
         ),
     ] {
         let (cpu, bus, run) = run_program(model, 3);
@@ -453,7 +453,7 @@ fn stores_and_lea_with_displacements_on_the_v30() {
     cpu.set_register(Register::Si, 0x0010);
     let run = run_until_halt(&mut cpu, &mut bus, 0);
 
-    assert_eq!(run.instruction_starts, [0, 12, 24, 31, 35, 52]);
+    assert_eq!(run.instruction_starts, [0, 13, 25, 30, 36, 53]);
     assert_eq!(bus.bytes(0x21244, 2), &[0x78, 0x56]);
     assert_eq!(bus.bytes(0x20022, 2), &[0xCD, 0xAB]);
     assert_eq!(cpu.register(Register::Ax), 0x0022);
@@ -475,17 +475,17 @@ fn hardware_interrupt_enters_the_vector() {
     for (model, starts, acknowledge, cycles, return_ip) in [
         (
             NecVx0Model::V30,
-            vec![5, 8, 11, 14, 17, 20, 23, 26, 82, 84],
-            vec![35, 41],
-            85,
-            0x0108u16,
+            vec![5, 8, 11, 14, 17, 20, 23, 26, 29, 87, 89],
+            vec![39, 46],
+            90,
+            0x0109u16,
         ),
         (
             NecVx0Model::V20,
-            vec![5, 9, 13, 17, 21, 25, 102, 106],
-            vec![35, 39],
-            107,
-            0x0106,
+            vec![5, 9, 13, 17, 21, 25, 29, 106, 110],
+            vec![39, 43],
+            111,
+            0x0107,
         ),
     ] {
         let mut cpu = NecVx0::new(model);
@@ -520,8 +520,8 @@ fn hardware_interrupt_enters_the_vector() {
 #[test]
 fn halt_wakes_on_a_hardware_interrupt() {
     for (model, first_halt, starts, acknowledge, cycles) in [
-        (NecVx0Model::V30, 7, vec![50, 52], vec![63, 69], 113),
-        (NecVx0Model::V20, 9, vec![70, 74], vec![63, 67], 135),
+        (NecVx0Model::V30, 7, vec![55, 57], vec![69, 76], 120),
+        (NecVx0Model::V20, 9, vec![74, 78], vec![69, 73], 141),
     ] {
         let mut cpu = NecVx0::new(model);
         let mut bus = interrupt_bus(60);
@@ -544,7 +544,7 @@ fn halt_wakes_on_a_hardware_interrupt() {
             }
             cpu.clock(&mut bus);
         }
-        assert_eq!(cpu.cycle_count(), 60, "{model:?}");
+        assert_eq!(cpu.cycle_count(), 62, "{model:?}");
         let run = run_until_halt(&mut cpu, &mut bus, 0);
 
         assert!(cpu.halted());

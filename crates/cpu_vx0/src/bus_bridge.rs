@@ -47,6 +47,8 @@ save_state::runtime_state! {
         reset_latched: bool,
         /// Bus cycle at which the last run returned with the CPU halted and the bus idle.
         halted_return_cycle: Option<u64>,
+        /// The last run ended at a yield stop.
+        yield_stop: bool,
     }
 }
 
@@ -87,14 +89,18 @@ impl BusBridge {
             yield_latched: false,
             reset_latched: false,
             halted_return_cycle: None,
+            yield_stop: false,
         }
     }
 
-    /// Starts a bus cycle in its T1 clock. A cycle other than an interrupt acknowledge ends an
-    /// unfinished acknowledge pair.
+    /// Starts a bus cycle in its T1 clock. A data cycle ends an unfinished acknowledge pair. A
+    /// prefetch may run between the two cycles of a pair.
     #[inline(always)]
     pub(crate) fn start_access(&mut self, address: u32, status: BusStatus, width: u8) {
-        if status != BusStatus::InterruptAcknowledge {
+        if !matches!(
+            status,
+            BusStatus::InterruptAcknowledge | BusStatus::InstructionFetch
+        ) {
             self.first_acknowledge_done = false;
         }
         self.address = address;
@@ -177,6 +183,16 @@ impl BusBridge {
     /// the bus idle.
     pub(crate) const fn take_halted_return_cycle(&mut self) -> Option<u64> {
         self.halted_return_cycle.take()
+    }
+
+    /// Records that a run ends at a yield stop.
+    pub(crate) const fn set_yield_stop(&mut self) {
+        self.yield_stop = true;
+    }
+
+    /// Returns and clears the record of a yield stop of the last run.
+    pub(crate) const fn take_yield_stop(&mut self) -> bool {
+        core::mem::replace(&mut self.yield_stop, false)
     }
 
     /// Drops the bus cycle in progress.
@@ -611,36 +627,21 @@ mod tests {
     }
 
     #[test]
-    fn other_cycles_end_an_unfinished_acknowledge_pair() {
-        let mut bridge = BusBridge::new();
-        let mut bus = RecordingBus::default();
-        run_cycle(
-            &mut bridge,
-            &mut bus,
-            0,
-            BusStatus::InterruptAcknowledge,
-            1,
-            0,
-        );
-        run_cycle(
-            &mut bridge,
-            &mut bus,
-            0x100,
-            BusStatus::InstructionFetch,
-            1,
-            0,
-        );
-        bus.calls.clear();
-        run_cycle(
-            &mut bridge,
-            &mut bus,
-            0,
-            BusStatus::InterruptAcknowledge,
-            1,
-            0,
-        );
-        assert!(bus.calls.is_empty());
-        assert_eq!(bridge.read_data(), FLOATING_DATA);
+    fn only_a_data_cycle_ends_an_unfinished_acknowledge_pair() {
+        for (status, acknowledged) in [
+            (BusStatus::InstructionFetch, true),
+            (BusStatus::MemoryRead, false),
+            (BusStatus::MemoryWrite, false),
+        ] {
+            let mut bridge = BusBridge::new();
+            let mut bus = RecordingBus::default();
+            let acknowledge = BusStatus::InterruptAcknowledge;
+            run_cycle(&mut bridge, &mut bus, 0, acknowledge, 1, 0);
+            run_cycle(&mut bridge, &mut bus, 0x100, status, 1, 0);
+            bus.calls.clear();
+            run_cycle(&mut bridge, &mut bus, 0, acknowledge, 1, 0);
+            assert_eq!(!bus.calls.is_empty(), acknowledged, "{status:?}");
+        }
     }
 
     #[test]

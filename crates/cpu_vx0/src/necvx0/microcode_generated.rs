@@ -14559,7 +14559,7 @@ impl NecVx0 {
             | 0x0795 | 0x07A5 | 0x07B5 | 0x07C5 | 0x07D5 | 0x07E5 | 0x07F5 | 0x1705 | 0x1715
             | 0x1725 | 0x1735 | 0x1745 | 0x1755 | 0x1765 | 0x1775 | 0x1785 | 0x1795 | 0x17A5
             | 0x17B5 | 0x17C5 | 0x17D5 | 0x17E5 | 0x17F5 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let sigma: u16 = self.evaluate_alu();
@@ -14991,7 +14991,6 @@ impl NecVx0 {
             //                                --E  IC=WAIT
             // -------------------------------------------------------------------------
             0x09B1 | 0x19B1 => {
-                self.defer_interrupt();
                 self.end_requested = true;
             }
             // Word: 06F (ROM line 06F)
@@ -15001,7 +15000,7 @@ impl NecVx0 {
             //                                ---  JUMP INT, 05
             // -------------------------------------------------------------------------
             0x09B3 | 0x19B3 => {
-                let interrupt_pending: bool = self.interrupt_pending();
+                let interrupt_pending: bool = self.interrupt_pending(self.instruction_trap);
                 if interrupt_pending {
                     self.jump_local(5);
                 }
@@ -15044,7 +15043,7 @@ impl NecVx0 {
             // SIGMA -> PC                    --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x09B7 | 0x19B7 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let sigma: u16 = self.evaluate_alu();
@@ -15386,7 +15385,7 @@ impl NecVx0 {
             // SIGMA -> SI                    ---  JUMP REP, 03
             // -------------------------------------------------------------------------
             0x0A46 | 0x0A56 | 0x1A46 | 0x1A56 => {
-                let interrupt_pending: bool = self.interrupt_pending();
+                let interrupt_pending: bool = self.interrupt_pending(self.instruction_trap);
                 let sigma: u16 = self.evaluate_alu();
                 let a: u16 = sigma;
                 self.registers[SI] = a;
@@ -15922,7 +15921,7 @@ impl NecVx0 {
             // OPR -> PC                      F-E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x0C26 | 0x1C26 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, true) {
                     return;
                 }
                 if !self.operand_access_ready() {
@@ -15978,7 +15977,7 @@ impl NecVx0 {
             // OPR -> PC                      F-E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x0C33 | 0x1C33 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, true) {
                     return;
                 }
                 if !self.operand_access_ready() {
@@ -16776,7 +16775,7 @@ impl NecVx0 {
                     self.wait_for_queue(1);
                     return;
                 }
-                let interrupt_pending: bool = self.interrupt_pending();
+                let interrupt_pending: bool = self.interrupt_pending(false);
                 let a: u16 = u16::from(self.read_prefetch_for_microcode());
                 self.registers[TA] = u16::from(a as u8);
                 if self.repeat_condition(interrupt_pending) {
@@ -16831,7 +16830,7 @@ impl NecVx0 {
             // SIGMA -> PC                    --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x0E07 | 0x0E17 | 0x0E27 | 0x0E37 | 0x1E07 | 0x1E17 | 0x1E27 | 0x1E37 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let sigma: u16 = self.evaluate_alu();
@@ -17079,7 +17078,7 @@ impl NecVx0 {
             // SIGMA -> PC                    ---  IC=FLUSH
             // -------------------------------------------------------------------------
             0x0E84 | 0x1E84 => {
-                if !self.prefetch_flush_ready(false) {
+                if !self.prefetch_flush_ready(false, false) {
                     return;
                 }
                 let sigma: u16 = self.evaluate_alu();
@@ -17152,7 +17151,7 @@ impl NecVx0 {
             // SIGMA -> PC                    --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x0E93 | 0x1E93 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let sigma: u16 = self.evaluate_alu();
@@ -17235,7 +17234,7 @@ impl NecVx0 {
             // tmpB -> PC                     --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x0EA5 | 0x1EA5 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let a: u16 = self.registers[TB];
@@ -17284,7 +17283,7 @@ impl NecVx0 {
             // SIGMA -> PC                    --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x0EB3 | 0x1EB3 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let sigma: u16 = self.evaluate_alu();
@@ -17422,7 +17421,7 @@ impl NecVx0 {
             // SIGMA -> DI                    ---  JUMP REP, 03
             // -------------------------------------------------------------------------
             0x16C6 | 0x16D6 => {
-                let interrupt_pending: bool = self.interrupt_pending();
+                let interrupt_pending: bool = self.interrupt_pending(self.instruction_trap);
                 let sigma: u16 = self.evaluate_alu();
                 let a: u16 = sigma;
                 self.registers[DI] = a;
@@ -17527,7 +17526,7 @@ impl NecVx0 {
             //                                ---  JUMP REP, 03
             // -------------------------------------------------------------------------
             0x16E6 | 0x16F6 => {
-                let interrupt_pending: bool = self.interrupt_pending();
+                let interrupt_pending: bool = self.interrupt_pending(self.instruction_trap);
                 if self.repeat_condition(interrupt_pending) {
                     self.jump_local(3);
                 }
@@ -17740,7 +17739,7 @@ impl NecVx0 {
             //                                ---  JUMP REP, 03
             // -------------------------------------------------------------------------
             0x1A6A | 0x1A7A => {
-                let interrupt_pending: bool = self.interrupt_pending();
+                let interrupt_pending: bool = self.interrupt_pending(self.instruction_trap);
                 if self.repeat_condition(interrupt_pending) {
                     self.jump_local(3);
                 }
@@ -17819,7 +17818,7 @@ impl NecVx0 {
             // SIGMA -> DI                    ---  JUMP REP, 03
             // -------------------------------------------------------------------------
             0x1AA4 | 0x1AB4 => {
-                let interrupt_pending: bool = self.interrupt_pending();
+                let interrupt_pending: bool = self.interrupt_pending(self.instruction_trap);
                 let sigma: u16 = self.evaluate_alu();
                 let a: u16 = sigma;
                 self.registers[DI] = a;
@@ -17924,7 +17923,7 @@ impl NecVx0 {
             //                                ---  JUMP REP, 03
             // -------------------------------------------------------------------------
             0x1AC6 | 0x1AD6 => {
-                let interrupt_pending: bool = self.interrupt_pending();
+                let interrupt_pending: bool = self.interrupt_pending(self.instruction_trap);
                 if self.repeat_condition(interrupt_pending) {
                     self.jump_local(3);
                 }
@@ -17996,7 +17995,7 @@ impl NecVx0 {
             //                                ---  JUMP REP, 03
             // -------------------------------------------------------------------------
             0x1AE8 | 0x1AF8 => {
-                let interrupt_pending: bool = self.interrupt_pending();
+                let interrupt_pending: bool = self.interrupt_pending(self.instruction_trap);
                 if self.repeat_condition(interrupt_pending) {
                     self.jump_local(3);
                 }
@@ -18716,7 +18715,7 @@ impl NecVx0 {
             | 0x3511 | 0x3521 | 0x3531 | 0x3541 | 0x3551 | 0x3561 | 0x3571 | 0x3901 | 0x3911
             | 0x3921 | 0x3931 | 0x3941 | 0x3951 | 0x3961 | 0x3971 | 0x3D01 | 0x3D11 | 0x3D21
             | 0x3D31 | 0x3D41 | 0x3D51 | 0x3D61 | 0x3D71 => {
-                if !self.prefetch_flush_ready(false) {
+                if !self.prefetch_flush_ready(false, false) {
                     return;
                 }
                 let sigma: u16 = self.evaluate_alu();
@@ -18837,7 +18836,7 @@ impl NecVx0 {
             | 0x3610 | 0x3620 | 0x3630 | 0x3640 | 0x3650 | 0x3660 | 0x3670 | 0x3A00 | 0x3A10
             | 0x3A20 | 0x3A30 | 0x3A40 | 0x3A50 | 0x3A60 | 0x3A70 | 0x3E00 | 0x3E10 | 0x3E20
             | 0x3E30 | 0x3E40 | 0x3E50 | 0x3E60 | 0x3E70 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let a: u16 = self.read_operand(self.op1);
@@ -18912,7 +18911,7 @@ impl NecVx0 {
             | 0x3693 | 0x36A3 | 0x36B3 | 0x36C3 | 0x36D3 | 0x36E3 | 0x36F3 | 0x3A83 | 0x3A93
             | 0x3AA3 | 0x3AB3 | 0x3AC3 | 0x3AD3 | 0x3AE3 | 0x3AF3 | 0x3E83 | 0x3E93 | 0x3EA3
             | 0x3EB3 | 0x3EC3 | 0x3ED3 | 0x3EE3 | 0x3EF3 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let a: u16 = self.registers[TB];
@@ -21434,7 +21433,7 @@ impl NecVx0 {
             // OPR -> PC                      F-E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x6C07 | 0x6C87 | 0x6D07 | 0x6D87 | 0x6E07 | 0x6E87 | 0x6F07 | 0x6F87 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, true) {
                     return;
                 }
                 if !self.operand_access_ready() {
@@ -21552,7 +21551,7 @@ impl NecVx0 {
             // tmpA -> PC                     --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x6C25 | 0x6CA5 | 0x6D25 | 0x6DA5 | 0x6E25 | 0x6EA5 | 0x6F25 | 0x6FA5 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let a: u16 = self.registers[TA];
@@ -21595,7 +21594,7 @@ impl NecVx0 {
             // tmpA -> PC                     --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x6C33 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let a: u16 = self.registers[TA];
@@ -21689,7 +21688,7 @@ impl NecVx0 {
             // tmpA -> PC                     --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x6C47 | 0x6CC7 | 0x6D47 | 0x6DC7 | 0x6E47 | 0x6EC7 | 0x6F47 | 0x6FC7 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let a: u16 = self.registers[TA];
@@ -21822,7 +21821,7 @@ impl NecVx0 {
             // OPC38 -> PC                    --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x6C73 | 0x6CF3 | 0x6D73 | 0x6DF3 | 0x6E73 | 0x6EF3 | 0x6F73 | 0x6FF3 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let a: u16 = u16::from(self.opcode & 0x38);
@@ -21874,7 +21873,7 @@ impl NecVx0 {
             // OPR -> PC                      F-E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x6C93 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, true) {
                     return;
                 }
                 if !self.operand_access_ready() {
@@ -21952,7 +21951,7 @@ impl NecVx0 {
             // tmpA -> PC                     --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x6CD4 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let a: u16 = self.registers[TA];
@@ -22224,7 +22223,7 @@ impl NecVx0 {
             // B -> PC                        --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x6E90 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let a: u16 = self.registers[BX];
@@ -22475,7 +22474,7 @@ impl NecVx0 {
             // V20: A -> tmpC                      ---  IC=SUSP, EC=INTA, SR=None
             // -------------------------------------------------------------------------
             0x7020 => {
-                if self.model() == NecVx0Model::V20 {
+                if !self.is_v30() {
                     if !self.request_slot_ready() {
                         return;
                     }
@@ -22501,7 +22500,7 @@ impl NecVx0 {
             // V20: OPR -> A                       F--  --
             // -------------------------------------------------------------------------
             0x7021 => {
-                if self.model() == NecVx0Model::V20 {
+                if !self.is_v30() {
                     if !self.operand_access_ready() {
                         return;
                     }
@@ -22525,7 +22524,7 @@ impl NecVx0 {
             // V20: AL:AH -> tmpBL                 ---  --
             // -------------------------------------------------------------------------
             0x7022 => {
-                if self.model() == NecVx0Model::V20 {
+                if !self.is_v30() {
                     let a: u16 = self.swapped_accumulator();
                     self.registers[TB] = Self::extend_byte(a);
                 } else {
@@ -22545,7 +22544,7 @@ impl NecVx0 {
             // V20: tmpC -> A                      ---  CALL INT (02) -> 7100 [Line 1E8]
             // -------------------------------------------------------------------------
             0x7023 => {
-                if self.model() == NecVx0Model::V20 {
+                if !self.is_v30() {
                     let a: u16 = self.registers[TC];
                     self.registers[AX] = a;
                     self.jump_far(0x7100);
@@ -22600,7 +22599,7 @@ impl NecVx0 {
             // ZERO -> PC                     ---  IC=FLUSH
             // -------------------------------------------------------------------------
             0x7033 => {
-                if !self.prefetch_flush_ready(false) {
+                if !self.prefetch_flush_ready(false, false) {
                     return;
                 }
                 let a: u16 = 0;
@@ -22694,7 +22693,7 @@ impl NecVx0 {
             // OPR -> CS                      F--  IC=FLUSH
             // -------------------------------------------------------------------------
             0x7084 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(false, true) {
                     return;
                 }
                 if !self.operand_access_ready() {
@@ -22942,7 +22941,7 @@ impl NecVx0 {
             // SIGMA -> SP                    --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x7110 | 0x7190 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let sigma: u16 = self.evaluate_alu();
@@ -23329,7 +23328,8 @@ impl NecVx0 {
             //                                ---  JUMP INT, 05
             // -------------------------------------------------------------------------
             0x7403 => {
-                let interrupt_pending: bool = self.interrupt_pending();
+                let interrupt_pending: bool =
+                    self.repeat_flags_match() && self.interrupt_pending(self.instruction_trap);
                 if interrupt_pending {
                     self.jump_local(5);
                 }
@@ -23372,7 +23372,7 @@ impl NecVx0 {
             // SIGMA -> PC                    --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x7407 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let sigma: u16 = self.evaluate_alu();
@@ -24121,7 +24121,7 @@ impl NecVx0 {
             // tmpA -> PC                     --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x7685 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let a: u16 = self.registers[TA];
@@ -24598,7 +24598,7 @@ impl NecVx0 {
             // tmpC -> PC                     --E  IC=FLUSH
             // -------------------------------------------------------------------------
             0x7803 => {
-                if !self.prefetch_flush_ready(true) {
+                if !self.prefetch_flush_ready(true, false) {
                     return;
                 }
                 let a: u16 = self.registers[TC];

@@ -481,7 +481,10 @@ impl DirectHost {
 
     /// Starts a bus cycle in its T1 clock.
     fn start(&mut self, address: u32, status: BusStatus, width: u8) {
-        if status != BusStatus::InterruptAcknowledge {
+        if !matches!(
+            status,
+            BusStatus::InterruptAcknowledge | BusStatus::InstructionFetch
+        ) {
             self.first_acknowledge_done = false;
         }
         self.address = address;

@@ -92,27 +92,14 @@ const FIXED_FLAGS: u16 = 0x7002;
 /// Segment override value without an override.
 const NO_SEGMENT_OVERRIDE: u8 = 0xFF;
 
-/// Native opcode of POPF.
-const POPF_OPCODE: u8 = 0x9D;
-
-/// Microcode entry of the NMI sequence.
-const NMI_ENTRY: u16 = 0x7002;
-/// Microcode entry of the maskable interrupt sequence.
-const INTR_ENTRY: u16 = 0x7020;
-/// Microcode entry of the trap (single step) sequence.
-const TRAP_ENTRY: u16 = 0x7000;
+/// Clocks from the end of a fetch in T4 until the queue holds its bytes.
+const PREFETCH_PUBLISH_CLOCKS: u8 = 2;
 
 /// Clock value that lies three clocks before the first clock.
 const PC_READ_CLOCK_RESET: u64 = 0u64.wrapping_sub(3);
 
 /// Storage size of the prefetch queue in bytes.
 const PREFETCH_QUEUE_STORAGE: usize = 6;
-
-/// Free queue bytes the V20 BIU needs before it starts a prefetch.
-const V20_PREFETCH_FREE_BYTES: usize = 1;
-
-/// Free queue bytes the V30 BIU needs before it starts a prefetch: room for a whole word.
-const V30_PREFETCH_FREE_BYTES: usize = 2;
 
 /// Clocks from the operand read of the EA setup without a displacement to the first clock in
 /// which the V20 may start the operand transfer.
@@ -122,26 +109,17 @@ const V20_EA_DELAY_WITHOUT_DISPLACEMENT: u8 = 4;
 /// which the V30 may start the operand transfer, one clock earlier than on the V20.
 const V30_EA_DELAY_WITHOUT_DISPLACEMENT: u8 = 3;
 
-/// Clocks of the EA setup after the last displacement byte for a one-byte displacement that the
-/// queue delivered without a stall.
-const EA_DELAY_AFTER_SHORT_DISPLACEMENT: u8 = 2;
+/// Clocks of the EA setup after the last displacement byte on the V20 when the queue delivered
+/// every displacement byte without a stall.
+const V20_EA_DELAY_AFTER_DISPLACEMENT: u8 = 2;
 
-/// Clocks of the EA setup after the last displacement byte for a two-byte displacement or a
-/// displacement fetch that stalled.
-const EA_DELAY_AFTER_LONG_DISPLACEMENT: u8 = 3;
+/// Clocks of the EA setup after the last displacement byte on the V20 when a displacement fetch
+/// stalled.
+const V20_EA_DELAY_AFTER_STALLED_DISPLACEMENT: u8 = 3;
 
-/// Clocks of the EA setup after the last displacement byte of a V30 instruction that transfers
-/// a memory operand. One-byte and two-byte displacements take the same delay, with or without
-/// a stall in the displacement fetch.
+/// Clocks of the EA setup after the last displacement byte on the V30. One-byte and two-byte
+/// displacements take the same delay, with or without a stall in the displacement fetch.
 const V30_EA_DELAY_AFTER_DISPLACEMENT: u8 = 2;
-
-/// Decode indexes of the native MOV and POP forms that store their ModR/M memory operand
-/// without a read: MOV r/m,reg (88, 89), POP r/m (8F) and MOV r/m,imm (C6, C7).
-const NATIVE_STORE_DECODE_INDEXES: [u16; 5] = [0x88, 0x89, 0x8F, 0xC6, 0xC7];
-
-/// Clocks until the V30 BIU starts the next prefetch after the execution unit takes a byte from
-/// a full queue.
-const V30_PREFETCH_RESTART_CLOCKS: u32 = 1;
 
 /// Number of read results the BIU holds for the execution unit.
 const READ_RESULT_CAPACITY: usize = 4;
@@ -189,14 +167,6 @@ impl NecVx0Model {
         }
     }
 
-    /// Returns the free queue bytes the BIU needs before it starts a prefetch.
-    const fn prefetch_free_bytes(self) -> usize {
-        match self {
-            NecVx0Model::V20 => V20_PREFETCH_FREE_BYTES,
-            NecVx0Model::V30 => V30_PREFETCH_FREE_BYTES,
-        }
-    }
-
     /// Returns the clocks of the EA setup without a displacement before the operand transfer.
     const fn ea_delay_without_displacement(self) -> u8 {
         match self {
@@ -207,18 +177,11 @@ impl NecVx0Model {
 
     /// Returns the clocks of the EA setup after the last displacement byte before the operand
     /// transfer.
-    const fn ea_delay_after_displacement(
-        self,
-        displacement_bytes: u8,
-        stalled: bool,
-        transfers_memory_operand: bool,
-    ) -> u8 {
+    const fn ea_delay_after_displacement(self, stalled: bool) -> u8 {
         match self {
-            NecVx0Model::V30 if transfers_memory_operand => V30_EA_DELAY_AFTER_DISPLACEMENT,
-            NecVx0Model::V20 | NecVx0Model::V30 if displacement_bytes == 2 || stalled => {
-                EA_DELAY_AFTER_LONG_DISPLACEMENT
-            }
-            NecVx0Model::V20 | NecVx0Model::V30 => EA_DELAY_AFTER_SHORT_DISPLACEMENT,
+            NecVx0Model::V20 if stalled => V20_EA_DELAY_AFTER_STALLED_DISPLACEMENT,
+            NecVx0Model::V20 => V20_EA_DELAY_AFTER_DISPLACEMENT,
+            NecVx0Model::V30 => V30_EA_DELAY_AFTER_DISPLACEMENT,
         }
     }
 
@@ -471,6 +434,51 @@ save_state::runtime_state_enum! {
     }
 }
 
+save_state::runtime_state_enum! {
+    /// Event that the CPU selected for an instruction boundary.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum InterruptEntry {
+        /// The next instruction.
+        None = 0,
+        /// Single step trap.
+        Trap = 1,
+        /// Non-maskable interrupt.
+        Nmi = 2,
+        /// Maskable interrupt.
+        Intr = 3,
+    }
+}
+
+impl InterruptEntry {
+    /// Returns the microcode address of the interrupt sequence.
+    const fn micro_address(self) -> u16 {
+        match self {
+            InterruptEntry::None => 0,
+            InterruptEntry::Trap => 0x7000,
+            InterruptEntry::Nmi => 0x7002,
+            InterruptEntry::Intr => 0x7020,
+        }
+    }
+}
+
+save_state::runtime_state_enum! {
+    /// Condition that completes a pending queue flush.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum FlushWait {
+        /// No flush is pending.
+        None = 0,
+        /// The flush and the target fetch wait for the bus arbitration.
+        Arbitration = 1,
+        /// The microcode continued after the flush while the bus was idle. The queue resets on
+        /// the next idle clock and the target fetch waits for the bus arbitration.
+        PostedIdle = 2,
+        /// The flush waits for the BIU to suspend prefetching.
+        Suspend = 3,
+    }
+}
+
 save_state::runtime_state! {
     /// Bus transfer that the execution unit requested from the BIU.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -516,6 +524,8 @@ save_state::runtime_state! {
         pub queue_byte: u8,
         /// READY input of this clock.
         pub ready: bool,
+        /// `data` holds the data of a transfer that completes in this clock.
+        pub data_valid: bool,
         /// Microcode address executed in this clock.
         pub microcode_pointer: Option<u16>,
         /// ALE pin.
@@ -545,6 +555,7 @@ impl Default for CycleSnapshot {
             segment: 4,
             queue_byte: 0,
             ready: true,
+            data_valid: false,
             microcode_pointer: None,
             ale: false,
             bhe: false,
@@ -559,11 +570,6 @@ impl CycleSnapshot {
     /// Returns the queue status QS1:QS0.
     pub fn queue_status(&self) -> QueueReadState {
         queue_read_state_from_bits(u8::from(self.qs0) | (u8::from(self.qs1) << 1))
-    }
-
-    /// Returns true when `data` holds the data of a completed transfer.
-    pub fn data_valid(&self) -> bool {
-        matches!(self.t_state, TState::T3 | TState::TWait) && self.ready
     }
 }
 
@@ -629,8 +635,18 @@ pub struct NecVx0 {
     instruction_start_ip: u16,
     /// CS of the current instruction.
     instruction_start_cs: u16,
-    /// Instruction boundaries that still hold off interrupts.
-    interrupt_delay: u32,
+    /// First clock of the HALT bus status, while the BIU has yet to announce the halt.
+    halt_bus_earliest: Option<u64>,
+    /// Clock at which the halted CPU wakes up.
+    halt_wake_clock: Option<u64>,
+    /// T-state of the HALT bus status.
+    halt_phase: TState,
+    /// Clocks until a halted CPU suspends prefetching.
+    halt_fetch_clocks: u8,
+    /// Clocks from the wake up by INTR to the next prefetch, zero without such a wake up.
+    halt_refill_delay: u8,
+    /// A segment transfer holds off interrupts until the next instruction starts.
+    segment_shadow: bool,
     /// The current sequence is an interrupt entry.
     interrupt_entry: bool,
     /// The current instruction runs in native mode.
@@ -641,6 +657,25 @@ pub struct NecVx0 {
     nmi_line: bool,
     /// Latched NMI request.
     nmi_pending: bool,
+    /// NMI request latched at the end of the last clock.
+    nmi_sampled: bool,
+    /// NMI request latched one clock before `nmi_sampled`.
+    nmi_at_retirement: bool,
+    /// INTR input of the last clock.
+    intr_sampled: bool,
+    /// FLAGS value that the next clock writes to the register.
+    flags_writeback: Option<u16>,
+    /// FLAGS register at the start of the clock, before the write back. The decoder reads IF and
+    /// TF from it.
+    decode_flags: u16,
+    /// Event selected for the next instruction boundary, or `None` before the selection.
+    boundary_interrupt: Option<InterruptEntry>,
+    /// TF at the selection of the boundary event.
+    boundary_trap_flag: bool,
+    /// The instruction boundary accepts INTR.
+    boundary_irq_enabled: bool,
+    /// Clock of the selection of the boundary event.
+    boundary_sample_clock: u64,
     /// A single step trap is due at the next boundary.
     trap_pending: bool,
     /// The current instruction started with TF set.
@@ -670,6 +705,8 @@ pub struct NecVx0 {
     prefetch_suspended: bool,
     /// LOCK prefix active.
     locked: bool,
+    /// LOCK output of the prefix, held until the next first byte or interrupt.
+    prefix_lock_held: bool,
     /// LOCK output of the interrupt acknowledge cycles.
     interrupt_lock: bool,
     /// OPR holds data that the execution unit or the BIU has yet to take.
@@ -746,12 +783,14 @@ pub struct NecVx0 {
     bus_generation: u32,
     /// Clocks until a SUSP request reaches the BIU.
     suspend_delay: u32,
-    /// The queue was full when a fetch could start.
-    fetch_blocked: bool,
-    /// Prefetching restarts after the fetch on the bus.
-    fetch_restart_pending: bool,
+    /// The bus cycle ran a wait state in this clock.
+    wait_clock: bool,
+    /// The end of the fetch on the bus starts the refill of the queue.
+    refill_after_fetch: bool,
     /// The microcode waited for a write before this word.
     write_waited: bool,
+    /// The microcode waited for a write before the last word and continued in sequence.
+    write_lookahead: bool,
     /// The ModR/M entry decode inserts an idle clock.
     group_decode_delay: bool,
     /// Data of the completed fetch before it enters the queue.
@@ -827,8 +866,12 @@ pub struct NecVx0 {
     pc_read_clock: u64,
     /// The last CS write came from OPR.
     cs_transfer_pending: bool,
-    /// A queue flush waits for the BIU.
-    flush_pending: bool,
+    /// Condition that completes the pending queue flush.
+    flush_wait: FlushWait,
+    /// The interrupt entry runs while the flush is pending.
+    flush_overlaps_interrupt: bool,
+    /// A SUSP request follows the pending flush.
+    suspend_after_flush: bool,
     /// The pending flush takes its target from OPR.
     flush_from_operand: bool,
     /// The pending flush takes its target from SIGMA.
@@ -903,12 +946,26 @@ impl NecVx0 {
             instruction_count: 0,
             instruction_start_ip: 0,
             instruction_start_cs: 0xFFFF,
-            interrupt_delay: 0,
+            halt_bus_earliest: None,
+            halt_wake_clock: None,
+            halt_phase: TState::TIdle,
+            halt_fetch_clocks: 0,
+            halt_refill_delay: 0,
+            segment_shadow: false,
             interrupt_entry: false,
             instruction_native: true,
             intr_line: false,
             nmi_line: false,
             nmi_pending: false,
+            nmi_sampled: false,
+            nmi_at_retirement: false,
+            intr_sampled: false,
+            flags_writeback: None,
+            decode_flags: 0,
+            boundary_interrupt: None,
+            boundary_trap_flag: false,
+            boundary_irq_enabled: true,
+            boundary_sample_clock: 0,
             trap_pending: false,
             instruction_trap: false,
             loader: Loader::Opcode,
@@ -923,6 +980,7 @@ impl NecVx0 {
             extended_opcode: false,
             prefetch_suspended: false,
             locked: false,
+            prefix_lock_held: false,
             interrupt_lock: false,
             opr_valid: false,
             write_data_ready: false,
@@ -960,9 +1018,10 @@ impl NecVx0 {
             fetch_generation: 0,
             bus_generation: 0,
             suspend_delay: 0,
-            fetch_blocked: false,
-            fetch_restart_pending: false,
+            wait_clock: false,
+            refill_after_fetch: false,
             write_waited: false,
+            write_lookahead: false,
             group_decode_delay: false,
             pending_prefetch_data: 0,
             pending_prefetch_bytes: 0,
@@ -999,7 +1058,9 @@ impl NecVx0 {
             cs_clock: 0,
             pc_read_clock: PC_READ_CLOCK_RESET,
             cs_transfer_pending: false,
-            flush_pending: false,
+            flush_wait: FlushWait::None,
+            flush_overlaps_interrupt: false,
+            suspend_after_flush: false,
             flush_from_operand: false,
             flush_from_alu: false,
             flush_delay: 0,
@@ -1031,17 +1092,28 @@ impl NecVx0 {
         self.model
     }
 
-    /// Returns the value of a register file slot.
-    pub const fn register(&self, register: Register) -> u16 {
-        self.registers[register as usize]
+    /// Returns true on the V30.
+    const fn is_v30(&self) -> bool {
+        matches!(self.model, NecVx0Model::V30)
     }
 
-    /// Sets the value of a register file slot.
+    /// Returns the value of a register file slot. FLAGS includes a pending write back.
+    pub const fn register(&self, register: Register) -> u16 {
+        match (register, self.flags_writeback) {
+            (Register::Flags, Some(flags)) => flags,
+            _ => self.registers[register as usize],
+        }
+    }
+
+    /// Sets the value of a register file slot. A FLAGS value replaces a pending write back.
     pub const fn set_register(&mut self, register: Register, value: u16) {
+        if matches!(register, Register::Flags) {
+            self.flags_writeback = None;
+        }
         self.registers[register as usize] = value;
     }
 
-    /// Returns the whole register file.
+    /// Returns the whole register file. FLAGS leaves out a pending write back.
     pub const fn registers(&self) -> &[u16; 32] {
         &self.registers
     }
@@ -1077,8 +1149,7 @@ impl NecVx0 {
         self.prefetch_count = 0;
         self.pending_prefetch_bytes = 0;
         self.prefetch_publish_delay = 0;
-        self.fetch_blocked = false;
-        self.fetch_restart_pending = false;
+        self.refill_after_fetch = false;
         self.pfp = self.registers[IP];
 
         for &byte in bytes {
@@ -1227,11 +1298,6 @@ impl NecVx0 {
         self.registers[FLAGS] |= MF;
     }
 
-    /// Holds off interrupts for the next two instruction boundaries.
-    fn defer_interrupt(&mut self) {
-        self.interrupt_delay = 2;
-    }
-
     /// Requests an interrupt acknowledge transfer.
     fn request_interrupt_acknowledge(&mut self) {
         self.word_size = true;
@@ -1239,12 +1305,12 @@ impl NecVx0 {
             base: 0,
             offset: 0,
             bytes: 2,
-            segment: 0,
+            segment: CS as u8,
             write: false,
             io: false,
             inta: true,
         };
-        self.begin_request(request);
+        self.begin_request(request, 2);
     }
 
     /// Sign-extends the low byte of `value` to a word.
@@ -1305,13 +1371,21 @@ impl NecVx0 {
         }
     }
 
-    /// Reads instruction operand `operand`.
+    /// Reads instruction operand `operand`. A memory operand takes a completed read that OPR has
+    /// yet to latch.
     fn read_operand(&mut self, operand: Operand) -> u16 {
         match operand.kind {
             OperandKind::Word => self.registers[AX + usize::from(operand.index)],
             OperandKind::Byte => u16::from(self.read_byte_reg(u32::from(operand.index))),
             OperandKind::Segment => self.registers[usize::from(operand.index & 3)],
-            OperandKind::Memory => self.read_opr(),
+            OperandKind::Memory => {
+                let operand = self.read_opr();
+                if self.read_count != 0 {
+                    self.read_results[self.read_head]
+                } else {
+                    operand
+                }
+            }
         }
     }
 
@@ -1342,22 +1416,32 @@ impl NecVx0 {
         self.registers[IP]
     }
 
-    /// Writes FLAGS with the reserved bits set and the mode flag protected. A native POPF that
-    /// sets IF defers interrupts through the next instruction.
+    /// Writes FLAGS at the start of the next clock, with the reserved bits set and the mode flag
+    /// protected.
     fn write_flags(&mut self, value: u16) {
-        self.registers[FLAGS] = (value & (ALU_FLAGS | CONTROL_FLAGS))
-            | FIXED_FLAGS
-            | if self.mode_flag_writable {
-                value & MF
-            } else {
-                MF
-            };
-        if self.instruction_native
-            && !self.extended_opcode
-            && self.opcode == POPF_OPCODE
-            && (value & IF) != 0
-        {
-            self.defer_interrupt();
+        self.flags_writeback = Some(
+            (value & (ALU_FLAGS | CONTROL_FLAGS))
+                | FIXED_FLAGS
+                | if self.mode_flag_writable {
+                    value & MF
+                } else {
+                    MF
+                },
+        );
+    }
+
+    /// Writes the pending FLAGS value to the register.
+    fn finish_flags_writeback(&mut self) {
+        if let Some(flags) = self.flags_writeback.take() {
+            self.registers[FLAGS] = flags;
+        }
+    }
+
+    /// Returns the pending FLAGS value, or the register without a pending write back.
+    fn forwarded_flags(&mut self) -> &mut u16 {
+        match &mut self.flags_writeback {
+            Some(flags) => flags,
+            None => &mut self.registers[FLAGS],
         }
     }
 
@@ -1388,7 +1472,7 @@ impl NecVx0 {
         }
         let status = self.queue_status;
         let byte = self.queue_byte;
-        let value = self.read_queue(false);
+        let value = self.read_queue(false, true);
         self.next_queue_status = self.queue_status;
         self.next_queue_byte = self.queue_byte;
         self.queue_status = status;
@@ -1397,8 +1481,10 @@ impl NecVx0 {
         value
     }
 
-    /// Takes the front byte of the queue and advances IP. `first` marks a first byte.
-    fn read_queue(&mut self, first: bool) -> u8 {
+    /// Takes the front byte of the queue and advances IP. `first` marks a first byte,
+    /// `delayed_status` a read that the queue status reports in the next clock. The read that
+    /// makes room for the next transfer restarts prefetching.
+    fn read_queue(&mut self, first: bool, delayed_status: bool) -> u8 {
         debug_assert!(self.prefetch_count != 0, "queue underflow");
 
         let value = self.prefetch_queue[self.prefetch_head];
@@ -1406,19 +1492,24 @@ impl NecVx0 {
         self.prefetch_head = (self.prefetch_head + 1) % PREFETCH_QUEUE_STORAGE;
         self.prefetch_count = self.prefetch_count.wrapping_sub(1);
 
-        if self.fetch_blocked && self.prefetch_room() {
-            self.fetch_blocked = false;
-            self.fetch_restart_pending = self.t_state != TState::TIdle && self.bus_prefetch;
-            self.prefetch_start_delay = match self.model {
-                NecVx0Model::V20 => {
-                    if self.prefetch_publish_delay != 0 {
-                        u32::from(self.prefetch_publish_delay) + 1
-                    } else {
-                        2
-                    }
-                }
-                NecVx0Model::V30 => V30_PREFETCH_RESTART_CLOCKS,
-            };
+        let reserved = if self.t_state != TState::TIdle
+            && self.bus_prefetch
+            && self.bus_generation == self.fetch_generation
+        {
+            self.bus_bytes
+        } else {
+            0
+        };
+        if self.prefetch_count + usize::from(self.pending_prefetch_bytes) + usize::from(reserved)
+            == self.prefetch_limit(self.pfp.wrapping_add(u16::from(reserved)))
+        {
+            if reserved != 0 && self.misses_fetch_arbitration(first, delayed_status) {
+                self.refill_after_fetch = true;
+            } else {
+                let refill_delay =
+                    u32::from(self.prefetch_publish_delay.max(u8::from(delayed_status))) + 1;
+                self.prefetch_start_delay = self.prefetch_start_delay.max(refill_delay);
+            }
         }
 
         self.registers[IP] = self.registers[IP].wrapping_add(1);
@@ -1427,14 +1518,29 @@ impl NecVx0 {
         value
     }
 
-    /// Returns true when the queue has room for the next prefetch. The count holds the queue
-    /// bytes and the bytes of a completed prefetch that the BIU has not yet published to the
-    /// queue. The count leaves out the bytes of a prefetch cycle in T1 to T4.
-    const fn prefetch_room(&self) -> bool {
-        self.prefetch_count
-            + self.pending_prefetch_bytes as usize
-            + self.model.prefetch_free_bytes()
-            <= self.model.queue_capacity()
+    /// Returns true when a queue read of this clock comes too late for the BIU to chain the next
+    /// fetch to the fetch on the bus. The BIU arbitrates in T3. A fetch with wait states takes
+    /// a first byte read up to T3 and any other read up to T2. The limits are fitted to
+    /// measurements of a PC-9801VM2 with one wait state.
+    const fn misses_fetch_arbitration(&self, first: bool, delayed_status: bool) -> bool {
+        if delayed_status {
+            return matches!(self.t_state, TState::T4 | TState::TWait);
+        }
+        self.wait_clock || (!first && matches!(self.t_state, TState::TWait))
+    }
+
+    /// Returns the width of the bus transfer at `address` for `bytes` remaining bytes.
+    const fn transfer_width(&self, address: u32, bytes: u8) -> u8 {
+        if self.is_v30() && (address & 1) == 0 && bytes >= 2 {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Returns the highest number of queued bytes that leaves room for a fetch at `offset`.
+    const fn prefetch_limit(&self, offset: u16) -> usize {
+        self.queue_capacity() - self.transfer_width(offset as u32, 2) as usize
     }
 
     /// Suspends the microcode until `bytes` queue bytes are visible.
@@ -1474,44 +1580,125 @@ impl NecVx0 {
                 && (self.opcode == 0x83 || self.opcode == 0x6A || self.opcode == 0x6B))
     }
 
-    /// Requests suspension of prefetching (SUSP).
+    /// Requests suspension of prefetching (SUSP). During an interrupt entry that overlaps a
+    /// flush, the request follows the flush.
     fn suspend_prefetch(&mut self) {
-        self.suspend_delay = 3;
+        self.halt_bus_earliest = None;
+        if self.flush_wait != FlushWait::None && self.flush_overlaps_interrupt {
+            self.suspend_after_flush = true;
+        } else {
+            self.suspend_delay = 3;
+        }
     }
 
-    /// Returns true when a queue flush may proceed. `wait_for_biu` waits for the suspension.
-    fn prefetch_flush_ready(&mut self, wait_for_biu: bool) -> bool {
-        if !wait_for_biu && !self.flush_pending {
-            return true;
+    /// Selects an interrupt for the boundary after a control transfer while its flush waits for
+    /// the BIU. `end` is the end request of the microcode. A pending transfer blocks the
+    /// selection.
+    fn sample_flush_interrupt(&mut self, end: bool) {
+        if end && !self.request_pending && !self.vector_access {
+            self.sample_boundary(false);
         }
-        if !self.flush_pending && self.suspend_delay == 0 && !self.prefetch_suspended {
-            return true;
-        }
-        if !self.flush_pending
-            && self.suspend_delay == 0
-            && !(self.t_state != TState::TIdle && self.bus_prefetch)
-        {
-            return true;
+    }
+
+    /// Returns true when a queue flush may proceed, else suspends the microcode. `end` marks a
+    /// word that ends the instruction, `operand_sync` an F word. A word without F continues
+    /// while the flush is pending when more microcode or an interrupt entry follows.
+    fn prefetch_flush_ready(&mut self, end: bool, operand_sync: bool) -> bool {
+        self.sample_flush_interrupt(end);
+        if self.flush_wait == FlushWait::None {
+            if !operand_sync && (!end || self.boundary_has_interrupt()) {
+                return true;
+            }
+            if self.suspend_delay == 0 && (!self.prefetch_suspended || !self.fetch_on_bus()) {
+                return true;
+            }
         }
         self.micro_state = MicroState::WaitingForPrefetch;
         false
     }
 
-    /// Flushes the prefetch queue (FLUSH) and restarts prefetching at IP.
+    /// Returns true while a fetch occupies the bus.
+    const fn fetch_on_bus(&self) -> bool {
+        !matches!(self.t_state, TState::TIdle) && self.bus_prefetch
+    }
+
+    /// Flushes the prefetch queue (FLUSH) and restarts prefetching at IP. The flush stays
+    /// pending while the BIU completes the fetch on the bus. An interrupt that is already
+    /// selected enters its microcode in this time.
     fn flush_prefetch(&mut self, from_operand: bool, from_alu: bool, end_asserted: bool) {
-        if (!end_asserted && !from_operand) || (self.suspend_delay == 0 && !self.prefetch_suspended)
-        {
-            self.flush_pending = true;
-            self.flush_delay = if end_asserted { 2 } else { 3 };
+        let needs_suspend = self.suspend_delay == 0 && !self.prefetch_suspended;
+        let posted = !end_asserted && !from_operand;
+        let fetching = self.fetch_on_bus();
+        let overlap_interrupt = end_asserted
+            && !from_operand
+            && self.boundary_has_interrupt()
+            && (!needs_suspend
+                || fetching
+                || self.boundary_interrupt != Some(InterruptEntry::Intr));
+        let wait_for_suspend =
+            !needs_suspend && overlap_interrupt && (self.suspend_delay != 0 || fetching);
+        if needs_suspend || posted || wait_for_suspend {
+            if needs_suspend {
+                self.suspend_prefetch();
+            }
+            self.flush_overlaps_interrupt = overlap_interrupt;
+            if wait_for_suspend {
+                self.flush_wait = FlushWait::Suspend;
+                self.flush_delay = self.suspend_delay as u8;
+            } else {
+                self.flush_wait = if posted && self.bus_idle_clocks != 0 {
+                    FlushWait::PostedIdle
+                } else {
+                    FlushWait::Arbitration
+                };
+                self.flush_delay = match (end_asserted, from_alu) {
+                    (true, true) => 1,
+                    (true, false) => 2,
+                    (false, _) => 3,
+                };
+            }
             self.flush_ip = self.registers[IP];
             self.flush_from_operand = from_operand;
             self.flush_from_alu = from_alu;
-            if self.suspend_delay == 0 && !self.prefetch_suspended {
-                self.suspend_prefetch();
-            }
             return;
         }
         self.complete_prefetch_flush(self.registers[IP], from_operand, from_alu);
+    }
+
+    /// Advances the pending flush by one clock and completes it once the BIU is ready.
+    fn tick_flush(&mut self) {
+        let acknowledging = self.request_pending && self.active_request.inta;
+        if self.flush_wait != FlushWait::None {
+            self.sample_flush_interrupt(self.end_requested);
+            if self.flush_delay != 0 {
+                self.flush_delay -= 1;
+            }
+            let arbitrate = self.flush_wait != FlushWait::Suspend;
+            let idle_reset = self.flush_wait == FlushWait::PostedIdle && self.bus_idle_clocks != 0;
+            let wait_for_bus = if acknowledging {
+                self.bus_idle_clocks < 2
+            } else {
+                arbitrate && self.request_pending && self.bus_idle_clocks == 1
+            };
+            if (self.flush_delay == 0 || idle_reset) && !self.fetch_on_bus() && !wait_for_bus {
+                self.flush_wait = FlushWait::None;
+                self.complete_prefetch_flush(
+                    self.flush_ip,
+                    self.flush_from_operand,
+                    self.flush_from_alu,
+                );
+                if arbitrate {
+                    self.prefetch_start_delay = self
+                        .prefetch_start_delay
+                        .max(u32::from(self.flush_delay))
+                        .max(u32::from(self.flush_from_alu));
+                }
+            }
+        }
+        if self.suspend_after_flush && self.flush_wait == FlushWait::None && !acknowledging {
+            self.suspend_prefetch();
+            self.suspend_after_flush = false;
+        }
     }
 
     /// Empties the queue and restarts prefetching at `target`.
@@ -1524,8 +1711,7 @@ impl NecVx0 {
         self.prefetch_count = 0;
         self.pending_prefetch_bytes = 0;
         self.prefetch_publish_delay = 0;
-        self.fetch_blocked = false;
-        self.fetch_restart_pending = false;
+        self.refill_after_fetch = false;
         self.pfp = target;
         self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.prefetch_suspended = false;
@@ -1571,10 +1757,11 @@ impl NecVx0 {
         self.registers[LC] != 0
     }
 
-    /// Returns true when an interrupt is pending and not deferred.
-    fn interrupt_pending(&self) -> bool {
-        self.interrupt_delay == 0
-            && (self.nmi_pending || (self.intr_line && (self.registers[FLAGS] & IF) != 0))
+    /// Returns true when an interrupt or, with `trap` set, the single step trap ends a repeat or
+    /// a wait.
+    fn interrupt_pending(&self, trap: bool) -> bool {
+        !self.segment_shadow
+            && (trap || self.nmi_sampled || (self.intr_line && (self.registers[FLAGS] & IF) != 0))
     }
 
     /// Decrements the loop counter and returns true when a string or loop instruction repeats.
@@ -1587,10 +1774,12 @@ impl NecVx0 {
             return ((self.registers[FLAGS] & ZF) != 0) == ((self.opcode & 1) != 0);
         }
 
-        if interrupt_pending {
-            return false;
-        }
+        !interrupt_pending && self.repeat_flags_match()
+    }
 
+    /// Returns true when the flags let a string instruction repeat. Only the compare and scan
+    /// instructions test flags.
+    fn repeat_flags_match(&self) -> bool {
         if (self.opcode & 0xFE) == 0xA6 || (self.opcode & 0xFE) == 0xAE {
             if self.repeat_prefix == 0x64 || self.repeat_prefix == 0x65 {
                 return ((self.registers[FLAGS] & CF) != 0) == (self.repeat_prefix == 0x65);
@@ -1673,23 +1862,35 @@ impl NecVx0 {
     /// Runs one CPU clock and fills the snapshot when `CAPTURE` is true.
     #[inline(always)]
     fn clock_impl<const CAPTURE: bool, H: Host>(&mut self, host: &mut H) {
+        self.decode_flags = self.registers[FLAGS];
+        self.finish_flags_writeback();
         host.tick();
-        host.set_lock(self.locked || self.interrupt_lock);
-        host.set_passive_or_halt(self.t_state == TState::TIdle || self.halted);
-        let intr = host.interrupt_pending();
-        self.intr_line = intr;
-        if !self.single_instruction && !self.instruction_started && !host.hold_instruction_start() {
-            if self.interrupt_delay == 0 {
-                if self.nmi_pending {
-                    self.nmi_pending = false;
-                    self.begin_interrupt(NMI_ENTRY);
-                } else if intr && (self.registers[FLAGS] & IF) != 0 {
-                    self.begin_interrupt(INTR_ENTRY);
-                } else if self.trap_pending {
-                    self.begin_interrupt(TRAP_ENTRY);
+        self.prefix_lock_held = (self.prefix_lock_held
+            || (self.locked && self.loader == Loader::PrefixDelay))
+            && !self.boundary_has_interrupt();
+        host.set_passive_or_halt(self.t_state == TState::TIdle);
+        self.intr_line = host.interrupt_pending();
+        let mut defer_entry_microcode = false;
+        if self.halt_fetch_clocks != 0 {
+            self.halt_fetch_clocks -= 1;
+            if self.halt_fetch_clocks == 0 {
+                self.prefetch_suspended = true;
+            }
+        }
+        if !self.single_instruction
+            && !self.instruction_started
+            && !host.hold_instruction_start()
+            && (!self.halted || self.halt_wake_ready())
+        {
+            if !self.segment_shadow {
+                let entry = self.boundary_interrupt(self.trap_pending);
+                if entry != InterruptEntry::None {
+                    defer_entry_microcode = self.boundary_interrupt.is_none()
+                        || self.clocks.wrapping_sub(self.boundary_sample_clock) == 1;
+                    self.begin_interrupt(entry);
                 }
             }
-            if self.halted && intr {
+            if self.halted && self.halt_refill_delay != 0 {
                 self.halted = false;
                 self.prefetch_suspended = false;
             }
@@ -1709,7 +1910,6 @@ impl NecVx0 {
 
         if CAPTURE {
             self.pins = CycleSnapshot::default();
-            self.pins.lock = self.locked || self.interrupt_lock;
             self.pins.bhe = self.bhe_pin;
         }
         self.tick_biu::<CAPTURE, H>(host);
@@ -1718,29 +1918,17 @@ impl NecVx0 {
             self.latch_opr_from_read();
         }
 
-        if self.flush_pending {
-            if self.flush_delay != 0 {
-                self.flush_delay -= 1;
-            }
-            if self.flush_delay == 0
-                && !(self.t_state != TState::TIdle && self.bus_prefetch)
-                && !(self.request_pending && self.bus_idle_clocks == 1)
-            {
-                self.flush_pending = false;
-                self.complete_prefetch_flush(
-                    self.flush_ip,
-                    self.flush_from_operand,
-                    self.flush_from_alu,
-                );
-            }
-        }
+        self.tick_flush();
 
-        if !self.instruction_done && !self.halted {
+        if !self.instruction_done && !self.halted && !defer_entry_microcode {
             let hold = host.hold_instruction_start();
             self.tick_eu::<CAPTURE>(hold);
         }
 
+        let lock = self.prefix_lock_held || self.interrupt_lock;
+        host.set_lock(lock);
         if CAPTURE {
+            self.pins.lock = lock;
             self.pins.multiplexed = self.multiplexed;
             self.pins.qs0 = (self.queue_status & 1) != 0;
             self.pins.qs1 = (self.queue_status & 2) != 0;
@@ -1750,6 +1938,9 @@ impl NecVx0 {
         if !self.request_pending {
             self.request_write_accepted = false;
         }
+        self.nmi_at_retirement = self.nmi_sampled;
+        self.nmi_sampled = self.nmi_pending;
+        self.intr_sampled = self.intr_line;
         self.clocks = self.clocks.wrapping_add(1);
     }
 
@@ -1789,7 +1980,7 @@ impl NecVx0 {
     }
 
     /// Configures the operands, the XI operation and the entry of a native instruction. A
-    /// segment transfer defers interrupts through the next instruction for every segment.
+    /// segment transfer holds off interrupts until the next instruction starts.
     fn configure_operands(&mut self) {
         self.word_size = self.decode_info().word;
         if !self.instruction_native {
@@ -1798,7 +1989,7 @@ impl NecVx0 {
         }
         let info = self.decode_info();
         if info.is_group(InstructionGroup::SegmentTransfer) {
-            self.defer_interrupt();
+            self.segment_shadow = true;
         }
         self.op1 = self.reg_operand(if info.accumulator {
             0
@@ -1964,39 +2155,36 @@ impl NecVx0 {
             0 => self.segment_override = (self.opcode >> 3) & 3,
             1 => self.extended_opcode = true,
             2 => {
-                self.registers[FLAGS] |= DF;
+                *self.forwarded_flags() |= DF;
                 return false;
             }
             3 => {
-                self.registers[FLAGS] &= !DF;
+                *self.forwarded_flags() &= !DF;
                 return false;
             }
             4 => {
-                self.registers[FLAGS] |= IF;
-                self.interrupt_delay = 2;
+                self.flags_writeback = Some(*self.forwarded_flags() | IF);
                 return false;
             }
             5 => {
-                self.registers[FLAGS] &= !IF;
+                *self.forwarded_flags() &= !IF;
                 return false;
             }
             6 => {
-                self.registers[FLAGS] |= CF;
+                *self.forwarded_flags() |= CF;
                 return false;
             }
             7 => {
-                self.registers[FLAGS] &= !CF;
+                *self.forwarded_flags() &= !CF;
                 return false;
             }
             8 | 9 | 12 | 13 => self.repeat_prefix = self.opcode,
             10 => {
-                self.registers[FLAGS] ^= CF;
+                *self.forwarded_flags() ^= CF;
                 return false;
             }
             11 => {
-                self.halted = true;
-                self.prefetch_suspended = true;
-                self.retire_instruction();
+                self.enter_halt();
                 return false;
             }
             14 | 15 => self.locked = true,
@@ -2007,6 +2195,63 @@ impl NecVx0 {
             + u8::from(self.repeat_prefix != 0)
             + u8::from(self.segment_override != NO_SEGMENT_OVERRIDE);
 
+        true
+    }
+
+    /// Halts the CPU. A fetch that the BIU already selected still starts.
+    fn enter_halt(&mut self) {
+        self.halted = true;
+        if !self.instruction_trap {
+            self.halt_bus_earliest = Some(self.clocks.wrapping_add(2));
+        }
+        let publishing = self.pending_prefetch_bytes != 0 && self.t_state == TState::TIdle;
+        let back_to_back = self.bus_idle_clocks == 0 && self.prefetch_start_delay == 0;
+        self.halt_fetch_clocks = if publishing && !back_to_back { 1 } else { 3 };
+        self.halt_refill_delay = 0;
+        self.halt_wake_clock = None;
+        self.retire_instruction();
+        self.sample_halt_wake(self.nmi_sampled);
+    }
+
+    /// Schedules the wake up of the halted CPU from its interrupt inputs. INTR restarts
+    /// prefetching also with interrupts disabled or an NMI pending. A new NMI alone takes one
+    /// clock more to wake the CPU up.
+    fn sample_halt_wake(&mut self, nmi_at_decode: bool) {
+        if self.intr_line && self.halt_refill_delay == 0 {
+            self.halt_refill_delay = match self.t_state {
+                TState::T3 | TState::TWait => 3,
+                TState::T4 => 2,
+                TState::TIdle if self.bus_idle_clocks == 0 => 2,
+                TState::TIdle | TState::T1 | TState::T2 => 1,
+            };
+        }
+        let early_wake = self.halt_refill_delay != 0 || self.trap_pending;
+        if early_wake || self.nmi_pending {
+            let delay = if early_wake || nmi_at_decode { 2 } else { 3 };
+            let wake = self.clocks.wrapping_add(delay);
+            self.halt_wake_clock = Some(self.halt_wake_clock.map_or(wake, |clock| clock.min(wake)));
+        }
+    }
+
+    /// Returns true when the halted CPU wakes up in this clock. A wake up by INTR restarts
+    /// prefetching.
+    fn halt_wake_ready(&mut self) -> bool {
+        if !self.trap_pending {
+            self.sample_halt_wake(false);
+        }
+        if self.halt_wake_clock.is_none_or(|clock| self.clocks < clock) {
+            return false;
+        }
+        if self.halt_refill_delay != 0 {
+            self.halt_bus_earliest = None;
+            self.halt_fetch_clocks = 0;
+            if self.prefetch_suspended {
+                self.prefetch_suspended = false;
+                self.prefetch_start_delay = self
+                    .prefetch_start_delay
+                    .max(u32::from(self.halt_refill_delay));
+            }
+        }
         true
     }
 
@@ -2044,10 +2289,10 @@ impl NecVx0 {
     fn retire_instruction(&mut self) {
         if !self.interrupt_entry {
             self.instruction_count = self.instruction_count.wrapping_add(1);
-            self.trap_pending = self.instruction_trap;
         }
-        if self.interrupt_delay != 0 {
-            self.interrupt_delay -= 1;
+        self.trap_pending = self.instruction_trap;
+        if self.segment_shadow {
+            self.boundary_interrupt = None;
         }
         if self.single_instruction {
             self.instruction_done = true;
@@ -2056,27 +2301,108 @@ impl NecVx0 {
         self.clear_instruction_state();
     }
 
-    /// Starts the interrupt microcode at `entry`.
-    fn begin_interrupt(&mut self, entry: u16) {
+    /// Returns true when an interrupt or a trap is selected for the next boundary.
+    const fn boundary_has_interrupt(&self) -> bool {
+        matches!(
+            self.boundary_interrupt,
+            Some(InterruptEntry::Trap | InterruptEntry::Nmi | InterruptEntry::Intr)
+        )
+    }
+
+    /// Selects `entry` for the next instruction boundary.
+    fn latch_boundary(&mut self, entry: InterruptEntry) {
+        self.boundary_interrupt = Some(entry);
+        self.boundary_trap_flag = (self.decode_flags & TF) != 0;
+        self.boundary_sample_clock = self.clocks;
+    }
+
+    /// Selects the event of the next instruction boundary. The selection of the next
+    /// instruction needs its first byte in the queue, which `opcode_ready` reports.
+    fn sample_boundary(&mut self, opcode_ready: bool) {
+        if self.boundary_interrupt.is_some() || self.segment_shadow || self.single_instruction {
+            return;
+        }
+        let entry = self.select_interrupt(self.nmi_sampled, self.intr_line, self.instruction_trap);
+        if entry != InterruptEntry::None || opcode_ready {
+            self.latch_boundary(entry);
+        }
+    }
+
+    /// Drops the selected boundary event and takes the current interrupt inputs as the samples
+    /// of the boundary.
+    fn resample_boundary(&mut self, intr: bool, nmi: bool) {
+        self.boundary_interrupt = None;
+        self.intr_sampled = intr;
+        self.nmi_sampled = self.nmi_pending || nmi;
+        self.nmi_at_retirement = self.nmi_sampled;
+    }
+
+    /// Returns true when the instruction or interrupt entry that starts in this clock traps.
+    fn decode_trap(&self) -> bool {
+        self.native_mode()
+            && if self.boundary_interrupt.is_some() {
+                self.boundary_trap_flag
+            } else {
+                (self.decode_flags & TF) != 0
+            }
+    }
+
+    /// Returns the event with the highest priority.
+    fn select_interrupt(&self, nmi: bool, intr: bool, trap: bool) -> InterruptEntry {
+        if nmi {
+            InterruptEntry::Nmi
+        } else if intr && self.boundary_irq_enabled && (self.decode_flags & IF) != 0 {
+            InterruptEntry::Intr
+        } else if trap {
+            InterruptEntry::Trap
+        } else {
+            InterruptEntry::None
+        }
+    }
+
+    /// Returns the event of the current instruction boundary. A halted CPU samples the live
+    /// inputs unless the HLT traps.
+    fn boundary_interrupt(&self, trap: bool) -> InterruptEntry {
+        if self.halted && !trap {
+            return self.select_interrupt(self.nmi_pending, self.intr_line, false);
+        }
+        self.boundary_interrupt.unwrap_or_else(|| {
+            self.select_interrupt(self.nmi_at_retirement, self.intr_sampled, trap)
+        })
+    }
+
+    /// Starts the interrupt microcode of `entry`. With TF set, the trap follows the entry of an
+    /// interrupt.
+    fn begin_interrupt(&mut self, entry: InterruptEntry) {
+        self.prefix_lock_held = false;
         self.clear_instruction_state();
         self.instruction_start_ip = self.registers[IP];
         self.instruction_start_cs = self.registers[CS];
         self.instruction_started = true;
         self.interrupt_entry = true;
+        self.boundary_irq_enabled = true;
         self.instruction_native = true;
-        self.instruction_trap = false;
+        self.instruction_trap = entry != InterruptEntry::Trap && self.decode_trap();
         self.trap_pending = false;
+        self.boundary_interrupt = None;
+        if entry == InterruptEntry::Nmi {
+            self.nmi_pending = false;
+            self.nmi_sampled = false;
+            self.nmi_at_retirement = false;
+        }
         self.instruction_done = false;
         self.halted = false;
-        self.prefetch_suspended = true;
         self.word_size = true;
-        self.micro_address = entry;
+        self.micro_address = entry.micro_address();
         self.loader = Loader::Execute;
     }
 
-    /// Retires the instruction when no transfer or flush is pending.
+    /// Retires the instruction when no transfer is pending and the flush is complete. An interrupt
+    /// entry may overlap the flush.
     fn finish_instruction(&mut self) {
-        if self.request_pending || self.flush_pending {
+        if self.request_pending
+            || (self.flush_wait != FlushWait::None && !self.flush_overlaps_interrupt)
+        {
             self.execution_unit_suspended = true;
             return;
         }
@@ -2119,6 +2445,13 @@ impl NecVx0 {
         if self.execution_unit_suspended {
             return;
         }
+        if self.request_queued
+            && (self.bus_prefetch
+                || matches!(self.t_state, TState::TIdle | TState::T1 | TState::T2)
+                || self.request_bytes_completed + self.bus_bytes < self.active_request.bytes)
+        {
+            return;
+        }
         if self.alu_repeat_delay {
             self.alu_repeat_delay = false;
             return;
@@ -2139,21 +2472,27 @@ impl NecVx0 {
                 if hold && !self.instruction_started {
                     return;
                 }
-                if self.prefetch_count == 0 || self.queue_status != 0 {
+                if self.flush_wait != FlushWait::None
+                    || self.prefetch_count == 0
+                    || self.queue_status != 0
+                {
                     self.execution_unit_suspended = self.prefetch_count == 0;
                     return;
                 }
 
                 if !self.instruction_started {
+                    self.prefix_lock_held = false;
                     self.instruction_start_ip = self.registers[IP];
                     self.instruction_start_cs = self.registers[CS];
                     self.instruction_started = true;
+                    self.segment_shadow = false;
+                    self.boundary_irq_enabled = true;
                     self.instruction_native = self.native_mode();
-                    self.instruction_trap =
-                        self.instruction_native && (self.registers[FLAGS] & TF) != 0;
+                    self.instruction_trap = self.decode_trap();
+                    self.boundary_interrupt = None;
                     self.interrupt_entry = false;
                 }
-                self.opcode = self.read_queue(!self.extended_opcode);
+                self.opcode = self.read_queue(!self.extended_opcode, false);
                 self.decode_index = Some(
                     u16::from(self.opcode)
                         + if self.extended_opcode { 256 } else { 0 }
@@ -2161,10 +2500,10 @@ impl NecVx0 {
                 );
 
                 if self.decode_info().miscellaneous {
-                    if !self.miscellaneous() {
-                        self.loader = Loader::Finish;
-                    } else {
+                    if self.miscellaneous() {
                         self.loader = Loader::PrefixDelay;
+                    } else if !self.halted {
+                        self.loader = Loader::Finish;
                     }
                 } else if self.decode_info().modrm {
                     self.loader = Loader::Modrm;
@@ -2183,7 +2522,7 @@ impl NecVx0 {
                     return;
                 }
 
-                self.modrm = self.read_queue(false);
+                self.modrm = self.read_queue(false, false);
 
                 if (self.modrm & 0xC0) == 0xC0 {
                     self.start_instruction();
@@ -2227,10 +2566,11 @@ impl NecVx0 {
             Loader::Displacement => {
                 if self.prefetch_count == 0 {
                     self.execution_unit_suspended = true;
+                    self.displacement_stalled = true;
                     return;
                 }
 
-                let byte = u32::from(self.read_queue(false));
+                let byte = u32::from(self.read_queue(false, false));
                 self.displacement |= (byte << (8 * u32::from(self.displacement_read))) as u16;
                 self.displacement_read += 1;
 
@@ -2239,15 +2579,10 @@ impl NecVx0 {
                         self.displacement = Self::extend_byte(self.displacement);
                     }
 
-                    self.ea_delay = self.model.ea_delay_after_displacement(
-                        self.displacement_bytes,
-                        self.displacement_stalled,
-                        self.transfers_memory_operand(),
-                    );
-                    if !self.decode_info().read_ea && !self.decode_info().write_ea {
-                        self.ea_delay -= 2;
-                    }
-                    if self.ea_delay != 0 {
+                    if self.decode_info().read_ea || self.decode_info().write_ea {
+                        self.ea_delay = self
+                            .model
+                            .ea_delay_after_displacement(self.displacement_stalled);
                         self.loader = Loader::EaDelay;
                         return;
                     }
@@ -2274,6 +2609,10 @@ impl NecVx0 {
                 return;
             }
             Loader::Finish => {
+                if self.decode_index.is_some() && self.decode_info().miscellaneous && !self.halted {
+                    self.boundary_irq_enabled = (self.decode_flags & IF) != 0;
+                    self.sample_boundary(self.prefetch_count != 0);
+                }
                 self.finish_instruction();
                 return;
             }
@@ -2282,7 +2621,8 @@ impl NecVx0 {
                     self.execution_unit_suspended = self.prefetch_count == 0;
                     return;
                 }
-                self.read_queue(true);
+                self.prefix_lock_held = false;
+                self.read_queue(true, false);
                 self.registers[IP] = self.registers[IP].wrapping_sub(1);
                 self.retire_instruction();
                 return;
@@ -2307,11 +2647,17 @@ impl NecVx0 {
             return;
         }
 
+        self.write_lookahead =
+            self.write_waited && self.next_micro_address == self.micro_address.wrapping_add(1);
         self.micro_steps = self.micro_steps.wrapping_add(1);
         self.micro_address = self.next_micro_address & 0x7FFF;
 
         if !retiring && self.end_requested {
-            self.operand_busy_at_e = self.request_pending || self.request_write_accepted;
+            self.operand_busy_at_e =
+                self.request_pending || (!self.is_v30() && self.request_write_accepted);
+            if !self.operand_busy_at_e && self.flush_wait == FlushWait::None {
+                self.sample_boundary(self.prefetch_count != 0);
+            }
         }
 
         if retiring {
@@ -2321,17 +2667,24 @@ impl NecVx0 {
                 && self.queue_status == 0
                 && self.next_queue_status == 0;
 
+            if overlap_decode
+                && self.prefetch_count != 0
+                && self.flush_wait == FlushWait::None
+                && self.boundary_interrupt.is_none()
+                && !self.single_instruction
+                && !self.segment_shadow
+            {
+                self.latch_boundary(self.boundary_interrupt(self.instruction_trap));
+            }
             self.loader = Loader::Finish;
             if !self.request_write_accepted {
                 self.finish_instruction();
             }
-            let interrupt_boundary = !self.single_instruction
-                && self.interrupt_delay == 0
-                && (self.nmi_pending
-                    || self.trap_pending
-                    || (self.intr_line && (self.registers[FLAGS] & IF) != 0));
-
-            if overlap_decode && !interrupt_boundary {
+            if overlap_decode
+                && (self.single_instruction
+                    || self.segment_shadow
+                    || self.boundary_interrupt(self.trap_pending) == InterruptEntry::None)
+            {
                 self.tick_eu::<CAPTURE>(hold);
             }
         }
@@ -2388,21 +2741,21 @@ impl NecVx0 {
             return;
         }
 
-        self.begin_request(request);
-
-        self.request_delay = delay;
-        self.request_reserve_delay = if self.request_delay != 0 {
-            self.request_delay - 1
-        } else {
-            0
-        };
+        self.begin_request(request, delay);
     }
 
-    /// Makes `request` the active BIU request.
-    fn begin_request(&mut self, request: BiuRequest) {
+    /// Makes `request` the active BIU request. It may win arbitration after `delay` clocks. A
+    /// prefetch that the BIU already selected still starts, unless the BIU saw the write during
+    /// T3 of the preceding write.
+    fn begin_request(&mut self, request: BiuRequest, delay: u32) {
         self.active_request = request;
-        self.request_delay = 0;
-        self.request_reserve_delay = 0;
+        let reserve_early = request.write && self.request_write_accepted && self.write_lookahead;
+        self.request_delay = delay;
+        self.request_reserve_delay = if reserve_early {
+            delay
+        } else {
+            delay.saturating_sub(1)
+        };
         self.request_write_accepted = false;
         self.request_bytes_completed = 0;
         self.request_read_data = 0;
@@ -2426,17 +2779,6 @@ impl NecVx0 {
         self.write_data_ready = true;
         self.opr_valid = false;
         self.execution_unit = ExecutionUnitState::Running;
-    }
-
-    /// Returns true when the decoded instruction reads, writes or stores its ModR/M memory
-    /// operand.
-    fn transfers_memory_operand(&self) -> bool {
-        let info = self.decode_info();
-        info.read_ea
-            || info.write_ea
-            || self
-                .decode_index
-                .is_some_and(|index| NATIVE_STORE_DECODE_INDEXES.contains(&index))
     }
 
     /// Returns true when the EA setup reserves the bus for the initial operand transfer.
@@ -2465,20 +2807,6 @@ impl NecVx0 {
         if self.prefetch_start_delay != 0 {
             self.prefetch_start_delay -= 1;
         }
-        let fetch_reserved = if self.t_state as u8 >= TState::T3 as u8 && self.bus_prefetch {
-            usize::from(self.bus_bytes)
-        } else {
-            0
-        };
-        if fetch_ready
-            && self.prefetch_count
-                + usize::from(self.pending_prefetch_bytes)
-                + fetch_reserved
-                + self.model.prefetch_free_bytes()
-                > self.queue_capacity()
-        {
-            self.fetch_blocked = true;
-        }
         if self.request_queued && self.queued_request_delay != 0 {
             self.queued_request_delay -= 1;
         }
@@ -2489,16 +2817,17 @@ impl NecVx0 {
         if self.t_state == TState::TIdle {
             self.start_bus_cycle(fetch_ready, request_delay);
             if self.t_state == TState::TIdle {
+                self.tick_halt_bus::<CAPTURE, H>(host);
                 if self.bus_idle_clocks < 2 {
                     self.bus_idle_clocks += 1;
                 }
                 return;
             }
-            self.bhe_pin = self.model == NecVx0Model::V30
-                && self.bus_bytes == 1
-                && (self.bus_address & 1) == 0;
+            self.halt_phase = TState::TIdle;
+            self.bhe_pin = self.is_v30() && self.bus_bytes == 1 && (self.bus_address & 1) == 0;
         }
         self.bus_idle_clocks = 0;
+        self.wait_clock = self.t_state == TState::TWait;
 
         match self.t_state {
             TState::T1 => {
@@ -2517,10 +2846,6 @@ impl NecVx0 {
                 }
                 if self.bus_inta {
                     self.interrupt_lock = !self.interrupt_lock;
-                    host.set_lock(self.locked || self.interrupt_lock);
-                    if CAPTURE {
-                        self.pins.lock = self.locked || self.interrupt_lock;
-                    }
                 }
                 self.multiplexed = (self.bus_address & 0xFFFF)
                     | (u32::from(SEGMENT_STATUS[usize::from(self.bus_segment)]) << 16)
@@ -2591,6 +2916,7 @@ impl NecVx0 {
                 let driven = self.drive_data_pins(self.bus_value);
                 if CAPTURE {
                     self.pins.data = driven;
+                    self.pins.data_valid = true;
                 }
                 self.t_state = TState::T4;
             }
@@ -2603,6 +2929,42 @@ impl NecVx0 {
             }
             TState::TIdle => {}
         }
+    }
+
+    /// Runs one clock of the HALT bus status on the idle bus. The BIU announces the halt once,
+    /// after an idle clock, and a bus cycle ends the status.
+    fn tick_halt_bus<const CAPTURE: bool, H: Host>(&mut self, host: &mut H) {
+        if self.bus_idle_clocks != 0
+            && self
+                .halt_bus_earliest
+                .is_some_and(|clock| self.clocks >= clock)
+        {
+            self.halt_bus_earliest = None;
+            self.halt_phase = TState::T1;
+            self.bhe_pin = self.is_v30();
+            if !self.bus_write && self.bus_bytes != 0 {
+                self.multiplexed = (self.multiplexed & 0xF0000) | (self.bus_address & 0xFFFF);
+            }
+        }
+        if CAPTURE && self.halt_phase != TState::TIdle {
+            self.pins.t_state = self.halt_phase;
+            self.pins.ale = self.halt_phase == TState::T1;
+            self.pins.status = if self.pins.ale {
+                BusStatus::Halt
+            } else {
+                BusStatus::Passive
+            };
+            self.pins.address = self.multiplexed;
+            self.pins.segment = ((self.multiplexed >> 16) & 3) as u8;
+            self.pins.bhe = self.bhe_pin;
+            self.pins.ready = host.ready();
+        }
+        self.halt_phase = match self.halt_phase {
+            TState::T1 => TState::T2,
+            TState::T2 => TState::T3,
+            TState::T3 => TState::T4,
+            TState::TIdle | TState::T4 | TState::TWait => TState::TIdle,
+        };
     }
 
     /// Returns the bus status of the current bus cycle.
@@ -2627,13 +2989,7 @@ impl NecVx0 {
     /// Starts the pending EU transfer or a prefetch when the bus is idle.
     fn start_bus_cycle(&mut self, fetch_ready: bool, request_delay: u32) {
         let request_ready = request_delay == 0;
-        let request_reserved = self.request_pending
-            && (request_delay <= self.request_reserve_delay
-                || (self.active_request.write
-                    && self.bus_write
-                    && !self.bus_prefetch
-                    && self.prefetch_count + usize::from(self.pending_prefetch_bytes)
-                        >= self.queue_capacity() - 1));
+        let request_reserved = self.request_pending && request_delay <= self.request_reserve_delay;
 
         if self.request_pending && request_ready && self.bus_idle_clocks != 1 {
             self.bus_prefetch = false;
@@ -2644,15 +3000,12 @@ impl NecVx0 {
                     .offset
                     .wrapping_add(u16::from(self.request_bytes_completed)),
             )) & if self.bus_io { 0xFFFF } else { 0xFFFFF };
-            self.bus_bytes = if self.model == NecVx0Model::V30
-                && (self.bus_address & 1) == 0
-                && i32::from(self.active_request.bytes) - i32::from(self.request_bytes_completed)
-                    >= 2
-            {
-                2
-            } else {
-                1
-            };
+            self.bus_bytes = self.transfer_width(
+                self.bus_address,
+                self.active_request
+                    .bytes
+                    .wrapping_sub(self.request_bytes_completed),
+            );
             self.bus_segment = self.active_request.segment;
 
             self.bus_inta = self.active_request.inta;
@@ -2660,7 +3013,8 @@ impl NecVx0 {
         } else if fetch_ready
             && !self.prefetch_suspended
             && !request_reserved
-            && self.prefetch_room()
+            && self.prefetch_count + usize::from(self.pending_prefetch_bytes)
+                <= self.prefetch_limit(self.pfp)
             && !self.ea_reserves_bus()
         {
             self.bus_prefetch = true;
@@ -2669,15 +3023,7 @@ impl NecVx0 {
             self.bus_inta = false;
             self.bus_address =
                 ((u32::from(self.registers[CS]) << 4) + u32::from(self.pfp)) & 0xFFFFF;
-            self.bus_bytes = if self.model == NecVx0Model::V30
-                && (self.pfp & 1) == 0
-                && self.prefetch_count + usize::from(self.pending_prefetch_bytes) + 2
-                    <= self.queue_capacity()
-            {
-                2
-            } else {
-                1
-            };
+            self.bus_bytes = self.transfer_width(u32::from(self.pfp), 2);
             self.bus_segment = CS as u8;
             self.bus_generation = self.fetch_generation;
             self.t_state = TState::T1;
@@ -2713,25 +3059,23 @@ impl NecVx0 {
         } else {
             strobe
         };
-        self.pins.io = if self.bus_io || self.bus_inta {
-            strobe
-        } else {
-            0
-        };
+        self.pins.io = if self.bus_io { strobe } else { 0 };
     }
 
     /// Completes the bus cycle in T4: publishes fetched bytes or collects the transfer data.
     fn complete_bus_cycle(&mut self) {
         self.execution_unit_suspended = false;
         if self.bus_prefetch {
+            let refill_after_fetch = core::mem::replace(&mut self.refill_after_fetch, false);
             if self.bus_generation == self.fetch_generation {
                 self.pending_prefetch_data = self.bus_value;
                 self.pending_prefetch_bytes = self.bus_bytes;
-                self.prefetch_publish_delay = 2;
+                self.prefetch_publish_delay = PREFETCH_PUBLISH_CLOCKS;
                 self.pfp = self.pfp.wrapping_add(u16::from(self.bus_bytes));
-                if self.fetch_restart_pending {
-                    self.fetch_restart_pending = false;
-                    self.prefetch_start_delay = 3;
+                if refill_after_fetch {
+                    self.prefetch_start_delay = self
+                        .prefetch_start_delay
+                        .max(u32::from(PREFETCH_PUBLISH_CLOCKS) + 1);
                 }
             }
         } else {
@@ -2763,8 +3107,7 @@ impl NecVx0 {
                         self.queued_write_data = self.registers[OPR];
                         self.queued_write_data_ready = true;
                     }
-                    self.begin_request(self.queued_request);
-                    self.request_delay = self.queued_request_delay;
+                    self.begin_request(self.queued_request, self.queued_request_delay);
                     self.request_reserve_delay = 1;
 
                     if self.active_request.write && self.queued_write_data_ready {
@@ -2781,8 +3124,9 @@ impl NecVx0 {
     }
 
     /// Drives the data pins with `value` at the bus width and alignment and returns the lanes.
+    /// Both halves of a split V30 word write drive the swapped word on both lanes.
     fn drive_data_pins(&mut self, value: u16) -> u16 {
-        let shift = if self.model == NecVx0Model::V30 && (self.bus_address & 1) != 0 {
+        let shift = if self.is_v30() && (self.bus_address & 1) != 0 {
             8
         } else {
             0
@@ -2794,7 +3138,17 @@ impl NecVx0 {
         };
         let driven = ((u32::from(value) << shift) & mask) as u16;
 
-        self.multiplexed = (self.multiplexed & !mask) | u32::from(driven);
+        if self.bus_write && self.is_v30() && self.bus_bytes == 1 && self.active_request.bytes == 2
+        {
+            let word = if self.write_data_ready {
+                self.write_data
+            } else {
+                self.registers[OPR]
+            };
+            self.multiplexed = (self.multiplexed & 0xF0000) | u32::from(word.swap_bytes());
+        } else {
+            self.multiplexed = (self.multiplexed & !mask) | u32::from(driven);
+        }
         driven
     }
 }
@@ -2856,6 +3210,8 @@ mod tests {
     fn write_flags_protects_the_mode_flag() {
         let mut cpu = NecVx0::new(NecVx0Model::V20);
         cpu.write_flags(0x0000);
+        assert_eq!(cpu.register(Register::Flags), 0xF002);
+        cpu.finish_flags_writeback();
         assert_eq!(cpu.register(Register::Flags), 0xF002);
         cpu.enter_emulation();
         assert_eq!(cpu.register(Register::Flags), 0x7002);
@@ -2961,31 +3317,6 @@ mod tests {
                 "{model:?}"
             );
         }
-    }
-
-    #[test]
-    fn only_a_native_popf_that_sets_if_defers_the_interrupt() {
-        let mut cpu = NecVx0::new(NecVx0Model::V20);
-        cpu.opcode = POPF_OPCODE;
-        cpu.write_flags(0);
-        assert_eq!(cpu.interrupt_delay, 0, "POPF with IF clear");
-        cpu.write_flags(IF);
-        assert_eq!(cpu.interrupt_delay, 2, "POPF with IF set");
-
-        cpu.interrupt_delay = 0;
-        cpu.extended_opcode = true;
-        cpu.write_flags(IF);
-        assert_eq!(cpu.interrupt_delay, 0, "extended opcode");
-
-        cpu.extended_opcode = false;
-        cpu.instruction_native = false;
-        cpu.write_flags(IF);
-        assert_eq!(cpu.interrupt_delay, 0, "8080 opcode");
-
-        cpu.instruction_native = true;
-        cpu.opcode = 0x9E;
-        cpu.write_flags(IF);
-        assert_eq!(cpu.interrupt_delay, 0, "SAHF");
     }
 
     #[test]

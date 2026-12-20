@@ -132,7 +132,7 @@ struct TraceCycle {
 impl TraceCycle {
     /// Converts the pins of one clock. The harness drives INTR and NMI low.
     fn from_snapshot(snapshot: &CycleSnapshot) -> Self {
-        let data_valid = snapshot.data_valid();
+        let data_valid = snapshot.data_valid;
         Self {
             ale: snapshot.ale,
             intr: false,

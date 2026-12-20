@@ -3,9 +3,9 @@
 use save_state::{StateValidationError, ValidateState};
 
 use super::{
-    Alu, BiuRequest, CycleSnapshot, ExecutionUnitState, Loader, MicroState, NO_SEGMENT_OVERRIDE,
-    NecVx0, NecVx0Model, OPCODE_DECODE_TABLE, Operand, PREFETCH_QUEUE_STORAGE,
-    READ_RESULT_CAPACITY,
+    Alu, BiuRequest, CycleSnapshot, ExecutionUnitState, FlushWait, InterruptEntry, Loader,
+    MicroState, NO_SEGMENT_OVERRIDE, NecVx0, NecVx0Model, OPCODE_DECODE_TABLE, Operand,
+    PREFETCH_QUEUE_STORAGE, READ_RESULT_CAPACITY,
 };
 use crate::{TState, bus_bridge::BusBridge};
 
@@ -72,8 +72,18 @@ save_state::runtime_state! {
         instruction_start_ip: u16,
         /// CS of the current instruction.
         instruction_start_cs: u16,
-        /// Instruction boundaries that still hold off interrupts.
-        interrupt_delay: u32,
+        /// First clock of the HALT bus status, while the BIU has yet to announce the halt.
+        halt_bus_earliest: Option<u64>,
+        /// Clock at which the halted CPU wakes up.
+        halt_wake_clock: Option<u64>,
+        /// T-state of the HALT bus status.
+        halt_phase: TState,
+        /// Clocks until a halted CPU suspends prefetching.
+        halt_fetch_clocks: u8,
+        /// Clocks from the wake up by INTR to the next prefetch, zero without such a wake up.
+        halt_refill_delay: u8,
+        /// A segment transfer holds off interrupts until the next instruction starts.
+        segment_shadow: bool,
         /// The current sequence is an interrupt entry.
         interrupt_entry: bool,
         /// The current instruction runs in native mode.
@@ -84,6 +94,25 @@ save_state::runtime_state! {
         nmi_line: bool,
         /// Latched NMI request.
         nmi_pending: bool,
+        /// NMI request latched at the end of the last clock.
+        nmi_sampled: bool,
+        /// NMI request latched one clock before `nmi_sampled`.
+        nmi_at_retirement: bool,
+        /// INTR input of the last clock.
+        intr_sampled: bool,
+        /// FLAGS value that the next clock writes to the register.
+        flags_writeback: Option<u16>,
+        /// FLAGS register at the start of the clock, before the write back. The decoder reads IF and
+        /// TF from it.
+        decode_flags: u16,
+        /// Event selected for the next instruction boundary, or `None` before the selection.
+        boundary_interrupt: Option<InterruptEntry>,
+        /// TF at the selection of the boundary event.
+        boundary_trap_flag: bool,
+        /// The instruction boundary accepts INTR.
+        boundary_irq_enabled: bool,
+        /// Clock of the selection of the boundary event.
+        boundary_sample_clock: u64,
         /// A single step trap is due at the next boundary.
         trap_pending: bool,
         /// The current instruction started with TF set.
@@ -112,6 +141,8 @@ save_state::runtime_state! {
         prefetch_suspended: bool,
         /// LOCK prefix active.
         locked: bool,
+        /// LOCK output of the prefix, held until the next first byte or interrupt.
+        prefix_lock_held: bool,
         /// LOCK output of the interrupt acknowledge cycles.
         interrupt_lock: bool,
         /// OPR holds data that the execution unit or the BIU has yet to take.
@@ -187,12 +218,14 @@ save_state::runtime_state! {
         bus_generation: u32,
         /// Clocks until a SUSP request reaches the BIU.
         suspend_delay: u32,
-        /// The queue was full when a fetch could start.
-        fetch_blocked: bool,
-        /// Prefetching restarts after the fetch on the bus.
-        fetch_restart_pending: bool,
+        /// The bus cycle ran a wait state in this clock.
+        wait_clock: bool,
+        /// The end of the fetch on the bus starts the refill of the queue.
+        refill_after_fetch: bool,
         /// The microcode waited for a write before this word.
         write_waited: bool,
+        /// The microcode waited for a write before the last word and continued in sequence.
+        write_lookahead: bool,
         /// The ModR/M entry decode inserts an idle clock.
         group_decode_delay: bool,
         /// Data of the completed fetch before it enters the queue.
@@ -265,8 +298,12 @@ save_state::runtime_state! {
         pc_read_clock: u64,
         /// The last CS write came from OPR.
         cs_transfer_pending: bool,
-        /// A queue flush waits for the BIU.
-        flush_pending: bool,
+        /// Condition that completes the pending queue flush.
+        flush_wait: FlushWait,
+        /// The interrupt entry runs while the flush is pending.
+        flush_overlaps_interrupt: bool,
+        /// A SUSP request follows the pending flush.
+        suspend_after_flush: bool,
         /// The pending flush takes its target from OPR.
         flush_from_operand: bool,
         /// The pending flush takes its target from SIGMA.
@@ -442,12 +479,26 @@ impl NecVx0 {
             instruction_count,
             instruction_start_ip,
             instruction_start_cs,
-            interrupt_delay,
+            halt_bus_earliest,
+            halt_wake_clock,
+            halt_phase,
+            halt_fetch_clocks,
+            halt_refill_delay,
+            segment_shadow,
             interrupt_entry,
             instruction_native,
             intr_line,
             nmi_line,
             nmi_pending,
+            nmi_sampled,
+            nmi_at_retirement,
+            intr_sampled,
+            flags_writeback,
+            decode_flags,
+            boundary_interrupt,
+            boundary_trap_flag,
+            boundary_irq_enabled,
+            boundary_sample_clock,
             trap_pending,
             instruction_trap,
             loader,
@@ -462,6 +513,7 @@ impl NecVx0 {
             extended_opcode,
             prefetch_suspended,
             locked,
+            prefix_lock_held,
             interrupt_lock,
             opr_valid,
             write_data_ready,
@@ -499,9 +551,10 @@ impl NecVx0 {
             fetch_generation,
             bus_generation,
             suspend_delay,
-            fetch_blocked,
-            fetch_restart_pending,
+            wait_clock,
+            refill_after_fetch,
             write_waited,
+            write_lookahead,
             group_decode_delay,
             pending_prefetch_data,
             pending_prefetch_bytes,
@@ -538,7 +591,9 @@ impl NecVx0 {
             cs_clock,
             pc_read_clock,
             cs_transfer_pending,
-            flush_pending,
+            flush_wait,
+            flush_overlaps_interrupt,
+            suspend_after_flush,
             flush_from_operand,
             flush_from_alu,
             flush_delay,
@@ -578,12 +633,26 @@ impl NecVx0 {
             instruction_count: *instruction_count,
             instruction_start_ip: *instruction_start_ip,
             instruction_start_cs: *instruction_start_cs,
-            interrupt_delay: *interrupt_delay,
+            halt_bus_earliest: *halt_bus_earliest,
+            halt_wake_clock: *halt_wake_clock,
+            halt_phase: *halt_phase,
+            halt_fetch_clocks: *halt_fetch_clocks,
+            halt_refill_delay: *halt_refill_delay,
+            segment_shadow: *segment_shadow,
             interrupt_entry: *interrupt_entry,
             instruction_native: *instruction_native,
             intr_line: *intr_line,
             nmi_line: *nmi_line,
             nmi_pending: *nmi_pending,
+            nmi_sampled: *nmi_sampled,
+            nmi_at_retirement: *nmi_at_retirement,
+            intr_sampled: *intr_sampled,
+            flags_writeback: *flags_writeback,
+            decode_flags: *decode_flags,
+            boundary_interrupt: *boundary_interrupt,
+            boundary_trap_flag: *boundary_trap_flag,
+            boundary_irq_enabled: *boundary_irq_enabled,
+            boundary_sample_clock: *boundary_sample_clock,
             trap_pending: *trap_pending,
             instruction_trap: *instruction_trap,
             loader: *loader,
@@ -598,6 +667,7 @@ impl NecVx0 {
             extended_opcode: *extended_opcode,
             prefetch_suspended: *prefetch_suspended,
             locked: *locked,
+            prefix_lock_held: *prefix_lock_held,
             interrupt_lock: *interrupt_lock,
             opr_valid: *opr_valid,
             write_data_ready: *write_data_ready,
@@ -635,9 +705,10 @@ impl NecVx0 {
             fetch_generation: *fetch_generation,
             bus_generation: *bus_generation,
             suspend_delay: *suspend_delay,
-            fetch_blocked: *fetch_blocked,
-            fetch_restart_pending: *fetch_restart_pending,
+            wait_clock: *wait_clock,
+            refill_after_fetch: *refill_after_fetch,
             write_waited: *write_waited,
+            write_lookahead: *write_lookahead,
             group_decode_delay: *group_decode_delay,
             pending_prefetch_data: *pending_prefetch_data,
             pending_prefetch_bytes: *pending_prefetch_bytes,
@@ -674,7 +745,9 @@ impl NecVx0 {
             cs_clock: *cs_clock,
             pc_read_clock: *pc_read_clock,
             cs_transfer_pending: *cs_transfer_pending,
-            flush_pending: *flush_pending,
+            flush_wait: *flush_wait,
+            flush_overlaps_interrupt: *flush_overlaps_interrupt,
+            suspend_after_flush: *suspend_after_flush,
             flush_from_operand: *flush_from_operand,
             flush_from_alu: *flush_from_alu,
             flush_delay: *flush_delay,
@@ -733,12 +806,26 @@ impl save_state::RestoreTarget for NecVx0 {
             instruction_count,
             instruction_start_ip,
             instruction_start_cs,
-            interrupt_delay,
+            halt_bus_earliest,
+            halt_wake_clock,
+            halt_phase,
+            halt_fetch_clocks,
+            halt_refill_delay,
+            segment_shadow,
             interrupt_entry,
             instruction_native,
             intr_line,
             nmi_line,
             nmi_pending,
+            nmi_sampled,
+            nmi_at_retirement,
+            intr_sampled,
+            flags_writeback,
+            decode_flags,
+            boundary_interrupt,
+            boundary_trap_flag,
+            boundary_irq_enabled,
+            boundary_sample_clock,
             trap_pending,
             instruction_trap,
             loader,
@@ -753,6 +840,7 @@ impl save_state::RestoreTarget for NecVx0 {
             extended_opcode,
             prefetch_suspended,
             locked,
+            prefix_lock_held,
             interrupt_lock,
             opr_valid,
             write_data_ready,
@@ -790,9 +878,10 @@ impl save_state::RestoreTarget for NecVx0 {
             fetch_generation,
             bus_generation,
             suspend_delay,
-            fetch_blocked,
-            fetch_restart_pending,
+            wait_clock,
+            refill_after_fetch,
             write_waited,
+            write_lookahead,
             group_decode_delay,
             pending_prefetch_data,
             pending_prefetch_bytes,
@@ -829,7 +918,9 @@ impl save_state::RestoreTarget for NecVx0 {
             cs_clock,
             pc_read_clock,
             cs_transfer_pending,
-            flush_pending,
+            flush_wait,
+            flush_overlaps_interrupt,
+            suspend_after_flush,
             flush_from_operand,
             flush_from_alu,
             flush_delay,
@@ -869,12 +960,26 @@ impl save_state::RestoreTarget for NecVx0 {
             instruction_count,
             instruction_start_ip,
             instruction_start_cs,
-            interrupt_delay,
+            halt_bus_earliest,
+            halt_wake_clock,
+            halt_phase,
+            halt_fetch_clocks,
+            halt_refill_delay,
+            segment_shadow,
             interrupt_entry,
             instruction_native,
             intr_line,
             nmi_line,
             nmi_pending,
+            nmi_sampled,
+            nmi_at_retirement,
+            intr_sampled,
+            flags_writeback,
+            decode_flags,
+            boundary_interrupt,
+            boundary_trap_flag,
+            boundary_irq_enabled,
+            boundary_sample_clock,
             trap_pending,
             instruction_trap,
             loader,
@@ -889,6 +994,7 @@ impl save_state::RestoreTarget for NecVx0 {
             extended_opcode,
             prefetch_suspended,
             locked,
+            prefix_lock_held,
             interrupt_lock,
             opr_valid,
             write_data_ready,
@@ -926,9 +1032,10 @@ impl save_state::RestoreTarget for NecVx0 {
             fetch_generation,
             bus_generation,
             suspend_delay,
-            fetch_blocked,
-            fetch_restart_pending,
+            wait_clock,
+            refill_after_fetch,
             write_waited,
+            write_lookahead,
             group_decode_delay,
             pending_prefetch_data,
             pending_prefetch_bytes,
@@ -965,7 +1072,9 @@ impl save_state::RestoreTarget for NecVx0 {
             cs_clock,
             pc_read_clock,
             cs_transfer_pending,
-            flush_pending,
+            flush_wait,
+            flush_overlaps_interrupt,
+            suspend_after_flush,
             flush_from_operand,
             flush_from_alu,
             flush_delay,

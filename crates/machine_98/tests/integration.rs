@@ -81,12 +81,15 @@ fn run_to_timer_event(machine: &mut Pc9801Vm) -> u64 {
     }
 }
 
+/// Clocks from the interrupt request to the first clock of a halted V30 outside the halt.
+const HALT_WAKE_CLOCKS: u64 = 3;
+
 #[test]
 fn event_at_budget_boundary_wakes_cpu_on_next_run() {
     let mut machine = halted_timer_machine();
     run_to_timer_event(&mut machine);
 
-    machine.run_for(1);
+    machine.run_for(HALT_WAKE_CLOCKS);
 
     assert!(!machine.cpu.halted());
 }

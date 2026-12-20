@@ -1,12 +1,13 @@
 //! Restart of the instruction stream at a new address from outside the core.
 
-use super::{CS, IP, NecVx0};
+use super::{CS, FlushWait, IP, NecVx0};
 use crate::TState;
 
 impl NecVx0 {
     /// Flushes the prefetch queue and restarts fetching at `segment:offset`.
     ///
-    /// Between instructions a pending interrupt still starts. A halted CPU stays halted and
+    /// Between instructions a pending interrupt still starts. The CPU selects it again from the
+    /// interrupt inputs and the flags at the new address. A halted CPU stays halted and
     /// continues at the new address after it wakes up. Inside an instruction the execution unit
     /// aborts the instruction or interrupt sequence and its bus cycle. An aborted instruction or
     /// interrupt sequence leaves the registers with the values of that clock. A code fetch on
@@ -19,8 +20,15 @@ impl NecVx0 {
         }
         self.registers[CS] = segment;
         self.registers[IP] = offset;
-        self.flush_pending = false;
+        self.boundary_interrupt = None;
+        self.flush_wait = FlushWait::None;
+        self.flush_overlaps_interrupt = false;
+        self.suspend_after_flush = false;
         self.complete_prefetch_flush(offset, false, false);
+        self.halt_fetch_clocks = 0;
+        if !self.halted {
+            self.halt_bus_earliest = None;
+        }
         self.prefetch_suspended = self.halted;
         self.next_queue_status = 2;
     }
@@ -29,10 +37,12 @@ impl NecVx0 {
     /// the state between instructions and cancels the execution unit bus cycle in flight.
     fn abort_instruction(&mut self) {
         self.clear_instruction_state();
+        self.finish_flags_writeback();
         self.interrupt_entry = false;
         self.request_pending = false;
         self.request_queued = false;
         self.request_write_accepted = false;
+        self.prefix_lock_held = false;
         self.interrupt_lock = false;
         self.micro_branch_delay = false;
         self.alu_repeat_delay = false;
@@ -74,6 +84,7 @@ impl NecVx0 {
         self.displacement = initial.displacement;
         self.effective_address = initial.effective_address;
         self.write_waited = initial.write_waited;
+        self.write_lookahead = initial.write_lookahead;
         self.request_bytes_completed = initial.request_bytes_completed;
         self.request_read_data = initial.request_read_data;
         self.write_data = initial.write_data;
@@ -81,7 +92,10 @@ impl NecVx0 {
         self.flush_from_alu = initial.flush_from_alu;
         self.flush_delay = initial.flush_delay;
         self.flush_ip = initial.flush_ip;
-        self.interrupt_delay = initial.interrupt_delay;
+        self.segment_shadow = initial.segment_shadow;
+        self.boundary_trap_flag = initial.boundary_trap_flag;
+        self.boundary_irq_enabled = initial.boundary_irq_enabled;
+        self.boundary_sample_clock = initial.boundary_sample_clock;
         self.trap_pending = initial.trap_pending;
         self.instruction_trap = initial.instruction_trap;
     }
@@ -92,6 +106,43 @@ mod tests {
     use common::{Cpu as _, SegmentRegister};
 
     use crate::necvx0::test_support::*;
+
+    #[test]
+    fn redirect_around_a_halt_exit_restarts_prefetching() {
+        for model in MODELS {
+            for trap in [false, true] {
+                let mut redirects = 0;
+                for clock in 1..120 {
+                    let (mut cpu, mut bus) = setup(model, &[0xF4]);
+                    bus.set_vector(1, HANDLER_SEGMENT);
+                    let flags = cpu.flags();
+                    if trap {
+                        cpu.set_flags(flags | 0x0100);
+                    } else {
+                        bus.interrupts.nmi_at = Some(12);
+                    }
+                    cpu.run_for(clock, &mut bus);
+                    if cpu.halted() {
+                        continue;
+                    }
+                    redirects += 1;
+                    bus.interrupts.nmi_at = None;
+                    cpu.set_flags(flags);
+                    cpu.load_segment_real_mode(SegmentRegister::CS, TARGET_SEGMENT);
+                    cpu.set_ip(0);
+                    run_to_halt(&mut cpu, &mut bus);
+                    let context = format!("{model:?} trap {trap} clock {clock}");
+                    assert_eq!(bus.memory[MARKER], 0xA5, "{context}");
+                    assert_eq!(
+                        (cpu.cs(), cpu.ip()),
+                        (TARGET_SEGMENT, TARGET_END),
+                        "{context}"
+                    );
+                }
+                assert!(redirects != 0, "{model:?} trap {trap}");
+            }
+        }
+    }
 
     #[test]
     fn redirect_at_a_yield_stop_works_in_every_bus_state() {
