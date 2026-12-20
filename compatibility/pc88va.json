@@ -10,13 +10,17 @@
     {
       "title": "Arrantia VA Special",
       "title-original": "アランティアVAスペシャル",
+      "developer": "Kurohige Soft",
+      "publisher": "Cross Media Soft",
+      "year": 1988,
+      "genre": "Shooter",
       "notes": {
-        "en": "Graphic glitches and input issues",
-        "ja": "表示の乱れと入力の不具合があります"
+        "en": "The menus need the numeric keypad",
+        "ja": "メニューの操作にはテンキーが必要です"
       },
       "machine": "PC88VA2",
-      "status": "broken",
-      "version": "2026.12.3"
+      "status": "working",
+      "version": "2026.12.8"
     },
     {
       "title": "Art of War",
