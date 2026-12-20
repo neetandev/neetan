@@ -1397,10 +1397,12 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.update_sub_clock();
     }
 
-    /// Clears the busy flag on a sub read of the busy port and arms the pending
-    /// clear-window used to detect a read-modify-write CLR sequence.
+    /// Clears the busy flag on a sub read of the busy port, ends a pending delayed
+    /// set and arms the pending clear-window used to detect a read-modify-write
+    /// CLR sequence.
     pub(crate) fn clear_sub_busy_on_read(&mut self) {
         self.sub_busy = false;
+        self.scheduler.cancel(EventFm7::SubBusyClearDelay);
         self.busy_clear_pending = true;
         let delay = self.busy_clear_disarm_cycles();
         self.scheduler
