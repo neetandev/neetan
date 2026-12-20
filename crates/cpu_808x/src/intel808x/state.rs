@@ -5,7 +5,7 @@ use save_state::{StateValidationError, ValidateState};
 use super::{
     AluInput, AluOp, BusRequest, ExecutionUnitState, INTR_PIN_ENTRY, INVALID_METHOD, Intel808x,
     Intel808xModel, MC_IMAGES, MC_INSTRUCTION_TABLE, MICROCODE_ADDRESS_LIMIT, MicrocodeState,
-    NMI_ENTRY, Segment, TRAP_ENTRY,
+    NMI_ENTRY, NMI_SAMPLE_COUNT, OPCODE_CLC, OPCODE_CMC, OPCODE_STD, Segment, TRAP_ENTRY,
 };
 use crate::{BusStatus, PrefetchQueue, QueueReadState, TState, bus_bridge::BusBridge};
 
@@ -117,13 +117,17 @@ save_state::runtime_state! {
         io_requested: bool,
         /// The BIU may prefetch.
         prefetching: bool,
-        /// Prefetching restarts at the end of the clock, after a queue flush or when an
-        /// interrupt sequence releases the BIU of a halted CPU.
+        /// Prefetching restarts at the end of the clock after a queue flush.
         flushing: bool,
         /// The last clock was the T4 clock of a bus cycle.
         t4: bool,
         /// The clock before the last one was the T4 clock of a bus cycle.
         t5: bool,
+        /// The clock two before the last one was the T4 clock of a bus cycle.
+        t6: bool,
+        /// HLT blocks new prefetches. The block ends two clocks after the T4 of a bus cycle that
+        /// completes while the halt ends.
+        halt_blocks_prefetch: bool,
         /// The queue holds enough bytes to stop prefetching.
         queue_filled: bool,
         /// The last clock took a byte from the queue and `queue_bytes` still counts it.
@@ -144,18 +148,23 @@ save_state::runtime_state! {
         intr_line: bool,
         /// Level of the NMI input.
         nmi_line: bool,
+        /// Consecutive clocks with a high NMI input, at most 2.
+        nmi_samples: u8,
         /// A latched NMI request waits.
         nmi_pending: bool,
-        /// The shadow flags were copied into the inhibit flags for this instruction boundary.
+        /// FLAGS value that the execution unit writes at the start of the next clock.
+        flags_writeback: Option<u16>,
+        /// Opcode of the flag control instruction that writes FLAGS at the start of the next
+        /// clock.
+        flag_control_opcode: Option<u8>,
+        /// The interrupt flag and the shadow were latched for this instruction boundary.
         boundary_checked: bool,
+        /// Maskable interrupts are enabled at this instruction boundary.
+        boundary_interrupt_enabled: bool,
         /// A single step trap waits.
         trap: bool,
-        /// The last instruction blocks maskable interrupts for one instruction.
-        intr_shadow: bool,
         /// The last instruction blocks all interrupts for one instruction.
         all_shadow: bool,
-        /// Maskable interrupts are blocked for the next instruction.
-        inhibit_intr: bool,
         /// All interrupts are blocked for the next instruction.
         inhibit_all: bool,
         /// Microcode entry of the interrupt sequence that the loader starts, 0 for none.
@@ -196,10 +205,6 @@ save_state::runtime_state! {
         bus_bridge: BusBridge,
         /// IP that the interrupt sequence in progress returns to.
         interrupt_return_ip: u16,
-        /// The stored INTR sample predates a stop for a yield request.
-        resample_interrupt_line: bool,
-        /// A rising edge of the NMI input sets the NMI latch at the end of the clock.
-        nmi_edge: bool,
     }
 }
 
@@ -286,6 +291,19 @@ impl ValidateState<Intel808xModel> for Intel808xState {
                 "8088/8086 group of the loaded opcode is invalid",
             ));
         }
+        if self.nmi_samples > NMI_SAMPLE_COUNT {
+            return Err(StateValidationError::new(
+                "8088/8086 NMI sample count is invalid",
+            ));
+        }
+        if !matches!(
+            self.flag_control_opcode,
+            None | Some(OPCODE_CMC | OPCODE_CLC..=OPCODE_STD)
+        ) {
+            return Err(StateValidationError::new(
+                "8088/8086 flag control opcode is invalid",
+            ));
+        }
         if !matches!(self.io_segment, 0..=3 | 9) || self.request.segment > 3 {
             return Err(StateValidationError::new(
                 "8088/8086 transfer segment is invalid",
@@ -355,6 +373,8 @@ impl Intel808x {
             flushing,
             t4,
             t5,
+            t6,
+            halt_blocks_prefetch,
             queue_filled,
             dequeueing,
             lock,
@@ -365,12 +385,14 @@ impl Intel808x {
             ready,
             intr_line,
             nmi_line,
+            nmi_samples,
             nmi_pending,
+            flags_writeback,
+            flag_control_opcode,
             boundary_checked,
+            boundary_interrupt_enabled,
             trap,
-            intr_shadow,
             all_shadow,
-            inhibit_intr,
             inhibit_all,
             interrupt_entry,
             cycle_count,
@@ -391,8 +413,6 @@ impl Intel808x {
             pending,
             bus_bridge,
             interrupt_return_ip,
-            resample_interrupt_line,
-            nmi_edge,
         } = self;
         Intel808xState {
             registers: *registers,
@@ -450,6 +470,8 @@ impl Intel808x {
             flushing: *flushing,
             t4: *t4,
             t5: *t5,
+            t6: *t6,
+            halt_blocks_prefetch: *halt_blocks_prefetch,
             queue_filled: *queue_filled,
             dequeueing: *dequeueing,
             lock: *lock,
@@ -460,12 +482,14 @@ impl Intel808x {
             ready: *ready,
             intr_line: *intr_line,
             nmi_line: *nmi_line,
+            nmi_samples: *nmi_samples,
             nmi_pending: *nmi_pending,
+            flags_writeback: *flags_writeback,
+            flag_control_opcode: *flag_control_opcode,
             boundary_checked: *boundary_checked,
+            boundary_interrupt_enabled: *boundary_interrupt_enabled,
             trap: *trap,
-            intr_shadow: *intr_shadow,
             all_shadow: *all_shadow,
-            inhibit_intr: *inhibit_intr,
             inhibit_all: *inhibit_all,
             interrupt_entry: *interrupt_entry,
             cycle_count: *cycle_count,
@@ -486,8 +510,6 @@ impl Intel808x {
             pending: *pending,
             bus_bridge: *bus_bridge,
             interrupt_return_ip: *interrupt_return_ip,
-            resample_interrupt_line: *resample_interrupt_line,
-            nmi_edge: *nmi_edge,
         }
     }
 
@@ -566,6 +588,8 @@ impl save_state::RestoreTarget for Intel808x {
             flushing,
             t4,
             t5,
+            t6,
+            halt_blocks_prefetch,
             queue_filled,
             dequeueing,
             lock,
@@ -576,12 +600,14 @@ impl save_state::RestoreTarget for Intel808x {
             ready,
             intr_line,
             nmi_line,
+            nmi_samples,
             nmi_pending,
+            flags_writeback,
+            flag_control_opcode,
             boundary_checked,
+            boundary_interrupt_enabled,
             trap,
-            intr_shadow,
             all_shadow,
-            inhibit_intr,
             inhibit_all,
             interrupt_entry,
             cycle_count,
@@ -602,8 +628,6 @@ impl save_state::RestoreTarget for Intel808x {
             pending,
             bus_bridge,
             interrupt_return_ip,
-            resample_interrupt_line,
-            nmi_edge,
         } = state;
         *self = Self {
             registers,
@@ -662,6 +686,8 @@ impl save_state::RestoreTarget for Intel808x {
             flushing,
             t4,
             t5,
+            t6,
+            halt_blocks_prefetch,
             queue_filled,
             dequeueing,
             lock,
@@ -672,12 +698,14 @@ impl save_state::RestoreTarget for Intel808x {
             ready,
             intr_line,
             nmi_line,
+            nmi_samples,
             nmi_pending,
+            flags_writeback,
+            flag_control_opcode,
             boundary_checked,
+            boundary_interrupt_enabled,
             trap,
-            intr_shadow,
             all_shadow,
-            inhibit_intr,
             inhibit_all,
             interrupt_entry,
             cycle_count,
@@ -698,8 +726,6 @@ impl save_state::RestoreTarget for Intel808x {
             pending,
             bus_bridge,
             interrupt_return_ip,
-            resample_interrupt_line,
-            nmi_edge,
         };
     }
 }

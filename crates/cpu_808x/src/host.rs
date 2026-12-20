@@ -7,8 +7,8 @@ use crate::BusStatus;
 /// The core calls these methods from `Intel808x::clock` in a fixed order. One call to `clock`
 /// is one CPU clock and ends with `tick`.
 pub trait Host {
-    /// Returns the READY input. Called first in every clock. A low READY in T3 or TWait
-    /// inserts a wait state.
+    /// Returns the READY input. Called in every clock after `interrupt_pending`. A low READY in
+    /// T3 or TWait inserts a wait state.
     fn ready(&mut self) -> bool;
 
     /// Starts a bus cycle. Called in T1 with the latched 20-bit address (16-bit for I/O),
@@ -41,8 +41,8 @@ pub trait Host {
     /// BIU schedules the next T1.
     fn set_passive_or_halt(&mut self, passive: bool);
 
-    /// Returns the INTR input. Called near the end of every clock. The core uses the value
-    /// from the next clock on.
+    /// Returns the INTR input. Called first in every clock. The core uses the value in the same
+    /// clock.
     fn interrupt_pending(&mut self) -> bool;
 
     /// Advances the system by one CPU clock. Called last in every clock.
@@ -50,7 +50,7 @@ pub trait Host {
 
     /// Returns true to keep the loader from starting the next instruction or interrupt, and a
     /// halted CPU from waking up. Called in each clock in which the loader would take the first
-    /// byte of an instruction or start an interrupt, and in each clock of a halted CPU. The
+    /// byte of an instruction or start an interrupt, and in each clock of a halt state. The
     /// prefetcher keeps running while the hold lasts.
     fn hold_instruction_start(&mut self) -> bool {
         false

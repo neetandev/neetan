@@ -202,7 +202,7 @@ pub(super) static MC_INSTRUCTION_TABLE: [InstructionEntry; 256] = [
         ],
     }, // 06
     InstructionEntry {
-        group: 0x3FCD,
+        group: 0x1003FCD,
         word: true,
         extension_delay: false,
         entry: [
@@ -266,7 +266,7 @@ pub(super) static MC_INSTRUCTION_TABLE: [InstructionEntry; 256] = [
         ],
     }, // 0E
     InstructionEntry {
-        group: 0x3FCD,
+        group: 0x1003FCD,
         word: true,
         extension_delay: false,
         entry: [
@@ -330,7 +330,7 @@ pub(super) static MC_INSTRUCTION_TABLE: [InstructionEntry; 256] = [
         ],
     }, // 16
     InstructionEntry {
-        group: 0x3FCD,
+        group: 0x1003FCD,
         word: true,
         extension_delay: false,
         entry: [
@@ -394,7 +394,7 @@ pub(super) static MC_INSTRUCTION_TABLE: [InstructionEntry; 256] = [
         ],
     }, // 1E
     InstructionEntry {
-        group: 0x3FCD,
+        group: 0x1003FCD,
         word: true,
         extension_delay: false,
         entry: [
@@ -1282,7 +1282,7 @@ pub(super) static MC_INSTRUCTION_TABLE: [InstructionEntry; 256] = [
         ],
     }, // 8D
     InstructionEntry {
-        group: 0x3CDF,
+        group: 0x1003CDF,
         word: true,
         extension_delay: false,
         entry: [
@@ -2146,7 +2146,7 @@ pub(super) static MC_INSTRUCTION_TABLE: [InstructionEntry; 256] = [
         ],
     }, // F9
     InstructionEntry {
-        group: 0x3B8D,
+        group: 0x803B8D,
         word: true,
         extension_delay: false,
         entry: [
@@ -4891,7 +4891,7 @@ impl Intel808x {
             // F     -> OPR       6   W,RNI DS,P0
             // ------------------------------------------------------------
             97 => {
-                self.set_opr(self.flags());
+                self.set_opr(self.forwarded_flags());
                 self.mc_bus(true, false, true, 2, 3);
             }
             // 034: 001011???.00
@@ -4994,7 +4994,7 @@ impl Intel808x {
             // OPR   -> F         4   none  RNI
             // ------------------------------------------------------------
             107 => {
-                self.set_flags((self.opr() & 0xFFD5) | 0xF002);
+                self.write_flags((self.opr() & 0xFFD5) | 0xF002);
                 if !self.skip_rni {
                     self.rni = true;
                     self.in_instruction = false;
@@ -6258,8 +6258,9 @@ impl Intel808x {
             // ------------------------------------------------------------
             211 => {
                 self.flush_queue();
-                self.set_flags(
-                    ((u32::from(self.flags()) & !1) | u32::from(self.get_alu_cf())) as u16,
+                self.write_flags(
+                    ((u32::from(self.forwarded_flags()) & !1) | u32::from(self.get_alu_cf()))
+                        as u16,
                 );
                 self.microcode_pointer = self.microcode_return;
                 self.state = MicrocodeState::SingleCycleWait;
@@ -6278,8 +6279,9 @@ impl Intel808x {
             213 => {
                 self.set_sr(1, self.opr());
                 self.flush_queue();
-                self.set_flags(
-                    ((u32::from(self.flags()) & !1) | u32::from(self.get_alu_cf())) as u16,
+                self.write_flags(
+                    ((u32::from(self.forwarded_flags()) & !1) | u32::from(self.get_alu_cf()))
+                        as u16,
                 );
                 self.microcode_pointer = self.microcode_return;
                 self.state = MicrocodeState::SingleCycleWait;
@@ -6307,7 +6309,7 @@ impl Intel808x {
             // OPR   -> F
             // ------------------------------------------------------------
             11 => {
-                self.set_flags((self.opr() & 0xFFD5) | 0xF002);
+                self.write_flags((self.opr() & 0xFFD5) | 0xF002);
             }
             // 0cb:
             // ------------------------------------------------------------
@@ -6617,17 +6619,17 @@ impl Intel808x {
             //                    5   XC    RELJMP
             // ------------------------------------------------------------
             240 => {
-                let overflow: bool = (self.flags() & 0x800) != 0;
-                let carry: bool = (self.flags() & 1) != 0;
-                let zero: bool = (self.flags() & 0x40) != 0;
-                let sign: bool = (self.flags() & 0x80) != 0;
+                let overflow: bool = (self.forwarded_flags() & 0x800) != 0;
+                let carry: bool = (self.forwarded_flags() & 1) != 0;
+                let zero: bool = (self.forwarded_flags() & 0x40) != 0;
+                let sign: bool = (self.forwarded_flags() & 0x80) != 0;
                 let conditions: [bool; 8] = [
                     overflow,
                     carry,
                     zero,
                     carry || zero,
                     sign,
-                    (self.flags() & 4) != 0,
+                    (self.forwarded_flags() & 4) != 0,
                     sign != overflow,
                     sign != overflow || zero,
                 ];
@@ -6825,7 +6827,7 @@ impl Intel808x {
             // F     -> tmpa
             // ------------------------------------------------------------
             257 => {
-                self.set_tmpa(self.flags());
+                self.set_tmpa(self.forwarded_flags());
             }
             // 102:
             // ------------------------------------------------------------
@@ -6842,7 +6844,7 @@ impl Intel808x {
             // tmpa  -> F         4   none  RNI
             // ------------------------------------------------------------
             259 => {
-                self.set_flags((self.tmpa() & 0xFFD5) | 0xF002);
+                self.write_flags((self.tmpa() & 0xFFD5) | 0xF002);
                 if !self.skip_rni {
                     self.rni = true;
                     self.in_instruction = false;
@@ -6861,7 +6863,7 @@ impl Intel808x {
             // F     -> X         4   none  RNI
             // ------------------------------------------------------------
             261 => {
-                self.set_rb(4, self.flags() as u8);
+                self.set_rb(4, self.forwarded_flags() as u8);
                 if !self.skip_rni {
                     self.rni = true;
                     self.in_instruction = false;
@@ -6978,8 +6980,9 @@ impl Intel808x {
             //                    4   none  RTN
             // ------------------------------------------------------------
             271 => {
-                self.set_flags(
-                    ((u32::from(self.flags()) & !1) | u32::from(self.get_alu_cf())) as u16,
+                self.write_flags(
+                    ((u32::from(self.forwarded_flags()) & !1) | u32::from(self.get_alu_cf()))
+                        as u16,
                 );
                 self.microcode_pointer = self.microcode_return;
                 self.state = MicrocodeState::SingleCycleWait;
@@ -7179,9 +7182,9 @@ impl Intel808x {
                 let sigma: u32 = u32::from(self.do_alu_fixed(AluOp::DEC, AluInput::TmpC));
                 self.set_rw(1, sigma as u16);
                 if if (self.group & GROUP_F1_ZZ_FROM_PREFIX) != 0 {
-                    ((self.flags() & 0x40) != 0) == (self.f1 && self.repne)
+                    ((self.forwarded_flags() & 0x40) != 0) == (self.f1 && self.repne)
                 } else {
-                    ((self.flags() & 0x40) != 0) != ((self.opcode & 1) != 0)
+                    ((self.forwarded_flags() & 0x40) != 0) != ((self.opcode & 1) != 0)
                 } {
                     self.microcode_pointer = (self.microcode_pointer & 0x1FF0) | 0xC;
                     self.state = MicrocodeState::SingleCycleWait;
@@ -7382,9 +7385,9 @@ impl Intel808x {
                     ((if (value & 0x80) != 0 { 0xFF00 } else { 0 }) | (value & 0xFF)) as u16,
                 );
                 if if (self.group & GROUP_F1_ZZ_FROM_PREFIX) != 0 {
-                    ((self.flags() & 0x40) != 0) == (self.f1 && self.repne)
+                    ((self.forwarded_flags() & 0x40) != 0) == (self.f1 && self.repne)
                 } else {
-                    ((self.flags() & 0x40) != 0) != ((self.opcode & 1) != 0)
+                    ((self.forwarded_flags() & 0x40) != 0) != ((self.opcode & 1) != 0)
                 } {
                     self.microcode_pointer = (self.microcode_pointer & 0x1FF0) | 4;
                     self.state = MicrocodeState::SingleCycleWait;
@@ -8297,8 +8300,9 @@ impl Intel808x {
             //                    4   none  RTN
             // ------------------------------------------------------------
             361 => {
-                self.set_flags(
-                    ((u32::from(self.flags()) & !1) | u32::from(self.get_alu_cf())) as u16,
+                self.write_flags(
+                    ((u32::from(self.forwarded_flags()) & !1) | u32::from(self.get_alu_cf()))
+                        as u16,
                 );
                 self.microcode_pointer = self.microcode_return;
                 self.state = MicrocodeState::SingleCycleWait;
@@ -8433,8 +8437,9 @@ impl Intel808x {
             // ------------------------------------------------------------
             370 => {
                 self.do_alu_fixed(AluOp::LRCY, AluInput::TmpC);
-                self.set_flags(
-                    ((u32::from(self.flags()) & !1) | u32::from(self.get_alu_cf())) as u16,
+                self.write_flags(
+                    ((u32::from(self.forwarded_flags()) & !1) | u32::from(self.get_alu_cf()))
+                        as u16,
                 );
                 self.microcode_pointer = self.microcode_return;
                 self.state = MicrocodeState::SingleCycleWait;
@@ -8583,8 +8588,8 @@ impl Intel808x {
             // F     -> OPR       4   CITF  none
             // ------------------------------------------------------------
             385 => {
-                self.set_opr(self.flags());
-                self.set_flags((u32::from(self.flags()) & !0x300) as u16);
+                self.set_opr(self.forwarded_flags());
+                self.write_flags((u32::from(self.forwarded_flags()) & !0x300) as u16);
             }
             // 1a5:
             // ------------------------------------------------------------
@@ -8649,7 +8654,7 @@ impl Intel808x {
             //                    0   OF       3
             // ------------------------------------------------------------
             391 => {
-                if (self.flags() & 0x800) != 0 {
+                if (self.forwarded_flags() & 0x800) != 0 {
                     self.microcode_pointer = (self.microcode_pointer & 0x1FF0) | 3;
                     self.state = MicrocodeState::SingleCycleWait;
                 }
@@ -8811,8 +8816,9 @@ impl Intel808x {
                 let sigma: u32 = u32::from(self.do_alu_fixed(AluOp::NEG, AluInput::TmpB));
                 self.set_tmpb(sigma as u16);
                 self.f1 = !self.f1;
-                self.set_flags(
-                    ((u32::from(self.flags()) & !1) | u32::from(self.get_alu_cf())) as u16,
+                self.write_flags(
+                    ((u32::from(self.forwarded_flags()) & !1) | u32::from(self.get_alu_cf()))
+                        as u16,
                 );
                 self.microcode_pointer = self.microcode_return;
                 self.state = MicrocodeState::SingleCycleWait;
@@ -8822,8 +8828,9 @@ impl Intel808x {
             //                    4   none  RTN
             // ------------------------------------------------------------
             405 => {
-                self.set_flags(
-                    ((u32::from(self.flags()) & !1) | u32::from(self.get_alu_cf())) as u16,
+                self.write_flags(
+                    ((u32::from(self.forwarded_flags()) & !1) | u32::from(self.get_alu_cf()))
+                        as u16,
                 );
                 self.microcode_pointer = self.microcode_return;
                 self.state = MicrocodeState::SingleCycleWait;
@@ -8956,9 +8963,10 @@ impl Intel808x {
             // ------------------------------------------------------------
             414 => {
                 self.set_internal_carry(false);
-                self.set_flags((u32::from(self.flags()) & !0x801) as u16);
-                self.set_flags(
-                    ((u32::from(self.flags()) & !1) | u32::from(self.get_alu_cf())) as u16,
+                self.write_flags((u32::from(self.forwarded_flags()) & !0x801) as u16);
+                self.write_flags(
+                    ((u32::from(self.forwarded_flags()) & !1) | u32::from(self.get_alu_cf()))
+                        as u16,
                 );
                 self.microcode_pointer = self.microcode_return;
                 self.state = MicrocodeState::SingleCycleWait;
@@ -8999,7 +9007,7 @@ impl Intel808x {
             //                    0   Z        8
             // ------------------------------------------------------------
             417 => {
-                if (self.flags() & 0x40) != 0 {
+                if (self.forwarded_flags() & 0x40) != 0 {
                     self.microcode_pointer = (self.microcode_pointer & 0x1FF0) | 8;
                     self.state = MicrocodeState::SingleCycleWait;
                 }
@@ -9010,9 +9018,10 @@ impl Intel808x {
             // ------------------------------------------------------------
             418 => {
                 self.set_internal_carry(true);
-                self.set_flags(self.flags() | 0x801);
-                self.set_flags(
-                    ((u32::from(self.flags()) & !1) | u32::from(self.get_alu_cf())) as u16,
+                self.write_flags(self.forwarded_flags() | 0x801);
+                self.write_flags(
+                    ((u32::from(self.forwarded_flags()) & !1) | u32::from(self.get_alu_cf()))
+                        as u16,
                 );
                 self.microcode_pointer = self.microcode_return;
                 self.state = MicrocodeState::SingleCycleWait;
@@ -9229,8 +9238,9 @@ impl Intel808x {
             // ------------------------------------------------------------
             432 => {
                 self.set_tmpb(self.opr());
-                self.set_flags(
-                    ((u32::from(self.flags()) & !1) | u32::from(self.get_alu_cf())) as u16,
+                self.write_flags(
+                    ((u32::from(self.forwarded_flags()) & !1) | u32::from(self.get_alu_cf()))
+                        as u16,
                 );
                 self.microcode_pointer = self.microcode_return;
                 self.state = MicrocodeState::SingleCycleWait;
@@ -9241,8 +9251,9 @@ impl Intel808x {
             // ------------------------------------------------------------
             433 => {
                 self.set_ind(self.tmpa());
-                self.set_flags(
-                    ((u32::from(self.flags()) & !1) | u32::from(self.get_alu_cf())) as u16,
+                self.write_flags(
+                    ((u32::from(self.forwarded_flags()) & !1) | u32::from(self.get_alu_cf()))
+                        as u16,
                 );
                 self.microcode_pointer = self.microcode_return;
                 self.state = MicrocodeState::SingleCycleWait;
@@ -9276,7 +9287,7 @@ impl Intel808x {
             // ZERO  -> F
             // ------------------------------------------------------------
             54 => {
-                self.set_flags(0 & 0xFFD5 | 0xF002);
+                self.write_flags(0 & 0xFFD5 | 0xF002);
             }
             // 1e8: 110000000.01
             // Opcodes: none

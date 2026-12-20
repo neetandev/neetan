@@ -7,7 +7,7 @@
 //! device access raises holds the next instruction start and ends the run at the next
 //! instruction boundary.
 
-use super::Intel808x;
+use super::{Intel808x, NMI_SAMPLE_COUNT};
 use crate::{BusStatus, Host, TState, bus_bridge::BusBridge};
 
 /// Clocks that a run may continue past its budget while a yield request waits for an
@@ -127,10 +127,6 @@ impl Intel808x {
         {
             self.fast_forward_halted(start_cycle - return_cycle);
         }
-        if self.resample_interrupt_line {
-            self.resample_interrupt_line = false;
-            self.intr_line = bus.has_irq();
-        }
         let mut consumed = 0;
         loop {
             if self.halted_with_idle_bus() && !self.halt_wake_pending(bus) {
@@ -142,10 +138,13 @@ impl Intel808x {
                 break;
             }
             bus.set_current_cycle(start_cycle + consumed);
-            if bus.has_nmi() {
+            if self.nmi_line {
+                if self.nmi_samples == NMI_SAMPLE_COUNT {
+                    self.set_nmi_line(false);
+                }
+            } else if bus.has_nmi() {
                 bus.acknowledge_nmi();
                 self.set_nmi_line(true);
-                self.set_nmi_line(false);
             }
             self.clock(&mut SystemBusHost {
                 bus,
@@ -156,7 +155,6 @@ impl Intel808x {
                 break;
             }
             if bridge.yield_latched() && (self.at_instruction_boundary() || self.halted()) {
-                self.resample_interrupt_line = true;
                 break;
             }
         }
@@ -174,10 +172,15 @@ impl Intel808x {
         self.halted() && self.bus_t_state == TState::TIdle
     }
 
-    /// Returns true when an interrupt input or the INTR sample of the last clock asks a halted
-    /// CPU to wake up. A pending INTR counts also with interrupts disabled.
+    /// Returns true when an interrupt input asks a halted CPU to wake up or the loader already
+    /// took an interrupt. A pending INTR counts also with interrupts disabled.
     fn halt_wake_pending<B: common::Bus>(&self, bus: &B) -> bool {
-        self.nmi_edge || self.nmi_pending || self.intr_line || bus.has_nmi() || bus.has_irq()
+        self.nmi_line
+            || self.nmi_pending
+            || self.trap
+            || self.interrupt_entry != 0
+            || bus.has_nmi()
+            || bus.has_irq()
     }
 
     /// Runs `clocks` clocks of a halted CPU with an idle bus, INTR low and no hold. Once a clock
@@ -207,7 +210,7 @@ impl Intel808x {
 mod tests {
     use common::Cpu as _;
 
-    use super::{SystemBusHost, YIELD_OVERRUN_LIMIT};
+    use super::{NMI_SAMPLE_COUNT, SystemBusHost, YIELD_OVERRUN_LIMIT};
     use crate::{TState, intel808x::test_support::*};
 
     /// Cycles of periodic maskable interrupts up to `total`.
@@ -711,6 +714,121 @@ mod tests {
                 "{model:?}: no acknowledge after the request is withdrawn"
             );
             assert_eq!((cpu.cs(), cpu.ip()), (CODE_SEGMENT, 10), "{model:?}");
+        }
+    }
+
+    #[test]
+    fn flags_written_at_a_yield_stop_decide_about_the_interrupt() {
+        let program = [0x40, 0x40, 0xF4];
+        for model in MODELS {
+            for enabled in [false, true] {
+                let (mut cpu, mut bus) = setup(model, &program);
+                let initial = if enabled { 0 } else { 0x0200 };
+                common::Cpu::set_flags(&mut cpu, initial);
+                run_until(&mut cpu, &mut bus, 1, |cpu, _| instruction_in_progress(cpu));
+                cpu.bus_bridge.latch_yield();
+                cpu.run_for(LONG_RUN, &mut bus);
+                bus.interrupts.raise(bus.cycle, IRQ_VECTOR);
+                common::Cpu::set_flags(&mut cpu, 0x0200 ^ initial);
+                run_to_halt(&mut cpu, &mut bus);
+                let context = format!("{model:?} enabled {enabled}");
+                assert_eq!(
+                    bus.interrupts.acknowledge_cycles.len(),
+                    usize::from(enabled),
+                    "{context}"
+                );
+                if enabled {
+                    assert_eq!(stack_top(&cpu, &bus), 1, "{context}");
+                }
+            }
+        }
+    }
+
+    /// Runs `program` with `flags`, stops at every clock after its first instruction at which a
+    /// yield request can stop the CPU, raises INTR there and writes the FLAGS value that
+    /// `change` returns. Asserts that the interrupt returns to `return_ip`.
+    fn assert_interrupt_after_stop(
+        program: &[u8],
+        flags: u16,
+        change: impl Fn(u16) -> Option<u16>,
+        return_ip: u16,
+    ) {
+        for model in MODELS {
+            let mut latched = [false; 2];
+            for latch_clock in 1..=40 {
+                let (mut cpu, mut bus) = setup(model, program);
+                common::Cpu::set_flags(&mut cpu, flags);
+                cpu.run_for(latch_clock, &mut bus);
+                cpu.bus_bridge.latch_yield();
+                cpu.run_for(LONG_RUN, &mut bus);
+                if cpu.ip() != 1 {
+                    continue;
+                }
+                latched[usize::from(cpu.boundary_checked)] = true;
+                bus.interrupts.raise(bus.cycle, IRQ_VECTOR);
+                if let Some(value) = change(common::Cpu::flags(&cpu)) {
+                    common::Cpu::set_flags(&mut cpu, value);
+                    assert_eq!(
+                        common::Cpu::flags(&cpu),
+                        value,
+                        "{model:?} clock {latch_clock}"
+                    );
+                }
+                run_to_halt(&mut cpu, &mut bus);
+                assert_eq!(cpu.cs(), HANDLER_SEGMENT, "{model:?} clock {latch_clock}");
+                assert_eq!(
+                    stack_top(&cpu, &bus),
+                    return_ip,
+                    "{model:?} clock {latch_clock}"
+                );
+            }
+            assert_eq!(
+                latched, [true; 2],
+                "{model:?}: stops before and after the clock that latches the boundary"
+            );
+        }
+    }
+
+    #[test]
+    fn yield_stop_after_sti_keeps_the_interrupt_shadow() {
+        let program = [0xFB, 0x40, 0x40, 0xF4];
+        assert_interrupt_after_stop(&program, 0, |_| None, 2);
+        assert_interrupt_after_stop(&program, 0, Some, 2);
+        assert_interrupt_after_stop(&program, 0, |flags| Some(flags | 1), 2);
+        assert_interrupt_after_stop(&[0xFB, 0xF4, 0x40, 0xF4], 0, Some, 2);
+    }
+
+    #[test]
+    fn interrupt_flag_set_at_a_yield_stop_after_cli_applies_at_once() {
+        assert_interrupt_after_stop(
+            &[0xFA, 0x40, 0x40, 0xF4],
+            0x0200,
+            |flags| Some(flags | 0x0200),
+            1,
+        );
+    }
+
+    #[test]
+    fn back_to_back_nmi_requests_are_both_taken() {
+        for model in MODELS {
+            let (mut cpu, mut bus) = setup(model, &[0xEB, 0xFE]);
+            bus.put(
+                usize::from(COUNTER_HANDLER_SEGMENT) << 4,
+                &[0xFF, 0x06, 0x00, 0x06, 0xCF],
+            );
+            bus.set_vector(2, COUNTER_HANDLER_SEGMENT);
+            bus.interrupts.nmi_at = Some(30);
+            run_until(&mut cpu, &mut bus, 1, |_, bus| {
+                bus.interrupts.nmi_acknowledges == 1
+            });
+            run_until(&mut cpu, &mut bus, 1, |cpu, _| {
+                cpu.nmi_samples == NMI_SAMPLE_COUNT
+            });
+            run_until(&mut cpu, &mut bus, 1, |cpu, _| !cpu.nmi_pending);
+            bus.interrupts.nmi_taken = false;
+            cpu.run_for(2_000, &mut bus);
+            assert_eq!(bus.interrupts.nmi_acknowledges, 2, "{model:?}");
+            assert_eq!(word_at(&bus, 0, 0x0600), 2, "{model:?}");
         }
     }
 

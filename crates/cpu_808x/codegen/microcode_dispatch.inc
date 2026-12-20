@@ -2242,7 +2242,7 @@ case 210:
 case 211:
 {
     flushQueue();
-    flags() = (flags() & ~1) | unsigned(getAluCF());
+    flags() = (flags() & ~1) | static_cast<unsigned>(getAluCF());
     microcode_pointer_ = microcode_return_;
     state_ = stateSingleCycleWait;
     break;
@@ -2266,7 +2266,7 @@ case 213:
 {
     sr(1) = opr();
     flushQueue();
-    flags() = (flags() & ~1) | unsigned(getAluCF());
+    flags() = (flags() & ~1) | static_cast<unsigned>(getAluCF());
     microcode_pointer_ = microcode_return_;
     state_ = stateSingleCycleWait;
     break;
@@ -3126,7 +3126,7 @@ case 270:
 // ------------------------------------------------------------
 case 271:
 {
-    flags() = (flags() & ~1) | unsigned(getAluCF());
+    flags() = (flags() & ~1) | static_cast<unsigned>(getAluCF());
     microcode_pointer_ = microcode_return_;
     state_ = stateSingleCycleWait;
     break;
@@ -4633,7 +4633,7 @@ case 360:
 // ------------------------------------------------------------
 case 361:
 {
-    flags() = (flags() & ~1) | unsigned(getAluCF());
+    flags() = (flags() & ~1) | static_cast<unsigned>(getAluCF());
     microcode_pointer_ = microcode_return_;
     state_ = stateSingleCycleWait;
     break;
@@ -4806,7 +4806,7 @@ case 369:
 case 370:
 {
     doALUFixed<AluOp::LRCY, AluInput::TmpC>();
-    flags() = (flags() & ~1) | unsigned(getAluCF());
+    flags() = (flags() & ~1) | static_cast<unsigned>(getAluCF());
     microcode_pointer_ = microcode_return_;
     state_ = stateSingleCycleWait;
     break;
@@ -5298,7 +5298,7 @@ case 404:
     const uint32_t sigma = doALUFixed<AluOp::NEG, AluInput::TmpB>();
     tmpb() = sigma;
     f1_ = !f1_;
-    flags() = (flags() & ~1) | unsigned(getAluCF());
+    flags() = (flags() & ~1) | static_cast<unsigned>(getAluCF());
     microcode_pointer_ = microcode_return_;
     state_ = stateSingleCycleWait;
     break;
@@ -5310,7 +5310,7 @@ case 404:
 // ------------------------------------------------------------
 case 405:
 {
-    flags() = (flags() & ~1) | unsigned(getAluCF());
+    flags() = (flags() & ~1) | static_cast<unsigned>(getAluCF());
     microcode_pointer_ = microcode_return_;
     state_ = stateSingleCycleWait;
     break;
@@ -5482,7 +5482,7 @@ case 414:
 {
     setInternalCarry(false);
     flags() &= ~0x801;
-    flags() = (flags() & ~1) | unsigned(getAluCF());
+    flags() = (flags() & ~1) | static_cast<unsigned>(getAluCF());
     microcode_pointer_ = microcode_return_;
     state_ = stateSingleCycleWait;
     break;
@@ -5549,7 +5549,7 @@ case 418:
 {
     setInternalCarry(true);
     flags() |= 0x801;
-    flags() = (flags() & ~1) | unsigned(getAluCF());
+    flags() = (flags() & ~1) | static_cast<unsigned>(getAluCF());
     microcode_pointer_ = microcode_return_;
     state_ = stateSingleCycleWait;
     break;
@@ -5773,7 +5773,7 @@ case 431:
 case 432:
 {
     tmpb() = opr();
-    flags() = (flags() & ~1) | unsigned(getAluCF());
+    flags() = (flags() & ~1) | static_cast<unsigned>(getAluCF());
     microcode_pointer_ = microcode_return_;
     state_ = stateSingleCycleWait;
     break;
@@ -5786,7 +5786,7 @@ case 432:
 case 433:
 {
     ind() = tmpa();
-    flags() = (flags() & ~1) | unsigned(getAluCF());
+    flags() = (flags() & ~1) | static_cast<unsigned>(getAluCF());
     microcode_pointer_ = microcode_return_;
     state_ = stateSingleCycleWait;
     break;

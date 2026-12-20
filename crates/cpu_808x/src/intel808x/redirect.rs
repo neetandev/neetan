@@ -15,6 +15,7 @@ impl Intel808x {
     /// interrupt controller has already acknowledged it.
     pub fn redirect(&mut self, segment: u16, offset: u16) {
         let halting = self.halting();
+        self.halt_blocks_prefetch = halting;
         if !halting && !self.at_instruction_boundary() {
             self.abort_instruction();
         }
@@ -28,7 +29,7 @@ impl Intel808x {
         self.queue_bytes = 0;
         self.dequeueing = false;
         self.queue_filled = false;
-        self.prefetching = !halting;
+        self.prefetching = true;
         self.next_queue_status = QueueReadState::Flush;
         self.next_queue_byte = self.last_queue_byte;
 
@@ -52,7 +53,7 @@ impl Intel808x {
 
     /// Returns the execution unit, the loader and every latch of the instruction in flight to
     /// the state between instructions. An execution unit bus cycle that has not reached T4 is
-    /// cancelled.
+    /// cancelled. The FLAGS writes of the instruction take effect.
     fn abort_instruction(&mut self) {
         if self.bus_status != BusStatus::InstructionFetch && self.bus_status != BusStatus::Passive {
             if self.bus_t_state != TState::T4 {
@@ -62,6 +63,8 @@ impl Intel808x {
             self.bus_bridge.abandon_cycle();
         }
         self.bus_bridge.end_acknowledge_pair();
+        self.finish_flags_writeback();
+        self.finish_flag_control();
         let initial = Self::new(self.model);
         self.group = initial.group;
         self.alu = initial.alu;
@@ -93,9 +96,8 @@ impl Intel808x {
         self.interrupt_lock = initial.interrupt_lock;
         self.boundary_checked = initial.boundary_checked;
         self.trap = initial.trap;
-        self.intr_shadow = initial.intr_shadow;
+        self.boundary_interrupt_enabled = initial.boundary_interrupt_enabled;
         self.all_shadow = initial.all_shadow;
-        self.inhibit_intr = initial.inhibit_intr;
         self.inhibit_all = initial.inhibit_all;
         self.interrupt_entry = initial.interrupt_entry;
         self.pending = initial.pending;

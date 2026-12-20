@@ -134,7 +134,7 @@ impl Host for TestBus {
     fn set_passive_or_halt(&mut self, _passive: bool) {}
 
     fn interrupt_pending(&mut self) -> bool {
-        if self.interrupt_from_cycle == Some(self.cycle + 1) {
+        if self.interrupt_from_cycle == Some(self.cycle) {
             self.interrupt_line = true;
         }
         self.interrupt_line
@@ -225,8 +225,8 @@ fn run_from_reset(model: Intel808xModel) -> (Intel808x, Run) {
 #[test]
 fn reset_runs_from_ffff0() {
     for (model, starts, cycles) in [
-        (Intel808xModel::I8086, vec![7, 12, 17, 19], 23),
-        (Intel808xModel::I8088, vec![7, 19, 27, 31], 35),
+        (Intel808xModel::I8086, vec![7, 12, 17, 19], 24),
+        (Intel808xModel::I8088, vec![7, 19, 27, 31], 36),
     ] {
         let (cpu, run) = run_from_reset(model);
         assert!(cpu.halted());
@@ -296,7 +296,7 @@ fn program_from_loaded_state_on_the_8086() {
             313, 346
         ]
     );
-    assert_eq!(cpu.cycle_count(), 350);
+    assert_eq!(cpu.cycle_count(), 351);
     assert_eq!(
         run.trace,
         [
@@ -363,7 +363,7 @@ fn program_from_loaded_state_on_the_8088() {
             391, 436
         ]
     );
-    assert_eq!(cpu.cycle_count(), 440);
+    assert_eq!(cpu.cycle_count(), 441);
     assert_eq!(
         run.trace,
         [
@@ -428,7 +428,7 @@ fn program_with_wait_states() {
                 1, 5, 22, 54, 58, 77, 82, 93, 102, 106, 112, 117, 121, 123, 186, 190, 194, 267,
                 323, 325, 359,
             ],
-            364,
+            365,
         ),
         (
             Intel808xModel::I8088,
@@ -436,7 +436,7 @@ fn program_with_wait_states() {
                 1, 5, 34, 77, 83, 103, 112, 128, 142, 152, 166, 179, 184, 188, 253, 257, 261, 337,
                 411, 418, 466,
             ],
-            470,
+            471,
         ),
     ] {
         let (cpu, bus, run) = run_program(model, 3);
@@ -464,14 +464,14 @@ fn hardware_interrupt_enters_the_vector() {
             Intel808xModel::I8086,
             vec![7, 10, 13, 16, 19, 22, 25, 28, 93, 95],
             vec![38, 45],
-            99,
+            100,
             0x0108u16,
         ),
         (
             Intel808xModel::I8088,
             vec![7, 11, 15, 19, 23, 27, 112, 118],
             vec![38, 42],
-            122,
+            123,
             0x0106,
         ),
     ] {
@@ -507,8 +507,8 @@ fn hardware_interrupt_enters_the_vector() {
 #[test]
 fn halt_wakes_on_a_hardware_interrupt() {
     for (model, starts, acknowledge, cycles) in [
-        (Intel808xModel::I8086, vec![62, 64], vec![68, 75], 129),
-        (Intel808xModel::I8088, vec![81, 87], vec![68, 72], 152),
+        (Intel808xModel::I8086, vec![61, 63], vec![68, 75], 130),
+        (Intel808xModel::I8088, vec![80, 86], vec![68, 72], 153),
     ] {
         let mut cpu = Intel808x::new(model);
         let mut bus = interrupt_bus(60);
@@ -524,7 +524,7 @@ fn halt_wakes_on_a_hardware_interrupt() {
                 break;
             }
         }
-        assert_eq!(first_halt, Some(14), "{model:?}");
+        assert_eq!(first_halt, Some(15), "{model:?}");
         for _ in 0..200 {
             if !cpu.halted() {
                 break;
