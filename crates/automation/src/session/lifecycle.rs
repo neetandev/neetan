@@ -211,6 +211,17 @@ impl AutomationSession {
         }
     }
 
+    /// Gives `machine` the battery-backed memory of the active machine.
+    fn hand_over_battery_memory(&self, machine: &mut dyn AutomatedMachine) {
+        if let Some(battery_memory) = self
+            .active
+            .as_ref()
+            .and_then(|active| active.machine.battery_memory())
+        {
+            machine.restore_battery_memory(battery_memory);
+        }
+    }
+
     /// Applies a reset. A hard reset reconstructs from the startup specification;
     /// a soft reset asserts the machine reset mechanism when implemented.
     ///
@@ -218,7 +229,8 @@ impl AutomationSession {
     /// the written image bytes are captured from the outgoing machine and
     /// re-injected into the reconstructed one. A soft reset leaves media alone.
     /// Held keys, joystick controls and mouse buttons stay held across both
-    /// resets. A hard reset presses them on the reconstructed machine.
+    /// resets. A hard reset presses them on the reconstructed machine and gives it
+    /// the battery-backed memory of the outgoing one.
     pub fn reset(&mut self, hard: bool) -> Result<(), OpError> {
         if !self.has_machine() {
             return Err(OpError::NoMachine);
@@ -231,8 +243,9 @@ impl AutomationSession {
                 .ok_or(OpError::NoMachine)?;
             let requests: Vec<MediaRequest> = self.mount_requests();
             let captured = self.capture_written_media();
-            let (machine, trace_handle) =
+            let (mut machine, trace_handle) =
                 self.build_machine(&spec).map_err(OpError::Construction)?;
+            self.hand_over_battery_memory(machine.as_mut());
             self.reconstruct_machine(machine);
             self.install_trace_handle(trace_handle);
             self.active
@@ -352,5 +365,63 @@ impl AutomationSession {
                 "save-state handle is no longer active".to_owned(),
             ))
         }
+    }
+}
+
+#[cfg(all(test, feature = "pc88va"))]
+mod tests {
+    use std::{path::PathBuf, sync::mpsc};
+
+    use super::*;
+    use crate::{config::CommonConfig, watchdog::CancelHandle};
+
+    const SAMPLE_RATE: u32 = 48_000;
+
+    /// Builds an automated PC-88VA machine with empty ROMs.
+    fn pc88va_machine() -> Box<dyn AutomatedMachine> {
+        let roms = machine_88va::LoadedRoms {
+            rom00: vec![0; 0x8_0000],
+            rom08: vec![0; 0x2_0000],
+            rom1: vec![0; 0x2_0000],
+            font: vec![0; 0x5_0000],
+            dictionary: vec![0; 0x8_0000],
+            subsys: vec![0; 0x2000],
+        };
+        let (trace_sink, _) = ApplicationTraceSink::new(TraceLimits::default());
+        machine_88va::build_automated_machine(machine_88va::Pc88VaBus::new_with_trace_sink(
+            machine_88va::Pc88VaModel::PC88VA2,
+            roms,
+            SAMPLE_RATE,
+            trace_sink,
+        ))
+    }
+
+    /// Verifies that a new machine takes over the battery-backed memory of the
+    /// active one.
+    #[test]
+    fn a_new_machine_takes_over_the_battery_memory() {
+        let (events, _receiver) = mpsc::channel();
+        let common = CommonConfig::with_defaults();
+        let guest_clock = common.guest_clock();
+        let mut session = AutomationSession::new(
+            events,
+            CancelHandle::new(),
+            common,
+            guest_clock,
+            SAMPLE_RATE,
+            PathBuf::new(),
+            PathBuf::new(),
+        );
+
+        let mut outgoing = pc88va_machine();
+        let size = outgoing.battery_memory().expect("battery memory").len();
+        let content: Vec<u8> = (0..size).map(|index| index as u8).collect();
+        outgoing.restore_battery_memory(&content);
+        session.install_machine(outgoing);
+
+        let mut machine = pc88va_machine();
+        assert_ne!(machine.battery_memory(), Some(content.as_slice()));
+        session.hand_over_battery_memory(machine.as_mut());
+        assert_eq!(machine.battery_memory(), Some(content.as_slice()));
     }
 }

@@ -296,6 +296,13 @@ impl Pc88VaMemory {
         &mut self.backup
     }
 
+    /// Replaces the battery-backed memory. Ignores bytes of another length.
+    pub(crate) fn restore_backup_ram(&mut self, bytes: &[u8]) {
+        if bytes.len() == self.backup.len() {
+            self.backup.copy_from_slice(bytes);
+        }
+    }
+
     fn backup_write(&mut self, address: u32, value: u8) {
         if (BACKUP_WP_START..BACKUP_WP_END).contains(&address) && self.backupmem_wp {
             return;

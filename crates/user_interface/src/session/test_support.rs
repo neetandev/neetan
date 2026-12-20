@@ -43,6 +43,8 @@ pub(super) struct FakeMachine {
     pub(super) inserted_paths: Vec<PathBuf>,
     /// The path of the image that fails to insert.
     pub(super) unreadable_image: Option<&'static str>,
+    /// The battery-backed memory.
+    pub(super) battery_memory: Option<Vec<u8>>,
 }
 
 impl FakeMachine {
@@ -83,6 +85,14 @@ impl Machine for FakeMachine {
     }
 
     fn push_keyboard_scancode(&mut self, _code: u8) {}
+
+    fn battery_memory(&self) -> Option<&[u8]> {
+        self.battery_memory.as_deref()
+    }
+
+    fn restore_battery_memory(&mut self, bytes: &[u8]) {
+        self.battery_memory = Some(bytes.to_vec());
+    }
 
     fn generate_audio_samples(&mut self, _volume: f32, _output: &mut [f32]) -> usize {
         0
@@ -228,5 +238,6 @@ pub(super) fn fake_machine(log: &CallLog) -> FakeMachine {
         floppies_inserted: [false; 2],
         inserted_paths: Vec::new(),
         unreadable_image: None,
+        battery_memory: None,
     }
 }
