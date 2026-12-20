@@ -480,6 +480,25 @@
       }
     },
     {
+      "title": "Nadia: The Secret of Blue Water",
+      "title-original": "ふしぎの海のナディア",
+      "developer": "Gainax",
+      "publisher": "Gainax",
+      "year": 1992,
+      "genre": "Adventure",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.7",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      },
+      "features": [
+        "mt32"
+      ]
+    },
+    {
       "title": "Only you - Seikimatsu no Juliette-tachi",
       "title-original": "Only you 世紀末のジュリエットたち",
       "developer": "AliceSoft",
