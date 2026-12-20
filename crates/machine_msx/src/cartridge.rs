@@ -1074,8 +1074,14 @@ impl Cartridge {
         Ok(())
     }
 
-    /// Configures cartridge sound devices for the machine stream.
-    pub(crate) fn configure_audio(&mut self, cpu_clock_hz: u32, sample_rate: u32) {
+    /// Configures cartridge sound devices for the machine stream. A new FM-PAC
+    /// chip starts at `current_cycle`.
+    pub(crate) fn configure_audio(
+        &mut self,
+        cpu_clock_hz: u32,
+        sample_rate: u32,
+        current_cycle: u64,
+    ) {
         if let Some(scc) = self.scc.as_mut() {
             scc.configure_audio(cpu_clock_hz, sample_rate);
         }
@@ -1086,7 +1092,9 @@ impl Cartridge {
             dac.configure_audio(cpu_clock_hz, sample_rate);
         }
         if matches!(self.layout, Layout::FmPac { .. }) {
-            self.opll = Some(OpnFm::new(cpu_clock_hz, sample_rate, cpu_clock_hz));
+            let mut opll = OpnFm::new(cpu_clock_hz, sample_rate, cpu_clock_hz);
+            opll.align_to(current_cycle);
+            self.opll = Some(opll);
         }
     }
 
@@ -2410,7 +2418,7 @@ mod tests {
     fn fm_pac_drives_ym2413_through_memory_and_io_registers() {
         let image = banked_image(BANK_SIZE_16K, 4);
         let mut cartridge = Cartridge::with_mapper(&image, CartridgeMapper::FmPac).unwrap();
-        cartridge.configure_audio(3_579_545, 48_000);
+        cartridge.configure_audio(3_579_545, 48_000, 0);
         for (register, value) in [(0x30, 0x10), (0x10, 0x98), (0x20, 0x15)] {
             cartridge.write_at(0x7FF4, register, 0);
             cartridge.write_at(0x7FF5, value, 0);

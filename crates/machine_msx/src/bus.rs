@@ -577,8 +577,12 @@ impl<T: TraceSink> MsxBus<T> {
         let info = self
             .memory
             .insert_cartridge(slot, image, self.current_cycle)?;
-        self.memory
-            .configure_cartridge_audio(slot, self.cpu_clock_hz(), self.sample_rate);
+        self.memory.configure_cartridge_audio(
+            slot,
+            self.cpu_clock_hz(),
+            self.sample_rate,
+            self.current_cycle,
+        );
         Ok(info)
     }
 
@@ -592,8 +596,12 @@ impl<T: TraceSink> MsxBus<T> {
         let info = self
             .memory
             .insert_cartridge_from_path(slot, image, path, self.current_cycle)?;
-        self.memory
-            .configure_cartridge_audio(slot, self.cpu_clock_hz(), self.sample_rate);
+        self.memory.configure_cartridge_audio(
+            slot,
+            self.cpu_clock_hz(),
+            self.sample_rate,
+            self.current_cycle,
+        );
         Ok(info)
     }
 
@@ -1675,5 +1683,62 @@ mod tests {
 
         state.automation_audio_remainder = bus.automation_timebase().0;
         assert!(bus.restore_runtime_state(state).is_err());
+    }
+
+    /// Returns the output frame of the first audible sample of an FM-PAC key-on
+    /// after an insert that follows `uptime_steps` audio steps of 5 ms.
+    fn fm_pac_key_on_delay(uptime_steps: u64) -> usize {
+        const STEP_CYCLES: u64 = 17_898;
+        let render = |bus: &mut MsxBus, steps: std::ops::Range<u64>| -> Vec<f32> {
+            steps
+                .flat_map(|step| {
+                    bus.set_current_cycle((step + 1) * STEP_CYCLES);
+                    let mut output = [0.0f32; 480];
+                    let written = bus.generate_audio_samples(1.0, &mut output);
+                    output[..written].to_vec()
+                })
+                .collect()
+        };
+        let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
+        render(&mut bus, 0..uptime_steps);
+        bus.memory
+            .insert_cartridge_with_mapper(
+                0,
+                &[0; 0x1_0000],
+                crate::CartridgeMapper::FmPac,
+                None,
+                bus.current_cycle,
+            )
+            .expect("the FM-PAC inserts");
+        bus.memory.configure_cartridge_audio(
+            0,
+            bus.cpu_clock_hz(),
+            bus.sample_rate,
+            bus.current_cycle,
+        );
+        bus.memory.set_primary_slot_register(0x04);
+        let mut view = MainBusView { bus: &mut bus };
+        view.write_byte(0x7FF6, 0x01);
+        for (register, value) in [(0x30, 0x10), (0x10, 0x98), (0x20, 0x15)] {
+            view.io_write_byte(u16::from(OPLL_ADDRESS_PORT), register);
+            view.io_write_byte(u16::from(OPLL_DATA_PORT), value);
+        }
+        render(&mut bus, uptime_steps..uptime_steps + 40)
+            .iter()
+            .position(|sample| sample.abs() > 0.001)
+            .expect("the note is audible")
+            / 2
+    }
+
+    #[test]
+    fn an_fm_pac_inserted_at_run_time_plays_without_a_delay() {
+        let expected = fm_pac_key_on_delay(0);
+        for uptime_steps in [1, 200, 12_000] {
+            let delay = fm_pac_key_on_delay(uptime_steps);
+            assert!(
+                delay.abs_diff(expected) <= 2,
+                "{delay} frames instead of {expected} after {uptime_steps} audio steps"
+            );
+        }
     }
 }

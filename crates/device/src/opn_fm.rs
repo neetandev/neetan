@@ -1201,6 +1201,17 @@ impl<C: OpnChip> OpnFm<C> {
         self.irq_asserted = timing.irq_asserted;
     }
 
+    /// Aligns the chip clock and the audio stream with `current_cycle`. The time
+    /// before it produces no sound.
+    pub fn align_to(&mut self, current_cycle: u64) {
+        self.pending_native.clear();
+        self.sample_remainder = FmSampleRemainder::default();
+        self.fm_sync_cursor = current_cycle;
+        self.audio_frame_start_cycle = current_cycle;
+        self.chip_action_cycle = current_cycle;
+        self.busy_end_cycle = self.busy_end_cycle.max(current_cycle);
+    }
+
     /// Resets the chip at `current_cycle`. The sound up to the reset keeps its
     /// place in the output stream, and the output keeps its constant delay.
     /// The reset reports no IRQ change and cancels no scheduled timer event.
