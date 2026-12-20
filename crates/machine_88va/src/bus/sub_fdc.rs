@@ -107,7 +107,13 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
                 }
             }
             FdcAction::StartReadId => self.handle_read_id(),
-            FdcAction::StartFormatTrack => self.start_pio_format(),
+            FdcAction::StartFormatTrack => {
+                if self.fdc_dma_mode {
+                    self.start_dma_format();
+                } else {
+                    self.start_pio_format();
+                }
+            }
             FdcAction::StartScan => {
                 if self.fdc_dma_mode {
                     self.start_dma_scan();
@@ -409,6 +415,27 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         self.finish_dma_command();
     }
 
+    /// Performs a native-mode FORMAT TRACK: reads the ID bytes of the sectors
+    /// from memory at the channel-2 address, up to the programmed count, and
+    /// formats the track with them.
+    fn start_dma_format(&mut self) {
+        let drive = self.fdc.current_drive();
+        if self.reject_format(drive) {
+            self.finish_dma_command();
+            return;
+        }
+        let length = self
+            .format_id_length()
+            .min(self.dmac.transfer_length(Self::FDC_DMA_CHANNEL));
+        let address = self.dmac.address(Self::FDC_DMA_CHANNEL);
+        let ids: Vec<u8> = (0..length)
+            .map(|offset| self.memory.read_byte(address.wrapping_add(offset as u32)))
+            .collect();
+        self.dmac.advance(Self::FDC_DMA_CHANNEL, length);
+        self.format_current_track(drive, &ids);
+        self.finish_dma_command();
+    }
+
     /// Starts READ DATA or SCAN.
     fn start_pio_read(&mut self) {
         let drive = self.fdc.current_drive();
@@ -656,15 +683,16 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         }
     }
 
-    fn start_pio_format(&mut self) {
-        let drive = self.fdc.current_drive();
+    /// Ends FORMAT TRACK with an error when the drive has no disk, a write
+    /// protected disk or a disk of another density. Returns whether it did.
+    fn reject_format(&mut self, drive: usize) -> bool {
         if !self.floppy.has_drive(drive) {
             self.complete_no_disk();
-            return;
+            return true;
         }
         if self.floppy.is_write_protected(drive) {
             self.fdc.complete_error(0, ST1_NOT_WRITABLE, 0);
-            return;
+            return true;
         }
         if !self.pc88_density_matches(drive) {
             if let Some(image) = self.floppy.drive(drive) {
@@ -675,26 +703,46 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
                 );
             }
             self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
+            return true;
+        }
+        false
+    }
+
+    /// Number of ID bytes of the active FORMAT TRACK: C, H, R and N per sector.
+    fn format_id_length(&self) -> usize {
+        usize::from(self.fdc.state.eot) * 4
+    }
+
+    /// Starts FORMAT TRACK in PIO mode: the CPU streams the ID bytes of the sectors.
+    fn start_pio_format(&mut self) {
+        let drive = self.fdc.current_drive();
+        if self.reject_format(drive) {
             return;
         }
-        // FORMAT TRACK streams four ID bytes (C, H, R, N) per sector via PIO.
-        let sector_count = self.fdc.state.eot as usize;
-        self.fdc.begin_pio_write(sector_count * 4);
+        self.fdc.begin_pio_write(self.format_id_length());
         self.schedule_drq_byte();
     }
 
-    /// Builds the track from the streamed ID bytes and formats it.
+    /// Formats the track with the streamed ID bytes.
     fn flush_pio_format(&mut self) {
         let drive = self.fdc.current_drive();
+        let ids = self.fdc.take_pio_write_buf().to_vec();
+        self.format_current_track(drive, &ids);
+    }
+
+    /// Formats the current track with one sector for each C/H/R/N group in `ids`
+    /// and ends FORMAT TRACK.
+    fn format_current_track(&mut self, drive: usize, ids: &[u8]) {
         let track_index = self.fdc.current_track_index();
         let data_n = self.fdc.state.n;
         let fill_byte = self.fdc.state.dtl;
         let mfm = self.fdc.state.mf;
-        let ids = self.fdc.take_pio_write_buf().to_vec();
-        let mut chrn: Vec<(u8, u8, u8, u8)> = Vec::with_capacity(ids.len() / 4);
-        for entry in ids.as_chunks::<4>().0 {
-            chrn.push((entry[0], entry[1], entry[2], entry[3]));
-        }
+        let chrn: Vec<(u8, u8, u8, u8)> = ids
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[c, h, r, n]| (c, h, r, n))
+            .collect();
         self.floppy
             .format_track(drive, track_index, &chrn, data_n, fill_byte, mfm);
         self.fdc.complete_success();
@@ -1760,6 +1808,86 @@ mod tests {
                 DMA_TARGET + transferred as u32
             );
             assert_eq!(bus.floppy.is_drive_dirty(0), transferred > 0);
+        }
+    }
+
+    /// Places the ID bytes of `sector_count` 1024-byte sectors at the DMA target,
+    /// arms a transfer of `length` bytes and issues FORMAT TRACK with the fill
+    /// byte 0x5A for drive 0.
+    fn issue_dma_format(bus: &mut Pc88VaBus, sector_count: u8, length: u16) {
+        for record in 1..=sector_count {
+            let address = DMA_TARGET + u32::from(record - 1) * 4;
+            for (offset, byte) in [0, 0, record, SIZE_CODE_1024].into_iter().enumerate() {
+                bus.write_byte(address + offset as u32, byte);
+            }
+        }
+        setup_dma(bus, DMA_TARGET, length);
+        for byte in [0x4D, 0x00, SIZE_CODE_1024, sector_count, 0x74, 0x5A] {
+            bus.io_write(0x1BA, byte);
+        }
+    }
+
+    #[test]
+    fn dma_format_track_reads_the_ids_from_memory() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, hd_track0_image(2), None);
+        issue_dma_format(&mut bus, 8, 32);
+
+        assert_eq!(bus.floppy.sector_count(0, 0), 8);
+        for record in 1..=8 {
+            let data = bus
+                .floppy
+                .read_sector_data(0, 0, 0, 0, record, SIZE_CODE_1024)
+                .expect("formatted sector exists");
+            assert_eq!(data, [0x5A; HD_SECTOR_SIZE], "sector {record}");
+        }
+        assert!(bus.floppy.is_drive_dirty(0));
+        let channel = Pc88VaBus::<common::NoTrace>::FDC_DMA_CHANNEL;
+        assert_eq!(bus.dmac.address(channel), DMA_TARGET + 32);
+        assert!(bus.dmac.terminal_count(channel));
+
+        assert!(!bus.pic.has_pending_irq());
+        fire_fdc_completion(&mut bus, Event88Va::FdcResultComplete);
+        assert_eq!(bus.pic.acknowledge(), FDC_IRQ_VECTOR);
+        assert_eq!(read_result(&mut bus)[..3], [0, 0, 0]);
+    }
+
+    #[test]
+    fn dma_format_track_stops_at_the_programmed_count() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, hd_track0_image(2), None);
+        issue_dma_format(&mut bus, 8, 16);
+
+        assert_eq!(bus.floppy.sector_count(0, 0), 4);
+        assert_eq!(
+            bus.dmac
+                .address(Pc88VaBus::<common::NoTrace>::FDC_DMA_CHANNEL),
+            DMA_TARGET + 16
+        );
+    }
+
+    /// FORMAT TRACK fails without a DMA transfer and raises its interrupt.
+    #[test]
+    fn dma_format_track_reports_an_unusable_disk() {
+        let mut protected = hd_track0_image(2);
+        protected.write_protected = true;
+        for (image, expected_st1) in [
+            (protected, ST1_NOT_WRITABLE),
+            (single_sector_image(), ST1_MISSING_ADDRESS_MARK),
+        ] {
+            let mut bus = test_bus();
+            bus.insert_floppy(0, image, None);
+            issue_dma_format(&mut bus, 8, 32);
+
+            assert!(!bus.floppy.is_drive_dirty(0));
+            assert_eq!(
+                bus.dmac
+                    .address(Pc88VaBus::<common::NoTrace>::FDC_DMA_CHANNEL),
+                DMA_TARGET
+            );
+            fire_fdc_completion(&mut bus, Event88Va::FdcResultComplete);
+            assert_eq!(bus.pic.acknowledge(), FDC_IRQ_VECTOR);
+            assert_eq!(read_result(&mut bus)[..2], [0x40, expected_st1]);
         }
     }
 
