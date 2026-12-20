@@ -79,6 +79,22 @@
       }
     },
     {
+      "title": "Circuit Angel",
+      "title-original": "サーキットエンジェル",
+      "developer": "Kouhoku Specter",
+      "publisher": "Kouhoku Specter",
+      "year": 1994,
+      "genre": "Racing",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.7",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
       "title": "D.P.S.",
       "title-original": "D.P.S.",
       "developer": "AliceSoft",
