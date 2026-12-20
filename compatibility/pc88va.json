@@ -117,8 +117,15 @@
     {
       "title": "Kawaisō Monogatari",
       "title-original": "かわいそう物語",
+      "publisher": "System Soft",
+      "year": 1987,
+      "notes": {
+        "en": "Needs a Disk C in drive 2. To create it, boot Disk B with a blank 2HD disk in drive 2 and press the mouse button. Then boot Disk A.",
+        "ja": "ドライブ2にディスクCが必要です。作成するには、ドライブ2に空の2HDディスクを入れてディスクBから起動し、マウスのボタンを押します。その後、ディスクAから起動してください"
+      },
       "machine": "PC88VA2",
-      "status": "untested"
+      "status": "working",
+      "version": "2026.12.8"
     },
     {
       "title": "Lightning Bacchus",
