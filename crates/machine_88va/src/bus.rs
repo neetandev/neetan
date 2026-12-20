@@ -763,6 +763,16 @@ impl<T: TraceSink> Pc88VaBus<T> {
         self.memory.write_byte(address, value);
     }
 
+    /// The battery-backed memory with the memory switches.
+    pub(crate) fn backup_ram(&self) -> &[u8] {
+        self.memory.backup_ram()
+    }
+
+    /// Replaces the battery-backed memory. Ignores bytes of another length.
+    pub(crate) fn restore_backup_ram(&mut self, bytes: &[u8]) {
+        self.memory.restore_backup_ram(bytes);
+    }
+
     /// Reads one byte from the sub-CPU (disk unit) memory without side effects.
     pub fn peek_sub_byte(&self, address: u16) -> u8 {
         self.sub_mem.read(address)

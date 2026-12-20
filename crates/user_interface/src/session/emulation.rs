@@ -37,6 +37,7 @@ impl Session {
 
     /// Flushes the media of the machine, creates the machine again and
     /// inserts the current image of every drive. An empty drive stays empty.
+    /// The new machine takes over the battery-backed memory.
     /// The keys, mouse buttons and joystick controls the host holds stay held
     /// on the new machine. A failed flush is logged.
     pub(super) fn hard_reset(&mut self, host: &mut Host) {
@@ -59,6 +60,7 @@ impl Session {
             machine.install_text_extractor(Box::new(text_extractor::ClipboardExtractor::new()));
         }
 
+        self.hand_over_battery_memory(machine.as_mut());
         self.insert_current_media(machine.as_mut());
 
         self.machine = machine;
@@ -71,6 +73,13 @@ impl Session {
         self.update_joystick(host);
         host.audio_engine.reset_buffer();
         info!("Hard reset complete");
+    }
+
+    /// Gives `machine` the battery-backed memory of the current machine.
+    fn hand_over_battery_memory(&self, machine: &mut dyn Machine) {
+        if let Some(battery_memory) = self.machine.battery_memory() {
+            machine.restore_battery_memory(battery_memory);
+        }
     }
 
     /// Inserts the current image of every drive into `machine`. A drive without
@@ -256,6 +265,17 @@ mod tests {
         session.fdd2_index = Some(1);
         session.cdrom_index = Some(1);
         session
+    }
+
+    /// Verifies that the new machine takes over the battery-backed memory.
+    #[test]
+    fn the_new_machine_takes_over_the_battery_memory() {
+        let mut current = fake_machine(&CallLog::default());
+        current.battery_memory = Some(vec![1, 2, 3]);
+        let session = session_with(current);
+        let mut machine = fake_machine(&CallLog::default());
+        session.hand_over_battery_memory(&mut machine);
+        assert_eq!(machine.battery_memory, Some(vec![1, 2, 3]));
     }
 
     /// Verifies that the current image of each drive goes into the same drive

@@ -20,6 +20,17 @@ Like the PC-8801MC, it has no HLE firmware and requires a real ROM set (see
 | `--pc88va-roms <PATH>`   | Directory with the PC-88VA2 ROM set (required)      | -       |
 | `--line-doubling <MODE>` | Gap lines of 200-line pictures: `auto`, `on`, `off` | `auto`  |
 
+## Setup menu
+
+The memory switches hold settings such as the number of text lines. Keep `F8`
+pressed while the machine starts to open the setup menu of the ROM. The cursor keys
+select an item and change its value, the `変換` key (`Right Alt`) shows the next
+page and `RETURN` leaves the menu. Restart the machine with `Right Ctrl + R` after
+the menu closes.
+
+The settings live in the battery-backed memory and outlive a hard reset. They are
+lost when the game ends. A quick save also holds them.
+
 ## ROM set
 
 The PC-88VA2 needs a real ROM set, pointed to by `--pc88va-roms`. ROMs are

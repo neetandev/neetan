@@ -2432,6 +2432,20 @@ pub trait Machine {
         None
     }
 
+    /// Returns the bytes of the battery-backed memory that outlive a hard reset.
+    ///
+    /// The default is `None` for machines that start every time from their
+    /// initial contents.
+    fn battery_memory(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// Replaces the battery-backed memory with `bytes`. Ignores bytes of another
+    /// length.
+    ///
+    /// The default is a no-op for machines without `battery_memory`.
+    fn restore_battery_memory(&mut self, _bytes: &[u8]) {}
+
     /// Attaches a printer output file.
     #[cfg(feature = "std")]
     fn attach_printer(&mut self, _path: &std::path::Path) -> Result<(), String> {

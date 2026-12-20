@@ -680,6 +680,14 @@ impl<T: TraceSink> common::Machine for Pc88VaMachine<T> {
         Pc88VaMachine::flush_floppies(self)
     }
 
+    fn battery_memory(&self) -> Option<&[u8]> {
+        Some(self.bus.backup_ram())
+    }
+
+    fn restore_battery_memory(&mut self, bytes: &[u8]) {
+        self.bus.restore_backup_ram(bytes);
+    }
+
     fn insert_cdrom(&mut self, _path: &std::path::Path) -> Result<String, String> {
         Err("the PC-88VA2 has no CD-ROM drive".into())
     }
@@ -693,7 +701,7 @@ impl<T: TraceSink> common::Machine for Pc88VaMachine<T> {
 
 #[cfg(test)]
 mod tests {
-    use common::{TraceAccessKind, TraceEvent, TraceSink};
+    use common::{Bus, Machine, TraceAccessKind, TraceEvent, TraceSink};
 
     use super::{Pc88VaMachine, reset_cpu};
     use crate::{bus::Pc88VaBus, config::Pc88VaModel, rom::LoadedRoms};
@@ -778,6 +786,36 @@ mod tests {
 
         assert!(machine.bus.tracer().saw_scheduled);
         assert!(!machine.bus.tracer().fetch_after_scheduled);
+    }
+
+    #[test]
+    fn battery_memory_transfers_the_memory_switches_to_a_new_machine() {
+        let machine = || {
+            let roms = LoadedRoms {
+                rom00: vec![0; 0x8_0000],
+                rom08: vec![0; 0x2_0000],
+                rom1: vec![0; 0x2_0000],
+                font: vec![0; 0x5_0000],
+                dictionary: vec![0; 0x8_0000],
+                subsys: vec![0; 0x2000],
+            };
+            let bus =
+                Pc88VaBus::new_with_trace_sink(Pc88VaModel::PC88VA2, roms, 48_000, common::NoTrace);
+            let sub_cpu = cpu_z80::Z80::new(bus.clock_config().sub_clock_hz);
+            Pc88VaMachine::new(reset_cpu(), sub_cpu, bus)
+        };
+        let mut configured = machine();
+        configured.bus.io_write_byte(0x153, 0x09);
+        configured.bus.io_write_byte(0x19A, 0);
+        configured.bus.poke_byte(0xB_1FC2, 0xD3);
+        let battery_memory = configured.battery_memory().expect("battery memory");
+
+        let mut restarted = machine();
+        restarted.restore_battery_memory(&battery_memory[1..]);
+        assert_eq!(restarted.bus.io_read_byte(0x030), 0x00);
+
+        restarted.restore_battery_memory(battery_memory);
+        assert_eq!(restarted.bus.io_read_byte(0x030), 0xD3);
     }
 
     #[test]

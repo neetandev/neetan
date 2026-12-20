@@ -109,7 +109,8 @@ from `call-with-machine` or `with-machine`.
   asserts the machine's documented reset line. Hard reset advances the epoch and
   invalidates save states. Held keys, joystick controls and mouse buttons stay
   held across both kinds, so a key held during a hard reset is down from the
-  first tick of the reconstructed machine.
+  first tick of the reconstructed machine. On the PC-88VA, the battery-backed
+  memory with the settings of the setup menu also outlives a hard reset.
 - `(restore-startup! machine)` -> unspecified. Reconstructs the machine from its
   original specification, re-reads the startup media from their fixture files,
   releases all controls, and discards runtime media changes. Advances the epoch
