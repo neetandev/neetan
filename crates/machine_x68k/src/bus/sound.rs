@@ -270,6 +270,55 @@ mod tests {
         assert!(output.iter().any(|sample| *sample != 0.0));
     }
 
+    /// Returns the output frames between a key-on and its sound after a guest
+    /// reset that follows `uptime_steps` audio steps of 5 ms.
+    fn key_on_delay_after_reset(uptime_steps: u64) -> usize {
+        const STEP_CYCLES: u64 = 50_000;
+        const RESET_CYCLE_IN_STEP: u64 = 20_000;
+        let mut bus = bus(X68kModel::X68000);
+        let render = |bus: &mut crate::X68kBus, step: u64| {
+            bus.set_current_cycle((step + 1) * STEP_CYCLES);
+            let mut output = [0.0f32; 480];
+            bus.generate_audio_samples(1.0, &mut output);
+            output
+        };
+        for step in 0..uptime_steps {
+            render(&mut bus, step);
+        }
+        bus.set_current_cycle(uptime_steps * STEP_CYCLES + RESET_CYCLE_IN_STEP);
+        bus.m68000_reset_line(true);
+        for (register, value) in [
+            (0x20, 0xC7),
+            (0x40, 0x01),
+            (0x60, 0x00),
+            (0x80, 0x1F),
+            (0xE0, 0x0F),
+            (0x28, 0x4A),
+            (0x08, 0x08),
+        ] {
+            write_opm(&mut bus, register, value);
+        }
+        let output: Vec<f32> = (uptime_steps..uptime_steps + 200)
+            .flat_map(|step| render(&mut bus, step))
+            .collect();
+        output
+            .iter()
+            .position(|sample| sample.abs() > 0.02)
+            .map_or(usize::MAX, |position| position / 2)
+    }
+
+    #[test]
+    fn a_guest_reset_keeps_the_opm_delay() {
+        let expected = key_on_delay_after_reset(0);
+        for uptime_steps in [1, 100, 2_000] {
+            let delay = key_on_delay_after_reset(uptime_steps);
+            assert!(
+                delay.abs_diff(expected) <= 2,
+                "{delay} frames instead of {expected} after {uptime_steps} audio steps"
+            );
+        }
+    }
+
     #[test]
     fn ct_outputs_latch_the_adpcm_clock_selection() {
         let mut bus = bus(X68kModel::X68000);

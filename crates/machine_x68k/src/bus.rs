@@ -1141,7 +1141,7 @@ impl<T: TraceSink> X68kBus<T> {
         self.hdc.write_reset(0);
         self.spc.hard_reset();
         self.spc_irq_line = false;
-        self.opm = OpnFm::new(self.cpu_clock_hz as u32, self.sample_rate, OPM_CLOCK_HZ);
+        self.opm.reset(self.current_cycle);
         self.adpcm.reset();
         if let Some(chip) = self.midi_card.as_mut() {
             chip.reset();

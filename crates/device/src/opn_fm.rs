@@ -1201,6 +1201,19 @@ impl<C: OpnChip> OpnFm<C> {
         self.irq_asserted = timing.irq_asserted;
     }
 
+    /// Resets the chip at `current_cycle`. The sound up to the reset keeps its
+    /// place in the output stream, and the output keeps its constant delay.
+    /// The reset reports no IRQ change and cancels no scheduled timer event.
+    /// The caller resets its own IRQ line and timer events.
+    pub fn reset(&mut self, current_cycle: u64) {
+        self.sync(current_cycle);
+        self.chip = C::create();
+        self.chip_action_cycle = current_cycle;
+        self.busy_end_cycle = current_cycle;
+        self.irq_asserted = false;
+        self.timer_actions.clear();
+    }
+
     /// Recreates the chip and resampler for the given clock/rate (save/load).
     /// The caller reapplies any board-specific chip configuration via
     /// [`OpnFm::chip_mut`] afterward.
@@ -1371,6 +1384,30 @@ mod tests {
                 .zip(&uneven)
                 .all(|(left, right)| (left - right).abs() < 1.0e-3)
         );
+    }
+
+    #[test]
+    fn reset_silences_the_chip_and_keeps_the_sound_before_it() {
+        const CPU_CLOCK_HZ: u32 = 4_000_000;
+        let mut fm = OpnFm::<Ym2151>::new(CPU_CLOCK_HZ, 48_000, CPU_CLOCK_HZ);
+        for (register, value) in [
+            (0x20, 0xC7),
+            (0x40, 0x01),
+            (0x60, 0x00),
+            (0x80, 0x1F),
+            (0x08, 0x08),
+        ] {
+            fm.write_address(register, 0);
+            fm.write_data(value, 0);
+        }
+        fm.reset(400_000);
+        let mut output = vec![0.0f32; 9_600 * 2];
+        fm.generate_samples(800_000, CPU_CLOCK_HZ, 1.0, &mut output);
+        let reset_frame = 4_800 + fm.output_delay_frames();
+        let before = &output[2_400..(reset_frame - 100) * 2];
+        let after = &output[(reset_frame + 100) * 2..];
+        assert!(before.iter().any(|sample| sample.abs() > 0.1));
+        assert!(after.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
