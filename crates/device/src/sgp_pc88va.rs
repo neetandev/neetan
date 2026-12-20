@@ -40,8 +40,15 @@ const BLTMODE_VD: u16 = 0x0800;
 const BLTMODE_HD: u16 = 0x0400;
 const BLTMODE_TP: u16 = 0x0300;
 const BLTMODE_OP: u16 = 0x000F;
+/// Transparency mode that skips source pixels of value 0.
+const BLTMODE_TP_SOURCE: u16 = 0x0100;
 const BLTMODE_LINE_VD: u16 = 0x0400;
 const BLTMODE_LINE_HD: u16 = 0x0800;
+
+/// Logical operation that writes the source.
+const LOGICAL_OP_SOURCE: u16 = 0x5;
+/// Logical operation that combines source and destination by exclusive or.
+const LOGICAL_OP_XOR: u16 = 0x6;
 
 /// Pixels packed into one 16-bit word, indexed by screen mode.
 const DOTCOUNTMAX: [i32; 4] = [0x10, 0x04, 0x02, 0x01];
@@ -463,8 +470,37 @@ impl SgpState {
         self.dest.xcount = self.dest.width;
     }
 
+    /// Whether the current block transfer expands a 1 bit per pixel source to
+    /// the color set by SET COLOR.
+    fn expands_pixels(&self) -> bool {
+        matches!(self.func, SgpFunc::ExecBitblt | SgpFunc::ExecBitbltHd)
+            && self.src.scrnmode == 0
+            && self.dest.scrnmode != 0
+    }
+
+    /// The logical operation of the current command. The XOR operation writes the
+    /// set color when a transfer expands a 1 bit per pixel source and skips its
+    /// zero pixels.
+    ///
+    /// The technical manual defines the operation as S XOR D and lists no exception
+    /// for this transfer. The rule is inferred from the opening of Kawaiso
+    /// Monogatari. It draws a glyph twice into the same cell with swapped colors
+    /// and XOR, without a clear in between, and uses the results as AND mask and
+    /// OR pattern.
+    fn logical_operation(&self) -> u16 {
+        let operation = self.bltmode & BLTMODE_OP;
+        if operation == LOGICAL_OP_XOR
+            && self.bltmode & BLTMODE_TP == BLTMODE_TP_SOURCE
+            && self.expands_pixels()
+        {
+            LOGICAL_OP_SOURCE
+        } else {
+            operation
+        }
+    }
+
     fn logicalop(&self, dat: u16, dest: u16, mask: &mut u16) -> u16 {
-        match self.bltmode & BLTMODE_OP {
+        match self.logical_operation() {
             0x0 => 0,
             0x1 => dat & dest,
             0x2 => !dat & dest,
@@ -473,7 +509,7 @@ impl SgpState {
                 dat
             }
             0x4 => dat & !dest,
-            0x6 => dat ^ dest,
+            LOGICAL_OP_XOR => dat ^ dest,
             0x7 => dat | dest,
             0x8 => !(dat | dest),
             0x9 => !(dat ^ dest),
@@ -506,7 +542,7 @@ impl SgpState {
         let bpp = BPP[self.dest.scrnmode];
         let bpp_u = bpp as u32;
         let pixmask = (!(0xFFFFu32 << bpp_u)) as u16;
-        let extpix = self.src.scrnmode == 0 && self.dest.scrnmode != 0;
+        let extpix = self.expands_pixels();
 
         if self.src.dotcount == 0 {
             self.src.read_word(mem);
@@ -570,7 +606,7 @@ impl SgpState {
         let bpp = BPP[self.dest.scrnmode];
         let bpp_u = bpp as u32;
         let pixmask = (!(0xFFFFu32 << bpp_u)) as u16;
-        let extpix = self.src.scrnmode == 0 && self.dest.scrnmode != 0;
+        let extpix = self.expands_pixels();
 
         if self.src.dotcount == 0 {
             self.src.read_word(mem);
