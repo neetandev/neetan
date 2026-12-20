@@ -88,6 +88,21 @@
       }
     },
     {
+      "title": "Xanadu",
+      "title-original": "ザナドゥ",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1986,
+      "genre": "Action RPG",
+      "machine": "FM7",
+      "status": "working",
+      "version": "2026.12.8",
+      "notes": {
+        "en": "Drive 2 needs a user disk. To make one, boot Disk B with a blank disk in drive 2.",
+        "ja": "ドライブ2にユーザーディスクが必要です。ドライブ2にブランクディスクを入れてDisk Bを起動すると作成できます"
+      }
+    },
+    {
       "title": "Ys",
       "title-original": "イース",
       "developer": "Nihon Falcom",
