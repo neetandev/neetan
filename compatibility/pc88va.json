@@ -165,14 +165,15 @@
       "title-original": "ロードス島戦記",
       "developer": "Humming Bird Soft",
       "publisher": "Humming Bird Soft",
+      "year": 1988,
       "genre": "RPG",
       "notes": {
-        "en": "Small graphic glitches when fighting",
-        "ja": "戦闘中に軽微な表示の乱れがあります"
+        "en": "A new game needs a user disk. To make one, put the Scenario Disk in drive 2, press ESC in the opening and follow the disk utility with a blank 2HD disk.",
+        "ja": "新しいゲームにはユーザーディスクが必要です。ドライブ2にシナリオディスクを入れ、オープニングでESCキーを押し、ディスクユーティリティーの指示に従って2HDのブランクディスクに作成します"
       },
       "machine": "PC88VA2",
-      "status": "issues",
-      "version": "2026.12.3"
+      "status": "working",
+      "version": "2026.12.8"
     },
     {
       "title": "Rogue Alliance",
