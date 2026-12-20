@@ -27,6 +27,7 @@ macro_rules! impl_simple_state_accessors {
 }
 
 pub mod at_dma;
+pub mod audio_delay_line;
 pub mod beeper;
 pub mod bios;
 pub mod cassette;

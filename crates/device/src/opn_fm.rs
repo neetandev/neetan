@@ -721,13 +721,7 @@ impl<C: OpnChip> OpnFm<C> {
     pub fn new(cpu_clock_hz: u32, sample_rate: u32, chip_clock_hz: u32) -> Self {
         let mut chip = C::create();
         let native_rate = chip.sample_rate(chip_clock_hz);
-        let resampler = ResamplerFir::new_from_hz(
-            C::CHANNELS,
-            native_rate,
-            sample_rate,
-            RESAMPLER_LATENCY,
-            RESAMPLER_ATTENUATION,
-        );
+        let resampler = Self::create_resampler(native_rate, sample_rate);
         let resample_output_size = resampler.buffer_size_output();
         Self {
             chip,
@@ -748,6 +742,25 @@ impl<C: OpnChip> OpnFm<C> {
             irq_asserted: false,
             timer_actions: Vec::new(),
         }
+    }
+
+    /// Creates a primed resampler from the native rate to the output rate.
+    fn create_resampler(native_rate: u32, sample_rate: u32) -> ResamplerFir {
+        let mut resampler = ResamplerFir::new_from_hz(
+            C::CHANNELS,
+            native_rate,
+            sample_rate,
+            RESAMPLER_LATENCY,
+            RESAMPLER_ATTENUATION,
+        );
+        resampler.prime();
+        resampler
+    }
+
+    /// Returns the constant delay between a register write and its sound in
+    /// output frames.
+    pub fn output_delay_frames(&self) -> usize {
+        self.resampler.primed_delay()
     }
 
     /// Captures chip, timer, pending sample, and resampler history.
@@ -1036,11 +1049,11 @@ impl<C: OpnChip> OpnFm<C> {
         let pending_count = self.pending_native.len();
         let total_from_timing = pending_count + remaining_from_timing;
 
+        // The elapsed time covers the output of a caller that requests frames in
+        // emulated time. A caller with a fixed buffer size can request more.
         let output_frames = output.len() / 2;
-        let min_native = (output_frames as u64 * u64::from(self.native_rate))
-            .div_ceil(u64::from(self.sample_rate))
-            + 1;
-        let total_native = total_from_timing.max(min_native as usize);
+        let total_native =
+            total_from_timing.max(self.resampler.required_input_frames(output_frames));
         let remaining_native = total_native - pending_count;
 
         if remaining_native > 0 {
@@ -1052,52 +1065,46 @@ impl<C: OpnChip> OpnFm<C> {
                 .generate(&mut self.native_buffer[..remaining_native]);
         }
 
-        if total_native > 0 {
-            let total_interleaved = total_native * C::CHANNELS;
-            if self.resample_input.len() < total_interleaved {
-                self.resample_input.resize(total_interleaved, 0.0);
-            }
+        let total_interleaved = total_native * C::CHANNELS;
+        if self.resample_input.len() < total_interleaved {
+            self.resample_input.resize(total_interleaved, 0.0);
+        }
 
-            for i in 0..pending_count {
-                let base = i * C::CHANNELS;
-                C::mix_sample(
-                    &self.pending_native[i],
-                    &mut self.resample_input[base..base + C::CHANNELS],
-                );
-            }
-            for i in 0..remaining_native {
-                let base = (pending_count + i) * C::CHANNELS;
-                C::mix_sample(
-                    &self.native_buffer[i],
-                    &mut self.resample_input[base..base + C::CHANNELS],
-                );
-            }
+        for i in 0..pending_count {
+            let base = i * C::CHANNELS;
+            C::mix_sample(
+                &self.pending_native[i],
+                &mut self.resample_input[base..base + C::CHANNELS],
+            );
+        }
+        for i in 0..remaining_native {
+            let base = (pending_count + i) * C::CHANNELS;
+            C::mix_sample(
+                &self.native_buffer[i],
+                &mut self.resample_input[base..base + C::CHANNELS],
+            );
+        }
 
-            let consumed_native = if C::CHANNELS == 1 {
-                self.mix_mono_into(total_interleaved, volume, output)
-            } else {
-                self.mix_interleaved_into(total_interleaved, volume, output) / C::CHANNELS
-            };
+        let consumed_native = if C::CHANNELS == 1 {
+            self.mix_mono_into(total_interleaved, volume, output)
+        } else {
+            self.mix_interleaved_into(total_interleaved, volume, output) / C::CHANNELS
+        };
 
-            // Carry the native samples the resampler has not consumed yet into
-            // the next call instead of discarding them. The min-native margin
-            // over-generates a sample or two each call; discarding the excess
-            // made the chip's sample stream skip ahead by that amount every
-            // call, producing a click at each audio-frame boundary.
-            if consumed_native < total_native {
-                let mut carried = Vec::with_capacity(total_native - consumed_native);
-                for i in consumed_native..total_native {
-                    let sample = if i < pending_count {
-                        self.pending_native[i]
-                    } else {
-                        self.native_buffer[i - pending_count]
-                    };
-                    carried.push(sample);
-                }
-                self.pending_native = carried;
-            } else {
-                self.pending_native.clear();
+        // Carry the native samples the resampler has not consumed yet into
+        // the next call, which keeps the sample stream of the chip
+        // continuous across audio-frame boundaries.
+        if consumed_native < total_native {
+            let mut carried = Vec::with_capacity(total_native - consumed_native);
+            for i in consumed_native..total_native {
+                let sample = if i < pending_count {
+                    self.pending_native[i]
+                } else {
+                    self.native_buffer[i - pending_count]
+                };
+                carried.push(sample);
             }
+            self.pending_native = carried;
         } else {
             self.pending_native.clear();
         }
@@ -1107,12 +1114,13 @@ impl<C: OpnChip> OpnFm<C> {
     }
 
     /// Mono path: resample, then duplicate each output sample to L and R.
-    /// Returns the number of native input samples consumed by the resampler.
+    /// Returns the number of native input samples consumed by the resampler. The
+    /// resampler can fill the output from its buffered input alone.
     fn mix_mono_into(&mut self, total_native: usize, volume: f32, output: &mut [f32]) -> usize {
         let mut input_offset = 0;
         let mut output_frame_offset = 0;
         let frame_count = output.len() / 2;
-        while input_offset < total_native && output_frame_offset < frame_count {
+        while output_frame_offset < frame_count {
             // Cap the resampler's output to the frames still needed so it never
             // produces (and then discards) more than fits.
             let out_len = (frame_count - output_frame_offset).min(self.resample_output.len());
@@ -1138,6 +1146,7 @@ impl<C: OpnChip> OpnFm<C> {
 
     /// Stereo path: resample interleaved L/R directly into the output.
     /// Returns the number of interleaved input samples consumed by the resampler.
+    /// The resampler can fill the output from its buffered input alone.
     fn mix_interleaved_into(
         &mut self,
         total_interleaved: usize,
@@ -1147,7 +1156,7 @@ impl<C: OpnChip> OpnFm<C> {
         let mut input_offset = 0;
         let mut output_offset = 0;
         let sample_count = output.len();
-        while input_offset < total_interleaved && output_offset < sample_count {
+        while output_offset < sample_count {
             // Cap the resampler's output to the samples still needed so it never
             // produces (and then discards) more than fits.
             let out_len = (sample_count - output_offset).min(self.resample_output.len());
@@ -1201,13 +1210,7 @@ impl<C: OpnChip> OpnFm<C> {
         self.chip_action_cycle = current_cycle;
         self.chip = C::create();
         self.native_rate = self.chip.sample_rate(self.chip_clock_hz);
-        self.resampler = ResamplerFir::new_from_hz(
-            C::CHANNELS,
-            self.native_rate,
-            sample_rate,
-            RESAMPLER_LATENCY,
-            RESAMPLER_ATTENUATION,
-        );
+        self.resampler = Self::create_resampler(self.native_rate, sample_rate);
         self.resample_output
             .resize(self.resampler.buffer_size_output(), 0.0);
         self.pending_native.clear();
@@ -1273,6 +1276,101 @@ mod tests {
         // The driver must at least fill the buffer without panicking; mono is
         // duplicated to both channels.
         assert_eq!(out.len(), 256 * 2);
+    }
+
+    /// Returns the output frames between a key-on and the first audible sample
+    /// after `warmup_frames` audio frames of 60 Hz.
+    fn key_on_delay(warmup_frames: u64) -> usize {
+        const CPU_CLOCK_HZ: u32 = 4_000_000;
+        const SAMPLE_RATE: u64 = 48_000;
+        const FRAME_CYCLES: u64 = 66_667;
+        let mut fm = OpnFm::<Ym2151>::new(CPU_CLOCK_HZ, SAMPLE_RATE as u32, CPU_CLOCK_HZ);
+        let mut cycle = 0;
+        let mut written_frames = 0;
+        let mut next_frame = |fm: &mut OpnFm<Ym2151>| {
+            cycle += FRAME_CYCLES;
+            let frames = cycle * SAMPLE_RATE / u64::from(CPU_CLOCK_HZ) - written_frames;
+            written_frames += frames;
+            let mut output = vec![0.0f32; frames as usize * 2];
+            fm.generate_samples(cycle, CPU_CLOCK_HZ, 1.0, &mut output);
+            output
+        };
+        for _ in 0..warmup_frames {
+            next_frame(&mut fm);
+        }
+        // Algorithm 7 on both outputs with a full level and the fastest attack
+        // of operator 1 of channel 0.
+        let key_on_cycle = warmup_frames * FRAME_CYCLES;
+        for (register, value) in [
+            (0x20, 0xC7),
+            (0x28, 0x4A),
+            (0x40, 0x01),
+            (0x60, 0x00),
+            (0x80, 0x1F),
+            (0xE0, 0x0F),
+            (0x08, 0x08),
+        ] {
+            fm.write_address(register, key_on_cycle);
+            fm.write_data(value, key_on_cycle);
+        }
+        let mut output = Vec::new();
+        for _ in 0..10 {
+            output.extend(next_frame(&mut fm));
+        }
+        output
+            .iter()
+            .position(|sample| sample.abs() > 0.02)
+            .expect("the note is audible")
+            / 2
+    }
+
+    #[test]
+    fn output_delay_is_constant_over_the_playing_time() {
+        let fm = OpnFm::<Ym2151>::new(4_000_000, 48_000, 4_000_000);
+        let expected = fm.output_delay_frames();
+        for warmup_frames in [0, 1, 60, 3_600] {
+            let delay = key_on_delay(warmup_frames);
+            assert!(
+                delay.abs_diff(expected) <= 2,
+                "{delay} frames instead of {expected} after {warmup_frames} audio frames"
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_without_elapsed_time_plays_the_buffered_samples() {
+        const CPU_CLOCK_HZ: u32 = 4_000_000;
+        const BUFFER_CYCLES: u64 = 20_000;
+        let play = |end_cycles: [u64; 6]| {
+            let mut fm = OpnFm::<Ym2151>::new(CPU_CLOCK_HZ, 48_000, CPU_CLOCK_HZ);
+            for (register, value) in [
+                (0x20, 0xC7),
+                (0x28, 0x4A),
+                (0x40, 0x01),
+                (0x60, 0x00),
+                (0x80, 0x1F),
+                (0x08, 0x08),
+            ] {
+                fm.write_address(register, 0);
+                fm.write_data(value, 0);
+            }
+            end_cycles
+                .into_iter()
+                .flat_map(|end| {
+                    let mut output = [0.0f32; 480];
+                    fm.generate_samples(end * BUFFER_CYCLES, CPU_CLOCK_HZ, 1.0, &mut output);
+                    output
+                })
+                .collect::<Vec<f32>>()
+        };
+        let even = play([1, 2, 3, 4, 5, 6]);
+        let uneven = play([1, 3, 3, 4, 6, 6]);
+        assert!(even.iter().any(|sample| sample.abs() > 0.1));
+        assert!(
+            even.iter()
+                .zip(&uneven)
+                .all(|(left, right)| (left - right).abs() < 1.0e-3)
+        );
     }
 
     #[test]
