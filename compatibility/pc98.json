@@ -44,6 +44,29 @@
       }
     },
     {
+      "title": "Appareden: Fukuryuu no Shou",
+      "title-original": "あっぱれ伝 伏龍の章",
+      "developer": "TGL",
+      "publisher": "TGL",
+      "year": 1995,
+      "genre": "RPG",
+      "notes": {
+        "en": "The opening runs out of sync with MIDI-GS in the original release. The official update from TGL fixes this",
+        "ja": "オリジナル版ではMIDI-GSを選ぶとオープニングの画面と音楽がずれます。TGLの公式アップデートで修正されます"
+      },
+      "machine": "PC9821AP",
+      "status": "working",
+      "version": "2026.12.7",
+      "environments": {
+        "rom-bios": "n/a",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "sc55"
+      ]
+    },
+    {
       "title": "Brown's Run",
       "title-original": "ブラウンズラン",
       "developer": "Mark Flint",
