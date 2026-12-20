@@ -515,9 +515,10 @@ impl MsxMemory {
         slot: usize,
         cpu_clock_hz: u32,
         sample_rate: u32,
+        current_cycle: u64,
     ) {
         if let Some(cartridge) = self.cartridges.get_mut(slot).and_then(Option::as_mut) {
-            cartridge.configure_audio(cpu_clock_hz, sample_rate);
+            cartridge.configure_audio(cpu_clock_hz, sample_rate, current_cycle);
         }
     }
 
