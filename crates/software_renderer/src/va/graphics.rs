@@ -4,8 +4,8 @@
 //! Each graphic screen walks one or more framebuffer descriptors over graphics
 //! VRAM (256 KiB), producing one `u16` per visible dot: a palette index in palette
 //! mode or a VA color code in direct-color mode. Single-plane modes pack pixels
-//! linearly (1/4/8/16 bpp); multi-plane 4 bpp combines four 1-bpp planes spaced
-//! 64 KiB apart.
+//! linearly (1/4/8/16 bpp); the multi-plane mode combines three or four 1-bpp
+//! planes spaced 64 KiB apart.
 
 use alloc::{boxed::Box, vec};
 
@@ -18,6 +18,9 @@ pub(super) const GRAPHIC_SCREENS: usize = 2;
 /// Raster scratch length: the visible width plus the overshoot a partial first
 /// word and 320-dot doubling can produce.
 const RASTER_LEN: usize = VA_SURFACE_WIDTH + 64;
+/// Plane 3 switch of the page-mask register (G3MSK). A clear bit selects the
+/// 3 bpp multi-plane display, which leaves plane 3 free as off-screen storage.
+const PAGE_MASK_PLANE3_ON: u16 = 0x0080;
 
 #[derive(Clone, Copy, Default)]
 struct ScreenWalk {
@@ -270,7 +273,7 @@ impl GraphicsWork {
                 _ => self.draw_s16(screen, grphmem, framebuffers),
             },
             Some(_) => match self.screens[screen].pixelmode {
-                1 => self.draw_m4(screen, grphmem, framebuffers),
+                1 => self.draw_multi_plane(screen, grphmem, framebuffers, page_mask),
                 _ => {
                     for value in self.rasters[screen].iter_mut() {
                         *value = 0;
@@ -480,7 +483,13 @@ impl GraphicsWork {
         self.end_raster(screen, framebuffers, true);
     }
 
-    fn draw_m4(&mut self, screen: usize, grphmem: &[u8], framebuffers: &[FramebufferVa; 4]) {
+    fn draw_multi_plane(
+        &mut self,
+        screen: usize,
+        grphmem: &[u8],
+        framebuffers: &[FramebufferVa; 4],
+        page_mask: u16,
+    ) {
         let s = self.screens[screen];
         let frame = framebuffers[s.current_fb.unwrap()];
         let mut addr = s.lineaddr;
@@ -496,11 +505,16 @@ impl GraphicsWork {
             *value = 0;
         }
 
+        let plane3_on = page_mask & PAGE_MASK_PLANE3_ON != 0;
         let combine = |grphmem: &[u8], addr: u32| -> [u16; 8] {
             let d0 = gvram(grphmem, addr);
             let d1 = gvram(grphmem, addr + 0x10000);
             let d2 = gvram(grphmem, addr + 0x20000);
-            let d3 = gvram(grphmem, addr + 0x30000);
+            let d3 = if plane3_on {
+                gvram(grphmem, addr + 0x30000)
+            } else {
+                0
+            };
             let mut pixels = [0u16; 8];
             for (bit, pixel) in pixels.iter_mut().enumerate() {
                 let shift = 7 - bit;

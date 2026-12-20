@@ -1,7 +1,8 @@
 //! PC-88VA renderer integration tests: palette conversion, text-layer golden
 //! frames in both 24.8 kHz and 15 kHz geometry, the text blink cadence, the
-//! sprite layer composited over text and the backdrop, and the gap rasters of
-//! a 200-line picture under each line doubling value.
+//! sprite layer composited over text and the backdrop, the gap rasters of a
+//! 200-line picture under each line doubling value, and the plane 3 switch of
+//! the multi-plane graphics.
 
 use common::LineDoubling;
 use software_renderer::{
@@ -486,5 +487,60 @@ fn gap_raster_24khz_400_line_graphics_ignore_line_doubling() {
                 "mode {interlace_mode:#04X} differs with {line_doubling}"
             );
         }
+    }
+}
+
+/// Offset of one multi-plane graphics plane to the next one.
+const GRAPHICS_PLANE_BYTES: usize = 0x1_0000;
+
+/// Renders a multi-plane picture with dot 0 set in planes 0 and 3 and dot 1 set
+/// in plane 3, and returns the colors of both dots.
+fn render_multi_plane_dots(page_mask: u16) -> (u32, u32) {
+    let text_vram = vec![0u8; TEXT_VRAM_BYTES];
+    let mut graphics_vram = vec![0u8; GRAPHICS_VRAM_BYTES];
+    graphics_vram[0] = 0b1000_0000;
+    graphics_vram[3 * GRAPHICS_PLANE_BYTES] = 0b1100_0000;
+    let mut palette = [0u16; 32];
+    palette[1] = 0xFC00;
+    palette[8] = 0x03E0;
+    palette[9] = 0x7FFF;
+
+    let mut renderer = VaRenderer::new(&vec![0u8; FONT_BYTES]);
+    let mut inputs = base_inputs(&text_vram, &palette, HsyncModeVa::Khz24_8, 400);
+    inputs.graphics_mode = 0x8000 | 0x3000; // graphics on, multi-plane
+    inputs.graphics_resolution = 0x0001; // screen 0: 3 or 4 bpp
+    inputs.color_composition = 0x000A; // screen 0 = graphic 0
+    inputs.transparent_graphic0 = 0x0001;
+    inputs.page_mask = page_mask;
+    inputs.graphics_vram = &graphics_vram;
+    inputs.framebuffers[0] = FramebufferVa {
+        frame_width: 320,
+        frame_lines: 399,
+        display_height: 400,
+        ..FramebufferVa::default()
+    };
+    renderer.render(&inputs);
+
+    let framebuffer = renderer.framebuffer();
+    (pixel(framebuffer, 0, 0), pixel(framebuffer, 1, 0))
+}
+
+#[test]
+fn multi_plane_graphics_combine_four_planes_with_plane_3_on() {
+    assert_eq!(
+        render_multi_plane_dots(0x0080),
+        (va_color_to_rgba(0x7FFF), va_color_to_rgba(0x03E0))
+    );
+}
+
+#[test]
+fn multi_plane_graphics_hide_plane_3_with_plane_3_off() {
+    // The plane switches in bits 0-3 belong to the 1 bpp display.
+    for page_mask in [0x0000, 0x0007, 0x000F] {
+        assert_eq!(
+            render_multi_plane_dots(page_mask),
+            (va_color_to_rgba(0xFC00), va_color_to_rgba(0x001F)),
+            "page mask {page_mask:#06x}"
+        );
     }
 }
