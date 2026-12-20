@@ -1,6 +1,11 @@
 //! A fake machine and a session over it for the session tests.
 
-use std::{cell::RefCell, path::Path, rc::Rc, time::Instant};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Instant,
+};
 
 use common::{
     DriveActivity, FlushError, JoystickState, LineDoubling, Machine, MediaBacking, MediaImage,
@@ -34,6 +39,25 @@ pub(super) struct FakeMachine {
     pub(super) drive_activity: DriveActivity,
     /// Whether each floppy drive holds a disk.
     pub(super) floppies_inserted: [bool; 2],
+    /// The paths of the inserted floppy and CD-ROM images in insert order.
+    pub(super) inserted_paths: Vec<PathBuf>,
+    /// The path of the image that fails to insert.
+    pub(super) unreadable_image: Option<&'static str>,
+}
+
+impl FakeMachine {
+    /// Records the insert of the image at `path`, or fails when the image is
+    /// unreadable.
+    fn record_insert(&mut self, path: &Path) -> Result<(), String> {
+        if self
+            .unreadable_image
+            .is_some_and(|image| path == Path::new(image))
+        {
+            return Err("the image is unreadable".to_owned());
+        }
+        self.inserted_paths.push(path.to_owned());
+        Ok(())
+    }
 }
 
 impl Machine for FakeMachine {
@@ -73,7 +97,8 @@ impl Machine for FakeMachine {
         Err("no floppy drive".to_owned())
     }
 
-    fn insert_floppy_from_path(&mut self, drive: usize, _path: &Path) -> Result<String, String> {
+    fn insert_floppy_from_path(&mut self, drive: usize, path: &Path) -> Result<String, String> {
+        self.record_insert(path)?;
         if let Some(inserted) = self.floppies_inserted.get_mut(drive) {
             *inserted = true;
         }
@@ -100,7 +125,8 @@ impl Machine for FakeMachine {
         self.floppies_inserted.get(drive).copied().unwrap_or(false)
     }
 
-    fn insert_cdrom(&mut self, _path: &Path) -> Result<String, String> {
+    fn insert_cdrom(&mut self, path: &Path) -> Result<String, String> {
+        self.record_insert(path)?;
         self.log.borrow_mut().push("insert cdrom");
         Ok(String::new())
     }
@@ -200,5 +226,7 @@ pub(super) fn fake_machine(log: &CallLog) -> FakeMachine {
         floppy_flush_error: None,
         drive_activity: DriveActivity::default(),
         floppies_inserted: [false; 2],
+        inserted_paths: Vec::new(),
+        unreadable_image: None,
     }
 }
