@@ -16,6 +16,11 @@
 //! has no MIDI IN.
 //!
 //! UART mode is a transparent MIDI passthrough.
+//!
+//! The host port follows the gate array of the MPU-401. The data register is a
+//! one byte latch. The interrupt request stays active from the write of a byte
+//! into the latch until the host reads the data register. The bytes behind the
+//! latch wait in the firmware.
 
 use std::collections::VecDeque;
 
@@ -48,6 +53,16 @@ const COMMAND_SEND_SYSTEM: u8 = 0xDF;
 const FIRMWARE_VERSION: u8 = 0x15;
 /// Firmware revision returned by command 0xAD (1 for revision A).
 const FIRMWARE_REVISION: u8 = 0x01;
+
+/// Status register bit that is set while no byte waits on the data port.
+const STATUS_NO_DATA: u8 = 0x80;
+/// Status register bits that show the data latch.
+const STATUS_DATA_LATCH_MASK: u8 = 0x3E;
+/// Status register bit that shows address bit 0 of the last firmware write.
+/// The firmware writes every byte at the odd address.
+const STATUS_FIRMWARE_ADDRESS: u8 = 0x01;
+/// Power-up value of the data latch.
+const DEFAULT_DATA_LATCH: u8 = 0xFF;
 
 /// Power-up tempo in beats per minute.
 const DEFAULT_TEMPO: u8 = 100;
@@ -251,7 +266,11 @@ save_state::runtime_state! {
 pub struct Mpu401State {
     /// Current operating mode.
     pub mode: Mpu401Mode,
-    /// Bytes waiting to be read from the data port.
+    /// Byte the data port shows. It keeps its value after a read.
+    data_latch: u8,
+    /// Whether the host has not read the byte in the data latch.
+    data_ready: bool,
+    /// Bytes the firmware holds back until the host reads the data latch.
     responses: VecDeque<u8>,
     /// Bytes waiting for MIDI OUT.
     midi_out: Vec<u8>,
@@ -429,6 +448,8 @@ impl Mpu401State {
     fn power_up() -> Self {
         Self {
             mode: Mpu401Mode::Intelligent,
+            data_latch: DEFAULT_DATA_LATCH,
+            data_ready: false,
             responses: VecDeque::with_capacity(RESPONSE_QUEUE_CAPACITY),
             midi_out: Vec::with_capacity(MIDI_BUFFER_CAPACITY),
             irq_pending: false,
@@ -520,22 +541,24 @@ impl Mpu401 {
     /// Reads the status register.
     ///
     /// Bit 7 (DSR) is 0 while a byte waits on the data port. Bit 6 (DRR) is
-    /// always 0 because the device accepts every write at once.
+    /// always 0 because the device accepts every write at once. Bits 1-5 show
+    /// the data latch. Bit 0 is always 1.
     pub fn read_status(&self) -> u8 {
-        if self.state.responses.is_empty() {
-            0x80
+        let no_data = if self.state.data_ready {
+            0
         } else {
-            0x00
-        }
+            STATUS_NO_DATA
+        };
+        no_data | (self.state.data_latch & STATUS_DATA_LATCH_MASK) | STATUS_FIRMWARE_ADDRESS
     }
 
-    /// Reads the data register.
+    /// Reads the data register. A read without a waiting byte repeats the last byte.
     pub fn read_data(&mut self) -> u8 {
-        let Some(byte) = self.state.responses.pop_front() else {
-            return 0xFF;
-        };
-        if !self.state.responses.is_empty() {
-            self.state.irq_pending = true;
+        let byte = self.state.data_latch;
+        self.state.data_ready = false;
+        self.state.irq_pending = false;
+        if let Some(next) = self.state.responses.pop_front() {
+            self.latch_data(next);
         }
         byte
     }
@@ -553,18 +576,20 @@ impl Mpu401 {
         match value {
             COMMAND_RESET => {
                 self.send_all_notes_off();
-                let midi_out = std::mem::take(&mut self.state.midi_out);
-                self.state = Mpu401State::power_up();
-                self.state.midi_out = midi_out;
-                self.respond(MESSAGE_ACK);
+                let previous = std::mem::replace(&mut self.state, Mpu401State::power_up());
+                self.state.midi_out = previous.midi_out;
+                self.state.data_ready = previous.data_ready;
+                self.state.irq_pending = previous.irq_pending;
+                self.latch_data(MESSAGE_ACK);
             }
             COMMAND_ENTER_UART => {
                 self.send_all_notes_off();
-                let midi_out = std::mem::take(&mut self.state.midi_out);
-                let responses = std::mem::take(&mut self.state.responses);
-                self.state = Mpu401State::power_up();
-                self.state.midi_out = midi_out;
-                self.state.responses = responses;
+                let previous = std::mem::replace(&mut self.state, Mpu401State::power_up());
+                self.state.midi_out = previous.midi_out;
+                self.state.data_latch = previous.data_latch;
+                self.state.data_ready = previous.data_ready;
+                self.state.responses = previous.responses;
+                self.state.irq_pending = previous.irq_pending;
                 self.state.mode = Mpu401Mode::Uart;
                 self.respond(MESSAGE_ACK);
             }
@@ -619,9 +644,15 @@ impl Mpu401 {
         self.timer_active()
     }
 
-    /// Returns and clears the pending IRQ flag.
+    /// Returns and clears the flag of a rising edge on the interrupt request line.
     pub fn take_irq(&mut self) -> bool {
         std::mem::take(&mut self.state.irq_pending)
+    }
+
+    /// Returns the level of the interrupt request line. The line is active
+    /// while the host has not read the byte in the data latch.
+    pub fn interrupt_request(&self) -> bool {
+        self.state.data_ready
     }
 
     /// Returns whether the internal clock runs.
@@ -649,12 +680,22 @@ impl Mpu401 {
         count
     }
 
-    /// Queues a byte for the host and requests an interrupt.
+    /// Writes a byte into the data latch and activates the interrupt request.
+    fn latch_data(&mut self, value: u8) {
+        self.state.data_latch = value;
+        if !self.state.data_ready {
+            self.state.data_ready = true;
+            self.state.irq_pending = true;
+        }
+    }
+
+    /// Sends a byte to the host. It waits until the host has read the earlier bytes.
     fn respond(&mut self, value: u8) {
-        if self.state.responses.len() < RESPONSE_QUEUE_CAPACITY {
+        if !self.state.data_ready {
+            self.latch_data(value);
+        } else if self.state.responses.len() < RESPONSE_QUEUE_CAPACITY {
             self.state.responses.push_back(value);
         }
-        self.state.irq_pending = true;
     }
 
     /// Sends a control change all notes off on all sixteen channels.
@@ -1050,6 +1091,11 @@ impl save_state::ValidateState for Mpu401State {
                 "MPU response queue exceeds its hardware capacity",
             ));
         }
+        if !self.responses.is_empty() && !self.data_ready {
+            return Err(save_state::StateValidationError::new(
+                "MPU response queue holds bytes behind an empty data latch",
+            ));
+        }
         if self.midi_out.len() > MIDI_BUFFER_CAPACITY {
             return Err(save_state::StateValidationError::new(
                 "MPU MIDI buffer exceeds its fixed capacity",
@@ -1104,7 +1150,7 @@ mod tests {
     use super::*;
 
     fn drain_ack(mpu: &mut Mpu401) {
-        assert_eq!(mpu.read_status(), 0x00, "expected data available");
+        assert!(mpu.interrupt_request(), "expected data available");
         assert_eq!(mpu.read_data(), MESSAGE_ACK);
     }
 
@@ -1118,7 +1164,8 @@ mod tests {
     fn power_on_defaults() {
         let mpu = Mpu401::new();
         assert_eq!(mpu.mode(), Mpu401Mode::Intelligent);
-        assert_eq!(mpu.read_status(), 0x80);
+        assert_eq!(mpu.read_status(), 0xBF);
+        assert!(!mpu.interrupt_request());
         assert!(!mpu.timer_active());
     }
 
@@ -1165,9 +1212,8 @@ mod tests {
 
         // Commands other than 0xFF are silently ignored in UART mode.
         mpu.write_command(0x95);
-        assert_eq!(
-            mpu.read_status(),
-            0x80,
+        assert!(
+            !mpu.interrupt_request(),
             "no acknowledge expected for a non-reset command"
         );
     }
@@ -1380,11 +1426,10 @@ mod tests {
             mpu.tick();
             mpu.take_irq();
         }
-        assert_eq!(mpu.read_status(), 0x80, "no data yet before 60th tick");
+        assert!(!mpu.interrupt_request(), "no data yet before 60th tick");
 
         mpu.tick();
         assert!(mpu.take_irq());
-        assert_eq!(mpu.read_status(), 0x00);
         assert_eq!(mpu.read_data(), MESSAGE_CLOCK_TO_HOST);
     }
 
@@ -1525,16 +1570,76 @@ mod tests {
     }
 
     #[test]
-    fn status_reflects_response_queue() {
+    fn status_shows_the_data_latch() {
         let mut mpu = Mpu401::new();
-        assert_eq!(mpu.read_status(), 0x80); // Empty
+        assert_eq!(mpu.read_status(), 0xBF);
 
-        mpu.write_command(0xAC); // Version query -> MESSAGE_ACK + version byte
-        assert_eq!(mpu.read_status(), 0x00); // Data available
-        mpu.read_data(); // MESSAGE_ACK
-        assert_eq!(mpu.read_status(), 0x00); // Still has version byte
-        mpu.read_data(); // Version
-        assert_eq!(mpu.read_status(), 0x80); // Empty again
+        mpu.write_command(0xAC);
+        assert_eq!(mpu.read_status(), 0x3F);
+        assert_eq!(mpu.read_data(), MESSAGE_ACK);
+        assert_eq!(mpu.read_status(), 0x15);
+        assert_eq!(mpu.read_data(), FIRMWARE_VERSION);
+        assert_eq!(mpu.read_status(), 0x95);
+    }
+
+    #[test]
+    fn data_port_repeats_the_last_byte() {
+        let mut mpu = Mpu401::new();
+        mpu.write_command(0xAC);
+        assert_eq!(mpu.read_data(), MESSAGE_ACK);
+        assert_eq!(mpu.read_data(), FIRMWARE_VERSION);
+        assert_eq!(mpu.read_data(), FIRMWARE_VERSION);
+        assert!(!mpu.interrupt_request());
+        assert!(!mpu.take_irq());
+    }
+
+    #[test]
+    fn interrupt_request_lasts_until_the_data_read() {
+        let mut mpu = Mpu401::new();
+        mpu.write_command(0xD0);
+        assert!(mpu.take_irq());
+        mpu.write_data(0x90);
+        mpu.write_command(0xAC);
+        assert!(mpu.interrupt_request());
+        assert!(!mpu.take_irq(), "the line has no new edge");
+
+        for _ in 0..2 {
+            assert_eq!(mpu.read_data(), MESSAGE_ACK);
+            assert!(mpu.take_irq(), "the next byte gives a new edge");
+        }
+        assert_eq!(mpu.read_data(), FIRMWARE_VERSION);
+        assert!(!mpu.interrupt_request());
+        assert!(!mpu.take_irq());
+    }
+
+    #[test]
+    fn reset_replaces_the_unread_bytes() {
+        let mut mpu = Mpu401::new();
+        mpu.write_command(0xAC);
+        assert_eq!(mpu.read_data(), MESSAGE_ACK);
+        mpu.write_command(0xAD);
+        assert!(mpu.take_irq());
+
+        mpu.write_command(COMMAND_RESET);
+        assert!(mpu.interrupt_request());
+        assert!(!mpu.take_irq(), "the line has no new edge");
+        assert_eq!(mpu.read_data(), MESSAGE_ACK);
+        assert!(!mpu.interrupt_request());
+    }
+
+    #[test]
+    fn uart_mode_changes_keep_the_unread_bytes() {
+        let mut mpu = Mpu401::new();
+        mpu.write_command(0xAC);
+        mpu.write_command(COMMAND_ENTER_UART);
+        mpu.write_command(COMMAND_RESET);
+        assert_eq!(mpu.mode(), Mpu401Mode::Intelligent);
+
+        for byte in [MESSAGE_ACK, FIRMWARE_VERSION, MESSAGE_ACK, MESSAGE_ACK] {
+            assert!(mpu.interrupt_request());
+            assert_eq!(mpu.read_data(), byte);
+        }
+        assert!(!mpu.interrupt_request());
     }
 
     #[test]
@@ -1854,6 +1959,7 @@ mod tests {
     #[test]
     fn encoded_state_preserves_partial_midi_parser_and_queues() {
         let mut original = Mpu401::new();
+        original.write_command(0xAC);
         original.write_command(0xD0);
         original.write_data(0x90);
         original.write_data(0x3C);
@@ -1870,7 +1976,20 @@ mod tests {
         let actual_length = restored.flush_midi_into(&mut actual);
         assert_eq!(actual_length, expected_length);
         assert_eq!(actual[..actual_length], expected[..expected_length]);
-        assert_eq!(restored.read_status(), original.read_status());
-        assert_eq!(restored.read_data(), original.read_data());
+        for byte in [MESSAGE_ACK, FIRMWARE_VERSION, MESSAGE_ACK] {
+            assert_eq!(restored.read_status(), original.read_status());
+            assert_eq!(original.read_data(), byte);
+            assert_eq!(restored.read_data(), byte);
+        }
+        assert!(!restored.interrupt_request());
+    }
+
+    #[test]
+    fn restore_rejects_queued_bytes_behind_an_empty_latch() {
+        let mut mpu = Mpu401::new();
+        mpu.write_command(0xAC);
+        let mut state = mpu.capture_state();
+        state.data_ready = false;
+        assert!(Mpu401::new().restore_state(state).is_err());
     }
 }

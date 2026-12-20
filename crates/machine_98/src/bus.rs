@@ -2961,7 +2961,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     fn sync_mpu_irq_and_timer(&mut self) {
         if self.mpu401.take_irq() {
             self.raise_pic_irq(MPU_IRQ_LINE);
-        } else {
+        } else if !self.mpu401.interrupt_request() {
             self.clear_pic_irq(MPU_IRQ_LINE);
         }
         if self.mpu401.timer_active()

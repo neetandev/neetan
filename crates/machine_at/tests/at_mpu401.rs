@@ -14,7 +14,11 @@ const MPU_COMMAND: u16 = 0x0331;
 
 /// MPU-401 acknowledge byte.
 const ACK: u8 = 0xFE;
-/// Status bit 7 (DRR): set when no data is available to read.
+/// Data request of track 1.
+const REQUEST_TRACK_1: u8 = 0xF0;
+/// Clock cycles that hold more than one internal clock of the MPU.
+const CYCLES_OF_ONE_MPU_CLOCK: u64 = 1_000_000;
+/// Status bit 7 (DSR): set when no data is available to read.
 const STATUS_EMPTY: u8 = 0x80;
 
 fn build_bus() -> AtBus {
@@ -89,4 +93,30 @@ fn at_mpu401_command_routes_irq9() {
 
     bus.io_write_byte(MPU_COMMAND, 0xFF); // reset raises the MPU interrupt
     assert!(bus.has_irq(), "the MPU command should raise IRQ 9");
+}
+
+#[test]
+fn at_mpu401_interrupt_request_survives_data_writes() {
+    let mut bus = build_bus();
+    initialize_pic_for_mpu(&mut bus);
+    // Active tracks, start play and want to send data on track 1.
+    for (command, data) in [(0xEC, Some(0x01)), (0x0A, None), (0xD0, None)] {
+        bus.io_write_byte(MPU_COMMAND, command);
+        assert_eq!(bus.io_read_byte(MPU_DATA), ACK);
+        if let Some(data) = data {
+            bus.io_write_byte(MPU_DATA, data);
+        }
+    }
+    assert!(!bus.has_irq());
+
+    bus.set_current_cycle(CYCLES_OF_ONE_MPU_CLOCK);
+    assert!(bus.has_irq(), "the track request raises IRQ 9");
+
+    for byte in [0x90, 0x3C, 0x7F] {
+        bus.io_write_byte(MPU_DATA, byte);
+        assert!(bus.has_irq(), "a data write keeps the request");
+    }
+
+    assert_eq!(bus.io_read_byte(MPU_DATA), REQUEST_TRACK_1);
+    assert!(!bus.has_irq(), "the data read ends the request");
 }

@@ -264,7 +264,7 @@ impl<T: TraceSink> AtBus<T> {
     fn sync_mpu_irq_and_timer(&mut self) {
         if self.mpu401.take_irq() {
             self.raise_irq(IRQ_MPU);
-        } else {
+        } else if !self.mpu401.interrupt_request() {
             self.clear_irq(IRQ_MPU);
         }
         if self.mpu401.timer_active()
