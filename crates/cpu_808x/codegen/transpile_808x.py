@@ -225,7 +225,7 @@ class SymbolTable:
         "ind": ("uint16_t", 0, "ind", "set_ind"),
         "opr": ("uint16_t", 0, "opr", "set_opr"),
         "pc": ("uint16_t", 0, "pc", "set_pc"),
-        "flags": ("uint16_t", 0, "flags", "set_flags"),
+        "flags": ("uint16_t", 0, "forwarded_flags", "write_flags"),
         "rw": ("uint16_t", 1, "rw", "set_rw"),
         "rb": ("uint8_t", 1, "rb", "set_rb"),
         "sr": ("uint16_t", 1, "sr", "set_sr"),
@@ -850,13 +850,12 @@ class Parser:
                 if argument.rtype == "u8":
                     return argument
                 return Expression(code, "uint8_t", "u8", CAST, bits=8, mutating=argument.mutating)
+            if target == "unsigned":
+                if argument.ctype != "bool":
+                    fail(location, "static_cast<unsigned> of %s" % argument.ctype)
+                return Expression("u32::from(%s)" % argument.code, "unsigned", "u32", PRIMARY, bits=1,
+                                  mutating=argument.mutating)
             fail(location, "static_cast to %r" % target)
-        if text == "unsigned":
-            values = self.arguments()
-            if len(values) != 1 or values[0].ctype != "bool":
-                fail(location, "unsigned() takes one bool argument")
-            return Expression("u32::from(%s)" % values[0].code, "unsigned", "u32", PRIMARY, bits=1,
-                              mutating=values[0].mutating)
         if self.peek() == "::":
             if text not in SymbolTable.ENUMS:
                 fail(location, "unknown scope %r" % text)

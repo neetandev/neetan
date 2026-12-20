@@ -45,36 +45,6 @@ impl Intel808x {
         self.carry
     }
 
-    /// Returns the carry flag of FLAGS.
-    pub(super) fn cf(&self) -> bool {
-        (self.flags() & 1) != 0
-    }
-
-    /// Returns the parity flag of FLAGS.
-    pub(super) fn pf(&self) -> bool {
-        (self.flags() & 4) != 0
-    }
-
-    /// Returns the auxiliary carry flag of FLAGS.
-    pub(super) fn af(&self) -> bool {
-        (self.flags() & 0x10) != 0
-    }
-
-    /// Returns the zero flag of FLAGS.
-    pub(super) fn zf(&self) -> bool {
-        (self.flags() & 0x40) != 0
-    }
-
-    /// Returns the sign flag of FLAGS.
-    pub(super) fn sf(&self) -> bool {
-        (self.flags() & 0x80) != 0
-    }
-
-    /// Returns the overflow flag of FLAGS.
-    pub(super) fn of(&self) -> bool {
-        (self.flags() & 0x800) != 0
-    }
-
     /// Returns the direction flag of FLAGS.
     pub(super) fn df(&self) -> bool {
         (self.flags() & 0x400) != 0
@@ -87,19 +57,24 @@ impl Intel808x {
         }
     }
 
-    /// Loads the internal flag latches from FLAGS.
-    pub(super) fn read_flags(&mut self) {
-        self.carry = self.cf();
-        self.overflow = self.of();
-        self.parity = if self.pf() { 0x04 } else { 0 };
-        self.sign = self.sf();
-        self.zero = self.zf();
-        self.auxiliary = self.af();
+    /// Loads the internal flag latches from the FLAGS value `flags`.
+    pub(super) fn load_flag_latches(&mut self, flags: u16) {
+        self.carry = (flags & 1) != 0;
+        self.overflow = (flags & 0x800) != 0;
+        self.parity = flags & 4;
+        self.sign = (flags & 0x80) != 0;
+        self.zero = (flags & 0x40) != 0;
+        self.auxiliary = (flags & 0x10) != 0;
     }
 
-    /// Writes the internal flag latches to FLAGS.
+    /// Loads the internal flag latches from FLAGS.
+    pub(super) fn read_flags(&mut self) {
+        self.load_flag_latches(self.flags());
+    }
+
+    /// Writes the internal flag latches to FLAGS at the start of the next clock.
     pub(super) fn update_flags(&mut self) {
-        self.set_flags(
+        self.write_flags(
             (self.flags() & 0xF702)
                 | if self.overflow { 0x800 } else { 0 }
                 | if self.sign { 0x80 } else { 0 }

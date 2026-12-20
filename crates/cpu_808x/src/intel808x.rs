@@ -190,18 +190,10 @@ save_state::runtime_state_enum! {
         CorrectPc = 6,
         /// The execution unit waits for the next T4 clock.
         Suspend = 7,
-        /// The loader decoded HLT. The halt sequence starts in the next clock.
+        /// The loader decoded HLT. The halt bus cycle waits for an idle bus.
         HaltingStart = 8,
-        /// The halt sequence blocks new prefetches and waits for an idle bus to run the halt
-        /// bus cycle.
-        HaltingWait = 15,
-        /// The CPU is halted and waits for an interrupt.
-        Halted = 12,
-        /// The halt sequence waits for the T2 of a bus cycle in T1 or about to start before it
-        /// blocks new prefetches.
-        HaltingDeferred = 13,
-        /// A halted CPU took an interrupt. The interrupt sequence releases the BIU.
-        HaltReleased = 14,
+        /// The halt bus cycle has run. The CPU is halted and waits for an interrupt.
+        Halted = 9,
     }
 }
 
@@ -299,6 +291,10 @@ const GROUP_REP_PREFIX: u32 = 0x100000;
 const GROUP_SEGMENT_PREFIX: u32 = 0x200000;
 /// Group flag: LOCK prefix.
 const GROUP_LOCK_PREFIX: u32 = 0x400000;
+/// Group flag: CLI, which blocks INTR from its decode on.
+const GROUP_CLI: u32 = 0x800000;
+/// Group flag: MOV or POP to a segment register.
+const GROUP_LOAD_SEGMENT_REGISTER: u32 = 0x1000000;
 
 /// Microcode entry of the trap (single step) sequence.
 const TRAP_ENTRY: u16 = 0x1000;
@@ -314,17 +310,34 @@ const STATUS_INTERRUPT_ENABLE: u32 = 0x40000;
 /// S4:S3 on A17:A16 of the address pins for a bus cycle without a segment.
 const STATUS_NO_SEGMENT: u32 = 0x20000;
 
-/// Opcode of MOV sreg, r/m16.
-const OPCODE_MOV_SEGMENT: u8 = 0x8E;
-/// Opcode of POP ES. POP CS, POP SS and POP DS differ in bits 3 and 4.
-const OPCODE_POP_ES: u8 = 0x07;
-/// Opcode bits that POP ES, POP CS, POP SS and POP DS share.
-const POP_SEGMENT_MASK: u8 = 0xE7;
+/// Opcode of HLT.
+const OPCODE_HLT: u8 = 0xF4;
+/// Opcode of CMC.
+const OPCODE_CMC: u8 = 0xF5;
+/// Opcode of CLC.
+const OPCODE_CLC: u8 = 0xF8;
+/// Opcode of STC.
+const OPCODE_STC: u8 = 0xF9;
+/// Opcode of CLI.
+const OPCODE_CLI: u8 = 0xFA;
+/// Opcode of STI.
+const OPCODE_STI: u8 = 0xFB;
+/// Opcode of CLD.
+const OPCODE_CLD: u8 = 0xFC;
+/// Opcode of STD.
+const OPCODE_STD: u8 = 0xFD;
 
-/// Interrupt enable flag.
-const FLAG_INTERRUPT: u16 = 0x200;
+/// Carry flag.
+const FLAG_CARRY: u16 = 0x001;
 /// Trap flag.
 const FLAG_TRAP: u16 = 0x100;
+/// Interrupt enable flag.
+const FLAG_INTERRUPT: u16 = 0x200;
+/// Direction flag.
+const FLAG_DIRECTION: u16 = 0x400;
+
+/// Consecutive clocks with a high NMI input that latch an NMI request.
+const NMI_SAMPLE_COUNT: u8 = 2;
 
 /// Pins and internal markers of one clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -484,6 +497,8 @@ pub struct Intel808x {
     flushing: bool,
     t4: bool,
     t5: bool,
+    t6: bool,
+    halt_blocks_prefetch: bool,
     queue_filled: bool,
     dequeueing: bool,
     lock: bool,
@@ -494,12 +509,14 @@ pub struct Intel808x {
     ready: bool,
     intr_line: bool,
     nmi_line: bool,
+    nmi_samples: u8,
     nmi_pending: bool,
+    flags_writeback: Option<u16>,
+    flag_control_opcode: Option<u8>,
     boundary_checked: bool,
+    boundary_interrupt_enabled: bool,
     trap: bool,
-    intr_shadow: bool,
     all_shadow: bool,
-    inhibit_intr: bool,
     inhibit_all: bool,
     interrupt_entry: u16,
     cycle_count: u64,
@@ -522,10 +539,6 @@ pub struct Intel808x {
     bus_bridge: BusBridge,
     /// IP that the interrupt sequence in progress returns to.
     interrupt_return_ip: u16,
-    /// The stored INTR sample predates a stop for a yield request.
-    resample_interrupt_line: bool,
-    /// A rising edge of the NMI input sets the NMI latch at the end of the clock.
-    nmi_edge: bool,
 }
 
 impl Intel808x {
@@ -588,6 +601,8 @@ impl Intel808x {
             flushing: false,
             t4: false,
             t5: false,
+            t6: false,
+            halt_blocks_prefetch: false,
             queue_filled: false,
             dequeueing: false,
             lock: false,
@@ -598,12 +613,14 @@ impl Intel808x {
             ready: true,
             intr_line: false,
             nmi_line: false,
+            nmi_samples: 0,
             nmi_pending: false,
+            flags_writeback: None,
+            flag_control_opcode: None,
             boundary_checked: false,
+            boundary_interrupt_enabled: false,
             trap: false,
-            intr_shadow: false,
             all_shadow: false,
-            inhibit_intr: false,
             inhibit_all: false,
             interrupt_entry: 0,
             cycle_count: 0,
@@ -624,8 +641,6 @@ impl Intel808x {
             pending: INVALID_METHOD,
             bus_bridge: BusBridge::new(),
             interrupt_return_ip: 0,
-            resample_interrupt_line: false,
-            nmi_edge: false,
         };
         cpu.set_sr(1, 0xFFFF);
         cpu.registers[ONES_REGISTER] = 0xFFFF;
@@ -635,13 +650,17 @@ impl Intel808x {
     }
 
     /// Returns the CPU to the reset state of its model. The levels of the TEST and NMI inputs
-    /// stay as they are.
+    /// keep their values. An NMI input that is high during the reset requests an NMI only after
+    /// it went low.
     pub fn reset(&mut self) {
         let test_pin = self.test_pin;
         let nmi_line = self.nmi_line;
         *self = Self::new(self.model);
         self.test_pin = test_pin;
         self.nmi_line = nmi_line;
+        if nmi_line {
+            self.nmi_samples = NMI_SAMPLE_COUNT;
+        }
     }
 
     /// Returns the model of the CPU.
@@ -649,19 +668,36 @@ impl Intel808x {
         self.model
     }
 
-    /// Returns the value of a register file slot.
-    pub const fn register(&self, register: Register) -> u16 {
+    /// Returns the value of a register file slot. FLAGS includes the writes that take effect at
+    /// the start of the next clock.
+    pub fn register(&self, register: Register) -> u16 {
+        if register == Register::Flags {
+            let flags = self.forwarded_flags();
+            return match self.flag_control_opcode {
+                Some(opcode) => Self::apply_flag_control(opcode, flags),
+                None => flags,
+            };
+        }
         self.registers[register as usize]
     }
 
-    /// Sets the value of a register file slot.
-    pub const fn set_register(&mut self, register: Register, value: u16) {
+    /// Sets the value of a register file slot. A write to FLAGS takes effect after the pending
+    /// FLAGS writes. A change of the interrupt flag applies to the current instruction boundary.
+    /// Without a change the boundary keeps the interrupt delay of STI.
+    pub fn set_register(&mut self, register: Register, value: u16) {
+        if register == Register::Flags {
+            let interrupt_flag_changed =
+                ((self.register(Register::Flags) ^ value) & FLAG_INTERRUPT) != 0;
+            if self.flag_control_opcode.is_some() {
+                let interrupts_enabled = self.clock_flags();
+                self.latch_boundary(interrupts_enabled);
+            }
+            self.flags_writeback = None;
+            if interrupt_flag_changed {
+                self.boundary_interrupt_enabled = (value & FLAG_INTERRUPT) != 0;
+            }
+        }
         self.registers[register as usize] = value;
-    }
-
-    /// Returns the whole register file.
-    pub const fn registers(&self) -> &[u16; 32] {
-        &self.registers
     }
 
     /// Returns the IP of the next byte the EU takes from the queue (PC minus the queued bytes).
@@ -777,9 +813,9 @@ impl Intel808x {
         self.execution_unit == ExecutionUnitState::Halted
     }
 
-    /// Sets the NMI input. A rising edge sets the NMI latch at the end of the next clock.
+    /// Sets the NMI input. A level that stays high for two clocks latches one NMI request. The
+    /// next request needs a clock with a low level first.
     pub const fn set_nmi_line(&mut self, level: bool) {
-        self.nmi_edge |= level && !self.nmi_line;
         self.nmi_line = level;
     }
 
@@ -798,10 +834,7 @@ impl Intel808x {
     const fn halting(&self) -> bool {
         matches!(
             self.execution_unit,
-            ExecutionUnitState::HaltingStart
-                | ExecutionUnitState::HaltingDeferred
-                | ExecutionUnitState::HaltingWait
-                | ExecutionUnitState::Halted
+            ExecutionUnitState::HaltingStart | ExecutionUnitState::Halted
         )
     }
 
@@ -944,9 +977,62 @@ impl Intel808x {
         self.registers[Register::Tmpb as usize] = value;
     }
 
-    /// Returns the flags register.
+    /// Returns the flags register of the current clock, without the pending writes.
     fn flags(&self) -> u16 {
         self.registers[Register::Flags as usize]
+    }
+
+    /// Returns the FLAGS value that the execution unit writes at the start of the next clock, or
+    /// the flags register without a pending write.
+    fn forwarded_flags(&self) -> u16 {
+        self.flags_writeback.unwrap_or_else(|| self.flags())
+    }
+
+    /// Writes FLAGS from the execution unit at the start of the next clock.
+    fn write_flags(&mut self, value: u16) {
+        self.flags_writeback = Some(value);
+    }
+
+    /// Returns `flags` after the flag control instruction `opcode`.
+    fn apply_flag_control(opcode: u8, flags: u16) -> u16 {
+        match opcode {
+            OPCODE_CMC => flags ^ FLAG_CARRY,
+            OPCODE_CLC => flags & !FLAG_CARRY,
+            OPCODE_STC => flags | FLAG_CARRY,
+            OPCODE_CLI => flags & !FLAG_INTERRUPT,
+            OPCODE_STI => flags | FLAG_INTERRUPT,
+            OPCODE_CLD => flags & !FLAG_DIRECTION,
+            OPCODE_STD => flags | FLAG_DIRECTION,
+            _ => {
+                debug_assert!(false, "invalid flag control opcode {opcode:02X}");
+                flags
+            }
+        }
+    }
+
+    /// Writes the pending FLAGS value of the execution unit to the register.
+    fn finish_flags_writeback(&mut self) {
+        if let Some(flags) = self.flags_writeback.take() {
+            self.set_flags(flags);
+        }
+    }
+
+    /// Writes the pending flag control instruction to the register.
+    fn finish_flag_control(&mut self) {
+        if let Some(opcode) = self.flag_control_opcode.take() {
+            self.set_flags(Self::apply_flag_control(opcode, self.flags()));
+        }
+    }
+
+    /// Writes the pending FLAGS values at the start of a clock. Returns true when the interrupt
+    /// logic accepts INTR in this clock. The logic sees the interrupt flag ahead of a flag
+    /// control instruction, and CLI blocks INTR from its decode on.
+    fn clock_flags(&mut self) -> bool {
+        self.finish_flags_writeback();
+        let interrupts_enabled =
+            (self.flags() & FLAG_INTERRUPT) != 0 && (self.group & GROUP_CLI) == 0;
+        self.finish_flag_control();
+        interrupts_enabled
     }
 
     /// Sets the flags register.
@@ -1087,7 +1173,8 @@ impl Intel808x {
         }
     }
 
-    /// Latches the decode state of an instruction and loads the flag latches.
+    /// Latches the decode state of an instruction and loads the flag latches with the FLAGS
+    /// value of the clock in which the instruction runs its first microcode word.
     fn configure_instruction(&mut self, opcode: u8, mod_rm: u8, group: u32, word_size: bool) {
         self.opcode = opcode;
         self.mod_rm = mod_rm;
@@ -1100,7 +1187,7 @@ impl Intel808x {
         self.alu_input = AluInput::TmpA;
         self.carry_latch = false;
         self.nx = false;
-        self.read_flags();
+        self.load_flag_latches(self.forwarded_flags());
     }
 
     /// Resolves a microcode address to its dispatch id and the address of the next word.
@@ -1130,6 +1217,7 @@ impl Intel808x {
     /// Returns true when the BIU may start an instruction fetch.
     fn can_prefetch(&self) -> bool {
         self.prefetching
+            && !self.halt_blocks_prefetch
             && !self.io_requested
             && self.bus_status == BusStatus::Passive
             && !self.t4
@@ -1214,52 +1302,65 @@ impl Intel808x {
         }
     }
 
-    /// Takes the next opcode or a pending interrupt at an instruction boundary. A hold of the
-    /// host leaves both for a later clock. The interrupt logic sees `boundary_flags`, the FLAGS
-    /// value before the execution unit step of the clock. The single step latch loads the trap
-    /// flag when the loader takes an opcode or starts an NMI or INTR sequence and clears when
-    /// it starts a trap sequence.
-    fn read_opcode<H: Host>(&mut self, next_loader: u8, boundary_flags: u16, host: &mut H) {
-        if !self.read_prefix && host.hold_instruction_start() {
-            self.loader = next_loader & 2;
-            return;
+    /// Latches `interrupts_enabled` and the interrupt shadow of a segment register load for the
+    /// whole instruction boundary. A latched boundary keeps its values.
+    fn latch_boundary(&mut self, interrupts_enabled: bool) {
+        if !self.boundary_checked {
+            self.boundary_interrupt_enabled = interrupts_enabled;
+            self.inhibit_all = self.all_shadow;
+            self.all_shadow = false;
+            self.boundary_checked = true;
         }
-        if !self.read_prefix {
-            if !self.boundary_checked {
-                self.inhibit_intr = self.intr_shadow;
-                self.inhibit_all = self.all_shadow;
-                self.intr_shadow = false;
-                self.all_shadow = false;
-                self.boundary_checked = true;
+    }
+
+    /// Takes a pending interrupt at an instruction boundary or in a halt state and returns true
+    /// when the loader takes no opcode in this clock. The first clock of a boundary latches its
+    /// interrupt enable. A hold of the host leaves the interrupt and the opcode for a later
+    /// clock. The entry of an NMI or INTR sequence traps when the trap flag is set.
+    fn accept_interrupt<H: Host>(
+        &mut self,
+        next_loader: u8,
+        interrupts_enabled: bool,
+        host: &mut H,
+    ) -> bool {
+        self.latch_boundary(interrupts_enabled);
+        if host.hold_instruction_start() {
+            if !self.halting() {
+                self.loader = next_loader & 2;
             }
-            let mut entry = 0;
-            if !self.inhibit_all {
-                if self.nmi_pending {
-                    self.nmi_pending = false;
-                    entry = NMI_ENTRY;
-                } else if !self.inhibit_intr
-                    && self.intr_line
-                    && (boundary_flags & FLAG_INTERRUPT) != 0
-                {
-                    entry = INTR_PIN_ENTRY;
-                } else if self.trap {
-                    entry = TRAP_ENTRY;
-                }
-            }
-            if entry != 0 || self.queue_bytes != 0 {
-                self.trap = (boundary_flags & FLAG_TRAP) != 0 && entry != TRAP_ENTRY;
-            }
-            if entry != 0 {
-                self.interrupt_entry = entry;
-                self.loader = next_loader | 1;
-                return;
-            }
+            return true;
+        }
+        if self.inhibit_all {
+            return false;
+        }
+        let entry = if self.nmi_pending {
+            self.nmi_pending = false;
+            NMI_ENTRY
+        } else if self.boundary_interrupt_enabled && self.intr_line {
+            INTR_PIN_ENTRY
+        } else if self.trap {
+            TRAP_ENTRY
+        } else {
+            return false;
+        };
+        self.trap = entry != TRAP_ENTRY && (self.flags() & FLAG_TRAP) != 0;
+        self.interrupt_entry = entry;
+        self.loader = next_loader | 1;
+        true
+    }
+
+    /// Takes the next opcode or a pending interrupt. The single step latch loads the trap flag
+    /// when the loader takes the first byte of an instruction.
+    fn read_opcode<H: Host>(&mut self, next_loader: u8, interrupts_enabled: bool, host: &mut H) {
+        if !self.read_prefix && self.accept_interrupt(next_loader, interrupts_enabled, host) {
+            return;
         }
         if self.queue_bytes != 0 {
             self.next_ip = self.pc().wrapping_sub(self.queue_bytes as u16);
             self.next_cs = self.sr(1);
             if !self.read_prefix {
                 self.next_instruction = true;
+                self.trap = (self.flags() & FLAG_TRAP) != 0;
             }
             self.next_opcode = self.queue_read(QueueReadState::FirstByte);
             self.next_group = MC_INSTRUCTION_TABLE[usize::from(self.next_opcode)].group;
@@ -1290,10 +1391,9 @@ impl Intel808x {
         }
     }
 
-    /// Starts the microcode sequence of a pending NMI, INTR or trap. The sequence restarts the
-    /// prefetching of a halted CPU at the end of the clock when the halt bus cycle ran before
-    /// or runs in this clock.
+    /// Starts the microcode sequence of a pending NMI, INTR or trap.
     fn start_interrupt(&mut self) {
+        self.boundary_checked = false;
         self.interrupt_return_ip = self.pc().wrapping_sub(self.queue.len() as u16);
         self.segment_override = None;
         self.f1 = false;
@@ -1301,11 +1401,6 @@ impl Intel808x {
         self.lock = false;
         self.read_prefix = false;
         self.configure_instruction(0, 0, INTERRUPT_GROUP, true);
-        if self.execution_unit == ExecutionUnitState::HaltReleased
-            || (self.bus_t_state == TState::T1 && self.bus_status == BusStatus::Halt)
-        {
-            self.flushing = true;
-        }
         self.microcode_pointer = self.interrupt_entry;
         self.interrupt_entry = 0;
         self.rni = false;
@@ -1324,7 +1419,7 @@ impl Intel808x {
         self.read_prefix = false;
         let instruction = MC_INSTRUCTION_TABLE[usize::from(self.opcode)];
         self.configure_instruction(self.opcode, mod_rm, self.group, instruction.word);
-        if self.opcode == OPCODE_MOV_SEGMENT || (self.opcode & POP_SEGMENT_MASK) == OPCODE_POP_ES {
+        if (self.group & GROUP_LOAD_SEGMENT_REGISTER) != 0 {
             self.all_shadow = true;
         }
         self.microcode_pointer = instruction.entry[self.mod_rm_reg_field()];
@@ -1373,25 +1468,13 @@ impl Intel808x {
             return;
         }
 
-        if self.opcode == 0xF4 {
+        if self.opcode == OPCODE_HLT {
             self.loader = 2;
             self.rni = false;
             self.nx = false;
             self.execution_unit = ExecutionUnitState::HaltingStart;
-        } else if self.opcode == 0xF5 {
-            self.set_flags(self.flags() ^ 1);
-        } else if (self.opcode & 0xFE) == 0xF8 {
-            self.set_flags((self.flags() & !1) | u16::from(self.opcode & 1));
-        } else if (self.opcode & 0xFE) == 0xFA {
-            let interrupts_enabled = (self.flags() & FLAG_INTERRUPT) != 0;
-            self.set_flags((self.flags() & !FLAG_INTERRUPT) | (u16::from(self.opcode & 1) << 9));
-            if self.opcode == 0xFB && !interrupts_enabled {
-                self.intr_shadow = true;
-            }
-        } else if (self.opcode & 0xFE) == 0xFC {
-            self.set_flags((self.flags() & !0x400) | (u16::from(self.opcode & 1) << 10));
         } else {
-            debug_assert!(false, "unhandled clocked discrete instruction");
+            self.flag_control_opcode = Some(self.opcode);
         }
     }
 
@@ -1467,61 +1550,19 @@ impl Intel808x {
         low | interrupt_status | STATUS_NO_SEGMENT
     }
 
-    /// Runs one clock of the halt sequence before the halt bus cycle. A latched NMI or an
-    /// enabled INTR ends the sequence, and the loader starts the interrupt. The sequence blocks
-    /// new prefetches in the clock after the loader decoded HLT. A bus cycle in T1 or about to
-    /// start defers the block to its T2, and an interrupt taken before that T2 cancels it.
-    fn halt_sequence_step(&mut self) {
-        if self.halt_wake_requested() {
-            self.rni = true;
-            self.in_instruction = false;
-        }
-        if self.execution_unit != ExecutionUnitState::HaltingWait {
-            let cycle_starting = self.bus_t_state == TState::T1
-                || (self.bus_status == BusStatus::InstructionFetch
-                    && matches!(self.bus_t_state, TState::T4 | TState::TIdle));
-            if cycle_starting {
-                self.execution_unit = ExecutionUnitState::HaltingDeferred;
-                return;
-            }
-            self.prefetching = false;
-        }
-        self.execution_unit = ExecutionUnitState::HaltingWait;
-    }
-
-    /// Schedules the T1 of the halt bus cycle at the end of a clock of the halt sequence with
-    /// an idle bus. The cycle can still start in the clock after the loader started an
-    /// interrupt, `waited_at_clock_start` covers that clock. Without an interrupt the CPU
-    /// halts.
-    fn schedule_halt_cycle<H: Host>(
-        &mut self,
-        host: &mut H,
-        next_bus_t_state: &mut TState,
-        waited_at_clock_start: bool,
-    ) {
-        if (waited_at_clock_start || self.execution_unit == ExecutionUnitState::HaltingWait)
-            && self.bus_t_state == TState::TIdle
-            && *next_bus_t_state == TState::TIdle
-            && self.bus_status == BusStatus::Passive
-        {
-            *next_bus_t_state = TState::T1;
-            self.bus_status = BusStatus::Halt;
-            host.set_passive_or_halt(true);
-            if self.execution_unit == ExecutionUnitState::HaltingWait && !self.rni {
-                self.execution_unit = ExecutionUnitState::Halted;
-            }
+    /// Samples the NMI input. The second consecutive high sample latches a request.
+    fn sample_nmi(&mut self) {
+        if !self.nmi_line {
+            self.nmi_samples = 0;
+        } else if self.nmi_samples < NMI_SAMPLE_COUNT {
+            self.nmi_samples += 1;
+            self.nmi_pending |= self.nmi_samples == NMI_SAMPLE_COUNT;
         }
     }
 
-    /// Returns true when a latched NMI, an enabled INTR or the trap latched at the first clock
-    /// of HLT ends the halt sequence.
-    fn halt_wake_requested(&self) -> bool {
-        self.nmi_pending || self.trap || (self.intr_line && (self.flags() & FLAG_INTERRUPT) != 0)
-    }
-
-    /// Runs one clock of the execution unit. With `hold` set a halted CPU stays halted.
+    /// Runs one clock of the execution unit.
     #[inline(always)]
-    fn execute_eu<const CAPTURE: bool>(&mut self, snapshot: &mut CycleSnapshot, hold: bool) {
+    fn execute_eu<const CAPTURE: bool>(&mut self, snapshot: &mut CycleSnapshot) {
         match self.execution_unit {
             ExecutionUnitState::Suspend => {
                 if self.bus_t_state == TState::T4 {
@@ -1620,24 +1661,7 @@ impl Intel808x {
                 }
                 return;
             }
-            ExecutionUnitState::HaltingStart
-            | ExecutionUnitState::HaltingDeferred
-            | ExecutionUnitState::HaltingWait => {
-                self.halt_sequence_step();
-                return;
-            }
-            ExecutionUnitState::Halted => {
-                if hold {
-                    return;
-                }
-                if self.halt_wake_requested() {
-                    self.rni = true;
-                    self.in_instruction = false;
-                    self.execution_unit = ExecutionUnitState::HaltReleased;
-                }
-                return;
-            }
-            ExecutionUnitState::HaltReleased => return,
+            ExecutionUnitState::HaltingStart | ExecutionUnitState::Halted => return,
             ExecutionUnitState::Running => {}
         }
 
@@ -1684,13 +1708,13 @@ impl Intel808x {
         snapshot: &mut CycleSnapshot,
     ) {
         self.next_instruction = false;
+        self.intr_line = host.interrupt_pending();
         self.ready = host.ready();
+        self.sample_nmi();
+        let interrupts_enabled = self.clock_flags();
         self.interrupt_pending = self.nmi_pending
             || self.trap
-            || (self.intr_line
-                && (self.flags() & FLAG_INTERRUPT) != 0
-                && !self.intr_shadow
-                && !self.all_shadow);
+            || (self.intr_line && (self.flags() & FLAG_INTERRUPT) != 0 && !self.all_shadow);
         let mut next_bus_t_state = self.bus_t_state;
         let writing =
             self.bus_status == BusStatus::MemoryWrite || self.bus_status == BusStatus::IoWrite;
@@ -1710,18 +1734,25 @@ impl Intel808x {
         }
         self.next_queue_status = QueueReadState::NoOperation;
         self.next_queue_byte = 0;
+        self.t6 = self.t5;
         self.t5 = self.t4;
         self.t4 = false;
         let cycle_bus_status = self.bus_status;
+        // The BIU generates the fetch address from CS before the execution unit writes it.
+        let code_segment = self.sr(1);
 
         match self.bus_t_state {
             TState::T1 if self.bus_status == BusStatus::Halt => {
                 self.address_bus = self.halt_address();
                 self.bhe_pin = self.is_8086();
-                self.prefetching = false;
                 if CAPTURE {
                     snapshot.ale = true;
                 }
+                if self.execution_unit == ExecutionUnitState::HaltingStart {
+                    self.execution_unit = ExecutionUnitState::Halted;
+                }
+                self.last_bus_status = BusStatus::Halt;
+                self.bus_status = BusStatus::Passive;
                 next_bus_t_state = TState::TIdle;
             }
             TState::T1 => {
@@ -1908,14 +1939,16 @@ impl Intel808x {
             self.queue_filled = false;
         }
 
-        // The loader and the BIU see FLAGS and CS before the execution unit writes them.
-        let boundary_flags = self.flags();
-        let code_segment = self.sr(1);
-        let halt_wait_at_clock_start = self.execution_unit == ExecutionUnitState::HaltingWait;
-        if (self.loader & 2) != 0 {
-            let hold =
-                self.execution_unit == ExecutionUnitState::Halted && host.hold_instruction_start();
-            self.execute_eu::<CAPTURE>(snapshot, hold);
+        let halt_decoded = self.opcode == OPCODE_HLT;
+        let start_halt_cycle = self.execution_unit == ExecutionUnitState::HaltingStart
+            && self.bus_t_state == TState::TIdle
+            && self.bus_status == BusStatus::Passive;
+        // A fetch that completes while an interrupt ends the halt delays the next fetch until
+        // two clocks after its T4.
+        self.halt_blocks_prefetch =
+            halt_decoded || (self.halt_blocks_prefetch && (self.t4 || self.t5 || self.t6));
+        if (self.loader & 2) != 0 && !halt_decoded {
+            self.execute_eu::<CAPTURE>(snapshot);
         }
 
         if self.locking {
@@ -1926,7 +1959,7 @@ impl Intel808x {
 
         let previous_lock = self.lock;
         match self.loader {
-            0 => self.read_opcode(0, boundary_flags, host),
+            0 => self.read_opcode(0, interrupts_enabled, host),
             1 | 3 => {
                 if self.interrupt_entry != 0 {
                     self.start_interrupt();
@@ -1944,10 +1977,12 @@ impl Intel808x {
                 }
             }
             2 => {
-                if self.rni {
-                    self.read_opcode(0, boundary_flags, host);
+                if halt_decoded {
+                    self.accept_interrupt(0, interrupts_enabled, host);
+                } else if self.rni {
+                    self.read_opcode(0, interrupts_enabled, host);
                 } else if self.nx {
-                    self.read_opcode(2, boundary_flags, host);
+                    self.read_opcode(2, interrupts_enabled, host);
                 }
             }
             _ => {}
@@ -1969,9 +2004,8 @@ impl Intel808x {
             }
         }
 
-        // The halt T1 occupies the BIU until the end of its clock.
-        if self.bus_t_state == TState::T1 && self.bus_status == BusStatus::Halt {
-            self.bus_status = BusStatus::Passive;
+        if start_halt_cycle {
+            self.bus_status = BusStatus::Halt;
         }
 
         if next_bus_t_state == TState::TIdle && self.bus_status != BusStatus::Passive {
@@ -1990,8 +2024,6 @@ impl Intel808x {
             self.io_segment = 1;
         }
 
-        self.schedule_halt_cycle(host, &mut next_bus_t_state, halt_wait_at_clock_start);
-
         if self.flushing {
             self.flushing = false;
             self.prefetching = true;
@@ -2004,13 +2036,8 @@ impl Intel808x {
             snapshot.interrupt_flag = (self.flags() & FLAG_INTERRUPT) != 0;
         }
 
-        if self.nmi_edge {
-            self.nmi_edge = false;
-            self.nmi_pending = true;
-        }
         self.bus_t_state = next_bus_t_state;
         self.cycle_count = self.cycle_count.wrapping_add(1);
-        self.intr_line = host.interrupt_pending();
         host.tick();
     }
 }

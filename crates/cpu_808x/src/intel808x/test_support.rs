@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use common::Cpu as _;
 
-use super::Intel808x;
+use super::{Intel808x, NMI_SAMPLE_COUNT};
 use crate::{BusStatus, Host, Intel808xModel, TState, bus_bridge::BusBridge};
 
 /// Core under test.
@@ -604,11 +604,14 @@ pub(super) fn core_state(cpu: &Intel808x) -> Intel808x {
 pub(super) fn run_direct(cpu: &mut Intel808x, host: &mut DirectHost, clocks: u64) {
     for clock in 0..clocks {
         host.clock = clock;
-        if host.interrupts.nmi(clock) {
+        if cpu.nmi_line {
+            if cpu.nmi_samples == NMI_SAMPLE_COUNT {
+                cpu.set_nmi_line(false);
+            }
+        } else if host.interrupts.nmi(clock) {
             host.interrupts.nmi_taken = true;
             host.interrupts.nmi_acknowledges += 1;
             cpu.set_nmi_line(true);
-            cpu.set_nmi_line(false);
         }
         cpu.clock(host);
     }

@@ -915,14 +915,10 @@ fn seed_bhe_latch(cpu: &mut Intel808x, test: &MooTest) -> Option<String> {
 /// of the MOO trace, and that clock must report a first byte.
 ///
 /// The record of clock `n` of the trace belongs to run clock `n + expected_leading`. The
-/// capture records the INTR and NMI levels after the falling clock edge, and the CPU samples
-/// them at the rising edge that starts the next clock. The core samples the INTR input at the
-/// end of a clock and acts on it from the next clock on. The bus carries the INTR level of a
-/// record in the clock of the record. An NMI level takes effect in the core from the clock
-/// after `set_nmi_line`, and the runner sets the NMI level of a record after the clock of the
-/// record. The BUSY column records the level of the TEST input under the same capture rule.
-/// The WAIT microcode reads the TEST input in the clock in which it runs. The runner therefore
-/// drives the TEST level of a record in the clock after the record.
+/// capture records the INTR, NMI and TEST levels after the falling clock edge, and the CPU
+/// samples them at the rising edge that starts the next clock. The core samples its inputs at
+/// the start of a clock. The runner therefore drives the levels of a record in the clock after
+/// the record. The BUSY column holds the level of the TEST input.
 fn run_single_step(
     cpu: &mut Intel808x,
     bus: &mut SingleStepBus,
@@ -939,7 +935,7 @@ fn run_single_step(
         let pins = input_pins(&test.cycles, clock.checked_sub(expected_leading));
         cpu.set_nmi_line(previous_pins.nmi);
         cpu.set_test_pin(previous_pins.test);
-        bus.set_interrupt_request(pins.intr);
+        bus.set_interrupt_request(previous_pins.intr);
         let snapshot = cpu.clock_with_cycles(bus);
         previous_pins = pins;
         if snapshot.ale {
