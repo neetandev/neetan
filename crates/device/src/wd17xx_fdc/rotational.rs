@@ -402,12 +402,22 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             < INDEX_HOLE_NS * u128::from(POSITION_UNITS_PER_REVOLUTION)
     }
 
+    /// Cycle at which the next index hole of the selected drive opens after
+    /// `now`, or `None` when its spindle stops ahead of it.
+    pub(super) fn next_spindle_index_cycle(&self, now: u64) -> Option<u64> {
+        let position = index_position(self.spindle_position(now), 1);
+        self.spindle()
+            .time_at_position(position)
+            .map(|time| nanoseconds_to_clock_cycle(time, self.cpu_clock_hz))
+    }
+
     /// Switches the spindles of the physical drives at cycle `now`.
     pub(super) fn switch_spindles(&mut self, on: bool, now: u64) {
         let time = self.drive_time(now);
         let drive = self.drive_select;
         if let Some(engine) = &mut self.rotational {
             engine.switch_motor(on, drive, time);
+            self.follow_index_pulses(now);
         }
     }
 
@@ -1414,5 +1424,68 @@ mod tests {
         fdc.run_task(crc_end);
         assert!(fdc.irq_line());
         assert_eq!(fdc.read_status(crc_end), 0);
+    }
+
+    /// Runs the tasks that are due up to cycle `end` and returns the cycles at
+    /// which the interrupt line rises. A status read clears the line each time.
+    fn interrupt_cycles(fdc: &mut ByteFdc, end: u64) -> Vec<u64> {
+        let mut cycles = Vec::new();
+        while let Some(cycle) = fdc.next_task_cycle().filter(|&cycle| cycle <= end) {
+            fdc.run_task(cycle);
+            if fdc.irq_line() {
+                cycles.push(cycle);
+                fdc.read_status(cycle);
+            }
+        }
+        cycles
+    }
+
+    #[test]
+    fn the_index_condition_follows_the_spindle() {
+        let mut fdc = controller_with_sector();
+        fdc.set_irq_enable(true);
+        fdc.write_command(0xD4, INDEX_PULSE);
+        assert_eq!(
+            interrupt_cycles(&mut fdc, INDEX_PULSE + 2 * REVOLUTION),
+            [INDEX_PULSE + REVOLUTION, INDEX_PULSE + 2 * REVOLUTION]
+        );
+
+        let power_off = INDEX_PULSE + 2 * REVOLUTION + 1;
+        fdc.set_motor(false, power_off);
+        let stopped = power_off + 1_000_000;
+        let coasting = interrupt_cycles(&mut fdc, stopped);
+        assert!(coasting.len() >= 2);
+        assert!(coasting[0] > INDEX_PULSE + 3 * REVOLUTION);
+        assert_eq!(fdc.next_task_cycle(), None);
+
+        fdc.set_motor(true, stopped);
+        let restarted = interrupt_cycles(&mut fdc, stopped + 5 * REVOLUTION);
+        assert!(restarted.len() >= 2);
+        for pulse in restarted {
+            assert!(!fdc.index_sensor(pulse - 1));
+            assert!(fdc.index_sensor(pulse));
+        }
+    }
+
+    #[test]
+    fn the_index_condition_needs_a_turning_spindle_with_a_disk() {
+        let mut fdc = controller_with_sector();
+        fdc.set_irq_enable(true);
+        fdc.select_drive(1, INDEX_PULSE);
+        fdc.write_command(0xD4, INDEX_PULSE);
+        assert!(interrupt_cycles(&mut fdc, INDEX_PULSE + 2 * REVOLUTION).is_empty());
+        fdc.select_drive(0, INDEX_PULSE + 2 * REVOLUTION + 1);
+        assert_eq!(
+            interrupt_cycles(&mut fdc, INDEX_PULSE + 3 * REVOLUTION),
+            [INDEX_PULSE + 3 * REVOLUTION]
+        );
+
+        let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD1155D_300_RPM));
+        let mut resting = ByteFdc::new(CLOCK_HZ, timing);
+        let mounted = disk(D88MediaType::Disk2D, vec![vec![sector(0, 1, 256)]]);
+        resting.insert(0, mounted, 0, 0);
+        resting.set_irq_enable(true);
+        resting.write_command(0xD4, INDEX_PULSE);
+        assert_eq!(resting.next_task_cycle(), None);
     }
 }

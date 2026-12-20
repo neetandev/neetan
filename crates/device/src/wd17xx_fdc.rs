@@ -98,6 +98,8 @@ const CMD_SIDE_NUMBER: u8 = 0x08;
 const CMD_VERIFY: u8 = 0x04;
 /// Force-interrupt flag requesting an immediate interrupt.
 const CMD_FORCE_IRQ: u8 = 0x08;
+/// Force-interrupt condition bit of an interrupt at every index pulse.
+const CMD_INDEX_IRQ: u8 = 0x04;
 /// Write sector flag a0 selecting the deleted data address mark.
 const CMD_DELETED_DATA_MARK: u8 = 0x01;
 
@@ -928,6 +930,55 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.elapsed_ns(now) % self.revolution_ns() < INDEX_HOLE_NS
     }
 
+    /// Cycle at which the next index hole after `now` opens, or `None` when the
+    /// spindle stops ahead of it.
+    fn next_index_pulse_cycle(&self, now: u64) -> Option<u64> {
+        if self.cpu_clock_hz == 0 {
+            return None;
+        }
+        if self.rotational.is_some() {
+            return self.next_spindle_index_cycle(now);
+        }
+        let revolution = self.revolution_ns();
+        let pulse_ns = (self.elapsed_ns(now) / revolution + 1) * revolution;
+        let cycle = (pulse_ns * u128::from(self.cpu_clock_hz)).div_ceil(1_000_000_000);
+        u64::try_from(cycle).ok()
+    }
+
+    /// Returns whether the command register holds a force interrupt with the
+    /// index condition. The condition stays armed until the next command.
+    fn index_interrupt_armed(&self) -> bool {
+        CommandType::decode(self.command) == CommandType::ForceInterrupt
+            && self.command & CMD_INDEX_IRQ != 0
+    }
+
+    /// Returns whether the index sensor of the selected drive gives the pulse
+    /// that is due: the drive holds a present disk, and its spindle turns. The
+    /// pulses of a physical drive are due only while its spindle turns.
+    fn index_pulse_arrives(&self) -> bool {
+        self.disk_present() && (self.rotational.is_some() || self.motor_on)
+    }
+
+    /// Schedules the task of an idle controller at the next index pulse after
+    /// `now` while the index condition is armed.
+    fn schedule_index_interrupt(&mut self, now: u64) {
+        self.command_task_cycle = if self.index_interrupt_armed() {
+            self.next_index_pulse_cycle(now)
+        } else {
+            None
+        };
+    }
+
+    /// Adapts the armed index condition to a change of the spindle speed at
+    /// cycle `now`. A pending immediate interrupt and a pulse that is already
+    /// due keep their cycle.
+    fn follow_index_pulses(&mut self, now: u64) {
+        let task_due = self.command_task_cycle.is_some_and(|cycle| cycle <= now);
+        if self.index_interrupt_armed() && self.command & CMD_FORCE_IRQ == 0 && !task_due {
+            self.schedule_index_interrupt(now);
+        }
+    }
+
     /// Converts a CPU cycle to nanoseconds.
     fn elapsed_ns(&self, now: u64) -> u128 {
         u128::from(now) * 1_000_000_000 / u128::from(self.cpu_clock_hz)
@@ -1408,16 +1459,14 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.clear_busy(now);
             self.status &= !STATUS_BUSY;
             self.pending = PendingTransfer::None;
-            if command & CMD_FORCE_IRQ != 0 {
-                if PLATFORM == WD17XX_PLATFORM_MSX {
-                    self.command_task_cycle = None;
-                    self.raise_irq();
-                } else {
-                    self.command_task_cycle = Some(now.saturating_add(self.force_irq_delay_cycles));
-                }
-            } else {
-                self.command_task_cycle = None;
+            if command & CMD_FORCE_IRQ != 0 && PLATFORM != WD17XX_PLATFORM_MSX {
+                self.command_task_cycle = Some(now.saturating_add(self.force_irq_delay_cycles));
+                return;
             }
+            if command & CMD_FORCE_IRQ != 0 {
+                self.raise_immediate_interrupt();
+            }
+            self.schedule_index_interrupt(now);
             return;
         }
 
@@ -1564,8 +1613,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 self.clear_busy(now);
                 self.status &= !STATUS_BUSY;
                 if self.command & CMD_FORCE_IRQ != 0 {
+                    self.raise_immediate_interrupt();
+                } else if self.index_pulse_arrives() {
                     self.raise_irq();
                 }
+                self.schedule_index_interrupt(now);
                 Wd17xxOutcome::default()
             }
         }
@@ -1621,6 +1673,13 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     fn clear_busy(&mut self, now: u64) {
         self.busy = false;
         self.note_idle(now);
+    }
+
+    /// Raises the immediate interrupt of a force interrupt. The condition bit
+    /// clears with it and leaves the index condition.
+    fn raise_immediate_interrupt(&mut self) {
+        self.command &= !CMD_FORCE_IRQ;
+        self.raise_irq();
     }
 
     fn raise_irq(&mut self) {
@@ -2995,5 +3054,146 @@ mod tests {
 
         assert!(fdc.take_disk_changed());
         assert!(!fdc.take_disk_changed());
+    }
+
+    /// WD17xx command byte of FORCE INTERRUPT with the index condition.
+    const COMMAND_INDEX_INTERRUPT: u8 = 0xD4;
+
+    /// WD17xx command byte of FORCE INTERRUPT with the immediate and the index
+    /// condition.
+    const COMMAND_IMMEDIATE_AND_INDEX_INTERRUPT: u8 = 0xDC;
+
+    /// Machine cycles of one revolution.
+    const REVOLUTION_CYCLES: u64 = CPU_CLOCK_HZ as u64 / 5;
+
+    /// Runs the tasks that are due up to cycle `end` and returns the cycles at
+    /// which the interrupt line rises. A status read clears the line each time.
+    fn interrupt_cycles<const PLATFORM: u8>(fdc: &mut Wd17xxFdc<PLATFORM>, end: u64) -> Vec<u64> {
+        let mut cycles = Vec::new();
+        while let Some(cycle) = fdc.next_task_cycle().filter(|&cycle| cycle <= end) {
+            fdc.run_task(cycle);
+            if fdc.irq_line() {
+                cycles.push(cycle);
+                fdc.read_status(cycle);
+                assert!(!fdc.irq_line());
+            }
+        }
+        cycles
+    }
+
+    /// Builds an MSX controller with a disk, a running motor and an enabled
+    /// interrupt.
+    fn index_interrupt_fdc() -> Wd17xxFdc<WD17XX_PLATFORM_MSX> {
+        let mut fdc = msx_fdc_with_disk();
+        fdc.set_motor(true, POWER_ON_CYCLE);
+        fdc.set_irq_enable(true);
+        fdc
+    }
+
+    #[test]
+    fn the_index_condition_interrupts_at_every_start_of_the_index_hole() {
+        let mut fdc = index_interrupt_fdc();
+        fdc.write_command(COMMAND_INDEX_INTERRUPT, 100);
+        assert_ne!(fdc.read_status(100) & STATUS_INDEX, 0);
+        assert_eq!(fdc.next_task_cycle(), Some(REVOLUTION_CYCLES));
+        assert_eq!(fdc.read_status(REVOLUTION_CYCLES - 1) & STATUS_INDEX, 0);
+        assert_ne!(fdc.read_status(REVOLUTION_CYCLES) & STATUS_INDEX, 0);
+        assert_eq!(
+            interrupt_cycles(&mut fdc, 2 * REVOLUTION_CYCLES),
+            [REVOLUTION_CYCLES, 2 * REVOLUTION_CYCLES]
+        );
+    }
+
+    #[test]
+    fn the_next_command_or_a_reset_ends_the_index_condition() {
+        for command in [COMMAND_FORCE_INTERRUPT, CMD_UNKNOWN_FE] {
+            let mut fdc = index_interrupt_fdc();
+            fdc.write_command(COMMAND_INDEX_INTERRUPT, 100);
+            fdc.write_command(command, 200);
+            assert_eq!(fdc.next_task_cycle(), None);
+        }
+
+        let mut fdc = index_interrupt_fdc();
+        fdc.write_command(COMMAND_INDEX_INTERRUPT, 100);
+        fdc.write_command(COMMAND_RESTORE, 200);
+        assert_eq!(interrupt_cycles(&mut fdc, 2 * REVOLUTION_CYCLES).len(), 1);
+        assert_eq!(fdc.next_task_cycle(), None);
+
+        fdc.write_command(COMMAND_INDEX_INTERRUPT, 2 * REVOLUTION_CYCLES);
+        fdc.reset();
+        assert_eq!(fdc.next_task_cycle(), None);
+    }
+
+    #[test]
+    fn the_index_condition_needs_a_present_disk() {
+        let mut fdc = index_interrupt_fdc();
+        fdc.eject(0);
+        fdc.write_command(COMMAND_INDEX_INTERRUPT, 100);
+        assert!(interrupt_cycles(&mut fdc, 2 * REVOLUTION_CYCLES).is_empty());
+
+        let mounted = MountedFloppy::new(two_sector_image(), None);
+        fdc.insert(0, mounted, 2 * REVOLUTION_CYCLES, DELAY_CYCLES);
+        fdc.complete_arrivals(2 * REVOLUTION_CYCLES + DELAY_CYCLES);
+        assert_eq!(
+            interrupt_cycles(&mut fdc, 3 * REVOLUTION_CYCLES),
+            [3 * REVOLUTION_CYCLES]
+        );
+    }
+
+    #[test]
+    fn the_index_condition_needs_a_running_motor() {
+        let mut fdc = index_interrupt_fdc();
+        fdc.write_command(COMMAND_INDEX_INTERRUPT, 100);
+        fdc.set_motor(false, 200);
+        assert!(interrupt_cycles(&mut fdc, 2 * REVOLUTION_CYCLES).is_empty());
+        fdc.set_motor(true, 2 * REVOLUTION_CYCLES + 1);
+        assert_eq!(
+            interrupt_cycles(&mut fdc, 3 * REVOLUTION_CYCLES),
+            [3 * REVOLUTION_CYCLES]
+        );
+    }
+
+    #[test]
+    fn the_immediate_interrupt_leaves_the_index_condition_armed() {
+        let mut fdc = index_interrupt_fdc();
+        fdc.write_command(COMMAND_IMMEDIATE_AND_INDEX_INTERRUPT, 100);
+        assert!(fdc.irq_line());
+        fdc.read_status(100);
+        assert_eq!(
+            interrupt_cycles(&mut fdc, REVOLUTION_CYCLES),
+            [REVOLUTION_CYCLES]
+        );
+
+        let mut fdc = towns_fdc_with_disk();
+        fdc.set_motor(true, POWER_ON_CYCLE);
+        fdc.set_irq_enable(true);
+        fdc.write_command(COMMAND_IMMEDIATE_AND_INDEX_INTERRUPT, 100);
+        fdc.select_drive(1, 110);
+        let immediate = 100 + fdc.force_irq_delay_cycles;
+        assert_eq!(
+            interrupt_cycles(&mut fdc, REVOLUTION_CYCLES),
+            [immediate],
+            "the empty drive gives no index pulse"
+        );
+        fdc.select_drive(0, REVOLUTION_CYCLES + 1);
+        assert_eq!(
+            interrupt_cycles(&mut fdc, 2 * REVOLUTION_CYCLES),
+            [2 * REVOLUTION_CYCLES]
+        );
+    }
+
+    #[test]
+    fn a_restored_state_keeps_the_index_condition_armed() {
+        let mut fdc = index_interrupt_fdc();
+        fdc.write_command(COMMAND_INDEX_INTERRUPT, 100);
+        let state = fdc.capture_state().expect("capture of the state");
+
+        fdc.write_command(COMMAND_FORCE_INTERRUPT, 200);
+        assert_eq!(fdc.next_task_cycle(), None);
+        fdc.restore_state(state, 100).expect("restore of the state");
+        assert_eq!(
+            interrupt_cycles(&mut fdc, 2 * REVOLUTION_CYCLES),
+            [REVOLUTION_CYCLES, 2 * REVOLUTION_CYCLES]
+        );
     }
 }
