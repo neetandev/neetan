@@ -9,7 +9,9 @@
 //! The banking and memory-control I/O ports live here because they manipulate
 //! this state directly.
 
-use crate::{config::Pc88VaModel, rom::LoadedRoms};
+use common::LineCount;
+
+use crate::{config::Pc88VaModel, memory_switch, rom::LoadedRoms};
 
 const BACKUP_SIZE: usize = 0x4000;
 const ROM0_SIZE: usize = 0xA_0000;
@@ -96,6 +98,7 @@ impl Pc88VaMemory {
             gmsp: 0,
             upd9002_tcks: 0,
         };
+        memory_switch::write_factory_settings(&mut memory.backup);
         memory.reset();
         memory
     }
@@ -294,6 +297,11 @@ impl Pc88VaMemory {
     /// The battery-backed memory, written by the CGROM window's user-glyph region.
     pub(crate) fn backup_ram_mut(&mut self) -> &mut [u8] {
         &mut self.backup
+    }
+
+    /// Sets the number of text lines at power-on in the memory switches.
+    pub(crate) fn set_line_count(&mut self, line_count: LineCount) {
+        memory_switch::set_line_count(&mut self.backup, line_count);
     }
 
     /// Replaces the battery-backed memory. Ignores bytes of another length.
@@ -602,7 +610,7 @@ mod tests {
         // Write protect is on after reset: identity-region writes are dropped.
         memory.io_write_byte(0x198, 0);
         memory.write_byte(0xB_1FC2, 0xAA);
-        assert_eq!(memory.io_read_byte(0x030), Some(0x00));
+        assert_eq!(memory.io_read_byte(0x030), Some(0xDB));
 
         // Disabling write protect lets the write through.
         memory.io_write_byte(0x19A, 0);

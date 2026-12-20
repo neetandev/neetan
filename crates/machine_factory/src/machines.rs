@@ -643,7 +643,7 @@ fn initialize_pc88va_machine(
     )
 }
 
-/// Applies shared PC-88VA setup before selecting a concrete machine.
+/// Loads the PC-88VA ROM set and builds the machine with it.
 #[cfg(feature = "pc88va")]
 fn initialize_pc88va_machine_with<T, R, BuildBus, BuildMachine>(
     config: &EmulatorConfig,
@@ -657,8 +657,7 @@ where
     BuildBus: FnOnce(Pc88VaModel, machine_88va::LoadedRoms, u32, T) -> Pc88VaBus<T>,
     BuildMachine: FnOnce(Pc88VaBus<T>) -> R,
 {
-    let model = config.pc88va_model;
-    info!("Selected machine model {model}");
+    info!("Selected machine model {}", config.pc88va_model);
 
     let rom_dir = config.pc88va_roms.as_ref().ok_or_else(|| {
         InitError::rom_missing("PC-88VA requires a ROM directory (--pc88va-roms <DIR>)")
@@ -675,8 +674,34 @@ where
         warn!("CD-ROM options are ignored for the PC-88VA target");
     }
 
-    let bus = build_bus(model, roms, sample_rate, tracer);
-    Ok(build_machine(bus))
+    Ok(build_pc88va_machine_with(
+        config,
+        roms,
+        sample_rate,
+        tracer,
+        build_bus,
+        build_machine,
+    ))
+}
+
+/// Applies shared PC-88VA setup before selecting a concrete machine.
+#[cfg(feature = "pc88va")]
+fn build_pc88va_machine_with<T, R, BuildBus, BuildMachine>(
+    config: &EmulatorConfig,
+    roms: machine_88va::LoadedRoms,
+    sample_rate: u32,
+    tracer: T,
+    build_bus: BuildBus,
+    build_machine: BuildMachine,
+) -> R
+where
+    T: TraceSink + 'static,
+    BuildBus: FnOnce(Pc88VaModel, machine_88va::LoadedRoms, u32, T) -> Pc88VaBus<T>,
+    BuildMachine: FnOnce(Pc88VaBus<T>) -> R,
+{
+    let mut bus = build_bus(config.pc88va_model, roms, sample_rate, tracer);
+    bus.set_line_count(config.line_count);
+    build_machine(bus)
 }
 
 /// Builds the concrete untraced PC-6000 machine inside `machine_60`.
@@ -1187,8 +1212,48 @@ mod tests {
     use super::resolve_at_boot_device;
     #[cfg(feature = "pc98")]
     use super::select_pc98_font_rom;
-    #[cfg(any(feature = "msx", feature = "pc98", feature = "towns"))]
+    #[cfg(any(
+        feature = "msx",
+        feature = "pc88va",
+        feature = "pc98",
+        feature = "towns"
+    ))]
     use crate::config::{EmulatorConfig, MachineSelection};
+
+    /// Verifies that the configured line count reaches the memory switches of the PC-88VA.
+    #[cfg(feature = "pc88va")]
+    #[test]
+    fn pc88va_line_count_reaches_the_memory_switches() {
+        use common::{LineCount, NoTrace};
+        use machine_88va::{LoadedRoms, Pc88VaBus, Pc88VaModel};
+
+        const LINE_COUNT_OFFSET: usize = 0x1FC2;
+
+        for (line_count, expected) in [(LineCount::Lines20, 0xDB), (LineCount::Lines25, 0xD3)] {
+            let config = EmulatorConfig {
+                line_count,
+                ..EmulatorConfig::for_model(MachineSelection::Pc88Va(Pc88VaModel::PC88VA2))
+            };
+            let roms = LoadedRoms {
+                rom00: vec![0; 0x8_0000],
+                rom08: vec![0; 0x2_0000],
+                rom1: vec![0; 0x2_0000],
+                font: vec![0; 0x5_0000],
+                dictionary: vec![0; 0x8_0000],
+                subsys: vec![0; 0x2000],
+            };
+            let machine = super::build_pc88va_machine_with(
+                &config,
+                roms,
+                48_000,
+                NoTrace,
+                |model, roms, sample_rate, _| Pc88VaBus::new(model, roms, sample_rate),
+                machine_88va::build_untraced_machine,
+            );
+            let battery_memory = machine.battery_memory().expect("battery memory");
+            assert_eq!(battery_memory[LINE_COUNT_OFFSET], expected, "{line_count}");
+        }
+    }
 
     #[cfg(feature = "at")]
     #[test]

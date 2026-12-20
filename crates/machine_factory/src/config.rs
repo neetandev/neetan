@@ -7,7 +7,9 @@ pub mod systems;
 
 use std::{fmt, path::PathBuf, str::FromStr};
 
-use common::{BootDevice, CpuMode, HleDosVersion, LineDoubling, MachineModel, MonitorTiming};
+use common::{
+    BootDevice, CpuMode, HleDosVersion, LineCount, LineDoubling, MachineModel, MonitorTiming,
+};
 #[cfg(feature = "pc88")]
 use common::{EightMhzWaitMode, MemoryWaitSwitch};
 use device::{gameport_towns::TownsPadType, subcontroller_x1::X1KeyboardMode};
@@ -275,6 +277,8 @@ pub struct EmulatorConfig {
     pub scaling: ScalingMode,
     /// Treatment of the gap rasters between the picture lines of a 200-line picture.
     pub line_doubling: LineDoubling,
+    /// Number of text lines at power-on in the memory switches of the PC-88VA.
+    pub line_count: LineCount,
     pub window_mode: WindowMode,
     pub audio_volume: f32,
     /// Folder of the system defaults and the game files. A relative folder lies below the root.
@@ -372,6 +376,7 @@ impl EmulatorConfig {
             access_lights: true,
             scaling: ScalingMode::Pixelart,
             line_doubling: LineDoubling::Auto,
+            line_count: LineCount::Lines20,
             window_mode: DEFAULT_WINDOW_MODE,
             audio_volume: DEFAULT_AUDIO_VOLUME,
             config_folder: PathBuf::from(DEFAULT_CONFIG_FOLDER),

@@ -812,7 +812,7 @@ mod tests {
 
         let mut restarted = machine();
         restarted.restore_battery_memory(&battery_memory[1..]);
-        assert_eq!(restarted.bus.io_read_byte(0x030), 0x00);
+        assert_eq!(restarted.bus.io_read_byte(0x030), 0xDB);
 
         restarted.restore_battery_memory(battery_memory);
         assert_eq!(restarted.bus.io_read_byte(0x030), 0xD3);
