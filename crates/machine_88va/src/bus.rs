@@ -763,6 +763,11 @@ impl<T: TraceSink> Pc88VaBus<T> {
         self.memory.write_byte(address, value);
     }
 
+    /// Sets the number of text lines at power-on in the memory switches.
+    pub fn set_line_count(&mut self, line_count: common::LineCount) {
+        self.memory.set_line_count(line_count);
+    }
+
     /// The battery-backed memory with the memory switches.
     pub(crate) fn backup_ram(&self) -> &[u8] {
         self.memory.backup_ram()

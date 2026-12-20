@@ -1088,6 +1088,18 @@ const LINE_DOUBLING_CHOICES: &[Choice] = &[
     },
 ];
 
+/// Numbers of text lines at power-on.
+const LINE_COUNT_CHOICES: &[Choice] = &[
+    Choice {
+        value: "20",
+        families: Families::ALL,
+    },
+    Choice {
+        value: "25",
+        families: Families::ALL,
+    },
+];
+
 /// Forced GDC clocks.
 const GDC_CLOCK_CHOICES: &[Choice] = &[
     Choice {
@@ -1777,6 +1789,25 @@ pub static SETTINGS: &[Setting] = &[
         format: |config| format_value(config.line_doubling),
     },
     Setting {
+        key: "line-count",
+        scope: Scope::System,
+        kind: ValueKind::Choice(LINE_COUNT_CHOICES),
+        families: Families::PC88VA,
+        model_limits: &[],
+        section: Some(Section::Display),
+        explicit: None,
+        file_types: &[],
+        unset_values: &[],
+        fact: ChoiceFact::None,
+        frontend_only: false,
+        clear: None,
+        apply: |config, value| {
+            config.line_count = parse_choice(value, LINE_COUNT_CHOICES)?;
+            Ok(())
+        },
+        format: |config| format_value(config.line_count),
+    },
+    Setting {
         key: "pc6000-phase",
         scope: Scope::System,
         kind: ValueKind::Number(COMPOSITE_PHASE_RANGE),
@@ -2263,7 +2294,7 @@ pub static SETTINGS: &[Setting] = &[
 mod tests {
     use std::collections::BTreeSet;
 
-    use common::{HleDosVersion, LineDoubling};
+    use common::{HleDosVersion, LineCount, LineDoubling};
 
     use super::{
         super::{SoundboardType, first_system_config, systems::compiled_systems},
@@ -2684,6 +2715,26 @@ mod tests {
         assert_eq!(line_doubling.section, Some(Section::Display));
         assert_eq!(line_doubling.scope, Scope::System);
         assert!(!line_doubling.frontend_only);
+    }
+
+    /// Verifies that the line count belongs to the PC-88VA, parses and formats its two values,
+    /// defaults to 20 and rejects other values.
+    #[test]
+    fn line_count_parses_and_formats_its_values() {
+        let line_count = find_setting("line-count").expect("line-count is a table key");
+        assert_eq!(line_count.families, Families::PC88VA);
+        assert_eq!((line_count.format)(&first_system_config()), ["20"]);
+        for (value, expected) in [("20", LineCount::Lines20), ("25", LineCount::Lines25)] {
+            let mut config = first_system_config();
+            (line_count.apply)(&mut config, value).expect("line count applies");
+            assert_eq!(config.line_count, expected);
+            assert_eq!((line_count.format)(&config), [value]);
+        }
+        let mut config = first_system_config();
+        assert_eq!(
+            (line_count.apply)(&mut config, "24"),
+            Err(ValueError::unknown_choice("24", LINE_COUNT_CHOICES))
+        );
     }
 
     #[cfg(feature = "pc98")]

@@ -9,6 +9,7 @@ mod bus;
 mod config;
 mod machine;
 mod memory;
+mod memory_switch;
 mod rom;
 mod scheduler;
 

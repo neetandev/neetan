@@ -75,6 +75,7 @@ single family are listed on the page of that family:
 | `--access-lights [on\|off]` | All                                                               | Show the access lights of the floppy disk, hard disk and CD-ROM drives          | `on`                         |
 | `--scaling <MODE>`          | All                                                               | Scaling method: `nearest`, `bilinear`, `pixelart`                               | `pixelart`                   |
 | `--line-doubling <MODE>`    | PC-98, PC-88VA                                                    | Gap lines of 200-line pictures: `auto`, `on`, `off`                             | `auto`                       |
+| `--line-count <COUNT>`      | PC-88VA                                                           | Text lines after power-on: `20`, `25`                                           | `20`                         |
 | `--backend <BACKEND>`       | All                                                               | Rendering backend: `modern` or `legacy`                                         | `modern`                     |
 | `--window-mode <MODE>`      | All                                                               | Window mode: `windowed` or `fullscreen`                                         | `windowed`                   |
 | `-h, --help`                | All                                                               | Print help                                                                      | -                            |

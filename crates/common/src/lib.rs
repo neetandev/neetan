@@ -39,7 +39,7 @@ pub use automation::{
     TraceActionCatalog, TraceCatalog, TraceDeviceCatalog, TraceFieldDescriptor, TraceFieldType,
     TraceProviderCatalog, drive_automation, trace_action, trace_field, trace_field_range,
 };
-pub use display::{FramebufferVa, HighResCursor, LineDoubling, TownsLayer};
+pub use display::{FramebufferVa, HighResCursor, LineCount, LineDoubling, TownsLayer};
 pub use dos::{
     AudioChannelInfo, CdAudioState, CdAudioStatus, CdromIo, CdromTrackInfo, CdromTrackType,
     ConsoleIo, CpuAccess, CpuRegisterAccess, CursorAccess, DiskIo, DriveIo, HardwareCursorState,

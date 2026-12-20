@@ -40,6 +40,37 @@ impl core::str::FromStr for LineDoubling {
     }
 }
 
+/// Number of text lines that the PC-88VA shows after power-on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LineCount {
+    /// 20 text lines, the factory setting.
+    #[default]
+    Lines20,
+    /// 25 text lines.
+    Lines25,
+}
+
+impl core::fmt::Display for LineCount {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            LineCount::Lines20 => formatter.write_str("20"),
+            LineCount::Lines25 => formatter.write_str("25"),
+        }
+    }
+}
+
+impl core::str::FromStr for LineCount {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "20" => Ok(LineCount::Lines20),
+            "25" => Ok(LineCount::Lines25),
+            _ => Err(format!("unknown line count '{text}', expected 20 or 25")),
+        }
+    }
+}
+
 /// A resolved FM Towns display layer.
 #[derive(Clone, Copy, Default)]
 pub struct TownsLayer {
