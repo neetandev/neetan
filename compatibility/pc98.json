@@ -717,6 +717,25 @@
       }
     },
     {
+      "title": "Space Quest IV: Roger Wilco and the Time Rippers",
+      "title-original": "スペース・クエスト IV",
+      "developer": "Sierra On-Line",
+      "publisher": "Sierra On-Line Japan",
+      "year": 1992,
+      "genre": "Adventure",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.7",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "features": [
+        "mt32"
+      ]
+    },
+    {
       "title": "Star Cruiser 2",
       "title-original": "スター クルーザー２",
       "developer": "Arsys Software",
