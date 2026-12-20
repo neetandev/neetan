@@ -1,7 +1,7 @@
 //! A fake machine and a session over it for the session tests.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
     time::Instant,
@@ -45,6 +45,10 @@ pub(super) struct FakeMachine {
     pub(super) unreadable_image: Option<&'static str>,
     /// The battery-backed memory.
     pub(super) battery_memory: Option<Vec<u8>>,
+    /// The cycles each call of `run_for` adds to its budget.
+    pub(super) overshoot_cycles: u64,
+    /// The sum of the cycles of all runs, when the test reads it.
+    pub(super) ran_cycles: Option<Rc<Cell<u64>>>,
 }
 
 impl FakeMachine {
@@ -68,7 +72,11 @@ impl Machine for FakeMachine {
     }
 
     fn run_for(&mut self, budget: u64) -> u64 {
-        budget
+        let ran = budget + self.overshoot_cycles;
+        if let Some(ran_cycles) = &self.ran_cycles {
+            ran_cycles.set(ran_cycles.get() + ran);
+        }
+        ran
     }
 
     fn shutdown_requested(&self) -> bool {
@@ -239,5 +247,7 @@ pub(super) fn fake_machine(log: &CallLog) -> FakeMachine {
         inserted_paths: Vec::new(),
         unreadable_image: None,
         battery_memory: None,
+        overshoot_cycles: 0,
+        ran_cycles: None,
     }
 }
