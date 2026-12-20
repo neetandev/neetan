@@ -244,6 +244,28 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         );
     }
 
+    /// Reads one byte from main memory as the DMA controller. The graphics access
+    /// controller answers for the graphics window.
+    fn dma_read_byte(&mut self, address: u32) -> u8 {
+        if let Some(offset) = self.memory.dma_graphics_window_offset(address) {
+            self.gactrlva
+                .gvram_read(self.memory.graphics_vram(), offset)
+        } else {
+            self.memory.dma_read_byte(address)
+        }
+    }
+
+    /// Writes one byte to main memory as the DMA controller. The graphics access
+    /// controller takes the writes to the graphics window.
+    fn dma_write_byte(&mut self, address: u32, value: u8) {
+        if let Some(offset) = self.memory.dma_graphics_window_offset(address) {
+            self.gactrlva
+                .gvram_write(self.memory.graphics_vram_mut(), offset, value);
+        } else {
+            self.memory.dma_write_byte(address, value);
+        }
+    }
+
     fn start_dma_read(&mut self) {
         let drive = self.fdc.current_drive();
         self.trace_fdc_read(drive);
@@ -276,7 +298,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
                 if remaining == 0 {
                     break;
                 }
-                self.memory.write_byte(address, byte);
+                self.dma_write_byte(address, byte);
                 address = address.wrapping_add(1);
                 remaining -= 1;
                 transferred += 1;
@@ -337,7 +359,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
                 if remaining == 0 {
                     break;
                 }
-                *byte = self.memory.read_byte(address);
+                *byte = self.dma_read_byte(address);
                 address = address.wrapping_add(1);
                 remaining -= 1;
                 transferred += 1;
@@ -395,7 +417,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
                 0
             };
             while remaining > 0 && !self.fdc.execution_sector_done() {
-                let host_byte = self.memory.read_byte(address);
+                let host_byte = self.dma_read_byte(address);
                 self.fdc.write_data(host_byte);
                 address = address.wrapping_add(1);
                 remaining -= 1;
@@ -429,7 +451,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             .min(self.dmac.transfer_length(Self::FDC_DMA_CHANNEL));
         let address = self.dmac.address(Self::FDC_DMA_CHANNEL);
         let ids: Vec<u8> = (0..length)
-            .map(|offset| self.memory.read_byte(address.wrapping_add(offset as u32)))
+            .map(|offset| self.dma_read_byte(address.wrapping_add(offset as u32)))
             .collect();
         self.dmac.advance(Self::FDC_DMA_CHANNEL, length);
         self.format_current_track(drive, &ids);
@@ -1704,6 +1726,92 @@ mod tests {
         }
         let result = read_result(&mut bus);
         assert_eq!(result[0] & 0xC0, 0x00, "ST0 reports normal termination");
+    }
+
+    #[test]
+    fn dma_read_reaches_graphics_vram_through_the_cpu_bank() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, hd_track0_image(8), None);
+        bus.io_write(0x153, 0x44); // graphics VRAM window
+        setup_dma(&mut bus, 0xD_0002, HD_SECTOR_SIZE as u16);
+        issue_data_command(&mut bus, 0x46, 0, 0, 2, SIZE_CODE_1024, 8);
+
+        for index in 0..HD_SECTOR_SIZE {
+            let expected = 2u8.wrapping_mul(0x20).wrapping_add(index as u8);
+            assert_eq!(
+                bus.memory.graphics_vram()[0x3_0002 + index],
+                expected,
+                "byte {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn dma_write_reads_graphics_vram_through_the_cpu_bank() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, hd_track0_image(8), None);
+        bus.io_write(0x153, 0x44); // graphics VRAM window
+        for index in 0..HD_SECTOR_SIZE {
+            bus.write_byte(0xB_0000 + index as u32, 0xC0u8.wrapping_add(index as u8));
+        }
+        setup_dma(&mut bus, 0xB_0000, HD_SECTOR_SIZE as u16);
+        issue_data_command(&mut bus, 0x45, 0, 0, 3, SIZE_CODE_1024, 8);
+
+        let written = bus
+            .floppy
+            .read_sector_data(0, 0, 0, 0, 3, SIZE_CODE_1024)
+            .expect("sector 3 exists");
+        for (index, byte) in written.iter().enumerate() {
+            assert_eq!(*byte, 0xC0u8.wrapping_add(index as u8), "byte {index}");
+        }
+    }
+
+    #[test]
+    fn dma_bank_port_selects_the_window_of_the_dma() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, hd_track0_image(8), None);
+        bus.io_write(0x153, 0x44); // graphics VRAM window of the CPU
+        bus.io_write(0x180, 0x81); // text VRAM window of the DMA
+        setup_dma(&mut bus, 0xA_0000, HD_SECTOR_SIZE as u16);
+        issue_data_command(&mut bus, 0x46, 0, 0, 2, SIZE_CODE_1024, 8);
+
+        assert_eq!(bus.memory.text_vram()[..4], [0x40, 0x41, 0x42, 0x43]);
+        assert_eq!(bus.memory.graphics_vram()[..4], [0; 4]);
+    }
+
+    #[test]
+    fn dma_bank_port_without_its_enable_bit_keeps_the_cpu_bank() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, hd_track0_image(8), None);
+        bus.io_write(0x153, 0x44); // graphics VRAM window of the CPU
+        bus.io_write(0x180, 0x01); // text VRAM bank, bit 7 clear
+        setup_dma(&mut bus, 0xA_0000, HD_SECTOR_SIZE as u16);
+        issue_data_command(&mut bus, 0x46, 0, 0, 2, SIZE_CODE_1024, 8);
+
+        assert_eq!(bus.memory.graphics_vram()[..4], [0x40, 0x41, 0x42, 0x43]);
+        assert_eq!(bus.memory.text_vram()[..4], [0; 4]);
+    }
+
+    #[test]
+    fn dma_read_follows_the_write_planes_of_the_access_controller() {
+        let mut bus = test_bus();
+        bus.insert_floppy(0, hd_track0_image(8), None);
+        bus.io_write(0x153, 0x44); // graphics VRAM window, multi-plane
+        bus.io_write(0x510, 0x01); // extended access mode
+        bus.io_write(0x516, 0x0A); // planes 1 and 3 are protected
+        bus.io_write(0x518, 0x10); // the written data goes to the planes
+        setup_dma(&mut bus, 0xA_0000, HD_SECTOR_SIZE as u16);
+        issue_data_command(&mut bus, 0x46, 0, 0, 2, SIZE_CODE_1024, 8);
+
+        let sector = [0x40, 0x41, 0x42, 0x43];
+        for (plane, expected) in [sector, [0; 4], sector, [0; 4]].into_iter().enumerate() {
+            let start = plane * 0x1_0000;
+            assert_eq!(
+                bus.memory.graphics_vram()[start..start + 4],
+                expected,
+                "plane {plane}"
+            );
+        }
     }
 
     #[test]

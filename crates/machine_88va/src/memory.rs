@@ -19,6 +19,9 @@ const GRAPHICS_VRAM_SIZE: usize = 0x4_0000;
 /// `sysm_bank` value that windows graphics VRAM into `0xA0000-0xDFFFF`.
 const SYSM_BANK_GRAPHICS: u8 = 0x4;
 
+/// Bit 7 of port `0x180`: the DMA uses its own system-memory bank.
+const DMA_BANK_ENABLE: u8 = 0x80;
+
 const SYSM_BASE: u32 = 0xA_0000;
 const ROM0_BASE: u32 = 0xE_0000;
 const ROM1_BASE: u32 = 0xF_0000;
@@ -152,27 +155,57 @@ impl Pc88VaMemory {
     }
 
     pub(crate) fn read_byte(&self, address: u32) -> u8 {
+        self.read_byte_in_bank(self.sysm_bank, address)
+    }
+
+    pub(crate) fn write_byte(&mut self, address: u32, value: u8) {
+        self.write_byte_in_bank(self.sysm_bank, address, value);
+    }
+
+    /// Reads one byte as a DMA master, with the system-memory bank of the DMA.
+    pub(crate) fn dma_read_byte(&self, address: u32) -> u8 {
+        self.read_byte_in_bank(self.dma_bank(), address)
+    }
+
+    /// Writes one byte as a DMA master, with the system-memory bank of the DMA.
+    pub(crate) fn dma_write_byte(&mut self, address: u32, value: u8) {
+        self.write_byte_in_bank(self.dma_bank(), address, value);
+    }
+
+    /// The system-memory bank of a DMA access. Bit 7 of port `0x180` selects the
+    /// bank in its low four bits. A clear bit 7 selects the bank of the CPU.
+    fn dma_bank(&self) -> u8 {
+        if self.dma_sysm_bank & DMA_BANK_ENABLE != 0 {
+            self.dma_sysm_bank & 0x0F
+        } else {
+            self.sysm_bank
+        }
+    }
+
+    /// Reads one byte with `bank` in the system-memory window.
+    fn read_byte_in_bank(&self, bank: u8, address: u32) -> u8 {
         let address = address & ADDRESS_MASK;
         match (address >> 16) & 0xF {
             0x0..=0x7 => self.ram[address as usize],
             0x8 | 0x9 => OPEN_BUS,
-            0xA..=0xD => self.sysm_read(address),
+            0xA..=0xD => self.sysm_read(bank, address),
             0xE => self.rom0_read(address),
             _ => self.rom1_read(address),
         }
     }
 
-    pub(crate) fn write_byte(&mut self, address: u32, value: u8) {
+    /// Writes one byte with `bank` in the system-memory window.
+    fn write_byte_in_bank(&mut self, bank: u8, address: u32, value: u8) {
         let address = address & ADDRESS_MASK;
         match (address >> 16) & 0xF {
             0x0..=0x7 => self.ram[address as usize] = value,
-            0xA..=0xD => self.sysm_write(address, value),
+            0xA..=0xD => self.sysm_write(bank, address, value),
             _ => {}
         }
     }
 
-    fn sysm_read(&self, address: u32) -> u8 {
-        match self.sysm_bank & 0x0F {
+    fn sysm_read(&self, bank: u8, address: u32) -> u8 {
+        match bank & 0x0F {
             0x1 => self.text[(address - SYSM_BASE) as usize],
             0x8 => self.font_byte(address - SYSM_BASE),
             0x9 => {
@@ -193,8 +226,8 @@ impl Pc88VaMemory {
         }
     }
 
-    fn sysm_write(&mut self, address: u32, value: u8) {
-        match self.sysm_bank & 0x0F {
+    fn sysm_write(&mut self, bank: u8, address: u32, value: u8) {
+        match bank & 0x0F {
             0x1 => self.text[(address - SYSM_BASE) as usize] = value,
             0x9 => self.backup_write(address, value),
             _ => {}
@@ -225,7 +258,19 @@ impl Pc88VaMemory {
     /// is selected, returns its offset into graphics VRAM. The controller owns
     /// the access, so the bus routes these reads/writes there instead of here.
     pub(crate) fn graphics_window_offset(&self, address: u32) -> Option<u32> {
-        if self.sysm_bank & 0x0F != SYSM_BANK_GRAPHICS {
+        Self::graphics_window_offset_in_bank(self.sysm_bank, address)
+    }
+
+    /// The offset into graphics VRAM of a DMA access to the system-memory window
+    /// while the DMA bank selects the graphics bank.
+    pub(crate) fn dma_graphics_window_offset(&self, address: u32) -> Option<u32> {
+        Self::graphics_window_offset_in_bank(self.dma_bank(), address)
+    }
+
+    /// The offset into graphics VRAM of `address` with `bank` in the
+    /// system-memory window.
+    fn graphics_window_offset_in_bank(bank: u8, address: u32) -> Option<u32> {
+        if bank & 0x0F != SYSM_BANK_GRAPHICS {
             return None;
         }
         let address = address & ADDRESS_MASK;
