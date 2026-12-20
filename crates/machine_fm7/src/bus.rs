@@ -202,6 +202,7 @@ pub(crate) struct Fm7BusState {
     mouse_selected: bool,
     opn_mouse_enabled: bool,
     audio_frame_start_cycle: u64,
+    audio_frame_remainder: u64,
     beeper: device::beeper::BeeperState,
     beeper_continuous_gate: bool,
     beeper_one_shot_active: bool,
@@ -295,6 +296,8 @@ pub struct Fm7Bus<T: TraceSink = NoTrace> {
     opn_mouse_enabled: bool,
     /// Cycle at which the current OPN audio output frame started.
     audio_frame_start_cycle: u64,
+    /// Fractional audio-frame carry between two OPN audio output frames.
+    audio_frame_remainder: u64,
     /// Fixed 1200 Hz buzzer gated through `0xFD03` and the sub CPU beep request.
     beeper: Beeper,
     /// Whether the continuous buzzer gate (`0xFD03` bit 7) is held.
@@ -438,6 +441,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             mouse_selected: true,
             opn_mouse_enabled: false,
             audio_frame_start_cycle: 0,
+            audio_frame_remainder: 0,
             beeper: Beeper::new(
                 BeeperKind::Fixed {
                     hz: BEEPER_FREQUENCY_HZ,
@@ -560,6 +564,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             mouse_selected: self.mouse_selected,
             opn_mouse_enabled: self.opn_mouse_enabled,
             audio_frame_start_cycle: self.audio_frame_start_cycle,
+            audio_frame_remainder: self.audio_frame_remainder,
             beeper: self.beeper.capture_state(),
             beeper_continuous_gate: self.beeper_continuous_gate,
             beeper_one_shot_active: self.beeper_one_shot_active,
@@ -598,6 +603,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             || state.display_height != DISPLAY_HEIGHT
             // The fast main clock is the largest automation timebase.
             || state.automation_audio_remainder >= u64::from(self.clocks.main_clock_hz)
+            || state.audio_frame_remainder >= u64::from(self.clocks.main_clock_hz)
         {
             return Err(save_state::StateValidationError::new(
                 "FM-7 machine state invariant is invalid",
@@ -659,6 +665,7 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.mouse_selected = state.mouse_selected;
         self.opn_mouse_enabled = state.opn_mouse_enabled;
         self.audio_frame_start_cycle = state.audio_frame_start_cycle;
+        self.audio_frame_remainder = state.audio_frame_remainder;
         self.beeper_continuous_gate = state.beeper_continuous_gate;
         self.beeper_one_shot_active = state.beeper_one_shot_active;
         self.joystick_port_a = state.joystick_port_a;
@@ -2166,5 +2173,23 @@ mod tests {
 
         state.automation_audio_remainder = u64::from(bus.clocks.main_clock_hz);
         assert!(bus.restore_runtime_state(state).is_err());
+    }
+
+    /// Confirms the OPN frames of many short steps cover the whole elapsed time.
+    #[test]
+    fn opn_audio_frames_follow_the_elapsed_time() {
+        const SAMPLE_RATE: u64 = 48_000;
+        const STEPS: u64 = 12_000;
+        let mut bus = Fm7Bus::new(Fm7Model::Fm77Av, BootMode::Basic, SAMPLE_RATE as u32);
+        let cpu_clock_hz = u64::from(bus.clocks.main_clock_hz);
+        let step_cycles = cpu_clock_hz / 200 - 1;
+        let mut output = [0.0f32; 1_024];
+        let frames: u64 = (1..=STEPS)
+            .map(|step| {
+                bus.set_current_cycle(step * step_cycles);
+                bus.generate_audio_samples(1.0, &mut output) as u64 / 2
+            })
+            .sum();
+        assert_eq!(frames, STEPS * step_cycles * SAMPLE_RATE / cpu_clock_hz);
     }
 }

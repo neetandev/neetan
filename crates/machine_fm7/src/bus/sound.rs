@@ -329,11 +329,13 @@ impl<T: TraceSink> Fm7Bus<T> {
         let count = if cpu_clock_hz == 0 || sample_rate == 0 {
             0
         } else {
-            usize::try_from(
-                u128::from(elapsed) * u128::from(sample_rate) / u128::from(cpu_clock_hz),
-            )
-            .unwrap_or(capacity)
-            .min(capacity)
+            let accumulator = u128::from(elapsed) * u128::from(sample_rate)
+                + u128::from(self.audio_frame_remainder);
+            let cpu_clock_hz = u128::from(cpu_clock_hz);
+            self.audio_frame_remainder = (accumulator % cpu_clock_hz) as u64;
+            usize::try_from(accumulator / cpu_clock_hz)
+                .unwrap_or(capacity)
+                .min(capacity)
         };
 
         let span = &mut output[..count * 2];
