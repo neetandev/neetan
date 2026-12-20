@@ -142,6 +142,22 @@
       "version": "2026.12.6"
     },
     {
+      "title": "Xanadu Scenario II: The Resurrection of Dragon",
+      "title-original": "ザナドゥ シナリオII ドラゴンの復活",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1986,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "Drive 2 needs a user disk. To make one, boot Disk E with a blank disk in drive 2. Then make the character on it with Disk A of Xanadu.",
+        "ja": "ドライブ2にユーザーディスクが必要です。ドライブ2にブランクディスクを入れてDisk Eを起動すると作成できます。その後、「ザナドゥ」のDisk Aでキャラクターを作成します"
+      },
+      "machine": "PC8801MC",
+      "cpu-mode": "low",
+      "status": "working",
+      "version": "2026.12.7"
+    },
+    {
       "title": "Ys",
       "title-original": "イース",
       "developer": "Nihon Falcom",
