@@ -180,23 +180,8 @@ impl Session {
             if needed_frames == 0 {
                 break;
             }
-            let raw_cycles = (needed_frames as f64 * self.cpu_hz / SAMPLE_RATE).round() as u64;
-
-            // A previous step that overshot by more cycles than this step
-            // needs pays for this step. The remainder carries over.
-            if self.cycle_overshoot >= raw_cycles {
-                self.cycle_overshoot -= raw_cycles;
-                audio_engine.push_samples(self.machine.as_mut());
-                continue;
-            }
-
-            let cycles = raw_cycles - self.cycle_overshoot;
-            self.cycle_overshoot = 0;
-
-            let ran_cycles = self.machine.run_for(cycles);
-            if ran_cycles > cycles {
-                self.cycle_overshoot = ran_cycles - cycles;
-            }
+            let cycles = (needed_frames as f64 * self.cpu_hz / SAMPLE_RATE).round() as u64;
+            self.run_audio_step(cycles);
             audio_engine.push_samples(self.machine.as_mut());
 
             if self.machine.shutdown_requested() {
@@ -205,6 +190,18 @@ impl Session {
                 return;
             }
         }
+    }
+
+    /// Runs the machine for one audio step of `cycles`. The cycles that earlier
+    /// steps ran past their budget count toward this step, and the cycles this
+    /// step runs past its budget count toward the next steps.
+    fn run_audio_step(&mut self, cycles: u64) {
+        if self.cycle_overshoot >= cycles {
+            self.cycle_overshoot -= cycles;
+            return;
+        }
+        let budget = cycles - self.cycle_overshoot;
+        self.cycle_overshoot = self.machine.run_for(budget).saturating_sub(budget);
     }
 
     /// Runs the machine at the fast forward rate for the time since the last
@@ -225,7 +222,7 @@ impl Session {
 
         let mut ran = 0u64;
         while ran < target_cycles {
-            self.machine.run_for(chunk_cycles);
+            self.run_audio_step(chunk_cycles);
             host.audio_engine.discard_samples(self.machine.as_mut());
             ran += chunk_cycles;
 
@@ -240,7 +237,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{cell::Cell, path::PathBuf, rc::Rc};
 
     use super::super::test_support::{CallLog, fake_machine, session_with};
     use crate::media_dialog::ImageEntry;
@@ -265,6 +262,30 @@ mod tests {
         session.fdd2_index = Some(1);
         session.cdrom_index = Some(1);
         session
+    }
+
+    /// Verifies that the cycles a machine runs past each budget count toward
+    /// the following audio steps.
+    #[test]
+    fn audio_steps_carry_the_cycles_run_past_the_budget() {
+        const STEP_CYCLES: u64 = 20_000;
+        const STEPS: u64 = 1_000;
+        for overshoot_cycles in [7, 25_000] {
+            let ran_cycles = Rc::new(Cell::new(0));
+            let mut machine = fake_machine(&CallLog::default());
+            machine.overshoot_cycles = overshoot_cycles;
+            machine.ran_cycles = Some(Rc::clone(&ran_cycles));
+            let mut session = session_with(machine);
+            for _ in 0..STEPS {
+                session.run_audio_step(STEP_CYCLES);
+            }
+            let expected = STEP_CYCLES * STEPS;
+            assert!(
+                (expected..=expected + overshoot_cycles).contains(&ran_cycles.get()),
+                "{} cycles instead of {expected} with an overshoot of {overshoot_cycles}",
+                ran_cycles.get()
+            );
+        }
     }
 
     /// Verifies that the new machine takes over the battery-backed memory.
