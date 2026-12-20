@@ -177,6 +177,7 @@ impl Session {
             Ok(()) => {
                 self.forget_guest_ejected_floppies();
                 self.cycle_overshoot = 0;
+                self.cycle_fraction = 0.0;
                 self.mouse_dx = 0.0;
                 self.mouse_dy = 0.0;
                 self.keyboard_forwarding_state = KeyboardForwardingState::new();
