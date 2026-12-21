@@ -3,6 +3,7 @@ use common::{
     TraceDeviceEvent, TraceEvent, TraceEventKey, TraceField, TraceValue, debug, trace_id, warn,
 };
 use device::{
+    beeper::ReloadBoundary,
     ga1280a::is_ga1280a_port,
     grcg,
     i8253_pit::{PIT_FLAG_I, WriteResult},
@@ -972,6 +973,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let is_subsequent = result == WriteResult::SubsequentLoad;
         let is_periodic = mode == 2 || mode == 3;
 
+        if channel == 1 {
+            self.load_beeper_count(mode, is_subsequent);
+        }
+
         if is_subsequent && is_periodic {
             // In modes 2/3, a subsequent load is deferred until terminal count.
             self.pit.channels[channel].reload_pending = Some(self.pit.channels[channel].value);
@@ -979,10 +984,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
 
         self.pit.channels[channel].last_load_cycle = self.current_cycle;
-        if channel == 1 {
-            self.beeper
-                .set_pit_reload(self.pit.channels[1].value, self.current_cycle);
-        }
         if channel == 0 {
             self.clear_pic_irq(0);
             self.pit.channels[0].flag |= PIT_FLAG_I;
@@ -993,6 +994,19 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 .schedule(Event98::PitTimer0, self.current_cycle + cpu_cycles);
             self.update_next_event_cycle();
         }
+    }
+
+    /// Passes the new count of channel 1 to the beeper. The mode bits 6 and 7 select the modes 2
+    /// and 3. A running counter of these modes takes the count at a boundary of its period.
+    fn load_beeper_count(&mut self, mode: u8, is_running: bool) {
+        let count = self.pit.channels[1].value;
+        let boundary = match mode {
+            2 | 6 if is_running => ReloadBoundary::Period,
+            3 | 7 if is_running => ReloadBoundary::HalfPeriod,
+            _ => return self.beeper.set_pit_reload(count, self.current_cycle),
+        };
+        self.beeper
+            .defer_pit_reload(count, boundary, self.current_cycle);
     }
 
     fn write_pit_control(&mut self, value: u8) {
