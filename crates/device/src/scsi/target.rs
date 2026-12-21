@@ -127,18 +127,18 @@ impl ScsiTarget {
     }
 
     /// Executes a command with no data phase and returns the STATUS byte.
-    pub fn execute_no_data(&mut self, cdb: &[u8]) -> u8 {
+    pub fn execute_no_data(&mut self, cdb: &[u8], current_cycle: u64) -> u8 {
         match self {
             ScsiTarget::Disk(disk) => disk.execute_no_data(cdb),
-            ScsiTarget::Cdrom(cdrom) => cdrom.execute_no_data(cdb),
+            ScsiTarget::Cdrom(cdrom) => cdrom.execute_no_data(cdb, current_cycle),
         }
     }
 
     /// Produces the DATA IN bytes for a read-type command, plus its STATUS byte.
-    pub fn data_in(&mut self, cdb: &[u8]) -> (Vec<u8>, u8) {
+    pub fn data_in(&mut self, cdb: &[u8], current_cycle: u64) -> (Vec<u8>, u8) {
         match self {
             ScsiTarget::Disk(disk) => disk.data_in(cdb),
-            ScsiTarget::Cdrom(cdrom) => cdrom.data_in(cdb),
+            ScsiTarget::Cdrom(cdrom) => cdrom.data_in(cdb, current_cycle),
         }
     }
 

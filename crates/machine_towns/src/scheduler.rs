@@ -4,7 +4,7 @@ use common::SchedulerState;
 use stack_vec::StackVec;
 
 /// Number of distinct FM Towns event kinds.
-const EVENT_TOWNS_KIND_COUNT: usize = 12;
+const EVENT_TOWNS_KIND_COUNT: usize = 13;
 
 /// Kinds of scheduled FM Towns events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,6 +35,8 @@ pub(crate) enum EventTowns {
     ScsiTask,
     /// Arrival of the floppy disks inserted while the machine runs.
     FloppyArrival,
+    /// Earliest cycle of the next RF5C68 bank interrupt (drives the shared sound IRQ 13).
+    PcmInterrupt,
 }
 
 #[cfg(test)]
@@ -72,6 +74,7 @@ impl EventTowns {
             Self::FdcTask => towns::FDC_TASK,
             Self::ScsiTask => towns::SCSI_TASK,
             Self::FloppyArrival => towns::FLOPPY_ARRIVAL,
+            Self::PcmInterrupt => towns::PCM_INTERRUPT,
         }
     }
 }
@@ -90,6 +93,7 @@ impl EventTowns {
         EventTowns::FdcTask,
         EventTowns::ScsiTask,
         EventTowns::FloppyArrival,
+        EventTowns::PcmInterrupt,
     ];
 
     const fn from_index(index: usize) -> Self {
@@ -157,6 +161,11 @@ impl TownsScheduler {
     /// Cancels any scheduled event of the given kind.
     pub(crate) fn cancel(&mut self, kind: EventTowns) {
         self.state.cancel(kind as usize);
+    }
+
+    /// Returns the scheduled cycle for one event kind, if armed.
+    pub(crate) fn event_cycle(&self, kind: EventTowns) -> Option<u64> {
+        self.state.fire_cycles[kind as usize]
     }
 
     /// Returns the cycle of the earliest scheduled event, if any.

@@ -5,6 +5,7 @@ use common::{
 };
 use device::cdrom::CdImage;
 use machine_98::Pc9801Bus;
+use test_support::sound::{assert_close, rise_frame};
 
 /// Builds a test CdImage with the given number of 2048-byte data sectors.
 /// Each sector's first two bytes contain the sector index (big-endian).
@@ -755,6 +756,65 @@ fn atapi_play_audio_msf_uses_nec_bcd_mode() {
     assert_eq!(status.state, CdAudioState::Playing);
     assert_eq!(status.start_lba, 784);
     assert_eq!(status.end_lba, 785);
+}
+
+/// Plays 75 sectors from sector 10 of a disc with a constant level. Returns the bus and the cycle
+/// of the PLAY AUDIO command.
+fn playing_bus() -> (Pc9801Bus<NoTrace>, u64) {
+    let cue = "FILE \"test.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n";
+    let mut bus = make_ide_bus();
+    bus.insert_cdrom(CdImage::from_cue(cue, vec![0x20; 2352 * 100]).unwrap());
+    select_ide_channel(&mut bus, 1);
+    acknowledge_media_change(&mut bus);
+    bus.set_current_cycle(1_234_567);
+    send_atapi_packet(&mut bus, &[0x45, 0, 0, 0, 0, 10, 0, 0, 75, 0, 0, 0]);
+    let start = bus.current_cycle() - 1_024;
+    (bus, start)
+}
+
+#[test]
+fn cd_audio_plays_in_time_and_ends_without_a_collection_of_the_audio() {
+    let (mut bus, start) = playing_bus();
+    let second = u64::from(bus.cpu_clock_hz());
+    bus.set_current_cycle(start + second / 4);
+    let mut output = vec![0.0; 1 << 16];
+    let count = bus.generate_audio_samples(1.0, &mut output);
+    let left: Vec<f32> = output[..count].iter().step_by(2).copied().collect();
+    // The edge of the level lies half a sample period before the first sample.
+    let expected = (start as f64 / second as f64 - 0.5 / 44_100.0) * 48_000.0;
+    let rise = rise_frame(&left, f64::from(0x2020) / 32_768.0, 47);
+    assert!((rise - expected).abs() < 0.05, "{rise} {expected}");
+
+    for (cycle, state, sector) in [
+        (start + second / 2, CdAudioState::Playing, 47),
+        (start + second - 100, CdAudioState::Playing, 84),
+        (start + second + 100, CdAudioState::Stopped, 85),
+    ] {
+        bus.set_current_cycle(cycle);
+        let status = bus.cd_audio_status().unwrap();
+        assert_eq!((status.state, status.current_lba), (state, sector));
+        assert_eq!((status.start_lba, status.end_lba), (10, 85));
+    }
+}
+
+#[test]
+fn cd_audio_is_equal_for_every_block_split() {
+    let play = |step: u64| {
+        let (mut bus, start) = playing_bus();
+        let end = start + u64::from(bus.cpu_clock_hz()) * 5 / 4;
+        let mut frames = Vec::new();
+        let mut output = vec![0.0; 1 << 17];
+        while bus.current_cycle() < end {
+            bus.set_current_cycle((bus.current_cycle() + step).min(end));
+            let count = bus.generate_audio_samples(1.0, &mut output);
+            frames.extend_from_slice(&output[..count]);
+        }
+        frames
+    };
+    let expected = play(u64::MAX / 2);
+    for step in [1_000_003, 54_321] {
+        assert_close(&play(step), &expected, 1e-5);
+    }
 }
 
 #[test]

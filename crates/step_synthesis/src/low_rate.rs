@@ -181,7 +181,7 @@ pub(crate) mod tests {
         Rate::new(44_100 * 36, 96),
         Rate::new(44_100 * 36, 72),
         Rate::new(44_100 * 36, 48),
-        Rate::from_hertz(20_833),
+        Rate::new(62_500, 3),
         Rate::from_hertz(10_000),
         Rate::new(51_200, 3),
         Rate::new(102_400, 3),

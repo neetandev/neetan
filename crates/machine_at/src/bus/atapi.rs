@@ -47,7 +47,9 @@ impl<T: TraceSink> AtBus<T> {
     pub(super) fn ide_secondary_io_write(&mut self, port: u16, value: u8) {
         match port {
             0x170 => {
-                let action = self.ide_secondary.write_data_word(u16::from(value));
+                let action = self
+                    .ide_secondary
+                    .write_data_word(u16::from(value), self.current_cycle);
                 self.process_ide_secondary_action(action);
             }
             0x171 => self.ide_secondary.write_features(value),
@@ -74,7 +76,9 @@ impl<T: TraceSink> AtBus<T> {
 
     /// Writes the 16-bit data register (port 0x170).
     pub(super) fn ide_secondary_write_data_word(&mut self, value: u16) {
-        let action = self.ide_secondary.write_data_word(value);
+        let action = self
+            .ide_secondary
+            .write_data_word(value, self.current_cycle);
         self.process_ide_secondary_action(action);
     }
 
@@ -112,13 +116,13 @@ impl<T: TraceSink> AtBus<T> {
 
     /// Inserts a CD-ROM image into the ATAPI drive.
     pub fn insert_cdrom(&mut self, image: CdImage) -> Result<(), String> {
-        self.ide_secondary.insert_cdrom(image);
+        self.ide_secondary.insert_cdrom(image, self.current_cycle);
         Ok(())
     }
 
     /// Ejects the CD-ROM image from the ATAPI drive.
     pub fn eject_cdrom(&mut self) {
-        self.ide_secondary.eject_cdrom();
+        self.ide_secondary.eject_cdrom(self.current_cycle);
     }
 
     /// Returns whether a CD-ROM image is loaded.

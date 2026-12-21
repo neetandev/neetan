@@ -91,26 +91,35 @@ impl<T: TraceSink> X68kBus<T> {
             return;
         };
         self.set_fdc_forced_ready(ct & OPM_CT_FDC_FORCED_READY != 0);
-        let old_period = self.adpcm_byte_period();
-        self.adpcm.set_clock_low(ct & OPM_CT_ADPCM_CLOCK_LOW != 0);
-        self.retime_adpcm_byte_event(old_period);
+        let cycle = self.cycle_after_waits();
+        let was_paced = self.adpcm.divider_ratio().is_some();
+        self.adpcm
+            .set_clock_low(ct & OPM_CT_ADPCM_CLOCK_LOW != 0, cycle);
+        self.retime_adpcm_byte_event(was_paced);
     }
 
     /// Generates the audio up to the current cycle into `output` (interleaved
     /// stereo), returning the number of samples written.
     ///
-    /// Band limited sources write into the open block of the mixer. The other
-    /// sources add to the read frames.
+    /// The audio ends before an ADPCM byte tick that the machine did not serve
+    /// yet. Band limited sources write into the open block of the mixer. The
+    /// other sources add to the read frames.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
-        self.mixer
-            .open_block(self.cycle_clock.time(self.current_cycle));
+        let end_cycle = self
+            .scheduler
+            .event_cycle(EventX68k::Adpcm)
+            .map_or(self.current_cycle, |cycle| {
+                self.current_cycle.min(cycle.saturating_sub(1))
+            });
+        self.mixer.open_block(self.cycle_clock.time(end_cycle));
         self.opm.write(&mut self.mixer, 1.0);
+        self.adpcm.write(&mut self.mixer, 1.0);
+        self.spc.write_cd_audio(&mut self.mixer, 1.0);
         let count = self.mixer.read(volume, output);
+        #[cfg(any(feature = "mt32", feature = "sc55"))]
         let output = &mut output[..count];
 
         self.apply_sound_timers();
-        self.adpcm.generate_samples(volume, output);
-        self.spc.generate_cd_audio_samples([volume, volume], output);
         #[cfg(feature = "mt32")]
         if let Some(ref mut mt32) = self.mt32 {
             mt32.exchange(volume, output, |buffer| {

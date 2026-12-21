@@ -13,8 +13,8 @@
 //! passes for the rates below 44100 Hz.
 //!
 //! The sources write into an open block. A [`LevelLog`] keeps the changes of a level between two
-//! blocks. A [`SampleStream`] keeps samples and their rate changes. A [`SampleFrame`] is a mono or a
-//! stereo sample of these logs.
+//! blocks. A [`SampleStream`] keeps samples and their rate changes. Its rate changes at a sample or at
+//! any time inside of a sample period. A [`SampleFrame`] is a mono or a stereo sample of these logs.
 //!
 //! # Kernels
 //!

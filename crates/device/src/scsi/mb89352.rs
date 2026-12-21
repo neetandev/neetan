@@ -11,6 +11,8 @@
 //! interrupt line. Selection completion and timeout are deadline-scheduled
 //! with simplified fixed delays.
 
+use step_synthesis::StereoMixer;
+
 use crate::scsi::{
     cdrom::ScsiCdrom,
     command::{Direction, cdb_length, status},
@@ -489,11 +491,13 @@ impl Mb89352Spc {
             })
     }
 
-    /// Mixes CD audio from an attached CD-ROM target into the output buffer.
-    pub fn generate_cd_audio_samples(&mut self, volumes: [f32; 2], output: &mut [f32]) {
+    /// Writes the CD audio of the attached CD-ROM targets before the end of the open block of
+    /// `mixer`.
+    pub fn write_cd_audio(&mut self, mixer: &mut StereoMixer, gain: f32) {
         for target in self.targets.iter_mut().flatten() {
-            if let ScsiTarget::Cdrom(cdrom) = target {
-                cdrom.generate_audio_samples(volumes, output);
+            match target {
+                ScsiTarget::Disk(_) => {}
+                ScsiTarget::Cdrom(cdrom) => cdrom.write_audio(mixer, gain),
             }
         }
     }
@@ -522,7 +526,7 @@ impl Mb89352Spc {
     pub fn run_due(&mut self, _now: u64) {}
 
     /// Reads a chip register by index `(address & 0x1F) >> 1`.
-    pub fn read_register(&mut self, index: usize) -> u8 {
+    pub fn read_register(&mut self, index: usize, now: u64) -> u8 {
         match index % REGISTER_COUNT {
             REGISTER_BDID => self.bdid,
             REGISTER_SCTL => self.sctl,
@@ -533,7 +537,7 @@ impl Mb89352Spc {
             REGISTER_SERR => 0,
             REGISTER_PCTL => self.pctl,
             REGISTER_MBC => 0,
-            REGISTER_DREG => self.read_data_register(),
+            REGISTER_DREG => self.read_data_register(now),
             REGISTER_TEMP => self.temp,
             REGISTER_TCH => (self.transfer_counter >> 16) as u8,
             REGISTER_TCM => (self.transfer_counter >> 8) as u8,
@@ -542,9 +546,9 @@ impl Mb89352Spc {
         }
     }
 
-    /// Writes a chip register by index `(address & 0x1F) >> 1`. `_now` is
-    /// accepted for API symmetry; the SPC needs no timing context.
-    pub fn write_register(&mut self, index: usize, value: u8, _now: u64) {
+    /// Writes a chip register by index `(address & 0x1F) >> 1`. `now` is
+    /// the cycle of the access.
+    pub fn write_register(&mut self, index: usize, value: u8, now: u64) {
         match index % REGISTER_COUNT {
             REGISTER_BDID => self.bdid = 1 << (value & 7),
             REGISTER_SCTL => {
@@ -555,7 +559,7 @@ impl Mb89352Spc {
                     self.sctl = sctl;
                 }
             }
-            REGISTER_SCMD => self.write_command(value),
+            REGISTER_SCMD => self.write_command(value, now),
             REGISTER_INTS => self.write_interrupt_sense(value),
             // The diagnostic control register drives the sensed bus lines
             // directly.
@@ -564,7 +568,7 @@ impl Mb89352Spc {
             REGISTER_SERR => {}
             REGISTER_PCTL => self.pctl = value,
             REGISTER_MBC => {}
-            REGISTER_DREG => self.write_data_register(value),
+            REGISTER_DREG => self.write_data_register(value, now),
             REGISTER_TEMP => self.temp = value,
             REGISTER_TCH => {
                 self.transfer_counter = (self.transfer_counter & 0x00FFFF) | ((value as u32) << 16);
@@ -583,7 +587,7 @@ impl Mb89352Spc {
     }
 
     /// Handles an SPC command written to SCMD.
-    fn write_command(&mut self, value: u8) {
+    fn write_command(&mut self, value: u8, now: u64) {
         self.scmd = value;
         match value & SCMD_COMMAND_MASK {
             SCMD_BUS_RELEASE => {
@@ -599,7 +603,7 @@ impl Mb89352Spc {
                 self.ssts |= SSTS_SPC_BUSY | SSTS_TRANSFER_IN_PROGRESS;
             }
             SCMD_TRANSFER_PAUSE => {}
-            SCMD_RESET_ACK_REQ => self.manual_handshake_release(),
+            SCMD_RESET_ACK_REQ => self.manual_handshake_release(now),
             SCMD_SET_ACK_REQ => self.manual_handshake_latch(),
             _ => {}
         }
@@ -655,7 +659,7 @@ impl Mb89352Spc {
     }
 
     /// Reads DREG, moving one counted byte of an active Transfer command.
-    fn read_data_register(&mut self) -> u8 {
+    fn read_data_register(&mut self, now: u64) -> u8 {
         if self.ssts & SSTS_TRANSFER_IN_PROGRESS != 0 && self.transfer_counter != 0 {
             if let Some(byte) = self.take_read_byte() {
                 self.dreg = byte;
@@ -663,21 +667,21 @@ impl Mb89352Spc {
             self.transfer_counter -= 1;
             self.update_transfer_status();
             if self.transfer_counter == 0 {
-                self.transfer_complete();
+                self.transfer_complete(now);
             }
         }
         self.dreg
     }
 
     /// Writes DREG, moving one counted byte of an active Transfer command.
-    fn write_data_register(&mut self, value: u8) {
+    fn write_data_register(&mut self, value: u8, now: u64) {
         self.dreg = value;
         if self.ssts & SSTS_TRANSFER_IN_PROGRESS != 0 && self.transfer_counter != 0 {
             self.push_write_byte(value);
             self.transfer_counter -= 1;
             self.update_transfer_status();
             if self.transfer_counter == 0 || self.buffer_index == self.buffer_limit {
-                self.transfer_complete();
+                self.transfer_complete(now);
             }
         }
     }
@@ -710,7 +714,7 @@ impl Mb89352Spc {
 
     /// Releases a manual handshake byte, raising REQ for the next byte or
     /// completing the transfer (Reset ACK/REQ).
-    fn manual_handshake_release(&mut self) {
+    fn manual_handshake_release(&mut self, now: u64) {
         if self.pctl & PCTL_INPUT == 0 {
             if self.write_sink == WriteSink::None {
                 return;
@@ -725,7 +729,7 @@ impl Mb89352Spc {
         if self.buffer_index < self.buffer_limit {
             self.psns |= PSNS_REQUEST;
         } else {
-            self.transfer_complete();
+            self.transfer_complete(now);
         }
     }
 
@@ -771,7 +775,7 @@ impl Mb89352Spc {
 
     /// Handles the end of a transfer, advancing the protocol according to
     /// the phase the host programmed into PCTL.
-    fn transfer_complete(&mut self) {
+    fn transfer_complete(&mut self, now: u64) {
         if self.ssts & SSTS_TRANSFER_IN_PROGRESS != 0 {
             self.set_interrupt_status(INTS_COMMAND_COMPLETE);
             self.ssts &= !(SSTS_SPC_BUSY | SSTS_TRANSFER_IN_PROGRESS);
@@ -793,7 +797,7 @@ impl Mb89352Spc {
                         return;
                     }
                 }
-                self.execute_command();
+                self.execute_command(now);
             }
             PHASE_STATUS => self.enter_message_in_phase(),
             PHASE_MESSAGE_OUT => self.enter_command_phase(),
@@ -815,7 +819,7 @@ impl Mb89352Spc {
 
     /// Executes a completed CDB against the selected target, entering the
     /// data phase its direction requires or the status phase directly.
-    fn execute_command(&mut self) {
+    fn execute_command(&mut self, now: u64) {
         let length = cdb_length(self.command_buffer[0]);
         let cdb: Vec<u8> = self.command_buffer[..length].to_vec();
         let Some(target) = self.selected_target_mut() else {
@@ -824,7 +828,7 @@ impl Mb89352Spc {
         };
         match target.direction(&cdb) {
             Direction::In => {
-                let (data, status_byte) = target.data_in(&cdb);
+                let (data, status_byte) = target.data_in(&cdb, now);
                 self.pending_status = status_byte;
                 if data.is_empty() {
                     self.enter_status_phase(status_byte);
@@ -842,7 +846,7 @@ impl Mb89352Spc {
                 }
             }
             Direction::None => {
-                let status_byte = target.execute_no_data(&cdb);
+                let status_byte = target.execute_no_data(&cdb, now);
                 self.enter_status_phase(status_byte);
             }
         }
@@ -957,14 +961,18 @@ impl Mb89352Spc {
 
 #[cfg(test)]
 mod tests {
+    use step_synthesis::{Clock, Rate};
+
     use super::*;
     use crate::{
+        cd_audio::CdAudioState,
         cdrom::CdImage,
         disk::{HddImage, MountedHdd},
         scsi::{command::opcode, disk::ScsiDisk},
     };
 
     const DEVICE_CLOCK_HZ: u64 = 10_000_000;
+    const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(DEVICE_CLOCK_HZ as u32));
 
     fn spc_with_disk(id: usize, blocks: usize) -> Mb89352Spc {
         let mut spc = Mb89352Spc::new(DEVICE_CLOCK_HZ);
@@ -988,16 +996,17 @@ mod tests {
         for sector in 0..16 {
             bin[sector * 2048] = sector as u8 + 1;
         }
+        bin[16 * 2048..].fill(0x20);
         CdImage::from_cue_files(cue, vec![bin]).unwrap()
     }
 
     fn spc_with_cdrom(id: usize) -> Mb89352Spc {
         let mut spc = Mb89352Spc::new(DEVICE_CLOCK_HZ);
-        let mut cdrom = ScsiCdrom::new(44_100);
-        cdrom.insert_media(make_mixed_image());
+        let mut cdrom = ScsiCdrom::new(CYCLE_CLOCK);
+        cdrom.insert_media(make_mixed_image(), 0);
         // Acknowledge the insertion unit attention.
-        cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
-        cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
+        cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0], 0);
+        cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0], 0);
         spc.insert_target(id, ScsiTarget::Cdrom(cdrom));
         spc
     }
@@ -1013,21 +1022,29 @@ mod tests {
         spc.write_register(REGISTER_PCTL, 0, 0);
         spc.write_register(REGISTER_TEMP, 0x80 | (1 << id), 0);
         spc.write_register(REGISTER_SCMD, SCMD_SELECT, 0);
-        assert_ne!(spc.read_register(REGISTER_INTS) & INTS_COMMAND_COMPLETE, 0);
+        assert_ne!(
+            spc.read_register(REGISTER_INTS, 0) & INTS_COMMAND_COMPLETE,
+            0
+        );
         spc.write_register(REGISTER_INTS, 0xFF, 0);
     }
 
     /// Delivers a CDB with a program transfer through DREG.
     fn send_command(spc: &mut Mb89352Spc, cdb: &[u8]) {
+        send_command_at(spc, cdb, 0);
+    }
+
+    /// Delivers a CDB with a program transfer whose bytes arrive at `cycle`.
+    fn send_command_at(spc: &mut Mb89352Spc, cdb: &[u8], cycle: u64) {
         assert_eq!(
-            spc.read_register(REGISTER_PSNS),
+            spc.read_register(REGISTER_PSNS, 0),
             PSNS_REQUEST | PHASE_COMMAND
         );
         spc.write_register(REGISTER_PCTL, PHASE_COMMAND, 0);
         set_transfer_counter(spc, cdb.len() as u32);
         spc.write_register(REGISTER_SCMD, SCMD_TRANSFER | SCMD_PROGRAM_TRANSFER, 0);
         for &byte in cdb {
-            spc.write_register(REGISTER_DREG, byte, 0);
+            spc.write_register(REGISTER_DREG, byte, cycle);
         }
         spc.write_register(REGISTER_INTS, 0xFF, 0);
     }
@@ -1035,14 +1052,14 @@ mod tests {
     /// Drains a DATA IN payload of the given length with a program transfer.
     fn read_data_in(spc: &mut Mb89352Spc, length: usize) -> Vec<u8> {
         assert_eq!(
-            spc.read_register(REGISTER_PSNS),
+            spc.read_register(REGISTER_PSNS, 0),
             PSNS_REQUEST | PHASE_DATA_IN
         );
         spc.write_register(REGISTER_PCTL, PHASE_DATA_IN, 0);
         set_transfer_counter(spc, length as u32);
         spc.write_register(REGISTER_SCMD, SCMD_TRANSFER | SCMD_PROGRAM_TRANSFER, 0);
         let data: Vec<u8> = (0..length)
-            .map(|_| spc.read_register(REGISTER_DREG))
+            .map(|_| spc.read_register(REGISTER_DREG, 0))
             .collect();
         spc.write_register(REGISTER_INTS, 0xFF, 0);
         data
@@ -1051,69 +1068,69 @@ mod tests {
     /// Reads the status and message bytes, returning the status.
     fn read_status_and_message(spc: &mut Mb89352Spc) -> u8 {
         assert_eq!(
-            spc.read_register(REGISTER_PSNS),
+            spc.read_register(REGISTER_PSNS, 0),
             PSNS_REQUEST | PHASE_STATUS
         );
         spc.write_register(REGISTER_PCTL, PHASE_STATUS, 0);
         set_transfer_counter(spc, 1);
         spc.write_register(REGISTER_SCMD, SCMD_TRANSFER | SCMD_PROGRAM_TRANSFER, 0);
-        let status_byte = spc.read_register(REGISTER_DREG);
+        let status_byte = spc.read_register(REGISTER_DREG, 0);
         spc.write_register(REGISTER_INTS, 0xFF, 0);
         assert_eq!(
-            spc.read_register(REGISTER_PSNS),
+            spc.read_register(REGISTER_PSNS, 0),
             PSNS_REQUEST | PHASE_MESSAGE_IN
         );
         spc.write_register(REGISTER_PCTL, PHASE_MESSAGE_IN, 0);
         set_transfer_counter(spc, 1);
         spc.write_register(REGISTER_SCMD, SCMD_TRANSFER | SCMD_PROGRAM_TRANSFER, 0);
-        assert_eq!(spc.read_register(REGISTER_DREG), 0x00);
+        assert_eq!(spc.read_register(REGISTER_DREG, 0), 0x00);
         spc.write_register(REGISTER_INTS, 0xFF, 0);
-        assert_eq!(spc.read_register(REGISTER_PSNS), 0);
+        assert_eq!(spc.read_register(REGISTER_PSNS, 0), 0);
         status_byte
     }
 
     #[test]
     fn register_defaults_after_reset() {
         let mut spc = Mb89352Spc::new(DEVICE_CLOCK_HZ);
-        assert_eq!(spc.read_register(REGISTER_BDID), 0x80);
-        assert_eq!(spc.read_register(REGISTER_SCTL), SCTL_RESET_AND_DISABLE);
-        assert_eq!(spc.read_register(REGISTER_INTS), 0);
-        assert_eq!(spc.read_register(REGISTER_PSNS), 0);
+        assert_eq!(spc.read_register(REGISTER_BDID, 0), 0x80);
+        assert_eq!(spc.read_register(REGISTER_SCTL, 0), SCTL_RESET_AND_DISABLE);
+        assert_eq!(spc.read_register(REGISTER_INTS, 0), 0);
+        assert_eq!(spc.read_register(REGISTER_PSNS, 0), 0);
         assert_eq!(
-            spc.read_register(REGISTER_SSTS),
+            spc.read_register(REGISTER_SSTS, 0),
             SSTS_TRANSFER_COUNTER_ZERO | SSTS_FIFO_EMPTY
         );
-        assert_eq!(spc.read_register(REGISTER_SERR), 0);
-        assert_eq!(spc.read_register(REGISTER_TCH), 0);
-        assert_eq!(spc.read_register(REGISTER_TCM), 0);
-        assert_eq!(spc.read_register(REGISTER_TCL), 0);
+        assert_eq!(spc.read_register(REGISTER_SERR, 0), 0);
+        assert_eq!(spc.read_register(REGISTER_TCH, 0), 0);
+        assert_eq!(spc.read_register(REGISTER_TCM, 0), 0);
+        assert_eq!(spc.read_register(REGISTER_TCL, 0), 0);
     }
 
     #[test]
     fn temp_register_loopback() {
         let mut spc = Mb89352Spc::new(DEVICE_CLOCK_HZ);
         spc.write_register(REGISTER_TEMP, 0xA5, 0);
-        assert_eq!(spc.read_register(REGISTER_TEMP), 0xA5);
+        assert_eq!(spc.read_register(REGISTER_TEMP, 0), 0xA5);
         spc.write_register(REGISTER_BDID, 3, 0);
-        assert_eq!(spc.read_register(REGISTER_BDID), 0x08);
+        assert_eq!(spc.read_register(REGISTER_BDID, 0), 0x08);
     }
 
     #[test]
     fn transfer_counter_updates_status_flags() {
         let mut spc = Mb89352Spc::new(DEVICE_CLOCK_HZ);
         set_transfer_counter(&mut spc, 0x123456);
-        assert_eq!(spc.read_register(REGISTER_TCH), 0x12);
-        assert_eq!(spc.read_register(REGISTER_TCM), 0x34);
-        assert_eq!(spc.read_register(REGISTER_TCL), 0x56);
+        assert_eq!(spc.read_register(REGISTER_TCH, 0), 0x12);
+        assert_eq!(spc.read_register(REGISTER_TCM, 0), 0x34);
+        assert_eq!(spc.read_register(REGISTER_TCL, 0), 0x56);
         assert_eq!(
-            spc.read_register(REGISTER_SSTS) & SSTS_TRANSFER_COUNTER_ZERO,
+            spc.read_register(REGISTER_SSTS, 0) & SSTS_TRANSFER_COUNTER_ZERO,
             0
         );
         // Input direction with a large counter reports a full FIFO.
         spc.write_register(REGISTER_PCTL, PHASE_DATA_IN, 0);
         set_transfer_counter(&mut spc, 16);
-        assert_ne!(spc.read_register(REGISTER_SSTS) & SSTS_FIFO_FULL, 0);
-        assert_eq!(spc.read_register(REGISTER_SSTS) & SSTS_FIFO_EMPTY, 0);
+        assert_ne!(spc.read_register(REGISTER_SSTS, 0) & SSTS_FIFO_FULL, 0);
+        assert_eq!(spc.read_register(REGISTER_SSTS, 0) & SSTS_FIFO_EMPTY, 0);
     }
 
     #[test]
@@ -1124,16 +1141,16 @@ mod tests {
         spc.write_register(REGISTER_TEMP, 0x80 | 0x01, 0);
         spc.write_register(REGISTER_SCMD, SCMD_SELECT, 0);
         // Selection with no responding target times out synchronously.
-        assert_ne!(spc.read_register(REGISTER_INTS) & INTS_TIME_OUT, 0);
-        assert_ne!(spc.read_register(REGISTER_PSNS) & PSNS_SELECT, 0);
+        assert_ne!(spc.read_register(REGISTER_INTS, 0) & INTS_TIME_OUT, 0);
+        assert_ne!(spc.read_register(REGISTER_PSNS, 0) & PSNS_SELECT, 0);
         assert!(!spc.irq_asserted());
         // Setting interrupt enable raises the line for the latched event.
         spc.write_register(REGISTER_SCTL, SCTL_INTERRUPT_ENABLE, 0);
         assert!(spc.irq_asserted());
         // Clearing the timeout with the counter at zero releases SEL.
         spc.write_register(REGISTER_INTS, INTS_TIME_OUT, 0);
-        assert_eq!(spc.read_register(REGISTER_INTS), 0);
-        assert_eq!(spc.read_register(REGISTER_PSNS) & PSNS_SELECT, 0);
+        assert_eq!(spc.read_register(REGISTER_INTS, 0), 0);
+        assert_eq!(spc.read_register(REGISTER_PSNS, 0) & PSNS_SELECT, 0);
         assert!(!spc.irq_asserted());
     }
 
@@ -1145,14 +1162,17 @@ mod tests {
         spc.write_register(REGISTER_SCMD, SCMD_SELECT, 100);
         // A responding target connects synchronously with the command-complete
         // interrupt latched and the command phase presented.
-        assert_ne!(spc.read_register(REGISTER_INTS) & INTS_COMMAND_COMPLETE, 0);
+        assert_ne!(
+            spc.read_register(REGISTER_INTS, 0) & INTS_COMMAND_COMPLETE,
+            0
+        );
         assert!(spc.irq_asserted());
         assert_ne!(
-            spc.read_register(REGISTER_SSTS) & SSTS_CONNECTED_INITIATOR,
+            spc.read_register(REGISTER_SSTS, 0) & SSTS_CONNECTED_INITIATOR,
             0
         );
         assert_eq!(
-            spc.read_register(REGISTER_PSNS),
+            spc.read_register(REGISTER_PSNS, 0),
             PSNS_REQUEST | PHASE_COMMAND
         );
     }
@@ -1164,7 +1184,7 @@ mod tests {
         send_command(&mut spc, &[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
         assert_eq!(read_status_and_message(&mut spc), status::GOOD);
         assert_eq!(
-            spc.read_register(REGISTER_SSTS) & SSTS_CONNECTED_INITIATOR,
+            spc.read_register(REGISTER_SSTS, 0) & SSTS_CONNECTED_INITIATOR,
             0
         );
     }
@@ -1207,7 +1227,7 @@ mod tests {
         select(&mut spc, 0);
         send_command(&mut spc, &[opcode::WRITE10, 0, 0, 0, 0, 5, 0, 0, 1, 0]);
         assert_eq!(
-            spc.read_register(REGISTER_PSNS),
+            spc.read_register(REGISTER_PSNS, 0),
             PSNS_REQUEST | PHASE_DATA_OUT
         );
         spc.write_register(REGISTER_PCTL, PHASE_DATA_OUT, 0);
@@ -1234,27 +1254,30 @@ mod tests {
         set_transfer_counter(&mut spc, 512);
         spc.write_register(REGISTER_SCMD, SCMD_TRANSFER | SCMD_PROGRAM_TRANSFER, 0);
         assert_ne!(
-            spc.read_register(REGISTER_SSTS) & SSTS_TRANSFER_IN_PROGRESS,
+            spc.read_register(REGISTER_SSTS, 0) & SSTS_TRANSFER_IN_PROGRESS,
             0
         );
-        assert_ne!(spc.read_register(REGISTER_SSTS) & SSTS_FIFO_FULL, 0);
+        assert_ne!(spc.read_register(REGISTER_SSTS, 0) & SSTS_FIFO_FULL, 0);
         for _ in 0..508 {
-            spc.read_register(REGISTER_DREG);
+            spc.read_register(REGISTER_DREG, 0);
         }
         // With fewer than eight counted bytes left the FIFO is not full.
-        assert_eq!(spc.read_register(REGISTER_SSTS) & SSTS_FIFO_FULL, 0);
+        assert_eq!(spc.read_register(REGISTER_SSTS, 0) & SSTS_FIFO_FULL, 0);
         assert_eq!(
-            spc.read_register(REGISTER_SSTS) & SSTS_TRANSFER_COUNTER_ZERO,
+            spc.read_register(REGISTER_SSTS, 0) & SSTS_TRANSFER_COUNTER_ZERO,
             0
         );
         for _ in 0..4 {
-            spc.read_register(REGISTER_DREG);
+            spc.read_register(REGISTER_DREG, 0);
         }
-        let ssts = spc.read_register(REGISTER_SSTS);
+        let ssts = spc.read_register(REGISTER_SSTS, 0);
         assert_ne!(ssts & SSTS_TRANSFER_COUNTER_ZERO, 0);
         assert_ne!(ssts & SSTS_FIFO_EMPTY, 0);
         assert_eq!(ssts & SSTS_TRANSFER_IN_PROGRESS, 0);
-        assert_ne!(spc.read_register(REGISTER_INTS) & INTS_COMMAND_COMPLETE, 0);
+        assert_ne!(
+            spc.read_register(REGISTER_INTS, 0) & INTS_COMMAND_COMPLETE,
+            0
+        );
     }
 
     #[test]
@@ -1268,7 +1291,7 @@ mod tests {
         spc.write_register(REGISTER_SCMD, SCMD_TRANSFER | SCMD_PROGRAM_TRANSFER, 0);
         assert!(!spc.dma_request());
         for _ in 0..512 {
-            spc.read_register(REGISTER_DREG);
+            spc.read_register(REGISTER_DREG, 0);
         }
         spc.write_register(REGISTER_INTS, 0xFF, 0);
         assert_eq!(read_status_and_message(&mut spc), status::GOOD);
@@ -1281,7 +1304,7 @@ mod tests {
         spc.write_register(REGISTER_SCMD, SCMD_TRANSFER, 0);
         assert!(spc.dma_request());
         for _ in 0..512 {
-            spc.read_register(REGISTER_DREG);
+            spc.read_register(REGISTER_DREG, 0);
         }
         assert!(!spc.dma_request());
     }
@@ -1292,28 +1315,28 @@ mod tests {
         select(&mut spc, 0);
         spc.write_register(REGISTER_PCTL, PHASE_COMMAND, 0);
         for &byte in &[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0] {
-            assert_ne!(spc.read_register(REGISTER_PSNS) & PSNS_REQUEST, 0);
+            assert_ne!(spc.read_register(REGISTER_PSNS, 0) & PSNS_REQUEST, 0);
             spc.write_register(REGISTER_TEMP, byte, 0);
             spc.write_register(REGISTER_SCMD, SCMD_SET_ACK_REQ, 0);
             spc.write_register(REGISTER_SCMD, SCMD_RESET_ACK_REQ, 0);
         }
         assert_eq!(
-            spc.read_register(REGISTER_PSNS),
+            spc.read_register(REGISTER_PSNS, 0),
             PSNS_REQUEST | PHASE_STATUS
         );
         spc.write_register(REGISTER_PCTL, PHASE_STATUS, 0);
         spc.write_register(REGISTER_SCMD, SCMD_SET_ACK_REQ, 0);
-        assert_eq!(spc.read_register(REGISTER_TEMP), status::GOOD);
+        assert_eq!(spc.read_register(REGISTER_TEMP, 0), status::GOOD);
         spc.write_register(REGISTER_SCMD, SCMD_RESET_ACK_REQ, 0);
         assert_eq!(
-            spc.read_register(REGISTER_PSNS),
+            spc.read_register(REGISTER_PSNS, 0),
             PSNS_REQUEST | PHASE_MESSAGE_IN
         );
         spc.write_register(REGISTER_PCTL, PHASE_MESSAGE_IN, 0);
         spc.write_register(REGISTER_SCMD, SCMD_SET_ACK_REQ, 0);
-        assert_eq!(spc.read_register(REGISTER_TEMP), 0x00);
+        assert_eq!(spc.read_register(REGISTER_TEMP, 0), 0x00);
         spc.write_register(REGISTER_SCMD, SCMD_RESET_ACK_REQ, 0);
-        assert_eq!(spc.read_register(REGISTER_PSNS), 0);
+        assert_eq!(spc.read_register(REGISTER_PSNS, 0), 0);
     }
 
     #[test]
@@ -1333,8 +1356,8 @@ mod tests {
     #[test]
     fn disk_and_cdrom_reads_report_their_drive_types() {
         let mut spc = spc_with_disk(0, 256);
-        let mut cdrom = ScsiCdrom::new(44_100);
-        cdrom.insert_media(make_mixed_image());
+        let mut cdrom = ScsiCdrom::new(CYCLE_CLOCK);
+        cdrom.insert_media(make_mixed_image(), 0);
         spc.insert_target(6, ScsiTarget::Cdrom(cdrom));
         assert!(spc.take_drive_activity().is_idle());
 
@@ -1397,7 +1420,7 @@ mod tests {
         spc.write_register(REGISTER_PCTL, PHASE_STATUS, 0);
         set_transfer_counter(&mut spc, 1);
         spc.write_register(REGISTER_SCMD, SCMD_TRANSFER | SCMD_PROGRAM_TRANSFER, 0);
-        spc.read_register(REGISTER_DREG);
+        spc.read_register(REGISTER_DREG, 0);
         spc.write_register(REGISTER_INTS, 0xFF, 0);
         spc.write_register(
             REGISTER_PCTL,
@@ -1406,9 +1429,9 @@ mod tests {
         );
         set_transfer_counter(&mut spc, 1);
         spc.write_register(REGISTER_SCMD, SCMD_TRANSFER | SCMD_PROGRAM_TRANSFER, 0);
-        spc.read_register(REGISTER_DREG);
-        assert_ne!(spc.read_register(REGISTER_INTS) & INTS_DISCONNECTED, 0);
-        assert_eq!(spc.read_register(REGISTER_PSNS), 0);
+        spc.read_register(REGISTER_DREG, 0);
+        assert_ne!(spc.read_register(REGISTER_INTS, 0) & INTS_DISCONNECTED, 0);
+        assert_eq!(spc.read_register(REGISTER_PSNS, 0), 0);
     }
 
     #[test]
@@ -1419,13 +1442,13 @@ mod tests {
         spc.write_register(REGISTER_PCTL, PHASE_DATA_IN, 0);
         set_transfer_counter(&mut spc, 512);
         spc.write_register(REGISTER_SCMD, SCMD_TRANSFER | SCMD_PROGRAM_TRANSFER, 0);
-        spc.read_register(REGISTER_DREG);
+        spc.read_register(REGISTER_DREG, 0);
         spc.write_register(REGISTER_SCTL, SCTL_RESET_AND_DISABLE, 0);
-        assert_eq!(spc.read_register(REGISTER_SCTL), SCTL_RESET_AND_DISABLE);
-        assert_eq!(spc.read_register(REGISTER_INTS), 0);
-        assert_eq!(spc.read_register(REGISTER_PSNS), 0);
+        assert_eq!(spc.read_register(REGISTER_SCTL, 0), SCTL_RESET_AND_DISABLE);
+        assert_eq!(spc.read_register(REGISTER_INTS, 0), 0);
+        assert_eq!(spc.read_register(REGISTER_PSNS, 0), 0);
         assert_eq!(
-            spc.read_register(REGISTER_SSTS),
+            spc.read_register(REGISTER_SSTS, 0),
             SSTS_TRANSFER_COUNTER_ZERO | SSTS_FIFO_EMPTY
         );
         assert!(!spc.dma_request());
@@ -1442,18 +1465,32 @@ mod tests {
         let mut spc = spc_with_disk(0, 256);
         select(&mut spc, 0);
         spc.write_register(REGISTER_SCMD, SCMD_BUS_RELEASE, 0);
-        assert_eq!(spc.read_register(REGISTER_PSNS), 0);
+        assert_eq!(spc.read_register(REGISTER_PSNS, 0), 0);
         assert_eq!(
-            spc.read_register(REGISTER_SSTS) & SSTS_CONNECTED_INITIATOR,
+            spc.read_register(REGISTER_SSTS, 0) & SSTS_CONNECTED_INITIATOR,
             0
         );
     }
 
     #[test]
-    fn cd_audio_mixes_into_output() {
+    fn cd_audio_plays_from_the_cycle_of_the_command() {
+        const START: u64 = 1_000_000;
         let mut spc = spc_with_cdrom(6);
-        assert!(spc.cdrom_mut().is_some());
-        let mut output = vec![0.0f32; 32];
-        spc.generate_cd_audio_samples([1.0, 1.0], &mut output);
+        select(&mut spc, 6);
+        let play = [opcode::PLAY_AUDIO10, 0, 0, 0, 0, 16, 0, 0, 2, 0];
+        send_command_at(&mut spc, &play, START);
+        let audio = spc.cdrom_mut().unwrap().audio();
+        assert_eq!(audio.state(START), CdAudioState::Playing);
+        assert_eq!(audio.current_position(START), (16, 16, 18));
+        // Two sectors last 266,666.7 cycles.
+        assert_eq!(audio.state(START + 266_666), CdAudioState::Playing);
+        assert_eq!(audio.state(START + 266_668), CdAudioState::Stopped);
+
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(CYCLE_CLOCK.time(START + 500_000));
+        spc.write_cd_audio(&mut mixer, 1.0);
+        let mut output = vec![0.0; 1 << 15];
+        let count = mixer.read(1.0, &mut output);
+        assert!(output[..count].iter().any(|&level| level != 0.0));
     }
 }

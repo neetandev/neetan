@@ -440,6 +440,7 @@ pub mod trace_id {
             FDC_TASK => "towns.fdc.task",
             SCSI_TASK => "towns.scsi.task",
             FLOPPY_ARRIVAL => "towns.floppy.arrival",
+            PCM_INTERRUPT => "towns.pcm.interrupt",
         ]);
         scheduled_catalog!(x1, X1, [
             VIDEO_VBLANK => "x1.video.vblank",
@@ -1450,7 +1451,7 @@ mod tests {
             ("at", trace_id::scheduled::AT, 19),
             ("fm7", trace_id::scheduled::FM7, 19),
             ("msx", trace_id::scheduled::MSX, 6),
-            ("towns", trace_id::scheduled::TOWNS, 12),
+            ("towns", trace_id::scheduled::TOWNS, 13),
             ("x1", trace_id::scheduled::X1, 23),
             ("x68k", trace_id::scheduled::X68K, 15),
         ];

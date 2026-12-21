@@ -482,7 +482,9 @@ impl<T: TraceSink> TownsBus<T> {
     /// Returns the last block number and the block length of SCSI `target`.
     fn scsi_capacity(&mut self, target: usize) -> Option<(u32, usize)> {
         let command = [SCSI_READ_CAPACITY, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let (data, status) = self.scsi.execute_data_in_direct(target, &command)?;
+        let (data, status) =
+            self.scsi
+                .execute_data_in_direct(target, &command, self.current_cycle)?;
         if status != SCSI_GOOD || data.len() < 8 {
             return None;
         }
@@ -515,7 +517,10 @@ impl<T: TraceSink> TownsBus<T> {
             let success = match transfer {
                 Transfer::Read | Transfer::Verify => {
                     let command = scsi_transfer_command(SCSI_READ10, block, chunk);
-                    match self.scsi.execute_data_in_direct(target, &command) {
+                    match self
+                        .scsi
+                        .execute_data_in_direct(target, &command, self.current_cycle)
+                    {
                         Some((data, SCSI_GOOD)) if data.len() >= chunk_bytes => {
                             if transfer == Transfer::Read {
                                 self.write_buffer(address, &data[..chunk_bytes]);
@@ -552,7 +557,10 @@ impl<T: TraceSink> TownsBus<T> {
         blocks: u16,
     ) -> bool {
         let command = scsi_transfer_command(SCSI_READ10, 0, blocks);
-        match self.scsi.execute_data_in_direct(target, &command) {
+        match self
+            .scsi
+            .execute_data_in_direct(target, &command, self.current_cycle)
+        {
             Some((data, SCSI_GOOD)) => {
                 self.write_buffer(address, &data);
                 true

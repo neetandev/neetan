@@ -684,6 +684,22 @@ impl CdImage {
         None
     }
 
+    /// Returns the first LBA from `lba` on that [`Self::read_sector_raw`] cannot read.
+    pub fn first_unreadable_sector(&self, lba: u32) -> u32 {
+        let mut lba = lba;
+        while let Some(track) = self.track_for_lba(lba) {
+            let stored_bytes = (self.data.len() as u64).saturating_sub(track.file_offset);
+            let stored_sectors = stored_bytes / u64::from(track.sector_size);
+            let readable_sectors = stored_sectors.min(u64::from(track.sector_count)) as u32;
+            let readable_end = track.start_lba + readable_sectors;
+            if readable_end <= lba {
+                break;
+            }
+            lba = readable_end;
+        }
+        lba
+    }
+
     /// Reads 2048 bytes of user data from the sector at the given LBA.
     ///
     /// For raw (2352-byte) sectors, extracts the 2048-byte user data portion
@@ -1220,6 +1236,35 @@ FILE "test.bin" BINARY
         let bin_data = vec![0u8; 2048 * 10];
         let image = CdImage::from_cue(cue, bin_data).unwrap();
         assert_eq!(image.track_count(), 1);
+    }
+
+    #[test]
+    fn first_unreadable_sector_agrees_with_raw_reads() {
+        let sheet = "FILE \"disc.bin\" BINARY
+  TRACK 01 MODE1/2352
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    INDEX 01 00:00:05
+  TRACK 03 AUDIO
+    INDEX 00 00:00:09
+    INDEX 01 00:00:12
+";
+        for sectors in [11, 12, 20] {
+            let image = CdImage::from_cue(sheet, vec![1; sectors * 2352]).unwrap();
+            let mut frame = [0; 2352];
+            for lba in 0..25 {
+                let expected = (lba..)
+                    .find(|&lba| image.read_sector_raw(lba, &mut frame).is_none())
+                    .unwrap();
+                assert_eq!(image.first_unreadable_sector(lba), expected);
+            }
+        }
+        // The end of the data is missing.
+        let mut image = CdImage::from_cue(sheet, vec![1; 20 * 2352]).unwrap();
+        image.data.truncate(15 * 2352 + 100);
+        assert_eq!(image.first_unreadable_sector(12), 15);
+        assert_eq!(image.first_unreadable_sector(15), 15);
+        assert_eq!(image.first_unreadable_sector(u32::MAX), u32::MAX);
     }
 
     #[test]

@@ -350,6 +350,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 sasi: &mut self.sasi,
                 ide: &mut self.ide,
                 cdrom_drive: self.machine_model.has_ide(),
+                current_cycle: self.current_cycle,
             };
             neetan_dos.boot(&mut mem_access, &mut disk_io);
         }

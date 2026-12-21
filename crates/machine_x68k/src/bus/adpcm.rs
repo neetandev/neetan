@@ -31,41 +31,50 @@ impl<T: TraceSink> X68kBus<T> {
     /// Writes an ADPCM register byte at an odd address.
     pub(super) fn write_adpcm_register(&mut self, address: u32, value: u8) {
         match address & 3 {
-            ADPCM_COMMAND_PORT_OFFSET => match self.adpcm.write_command(value) {
-                Msm6258Command::Started => {
-                    self.adpcm_cycle_remainder = 0;
-                    if self.adpcm.divider_ratio().is_some() {
+            ADPCM_COMMAND_PORT_OFFSET => {
+                let cycle = self.cycle_after_waits();
+                match self.adpcm.write_command(value, cycle) {
+                    Msm6258Command::Started => {
                         self.schedule_adpcm_byte_event();
-                        self.request_adpcm_byte();
-                    } else {
-                        self.dmac
-                            .set_peripheral_control_line(ADPCM_DMAC_CHANNEL, true);
+                        if self.adpcm.divider_ratio().is_some() {
+                            self.request_adpcm_byte();
+                        } else {
+                            self.release_adpcm_request();
+                        }
                     }
+                    Msm6258Command::Stopped => {
+                        self.schedule_adpcm_byte_event();
+                        self.release_adpcm_request();
+                    }
+                    Msm6258Command::Unchanged => {}
                 }
-                Msm6258Command::Stopped => {
-                    self.scheduler.cancel(EventX68k::Adpcm);
-                    self.dmac
-                        .set_peripheral_control_line(ADPCM_DMAC_CHANNEL, true);
-                }
-                Msm6258Command::Unchanged => {}
-            },
-            ADPCM_DATA_PORT_OFFSET if self.adpcm.write_data(value) => {
-                self.dmac
-                    .set_peripheral_control_line(ADPCM_DMAC_CHANNEL, true);
             }
+            ADPCM_DATA_PORT_OFFSET if self.adpcm.write_data(value) => self.release_adpcm_request(),
             _ => {}
         }
     }
 
     /// Serves one playback byte tick: decode, then request the next byte.
-    /// The next tick is scheduled from `fire_cycle` so CPU overshoot and DMA
+    /// The chip gives the exact time of the next tick. CPU overshoot and DMA
     /// stalls never stretch the sampling cadence.
-    pub(super) fn on_adpcm_byte_tick(&mut self, fire_cycle: u64) {
+    pub(super) fn on_adpcm_byte_tick(&mut self) {
         if !self.adpcm.consume_byte_tick() {
             return;
         }
-        self.schedule_adpcm_byte_event_from(fire_cycle);
+        self.schedule_adpcm_byte_event();
         self.request_adpcm_byte();
+    }
+
+    /// Returns the cycle after the pending CPU stall window.
+    pub(super) fn cycle_after_waits(&self) -> u64 {
+        self.current_cycle
+            .wrapping_add(self.wait_cycles.max(0) as u64)
+    }
+
+    /// Releases the data request line of the chip.
+    fn release_adpcm_request(&mut self) {
+        self.dmac
+            .set_peripheral_control_line(ADPCM_DMAC_CHANNEL, true);
     }
 
     /// Requests the next encoded byte through DMAC channel 3.
@@ -81,85 +90,39 @@ impl<T: TraceSink> X68kBus<T> {
         }
     }
 
-    /// Returns the current byte-period numerator and denominator in CPU cycles.
-    pub(super) fn adpcm_byte_period(&self) -> Option<(u128, u128)> {
-        self.adpcm.divider_ratio().map(|divider| {
-            (
-                u128::from(self.cpu_clock_hz) * 2 * u128::from(divider),
-                u128::from(self.adpcm.master_clock_hz()),
-            )
-        })
-    }
-
-    /// Applies a clock or divider change to an active byte cadence.
-    pub(super) fn retime_adpcm_byte_event(&mut self, old_period: Option<(u128, u128)>) {
-        let new_period = self.adpcm_byte_period();
-        if old_period == new_period {
-            return;
-        }
-        self.adpcm_cycle_remainder = 0;
+    /// Applies a clock or divider change to an active byte cadence. `was_paced` tells whether the
+    /// divider before the change was valid.
+    pub(super) fn retime_adpcm_byte_event(&mut self, was_paced: bool) {
         if !self.adpcm.playing() {
             return;
         }
-        let effective = self
-            .current_cycle
-            .wrapping_add(self.wait_cycles.max(0) as u64);
-        match (old_period, new_period) {
-            (Some((old_numerator, old_denominator)), Some((new_numerator, new_denominator))) => {
-                let Some(deadline) = self.scheduler.event_cycle(EventX68k::Adpcm) else {
-                    self.schedule_adpcm_byte_event();
-                    return;
-                };
-                let remaining = u128::from(deadline.saturating_sub(effective));
-                let numerator = remaining * new_numerator * old_denominator;
-                let denominator = old_numerator * new_denominator;
-                let scaled = numerator.div_ceil(denominator).max(1) as u64;
-                self.scheduler
-                    .schedule(EventX68k::Adpcm, effective.wrapping_add(scaled));
-            }
-            (Some(_), None) => {
-                self.scheduler.cancel(EventX68k::Adpcm);
-                self.dmac
-                    .set_peripheral_control_line(ADPCM_DMAC_CHANNEL, true);
-            }
-            (None, Some(_)) => {
-                self.schedule_adpcm_byte_event();
+        self.schedule_adpcm_byte_event();
+        match (was_paced, self.adpcm.divider_ratio().is_some()) {
+            (true, false) => self.release_adpcm_request(),
+            (false, true) => {
                 if !self.adpcm.data_pending() {
                     self.request_adpcm_byte();
                 }
             }
-            (None, None) => {}
+            (true, true) | (false, false) => {}
         }
     }
 
-    /// Schedules the next byte tick one encoded-byte period after the
-    /// pending CPU stall window (used when starting a fresh cadence).
-    pub(super) fn schedule_adpcm_byte_event(&mut self) {
-        let effective = self
-            .current_cycle
-            .wrapping_add(self.wait_cycles.max(0) as u64);
-        self.schedule_adpcm_byte_event_from(effective);
-    }
-
-    /// Schedules the next byte tick one encoded-byte period after
-    /// `base_cycle`, carrying the fractional cycle remainder so the cadence
-    /// never drifts.
-    pub(super) fn schedule_adpcm_byte_event_from(&mut self, base_cycle: u64) {
-        let Some((period_numerator, denominator)) = self.adpcm_byte_period() else {
-            self.scheduler.cancel(EventX68k::Adpcm);
-            return;
-        };
-        let numerator = period_numerator + u128::from(self.adpcm_cycle_remainder);
-        let cycles = (numerator / denominator) as u64;
-        self.adpcm_cycle_remainder = (numerator % denominator) as u64;
-        self.scheduler
-            .schedule(EventX68k::Adpcm, base_cycle + cycles.max(1));
+    /// Schedules the next byte tick, or cancels it without an active cadence.
+    fn schedule_adpcm_byte_event(&mut self) {
+        match self.adpcm.next_byte_cycle() {
+            Some(cycle) => self.scheduler.schedule(EventX68k::Adpcm, cycle),
+            None => self.scheduler.cancel(EventX68k::Adpcm),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use common::{Bus, CpuMode, M68000AccessSize, M68000FunctionCode};
+    use device::msm6258::{MSM6258_SAMPLE_RATES, Msm6258};
+    use step_synthesis::StereoMixer;
+    use test_support::{encoded_state::overwrite_after, sound::assert_close};
 
     use crate::{
         X68kMachine, X68kModel,
@@ -517,5 +480,167 @@ mod tests {
             output.iter().any(|sample| *sample != 0.0),
             "decoded ADPCM audio must reach the mixed output"
         );
+    }
+
+    /// Cycles of an encoded byte at 15.625 kHz.
+    const BYTE_CYCLES: u64 = 1280;
+
+    /// A bus that plays 200 encoded bytes on both output lines.
+    fn playing_bus() -> X68kBus {
+        let mut bus = bus(X68kModel::X68000);
+        write_register(&mut bus, 0xE9A007, 0x92);
+        write_register(&mut bus, 0xE9A005, 0x08);
+        for index in 0..200 {
+            bus.ram[0x2000 + index] = (index * 57 + 13) as u8;
+        }
+        program_adpcm_dma(&mut bus, 0x2000, 200);
+        let _ = bus.drain_wait_cycles();
+        write_register(&mut bus, 0xE92001, 0x02);
+        let _ = bus.drain_wait_cycles();
+        bus
+    }
+
+    /// Reads the audio up to the current cycle.
+    fn read_audio(bus: &mut X68kBus) -> Vec<f32> {
+        let mut output = vec![0.0; 1 << 14];
+        let count = bus.generate_audio_samples(1.0, &mut output);
+        output.truncate(count);
+        output
+    }
+
+    /// Plays up to `end` with a clock change on the way. Returns the audio of blocks of
+    /// `block_cycles` and the cycles of all byte ticks.
+    fn play_blocks(bus: &mut X68kBus, end: u64, block_cycles: u64) -> (Vec<f32>, Vec<u64>) {
+        let (mut output, mut ticks) = (Vec::new(), Vec::new());
+        let mut change = Some(end / 2);
+        while bus.current_cycle < end {
+            let block_end = bus.current_cycle.next_multiple_of(block_cycles).max(1);
+            let mut target = block_end.min(end);
+            if target == bus.current_cycle {
+                target = (target + block_cycles).min(end);
+            }
+            if let Some(cycle) = change.filter(|&cycle| cycle <= target) {
+                target = cycle;
+            }
+            while let Some(tick) = bus.scheduler.event_cycle(EventX68k::Adpcm)
+                && tick <= target
+            {
+                run_events_until(bus, tick);
+                ticks.push(tick);
+            }
+            run_events_until(bus, target);
+            if change == Some(target) {
+                change = None;
+                write_register(bus, 0xE9A005, 0x04);
+                let _ = bus.drain_wait_cycles();
+            }
+            output.extend(read_audio(bus));
+        }
+        (output, ticks)
+    }
+
+    #[test]
+    fn audio_and_byte_ticks_are_equal_for_every_block_split() {
+        const END: u64 = 400_000;
+        let (expected, expected_ticks) = play_blocks(&mut playing_bus(), END, END);
+        assert!(expected.iter().any(|level| level.abs() > 0.01));
+        assert!(expected_ticks.len() > 200);
+        for block_cycles in [50_000, 7_919, 333] {
+            let (output, ticks) = play_blocks(&mut playing_bus(), END, block_cycles);
+            assert_eq!(ticks, expected_ticks);
+            assert_close(&output, &expected, 1e-6);
+        }
+    }
+
+    #[test]
+    fn audio_ends_before_an_overdue_byte_tick() {
+        let end = 40 * BYTE_CYCLES;
+        let mut punctual = playing_bus();
+        run_events_until(&mut punctual, end);
+        let expected = read_audio(&mut punctual);
+
+        let mut late = playing_bus();
+        run_events_until(&mut late, end - 3 * BYTE_CYCLES);
+        late.set_current_cycle(end);
+        let mut output = read_audio(&mut late);
+        assert!(output.len() < expected.len());
+        while late.scheduler.event_cycle(EventX68k::Adpcm) <= Some(end) {
+            late.process_due_events();
+            let _ = late.drain_wait_cycles();
+        }
+        output.extend(read_audio(&mut late));
+        output.truncate(expected.len());
+        assert_close(&output, &expected, 1e-6);
+    }
+
+    #[test]
+    fn restored_bus_continues_the_voice_bit_identically() {
+        let mut source = playing_bus();
+        run_events_until(&mut source, 60_123);
+        read_audio(&mut source);
+        run_events_until(&mut source, 81_234);
+        let state = source.capture_runtime_state().unwrap();
+        let mut restored = bus(X68kModel::X68000);
+        restored.restore_runtime_state(state).unwrap();
+        assert_eq!(
+            play_blocks(&mut restored, 300_000, 10_000),
+            play_blocks(&mut source, 300_000, 10_000)
+        );
+    }
+
+    #[test]
+    fn state_with_a_wrong_byte_tick_is_rejected() {
+        let mut source = playing_bus();
+        source.scheduler.cancel(EventX68k::Adpcm);
+        let state = source.capture_runtime_state().unwrap();
+        assert!(bus(X68kModel::X68000).restore_runtime_state(state).is_err());
+    }
+
+    #[test]
+    fn states_with_a_broken_chip_are_rejected() {
+        let mut bus = playing_bus();
+        let cycle_clock = save_state::encode_runtime_state(&bus.cycle_clock);
+        let encoded = save_state::encode_runtime_state(&bus.adpcm);
+        // The denominator of the cycle clock and the numerator of the stream clock.
+        for distance in [4, cycle_clock.len()] {
+            let mut changed = encoded.clone();
+            overwrite_after(&mut changed, &cycle_clock, distance, &[0; 4]);
+            let mut state = bus.capture_runtime_state().unwrap();
+            state.adpcm = save_state::decode_runtime_state(&changed, 1 << 20).unwrap();
+            assert!(bus.restore_runtime_state(state).is_err(), "{distance}");
+        }
+    }
+
+    #[test]
+    fn voice_starts_in_time_with_the_command() {
+        let mut bus = bus(X68kModel::X68000);
+        write_register(&mut bus, 0xE9A007, 0x92);
+        write_register(&mut bus, 0xE9A005, 0x08);
+        bus.ram[0x2000..0x2064].fill(0x77);
+        program_adpcm_dma(&mut bus, 0x2000, 100);
+        let _ = bus.drain_wait_cycles();
+        run_events_until(&mut bus, 123_456);
+        write_register(&mut bus, 0xE92001, 0x02);
+        let start = bus.scheduler.event_cycle(EventX68k::Adpcm).unwrap() - BYTE_CYCLES;
+        assert!((123_456..=bus.cycle_after_waits()).contains(&start));
+        run_events_until(&mut bus, 240_000);
+
+        let mut voice = Msm6258::new(bus.cycle_clock);
+        let mut mixer = StereoMixer::default();
+        mixer.prepare_rates(&MSM6258_SAMPLE_RATES);
+        voice.set_output_enable(true, true, 0);
+        voice.write_command(0x02, start);
+        assert_eq!(voice.next_byte_cycle(), Some(start + BYTE_CYCLES));
+        while voice.next_byte_cycle() <= Some(240_000) {
+            voice.write_data(0x77);
+            voice.consume_byte_tick();
+        }
+        mixer.open_block(bus.cycle_clock.time(240_000));
+        voice.write(&mut mixer, 1.0);
+        let mut expected = vec![0.0; 1 << 14];
+        let count = mixer.read(1.0, &mut expected);
+        expected.truncate(count);
+        assert!(expected.iter().any(|level| level.abs() > 0.1));
+        assert_close(&read_audio(&mut bus), &expected, 1e-6);
     }
 }

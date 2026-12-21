@@ -143,6 +143,51 @@ impl Clock {
         }
     }
 
+    /// Creates the clock that follows a change of the rate from `old_rate` at `change`.
+    ///
+    /// Tick 0 is the next tick of the old clock at `next_tick`. The distance from `change` to this
+    /// tick scales with the period. A tick at `change` or before it keeps its time.
+    pub(crate) fn after_rate_change(
+        rate: Rate,
+        old_rate: Rate,
+        next_tick: OutputTime,
+        change: OutputTime,
+    ) -> Self {
+        let next_tick = Self::starting_at(old_rate, next_tick);
+        let numerator = u128::from(rate.numerator);
+        let old_numerator = u128::from(old_rate.numerator);
+        let old_denominator = u128::from(old_rate.denominator);
+        let change_denominator = u128::from(change.denominator);
+        // All distances have the unit 1 / (old_numerator * change_denominator) frames.
+        let end = u128::from(next_tick.start_remainder) * change_denominator;
+        let start = u128::from(change.remainder) * old_numerator;
+        let distance = next_tick
+            .start_frame
+            .checked_sub(change.frame)
+            .and_then(|frames| {
+                (u128::from(frames) * old_numerator)
+                    .saturating_mul(change_denominator)
+                    .saturating_add(end)
+                    .checked_sub(start)
+            });
+        let Some(distance) = distance else {
+            return Self::starting_at(rate, next_tick.time(0));
+        };
+        // The new distance in units of 1 / numerator frames is a fraction with this denominator.
+        let units = change_denominator * old_denominator;
+        let position = u128::from(change.remainder) * numerator * old_denominator;
+        let remainder = distance
+            .saturating_mul(u128::from(rate.denominator))
+            .saturating_add(position)
+            .div_ceil(units);
+        let frames = u64::try_from(remainder / numerator).unwrap_or(u64::MAX);
+        Self {
+            rate,
+            start_frame: change.frame.saturating_add(frames),
+            start_remainder: (remainder % numerator) as u32,
+        }
+    }
+
     /// Rate of the ticks.
     pub const fn rate(&self) -> Rate {
         self.rate
@@ -292,6 +337,47 @@ mod tests {
         let clock = Clock::new(Rate::from_hertz(1_000));
         assert_eq!(clock.frames_between(500, 500), 0);
         assert_eq!(clock.frames_between(500, 400), 0);
+    }
+
+    #[test]
+    fn rate_change_scales_the_distance_to_the_next_tick() {
+        const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(10_000_000));
+        let rates =
+            [640, 960, 1_280, 1_920, 2_560].map(|cycles| (cycles, Rate::new(10_000_000, cycles)));
+        for (old_period, old_rate) in rates {
+            for (period, rate) in rates {
+                for distance in [0, 1, 7, 320, 639] {
+                    let next_tick = CYCLE_CLOCK.time(1_000_000 + distance);
+                    let change = CYCLE_CLOCK.time(1_000_000);
+                    let clock = Clock::after_rate_change(rate, old_rate, next_tick, change);
+                    let scaled = distance * u64::from(period);
+                    let cycle = 1_000_000 + scaled.div_ceil(u64::from(old_period));
+                    assert_eq!(CYCLE_CLOCK.ticks_before(clock.time(0)), cycle);
+                    if scaled.is_multiple_of(u64::from(old_period)) {
+                        assert_eq!(CYCLE_CLOCK.ticks_until(clock.time(0)), cycle + 1);
+                    }
+                    assert_eq!(clock.rate(), rate);
+                }
+                let late = CYCLE_CLOCK.time(999_000);
+                let clock =
+                    Clock::after_rate_change(rate, old_rate, late, CYCLE_CLOCK.time(1_000_000));
+                assert_eq!(CYCLE_CLOCK.ticks_before(clock.time(0)), 999_000);
+            }
+        }
+    }
+
+    #[test]
+    fn rate_change_after_many_years_does_not_overflow() {
+        let cycles = Clock::new(Rate::from_hertz(u32::MAX));
+        let rate = Rate::new(u32::MAX - 1, u32::MAX);
+        let old_rate = Rate::new(u32::MAX - 2, u32::MAX - 3);
+        let change = cycles.time(u64::MAX);
+        let next_tick = Clock::starting_at(old_rate, change).time(1);
+        let clock = Clock::after_rate_change(rate, old_rate, next_tick, change);
+        assert!(clock.time(0).frame >= change.frame);
+        let distant = OutputTime::from_frame(u64::MAX);
+        let clock = Clock::after_rate_change(rate, old_rate, distant, cycles.time(1));
+        assert!(clock.start_remainder < rate.numerator);
     }
 
     #[test]

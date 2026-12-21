@@ -31,9 +31,10 @@
 //! USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use common::DriveAccessFlag;
+use step_synthesis::{Clock, Rate, StereoMixer};
 
 use crate::{
-    cd_audio::{CdAudioPlayer, CdAudioPlayerState},
+    cd_audio::{CdAudioPlayer, CdAudioState},
     cdrom::{CdImage, HEADER_END, TrackType},
 };
 
@@ -135,7 +136,7 @@ save_state::runtime_state! {
 /// Authoritative FM Towns CD controller and CD audio state.
 #[derive(Clone)]
 pub struct TownsCdControllerState {
-    audio: CdAudioPlayerState,
+    audio: CdAudioPlayer,
     cpu_clock_hz: u32,
     sirq: bool,
     dei: bool,
@@ -164,11 +165,8 @@ pub struct TownsCdControllerState {
     can_open_close: bool,
     delayed_sirq: bool,
     cdda_state: u8,
-    cdda_start_lba: u32,
     cdda_end_lba: u32,
-    cdda_start_cycle: u64,
     cdda_repeat: bool,
-    cdda_paused_lba: u32,
     command_task_cycle: Option<u64>,
     cdda_poll_cycle: Option<u64>,
     delayed_status_irq_cycles: u64,
@@ -263,14 +261,10 @@ pub struct TownsCdController {
     /// Fractal Engine relies on every command's status IRQ being deferred.
     delayed_sirq: bool,
 
-    // CD-DA state (position derived from emulated time until Phase 5 pumps audio).
+    // CD-DA state of the command interface. The player holds the position.
     cdda_state: CddaState,
-    cdda_start_lba: u32,
     cdda_end_lba: u32,
-    cdda_start_cycle: u64,
     cdda_repeat: bool,
-    /// Play position captured when the playback was paused.
-    cdda_paused_lba: u32,
 
     // Scheduling: the command task and the CD-DA poll each have their own deadline.
     command_task_cycle: Option<u64>,
@@ -298,11 +292,11 @@ fn ns_to_cycles(ns: u64, cpu_clock_hz: u32) -> u64 {
 }
 
 impl TownsCdController {
-    /// Creates a controller for the given audio sample rate and CPU clock.
-    pub fn new(sample_rate: u32, cpu_clock_hz: u32) -> Self {
+    /// Creates a controller for the given CPU clock.
+    pub fn new(cpu_clock_hz: u32) -> Self {
         let mut controller = Self {
             image: None,
-            audio: CdAudioPlayer::new(sample_rate),
+            audio: CdAudioPlayer::new(Clock::new(Rate::from_hertz(cpu_clock_hz))),
             cpu_clock_hz,
             sirq: false,
             dei: false,
@@ -331,11 +325,8 @@ impl TownsCdController {
             can_open_close: true,
             delayed_sirq: false,
             cdda_state: CddaState::Idle,
-            cdda_start_lba: 0,
             cdda_end_lba: 0,
-            cdda_start_cycle: 0,
             cdda_repeat: false,
-            cdda_paused_lba: 0,
             command_task_cycle: None,
             cdda_poll_cycle: None,
             delayed_status_irq_cycles: ns_to_cycles(DELAYED_STATUS_IRQ_NS, cpu_clock_hz).max(1),
@@ -359,7 +350,7 @@ impl TownsCdController {
         &self,
     ) -> Result<TownsCdControllerState, save_state::StateValidationError> {
         Ok(TownsCdControllerState {
-            audio: self.audio.capture_state(),
+            audio: self.audio.clone(),
             cpu_clock_hz: self.cpu_clock_hz,
             sirq: self.sirq,
             dei: self.dei,
@@ -394,11 +385,8 @@ impl TownsCdController {
                 CddaState::Stopping => 3,
                 CddaState::Ended => 4,
             },
-            cdda_start_lba: self.cdda_start_lba,
             cdda_end_lba: self.cdda_end_lba,
-            cdda_start_cycle: self.cdda_start_cycle,
             cdda_repeat: self.cdda_repeat,
-            cdda_paused_lba: self.cdda_paused_lba,
             command_task_cycle: self.command_task_cycle,
             cdda_poll_cycle: self.cdda_poll_cycle,
             delayed_status_irq_cycles: self.delayed_status_irq_cycles,
@@ -471,11 +459,8 @@ impl TownsCdController {
         self.can_open_close = state.can_open_close;
         self.delayed_sirq = state.delayed_sirq;
         self.cdda_state = cdda_state;
-        self.cdda_start_lba = state.cdda_start_lba;
         self.cdda_end_lba = state.cdda_end_lba;
-        self.cdda_start_cycle = state.cdda_start_cycle;
         self.cdda_repeat = state.cdda_repeat;
-        self.cdda_paused_lba = state.cdda_paused_lba;
         self.command_task_cycle = state.command_task_cycle;
         self.cdda_poll_cycle = state.cdda_poll_cycle;
         self.delayed_status_irq_cycles = state.delayed_status_irq_cycles;
@@ -517,21 +502,21 @@ impl TownsCdController {
     }
 
     /// Inserts a disc image, raising the media-changed condition.
-    pub fn insert(&mut self, image: CdImage) {
+    pub fn insert(&mut self, image: CdImage, now: u64) {
+        self.audio.reset(self.image.as_ref(), now);
         self.image = Some(image);
         self.disc_changed = true;
         self.lid_closed = true;
         self.lid_locked = false;
-        self.audio.reset();
         self.cdda_state = CddaState::Idle;
     }
 
     /// Removes the current disc image, if any.
-    pub fn eject(&mut self) {
+    pub fn eject(&mut self, now: u64) {
+        self.audio.reset(self.image.as_ref(), now);
         self.image = None;
         self.disc_changed = true;
         self.lid_closed = false;
-        self.audio.reset();
         self.cdda_state = CddaState::Idle;
     }
 
@@ -592,11 +577,6 @@ impl TownsCdController {
         self.image.as_ref().map_or(0, CdImage::total_sectors)
     }
 
-    /// Updates the audio output sample rate.
-    pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        self.audio.set_sample_rate(sample_rate);
-    }
-
     /// Selects the drive timing model.
     pub fn set_timing_mode(&mut self, mode: CdTimingMode) {
         match mode {
@@ -618,12 +598,14 @@ impl TownsCdController {
         }
     }
 
-    /// Additively mixes CD-DA audio into `output` (interleaved stereo) at the
-    /// given `[left, right]` volumes.
-    pub fn generate_audio_samples(&mut self, volumes: [f32; 2], output: &mut [f32]) {
-        if let Some(image) = self.image.as_ref() {
-            self.audio.generate_samples(image, volumes, output);
-        }
+    /// Sets the `[left, right]` gain of the CD-DA audio from the first sample after `now` on.
+    pub fn set_audio_gain(&mut self, gain: [f32; 2], now: u64) {
+        self.audio.set_gain(self.image.as_ref(), gain, now);
+    }
+
+    /// Writes the CD-DA audio before the end of the open block of `mixer`.
+    pub fn write_audio(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.audio.write(self.image.as_ref(), mixer, gain);
     }
 
     /// The interrupt line level into PIC IRQ 9.
@@ -863,7 +845,7 @@ impl TownsCdController {
             }
             CDCMD_MODE1READ | CDCMD_MODE2READ | CDCMD_RAWREAD => self.run_read_task(now, dma_ready),
             CDCMD_CDDASTOP => {
-                self.stop_cdda();
+                self.stop_cdda(now);
                 CdTaskOutcome::default()
             }
             _ => CdTaskOutcome::default(),
@@ -971,7 +953,7 @@ impl TownsCdController {
                 // A data read while CD-DA is playing silences the playback; the
                 // single pickup cannot read data and play audio at once.
                 self.cdda_state = CddaState::Idle;
-                self.audio.reset();
+                self.audio.reset(self.image.as_ref(), now);
                 if !self.disc_loaded_and_lid_closed() {
                     self.push_status(0x21, 9, 0, 0);
                 } else {
@@ -987,17 +969,14 @@ impl TownsCdController {
                 let repeat = self.param_queue[6] == 1;
                 self.status_queue.clear();
                 self.dry = true;
-                self.cdda_start_lba = begin;
                 self.cdda_end_lba = end;
-                self.cdda_start_cycle = now;
                 self.cdda_repeat = repeat;
                 self.cdda_state = CddaState::Playing;
                 self.cdda_poll_cycle = Some(now.saturating_add(self.cdda_poll_interval_cycles));
-                if let Some(image) = self.image.as_ref()
-                    && end > begin
-                {
-                    self.audio.play(image, begin, end - begin);
-                }
+                let image = self.image.as_ref();
+                self.audio
+                    .play_with_silence(image, begin, end.saturating_sub(begin), now);
+                self.audio.set_repeat(image, repeat.then_some(begin), now);
                 if self.status_request() {
                     self.set_status_drive_not_ready_or_disc_changed_or_no_error();
                     self.sirq = true;
@@ -1093,18 +1072,17 @@ impl TownsCdController {
                     }
                 }
             }
-            CDCMD_CDDASET => self.command_cddaset(),
+            CDCMD_CDDASET => self.command_cddaset(now),
             CDCMD_CDDASTOP => {
                 if self.cdda_is_playing() {
                     self.command_task_cycle = Some(now.saturating_add(self.cddastop_cycles));
                 } else {
-                    self.stop_cdda();
+                    self.stop_cdda(now);
                 }
             }
             CDCMD_CDDAPAUSE => {
-                self.cdda_paused_lba = self.cdda_current_lba(now);
                 self.cdda_state = CddaState::Paused;
-                self.audio.stop();
+                self.audio.pause(self.image.as_ref(), now);
                 if self.status_request() && !self.set_status_drive_not_ready_or_disc_changed() {
                     self.push_status(0, 0x01, 0, 0); // 2nd byte 01 = paused.
                     self.push_status(0x12, 0, 0, 0);
@@ -1113,12 +1091,12 @@ impl TownsCdController {
             CDCMD_CDDARESUME => {
                 if self.cdda_state == CddaState::Paused {
                     self.cdda_state = CddaState::Playing;
-                    self.cdda_start_lba = self.cdda_paused_lba;
-                    self.cdda_start_cycle = now;
                     self.cdda_poll_cycle = Some(now.saturating_add(self.cdda_poll_interval_cycles));
-                    if let Some(image) = self.image.as_ref() {
-                        self.audio.resume(image);
-                    }
+                    // A repeat after a resume starts at the sector of the pause.
+                    let (paused_lba, _, _) = self.audio.current_position(now);
+                    let repeat_lba = self.cdda_repeat.then_some(paused_lba);
+                    self.audio.set_repeat(self.image.as_ref(), repeat_lba, now);
+                    self.audio.resume(now);
                 }
                 if self.status_request() && !self.set_status_drive_not_ready_or_disc_changed() {
                     self.push_status(0, 0, 0, 0);
@@ -1130,7 +1108,7 @@ impl TownsCdController {
         self.finish_command();
     }
 
-    fn command_cddaset(&mut self) {
+    fn command_cddaset(&mut self, now: u64) {
         if self.can_open_close && self.status_request() {
             match (self.param_queue[0], self.param_queue[1]) {
                 (2, 0) => {
@@ -1152,7 +1130,7 @@ impl TownsCdController {
                     let second_byte = if self.cdda_is_playing() { 3 } else { 9 };
                     self.push_status(0, second_byte, 0, 0);
                     self.push_status(9, 9, 0, 0);
-                    self.open_lid();
+                    self.open_lid(now);
                     self.raise_irq_if_requested();
                     return;
                 }
@@ -1169,7 +1147,7 @@ impl TownsCdController {
                         let mut second_byte = 0;
                         if self.cdda_is_playing() {
                             second_byte = 3;
-                            self.stop_cdda();
+                            self.stop_cdda(now);
                         }
                         self.push_status(0, second_byte, 0, 0);
                     }
@@ -1244,21 +1222,8 @@ impl TownsCdController {
     fn update_cdda_state(&mut self, now: u64) {
         match self.cdda_state {
             CddaState::Playing => {
-                if self.cdda_current_lba(now) >= self.cdda_end_lba {
-                    if self.cdda_repeat {
-                        self.cdda_start_cycle = now;
-                        if let Some(image) = self.image.as_ref()
-                            && self.cdda_end_lba > self.cdda_start_lba
-                        {
-                            self.audio.play(
-                                image,
-                                self.cdda_start_lba,
-                                self.cdda_end_lba - self.cdda_start_lba,
-                            );
-                        }
-                    } else {
-                        self.cdda_state = CddaState::Stopping;
-                    }
+                if self.audio.state(now) == CdAudioState::Stopped {
+                    self.cdda_state = CddaState::Stopping;
                 }
                 self.cdda_poll_cycle = Some(now.saturating_add(self.cdda_poll_interval_cycles));
             }
@@ -1272,34 +1237,32 @@ impl TownsCdController {
         }
     }
 
-    /// The current CD-DA play-head LBA, derived from elapsed emulated time.
+    /// The CD-DA sector that the drive reports.
     fn cdda_current_lba(&self, now: u64) -> u32 {
         if self.cdda_state == CddaState::Playing {
-            let elapsed = now.saturating_sub(self.cdda_start_cycle);
-            let sectors = elapsed.saturating_mul(SECTORS_PER_SECOND) / u64::from(self.cpu_clock_hz);
-            let lba = u64::from(self.cdda_start_lba) + sectors;
-            lba.min(u64::from(self.cdda_end_lba)) as u32
+            self.audio.current_position(now).0
         } else {
             self.cdda_end_lba
         }
     }
 
-    fn stop_cdda(&mut self) {
+    fn stop_cdda(&mut self, now: u64) {
         self.status_queue.clear();
         if !self.set_status_drive_not_ready_or_disc_changed() {
             self.cdda_state = CddaState::Ended;
-            self.audio.reset();
+            self.audio.reset(self.image.as_ref(), now);
             self.set_status_no_error();
             self.push_status(0x11, 0, 0, 0); // Stop done.
             self.push_status(0, 0x0D, 0, 0);
         } else {
             self.cdda_state = CddaState::Idle;
+            self.audio.set_repeat(self.image.as_ref(), None, now);
         }
     }
 
-    fn open_lid(&mut self) {
+    fn open_lid(&mut self, now: u64) {
         if self.cdda_is_playing() {
-            self.stop_cdda();
+            self.stop_cdda(now);
         }
         self.lid_closed = false;
     }
@@ -1528,9 +1491,10 @@ mod tests {
     use super::*;
 
     const CPU_HZ: u32 = 66_000_000;
+    const CPU_CLOCK: Clock = Clock::new(Rate::from_hertz(CPU_HZ));
 
     fn build_controller() -> TownsCdController {
-        TownsCdController::new(48_000, CPU_HZ)
+        TownsCdController::new(CPU_HZ)
     }
 
     /// A minimal single data-track disc for command tests.
@@ -1630,7 +1594,7 @@ mod tests {
     #[test]
     fn tocread_fires_without_full_queue_and_reports_tracks() {
         let mut cdc = build_controller();
-        cdc.insert(build_disc(200));
+        cdc.insert(build_disc(200), 0);
         cdc.disc_changed = false; // A prior GETSTATE consumed the media-changed condition.
         // TOCREAD with the status-request + IRQ flags.
         cdc.io_write(
@@ -1653,7 +1617,7 @@ mod tests {
     #[test]
     fn mode1_read_transfers_a_sector_via_dma() {
         let mut cdc = build_controller();
-        cdc.insert(build_disc(300));
+        cdc.insert(build_disc(300), 0);
         cdc.enable_sirq = true;
         cdc.enable_dei = true;
 
@@ -1720,7 +1684,7 @@ mod tests {
         let disc = build_marked_disc();
         let mut frame = [0u8; RAW_BYTES];
         assert_eq!(disc.read_sector_raw(3, &mut frame), Some(RAW_BYTES));
-        cdc.insert(disc);
+        cdc.insert(disc, 0);
         cdc.command = CDCMD_MODE2READ;
 
         let sector = cdc.read_data_sector(3);
@@ -1743,7 +1707,7 @@ mod tests {
         }
         let disc = CdImage::from_iso(data.clone()).expect("build disc");
         let mut cdc = build_controller();
-        cdc.insert(disc);
+        cdc.insert(disc, 0);
         cdc.command = CDCMD_MODE2READ;
 
         let sector = cdc.read_data_sector(1);
@@ -1764,7 +1728,7 @@ mod tests {
         let disc = build_marked_disc();
         let mut frame = [0u8; RAW_BYTES];
         assert_eq!(disc.read_sector_raw(3, &mut frame), Some(RAW_BYTES));
-        cdc.insert(disc);
+        cdc.insert(disc, 0);
         cdc.command = CDCMD_RAWREAD;
 
         let sector = cdc.read_data_sector(3);
@@ -1786,7 +1750,7 @@ mod tests {
     #[test]
     fn data_sector_reads_record_drive_access_until_taken() {
         let mut cdc = build_controller();
-        cdc.insert(build_disc(20));
+        cdc.insert(build_disc(20), 0);
         assert!(!cdc.take_drive_access());
 
         cdc.command = CDCMD_MODE1READ;
@@ -1808,7 +1772,7 @@ mod tests {
     #[test]
     fn toc_cdda_media_handling_and_state_record_no_drive_access() {
         let mut cdc = build_controller();
-        cdc.insert(build_disc(200));
+        cdc.insert(build_disc(200), 0);
         cdc.io_write(
             PORT_COMMAND_STATUS,
             CDCMD_TOCREAD | CMDFLAG_STATUS_REQUEST,
@@ -1821,11 +1785,12 @@ mod tests {
         cdc.io_write(PORT_COMMAND_STATUS, CDCMD_CDDAPLAY, 0, false);
         let now = cdc.next_task_cycle().expect("delayed cdda");
         cdc.run_task(now, false);
-        let mut output = vec![0.0; 256];
-        cdc.generate_audio_samples([1.0, 1.0], &mut output);
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(CPU_CLOCK.time(now + 100_000));
+        cdc.write_audio(&mut mixer, 1.0);
         let state = cdc.capture_state().expect("capture of the state");
         cdc.restore_state(state).expect("restore of the state");
-        cdc.eject();
+        cdc.eject(now);
 
         assert!(!cdc.take_drive_access());
     }
@@ -1833,7 +1798,7 @@ mod tests {
     #[test]
     fn unknown1_param3_reports_disc_info() {
         let mut cdc = build_controller();
-        cdc.insert(build_disc(200));
+        cdc.insert(build_disc(200), 0);
         cdc.disc_changed = false;
 
         cdc.io_write(PORT_PARAMETER_DATA, 3, 0, false);
@@ -1863,105 +1828,119 @@ mod tests {
         assert_eq!(cdc.io_read(PORT_COMMAND_STATUS, now), 0x19);
     }
 
-    #[test]
-    fn cdda_repeat_wraps_instead_of_ending() {
-        let mut cdc = build_controller();
-        cdc.insert(build_disc(200));
+    /// Runs `command` with `parameters` at `cycle` and returns the cycle of its execution.
+    fn run_command(
+        cdc: &mut TownsCdController,
+        command: u8,
+        parameters: [u8; 8],
+        cycle: u64,
+    ) -> u64 {
+        for parameter in parameters {
+            cdc.io_write(PORT_PARAMETER_DATA, parameter, cycle, false);
+        }
+        cdc.io_write(PORT_COMMAND_STATUS, command, cycle, false);
+        let execution = cdc.command_task_cycle.expect("delayed command");
+        run_polls(cdc, execution - 1);
+        cdc.run_task(execution, false);
+        execution
+    }
 
-        // CDDAPLAY from 00:02:00 (LBA 0) to 00:03:00 (LBA 75), repeat enabled.
-        cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(0), 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(2), 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(0), 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(0), 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(3), 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(0), 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, 1, 0, false); // Repeat.
-        cdc.io_write(PORT_PARAMETER_DATA, 0, 0, false);
-        cdc.io_write(PORT_COMMAND_STATUS, 0x04, 0, false);
+    /// Runs all scheduled tasks up to `cycle`.
+    fn run_polls(cdc: &mut TownsCdController, cycle: u64) {
+        while let Some(task) = cdc.next_task_cycle().filter(|&task| task <= cycle) {
+            cdc.run_task(task, false);
+        }
+    }
 
-        let now = cdc.next_task_cycle().expect("delayed cdda");
-        cdc.run_task(now, false);
-        assert_eq!(cdc.cdda_state, CddaState::Playing);
-
-        // One second later the play head has reached the end; with repeat set the
-        // playback restarts instead of stopping.
-        let one_second = now + u64::from(CPU_HZ);
-        cdc.cdda_poll_cycle = Some(one_second);
-        cdc.run_task(one_second, false);
-        assert_eq!(cdc.cdda_state, CddaState::Playing);
-        assert_eq!(cdc.cdda_start_cycle, one_second);
-        assert!(cdc.cdda_poll_cycle.is_some());
+    /// Plays the sectors from 0 on for one second.
+    fn play_one_second(cdc: &mut TownsCdController, repeat: bool) -> u64 {
+        let parameters = [0, 0x02, 0, 0, 0x03, 0, u8::from(repeat), 0];
+        run_command(cdc, CDCMD_CDDAPLAY, parameters, 0)
     }
 
     #[test]
-    fn cdda_resume_rearms_poll_and_position() {
+    fn cdda_repeat_has_an_exact_seam() {
         let mut cdc = build_controller();
-        cdc.insert(build_disc(200));
-
-        // CDDAPLAY from 00:02:00 (LBA 0) to 00:03:00 (LBA 75), no repeat.
-        cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(0), 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(2), 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(0), 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(0), 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(3), 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(0), 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, 0, 0, false);
-        cdc.io_write(PORT_PARAMETER_DATA, 0, 0, false);
-        cdc.io_write(PORT_COMMAND_STATUS, 0x04, 0, false);
-        let play_time = cdc.next_task_cycle().expect("delayed cdda");
-        cdc.run_task(play_time, false);
-        assert_eq!(cdc.cdda_state, CddaState::Playing);
-
-        // Pause half a second in (play head near LBA 37).
-        let pause_time = play_time + u64::from(CPU_HZ) / 2;
-        for _ in 0..8 {
-            cdc.io_write(PORT_PARAMETER_DATA, 0, pause_time, false);
+        cdc.insert(build_disc(200), 0);
+        let start = play_one_second(&mut cdc, true);
+        let second = u64::from(CPU_HZ);
+        for pass in 1..=5 {
+            let seam = start + pass * second;
+            run_polls(&mut cdc, seam - 1);
+            assert_eq!(cdc.cdda_current_lba(seam - 1), 74);
+            assert_eq!(cdc.cdda_current_lba(seam + 1), 0);
+            run_polls(&mut cdc, seam + second / 2);
+            assert_eq!(cdc.cdda_state, CddaState::Playing);
+            assert_eq!(cdc.cdda_current_lba(seam + second / 2), 37);
         }
-        cdc.io_write(
-            PORT_COMMAND_STATUS,
-            CDCMD_CDDAPAUSE | CMDFLAG_STATUS_REQUEST,
-            pause_time,
-            false,
-        );
-        let pause_exec = cdc.command_task_cycle.expect("delayed pause");
-        cdc.run_task(pause_exec, false);
-        assert_eq!(cdc.cdda_state, CddaState::Paused);
-        assert!(cdc.cdda_paused_lba > 0 && cdc.cdda_paused_lba < 75);
-        let paused_lba = cdc.cdda_paused_lba;
+    }
 
-        // Resume two seconds later: the pause duration must not count as played.
-        let resume_time = pause_exec + 2 * u64::from(CPU_HZ);
-        for _ in 0..8 {
-            cdc.io_write(PORT_PARAMETER_DATA, 0, resume_time, false);
+    #[test]
+    fn cdda_status_and_sound_share_their_position_after_pauses() {
+        let mut cdc = build_controller();
+        cdc.insert(build_disc(200), 0);
+        let mut resumed = play_one_second(&mut cdc, false);
+        let mut played = 0;
+        let step = u64::from(CPU_HZ) / 50 + 777;
+        let sector_cycles = u64::from(CPU_HZ) / SECTORS_PER_SECOND;
+        for _ in 0..40 {
+            let command = CDCMD_CDDAPAUSE | CMDFLAG_STATUS_REQUEST;
+            let paused = run_command(&mut cdc, command, [0; 8], resumed + step);
+            assert_eq!(cdc.cdda_state, CddaState::Paused);
+            played += paused - resumed;
+            // The time in the pause does not count. A second pause changes nothing.
+            run_command(&mut cdc, command, [0; 8], paused + 12_345);
+            assert_eq!(cdc.audio.state(paused), CdAudioState::Paused);
+            let command = CDCMD_CDDARESUME | CMDFLAG_STATUS_REQUEST;
+            resumed = run_command(&mut cdc, command, [0; 8], paused + 7 * step);
+            assert_eq!(cdc.cdda_state, CddaState::Playing);
+            assert!(cdc.cdda_poll_cycle.is_some());
+            let expected = (played / sector_cycles) as u32;
+            assert!(cdc.cdda_current_lba(resumed).abs_diff(expected) <= 1);
         }
-        cdc.io_write(
-            PORT_COMMAND_STATUS,
-            CDCMD_CDDARESUME | CMDFLAG_STATUS_REQUEST,
-            resume_time,
-            false,
-        );
-        let resume_exec = cdc.command_task_cycle.expect("delayed resume");
-        cdc.run_task(resume_exec, false);
-        assert_eq!(cdc.cdda_state, CddaState::Playing);
-        assert_eq!(cdc.cdda_start_lba, paused_lba);
-        assert_eq!(cdc.cdda_start_cycle, resume_exec);
-        assert!(cdc.cdda_poll_cycle.is_some());
-
-        // One second after the resume the remaining sectors are done; the state
-        // machine reaches Stopping and then Ended again.
-        let end_poll = resume_exec + u64::from(CPU_HZ);
-        cdc.cdda_poll_cycle = Some(end_poll);
-        cdc.run_task(end_poll, false);
-        assert_eq!(cdc.cdda_state, CddaState::Stopping);
-        let final_poll = cdc.next_task_cycle().expect("stopping poll");
-        cdc.run_task(final_poll, false);
+        // A pause and a resume shift the samples by less than one sample period.
+        let end = resumed + u64::from(CPU_HZ) - played;
+        let shift = 40 * u64::from(CPU_HZ) / 44_100;
+        assert_eq!(cdc.audio.state(end - shift), CdAudioState::Playing);
+        assert_eq!(cdc.audio.state(end + shift), CdAudioState::Stopped);
+        run_polls(&mut cdc, end + 3 * sector_cycles + shift);
         assert_eq!(cdc.cdda_state, CddaState::Ended);
+    }
+
+    #[test]
+    fn cdda_repeat_after_a_resume_starts_at_the_sector_of_the_pause() {
+        let mut cdc = build_controller();
+        cdc.insert(build_disc(200), 0);
+        let start = play_one_second(&mut cdc, true);
+        let half = u64::from(CPU_HZ) / 2;
+        let paused = run_command(&mut cdc, CDCMD_CDDAPAUSE, [0; 8], start + half);
+        let paused_lba = cdc.audio.current_position(paused).0;
+        assert!((37..=38).contains(&paused_lba));
+        let resumed = run_command(&mut cdc, CDCMD_CDDARESUME, [0; 8], paused + half);
+        let seam = resumed + u64::from(CPU_HZ) - (paused - start);
+        let sector_cycles = u64::from(CPU_HZ) / SECTORS_PER_SECOND;
+        assert_eq!(cdc.cdda_current_lba(seam - sector_cycles / 2), 74);
+        assert_eq!(cdc.cdda_current_lba(seam + sector_cycles / 2), paused_lba);
+    }
+
+    #[test]
+    fn cdda_play_of_length_zero_ends_a_playback() {
+        for repeat in [0, 1] {
+            let mut cdc = build_controller();
+            cdc.insert(build_disc(200), 0);
+            let start = play_one_second(&mut cdc, false);
+            let parameters = [0, 0x03, 0, 0, 0x02, 0, repeat, 0];
+            let cycle = run_command(&mut cdc, CDCMD_CDDAPLAY, parameters, start + 100_000);
+            assert_eq!(cdc.audio.state(cycle), CdAudioState::Stopped);
+            run_polls(&mut cdc, cycle + u64::from(CPU_HZ) / 10);
+            assert_eq!(cdc.cdda_state, CddaState::Ended);
+        }
     }
 
     #[test]
     fn cdda_play_advances_and_ends() {
         let mut cdc = build_controller();
-        cdc.insert(build_disc(200));
+        cdc.insert(build_disc(200), 0);
 
         // CDDAPLAY from 00:02:00 (LBA 0) to 00:03:00 (LBA 75), no repeat.
         cdc.io_write(PORT_PARAMETER_DATA, dec_to_bcd(0), 0, false);

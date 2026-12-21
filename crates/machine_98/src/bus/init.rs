@@ -248,7 +248,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             mouse_ppi: I8255MousePpi::new(),
             mouse_timer_setting: MOUSE_TIMER_DEFAULT_SETTING,
             sasi: SasiController::new(),
-            ide: device::ide::IdeController::new(sample_rate),
+            ide: device::ide::IdeController::new(cycle_clock),
             sdip: Sdip::new(),
             bios: device::bios::BiosController::new(),
             bios_interval_timer_active: false,

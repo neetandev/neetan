@@ -12,6 +12,7 @@ use common::{Bus, Machine, temporary::TemporaryFolder};
 use harness::machine;
 use machine_x68k::{X68kMachine, X68kModel};
 use spc::{read_data_in, read_status_and_message, select, send_command};
+use test_support::sound::rise_frame;
 
 /// SCSI status: command completed successfully.
 const STATUS_GOOD: u8 = 0x00;
@@ -28,6 +29,9 @@ const ASC_MEDIUM_NOT_PRESENT: u8 = 0x3A;
 const DATA_TRACK_SECTORS: usize = 16;
 /// Sectors in the audio track starting at LBA 16.
 const AUDIO_TRACK_SECTORS: usize = 75;
+
+/// Highest number of output frames between a sound and its end in the output.
+const MAXIMUM_DELAY_FRAMES: usize = 96;
 
 /// File name of the CUE sheet of the mixed-mode disc.
 const DISC_CUE_FILE_NAME: &str = "disc.cue";
@@ -179,13 +183,53 @@ fn play_audio_mixes_cdda_and_pause_silences_it() {
     let output = play_for(&mut machine, 200_000);
     assert!(output.iter().any(|&sample| sample != 0.0));
 
-    // PAUSE stops the mix immediately.
+    // PAUSE stops the mix. The sound before it leaves the mixer with the common delay.
     select(&mut machine, 6);
     send_command(&mut machine, &[0x4B, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(read_status_and_message(&mut machine), STATUS_GOOD);
     let output = play_for(&mut machine, 200_000);
-    assert!(!output.is_empty());
-    assert!(output.iter().all(|&sample| sample == 0.0));
+    let silence = &output[2 * MAXIMUM_DELAY_FRAMES..];
+    assert!(!silence.is_empty());
+    assert!(silence.iter().all(|&sample| sample == 0.0));
+}
+
+/// Returns the audio status and the absolute sector of the sub-channel.
+fn read_position(machine: &mut X68kMachine) -> (u8, u8) {
+    select(machine, 6);
+    send_command(machine, &[0x42, 0, 0x40, 0x01, 0, 0, 0, 0, 16, 0]);
+    let sub_channel = read_data_in(machine, 16);
+    assert_eq!(read_status_and_message(machine), STATUS_GOOD);
+    (sub_channel[1], sub_channel[11])
+}
+
+#[test]
+fn cdda_plays_in_time_and_ends_without_a_collection_of_the_audio() {
+    let mut machine = super_machine_with_cdrom("play_time");
+    acknowledge_unit_attention(&mut machine);
+    let start = 1_234_567;
+    machine.bus.set_current_cycle(start);
+    select(&mut machine, 6);
+    send_command(&mut machine, &[0x45, 0, 0, 0, 0, 16, 0, 0, 60, 0]);
+    assert_eq!(read_status_and_message(&mut machine), STATUS_GOOD);
+    assert_eq!(machine.bus.current_cycle(), start);
+
+    let mut output = vec![0.0f32; 1 << 15];
+    machine.bus.set_current_cycle(start + 1_000_000);
+    let count = machine.generate_audio_samples(1.0, &mut output);
+    let left: Vec<f32> = output[..count].iter().step_by(2).copied().collect();
+    // The edge of the level lies half a sample period before the first sample.
+    let expected = (start as f64 / 10_000_000.0 - 0.5 / 44_100.0) * 48_000.0;
+    let rise = rise_frame(&left, f64::from(0x4040) / 32_768.0, 47);
+    assert!((rise - expected).abs() < 0.05, "{rise} {expected}");
+
+    for (cycles, position) in [
+        (5_000_000, (0x11, 16 + 37)),
+        (7_999_990, (0x11, 16 + 59)),
+        (8_000_010, (0x15, 16 + 60)),
+    ] {
+        machine.bus.set_current_cycle(start + cycles);
+        assert_eq!(read_position(&mut machine), position);
+    }
 }
 
 #[test]
