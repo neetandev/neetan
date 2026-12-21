@@ -1517,7 +1517,8 @@ impl<T: TraceSink> TownsBus<T> {
     pub(crate) fn update_fm_mute(&mut self) {
         let is_audible =
             self.sound_audio & AUDIO_OUT_ENABLE != 0 && self.sound_mute & MUTE_FM_AUDIBLE != 0;
-        self.fm.set_fm_muted(!is_audible, self.current_cycle);
+        let gain = if is_audible { [1.0; 2] } else { [0.0; 2] };
+        self.fm.set_fm_gain(gain, self.current_cycle);
     }
 
     /// Generates the audio up to the current cycle into `output` (interleaved

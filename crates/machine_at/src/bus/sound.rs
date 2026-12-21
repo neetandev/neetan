@@ -1,17 +1,14 @@
 //! AT sound glue: Sound Blaster 16 (0x220-0x22F), OPL3 AdLib alias
 //! (0x388-0x38B), and MPU-401 (0x330-0x331).
 //!
-//! The SB16 DSP moves PCM through the immediate-batch DMA model shared with the
-//! FDC: a `StartDma` action arms the periodic `Sb16DspDma` event, each firing
-//! moves one batch of bytes to or from memory on the configured channel (8-bit
-//! channel 1 or 16-bit channel 5), and terminal count raises IRQ 5. The MPU-401
+//! The SB16 DSP transfers one sample frame per tick of its converter clock. A
+//! `StartDma` action arms the `Sb16DspDma` event. Each event transfers one frame
+//! on the configured channel (8-bit channel 1 or 16-bit channel 5) and arms the
+//! event of the next tick. The end of a block raises IRQ 5. The MPU-401
 //! intelligent-mode timer runs on the `MpuTimer` event and raises IRQ 9.
 
 use common::TraceSink;
-use device::sound_blaster_16::{
-    DMA_BATCH_SIZE, SoundboardSb16Action, SoundboardSb16Timer, dma_format_bytes_per_sample,
-    dma_format_is_16bit,
-};
+use device::sound_blaster_16::{SoundboardSb16Action, SoundboardSb16Timer};
 use stack_vec::StackVec;
 
 use crate::{
@@ -84,17 +81,20 @@ impl<T: TraceSink> AtBus<T> {
             // Mixer address / data.
             0x0224 => self.sound_blaster_16.write_mixer_address(value),
             0x0225 => {
-                self.sound_blaster_16.write_mixer_data(value);
+                self.sound_blaster_16
+                    .write_mixer_data(value, self.current_cycle);
                 self.process_sb16_actions();
             }
             // DSP reset.
             0x0226 => {
-                self.sound_blaster_16.write_dsp_reset(value);
+                self.sound_blaster_16
+                    .write_dsp_reset(value, self.current_cycle);
                 self.process_sb16_actions();
             }
             // DSP write command / data.
             0x022C => {
-                self.sound_blaster_16.write_dsp_command(value);
+                self.sound_blaster_16
+                    .write_dsp_command(value, self.current_cycle);
                 self.process_sb16_actions();
             }
             _ => {}
@@ -168,71 +168,46 @@ impl<T: TraceSink> AtBus<T> {
             self.scheduler.cancel(EventAt::Sb16DspDma);
         }
         if start_dma {
-            self.schedule_sb16_dma(self.current_cycle);
+            self.schedule_sb16_dma();
         }
 
         self.update_next_event_cycle();
     }
 
-    /// Schedules the next SB16 DSP DMA batch relative to `reference_cycle`.
-    fn schedule_sb16_dma(&mut self, reference_cycle: u64) {
-        let sample_rate = self.sound_blaster_16.state.dsp.sample_rate.max(1) as u64;
-        let dma_format = self.sound_blaster_16.state.dsp.dma_format;
-        let bytes_per_sample = dma_format_bytes_per_sample(dma_format).max(1) as u64;
-        let byte_rate = sample_rate * bytes_per_sample;
-        let interval_cycles =
-            DMA_BATCH_SIZE as u64 * self.clocks.cpu_clock_hz as u64 / byte_rate.max(1);
-        let fire_cycle = (reference_cycle + interval_cycles.max(1)).max(self.current_cycle + 1);
-        self.scheduler.schedule(EventAt::Sb16DspDma, fire_cycle);
+    /// Schedules the transfer of the next sample frame while a transfer is active.
+    fn schedule_sb16_dma(&mut self) {
+        if let Some(cycle) = self.sound_blaster_16.next_dma_cycle() {
+            self.scheduler.schedule(EventAt::Sb16DspDma, cycle);
+        }
     }
 
-    /// Services one SB16 DSP DMA batch when the `Sb16DspDma` event fires.
-    pub(super) fn handle_sb16_dma_transfer(&mut self, event_fire_cycle: u64) {
-        if !self.sound_blaster_16.dma_transfer_pending() {
-            return;
-        }
-
-        let channel = self.sound_blaster_16.state.dsp.dma_channel as usize;
-        let is_recording = self.sound_blaster_16.state.dsp.dma_is_recording;
-        let dma_format = self.sound_blaster_16.state.dsp.dma_format;
-
-        if is_recording {
-            // Recording: write silence into memory through the DMA controller.
-            let silence_byte = if dma_format_is_16bit(dma_format) {
-                0x00u8
-            } else {
-                0x80u8
-            };
-            let silence = [silence_byte; DMA_BATCH_SIZE];
-            let result = self.dma.transfer_write_to_memory(channel, &silence);
-            for &(address, byte) in &result.writes {
-                self.memory.write_physical(address, byte);
+    /// Transfers all due sample frames of the SB16 DSP when the `Sb16DspDma` event fires.
+    pub(super) fn handle_sb16_dma_transfer(&mut self) {
+        while let Some(request) = self.sound_blaster_16.dma_request(self.current_cycle) {
+            let mut data: StackVec<u8, 4> = StackVec::new();
+            let mut transferred_bytes = 0;
+            let mut terminal_count = false;
+            while transferred_bytes < request.byte_count && !terminal_count {
+                let step = self.dma.transfer_step(request.channel);
+                transferred_bytes += step.byte_count;
+                terminal_count = step.terminal_count;
+                if step.verify {
+                    continue;
+                }
+                for address in step.address..step.address + step.byte_count as u32 {
+                    if let Some(byte) = request.recorded_byte {
+                        self.memory.write_physical(address, byte);
+                        data.push(byte);
+                    } else {
+                        data.push(self.memory.read_physical(address));
+                    }
+                }
             }
             self.sound_blaster_16
-                .advance_dma_recording(result.writes.len() as u32);
-            if result.terminal_count {
-                self.sound_blaster_16.dma_terminal_count();
-            }
-        } else {
-            // Playback: read PCM from memory through the DMA controller.
-            let result = self.dma.transfer_read_from_memory(channel, DMA_BATCH_SIZE);
-            let mut data: StackVec<u8, DMA_BATCH_SIZE> = StackVec::new();
-            for &address in &result.addresses {
-                data.push(self.memory.read_physical(address));
-            }
-            self.sound_blaster_16.accept_dma_data(&data);
-            if result.terminal_count {
-                self.sound_blaster_16.dma_terminal_count();
-            }
+                .complete_dma_request(&data, terminal_count, self.current_cycle);
         }
-
+        self.schedule_sb16_dma();
         self.process_sb16_actions();
-
-        // Reschedule relative to the event fire cycle to avoid drift.
-        if self.sound_blaster_16.dma_transfer_pending() {
-            self.schedule_sb16_dma(event_fire_cycle);
-            self.update_next_event_cycle();
-        }
     }
 
     /// Notifies the SB16 that one OPL3 timer expired and applies the actions.

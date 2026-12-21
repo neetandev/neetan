@@ -10,14 +10,14 @@ save_state::runtime_state! {
 #[derive(Debug, Clone)]
 pub struct OneBitDacState {
     high: bool,
-    log: LevelLog,
+    log: LevelLog<f32>,
 }}
 
 /// One-bit DAC. The low output is silent.
 #[derive(Debug, Clone)]
 pub struct OneBitDac {
     high: bool,
-    log: LevelLog,
+    log: LevelLog<f32>,
 }
 
 impl OneBitDac {

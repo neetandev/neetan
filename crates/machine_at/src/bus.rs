@@ -32,7 +32,7 @@ use device::{
     mc146818_rtc::Mc146818Rtc,
     mouse_serial::SerialMouse,
     mpu401::Mpu401,
-    sound_blaster_16::{SB16_PLATFORM_ISA_AT, SoundBlaster16},
+    sound_blaster_16::{COMMON_DSP_RATES, SB16_PLATFORM_ISA_AT, SoundBlaster16},
     upd765a_fdc::AtFloppyController,
     vga::{RetraceStatus, Vga, VgaRenderMode as DeviceVgaRenderMode},
 };
@@ -255,6 +255,8 @@ impl<T: TraceSink> AtBus<T> {
         let seed = source.now();
         let hle_bios = roms.hle;
         let cycle_clock = Clock::new(Rate::from_hertz(cpu_clock_hz));
+        let mut mixer = StereoMixer::default();
+        mixer.prepare_rates(&COMMON_DSP_RATES);
 
         let mut bus = Self {
             memory: AtMemory::new(ram_size, roms.system_bios, roms.vga_bios),
@@ -279,7 +281,7 @@ impl<T: TraceSink> AtBus<T> {
             presented_frames: 0,
             last_vsync_start_cycle: 0,
             beeper: Beeper::new(common::BeeperKind::PitDriven, cycle_clock, PIT_CLOCK_HZ),
-            sound_blaster_16: SoundBlaster16::new(cpu_clock_hz, sample_rate),
+            sound_blaster_16: SoundBlaster16::new(cpu_clock_hz),
             mpu401: Mpu401::new(),
             uart_com1: Ins8250Uart::new(cpu_clock_hz),
             serial_mouse: SerialMouse::new(),
@@ -304,7 +306,7 @@ impl<T: TraceSink> AtBus<T> {
             unhandled_write_logged: Box::new([0; PORT_BITMAP_WORDS]),
             host_date_time_source: source,
             cycle_clock,
-            mixer: StereoMixer::default(),
+            mixer,
             tracer,
         };
         bus.beeper.set_gates(false, bus.timer2_gate, 0);
@@ -679,15 +681,9 @@ impl<T: TraceSink> AtBus<T> {
         self.mixer
             .open_block(self.cycle_clock.time(self.current_cycle));
         self.beeper.write(&mut self.mixer);
+        self.sound_blaster_16.write(&mut self.mixer, 1.0);
         let count = self.mixer.read(volume, output);
         let output = &mut output[..count];
-
-        self.sound_blaster_16.generate_samples(
-            self.current_cycle,
-            self.clocks.cpu_clock_hz,
-            volume,
-            output,
-        );
 
         self.ide_secondary.generate_cd_audio_samples(volume, output);
 
@@ -1038,7 +1034,7 @@ impl<T: TraceSink> AtBus<T> {
                 EventAt::Sb16OplTimerB => self.handle_sb16_opl_timer(
                     device::sound_blaster_16::SoundboardSb16Timer::OplTimerB,
                 ),
-                EventAt::Sb16DspDma => self.handle_sb16_dma_transfer(event.fire_cycle),
+                EventAt::Sb16DspDma => self.handle_sb16_dma_transfer(),
                 EventAt::MpuTimer => self.handle_mpu_timer(),
                 EventAt::UartRx => {
                     self.uart_com1.advance_to(self.current_cycle);

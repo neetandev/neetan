@@ -1026,3 +1026,65 @@ fn sb16_opl3_bank1_misaligned_word_probe_reads_open_bus() {
     let mut bus = setup_sb16_bus();
     assert_eq!(bus.io_read_word(SB16_OPL3_BANK1_PROBE_PARTNER), 0xFFFF);
 }
+
+/// Reads the remaining count of DMA channel 3.
+fn read_dma_count(bus: &mut Pc9801Bus<NoTrace>) -> u16 {
+    bus.io_write_byte(DMA_FLIP_FLOP_CLEAR, 0x00);
+    let low = bus.io_read_byte(DMA_CH3_COUNT);
+    u16::from_le_bytes([low, bus.io_read_byte(DMA_CH3_COUNT)])
+}
+
+/// Starts a block of `num_frames` 8-bit mono samples of `byte` at 22050 Hz.
+fn start_constant_block(bus: &mut Pc9801Bus<NoTrace>, byte: u8, num_frames: u16) {
+    mixer_write(bus, 0x30, 0xF8);
+    mixer_write(bus, 0x31, 0xF8);
+    mixer_write(bus, 0x32, 0xF8);
+    mixer_write(bus, 0x33, 0xF8);
+    dsp_reset(bus);
+    dsp_set_sample_rate(bus, 22_050);
+    dsp_speaker_on(bus);
+    write_pcm_to_ram(bus, RAM_BASE, &vec![byte; usize::from(num_frames)]);
+    setup_dma_channel_3(bus, RAM_BASE, num_frames - 1);
+    let [length_low, length_high] = (num_frames - 1).to_le_bytes();
+    for value in [0xC0, 0x00, length_low, length_high] {
+        dsp_write(bus, value);
+    }
+}
+
+#[test]
+fn sb16_dma_counter_follows_the_played_samples() {
+    const FRAMES: u16 = 4_096;
+    let mut bus = setup_sb16_bus();
+    start_constant_block(&mut bus, 0x80, FRAMES);
+    for sample in 0..u64::from(FRAMES) - 1 {
+        // The middle between two samples.
+        let cycle = (2 * sample + 1) * u64::from(CPU_CLOCK_HZ) / (2 * 22_050);
+        bus.set_current_cycle(cycle);
+        assert_eq!(
+            u64::from(read_dma_count(&mut bus)),
+            u64::from(FRAMES) - 1 - sample
+        );
+    }
+}
+
+#[test]
+fn sb16_holds_the_last_sample_after_the_block() {
+    let mut bus = setup_sb16_bus();
+    start_constant_block(&mut bus, 0xC0, 441);
+    bus.set_current_cycle(u64::from(CPU_CLOCK_HZ) / 10);
+    let mut output = vec![0.0f32; 4_800 * 2];
+    let count = bus.generate_audio_samples(1.0, &mut output);
+    assert_eq!(count, output.len());
+    let level = output[count - 1];
+    assert!(level > 0.1);
+    assert!(
+        output[2 * 200..]
+            .iter()
+            .all(|sample| (sample - level).abs() < 1e-4)
+    );
+
+    dsp_reset(&mut bus);
+    bus.set_current_cycle(u64::from(CPU_CLOCK_HZ) / 5);
+    let count = bus.generate_audio_samples(1.0, &mut output);
+    assert!(output[2 * 100..count].iter().all(|sample| *sample == 0.0));
+}

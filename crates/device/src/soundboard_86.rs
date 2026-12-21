@@ -1,7 +1,18 @@
 //! PC-9801-86 sound board: YM2608 (OPNA) stereo FM + SSG + ADPCM + PCM86 DAC.
+//!
+//! # Time of the PCM86 frames
+//!
+//! One converter clock takes the sample frames out of the FIFO and gives them their time in the
+//! output. A rising run bit or reset bit starts the clock. The first frame follows one sample period
+//! later. An access to a PCM86 port first converts the frames up to its cycle, with the frame at this
+//! instant included. The FIFO level, the interrupt request, the volume, the mute bit and the format
+//! thus act between two exact frames.
+//!
+//! The running converter has the level 0 for a frame without enough data. A stopped converter has no
+//! frames.
 
-use resampler::{Attenuation, Latency, ResamplerFir, ResamplerFirState};
-use step_synthesis::StereoMixer;
+use save_state::ValidateState;
+use step_synthesis::{Clock, OutputTime, Rate, SampleStream, StereoMixer};
 use ymfm_oxide::Ym2608;
 
 use crate::opn_fm::{EVOLVED_RHYTHM_ROM, FmTimerAction, OpnFm, Ym2608RuntimeState};
@@ -54,13 +65,10 @@ const SOUND_ID_OPNA_MASK: u8 = 0x02;
 /// A460h bit 0: the OPNA extended register bank is enabled.
 const SOUND_ID_OPNA_EXTEND: u8 = 0x01;
 
-/// FIFO capacity in bytes that the CPU sees (32 KiB).
+/// FIFO capacity in bytes (32 KiB).
 const FIFO_CAPACITY: i32 = 0x8000;
-/// Size of the ring memory in bytes. It holds the FIFO capacity plus the
-/// overflow margin.
-const RING_SIZE: usize = 0x10000;
-/// Index mask of the ring memory.
-const RING_INDEX_MASK: u32 = RING_SIZE as u32 - 1;
+/// Index mask of the FIFO memory.
+const FIFO_INDEX_MASK: u32 = FIFO_CAPACITY as u32 - 1;
 
 /// A468h bit 7: the FIFO runs.
 const FIFO_CONTROL_RUN: u8 = 0x80;
@@ -126,28 +134,6 @@ const IRQ_RETRY_PIT_CLOCKS: u64 = 100;
 /// Delay of an interrupt check for pending data whose level already reached
 /// the threshold, in CPU cycles.
 const IMMEDIATE_CHECK_CYCLES: u64 = 1;
-/// Underrun time after which the interrupt timer leans towards the ring level
-/// by one part in `UNDERRUN_MODERATE_BLEND_PARTS`.
-const UNDERRUN_MODERATE_MILLISECONDS: i32 = 4000;
-/// Blend parts of the interrupt timer distance after a moderate underrun.
-const UNDERRUN_MODERATE_BLEND_PARTS: i64 = 100;
-/// Underrun time after which the interrupt timer leans towards the ring level
-/// by one part in `UNDERRUN_SEVERE_BLEND_PARTS`.
-const UNDERRUN_SEVERE_MILLISECONDS: i32 = 32_000;
-/// Blend parts of the interrupt timer distance after a severe underrun.
-const UNDERRUN_SEVERE_BLEND_PARTS: i64 = 10;
-/// Blend parts of the level that the interrupt check timer compares with the
-/// threshold: four parts CPU view and one part ring level.
-const IRQ_CHECK_BLEND_PARTS: i64 = 5;
-/// Ring level lead over the CPU view, in interrupt thresholds, that the CPU
-/// view tolerates before it catches up.
-const RING_LEAD_TOLERANCE_THRESHOLDS: i32 = 3;
-/// Divisor of a catch-up step of the CPU view.
-const RING_LEAD_CATCH_UP_DIVISOR: i32 = 8;
-/// Milliseconds per second.
-const MILLISECONDS_PER_SECOND: i64 = 1000;
-/// Sample period phase from which the L/R clock bit reads high.
-const LR_CLOCK_HIGH_PHASE: f64 = 0.5;
 
 /// Q-Vision WaveStar handshake written to A462h.
 const WAVESTAR_SEQUENCE: [u8; 5] = [0xA6, 0xD3, 0x69, 0xB4, 0x5A];
@@ -166,47 +152,28 @@ const WAVESTAR_MODE_PCM86: u8 = 0x08;
 /// WaveStar status that alternates with `WAVESTAR_IDLE` on every read.
 const WAVESTAR_STATUS_TOGGLE: u8 = 0x00;
 
-/// D/A converter clock in Hz for rate code 0.
-const DAC_BASE_RATE_HZ: u32 = 44_100;
+/// Clock of the D/A converter in Hz.
+const DAC_CLOCK_HZ: u32 = 1_587_600;
 
-/// Divisors of the D/A converter oscillator for the rate codes 0-7.
-const DAC_RATE_DIVISORS: [u32; 8] = [36, 48, 72, 96, 144, 192, 288, 384];
+/// D/A converter clocks of one sample frame for the rate codes 0-7.
+const DAC_FRAME_CLOCKS: [u32; 8] = [36, 48, 72, 96, 144, 192, 288, 384];
 
-/// Sampling rates in Hz for the rate codes 0-7, rounded to the nearest hertz.
-const DAC_SAMPLE_RATES: [u32; 8] = {
-    let mut rates = [0u32; 8];
-    let mut code = 0;
+/// Sampling rates of the D/A converter for the rate codes 0-7.
+pub const PCM86_RATES: [Rate; 8] = {
+    let mut rates = [Rate::new(DAC_CLOCK_HZ, DAC_FRAME_CLOCKS[0]); 8];
+    let mut code = 1;
     while code < rates.len() {
-        let divisor = DAC_RATE_DIVISORS[code];
-        rates[code] = (DAC_BASE_RATE_HZ * DAC_RATE_DIVISORS[0] + divisor / 2) / divisor;
+        rates[code] = Rate::new(DAC_CLOCK_HZ, DAC_FRAME_CLOCKS[code]);
         code += 1;
     }
     rates
 };
 
-/// Bytes of a 16-bit stereo sample frame, the largest frame of the D/A converter.
-const LARGEST_FRAME_BYTES: i32 = 4;
+/// Oldest bytes that a write to the full FIFO discards, the size of the largest sample frame.
+const OVERFLOW_DISCARD_BYTES: u32 = 4;
 
-/// Bytes that a ring memory overflow drops from the oldest data.
-const OVERFLOW_DROP_BYTES: i32 = LARGEST_FRAME_BYTES;
-
-/// Granularity in bytes of an underrun correction of the CPU view.
-const FRAME_ALIGNMENT_BYTES: i32 = LARGEST_FRAME_BYTES;
-
-/// Overflow margin of the ring memory in D/A converter oscillator clocks
-/// (about 14.5 ms at every sampling rate).
-const OVERFLOW_MARGIN_OSCILLATOR_CLOCKS: u32 = 23_040;
-
-/// Overflow margin in sample frames for the rate codes 0-7.
-const OVERFLOW_MARGIN_FRAMES: [i32; 8] = {
-    let mut frames = [0i32; 8];
-    let mut code = 0;
-    while code < frames.len() {
-        frames[code] = (OVERFLOW_MARGIN_OSCILLATOR_CLOCKS / DAC_RATE_DIVISORS[code]) as i32;
-        code += 1;
-    }
-    frames
-};
+/// Sample frames that wait for the end of a block without an allocation.
+const RESERVED_FRAMES: usize = 4096;
 
 /// Shift from sample frames to bytes, indexed by the A46Ah format bits 6-4.
 ///
@@ -225,29 +192,6 @@ const FRAME_SHIFTS: [u8; 8] = {
     }
     shifts
 };
-
-/// Interleaved channels of the PCM resampler input and output.
-const OUTPUT_CHANNELS: usize = 2;
-
-/// Stop band attenuation of the PCM resampler.
-const RESAMPLER_ATTENUATION: Attenuation = Attenuation::Db60;
-
-/// Filter latency of the PCM resampler.
-const RESAMPLER_LATENCY: Latency = Latency::Sample64;
-
-save_state::runtime_state! {
-/// Fractional sample remainder for drift-free sample-count accumulation.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FmSampleRemainder(pub f64);
-}
-
-impl Eq for FmSampleRemainder {}
-
-impl Default for FmSampleRemainder {
-    fn default() -> Self {
-        Self(0.0)
-    }
-}
 
 save_state::runtime_state! {
 /// Register and timing state of the PC-9801-86 sound board.
@@ -293,12 +237,7 @@ impl Default for Soundboard86State {
 }
 
 save_state::runtime_state! {
-/// PCM86 registers, FIFO counters and D/A converter clock phase.
-///
-/// The FIFO keeps two byte counts. `level` counts the bytes in the ring
-/// memory that the audio output has not converted yet. `virtual_level` follows
-/// the D/A converter clock in CPU time and drives the status flags and the
-/// interrupt request that the CPU sees.
+/// PCM86 registers and FIFO counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pcm86State {
     /// Sound function ID and OPNA mask register (port 0xA460).
@@ -315,37 +254,16 @@ pub struct Pcm86State {
     pub irq_request: bool,
     /// FIFO level in bytes at or below which the interrupt request sets.
     pub irq_threshold_bytes: i32,
-    /// Ring index of the next byte the CPU writes.
-    pub write_index: u32,
-    /// Ring index of the next byte the audio output converts.
+    /// Index of the oldest byte in the FIFO memory.
     pub read_index: u32,
-    /// Bytes in the ring memory that the audio output has not converted.
+    /// Number of bytes in the FIFO.
     pub level: i32,
-    /// FIFO level that the CPU sees, limited to the FIFO capacity.
-    pub virtual_level: i32,
-    /// Shift from sample frames to bytes for the selected output format.
-    pub frame_shift: u8,
-    /// Byte mask of one sample frame, `(1 << frame_shift) - 1`.
-    pub frame_mask: u32,
-    /// Bytes above the FIFO capacity that the ring memory keeps before it
-    /// drops the oldest frames.
-    pub overflow_margin: i32,
     /// Whether the CPU wrote FIFO data since the last interrupt.
     pub data_written: bool,
     /// CPU cycle from which the data write delay of the interrupt runs.
     pub irq_wait_start_cycle: u64,
     /// CPU cycles after a data write before the FIFO level raises an interrupt.
     pub irq_wait_cycles: u64,
-    /// CPU cycle up to which `virtual_level` follows the converter clock.
-    pub virtual_level_cycle: u64,
-    /// Fractional sample frame carried between audio output frames.
-    pub sample_remainder: FmSampleRemainder,
-    /// Fractional sample frame carried between `virtual_level` updates.
-    pub virtual_level_remainder: FmSampleRemainder,
-    /// CPU cycle anchor of the L/R clock bit of port 0xA466.
-    pub dac_clock_cycle: u64,
-    /// Sample phase of the L/R clock bit of port 0xA466.
-    pub dac_clock_remainder: FmSampleRemainder,
     /// Number of matched bytes of the Q-Vision WaveStar handshake (0 to 5).
     pub wavestar_matched_bytes: u8,
     /// Q-Vision WaveStar status of port 0xA464.
@@ -353,19 +271,57 @@ pub struct Pcm86State {
 }}
 
 save_state::runtime_state! {
-/// Complete PCM86 ring buffer and resampler state.
+/// L/R clock of the D/A converter. It is high in the second half of each sample period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LrClock {
+    /// Clock of the level changes.
+    clock: Clock,
+    /// Level before the first change of the clock.
+    is_high_at_start: bool,
+}}
+
+impl LrClock {
+    /// Rate of the level changes for a rate code of A468h.
+    const fn change_rate(rate_code: usize) -> Rate {
+        Rate::new(2 * DAC_CLOCK_HZ, DAC_FRAME_CLOCKS[rate_code])
+    }
+
+    /// Starts a low half period at `start`.
+    fn starting_at(rate_code: usize, start: OutputTime) -> Self {
+        let rate = Self::change_rate(rate_code);
+        let first_change = Clock::starting_at(rate, start).time(1);
+        Self {
+            clock: Clock::starting_at(rate, first_change),
+            is_high_at_start: false,
+        }
+    }
+
+    /// Returns whether the clock is high at `time`.
+    fn is_high(&self, time: OutputTime) -> bool {
+        self.is_high_at_start ^ (self.clock.ticks_until(time) % 2 == 1)
+    }
+
+    /// Changes the rate at `time`. The next change of the level keeps its time.
+    fn set_rate(&mut self, rate_code: usize, time: OutputTime) {
+        let next_change = self.clock.time(self.clock.ticks_until(time));
+        *self = Self {
+            clock: Clock::starting_at(Self::change_rate(rate_code), next_change),
+            is_high_at_start: self.is_high(time),
+        };
+    }
+}
+
+save_state::runtime_state! {
+/// Complete PCM86 FIFO and stream state.
 #[derive(Clone)]
 struct Pcm86RuntimeState {
     state: Pcm86State,
-    buffer: Box<[u8]>,
-    resampler: ResamplerFirState,
-    pcm_input_buffer: Vec<f32>,
+    fifo: Box<[u8]>,
+    stream: SampleStream<[f32; 2]>,
+    lr_clock: LrClock,
     pending_irq_change: Option<bool>,
     clock_multiple: u64,
     needs_reschedule: bool,
-    underrun_milliseconds: i32,
-    last_reconcile_cycle: u64,
-    last_generate_cycle: u64,
 }}
 
 save_state::runtime_state! {
@@ -377,7 +333,6 @@ pub struct Soundboard86RuntimeState {
     pcm86: Pcm86RuntimeState,
     cpu_clock_hz: u32,
     chip_action_cycle: u64,
-    sample_rate: u32,
     fm_timer_just_fired: bool,
 }}
 
@@ -391,82 +346,25 @@ impl Default for Pcm86State {
             mute: 0x00,
             irq_request: false,
             irq_threshold_bytes: IRQ_THRESHOLD_UNIT,
-            write_index: 0,
             read_index: 0,
             level: 0,
-            virtual_level: 0,
-            frame_shift: frame_shift(DAC_CONTROL_RESET),
-            frame_mask: frame_mask(frame_shift(DAC_CONTROL_RESET)),
-            overflow_margin: overflow_margin(0, frame_shift(DAC_CONTROL_RESET)),
             data_written: false,
             irq_wait_start_cycle: 0,
             irq_wait_cycles: 0,
-            virtual_level_cycle: 0,
-            sample_remainder: FmSampleRemainder::default(),
-            virtual_level_remainder: FmSampleRemainder::default(),
-            dac_clock_cycle: 0,
-            dac_clock_remainder: FmSampleRemainder::default(),
             wavestar_matched_bytes: 0,
             wavestar_value: WAVESTAR_IDLE,
         }
     }
 }
 
+/// Returns the sampling rate code of an A468h value.
+const fn rate_code(fifo_control: u8) -> usize {
+    (fifo_control & FIFO_CONTROL_RATE_MASK) as usize
+}
+
 /// Returns the frame shift of the format bits of a D/A converter control value.
 const fn frame_shift(dac_control: u8) -> u8 {
     FRAME_SHIFTS[((dac_control & DAC_CONTROL_FORMAT_MASK) >> DAC_CONTROL_FORMAT_SHIFT) as usize]
-}
-
-/// Returns the byte mask of one sample frame for a frame shift.
-const fn frame_mask(frame_shift: u8) -> u32 {
-    (1 << frame_shift) - 1
-}
-
-/// Returns the overflow margin in bytes for a rate code and a frame shift.
-const fn overflow_margin(rate_code: u8, frame_shift: u8) -> i32 {
-    OVERFLOW_MARGIN_FRAMES[(rate_code & FIFO_CONTROL_RATE_MASK) as usize] << frame_shift
-}
-
-/// Returns the sample frames that `elapsed` CPU cycles cover at `rate`, with
-/// the fraction carried in `remainder`.
-fn elapsed_frames(
-    elapsed: u64,
-    rate: u32,
-    cpu_clock_hz: u32,
-    remainder: &mut FmSampleRemainder,
-) -> u64 {
-    let exact = elapsed as f64 * f64::from(rate) / f64::from(cpu_clock_hz) + remainder.0;
-    let frames = exact as u64;
-    *remainder = FmSampleRemainder(exact - frames as f64);
-    frames
-}
-
-/// Advances a converter clock from `anchor` to `current_cycle` and returns the
-/// sample frames it covered at `rate`. Returns `None` and keeps the clock when
-/// no CPU cycle elapsed.
-fn step_converter_clock(
-    anchor: &mut u64,
-    phase: &mut FmSampleRemainder,
-    current_cycle: u64,
-    rate: u32,
-    cpu_clock_hz: u32,
-) -> Option<u64> {
-    let elapsed = current_cycle.saturating_sub(*anchor);
-    if elapsed == 0 {
-        return None;
-    }
-    *anchor = current_cycle;
-    Some(elapsed_frames(elapsed, rate, cpu_clock_hz, phase))
-}
-
-/// Mixes `virtual_value` and `ring_value` in the ratio `parts - 1` to 1.
-fn blend_toward_ring(virtual_value: i32, ring_value: i32, parts: i64) -> i32 {
-    ((i64::from(virtual_value) * (parts - 1) + i64::from(ring_value)) / parts) as i32
-}
-
-/// Returns `index` wrapped into the ring memory.
-fn ring_index(index: u32) -> u32 {
-    index & RING_INDEX_MASK
 }
 
 /// Returns the interrupt threshold in bytes of an A46Ah threshold code.
@@ -477,18 +375,7 @@ fn irq_threshold_bytes(code: u8) -> i32 {
     }
 }
 
-/// Creates the stereo PCM resampler from the PCM rate to the output rate.
-fn new_resampler(pcm_rate: u32, output_rate: u32) -> ResamplerFir {
-    ResamplerFir::new_from_hz(
-        OUTPUT_CHANNELS,
-        pcm_rate,
-        output_rate,
-        RESAMPLER_LATENCY,
-        RESAMPLER_ATTENUATION,
-    )
-}
-
-/// Fill class of the CPU view of the FIFO.
+/// Fill class of the FIFO.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FifoFill {
     /// The FIFO holds its full capacity.
@@ -527,86 +414,80 @@ impl DacControlWrite {
 /// PCM86 FIFO and D/A converter.
 struct Pcm86 {
     state: Pcm86State,
-    buffer: Box<[u8; RING_SIZE]>,
-    pcm_resampler: ResamplerFir,
-    /// Converted stereo frames at the PCM rate that wait for the resampler.
-    pcm_input_buffer: Vec<f32>,
-    pcm_resample_output: Vec<f32>,
+    fifo: Box<[u8; FIFO_CAPACITY as usize]>,
+    /// Clock of all cycle parameters.
+    cycle_clock: Clock,
+    cpu_clock_hz: u32,
+    /// Converted sample frames.
+    stream: SampleStream<[f32; 2]>,
+    lr_clock: LrClock,
     /// Interrupt line change for the next action drain.
     pending_irq_change: Option<bool>,
     /// CPU clock divided by the PIT clock, at least 1.
     clock_multiple: u64,
     /// Whether the next action drain recomputes the interrupt check timer.
     needs_reschedule: bool,
-    /// Milliseconds for which `level` stayed below `virtual_level`.
-    underrun_milliseconds: i32,
-    /// CPU cycle of the last level reconciliation.
-    last_reconcile_cycle: u64,
-    /// CPU cycle of the last audio output frame.
-    last_generate_cycle: u64,
 }
 
 impl Pcm86 {
     /// Creates the FIFO in its reset state.
-    fn new(sample_rate: u32, cpu_clock_hz: u32, pit_clock_hz: u32) -> Self {
-        let resampler = new_resampler(DAC_SAMPLE_RATES[0], sample_rate);
-        let output_size = resampler.buffer_size_output();
+    fn new(cpu_clock_hz: u32, pit_clock_hz: u32) -> Self {
         let clock_multiple = u64::from((cpu_clock_hz / pit_clock_hz).max(1));
+        let cycle_clock = Clock::new(Rate::from_hertz(cpu_clock_hz));
+        let start = cycle_clock.time(0);
         Self {
             state: Pcm86State {
                 irq_wait_cycles: DATA_WRITE_IRQ_WAIT_PIT_CLOCKS * clock_multiple,
                 ..Pcm86State::default()
             },
-            buffer: Box::new([0u8; RING_SIZE]),
-            pcm_resampler: resampler,
-            pcm_input_buffer: Vec::new(),
-            pcm_resample_output: vec![0.0; output_size],
+            fifo: Box::new([0; FIFO_CAPACITY as usize]),
+            cycle_clock,
+            cpu_clock_hz,
+            stream: SampleStream::new(PCM86_RATES[0], start, RESERVED_FRAMES),
+            lr_clock: LrClock::starting_at(0, start),
             pending_irq_change: None,
             clock_multiple,
             needs_reschedule: false,
-            underrun_milliseconds: 0,
-            last_reconcile_cycle: 0,
-            last_generate_cycle: 0,
         }
     }
 
-    /// Captures the FIFO contents, registers and resampler history.
+    /// Captures the FIFO contents, registers and waiting frames.
     fn capture_state(&self) -> Pcm86RuntimeState {
         Pcm86RuntimeState {
             state: self.state.clone(),
-            buffer: self.buffer.to_vec().into_boxed_slice(),
-            resampler: self.pcm_resampler.capture_state(),
-            pcm_input_buffer: self.pcm_input_buffer.clone(),
+            fifo: self.fifo.to_vec().into_boxed_slice(),
+            stream: self.stream.clone(),
+            lr_clock: self.lr_clock,
             pending_irq_change: self.pending_irq_change,
             clock_multiple: self.clock_multiple,
             needs_reschedule: self.needs_reschedule,
-            underrun_milliseconds: self.underrun_milliseconds,
-            last_reconcile_cycle: self.last_reconcile_cycle,
-            last_generate_cycle: self.last_generate_cycle,
         }
     }
 
-    /// Checks the indices and the clock configuration of a saved FIFO.
+    /// Checks the counters and the clocks of a saved FIFO.
     fn validate_state(
         &self,
         state: &Pcm86RuntimeState,
     ) -> Result<(), save_state::StateValidationError> {
-        let fifo = &state.state;
-        if state.buffer.len() != RING_SIZE
+        let registers = &state.state;
+        let rate_code = rate_code(registers.fifo_control);
+        state.stream.validate_state(&())?;
+        state.lr_clock.clock.validate_state(&())?;
+        if state.fifo.len() != FIFO_CAPACITY as usize
             || state.clock_multiple != self.clock_multiple
-            || fifo.write_index > RING_INDEX_MASK
-            || fifo.read_index > RING_INDEX_MASK
-            || fifo.wavestar_matched_bytes > WAVESTAR_SEQUENCE.len() as u8
-            || !fifo.sample_remainder.0.is_finite()
-            || !fifo.virtual_level_remainder.0.is_finite()
-            || !fifo.dac_clock_remainder.0.is_finite()
-            || !state.pcm_input_buffer.len().is_multiple_of(2)
+            || state.stream.rate() != PCM86_RATES[rate_code]
+            || state.lr_clock.clock.rate() != LrClock::change_rate(rate_code)
+            || registers.read_index > FIFO_INDEX_MASK
+            || !(0..=FIFO_CAPACITY).contains(&registers.level)
+            || !(1..=IRQ_THRESHOLD_LARGEST_BYTES).contains(&registers.irq_threshold_bytes)
+            || registers.irq_wait_cycles != self.state.irq_wait_cycles
+            || registers.wavestar_matched_bytes > WAVESTAR_SEQUENCE.len() as u8
         {
             return Err(save_state::StateValidationError::new(
                 "PCM86 streaming state is invalid",
             ));
         }
-        self.pcm_resampler.validate_state(&state.resampler)
+        Ok(())
     }
 
     /// Restores a saved FIFO after validation.
@@ -615,24 +496,23 @@ impl Pcm86 {
         state: Pcm86RuntimeState,
     ) -> Result<(), save_state::StateValidationError> {
         self.validate_state(&state)?;
-        self.pcm_resampler.restore_state(state.resampler)?;
         self.state = state.state;
-        self.buffer.copy_from_slice(&state.buffer);
-        self.pcm_input_buffer = state.pcm_input_buffer;
+        self.fifo.copy_from_slice(&state.fifo);
+        self.stream.restore_state(state.stream)?;
+        self.lr_clock = state.lr_clock;
         self.pending_irq_change = state.pending_irq_change;
         self.needs_reschedule = state.needs_reschedule;
-        self.underrun_milliseconds = state.underrun_milliseconds;
-        self.last_reconcile_cycle = state.last_reconcile_cycle;
-        self.last_generate_cycle = state.last_generate_cycle;
-        self.pcm_resample_output.clear();
-        self.pcm_resample_output
-            .resize(self.pcm_resampler.buffer_size_output(), 0.0);
         Ok(())
     }
 
-    /// Returns the sampling rate selected in A468h.
-    fn sample_rate_hz(&self) -> u32 {
-        DAC_SAMPLE_RATES[(self.state.fifo_control & FIFO_CONTROL_RATE_MASK) as usize]
+    /// Returns the rate code selected in A468h.
+    fn rate_code(&self) -> usize {
+        rate_code(self.state.fifo_control)
+    }
+
+    /// Returns the shift from sample frames to bytes for the selected format.
+    fn frame_shift(&self) -> u8 {
+        frame_shift(self.state.dac_control)
     }
 
     /// Returns whether the D/A converter runs.
@@ -648,19 +528,11 @@ impl Pcm86 {
     /// Reads a PCM86 port at `current_cycle`.
     ///
     /// `irq_check_pending` tells whether an interrupt check timer is scheduled.
-    fn read_port(
-        &mut self,
-        port: u16,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        irq_check_pending: bool,
-    ) -> u8 {
+    fn read_port(&mut self, port: u16, current_cycle: u64, irq_check_pending: bool) -> u8 {
         match port {
             PORT_SOUND_ID => self.state.sound_flags,
-            PORT_FIFO_STATUS_VOLUME => self.read_fifo_status(current_cycle, cpu_clock_hz),
-            PORT_FIFO_CONTROL => {
-                self.read_fifo_control(current_cycle, cpu_clock_hz, irq_check_pending)
-            }
+            PORT_FIFO_STATUS_VOLUME => self.read_fifo_status(current_cycle),
+            PORT_FIFO_CONTROL => self.read_fifo_control(current_cycle, irq_check_pending),
             PORT_DAC_CONTROL => self.state.dac_control,
             PORT_DSP_CONTROL => OPEN_BUS,
             PORT_DSP_DATA => self.read_wavestar_status(),
@@ -669,15 +541,16 @@ impl Pcm86 {
         }
     }
 
-    /// Returns the A466h status: the fill flags of the CPU view and the L/R clock.
-    fn read_fifo_status(&mut self, current_cycle: u64, cpu_clock_hz: u32) -> u8 {
-        self.update_buffer_state(current_cycle, cpu_clock_hz);
+    /// Returns the A466h status: the fill flags and the L/R clock.
+    fn read_fifo_status(&mut self, current_cycle: u64) -> u8 {
+        self.sync(current_cycle);
         let fill_flags = match self.fifo_fill() {
             FifoFill::Full => FIFO_STATUS_FULL,
             FifoFill::Empty => FIFO_STATUS_EMPTY,
             FifoFill::Partial => 0,
         };
-        let clock_flag = if self.dac_clock_high(current_cycle, cpu_clock_hz) {
+        let time = self.cycle_clock.time(current_cycle);
+        let clock_flag = if self.lr_clock.is_high(time) {
             FIFO_STATUS_LR_CLOCK
         } else {
             0
@@ -686,13 +559,8 @@ impl Pcm86 {
     }
 
     /// Returns A468h with the interrupt request flag of the current FIFO state.
-    fn read_fifo_control(
-        &mut self,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        irq_check_pending: bool,
-    ) -> u8 {
-        self.update_buffer_state(current_cycle, cpu_clock_hz);
+    fn read_fifo_control(&mut self, current_cycle: u64, irq_check_pending: bool) -> u8 {
+        self.sync(current_cycle);
         let request_flag = if self.irq_condition_met(current_cycle, irq_check_pending) {
             FIFO_CONTROL_IRQ_REQUEST
         } else {
@@ -701,26 +569,15 @@ impl Pcm86 {
         (self.state.fifo_control & !FIFO_CONTROL_IRQ_REQUEST) | request_flag
     }
 
-    /// Returns the fill class of the CPU view of the FIFO.
+    /// Returns the fill class of the FIFO.
     fn fifo_fill(&self) -> FifoFill {
-        let view = self.state.virtual_level;
-        if view >= FIFO_CAPACITY {
+        if self.state.level >= FIFO_CAPACITY {
             FifoFill::Full
-        } else if self.holds_frame(view) {
+        } else if self.state.level >= 1 << self.frame_shift() {
             FifoFill::Partial
         } else {
             FifoFill::Empty
         }
-    }
-
-    /// Returns whether `bytes` cover at least one complete sample frame.
-    fn holds_frame(&self, bytes: i32) -> bool {
-        bytes > self.state.frame_mask as i32
-    }
-
-    /// Returns whether the ring memory holds at least one complete sample frame.
-    fn ring_holds_frame(&self) -> bool {
-        self.holds_frame(self.state.level)
     }
 
     /// Returns the WaveStar status of port 0xA464 and toggles it.
@@ -747,9 +604,7 @@ impl Pcm86 {
     ///
     /// A set request flag stays active. Otherwise the FIFO level sets the flag
     /// once the data write delay has passed and no interrupt check timer is
-    /// scheduled. Both counts take part: the CPU view at or below the
-    /// threshold, or a ring level that holds a frame and lies at or below the
-    /// threshold.
+    /// scheduled.
     fn irq_condition_met(&mut self, current_cycle: u64, irq_check_pending: bool) -> bool {
         if !self.irq_enabled() {
             return false;
@@ -768,23 +623,13 @@ impl Pcm86 {
         current_cycle.wrapping_sub(self.state.irq_wait_start_cycle) >= self.state.irq_wait_cycles
     }
 
-    /// Returns whether the CPU view, or a ring level with a complete frame, is
-    /// at or below the interrupt threshold.
+    /// Returns whether the FIFO level is at or below the interrupt threshold.
     fn level_reached_threshold(&self) -> bool {
-        let threshold = self.state.irq_threshold_bytes;
-        self.state.virtual_level <= threshold
-            || (self.ring_holds_frame() && self.state.level <= threshold)
+        self.state.level <= self.state.irq_threshold_bytes
     }
 
     /// Writes a PCM86 port at `current_cycle`.
-    fn write_port(
-        &mut self,
-        port: u16,
-        value: u8,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        sample_rate: u32,
-    ) {
+    fn write_port(&mut self, port: u16, value: u8, current_cycle: u64) {
         match port {
             PORT_SOUND_ID => {
                 self.state.sound_flags = (self.state.sound_flags & !SOUND_ID_WRITABLE_MASK)
@@ -793,22 +638,28 @@ impl Pcm86 {
             PORT_FIFO_STATUS_VOLUME => {
                 let line = usize::from(value >> VOLUME_LINE_SHIFT);
                 if line == VOLUME_LINE_PCM {
-                    self.update_buffer_state(current_cycle, cpu_clock_hz);
+                    self.sync(current_cycle);
                 }
                 self.state.volume_levels[line] = value & VOLUME_LEVEL_MASK;
             }
             PORT_FIFO_CONTROL => {
-                self.update_buffer_state(current_cycle, cpu_clock_hz);
-                self.write_fifo_control(value, current_cycle, sample_rate);
+                self.sync(current_cycle);
+                self.write_fifo_control(value, current_cycle);
             }
             PORT_DAC_CONTROL => {
-                self.update_buffer_state(current_cycle, cpu_clock_hz);
+                self.sync(current_cycle);
                 self.write_dac_control(value);
             }
-            PORT_FIFO_DATA => self.push_byte(value, current_cycle),
+            PORT_FIFO_DATA => {
+                self.sync(current_cycle);
+                self.push_byte(value, current_cycle);
+            }
             PORT_DSP_CONTROL => self.write_wavestar_handshake(value),
             PORT_DSP_DATA => self.write_wavestar_mode(value),
-            PORT_MUTE => self.state.mute = value,
+            PORT_MUTE => {
+                self.sync(current_cycle);
+                self.state.mute = value;
+            }
             _ => {}
         }
     }
@@ -816,56 +667,46 @@ impl Pcm86 {
     /// Applies a write to the FIFO control register.
     ///
     /// A rising reset bit empties the FIFO. A rising reset or run bit restarts
-    /// the converter clocks. A new rate code selects a new overflow margin and
-    /// resampler.
-    fn write_fifo_control(&mut self, value: u8, current_cycle: u64, sample_rate: u32) {
+    /// the converter clock. A new rate code applies after the present sample
+    /// period.
+    fn write_fifo_control(&mut self, value: u8, current_cycle: u64) {
         let previous = std::mem::replace(&mut self.state.fifo_control, value);
         let raised = value & !previous;
         if raised & FIFO_CONTROL_RESET != 0 {
             self.clear_fifo(current_cycle);
         }
         if raised & (FIFO_CONTROL_RESET | FIFO_CONTROL_RUN) != 0 {
-            self.restart_clocks(current_cycle);
+            self.restart_clock(current_cycle);
+        } else if (previous ^ value) & FIFO_CONTROL_RATE_MASK != 0 {
+            let time = self.cycle_clock.time(current_cycle);
+            self.stream.set_rate(PCM86_RATES[self.rate_code()]);
+            self.lr_clock.set_rate(self.rate_code(), time);
         }
         self.write_irq_request_flag(value & FIFO_CONTROL_IRQ_REQUEST != 0, current_cycle);
-        if (previous ^ value) & FIFO_CONTROL_RATE_MASK != 0 {
-            self.select_rate(sample_rate);
-        }
         self.request_reschedule_after_data();
     }
 
-    /// Empties the ring memory and both level counts.
+    /// Empties the FIFO.
     fn clear_fifo(&mut self, current_cycle: u64) {
-        self.state.write_index = 0;
         self.state.read_index = 0;
         self.state.level = 0;
-        self.state.virtual_level = 0;
         self.state.irq_wait_start_cycle = current_cycle;
     }
 
     /// Applies bit 4 of an A468h write.
     ///
-    /// A 0 clears the request flag and the interrupt line, and an empty CPU
-    /// view restarts the data write delay. The flag then sets whenever the CPU
-    /// view is at or below the threshold.
+    /// A 0 clears the request flag and the interrupt line, and an empty FIFO
+    /// restarts the data write delay. The flag then sets whenever the FIFO
+    /// level is at or below the threshold.
     fn write_irq_request_flag(&mut self, keep_request: bool, current_cycle: u64) {
         if !keep_request {
             self.state.irq_request = false;
             self.pending_irq_change = Some(false);
-            if self.state.virtual_level == 0 {
+            if self.state.level == 0 {
                 self.state.irq_wait_start_cycle = current_cycle;
             }
         }
-        self.state.irq_request |= self.state.virtual_level <= self.state.irq_threshold_bytes;
-    }
-
-    /// Applies the rate code of A468h: the overflow margin and the resampler.
-    fn select_rate(&mut self, output_rate: u32) {
-        self.state.overflow_margin =
-            overflow_margin(self.state.fifo_control, self.state.frame_shift);
-        self.pcm_resampler = new_resampler(self.sample_rate_hz(), output_rate);
-        self.pcm_resample_output
-            .resize(self.pcm_resampler.buffer_size_output(), 0.0);
+        self.state.irq_request |= self.level_reached_threshold();
     }
 
     /// Requests a new interrupt check time when FIFO data is waiting for its
@@ -874,14 +715,13 @@ impl Pcm86 {
         self.needs_reschedule |= self.state.data_written;
     }
 
-    /// Restarts the converter clocks of the audio output, the CPU view and
-    /// the L/R clock bit at `current_cycle`.
-    fn restart_clocks(&mut self, current_cycle: u64) {
-        self.state.virtual_level_cycle = current_cycle;
-        self.state.sample_remainder = FmSampleRemainder::default();
-        self.state.virtual_level_remainder = FmSampleRemainder::default();
-        self.state.dac_clock_cycle = current_cycle;
-        self.state.dac_clock_remainder = FmSampleRemainder::default();
+    /// Starts a sample period at `current_cycle`. The first frame is at its end.
+    fn restart_clock(&mut self, current_cycle: u64) {
+        let rate = PCM86_RATES[self.rate_code()];
+        let start = self.cycle_clock.time(current_cycle);
+        self.stream
+            .restart(rate, Clock::starting_at(rate, start).time(1));
+        self.lr_clock = LrClock::starting_at(self.rate_code(), start);
     }
 
     /// Applies a write to A46Ah: the interrupt threshold while the interrupt
@@ -890,61 +730,38 @@ impl Pcm86 {
         match DacControlWrite::decode(value, self.irq_enabled()) {
             DacControlWrite::Ignored => return,
             DacControlWrite::Threshold(bytes) => self.state.irq_threshold_bytes = bytes,
-            DacControlWrite::Format(dac_control) => self.select_format(dac_control),
+            DacControlWrite::Format(dac_control) => self.state.dac_control = dac_control,
         }
         self.request_reschedule_after_data();
     }
 
-    /// Applies a D/A converter control value: the frame size and the overflow
-    /// margin that depends on it.
-    fn select_format(&mut self, dac_control: u8) {
-        self.state.dac_control = dac_control;
-        self.state.frame_shift = frame_shift(dac_control);
-        self.state.frame_mask = frame_mask(self.state.frame_shift);
-        self.state.overflow_margin =
-            overflow_margin(self.state.fifo_control, self.state.frame_shift);
-    }
-
     /// Appends one byte to the FIFO and delays the level interrupt.
+    ///
+    /// The full FIFO first discards its oldest four bytes. This number is a
+    /// multiple of every frame size and keeps the channels aligned.
     fn push_byte(&mut self, value: u8, current_cycle: u64) {
-        if self.state.virtual_level < FIFO_CAPACITY {
-            self.state.virtual_level += 1;
+        let state = &mut self.state;
+        if state.level >= FIFO_CAPACITY {
+            state.read_index = (state.read_index + OVERFLOW_DISCARD_BYTES) & FIFO_INDEX_MASK;
+            state.level -= OVERFLOW_DISCARD_BYTES as i32;
         }
-        self.append_to_ring(value);
+        let index = (state.read_index + state.level as u32) & FIFO_INDEX_MASK;
+        self.fifo[index as usize] = value;
+        state.level += 1;
         self.state.data_written = true;
         self.state.irq_wait_start_cycle = current_cycle + self.data_write_delay();
     }
 
-    /// Stores a byte at the write index of the ring memory.
-    ///
-    /// The ring memory drops its oldest frame when it runs past the FIFO
-    /// capacity plus the overflow margin.
-    fn append_to_ring(&mut self, value: u8) {
-        let index = self.state.write_index;
-        self.buffer[index as usize] = value;
-        self.state.write_index = ring_index(index + 1);
-        self.state.level += 1;
-        if self.state.level >= FIFO_CAPACITY + self.state.overflow_margin {
-            self.discard_oldest(OVERFLOW_DROP_BYTES);
-        }
-    }
-
-    /// Drops the oldest `bytes` of the ring memory.
-    fn discard_oldest(&mut self, bytes: i32) {
-        self.state.level -= bytes;
-        self.state.read_index = ring_index(self.state.read_index + bytes as u32);
-    }
-
     /// Returns the delay of the level interrupt after a data write in CPU cycles.
     ///
-    /// The delay is the full data write wait while the CPU view holds more
-    /// than twice the threshold or is full. Below that the wait shrinks by the
-    /// share of the threshold in 8 KiB, down to zero.
+    /// The delay is the full data write wait while the FIFO holds more than
+    /// twice the threshold or is full. Below that the wait shrinks by the share
+    /// of the threshold in 8 KiB, down to zero.
     fn data_write_delay(&self) -> u64 {
         let wait = self.state.irq_wait_cycles;
         let threshold = self.state.irq_threshold_bytes;
-        let view = self.state.virtual_level;
-        if view >= FIFO_CAPACITY || view > threshold * 2 {
+        let level = self.state.level;
+        if level >= FIFO_CAPACITY || level > threshold * 2 {
             return wait;
         }
         let shortening = wait * threshold as u64 / IRQ_WAIT_SCALE_BYTES as u64;
@@ -983,159 +800,57 @@ impl Pcm86 {
         self.state.wavestar_value = status;
     }
 
-    /// Lowers the CPU view of the FIFO level by the frames that the converter
-    /// clock consumed up to `current_cycle`.
-    fn update_buffer_state(&mut self, current_cycle: u64, cpu_clock_hz: u32) {
+    /// Converts the frames up to `current_cycle`.
+    fn sync(&mut self, current_cycle: u64) {
+        self.convert_until(self.cycle_clock.time(current_cycle));
+    }
+
+    /// Converts the frames up to `time`, with the frame at this instant included.
+    fn convert_until(&mut self, time: OutputTime) {
         if !self.is_playing() {
             return;
         }
-        let rate = self.sample_rate_hz();
-        let consumed = step_converter_clock(
-            &mut self.state.virtual_level_cycle,
-            &mut self.state.virtual_level_remainder,
-            current_cycle,
-            rate,
-            cpu_clock_hz,
-        );
-        if let Some(frames) = consumed {
-            self.consume_view_frames(frames);
+        let frames = self.stream.due_samples(time);
+        if frames > 0 {
+            let gain = self.output_gain();
+            self.stream.extend(
+                (0..frames)
+                    .map(|_| take_frame(&mut self.state, &self.fifo).map(|side| side * gain)),
+            );
         }
     }
 
-    /// Lowers the CPU view by `frames` sample frames. A view that drops below
-    /// zero keeps only the bytes of an incomplete frame.
-    fn consume_view_frames(&mut self, frames: u64) {
-        let bytes = i32::try_from(frames << self.state.frame_shift).unwrap_or(i32::MAX);
-        let lowered = self.state.virtual_level.saturating_sub(bytes);
-        self.state.virtual_level = if lowered < 0 {
-            lowered.rem_euclid(1 << self.state.frame_shift)
+    /// Returns the gain of the volume line and the mute bit.
+    fn output_gain(&self) -> f32 {
+        if self.state.mute & MUTE_OUTPUT != 0 {
+            0.0
         } else {
-            lowered
-        };
-    }
-
-    /// Returns the L/R clock bit of port 0xA466 at `current_cycle`. The bit is
-    /// high in the second half of each sample period.
-    fn dac_clock_high(&mut self, current_cycle: u64, cpu_clock_hz: u32) -> bool {
-        let rate = self.sample_rate_hz();
-        step_converter_clock(
-            &mut self.state.dac_clock_cycle,
-            &mut self.state.dac_clock_remainder,
-            current_cycle,
-            rate,
-            cpu_clock_hz,
-        );
-        self.state.dac_clock_remainder.0 >= LR_CLOCK_HIGH_PHASE
-    }
-
-    /// Compares the ring level with the CPU view after audio output.
-    ///
-    /// A ring level below the CPU view counts as underrun time and may lower
-    /// the CPU view. A ring level at or above the CPU view clears the underrun
-    /// time and may raise the CPU view.
-    fn reconcile_buffers(&mut self, current_cycle: u64, cpu_clock_hz: u32) {
-        let step_milliseconds = self.milliseconds_since_reconcile(current_cycle, cpu_clock_hz);
-        let ring_lead = self.state.level - self.state.virtual_level;
-        if ring_lead < 0 {
-            self.underrun_milliseconds =
-                self.underrun_milliseconds.saturating_add(step_milliseconds);
-            self.correct_underrun(ring_lead);
-        } else {
-            self.underrun_milliseconds = 0;
-            self.correct_ring_lead(ring_lead);
+            pcm86_volume(self.state.volume_levels[VOLUME_LINE_PCM])
         }
     }
 
-    /// Returns the milliseconds since the previous reconciliation and records
-    /// `current_cycle` as the new one. The first reconciliation counts zero.
-    fn milliseconds_since_reconcile(&mut self, current_cycle: u64, cpu_clock_hz: u32) -> i32 {
-        let previous = std::mem::replace(&mut self.last_reconcile_cycle, current_cycle);
-        if previous == 0 {
-            return 0;
-        }
-        let elapsed = current_cycle.saturating_sub(previous) as i64;
-        (elapsed * MILLISECONDS_PER_SECOND / i64::from(cpu_clock_hz)) as i32
-    }
-
-    /// Lowers the CPU view towards the ring level when the ring level lags by
-    /// at least one threshold and the CPU view lies below the threshold. The
-    /// correction is a whole number of 4-byte steps, rounded towards the
-    /// larger correction.
-    fn correct_underrun(&mut self, ring_lead: i32) {
-        let threshold = self.state.irq_threshold_bytes;
-        if ring_lead > -threshold || self.state.virtual_level >= threshold {
-            return;
-        }
-        let aligned = ring_lead.div_euclid(FRAME_ALIGNMENT_BYTES) * FRAME_ALIGNMENT_BYTES;
-        self.state.virtual_level += aligned;
-    }
-
-    /// Raises the CPU view when the ring level leads by more than three
-    /// thresholds, the CPU view lies above the threshold and the ring level
-    /// holds a frame. The step is an eighth of the lead plus three thresholds.
-    fn correct_ring_lead(&mut self, ring_lead: i32) {
-        let threshold = self.state.irq_threshold_bytes;
-        let tolerance = threshold * RING_LEAD_TOLERANCE_THRESHOLDS;
-        if ring_lead > tolerance && self.state.virtual_level > threshold && self.ring_holds_frame()
-        {
-            self.state.virtual_level += (ring_lead + tolerance) / RING_LEAD_CATCH_UP_DIVISOR;
-        }
-    }
-
-    /// Returns the CPU cycle at which the CPU view reaches the threshold, or
+    /// Returns the CPU cycle at which the FIFO level reaches the threshold, or
     /// `None` when it is already there or the converter is stopped.
-    ///
-    /// A lasting underrun blends the distance towards the ring level when the
-    /// ring level holds a frame and lies closer to the threshold.
-    fn calculate_next_irq_cycle(&self, current_cycle: u64, cpu_clock_hz: u32) -> Option<u64> {
+    fn calculate_next_irq_cycle(&self, current_cycle: u64) -> Option<u64> {
         if !self.is_playing() {
             return None;
         }
-        let threshold = self.state.irq_threshold_bytes;
-        let view_distance = self.state.virtual_level - threshold;
-        if view_distance <= 0 {
-            return None;
-        }
-        let ring_distance = self.state.level - threshold;
-        let distance = match self.underrun_blend_parts() {
-            Some(parts) if self.ring_holds_frame() && ring_distance < view_distance => {
-                blend_toward_ring(view_distance, ring_distance, parts)
-            }
-            _ => view_distance,
-        };
-        let distance = u32::try_from(distance).ok().filter(|&bytes| bytes > 0)?;
-        let frames = distance.div_ceil(1 << self.state.frame_shift);
-        let cycles = u64::from(frames) * u64::from(cpu_clock_hz) / u64::from(self.sample_rate_hz());
+        let distance = u32::try_from(self.state.level - self.state.irq_threshold_bytes)
+            .ok()
+            .filter(|&bytes| bytes > 0)?;
+        let frames = distance.div_ceil(1 << self.frame_shift());
+        let dac_clocks = u64::from(frames * DAC_FRAME_CLOCKS[self.rate_code()]);
+        let cycles = dac_clocks * u64::from(self.cpu_clock_hz) / u64::from(DAC_CLOCK_HZ);
         Some(current_cycle + cycles.max(1))
-    }
-
-    /// Returns the blend parts of the interrupt timer distance for the current
-    /// underrun time, or `None` for an underrun that is too short.
-    fn underrun_blend_parts(&self) -> Option<i64> {
-        match self.underrun_milliseconds {
-            milliseconds if milliseconds > UNDERRUN_SEVERE_MILLISECONDS => {
-                Some(UNDERRUN_SEVERE_BLEND_PARTS)
-            }
-            milliseconds if milliseconds > UNDERRUN_MODERATE_MILLISECONDS => {
-                Some(UNDERRUN_MODERATE_BLEND_PARTS)
-            }
-            _ => None,
-        }
     }
 
     /// Runs the scheduled interrupt check.
     ///
-    /// After a data write the check raises the interrupt when the CPU view is
-    /// at or below the threshold, or when the ring level holds a frame and a
-    /// blend of four parts CPU view and one part ring level is at or below the
-    /// threshold. Every other case requests a new check time.
-    fn run_irq_check(&mut self, current_cycle: u64, cpu_clock_hz: u32) {
-        let raise = self.state.data_written && {
-            self.update_buffer_state(current_cycle, cpu_clock_hz);
-            self.reconcile_buffers(current_cycle, cpu_clock_hz);
-            self.check_timer_level_reached()
-        };
-        if raise {
+    /// After a data write the check raises the interrupt when the FIFO level is
+    /// at or below the threshold. Every other case requests a new check time.
+    fn run_irq_check(&mut self, current_cycle: u64) {
+        self.sync(current_cycle);
+        if self.state.data_written && self.level_reached_threshold() {
             self.state.data_written = false;
             self.state.irq_request = true;
             self.pending_irq_change = Some(true);
@@ -1144,33 +859,21 @@ impl Pcm86 {
         }
     }
 
-    /// Returns whether the interrupt check timer finds the FIFO level at the
-    /// threshold.
-    fn check_timer_level_reached(&self) -> bool {
-        let threshold = self.state.irq_threshold_bytes;
-        let blended = blend_toward_ring(
-            self.state.virtual_level,
-            self.state.level,
-            IRQ_CHECK_BLEND_PARTS,
-        );
-        self.state.virtual_level <= threshold || (self.ring_holds_frame() && blended <= threshold)
-    }
-
     /// Checks the FIFO interrupt condition when an FM timer fires and returns
     /// whether the interrupt request is active.
-    fn fm_timer_irq_check(&mut self, current_cycle: u64, cpu_clock_hz: u32) -> bool {
-        self.update_buffer_state(current_cycle, cpu_clock_hz);
+    fn fm_timer_irq_check(&mut self, current_cycle: u64) -> bool {
+        self.sync(current_cycle);
         self.irq_condition_met(current_cycle, false)
     }
 
     /// Takes a pending reschedule request and returns the CPU cycle of the
     /// next interrupt check while the converter runs.
-    fn take_irq_check_schedule(&mut self, current_cycle: u64, cpu_clock_hz: u32) -> Option<u64> {
+    fn take_irq_check_schedule(&mut self, current_cycle: u64) -> Option<u64> {
         let requested = std::mem::take(&mut self.needs_reschedule);
         if !requested || !self.is_playing() {
             return None;
         }
-        let fire_cycle = match self.calculate_next_irq_cycle(current_cycle, cpu_clock_hz) {
+        let fire_cycle = match self.calculate_next_irq_cycle(current_cycle) {
             Some(fire_cycle) => fire_cycle,
             None => self.threshold_reached_check_cycle(current_cycle),
         };
@@ -1191,137 +894,51 @@ impl Pcm86 {
         current_cycle + IRQ_RETRY_PIT_CLOCKS * self.clock_multiple
     }
 
-    /// Fills `output` with interleaved stereo `[L, R, L, R, ...]` at the PCM
-    /// source rate. Returns the number of floats written (always even).
-    #[cfg(test)]
-    fn drain_samples(&mut self, output: &mut [f32]) -> usize {
-        convert_frames(&mut self.state, &self.buffer, output)
-    }
-
-    /// Converts the frames due since the last audio output frame, resamples
-    /// them and mixes them into the output buffer at the given volume.
-    fn generate_samples(
-        &mut self,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) {
-        self.update_buffer_state(current_cycle, cpu_clock_hz);
-        self.reconcile_buffers(current_cycle, cpu_clock_hz);
-        let previous = std::mem::replace(&mut self.last_generate_cycle, current_cycle);
-        self.convert_due_frames(current_cycle.saturating_sub(previous), cpu_clock_hz);
-        self.mix_resampled(volume, output);
-    }
-
-    /// Appends the sample frames that `elapsed` CPU cycles cover to the
-    /// resampler input while the converter runs and the ring memory has data.
-    fn convert_due_frames(&mut self, elapsed: u64, cpu_clock_hz: u32) {
-        if elapsed == 0 || !self.is_playing() || self.state.level <= 0 {
-            return;
-        }
-        let rate = self.sample_rate_hz();
-        let frames = elapsed_frames(
-            elapsed,
-            rate,
-            cpu_clock_hz,
-            &mut self.state.sample_remainder,
-        ) as usize;
-        let start = self.pcm_input_buffer.len();
-        self.pcm_input_buffer
-            .resize(start + frames * OUTPUT_CHANNELS, 0.0);
-        convert_frames(
-            &mut self.state,
-            &self.buffer,
-            &mut self.pcm_input_buffer[start..],
-        );
-    }
-
-    /// Resamples the waiting input to the output rate and adds it to `output`
-    /// at `volume`. Input that does not fit into `output` waits for the next
-    /// frame.
-    fn mix_resampled(&mut self, volume: f32, output: &mut [f32]) {
-        let mut consumed_total = 0;
-        let mut unfilled = output;
-        while consumed_total < self.pcm_input_buffer.len() && !unfilled.is_empty() {
-            let chunk = unfilled.len().min(self.pcm_resample_output.len());
-            let scratch = &mut self.pcm_resample_output[..chunk];
-            let Ok((consumed, produced)) = self
-                .pcm_resampler
-                .resample(&self.pcm_input_buffer[consumed_total..], scratch)
-            else {
-                break;
-            };
-            let (mixed, rest) = std::mem::take(&mut unfilled).split_at_mut(produced);
-            for (target, sample) in mixed.iter_mut().zip(scratch.iter()) {
-                *target += sample * volume;
-            }
-            unfilled = rest;
-            consumed_total += consumed;
-            if consumed == 0 {
-                break;
-            }
-        }
-        self.pcm_input_buffer.drain(..consumed_total);
+    /// Writes the frames before the end of the open block of `mixer`.
+    fn write(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.convert_until(mixer.block_end());
+        self.stream.write(mixer, [gain; 2]);
     }
 }
 
-/// Reads the signed sample of `sample_bytes` bytes (big-endian) at ring index `index`.
-fn read_sample(buffer: &[u8; RING_SIZE], index: u32, sample_bytes: u32) -> f32 {
-    let high = buffer[(index & RING_INDEX_MASK) as usize];
+/// Reads the signed sample of `sample_bytes` bytes (big-endian) at `index`.
+fn read_sample(fifo: &[u8; FIFO_CAPACITY as usize], index: u32, sample_bytes: u32) -> f32 {
+    let high = fifo[(index & FIFO_INDEX_MASK) as usize];
     if sample_bytes == 1 {
         return f32::from(high as i8) / SAMPLE_SCALE_8BIT;
     }
-    let low = buffer[((index + 1) & RING_INDEX_MASK) as usize];
+    let low = fifo[((index + 1) & FIFO_INDEX_MASK) as usize];
     f32::from(i16::from_be_bytes([high, low])) / SAMPLE_SCALE_16BIT
 }
 
-/// Converts sample frames from the ring memory into interleaved stereo
-/// values `[L, R, L, R, ...]` and returns the number of values written.
+/// Takes one sample frame out of the FIFO and returns the levels of the left
+/// and the right channel.
 ///
-/// A stopped converter, a disabled format and a frame slot without a complete
-/// frame in the ring memory stay silent.
-fn convert_frames(state: &mut Pcm86State, buffer: &[u8; RING_SIZE], output: &mut [f32]) -> usize {
-    let value_count = output.len() / 2 * 2;
-    let output = &mut output[..value_count];
-    output.fill(0.0);
-
-    let format = state.dac_control & DAC_CONTROL_FORMAT_MASK;
-    let frame_bytes = bytes_per_frame(format) as u32;
-    if state.fifo_control & FIFO_CONTROL_RUN == 0 || state.level <= 0 || frame_bytes == 0 {
-        return value_count;
+/// A FIFO without a complete frame keeps its bytes and gives the level 0. A
+/// format without an output channel takes the bytes of one channel and stays
+/// silent.
+fn take_frame(state: &mut Pcm86State, fifo: &[u8; FIFO_CAPACITY as usize]) -> [f32; 2] {
+    let frame_bytes = 1 << frame_shift(state.dac_control);
+    if state.level < frame_bytes {
+        return [0.0; 2];
     }
-    let sample_bytes = if format & DAC_FORMAT_8BIT != 0 { 1 } else { 2 };
-    let gain = if state.mute & MUTE_OUTPUT != 0 {
-        0.0
+    let sample_bytes = if state.dac_control & DAC_FORMAT_8BIT != 0 {
+        1
     } else {
-        pcm86_volume(state.volume_levels[VOLUME_LINE_PCM])
+        2
     };
-
-    for frame in output.as_chunks_mut::<2>().0 {
-        if state.level < frame_bytes as i32 {
-            continue;
+    let mut index = state.read_index;
+    let levels = [DAC_OUTPUT_LEFT, DAC_OUTPUT_RIGHT].map(|output| {
+        if state.dac_control & output == 0 {
+            return 0.0;
         }
-        let mut offset = 0;
-        if format & DAC_OUTPUT_LEFT != 0 {
-            frame[0] = read_sample(buffer, state.read_index, sample_bytes) * gain;
-            offset += sample_bytes;
-        }
-        if format & DAC_OUTPUT_RIGHT != 0 {
-            frame[1] = read_sample(buffer, state.read_index + offset, sample_bytes) * gain;
-        }
-        state.read_index = (state.read_index + frame_bytes) & RING_INDEX_MASK;
-        state.level -= frame_bytes as i32;
-    }
-    value_count
-}
-
-/// Returns the bytes of one sample frame for the format bits of A46Ah.
-fn bytes_per_frame(format: u8) -> usize {
-    let channels =
-        usize::from(format & DAC_OUTPUT_LEFT != 0) + usize::from(format & DAC_OUTPUT_RIGHT != 0);
-    let sample_bytes = if format & DAC_FORMAT_8BIT != 0 { 1 } else { 2 };
-    channels * sample_bytes
+        let level = read_sample(fifo, index, sample_bytes);
+        index += sample_bytes;
+        level
+    });
+    state.read_index = (state.read_index + frame_bytes as u32) & FIFO_INDEX_MASK;
+    state.level -= frame_bytes;
+    levels
 }
 
 /// Converts an electronic volume attenuation value to a linear gain.
@@ -1374,7 +991,6 @@ pub struct Soundboard86 {
     /// Latest activity cycle for the FM and PCM86 timing bridge.
     chip_action_cycle: u64,
     pcm86: Pcm86,
-    sample_rate: u32,
     /// Whether an FM timer fired since the last action drain.
     fm_timer_just_fired: bool,
     action_buffer: Vec<Soundboard86Action>,
@@ -1394,7 +1010,6 @@ impl Soundboard86 {
     /// of the machine and sets the PCM86 interrupt timing.
     pub fn new(
         cpu_clock_hz: u32,
-        sample_rate: u32,
         rhythm_rom: Option<&[u8]>,
         adpcm_ram: bool,
         pit_clock_hz: u32,
@@ -1414,14 +1029,13 @@ impl Soundboard86 {
             core,
             cpu_clock_hz,
             chip_action_cycle: 0,
-            pcm86: Pcm86::new(sample_rate, cpu_clock_hz, pit_clock_hz),
-            sample_rate,
+            pcm86: Pcm86::new(cpu_clock_hz, pit_clock_hz),
             fm_timer_just_fired: false,
             action_buffer: Vec::new(),
         }
     }
 
-    /// Captures complete OPNA, PCM86, and resampler history.
+    /// Captures the complete OPNA and PCM86 state.
     pub fn save_state(&self) -> Soundboard86RuntimeState {
         Soundboard86RuntimeState {
             board: self.capture_board_state(),
@@ -1429,7 +1043,6 @@ impl Soundboard86 {
             pcm86: self.pcm86.capture_state(),
             cpu_clock_hz: self.cpu_clock_hz,
             chip_action_cycle: self.chip_action_cycle,
-            sample_rate: self.sample_rate,
             fm_timer_just_fired: self.fm_timer_just_fired,
         }
     }
@@ -1448,7 +1061,7 @@ impl Soundboard86 {
         &mut self,
         state: Soundboard86RuntimeState,
     ) -> Result<(), save_state::StateValidationError> {
-        if state.cpu_clock_hz != self.cpu_clock_hz || state.sample_rate != self.sample_rate {
+        if state.cpu_clock_hz != self.cpu_clock_hz {
             return Err(save_state::StateValidationError::new(
                 "PC-9801-86 clock configuration differs",
             ));
@@ -1605,31 +1218,23 @@ impl Soundboard86 {
 
     /// Reads a PCM86 port. `irq_check_pending` tells whether the PCM86
     /// interrupt check timer is scheduled.
-    pub fn pcm86_read(
-        &mut self,
-        port: u16,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        irq_check_pending: bool,
-    ) -> u8 {
-        self.pcm86
-            .read_port(port, current_cycle, cpu_clock_hz, irq_check_pending)
+    pub fn pcm86_read(&mut self, port: u16, current_cycle: u64, irq_check_pending: bool) -> u8 {
+        self.pcm86.read_port(port, current_cycle, irq_check_pending)
     }
 
     /// Writes a PCM86 port.
-    pub fn pcm86_write(&mut self, port: u16, value: u8, current_cycle: u64, cpu_clock_hz: u32) {
+    pub fn pcm86_write(&mut self, port: u16, value: u8, current_cycle: u64) {
         if port == PORT_SOUND_ID {
             self.state.extend_enabled = value & SOUND_ID_OPNA_EXTEND != 0;
         }
         self.chip_action_cycle = current_cycle;
-        self.pcm86
-            .write_port(port, value, current_cycle, cpu_clock_hz, self.sample_rate);
+        self.pcm86.write_port(port, value, current_cycle);
     }
 
     /// Handles the scheduled PCM86 interrupt check.
-    pub fn pcm86_timer_expired(&mut self, current_cycle: u64, cpu_clock_hz: u32) {
+    pub fn pcm86_timer_expired(&mut self, current_cycle: u64) {
         self.chip_action_cycle = current_cycle;
-        self.pcm86.run_irq_check(current_cycle, cpu_clock_hz);
+        self.pcm86.run_irq_check(current_cycle);
     }
 
     /// Returns the board interrupt line: the OPNA output unless masked, or
@@ -1646,7 +1251,6 @@ impl Soundboard86 {
     pub fn drain_actions(&mut self, pcm86_irq_pending: bool) -> &[Soundboard86Action] {
         self.action_buffer.clear();
         let current_cycle = self.chip_action_cycle;
-        let cpu_clock_hz = self.cpu_clock_hz;
         let was_merged = self.merged_irq();
 
         self.core.set_action_cycle(current_cycle);
@@ -1673,13 +1277,9 @@ impl Soundboard86 {
         }
         let fm_timer_fired = std::mem::take(&mut self.fm_timer_just_fired);
         if fm_timer_fired && !self.state.pcm86_irq_asserted && !pcm86_irq_pending {
-            self.state.pcm86_irq_asserted =
-                self.pcm86.fm_timer_irq_check(current_cycle, cpu_clock_hz);
+            self.state.pcm86_irq_asserted = self.pcm86.fm_timer_irq_check(current_cycle);
         }
-        if let Some(fire_cycle) = self
-            .pcm86
-            .take_irq_check_schedule(current_cycle, cpu_clock_hz)
-        {
+        if let Some(fire_cycle) = self.pcm86.take_irq_check_schedule(current_cycle) {
             self.action_buffer.push(Soundboard86Action::ScheduleTimer {
                 kind: Soundboard86Timer::Pcm86Irq,
                 fire_cycle,
@@ -1698,64 +1298,59 @@ impl Soundboard86 {
         self.action_buffer.as_slice()
     }
 
-    /// Writes the FM, ADPCM and SSG sound of the open block of `mixer`.
+    /// Writes the FM, ADPCM, SSG and PCM86 sound of the open block of `mixer`.
     pub fn write(&mut self, mixer: &mut StereoMixer, gain: f32) {
         self.core.write(mixer, gain);
-    }
-
-    /// Generates resampled PCM86 audio and mixes it into `output`.
-    ///
-    /// `output` is interleaved stereo (`[L, R, L, R, ...]`).
-    pub fn generate_pcm86_samples(
-        &mut self,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) {
-        self.pcm86
-            .generate_samples(current_cycle, cpu_clock_hz, volume, output);
+        self.pcm86.write(mixer, gain);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use allocation_counter::count_allocations;
+
     use super::*;
+    use crate::measurement::{assert_close, rise_frame};
 
     fn make_pcm86() -> Pcm86 {
-        let mut pcm = Pcm86::new(48000, 8_000_000, 1_996_800);
+        let mut pcm = Pcm86::new(8_000_000, 1_996_800);
         pcm.state.mute = 0x00;
         pcm
     }
 
     fn write_bytes(pcm: &mut Pcm86, data: &[u8]) {
         for &b in data {
-            if pcm.state.virtual_level < FIFO_CAPACITY {
-                pcm.state.virtual_level += 1;
-            }
-            pcm.buffer[pcm.state.write_index as usize] = b;
-            pcm.state.write_index = (pcm.state.write_index + 1) & RING_INDEX_MASK;
-            pcm.state.level += 1;
+            pcm.write_port(PORT_FIFO_DATA, b, 0);
         }
     }
 
     fn enable_playback(pcm: &mut Pcm86) {
-        pcm.state.fifo_control = 0x80;
+        pcm.write_port(PORT_FIFO_CONTROL, 0x80, 0);
+    }
+
+    /// Converts the next frames into interleaved values. A stopped converter
+    /// gives the value 0.
+    fn drain_samples(pcm: &mut Pcm86, output: &mut [f32]) {
+        output.fill(0.0);
+        for frame in output.as_chunks_mut::<2>().0 {
+            if pcm.is_playing() {
+                let gain = pcm.output_gain();
+                *frame = take_frame(&mut pcm.state, &pcm.fifo).map(|side| side * gain);
+            }
+        }
     }
 
     #[test]
     fn drain_16bit_big_endian_left_only() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x20; // 16-bit, L only
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x20 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0; // max volume
         enable_playback(&mut pcm);
 
         // Write 0x7F00 big-endian -> +32512 -> ~0.9922
         write_bytes(&mut pcm, &[0x7F, 0x00]);
         let mut out = [0.0f32; 2];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.9921875).abs() < 0.001, "L = {}", out[0]);
         assert_eq!(out[1], 0.0, "R should be 0.0 for L-only mode");
@@ -1765,15 +1360,13 @@ mod tests {
     fn drain_16bit_big_endian_right_only() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x10; // 16-bit, R only
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x10 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0;
         enable_playback(&mut pcm);
 
         // Write 0x8000 big-endian -> -32768 -> -1.0
         write_bytes(&mut pcm, &[0x80, 0x00]);
         let mut out = [0.0f32; 2];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0], 0.0, "L should be 0.0 for R-only mode");
         assert!((out[1] - (-1.0)).abs() < 0.001, "R = {}", out[1]);
@@ -1783,15 +1376,13 @@ mod tests {
     fn drain_16bit_stereo() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x30; // 16-bit stereo
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x30 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0;
         enable_playback(&mut pcm);
 
         // L = 0x4000 (+16384 -> 0.5), R = 0xC000 (-16384 -> -0.5)
         write_bytes(&mut pcm, &[0x40, 0x00, 0xC0, 0x00]);
         let mut out = [0.0f32; 2];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.5).abs() < 0.001, "L = {}", out[0]);
         assert!((out[1] - (-0.5)).abs() < 0.001, "R = {}", out[1]);
@@ -1801,8 +1392,6 @@ mod tests {
     fn drain_16bit_stereo_multiple_frames() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x30; // 16-bit stereo
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x30 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0;
         enable_playback(&mut pcm);
 
@@ -1810,7 +1399,7 @@ mod tests {
         // Frame 1: L=0, R=+32512
         write_bytes(&mut pcm, &[0x40, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x7F, 0x00]);
         let mut out = [0.0f32; 4];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert_eq!(out.len(), 4);
         assert!((out[0] - 0.5).abs() < 0.001, "F0 L = {}", out[0]);
         assert!((out[1] - (-0.5)).abs() < 0.001, "F0 R = {}", out[1]);
@@ -1822,15 +1411,13 @@ mod tests {
     fn drain_8bit_left_only() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x60; // 8-bit, L only
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x60 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0;
         enable_playback(&mut pcm);
 
         // 0x40 as signed = +64 -> 64/128 = 0.5
         write_bytes(&mut pcm, &[0x40]);
         let mut out = [0.0f32; 2];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.5).abs() < 0.01, "L = {}", out[0]);
         assert_eq!(out[1], 0.0, "R should be 0.0 for L-only mode");
@@ -1840,15 +1427,13 @@ mod tests {
     fn drain_8bit_right_only() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x50; // 8-bit, R only
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x50 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0;
         enable_playback(&mut pcm);
 
         // 0x80 as signed = -128 -> -128/128 = -1.0
         write_bytes(&mut pcm, &[0x80]);
         let mut out = [0.0f32; 2];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0], 0.0, "L should be 0.0 for R-only mode");
         assert!((out[1] - (-1.0)).abs() < 0.01, "R = {}", out[1]);
@@ -1858,15 +1443,13 @@ mod tests {
     fn drain_8bit_stereo() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x70; // 8-bit stereo
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x70 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0;
         enable_playback(&mut pcm);
 
         // L = 0x40 (+64 -> 0.5), R = 0xC0 (-64 -> -0.5)
         write_bytes(&mut pcm, &[0x40, 0xC0]);
         let mut out = [0.0f32; 2];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.5).abs() < 0.01, "L = {}", out[0]);
         assert!((out[1] - (-0.5)).abs() < 0.01, "R = {}", out[1]);
@@ -1877,17 +1460,17 @@ mod tests {
         for mode in [0x00u8, 0x40] {
             let mut pcm = make_pcm86();
             pcm.state.dac_control = mode;
-            pcm.state.frame_shift = FRAME_SHIFTS[((mode >> 4) & 7) as usize];
-            pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
             pcm.state.volume_levels[5] = 0;
             enable_playback(&mut pcm);
 
             write_bytes(&mut pcm, &[0xFF; 16]);
             let mut out = [0.0f32; 8];
-            pcm.drain_samples(&mut out);
+            drain_samples(&mut pcm, &mut out);
             for (i, &s) in out.iter().enumerate() {
                 assert_eq!(s, 0.0, "mode 0x{mode:02X} sample {i} should be silent");
             }
+            let frame_bytes = 1 << frame_shift(mode);
+            assert_eq!(pcm.state.level, 16 - 4 * frame_bytes, "mode 0x{mode:02X}");
         }
     }
 
@@ -1895,8 +1478,6 @@ mod tests {
     fn drain_muted_produces_silence_but_consumes_fifo() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x20; // 16-bit L only
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x20 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0;
         pcm.state.mute = 0x01;
         enable_playback(&mut pcm);
@@ -1905,7 +1486,7 @@ mod tests {
         assert_eq!(pcm.state.level, 4);
 
         let mut out = [0.0f32; 4];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert_eq!(out.len(), 4);
         for &s in &out {
             assert_eq!(s, 0.0, "muted output should be silent");
@@ -1918,22 +1499,20 @@ mod tests {
     fn drain_with_volume_attenuation() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x20; // 16-bit L only
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x20 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         // Volume 15 = minimum (inverted: 15 - 15 = 0 -> 0.0)
         pcm.state.volume_levels[5] = 15;
         enable_playback(&mut pcm);
 
         write_bytes(&mut pcm, &[0x7F, 0x00]);
         let mut out = [0.0f32; 2];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert_eq!(out[0], 0.0, "volume 15 should silence output");
 
         // Volume 0 = maximum (inverted: 15 - 0 = 15 -> 1.0)
         pcm.state.volume_levels[5] = 0;
         write_bytes(&mut pcm, &[0x7F, 0x00]);
         let mut out = [0.0f32; 2];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert!(
             (out[0] - 0.9921875).abs() < 0.001,
             "volume 0 = max: {}",
@@ -1945,15 +1524,13 @@ mod tests {
     fn drain_underflow_produces_silence() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x30; // 16-bit stereo (4 bytes per frame)
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x30 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0;
         enable_playback(&mut pcm);
 
         // Write only 2 bytes - not enough for a 4-byte stereo frame.
         write_bytes(&mut pcm, &[0x40, 0x00]);
         let mut out = [0.0f32; 2];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0], 0.0, "underflow L should be silent");
         assert_eq!(out[1], 0.0, "underflow R should be silent");
@@ -1963,36 +1540,34 @@ mod tests {
     fn drain_not_playing_produces_silence() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x20;
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x20 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0;
         // Do NOT enable playback (A468h bit 7 = 0).
 
         write_bytes(&mut pcm, &[0x7F, 0x00]);
         let mut out = [0.0f32; 2];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0], 0.0);
         assert_eq!(out[1], 0.0);
     }
 
     #[test]
-    fn irq_condition_met_when_virtual_level_below_threshold() {
+    fn irq_condition_met_when_level_at_or_below_threshold() {
         let mut pcm = make_pcm86();
         pcm.state.fifo_control = 0xA0; // play + IRQ enable
         pcm.state.irq_threshold_bytes = 3;
         pcm.state.irq_wait_cycles = 0; // disable wait for test
 
-        // virtual_level = 5, above threshold.
-        pcm.state.virtual_level = 5;
+        // level = 5, above threshold.
+        pcm.state.level = 5;
         assert!(!pcm.irq_condition_met(100, false));
 
-        // virtual_level = 3, at threshold.
-        pcm.state.virtual_level = 3;
+        // level = 3, at threshold.
+        pcm.state.level = 3;
         assert!(pcm.irq_condition_met(100, false));
 
-        // virtual_level = 0, below threshold.
-        pcm.state.virtual_level = 0;
+        // level = 0, below threshold.
+        pcm.state.level = 0;
         assert!(pcm.irq_condition_met(100, false));
     }
 
@@ -2001,7 +1576,7 @@ mod tests {
         let mut pcm = make_pcm86();
         pcm.state.fifo_control = 0x80; // play, but IRQ NOT enabled (bit 5 = 0)
         pcm.state.irq_threshold_bytes = 3;
-        pcm.state.virtual_level = 0;
+        pcm.state.level = 0;
         pcm.state.irq_wait_cycles = 0;
         assert!(!pcm.irq_condition_met(100, false));
     }
@@ -2014,7 +1589,7 @@ mod tests {
         let mut saw_low = false;
         let mut saw_high = false;
         for index in 0..32 {
-            let value = pcm.read_port(0xA466, index * 20, 8_000_000, false);
+            let value = pcm.read_port(0xA466, index * 20, false);
             saw_low |= value & 0x01 == 0;
             saw_high |= value & 0x01 != 0;
         }
@@ -2028,7 +1603,7 @@ mod tests {
         let mut pcm = make_pcm86();
         pcm.state.fifo_control = 0xA0;
         pcm.state.irq_threshold_bytes = 3;
-        pcm.state.virtual_level = 0;
+        pcm.state.level = 0;
         pcm.state.irq_wait_cycles = 1000;
         pcm.state.irq_wait_start_cycle = 50;
 
@@ -2040,39 +1615,84 @@ mod tests {
     }
 
     #[test]
-    fn buffer_overflow_protection() {
-        let mut pcm = make_pcm86();
+    fn write_to_the_full_fifo_discards_the_oldest_four_bytes() {
+        // 16-bit stereo, 16-bit left, 8-bit stereo and 8-bit left
+        for dac_control in [0x32, 0x22, 0x72, 0x62] {
+            let mut pcm = make_pcm86();
+            pcm.write_port(PORT_DAC_CONTROL, dac_control, 0);
+            // Neighbouring groups of 4 bytes have different values.
+            let byte = |index: usize| ((index / 4) as u8).wrapping_mul(4) | (index % 4) as u8;
+            let full = FIFO_CAPACITY as usize;
+            for index in 0..full {
+                pcm.write_port(PORT_FIFO_DATA, byte(index), 0);
+            }
+            let contents = |pcm: &Pcm86| -> Vec<u8> {
+                (0..pcm.state.level as u32)
+                    .map(|offset| pcm.state.read_index + offset)
+                    .map(|index| pcm.fifo[(index & FIFO_INDEX_MASK) as usize])
+                    .collect()
+            };
+            assert_eq!(pcm.fifo_fill(), FifoFill::Full);
 
-        // Fill past physical buffer size.
-        for i in 0..RING_SIZE + 100 {
-            if pcm.state.virtual_level < FIFO_CAPACITY {
-                pcm.state.virtual_level += 1;
+            for index in full..full + 4 * 1_000 {
+                pcm.write_port(PORT_FIFO_DATA, byte(index), 0);
+                let written = index % 4 + 1;
+                assert_eq!(pcm.state.level as usize, full - 4 + written);
+                let is_full = pcm.read_port(PORT_FIFO_STATUS_VOLUME, 0, false) & 0x80 != 0;
+                assert_eq!(is_full, written == 4);
             }
-            pcm.buffer[pcm.state.write_index as usize] = (i & 0xFF) as u8;
-            pcm.state.write_index = (pcm.state.write_index + 1) & RING_INDEX_MASK;
-            pcm.state.level += 1;
-            if pcm.state.level >= RING_SIZE as i32 {
-                pcm.state.level -= 4;
-                pcm.state.read_index = (pcm.state.read_index + 4) & RING_INDEX_MASK;
-            }
+            let expected: Vec<u8> = (4_000..full + 4_000).map(byte).collect();
+            assert!(contents(&pcm) == expected);
+
+            // The first frame starts with the first byte of a group.
+            let frame = take_frame(&mut pcm.state, &pcm.fifo);
+            let sample_bytes = if dac_control & DAC_FORMAT_8BIT == 0 {
+                2
+            } else {
+                1
+            };
+            assert_eq!(frame[0], read_sample(&pcm.fifo, 4_000, sample_bytes));
         }
-        assert!(
-            pcm.state.level < RING_SIZE as i32,
-            "level should be bounded: {}",
-            pcm.state.level
-        );
     }
 
     #[test]
-    fn bytes_per_frame_table() {
-        assert_eq!(bytes_per_frame(0x00), 0); // 16-bit disabled
-        assert_eq!(bytes_per_frame(0x10), 2); // 16-bit R
-        assert_eq!(bytes_per_frame(0x20), 2); // 16-bit L
-        assert_eq!(bytes_per_frame(0x30), 4); // 16-bit stereo
-        assert_eq!(bytes_per_frame(0x40), 0); // 8-bit disabled
-        assert_eq!(bytes_per_frame(0x50), 1); // 8-bit R
-        assert_eq!(bytes_per_frame(0x60), 1); // 8-bit L
-        assert_eq!(bytes_per_frame(0x70), 2); // 8-bit stereo
+    fn write_to_the_full_fifo_follows_the_rules_of_the_request_flag() {
+        let mut pcm = make_pcm86();
+        pcm.write_port(PORT_FIFO_CONTROL, 0x20, 0);
+        pcm.write_port(PORT_DAC_CONTROL, 0xFF, 0); // threshold of 32764 bytes
+        for _ in 0..FIFO_CAPACITY {
+            pcm.write_port(PORT_FIFO_DATA, 0, 0);
+        }
+        pcm.write_port(PORT_FIFO_CONTROL, 0x20, 0);
+        assert!(!pcm.state.irq_request);
+        assert_eq!(pcm.read_port(PORT_FIFO_CONTROL, 0, false) & 0x10, 0);
+
+        // The level is above the threshold after the write.
+        pcm.write_port(PORT_FIFO_DATA, 0, 0);
+        assert_eq!(pcm.state.level, FIFO_CAPACITY - 3);
+        let late = pcm.state.irq_wait_cycles + 1;
+        assert_eq!(pcm.read_port(PORT_FIFO_CONTROL, late, false) & 0x10, 0);
+
+        // One frame less reaches the threshold.
+        enable_playback(&mut pcm);
+        pcm.write_port(PORT_FIFO_CONTROL, 0xA0, 0);
+        let frame_end = 8_000_000 / 44_100 + 1;
+        pcm.sync(frame_end);
+        assert_eq!(pcm.state.level, FIFO_CAPACITY - 7);
+        let cycle = late + frame_end;
+        assert_eq!(pcm.read_port(PORT_FIFO_CONTROL, cycle, false) & 0x10, 0x10);
+    }
+
+    #[test]
+    fn frame_shift_table() {
+        assert_eq!(frame_shift(0x00), 1); // 16-bit without a channel
+        assert_eq!(frame_shift(0x10), 1); // 16-bit R
+        assert_eq!(frame_shift(0x20), 1); // 16-bit L
+        assert_eq!(frame_shift(0x30), 2); // 16-bit stereo
+        assert_eq!(frame_shift(0x40), 0); // 8-bit without a channel
+        assert_eq!(frame_shift(0x50), 0); // 8-bit R
+        assert_eq!(frame_shift(0x60), 0); // 8-bit L
+        assert_eq!(frame_shift(0x70), 1); // 8-bit stereo
     }
 
     #[test]
@@ -2086,15 +1706,13 @@ mod tests {
     fn drain_16bit_sign_extension() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x20; // 16-bit L only
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x20 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0;
         enable_playback(&mut pcm);
 
         // MSB 0xFF (as i8 = -1), LSB 0xFE -> ((-1) << 8) | 0xFE = -2
         write_bytes(&mut pcm, &[0xFF, 0xFE]);
         let mut out = [0.0f32; 2];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         let expected = -2.0f32 / 32768.0;
         assert!(
             (out[0] - expected).abs() < 0.0001,
@@ -2104,173 +1722,132 @@ mod tests {
     }
 
     #[test]
-    fn drain_ring_buffer_wraps() {
+    fn drain_wraps_at_the_end_of_the_memory() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x60; // 8-bit L only
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x60 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0;
         enable_playback(&mut pcm);
 
-        // Position write and read near the end of the buffer.
-        pcm.state.write_index = RING_INDEX_MASK;
-        pcm.state.read_index = RING_INDEX_MASK;
+        // Position write and read near the end of the memory.
+        pcm.state.read_index = FIFO_INDEX_MASK;
 
         // Write 3 bytes across the wrap boundary.
-        let data = [0x20u8, 0x40, 0x60]; // +32, +64, +96 as i8
-        for &b in &data {
-            pcm.buffer[pcm.state.write_index as usize] = b;
-            pcm.state.write_index = (pcm.state.write_index + 1) & RING_INDEX_MASK;
-            pcm.state.level += 1;
-            pcm.state.virtual_level += 1;
-        }
+        write_bytes(&mut pcm, &[0x20, 0x40, 0x60]); // +32, +64, +96 as i8
 
         let mut out = [0.0f32; 6];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         assert!((out[0] - 0x20 as f32 / 128.0).abs() < 0.01);
         assert!((out[2] - 0x40 as f32 / 128.0).abs() < 0.01);
         assert!((out[4] - 0x60 as f32 / 128.0).abs() < 0.01);
     }
 
     #[test]
-    fn update_buffer_state_does_not_modify_read_pos_or_real_buf() {
-        let mut pcm = make_pcm86();
-        pcm.state.dac_control = 0x60; // 8-bit L only
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x60 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
-        enable_playback(&mut pcm);
-        pcm.state.virtual_level_cycle = 0;
-
-        write_bytes(&mut pcm, &[0x10, 0x20, 0x30, 0x40, 0x50]);
-        let read_pos_before = pcm.state.read_index;
-        let ring_level_before = pcm.state.level;
-        let virtual_level_before = pcm.state.virtual_level;
-
-        // Simulate enough time for ~2 samples at 44100 Hz with 8 MHz CPU.
-        pcm.update_buffer_state(200, 8_000_000);
-
-        assert_eq!(
-            pcm.state.read_index, read_pos_before,
-            "read_pos must not change"
-        );
-        assert_eq!(pcm.state.level, ring_level_before, "level must not change");
-        assert!(
-            pcm.state.virtual_level < virtual_level_before,
-            "virtual_level should have decreased"
-        );
+    fn frames_leave_the_fifo_at_the_end_of_exact_sample_periods() {
+        /// Input clock with a whole number of cycles in the period of every rate.
+        const CPU_CLOCK_HZ: u32 = 1_587_600;
+        for (code, clocks) in DAC_FRAME_CLOCKS.into_iter().enumerate() {
+            // The time grid of a rate can round the frames after another start up to the next
+            // cycle.
+            for (start, latest) in [(0, 0), (1_001, 1)] {
+                let mut pcm = Pcm86::new(CPU_CLOCK_HZ, 1_996_800);
+                pcm.write_port(PORT_DAC_CONTROL, 0x60, 0); // 8-bit L only
+                write_bytes(&mut pcm, &[0x10; 100]);
+                pcm.write_port(PORT_FIFO_CONTROL, 0x80 | code as u8, start);
+                let period = u64::from(clocks);
+                for frame in 1u32..=100 {
+                    let end = start + u64::from(frame) * period;
+                    pcm.sync(end - 1);
+                    assert_eq!(pcm.state.level, 101 - frame as i32, "code {code}");
+                    pcm.sync(end + latest);
+                    assert_eq!(pcm.state.level, 100 - frame as i32, "code {code}");
+                }
+            }
+        }
     }
 
     #[test]
-    fn update_buffer_state_clamps_virtual_level_with_frame_mask() {
-        let mut pcm = make_pcm86();
-        pcm.state.dac_control = 0x30; // 16-bit stereo, frame_shift=2
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x30 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1; // 3
-        enable_playback(&mut pcm);
-        pcm.state.virtual_level_cycle = 0;
-
-        // Set virtual_level to a small value that will underflow.
-        pcm.state.virtual_level = 2;
-
-        // Simulate enough time to consume more than 2 bytes.
-        pcm.update_buffer_state(10_000_000, 8_000_000);
-
-        // After underflow, virtual_level should be masked with frame_mask (3), not clamped to 0.
-        assert_eq!(
-            pcm.state.virtual_level,
-            pcm.state.virtual_level & pcm.state.frame_mask as i32,
-            "virtual_level should be masked with frame_mask on underflow"
-        );
+    fn a_long_run_neither_loses_nor_doubles_frames() {
+        const CPU_CLOCK_HZ: u32 = 7_987_200;
+        const SECONDS: u64 = 600;
+        for (code, clocks) in DAC_FRAME_CLOCKS.into_iter().enumerate() {
+            let mut pcm = Pcm86::new(CPU_CLOCK_HZ, 1_996_800);
+            let mut mixer = StereoMixer::default();
+            mixer.prepare_rates(&PCM86_RATES);
+            pcm.write_port(PORT_DAC_CONTROL, 0x60, 0); // 8-bit L only
+            pcm.write_port(PORT_FIFO_CONTROL, 0x80 | code as u8, 0);
+            let mut written = 0u64;
+            for block in 1..=SECONDS * 100 {
+                while pcm.state.level < 1_000 {
+                    pcm.push_byte(written as u8 & 0x3F, 0);
+                    written += 1;
+                }
+                mixer.open_block(pcm.cycle_clock.time(block * 79_872));
+                pcm.write(&mut mixer, 1.0);
+                mixer.read(1.0, &mut [0.0; 1_024]);
+            }
+            let frames = SECONDS * u64::from(DAC_CLOCK_HZ) / u64::from(clocks);
+            assert_eq!(written - pcm.state.level as u64, frames, "code {code}");
+        }
     }
 
     #[test]
-    fn update_buffer_state_no_change_when_not_playing() {
+    fn incomplete_frame_stays_in_the_fifo() {
+        let mut pcm = make_pcm86(); // 16-bit stereo
+        enable_playback(&mut pcm);
+        write_bytes(&mut pcm, &[0x40, 0x00, 0x40, 0x00, 0x60, 0x00]);
+
+        pcm.sync(10_000_000);
+        assert_eq!(pcm.state.level, 2);
+        assert_eq!(
+            pcm.read_port(PORT_FIFO_STATUS_VOLUME, 10_000_000, false) & 0xC0,
+            0x40
+        );
+
+        // The next bytes complete the frame.
+        for byte in [0x20, 0x00] {
+            pcm.write_port(PORT_FIFO_DATA, byte, 10_000_000);
+        }
+        let mut out = [0.0f32; 2];
+        drain_samples(&mut pcm, &mut out);
+        assert_eq!(out, [0.75, 0.25]);
+    }
+
+    #[test]
+    fn level_keeps_its_value_when_not_playing() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x60;
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x60 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         // Do NOT enable playback.
-        pcm.state.virtual_level_cycle = 0;
 
         write_bytes(&mut pcm, &[0x10, 0x20, 0x30]);
-        let virtual_level_before = pcm.state.virtual_level;
+        let level_before = pcm.state.level;
 
-        pcm.update_buffer_state(10_000_000, 8_000_000);
+        pcm.sync(10_000_000);
 
         assert_eq!(
-            pcm.state.virtual_level, virtual_level_before,
-            "virtual_level should not change when not playing"
+            pcm.state.level, level_before,
+            "level should not change when not playing"
         );
     }
 
     #[test]
-    fn update_buffer_state_split_call_equivalence() {
-        // A single update_buffer_state(T) and two calls update_buffer_state(T/2)
-        // should produce the same virtual_level (within 1 byte) thanks to fractional tracking.
-        let cpu_clock_hz = 20_000_000u32;
-
-        let mut single = make_pcm86();
-        single.state.dac_control = 0x70; // 8-bit stereo
-        single.state.frame_shift = FRAME_SHIFTS[(0x70 >> 4) & 7];
-        single.state.frame_mask = (1u32 << single.state.frame_shift) - 1;
-        enable_playback(&mut single);
-        single.state.virtual_level_cycle = 0;
-        write_bytes(&mut single, &[0u8; 1000]);
-        let view_before = single.state.virtual_level;
-
-        let elapsed = 500_000u64; // 25ms at 20MHz
-        single.update_buffer_state(elapsed, cpu_clock_hz);
-        let single_result = single.state.virtual_level;
-
-        let mut split = make_pcm86();
-        split.state.dac_control = 0x70;
-        split.state.frame_shift = FRAME_SHIFTS[(0x70 >> 4) & 7];
-        split.state.frame_mask = (1u32 << split.state.frame_shift) - 1;
-        enable_playback(&mut split);
-        split.state.virtual_level_cycle = 0;
-        write_bytes(&mut split, &[0u8; 1000]);
-        assert_eq!(split.state.virtual_level, view_before);
-
-        split.update_buffer_state(elapsed / 2, cpu_clock_hz);
-        split.update_buffer_state(elapsed, cpu_clock_hz);
-        let split_result = split.state.virtual_level;
-
-        let difference = (single_result - split_result).unsigned_abs();
-        assert!(
-            difference <= 1,
-            "split calls should match single call within 1 byte: single={single_result} split={split_result} (started at {view_before})"
-        );
-    }
-
-    #[test]
-    fn update_buffer_state_accumulates_fractional_samples() {
-        // Calling update_buffer_state with very small increments (each < 1 sample)
-        // should still eventually decrement virtual_level via accumulated fractions.
-        let cpu_clock_hz = 20_000_000u32;
-
-        let mut pcm = make_pcm86();
-        pcm.state.dac_control = 0x70; // 8-bit stereo, rate index from fifo
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x70 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
-        enable_playback(&mut pcm);
-        pcm.state.virtual_level_cycle = 0;
-        write_bytes(&mut pcm, &[0u8; 100]);
-        let view_before = pcm.state.virtual_level;
-
-        // At 44100 Hz (rate index 0, default), 1 sample = 20M/44100 = ~453 cycles.
-        // Use increments of 100 cycles (< 1 sample each).
-        let increment = 100u64;
-        let mut cycle = 0u64;
-        for _ in 0..1000 {
-            cycle += increment;
-            pcm.update_buffer_state(cycle, cpu_clock_hz);
+    fn level_is_independent_of_the_accesses() {
+        // Accesses far apart, in the middle and in every sample period give the same level.
+        const END: u64 = 500_000; // 25 ms at 20 MHz
+        let level = |step: usize| {
+            let mut pcm = Pcm86::new(20_000_000, 1_996_800);
+            pcm.state.dac_control = 0x70; // 8-bit stereo
+            write_bytes(&mut pcm, &[0; 3_000]);
+            enable_playback(&mut pcm);
+            for cycle in (0..END).step_by(step) {
+                pcm.sync(cycle);
+            }
+            pcm.sync(END);
+            pcm.state.level
+        };
+        // 44100 Hz * 25 ms = 1102.5 frames of two bytes.
+        for step in [500_000, 250_000, 453, 100, 7] {
+            assert_eq!(level(step), 3_000 - 2 * 1_102, "{step}");
         }
-
-        assert!(
-            pcm.state.virtual_level < view_before,
-            "virtual_level should have decreased after many small increments: before={view_before} after={}",
-            pcm.state.virtual_level
-        );
     }
 
     #[test]
@@ -2284,8 +1861,7 @@ mod tests {
             state.dac_control, 0x32,
             "dac_control should default to 0x32"
         );
-        assert_eq!(state.frame_shift, 2, "frame_shift should default to 2");
-        assert_eq!(state.frame_mask, 3, "frame_mask should default to 3");
+        assert_eq!(frame_shift(state.dac_control), 2, "16-bit stereo frames");
         assert_eq!(
             state.mute, 0x00,
             "pcm_mute should default to 0x00 (unmuted)"
@@ -2297,7 +1873,7 @@ mod tests {
         let mut pcm = make_pcm86();
         pcm.state.mute = 0xFE;
 
-        let readback = pcm.read_port(0xA66E, 0, 8_000_000, false);
+        let readback = pcm.read_port(0xA66E, 0, false);
         assert_eq!(readback, 0xFE, "full byte should be returned on read");
 
         // Bit 0 is 0, so mute should be inactive.
@@ -2306,54 +1882,15 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_buffers_adjusts_virtual_level_upward_when_ring_level_leads() {
-        let mut pcm = make_pcm86();
-        pcm.state.irq_threshold_bytes = 128;
-        pcm.state.frame_mask = 1;
-        pcm.state.virtual_level = 500;
-        // level must exceed virtual_level + threshold*3 = 500 + 384 = 884
-        pcm.state.level = 1000;
-        let old_virtual_level = pcm.state.virtual_level;
-        pcm.reconcile_buffers(1000, 8_000_000);
-        assert!(
-            pcm.state.virtual_level > old_virtual_level,
-            "virtual_level should increase: was {old_virtual_level}, now {}",
-            pcm.state.virtual_level
-        );
-        // Expected: adjustment = (1000 - (500 - 384)) / 8 = (1000 - 116) / 8 = 110
-        assert_eq!(pcm.state.virtual_level, 610);
-    }
-
-    #[test]
-    fn reconcile_buffers_no_upward_adjustment_when_ring_level_close() {
-        let mut pcm = make_pcm86();
-        pcm.state.irq_threshold_bytes = 128;
-        pcm.state.frame_mask = 1;
-        pcm.state.virtual_level = 500;
-        // level NOT exceeding virtual_level + threshold*3 = 884
-        pcm.state.level = 800;
-        pcm.reconcile_buffers(1000, 8_000_000);
-        assert_eq!(
-            pcm.state.virtual_level, 500,
-            "virtual_level should not change"
-        );
-    }
-
-    #[test]
     fn pcm86_timer_expired_uses_reschedule_when_condition_not_met() {
-        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, 1_996_800);
+        let mut sb = Soundboard86::new(8_000_000, None, false, 1_996_800);
         sb.pcm86.state.data_written = true;
         sb.pcm86.state.irq_threshold_bytes = 128;
-        sb.pcm86.state.frame_mask = 3;
-        sb.pcm86.state.frame_shift = 2;
-        // virtual_level > threshold so first branch of condition fails.
-        sb.pcm86.state.virtual_level = 200;
-        // adjusted = (200*4 + 800)/5 = 320 > 128, so second branch also fails.
-        sb.pcm86.state.level = 800;
+        // level > threshold so the condition fails.
+        sb.pcm86.state.level = 200;
         sb.pcm86.state.fifo_control = 0x80; // playing
-        sb.pcm86.state.virtual_level_cycle = 1000;
 
-        sb.pcm86_timer_expired(1000, 8_000_000);
+        sb.pcm86_timer_expired(1000);
 
         // The condition was not met, so needs_reschedule should be set
         // (drain_actions will call calculate_next_irq_cycle).
@@ -2369,7 +1906,7 @@ mod tests {
 
     #[test]
     fn drain_actions_only_schedules_when_needs_reschedule() {
-        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, 1_996_800);
+        let mut sb = Soundboard86::new(8_000_000, None, false, 1_996_800);
         sb.pcm86.state.data_written = true;
         sb.pcm86.state.fifo_control = 0x80; // playback active
         sb.pcm86.needs_reschedule = false;
@@ -2409,40 +1946,12 @@ mod tests {
     }
 
     #[test]
-    fn irq_condition_met_with_ring_level_below_threshold() {
-        let mut pcm = make_pcm86();
-        pcm.state.fifo_control = 0xA0; // IRQ enabled (bit 5) + playing (bit 7)
-        pcm.state.irq_threshold_bytes = 128;
-        pcm.state.frame_mask = 3;
-        pcm.state.irq_wait_cycles = 0;
-        // virtual_level above threshold - primary condition false.
-        pcm.state.virtual_level = 200;
-        // level below threshold but above frame_mask - secondary condition true.
-        pcm.state.level = 100;
-        pcm.state.irq_request = false;
-
-        assert!(
-            pcm.irq_condition_met(1000, false),
-            "should trigger via secondary level condition"
-        );
-    }
-
-    #[test]
-    fn irq_condition_met_ring_level_at_frame_mask_does_not_trigger() {
-        let mut pcm = make_pcm86();
+    fn irq_condition_met_below_a_threshold_without_a_complete_frame() {
+        let mut pcm = make_pcm86(); // 16-bit stereo
         pcm.state.fifo_control = 0xA0;
-        pcm.state.irq_threshold_bytes = 128;
-        pcm.state.frame_mask = 3;
         pcm.state.irq_wait_cycles = 0;
-        pcm.state.virtual_level = 200;
-        // level <= frame_mask - secondary condition should NOT trigger.
         pcm.state.level = 3;
-        pcm.state.irq_request = false;
-
-        assert!(
-            !pcm.irq_condition_met(1000, false),
-            "should not trigger when level <= frame_mask"
-        );
+        assert!(pcm.irq_condition_met(1000, false));
     }
 
     #[test]
@@ -2453,7 +1962,7 @@ mod tests {
 
         // Feed the full magic sequence via port 0xA462.
         for &byte in &WAVESTAR_SEQUENCE {
-            pcm.write_port(0xA462, byte, 0, 8_000_000, 48000);
+            pcm.write_port(0xA462, byte, 0);
         }
         assert_eq!(pcm.state.wavestar_matched_bytes, 5);
         assert_eq!(pcm.state.wavestar_value, 0x0B);
@@ -2463,22 +1972,22 @@ mod tests {
     fn wavestar_partial_sequence_resets() {
         let mut pcm = make_pcm86();
         // Start the sequence.
-        pcm.write_port(0xA462, 0xA6, 0, 8_000_000, 48000);
-        pcm.write_port(0xA462, 0xD3, 0, 8_000_000, 48000);
+        pcm.write_port(0xA462, 0xA6, 0);
+        pcm.write_port(0xA462, 0xD3, 0);
         assert_eq!(pcm.state.wavestar_matched_bytes, 2);
 
         // Wrong byte resets.
-        pcm.write_port(0xA462, 0x00, 0, 8_000_000, 48000);
+        pcm.write_port(0xA462, 0x00, 0);
         assert_eq!(pcm.state.wavestar_matched_bytes, 0);
     }
 
     #[test]
     fn wavestar_partial_sequence_restarts_on_first_byte() {
         let mut pcm = make_pcm86();
-        pcm.write_port(0xA462, 0xA6, 0, 8_000_000, 48000);
-        pcm.write_port(0xA462, 0xD3, 0, 8_000_000, 48000);
+        pcm.write_port(0xA462, 0xA6, 0);
+        pcm.write_port(0xA462, 0xD3, 0);
         // Writing the first byte again restarts from index 1.
-        pcm.write_port(0xA462, 0xA6, 0, 8_000_000, 48000);
+        pcm.write_port(0xA462, 0xA6, 0);
         assert_eq!(pcm.state.wavestar_matched_bytes, 1);
     }
 
@@ -2487,17 +1996,17 @@ mod tests {
         let mut pcm = make_pcm86();
         // Complete the sequence.
         for &byte in &WAVESTAR_SEQUENCE {
-            pcm.write_port(0xA462, byte, 0, 8_000_000, 48000);
+            pcm.write_port(0xA462, byte, 0);
         }
         assert_eq!(pcm.state.wavestar_value, 0x0B);
 
-        let first = pcm.read_port(0xA464, 0, 8_000_000, false);
+        let first = pcm.read_port(0xA464, 0, false);
         assert_eq!(first, 0x0B);
         // After read, value toggles to 0x00.
-        let second = pcm.read_port(0xA464, 0, 8_000_000, false);
+        let second = pcm.read_port(0xA464, 0, false);
         assert_eq!(second, 0x00);
         // After 0x00, toggles back to 0xFF.
-        let third = pcm.read_port(0xA464, 0, 8_000_000, false);
+        let third = pcm.read_port(0xA464, 0, false);
         assert_eq!(third, 0xFF);
     }
 
@@ -2506,34 +2015,34 @@ mod tests {
         let mut pcm = make_pcm86();
         // Complete the sequence.
         for &byte in &WAVESTAR_SEQUENCE {
-            pcm.write_port(0xA462, byte, 0, 8_000_000, 48000);
+            pcm.write_port(0xA462, byte, 0);
         }
         // Switch to WSS mode.
-        pcm.write_port(0xA464, 0x04, 0, 8_000_000, 48000);
+        pcm.write_port(0xA464, 0x04, 0);
         assert_eq!(pcm.state.wavestar_value, 0x0C);
 
         // Switch back to PCM86 mode.
-        pcm.write_port(0xA464, 0x00, 0, 8_000_000, 48000);
+        pcm.write_port(0xA464, 0x00, 0);
         assert_eq!(pcm.state.wavestar_value, 0x08);
 
         // Reset value with 0x09.
-        pcm.write_port(0xA464, 0x09, 0, 8_000_000, 48000);
+        pcm.write_port(0xA464, 0x09, 0);
         assert_eq!(pcm.state.wavestar_value, 0xFF);
     }
 
     #[test]
     fn wavestar_port_a462_read_returns_ff() {
         let mut pcm = make_pcm86();
-        assert_eq!(pcm.read_port(0xA462, 0, 8_000_000, false), 0xFF);
+        assert_eq!(pcm.read_port(0xA462, 0, false), 0xFF);
     }
 
     #[test]
     fn pcm86_timer_expired_reschedules_when_data_written_false() {
-        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, 1_996_800);
+        let mut sb = Soundboard86::new(8_000_000, None, false, 1_996_800);
         sb.pcm86.state.data_written = false;
         sb.pcm86.state.fifo_control = 0x80; // playing
 
-        sb.pcm86_timer_expired(1000, 8_000_000);
+        sb.pcm86_timer_expired(1000);
 
         assert!(
             !sb.pcm86.state.data_written,
@@ -2547,11 +2056,11 @@ mod tests {
 
     #[test]
     fn pcm86_timer_expired_does_not_reschedule_when_not_playing() {
-        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, 1_996_800);
+        let mut sb = Soundboard86::new(8_000_000, None, false, 1_996_800);
         sb.pcm86.state.data_written = false;
         sb.pcm86.state.fifo_control = 0x00; // NOT playing
 
-        sb.pcm86_timer_expired(1000, 8_000_000);
+        sb.pcm86_timer_expired(1000);
 
         assert!(
             !sb.pcm86.state.data_written,
@@ -2567,14 +2076,10 @@ mod tests {
     fn port_a468_write_updates_buffer_before_force_irq() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x60; // 8-bit L only, frame_shift=0
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x60 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.irq_threshold_bytes = 128;
         pcm.state.fifo_control = 0x80; // playing
-        pcm.state.virtual_level_cycle = 0;
 
-        // Set virtual_level above threshold - stale without update.
-        pcm.state.virtual_level = 200;
+        // Set level above threshold - stale without update.
         pcm.state.level = 200;
 
         // Advance enough time at 44100 Hz with 8 MHz clock for >72 samples consumed.
@@ -2582,11 +2087,11 @@ mod tests {
         let cycles_for_73_samples = (73u64 * 8_000_000) / 44100 + 1;
 
         // Write 0xA468 with bit 4=0 to clear IRQ, triggering the force-IRQ check.
-        pcm.write_port(0xA468, 0x80, cycles_for_73_samples, 8_000_000, 48000);
+        pcm.write_port(0xA468, 0x80, cycles_for_73_samples);
 
         assert!(
             pcm.state.irq_request,
-            "force-IRQ should trigger after buffer state update reduces virtual_level"
+            "force-IRQ should trigger after buffer state update reduces level"
         );
     }
 
@@ -2596,7 +2101,7 @@ mod tests {
         pcm.state.fifo_control = 0xA0; // play + IRQ enable
         pcm.state.irq_threshold_bytes = 128;
         pcm.state.irq_wait_cycles = 0;
-        pcm.state.virtual_level = 0;
+        pcm.state.level = 0;
         pcm.state.irq_request = false;
 
         let result = pcm.irq_condition_met(100, false);
@@ -2613,8 +2118,7 @@ mod tests {
         pcm.state.fifo_control = 0xA0;
         pcm.state.irq_threshold_bytes = 128;
         pcm.state.irq_wait_cycles = 0;
-        pcm.state.virtual_level = 500; // above threshold
-        pcm.state.level = 500;
+        pcm.state.level = 500; // above threshold
         pcm.state.irq_request = true; // already latched
 
         let result = pcm.irq_condition_met(100, false);
@@ -2625,22 +2129,19 @@ mod tests {
     fn port_a46a_write_updates_buffer_before_dactrl_change() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x60; // 8-bit L only
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x60 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.fifo_control = 0x80; // playing
-        pcm.state.virtual_level_cycle = 0;
 
         write_bytes(&mut pcm, &[0x10; 100]);
-        let virtual_level_before = pcm.state.virtual_level;
+        let level_before = pcm.state.level;
 
-        // Advance time so update_buffer_state would decrement virtual_level.
+        // Advance time so update_buffer_state would decrement level.
         let cycles = (10u64 * 8_000_000) / 44100 + 1;
-        pcm.write_port(0xA46A, 0x30, cycles, 8_000_000, 48000); // change to 16-bit stereo
+        pcm.write_port(0xA46A, 0x30, cycles); // change to 16-bit stereo
 
         assert!(
-            pcm.state.virtual_level < virtual_level_before,
-            "virtual_level should have been decremented before dac_control change: was {virtual_level_before}, now {}",
-            pcm.state.virtual_level
+            pcm.state.level < level_before,
+            "level should have been decremented before dac_control change: was {level_before}, now {}",
+            pcm.state.level
         );
         assert_eq!(pcm.state.dac_control, 0x30, "dac_control should be updated");
     }
@@ -2649,22 +2150,19 @@ mod tests {
     fn port_a466_write_updates_buffer_for_line5() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x60; // 8-bit L only
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x60 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.fifo_control = 0x80; // playing
-        pcm.state.virtual_level_cycle = 0;
 
         write_bytes(&mut pcm, &[0x10; 100]);
-        let virtual_level_before = pcm.state.virtual_level;
+        let level_before = pcm.state.level;
 
         let cycles = (10u64 * 8_000_000) / 44100 + 1;
         // Write line 5 volume (bits 7:5 = 0b101 = 5, value 0xA5 -> line 5, level 5).
-        pcm.write_port(0xA466, 0xA5, cycles, 8_000_000, 48000);
+        pcm.write_port(0xA466, 0xA5, cycles);
 
         assert!(
-            pcm.state.virtual_level < virtual_level_before,
-            "virtual_level should have been decremented for line 5 write: was {virtual_level_before}, now {}",
-            pcm.state.virtual_level
+            pcm.state.level < level_before,
+            "level should have been decremented for line 5 write: was {level_before}, now {}",
+            pcm.state.level
         );
         assert_eq!(pcm.state.volume_levels[5], 5, "volume should be stored");
     }
@@ -2673,21 +2171,18 @@ mod tests {
     fn port_a466_write_does_not_update_buffer_for_other_lines() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x60;
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x60 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.fifo_control = 0x80;
-        pcm.state.virtual_level_cycle = 0;
 
         write_bytes(&mut pcm, &[0x10; 100]);
-        let virtual_level_before = pcm.state.virtual_level;
+        let level_before = pcm.state.level;
 
         let cycles = (10u64 * 8_000_000) / 44100 + 1;
         // Write line 0 volume (bits 7:5 = 0b000 = 0).
-        pcm.write_port(0xA466, 0x03, cycles, 8_000_000, 48000);
+        pcm.write_port(0xA466, 0x03, cycles);
 
         assert_eq!(
-            pcm.state.virtual_level, virtual_level_before,
-            "virtual_level should NOT change for non-line-5 writes"
+            pcm.state.level, level_before,
+            "level should NOT change for non-line-5 writes"
         );
     }
 
@@ -2695,14 +2190,12 @@ mod tests {
     fn drain_suppresses_output_in_recording_mode() {
         let mut pcm = make_pcm86();
         pcm.state.dac_control = 0x60; // 8-bit L only
-        pcm.state.frame_shift = FRAME_SHIFTS[(0x60 >> 4) & 7];
-        pcm.state.frame_mask = (1u32 << pcm.state.frame_shift) - 1;
         pcm.state.volume_levels[5] = 0; // max volume
         pcm.state.fifo_control = 0xC0; // bit 7 (play) + bit 6 (recording direction)
         write_bytes(&mut pcm, &[0x7F; 16]);
 
         let mut out = [0.0f32; 8];
-        pcm.drain_samples(&mut out);
+        drain_samples(&mut pcm, &mut out);
         // The audio output ignores bit 6 (recording direction).
         // PCM output plays regardless of the FIFO direction flag.
         assert!(
@@ -2713,11 +2206,11 @@ mod tests {
 
     #[test]
     fn fm_timer_piggyback_asserts_pcm86_irq() {
-        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, 1_996_800);
+        let mut sb = Soundboard86::new(8_000_000, None, false, 1_996_800);
         sb.pcm86.state.fifo_control = 0xA0; // playing + IRQ enabled
         sb.pcm86.state.irq_threshold_bytes = 128;
         sb.pcm86.state.irq_wait_cycles = 0;
-        sb.pcm86.state.virtual_level = 0; // below threshold
+        sb.pcm86.state.level = 0; // below threshold
         sb.pcm86.state.irq_request = false;
         sb.chip_action_cycle = 1000;
 
@@ -2738,11 +2231,11 @@ mod tests {
 
     #[test]
     fn fm_timer_piggyback_skipped_when_pcm86_timer_pending() {
-        let mut sb = Soundboard86::new(8_000_000, 48000, None, false, 1_996_800);
+        let mut sb = Soundboard86::new(8_000_000, None, false, 1_996_800);
         sb.pcm86.state.fifo_control = 0xA0;
         sb.pcm86.state.irq_threshold_bytes = 128;
         sb.pcm86.state.irq_wait_cycles = 0;
-        sb.pcm86.state.virtual_level = 0;
+        sb.pcm86.state.level = 0;
         sb.pcm86.state.irq_request = false;
         sb.chip_action_cycle = 1000;
 
@@ -2769,7 +2262,7 @@ mod tests {
         pcm.state.fifo_control = 0xA0; // IRQ enabled + playing
         pcm.state.irq_threshold_bytes = 128;
         pcm.state.irq_wait_cycles = 0;
-        pcm.state.virtual_level = 0; // below threshold
+        pcm.state.level = 0; // below threshold
         pcm.state.irq_request = false;
 
         // With timer pending, buffer condition should not set irq_request.
@@ -2789,7 +2282,7 @@ mod tests {
         pcm.state.fifo_control = 0xA0;
         pcm.state.irq_threshold_bytes = 128;
         pcm.state.irq_wait_cycles = 0;
-        pcm.state.virtual_level = 500; // above threshold
+        pcm.state.level = 500; // above threshold
         pcm.state.irq_request = true; // already latched
 
         // Even with timer pending, the already-set irq_request is returned.
@@ -2801,73 +2294,230 @@ mod tests {
     }
 
     #[test]
-    fn drift_weighting_pulls_timer_towards_ring_level() {
-        let mut pcm = make_pcm86();
-        pcm.state.fifo_control = 0x80; // playing
-        pcm.state.irq_threshold_bytes = 128;
-        pcm.state.frame_shift = 0;
-        pcm.state.frame_mask = 0;
-        pcm.state.virtual_level = 1128; // 1000 above threshold
-        pcm.state.level = 628; // 500 above threshold (cntr < cntv)
+    fn irq_check_time_covers_the_frames_above_the_threshold() {
+        for (code, clocks) in DAC_FRAME_CLOCKS.into_iter().enumerate() {
+            for (format, bytes) in [(0x60, 1), (0x20, 2), (0x30, 4)] {
+                let mut pcm = make_pcm86();
+                pcm.state.fifo_control = 0x80 | code as u8;
+                pcm.state.dac_control = format;
+                pcm.state.level = 1_128;
+                let frames = 1_000u64.div_ceil(bytes);
+                let cycles = frames * u64::from(clocks) * 8_000_000 / 1_587_600;
+                assert_eq!(pcm.calculate_next_irq_cycle(50), Some(50 + cycles));
+                pcm.state.level = 128;
+                assert_eq!(pcm.calculate_next_irq_cycle(50), None);
+            }
+        }
+    }
 
-        // No drift - should use pure virtual_level.
-        pcm.underrun_milliseconds = 0;
-        let no_drift = pcm.calculate_next_irq_cycle(0, 8_000_000);
+    /// CPU clock of the tests with a mixer.
+    const CPU_CLOCK_HZ: u32 = 20_000_000;
 
-        // Moderate drift (>4s) - should blend slightly towards level.
-        pcm.underrun_milliseconds = 5000;
-        let moderate_drift = pcm.calculate_next_irq_cycle(0, 8_000_000);
-
-        // Severe drift (>32s) - should blend more towards level.
-        pcm.underrun_milliseconds = 33000;
-        let severe_drift = pcm.calculate_next_irq_cycle(0, 8_000_000);
-
-        // All should return Some since buffer is above threshold.
-        assert!(no_drift.is_some());
-        assert!(moderate_drift.is_some());
-        assert!(severe_drift.is_some());
-
-        // Drift should pull the timer earlier (lower fire_cycle) since
-        // level is closer to threshold than virtual_level.
-        assert!(
-            moderate_drift.unwrap() <= no_drift.unwrap(),
-            "moderate drift should fire no later: moderate={}, none={}",
-            moderate_drift.unwrap(),
-            no_drift.unwrap()
+    /// Creates a board without mute and with the highest volume.
+    fn make_board() -> Soundboard86 {
+        let mut board = Soundboard86::new(CPU_CLOCK_HZ, None, false, 1_996_800);
+        write_ports(
+            &mut board,
+            &[(PORT_FIFO_STATUS_VOLUME, 0xA0), (PORT_MUTE, 0x00)],
+            0,
         );
-        assert!(
-            severe_drift.unwrap() <= moderate_drift.unwrap(),
-            "severe drift should fire no later: severe={}, moderate={}",
-            severe_drift.unwrap(),
-            moderate_drift.unwrap()
-        );
+        board
+    }
+
+    fn write_ports(board: &mut Soundboard86, writes: &[(u16, u8)], cycle: u64) {
+        for (port, value) in writes {
+            board.pcm86_write(*port, *value, cycle);
+        }
+    }
+
+    /// Writes 16 bit stereo frames with the same level on both sides.
+    fn write_frames(board: &mut Soundboard86, level: u8, count: usize, cycle: u64) {
+        for _ in 0..count {
+            write_ports(
+                board,
+                &[level, 0, level, 0].map(|byte| (PORT_FIFO_DATA, byte)),
+                cycle,
+            );
+        }
+    }
+
+    /// Plays one block up to `end` and returns its interleaved output.
+    fn play_block(board: &mut Soundboard86, mixer: &mut StereoMixer, end: u64) -> Vec<f32> {
+        mixer.open_block(board.pcm86.cycle_clock.time(end));
+        board.write(mixer, 1.0);
+        let mut output = vec![0.0; 1 << 15];
+        let count = mixer.read(1.0, &mut output);
+        output.truncate(count);
+        output
+    }
+
+    /// Writes ports at random cycles from `range` in blocks of `block_cycles`. All values follow
+    /// from the cycle.
+    fn play_random(
+        board: &mut Soundboard86,
+        mixer: &mut StereoMixer,
+        range: std::ops::Range<u64>,
+        block_cycles: u64,
+    ) -> Vec<f32> {
+        let mut output = Vec::new();
+        let mut block_end = range.start;
+        for cycle in range.clone().step_by(1_000) {
+            while block_end + block_cycles < cycle {
+                block_end += block_cycles;
+                output.extend(play_block(board, mixer, block_end));
+            }
+            let random = (cycle + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+            let value = random as u8;
+            match random >> 8 & 0x3F {
+                0 => write_ports(board, &[(PORT_FIFO_CONTROL, value & 0x07)], cycle),
+                1..=4 => write_ports(board, &[(PORT_FIFO_CONTROL, 0x80 | value & 0x07)], cycle),
+                5 | 6 => write_ports(board, &[(PORT_DAC_CONTROL, value & 0x70 | 2)], cycle),
+                7 | 8 => write_ports(
+                    board,
+                    &[(PORT_FIFO_STATUS_VOLUME, 0xA0 | value & 0x07)],
+                    cycle,
+                ),
+                9 => write_ports(board, &[(PORT_MUTE, value & 1)], cycle),
+                _ => write_frames(board, value, 2, cycle),
+            }
+        }
+        output.extend(play_block(board, mixer, range.end));
+        output
     }
 
     #[test]
-    fn reconcile_buffers_accumulates_underrun_drift() {
-        let mut pcm = make_pcm86();
-        pcm.state.irq_threshold_bytes = 128;
-        pcm.state.virtual_level = 500;
-        pcm.state.level = 400; // deficit < 0 -> underrun
+    fn frames_volume_and_mute_change_at_their_exact_time() {
+        const CHANGE: u64 = 1_000_123;
+        const END: u64 = 1_300_000;
+        /// Frames in the FIFO at the start.
+        const FRAMES: usize = 6_000;
+        let frames_per_cycle = 48_000.0 / f64::from(CPU_CLOCK_HZ);
+        for (code, clocks) in DAC_FRAME_CLOCKS.into_iter().enumerate().take(5) {
+            let run = (PORT_FIFO_CONTROL, 0x80 | code as u8);
+            let half_period = 0.5 * f64::from(clocks) * 48_000.0 / f64::from(DAC_CLOCK_HZ);
+            // The level changes in the middle between two samples.
+            let check = |board: &mut Soundboard86, name: &str| {
+                let first = board.pcm86.stream.next_sample_time();
+                let first = board.pcm86.cycle_clock.ticks_before(first);
+                let output = play_block(board, &mut StereoMixer::default(), END);
+                let left: Vec<f32> = output.into_iter().step_by(2).collect();
+                assert!((left[left.len() - 1] - 0.5).abs() < 1e-3);
+                let error = rise_frame(&left) + half_period - first as f64 * frames_per_cycle;
+                assert!(error.abs() < 2e-2, "{name}, code {code}: {error} frames");
+            };
+            let mut start = make_board();
+            write_ports(&mut start, &[(PORT_DAC_CONTROL, 0x32)], 0);
+            write_frames(&mut start, 0x40, FRAMES, 0);
+            write_ports(&mut start, &[run], CHANGE);
+            check(&mut start, "start");
 
-        // First call establishes baseline (last_checkbuf_cycle starts at 0).
-        pcm.reconcile_buffers(1000, 8_000_000);
-        assert_eq!(
-            pcm.underrun_milliseconds, 0,
-            "first call should not accumulate"
-        );
+            for (silent, audible) in [
+                ((PORT_MUTE, 0x01), (PORT_MUTE, 0x00)),
+                (
+                    (PORT_FIFO_STATUS_VOLUME, 0xAF),
+                    (PORT_FIFO_STATUS_VOLUME, 0xA0),
+                ),
+            ] {
+                let mut board = make_board();
+                write_ports(&mut board, &[(PORT_DAC_CONTROL, 0x32), silent], 0);
+                write_frames(&mut board, 0x40, FRAMES, 0);
+                write_ports(&mut board, &[run], 0);
+                write_ports(&mut board, &[audible], CHANGE);
+                check(&mut board, "volume or mute");
+            }
+        }
+    }
 
-        // Second call 1 second later.
-        pcm.reconcile_buffers(8_001_000, 8_000_000);
-        assert!(
-            pcm.underrun_milliseconds > 0,
-            "should accumulate drift: {}",
-            pcm.underrun_milliseconds
-        );
+    #[test]
+    fn output_is_equal_for_every_block_split() {
+        const END: u64 = 3_000_000;
+        let play = |block_cycles| {
+            let mut mixer = StereoMixer::default();
+            mixer.prepare_rates(&PCM86_RATES);
+            let mut board = make_board();
+            let output = play_random(&mut board, &mut mixer, 0..END, block_cycles);
+            (output, board.pcm86.state)
+        };
+        let (expected, expected_state) = play(END);
+        assert!(expected.iter().any(|sample| *sample > 0.1));
+        for block_cycles in [333_333, 20_011, 417] {
+            let (output, state) = play(block_cycles);
+            assert_close(&output, &expected);
+            assert_eq!(state.level, expected_state.level);
+            assert_eq!(state.read_index, expected_state.read_index);
+        }
+    }
 
-        // Recovery: level >= virtual_level resets the flag.
-        pcm.state.level = 600;
-        pcm.reconcile_buffers(16_001_000, 8_000_000);
-        assert_eq!(pcm.underrun_milliseconds, 0, "recovery should reset drift");
+    #[test]
+    fn encoded_state_continues_bit_identically() {
+        const END: u64 = 3_000_000;
+        for split in [300_000, 1_100_000, 2_000_000] {
+            let mut mixer = StereoMixer::default();
+            let mut board = make_board();
+            play_random(&mut board, &mut mixer, 0..split, 333_333);
+            // Frames and rate changes wait for the end of the block.
+            write_ports(&mut board, &[(PORT_FIFO_CONTROL, 0x81)], split + 5_000);
+            write_frames(&mut board, 0x30, 8, split + 5_000);
+            write_ports(&mut board, &[(PORT_FIFO_CONTROL, 0x82)], split + 12_000);
+
+            let encoded = save_state::encode_runtime_state(&board.save_state());
+            let decoded = save_state::decode_runtime_state(&encoded, 1 << 20).unwrap();
+            let mut restored = make_board();
+            restored.restore_state(decoded).unwrap();
+            let mut restored_mixer = StereoMixer::default();
+            restored_mixer.restore_state(mixer.capture_state()).unwrap();
+            let rest = split + 13_000..END;
+            let expected = play_random(&mut board, &mut mixer, rest.clone(), 333_333);
+            let output = play_random(&mut restored, &mut restored_mixer, rest, 333_333);
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_states_are_rejected() {
+        let mut target = Pcm86::new(CPU_CLOCK_HZ, 1_996_800);
+        let valid = target.capture_state();
+        let changes: [fn(&mut Pcm86RuntimeState); 7] = [
+            |state| state.state.level = FIFO_CAPACITY + 1,
+            |state| state.state.level = -1,
+            |state| state.state.read_index = FIFO_INDEX_MASK + 1,
+            |state| state.state.irq_threshold_bytes = 0,
+            |state| state.state.fifo_control = 0x03,
+            |state| state.stream.set_rate(PCM86_RATES[1]),
+            |state| state.fifo = Box::new([0; 16]),
+        ];
+        for change in changes {
+            let mut state = valid.clone();
+            change(&mut state);
+            assert!(target.restore_state(state).is_err());
+        }
+        assert!(target.restore_state(valid).is_ok());
+    }
+
+    #[test]
+    fn playing_makes_no_allocation() {
+        let mut mixer = StereoMixer::default();
+        mixer.prepare_rates(&PCM86_RATES);
+        let mut board = make_board();
+        write_ports(&mut board, &[(PORT_DAC_CONTROL, 0x32)], 0);
+        let mut output = [0.0; 1 << 12];
+        let mut play = |blocks: std::ops::Range<u64>| {
+            for block in blocks {
+                let start = block * 200_000;
+                write_ports(
+                    &mut board,
+                    &[(PORT_FIFO_CONTROL, 0x80 | block as u8 & 7)],
+                    start,
+                );
+                write_frames(&mut board, 0x22, 500, start);
+                board.drain_actions(false);
+                mixer.open_block(board.pcm86.cycle_clock.time(start + 200_000));
+                board.write(&mut mixer, 1.0);
+                mixer.read(1.0, &mut output);
+            }
+        };
+        play(0..20);
+        let (allocations, ()) = count_allocations(|| play(20..60));
+        assert_eq!(allocations, 0);
     }
 }

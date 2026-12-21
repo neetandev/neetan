@@ -24,6 +24,8 @@ pub const AT_DMA_PAGE_COUNT: usize = 16;
 const BYTE_CONTROLLER: usize = 0;
 /// Controller index for the 16-bit word channels (4-7).
 const WORD_CONTROLLER: usize = 1;
+/// Number of the first channel of the word controller.
+const FIRST_WORD_CHANNEL: usize = 4;
 /// Cascade channel (controller 1 channel 0) that couples the controllers.
 const CASCADE_LOCAL_CHANNEL: usize = 0;
 
@@ -34,6 +36,19 @@ pub struct AtDmaState {
     controllers: [crate::i8237_dma::I8237DmaState; 2],
     pages: [u8; AT_DMA_PAGE_COUNT],
 }}
+
+/// Result of one transfer cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtDmaStep {
+    /// Physical address of the first byte.
+    pub address: u32,
+    /// Number of bytes, 1 on a byte channel and 2 on a word channel.
+    pub byte_count: usize,
+    /// Whether the count register reached its end.
+    pub terminal_count: bool,
+    /// Whether the channel is in verify mode and accesses no memory.
+    pub verify: bool,
+}
 
 /// PC/AT dual-8237 DMA front-end with the AT page-register file.
 pub struct AtDma {
@@ -197,53 +212,60 @@ impl AtDma {
         }
     }
 
-    /// Performs a device-to-memory transfer (a peripheral read filling RAM).
+    /// Performs one transfer cycle on the given channel.
     ///
     /// For byte channels the physical address is `page << 16 | address`; for
     /// word channels it is `(page & 0xFE) << 16 | address << 1`, with the
-    /// address register counting words and `data` consumed as little-endian
-    /// 16-bit words.
-    pub fn transfer_write_to_memory(&mut self, channel: usize, data: &[u8]) -> DmaTransferResult {
+    /// address and count registers counting words.
+    pub fn transfer_step(&mut self, channel: usize) -> AtDmaStep {
         let page = self.pages[Self::page_index_for_channel(channel)];
+        let is_word = channel >= FIRST_WORD_CHANNEL;
+        let (controller, local) = if is_word {
+            (WORD_CONTROLLER, channel - FIRST_WORD_CHANNEL)
+        } else {
+            (BYTE_CONTROLLER, channel)
+        };
+        let state = &mut self.controllers[controller].state;
+        let ch = &mut state.channels[local];
+        let address = if is_word {
+            (u32::from(page & 0xFE) << 16) | (u32::from(ch.address) << 1)
+        } else {
+            (u32::from(page) << 16) | u32::from(ch.address)
+        };
+        let verify = ch.mode & MODE_TRANSFER_TYPE_MASK == MODE_VERIFY_TRANSFER;
+        let increment = ch.mode & MODE_DECREMENT_BIT == 0;
+        advance_address(&mut ch.address, increment);
+        let terminal_count = step_count(ch);
+        if terminal_count {
+            state.status |= 1 << local;
+        }
+        AtDmaStep {
+            address,
+            byte_count: 1 + usize::from(is_word),
+            terminal_count,
+            verify,
+        }
+    }
+
+    /// Performs a device-to-memory transfer (a peripheral read filling RAM).
+    ///
+    /// Runs one [`transfer_step`](Self::transfer_step) per byte or word of
+    /// `data` and stops at terminal count. Word channels consume `data` as
+    /// little-endian 16-bit words.
+    pub fn transfer_write_to_memory(&mut self, channel: usize, data: &[u8]) -> DmaTransferResult {
         let mut writes = Vec::with_capacity(data.len());
         let mut terminal_count = false;
-
-        if channel < 4 {
-            let ch = &mut self.controllers[BYTE_CONTROLLER].state.channels[channel];
-            let increment = ch.mode & MODE_DECREMENT_BIT == 0;
-            let verify = ch.mode & MODE_TRANSFER_TYPE_MASK == MODE_VERIFY_TRANSFER;
-            for &byte in data {
-                let physical = ((page as u32) << 16) | (ch.address as u32);
-                if !verify {
-                    writes.push((physical, byte));
-                }
-                advance_address(&mut ch.address, increment);
-                if step_count(ch) {
-                    terminal_count = true;
-                    self.controllers[BYTE_CONTROLLER].state.status |= 1 << channel;
-                    break;
+        let mut offset = 0;
+        while offset < data.len() && !terminal_count {
+            let step = self.transfer_step(channel);
+            terminal_count = step.terminal_count;
+            for index in 0..step.byte_count {
+                if !step.verify {
+                    let byte = data.get(offset + index).copied().unwrap_or(0);
+                    writes.push((step.address + index as u32, byte));
                 }
             }
-        } else {
-            let local = channel - 4;
-            let ch = &mut self.controllers[WORD_CONTROLLER].state.channels[local];
-            let increment = ch.mode & MODE_DECREMENT_BIT == 0;
-            let verify = ch.mode & MODE_TRANSFER_TYPE_MASK == MODE_VERIFY_TRANSFER;
-            for word in data.chunks(2) {
-                let low = word[0];
-                let high = *word.get(1).unwrap_or(&0);
-                let physical = (((page & 0xFE) as u32) << 16) | ((ch.address as u32) << 1);
-                if !verify {
-                    writes.push((physical, low));
-                    writes.push((physical + 1, high));
-                }
-                advance_address(&mut ch.address, increment);
-                if step_count(ch) {
-                    terminal_count = true;
-                    self.controllers[WORD_CONTROLLER].state.status |= 1 << local;
-                    break;
-                }
-            }
+            offset += step.byte_count;
         }
 
         DmaTransferResult {
@@ -261,49 +283,18 @@ impl AtDma {
         channel: usize,
         byte_count: usize,
     ) -> DmaReadTransferResult {
-        let page = self.pages[Self::page_index_for_channel(channel)];
-        let mut addresses = Vec::with_capacity(byte_count);
+        let mut addresses = Vec::with_capacity(byte_count + 1);
         let mut terminal_count = false;
-
-        if channel < 4 {
-            let ch = &mut self.controllers[BYTE_CONTROLLER].state.channels[channel];
-            let increment = ch.mode & MODE_DECREMENT_BIT == 0;
-            let verify = ch.mode & MODE_TRANSFER_TYPE_MASK == MODE_VERIFY_TRANSFER;
-            for _ in 0..byte_count {
-                let physical = ((page as u32) << 16) | (ch.address as u32);
-                if !verify {
-                    addresses.push(physical);
-                }
-                advance_address(&mut ch.address, increment);
-                if step_count(ch) {
-                    terminal_count = true;
-                    self.controllers[BYTE_CONTROLLER].state.status |= 1 << channel;
-                    break;
-                }
+        let mut offset = 0;
+        while offset < byte_count && !terminal_count {
+            let step = self.transfer_step(channel);
+            terminal_count = step.terminal_count;
+            if !step.verify {
+                addresses.extend((0..step.byte_count as u32).map(|index| step.address + index));
             }
-        } else {
-            let local = channel - 4;
-            let ch = &mut self.controllers[WORD_CONTROLLER].state.channels[local];
-            let increment = ch.mode & MODE_DECREMENT_BIT == 0;
-            let verify = ch.mode & MODE_TRANSFER_TYPE_MASK == MODE_VERIFY_TRANSFER;
-            let words = byte_count.div_ceil(2);
-            for _ in 0..words {
-                let physical = (((page & 0xFE) as u32) << 16) | ((ch.address as u32) << 1);
-                if !verify {
-                    addresses.push(physical);
-                    addresses.push(physical + 1);
-                }
-                advance_address(&mut ch.address, increment);
-                if step_count(ch) {
-                    terminal_count = true;
-                    self.controllers[WORD_CONTROLLER].state.status |= 1 << local;
-                    break;
-                }
-            }
-            if !verify {
-                addresses.truncate(byte_count);
-            }
+            offset += step.byte_count;
         }
+        addresses.truncate(byte_count);
 
         DmaReadTransferResult {
             addresses,

@@ -1,10 +1,10 @@
 //! Chips of the FM driver.
 
 use save_state::StateValidationError;
-use step_synthesis::{SampleSource, StereoMixer};
+use step_synthesis::SampleFrame;
 use ymfm_oxide::{
-    SsgWrite, Y8950, Ym2151, Ym2203, Ym2413, Ym2608, Ym2608State, Ymf276, YmfmOutput1, YmfmOutput2,
-    YmfmTimerUpdate,
+    SsgWrite, Y8950, Ym2151, Ym2203, Ym2413, Ym2608, Ym2608State, Ymf262, Ymf276, YmfmOutput1,
+    YmfmOutput2, YmfmOutput4, YmfmTimerUpdate,
 };
 
 /// Full scale of the 16 bit chip samples.
@@ -13,24 +13,6 @@ const FULL_SCALE: f32 = 32_768.0;
 /// Sum of the SSG channels with the level 1. The YM2203 and the YM2608 mix each channel with one
 /// third of the weight of a mono FM sample. The three channels at their peak have the level 0.5.
 pub(super) const SSG_FULL_SCALE: f32 = 3.0 * FULL_SCALE;
-
-/// Scaled output sample of an FM chip.
-pub trait FmFrame: Copy + Default + save_state::RuntimeState {
-    /// Writes the next samples of `source` into the open block of `mixer`.
-    fn write(source: &mut SampleSource, mixer: &mut StereoMixer, gain: f32, frames: &[Self]);
-}
-
-impl FmFrame for f32 {
-    fn write(source: &mut SampleSource, mixer: &mut StereoMixer, gain: f32, frames: &[Self]) {
-        source.write_mono(mixer, [gain; 2], frames);
-    }
-}
-
-impl FmFrame for [f32; 2] {
-    fn write(source: &mut SampleSource, mixer: &mut StereoMixer, gain: f32, frames: &[Self]) {
-        source.write_stereo(mixer, [gain; 2], frames);
-    }
-}
 
 /// A YMFM chip driven by [`OpnFm`](super::OpnFm).
 ///
@@ -42,7 +24,7 @@ pub trait OpnChip {
     type Native: Copy;
 
     /// Scaled output sample.
-    type Frame: FmFrame;
+    type Frame: SampleFrame;
 
     /// Complete mutable chip state.
     type State: save_state::RuntimeState;
@@ -589,6 +571,78 @@ impl OpnChip for Y8950 {
     }
 }
 
+impl OpnChip for Ymf262 {
+    type Native = YmfmOutput4;
+    type Frame = [f32; 2];
+    type State = Self;
+    const SILENCE: Self::Native = YmfmOutput4 { data: [0; 4] };
+    const FIRST_SAMPLE_CLOCKS: u32 = 288;
+
+    fn create() -> Self {
+        let mut chip = Ymf262::new();
+        chip.reset();
+        chip
+    }
+
+    fn capture_state(&self) -> Self::State {
+        Ymf262::capture_state(self)
+    }
+
+    fn validate_state(&self, state: &Self::State) -> Result<(), StateValidationError> {
+        save_state::ValidateState::validate_state(state, &())
+    }
+
+    fn replace_state(&mut self, state: Self::State) {
+        *self = state;
+    }
+
+    fn sample_clocks(&self) -> u32 {
+        Ymf262::sample_clocks(self)
+    }
+
+    fn generate(&mut self, out: &mut [Self::Native]) {
+        Ymf262::generate(self, out);
+    }
+
+    fn scale(sample: Self::Native) -> Self::Frame {
+        // The boards add the third output to the left side and the fourth output to the right side.
+        let [first, second, third, fourth] = sample.data;
+        [first + third, second + fourth].map(|value| value as f32 / FULL_SCALE)
+    }
+
+    fn read_status(&mut self, _busy: bool) -> u8 {
+        Ymf262::read_status(self)
+    }
+
+    fn read_data(&mut self) -> u8 {
+        0xFF
+    }
+
+    fn write_address(&mut self, value: u8) -> u32 {
+        Ymf262::write_address(self, value)
+    }
+
+    fn write_data(&mut self, value: u8) -> u32 {
+        Ymf262::write_data(self, value)
+    }
+
+    fn write_address_hi(&mut self, value: u8) -> u32 {
+        Ymf262::write_address_hi(self, value)
+    }
+
+    fn timer_expired(&mut self, timer_id: u32) {
+        Ymf262::timer_expired(self, timer_id);
+    }
+
+    fn take_timer_update(&mut self, timer_id: u8) -> Option<YmfmTimerUpdate> {
+        Ymf262::take_timer_update(self, timer_id)
+    }
+
+    fn take_irq_update(&mut self) -> Option<bool> {
+        Ymf262::take_irq_update(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ymfm_oxide::{SSG_CHANNEL_PEAK, SSG_CHANNELS};
@@ -607,6 +661,10 @@ mod tests {
         assert_eq!(Ym2151::scale(stereo(8_192, -4_096)), [0.25, -0.125]);
         assert_eq!(Ym2413::scale(stereo(1_024, 512)), 0.1875);
         assert_eq!(Y8950::scale(mono(8_192)), 0.25);
+        let quad = YmfmOutput4 {
+            data: [8_192, -4_096, 4_096, -2_048],
+        };
+        assert_eq!(Ymf262::scale(quad), [0.375, -0.1875]);
         // Three SSG channels at their peak have half of the level of a full scale FM sample.
         let peak = (SSG_CHANNELS as i32 * SSG_CHANNEL_PEAK) as f32;
         assert!((peak / SSG_FULL_SCALE - 0.5).abs() < 1e-4);
@@ -620,5 +678,6 @@ mod tests {
         assert_eq!(OpnChip::ssg_tick_clocks(&Ym2151::create()), None);
         assert_eq!(OpnChip::ssg_tick_clocks(&Ym2413::create()), None);
         assert_eq!(OpnChip::ssg_tick_clocks(&Y8950::create()), None);
+        assert_eq!(OpnChip::ssg_tick_clocks(&Ymf262::create()), None);
     }
 }
