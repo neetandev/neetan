@@ -12,4 +12,4 @@ common = { workspace = true, features = ["std"] }
 save_state.workspace = true
 
 [dev-dependencies]
-allocation_counter.workspace = true
+test_support.workspace = true

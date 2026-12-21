@@ -157,16 +157,76 @@ fn low_rate_kernel(width: usize, hertz: u32) -> Kernel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         design::measure_bands,
-        measurement::image_limit,
         selection::{KernelSelection, LOWEST_SHARED_HERTZ},
     };
 
+    /// Common rates below 44100 Hz.
+    ///
+    /// The first 17 rates are fixed rates of ADPCM, PCM, FM and MIDI devices. The others are common selections
+    /// for a device with free rates.
+    pub(crate) const LOW_RATES: [Rate; 34] = [
+        Rate::new(62_500, 16),
+        Rate::new(62_500, 12),
+        Rate::new(62_500, 8),
+        Rate::new(62_500, 6),
+        Rate::new(62_500, 4),
+        Rate::new(44_100 * 36, 384),
+        Rate::new(44_100 * 36, 288),
+        Rate::new(44_100 * 36, 192),
+        Rate::new(44_100 * 36, 144),
+        Rate::new(44_100 * 36, 96),
+        Rate::new(44_100 * 36, 72),
+        Rate::new(44_100 * 36, 48),
+        Rate::from_hertz(20_833),
+        Rate::from_hertz(10_000),
+        Rate::new(51_200, 3),
+        Rate::new(102_400, 3),
+        Rate::from_hertz(32_000),
+        Rate::from_hertz(8_000),
+        Rate::from_hertz(10_989),
+        Rate::from_hertz(11_000),
+        Rate::from_hertz(11_111),
+        Rate::from_hertz(12_000),
+        Rate::from_hertz(15_873),
+        Rate::from_hertz(16_000),
+        Rate::from_hertz(16_129),
+        Rate::from_hertz(20_000),
+        Rate::from_hertz(21_739),
+        Rate::from_hertz(22_000),
+        Rate::from_hertz(22_222),
+        Rate::from_hertz(24_000),
+        Rate::from_hertz(31_250),
+        Rate::from_hertz(32_258),
+        Rate::from_hertz(43_478),
+        Rate::from_hertz(44_000),
+    ];
+
     /// Highest measured frequency in cycles per output frame.
     const HIGHEST_FREQUENCY: f64 = 4.2;
+
+    /// Highest level in dB of the images of a tone in the pass band for a stream from 1000 Hz.
+    ///
+    /// The limits come from a measurement of all low rate kernels with tones at several stream rates.
+    pub(crate) fn image_limit(delay: Delay, hertz: u32) -> f64 {
+        let [limit_15, limit_31, limit_47] = match hertz {
+            ..2_000 => [-6.0, -22.0, -40.0],
+            2_000..3_000 => [-22.0, -58.0, -92.0],
+            3_000..3_900 => [-39.0, -92.0, -98.0],
+            3_900..5_200 => [-56.0, -95.0, -99.0],
+            5_200..6_000 => [-78.0, -97.0, -99.0],
+            6_000..8_000 => [-88.0, -97.0, -99.0],
+            8_000.. => [-90.0, -97.0, -99.0],
+        };
+        match delay {
+            Delay::_15 => limit_15,
+            Delay::_31 => limit_31,
+            Delay::_47 => limit_47,
+        }
+    }
 
     #[test]
     fn all_kernels_meet_the_band_limits() {

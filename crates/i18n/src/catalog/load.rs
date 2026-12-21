@@ -433,7 +433,7 @@ impl Catalog {
 mod tests {
     use core::fmt;
 
-    use allocation_counter::count_allocations;
+    use test_support::allocation::count_allocations;
 
     use super::*;
     use crate::{

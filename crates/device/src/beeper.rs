@@ -794,7 +794,11 @@ impl save_state::RestoreTarget for Beeper {
 
 #[cfg(test)]
 mod tests {
-    use allocation_counter::count_allocations;
+    use step_synthesis::Delay;
+    use test_support::{
+        allocation::count_allocations,
+        sound::{assert_close, rise_frame},
+    };
 
     use super::*;
 
@@ -994,14 +998,6 @@ mod tests {
         output[..count].iter().copied().step_by(2).collect()
     }
 
-    fn assert_close(output: &[f32], expected: &[f32]) {
-        assert_eq!(output.len(), expected.len());
-        for (frame, (output, expected)) in output.iter().zip(expected).enumerate() {
-            let error = (output - expected).abs();
-            assert!(error < 3e-6, "frame {frame}: {error}");
-        }
-    }
-
     #[test]
     fn every_edge_matches_a_stepped_counter_for_every_block_split() {
         let expected = play_reference(&SCENE, 0, SCENE_END);
@@ -1014,7 +1010,7 @@ mod tests {
                 block_cycles,
                 0..SCENE_END,
             );
-            assert_close(&output, &expected);
+            assert_close(&output, &expected, 3e-6);
         }
     }
 
@@ -1325,7 +1321,7 @@ mod tests {
             0..100_000,
         );
         assert_eq!(fixed.state().pit_reload, 832);
-        assert_close(&output, &play_reference(&actions[1..2], 832, 100_000));
+        assert_close(&output, &play_reference(&actions[1..2], 832, 100_000), 3e-6);
     }
 
     /// Opens the gate at `gate_cycle` with a long high part and returns the time of
@@ -1342,12 +1338,8 @@ mod tests {
         beeper.write(&mut mixer);
         let mut output = [0.0; 2 * END_FRAME as usize];
         let count = mixer.read(1.0, &mut output);
-        let missing: f64 = output[..count]
-            .iter()
-            .step_by(2)
-            .map(|sample| 1.0 - f64::from(*sample / BEEPER_LEVEL))
-            .sum();
-        missing - 0.5 - 47.0
+        let left: Vec<f32> = output[..count].iter().copied().step_by(2).collect();
+        rise_frame(&left, f64::from(BEEPER_LEVEL), Delay::default().frames())
     }
 
     #[test]
@@ -1404,7 +1396,7 @@ mod tests {
             39_936,
             0..SCENE_END,
         );
-        assert_close(&output, &play_reference(&actions, 0, SCENE_END));
+        assert_close(&output, &play_reference(&actions, 0, SCENE_END), 3e-6);
     }
 
     #[test]

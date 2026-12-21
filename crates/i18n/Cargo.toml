@@ -15,4 +15,4 @@ generate = []
 [dependencies]
 
 [dev-dependencies]
-allocation_counter = { workspace = true }
+test_support = { workspace = true }

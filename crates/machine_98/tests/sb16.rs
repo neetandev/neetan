@@ -1,8 +1,6 @@
-use std::f64::consts::PI;
-
 use common::{Bus, CpuMode, MachineModel, NoTrace};
 use machine_98::Pc9801Bus;
-use resampler::{Complex32, Forward, Radix, RadixFFT};
+use test_support::sound::{SampleFormat, find_peak_frequency};
 
 const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 const CPU_CLOCK_HZ: u32 = 20_000_000;
@@ -114,82 +112,6 @@ fn advance_clock_with_events(bus: &mut Pc9801Bus<NoTrace>, target_cycle: u64) {
     }
 }
 
-fn generate_sine_16bit_signed_stereo(num_frames: usize, freq: f64, sample_rate: f64) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(num_frames * 4);
-    for i in 0..num_frames {
-        let t = i as f64 / sample_rate;
-        let sample = (2.0 * PI * freq * t).sin();
-        let value = (sample * 32767.0) as i16;
-        let [lo, hi] = value.to_le_bytes();
-        // Left
-        bytes.push(lo);
-        bytes.push(hi);
-        // Right
-        bytes.push(lo);
-        bytes.push(hi);
-    }
-    bytes
-}
-
-fn generate_sine_16bit_signed_mono(num_frames: usize, freq: f64, sample_rate: f64) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(num_frames * 2);
-    for i in 0..num_frames {
-        let t = i as f64 / sample_rate;
-        let sample = (2.0 * PI * freq * t).sin();
-        let value = (sample * 32767.0) as i16;
-        let [lo, hi] = value.to_le_bytes();
-        bytes.push(lo);
-        bytes.push(hi);
-    }
-    bytes
-}
-
-fn generate_sine_8bit_unsigned_stereo(num_frames: usize, freq: f64, sample_rate: f64) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(num_frames * 2);
-    for i in 0..num_frames {
-        let t = i as f64 / sample_rate;
-        let sample = (2.0 * PI * freq * t).sin();
-        let value = ((sample * 127.0) + 128.0) as u8;
-        bytes.push(value);
-        bytes.push(value);
-    }
-    bytes
-}
-
-fn generate_sine_8bit_unsigned_mono(num_frames: usize, freq: f64, sample_rate: f64) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(num_frames);
-    for i in 0..num_frames {
-        let t = i as f64 / sample_rate;
-        let sample = (2.0 * PI * freq * t).sin();
-        let value = ((sample * 127.0) + 128.0) as u8;
-        bytes.push(value);
-    }
-    bytes
-}
-
-fn find_peak_frequency(samples: &[f32], sample_rate: u32) -> (f64, f64) {
-    let n = samples.len();
-    let fft = RadixFFT::<Forward>::new(vec![Radix::Factor2; n.trailing_zeros() as usize]);
-    let mut scratchpad = vec![Complex32::default(); fft.scratchpad_size()];
-    let mut spectrum = vec![Complex32::default(); n / 2 + 1];
-
-    fft.process(samples, &mut spectrum, &mut scratchpad);
-
-    let mut max_magnitude = 0.0f64;
-    let mut max_bin = 1usize;
-    for (i, c) in spectrum.iter().enumerate().skip(1) {
-        let mag = ((c.re as f64) * (c.re as f64) + (c.im as f64) * (c.im as f64)).sqrt();
-        if mag > max_magnitude {
-            max_magnitude = mag;
-            max_bin = i;
-        }
-    }
-
-    let freq = max_bin as f64 * sample_rate as f64 / n as f64;
-    let normalized_magnitude = max_magnitude * 2.0 / n as f64;
-    (freq, normalized_magnitude)
-}
-
 /// Runs a full SB16 DMA playback cycle and returns (left_channel, right_channel) output.
 fn run_sb16_dma_playback(
     pcm_data: &[u8],
@@ -291,14 +213,13 @@ fn sb16_mixer_irq_and_dma_config() {
 fn sb16_16bit_stereo_signed_1khz() {
     let pcm_rate = 44100u32;
     let num_frames = 8192;
-    let pcm_data = generate_sine_16bit_signed_stereo(num_frames, TONE_FREQ, pcm_rate as f64);
+    let pcm_data = SampleFormat::Signed16Little.tone(2, num_frames, TONE_FREQ, pcm_rate as f64);
 
     // 0xB0 = 16-bit DMA output, single transfer
     // mode_byte: bit 4 = signed (0x10), bit 5 = stereo (0x20) -> 0x30
     let (left, right) = run_sb16_dma_playback(&pcm_data, pcm_rate, 0xB0, 0x30, num_frames);
 
-    let (peak_freq, peak_mag) =
-        find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq, peak_mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE]);
     eprintln!("16-bit stereo left: peak_freq={peak_freq:.1} Hz, peak_mag={peak_mag:.6}");
     assert!(
         (peak_freq - TONE_FREQ).abs() < 15.0,
@@ -306,8 +227,7 @@ fn sb16_16bit_stereo_signed_1khz() {
     );
     assert!(peak_mag > 0.01, "Peak magnitude too low: {peak_mag:.6}");
 
-    let (peak_freq_r, peak_mag_r) =
-        find_peak_frequency(&right[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq_r, peak_mag_r) = find_peak_frequency(&right[SKIP..SKIP + FFT_SIZE]);
     eprintln!("16-bit stereo right: peak_freq={peak_freq_r:.1} Hz, peak_mag={peak_mag_r:.6}");
     assert!(
         (peak_freq_r - TONE_FREQ).abs() < 15.0,
@@ -323,14 +243,13 @@ fn sb16_16bit_stereo_signed_1khz() {
 fn sb16_16bit_mono_signed_1khz() {
     let pcm_rate = 44100u32;
     let num_frames = 8192;
-    let pcm_data = generate_sine_16bit_signed_mono(num_frames, TONE_FREQ, pcm_rate as f64);
+    let pcm_data = SampleFormat::Signed16Little.tone(1, num_frames, TONE_FREQ, pcm_rate as f64);
 
     // 0xB0 = 16-bit DMA output, single transfer
     // mode_byte: bit 4 = signed (0x10), bit 5 = 0 (mono) -> 0x10
     let (left, right) = run_sb16_dma_playback(&pcm_data, pcm_rate, 0xB0, 0x10, num_frames);
 
-    let (peak_freq, peak_mag) =
-        find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq, peak_mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE]);
     eprintln!("16-bit mono left: peak_freq={peak_freq:.1} Hz, peak_mag={peak_mag:.6}");
     assert!(
         (peak_freq - TONE_FREQ).abs() < 15.0,
@@ -339,8 +258,7 @@ fn sb16_16bit_mono_signed_1khz() {
     assert!(peak_mag > 0.01, "Peak magnitude too low: {peak_mag:.6}");
 
     // Mono should duplicate to both channels
-    let (peak_freq_r, peak_mag_r) =
-        find_peak_frequency(&right[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq_r, peak_mag_r) = find_peak_frequency(&right[SKIP..SKIP + FFT_SIZE]);
     eprintln!("16-bit mono right: peak_freq={peak_freq_r:.1} Hz, peak_mag={peak_mag_r:.6}");
     assert!(
         (peak_freq_r - TONE_FREQ).abs() < 15.0,
@@ -352,14 +270,13 @@ fn sb16_16bit_mono_signed_1khz() {
 fn sb16_8bit_unsigned_stereo_1khz() {
     let pcm_rate = 22050u32;
     let num_frames = 8192;
-    let pcm_data = generate_sine_8bit_unsigned_stereo(num_frames, TONE_FREQ, pcm_rate as f64);
+    let pcm_data = SampleFormat::Unsigned8.tone(2, num_frames, TONE_FREQ, pcm_rate as f64);
 
     // 0xC0 = 8-bit DMA output, single transfer
     // mode_byte: bit 5 = stereo (0x20), unsigned -> 0x20
     let (left, right) = run_sb16_dma_playback(&pcm_data, pcm_rate, 0xC0, 0x20, num_frames);
 
-    let (peak_freq, peak_mag) =
-        find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq, peak_mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE]);
     eprintln!("8-bit stereo left: peak_freq={peak_freq:.1} Hz, peak_mag={peak_mag:.6}");
     assert!(
         (peak_freq - TONE_FREQ).abs() < 15.0,
@@ -367,8 +284,7 @@ fn sb16_8bit_unsigned_stereo_1khz() {
     );
     assert!(peak_mag > 0.005, "Peak magnitude too low: {peak_mag:.6}");
 
-    let (peak_freq_r, peak_mag_r) =
-        find_peak_frequency(&right[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq_r, peak_mag_r) = find_peak_frequency(&right[SKIP..SKIP + FFT_SIZE]);
     eprintln!("8-bit stereo right: peak_freq={peak_freq_r:.1} Hz, peak_mag={peak_mag_r:.6}");
     assert!(
         (peak_freq_r - TONE_FREQ).abs() < 15.0,
@@ -380,14 +296,13 @@ fn sb16_8bit_unsigned_stereo_1khz() {
 fn sb16_8bit_unsigned_mono_1khz() {
     let pcm_rate = 22050u32;
     let num_frames = 8192;
-    let pcm_data = generate_sine_8bit_unsigned_mono(num_frames, TONE_FREQ, pcm_rate as f64);
+    let pcm_data = SampleFormat::Unsigned8.tone(1, num_frames, TONE_FREQ, pcm_rate as f64);
 
     // 0xC0 = 8-bit DMA output, single transfer
     // mode_byte: unsigned mono -> 0x00
     let (left, right) = run_sb16_dma_playback(&pcm_data, pcm_rate, 0xC0, 0x00, num_frames);
 
-    let (peak_freq, peak_mag) =
-        find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq, peak_mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE]);
     eprintln!("8-bit mono left: peak_freq={peak_freq:.1} Hz, peak_mag={peak_mag:.6}");
     assert!(
         (peak_freq - TONE_FREQ).abs() < 15.0,
@@ -396,7 +311,7 @@ fn sb16_8bit_unsigned_mono_1khz() {
     assert!(peak_mag > 0.005, "Peak magnitude too low: {peak_mag:.6}");
 
     // Mono duplicated to right
-    let (peak_freq_r, _) = find_peak_frequency(&right[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq_r, _) = find_peak_frequency(&right[SKIP..SKIP + FFT_SIZE]);
     assert!(
         (peak_freq_r - TONE_FREQ).abs() < 15.0,
         "Right channel: expected peak near {TONE_FREQ} Hz, got {peak_freq_r:.1} Hz"
@@ -408,12 +323,11 @@ fn sb16_16bit_stereo_440hz() {
     let freq = 440.0;
     let pcm_rate = 44100u32;
     let num_frames = 8192;
-    let pcm_data = generate_sine_16bit_signed_stereo(num_frames, freq, pcm_rate as f64);
+    let pcm_data = SampleFormat::Signed16Little.tone(2, num_frames, freq, pcm_rate as f64);
 
     let (left, right) = run_sb16_dma_playback(&pcm_data, pcm_rate, 0xB0, 0x30, num_frames);
 
-    let (peak_freq, peak_mag) =
-        find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq, peak_mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE]);
     eprintln!("440 Hz left: peak_freq={peak_freq:.1} Hz, peak_mag={peak_mag:.6}");
     assert!(
         (peak_freq - freq).abs() < 15.0,
@@ -421,8 +335,7 @@ fn sb16_16bit_stereo_440hz() {
     );
     assert!(peak_mag > 0.01, "Peak magnitude too low: {peak_mag:.6}");
 
-    let (peak_freq_r, peak_mag_r) =
-        find_peak_frequency(&right[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq_r, peak_mag_r) = find_peak_frequency(&right[SKIP..SKIP + FFT_SIZE]);
     eprintln!("440 Hz right: peak_freq={peak_freq_r:.1} Hz, peak_mag={peak_mag_r:.6}");
     assert!(
         (peak_freq_r - freq).abs() < 15.0,
@@ -439,12 +352,11 @@ fn sb16_16bit_stereo_5khz() {
     let freq = 5000.0;
     let pcm_rate = 44100u32;
     let num_frames = 8192;
-    let pcm_data = generate_sine_16bit_signed_stereo(num_frames, freq, pcm_rate as f64);
+    let pcm_data = SampleFormat::Signed16Little.tone(2, num_frames, freq, pcm_rate as f64);
 
     let (left, right) = run_sb16_dma_playback(&pcm_data, pcm_rate, 0xB0, 0x30, num_frames);
 
-    let (peak_freq, peak_mag) =
-        find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq, peak_mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE]);
     eprintln!("5 kHz left: peak_freq={peak_freq:.1} Hz, peak_mag={peak_mag:.6}");
     assert!(
         (peak_freq - freq).abs() < 15.0,
@@ -452,8 +364,7 @@ fn sb16_16bit_stereo_5khz() {
     );
     assert!(peak_mag > 0.01, "Peak magnitude too low: {peak_mag:.6}");
 
-    let (peak_freq_r, peak_mag_r) =
-        find_peak_frequency(&right[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq_r, peak_mag_r) = find_peak_frequency(&right[SKIP..SKIP + FFT_SIZE]);
     eprintln!("5 kHz right: peak_freq={peak_freq_r:.1} Hz, peak_mag={peak_mag_r:.6}");
     assert!(
         (peak_freq_r - freq).abs() < 15.0,
@@ -465,7 +376,7 @@ fn sb16_16bit_stereo_5khz() {
 fn sb16_speaker_off_produces_silence() {
     let pcm_rate = 44100u32;
     let num_frames = 4096;
-    let pcm_data = generate_sine_16bit_signed_stereo(num_frames, TONE_FREQ, pcm_rate as f64);
+    let pcm_data = SampleFormat::Signed16Little.tone(2, num_frames, TONE_FREQ, pcm_rate as f64);
 
     let mut bus = setup_sb16_bus();
     mixer_write(&mut bus, 0x30, 0xF8);
@@ -505,7 +416,7 @@ fn sb16_mixer_volume_attenuates_signal() {
     fn run_with_voice_volume(vol: u8) -> f64 {
         let pcm_rate = 44100u32;
         let num_frames = 8192;
-        let pcm_data = generate_sine_16bit_signed_stereo(num_frames, TONE_FREQ, pcm_rate as f64);
+        let pcm_data = SampleFormat::Signed16Little.tone(2, num_frames, TONE_FREQ, pcm_rate as f64);
 
         let mut bus = setup_sb16_bus();
         mixer_write(&mut bus, 0x30, 0xF8); // Master max
@@ -533,7 +444,7 @@ fn sb16_mixer_volume_attenuates_signal() {
         bus.generate_audio_samples(1.0, &mut output);
 
         let left: Vec<f32> = output.iter().step_by(2).copied().collect();
-        let (_freq, mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+        let (_freq, mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE]);
         mag
     }
 
@@ -557,7 +468,7 @@ fn sb16_mixer_volume_attenuates_signal() {
 fn sb16_dma_irq_fires_on_block_complete() {
     let pcm_rate = 22050u32;
     let num_frames = 1024;
-    let pcm_data = generate_sine_8bit_unsigned_mono(num_frames, TONE_FREQ, pcm_rate as f64);
+    let pcm_data = SampleFormat::Unsigned8.tone(1, num_frames, TONE_FREQ, pcm_rate as f64);
 
     let mut bus = setup_sb16_bus();
     dsp_reset(&mut bus);
@@ -591,7 +502,7 @@ fn sb16_dma_irq_fires_on_block_complete() {
 fn sb16_16bit_dma_irq_fires_on_block_complete() {
     let pcm_rate = 22050u32;
     let num_frames = 1024;
-    let pcm_data = generate_sine_16bit_signed_mono(num_frames, TONE_FREQ, pcm_rate as f64);
+    let pcm_data = SampleFormat::Signed16Little.tone(1, num_frames, TONE_FREQ, pcm_rate as f64);
 
     let mut bus = setup_sb16_bus();
     dsp_reset(&mut bus);
@@ -623,12 +534,11 @@ fn sb16_16bit_dma_irq_fires_on_block_complete() {
 fn sb16_sample_rate_22050hz() {
     let pcm_rate = 22050u32;
     let num_frames = 8192;
-    let pcm_data = generate_sine_16bit_signed_stereo(num_frames, TONE_FREQ, pcm_rate as f64);
+    let pcm_data = SampleFormat::Signed16Little.tone(2, num_frames, TONE_FREQ, pcm_rate as f64);
 
     let (left, _right) = run_sb16_dma_playback(&pcm_data, pcm_rate, 0xB0, 0x30, num_frames);
 
-    let (peak_freq, peak_mag) =
-        find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq, peak_mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE]);
     eprintln!("22050 Hz rate: peak_freq={peak_freq:.1} Hz, peak_mag={peak_mag:.6}");
     assert!(
         (peak_freq - TONE_FREQ).abs() < 15.0,
@@ -644,12 +554,11 @@ fn sb16_sample_rate_22050hz() {
 fn sb16_sample_rate_11025hz() {
     let pcm_rate = 11025u32;
     let num_frames = 8192;
-    let pcm_data = generate_sine_16bit_signed_stereo(num_frames, TONE_FREQ, pcm_rate as f64);
+    let pcm_data = SampleFormat::Signed16Little.tone(2, num_frames, TONE_FREQ, pcm_rate as f64);
 
     let (left, _right) = run_sb16_dma_playback(&pcm_data, pcm_rate, 0xB0, 0x30, num_frames);
 
-    let (peak_freq, peak_mag) =
-        find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq, peak_mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE]);
     eprintln!("11025 Hz rate: peak_freq={peak_freq:.1} Hz, peak_mag={peak_mag:.6}");
     assert!(
         (peak_freq - TONE_FREQ).abs() < 15.0,
@@ -665,7 +574,7 @@ fn sb16_sample_rate_11025hz() {
 fn sb16_16bit_stereo_incremental_generate() {
     let pcm_rate = 44100u32;
     let num_frames = 8192;
-    let pcm_data = generate_sine_16bit_signed_stereo(num_frames, TONE_FREQ, pcm_rate as f64);
+    let pcm_data = SampleFormat::Signed16Little.tone(2, num_frames, TONE_FREQ, pcm_rate as f64);
 
     let mut bus = setup_sb16_bus();
     mixer_write(&mut bus, 0x30, 0xF8);
@@ -745,8 +654,7 @@ fn sb16_16bit_stereo_incremental_generate() {
         SKIP + FFT_SIZE
     );
 
-    let (peak_freq, peak_mag) =
-        find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq, peak_mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE]);
     eprintln!("Incremental 16-bit stereo: peak_freq={peak_freq:.1} Hz, peak_mag={peak_mag:.6}");
     assert!(
         (peak_freq - TONE_FREQ).abs() < 25.0,

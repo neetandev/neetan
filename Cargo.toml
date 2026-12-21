@@ -11,7 +11,6 @@ version = "2026.12.9"
 
 [workspace.dependencies]
 # Internal dependencies
-allocation_counter = { path = "crates/allocation_counter" }
 audio_engine = { path = "crates/audio_engine" }
 automation = { path = "crates/automation", default-features = false }
 blake3 = { path = "crates/blake3" }
@@ -48,6 +47,7 @@ software_renderer = { path = "crates/software_renderer" }
 stack_vec = { path = "crates/stack_vec" }
 step_synthesis = { path = "crates/step_synthesis" }
 softfloat = { path = "crates/softfloat" }
+test_support = { path = "crates/test_support" }
 text_extractor = { path = "crates/text_extractor" }
 munt_oxide = { path = "crates/munt_oxide" }
 nuked_sc55_oxide = { path = "crates/nuked_sc55_oxide" }
@@ -121,10 +121,6 @@ debug = false
 overflow-checks = true
 
 [profile.dev.package."*"]
-opt-level = 3
-codegen-units = 1
-
-[profile.dev.package.allocation_counter]
 opt-level = 3
 codegen-units = 1
 
@@ -269,6 +265,10 @@ opt-level = 3
 codegen-units = 1
 
 [profile.dev.package.step_synthesis]
+opt-level = 3
+codegen-units = 1
+
+[profile.dev.package.test_support]
 opt-level = 3
 codegen-units = 1
 

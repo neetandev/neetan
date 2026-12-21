@@ -159,9 +159,10 @@ impl GuiHarness {
         &mut self,
         draw: impl FnOnce(&mut UiContext) -> R,
     ) -> (PassCounts, R) {
-        let (allocations, (fills, (wraps, result))) = allocation_counter::count_allocations(|| {
-            gui::ui::count_fills(|| gui::ui::count_wraps(|| self.frame(draw)))
-        });
+        let (allocations, (fills, (wraps, result))) =
+            test_support::allocation::count_allocations(|| {
+                gui::ui::count_fills(|| gui::ui::count_wraps(|| self.frame(draw)))
+            });
         let counts = PassCounts {
             allocations,
             fills,

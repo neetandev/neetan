@@ -38,8 +38,6 @@ mod slug;
 pub mod truetype;
 pub mod ui;
 
-#[cfg(test)]
-use allocation_counter::CountingAllocator;
 pub use color::{Color, linear_to_srgb, srgb_to_linear};
 pub use fonts::{FontId, FontMetrics, Fonts, Line, Run, RunGlyph};
 pub use outline::OutlineSink;
@@ -48,6 +46,8 @@ pub use rasterizer::{BLUE_NOISE, BLUE_NOISE_SIZE, Rasterizer};
 pub use scene::{Instance, RectStyle, Scene};
 pub use shapes::ShapeStore;
 pub use slug::{Bounds, SlugData, SlugGlyph, SlugShape};
+#[cfg(test)]
+use test_support::allocation::CountingAllocator;
 
 /// The global allocator of the test binary. It counts the allocations of each thread.
 #[cfg(test)]

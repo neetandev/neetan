@@ -523,10 +523,10 @@ impl<C: OpnChip> OpnFm<C> {
 mod tests {
     use std::ops::Range;
 
-    use allocation_counter::count_allocations;
+    use step_synthesis::Delay;
+    use test_support::{allocation::count_allocations, sound::SETTLED_FRAMES};
 
     use super::*;
-    use crate::measurement::{MIXER_DELAY, SETTLED_FRAMES};
 
     const CPU_CLOCK_HZ: u32 = 8_000_000;
     const YM2203_CLOCK_HZ: u32 = 3_993_600;
@@ -727,7 +727,7 @@ mod tests {
                     .iter()
                     .map(|sample| f64::from((last - sample) / (last - first)))
                     .sum();
-                let frame = FIRST_FRAME as f64 + missing - 0.5 - MIXER_DELAY;
+                let frame = FIRST_FRAME as f64 + missing - 0.5 - Delay::default().frames() as f64;
                 (frame, next_sample, fm.sample_clocks)
             };
             let frames_per_cycle = 48_000.0 / f64::from(CPU_CLOCK_HZ);
@@ -868,7 +868,7 @@ mod tests {
             fm.reset(RESET);
             assert_eq!(fm.sample_clocks, fm.chip.sample_clocks());
             let output = left(&play_block(&mut fm, &mut mixer, 2 * RESET));
-            let reset_frame = 2_400 + MIXER_DELAY as usize;
+            let reset_frame = 2_400 + Delay::default().frames();
             let before = &output[SETTLED_FRAMES..reset_frame - 50];
             let after = &output[reset_frame + 50..];
             for part in before.chunks(500) {

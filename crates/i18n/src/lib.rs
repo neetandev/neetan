@@ -19,7 +19,7 @@ extern crate self as i18n;
 use core::fmt::Display;
 
 #[cfg(test)]
-use allocation_counter::CountingAllocator;
+use test_support::allocation::CountingAllocator;
 
 mod catalog;
 #[cfg(test)]

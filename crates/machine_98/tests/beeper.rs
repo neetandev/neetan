@@ -6,7 +6,7 @@
 
 use common::{BeeperKind, Bus, CpuMode, MachineModel, NoTrace};
 use machine_98::Pc9801Bus;
-use resampler::{Complex32, Forward, Radix, RadixFFT};
+use test_support::sound::find_peak_frequency;
 
 const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 
@@ -93,7 +93,7 @@ fn pc9801vm_beeper_follows_a_count_without_a_control_word() {
         bus.io_write_byte(PIT_CH1_PORT, high);
         let _ = capture_beeper_samples(&mut bus, FFT_SIZE, OUTPUT_SAMPLE_RATE);
         let samples = capture_beeper_samples(&mut bus, FFT_SIZE, OUTPUT_SAMPLE_RATE);
-        let peak_hz = dominant_frequency(&samples, OUTPUT_SAMPLE_RATE);
+        let (peak_hz, _) = find_peak_frequency(&samples);
         let expected_hz = f64::from(bus.pit_clock_hz()) / f64::from(reload);
         assert!(
             (peak_hz - expected_hz).abs() < 25.0,
@@ -149,27 +149,6 @@ fn capture_beeper_samples(
     left
 }
 
-fn dominant_frequency(samples: &[f32], sample_rate: u32) -> f64 {
-    let n = samples.len();
-    assert!(n.is_power_of_two(), "FFT size must be a power of two");
-    let factors = vec![Radix::Factor2; n.trailing_zeros() as usize];
-    let fft = RadixFFT::<Forward>::new(factors);
-    let mut scratchpad = vec![Complex32::default(); fft.scratchpad_size()];
-    let mut spectrum = vec![Complex32::default(); n / 2 + 1];
-    fft.process(samples, &mut spectrum, &mut scratchpad);
-
-    let mut max_magnitude = 0.0f64;
-    let mut max_bin = 1usize;
-    for (i, c) in spectrum.iter().enumerate().skip(1) {
-        let magnitude = ((c.re as f64) * (c.re as f64) + (c.im as f64) * (c.im as f64)).sqrt();
-        if magnitude > max_magnitude {
-            max_magnitude = magnitude;
-            max_bin = i;
-        }
-    }
-    max_bin as f64 * sample_rate as f64 / n as f64
-}
-
 fn assert_pc9801f_dominant_frequency_is_2400hz(mode: CpuMode) {
     const FFT_SIZE: usize = 4096;
     let mut bus = setup_bus(MachineModel::PC9801F, mode);
@@ -183,7 +162,7 @@ fn assert_pc9801f_dominant_frequency_is_2400hz(mode: CpuMode) {
 
     // Capture a stable window for FFT analysis.
     let samples = capture_beeper_samples(&mut bus, FFT_SIZE, OUTPUT_SAMPLE_RATE);
-    let peak_hz = dominant_frequency(&samples, OUTPUT_SAMPLE_RATE);
+    let (peak_hz, _) = find_peak_frequency(&samples);
 
     let bin_width = OUTPUT_SAMPLE_RATE as f64 / FFT_SIZE as f64;
     let tolerance_hz = (bin_width * 2.0).max(50.0);

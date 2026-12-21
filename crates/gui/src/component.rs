@@ -1310,7 +1310,7 @@ mod tests {
         }
         assert!(opener.dialog_open);
         let (allocations, ()) =
-            allocation_counter::count_allocations(|| run_opener(&mut harness, &mut opener));
+            test_support::allocation::count_allocations(|| run_opener(&mut harness, &mut opener));
         assert_eq!(allocations, 0);
         assert!(!harness.state.take_pass_request());
     }

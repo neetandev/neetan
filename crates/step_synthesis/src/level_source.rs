@@ -188,11 +188,10 @@ impl ValidateState for LevelSource {
 mod tests {
     use std::f64::consts::PI;
 
+    use test_support::sound::{measure_aliasing, measure_tone};
+
     use super::*;
-    use crate::{
-        Delay, OutputTime, Rate,
-        measurement::{measure_aliasing, measure_tone, render_square},
-    };
+    use crate::{Delay, OutputTime, Rate, mixer::tests::render_uneven_blocks};
 
     /// Tick rates with half periods of audible and ultrasonic square waves.
     const SQUARE_WAVES: [(Rate, [u64; 4]); 5] = [
@@ -205,6 +204,26 @@ mod tests {
 
     fn frequency(rate: Rate, half_period: u64) -> f64 {
         24_000.0 / (Clock::new(rate).period() * half_period as f64)
+    }
+
+    /// Renders the left channel of a square wave with an amplitude of 1.
+    ///
+    /// The level changes every `half_period` ticks.
+    fn render_square(delay: Delay, rate: Rate, half_period: u64) -> Vec<f32> {
+        let mut source = LevelSource::new(Clock::new(rate));
+        let mut edge = 0;
+        render_uneven_blocks(delay, |mixer| {
+            let end = source
+                .clock()
+                .ticks_before(mixer.block_end())
+                .div_ceil(half_period);
+            let changes = (edge..end).map(|edge| {
+                let level = if edge % 2 == 0 { 1.0 } else { -1.0 };
+                (edge * half_period, level)
+            });
+            source.write_mono(mixer, [1.0; 2], changes);
+            edge = end;
+        })
     }
 
     #[test]

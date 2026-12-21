@@ -9,9 +9,9 @@
 
 #![deny(unsafe_code)]
 
-#[cfg(test)]
-use allocation_counter::CountingAllocator;
 pub use common::Error;
+#[cfg(test)]
+use test_support::allocation::CountingAllocator;
 
 use crate::{
     config::{EmulatorConfig, GuiResources, ManagerStart},

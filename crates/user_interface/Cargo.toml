@@ -44,8 +44,8 @@ text_extractor = { workspace = true }
 i18n = { workspace = true, features = ["generate"] }
 
 [dev-dependencies]
-allocation_counter = { workspace = true }
 gui = { workspace = true, features = ["fill-counter"] }
 machine_60 = { workspace = true }
 machine_msx = { workspace = true }
 machine_x68k = { workspace = true }
+test_support = { workspace = true }

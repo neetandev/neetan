@@ -204,15 +204,15 @@ mod tests {
         ops::Range,
     };
 
-    use allocation_counter::count_allocations;
-    use step_synthesis::{LevelSource, Rate};
+    use step_synthesis::{Delay, LevelSource, Rate};
+    use test_support::{
+        allocation::count_allocations,
+        sound::{SETTLED_FRAMES, assert_close, highest_foreign_component, rise_frame, sine},
+    };
     use ymfm_oxide::Ssg;
 
     use super::*;
-    use crate::{
-        measurement::{MIXER_DELAY, SETTLED_FRAMES, assert_close, highest_foreign_component, sine},
-        ssg_sound::RESERVED_EVENTS,
-    };
+    use crate::ssg_sound::RESERVED_EVENTS;
 
     const INPUT_CLOCK_HZ: u32 = 2_000_000;
     const CYCLES_PER_TICK: u64 = 16;
@@ -421,7 +421,7 @@ mod tests {
                     block_cycles,
                     0..END,
                 );
-                assert_close(&output, &expected);
+                assert_close(&output, &expected, 1e-5);
             }
         }
         for seed in 0..8 {
@@ -447,7 +447,7 @@ mod tests {
             let frequency = f64::from(INPUT_CLOCK_HZ) / 16.0 / f64::from(period);
             // The first tick is at time 0. The first edge is one tick before the end of the period.
             let first_edge = f64::from(period - 1) * 48_000.0 / 250_000.0;
-            let start = SETTLED_FRAMES as f64 - MIXER_DELAY - first_edge;
+            let start = (SETTLED_FRAMES - Delay::default().frames()) as f64 - first_edge;
             let (amplitude, phase) = sine(&output[SETTLED_FRAMES..], frequency, start);
             let expected = CHANNEL_LEVEL * 2.0 / PI;
             let error = 20.0 * (amplitude / expected).log10();
@@ -560,12 +560,8 @@ mod tests {
         psg.write(&mut mixer);
         let mut output = [0.0; 2 * END_FRAME as usize];
         let count = mixer.read(1.0, &mut output);
-        let missing: f64 = output[..count]
-            .iter()
-            .step_by(2)
-            .map(|sample| 1.0 - f64::from(*sample) / CHANNEL_LEVEL)
-            .sum();
-        missing - 0.5 - MIXER_DELAY
+        let left: Vec<f32> = output[..count].iter().copied().step_by(2).collect();
+        rise_frame(&left, CHANNEL_LEVEL, Delay::default().frames())
     }
 
     #[test]

@@ -1315,10 +1315,13 @@ fn opl_timer(timer_id: u8) -> SoundboardSb16Timer {
 
 #[cfg(test)]
 mod tests {
-    use allocation_counter::count_allocations;
+    use step_synthesis::Delay;
+    use test_support::{
+        allocation::count_allocations,
+        sound::{assert_close, rise_frame},
+    };
 
     use super::*;
-    use crate::measurement::{assert_close, rise_frame};
 
     const CPU_CLOCK_HZ: u32 = 8_000_000;
     /// Cycles of a block of 5 ms.
@@ -1719,6 +1722,13 @@ mod tests {
         output.into_iter().step_by(2).collect()
     }
 
+    /// Plays a constant byte and returns the time in frames of the rise from silence to its level.
+    fn rise_of_constant(sb16: &mut SoundBlaster16<SB16_PLATFORM_PC98>, byte: u8, end: u64) -> f64 {
+        let output = play_constant(sb16, byte, end);
+        let level = f64::from(output[output.len() - 1]);
+        rise_frame(&output, level, Delay::default().frames())
+    }
+
     /// Commands and mixer writes that use all parts of the converter.
     const SCRIPT: [(u64, &[u8]); 16] = [
         (1_000, &[0x41, 0x56, 0x22, 0xC6, 0x20, 0x4F, 0x00]),
@@ -1852,7 +1862,7 @@ mod tests {
 
         let mut direct = make_playing_sb16();
         write_command(&mut direct, &[0x10, 0xC0], CHANGE);
-        let frame = rise_frame(&play_constant(&mut direct, 0x80, END));
+        let frame = rise_of_constant(&mut direct, 0x80, END);
         let error = frame - CHANGE as f64 * frames_per_cycle;
         assert!(error.abs() < 2e-3, "direct output: {error} frames");
 
@@ -1861,7 +1871,7 @@ mod tests {
         let command = [0x41, 0xAC, 0x44, 0xC0, 0x00, 0xFF, 0x0F];
         write_command(&mut converter, &command, CHANGE);
         let first = converter.converter.next_sample_cycle();
-        let frame = rise_frame(&play_constant(&mut converter, 0xC0, END));
+        let frame = rise_of_constant(&mut converter, 0xC0, END);
         let half_period = 0.5 * 48_000.0 / 44_100.0;
         let error = frame + half_period - first as f64 * frames_per_cycle;
         assert!(error.abs() < 1e-2, "converter: {error} frames");
@@ -1878,7 +1888,7 @@ mod tests {
             transfer(&mut sb16, |_| 0xC0, CHANGE);
             let next = sb16.converter.next_sample_cycle();
             write_mixer(&mut sb16, register, 0xF8, CHANGE);
-            let frame = rise_frame(&play_constant(&mut sb16, 0xC0, END));
+            let frame = rise_of_constant(&mut sb16, 0xC0, END);
             let error = frame + 0.5 * 48_000.0 / 44_100.0 - next as f64 * 0.006;
             assert!(error.abs() < 1e-2, "{register:02X}: {error} frames");
         }
@@ -1961,7 +1971,7 @@ mod tests {
         let expected = play(SCRIPT_END);
         assert!(expected.iter().any(|sample| *sample > 0.1));
         for block_cycles in [133_333, 40_000, 1_237, 167, 41] {
-            assert_close(&play(block_cycles), &expected);
+            assert_close(&play(block_cycles), &expected, 1e-5);
         }
     }
 

@@ -55,7 +55,7 @@
 extern crate alloc;
 
 #[cfg(test)]
-use allocation_counter::CountingAllocator;
+use test_support::allocation::CountingAllocator;
 
 mod accumulate;
 mod coefficients;
@@ -65,8 +65,6 @@ mod kernel;
 mod level_log;
 mod level_source;
 mod low_rate;
-#[cfg(test)]
-mod measurement;
 mod mixer;
 mod sample_frame;
 mod sample_source;

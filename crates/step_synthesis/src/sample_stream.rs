@@ -179,7 +179,7 @@ impl<Frame: SampleFrame> ValidateState for SampleStream<Frame> {
 
 #[cfg(test)]
 mod tests {
-    use allocation_counter::count_allocations;
+    use test_support::allocation::count_allocations;
 
     use super::*;
 

@@ -499,7 +499,7 @@ pub(super) mod tests {
         assert_eq!(text, "abc");
         draw(&mut harness, &mut text);
         let (allocations, changed) =
-            allocation_counter::count_allocations(|| draw(&mut harness, &mut text));
+            test_support::allocation::count_allocations(|| draw(&mut harness, &mut text));
         assert!(!changed);
         assert_eq!(allocations, 0);
     }

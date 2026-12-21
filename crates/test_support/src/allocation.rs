@@ -3,8 +3,6 @@
 //! [`count_allocations`] measures the allocations of a function on the current thread while
 //! [`CountingAllocator`] is the global allocator.
 
-#![warn(missing_docs)]
-
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,

@@ -1,5 +1,5 @@
 [package]
-name = "allocation_counter"
+name = "test_support"
 version = "0.1.0"
 publish = false
 authors.workspace = true
