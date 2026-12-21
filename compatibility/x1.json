@@ -287,6 +287,21 @@
       "machine": "X1TURBO",
       "status": "working",
       "version": "2026.12.6"
+    },
+    {
+      "title": "Ys II",
+      "title-original": "イース II",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1988,
+      "genre": "Action RPG",
+      "notes": {
+        "en": "Needs the emulator setting \"Keyboard mode\" (x1-keyboard) set to B.",
+        "ja": "エミュレーターの設定「キーボードモード」(x1-keyboard)をBにしてください"
+      },
+      "machine": "X1TURBO",
+      "status": "working",
+      "version": "2026.12.9"
     }
   ]
 }
