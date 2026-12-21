@@ -55,9 +55,8 @@ fn rtc_time_read_shifts_out_host_time() {
     rtc_command(&mut machine, RTC_CMD_TIME_READ);
     rtc_command(&mut machine, RTC_CMD_REGISTER_SHIFT);
 
-    // Bit 0 is available immediately; the remaining 47 come out on each CLK
-    // rising edge. Every bit is captured before the following CLK-low DATA phase
-    // overwrites its (already-read) position.
+    // Bit 0 is available immediately. The remaining 47 bits come out on each
+    // rising CLK edge.
     let mut bits = [0u8; 48];
     bits[0] = rtc_dout(&mut machine);
     for bit in bits.iter_mut().skip(1) {
@@ -73,6 +72,59 @@ fn rtc_time_read_shifts_out_host_time() {
         reconstructed[5 - (index / 8)] |= bit << (index % 8);
     }
     assert_eq!(reconstructed, RTC_TIME);
+}
+
+/// Pulses one chip line of port 0x40.
+fn rtc_pulse(machine: &mut Pc8801Machine, line: u8) {
+    machine.bus.io_write(0x40, line);
+    machine.bus.io_write(0x40, 0x00);
+}
+
+/// Replays a serial command of the BASIC ROM: one port 0x10 write and a CLK
+/// pulse for each bit, then C0-C2 = 7 and an STB pulse.
+fn rtc_serial_command(machine: &mut Pc8801Machine, bit_writes: [u8; 4]) {
+    for value in bit_writes {
+        machine.bus.io_write(0x10, value);
+        rtc_pulse(machine, RTC_CLK);
+    }
+    machine.bus.io_write(0x10, 0x07);
+    rtc_pulse(machine, RTC_STB);
+}
+
+#[test]
+fn rtc_basic_rom_sequence_reads_host_time_repeatedly() {
+    const TIME_READ_WRITES: [u8; 4] = [0x18, 0x0C, 0x06, 0x03];
+    const REGISTER_SHIFT_WRITES: [u8; 4] = [0x08, 0x04, 0x02, 0x01];
+
+    let mut machine = build_machine_with_rom(&[0u8; 0x8000]);
+    let second_time = HostDateTime {
+        year: 1999,
+        month: 12,
+        day: 31,
+        day_of_week: 5,
+        hour: 23,
+        minute: 59,
+        second: 58,
+    };
+    let reads = [
+        (fixed_rtc_time(), RTC_TIME),
+        (second_time, [0x99, 0xC5, 0x31, 0x23, 0x59, 0x58]),
+        (fixed_rtc_time(), RTC_TIME),
+    ];
+
+    for (host_time, expected) in reads {
+        machine
+            .set_host_date_time_source(std::sync::Arc::new(common::FixedHostDateTime(host_time)));
+        rtc_serial_command(&mut machine, TIME_READ_WRITES);
+        rtc_serial_command(&mut machine, REGISTER_SHIFT_WRITES);
+
+        let mut calendar = [0u8; 6];
+        for index in 0..48 {
+            calendar[5 - index / 8] |= rtc_dout(&mut machine) << (index % 8);
+            rtc_pulse(&mut machine, RTC_CLK);
+        }
+        assert_eq!(calendar, expected);
+    }
 }
 
 /// Deterministic per-index byte for the synthetic kanji1 ROM.
