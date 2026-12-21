@@ -20,8 +20,24 @@
 //! during a register shift as well. A rising STB edge with C0-C2 all high
 //! executes the command in this register.
 //!
-//! The host provides the time on every port write. The chip keeps no time
-//! counter of its own.
+//! The host provides its time on every port write. The clock of the chip is the
+//! host time plus an offset. It advances with the host time and takes its second
+//! boundaries. The time read command copies the clock into the shift register.
+//! The time set command computes a new offset from the shift register, and the
+//! clock runs on at once. The counter hold of the time set command is not
+//! modelled.
+//!
+//! The day of week is a counter of its own that advances at midnight. It takes
+//! any value from 0 to 6 for any date.
+//!
+//! A serial time set takes all calendar bytes. A parallel time set keeps the
+//! year. The two digit year covers 1980 to 2079. A calendar field that is out of
+//! range keeps its current value, and a day past the end of the month becomes
+//! the last day of the month.
+
+use std::ops::RangeInclusive;
+
+use common::{HostDateTime, days_in_month};
 
 /// Mask of the C0-C2 command lines.
 const LINE_COMMAND: u8 = 0x07;
@@ -68,6 +84,22 @@ const STATUS_TIME_VALID: u8 = 0x01;
 /// First shift register byte of the calendar.
 const CALENDAR_FIRST_BYTE: usize = 2;
 
+/// First two digit year that belongs to the 20th century.
+const FIRST_YEAR_OF_20TH_CENTURY: u8 = 80;
+
+/// Highest day of week. Sunday is 0.
+const LAST_DAY_OF_WEEK: u8 = 6;
+
+/// Days in a week.
+const DAYS_PER_WEEK: i64 = 7;
+
+/// Seconds in a day.
+const SECONDS_PER_DAY: i64 = 86_400;
+
+/// Seconds in the 400 years of a Gregorian calendar cycle. A cycle holds a
+/// whole number of weeks.
+const CALENDAR_CYCLE_SECONDS: i64 = 146_097 * SECONDS_PER_DAY;
+
 save_state::runtime_state! {
 /// uPD4990A state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -86,6 +118,11 @@ pub struct Upd4990aState {
     pub serial_command: u8,
     /// Input lines of the last port write.
     pub input_lines: u8,
+    /// Seconds from the host time to the time of the clock.
+    pub time_offset_seconds: i64,
+    /// Days that the clock adds to the day of week of the host time plus the time
+    /// offset.
+    pub day_of_week_offset: u8,
 }}
 
 /// uPD4990A serial calendar clock.
@@ -128,9 +165,9 @@ enum Command {
     RegisterHold,
     /// Starts the register shift at the first cell.
     RegisterShift,
-    /// Stops the register shift. The host time stays authoritative.
+    /// Stops the register shift and sets the clock from the shift register.
     TimeSet,
-    /// Loads the host time into the shift register.
+    /// Stops the register shift and loads the clock into the shift register.
     TimeRead,
     /// A command without an effect in this model.
     Other,
@@ -147,6 +184,41 @@ impl Command {
             _ => Self::Other,
         }
     }
+}
+
+/// Extent of the calendar that a time set writes to the clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CalendarExtent {
+    /// All fields.
+    Full,
+    /// All fields except the year.
+    WithoutYear,
+}
+
+/// Decodes a packed BCD value that lies in `range`.
+fn decode_bcd(value: u8, range: RangeInclusive<u8>) -> Option<u8> {
+    let (tens, ones) = (value >> 4, value & 0x0F);
+    if tens > 9 || ones > 9 {
+        return None;
+    }
+    Some(tens * 10 + ones).filter(|decoded| range.contains(decoded))
+}
+
+/// Decodes a two digit BCD year into a full year from 1980 to 2079.
+fn decode_year(value: u8) -> Option<u16> {
+    let year = decode_bcd(value, 0..=99)?;
+    let century = if year >= FIRST_YEAR_OF_20TH_CENTURY {
+        1900
+    } else {
+        2000
+    };
+    Some(century + u16::from(year))
+}
+
+/// Returns the position of `time` in the calendar cycle that starts in 1970, in
+/// seconds.
+fn calendar_cycle_position(time: HostDateTime) -> i64 {
+    (time.to_unix_seconds() % CALENDAR_CYCLE_SECONDS as u64) as i64
 }
 
 impl Upd4990aState {
@@ -168,6 +240,58 @@ impl Upd4990aState {
     fn present(&mut self, position: usize) {
         self.data_out = self.bit_at(position);
     }
+
+    /// Returns the time of the clock at the host time `host_time`.
+    fn clock_time(&self, host_time: HostDateTime) -> HostDateTime {
+        let host_position = calendar_cycle_position(host_time);
+        let position = (host_position + self.time_offset_seconds % CALENDAR_CYCLE_SECONDS)
+            .rem_euclid(CALENDAR_CYCLE_SECONDS);
+        let days = position / SECONDS_PER_DAY - host_position / SECONDS_PER_DAY;
+        let day_of_week =
+            i64::from(host_time.day_of_week) + i64::from(self.day_of_week_offset) + days;
+        HostDateTime {
+            day_of_week: day_of_week.rem_euclid(DAYS_PER_WEEK) as u8,
+            ..HostDateTime::from_unix_seconds(position as u64)
+        }
+    }
+
+    /// Sets the clock at the host time `host_time` to the calendar in the shift
+    /// register. A field that is out of range keeps its current value.
+    fn set_clock(&mut self, extent: CalendarExtent, host_time: HostDateTime) {
+        let current = self.clock_time(host_time);
+        let [_, _, year, month_and_day_of_week, day, hour, minute, second] = self.register;
+
+        let year = match extent {
+            CalendarExtent::Full => decode_year(year).unwrap_or(current.year),
+            CalendarExtent::WithoutYear => current.year,
+        };
+        let month = match month_and_day_of_week >> 4 {
+            month @ 1..=12 => month,
+            _ => current.month,
+        };
+        let day_of_week = match month_and_day_of_week & 0x0F {
+            day_of_week @ 0..=LAST_DAY_OF_WEEK => day_of_week,
+            _ => current.day_of_week,
+        };
+        let time = HostDateTime {
+            year,
+            month,
+            day: decode_bcd(day, 1..=31)
+                .unwrap_or(current.day)
+                .min(days_in_month(year, month)),
+            day_of_week,
+            hour: decode_bcd(hour, 0..=23).unwrap_or(current.hour),
+            minute: decode_bcd(minute, 0..=59).unwrap_or(current.minute),
+            second: decode_bcd(second, 0..=59).unwrap_or(current.second),
+        };
+
+        self.time_offset_seconds =
+            calendar_cycle_position(time) - calendar_cycle_position(host_time);
+        self.day_of_week_offset = 0;
+        let derived_day_of_week = self.clock_time(host_time).day_of_week;
+        self.day_of_week_offset = (i64::from(day_of_week) - i64::from(derived_day_of_week))
+            .rem_euclid(DAYS_PER_WEEK) as u8;
+    }
 }
 
 impl Upd4990aRtc {
@@ -181,23 +305,27 @@ impl Upd4990aRtc {
         self.state.data_out
     }
 
-    /// Writes a BCD time in the layout `[year, month << 4 | day_of_week, day,
-    /// hour, minute, second]` into the calendar bytes of the shift register.
-    pub fn load_shift_register(&mut self, time_bcd: &[u8; 6]) {
-        self.state.register[CALENDAR_FIRST_BYTE..].copy_from_slice(time_bcd);
+    /// Returns the clock at the host time `host_time` in BCD. The layout is
+    /// `[year, month << 4 | day_of_week, day, hour, minute, second]`.
+    pub fn calendar(&self, host_time: HostDateTime) -> [u8; 6] {
+        self.state.clock_time(host_time).to_bcd_bytes()
     }
 
-    /// Applies a write of the chip input lines.
-    ///
-    /// `host_time_bcd` is the current time in the layout
-    /// `[year, month << 4 | day_of_week, day, hour, minute, second]`. The time
-    /// read command copies it into the shift register.
-    pub fn write_port(&mut self, value: u8, host_time_bcd: &[u8; 6]) {
+    /// Loads a BCD calendar into the shift register and sets the clock at the
+    /// host time `host_time` to it, the year included. The layout is
+    /// `[year, month << 4 | day_of_week, day, hour, minute, second]`.
+    pub fn set_calendar(&mut self, calendar: [u8; 6], host_time: HostDateTime) {
+        self.state.register[CALENDAR_FIRST_BYTE..].copy_from_slice(&calendar);
+        self.state.set_clock(CalendarExtent::Full, host_time);
+    }
+
+    /// Applies a write of the chip input lines at the host time `host_time`.
+    pub fn write_port(&mut self, value: u8, host_time: HostDateTime) {
         let previous = std::mem::replace(&mut self.state.input_lines, value);
         let raised = |line: u8| value & line != 0 && previous & line == 0;
         match InputPhase::of(value) {
             InputPhase::Strobe if raised(LINE_STROBE) => {
-                self.execute(self.latched_command(), host_time_bcd);
+                self.execute(self.latched_command(), host_time);
             }
             InputPhase::Clock if raised(LINE_CLOCK) => {
                 self.clock_edge(previous & LINE_DATA_IN != 0);
@@ -222,16 +350,24 @@ impl Upd4990aRtc {
     ///
     /// The register shift and the time read present the first shift cell on
     /// DATA OUT. The time read keeps the bit position.
-    fn execute(&mut self, command: Command, host_time_bcd: &[u8; 6]) {
+    fn execute(&mut self, command: Command, host_time: HostDateTime) {
         match command {
             Command::RegisterShift => self.state.bit_position = FIRST_SHIFT_POSITION,
             Command::TimeRead => {
                 let mut register = [0; REGISTER_BYTES];
                 register[STATUS_BYTE] = STATUS_TIME_VALID;
-                register[CALENDAR_FIRST_BYTE..].copy_from_slice(host_time_bcd);
+                register[CALENDAR_FIRST_BYTE..].copy_from_slice(&self.calendar(host_time));
                 self.state.register = register;
             }
-            Command::RegisterHold | Command::TimeSet | Command::Other => {}
+            Command::TimeSet => {
+                let extent = if self.state.command_lines == SERIAL_MODE_SELECT {
+                    CalendarExtent::Full
+                } else {
+                    CalendarExtent::WithoutYear
+                };
+                self.state.set_clock(extent, host_time);
+            }
+            Command::RegisterHold | Command::Other => {}
         }
         if command != Command::Other {
             self.state.shifting = command == Command::RegisterShift;
@@ -263,31 +399,39 @@ impl Upd4990aRtc {
 mod tests {
     use super::*;
 
-    const TEST_TIME: [u8; 6] = [
-        0x26, // year: 2026 (BCD)
-        0x31, // month=3, day_of_week=1 (Monday)
-        0x03, // day: 3rd (BCD)
-        0x14, // hour: 14 (BCD)
-        0x30, // minute: 30 (BCD)
-        0x45, // second: 45 (BCD)
-    ];
+    const TEST_TIME: HostDateTime = date_time([2026, 3, 3], 2, [14, 30, 45]);
+    const YEAR_END: HostDateTime = date_time([1999, 12, 31], 5, [23, 59, 59]);
+
+    /// Builds a date and time from `[year, month, day]`, the day of week and
+    /// `[hour, minute, second]`.
+    const fn date_time(date: [u16; 3], day_of_week: u8, time: [u8; 3]) -> HostDateTime {
+        HostDateTime {
+            year: date[0],
+            month: date[1] as u8,
+            day: date[2] as u8,
+            day_of_week,
+            hour: time[0],
+            minute: time[1],
+            second: time[2],
+        }
+    }
 
     fn stb_command(rtc: &mut Upd4990aRtc, cmd: u8) {
         // DATA phase: latch command.
-        rtc.write_port(cmd & 0x07, &TEST_TIME);
+        rtc.write_port(cmd & 0x07, TEST_TIME);
         // STB rising edge.
-        rtc.write_port((cmd & 0x07) | 0x08, &TEST_TIME);
+        rtc.write_port((cmd & 0x07) | 0x08, TEST_TIME);
         // Release STB.
-        rtc.write_port(0x00, &TEST_TIME);
+        rtc.write_port(0x00, TEST_TIME);
     }
 
     fn clock_pulse(rtc: &mut Upd4990aRtc) {
-        rtc.write_port(0x10, &TEST_TIME);
-        rtc.write_port(0x00, &TEST_TIME);
+        rtc.write_port(0x10, TEST_TIME);
+        rtc.write_port(0x00, TEST_TIME);
     }
 
     /// Clocks one bit in with `lines` on C0-C2 and DATA IN.
-    fn clock_lines(rtc: &mut Upd4990aRtc, lines: u8, time: &[u8; 6]) {
+    fn clock_lines(rtc: &mut Upd4990aRtc, lines: u8, time: HostDateTime) {
         rtc.write_port(lines, time);
         rtc.write_port(lines | LINE_CLOCK, time);
         rtc.write_port(lines, time);
@@ -295,7 +439,7 @@ mod tests {
 
     /// Sends a serial command like the N88-BASIC ROM. The command byte rotates
     /// through C0-C2 and DATA IN, and C0-C2 are 7 only for the STB pulse.
-    fn serial_command(rtc: &mut Upd4990aRtc, command: u8, time: &[u8; 6]) {
+    fn serial_command(rtc: &mut Upd4990aRtc, command: u8, time: HostDateTime) {
         let mut rotated = command.rotate_left(3);
         for _ in 0..4 {
             let data_in = if rotated & 0x08 != 0 { LINE_DATA_IN } else { 0 };
@@ -308,7 +452,7 @@ mod tests {
     }
 
     /// Clocks the 48 calendar bits out with `lines` on C0-C2 and DATA IN.
-    fn shift_out_calendar(rtc: &mut Upd4990aRtc, lines: u8, time: &[u8; 6]) -> [u8; 6] {
+    fn shift_out_calendar(rtc: &mut Upd4990aRtc, lines: u8, time: HostDateTime) -> [u8; 6] {
         let mut calendar = [0u8; 6];
         for index in 0..48 {
             calendar[5 - index / 8] |= rtc.cdat() << (index % 8);
@@ -325,7 +469,7 @@ mod tests {
         assert_eq!(rtc.state.register[0], 0x00); // padding
         assert_eq!(rtc.state.register[1], 0x01); // status
         assert_eq!(rtc.state.register[2], 0x26); // year
-        assert_eq!(rtc.state.register[3], 0x31); // month|dow
+        assert_eq!(rtc.state.register[3], 0x32); // month|dow
         assert_eq!(rtc.state.register[4], 0x03); // day
         assert_eq!(rtc.state.register[5], 0x14); // hour
         assert_eq!(rtc.state.register[6], 0x30); // minute
@@ -375,7 +519,7 @@ mod tests {
             let bit_index = i % 8;
             reconstructed[byte_index] |= bit << bit_index;
         }
-        assert_eq!(reconstructed, TEST_TIME);
+        assert_eq!(reconstructed, TEST_TIME.to_bcd_bytes());
     }
 
     #[test]
@@ -394,11 +538,11 @@ mod tests {
         stb_command(&mut rtc, COMMAND_REGISTER_SHIFT);
 
         // DATA IN without a CLK edge leaves the cells unchanged.
-        rtc.write_port(LINE_DATA_IN, &TEST_TIME);
+        rtc.write_port(LINE_DATA_IN, TEST_TIME);
         assert_eq!(rtc.state.register, [0; REGISTER_BYTES]);
 
         // The first bit enters bit 0 of the seconds byte.
-        rtc.write_port(LINE_DATA_IN | LINE_CLOCK, &TEST_TIME);
+        rtc.write_port(LINE_DATA_IN | LINE_CLOCK, TEST_TIME);
         assert_eq!(rtc.state.register, [0, 0, 0, 0, 0, 0, 0, 0x01]);
     }
 
@@ -411,7 +555,7 @@ mod tests {
         let data_out = rtc.cdat();
 
         for lines in [LINE_DATA_IN, 0, LINE_DATA_IN | SERIAL_MODE_SELECT, 0] {
-            clock_lines(&mut rtc, lines, &TEST_TIME);
+            clock_lines(&mut rtc, lines, TEST_TIME);
             assert_eq!(rtc.state.register, register);
             assert_eq!(rtc.cdat(), data_out);
         }
@@ -423,7 +567,7 @@ mod tests {
             let mut rtc = Upd4990aRtc::new();
             // 1100 arrives least significant bit first.
             for data_in in [0, 0, LINE_DATA_IN, LINE_DATA_IN] {
-                clock_lines(&mut rtc, command_lines | data_in, &TEST_TIME);
+                clock_lines(&mut rtc, command_lines | data_in, TEST_TIME);
             }
             assert_eq!(rtc.state.serial_command, 0b1100);
         }
@@ -433,7 +577,7 @@ mod tests {
     fn serial_command_runs_only_with_all_command_lines_high() {
         let mut rtc = Upd4990aRtc::new();
         for data_in in [LINE_DATA_IN, LINE_DATA_IN, 0, 0] {
-            clock_lines(&mut rtc, data_in, &TEST_TIME);
+            clock_lines(&mut rtc, data_in, TEST_TIME);
         }
 
         stb_command(&mut rtc, COMMAND_REGISTER_HOLD);
@@ -442,7 +586,7 @@ mod tests {
         stb_command(&mut rtc, SERIAL_MODE_SELECT);
         assert_eq!(
             rtc.state.register[CALENDAR_FIRST_BYTE..],
-            TEST_TIME,
+            TEST_TIME.to_bcd_bytes(),
             "the serial time read loads the calendar"
         );
     }
@@ -451,32 +595,35 @@ mod tests {
     fn serial_sequence_reads_the_time_repeatedly() {
         let times = [
             TEST_TIME,
-            [0x99, 0xC6, 0x31, 0x23, 0x59, 0x59],
-            [0x00, 0x10, 0x01, 0x00, 0x00, 0x00],
+            YEAR_END,
+            date_time([2000, 1, 1], 6, [0, 0, 0]),
             TEST_TIME,
         ];
         let mut rtc = Upd4990aRtc::new();
         for lines in [0, LINE_DATA_IN | 0x05] {
-            for time in &times {
+            for time in times {
                 serial_command(&mut rtc, COMMAND_TIME_READ, time);
                 serial_command(&mut rtc, COMMAND_REGISTER_SHIFT, time);
-                assert_eq!(shift_out_calendar(&mut rtc, lines, time), *time);
+                assert_eq!(
+                    shift_out_calendar(&mut rtc, lines, time),
+                    time.to_bcd_bytes()
+                );
             }
         }
     }
 
     #[test]
     fn parallel_sequence_reads_the_time_repeatedly() {
-        let times = [TEST_TIME, [0x99, 0xC6, 0x31, 0x23, 0x59, 0x59], TEST_TIME];
+        let times = [TEST_TIME, YEAR_END, TEST_TIME];
         let mut rtc = Upd4990aRtc::new();
-        for time in &times {
+        for time in times {
             for command in [COMMAND_TIME_READ, COMMAND_REGISTER_SHIFT] {
                 rtc.write_port(command, time);
                 rtc.write_port(command | LINE_STROBE, time);
                 rtc.write_port(command, time);
             }
             let calendar = shift_out_calendar(&mut rtc, COMMAND_REGISTER_SHIFT, time);
-            assert_eq!(calendar, *time);
+            assert_eq!(calendar, time.to_bcd_bytes());
         }
     }
 
@@ -486,33 +633,317 @@ mod tests {
         stb_command(&mut rtc, COMMAND_REGISTER_SHIFT);
 
         // DATA IN falls together with the rising CLK edge. A 1 enters bit 0.
-        rtc.write_port(LINE_DATA_IN, &TEST_TIME);
-        rtc.write_port(LINE_CLOCK, &TEST_TIME);
+        rtc.write_port(LINE_DATA_IN, TEST_TIME);
+        rtc.write_port(LINE_CLOCK, TEST_TIME);
         assert_eq!(rtc.state.register[7], 0b01);
         assert_eq!(rtc.state.serial_command, 0b1000);
 
         // DATA IN rises together with the rising CLK edge. A 0 enters bit 1.
-        rtc.write_port(0, &TEST_TIME);
-        rtc.write_port(LINE_CLOCK | LINE_DATA_IN, &TEST_TIME);
+        rtc.write_port(0, TEST_TIME);
+        rtc.write_port(LINE_CLOCK | LINE_DATA_IN, TEST_TIME);
         assert_eq!(rtc.state.register[7], 0b01);
         assert_eq!(rtc.state.serial_command, 0b0100);
     }
 
-    #[test]
-    fn register_shift_stores_the_calendar_before_a_serial_command() {
-        const HOST_TIME: [u8; 6] = [0x99, 0xC6, 0x31, 0x23, 0x59, 0x58];
-
-        let mut rtc = Upd4990aRtc::new();
-        serial_command(&mut rtc, COMMAND_REGISTER_SHIFT, &HOST_TIME);
-        for index in 0..48 {
-            let bit = (TEST_TIME[5 - index / 8] >> (index % 8)) & 1;
-            let data_in = if bit != 0 { LINE_DATA_IN } else { 0 };
-            clock_lines(&mut rtc, data_in, &HOST_TIME);
+    /// Shifts the bits of `calendar` in with `lines` on C0-C2, the last byte
+    /// first.
+    fn shift_in_calendar(
+        rtc: &mut Upd4990aRtc,
+        lines: u8,
+        calendar: &[u8],
+        host_time: HostDateTime,
+    ) {
+        for byte in calendar.iter().rev() {
+            for bit in 0..8 {
+                let data_in = if byte >> bit & 1 != 0 {
+                    LINE_DATA_IN
+                } else {
+                    0
+                };
+                clock_lines(rtc, lines | data_in, host_time);
+            }
         }
+    }
 
-        serial_command(&mut rtc, COMMAND_TIME_SET, &HOST_TIME);
-        assert_eq!(rtc.state.serial_command, COMMAND_TIME_SET);
-        assert!(!rtc.state.shifting);
-        assert_eq!(rtc.state.register[CALENDAR_FIRST_BYTE..], TEST_TIME);
+    /// Runs a parallel command.
+    fn parallel_command(rtc: &mut Upd4990aRtc, command: u8, host_time: HostDateTime) {
+        rtc.write_port(command, host_time);
+        rtc.write_port(command | LINE_STROBE, host_time);
+        rtc.write_port(command, host_time);
+    }
+
+    /// Sets the clock with serial commands.
+    fn serial_set(rtc: &mut Upd4990aRtc, calendar: [u8; 6], host_time: HostDateTime) {
+        serial_command(rtc, COMMAND_REGISTER_HOLD, host_time);
+        serial_command(rtc, COMMAND_REGISTER_SHIFT, host_time);
+        shift_in_calendar(rtc, 0, &calendar, host_time);
+        serial_command(rtc, COMMAND_TIME_SET, host_time);
+    }
+
+    /// Reads the clock with serial commands.
+    fn serial_read(rtc: &mut Upd4990aRtc, host_time: HostDateTime) -> [u8; 6] {
+        serial_command(rtc, COMMAND_TIME_READ, host_time);
+        serial_command(rtc, COMMAND_REGISTER_SHIFT, host_time);
+        shift_out_calendar(rtc, 0, host_time)
+    }
+
+    /// Returns `time` with `seconds` added.
+    fn after(time: HostDateTime, seconds: u64) -> HostDateTime {
+        HostDateTime::from_unix_seconds(time.to_unix_seconds() + seconds)
+    }
+
+    #[test]
+    fn serial_time_set_changes_the_clock_at_once() {
+        for calendar in [
+            [0x99, 0xC5, 0x31, 0x23, 0x59, 0x58],
+            [0x80, 0x12, 0x01, 0x00, 0x00, 0x00],
+            [0x79, 0xC0, 0x31, 0x23, 0x59, 0x59],
+            [0x26, 0x32, 0x03, 0x00, 0x00, 0x00],
+        ] {
+            let mut rtc = Upd4990aRtc::new();
+            serial_set(&mut rtc, calendar, TEST_TIME);
+            assert!(!rtc.state.shifting);
+            assert_eq!(rtc.state.register[CALENDAR_FIRST_BYTE..], calendar);
+            assert_eq!(serial_read(&mut rtc, TEST_TIME), calendar);
+            assert_eq!(rtc.calendar(TEST_TIME), calendar);
+        }
+    }
+
+    #[test]
+    fn a_second_time_set_replaces_the_first_one() {
+        let mut rtc = Upd4990aRtc::new();
+        serial_set(&mut rtc, [0x85, 0x71, 0x15, 0x08, 0x00, 0x00], TEST_TIME);
+        let later = after(TEST_TIME, 100_000);
+        serial_set(&mut rtc, [0x31, 0x24, 0x28, 0x23, 0x00, 0x07], later);
+        assert_eq!(
+            serial_read(&mut rtc, after(later, 3)),
+            [0x31, 0x24, 0x28, 0x23, 0x00, 0x10]
+        );
+    }
+
+    #[test]
+    fn parallel_time_set_keeps_the_year() {
+        let mut rtc = Upd4990aRtc::new();
+        let set = |rtc: &mut Upd4990aRtc| {
+            parallel_command(rtc, COMMAND_REGISTER_SHIFT, TEST_TIME);
+            shift_in_calendar(
+                rtc,
+                COMMAND_REGISTER_SHIFT,
+                &[0xB3, 0x20, 0x21, 0x22, 0x23],
+                TEST_TIME,
+            );
+            parallel_command(rtc, COMMAND_TIME_SET, TEST_TIME);
+            parallel_command(rtc, COMMAND_TIME_READ, TEST_TIME);
+            parallel_command(rtc, COMMAND_REGISTER_SHIFT, TEST_TIME);
+            shift_out_calendar(rtc, COMMAND_REGISTER_SHIFT, TEST_TIME)
+        };
+        assert_eq!(set(&mut rtc), [0x26, 0xB3, 0x20, 0x21, 0x22, 0x23]);
+
+        // The year of an earlier serial time set stays as well.
+        serial_set(&mut rtc, [0x91, 0x10, 0x01, 0x00, 0x00, 0x00], TEST_TIME);
+        assert_eq!(set(&mut rtc), [0x91, 0xB3, 0x20, 0x21, 0x22, 0x23]);
+    }
+
+    #[test]
+    fn set_clock_advances_with_the_host_time() {
+        // Set calendar, elapsed host seconds, expected calendar.
+        let cases = [
+            // Second and minute.
+            (
+                [0x90, 0x65, 0x15, 0x10, 0x20, 0x30],
+                1,
+                [0x90, 0x65, 0x15, 0x10, 0x20, 0x31],
+            ),
+            (
+                [0x90, 0x65, 0x15, 0x10, 0x20, 0x59],
+                1,
+                [0x90, 0x65, 0x15, 0x10, 0x21, 0x00],
+            ),
+            // Midnight.
+            (
+                [0x90, 0x65, 0x15, 0x23, 0x59, 0x59],
+                1,
+                [0x90, 0x66, 0x16, 0x00, 0x00, 0x00],
+            ),
+            // Month end, day of week from Saturday to Sunday.
+            (
+                [0x90, 0x66, 0x30, 0x23, 0x59, 0x50],
+                10,
+                [0x90, 0x70, 0x01, 0x00, 0x00, 0x00],
+            ),
+            // Leap day of 1992 and February of 1993.
+            (
+                [0x92, 0x25, 0x28, 0x23, 0x59, 0x59],
+                1,
+                [0x92, 0x26, 0x29, 0x00, 0x00, 0x00],
+            ),
+            (
+                [0x92, 0x25, 0x28, 0x23, 0x59, 0x59],
+                86_401,
+                [0x92, 0x30, 0x01, 0x00, 0x00, 0x00],
+            ),
+            (
+                [0x93, 0x20, 0x28, 0x23, 0x59, 0x59],
+                1,
+                [0x93, 0x31, 0x01, 0x00, 0x00, 0x00],
+            ),
+            // Century end.
+            (
+                [0x99, 0xC5, 0x31, 0x23, 0x59, 0x59],
+                1,
+                [0x00, 0x16, 0x01, 0x00, 0x00, 0x00],
+            ),
+        ];
+        for host_start in [TEST_TIME, YEAR_END] {
+            for (calendar, seconds, expected) in cases {
+                let mut rtc = Upd4990aRtc::new();
+                serial_set(&mut rtc, calendar, host_start);
+                assert_eq!(serial_read(&mut rtc, after(host_start, seconds)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn day_of_week_counts_on_from_a_value_that_differs_from_the_date() {
+        // 1990-06-15 is a Friday.
+        for day_of_week in 0..=LAST_DAY_OF_WEEK {
+            let mut rtc = Upd4990aRtc::new();
+            let calendar = [0x90, 0x60 | day_of_week, 0x15, 0x23, 0x59, 0x59];
+            serial_set(&mut rtc, calendar, TEST_TIME);
+            assert_eq!(rtc.calendar(TEST_TIME), calendar);
+            for days in 0..8u8 {
+                let elapsed = 1 + u64::from(days) * 86_400;
+                assert_eq!(
+                    rtc.calendar(after(TEST_TIME, elapsed))[1] & 0x0F,
+                    (day_of_week + 1 + days) % 7
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_out_of_range_keeps_its_current_value() {
+        let current = [0x90, 0x65, 0x15, 0x10, 0x20, 0x30];
+        let cases = [
+            (
+                [0xA0, 0x65, 0x15, 0x11, 0x20, 0x30],
+                [0x90, 0x65, 0x15, 0x11, 0x20, 0x30],
+            ),
+            (
+                [0x91, 0x05, 0x15, 0x11, 0x20, 0x30],
+                [0x91, 0x65, 0x15, 0x11, 0x20, 0x30],
+            ),
+            (
+                [0x90, 0xD5, 0x15, 0x11, 0x20, 0x30],
+                [0x90, 0x65, 0x15, 0x11, 0x20, 0x30],
+            ),
+            (
+                [0x90, 0x67, 0x15, 0x11, 0x20, 0x30],
+                [0x90, 0x65, 0x15, 0x11, 0x20, 0x30],
+            ),
+            (
+                [0x90, 0x65, 0x00, 0x11, 0x20, 0x30],
+                [0x90, 0x65, 0x15, 0x11, 0x20, 0x30],
+            ),
+            (
+                [0x90, 0x65, 0x32, 0x11, 0x20, 0x30],
+                [0x90, 0x65, 0x15, 0x11, 0x20, 0x30],
+            ),
+            (
+                [0x90, 0x65, 0x16, 0x24, 0x21, 0x31],
+                [0x90, 0x65, 0x16, 0x10, 0x21, 0x31],
+            ),
+            (
+                [0x90, 0x65, 0x16, 0x11, 0x60, 0x31],
+                [0x90, 0x65, 0x16, 0x11, 0x20, 0x31],
+            ),
+            (
+                [0x90, 0x65, 0x16, 0x11, 0x21, 0x5A],
+                [0x90, 0x65, 0x16, 0x11, 0x21, 0x30],
+            ),
+            ([0xFF; 6], current),
+        ];
+        for (calendar, expected) in cases {
+            let mut rtc = Upd4990aRtc::new();
+            serial_set(&mut rtc, current, TEST_TIME);
+            serial_set(&mut rtc, calendar, TEST_TIME);
+            assert_eq!(
+                serial_read(&mut rtc, TEST_TIME),
+                expected,
+                "{calendar:02X?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_day_past_the_month_end_becomes_the_last_day() {
+        let cases = [
+            ([0x93, 0x20, 0x31, 0x01, 0x02, 0x03], 0x28),
+            ([0x92, 0x20, 0x31, 0x01, 0x02, 0x03], 0x29),
+            ([0x93, 0x40, 0x31, 0x01, 0x02, 0x03], 0x30),
+        ];
+        for (mut calendar, last_day) in cases {
+            let mut rtc = Upd4990aRtc::new();
+            serial_set(&mut rtc, calendar, TEST_TIME);
+            calendar[2] = last_day;
+            assert_eq!(serial_read(&mut rtc, TEST_TIME), calendar);
+        }
+    }
+
+    #[test]
+    fn restored_state_keeps_the_set_clock() {
+        let mut rtc = Upd4990aRtc::new();
+        serial_set(&mut rtc, [0x90, 0x62, 0x15, 0x10, 0x20, 0x30], TEST_TIME);
+
+        let mut restored = Upd4990aRtc::new();
+        restored.restore_state(rtc.capture_state());
+        assert_eq!(
+            serial_read(&mut restored, after(TEST_TIME, 5)),
+            [0x90, 0x62, 0x15, 0x10, 0x20, 0x35]
+        );
+    }
+
+    #[test]
+    fn offsets_wrap_in_the_calendar_cycle() {
+        let cases = [
+            (-1, [0x26, 0x32, 0x03, 0x14, 0x30, 0x44]),
+            (
+                CALENDAR_CYCLE_SECONDS + SECONDS_PER_DAY,
+                [0x26, 0x33, 0x04, 0x14, 0x30, 0x45],
+            ),
+            (
+                -CALENDAR_CYCLE_SECONDS - SECONDS_PER_DAY,
+                [0x26, 0x31, 0x02, 0x14, 0x30, 0x45],
+            ),
+            // 2199-03-29 is a Friday and 2253-02-05 is a Saturday.
+            (i64::MIN, [0x99, 0x35, 0x29, 0x23, 0x00, 0x37]),
+            (i64::MAX, [0x53, 0x26, 0x05, 0x06, 0x00, 0x52]),
+        ];
+        for (time_offset_seconds, expected) in cases {
+            let mut rtc = Upd4990aRtc::new();
+            rtc.state.time_offset_seconds = time_offset_seconds;
+            assert_eq!(serial_read(&mut rtc, TEST_TIME), expected);
+        }
+    }
+
+    #[test]
+    fn extreme_offsets_give_a_valid_clock_that_can_be_set() {
+        let far_future = date_time([u16::MAX, 12, 31], 6, [23, 59, 59]);
+        for time_offset_seconds in [i64::MIN, -1, i64::MAX] {
+            for host_time in [TEST_TIME, YEAR_END, far_future] {
+                let mut rtc = Upd4990aRtc::new();
+                rtc.state.time_offset_seconds = time_offset_seconds;
+                rtc.state.day_of_week_offset = u8::MAX;
+
+                let time = rtc.state.clock_time(host_time);
+                assert!((1..=12).contains(&time.month));
+                assert!((1..=31).contains(&time.day));
+                assert!(time.day_of_week <= LAST_DAY_OF_WEEK);
+
+                let calendar = [0x90, 0x65, 0x15, 0x10, 0x20, 0x30];
+                serial_set(&mut rtc, calendar, host_time);
+                assert_eq!(serial_read(&mut rtc, host_time), calendar);
+            }
+        }
     }
 }

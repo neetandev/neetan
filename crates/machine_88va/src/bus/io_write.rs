@@ -168,8 +168,8 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         let port010 = self.sysport.port010;
         let port040 = self.sysport.port040;
         let combined = (port010 & 0x07) | ((port010 & 0x08) << 2) | ((port040 & 0x06) << 2);
-        let host_time = self.host_date_time_source.now().to_bcd_bytes();
-        self.rtc.write_port(combined, &host_time);
+        self.rtc
+            .write_port(combined, self.host_date_time_source.now());
     }
 
     fn write_mode_switch(&mut self, value: u8) {

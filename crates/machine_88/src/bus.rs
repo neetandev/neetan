@@ -1486,8 +1486,8 @@ impl<T: TraceSink> Pc8801Bus<T> {
         if self.port10 & PORT10_RTC_DIN != 0 {
             command |= RTC_CHIP_DIN;
         }
-        let host_time = self.host_date_time_source.now().to_bcd_bytes();
-        self.rtc.write_port(command, &host_time);
+        self.rtc
+            .write_port(command, self.host_date_time_source.now());
     }
 
     /// Reads the USART data register, updating the RXRDY interrupt request as the

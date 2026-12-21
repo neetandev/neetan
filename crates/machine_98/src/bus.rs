@@ -1210,11 +1210,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Sets the host local time source for the µPD4990A RTC.
     ///
-    /// Also updates Memory Switch 8 (`A000:3FFEh`) with the BCD year byte,
-    /// since the µPD1990A (used by VM-class machines) has no year register
-    /// and the BIOS reads the year from the memory switch instead.
+    /// Also updates Memory Switch 8 (`A000:3FFEh`) with the BCD year of the
+    /// calendar clock.
     pub(crate) fn set_host_date_time_source(&mut self, source: SharedHostDateTimeSource) {
-        self.memory.state.text_vram[0x3FFE] = source.now().to_bcd_bytes()[0];
+        self.memory.state.text_vram[0x3FFE] = self.rtc.calendar(source.now())[0];
         self.host_date_time_source = source;
     }
 
