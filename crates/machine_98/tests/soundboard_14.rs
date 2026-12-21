@@ -128,10 +128,14 @@ fn write_keys<T: TraceSink>(bus: &mut Pc9801Bus<T>, channels: usize, key: u8) {
 fn soundboard_14_pulse_comes_47_frames_after_its_writes() {
     /// Delay of the mixer in frames.
     const DELAY: f64 = 47.0;
-    /// Lowest key. Its first edge follows after 46 frames.
+    /// Lowest key.
     const LOWEST_KEY: u8 = 0x01;
-    /// Level of a side channel with four low feet.
-    const LOW_LEVEL: f64 = -0.878_906_25;
+    /// Peak of a side channel.
+    const PEAK: f64 = 0.878_906_25;
+    /// Half cycles of the chip clock in a second.
+    const TICK_HERTZ: f64 = 2.0 * 1_996_800.0;
+    /// Half cycles of the chip clock in half a period of the 2' foot: 478 * 2^3.
+    const HALF_PERIOD: f64 = 478.0 * 8.0;
     let cpu_clock_hz = MachineModel::PC9801VM.cpu_clock_hz(CpuMode::High);
     let frames = |cycle: u64| cycle as f64 * 48_000.0 / f64::from(cpu_clock_hz);
     for (start, end) in [(1_003, 2_003), (20_011, 27_777), (47_777, 48_000)] {
@@ -149,14 +153,32 @@ fn soundboard_14_pulse_comes_47_frames_after_its_writes() {
         let (mut area, mut moment) = (0.0, 0.0);
         for (frame, [left, right]) in output[..count].as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(*right, 0.0);
-            let part = f64::from(*left) / LOW_LEVEL;
+            let part = f64::from(*left);
             area += part;
             moment += part * frame as f64;
         }
-        let length = frames(end) - frames(start);
-        assert!((area - length).abs() < 0.001, "{area} {length}");
+
+        // The dividers run from cycle 0 on. The feet mix is a staircase of 16 levels from -PEAK to
+        // PEAK. The last tick of a half period has the edge.
+        let edge_frame = |step: u32| {
+            let tick = f64::from(step) * HALF_PERIOD - 1.0;
+            tick.max(0.0) * f64::from(OUTPUT_SAMPLE_RATE) / TICK_HERTZ
+        };
+        let (mut expected_area, mut expected_moment) = (0.0, 0.0);
+        for step in 0..16 {
+            let step_start = edge_frame(step).max(frames(start));
+            let step_end = edge_frame(step + 1).min(frames(end));
+            if step_start < step_end {
+                let level = PEAK * (f64::from(step) * 2.0 - 15.0) / 15.0;
+                let part = level * (step_end - step_start);
+                expected_area += part;
+                expected_moment += part * 0.5 * (step_start + step_end);
+            }
+        }
+        let error = (area - expected_area) / PEAK;
+        assert!(error.abs() < 0.001, "{area} {expected_area}");
         let center = moment / area - DELAY;
-        let expected = 0.5 * (frames(start) + frames(end));
+        let expected = expected_moment / expected_area;
         assert!((center - expected).abs() < 0.01, "{center} {expected}");
     }
 }

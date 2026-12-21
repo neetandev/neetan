@@ -31,6 +31,19 @@ const STRAP_SWITCH_VALUE: u8 = 0x80;
 /// 8253 PIT counter #2 input clock: 1.9968 MHz / 8.
 const PIT_CLOCK_HZ: u32 = 1_996_800 / 8;
 
+/// Bit with the CE signal of the TMS3631 on port C.
+const PORT_C_CHIP_ENABLE: u8 = 0x80;
+
+/// Bit with the WCLK signal of the TMS3631 on port C.
+const PORT_C_WRITE_CLOCK: u8 = 0x40;
+
+/// Bits with the key data D6 to D1 of the TMS3631 on port C.
+const PORT_C_KEY_DATA: u8 = 0x3F;
+
+/// WCLK pulses of a write cycle with a key: CH1 to CH8 (Transistor Gijutsu June 1983, Figure 6,
+/// p. 264).
+const KEY_PULSES: u8 = 8;
+
 /// Action the bus must process after a Soundboard14 operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Soundboard14Action {
@@ -110,15 +123,24 @@ save_state::runtime_state! {
 ///
 /// Port C on the 8255A PPI carries bit 7 = CE, bit 6 = WCLK, bits 5:0 = key
 /// data. The TMS3631 latches one channel per WCLK pulse, starting from CH1
-/// when CE goes high.
+/// when CE goes high. The first eight pulses of a write cycle give the keys of CH1
+/// to CH8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PortCState {
     /// Last value written to Port C (bit 7 = CE, bit 6 = WCLK).
     pub last: u8,
-    /// Channel index currently addressed for the next write.
+    /// Channel index currently addressed for the next write. It is the number of
+    /// counted WCLK pulses of the write cycle. The value 8 blocks all further
+    /// pulses until CE is low.
+    ///
+    /// Every falling edge of WCLK counts, with one exception. When CE rises with
+    /// WCLK high and the next write lowers WCLK, this edge latches the key of CH1
+    /// and does not count. Such a program violates the setup time of CE of 3 us
+    /// (Table 3, p. 263).
     pub channel: u8,
-    /// Handshake-armed flag (latched on CE rising edge).
-    pub sync: bool,
+    /// Whether the next write latches a key. The rising edge of CE and the falling
+    /// edges of the first seven WCLK pulses set it.
+    pub latch_armed: bool,
 }}
 
 save_state::runtime_state! {
@@ -230,7 +252,8 @@ impl Soundboard14 {
     ) -> Result<(), save_state::StateValidationError> {
         if state.cpu_clock_hz != self.cpu_clock_hz
             || state.board.pit.cpu_clock_hz != self.cpu_clock_hz
-            || state.board.port_c.channel >= state.board.keys.len() as u8
+            || state.board.port_c.channel > KEY_PULSES
+            || state.board.port_c.latch_armed && state.board.port_c.channel == KEY_PULSES
         {
             return Err(save_state::StateValidationError::new(
                 "PC-9801-14 configuration or channel state differs",
@@ -292,37 +315,50 @@ impl Soundboard14 {
     ///    write cycle.
     /// 2. The host sets the key data and gives a pulse on WCLK. The pulses 1 to 8
     ///    latch the keys of CH1 to CH8 in this order.
-    /// 3. The ninth pulse is the SYNC signal. It starts the TOS and the dividers
-    ///    after power on. The sound protector keeps the chip silent before it.
-    ///    Later write cycles need no SYNC.
+    /// 3. The ninth pulse is the SYNC signal. Its data is "don't care" (Figure 6).
+    ///    It starts the TOS and the dividers after power on. The sound protector
+    ///    keeps the chip silent before it. Later write cycles need no SYNC.
     /// 4. CE = L ends the cycle. The host can end it after any channel.
     ///
-    /// The model arms the latch at the rising edge of CE and at every falling edge
-    /// of WCLK. The first write after that gives the key. The channel counter has
-    /// three bits, and the ninth key goes to CH1. The sound needs no SYNC.
+    /// The program in Figure 17 (p. 271, INIT) starts the chip with nine pulses and
+    /// the key 0. All its later write cycles have eight pulses (SET).
+    ///
+    /// The model arms the latch at the rising edge of CE and at the falling edges of
+    /// the first seven WCLK pulses. The first write after that gives the key. The
+    /// channel counter stays at 8 after the eighth pulse. The SYNC pulse and all
+    /// further pulses change no key until CE is low.
+    ///
+    /// Assumptions of the model without a source in the datasheet:
+    ///
+    /// - The pulses after the ninth one have no effect. The chip counts the pulses in
+    ///   four bits (Figure 2, p. 262). The article does not describe a tenth pulse.
+    /// - The sound needs no SYNC. The model leaves out the silence before the first
+    ///   SYNC pulse. The dividers run from the reset on.
     pub fn write_port_c(&mut self, value: u8, current_cycle: u64) {
         let previous = self.state.port_c.last;
-        let ce_high = value & 0x80 != 0;
-        let ce_previously_high = previous & 0x80 != 0;
-        let wclk_high = value & 0x40 != 0;
-        let wclk_previously_high = previous & 0x40 != 0;
-        let key = value & 0x3F;
+        let ce_high = value & PORT_C_CHIP_ENABLE != 0;
+        let ce_previously_high = previous & PORT_C_CHIP_ENABLE != 0;
+        let wclk_high = value & PORT_C_WRITE_CLOCK != 0;
+        let wclk_previously_high = previous & PORT_C_WRITE_CLOCK != 0;
+        let key = value & PORT_C_KEY_DATA;
 
         if ce_high {
+            let channel = self.state.port_c.channel;
             if !ce_previously_high {
                 // CE rising edge: start write cycle at CH1.
-                self.state.port_c.sync = true;
+                self.state.port_c.latch_armed = true;
                 self.state.port_c.channel = 0;
-            } else if self.state.port_c.sync {
-                // First sample with sync armed: write to current channel.
-                self.state.port_c.sync = false;
-                let ch = self.state.port_c.channel & 0x07;
-                self.state.keys[ch as usize] = key;
-                self.chip.set_key(ch, key, current_cycle);
-            } else if !wclk_high && wclk_previously_high {
+            } else if self.state.port_c.latch_armed {
+                // First sample with the latch armed: write to current channel.
+                self.state.port_c.latch_armed = false;
+                if let Some(latch) = self.state.keys.get_mut(usize::from(channel)) {
+                    *latch = key;
+                    self.chip.set_key(channel, key, current_cycle);
+                }
+            } else if !wclk_high && wclk_previously_high && channel < KEY_PULSES {
                 // WCLK falling edge: advance to the next channel and re-arm.
-                self.state.port_c.sync = true;
-                self.state.port_c.channel = (self.state.port_c.channel + 1) & 0x07;
+                self.state.port_c.channel = channel + 1;
+                self.state.port_c.latch_armed = channel + 1 < KEY_PULSES;
             }
         }
 
@@ -451,11 +487,28 @@ mod tests {
 
     const CPU_CLOCK: u32 = 10_000_000;
 
+    /// Gives a WCLK pulse for each key. The data is stable before, during and after the pulse
+    /// (Figure 8, p. 264).
+    fn give_pulses(board: &mut Soundboard14, keys: &[u8]) {
+        for key in keys {
+            board.write_port_c(0x80 | key, 0);
+            board.write_port_c(0xC0 | key, 0);
+            board.write_port_c(0x80 | key, 0);
+        }
+    }
+
+    /// Runs a write cycle with a WCLK pulse for each key.
+    fn run_write_cycle(board: &mut Soundboard14, keys: &[u8]) {
+        board.write_port_c(0x80, 0);
+        give_pulses(board, keys);
+        board.write_port_c(0x00, 0);
+    }
+
     #[test]
     fn port_c_handshake_programs_each_channel_sequentially() {
         let mut board = Soundboard14::new(CPU_CLOCK);
 
-        // CE rising: sync armed, channel reset to 0.
+        // CE rising: latch armed, channel reset to 0.
         board.write_port_c(0x80, 0); // CE high, WCLK low, key=0
         // Next write with CE still high: latch key into CH0.
         let key0 = (3u8 << 4) | 10; // top octave A
@@ -468,6 +521,102 @@ mod tests {
         let key1 = (3u8 << 4) | 1; // top octave C
         board.write_port_c(0x80 | key1, 0);
         assert_eq!(board.state.keys[1], key1);
+    }
+
+    #[test]
+    fn sync_pulse_and_later_pulses_change_no_key() {
+        const KEYS: [u8; 8] = [0x31, 0x32, 0x23, 0x24, 0x15, 0x16, 0x07, 0x3D];
+        for sync_data in 0..=0x3F {
+            let mut board = Soundboard14::new(CPU_CLOCK);
+            run_write_cycle(&mut board, &[&KEYS[..], &[sync_data]].concat());
+            assert_eq!(board.state.keys, KEYS);
+
+            // Further pulses of a cycle without the end of CE.
+            board.write_port_c(0x80, 0);
+            give_pulses(&mut board, &KEYS);
+            give_pulses(&mut board, &[sync_data; 20]);
+            assert_eq!(board.state.keys, KEYS);
+            // The data changes while WCLK is high.
+            board.write_port_c(0xC0, 0);
+            board.write_port_c(0xC0 | sync_data, 0);
+            board.write_port_c(0x80, 0);
+            assert_eq!(board.state.keys, KEYS);
+        }
+    }
+
+    #[test]
+    fn write_cycle_after_the_sync_starts_at_channel_1() {
+        const FIRST: [u8; 9] = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x3F];
+        const SECOND: [u8; 8] = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
+        let mut board = Soundboard14::new(CPU_CLOCK);
+        run_write_cycle(&mut board, &FIRST);
+        assert_eq!(board.state.keys, FIRST[..8]);
+        run_write_cycle(&mut board, &SECOND);
+        assert_eq!(board.state.keys, SECOND);
+    }
+
+    #[test]
+    fn short_write_cycles_end_after_any_channel() {
+        const OLD_KEY: u8 = 0x0C;
+        for count in 0..=8 {
+            let mut board = Soundboard14::new(CPU_CLOCK);
+            run_write_cycle(&mut board, &[OLD_KEY; 8]);
+            let keys: Vec<u8> = (0x21..).take(count).collect();
+            run_write_cycle(&mut board, &keys);
+            assert_eq!(board.state.keys[..count], keys);
+            assert!(board.state.keys[count..].iter().all(|key| *key == OLD_KEY));
+            // The next cycle starts at CH1 again.
+            run_write_cycle(&mut board, &[0x3D]);
+            assert_eq!(board.state.keys[0], 0x3D);
+            assert_eq!(
+                board.state.keys[1..],
+                [&keys, &[OLD_KEY; 8][..]].concat()[1..8]
+            );
+        }
+    }
+
+    #[test]
+    fn datasheet_program_initializes_and_plays() {
+        let mut board = Soundboard14::new(CPU_CLOCK);
+        run_write_cycle(&mut board, &[0x2A; 8]);
+        // Figure 17 (p. 271), INIT: OUT 80H, 9 times OUT 0C0H and OUT 80H, OUT 0.
+        board.write_port_c(0x80, 0);
+        for _ in 0..9 {
+            board.write_port_c(0xC0, 0);
+            board.write_port_c(0x80, 0);
+        }
+        board.write_port_c(0x00, 0);
+        assert_eq!(board.state.keys, [0; 8]);
+
+        // SET: OUT 80H, a pulse with the key 0 for CH1, then 7 notes from the buffer.
+        const NOTES: [u8; 7] = [0x21, 0x25, 0x28, 0x31, 0x00, 0x3D, 0x0A];
+        board.write_port_c(0x80, 0);
+        board.write_port_c(0xC0, 0);
+        board.write_port_c(0x80, 0);
+        give_pulses(&mut board, &NOTES);
+        assert_eq!(board.state.keys[0], 0);
+        assert_eq!(board.state.keys[1..], NOTES);
+    }
+
+    #[test]
+    fn restored_board_continues_after_the_eighth_pulse() {
+        let mut board = Soundboard14::new(CPU_CLOCK);
+        board.write_port_c(0x80, 0);
+        give_pulses(&mut board, &[0x2A; 8]);
+        let state = board.capture_state();
+
+        let mut restored = Soundboard14::new(CPU_CLOCK);
+        assert!(restored.restore_state(state.clone()).is_ok());
+        give_pulses(&mut restored, &[0x3F]);
+        assert_eq!(restored.state.keys, [0x2A; 8]);
+
+        let mut ninth_channel = state.clone();
+        ninth_channel.board.port_c.channel = 9;
+        let mut armed = state;
+        armed.board.port_c.latch_armed = true;
+        for invalid in [ninth_channel, armed] {
+            assert!(restored.restore_state(invalid).is_err());
+        }
     }
 
     #[test]

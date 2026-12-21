@@ -25,15 +25,29 @@
 //! | CH3 to CH5 | 16', 8', 4', 2' | left   |
 //! | CH6 to CH8 | 16', 8', 4', 2' | right  |
 //!
+//! CH2 to CH8 have the same outputs and the same level. CH1 has the RMS level of
+//! another channel with the same key. This balance is an assumption of the model.
+//! The example synthesizer of the article (Figure 16, p. 270) has a quieter CH1.
+//! [`oscillators`] derives the levels and describes this circuit.
+//!
 //! The outputs of the chip are digital square waves with a duty of 50 % (p. 267).
 //! External resistors mix the feet (Figure 13(b), p. 267).
+//!
+//! # Enable mask
+//!
+//! The pin table has the inputs DATA, WCLK, CE and CLK (Figure 9, p. 266). No pin
+//! enables single channels. We conclude that the enable mask of the port 0x0188
+//! switches the outputs of the channels on the board. The chip runs on behind a
+//! closed switch.
 //!
 //! # Time
 //!
 //! The edges of all square waves lie at half cycles of the input clock. A key or
 //! an enable mask changes the level at the CPU cycle of its write. A channel
-//! without a key or without its enable bit is silent and holds its phase. The
-//! oscillators get the writes from a log when the sound of a block is written.
+//! without a key or without its enable bit is silent. The dividers are common to
+//! all channels and always run. A channel that starts again has the phase of a
+//! channel without a pause. The oscillators get the writes from a log when the
+//! sound of a block is written.
 
 mod oscillators;
 
@@ -112,7 +126,7 @@ impl Tms3631 {
         }
     }
 
-    /// Captures keys, oscillators and waiting changes.
+    /// Captures keys, dividers and waiting changes.
     pub fn capture_state(&self) -> Tms3631State {
         self.state.clone()
     }
@@ -129,7 +143,24 @@ impl Tms3631 {
                 "TMS3631 changes are not in time order",
             ));
         }
-        state.oscillators.validate_state()
+        let has_valid_changes = state.events.iter().all(|event| match event.kind {
+            Tms3631EventKind::Key => event.channel <= CHANNEL_MASK && event.value <= KEY_MASK,
+            Tms3631EventKind::EnableMask => event.channel == 0,
+        });
+        if !has_valid_changes {
+            return Err(StateValidationError::new("TMS3631 change is invalid"));
+        }
+        state.oscillators.validate_state()?;
+        let mut oscillators = state.oscillators.clone();
+        for event in &state.events {
+            apply_event(&mut oscillators, event);
+        }
+        if !oscillators.has_selection(&state.keys, state.enable_mask) {
+            return Err(StateValidationError::new(
+                "TMS3631 registers differ from the changes",
+            ));
+        }
+        Ok(())
     }
 
     /// Replaces the state after its validation.
@@ -148,8 +179,9 @@ impl Tms3631 {
     /// Key format (datasheet Figure 4, p. 264):
     /// - bits 5:4 = octave (00 = lowest, 11 = highest)
     /// - bits 3:0 = note (0 = silent, 1 = C, 2 = C#, ..., 12 = B)
+    /// - 0x3D = key 49, the C above the highest octave
     ///
-    /// Key 0 silences the channel. Entries with note = 0 or an invalid note are
+    /// Key 0 silences the channel. Entries with note = 0 or an undefined note are
     /// silent. Bits above the low six are ignored. The hardware only latches
     /// `key & 0x3F`.
     pub fn set_key(&mut self, channel: u8, key: u8, cycle: u64) {
@@ -196,12 +228,9 @@ impl Tms3631 {
                 source,
                 ..
             } = &mut self.state;
-            match event.kind {
-                Tms3631EventKind::Key => oscillators.set_key(event.channel, event.value),
-                Tms3631EventKind::EnableMask => oscillators.set_enable_mask(event.value),
-            }
+            apply_event(oscillators, &event);
             source.set_clock(self.cycle_clock);
-            let change = (event.cycle, output_levels(oscillators));
+            let change = (event.cycle, oscillators.levels());
             source.write_stereo(mixer, [OUTPUT_SCALE; 2], iter::once(change));
         }
         self.state.events = events;
@@ -218,16 +247,19 @@ impl Tms3631 {
         } = &mut self.state;
         let changes = iter::from_fn(|| {
             let tick = oscillators.advance_to_edge(end_tick)?;
-            Some((tick, output_levels(oscillators)))
+            Some((tick, oscillators.levels()))
         });
         source.set_clock(TICK_CLOCK);
         source.write_stereo(mixer, [OUTPUT_SCALE; 2], changes);
     }
 }
 
-/// Levels of both sides as values of a level source.
-fn output_levels(oscillators: &Oscillators) -> [f32; 2] {
-    oscillators.levels().map(|level| level as f32)
+/// Changes the selection of the oscillators.
+fn apply_event(oscillators: &mut Oscillators, event: &Tms3631Event) {
+    match event.kind {
+        Tms3631EventKind::Key => oscillators.set_key(event.channel, event.value),
+        Tms3631EventKind::EnableMask => oscillators.set_enable_mask(event.value),
+    }
 }
 
 #[cfg(test)]
@@ -250,8 +282,14 @@ mod tests {
     const ENABLE_MASK: u8 = 8;
     /// Highest A of the keyboard (octave 3, note A).
     const HIGHEST_A: u8 = 0x3A;
-    /// Peak of a side channel.
-    const SIDE_PEAK: f32 = 0.878_906_25;
+    /// Key 49 (Figure 4, p. 264).
+    const KEY_49: u8 = 0x3D;
+    /// Peak of a channel with four feet.
+    const FULL_PEAK: f32 = 0.878_906_25;
+    /// Divisors of Table 2 (p. 263) for the notes C to B.
+    const DIVISORS: [u32; 12] = [478, 451, 426, 402, 379, 358, 338, 319, 301, 284, 268, 253];
+    /// CPU cycles of one half cycle of the input clock.
+    const CYCLES_PER_TICK: u64 = 2;
 
     /// Cycle, channel and value of a write.
     type Write = (u64, u8, u8);
@@ -307,55 +345,121 @@ mod tests {
         )
     }
 
+    /// Square wave from a divider of the input clock.
+    struct ReferenceDivider {
+        half_period: u32,
+        count: u32,
+        is_high: bool,
+    }
+
+    impl ReferenceDivider {
+        fn new(half_period: u32) -> Self {
+            Self {
+                half_period,
+                count: 0,
+                is_high: false,
+            }
+        }
+
+        /// Counts a half cycle of the input clock. Returns whether the output falls.
+        fn step(&mut self) -> bool {
+            self.count += 1;
+            if self.count < self.half_period {
+                return false;
+            }
+            self.count = 0;
+            self.is_high = !self.is_high;
+            !self.is_high
+        }
+    }
+
+    /// The circuit of Figure 3 (p. 262): the TOS, six flip-flops for every note and the divider of
+    /// C8.
+    struct ReferenceDividers {
+        top_octave: [ReferenceDivider; 12],
+        flip_flops: [[bool; 6]; 12],
+        highest_c: ReferenceDivider,
+    }
+
+    impl ReferenceDividers {
+        fn new() -> Self {
+            Self {
+                top_octave: DIVISORS.map(ReferenceDivider::new),
+                flip_flops: [[false; 6]; 12],
+                highest_c: ReferenceDivider::new(239),
+            }
+        }
+
+        /// Counts a half cycle of the input clock.
+        fn step(&mut self) {
+            self.highest_c.step();
+            for (divider, stages) in self.top_octave.iter_mut().zip(&mut self.flip_flops) {
+                let mut falls = divider.step();
+                for stage in stages {
+                    if !falls {
+                        break;
+                    }
+                    *stage = !*stage;
+                    falls = !*stage;
+                }
+            }
+        }
+
+        /// Levels of the feet 2', 4', 8' and 16' of a key of Figure 4 (p. 264).
+        fn feet(&self, key: u8) -> Option<[f32; 4]> {
+            // The outputs of a note from the TOS down to the last flip-flop.
+            let output = |note: usize, stage: usize| match stage {
+                0 => self.top_octave[note].is_high,
+                _ => self.flip_flops[note][stage - 1],
+            };
+            let octave = usize::from(key >> 4);
+            let feet = match key & 0x0F {
+                note @ 1..=12 => {
+                    [0, 1, 2, 3].map(|foot| output(usize::from(note) - 1, 3 - octave + foot))
+                }
+                13 if octave == 3 => [
+                    self.highest_c.is_high,
+                    output(0, 0),
+                    output(0, 1),
+                    output(0, 2),
+                ],
+                _ => return None,
+            };
+            Some(feet.map(|is_high| if is_high { 1.0 } else { -1.0 }))
+        }
+    }
+
     /// Steps a chip at every CPU cycle and writes its levels at every cycle of a change.
     fn play_reference(writes: &[Write], end: u64) -> [Vec<f32>; 2] {
-        const DIVISORS: [u32; 12] = [478, 451, 426, 402, 379, 358, 338, 319, 301, 284, 268, 253];
-        /// CPU cycles of one half cycle of the input clock.
-        const CYCLES_PER_TICK: u64 = 2;
         let mut keys = [0u8; 8];
-        let mut half_periods = [478u32; 8];
-        let mut counts = [0u32; 8];
-        let mut dividers = [0u32; 8];
+        let mut dividers = ReferenceDividers::new();
         let mut enable_mask = 0u8;
         let mut last_levels = [0.0; 2];
         let mut changes = Vec::new();
         let mut writes = writes.iter().copied().peekable();
-        let has_note = |key: u8| (1..=12).contains(&(key % 16));
         for cycle in 0..end {
             while let Some((_, channel, value)) = writes.next_if(|(at, ..)| *at == cycle) {
                 if channel == ENABLE_MASK {
                     enable_mask = value;
-                    continue;
-                }
-                let index = usize::from(channel);
-                keys[index] = value;
-                if has_note(value) {
-                    let octave = u32::from(value / 16 % 4);
-                    let half_period = DIVISORS[usize::from(value % 16) - 1] * 8 / (1 << octave);
-                    counts[index] = counts[index] * half_period / half_periods[index];
-                    half_periods[index] = half_period;
+                } else {
+                    keys[usize::from(channel)] = value;
                 }
             }
+            if cycle % CYCLES_PER_TICK == 0 {
+                dividers.step();
+            }
             let mut levels = [0.0; 2];
-            for channel in 0..8 {
-                if enable_mask >> channel & 1 == 0 || !has_note(keys[channel]) {
+            for (channel, key) in keys.into_iter().enumerate() {
+                if enable_mask >> channel & 1 == 0 {
                     continue;
                 }
-                if cycle % CYCLES_PER_TICK == 0 {
-                    counts[channel] += 1;
-                    if counts[channel] == half_periods[channel] {
-                        counts[channel] = 0;
-                        dividers[channel] += 1;
-                    }
-                }
-                let foot = |divider: u32| {
-                    let is_high = dividers[channel] / divider % 2 == 1;
-                    if is_high { 1.0 } else { -1.0 }
+                let Some([foot_2, foot_4, foot_8, foot_16]) = dividers.feet(key) else {
+                    continue;
                 };
-                let feet = foot(1) + 2.0 * foot(2) + 4.0 * foot(4) + 8.0 * foot(8);
+                let feet = foot_2 + 2.0 * foot_4 + 4.0 * foot_8 + 8.0 * foot_16;
                 let [left, right] = match channel {
-                    0 => [32.0 * foot(1); 2],
-                    1 => [32.0 * feet; 2],
+                    0 => [85.0f32.sqrt() * foot_2; 2],
+                    1 => [feet; 2],
                     2..=4 => [feet, 0.0],
                     _ => [0.0, feet],
                 };
@@ -369,7 +473,8 @@ mod tests {
         }
         let mut mixer = StereoMixer::default();
         mixer.open_block(CYCLE_CLOCK.time(end));
-        // The product of the levels 480 and 15 for 4 samples of a frame and 32768 values.
+        // The 16 bit level of one unit is (1 << 5) * 15 = 480. The gain of the board is 4 and the
+        // full scale is 32768.
         let scale = 4.0 * 480.0 / 32_768.0;
         LevelSource::new(CYCLE_CLOCK).write_stereo(&mut mixer, [scale; 2], changes);
         let mut output = vec![0.0; 200_000];
@@ -387,11 +492,10 @@ mod tests {
         let mut writes = Vec::new();
         let mut cycle = cycles.start;
         while cycle < cycles.end {
-            // CH2 has a level far above the other channels and plays rarely.
-            let (channel, value) = match random(10) {
-                0..=1 => (ENABLE_MASK, random(256)),
-                2 if random(4) != 0 => (1, 0),
-                channel => (channel as u8 - 2, random(64)),
+            let (channel, value) = match (random(10), random(8)) {
+                (0..=1, _) => (ENABLE_MASK, random(256)),
+                (channel, 0) => (channel as u8 - 2, u32::from(KEY_49)),
+                (channel, _) => (channel as u8 - 2, random(64)),
             };
             writes.push((cycle, channel, value as u8));
             let longest_pause = if random(3) == 0 { 40_000 } else { 60 };
@@ -412,13 +516,7 @@ mod tests {
                 let output = play(&mut chip, &mut mixer, &writes, block_cycles, 0..END);
                 for (output, expected) in output.iter().zip(&expected) {
                     assert!(expected.iter().any(|sample| *sample > 0.3));
-                    // The levels of CH2 are 32 times higher.
-                    let [output, expected] = [output, expected].map(|side| {
-                        side.iter()
-                            .map(|sample| sample / 32.0)
-                            .collect::<Vec<f32>>()
-                    });
-                    assert_close(&output, &expected);
+                    assert_close(output, expected);
                 }
             }
         }
@@ -426,26 +524,53 @@ mod tests {
 
     #[test]
     fn feet_have_the_frequency_level_and_delay_of_a_square_wave() {
-        for octave in 0..4u8 {
-            for (note, divisor) in [(1, 478), (10, 284), (12, 253)] {
-                let key = octave << 4 | note;
-                let [side, _] = play_key(2, key, 8_000_000);
-                let half_period = f64::from(divisor << (3 - octave));
-                for foot in [1.0, 2.0, 4.0, 8.0] {
-                    let frequency = f64::from(TICK_HERTZ) / 2.0 / half_period / foot;
-                    // The first tick is at time 0. An edge is one tick before the end of its period.
-                    let first_edge = (foot * half_period - 1.0) * 48_000.0 / f64::from(TICK_HERTZ);
-                    let start = SETTLED_FRAMES as f64 - MIXER_DELAY - first_edge;
-                    let (amplitude, phase) = sine(&side[SETTLED_FRAMES..], frequency, start);
-                    let expected = foot * f64::from(OUTPUT_SCALE) * 4.0 / PI;
-                    let error = 20.0 * (amplitude / expected).log10();
-                    assert!(error.abs() < 0.02, "key {key:02X}, 1/{foot}: {error} dB");
-                    let frames = phase / TAU * 48_000.0 / frequency;
-                    assert!(
-                        frames.abs() < 0.01,
-                        "key {key:02X}, 1/{foot}: {frames} frames"
-                    );
-                }
+        let keys = (0..4u8)
+            .flat_map(|octave| [(octave, 1, 478), (octave, 10, 284), (octave, 12, 253)])
+            .map(|(octave, note, divisor)| (octave << 4 | note, divisor << (3 - octave)))
+            .chain([(KEY_49, 239)]);
+        for (key, half_period) in keys {
+            let [side, _] = play_key(2, key, 8_000_000);
+            let half_period = f64::from(half_period);
+            for foot in [1.0, 2.0, 4.0, 8.0] {
+                let frequency = f64::from(TICK_HERTZ) / 2.0 / half_period / foot;
+                // The first tick is at time 0. An edge is one tick before the end of its period.
+                let first_edge = (foot * half_period - 1.0) * 48_000.0 / f64::from(TICK_HERTZ);
+                let start = SETTLED_FRAMES as f64 - MIXER_DELAY - first_edge;
+                let (amplitude, phase) = sine(&side[SETTLED_FRAMES..], frequency, start);
+                let expected = foot * f64::from(OUTPUT_SCALE) * 4.0 / PI;
+                let error = 20.0 * (amplitude / expected).log10();
+                assert!(error.abs() < 0.02, "key {key:02X}, 1/{foot}: {error} dB");
+                let frames = phase / TAU * 48_000.0 / frequency;
+                assert!(
+                    frames.abs() < 0.01,
+                    "key {key:02X}, 1/{foot}: {frames} frames"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn center_channels_sound_with_the_rms_of_a_side_channel() {
+        for (key, half_period) in [(0x01, 478 * 8), (0x2A, 284 * 2), (KEY_49, 239)] {
+            let foot_rms = |side: &[f32], foot: f64| {
+                let frequency = f64::from(TICK_HERTZ) / 2.0 / f64::from(half_period) / foot;
+                // A square wave with the RMS 1 has a fundamental with the amplitude 4 / PI.
+                sine(&side[SETTLED_FRAMES..], frequency, 0.0).0 * PI / 4.0
+            };
+            let full_rms = |side: &[f32]| {
+                [1.0, 2.0, 4.0, 8.0]
+                    .map(|foot| foot_rms(side, foot).powi(2))
+                    .iter()
+                    .sum::<f64>()
+                    .sqrt()
+            };
+            let [side, _] = play_key(2, key, 8_000_000);
+            let side = full_rms(&side);
+            let first = play_key(0, key, 8_000_000).map(|output| foot_rms(&output, 1.0));
+            let second = play_key(1, key, 8_000_000).map(|output| full_rms(&output));
+            for center in first.into_iter().chain(second) {
+                let difference = 20.0 * (center / side).log10();
+                assert!(difference.abs() < 0.01, "key {key:02X}: {difference} dB");
             }
         }
     }
@@ -470,10 +595,11 @@ mod tests {
                     .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
             });
             let expected = match channel {
-                0 => [1.875; 2],
-                1 => [28.125; 2],
-                2..=4 => [SIDE_PEAK, 0.0],
-                _ => [0.0, SIDE_PEAK],
+                // sqrt(85) * 480 * 4 / 32768
+                0 => [0.540_207_7; 2],
+                1 => [FULL_PEAK; 2],
+                2..=4 => [FULL_PEAK, 0.0],
+                _ => [0.0, FULL_PEAK],
             };
             for (peak, expected) in peaks.into_iter().zip(expected) {
                 // The band limited edges have an overshoot.
@@ -485,16 +611,20 @@ mod tests {
 
     #[test]
     fn tones_have_no_foreign_components() {
-        for key in [0x3C, HIGHEST_A, 0x35, 0x31, 0x2C, 0x11] {
+        for (key, half_period) in [
+            (KEY_49, 239),
+            (0x3C, 253),
+            (HIGHEST_A, 284),
+            (0x35, 379),
+            (0x31, 478),
+            (0x2C, 253 * 2),
+            (0x11, 478 * 4),
+        ] {
             for channel in [0, 2] {
                 let [side, _] = play_key(channel, key, 4_000_000);
                 let side: Vec<f32> = side[SETTLED_FRAMES..][..16_384].to_vec();
-                let fundamental = f64::from(TICK_HERTZ)
-                    / f64::from(
-                        [478, 451, 426, 402, 379, 358, 338, 319, 301, 284, 268, 253]
-                            [usize::from(key % 16) - 1],
-                    )
-                    / f64::from(16u32 << (3 - key / 16));
+                // The 16' foot has 16 half periods of the 2' foot.
+                let fundamental = f64::from(TICK_HERTZ) / f64::from(16 * half_period);
                 let highest = highest_foreign_component(&side, |hertz| {
                     (hertz / fundamental).round() * fundamental
                 });
@@ -505,44 +635,132 @@ mod tests {
 
     #[test]
     fn writes_have_the_exact_time_of_their_cycle() {
-        /// CPU cycles after a write without an edge of the lowest key.
-        const HELD_CYCLES: u64 = 7_600;
-        for cycle in [377, 5_003, 12_345] {
+        /// CPU cycles of the sound after a write.
+        const SOUND_CYCLES: u64 = 40_000;
+        /// Ticks of half a period of the 2' foot of the lowest key: 478 * 2^3.
+        const HALF_PERIOD: u64 = 478 * 8;
+        // Figure 13(b) (p. 267): the feet of a full channel are a staircase from -15 to 15.
+        let level = |step: u64| FULL_PEAK / 15.0 * ((step % 16) as f32 * 2.0 - 15.0);
+        for cycle in [377, 5_003, 12_345, 100_001] {
             for writes in [
                 [(0, ENABLE_MASK, 0x04), (cycle, 2, 0x01)],
                 [(0, 2, 0x01), (cycle, ENABLE_MASK, 0x04)],
             ] {
-                let end = cycle + HELD_CYCLES;
+                let end = cycle + SOUND_CYCLES;
                 let mut chip = Tms3631::new(CYCLE_CLOCK);
                 let mut mixer = StereoMixer::default();
                 let [side, _] = play(&mut chip, &mut mixer, &writes, end, 0..end);
 
-                // All feet of a new tone are low.
+                // The dividers run from cycle 0 on. The write shows their present step.
+                let edge_cycle = |step: u64| (step * HALF_PERIOD - 1) * CYCLES_PER_TICK;
+                let first_step = (1..).find(|step| edge_cycle(*step) > cycle).unwrap();
+                let edges = (first_step..)
+                    .map(|step| (edge_cycle(step), level(step)))
+                    .take_while(|(edge, _)| *edge < end);
+                let changes = iter::once((cycle, level(first_step - 1))).chain(edges);
                 let mut mixer = StereoMixer::default();
                 mixer.open_block(CYCLE_CLOCK.time(end));
-                let step = [(cycle, -SIDE_PEAK)];
-                LevelSource::new(CYCLE_CLOCK).write_mono(&mut mixer, [1.0; 2], step);
+                LevelSource::new(CYCLE_CLOCK).write_mono(&mut mixer, [1.0; 2], changes);
                 let mut output = vec![0.0; 2 * side.len()];
                 mixer.read(1.0, &mut output);
                 let expected: Vec<f32> = output.into_iter().step_by(2).collect();
-                assert!(expected.iter().any(|sample| *sample != 0.0));
+                assert!(expected.iter().any(|sample| sample.abs() > 0.05));
                 assert_close(&side, &expected);
             }
         }
     }
 
     #[test]
-    fn key_change_continues_the_phase_and_silent_channels_hold_it() {
+    fn dividers_run_on_while_a_channel_is_silent() {
         let mut oscillators = Oscillators::new();
         oscillators.set_enable_mask(1);
         oscillators.set_key(0, 0x01);
         assert_eq!(oscillators.advance_to_edge(1_912), None);
         oscillators.set_key(0, 0x00);
         assert_eq!(oscillators.advance_to_edge(100_000), None);
-        // Half of the half period is over. The rest of the new one has 239 ticks.
+        // The half period of C7 is 478 ticks. 100000 is between 209 * 478 and 210 * 478 = 100380.
+        // The last tick of a half period has the edge.
         oscillators.set_key(0, 0x31);
-        assert_eq!(oscillators.advance_to_edge(200_000), Some(100_238));
-        assert_eq!(oscillators.advance_to_edge(200_000), Some(100_716));
+        assert_eq!(oscillators.advance_to_edge(200_000), Some(100_379));
+        assert_eq!(oscillators.advance_to_edge(200_000), Some(100_857));
+    }
+
+    #[test]
+    fn stopped_tone_starts_again_with_the_phase_of_a_running_chip() {
+        const PAUSE: Range<u64> = 300_007..500_001;
+        const END: u64 = 1_000_000;
+        /// First frame after the pause and the length of the band limited step.
+        const FIRST_FRAME: usize = (PAUSE.end * 48_000 / CYCLE_HERTZ as u64) as usize + 100;
+        for (key, channel) in [(0x01, 0), (0x2A, 1), (0x35, 2), (KEY_49, 7)] {
+            let start = [(0, channel, key), (0, ENABLE_MASK, 0xFF)];
+            let play_writes = |writes: &[Write]| {
+                let mut mixer = StereoMixer::default();
+                let mut chip = Tms3631::new(CYCLE_CLOCK);
+                play(&mut chip, &mut mixer, writes, 40_000, 0..END)
+            };
+            let expected = play_writes(&start);
+            for pause in [
+                [(PAUSE.start, channel, 0), (PAUSE.end, channel, key)],
+                [(PAUSE.start, channel, 0x1C), (PAUSE.end, channel, key)],
+                [
+                    (PAUSE.start, ENABLE_MASK, 0),
+                    (PAUSE.end, ENABLE_MASK, 0xFF),
+                ],
+            ] {
+                let output = play_writes(&[start, pause].concat());
+                assert_ne!(output, expected);
+                for (output, expected) in output.iter().zip(&expected) {
+                    assert_close(&output[FIRST_FRAME..], &expected[FIRST_FRAME..]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_sounds_equal_after_different_histories() {
+        const START: u64 = 500_003;
+        const END: u64 = 1_000_000;
+        /// First frame after the start of the notes and the length of the band limited step.
+        const FIRST_FRAME: usize = (START * 48_000 / CYCLE_HERTZ as u64) as usize + 100;
+        let notes = [0x31, 0x2A, 0x05, 0x05, 0x05, KEY_49, KEY_49, 0x00];
+        let play_after = |mut writes: Vec<Write>| {
+            writes.extend((0..).zip(notes).map(|(channel, key)| (START, channel, key)));
+            writes.push((START, ENABLE_MASK, 0xFF));
+            let mut mixer = StereoMixer::default();
+            let mut chip = Tms3631::new(CYCLE_CLOCK);
+            play(&mut chip, &mut mixer, &writes, 40_000, 0..END).map(|mut side| {
+                side.drain(..FIRST_FRAME);
+                side
+            })
+        };
+        let expected = play_after(Vec::new());
+        assert!(expected[0].iter().any(|sample| *sample > 0.3));
+        for seed in 0..8 {
+            let output = play_after(random_writes(seed, 0..START));
+            for (output, expected) in output.iter().zip(&expected) {
+                assert_close(output, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn channels_with_one_key_have_two_and_three_times_the_level() {
+        const START: u64 = 500_003;
+        const END: u64 = 1_000_000;
+        const FIRST_FRAME: usize = (START * 48_000 / CYCLE_HERTZ as u64) as usize + 100;
+        for key in [0x01, 0x2A, 0x35, KEY_49] {
+            let [single, _] = play_key(2, key, END);
+            for (mask, factor) in [(0x0C, 2.0), (0x18, 2.0), (0x1C, 3.0)] {
+                let mut writes = random_writes(u32::from(key), 0..START);
+                writes.extend((0..8).map(|channel| (START, channel, key)));
+                writes.push((START, ENABLE_MASK, mask));
+                let mut mixer = StereoMixer::default();
+                let mut chip = Tms3631::new(CYCLE_CLOCK);
+                let [side, _] = play(&mut chip, &mut mixer, &writes, 40_000, 0..END);
+                let expected: Vec<f32> = single.iter().map(|sample| factor * sample).collect();
+                assert_close(&side[FIRST_FRAME..], &expected[FIRST_FRAME..]);
+            }
+        }
     }
 
     #[test]
@@ -590,6 +808,26 @@ mod tests {
         assert!(target.restore_state(disordered.capture_state()).is_err());
         let other_clock = Tms3631::new(Clock::new(Rate::from_hertz(5_000_000)));
         assert!(target.restore_state(other_clock.capture_state()).is_err());
+
+        let mut playing = Tms3631::new(CYCLE_CLOCK);
+        playing.set_key(1, 0x2A, 10);
+        playing.set_enable(2, 20);
+        let valid = playing.capture_state();
+        let mut unknown_channel = valid.clone();
+        unknown_channel.events[0].channel = 8;
+        let mut long_key = valid.clone();
+        long_key.events[0].value = 0x6A;
+        let mut other_key = valid.clone();
+        other_key.keys[1] = 0x2B;
+        let mut other_mask = valid.clone();
+        other_mask.enable_mask = 3;
+        let mut long_latch = valid.clone();
+        long_latch.oscillators.set_key(5, 0x40);
+        long_latch.keys[5] = 0x40;
+        for state in [unknown_channel, long_key, other_key, other_mask, long_latch] {
+            assert!(target.restore_state(state).is_err());
+        }
+        assert!(target.restore_state(valid).is_ok());
         assert!(target.restore_state(target.capture_state()).is_ok());
     }
 
@@ -619,6 +857,7 @@ mod tests {
         chip.restore_state(state).unwrap();
         assert_eq!(play_blocks(&mut chip, 20..40), 0);
     }
+
     #[test]
     fn fastest_register_program_makes_no_allocation() {
         const BLOCK_CYCLES: u64 = 40_000;
