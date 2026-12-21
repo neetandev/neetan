@@ -8,9 +8,13 @@
 //! # Sources
 //!
 //! A [`LevelSource`] holds a level and changes it at ticks of its [`Clock`]. Every change adds a
-//! band limited step. A [`LevelLog`] keeps the changes between two blocks. A [`SampleSource`] has a
-//! uniform [`Rate`]. Every sample adds a band limited impulse. The rate can change while the stream
-//! runs. [`StereoMixer::prepare_rates`] prepares the low passes for the rates below 44100 Hz.
+//! band limited step. A [`SampleSource`] has a uniform [`Rate`]. Every sample adds a band limited
+//! impulse. The rate can change while the stream runs. [`StereoMixer::prepare_rates`] prepares the low
+//! passes for the rates below 44100 Hz.
+//!
+//! The sources write into an open block. A [`LevelLog`] keeps the changes of a level between two
+//! blocks. A [`SampleStream`] keeps samples and their rate changes. A [`SampleFrame`] is a mono or a
+//! stereo sample of these logs.
 //!
 //! # Kernels
 //!
@@ -64,7 +68,9 @@ mod low_rate;
 #[cfg(test)]
 mod measurement;
 mod mixer;
+mod sample_frame;
 mod sample_source;
+mod sample_stream;
 mod selection;
 mod stream_start;
 mod table;
@@ -75,7 +81,9 @@ pub use delay::Delay;
 pub use level_log::LevelLog;
 pub use level_source::LevelSource;
 pub use mixer::{StereoMixer, StereoMixerState};
+pub use sample_frame::SampleFrame;
 pub use sample_source::SampleSource;
+pub use sample_stream::SampleStream;
 pub use time::{Clock, OutputTime, Rate};
 
 /// The global allocator of the test binary. It counts the allocations of each thread.

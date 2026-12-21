@@ -209,7 +209,7 @@ fn at_sb16_8bit_mono_1khz_on_channel_1() {
     dsp_write(&mut bus, transfer_length as u8);
     dsp_write(&mut bus, (transfer_length >> 8) as u8);
 
-    let cycles_needed = num_frames as u64 * CPU_CLOCK_HZ as u64 / pcm_rate as u64;
+    let cycles_needed = (num_frames as u64 * CPU_CLOCK_HZ as u64).div_ceil(pcm_rate as u64);
     advance_clock_with_events(&mut bus, cycles_needed);
 
     // Terminal count on a single transfer raises the 8-bit IRQ.
@@ -246,7 +246,7 @@ fn at_sb16_16bit_mono_1khz_on_channel_5() {
     dsp_write(&mut bus, transfer_length as u8);
     dsp_write(&mut bus, (transfer_length >> 8) as u8);
 
-    let cycles_needed = num_frames as u64 * CPU_CLOCK_HZ as u64 / pcm_rate as u64;
+    let cycles_needed = (num_frames as u64 * CPU_CLOCK_HZ as u64).div_ceil(pcm_rate as u64);
     advance_clock_with_events(&mut bus, cycles_needed);
 
     // Terminal count on a single transfer raises the 16-bit IRQ.
@@ -266,4 +266,28 @@ fn at_sb16_16bit_mono_1khz_on_channel_5() {
         "expected a peak near {TONE_FREQ} Hz, got {peak_freq:.1} Hz"
     );
     assert!(peak_mag > 0.01, "peak magnitude too low: {peak_mag:.6}");
+}
+
+#[test]
+fn at_sb16_dma_counter_follows_the_played_samples() {
+    const FRAMES: u16 = 4_096;
+    let mut bus = build_bus();
+    setup_voice(&mut bus);
+    dsp_set_sample_rate(&mut bus, 44_100);
+    program_dma_channel5(&mut bus, RAM_BASE, FRAMES);
+    let [length_low, length_high] = (FRAMES - 1).to_le_bytes();
+    for value in [0xB0, 0x10, length_low, length_high] {
+        dsp_write(&mut bus, value);
+    }
+    for sample in 0..u64::from(FRAMES) - 1 {
+        // The middle between two samples.
+        let cycle = (2 * sample + 1) * u64::from(CPU_CLOCK_HZ) / (2 * 44_100);
+        bus.set_current_cycle(cycle);
+        bus.io_write_byte(0xD8, 0x00);
+        let count = [(); 2].map(|()| bus.io_read_byte(0xC6));
+        assert_eq!(
+            u64::from(u16::from_le_bytes(count)),
+            u64::from(FRAMES) - 1 - sample
+        );
+    }
 }

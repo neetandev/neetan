@@ -556,3 +556,107 @@ fn pcm86_sample_rate_16538hz() {
         "Peak magnitude too low at 16538 Hz rate: {peak_mag:.6}"
     );
 }
+
+#[test]
+fn pcm86_refill_by_interrupt_plays_without_a_gap() {
+    /// Cycles between two reads of the request flag.
+    const POLL_CYCLES: u64 = 500;
+    const REFILL_FRAMES: usize = 1_024;
+    let mut bus = setup_pcm86_bus();
+    let feed = |bus: &mut Pc9801Bus<NoTrace>, frames: usize| {
+        for _ in 0..frames {
+            for byte in [0x40, 0x00, 0x40, 0x00] {
+                bus.io_write_byte(0xA46C, byte);
+            }
+        }
+    };
+    bus.io_write_byte(0xA466, 0xA0);
+    bus.io_write_byte(0xA468, 0x08);
+    bus.io_write_byte(0xA468, 0x00);
+    bus.io_write_byte(0xA46A, 0x32);
+    bus.io_write_byte(0xA66E, 0x00);
+    feed(&mut bus, 2 * REFILL_FRAMES);
+    bus.io_write_byte(0xA468, 0x20);
+    bus.io_write_byte(0xA46A, 0x0F); // threshold of 2048 bytes
+    bus.io_write_byte(0xA468, 0xA0);
+    let mut refills = 0;
+    let mut output = Vec::new();
+    let mut block = vec![0.0f32; 1 << 14];
+    for poll in 1..=u64::from(2 * CPU_CLOCK_HZ) / POLL_CYCLES {
+        bus.set_current_cycle(poll * POLL_CYCLES);
+        if bus.io_read_byte(0xA468) & 0x10 != 0 {
+            feed(&mut bus, REFILL_FRAMES);
+            bus.io_write_byte(0xA468, 0xA0);
+            bus.io_write_byte(0xA468, 0xB0);
+            refills += 1;
+        }
+        if poll % 600 == 0 {
+            let count = bus.generate_audio_samples(1.0, &mut block);
+            output.extend_from_slice(&block[..count]);
+        }
+    }
+    // 2 s have 88200 frames. The first refill comes after 1536 frames.
+    assert_eq!(refills, 1 + (88_200 - 1_536) / REFILL_FRAMES);
+    let level = output[output.len() - 1];
+    assert!(level > 0.1);
+    assert!(
+        output[2 * 200..]
+            .iter()
+            .all(|sample| (sample - level).abs() < 1e-4)
+    );
+}
+
+/// The program fills the FIFO with zeros, starts the converter and writes the tone at once. The tone
+/// replaces the oldest zeros.
+#[test]
+fn pcm86_tone_after_a_fifo_full_of_zeros_plays_completely() {
+    const FIFO_BYTES: usize = 32_768;
+    const TONE_FRAMES: usize = 4_410;
+    /// Delay of the mixer in output frames.
+    const MIXER_DELAY: f64 = 47.0;
+    /// Output frames beside the start and the end of the tone.
+    const EDGE_FRAMES: f64 = 60.0;
+    let mut bus = setup_pcm86_bus();
+    bus.io_write_byte(0xA466, 0xA0);
+    bus.io_write_byte(0xA468, 0x08);
+    bus.io_write_byte(0xA468, 0x00);
+    bus.io_write_byte(0xA46A, 0x32);
+    bus.io_write_byte(0xA66E, 0x00);
+    for _ in 0..FIFO_BYTES {
+        bus.io_write_byte(0xA46C, 0x00);
+    }
+    bus.io_write_byte(0xA468, 0x80);
+    let tone = generate_sine_wave_16bit_stereo(TONE_FRAMES, TONE_FREQ, f64::from(PCM_RATE));
+    for &byte in &tone {
+        bus.io_write_byte(0xA46C, byte);
+    }
+    bus.set_current_cycle(u64::from(CPU_CLOCK_HZ) / 4);
+    let mut output = vec![0.0f32; 1 << 15];
+    let count = bus.generate_audio_samples(1.0, &mut output);
+    assert_eq!(count, 2 * OUTPUT_SAMPLE_RATE as usize / 4);
+
+    // The first frame of the converter is one sample period after the start.
+    let zero_frames = (FIFO_BYTES - tone.len()) / 4;
+    let output_rate = f64::from(OUTPUT_SAMPLE_RATE);
+    let start = (zero_frames + 1) as f64 / f64::from(PCM_RATE) * output_rate + MIXER_DELAY;
+    let end = start + TONE_FRAMES as f64 / f64::from(PCM_RATE) * output_rate;
+    let tone_peak = output.iter().fold(0.0f32, |peak, sample| peak.max(*sample));
+    assert!(tone_peak > 0.5);
+    let mut tone_frames = 0;
+    for (index, frame) in output[..count].as_chunks::<2>().0.iter().enumerate() {
+        let position = index as f64 - start;
+        let expected = if position < -EDGE_FRAMES || index as f64 > end + EDGE_FRAMES {
+            0.0
+        } else if position > EDGE_FRAMES && (index as f64) < end - EDGE_FRAMES {
+            tone_frames += 1;
+            f64::from(tone_peak) * (2.0 * PI * TONE_FREQ * position / output_rate).sin()
+        } else {
+            continue;
+        };
+        for sample in frame {
+            let error = (f64::from(*sample) - expected).abs();
+            assert!(error < 0.01, "frame {index}: {sample}, expected {expected}");
+        }
+    }
+    assert!(tone_frames > 4_600);
+}

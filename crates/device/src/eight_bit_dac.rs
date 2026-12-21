@@ -12,14 +12,14 @@ save_state::runtime_state! {
 #[derive(Debug, Clone)]
 pub struct EightBitDacState {
     level: u8,
-    log: LevelLog,
+    log: LevelLog<f32>,
 }}
 
 /// Eight-bit DAC with unsigned samples.
 #[derive(Debug, Clone)]
 pub struct EightBitDac {
     level: u8,
-    log: LevelLog,
+    log: LevelLog<f32>,
 }
 
 impl EightBitDac {

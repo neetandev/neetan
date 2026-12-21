@@ -1,4 +1,4 @@
-use device::at_dma::AtDma;
+use device::at_dma::{AtDma, AtDmaStep};
 
 /// Programs a byte-channel (0-3) address and count through the standard ports.
 fn program_byte_channel(dma: &mut AtDma, channel: usize, address: u16, count: u16) {
@@ -158,4 +158,34 @@ fn verify_transfer_advances_without_writing_memory() {
     let channel = &dma.controllers[0].state.channels[0];
     assert_eq!(channel.address, 0x2743);
     assert_eq!(channel.count, 0xFFFF);
+}
+
+#[test]
+fn transfer_steps_report_address_width_and_terminal_count() {
+    let mut dma = AtDma::new();
+    dma.io_write(0x80 + 3, 0x05); // ch1 page register
+    program_byte_channel(&mut dma, 1, 0x0FFF, 0x0001);
+    dma.io_write(0x0B, 0x49); // mode ch1: memory-to-device, increment
+    dma.io_write(0x80 + 0xB, 0x13); // ch5 page register
+    program_word_channel(&mut dma, 5, 0x8000, 0x0000);
+    dma.io_write(0xD6, 0x59); // mode ch5: memory-to-device, auto-init
+
+    let step = |address, byte_count, terminal_count| AtDmaStep {
+        address,
+        byte_count,
+        terminal_count,
+        verify: false,
+    };
+    assert_eq!(dma.transfer_step(1), step(0x0005_0FFF, 1, false));
+    assert_eq!(dma.controllers[0].state.channels[1].count, 0);
+    assert_eq!(dma.transfer_step(1), step(0x0005_1000, 1, true));
+    assert_eq!(dma.io_read(0x08), Some(0x02));
+    for _ in 0..2 {
+        assert_eq!(dma.transfer_step(5), step(0x0013_0000, 2, true));
+    }
+
+    program_byte_channel(&mut dma, 1, 0x0100, 0x0005);
+    dma.io_write(0x0B, 0x41); // mode ch1: verify
+    assert!(dma.transfer_step(1).verify);
+    assert_eq!(dma.controllers[0].state.channels[1].count, 4);
 }

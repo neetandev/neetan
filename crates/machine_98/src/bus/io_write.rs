@@ -641,7 +641,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // PCM86 DAC ports.
             0xA460 | 0xA462 | 0xA464 | 0xA466 | 0xA468 | 0xA46A | 0xA46C | 0xA46E => {
                 if let Some(ref mut sb86) = self.soundboard_86 {
-                    sb86.pcm86_write(port, value, self.current_cycle, self.clocks.cpu_clock_hz);
+                    sb86.pcm86_write(port, value, self.current_cycle);
                 }
                 self.process_soundboard_86_actions();
             }
@@ -649,7 +649,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // PCM86 mute control port.
             0xA66E => {
                 if let Some(ref mut sb86) = self.soundboard_86 {
-                    sb86.pcm86_write(port, value, self.current_cycle, self.clocks.cpu_clock_hz);
+                    sb86.pcm86_write(port, value, self.current_cycle);
                 }
             }
 
@@ -906,14 +906,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // Sound Blaster 16 mixer data (base+0x2500).
             0x25D2 => {
                 if let Some(ref mut sb16) = self.sound_blaster_16 {
-                    sb16.write_mixer_data(value);
+                    sb16.write_mixer_data(value, self.current_cycle);
                     self.process_soundboard_sb16_actions();
                 }
             }
             // Sound Blaster 16 DSP reset (base+0x2600).
             0x26D2 => {
                 if let Some(ref mut sb16) = self.sound_blaster_16 {
-                    sb16.write_dsp_reset(value);
+                    sb16.write_dsp_reset(value, self.current_cycle);
                     self.process_soundboard_sb16_actions();
                 }
             }
@@ -922,7 +922,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // Sound Blaster 16 DSP write command/data (base+0x2C00).
             0x2CD2 => {
                 if let Some(ref mut sb16) = self.sound_blaster_16 {
-                    sb16.write_dsp_command(value);
+                    sb16.write_dsp_command(value, self.current_cycle);
                     self.process_soundboard_sb16_actions();
                 }
             }

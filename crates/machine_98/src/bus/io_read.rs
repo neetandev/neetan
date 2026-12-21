@@ -546,12 +546,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 if let Some(ref mut sb86) = self.soundboard_86 {
                     let pcm86_pending =
                         self.scheduler.state.fire_cycles[Event98::Pcm86Irq as usize].is_some();
-                    sb86.pcm86_read(
-                        port,
-                        self.current_cycle,
-                        self.clocks.cpu_clock_hz,
-                        pcm86_pending,
-                    )
+                    sb86.pcm86_read(port, self.current_cycle, pcm86_pending)
                 } else {
                     0xFF
                 }
@@ -562,12 +557,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 if let Some(ref mut sb86) = self.soundboard_86 {
                     let pcm86_pending =
                         self.scheduler.state.fire_cycles[Event98::Pcm86Irq as usize].is_some();
-                    sb86.pcm86_read(
-                        port,
-                        self.current_cycle,
-                        self.clocks.cpu_clock_hz,
-                        pcm86_pending,
-                    )
+                    sb86.pcm86_read(port, self.current_cycle, pcm86_pending)
                 } else {
                     0xFF
                 }

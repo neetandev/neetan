@@ -50,10 +50,12 @@ use device::{
     printer::Printer,
     sasi::SasiController,
     sdip::Sdip,
-    sound_blaster_16::{SB16_PLATFORM_PC98, SoundBlaster16, SoundboardSb16Action},
+    sound_blaster_16::{
+        COMMON_DSP_RATES, SB16_PLATFORM_PC98, SoundBlaster16, SoundboardSb16Action,
+    },
     soundboard_14::{Soundboard14, Soundboard14Action},
     soundboard_26k::{Soundboard26k, Soundboard26kAction},
-    soundboard_86::{Soundboard86, Soundboard86Action},
+    soundboard_86::{PCM86_RATES, Soundboard86, Soundboard86Action},
     soundboard_amd98::{SoundboardAmd98, SoundboardAmd98Action},
     upd765a_fdc::{FloppyController, sequencer::FdcSequencer},
     upd4990a_rtc::Upd4990aRtc,
@@ -1412,10 +1414,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// and adds extended register and PCM86 ports. Memory switch 4 declares
     /// the sound BIOS ROM of the board at CC000h.
     pub fn install_soundboard_86(&mut self, rhythm_rom: Option<&[u8]>, adpcm_ram: bool) {
-        let sample_rate = self.clocks.sample_rate;
+        self.mixer.prepare_rates(&PCM86_RATES);
         self.soundboard_86 = Some(Soundboard86::new(
             self.clocks.cpu_clock_hz,
-            sample_rate,
             rhythm_rom,
             adpcm_ram,
             self.clocks.pit_clock_hz,
@@ -1429,8 +1430,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// The SB16 uses completely different I/O ports (base + 0x2000 range)
     /// and can coexist with the NEC 26K/86 boards.
     pub fn install_sound_blaster_16(&mut self) {
-        let sample_rate = self.clocks.sample_rate;
-        self.sound_blaster_16 = Some(SoundBlaster16::new(self.clocks.cpu_clock_hz, sample_rate));
+        self.mixer.prepare_rates(&COMMON_DSP_RATES);
+        self.sound_blaster_16 = Some(SoundBlaster16::new(self.clocks.cpu_clock_hz));
     }
 
     /// Installs the System Sacom AMD-98 sound board (three AY-3-8910).
@@ -2074,21 +2075,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if let Some(ref mut sb26k) = self.soundboard_26k {
             sb26k.write(&mut self.mixer, 1.0);
         }
+        if let Some(ref mut sb16) = self.sound_blaster_16 {
+            sb16.write(&mut self.mixer, 1.0);
+        }
         let count = self.mixer.read(volume, output);
         let output = &mut output[..count];
 
-        if let Some(ref mut sb86) = self.soundboard_86 {
-            sb86.generate_pcm86_samples(
-                self.current_cycle,
-                self.clocks.cpu_clock_hz,
-                volume,
-                output,
-            );
-        }
         self.process_soundboard_86_actions();
-        if let Some(ref mut sb16) = self.sound_blaster_16 {
-            sb16.generate_samples(self.current_cycle, self.clocks.cpu_clock_hz, volume, output);
-        }
         self.process_soundboard_sb16_actions();
 
         self.ide.generate_cd_audio_samples(volume, output);
@@ -2829,7 +2822,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     fn process_soundboard_sb16_actions(&mut self) {
         if let Some(ref mut sb16) = self.sound_blaster_16 {
-            let dsp_sample_rate = sb16.state.dsp.sample_rate;
+            let next_dma_cycle = sb16.next_dma_cycle();
             let dsp_dma_format = sb16.state.dsp.dma_format;
             let dsp_dma_channel = sb16.state.dsp.dma_channel as usize;
             let dsp_dma_channel_register = sb16.state.dsp.dma_channel_register;
@@ -2881,14 +2874,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
                             ch.address = byte_address;
                         }
 
-                        Self::schedule_sb16_dma_from_params(
-                            &mut self.scheduler,
-                            dsp_sample_rate,
-                            dsp_dma_format,
-                            self.current_cycle,
-                            self.current_cycle,
-                            self.clocks.cpu_clock_hz,
-                        );
+                        if let Some(cycle) = next_dma_cycle {
+                            self.scheduler.schedule(Event98::Sb16DspDma, cycle);
+                        }
                     }
                     SoundboardSb16Action::StopDma => {
                         self.scheduler.cancel(Event98::Sb16DspDma);
@@ -2897,41 +2885,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
         }
         self.update_next_event_cycle();
-    }
-
-    fn schedule_sb16_dma(
-        scheduler: &mut Pc98Scheduler,
-        sb16: &SoundBlaster16<SB16_PLATFORM_PC98>,
-        reference_cycle: u64,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-    ) {
-        Self::schedule_sb16_dma_from_params(
-            scheduler,
-            sb16.state.dsp.sample_rate,
-            sb16.state.dsp.dma_format,
-            reference_cycle,
-            current_cycle,
-            cpu_clock_hz,
-        );
-    }
-
-    fn schedule_sb16_dma_from_params(
-        scheduler: &mut Pc98Scheduler,
-        sample_rate: u32,
-        dma_format: u8,
-        reference_cycle: u64,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-    ) {
-        let sample_rate = sample_rate.max(1) as u64;
-        let bytes_per_sample =
-            device::sound_blaster_16::dma_format_bytes_per_sample(dma_format) as u64;
-        let byte_rate = sample_rate * bytes_per_sample.max(1);
-        let interval_cycles =
-            device::sound_blaster_16::DMA_BATCH_SIZE as u64 * cpu_clock_hz as u64 / byte_rate;
-        let fire_cycle = (reference_cycle + interval_cycles.max(1)).max(current_cycle + 1);
-        scheduler.schedule(Event98::Sb16DspDma, fire_cycle);
     }
 
     fn handle_mpu_timer(&mut self) {
@@ -2964,85 +2917,43 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    fn handle_sb16_dma_transfer(&mut self, event_fire_cycle: u64) {
-        let (channel, batch_size, dma_active, is_recording, dma_format) = {
-            let Some(ref sb16) = self.sound_blaster_16 else {
-                return;
-            };
-            if !sb16.dma_transfer_pending() {
-                return;
-            }
-            (
-                sb16.state.dsp.dma_channel as usize,
-                device::sound_blaster_16::DMA_BATCH_SIZE,
-                sb16.state.dsp.dma_active,
-                sb16.state.dsp.dma_is_recording,
-                sb16.state.dsp.dma_format,
-            )
-        };
-
-        if !dma_active {
-            return;
-        }
-
-        let mask_20bit = self.dma_access_ctrl & 0x04 != 0;
-
-        if is_recording {
-            // Recording: generate silence and write to memory via DMA.
-            let silence_byte = if device::sound_blaster_16::dma_format_is_16bit(dma_format) {
-                0x00u8
-            } else {
-                0x80u8
-            };
-            let silence = [silence_byte; device::sound_blaster_16::DMA_BATCH_SIZE];
-            let result = self
-                .dma
-                .transfer_write_to_memory(channel, &silence[..batch_size]);
-
-            for &(addr, value) in &result.writes {
-                let addr = if mask_20bit { addr & 0xF_FFFF } else { addr };
-                self.write_byte_with_access_page(addr, value);
-            }
-
-            if let Some(ref mut sb16) = self.sound_blaster_16 {
-                sb16.advance_dma_recording(result.writes.len() as u32);
-                if result.terminal_count {
-                    sb16.dma_terminal_count();
-                }
-            }
+    /// Transfers all due sample frames of the SB16 DSP and schedules the next transfer.
+    fn handle_sb16_dma_transfer(&mut self) {
+        let address_mask = if self.dma_access_ctrl & 0x04 != 0 {
+            0xF_FFFF
         } else {
-            // Playback: read from memory via DMA.
-            let result = self.dma.transfer_read_from_memory(channel, batch_size);
-
-            let mut data: StackVec<u8, { device::sound_blaster_16::DMA_BATCH_SIZE }> =
-                StackVec::new();
-            for &addr in &result.addresses {
-                let addr = if mask_20bit { addr & 0xF_FFFF } else { addr };
-                data.push(self.read_byte_with_access_page(addr));
-            }
-
-            if let Some(ref mut sb16) = self.sound_blaster_16 {
-                sb16.accept_dma_data(&data);
-                if result.terminal_count {
-                    sb16.dma_terminal_count();
+            u32::MAX
+        };
+        while let Some(request) = self
+            .sound_blaster_16
+            .as_ref()
+            .and_then(|sb16| sb16.dma_request(self.current_cycle))
+        {
+            let mut data: StackVec<u8, 4> = StackVec::new();
+            let mut terminal_count = false;
+            while data.len() < request.byte_count && !terminal_count {
+                let step = self.dma.transfer_step(request.channel);
+                terminal_count = step.terminal_count;
+                let address = step.address & address_mask;
+                if let Some(byte) = request.recorded_byte {
+                    self.write_byte_with_access_page(address, byte);
+                    data.push(byte);
+                } else {
+                    data.push(self.read_byte_with_access_page(address));
                 }
             }
+            if let Some(ref mut sb16) = self.sound_blaster_16 {
+                sb16.complete_dma_request(&data, terminal_count, self.current_cycle);
+            }
         }
-
-        self.process_soundboard_sb16_actions();
-
-        // Reschedule relative to the original event fire cycle to prevent drift.
-        if let Some(ref sb16) = self.sound_blaster_16
-            && sb16.dma_transfer_pending()
+        if let Some(cycle) = self
+            .sound_blaster_16
+            .as_ref()
+            .and_then(SoundBlaster16::next_dma_cycle)
         {
-            Self::schedule_sb16_dma(
-                &mut self.scheduler,
-                sb16,
-                event_fire_cycle,
-                self.current_cycle,
-                self.clocks.cpu_clock_hz,
-            );
+            self.scheduler.schedule(Event98::Sb16DspDma, cycle);
         }
+        self.process_soundboard_sb16_actions();
     }
 
     fn update_next_event_cycle(&mut self) {
@@ -3160,7 +3071,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
                 Event98::Pcm86Irq => {
                     if let Some(ref mut sb86) = self.soundboard_86 {
-                        sb86.pcm86_timer_expired(self.current_cycle, self.clocks.cpu_clock_hz);
+                        sb86.pcm86_timer_expired(self.current_cycle);
                         self.process_soundboard_86_actions();
                     }
                 }
@@ -3177,7 +3088,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     }
                 }
                 Event98::Sb16DspDma => {
-                    self.handle_sb16_dma_transfer(event.fire_cycle);
+                    self.handle_sb16_dma_transfer();
                 }
                 Event98::MpuTimer => {
                     self.handle_mpu_timer();

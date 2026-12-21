@@ -6,8 +6,18 @@
 //! and a real 8-bit low channel plus 16-bit high channel. The `PLATFORM` const
 //! generic ([`SB16_PLATFORM_PC98`] or [`SB16_PLATFORM_ISA_AT`]) selects between
 //! the two at compile time.
+//!
+//! The converter clock of the DSP gives the time of every sample frame. The bus transfers one frame
+//! by DMA at each tick. The DMA counters, the end of a block and the sound thus follow one clock.
+
+mod converter;
 
 use std::collections::VecDeque;
+
+use step_synthesis::{Clock, Rate, StereoMixer};
+
+use self::converter::{DspConverter, unsigned_level};
+use crate::opn_fm::{FmTimerAction, OpnFm, Ymf262, Ymf262RuntimeState};
 
 save_state::runtime_state_enum! {
 /// OPL timer outputs exposed by the Sound Blaster 16.
@@ -32,26 +42,58 @@ pub const SB16_PLATFORM_PC98: u8 = 0;
 /// DMA channels.
 pub const SB16_PLATFORM_ISA_AT: u8 = 1;
 
-use resampler::{Attenuation, Latency, ResamplerFir, ResamplerFirState};
-use ymfm_oxide::{Ymf262, YmfmOutput4, YmfmTimerUpdate};
-
-use crate::soundboard_86::FmSampleRemainder;
-
-const YMF262_CLOCK: u32 = 14_318_181;
+/// Input clock of the YMF262 in Hz.
+const YMF262_CLOCK_HZ: u32 = 14_318_181;
 
 const DSP_VERSION_MAJOR: u8 = 4;
 const DSP_VERSION_MINOR: u8 = 12;
 
-const DMA_RING_BUF_SIZE: usize = 16384;
-const DMA_RING_BUF_MASK: usize = DMA_RING_BUF_SIZE - 1;
+/// Sample rate of the DSP after power-on in Hz.
+const DEFAULT_SAMPLE_RATE: u32 = 22_050;
 
-/// Bytes transferred per DMA batch event.
-pub const DMA_BATCH_SIZE: usize = 128;
+/// Lowest sample rate of the DSP in Hz. A lower rate of a program plays and transfers its data at
+/// this rate.
+const LOWEST_SAMPLE_RATE: u32 = 2_000;
 
-const RESAMPLER_ATTENUATION: Attenuation = Attenuation::Db60;
-const RESAMPLER_LATENCY: Latency = Latency::Sample64;
+/// Highest sample rate that a program selects in whole Hz.
+const HIGHEST_SAMPLE_RATE: u32 = u16::MAX as u32;
 
-const DEFAULT_SAMPLE_RATE: u32 = 22050;
+/// Clock of the sample rates of a time constant in Hz.
+const TIME_CONSTANT_CLOCK_HZ: u32 = 1_000_000;
+
+/// Divisor of a sample rate for the time constant 0.
+const LARGEST_RATE_DIVISOR: u32 = 256;
+
+/// Largest DMA block in bytes. It has 65536 samples of 16 bits.
+const LARGEST_DMA_BLOCK_BYTES: u32 = 0x2_0000;
+
+/// Largest number of parameter bytes of a DSP command.
+const MOST_COMMAND_PARAMETERS: usize = 3;
+
+/// Sample rates of common programs.
+pub const COMMON_DSP_RATES: [Rate; 21] = [
+    Rate::from_hertz(8_000),
+    Rate::from_hertz(11_000),
+    Rate::from_hertz(11_025),
+    Rate::from_hertz(12_000),
+    Rate::from_hertz(16_000),
+    Rate::from_hertz(22_000),
+    Rate::from_hertz(22_050),
+    Rate::from_hertz(24_000),
+    Rate::from_hertz(32_000),
+    Rate::from_hertz(44_000),
+    Rate::new(TIME_CONSTANT_CLOCK_HZ, 100),
+    Rate::new(TIME_CONSTANT_CLOCK_HZ, 91),
+    Rate::new(TIME_CONSTANT_CLOCK_HZ, 90),
+    Rate::new(TIME_CONSTANT_CLOCK_HZ, 63),
+    Rate::new(TIME_CONSTANT_CLOCK_HZ, 62),
+    Rate::new(TIME_CONSTANT_CLOCK_HZ, 50),
+    Rate::new(TIME_CONSTANT_CLOCK_HZ, 46),
+    Rate::new(TIME_CONSTANT_CLOCK_HZ, 45),
+    Rate::new(TIME_CONSTANT_CLOCK_HZ, 32),
+    Rate::new(TIME_CONSTANT_CLOCK_HZ, 31),
+    Rate::new(TIME_CONSTANT_CLOCK_HZ, 23),
+];
 
 const COPYRIGHT_STRING: &[u8] = b"COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.\0";
 
@@ -66,7 +108,7 @@ const DMA_FORMAT_SIGNED_16_MONO: u8 = 2;
 const DMA_FORMAT_SIGNED_16_STEREO: u8 = 3;
 
 /// Returns the number of bytes per sample frame for the given DMA format.
-pub fn dma_format_bytes_per_sample(format: u8) -> u32 {
+pub(crate) fn dma_format_bytes_per_sample(format: u8) -> u32 {
     match format {
         DMA_FORMAT_UNSIGNED_8_MONO => 1,
         DMA_FORMAT_UNSIGNED_8_STEREO => 2,
@@ -79,6 +121,11 @@ pub fn dma_format_bytes_per_sample(format: u8) -> u32 {
 /// Returns whether the given DMA format uses 16-bit samples.
 pub fn dma_format_is_16bit(format: u8) -> bool {
     format == DMA_FORMAT_SIGNED_16_MONO || format == DMA_FORMAT_SIGNED_16_STEREO
+}
+
+/// Returns whether the given DMA format has two channels.
+fn dma_format_is_stereo(format: u8) -> bool {
+    format == DMA_FORMAT_UNSIGNED_8_STEREO || format == DMA_FORMAT_SIGNED_16_STEREO
 }
 
 fn mixer_default_registers() -> [u8; 256] {
@@ -134,8 +181,10 @@ pub struct Sb16DspState {
     pub test_register: u8,
     /// Speaker on/off state.
     pub speaker_enabled: bool,
-    /// Current PCM sample rate.
-    pub sample_rate: u32,
+    /// Clock of the sample rate in Hz.
+    pub rate_clock_hz: u32,
+    /// Divisor of the clock of the sample rate.
+    pub rate_divisor: u32,
     /// Time constant (legacy rate setting).
     pub time_constant: u8,
     /// Whether DMA transfer is active.
@@ -162,14 +211,6 @@ pub struct Sb16DspState {
     pub irq_pending_8bit: bool,
     /// 16-bit IRQ pending flag.
     pub irq_pending_16bit: bool,
-    /// PCM data ring buffer.
-    pub pcm_buffer: Box<[u8]>,
-    /// Write position in ring buffer.
-    pub pcm_write_pos: usize,
-    /// Read position in ring buffer.
-    pub pcm_read_pos: usize,
-    /// Number of buffered bytes.
-    pub pcm_buffered: usize,
 }}
 
 impl Default for Sb16DspState {
@@ -182,7 +223,8 @@ impl Default for Sb16DspState {
             output_buffer: VecDeque::new(),
             test_register: 0,
             speaker_enabled: false,
-            sample_rate: DEFAULT_SAMPLE_RATE,
+            rate_clock_hz: DEFAULT_SAMPLE_RATE,
+            rate_divisor: 1,
             time_constant: 0,
             dma_active: false,
             dma_auto_init: false,
@@ -196,11 +238,40 @@ impl Default for Sb16DspState {
             dma_is_recording: false,
             irq_pending_8bit: false,
             irq_pending_16bit: false,
-            pcm_buffer: vec![0u8; DMA_RING_BUF_SIZE].into_boxed_slice(),
-            pcm_write_pos: 0,
-            pcm_read_pos: 0,
-            pcm_buffered: 0,
         }
+    }
+}
+
+impl Sb16DspState {
+    /// Sample rate of the converter.
+    fn sample_rate(&self) -> Rate {
+        Rate::new(self.rate_clock_hz, self.rate_divisor)
+    }
+
+    /// Returns whether a program can reach the values of the state.
+    fn is_valid(&self, platform: u8) -> bool {
+        let is_rate_valid = matches!(
+            (self.rate_clock_hz, self.rate_divisor),
+            (LOWEST_SAMPLE_RATE..=HIGHEST_SAMPLE_RATE, 1)
+                | (TIME_CONSTANT_CLOCK_HZ, 1..=LARGEST_RATE_DIVISOR)
+        );
+        let is_low_channel = |channel| matches!(channel, 0 | 1 | 3);
+        let is_high_channel = |channel| matches!(channel, 5..=7);
+        let is_channel_valid = if platform == SB16_PLATFORM_PC98 {
+            matches!(self.dma_channel, 0 | 3)
+        } else if dma_format_is_16bit(self.dma_format) {
+            is_high_channel(self.dma_channel)
+        } else {
+            is_low_channel(self.dma_channel)
+        };
+        is_rate_valid
+            && is_channel_valid
+            && is_low_channel(self.dma_channel_low)
+            && is_high_channel(self.dma_channel_high)
+            && self.dma_format <= DMA_FORMAT_SIGNED_16_STEREO
+            && self.dma_block_size <= LARGEST_DMA_BLOCK_BYTES
+            && self.dma_bytes_remaining <= LARGEST_DMA_BLOCK_BYTES
+            && self.input_buffer.len() + usize::from(self.params_needed) <= MOST_COMMAND_PARAMETERS
     }
 }
 
@@ -233,20 +304,6 @@ pub struct SoundBlaster16State {
     pub irq_line: u8,
     /// Whether the merged IRQ output is currently asserted.
     pub irq_asserted: bool,
-    /// Whether the OPL3 chip IRQ output is asserted.
-    pub opl3_irq_asserted: bool,
-    /// Latched OPL3 register address (0x000–0x1FF).
-    pub opl3_address: u16,
-    /// CPU cycle at which the busy flag clears.
-    pub busy_end_cycle: u64,
-    /// CPU cycle at which the current audio output frame started.
-    /// Only advanced by `generate_samples()`.
-    pub audio_frame_start_cycle: u64,
-    /// CPU cycle up to which the OPL3 chip has been clocked.
-    /// Advanced by `sync_to_cycle()` on every port access.
-    pub fm_sync_cursor: u64,
-    /// Fractional sample remainder carried across frames.
-    pub sample_remainder: FmSampleRemainder,
     /// DSP state.
     pub dsp: Sb16DspState,
     /// Mixer state.
@@ -259,12 +316,6 @@ impl Default for SoundBlaster16State {
             base_port: 0xD2,
             irq_line: 5,
             irq_asserted: false,
-            opl3_irq_asserted: false,
-            opl3_address: 0,
-            busy_end_cycle: 0,
-            audio_frame_start_cycle: 0,
-            fm_sync_cursor: 0,
-            sample_remainder: FmSampleRemainder::default(),
             dsp: Sb16DspState::default(),
             mixer: Sb16MixerState::default(),
         }
@@ -307,7 +358,7 @@ pub enum SoundboardSb16Action {
 
 impl save_state::StateEncode for SoundboardSb16Action {
     fn encode_state(&self, output: &mut Vec<u8>) {
-        let (tag, value, fire_cycle) = match *self {
+        let (tag, value, fire_cycle): (u8, u8, u64) = match *self {
             Self::ScheduleTimer { kind, fire_cycle } => (0, kind as u8, fire_cycle),
             Self::CancelTimer { kind } => (1, kind as u8, 0),
             Self::AssertIrq { irq } => (2, irq, 0),
@@ -358,17 +409,9 @@ save_state::runtime_state! {
 #[derive(Clone)]
 pub struct SoundBlaster16RuntimeState {
     board: SoundBlaster16State,
-    opl3: Ymf262,
-    opl3_action_cycle: u64,
-    opl3_native_rate: u32,
-    opl3_pending_native: Vec<YmfmOutput4>,
-    opl3_resampler: ResamplerFirState,
-    pcm_resampler: ResamplerFirState,
-    pcm_resampler_rate: u32,
-    sample_rate: u32,
-    cpu_clock_hz: u32,
+    opl3: Ymf262RuntimeState,
+    converter: DspConverter,
     pending_dsp_actions: Vec<SoundboardSb16Action>,
-    pcm_rate_dirty: bool,
 }}
 
 fn dsp_params_needed(cmd: u8) -> u8 {
@@ -410,63 +453,40 @@ fn dsp_params_needed(cmd: u8) -> u8 {
     }
 }
 
+/// DMA transfer of one sample frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sb16DmaRequest {
+    /// DMA channel.
+    pub channel: usize,
+    /// Number of bytes.
+    pub byte_count: usize,
+    /// Value of every byte that a recording stores in memory. A playback reads the bytes.
+    pub recorded_byte: Option<u8>,
+}
+
 /// Creative Sound Blaster 16, specialized at compile time for `PLATFORM`
 /// (one of [`SB16_PLATFORM_PC98`] or [`SB16_PLATFORM_ISA_AT`]).
 pub struct SoundBlaster16<const PLATFORM: u8> {
     /// Current device state (saveable).
     pub state: SoundBlaster16State,
-    opl3: Ymf262,
-    opl3_action_cycle: u64,
-    opl3_native_rate: u32,
-    opl3_native_buffer: Vec<YmfmOutput4>,
-    opl3_pending_native: Vec<YmfmOutput4>,
-    opl3_resampler: ResamplerFir,
-    opl3_resample_input: Vec<f32>,
-    opl3_resample_output: Vec<f32>,
-    pcm_resampler: ResamplerFir,
-    pcm_resampler_rate: u32,
-    pcm_resample_input: Vec<f32>,
-    pcm_resample_output: Vec<f32>,
-    sample_rate: u32,
-    cpu_clock_hz: u32,
+    /// Clock of all cycle parameters.
+    cycle_clock: Clock,
+    opl3: OpnFm<Ymf262>,
+    converter: DspConverter,
     pending_dsp_actions: Vec<SoundboardSb16Action>,
-    /// Set when DMA parameters change and a new resampler is needed.
-    pcm_rate_dirty: bool,
     action_buffer: Vec<SoundboardSb16Action>,
 }
 
-/// Creates a primed stereo resampler from the OPL3 rate to the output rate.
-fn create_opl3_resampler(native_rate: u32, sample_rate: u32) -> ResamplerFir {
-    let mut resampler = ResamplerFir::new_from_hz(
-        2,
-        native_rate,
-        sample_rate,
-        RESAMPLER_LATENCY,
-        RESAMPLER_ATTENUATION,
-    );
-    resampler.prime();
-    resampler
-}
-
 impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
+    /// Interrupt lines that the mixer selects.
+    const IRQ_LINES: [u8; 4] = if PLATFORM == SB16_PLATFORM_ISA_AT {
+        [9, 5, 7, 10]
+    } else {
+        [3, 10, 12, 5]
+    };
+
     /// Creates a new SB16 sound board specialized for `PLATFORM`.
-    pub fn new(cpu_clock_hz: u32, sample_rate: u32) -> Self {
-        let mut opl3 = Ymf262::new();
-        opl3.reset();
-
-        let opl3_native_rate = YMF262_CLOCK / opl3.sample_clocks();
-        let opl3_resampler = create_opl3_resampler(opl3_native_rate, sample_rate);
-        let opl3_resample_output_size = opl3_resampler.buffer_size_output();
-
-        let pcm_resampler = ResamplerFir::new_from_hz(
-            2,
-            DEFAULT_SAMPLE_RATE,
-            sample_rate,
-            RESAMPLER_LATENCY,
-            RESAMPLER_ATTENUATION,
-        );
-        let pcm_resample_output_size = pcm_resampler.buffer_size_output();
-
+    pub fn new(cpu_clock_hz: u32) -> Self {
         let mut state = SoundBlaster16State::default();
         if PLATFORM == SB16_PLATFORM_ISA_AT {
             // Standard PC/AT SB16 power-on: IRQ 5, 8-bit DMA 1, 16-bit DMA 5.
@@ -477,46 +497,29 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             state.mixer.registers[0x81] = AT_MIXER_DMA_1_AND_5;
         }
 
+        let cycle_clock = Clock::new(Rate::from_hertz(cpu_clock_hz));
+        let converter = DspConverter::new(cycle_clock, state.dsp.sample_rate());
         let mut board = Self {
             state,
-            opl3,
-            opl3_action_cycle: 0,
-            opl3_native_rate,
-            opl3_native_buffer: vec![YmfmOutput4 { data: [0; 4] }; 4096],
-            opl3_pending_native: Vec::new(),
-            opl3_resampler,
-            opl3_resample_input: vec![0.0; 4096 * 2],
-            opl3_resample_output: vec![0.0; opl3_resample_output_size],
-            pcm_resampler,
-            pcm_resampler_rate: DEFAULT_SAMPLE_RATE,
-            pcm_resample_input: vec![0.0; 4096 * 2],
-            pcm_resample_output: vec![0.0; pcm_resample_output_size],
-            sample_rate,
-            cpu_clock_hz,
+            cycle_clock,
+            opl3: OpnFm::new(cpu_clock_hz, YMF262_CLOCK_HZ),
+            converter,
             pending_dsp_actions: Vec::new(),
-            pcm_rate_dirty: false,
             action_buffer: Vec::new(),
         };
         board.apply_mixer_irq_config();
         board.apply_mixer_dma_config();
+        board.apply_gains(0);
         board
     }
 
-    /// Captures complete OPL3, DSP, mixer, and resampler history.
+    /// Captures complete OPL3, DSP and mixer state.
     pub fn capture_state(&self) -> SoundBlaster16RuntimeState {
         SoundBlaster16RuntimeState {
             board: self.state.clone(),
             opl3: self.opl3.capture_state(),
-            opl3_action_cycle: self.opl3_action_cycle,
-            opl3_native_rate: self.opl3_native_rate,
-            opl3_pending_native: self.opl3_pending_native.clone(),
-            opl3_resampler: self.opl3_resampler.capture_state(),
-            pcm_resampler: self.pcm_resampler.capture_state(),
-            pcm_resampler_rate: self.pcm_resampler_rate,
-            sample_rate: self.sample_rate,
-            cpu_clock_hz: self.cpu_clock_hz,
+            converter: self.converter.clone(),
             pending_dsp_actions: self.pending_dsp_actions.clone(),
-            pcm_rate_dirty: self.pcm_rate_dirty,
         }
     }
 
@@ -525,56 +528,27 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         &mut self,
         state: SoundBlaster16RuntimeState,
     ) -> Result<(), save_state::StateValidationError> {
-        if state.sample_rate != self.sample_rate
-            || state.cpu_clock_hz != self.cpu_clock_hz
-            || state.opl3_native_rate != self.opl3_native_rate
-            || state.pcm_resampler_rate == 0
-            || state.board.dsp.pcm_buffer.len() != DMA_RING_BUF_SIZE
-            || state.board.mixer.registers.len() != 256
-            || state.board.dsp.pcm_write_pos >= DMA_RING_BUF_SIZE
-            || state.board.dsp.pcm_read_pos >= DMA_RING_BUF_SIZE
-            || state.board.dsp.pcm_buffered > DMA_RING_BUF_SIZE
-            || state.board.dsp.input_buffer.len() > 3
-            || !state.board.sample_remainder.0.is_finite()
+        let board = &state.board;
+        if !board.dsp.is_valid(PLATFORM)
+            || board.mixer.registers.len() != self.state.mixer.registers.len()
+            || !Self::IRQ_LINES.contains(&board.irq_line)
         {
             return Err(save_state::StateValidationError::new(
-                "Sound Blaster 16 state is invalid or incompatible",
+                "Sound Blaster 16 state is invalid",
             ));
         }
-        save_state::ValidateState::validate_state(&state.opl3, &())?;
-        self.opl3_resampler.validate_state(&state.opl3_resampler)?;
-        let mut prepared_pcm_resampler = ResamplerFir::new_from_hz(
-            2,
-            state.pcm_resampler_rate,
-            self.sample_rate,
-            RESAMPLER_LATENCY,
-            RESAMPLER_ATTENUATION,
-        );
-        prepared_pcm_resampler.restore_state(state.pcm_resampler)?;
-
+        self.opl3.validate_state(&state.opl3)?;
+        self.converter.validate_state(
+            &state.converter,
+            board.dsp.sample_rate(),
+            board.dsp.dma_format,
+            Self::transfer_bytes(board.dsp.dma_format),
+        )?;
         self.opl3.restore_state(state.opl3)?;
-        self.opl3_resampler.restore_state(state.opl3_resampler)?;
+        self.converter.replace_state(state.converter)?;
         self.state = state.board;
-        self.opl3_action_cycle = state.opl3_action_cycle;
-        self.opl3_pending_native = state.opl3_pending_native;
-        self.pcm_resampler = prepared_pcm_resampler;
-        self.pcm_resampler_rate = state.pcm_resampler_rate;
         self.pending_dsp_actions = state.pending_dsp_actions;
-        self.pcm_rate_dirty = state.pcm_rate_dirty;
         self.action_buffer.clear();
-        self.opl3_native_buffer.clear();
-        self.opl3_native_buffer
-            .resize(4096, YmfmOutput4 { data: [0; 4] });
-        self.opl3_resample_input.clear();
-        self.opl3_resample_input.resize(4096 * 2, 0.0);
-        self.opl3_resample_output.clear();
-        self.opl3_resample_output
-            .resize(self.opl3_resampler.buffer_size_output(), 0.0);
-        self.pcm_resample_input.clear();
-        self.pcm_resample_input.resize(4096 * 2, 0.0);
-        self.pcm_resample_output.clear();
-        self.pcm_resample_output
-            .resize(self.pcm_resampler.buffer_size_output(), 0.0);
         Ok(())
     }
 
@@ -583,79 +557,57 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         self.state.base_port
     }
 
-    fn sync_to_cycle(&mut self, current_cycle: u64) {
-        let sync_start = self.state.fm_sync_cursor;
-        let elapsed_cycles = current_cycle.saturating_sub(sync_start);
-        if elapsed_cycles == 0 {
-            return;
-        }
-
-        let native_rate = u64::from(self.opl3_native_rate);
-        let exact_native = (elapsed_cycles as f64 * native_rate as f64)
-            / f64::from(self.cpu_clock_hz)
-            + self.state.sample_remainder.0;
-        let native_count = exact_native as usize;
-        if native_count == 0 {
-            return;
-        }
-
-        self.state.sample_remainder = FmSampleRemainder(exact_native - native_count as f64);
-        self.state.fm_sync_cursor = current_cycle;
-
-        if self.opl3_native_buffer.len() < native_count {
-            self.opl3_native_buffer
-                .resize(native_count, YmfmOutput4 { data: [0; 4] });
-        }
-        self.opl3
-            .generate(&mut self.opl3_native_buffer[..native_count]);
-        self.opl3_pending_native
-            .extend_from_slice(&self.opl3_native_buffer[..native_count]);
-    }
-
-    fn apply_opl3_busy(&mut self, busy_clocks: u32, current_cycle: u64) {
-        if busy_clocks != 0 {
-            let cpu_clocks =
-                u64::from(busy_clocks) * u64::from(self.cpu_clock_hz) / u64::from(YMF262_CLOCK);
-            self.state.busy_end_cycle = current_cycle + cpu_clocks;
-        }
-    }
-
     /// Reads the OPL3 status register.
     pub fn read_opl3_status(&mut self, current_cycle: u64) -> u8 {
-        self.sync_to_cycle(current_cycle);
-        self.opl3_action_cycle = current_cycle;
-        self.opl3.read_status()
+        self.opl3.read_status(current_cycle)
     }
 
     /// Writes the OPL3 low-bank address latch.
     pub fn write_opl3_address_lo(&mut self, value: u8, current_cycle: u64) {
-        self.state.opl3_address = value as u16;
-        self.sync_to_cycle(current_cycle);
-        self.opl3_action_cycle = current_cycle;
-        let busy_clocks = self.opl3.write_address(value);
-        self.apply_opl3_busy(busy_clocks, current_cycle);
+        self.opl3.write_address(value, current_cycle);
     }
 
-    /// Writes OPL3 data to the previously latched register.
+    /// Writes OPL3 data to the latched register of either bank.
     pub fn write_opl3_data(&mut self, value: u8, current_cycle: u64) {
-        self.sync_to_cycle(current_cycle);
-        self.opl3_action_cycle = current_cycle;
-        let busy_clocks = self.opl3.write_data(value);
-        self.apply_opl3_busy(busy_clocks, current_cycle);
+        self.opl3.write_data(value, current_cycle);
     }
 
     /// Writes the OPL3 high-bank address latch.
     pub fn write_opl3_address_hi(&mut self, value: u8, current_cycle: u64) {
-        self.sync_to_cycle(current_cycle);
-        self.opl3_action_cycle = current_cycle;
-        let busy_clocks = self.opl3.write_address_hi(value);
-        self.apply_opl3_busy(busy_clocks, current_cycle);
-        self.state.opl3_address = 0x100 | u16::from(value);
-        // The Ymf262 internally manages the full address; we just track the raw write.
+        self.opl3.write_address_hi(value, current_cycle);
+    }
+
+    /// Repeats the last sample frame up to `current_cycle` while no transfer is active.
+    fn sync_converter(&mut self, current_cycle: u64) {
+        if !self.state.dsp.dma_active {
+            self.converter
+                .hold_until(self.cycle_clock.time(current_cycle));
+        }
+    }
+
+    /// Passes the volumes of the mixer and the speaker switch to the OPL3 and the converter.
+    fn apply_gains(&mut self, current_cycle: u64) {
+        let registers = &self.state.mixer.registers;
+        let volumes = |left: usize, right: usize| {
+            [
+                mixer_volume_scale(registers[left]) * mixer_volume_scale(registers[0x30]),
+                mixer_volume_scale(registers[right]) * mixer_volume_scale(registers[0x31]),
+            ]
+        };
+        let opl3_gain = volumes(0x34, 0x35);
+        let voice_gain = if self.state.dsp.speaker_enabled {
+            volumes(0x32, 0x33)
+        } else {
+            [0.0; 2]
+        };
+        self.opl3.set_fm_gain(opl3_gain, current_cycle);
+        self.sync_converter(current_cycle);
+        self.converter.set_gain(voice_gain, current_cycle);
     }
 
     /// Writes to the DSP reset port.
-    pub fn write_dsp_reset(&mut self, value: u8) {
+    pub fn write_dsp_reset(&mut self, value: u8, current_cycle: u64) {
+        self.sync_converter(current_cycle);
         if value == 0xC6 {
             // Special reset used by Creative's PC-98 driver for ASP detection.
             // Clears output buffer and resets command state, but does NOT
@@ -675,6 +627,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             self.state.dsp.params_needed = 0;
             self.state.dsp.input_buffer.clear();
             self.state.dsp.output_buffer.clear();
+            self.converter.reset(current_cycle);
             if self.state.dsp.dma_active {
                 self.state.dsp.dma_active = false;
                 self.pending_dsp_actions.push(SoundboardSb16Action::StopDma);
@@ -692,7 +645,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
     }
 
     /// Writes a command or parameter byte to the DSP.
-    pub fn write_dsp_command(&mut self, value: u8) {
+    pub fn write_dsp_command(&mut self, value: u8, current_cycle: u64) {
         if self.state.dsp.reset_active {
             return;
         }
@@ -701,7 +654,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             self.state.dsp.input_buffer.push(value);
             self.state.dsp.params_needed -= 1;
             if self.state.dsp.params_needed == 0 {
-                self.execute_dsp_command();
+                self.execute_dsp_command(current_cycle);
             }
         } else {
             self.state.dsp.command = value;
@@ -710,7 +663,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             if needed > 0 {
                 self.state.dsp.params_needed = needed;
             } else {
-                self.execute_dsp_command();
+                self.execute_dsp_command(current_cycle);
             }
         }
     }
@@ -748,7 +701,8 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         }
     }
 
-    fn execute_dsp_command(&mut self) {
+    fn execute_dsp_command(&mut self, current_cycle: u64) {
+        self.sync_converter(current_cycle);
         let cmd = self.state.dsp.command;
         let params = &self.state.dsp.input_buffer;
 
@@ -776,14 +730,20 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
 
             // 8-bit direct DAC output (PIO)
             0x10 if !params.is_empty() => {
-                let sample = params[0];
-                self.write_pcm_byte(sample);
+                self.converter
+                    .write_direct(unsigned_level(params[0]), current_cycle);
             }
 
             // 8-bit DMA single transfer
             0x14 if params.len() >= 2 => {
                 let length = params[0] as u32 | ((params[1] as u32) << 8);
-                self.start_dma(DMA_FORMAT_UNSIGNED_8_MONO, length + 1, false, false);
+                self.start_dma(
+                    DMA_FORMAT_UNSIGNED_8_MONO,
+                    length + 1,
+                    false,
+                    false,
+                    current_cycle,
+                );
             }
 
             // 8-bit auto-init DMA
@@ -793,25 +753,25 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
                     self.state.dsp.dma_block_size,
                     true,
                     false,
+                    current_cycle,
                 );
             }
 
             // Set time constant
             0x40 if !params.is_empty() => {
-                self.state.dsp.time_constant = params[0];
-                let tc = params[0] as u32;
-                if tc < 256 {
-                    self.state.dsp.sample_rate = 1_000_000 / (256 - tc);
-                    self.pcm_rate_dirty = true;
-                }
+                let time_constant = params[0];
+                self.state.dsp.time_constant = time_constant;
+                self.set_sample_rate(
+                    TIME_CONSTANT_CLOCK_HZ,
+                    LARGEST_RATE_DIVISOR - u32::from(time_constant),
+                );
             }
 
             // Set output/input sampling rate
             0x41 | 0x42 if params.len() >= 2 => {
                 let rate = ((params[0] as u32) << 8) | params[1] as u32;
                 if rate > 0 {
-                    self.state.dsp.sample_rate = rate;
-                    self.pcm_rate_dirty = true;
+                    self.set_sample_rate(rate.max(LOWEST_SAMPLE_RATE), 1);
                 }
             }
 
@@ -838,7 +798,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
                 // Length counts individual 16-bit samples (both channels
                 // interleaved for stereo). Each sample is 2 bytes.
                 let byte_length = length * 2;
-                self.start_dma(format, byte_length, auto_init, is_input);
+                self.start_dma(format, byte_length, auto_init, is_input, current_cycle);
             }
 
             // SB16-style 8-bit DMA (0xC0-0xCF)
@@ -853,7 +813,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
                 } else {
                     DMA_FORMAT_UNSIGNED_8_MONO
                 };
-                self.start_dma(format, length, auto_init, is_input);
+                self.start_dma(format, length, auto_init, is_input, current_cycle);
             }
 
             // Pause 8-bit DMA
@@ -865,20 +825,18 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             // Speaker on
             0xD1 => {
                 self.state.dsp.speaker_enabled = true;
+                self.apply_gains(current_cycle);
             }
 
             // Speaker off
             0xD3 => {
                 self.state.dsp.speaker_enabled = false;
+                self.apply_gains(current_cycle);
             }
 
             // Continue 8-bit DMA
             0xD4 if !self.state.dsp.dma_active && self.state.dsp.dma_bytes_remaining > 0 => {
-                self.state.dsp.dma_active = true;
-                self.pending_dsp_actions
-                    .push(SoundboardSb16Action::StartDma {
-                        channel: self.state.dsp.dma_channel,
-                    });
+                self.continue_dma(current_cycle);
             }
 
             // Pause 16-bit DMA
@@ -889,11 +847,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
 
             // Continue 16-bit DMA
             0xD6 if !self.state.dsp.dma_active && self.state.dsp.dma_bytes_remaining > 0 => {
-                self.state.dsp.dma_active = true;
-                self.pending_dsp_actions
-                    .push(SoundboardSb16Action::StartDma {
-                        channel: self.state.dsp.dma_channel,
-                    });
+                self.continue_dma(current_cycle);
             }
 
             // Get speaker status
@@ -968,8 +922,22 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         self.state.dsp.input_buffer.clear();
     }
 
-    fn start_dma(&mut self, format: u8, byte_length: u32, auto_init: bool, recording: bool) {
-        self.state.dsp.dma_active = true;
+    /// Selects the sample rate `clock_hz` / `divisor`.
+    fn set_sample_rate(&mut self, clock_hz: u32, divisor: u32) {
+        self.state.dsp.rate_clock_hz = clock_hz;
+        self.state.dsp.rate_divisor = divisor;
+        self.converter.set_rate(self.state.dsp.sample_rate());
+    }
+
+    /// Starts the transfer of a new block.
+    fn start_dma(
+        &mut self,
+        format: u8,
+        byte_length: u32,
+        auto_init: bool,
+        recording: bool,
+        current_cycle: u64,
+    ) {
         self.state.dsp.dma_format = format;
         self.state.dsp.dma_auto_init = auto_init;
         self.state.dsp.dma_is_recording = recording;
@@ -986,19 +954,27 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
                 self.state.dsp.dma_channel_low
             };
         }
+        self.converter.discard_incomplete_frame();
+        self.continue_dma(current_cycle);
+    }
+
+    /// Bytes of one DMA cycle in the DMA format `format`.
+    fn transfer_bytes(format: u8) -> usize {
+        if PLATFORM == SB16_PLATFORM_ISA_AT && dma_format_is_16bit(format) {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Transfers the rest of the present block.
+    fn continue_dma(&mut self, current_cycle: u64) {
+        self.converter.start(current_cycle);
+        self.state.dsp.dma_active = true;
         self.pending_dsp_actions
             .push(SoundboardSb16Action::StartDma {
                 channel: self.state.dsp.dma_channel,
             });
-    }
-
-    fn write_pcm_byte(&mut self, byte: u8) {
-        let wp = self.state.dsp.pcm_write_pos;
-        self.state.dsp.pcm_buffer[wp] = byte;
-        self.state.dsp.pcm_write_pos = (wp + 1) & DMA_RING_BUF_MASK;
-        if self.state.dsp.pcm_buffered < DMA_RING_BUF_SIZE {
-            self.state.dsp.pcm_buffered += 1;
-        }
     }
 
     /// Writes to the mixer address register.
@@ -1012,7 +988,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
     }
 
     /// Writes to the mixer data register.
-    pub fn write_mixer_data(&mut self, value: u8) {
+    pub fn write_mixer_data(&mut self, value: u8, current_cycle: u64) {
         let addr = self.state.mixer.address;
         match addr {
             0x00 => {
@@ -1076,6 +1052,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
                 self.state.mixer.registers[addr as usize] = value;
             }
         }
+        self.apply_gains(current_cycle);
     }
 
     /// Reads from the mixer data register.
@@ -1181,7 +1158,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
 
     fn update_merged_irq(&mut self) {
         let dsp_irq = self.state.dsp.irq_pending_8bit || self.state.dsp.irq_pending_16bit;
-        let merged = self.state.opl3_irq_asserted || dsp_irq;
+        let merged = self.opl3.irq_asserted() || dsp_irq;
         if merged != self.state.irq_asserted {
             self.state.irq_asserted = merged;
             if merged {
@@ -1200,48 +1177,54 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
 
     /// Notifies the OPL3 chip that a timer has expired.
     pub fn timer_expired(&mut self, timer_id: u32, current_cycle: u64) {
-        self.sync_to_cycle(current_cycle);
-        self.opl3_action_cycle = current_cycle;
-        self.opl3.timer_expired(timer_id);
+        self.opl3.timer_expired(timer_id, current_cycle);
     }
 
-    /// Called when the `Sb16DspDma` scheduler event fires.
-    /// Returns `true` if DMA should be rescheduled.
-    pub fn dma_transfer_pending(&self) -> bool {
-        self.state.dsp.dma_active
+    /// Returns the CPU cycle of the next DMA transfer while a transfer is active.
+    pub fn next_dma_cycle(&self) -> Option<u64> {
+        self.state
+            .dsp
+            .dma_active
+            .then(|| self.converter.next_sample_cycle())
     }
 
-    /// Accepts DMA data read from system memory.
-    pub fn accept_dma_data(&mut self, data: &[u8]) {
-        for &byte in data {
-            self.write_pcm_byte(byte);
+    /// Returns the DMA transfer of the next sample frame when its time is at or before
+    /// `current_cycle`.
+    pub fn dma_request(&self, current_cycle: u64) -> Option<Sb16DmaRequest> {
+        let dsp = &self.state.dsp;
+        if !dsp.dma_active || !self.converter.is_sample_due(current_cycle) {
+            return None;
         }
-
-        let consumed = data.len() as u32;
-        if consumed >= self.state.dsp.dma_bytes_remaining {
-            self.state.dsp.dma_bytes_remaining = 0;
-            self.dma_block_complete();
+        let recorded_byte = if dma_format_is_16bit(dsp.dma_format) {
+            0x00
         } else {
-            self.state.dsp.dma_bytes_remaining -= consumed;
-        }
+            0x80
+        };
+        Some(Sb16DmaRequest {
+            channel: usize::from(dsp.dma_channel),
+            byte_count: self.converter.missing_bytes(dsp.dma_format),
+            recorded_byte: dsp.dma_is_recording.then_some(recorded_byte),
+        })
     }
 
-    /// Advances recording DMA progress after bytes have been written to memory.
-    pub fn advance_dma_recording(&mut self, bytes_written: u32) {
-        if bytes_written >= self.state.dsp.dma_bytes_remaining {
-            self.state.dsp.dma_bytes_remaining = 0;
-            self.dma_block_complete();
+    /// Completes the transfer of [`Self::dma_request`].
+    ///
+    /// `data` holds the transferred bytes. The DMA controller transfers less than requested in
+    /// verify mode or at its terminal count. A terminal count also ends the block of the DSP.
+    pub fn complete_dma_request(&mut self, data: &[u8], terminal_count: bool, current_cycle: u64) {
+        let dsp = &mut self.state.dsp;
+        if dsp.dma_is_recording {
+            self.converter.hold();
         } else {
-            self.state.dsp.dma_bytes_remaining -= bytes_written;
+            self.converter.play(dsp.dma_format, data, current_cycle);
+        }
+        dsp.dma_bytes_remaining = dsp.dma_bytes_remaining.saturating_sub(data.len() as u32);
+        if terminal_count || dsp.dma_bytes_remaining == 0 {
+            self.dma_block_complete();
         }
     }
 
-    /// Called when the DMA controller signals terminal count.
-    pub fn dma_terminal_count(&mut self) {
-        self.state.dsp.dma_bytes_remaining = 0;
-        self.dma_block_complete();
-    }
-
+    /// Ends the present block with its interrupt. An auto-init transfer starts the next block.
     fn dma_block_complete(&mut self) {
         // Fire IRQ
         if dma_format_is_16bit(self.state.dsp.dma_format) {
@@ -1256,6 +1239,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             self.state.dsp.dma_bytes_remaining = self.state.dsp.dma_block_size;
         } else {
             // Stop DMA
+            self.state.dsp.dma_bytes_remaining = 0;
             self.state.dsp.dma_active = false;
             self.pending_dsp_actions.push(SoundboardSb16Action::StopDma);
         }
@@ -1265,44 +1249,30 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
     pub fn drain_actions(&mut self) -> &[SoundboardSb16Action] {
         self.action_buffer.clear();
 
-        let current_cycle = self.opl3_action_cycle;
-        let cpu_clock_hz = self.cpu_clock_hz;
-
         let was_merged = self.state.irq_asserted;
 
-        for (timer_id, kind) in [
-            (0, SoundboardSb16Timer::OplTimerA),
-            (1, SoundboardSb16Timer::OplTimerB),
-        ] {
-            let Some(update) = self.opl3.take_timer_update(timer_id) else {
-                continue;
-            };
-            match update {
-                YmfmTimerUpdate::Cancel => self
-                    .action_buffer
-                    .push(SoundboardSb16Action::CancelTimer { kind }),
-                YmfmTimerUpdate::Schedule(duration_in_clocks) => {
-                    let cpu_cycles = u64::from(duration_in_clocks) * u64::from(cpu_clock_hz)
-                        / u64::from(YMF262_CLOCK);
-                    self.action_buffer
-                        .push(SoundboardSb16Action::ScheduleTimer {
-                            kind,
-                            fire_cycle: current_cycle + cpu_cycles,
-                        });
-                }
-            }
+        for action in self.opl3.drain_timers() {
+            self.action_buffer.push(match *action {
+                FmTimerAction::Schedule {
+                    timer_id,
+                    fire_cycle,
+                } => SoundboardSb16Action::ScheduleTimer {
+                    kind: opl_timer(timer_id),
+                    fire_cycle,
+                },
+                FmTimerAction::Cancel { timer_id } => SoundboardSb16Action::CancelTimer {
+                    kind: opl_timer(timer_id),
+                },
+            });
         }
-
-        if let Some(asserted) = self.opl3.take_irq_update() {
-            self.state.opl3_irq_asserted = asserted;
-        }
+        self.opl3.take_irq_change();
 
         // Drain DSP actions
         self.action_buffer.append(&mut self.pending_dsp_actions);
 
         // Update merged IRQ
         let dsp_irq = self.state.dsp.irq_pending_8bit || self.state.dsp.irq_pending_16bit;
-        let merged = self.state.opl3_irq_asserted || dsp_irq;
+        let merged = self.opl3.irq_asserted() || dsp_irq;
         if merged != was_merged {
             self.state.irq_asserted = merged;
             if merged {
@@ -1319,324 +1289,62 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         self.action_buffer.as_slice()
     }
 
-    /// Generates resampled stereo audio and mixes it into `output`.
-    pub fn generate_samples(
-        &mut self,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) {
-        // Rebuild PCM resampler if sample rate changed
-        if self.pcm_rate_dirty {
-            self.pcm_rate_dirty = false;
-            let pcm_rate = self.state.dsp.sample_rate.max(1);
-            self.pcm_resampler = ResamplerFir::new_from_hz(
-                2,
-                pcm_rate,
-                self.sample_rate,
-                RESAMPLER_LATENCY,
-                RESAMPLER_ATTENUATION,
-            );
-            self.pcm_resampler_rate = pcm_rate;
-            self.pcm_resample_output
-                .resize(self.pcm_resampler.buffer_size_output(), 0.0);
+    /// Writes the OPL3 and DSP sound of the open block of `mixer`.
+    pub fn write(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.opl3.write(mixer, gain);
+        if !self.state.dsp.dma_active {
+            self.converter.hold_until(mixer.block_end());
         }
-
-        // Generate remaining OPL3 native samples from fm_sync_cursor to current_cycle.
-        let sync_cursor = self.state.fm_sync_cursor;
-        let gap_cycles = current_cycle.saturating_sub(sync_cursor);
-        let remaining_native = if gap_cycles > 0 {
-            let native_rate = u64::from(self.opl3_native_rate);
-            let exact_native = (gap_cycles as f64 * native_rate as f64) / f64::from(cpu_clock_hz)
-                + self.state.sample_remainder.0;
-            let count = exact_native as usize;
-            self.state.sample_remainder = FmSampleRemainder(exact_native - count as f64);
-            count
-        } else {
-            0
-        };
-
-        let pending_count = self.opl3_pending_native.len();
-        let total_from_timing = pending_count + remaining_native;
-
-        // Ensure the resampler receives enough input to fill the output.
-        let output_frames = output.len() / 2;
-        let total_native =
-            total_from_timing.max(self.opl3_resampler.required_input_frames(output_frames));
-        let remaining_native = total_native - pending_count;
-
-        if remaining_native > 0 {
-            if self.opl3_native_buffer.len() < remaining_native {
-                self.opl3_native_buffer
-                    .resize(remaining_native, YmfmOutput4 { data: [0; 4] });
-            }
-            self.opl3
-                .generate(&mut self.opl3_native_buffer[..remaining_native]);
-        }
-
-        // OPL3 resampling and mixing
-        let total_interleaved = total_native * 2;
-        if self.opl3_resample_input.len() < total_interleaved {
-            self.opl3_resample_input.resize(total_interleaved, 0.0);
-        }
-
-        // OPL3 has 4 outputs: 0+2 = left, 1+3 = right
-        const OPL3_SCALE: f32 = 1.0 / 32768.0;
-        let fm_vol_left = mixer_volume_scale(self.state.mixer.registers[0x34]);
-        let fm_vol_right = mixer_volume_scale(self.state.mixer.registers[0x35]);
-        let master_left = mixer_volume_scale(self.state.mixer.registers[0x30]);
-        let master_right = mixer_volume_scale(self.state.mixer.registers[0x31]);
-
-        for i in 0..pending_count {
-            let s = &self.opl3_pending_native[i];
-            let left = (s.data[0] + s.data[2]) as f32 * OPL3_SCALE;
-            let right = (s.data[1] + s.data[3]) as f32 * OPL3_SCALE;
-            self.opl3_resample_input[i * 2] = left * fm_vol_left * master_left;
-            self.opl3_resample_input[i * 2 + 1] = right * fm_vol_right * master_right;
-        }
-        for i in 0..remaining_native {
-            let s = &self.opl3_native_buffer[i];
-            let left = (s.data[0] + s.data[2]) as f32 * OPL3_SCALE;
-            let right = (s.data[1] + s.data[3]) as f32 * OPL3_SCALE;
-            let j = pending_count + i;
-            self.opl3_resample_input[j * 2] = left * fm_vol_left * master_left;
-            self.opl3_resample_input[j * 2 + 1] = right * fm_vol_right * master_right;
-        }
-
-        let mut input_offset = 0;
-        let mut output_offset = 0;
-        let sample_count = output.len();
-        while output_offset < sample_count {
-            // Cap the resampler's output to the samples still needed so it
-            // never produces (and then discards) more than fits.
-            let out_len = (sample_count - output_offset).min(self.opl3_resample_output.len());
-            let Ok((consumed, produced)) = self.opl3_resampler.resample(
-                &self.opl3_resample_input[input_offset..total_interleaved],
-                &mut self.opl3_resample_output[..out_len],
-            ) else {
-                break;
-            };
-            for (out, &resampled) in output[output_offset..output_offset + produced]
-                .iter_mut()
-                .zip(&self.opl3_resample_output[..produced])
-            {
-                *out += resampled * volume;
-            }
-            input_offset += consumed;
-            output_offset += produced;
-            if consumed == 0 && produced == 0 {
-                break;
-            }
-        }
-
-        // Carry the native samples the resampler has not consumed yet into
-        // the next call, which keeps the sample stream of the chip
-        // continuous across audio-frame boundaries.
-        let consumed_native = input_offset / 2;
-        let mut carried = Vec::with_capacity(total_native - consumed_native);
-        for i in consumed_native..total_native {
-            let sample = if i < pending_count {
-                self.opl3_pending_native[i]
-            } else {
-                self.opl3_native_buffer[i - pending_count]
-            };
-            carried.push(sample);
-        }
-        self.opl3_pending_native = carried;
-
-        // PCM mixing from DSP ring buffer
-        if !output.is_empty() && self.state.dsp.speaker_enabled && self.state.dsp.pcm_buffered > 0 {
-            let pcm_vol_left = mixer_volume_scale(self.state.mixer.registers[0x32]);
-            let pcm_vol_right = mixer_volume_scale(self.state.mixer.registers[0x33]);
-            let master_left = mixer_volume_scale(self.state.mixer.registers[0x30]);
-            let master_right = mixer_volume_scale(self.state.mixer.registers[0x31]);
-
-            let stereo_frames = output.len() / 2;
-            let format = self.state.dsp.dma_format;
-            let bytes_per_sample = dma_format_bytes_per_sample(format) as usize;
-
-            let available_samples = self
-                .state
-                .dsp
-                .pcm_buffered
-                .checked_div(bytes_per_sample)
-                .unwrap_or(0);
-
-            // Only drain as many input frames as the resampler needs to fill the
-            // output buffer. This prevents data loss: without this limit, we could
-            // drain far more PCM data than the resampler can place into the output,
-            // silently discarding the excess.
-            let pcm_rate = self.state.dsp.sample_rate.max(1) as usize;
-            let needed_input = (stereo_frames * pcm_rate).div_ceil(self.sample_rate as usize) + 2;
-            let samples_to_drain = available_samples.min(needed_input);
-            if samples_to_drain > 0 {
-                let total_interleaved = samples_to_drain * 2;
-                if self.pcm_resample_input.len() < total_interleaved {
-                    self.pcm_resample_input.resize(total_interleaved, 0.0);
-                }
-
-                for i in 0..samples_to_drain {
-                    let (left, right) = self.drain_one_pcm_sample(format);
-                    self.pcm_resample_input[i * 2] = left * pcm_vol_left * master_left;
-                    self.pcm_resample_input[i * 2 + 1] = right * pcm_vol_right * master_right;
-                }
-
-                let mut input_offset = 0;
-                let mut output_offset = 0;
-                let sample_count = output.len();
-                while input_offset < total_interleaved && output_offset < sample_count {
-                    // Cap the resampler's output to the samples still needed so
-                    // it never produces (and then discards) more than fits; the
-                    // resampler retains any not-yet-convolved input internally.
-                    let out_len =
-                        (sample_count - output_offset).min(self.pcm_resample_output.len());
-                    let Ok((consumed, produced)) = self.pcm_resampler.resample(
-                        &self.pcm_resample_input[input_offset..total_interleaved],
-                        &mut self.pcm_resample_output[..out_len],
-                    ) else {
-                        break;
-                    };
-                    for i in 0..produced {
-                        output[output_offset + i] += self.pcm_resample_output[i] * volume;
-                    }
-                    input_offset += consumed;
-                    output_offset += produced;
-                    if consumed == 0 && produced == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-
-        self.state.audio_frame_start_cycle = current_cycle;
-        self.state.fm_sync_cursor = current_cycle;
-    }
-
-    fn read_pcm_byte(&mut self) -> u8 {
-        if self.state.dsp.pcm_buffered == 0 {
-            // Silence: 0x80 for unsigned 8-bit, 0x00 for signed 16-bit.
-            return if dma_format_is_16bit(self.state.dsp.dma_format) {
-                0x00
-            } else {
-                0x80
-            };
-        }
-        let rp = self.state.dsp.pcm_read_pos;
-        let byte = self.state.dsp.pcm_buffer[rp];
-        self.state.dsp.pcm_read_pos = (rp + 1) & DMA_RING_BUF_MASK;
-        self.state.dsp.pcm_buffered -= 1;
-        byte
-    }
-
-    fn drain_one_pcm_sample(&mut self, format: u8) -> (f32, f32) {
-        match format {
-            DMA_FORMAT_UNSIGNED_8_MONO => {
-                let sample = self.read_pcm_byte();
-                let f = (sample as f32 - 128.0) / 128.0;
-                (f, f)
-            }
-            DMA_FORMAT_UNSIGNED_8_STEREO => {
-                let left = self.read_pcm_byte();
-                let right = self.read_pcm_byte();
-                (
-                    (left as f32 - 128.0) / 128.0,
-                    (right as f32 - 128.0) / 128.0,
-                )
-            }
-            DMA_FORMAT_SIGNED_16_MONO => {
-                let lo = self.read_pcm_byte();
-                let hi = self.read_pcm_byte();
-                let sample = i16::from_le_bytes([lo, hi]) as f32 / 32768.0;
-                (sample, sample)
-            }
-            DMA_FORMAT_SIGNED_16_STEREO => {
-                let lo_l = self.read_pcm_byte();
-                let hi_l = self.read_pcm_byte();
-                let lo_r = self.read_pcm_byte();
-                let hi_r = self.read_pcm_byte();
-                let left = i16::from_le_bytes([lo_l, hi_l]) as f32 / 32768.0;
-                let right = i16::from_le_bytes([lo_r, hi_r]) as f32 / 32768.0;
-                (left, right)
-            }
-            _ => (0.0, 0.0),
-        }
+        self.converter.write(mixer, gain);
     }
 
     /// Creates a snapshot of the current state.
     pub fn save_state(&self) -> SoundBlaster16State {
         self.state.clone()
     }
+}
 
-    /// Restores from a saved state.
-    pub fn load_state(
-        &mut self,
-        saved: &SoundBlaster16State,
-        cpu_clock_hz: u32,
-        sample_rate: u32,
-        current_cycle: u64,
-    ) {
-        self.state = saved.clone();
-        self.pending_dsp_actions.clear();
-        self.pcm_rate_dirty = false;
-
-        self.cpu_clock_hz = cpu_clock_hz;
-        self.opl3_action_cycle = current_cycle;
-        self.opl3 = Ymf262::new();
-        self.opl3.reset();
-        self.opl3_native_rate = YMF262_CLOCK / self.opl3.sample_clocks();
-        self.opl3_resampler = create_opl3_resampler(self.opl3_native_rate, sample_rate);
-        self.opl3_resample_output
-            .resize(self.opl3_resampler.buffer_size_output(), 0.0);
-
-        let pcm_rate = self.state.dsp.sample_rate.max(1);
-        self.pcm_resampler = ResamplerFir::new_from_hz(
-            2,
-            pcm_rate,
-            sample_rate,
-            RESAMPLER_LATENCY,
-            RESAMPLER_ATTENUATION,
-        );
-        self.pcm_resampler_rate = pcm_rate;
-        self.pcm_resample_output
-            .resize(self.pcm_resampler.buffer_size_output(), 0.0);
-        self.sample_rate = sample_rate;
-        self.cpu_clock_hz = cpu_clock_hz;
-        self.opl3_pending_native.clear();
+/// Returns the timer of an OPL3 timer number (0 = timer A, 1 = timer B).
+fn opl_timer(timer_id: u8) -> SoundboardSb16Timer {
+    if timer_id == 0 {
+        SoundboardSb16Timer::OplTimerA
+    } else {
+        SoundboardSb16Timer::OplTimerB
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use allocation_counter::count_allocations;
+
     use super::*;
+    use crate::measurement::{assert_close, rise_frame};
+
+    const CPU_CLOCK_HZ: u32 = 8_000_000;
+    /// Cycles of a block of 5 ms.
+    const BLOCK_CYCLES: u64 = 40_000;
 
     fn make_sb16() -> SoundBlaster16<SB16_PLATFORM_PC98> {
-        SoundBlaster16::new(8_000_000, 48000)
+        SoundBlaster16::new(CPU_CLOCK_HZ)
     }
 
-    /// Returns the output frames between an OPL3 key-on and the first audible
-    /// sample after `warmup_frames` audio frames of 60 Hz.
-    fn opl3_key_on_delay(warmup_frames: u64) -> usize {
-        const CPU_CLOCK_HZ: u64 = 8_000_000;
-        const SAMPLE_RATE: u64 = 48_000;
-        const FRAME_CYCLES: u64 = 133_333;
-        let mut sb16 = make_sb16();
-        let mut cycle = 0;
-        let mut written_frames = 0;
-        let mut next_frame = |sb16: &mut SoundBlaster16<SB16_PLATFORM_PC98>| {
-            cycle += FRAME_CYCLES;
-            let frames = cycle * SAMPLE_RATE / CPU_CLOCK_HZ - written_frames;
-            written_frames += frames;
-            let mut output = vec![0.0f32; frames as usize * 2];
-            sb16.generate_samples(cycle, CPU_CLOCK_HZ as u32, 1.0, &mut output);
-            output
-        };
-        for _ in 0..warmup_frames {
-            next_frame(&mut sb16);
-        }
-        // A silent modulator and a carrier with a full level and the fastest
-        // attack on channel 0.
-        let key_on_cycle = warmup_frames * FRAME_CYCLES;
+    /// Plays one block up to `end` and returns its interleaved output.
+    fn play_block<const PLATFORM: u8>(
+        sb16: &mut SoundBlaster16<PLATFORM>,
+        mixer: &mut StereoMixer,
+        end: u64,
+    ) -> Vec<f32> {
+        mixer.open_block(sb16.cycle_clock.time(end));
+        sb16.write(mixer, 1.0);
+        let mut output = vec![0.0; 1 << 16];
+        let count = mixer.read(1.0, &mut output);
+        output.truncate(count);
+        output
+    }
+
+    /// Starts a note with a silent modulator and a carrier with a full level and the fastest attack
+    /// on channel 0.
+    fn start_opl3_note(sb16: &mut SoundBlaster16<SB16_PLATFORM_PC98>, cycle: u64) {
         for (register, value) in [
             (0x40, 0x3F),
             (0x23, 0x21),
@@ -1647,12 +1355,25 @@ mod tests {
             (0xA0, 0x98),
             (0xB0, 0x35),
         ] {
-            sb16.write_opl3_address_lo(register, key_on_cycle);
-            sb16.write_opl3_data(value, key_on_cycle);
+            sb16.write_opl3_address_lo(register, cycle);
+            sb16.write_opl3_data(value, cycle);
         }
+    }
+
+    /// Returns the output frames between an OPL3 key-on and the first audible
+    /// sample after `warmup_frames` audio frames of 60 Hz.
+    fn opl3_key_on_delay(warmup_frames: u64) -> usize {
+        const FRAME_CYCLES: u64 = 133_333;
+        let mut sb16 = make_sb16();
+        let mut mixer = StereoMixer::default();
+        for frame in 1..=warmup_frames {
+            play_block(&mut sb16, &mut mixer, frame * FRAME_CYCLES);
+        }
+        start_opl3_note(&mut sb16, warmup_frames * FRAME_CYCLES);
         let mut output = Vec::new();
-        for _ in 0..10 {
-            output.extend(next_frame(&mut sb16));
+        for frame in 1..=10 {
+            let end = (warmup_frames + frame) * FRAME_CYCLES;
+            output.extend(play_block(&mut sb16, &mut mixer, end));
         }
         output
             .iter()
@@ -1662,27 +1383,12 @@ mod tests {
     }
 
     #[test]
-    fn an_opl3_step_without_elapsed_time_plays_the_buffered_samples() {
-        const CPU_CLOCK_HZ: u32 = 8_000_000;
-        const BUFFER_CYCLES: u64 = 40_000;
+    fn opl3_note_sounds_from_its_first_block_on() {
         let mut sb16 = make_sb16();
-        for (register, value) in [
-            (0x40, 0x3F),
-            (0x23, 0x21),
-            (0x43, 0x00),
-            (0x63, 0xF0),
-            (0x83, 0x0F),
-            (0xC0, 0x30),
-            (0xA0, 0x98),
-            (0xB0, 0x35),
-        ] {
-            sb16.write_opl3_address_lo(register, 0);
-            sb16.write_opl3_data(value, 0);
-        }
-        let peaks = [1, 2, 4, 4].map(|end| {
-            let mut output = [0.0f32; 480];
-            sb16.generate_samples(end * BUFFER_CYCLES, CPU_CLOCK_HZ, 1.0, &mut output);
-            output
+        let mut mixer = StereoMixer::default();
+        start_opl3_note(&mut sb16, 0);
+        let peaks = [1, 2, 3, 4].map(|block| {
+            play_block(&mut sb16, &mut mixer, block * BLOCK_CYCLES)
                 .iter()
                 .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
         });
@@ -1696,7 +1402,7 @@ mod tests {
         for warmup_frames in [1, 60, 3_600] {
             let delay = opl3_key_on_delay(warmup_frames);
             assert!(
-                delay.abs_diff(expected) <= 2,
+                delay.abs_diff(expected) <= 1,
                 "{delay} frames instead of {expected} after {warmup_frames} audio frames"
             );
         }
@@ -1705,15 +1411,15 @@ mod tests {
     #[test]
     fn dsp_reset_returns_ready_byte() {
         let mut sb16 = make_sb16();
-        sb16.write_dsp_reset(0x01);
-        sb16.write_dsp_reset(0x00);
+        sb16.write_dsp_reset(0x01, 0);
+        sb16.write_dsp_reset(0x00, 0);
         assert_eq!(sb16.read_dsp_data(), 0xAA);
     }
 
     #[test]
     fn dsp_version_returns_4_12() {
         let mut sb16 = make_sb16();
-        sb16.write_dsp_command(0xE1);
+        sb16.write_dsp_command(0xE1, 0);
         assert_eq!(sb16.read_dsp_data(), DSP_VERSION_MAJOR);
         assert_eq!(sb16.read_dsp_data(), DSP_VERSION_MINOR);
     }
@@ -1721,17 +1427,17 @@ mod tests {
     #[test]
     fn dsp_id_returns_complement() {
         let mut sb16 = make_sb16();
-        sb16.write_dsp_command(0xE0);
-        sb16.write_dsp_command(0x55);
+        sb16.write_dsp_command(0xE0, 0);
+        sb16.write_dsp_command(0x55, 0);
         assert_eq!(sb16.read_dsp_data(), !0x55);
     }
 
     #[test]
     fn dsp_test_register_round_trip() {
         let mut sb16 = make_sb16();
-        sb16.write_dsp_command(0xE4);
-        sb16.write_dsp_command(0xAB);
-        sb16.write_dsp_command(0xE8);
+        sb16.write_dsp_command(0xE4, 0);
+        sb16.write_dsp_command(0xAB, 0);
+        sb16.write_dsp_command(0xE8, 0);
         assert_eq!(sb16.read_dsp_data(), 0xAB);
     }
 
@@ -1739,21 +1445,21 @@ mod tests {
     fn dsp_speaker_on_off() {
         let mut sb16 = make_sb16();
         assert!(!sb16.state.dsp.speaker_enabled);
-        sb16.write_dsp_command(0xD1);
+        sb16.write_dsp_command(0xD1, 0);
         assert!(sb16.state.dsp.speaker_enabled);
-        sb16.write_dsp_command(0xD3);
+        sb16.write_dsp_command(0xD3, 0);
         assert!(!sb16.state.dsp.speaker_enabled);
     }
 
     #[test]
     fn dsp_speaker_status() {
         let mut sb16 = make_sb16();
-        sb16.write_dsp_command(0xD1);
-        sb16.write_dsp_command(0xD8);
+        sb16.write_dsp_command(0xD1, 0);
+        sb16.write_dsp_command(0xD8, 0);
         assert_eq!(sb16.read_dsp_data(), 0xFF);
 
-        sb16.write_dsp_command(0xD3);
-        sb16.write_dsp_command(0xD8);
+        sb16.write_dsp_command(0xD3, 0);
+        sb16.write_dsp_command(0xD8, 0);
         assert_eq!(sb16.read_dsp_data(), 0x00);
     }
 
@@ -1761,28 +1467,31 @@ mod tests {
     fn dsp_set_sample_rate() {
         let mut sb16 = make_sb16();
         // Set rate to 44100 (0xAC44)
-        sb16.write_dsp_command(0x41);
-        sb16.write_dsp_command(0xAC);
-        sb16.write_dsp_command(0x44);
-        assert_eq!(sb16.state.dsp.sample_rate, 44100);
+        sb16.write_dsp_command(0x41, 0);
+        sb16.write_dsp_command(0xAC, 0);
+        sb16.write_dsp_command(0x44, 0);
+        assert_eq!(sb16.state.dsp.sample_rate(), Rate::from_hertz(44_100));
     }
 
     #[test]
     fn dsp_set_time_constant() {
         let mut sb16 = make_sb16();
-        // TC = 211 -> rate = 1000000 / (256 - 211) = 22222
-        sb16.write_dsp_command(0x40);
-        sb16.write_dsp_command(211);
-        assert_eq!(sb16.state.dsp.sample_rate, 1_000_000 / (256 - 211));
+        // TC = 211 -> rate = 1000000 / (256 - 211) = 22222.2
+        sb16.write_dsp_command(0x40, 0);
+        sb16.write_dsp_command(211, 0);
+        assert_eq!(
+            sb16.state.dsp.sample_rate(),
+            Rate::new(1_000_000, 256 - 211)
+        );
     }
 
     #[test]
     fn dsp_set_block_size() {
         let mut sb16 = make_sb16();
         // Block size = 0x07FF + 1 = 2048
-        sb16.write_dsp_command(0x48);
-        sb16.write_dsp_command(0xFF);
-        sb16.write_dsp_command(0x07);
+        sb16.write_dsp_command(0x48, 0);
+        sb16.write_dsp_command(0xFF, 0);
+        sb16.write_dsp_command(0x07, 0);
         assert_eq!(sb16.state.dsp.dma_block_size, 2048);
     }
 
@@ -1790,11 +1499,11 @@ mod tests {
     fn mixer_reset_restores_defaults() {
         let mut sb16 = make_sb16();
         sb16.write_mixer_address(0x30);
-        sb16.write_mixer_data(0x00);
+        sb16.write_mixer_data(0x00, 0);
         assert_eq!(sb16.state.mixer.registers[0x30], 0x00);
 
         sb16.write_mixer_address(0x00);
-        sb16.write_mixer_data(0x00);
+        sb16.write_mixer_data(0x00, 0);
         assert_eq!(sb16.state.mixer.registers[0x30], 0xC0);
     }
 
@@ -1802,7 +1511,7 @@ mod tests {
     fn mixer_register_round_trip() {
         let mut sb16 = make_sb16();
         sb16.write_mixer_address(0x32);
-        sb16.write_mixer_data(0xA8);
+        sb16.write_mixer_data(0xA8, 0);
         sb16.write_mixer_address(0x32);
         assert_eq!(sb16.read_mixer_data(), 0xA8);
     }
@@ -1811,11 +1520,11 @@ mod tests {
     fn mixer_irq_config() {
         let mut sb16 = make_sb16();
         sb16.write_mixer_address(0x80);
-        sb16.write_mixer_data(0x01); // IRQ 3
+        sb16.write_mixer_data(0x01, 0); // IRQ 3
         assert_eq!(sb16.state.irq_line, 3);
 
         sb16.write_mixer_address(0x80);
-        sb16.write_mixer_data(0x04); // ISA IRQ 7 -> PC-98 IRQ 12
+        sb16.write_mixer_data(0x04, 0); // ISA IRQ 7 -> PC-98 IRQ 12
         assert_eq!(sb16.state.irq_line, 12);
 
         sb16.write_mixer_address(0x80);
@@ -1826,11 +1535,11 @@ mod tests {
     fn mixer_dma_config() {
         let mut sb16 = make_sb16();
         sb16.write_mixer_address(0x81);
-        sb16.write_mixer_data(0x01); // DMA 0
+        sb16.write_mixer_data(0x01, 0); // DMA 0
         assert_eq!(sb16.state.dsp.dma_channel, 0);
 
         sb16.write_mixer_address(0x81);
-        sb16.write_mixer_data(0x08); // DMA 3
+        sb16.write_mixer_data(0x08, 0); // DMA 3
         assert_eq!(sb16.state.dsp.dma_channel, 3);
 
         sb16.write_mixer_address(0x81);
@@ -1838,7 +1547,7 @@ mod tests {
     }
 
     fn make_at_sb16() -> SoundBlaster16<SB16_PLATFORM_ISA_AT> {
-        SoundBlaster16::new(8_000_000, 48000)
+        SoundBlaster16::new(CPU_CLOCK_HZ)
     }
 
     #[test]
@@ -1853,15 +1562,15 @@ mod tests {
     fn at_mixer_irq_config() {
         let mut sb16 = make_at_sb16();
         sb16.write_mixer_address(0x80);
-        sb16.write_mixer_data(0x02); // IRQ 5
+        sb16.write_mixer_data(0x02, 0); // IRQ 5
         assert_eq!(sb16.state.irq_line, 5);
 
         sb16.write_mixer_address(0x80);
-        sb16.write_mixer_data(0x04); // IRQ 7
+        sb16.write_mixer_data(0x04, 0); // IRQ 7
         assert_eq!(sb16.state.irq_line, 7);
 
         sb16.write_mixer_address(0x80);
-        sb16.write_mixer_data(0x01); // IRQ 2 -> wired to IRQ 9
+        sb16.write_mixer_data(0x01, 0); // IRQ 2 -> wired to IRQ 9
         assert_eq!(sb16.state.irq_line, 9);
 
         sb16.write_mixer_address(0x80);
@@ -1872,12 +1581,12 @@ mod tests {
     fn at_mixer_dma_config() {
         let mut sb16 = make_at_sb16();
         sb16.write_mixer_address(0x81);
-        sb16.write_mixer_data(0x22); // 8-bit DMA 1 (bit 1) + 16-bit DMA 5 (bit 5)
+        sb16.write_mixer_data(0x22, 0); // 8-bit DMA 1 (bit 1) + 16-bit DMA 5 (bit 5)
         assert_eq!(sb16.state.dsp.dma_channel_low, 1);
         assert_eq!(sb16.state.dsp.dma_channel_high, 5);
 
         sb16.write_mixer_address(0x81);
-        sb16.write_mixer_data(0x48); // 8-bit DMA 3 (bit 3) + 16-bit DMA 6 (bit 6)
+        sb16.write_mixer_data(0x48, 0); // 8-bit DMA 3 (bit 3) + 16-bit DMA 6 (bit 6)
         assert_eq!(sb16.state.dsp.dma_channel_low, 3);
         assert_eq!(sb16.state.dsp.dma_channel_high, 6);
 
@@ -1889,18 +1598,18 @@ mod tests {
     fn at_selects_low_channel_for_8bit_and_high_for_16bit() {
         let mut sb16 = make_at_sb16();
         sb16.write_mixer_address(0x81);
-        sb16.write_mixer_data(0x22); // low = 1, high = 5
+        sb16.write_mixer_data(0x22, 0); // low = 1, high = 5
 
         // 8-bit auto-init DMA (0x1C) uses the low channel.
         sb16.state.dsp.dma_block_size = 64;
-        sb16.write_dsp_command(0x1C);
+        sb16.write_dsp_command(0x1C, 0);
         assert_eq!(sb16.state.dsp.dma_channel, 1);
 
         // 16-bit DMA (0xB0) uses the high channel.
-        sb16.write_dsp_command(0xB0);
-        sb16.write_dsp_command(0x10); // mode: 16-bit mono
-        sb16.write_dsp_command(0x3F); // length low
-        sb16.write_dsp_command(0x00); // length high
+        sb16.write_dsp_command(0xB0, 0);
+        sb16.write_dsp_command(0x10, 0); // mode: 16-bit mono
+        sb16.write_dsp_command(0x3F, 0); // length low
+        sb16.write_dsp_command(0x00, 0); // length high
         assert_eq!(sb16.state.dsp.dma_channel, 5);
     }
 
@@ -1918,7 +1627,7 @@ mod tests {
     #[test]
     fn dsp_force_8bit_irq() {
         let mut sb16 = make_sb16();
-        sb16.write_dsp_command(0xF2);
+        sb16.write_dsp_command(0xF2, 0);
         assert!(sb16.state.dsp.irq_pending_8bit);
         assert!(sb16.state.irq_asserted);
     }
@@ -1926,7 +1635,7 @@ mod tests {
     #[test]
     fn dsp_read_status_clears_irq() {
         let mut sb16 = make_sb16();
-        sb16.write_dsp_command(0xF2);
+        sb16.write_dsp_command(0xF2, 0);
         assert!(sb16.state.dsp.irq_pending_8bit);
         sb16.read_dsp_status_8bit();
         assert!(!sb16.state.dsp.irq_pending_8bit);
@@ -1935,7 +1644,7 @@ mod tests {
     #[test]
     fn dsp_copyright_string() {
         let mut sb16 = make_sb16();
-        sb16.write_dsp_command(0xE3);
+        sb16.write_dsp_command(0xE3, 0);
         let mut result = Vec::new();
         while let Some(&front) = sb16.state.dsp.output_buffer.front() {
             result.push(sb16.read_dsp_data());
@@ -1947,5 +1656,386 @@ mod tests {
             &result[..result.len() - 1],
             COPYRIGHT_STRING[..COPYRIGHT_STRING.len() - 1].as_ref()
         );
+    }
+
+    /// Reset, speaker on and all volumes at their highest value.
+    fn make_playing_sb16() -> SoundBlaster16<SB16_PLATFORM_PC98> {
+        let mut sb16 = make_sb16();
+        for register in 0x30..=0x35 {
+            write_mixer(&mut sb16, register, 0xF8, 0);
+        }
+        write_command(&mut sb16, &[0xD1], 0);
+        sb16
+    }
+
+    fn write_command<const PLATFORM: u8>(
+        sb16: &mut SoundBlaster16<PLATFORM>,
+        bytes: &[u8],
+        cycle: u64,
+    ) {
+        for byte in bytes {
+            sb16.write_dsp_command(*byte, cycle);
+        }
+    }
+
+    fn write_mixer<const PLATFORM: u8>(
+        sb16: &mut SoundBlaster16<PLATFORM>,
+        register: u8,
+        value: u8,
+        cycle: u64,
+    ) {
+        sb16.write_mixer_address(register);
+        sb16.write_mixer_data(value, cycle);
+    }
+
+    /// Transfers `byte` to the DSP at all ticks up to `end`. Returns the cycles of the transfers.
+    fn transfer<const PLATFORM: u8>(
+        sb16: &mut SoundBlaster16<PLATFORM>,
+        byte: impl Fn(u64) -> u8,
+        end: u64,
+    ) -> Vec<u64> {
+        let mut cycles = Vec::new();
+        while let Some(cycle) = sb16.next_dma_cycle().filter(|cycle| *cycle <= end) {
+            let request = sb16.dma_request(cycle).expect("a sample is due");
+            let mut data = [0; 4];
+            let data = &mut data[..request.byte_count];
+            for (index, slot) in (0..).zip(data.iter_mut()) {
+                *slot = byte(cycle + index);
+            }
+            sb16.complete_dma_request(data, false, cycle);
+            cycles.push(cycle);
+        }
+        cycles
+    }
+
+    /// Plays from cycle 0 to `end` with a constant byte and returns the left side.
+    fn play_constant(
+        sb16: &mut SoundBlaster16<SB16_PLATFORM_PC98>,
+        byte: u8,
+        end: u64,
+    ) -> Vec<f32> {
+        transfer(sb16, |_| byte, end);
+        let output = play_block(sb16, &mut StereoMixer::default(), end);
+        output.into_iter().step_by(2).collect()
+    }
+
+    /// Commands and mixer writes that use all parts of the converter.
+    const SCRIPT: [(u64, &[u8]); 16] = [
+        (1_000, &[0x41, 0x56, 0x22, 0xC6, 0x20, 0x4F, 0x00]),
+        (60_123, &[0x40, 0xD3]),
+        (90_001, &[0xD0]),
+        (117_777, &[0xD4]),
+        (140_000, &[0x10, 0xE0]),
+        (150_500, &[0xD3]),
+        (161_501, &[0xD1]),
+        (175_000, &[0xDA]),
+        (190_010, &[0xB0, 0x30, 0xFF, 0x00]),
+        (233_333, &[0x41, 0xAC, 0x44]),
+        (260_000, &[0x10, 0x20]),
+        (260_300, &[0x10, 0xF0]),
+        (281_111, &[0x14, 0x06, 0x00]),
+        (300_123, &[0x48, 0x10, 0x00, 0x1C]),
+        (340_777, &[0xD0]),
+        (355_001, &[0x10, 0x60]),
+    ];
+    /// End of the script in cycles.
+    const SCRIPT_END: u64 = 400_000;
+
+    /// Runs the script from `start` to `end` in blocks of `block_cycles` and returns the output.
+    fn play_script(
+        sb16: &mut SoundBlaster16<SB16_PLATFORM_PC98>,
+        mixer: &mut StereoMixer,
+        [start, end]: [u64; 2],
+        block_cycles: u64,
+    ) -> Vec<f32> {
+        let byte = |cycle: u64| (cycle / 64) as u8;
+        let mut output = Vec::new();
+        let mut block_end = start;
+        for (event_cycle, command) in SCRIPT.into_iter().chain([(end, [].as_slice())]) {
+            if !(start..=end).contains(&event_cycle) {
+                continue;
+            }
+            while block_end + block_cycles < event_cycle {
+                block_end += block_cycles;
+                transfer(sb16, byte, block_end);
+                output.extend(play_block(sb16, mixer, block_end));
+            }
+            transfer(sb16, byte, event_cycle);
+            write_command(sb16, command, event_cycle);
+            write_mixer(sb16, 0x32, (event_cycle / 100) as u8, event_cycle);
+        }
+        output.extend(play_block(sb16, mixer, end));
+        output
+    }
+
+    #[test]
+    fn transfers_have_exact_times_on_one_clock() {
+        /// Cycle of the start.
+        const START: u64 = 1_003;
+        let mut sb16 = make_playing_sb16();
+        // 44100 Hz, one block of 1000 samples with 8 bits
+        write_command(&mut sb16, &[0x41, 0xAC, 0x44], 0);
+        write_command(&mut sb16, &[0xC0, 0x00, 0xE7, 0x03], START);
+        let expected = |sample: u64| START + (sample * u64::from(CPU_CLOCK_HZ)).div_ceil(44_100);
+        let first = transfer(&mut sb16, |_| 0x90, 100_000);
+        assert!(first.len() > 500);
+        write_command(&mut sb16, &[0xD0], 100_000);
+        assert_eq!(sb16.next_dma_cycle(), None);
+        play_block(&mut sb16, &mut StereoMixer::default(), 150_000);
+
+        write_command(&mut sb16, &[0xD4], 160_000);
+        let second = transfer(&mut sb16, |_| 0x90, 400_000);
+        assert_eq!(first.len() + second.len(), 1_000);
+        assert!(!sb16.state.dsp.dma_active && sb16.state.dsp.irq_pending_8bit);
+        let mut sample = 0;
+        for cycle in first.into_iter().chain(second) {
+            sample += 1;
+            while expected(sample) + 1 < cycle {
+                sample += 1;
+            }
+            assert!((expected(sample)..=expected(sample) + 1).contains(&cycle));
+        }
+    }
+
+    #[test]
+    fn long_transfer_neither_loses_nor_doubles_samples() {
+        const SECONDS: u64 = 60;
+        let commands: [&[u8]; 4] = [
+            &[0x41, 0xAC, 0x44],
+            &[0x41, 0x2B, 0x11],
+            &[0x40, 211],
+            &[0x40, 131],
+        ];
+        for (command, rate) in commands.into_iter().zip([
+            Rate::from_hertz(44_100),
+            Rate::from_hertz(11_025),
+            Rate::new(1_000_000, 45),
+            Rate::new(1_000_000, 125),
+        ]) {
+            let mut mixer = StereoMixer::default();
+            mixer.prepare_rates(&[rate]);
+            let mut sb16 = make_playing_sb16();
+            write_command(&mut sb16, command, 0);
+            write_command(&mut sb16, &[0xC6, 0x00, 0xFF, 0xFF], 0);
+            let mut transfers = 0;
+            for block in 1..=SECONDS * 100 {
+                let end = block * u64::from(CPU_CLOCK_HZ) / 100;
+                transfers += transfer(&mut sb16, |_| 0x80, end).len() as u64;
+                play_block(&mut sb16, &mut mixer, end);
+            }
+            let end = sb16.cycle_clock.time(SECONDS * u64::from(CPU_CLOCK_HZ));
+            assert_eq!(transfers, Clock::new(rate).ticks_until(end) - 1, "{rate:?}");
+        }
+    }
+
+    #[test]
+    fn stopped_transfer_holds_the_last_level() {
+        const END: u64 = 800_000;
+        let mut running = make_playing_sb16();
+        let mut paused = make_playing_sb16();
+        for sb16 in [&mut running, &mut paused] {
+            write_command(sb16, &[0x41, 0xAC, 0x44, 0xC6, 0x00, 0x63, 0x00], 0);
+            transfer(sb16, |_| 0xC0, 200_000);
+        }
+        write_command(&mut paused, &[0xD0], 200_000);
+        let expected = play_constant(&mut running, 0xC0, END);
+        let output = play_block(&mut paused, &mut StereoMixer::default(), END);
+        assert!((expected[4_000] - 0.5).abs() < 1e-4);
+        assert!(output.iter().step_by(2).eq(&expected));
+    }
+
+    #[test]
+    fn converter_and_direct_output_change_at_their_exact_time() {
+        const CHANGE: u64 = 100_123;
+        const END: u64 = 200_000;
+        let frames_per_cycle = 48_000.0 / f64::from(CPU_CLOCK_HZ);
+
+        let mut direct = make_playing_sb16();
+        write_command(&mut direct, &[0x10, 0xC0], CHANGE);
+        let frame = rise_frame(&play_constant(&mut direct, 0x80, END));
+        let error = frame - CHANGE as f64 * frames_per_cycle;
+        assert!(error.abs() < 2e-3, "direct output: {error} frames");
+
+        // The level changes in the middle between two samples.
+        let mut converter = make_playing_sb16();
+        let command = [0x41, 0xAC, 0x44, 0xC0, 0x00, 0xFF, 0x0F];
+        write_command(&mut converter, &command, CHANGE);
+        let first = converter.converter.next_sample_cycle();
+        let frame = rise_frame(&play_constant(&mut converter, 0xC0, END));
+        let half_period = 0.5 * 48_000.0 / 44_100.0;
+        let error = frame + half_period - first as f64 * frames_per_cycle;
+        assert!(error.abs() < 1e-2, "converter: {error} frames");
+    }
+
+    #[test]
+    fn volume_and_speaker_act_on_the_next_sample() {
+        const CHANGE: u64 = 100_000;
+        const END: u64 = 200_000;
+        for (register, value) in [(0x32, 0x00), (0x30, 0x00)] {
+            let mut sb16 = make_playing_sb16();
+            write_mixer(&mut sb16, register, value, 0);
+            write_command(&mut sb16, &[0x41, 0xAC, 0x44, 0xC6, 0x00, 0xFF, 0x0F], 0);
+            transfer(&mut sb16, |_| 0xC0, CHANGE);
+            let next = sb16.converter.next_sample_cycle();
+            write_mixer(&mut sb16, register, 0xF8, CHANGE);
+            let frame = rise_frame(&play_constant(&mut sb16, 0xC0, END));
+            let error = frame + 0.5 * 48_000.0 / 44_100.0 - next as f64 * 0.006;
+            assert!(error.abs() < 1e-2, "{register:02X}: {error} frames");
+        }
+        let mut sb16 = make_playing_sb16();
+        write_command(&mut sb16, &[0xD3], 0);
+        write_command(&mut sb16, &[0x41, 0xAC, 0x44, 0xC6, 0x00, 0xFF, 0x0F], 0);
+        assert!(
+            play_constant(&mut sb16, 0xC0, END)
+                .iter()
+                .all(|sample| *sample == 0.0)
+        );
+    }
+
+    #[test]
+    fn reset_stops_the_converter_at_the_level_0() {
+        const RESET: u64 = 100_000;
+        const END: u64 = 200_000;
+        let mut sb16 = make_playing_sb16();
+        write_command(&mut sb16, &[0x41, 0xAC, 0x44, 0xC6, 0x00, 0xFF, 0x0F], 0);
+        transfer(&mut sb16, |_| 0xC0, RESET);
+        sb16.write_dsp_reset(1, RESET);
+        sb16.write_dsp_reset(0, RESET + 100);
+        assert_eq!(sb16.next_dma_cycle(), None);
+        let output = play_constant(&mut sb16, 0xC0, END);
+        assert!((output[500] - 0.5).abs() < 1e-3);
+        assert!(output[750..].iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn rate_change_applies_after_the_present_period() {
+        let mut sb16 = make_playing_sb16();
+        write_command(&mut sb16, &[0x41, 0x1F, 0x40, 0xC6, 0x00, 0xFF, 0x0F], 0);
+        assert_eq!(transfer(&mut sb16, |_| 0, 2_500), [1_000, 2_000]);
+        write_command(&mut sb16, &[0x41, 0x3E, 0x80], 2_500);
+        assert_eq!(transfer(&mut sb16, |_| 0, 4_000), [3_000, 3_500, 4_000]);
+    }
+
+    #[test]
+    fn low_rates_play_at_the_lowest_sample_rate() {
+        let mut sb16 = make_sb16();
+        for hertz in [1, 1_999] {
+            let [low, high] = u16::to_le_bytes(hertz);
+            write_command(&mut sb16, &[0x41, high, low], 0);
+            assert_eq!(
+                sb16.state.dsp.sample_rate(),
+                Rate::from_hertz(LOWEST_SAMPLE_RATE)
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_with_missing_bytes_completes_the_frame_later() {
+        let mut sb16 = make_playing_sb16();
+        // 16 bit stereo
+        write_command(&mut sb16, &[0x41, 0x1F, 0x40, 0xB6, 0x30, 0xFF, 0x00], 0);
+        assert_eq!(sb16.dma_request(1_000).unwrap().byte_count, 4);
+        sb16.complete_dma_request(&[0x00, 0x40, 0x00], false, 1_000);
+        assert_eq!(sb16.dma_request(1_999), None);
+        assert_eq!(sb16.dma_request(2_000).unwrap().byte_count, 1);
+        sb16.complete_dma_request(&[0xC0], false, 2_000);
+        transfer(
+            &mut sb16,
+            |cycle| if cycle % 1_000 == 1 { 0x40 } else { 0 },
+            3_000,
+        );
+        write_command(&mut sb16, &[0xD5], 3_000);
+        let output = play_block(&mut sb16, &mut StereoMixer::default(), 400_000);
+        assert!((output[output.len() - 2] - 0.5).abs() < 1e-3);
+        assert!(output[output.len() - 1].abs() < 1e-3);
+        assert!(output.iter().skip(1).step_by(2).any(|right| *right < -0.05));
+    }
+
+    #[test]
+    fn output_is_equal_for_every_block_split() {
+        let play = |block_cycles| {
+            let range = [0, SCRIPT_END];
+            let mut sb16 = make_playing_sb16();
+            play_script(&mut sb16, &mut StereoMixer::default(), range, block_cycles)
+        };
+        let expected = play(SCRIPT_END);
+        assert!(expected.iter().any(|sample| *sample > 0.1));
+        for block_cycles in [133_333, 40_000, 1_237, 167, 41] {
+            assert_close(&play(block_cycles), &expected);
+        }
+    }
+
+    #[test]
+    fn encoded_state_continues_bit_identically() {
+        for split in [70_000, 100_000, 145_000, 200_001, 310_000, 345_000] {
+            let mut mixer = StereoMixer::default();
+            let mut sb16 = make_playing_sb16();
+            start_opl3_note(&mut sb16, 0);
+            play_script(&mut sb16, &mut mixer, [0, split], 13_000);
+            // Samples and direct levels wait for the end of the block.
+            transfer(&mut sb16, |_| 0xE0, split + 900);
+            write_command(&mut sb16, &[0x10, 0x40], split + 900);
+
+            let encoded = save_state::encode_runtime_state(&sb16.capture_state());
+            let decoded = save_state::decode_runtime_state(&encoded, 1 << 20).unwrap();
+            let mut restored = make_sb16();
+            restored.restore_state(decoded).unwrap();
+            let mut restored_mixer = StereoMixer::default();
+            restored_mixer.restore_state(mixer.capture_state()).unwrap();
+            let rest = [split + 1_000, SCRIPT_END];
+            let expected = play_script(&mut sb16, &mut mixer, rest, 13_000);
+            assert_eq!(
+                play_script(&mut restored, &mut restored_mixer, rest, 13_000),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_states_are_rejected() {
+        let mut target = make_playing_sb16();
+        let valid = target.capture_state();
+        let other_clock: SoundBlaster16<SB16_PLATFORM_PC98> = SoundBlaster16::new(20_000_000);
+        assert!(target.restore_state(other_clock.capture_state()).is_err());
+        let changes: [fn(&mut SoundBlaster16RuntimeState); 6] = [
+            |state| state.board.dsp.rate_divisor = 0,
+            |state| state.board.dsp.rate_clock_hz = 1_999,
+            |state| state.board.dsp.rate_clock_hz = 8_000,
+            |state| state.board.dsp.dma_channel = 5,
+            |state| state.board.dsp.dma_format = 0xFF,
+            |state| state.board.mixer.registers = Box::new([0; 4]),
+        ];
+        for change in changes {
+            let mut state = valid.clone();
+            change(&mut state);
+            assert!(target.restore_state(state).is_err());
+        }
+        assert!(target.restore_state(valid).is_ok());
+    }
+
+    #[test]
+    fn playing_makes_no_allocation() {
+        let mut mixer = StereoMixer::default();
+        mixer.prepare_rates(&COMMON_DSP_RATES);
+        let mut sb16 = make_playing_sb16();
+        start_opl3_note(&mut sb16, 0);
+        write_command(&mut sb16, &[0x41, 0xAC, 0x44, 0xB6, 0x30, 0xFF, 0x0F], 0);
+        let mut output = [0.0; 1 << 12];
+        let mut play = |blocks: std::ops::Range<u64>| {
+            for block in blocks {
+                let end = (block + 1) * BLOCK_CYCLES;
+                while let Some(cycle) = sb16.next_dma_cycle().filter(|cycle| *cycle <= end) {
+                    let request = sb16.dma_request(cycle).expect("a sample is due");
+                    sb16.complete_dma_request(&[0x55; 4][..request.byte_count], false, cycle);
+                    sb16.drain_actions();
+                }
+                mixer.open_block(sb16.cycle_clock.time(end));
+                sb16.write(&mut mixer, 1.0);
+                mixer.read(1.0, &mut output);
+            }
+        };
+        play(0..20);
+        let (allocations, ()) = count_allocations(|| play(20..60));
+        assert_eq!(allocations, 0);
     }
 }
