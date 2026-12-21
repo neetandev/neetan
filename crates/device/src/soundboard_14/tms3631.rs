@@ -269,12 +269,13 @@ mod tests {
         ops::Range,
     };
 
-    use allocation_counter::count_allocations;
+    use step_synthesis::Delay;
+    use test_support::{
+        allocation::count_allocations,
+        sound::{SETTLED_FRAMES, assert_close, highest_foreign_component, sine},
+    };
 
     use super::*;
-    use crate::measurement::{
-        MIXER_DELAY, SETTLED_FRAMES, assert_close, highest_foreign_component, sine,
-    };
 
     const CYCLE_HERTZ: u32 = 7_987_200;
     const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(CYCLE_HERTZ));
@@ -516,7 +517,7 @@ mod tests {
                 let output = play(&mut chip, &mut mixer, &writes, block_cycles, 0..END);
                 for (output, expected) in output.iter().zip(&expected) {
                     assert!(expected.iter().any(|sample| *sample > 0.3));
-                    assert_close(output, expected);
+                    assert_close(output, expected, 1e-5);
                 }
             }
         }
@@ -535,7 +536,7 @@ mod tests {
                 let frequency = f64::from(TICK_HERTZ) / 2.0 / half_period / foot;
                 // The first tick is at time 0. An edge is one tick before the end of its period.
                 let first_edge = (foot * half_period - 1.0) * 48_000.0 / f64::from(TICK_HERTZ);
-                let start = SETTLED_FRAMES as f64 - MIXER_DELAY - first_edge;
+                let start = (SETTLED_FRAMES - Delay::default().frames()) as f64 - first_edge;
                 let (amplitude, phase) = sine(&side[SETTLED_FRAMES..], frequency, start);
                 let expected = foot * f64::from(OUTPUT_SCALE) * 4.0 / PI;
                 let error = 20.0 * (amplitude / expected).log10();
@@ -665,7 +666,7 @@ mod tests {
                 mixer.read(1.0, &mut output);
                 let expected: Vec<f32> = output.into_iter().step_by(2).collect();
                 assert!(expected.iter().any(|sample| sample.abs() > 0.05));
-                assert_close(&side, &expected);
+                assert_close(&side, &expected, 1e-5);
             }
         }
     }
@@ -710,7 +711,7 @@ mod tests {
                 let output = play_writes(&[start, pause].concat());
                 assert_ne!(output, expected);
                 for (output, expected) in output.iter().zip(&expected) {
-                    assert_close(&output[FIRST_FRAME..], &expected[FIRST_FRAME..]);
+                    assert_close(&output[FIRST_FRAME..], &expected[FIRST_FRAME..], 1e-5);
                 }
             }
         }
@@ -738,7 +739,7 @@ mod tests {
         for seed in 0..8 {
             let output = play_after(random_writes(seed, 0..START));
             for (output, expected) in output.iter().zip(&expected) {
-                assert_close(output, expected);
+                assert_close(output, expected, 1e-5);
             }
         }
     }
@@ -758,7 +759,7 @@ mod tests {
                 let mut chip = Tms3631::new(CYCLE_CLOCK);
                 let [side, _] = play(&mut chip, &mut mixer, &writes, 40_000, 0..END);
                 let expected: Vec<f32> = single.iter().map(|sample| factor * sample).collect();
-                assert_close(&side[FIRST_FRAME..], &expected[FIRST_FRAME..]);
+                assert_close(&side[FIRST_FRAME..], &expected[FIRST_FRAME..], 1e-5);
             }
         }
     }

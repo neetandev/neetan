@@ -16,4 +16,4 @@ i18n = { workspace = true }
 stack_vec = { workspace = true }
 
 [dev-dependencies]
-allocation_counter = { workspace = true }
+test_support = { workspace = true }

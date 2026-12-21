@@ -285,7 +285,7 @@ impl Drums {
 
 #[cfg(test)]
 mod tests {
-    use allocation_counter::count_allocations;
+    use test_support::{allocation::count_allocations, sound::assert_close};
 
     use super::*;
 
@@ -357,14 +357,6 @@ mod tests {
             * (TAU * voice.frequency_hz * time).sin()
     }
 
-    fn assert_close(output: &[f32], expected: &[f32]) {
-        assert_eq!(output.len(), expected.len());
-        for (frame, (output, expected)) in output.iter().zip(expected).enumerate() {
-            let error = (output - expected).abs();
-            assert!(error < 2e-6, "frame {frame}: {error}");
-        }
-    }
-
     #[test]
     fn drums_start_with_the_first_sample_at_or_after_their_trigger() {
         for (cycle, start) in [
@@ -389,7 +381,7 @@ mod tests {
                         block_cycles,
                         0..500_000,
                     );
-                    assert_close(&output, &expected);
+                    assert_close(&output, &expected, 2e-6);
                 }
             }
         }
@@ -409,7 +401,7 @@ mod tests {
             let restarted = if frame < 600 { frame } else { frame - 600 };
             oscillation(0, frame) + oscillation(1, restarted)
         });
-        assert_close(&output, &expected);
+        assert_close(&output, &expected, 2e-6);
     }
 
     #[test]
@@ -436,7 +428,7 @@ mod tests {
             };
             gain * oscillation(2, frame)
         });
-        assert_close(&output, &expected);
+        assert_close(&output, &expected, 2e-6);
     }
 
     #[test]

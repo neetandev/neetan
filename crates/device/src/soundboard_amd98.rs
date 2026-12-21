@@ -682,7 +682,7 @@ impl SoundboardAmd98 {
 
 #[cfg(test)]
 mod tests {
-    use allocation_counter::count_allocations;
+    use test_support::{allocation::count_allocations, sound::rise_frame};
 
     use super::*;
 
@@ -847,14 +847,6 @@ mod tests {
         }
     }
 
-    /// Time of a step in frames from its samples, which end at `level`.
-    fn step_frame(samples: impl Iterator<Item = f32>, level: f32) -> f64 {
-        let missing: f64 = samples
-            .map(|sample| 1.0 - f64::from(sample) / f64::from(level))
-            .sum();
-        missing - 0.5 - MIXER_DELAY as f64
-    }
-
     #[test]
     fn register_writes_take_effect_at_their_cycle() {
         const WRITE_CYCLE: u64 = 16_777;
@@ -875,8 +867,8 @@ mod tests {
         write_third(&mut third, register, 0x0F, WRITE_CYCLE);
         for board in [&mut first, &mut third] {
             let samples = play(board, 50_000);
-            let left = samples.iter().map(|frame| frame[0]);
-            let error = step_frame(left, CHANNEL_OUTPUT_PEAK) - expected;
+            let left: Vec<f32> = samples.iter().map(|frame| frame[0]).collect();
+            let error = rise_frame(&left, f64::from(CHANNEL_OUTPUT_PEAK), MIXER_DELAY) - expected;
             assert!(error.abs() < 1.0E-3, "{error} frames");
         }
     }
@@ -925,9 +917,10 @@ mod tests {
         );
         write_third(&mut board, REGISTER_PORT_A, 102, VOLUME_CYCLE);
         let samples = play(&mut board, 50_000);
-        let right = samples.iter().map(|frame| frame[1]);
+        let right: Vec<f32> = samples.iter().map(|frame| frame[1]).collect();
         let expected = VOLUME_CYCLE as f64 * 48_000.0 / f64::from(CPU_CLOCK);
-        let error = step_frame(right, 0.4 * CHANNEL_OUTPUT_PEAK) - expected;
+        let error =
+            rise_frame(&right, f64::from(0.4 * CHANNEL_OUTPUT_PEAK), MIXER_DELAY) - expected;
         assert!(error.abs() < 1.0E-3, "{error} frames");
     }
 

@@ -739,9 +739,10 @@ mod tests {
             let media = drive_media(&self.media, self.loaded);
             let dialog = &mut self.dialog;
             let gui = &mut self.gui;
-            let (allocations, (fills, (wraps, _))) = allocation_counter::count_allocations(|| {
-                gui::ui::count_fills(|| gui::ui::count_wraps(|| frame(gui, dialog, &media)))
-            });
+            let (allocations, (fills, (wraps, _))) =
+                test_support::allocation::count_allocations(|| {
+                    gui::ui::count_fills(|| gui::ui::count_wraps(|| frame(gui, dialog, &media)))
+                });
             (allocations, fills, wraps)
         }
 

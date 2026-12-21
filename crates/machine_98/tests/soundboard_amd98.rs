@@ -5,6 +5,7 @@ use common::{
     tracing::ApplicationTraceSink,
 };
 use machine_98::Pc9801Bus;
+use test_support::sound::rise_frame;
 
 const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 
@@ -160,19 +161,16 @@ fn tone_of_the_first_psg_plays_on_the_left() {
 #[test]
 fn register_write_steps_at_its_exact_cycle() {
     // The common delay of the mixer in frames.
-    const DELAY: f64 = 47.0;
+    const DELAY: usize = 47;
     const CHANNEL_LEVEL: f64 = 1.0 / 6.0;
     for cycle in [1_001u64, 77_777] {
         let mut bus = setup_amd98_bus(MachineModel::PC9801VM);
         bus.set_current_cycle(cycle);
         write_psg1(&mut bus, 7, 0xBF);
         write_psg1(&mut bus, 8, 0x0F);
-        let missing: f64 = render(&mut bus)
-            .iter()
-            .map(|frame| 1.0 - f64::from(frame[0]) / CHANNEL_LEVEL)
-            .sum();
+        let left: Vec<f32> = render(&mut bus).iter().map(|frame| frame[0]).collect();
         let expected = cycle as f64 * f64::from(OUTPUT_SAMPLE_RATE) / f64::from(bus.cpu_clock_hz());
-        let error = missing - 0.5 - DELAY - expected;
+        let error = rise_frame(&left, CHANNEL_LEVEL, DELAY) - expected;
         assert!(error.abs() < 1e-3, "{error} frames");
     }
 }

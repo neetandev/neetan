@@ -384,10 +384,12 @@ impl Upd7752 {
 mod tests {
     use std::ops::Range;
 
-    use allocation_counter::count_allocations;
+    use test_support::{
+        allocation::count_allocations,
+        sound::{SETTLED_FRAMES, assert_close, highest_foreign_component},
+    };
 
     use super::*;
-    use crate::measurement::{SETTLED_FRAMES, assert_close, highest_foreign_component};
 
     const CYCLE_HERTZ: u32 = 3_993_600;
     const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(CYCLE_HERTZ));
@@ -555,7 +557,7 @@ mod tests {
                 let mut mixer = StereoMixer::default();
                 let mut voice = waiting_voice();
                 let output = play(&mut voice, &mut mixer, &starts, block_cycles, 0..end);
-                assert_close(&output, &expected);
+                assert_close(&output, &expected, 1e-5);
             }
         }
     }
@@ -585,7 +587,7 @@ mod tests {
             BLOCK_CYCLES,
             0..end,
         );
-        assert_close(&output, &expected);
+        assert_close(&output, &expected, 1e-5);
     }
 
     #[test]
@@ -612,7 +614,7 @@ mod tests {
             end_utterance(&mut voice);
             let cycles = 0..4 * FRAME_CYCLES;
             let output = play(&mut voice, &mut mixer, &[], BLOCK_CYCLES, cycles);
-            assert_close(&output, &expected);
+            assert_close(&output, &expected, 1e-5);
             // The frame has 480 output frames.
             assert!(
                 output[480 + SETTLED_FRAMES..]

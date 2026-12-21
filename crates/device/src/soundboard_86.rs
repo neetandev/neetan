@@ -1307,10 +1307,13 @@ impl Soundboard86 {
 
 #[cfg(test)]
 mod tests {
-    use allocation_counter::count_allocations;
+    use step_synthesis::Delay;
+    use test_support::{
+        allocation::count_allocations,
+        sound::{assert_close, rise_frame},
+    };
 
     use super::*;
-    use crate::measurement::{assert_close, rise_frame};
 
     fn make_pcm86() -> Pcm86 {
         let mut pcm = Pcm86::new(8_000_000, 1_996_800);
@@ -2401,8 +2404,10 @@ mod tests {
                 let first = board.pcm86.cycle_clock.ticks_before(first);
                 let output = play_block(board, &mut StereoMixer::default(), END);
                 let left: Vec<f32> = output.into_iter().step_by(2).collect();
-                assert!((left[left.len() - 1] - 0.5).abs() < 1e-3);
-                let error = rise_frame(&left) + half_period - first as f64 * frames_per_cycle;
+                let level = left[left.len() - 1];
+                assert!((level - 0.5).abs() < 1e-3);
+                let frame = rise_frame(&left, f64::from(level), Delay::default().frames());
+                let error = frame + half_period - first as f64 * frames_per_cycle;
                 assert!(error.abs() < 2e-2, "{name}, code {code}: {error} frames");
             };
             let mut start = make_board();
@@ -2442,7 +2447,7 @@ mod tests {
         assert!(expected.iter().any(|sample| *sample > 0.1));
         for block_cycles in [333_333, 20_011, 417] {
             let (output, state) = play(block_cycles);
-            assert_close(&output, &expected);
+            assert_close(&output, &expected, 1e-5);
             assert_eq!(state.level, expected_state.level);
             assert_eq!(state.read_index, expected_state.read_index);
         }

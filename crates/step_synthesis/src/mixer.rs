@@ -195,11 +195,14 @@ impl Default for StereoMixer {
 }
 
 #[cfg(test)]
-mod tests {
-    use allocation_counter::count_allocations;
+pub(crate) mod tests {
+    use test_support::{
+        allocation::count_allocations,
+        sound::{ANALYSIS_FRAMES, assert_close, rise_frame},
+    };
 
     use super::*;
-    use crate::{LevelSource, SampleSource, measurement::LOW_RATES};
+    use crate::{LevelSource, SampleSource, low_rate::tests::LOW_RATES};
 
     const CYCLE_HERTZ: u32 = 7_987_200;
     const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(CYCLE_HERTZ));
@@ -207,6 +210,35 @@ mod tests {
     const STREAM_RATE: Rate = Rate::new(3_993_600, 72);
     const FRAME_CLOCK: Clock = Clock::new(Rate::from_hertz(48_000));
     const UNITY: [f32; 2] = [1.0; 2];
+
+    /// Clock of the block ends.
+    pub(crate) const BLOCK_CLOCK_RATE: Rate = Rate::from_hertz(3_993_600);
+    /// Uneven block lengths in cycles. One frame has 83.2 cycles.
+    const BLOCK_CYCLES: [u64; 5] = [20_000, 19_937, 20_011, 41, 19_968];
+
+    /// Renders uneven blocks and returns enough frames of the left channel for the analysis of a tone.
+    pub(crate) fn render_uneven_blocks(
+        delay: Delay,
+        mut write: impl FnMut(&mut StereoMixer),
+    ) -> Vec<f32> {
+        let start = 2 * delay.taps();
+        let cycle_clock = Clock::new(BLOCK_CLOCK_RATE);
+        let mut mixer = StereoMixer::new(delay);
+        let mut frames = Vec::new();
+        let mut cycle = 0;
+        let mut output = [0.0; 1_024];
+        for length in BLOCK_CYCLES.iter().cycle() {
+            cycle += length;
+            mixer.open_block(cycle_clock.time(cycle));
+            write(&mut mixer);
+            let count = mixer.read(1.0, &mut output);
+            frames.extend(output[..count].iter().step_by(2));
+            if frames.len() >= start + ANALYSIS_FRAMES {
+                break;
+            }
+        }
+        frames
+    }
 
     /// One source of every kind with a reproducible input.
     #[derive(Clone)]
@@ -285,14 +317,6 @@ mod tests {
         frames
     }
 
-    fn assert_close(first: &[f32], second: &[f32], tolerance: f32) {
-        assert_eq!(first.len(), second.len());
-        for (index, (first, second)) in first.iter().zip(second).enumerate() {
-            let difference = (first - second).abs();
-            assert!(difference <= tolerance, "value {index}: {difference}");
-        }
-    }
-
     /// Opens a block up to `end_cycle`, writes `changes` and reads the left channel.
     fn read_changes(
         mixer: &mut StereoMixer,
@@ -341,12 +365,8 @@ mod tests {
                 mixer.open_block(OutputTime::from_frame(FRAMES));
                 LevelSource::new(CYCLE_CLOCK).write_mono(&mut mixer, UNITY, [(start_cycle, 1.0)]);
                 mixer.read(1.0, &mut output);
-                let missing: f64 = output
-                    .iter()
-                    .step_by(2)
-                    .map(|sample| 1.0 - f64::from(*sample))
-                    .sum();
-                let error = missing - 0.5 - time - delay.frames() as f64;
+                let left: Vec<f32> = output.iter().copied().step_by(2).collect();
+                let error = rise_frame(&left, 1.0, delay.frames()) - time;
                 assert!(error.abs() < 1e-3, "{delay:?} step: {error}");
             }
         }

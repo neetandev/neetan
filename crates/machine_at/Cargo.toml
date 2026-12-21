@@ -22,5 +22,5 @@ stack_vec.workspace = true
 step_synthesis.workspace = true
 
 [dev-dependencies]
-resampler.workspace = true
 software_renderer = { workspace = true, features = ["write_png", "vga"] }
+test_support.workspace = true

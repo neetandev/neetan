@@ -80,7 +80,7 @@ fn unescape(value: Value<'_>) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use allocation_counter::count_allocations;
+    use test_support::allocation::count_allocations;
 
     use super::*;
     use crate::parse::{COVERS_KEY, FaultKind, FullKey, NAME_KEY, PLURAL_KEY};

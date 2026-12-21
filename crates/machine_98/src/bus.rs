@@ -4231,7 +4231,8 @@ mod tests {
         cdrom::CdImage,
         disk::{HddFormat, HddGeometry, HddImage, HddSizeType},
     };
-    use step_synthesis::{Clock, LevelSource, Rate, StereoMixer};
+    use step_synthesis::{Clock, Delay, LevelSource, Rate, StereoMixer};
+    use test_support::sound::{sine_counts, sine_level_and_distortion};
 
     use super::{
         DOS310_STATE_TAG, DOS620_STATE_TAG, EXTENDED_RAM_START, HleDosVersion, NoTrace, Pc9801Bus,
@@ -5808,18 +5809,6 @@ mod tests {
     /// Frequency of the sine wave in a stream of counts. The settled part holds 44 periods.
     const SINE_HERTZ: f64 = 440.0;
 
-    /// Returns the cycles and the counts of a sine wave for 0.4 seconds at 16000 counts a second.
-    fn sine_counts(cpu_clock_hz: u32, middle: f64, amplitude: f64) -> Vec<(u64, u8)> {
-        (0..6_400)
-            .map(|index| {
-                let seconds = f64::from(index) / 16_000.0;
-                let sine = (std::f64::consts::TAU * SINE_HERTZ * seconds).sin();
-                let cycle = (seconds * f64::from(cpu_clock_hz)).round() as u64;
-                (cycle, (middle + amplitude * sine).round() as u8)
-            })
-            .collect()
-    }
-
     /// Steps the counter tick by tick. Every count starts a low pulse, and `falls_at_write` selects
     /// the start of the pulse at the write or at the next tick. A capacitor removes the mean level.
     fn stepped_pulses(
@@ -5862,35 +5851,12 @@ mod tests {
         output[..count].iter().copied().step_by(2).collect()
     }
 
-    /// Returns the level of the sine wave and the level of all other tones below 5 kHz in relation
-    /// to it. The level is negative for an inverted wave.
-    fn sine_level_and_distortion(frames: &[f32]) -> (f64, f64) {
-        let frames = &frames[frames.len() - SETTLED_FRAMES..];
-        // The sound has a delay of 47 frames.
-        let project = |hertz: f64| {
-            let [mut sine, mut cosine] = [0.0; 2];
-            for (frame, sample) in frames.iter().enumerate() {
-                let phase = std::f64::consts::TAU * hertz * (frame as f64 - 47.0) / 48_000.0;
-                sine += f64::from(*sample) * phase.sin();
-                cosine += f64::from(*sample) * phase.cos();
-            }
-            [sine, cosine].map(|sum| sum * 2.0 / SETTLED_FRAMES as f64)
-        };
-        let [level, _] = project(SINE_HERTZ);
-        let other_power: f64 = (2..500)
-            .map(|bin| f64::from(bin) * 10.0)
-            .filter(|hertz| *hertz != SINE_HERTZ)
-            .map(|hertz| project(hertz).iter().map(|part| part * part).sum::<f64>())
-            .sum();
-        (level, other_power.sqrt() / level.abs())
-    }
-
     #[test]
     fn stream_of_counts_in_mode_0_plays_a_sine_wave() {
         const AMPLITUDE: f64 = 60.0;
         let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
         let pit_clock_hz = bus.clocks.pit_clock_hz;
-        let counts = sine_counts(bus.clocks.cpu_clock_hz, 77.0, AMPLITUDE);
+        let counts = sine_counts(SINE_HERTZ, bus.clocks.cpu_clock_hz, 77.0, AMPLITUDE);
         bus.io_write_byte(0x77, 0x50);
         bus.io_write_byte(0x37, 0x06);
         let mut frames = Vec::new();
@@ -5923,7 +5889,9 @@ mod tests {
             let error = (sample - expected).abs();
             assert!(error < 1e-3, "frame {frame}: {error}");
         }
-        let (level, distortion) = sine_level_and_distortion(&frames);
+        let settled = &frames[frames.len() - SETTLED_FRAMES..];
+        let start = -(Delay::default().frames() as f64);
+        let (level, distortion) = sine_level_and_distortion(settled, SINE_HERTZ, start);
         let expected_level = -AMPLITUDE * 16_000.0 / f64::from(pit_clock_hz);
         assert!((level / expected_level - 1.0).abs() < 0.01, "{level}");
         assert!(distortion < 0.05, "{distortion}");

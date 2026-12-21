@@ -3,11 +3,9 @@
 //! playback on the 8-bit channel 1 and the 16-bit channel 5 verified by an FFT
 //! of the mixed audio output.
 
-use std::f64::consts::PI;
-
 use common::Bus;
 use machine_at::{AtBus, LoadedRoms};
-use resampler::{Complex32, Forward, Radix, RadixFFT};
+use test_support::sound::{SampleFormat, find_peak_frequency};
 
 const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 const CPU_CLOCK_HZ: u32 = 50_000_000;
@@ -111,50 +109,6 @@ fn advance_clock_with_events(bus: &mut AtBus, target_cycle: u64) {
     }
 }
 
-fn generate_sine_8bit_unsigned_mono(num_frames: usize, freq: f64, sample_rate: f64) -> Vec<u8> {
-    (0..num_frames)
-        .map(|index| {
-            let t = index as f64 / sample_rate;
-            let sample = (2.0 * PI * freq * t).sin();
-            ((sample * 127.0) + 128.0) as u8
-        })
-        .collect()
-}
-
-fn generate_sine_16bit_signed_mono(num_frames: usize, freq: f64, sample_rate: f64) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(num_frames * 2);
-    for index in 0..num_frames {
-        let t = index as f64 / sample_rate;
-        let sample = (2.0 * PI * freq * t).sin();
-        let value = (sample * 32767.0) as i16;
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-    bytes
-}
-
-fn find_peak_frequency(samples: &[f32], sample_rate: u32) -> (f64, f64) {
-    let n = samples.len();
-    let fft = RadixFFT::<Forward>::new(vec![Radix::Factor2; n.trailing_zeros() as usize]);
-    let mut scratchpad = vec![Complex32::default(); fft.scratchpad_size()];
-    let mut spectrum = vec![Complex32::default(); n / 2 + 1];
-
-    fft.process(samples, &mut spectrum, &mut scratchpad);
-
-    let mut max_magnitude = 0.0f64;
-    let mut max_bin = 1usize;
-    for (bin, c) in spectrum.iter().enumerate().skip(1) {
-        let magnitude = ((c.re as f64) * (c.re as f64) + (c.im as f64) * (c.im as f64)).sqrt();
-        if magnitude > max_magnitude {
-            max_magnitude = magnitude;
-            max_bin = bin;
-        }
-    }
-
-    let freq = max_bin as f64 * sample_rate as f64 / n as f64;
-    let normalized_magnitude = max_magnitude * 2.0 / n as f64;
-    (freq, normalized_magnitude)
-}
-
 fn setup_voice(bus: &mut AtBus) {
     mixer_write(bus, 0x30, 0xF8); // master left
     mixer_write(bus, 0x31, 0xF8); // master right
@@ -194,7 +148,7 @@ fn at_sb16_mixer_irq_and_dma_defaults() {
 fn at_sb16_8bit_mono_1khz_on_channel_1() {
     let pcm_rate = 22_050u32;
     let num_frames = 8192;
-    let pcm = generate_sine_8bit_unsigned_mono(num_frames, TONE_FREQ, pcm_rate as f64);
+    let pcm = SampleFormat::Unsigned8.tone(1, num_frames, TONE_FREQ, pcm_rate as f64);
 
     let mut bus = build_bus();
     setup_voice(&mut bus);
@@ -218,8 +172,7 @@ fn at_sb16_8bit_mono_1khz_on_channel_1() {
     let mut output = vec![0.0f32; 10_000 * 2];
     bus.generate_audio_samples(1.0, &mut output);
     let left = left_channel(&output);
-    let (peak_freq, peak_mag) =
-        find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq, peak_mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE]);
     assert!(
         (peak_freq - TONE_FREQ).abs() < 15.0,
         "expected a peak near {TONE_FREQ} Hz, got {peak_freq:.1} Hz"
@@ -231,7 +184,7 @@ fn at_sb16_8bit_mono_1khz_on_channel_1() {
 fn at_sb16_16bit_mono_1khz_on_channel_5() {
     let pcm_rate = 44_100u32;
     let num_frames = 8192;
-    let pcm = generate_sine_16bit_signed_mono(num_frames, TONE_FREQ, pcm_rate as f64);
+    let pcm = SampleFormat::Signed16Little.tone(1, num_frames, TONE_FREQ, pcm_rate as f64);
 
     let mut bus = build_bus();
     setup_voice(&mut bus);
@@ -259,8 +212,7 @@ fn at_sb16_16bit_mono_1khz_on_channel_5() {
     let mut output = vec![0.0f32; 10_000 * 2];
     bus.generate_audio_samples(1.0, &mut output);
     let left = left_channel(&output);
-    let (peak_freq, peak_mag) =
-        find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE], OUTPUT_SAMPLE_RATE);
+    let (peak_freq, peak_mag) = find_peak_frequency(&left[SKIP..SKIP + FFT_SIZE]);
     assert!(
         (peak_freq - TONE_FREQ).abs() < 15.0,
         "expected a peak near {TONE_FREQ} Hz, got {peak_freq:.1} Hz"

@@ -21,4 +21,4 @@ step_synthesis.workspace = true
 ymfm_oxide.workspace = true
 
 [dev-dependencies]
-allocation_counter.workspace = true
+test_support.workspace = true

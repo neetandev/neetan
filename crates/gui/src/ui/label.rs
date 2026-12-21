@@ -440,7 +440,7 @@ mod tests {
         });
         let fresh_rows = covered_rows(&harness);
         assert_eq!(draw(&mut harness, &mut wrapped, rect, text), fresh);
-        let (allocations, (wraps, kept)) = allocation_counter::count_allocations(|| {
+        let (allocations, (wraps, kept)) = test_support::allocation::count_allocations(|| {
             count_wraps(|| draw(&mut harness, &mut wrapped, rect, text))
         });
         assert_eq!(allocations, 0);

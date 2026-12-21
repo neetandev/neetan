@@ -191,11 +191,16 @@ impl ValidateState for SampleSource {
 mod tests {
     use std::f64::consts::PI;
 
+    use test_support::sound::{measure_aliasing, measure_tone};
+
     use super::*;
     use crate::{
         Delay,
-        low_rate::{kernel_hertz, pass_band_edge},
-        measurement::{LOW_RATES, image_limit, measure_aliasing, measure_tone, render_samples},
+        low_rate::{
+            kernel_hertz, pass_band_edge,
+            tests::{LOW_RATES, image_limit},
+        },
+        mixer::tests::{BLOCK_CLOCK_RATE, render_uneven_blocks},
     };
 
     const RATES: [Rate; 5] = [
@@ -205,6 +210,20 @@ mod tests {
         Rate::from_hertz(62_500),
         Rate::from_hertz(124_800),
     ];
+
+    /// Renders the left channel of a sample stream long enough for the analysis.
+    fn render_samples(delay: Delay, rate: Rate, input: impl Fn(u64) -> f64) -> Vec<f32> {
+        let mut source = SampleSource::new(rate, Clock::new(BLOCK_CLOCK_RATE).time(0));
+        let mut sample = 0;
+        render_uneven_blocks(delay, |mixer| {
+            let count = source.samples_before(mixer.block_end()) as u64;
+            let samples: Vec<f32> = (sample..sample + count)
+                .map(|index| input(index) as f32)
+                .collect();
+            source.write_mono(mixer, [1.0; 2], &samples);
+            sample += count;
+        })
+    }
 
     fn render_tone(delay: Delay, rate: Rate, frequency: f64) -> Vec<f32> {
         let phase_step = 2.0 * PI * frequency / rate.hertz();

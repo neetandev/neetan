@@ -26,4 +26,4 @@ stack_vec.workspace = true
 step_synthesis.workspace = true
 
 [dev-dependencies]
-resampler.workspace = true
+test_support.workspace = true

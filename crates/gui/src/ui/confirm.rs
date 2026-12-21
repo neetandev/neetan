@@ -346,9 +346,10 @@ mod tests {
             }
             draw_with(&mut harness, delete(), &mut lines);
             draw_with(&mut harness, delete(), &mut lines);
-            let (allocations, (wraps, response)) = allocation_counter::count_allocations(|| {
-                count_wraps(|| draw_with(&mut harness, delete(), &mut lines))
-            });
+            let (allocations, (wraps, response)) =
+                test_support::allocation::count_allocations(|| {
+                    count_wraps(|| draw_with(&mut harness, delete(), &mut lines))
+                });
             assert_eq!(harness.state.focused(), Some(focus));
             assert_eq!(response.action_focused, focus == delete().action_id());
             assert_eq!(

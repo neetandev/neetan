@@ -197,13 +197,13 @@ impl<const VARIANT: u8> Scc<VARIANT> {
 mod tests {
     use std::{f64::consts::TAU, iter::Peekable, ops::Range, slice::Iter};
 
-    use allocation_counter::count_allocations;
-    use step_synthesis::Rate;
+    use step_synthesis::{Delay, Rate};
+    use test_support::{
+        allocation::count_allocations,
+        sound::{SETTLED_FRAMES, assert_close, highest_foreign_component, rise_frame, sine},
+    };
 
     use super::*;
-    use crate::measurement::{
-        SETTLED_FRAMES, assert_close, highest_foreign_component, rise_frame, sine,
-    };
 
     const CYCLE_HERTZ: u32 = 3_579_545;
     const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(CYCLE_HERTZ));
@@ -489,7 +489,7 @@ mod tests {
                 let mut mixer = StereoMixer::default();
                 let mut scc = scc::<VARIANT>();
                 let output = play(&mut scc, &mut mixer, &writes, block_cycles, 0..END);
-                assert_close(&output, &expected);
+                assert_close(&output, &expected, 1e-5);
                 assert_eq!(scc.state.sound, scc.state.registers_at(END));
             }
         }
@@ -619,7 +619,8 @@ mod tests {
             scc.write(0x80, 100, cycle);
             let output = play_block(&mut scc, &mut StereoMixer::default(), 40_000);
             let expected = cycle as f64 * 48_000.0 / f64::from(CYCLE_HERTZ);
-            let error = rise_frame(&output) - expected;
+            let level = f64::from(output[output.len() - 1]);
+            let error = rise_frame(&output, level, Delay::default().frames()) - expected;
             assert!(error.abs() < 1e-3, "{error} frames");
         }
     }
@@ -653,7 +654,7 @@ mod tests {
                 .all(|sample| *sample == 0.0)
         );
         let resumed = frame(200_000) + 100;
-        assert_close(&output[resumed..], &expected[resumed..]);
+        assert_close(&output[resumed..], &expected[resumed..], 1e-5);
     }
 
     #[test]

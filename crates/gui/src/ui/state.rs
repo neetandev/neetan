@@ -585,7 +585,7 @@ mod tests {
             state.ring.extend_from_slice(&ring);
             state.end_frame(0);
         }
-        let (allocations, ()) = allocation_counter::count_allocations(|| {
+        let (allocations, ()) = test_support::allocation::count_allocations(|| {
             state.begin_frame(&input);
             state.ring.extend_from_slice(&ring);
             state.end_frame(0);

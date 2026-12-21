@@ -298,7 +298,7 @@ pub fn text_field(
 
 #[cfg(test)]
 mod tests {
-    use allocation_counter::count_allocations;
+    use test_support::allocation::count_allocations;
 
     use super::*;
     use crate::{

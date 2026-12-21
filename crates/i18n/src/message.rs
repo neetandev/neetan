@@ -314,7 +314,7 @@ impl Catalog {
 mod tests {
     use core::fmt::Write;
 
-    use allocation_counter::count_allocations;
+    use test_support::allocation::count_allocations;
 
     use super::*;
     use crate::{fixture, generate::leak_schema, schema::Schema};

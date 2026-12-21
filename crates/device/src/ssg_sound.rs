@@ -283,10 +283,10 @@ impl<const VARIANT: u8> SsgSound<VARIANT> {
 
 #[cfg(test)]
 mod tests {
+    use test_support::sound::assert_close;
     use ymfm_oxide::SSG_VARIANT_OPN;
 
     use super::*;
-    use crate::measurement::assert_close;
 
     /// The cycles are the input clocks of the chip.
     const INPUT_CLOCK_HZ: u32 = 4_000_000;
@@ -394,6 +394,6 @@ mod tests {
             );
         });
         assert!(expected.iter().any(|sample| *sample > 0.5));
-        assert_close(&played, &expected);
+        assert_close(&played, &expected, 1e-5);
     }
 }
