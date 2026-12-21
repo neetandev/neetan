@@ -1,7 +1,7 @@
 //! PC/AT I/O port write dispatch.
 
 use common::TraceSink;
-use device::i8253_pit::WriteResult;
+use device::i8253_pit::{PIT_CTRL_RL, WriteResult};
 
 use crate::{
     bus::{AtBus, IRQ_FPU},
@@ -40,9 +40,11 @@ impl<T: TraceSink> AtBus<T> {
                     if channel == 0 {
                         self.reschedule_pit_channel0();
                     } else if channel == 2 {
-                        let reload = self.pit.square_wave_ticks(2);
+                        let reload = self.pit.count_ticks(2);
                         self.beeper.set_pit_reload(reload, self.current_cycle);
                     }
+                } else if channel == 2 && self.pit.waits_for_second_byte(2) {
+                    self.beeper.write_first_count_byte(self.current_cycle);
                 }
             }
             0x43 => {
@@ -62,6 +64,9 @@ impl<T: TraceSink> AtBus<T> {
                         self.clocks.cpu_clock_hz,
                         PIT_CLOCK_HZ,
                     );
+                    if channel == 2 && value & PIT_CTRL_RL != 0 {
+                        self.beeper.write_control_word(value, self.current_cycle);
+                    }
                 }
             }
             0x60 => {

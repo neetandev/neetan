@@ -434,18 +434,20 @@ impl I8253Pit {
         count_period(&self.channels[channel])
     }
 
-    /// Returns the period of the square wave of a channel in PIT ticks.
-    ///
-    /// A count of 0 gives the longest period in the periodic modes 2 and 3. In the other modes it
-    /// gives 0.
-    pub fn square_wave_ticks(&self, channel: usize) -> u32 {
+    /// Returns the last count of a channel in PIT ticks. A channel without a control word and
+    /// without a count gives 0.
+    pub fn count_ticks(&self, channel: usize) -> u32 {
         let state = &self.channels[channel];
-        let is_periodic = matches!((state.ctrl >> 1) & 7, 2 | 3 | 6 | 7);
-        if state.value == 0 && !is_periodic {
+        if state.value == 0 && state.ctrl & PIT_CTRL_RL == 0 {
             0
         } else {
             count_period(state) as u32
         }
+    }
+
+    /// Whether a count of two bytes waits for its second byte.
+    pub fn waits_for_second_byte(&self, channel: usize) -> bool {
+        self.channels[channel].flag & PIT_FLAG_W != 0
     }
 
     /// Returns the timer 0 reload period expressed in CPU cycles.
