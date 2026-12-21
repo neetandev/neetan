@@ -313,11 +313,16 @@ impl TownsTimer {
         self.state.sound_enable
     }
 
-    /// Channel 2's reload value, which sets the beep tone frequency
-    /// ([`TIMER_CLOCK_HZ`] divided by this). A reload below 2 is treated as
-    /// silence, matching the hardware's minimum divisor.
-    pub fn beep_reload(&self) -> u16 {
-        let reload = self.state.channels[CHANNEL_BEEP].initial_count;
+    /// Period of the beep tone in ticks of [`TIMER_CLOCK_HZ`], or 0 for silence.
+    ///
+    /// Channel 2 is silent before its first count, with a count of 1, and with a count of 0 in a
+    /// mode without a period.
+    pub fn beep_reload(&self) -> u32 {
+        let channel = &self.state.channels[CHANNEL_BEEP];
+        let reload = match channel.mode {
+            2 | 3 | 6 | 7 if channel.counting => effective_count(channel.initial_count),
+            _ => u32::from(channel.initial_count),
+        };
         if reload < 2 { 0 } else { reload }
     }
 
@@ -450,6 +455,7 @@ mod tests {
     #[test]
     fn beep_reload_tracks_channel2_and_guards_low_values() {
         let mut timer = TownsTimer::new();
+        assert_eq!(timer.beep_reload(), 0);
         let control = (ACCESS_LOW_THEN_HIGH << CONTROL_ACCESS_SHIFT)
             | (3 << CONTROL_MODE_SHIFT)
             | (2 << CONTROL_CHANNEL_SHIFT);
@@ -458,7 +464,12 @@ mod tests {
         timer.write_counter(2, 0x12, 0);
         assert_eq!(timer.beep_reload(), 0x1234);
 
-        // A reload below 2 (including zero) is reported as silence.
+        // A count of 0 is the longest period.
+        timer.write_counter(2, 0x00, 0);
+        timer.write_counter(2, 0x00, 0);
+        assert_eq!(timer.beep_reload(), 0x1_0000);
+
+        // A count of 1 is silent.
         timer.write_counter(2, 0x01, 0);
         timer.write_counter(2, 0x00, 0);
         assert_eq!(timer.beep_reload(), 0);

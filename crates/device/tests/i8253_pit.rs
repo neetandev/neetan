@@ -250,6 +250,33 @@ fn counter_value_zero_is_65536() {
 }
 
 #[test]
+fn square_wave_ticks_follow_the_mode_and_the_number_format() {
+    for (control, count, ticks) in [
+        (0xB6, 0x1234, 0x1234),
+        (0xB6, 0x0000, 65_536),
+        (0xB4, 0x0000, 65_536),
+        (0xBE, 0x0000, 65_536),
+        (0xB7, 0x1234, 1_234),
+        (0xB7, 0x0000, 10_000),
+        (0xB0, 0x1234, 0x1234),
+        (0xB0, 0x0000, 0),
+        (0xB2, 0x0000, 0),
+    ] {
+        let mut pit = I8253Pit::new_zeroed();
+        assert_eq!(pit.square_wave_ticks(2), 0);
+        pit.write_control(2, control, 0, CPU_HZ, PIT_HZ);
+        let [low, high] = u16::to_le_bytes(count);
+        pit.write_counter(2, low);
+        pit.write_counter(2, high);
+        assert_eq!(
+            pit.square_wave_ticks(2),
+            ticks,
+            "{control:#04X} {count:#06X}"
+        );
+    }
+}
+
+#[test]
 fn mode0_countdown_reads() {
     let mut pit = I8253Pit::new_zeroed();
 
