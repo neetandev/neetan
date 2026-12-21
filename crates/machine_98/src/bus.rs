@@ -1441,8 +1441,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// The ID port of the board lies at F0h. A model with the system status port
     /// keeps that port for its status.
     pub fn install_soundboard_amd98(&mut self) {
-        let sample_rate = self.clocks.sample_rate;
-        self.soundboard_amd98 = Some(SoundboardAmd98::new(self.clocks.cpu_clock_hz, sample_rate));
+        self.soundboard_amd98 = Some(SoundboardAmd98::new(self.clocks.cpu_clock_hz));
     }
 
     /// Installs a Roland MT-32 sound module for MPU-PC98II MIDI output.
@@ -2066,6 +2065,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.mixer
             .open_block(self.cycle_clock.time(self.current_cycle));
         self.beeper.write(&mut self.mixer);
+        if let Some(ref mut amd98) = self.soundboard_amd98 {
+            amd98.write(&mut self.mixer);
+        }
         let count = self.mixer.read(volume, output);
         let output = &mut output[..count];
 
@@ -2083,9 +2085,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             sb16.generate_samples(self.current_cycle, self.clocks.cpu_clock_hz, volume, output);
         }
         self.process_soundboard_sb16_actions();
-        if let Some(ref mut amd98) = self.soundboard_amd98 {
-            amd98.generate_samples(self.current_cycle, volume, output);
-        }
 
         self.ide.generate_cd_audio_samples(volume, output);
 

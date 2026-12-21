@@ -1,286 +1,145 @@
 //! AY-3-8910 and YM2149 programmable sound generators.
 //!
 //! Three square-wave tone channels, one noise generator, one envelope
-//! generator and two 8-bit parallel I/O ports. The tone/noise/envelope core
-//! and register file mirror the SSG block of the Yamaha OPN family; the
-//! amplitude table uses the AY-3-8910 logarithmic volume law (16 levels)
-//! rather than the OPN SSG curve.
+//! generator and two 8-bit parallel I/O ports. The amplitude table uses the
+//! AY-3-8910 logarithmic volume law (16 levels) or the YM2149 law (32 envelope
+//! levels).
 //!
-//! Elapsed samples are buffered before timed register writes so host callback
-//! boundaries cannot move audible changes backward in time.
+//! # Time
+//!
+//! Tones, noise and the envelope change the level at ticks of the input clock
+//! divided by 8. A register write changes the level at its CPU cycle. Port and
+//! register reads see a write at once. The generators get the writes from a log
+//! when the sound of a block is written.
+//!
+//! # Ultrasonic tones
+//!
+//! Every edge of a tone is written, also far above the output band. The mixer
+//! removes the edges and keeps the mean level, half of the amplitude. Software
+//! plays samples with such a tone and a changing amplitude. A tone period of 0
+//! equals a period of 1.
 
-use step_synthesis::{Clock, OUTPUT_SAMPLE_RATE};
+mod generators;
 
-/// AY-3-8910 amplitude law, expanded to 32 entries so the shared core (which
-/// produces a 0..31 volume index) can index it directly. Each AY level spans
-/// two adjacent entries, giving the chip's native 16-level resolution for both
-/// fixed amplitude and the envelope. Peak matches the OPN SSG scale (16382).
-static AY_AMPLITUDES: [i16; 32] = [
-    0, 0, 128, 128, 181, 181, 256, 256, 362, 362, 512, 512, 724, 724, 1024, 1024, 1448, 1448, 2048,
-    2048, 2896, 2896, 4096, 4096, 5793, 5793, 8192, 8192, 11584, 11584, 16382, 16382,
-];
+use std::{iter, mem};
 
-/// YM2149 amplitude law with all 32 envelope levels.
-static YM2149_AMPLITUDES: [i16; 32] = [
-    0, 32, 78, 141, 178, 222, 262, 306, 369, 441, 509, 585, 701, 836, 965, 1112, 1334, 1595, 1853,
-    2146, 2576, 3081, 3576, 4135, 5000, 6006, 7023, 8155, 9963, 11976, 14132, 16382,
-];
-
-fn bit(value: u32, start: u32) -> u32 {
-    (value >> start) & 1
-}
-
-fn bitfield(value: u32, start: u32, length: u32) -> u32 {
-    (value >> start) & ((1 << length) - 1)
-}
-
-save_state::runtime_state! {
-/// The 16-byte AY-3-8910 register file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AyRegisters {
-    regdata: [u8; 0x10],
-}}
-
-impl AyRegisters {
-    fn new() -> Self {
-        Self { regdata: [0; 0x10] }
-    }
-
-    fn reset(&mut self) {
-        self.regdata.fill(0);
-    }
-
-    fn read(&self, index: u32) -> u8 {
-        self.regdata[index as usize]
-    }
-
-    fn write(&mut self, index: u32, data: u8) {
-        self.regdata[index as usize] = data;
-    }
-
-    fn noise_period(&self) -> u32 {
-        bitfield(self.regdata[0x06] as u32, 0, 5)
-    }
-
-    fn envelope_period(&self) -> u32 {
-        self.regdata[0x0B] as u32 | ((self.regdata[0x0C] as u32) << 8)
-    }
-
-    fn envelope_continue(&self) -> u32 {
-        bit(self.regdata[0x0D] as u32, 3)
-    }
-
-    fn envelope_attack(&self) -> u32 {
-        bit(self.regdata[0x0D] as u32, 2)
-    }
-
-    fn envelope_alternate(&self) -> u32 {
-        bit(self.regdata[0x0D] as u32, 1)
-    }
-
-    fn envelope_hold(&self) -> u32 {
-        bit(self.regdata[0x0D] as u32, 0)
-    }
-
-    fn ch_noise_enable_n(&self, channel: u32) -> u32 {
-        bit(self.regdata[0x07] as u32, 3 + channel)
-    }
-
-    fn ch_tone_enable_n(&self, channel: u32) -> u32 {
-        bit(self.regdata[0x07] as u32, channel)
-    }
-
-    fn ch_tone_period(&self, channel: u32) -> u32 {
-        self.regdata[(2 * channel) as usize] as u32
-            | (bitfield(self.regdata[(0x01 + 2 * channel) as usize] as u32, 0, 4) << 8)
-    }
-
-    fn ch_envelope_enable(&self, channel: u32) -> u32 {
-        bit(self.regdata[(0x08 + channel) as usize] as u32, 4)
-    }
-
-    fn ch_amplitude(&self, channel: u32) -> u32 {
-        bitfield(self.regdata[(0x08 + channel) as usize] as u32, 0, 4)
-    }
-
-    fn port_a_is_output(&self) -> bool {
-        bit(self.regdata[0x07] as u32, 6) != 0
-    }
-
-    fn port_b_is_output(&self) -> bool {
-        bit(self.regdata[0x07] as u32, 7) != 0
-    }
-}
-
-save_state::runtime_state! {
-/// The tone, noise, and envelope generator core.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AyEngine {
-    tone_count: [u32; 3],
-    tone_state: [u32; 3],
-    envelope_count: u32,
-    envelope_state: u32,
-    noise_count: u32,
-    noise_state: u32,
-    regs: AyRegisters,
-}}
-
-impl AyEngine {
-    fn new() -> Self {
-        Self {
-            tone_count: [0; 3],
-            tone_state: [0; 3],
-            envelope_count: 0,
-            envelope_state: 0,
-            noise_count: 0,
-            noise_state: 1,
-            regs: AyRegisters::new(),
-        }
-    }
-
-    fn reset(&mut self) {
-        self.regs.reset();
-        self.tone_count = [0; 3];
-        self.tone_state = [0; 3];
-        self.envelope_count = 0;
-        self.envelope_state = 0;
-        self.noise_count = 0;
-        self.noise_state = 1;
-    }
-
-    /// Advances the generators by one internal tick (the input clock divided
-    /// by eight).
-    fn clock(&mut self) {
-        for channel in 0..3 {
-            self.tone_count[channel] += 1;
-            if self.tone_count[channel] >= self.regs.ch_tone_period(channel as u32) {
-                self.tone_state[channel] ^= 1;
-                self.tone_count[channel] = 0;
-            }
-        }
-
-        self.noise_count += 1;
-        if (self.noise_count >> 1) >= self.regs.noise_period() && self.noise_count != 1 {
-            self.noise_state ^= (bit(self.noise_state, 0) ^ bit(self.noise_state, 3)) << 17;
-            self.noise_state >>= 1;
-            self.noise_count = 0;
-        }
-
-        self.envelope_count += 1;
-        if self.envelope_count >= self.regs.envelope_period() {
-            self.envelope_state += 1;
-            self.envelope_count = 0;
-        }
-    }
-
-    /// Computes the three channel amplitudes for the current state. A tone whose
-    /// period is below `min_audible_tone_period` is ultrasonic for the current
-    /// sample rate. Its oscillation is dropped so it cannot alias into the output
-    /// band.
-    fn output<const VARIANT: u8>(&mut self, min_audible_tone_period: u32) -> [i32; 3] {
-        let envelope_volume = if (self.regs.envelope_hold() | (self.regs.envelope_continue() ^ 1))
-            != 0
-            && self.envelope_state >= 32
-        {
-            self.envelope_state = 32;
-            if ((self.regs.envelope_attack() ^ self.regs.envelope_alternate())
-                & self.regs.envelope_continue())
-                != 0
-            {
-                31
-            } else {
-                0
-            }
-        } else {
-            let mut attack = self.regs.envelope_attack();
-            if self.regs.envelope_alternate() != 0 {
-                attack ^= bit(self.envelope_state, 5);
-            }
-            (self.envelope_state & 31) ^ (if attack != 0 { 0 } else { 31 })
-        };
-
-        let mut data = [0i32; 3];
-        for (channel, slot) in data.iter_mut().enumerate() {
-            let channel = channel as u32;
-            let noise_on = self.regs.ch_noise_enable_n(channel) | (self.noise_state & 1);
-            let tone_bit = if self.regs.ch_tone_period(channel) > min_audible_tone_period {
-                self.tone_state[channel as usize]
-            } else {
-                1
-            };
-            let tone_on = self.regs.ch_tone_enable_n(channel) | tone_bit;
-
-            let volume = if (noise_on & tone_on) == 0 {
-                0
-            } else if self.regs.ch_envelope_enable(channel) != 0 {
-                envelope_volume
-            } else {
-                let mut value = self.regs.ch_amplitude(channel) * 2;
-                if value != 0 {
-                    value |= 1;
-                }
-                value
-            };
-
-            let amplitudes = if VARIANT == PSG_VARIANT_YM2149 {
-                &YM2149_AMPLITUDES
-            } else {
-                &AY_AMPLITUDES
-            };
-            *slot = amplitudes[volume as usize] as i32;
-        }
-        data
-    }
-
-    fn write(&mut self, regnum: u32, data: u8) {
-        self.regs.write(regnum, data);
-        if regnum == 0x0D {
-            self.envelope_state = 0;
-        }
-    }
-}
+use generators::{
+    AY_3_8910_LEVELS, CHANNEL_PEAK, CHANNELS, GENERATOR_REGISTERS, Generators,
+    REGISTER_ENVELOPE_SHAPE, YM2149_LEVELS,
+};
+use step_synthesis::{Clock, LevelSource, Rate, StereoMixer};
 
 /// Internal divider between the input clock and the generator tick rate.
 const CLOCK_DIVIDER: u32 = 8;
 
-/// Level of one channel at maximum amplitude.
-pub const CHANNEL_PEAK: f32 = 16382.0;
-
 /// Sum of the three channel peaks, used to normalize the mixed output.
-const MIX_PEAK: f32 = 3.0 * CHANNEL_PEAK;
+const MIX_PEAK: f32 = (CHANNELS as i32 * CHANNEL_PEAK) as f32;
 
-/// Timing of one uninterrupted run of native output samples.
-struct SampleRun {
-    sample_count: usize,
-    ticks_per_sample: f64,
-    min_audible_tone_period: u32,
-}
+/// Volume without an attenuation.
+pub const FULL_VOLUME: u8 = u8::MAX;
+
+/// Changes that fit into the log without an allocation.
+const RESERVED_EVENTS: usize = 2_048;
+
+/// Number of registers.
+const REGISTERS: usize = 0x10;
+/// Register of the tone and noise enables and of the port directions.
+const REGISTER_MIXER: usize = 0x07;
+/// Register of parallel port A.
+const REGISTER_PORT_A: u8 = 0x0E;
+/// Register of parallel port B.
+const REGISTER_PORT_B: u8 = 0x0F;
+/// Direction bit of parallel port A. A set bit selects the output.
+const MIXER_PORT_A_OUTPUT: u8 = 0x40;
+/// Direction bit of parallel port B. A set bit selects the output.
+const MIXER_PORT_B_OUTPUT: u8 = 0x80;
 
 /// AY-3-8910 specialization selector for [`Psg`].
 pub const PSG_VARIANT_AY_3_8910: u8 = 0;
 /// YM2149 specialization selector for [`Psg`].
 pub const PSG_VARIANT_YM2149: u8 = 1;
 
+save_state::runtime_state_enum! {
+/// Target of a [`PsgEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PsgEventKind {
+    Register = 0,
+    Volume = 1,
+}}
+
+save_state::runtime_state! {
+/// Write of a register or of the volume at a CPU cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PsgEvent {
+    cycle: u64,
+    kind: PsgEventKind,
+    /// Number of the written register.
+    register: u8,
+    value: u8,
+}}
+
 save_state::runtime_state! {
 /// Authoritative PSG device state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PsgState {
-    engine: AyEngine,
+    registers: [u8; REGISTERS],
     address: u8,
-    input_clock_numerator: u64,
-    input_clock_denominator: u32,
-    cycle_clock: Option<Clock>,
-    frame_start_cycle: u64,
-    pending_samples: Vec<i32>,
-    clock_accumulator: f64,
     port_a_input: u8,
     port_b_input: u8,
+    volume: u8,
+    /// Changes after the last written block in time order.
+    events: Vec<PsgEvent>,
+    generators: Generators,
+    /// Volume at the end of the written sound.
+    written_volume: u8,
+    source: LevelSource,
 }}
+
+/// Channel routing to the stereo output.
+#[derive(Clone, Copy)]
+enum Routing {
+    /// The sum of all channels on both sides.
+    Mono,
+    /// Left and right gain of each channel.
+    Stereo([[f32; 2]; CHANNELS]),
+}
+
+impl Routing {
+    /// Adds changes of the channel levels to the open block of `mixer`.
+    fn write(
+        self,
+        mixer: &mut StereoMixer,
+        source: &mut LevelSource,
+        volume: u8,
+        changes: impl Iterator<Item = (u64, [i32; CHANNELS])>,
+    ) {
+        let volume = f32::from(volume) / f32::from(FULL_VOLUME);
+        match self {
+            Self::Mono => {
+                let sums = changes.map(|(tick, levels)| (tick, levels.iter().sum::<i32>() as f32));
+                source.write_mono(mixer, [volume / MIX_PEAK; 2], sums);
+            }
+            Self::Stereo(gains) => {
+                let sides = changes.map(|(tick, levels)| {
+                    let mut sides = [0.0; 2];
+                    for (level, gains) in levels.into_iter().zip(gains) {
+                        sides[0] += level as f32 * gains[0];
+                        sides[1] += level as f32 * gains[1];
+                    }
+                    (tick, sides)
+                });
+                source.write_stereo(mixer, [volume / CHANNEL_PEAK as f32; 2], sides);
+            }
+        }
+    }
+}
 
 /// Programmable sound generator specialized for one chip variant.
 #[derive(Debug, Clone)]
 pub struct Psg<const VARIANT: u8> {
     state: PsgState,
+    cycle_clock: Clock,
+    tick_clock: Clock,
 }
 
 /// General Instrument AY-3-8910 programmable sound generator.
@@ -289,32 +148,38 @@ pub type Ay38910 = Psg<PSG_VARIANT_AY_3_8910>;
 /// Yamaha YM2149 programmable sound generator.
 pub type Ym2149 = Psg<PSG_VARIANT_YM2149>;
 
-impl<const VARIANT: u8> Default for Psg<VARIANT> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<const VARIANT: u8> Psg<VARIANT> {
+    /// Levels of the envelope steps.
+    const LEVELS: &'static [i16; 32] = if VARIANT == PSG_VARIANT_YM2149 {
+        &YM2149_LEVELS
+    } else {
+        &AY_3_8910_LEVELS
+    };
+
     /// Creates a PSG in the power-on state.
-    pub fn new() -> Self {
+    ///
+    /// The input clock is `clock_hz / clock_divisor`. `cycle_clock` is the clock
+    /// of all cycle parameters.
+    pub fn new(clock_hz: u32, clock_divisor: u32, cycle_clock: Clock) -> Self {
+        let tick_rate = Rate::new(clock_hz, clock_divisor * CLOCK_DIVIDER);
         Self {
             state: PsgState {
-                engine: AyEngine::new(),
+                registers: [0; REGISTERS],
                 address: 0,
-                input_clock_numerator: 0,
-                input_clock_denominator: 1,
-                cycle_clock: None,
-                frame_start_cycle: 0,
-                pending_samples: Vec::new(),
-                clock_accumulator: 0.0,
                 port_a_input: 0xFF,
                 port_b_input: 0xFF,
+                volume: FULL_VOLUME,
+                events: Vec::with_capacity(RESERVED_EVENTS),
+                generators: Generators::new(),
+                written_volume: FULL_VOLUME,
+                source: LevelSource::new(cycle_clock),
             },
+            cycle_clock,
+            tick_clock: Clock::new(tick_rate),
         }
     }
 
-    /// Captures registers, oscillator phases, and sample history.
+    /// Captures registers, generators and waiting changes.
     pub fn capture_state(&self) -> PsgState {
         self.state.clone()
     }
@@ -324,44 +189,30 @@ impl<const VARIANT: u8> Psg<VARIANT> {
         &mut self,
         state: PsgState,
     ) -> Result<(), save_state::StateValidationError> {
-        if state.input_clock_numerator != self.state.input_clock_numerator
-            || state.input_clock_denominator != self.state.input_clock_denominator
-            || state.cycle_clock != self.state.cycle_clock
-            || state.address > 15
-            || !state.clock_accumulator.is_finite()
-            || !(0.0..1.0).contains(&state.clock_accumulator)
+        let source_clock = state.source.clock();
+        if usize::from(state.address) >= REGISTERS
+            || (*source_clock != self.cycle_clock && *source_clock != self.tick_clock)
         {
             return Err(save_state::StateValidationError::new(
-                "AY-3-8910 address or sample phase is invalid",
+                "PSG address or clock is invalid",
+            ));
+        }
+        if !state.events.is_sorted_by_key(|event| event.cycle)
+            || state
+                .events
+                .iter()
+                .any(|event| usize::from(event.register) >= GENERATOR_REGISTERS)
+        {
+            return Err(save_state::StateValidationError::new(
+                "PSG events are invalid",
             ));
         }
         self.state = state;
+        let waiting = self.state.events.len();
+        self.state
+            .events
+            .reserve(RESERVED_EVENTS.saturating_sub(waiting));
         Ok(())
-    }
-
-    /// Resets the PSG.
-    pub fn reset(&mut self) {
-        self.state.engine.reset();
-        self.state.address = 0;
-        self.state.pending_samples.clear();
-        self.state.clock_accumulator = 0.0;
-    }
-
-    /// Configures an integer input clock and the clock of all cycle parameters.
-    pub fn configure_audio(&mut self, input_clock_hz: u32, cycle_clock: Clock) {
-        self.configure_audio_rational(u64::from(input_clock_hz), 1, cycle_clock);
-    }
-
-    /// Configures a rational input clock and the clock of all cycle parameters.
-    pub fn configure_audio_rational(
-        &mut self,
-        input_clock_numerator: u64,
-        input_clock_denominator: u32,
-        cycle_clock: Clock,
-    ) {
-        self.state.input_clock_numerator = input_clock_numerator;
-        self.state.input_clock_denominator = input_clock_denominator;
-        self.state.cycle_clock = Some(cycle_clock);
     }
 
     /// Latches the register address (port 0xA0).
@@ -369,24 +220,42 @@ impl<const VARIANT: u8> Psg<VARIANT> {
         self.state.address = value & 0x0F;
     }
 
-    /// Writes the latched register (port 0xA1).
-    pub fn data_w(&mut self, value: u8) {
-        self.state.engine.write(self.state.address as u32, value);
+    /// Writes the latched register at `cycle` (port 0xA1).
+    pub fn data_w(&mut self, value: u8, cycle: u64) {
+        let register = self.state.address;
+        let previous = mem::replace(&mut self.state.registers[usize::from(register)], value);
+        let has_effect = value != previous || register == REGISTER_ENVELOPE_SHAPE;
+        if usize::from(register) < GENERATOR_REGISTERS && has_effect {
+            self.state.events.push(PsgEvent {
+                cycle,
+                kind: PsgEventKind::Register,
+                register,
+                value,
+            });
+        }
     }
 
-    /// Synchronizes elapsed audio before writing the selected register.
-    pub fn data_w_at(&mut self, value: u8, current_cycle: u64) {
-        self.sync(current_cycle);
-        self.data_w(value);
+    /// Changes the linear volume of the chip output at `cycle`. [`FULL_VOLUME`]
+    /// is the volume at power-on.
+    pub fn set_volume(&mut self, volume: u8, cycle: u64) {
+        if volume != self.state.volume {
+            self.state.volume = volume;
+            self.state.events.push(PsgEvent {
+                cycle,
+                kind: PsgEventKind::Volume,
+                register: 0,
+                value: volume,
+            });
+        }
     }
 
     /// Reads the latched register (port 0xA2). The two parallel I/O ports
     /// return their external input when configured as inputs.
     pub fn data_r(&self) -> u8 {
         match self.state.address {
-            0x0E if !self.state.engine.regs.port_a_is_output() => self.state.port_a_input,
-            0x0F if !self.state.engine.regs.port_b_is_output() => self.state.port_b_input,
-            _ => self.state.engine.regs.read(self.state.address as u32),
+            REGISTER_PORT_A if !self.port_a_is_output() => self.state.port_a_input,
+            REGISTER_PORT_B if !self.port_b_is_output() => self.state.port_b_input,
+            address => self.state.registers[usize::from(address)],
         }
     }
 
@@ -408,319 +277,646 @@ impl<const VARIANT: u8> Psg<VARIANT> {
 
     /// Whether parallel port A is configured as an output.
     pub fn port_a_is_output(&self) -> bool {
-        self.state.engine.regs.port_a_is_output()
+        self.state.registers[REGISTER_MIXER] & MIXER_PORT_A_OUTPUT != 0
     }
 
     /// Whether parallel port B is configured as an output.
     pub fn port_b_is_output(&self) -> bool {
-        self.state.engine.regs.port_b_is_output()
+        self.state.registers[REGISTER_MIXER] & MIXER_PORT_B_OUTPUT != 0
     }
 
     /// Returns the parallel port A output latch.
     pub fn port_a_output(&self) -> u8 {
-        self.state.engine.regs.read(0x0E)
+        self.state.registers[usize::from(REGISTER_PORT_A)]
     }
 
     /// Returns the parallel port B output latch (the joystick multiplexer
     /// control on the PC-6001).
     pub fn port_b_output(&self) -> u8 {
-        self.state.engine.regs.read(0x0F)
+        self.state.registers[usize::from(REGISTER_PORT_B)]
     }
 
-    /// Adds the waiting sound up to `frame_end_cycle` to the interleaved stereo
-    /// samples of `output`. Samples that do not fit wait for the next call.
-    /// Returns the number of mixed `f32` values. A PSG without configured clocks
-    /// is silent.
-    pub fn mix_samples(&mut self, frame_end_cycle: u64, volume: f32, output: &mut [f32]) -> usize {
-        self.sync(frame_end_cycle);
-
-        let frame_count = self.state.pending_samples.len().min(output.len() / 2);
-        for (frame, &mixed) in self.state.pending_samples[..frame_count].iter().enumerate() {
-            let sample = mixed as f32 / MIX_PEAK * volume;
-            output[frame * 2] += sample;
-            output[frame * 2 + 1] += sample;
-        }
-        self.state.pending_samples.drain(..frame_count);
-        frame_count * 2
+    /// Writes the sound of the open block of `mixer` with all channels on both
+    /// sides. Three channels at their peak have the level 1.
+    pub fn write(&mut self, mixer: &mut StereoMixer) {
+        self.write_block(mixer, Routing::Mono);
     }
 
-    /// Buffers native output samples elapsed through `current_cycle`.
-    pub fn sync(&mut self, current_cycle: u64) {
-        let Some(run) = self.begin_run(current_cycle) else {
-            return;
-        };
-        self.state.pending_samples.reserve(run.sample_count);
-        for _ in 0..run.sample_count {
-            let channels = self.next_channels(&run);
-            self.state
-                .pending_samples
-                .push(channels[0] + channels[1] + channels[2]);
-        }
+    /// Writes the sound of the open block of `mixer`. `gains` holds the levels of
+    /// each channel on the left and the right side at its peak.
+    pub fn write_stereo(&mut self, mixer: &mut StereoMixer, gains: [[f32; 2]; CHANNELS]) {
+        self.write_block(mixer, Routing::Stereo(gains));
     }
 
-    /// Passes the separate channel levels of every native output sample elapsed
-    /// through `current_cycle` to `emit`. Each level is in the range from zero to
-    /// [`CHANNEL_PEAK`]. These samples bypass the buffered mono mix.
-    pub fn render_channels(&mut self, current_cycle: u64, mut emit: impl FnMut([i32; 3])) {
-        let Some(run) = self.begin_run(current_cycle) else {
-            return;
-        };
-        for _ in 0..run.sample_count {
-            emit(self.next_channels(&run));
+    /// Replays the logged changes and writes the levels up to the end of the block.
+    fn write_block(&mut self, mixer: &mut StereoMixer, routing: Routing) {
+        let mut events = mem::take(&mut self.state.events);
+        for event in events.drain(..) {
+            let tick = self
+                .tick_clock
+                .ticks_before(self.cycle_clock.time(event.cycle));
+            self.write_ticks(mixer, routing, tick);
+            let changes_level = match event.kind {
+                PsgEventKind::Register => self.state.generators.write(event.register, event.value),
+                PsgEventKind::Volume => {
+                    self.state.written_volume = event.value;
+                    true
+                }
+            };
+            if changes_level {
+                let state = &mut self.state;
+                let levels = state.generators.channel_levels(Self::LEVELS);
+                state.source.set_clock(self.cycle_clock);
+                routing.write(
+                    mixer,
+                    &mut state.source,
+                    state.written_volume,
+                    iter::once((event.cycle, levels)),
+                );
+            }
         }
+        self.state.events = events;
+        let end_tick = self.tick_clock.ticks_before(mixer.block_end());
+        self.write_ticks(mixer, routing, end_tick);
     }
 
-    /// Advances the output position to `current_cycle` and returns the run of
-    /// samples on the way.
-    fn begin_run(&mut self, current_cycle: u64) -> Option<SampleRun> {
-        let cycle_clock = self.state.cycle_clock?;
-        let start_cycle = std::mem::replace(&mut self.state.frame_start_cycle, current_cycle);
-        let sample_count = cycle_clock.frames_between(start_cycle, current_cycle);
-        if sample_count == 0 {
-            return None;
-        }
-        let input_clock_hz =
-            self.state.input_clock_numerator as f64 / f64::from(self.state.input_clock_denominator);
-        Some(SampleRun {
-            sample_count,
-            ticks_per_sample: input_clock_hz
-                / f64::from(CLOCK_DIVIDER)
-                / f64::from(OUTPUT_SAMPLE_RATE),
-            min_audible_tone_period: (input_clock_hz / (4.0 * f64::from(OUTPUT_SAMPLE_RATE)))
-                as u32,
-        })
-    }
-
-    /// Clocks the generators over one output sample and returns the channel levels.
-    #[inline(always)]
-    fn next_channels(&mut self, run: &SampleRun) -> [i32; 3] {
-        self.state.clock_accumulator += run.ticks_per_sample;
-        while self.state.clock_accumulator >= 1.0 {
-            self.state.engine.clock();
-            self.state.clock_accumulator -= 1.0;
-        }
-        self.state
-            .engine
-            .output::<VARIANT>(run.min_audible_tone_period)
+    /// Writes the level changes of the generators before `end_tick`.
+    fn write_ticks(&mut self, mixer: &mut StereoMixer, routing: Routing, end_tick: u64) {
+        let state = &mut self.state;
+        let generators = &mut state.generators;
+        let changes = iter::from_fn(|| {
+            let tick = generators.advance_to_event(end_tick)?;
+            Some((tick, generators.channel_levels(Self::LEVELS)))
+        });
+        state.source.set_clock(self.tick_clock);
+        routing.write(mixer, &mut state.source, state.written_volume, changes);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use step_synthesis::Rate;
+    use std::{
+        f64::consts::{PI, TAU},
+        ops::Range,
+    };
+
+    use allocation_counter::count_allocations;
 
     use super::*;
 
-    /// Ten cycles for each output sample.
-    const SLOW_CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(480_000));
-    /// One generator clock for each output sample.
-    const SLOW_INPUT_CLOCK_HZ: u32 = 384_000;
+    const INPUT_CLOCK_HZ: u32 = 2_000_000;
+    const CYCLES_PER_TICK: u64 = 16;
+    const CYCLE_HERTZ: u32 = 4_000_000;
+    const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(CYCLE_HERTZ));
+    /// Delay of the mixer in frames.
+    const MIXER_DELAY: f64 = 47.0;
+    /// Frames after which the output of a start at cycle 0 is settled.
+    const SETTLED_FRAMES: usize = 200;
+    /// Level of one channel at its peak in the mono output.
+    const CHANNEL_LEVEL: f64 = 1.0 / 3.0;
+
+    /// Pseudo register for the volume behind the chip.
+    const VOLUME: u8 = 0x10;
+
+    /// Cycle, register and value of a write.
+    type Write = (u64, u8, u8);
+
+    fn psg<const VARIANT: u8>() -> Psg<VARIANT> {
+        Psg::new(INPUT_CLOCK_HZ, 1, CYCLE_CLOCK)
+    }
+
+    fn write_register<const VARIANT: u8>(psg: &mut Psg<VARIANT>, (cycle, register, value): Write) {
+        if register == VOLUME {
+            psg.set_volume(value, cycle);
+        } else {
+            psg.address_w(register);
+            psg.data_w(value, cycle);
+        }
+    }
+
+    /// Plays `writes` in blocks that end at multiples of `block_cycles` and at the end of `cycles`.
+    fn play<const VARIANT: u8>(
+        psg: &mut Psg<VARIANT>,
+        mixer: &mut StereoMixer,
+        writes: &[Write],
+        block_cycles: u64,
+        cycles: Range<u64>,
+    ) -> Vec<f32> {
+        let mut frames = Vec::new();
+        let mut output = vec![0.0; 100_000];
+        let mut start = cycles.start;
+        let mut writes = writes.iter().copied().peekable();
+        while start < cycles.end {
+            let end = cycles.end.min((start / block_cycles + 1) * block_cycles);
+            while let Some(write) = writes.next_if(|(cycle, ..)| *cycle < end) {
+                write_register(psg, write);
+            }
+            mixer.open_block(CYCLE_CLOCK.time(end));
+            psg.write(mixer);
+            let count = mixer.read(1.0, &mut output);
+            frames.extend(output[..count].iter().step_by(2));
+            start = end;
+        }
+        frames
+    }
+
+    /// Plays registers that are written at cycle 0.
+    fn play_registers(registers: &[(u8, u8)], end: u64) -> Vec<f32> {
+        let writes: Vec<Write> = registers
+            .iter()
+            .map(|(register, value)| (0, *register, *value))
+            .collect();
+        let mut psg = psg::<PSG_VARIANT_AY_3_8910>();
+        play(
+            &mut psg,
+            &mut StereoMixer::default(),
+            &writes,
+            20_000,
+            0..end,
+        )
+    }
+
+    /// Steps a chip tick by tick and writes its level at every cycle of a change.
+    fn play_reference(writes: &[Write], table: &[i16; 32], end: u64) -> Vec<f32> {
+        let mut registers = [0u8; 17];
+        registers[usize::from(VOLUME)] = 255;
+        let mut tone_counts = [0u32; 3];
+        let mut tones = [false; 3];
+        let (mut noise_count, mut noise) = (0, 1u32);
+        let (mut envelope_count, mut envelope_step, mut envelope_ramp) = (0, 0usize, 0);
+        let mut changes = Vec::new();
+        let mut writes = writes.iter().copied().peekable();
+        for cycle in 0..end {
+            while let Some((_, register, value)) = writes.next_if(|(at, ..)| *at == cycle) {
+                registers[usize::from(register)] = value;
+                if register == 13 {
+                    (envelope_step, envelope_ramp) = (0, 0);
+                }
+            }
+            if cycle % CYCLES_PER_TICK == 0 {
+                for channel in 0..3 {
+                    let period = u32::from(registers[2 * channel])
+                        + 256 * u32::from(registers[2 * channel + 1] % 16);
+                    tone_counts[channel] += 1;
+                    if tone_counts[channel] >= period {
+                        tone_counts[channel] = 0;
+                        tones[channel] = !tones[channel];
+                    }
+                }
+                noise_count += 1;
+                if noise_count >= 2 && noise_count >= 2 * u32::from(registers[6] % 32) {
+                    noise_count = 0;
+                    noise = noise >> 1 | ((noise ^ noise >> 3) & 1) << 16;
+                }
+                envelope_count += 1;
+                if envelope_count >= u32::from(registers[11]) + 256 * u32::from(registers[12]) {
+                    envelope_count = 0;
+                    envelope_step += 1;
+                    if envelope_step == 32 {
+                        envelope_step = 0;
+                        envelope_ramp += 1;
+                    }
+                }
+            }
+            let envelope = match (registers[13] % 16, envelope_ramp) {
+                (0..=3 | 8..=11, 0) => 31 - envelope_step,
+                (4..=7 | 12..=15, 0) => envelope_step,
+                (0..=7 | 9 | 15, _) => 0,
+                (11 | 13, _) => 31,
+                (8, _) => 31 - envelope_step,
+                (12, _) => envelope_step,
+                (10, ramp) if ramp % 2 == 0 => 31 - envelope_step,
+                (10, _) => envelope_step,
+                (_, ramp) if ramp % 2 == 0 => envelope_step,
+                _ => 31 - envelope_step,
+            };
+            let mut sum = 0.0;
+            for channel in 0..3 {
+                let tone = tones[channel] || registers[7] >> channel & 1 != 0;
+                let noise = noise & 1 != 0 || registers[7] >> (channel + 3) & 1 != 0;
+                let step = match registers[8 + channel] {
+                    value if value & 16 != 0 => envelope,
+                    value if value % 16 == 0 => 0,
+                    value => 2 * usize::from(value % 16) + 1,
+                };
+                if tone && noise {
+                    sum += f32::from(table[step]);
+                }
+            }
+            let level = sum / 49_146.0 * f32::from(registers[usize::from(VOLUME)]) / 255.0;
+            if changes.last().is_none_or(|(_, last)| *last != level) {
+                changes.push((cycle, level));
+            }
+        }
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(CYCLE_CLOCK.time(end));
+        LevelSource::new(CYCLE_CLOCK).write_mono(&mut mixer, [1.0; 2], changes);
+        let mut output = vec![0.0; 100_000];
+        let count = mixer.read(1.0, &mut output);
+        output[..count].iter().copied().step_by(2).collect()
+    }
+
+    /// Reproducible writes to all generator registers and to the volume at uneven cycles.
+    fn random_writes(seed: u32, cycles: Range<u64>) -> Vec<Write> {
+        let mut state = seed;
+        let mut random = |limit: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % limit
+        };
+        let mut writes = Vec::new();
+        let mut cycle = cycles.start;
+        while cycle < cycles.end {
+            let register = random(17) as u8;
+            let value = match register {
+                // Short tones, one tone register in four has a random value.
+                0 | 2 | 4 => {
+                    let limit = if random(4) == 0 { 256 } else { 6 };
+                    random(limit)
+                }
+                1 | 3 | 5 => random(6) / 5,
+                6 => random(5),
+                11 => random(40),
+                12 => random(20) / 19,
+                14 | 15 => 0,
+                _ => random(256),
+            };
+            writes.push((cycle, register, value as u8));
+            let longest_pause = if random(3) == 0 { 6_000 } else { 60 };
+            cycle += u64::from(random(longest_pause));
+        }
+        writes
+    }
+
+    fn assert_close(output: &[f32], expected: &[f32]) {
+        assert_eq!(output.len(), expected.len());
+        for (frame, (output, expected)) in output.iter().zip(expected).enumerate() {
+            let error = (output - expected).abs();
+            assert!(error < 1e-5, "frame {frame}: {error}");
+        }
+    }
+
+    #[test]
+    fn every_level_matches_a_stepped_chip_for_every_block_split() {
+        const END: u64 = 400_000;
+        fn check<const VARIANT: u8>(seed: u32, table: &[i16; 32]) {
+            let writes = random_writes(seed, 0..END);
+            let expected = play_reference(&writes, table, END);
+            assert!(expected.iter().any(|sample| *sample > 0.3));
+            for block_cycles in [END, 20_000, 1_237, 16, 7] {
+                let mut mixer = StereoMixer::default();
+                let output = play(
+                    &mut psg::<VARIANT>(),
+                    &mut mixer,
+                    &writes,
+                    block_cycles,
+                    0..END,
+                );
+                assert_close(&output, &expected);
+            }
+        }
+        for seed in 0..8 {
+            check::<PSG_VARIANT_AY_3_8910>(seed, &AY_3_8910_LEVELS);
+            check::<PSG_VARIANT_YM2149>(seed, &YM2149_LEVELS);
+        }
+    }
+
+    /// Amplitudes of the components up to 20 kHz with their distance in Hz. The window is a
+    /// Blackman-Harris window with a main lobe of 4 components on each side.
+    fn spectrum(output: &[f32]) -> (Vec<f64>, f64) {
+        let length = output.len() as f64;
+        let mut weight_sum = 0.0;
+        let weighted: Vec<f64> = output
+            .iter()
+            .enumerate()
+            .map(|(index, sample)| {
+                let angle = TAU * index as f64 / length;
+                let weight = 0.358_75 - 0.488_29 * angle.cos() + 0.141_28 * (2.0 * angle).cos()
+                    - 0.011_68 * (3.0 * angle).cos();
+                weight_sum += weight;
+                f64::from(*sample) * weight
+            })
+            .collect();
+        let distance = 48_000.0 / length;
+        let components = (0..(20_000.0 / distance) as usize)
+            .map(|component| {
+                let (sine, cosine) = (TAU * component as f64 / length).sin_cos();
+                let (mut real, mut imaginary) = (1.0, 0.0);
+                let (mut real_sum, mut imaginary_sum) = (0.0, 0.0);
+                for sample in &weighted {
+                    real_sum += sample * real;
+                    imaginary_sum += sample * imaginary;
+                    (real, imaginary) = (
+                        real * cosine - imaginary * sine,
+                        real * sine + imaginary * cosine,
+                    );
+                }
+                2.0 * f64::hypot(real_sum, imaginary_sum) / weight_sum
+            })
+            .collect();
+        (components, distance)
+    }
+
+    /// Highest component in dB of a full scale sine that belongs to neither the mean level nor the
+    /// odd harmonics of `frequency`.
+    fn aliasing(output: &[f32], frequency: f64) -> f64 {
+        let (components, distance) = spectrum(output);
+        let highest = components
+            .iter()
+            .enumerate()
+            .filter(|(component, _)| {
+                let hertz = *component as f64 * distance;
+                let harmonic = 2.0 * ((hertz / frequency - 1.0) / 2.0).round().max(0.0) + 1.0;
+                hertz > 5.0 * distance && (hertz - harmonic * frequency).abs() > 5.0 * distance
+            })
+            .fold(0.0, |highest: f64, (_, component)| highest.max(*component));
+        20.0 * highest.log10()
+    }
+
+    /// Amplitude and phase of a sine with `frequency` from the frame `start` on.
+    fn sine(output: &[f32], frequency: f64, start: f64) -> (f64, f64) {
+        let mean = output.iter().map(|sample| f64::from(*sample)).sum::<f64>();
+        let mean = mean / output.len() as f64;
+        let (mut in_phase, mut quadrature, mut weight_sum) = (0.0, 0.0, 0.0);
+        for (index, sample) in output.iter().enumerate() {
+            let weight = 1.0 - (TAU * index as f64 / output.len() as f64).cos();
+            let angle = TAU * frequency / 48_000.0 * (start + index as f64);
+            in_phase += weight * (f64::from(*sample) - mean) * angle.sin();
+            quadrature += weight * (f64::from(*sample) - mean) * angle.cos();
+            weight_sum += weight;
+        }
+        (
+            2.0 * f64::hypot(in_phase, quadrature) / weight_sum,
+            quadrature.atan2(in_phase),
+        )
+    }
+
+    #[test]
+    fn tones_have_the_frequency_level_and_delay_of_a_square_wave() {
+        for period in [7u16, 8, 13, 29, 125, 1_000, 4_095] {
+            let [fine, coarse] = period.to_le_bytes();
+            let output = play_registers(&[(0, fine), (1, coarse), (7, 0x3E), (8, 15)], 4_000_000);
+            let frequency = f64::from(INPUT_CLOCK_HZ) / 16.0 / f64::from(period);
+            // The first tick is at time 0. The first edge is one tick before the end of the period.
+            let first_edge = f64::from(period - 1) * 48_000.0 / 250_000.0;
+            let start = SETTLED_FRAMES as f64 - MIXER_DELAY - first_edge;
+            let (amplitude, phase) = sine(&output[SETTLED_FRAMES..], frequency, start);
+            let expected = CHANNEL_LEVEL * 2.0 / PI;
+            let error = 20.0 * (amplitude / expected).log10();
+            assert!(error.abs() < 0.02, "period {period}: {error} dB");
+            let frames = phase / TAU * 48_000.0 / frequency;
+            assert!(frames.abs() < 0.01, "period {period}: {frames} frames");
+        }
+    }
+
+    #[test]
+    fn high_tones_have_no_aliasing() {
+        for period in 1..=31 {
+            let output = play_registers(&[(0, period), (7, 0x3E), (8, 15)], 1_000_000);
+            let frequency = f64::from(INPUT_CLOCK_HZ) / 16.0 / f64::from(period);
+            let highest = aliasing(&output[SETTLED_FRAMES..][..8_192], frequency);
+            assert!(highest < -96.0, "period {period}: {highest} dB");
+        }
+    }
+
+    #[test]
+    fn ultrasonic_tones_have_half_of_the_amplitude() {
+        for period in [0, 1, 2, 3, 4] {
+            let output = play_registers(&[(0, period), (7, 0x3E), (8, 15)], 1_000_000);
+            for sample in &output[SETTLED_FRAMES..] {
+                let error = f64::from(*sample) - CHANNEL_LEVEL / 2.0;
+                assert!(error.abs() < 1e-5, "period {period}: {error}");
+            }
+        }
+    }
+
+    /// Writes of a sine wave with `frequency` to the amplitude register of channel A at 16 kHz.
+    fn sample_writes(frequency: f64, end: u64) -> Vec<Write> {
+        const SAMPLE_CYCLES: u64 = 251;
+        (0..end / SAMPLE_CYCLES)
+            .map(|sample| {
+                let cycle = sample * SAMPLE_CYCLES;
+                let phase = TAU * frequency * cycle as f64 / f64::from(CYCLE_HERTZ);
+                let level = 0.5 + 0.45 * phase.sin();
+                let nearest = (0..16u8)
+                    .min_by_key(|amplitude| {
+                        let level_of = f64::from(AY_3_8910_LEVELS[2 * usize::from(*amplitude)]);
+                        ((level_of / f64::from(CHANNEL_PEAK) - level).abs() * 1e6) as u64
+                    })
+                    .unwrap();
+                (cycle, 8, nearest)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn samples_through_an_ultrasonic_tone_have_half_of_their_level() {
+        const END: u64 = 2_000_000;
+        const FREQUENCY: f64 = 440.0;
+        let samples = sample_writes(FREQUENCY, END);
+        let play_with = |mixer_value| {
+            let mut writes = vec![(0, 7, mixer_value)];
+            writes.extend_from_slice(&samples);
+            let mut psg = psg::<PSG_VARIANT_AY_3_8910>();
+            play(
+                &mut psg,
+                &mut StereoMixer::default(),
+                &writes,
+                20_000,
+                0..END,
+            )
+        };
+        let direct = play_with(0x3F);
+        let through_tone = play_with(0x3E);
+        let [direct, through_tone] =
+            [&direct, &through_tone].map(|output| sine(&output[SETTLED_FRAMES..], FREQUENCY, 0.0));
+        let ratio = 20.0 * (through_tone.0 / direct.0).log10();
+        assert!((ratio + 6.02).abs() < 0.05, "{ratio} dB");
+        assert!((through_tone.1 - direct.1).abs() < 0.01);
+    }
+
+    #[test]
+    fn noise_through_an_ultrasonic_tone_has_half_of_its_level() {
+        let play_with = |mixer_value| {
+            let registers = [(6, 31), (7, mixer_value), (8, 15)];
+            play_registers(&registers, 4_000_000)[SETTLED_FRAMES..].to_vec()
+        };
+        let noise = play_with(0x37);
+        let through_tone = play_with(0x36);
+        let mean = |output: &[f32]| output.iter().sum::<f32>() / output.len() as f32;
+        assert!((mean(&noise) - 1.0 / 6.0).abs() < 0.01);
+        assert!((mean(&through_tone) - 0.5 * mean(&noise)).abs() < 1e-4);
+        let deviation = |output: &[f32]| {
+            let center = mean(output);
+            let squares: Vec<f32> = output
+                .iter()
+                .map(|sample| (sample - center).powi(2))
+                .collect();
+            mean(&squares).sqrt()
+        };
+        let ratio = deviation(&through_tone) / deviation(&noise);
+        assert!((ratio - 0.5).abs() < 1e-3, "{ratio}");
+    }
+
+    /// Writes the peak amplitude at `write_cycle` and returns the time of the edge in frames.
+    fn edge_frame<const VARIANT: u8>(clock: (u32, u32), cycle_hertz: u32, write_cycle: u64) -> f64 {
+        const END_FRAME: u64 = 400;
+        let cycle_clock = Clock::new(Rate::from_hertz(cycle_hertz));
+        let mut psg = Psg::<VARIANT>::new(clock.0, clock.1, cycle_clock);
+        write_register(&mut psg, (0, 7, 0x3F));
+        write_register(&mut psg, (write_cycle, 8, 15));
+        let end = cycle_clock.ticks_before(Clock::new(Rate::from_hertz(48_000)).time(END_FRAME));
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(cycle_clock.time(end));
+        psg.write(&mut mixer);
+        let mut output = [0.0; 2 * END_FRAME as usize];
+        let count = mixer.read(1.0, &mut output);
+        let missing: f64 = output[..count]
+            .iter()
+            .step_by(2)
+            .map(|sample| 1.0 - f64::from(*sample) / CHANNEL_LEVEL)
+            .sum();
+        missing - 0.5 - MIXER_DELAY
+    }
+
+    #[test]
+    fn register_writes_have_the_exact_time_of_their_cycle() {
+        for (clock, cycle_hertz) in [
+            ((2_000_000, 1), 4_000_000),
+            ((1_228_800, 1), 1_798_000),
+            ((21_477_270, 12), 3_579_545),
+        ] {
+            for write_cycle in [377, 1_001, 5_003] {
+                let expected = write_cycle as f64 * 48_000.0 / f64::from(cycle_hertz);
+                for edge in [
+                    edge_frame::<PSG_VARIANT_AY_3_8910>(clock, cycle_hertz, write_cycle),
+                    edge_frame::<PSG_VARIANT_YM2149>(clock, cycle_hertz, write_cycle),
+                ] {
+                    let error = edge - expected;
+                    assert!(error.abs() < 1e-3, "{cycle_hertz} Hz: {error} frames");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn channels_have_their_gains_on_both_sides() {
+        const GAINS: [[f32; 2]; 3] = [[0.5, 0.0], [0.25, 0.125], [0.0, 1.0]];
+        for (channel, gains) in GAINS.into_iter().enumerate() {
+            let mut psg = psg::<PSG_VARIANT_AY_3_8910>();
+            write_register(&mut psg, (0, 7, 0x3F));
+            write_register(&mut psg, (0, 8 + channel as u8, 15));
+            write_register(&mut psg, (0, VOLUME, 51));
+            let mut mixer = StereoMixer::default();
+            mixer.open_block(CYCLE_CLOCK.time(50_000));
+            psg.write_stereo(&mut mixer, GAINS);
+            let mut output = [0.0; 1_200];
+            let count = mixer.read(1.0, &mut output);
+            let last = [output[count - 2], output[count - 1]];
+            for (sample, gain) in last.into_iter().zip(gains) {
+                assert!((sample - 0.2 * gain).abs() < 1e-6);
+            }
+        }
+    }
 
     #[test]
     fn register_write_and_read_round_trips() {
-        let mut psg = Ay38910::new();
-        psg.address_w(0x08);
-        psg.data_w(0x0F);
-        psg.address_w(0x08);
+        let mut psg = psg::<PSG_VARIANT_AY_3_8910>();
+        write_register(&mut psg, (0, 0x08, 0x0F));
+        assert_eq!(psg.selected_register(), 0x08);
         assert_eq!(psg.data_r(), 0x0F);
     }
 
     #[test]
-    fn input_ports_read_external_state_when_configured_as_input() {
-        let mut psg = Ay38910::new();
+    fn ports_read_the_external_state_as_inputs_and_the_latch_as_outputs() {
+        let mut psg = psg::<PSG_VARIANT_AY_3_8910>();
         psg.set_port_a_input(0xA5);
-        // Register 0x07 defaults to 0: port A is an input.
-        psg.address_w(0x0E);
-        assert_eq!(psg.data_r(), 0xA5);
-    }
-
-    #[test]
-    fn enabled_tone_produces_a_non_silent_frame() {
-        let mut psg = Ay38910::new();
-        // Channel A tone period.
-        psg.address_w(0x00);
-        psg.data_w(0x40);
-        psg.address_w(0x01);
-        psg.data_w(0x00);
-        // Mixer: enable tone A (active-low: clear bit 0), disable noise.
-        psg.address_w(0x07);
-        psg.data_w(0x3E);
-        // Channel A amplitude max.
-        psg.address_w(0x08);
-        psg.data_w(0x0F);
-
-        let mut output = vec![0.0f32; 4096];
-        psg.configure_audio(1_996_800, Clock::new(Rate::from_hertz(3_993_600)));
-        let written = psg.mix_samples(48_000, 1.0, &mut output);
-        assert!(written > 0);
-        assert!(
-            output[..written].iter().any(|&s| s != 0.0),
-            "an enabled tone should produce a non-silent frame"
-        );
-    }
-
-    #[test]
-    fn ultrasonic_tone_is_silent_not_aliased() {
-        // A tone left latched at period 0 (ultrasonic) with tone enabled, noise
-        // disabled and maximum amplitude must not oscillate into the audible band:
-        // the channel holds a constant level (Galaxian PSG "latched tone" regression).
-        let mut psg = Ay38910::new();
-        // Channel A tone period 0 (fine and coarse both zero, the power-on state).
-        // Mixer: enable tone A (clear bit 0), disable noise (set bits 3-5).
-        psg.address_w(0x07);
-        psg.data_w(0x3E);
-        // Channel A amplitude maximum.
-        psg.address_w(0x08);
-        psg.data_w(0x0F);
-
-        let mut output = vec![0.0f32; 4096];
-        psg.configure_audio(2_000_000, Clock::new(Rate::from_hertz(4_000_000)));
-        let written = psg.mix_samples(48_000, 1.0, &mut output);
-        assert!(written > 0);
-        let first = output[0];
-        assert!(
-            output[..written].iter().all(|&s| s == first),
-            "an ultrasonic tone must hold a constant level, not oscillate"
-        );
-    }
-
-    #[test]
-    fn envelope_shape_write_resets_state() {
-        let mut psg = Ay38910::new();
-        psg.address_w(0x0D);
-        psg.data_w(0x08);
-        assert_eq!(psg.state.engine.envelope_state, 0);
-    }
-
-    #[test]
-    fn ym2149_uses_distinct_envelope_steps() {
-        let mut psg = Ym2149::new();
-        psg.state.engine.regs.write(0x07, 0x3F);
-        psg.state.engine.regs.write(0x08, 0x10);
-        psg.state.engine.regs.write(0x0D, 0x04);
-        psg.state.engine.envelope_state = 1;
-        let first = psg.state.engine.output::<PSG_VARIANT_YM2149>(0)[0];
-        psg.state.engine.envelope_state = 2;
-        let second = psg.state.engine.output::<PSG_VARIANT_YM2149>(0)[0];
-        assert_ne!(first, second);
-    }
-
-    #[test]
-    fn rational_clock_matches_an_equivalent_integer_clock() {
-        let mut rational = Ym2149::new();
-        let mut integer = Ym2149::new();
-        for psg in [&mut rational, &mut integer] {
-            psg.address_w(0x07);
-            psg.data_w(0x3E);
-            psg.address_w(0x08);
-            psg.data_w(0x0F);
+        psg.set_port_b_input(0x5A);
+        for (register, input) in [(0x0E, 0xA5), (0x0F, 0x5A)] {
+            write_register(&mut psg, (0, 7, 0x00));
+            write_register(&mut psg, (0, register, 0x33));
+            assert_eq!(psg.data_r(), input);
+            write_register(&mut psg, (0, 7, 0xC0));
+            psg.address_w(register);
+            assert_eq!(psg.data_r(), 0x33);
         }
-        let mut rational_output = [0.0; 256];
-        let mut integer_output = [0.0; 256];
-        let cycle_clock = Clock::new(Rate::from_hertz(3_579_546));
-        rational.configure_audio_rational(3_579_546, 2, cycle_clock);
-        integer.configure_audio(1_789_773, cycle_clock);
-        let rational_count = rational.mix_samples(10_000, 1.0, &mut rational_output);
-        let integer_count = integer.mix_samples(10_000, 1.0, &mut integer_output);
-        assert_eq!(rational_count, integer_count);
-        assert_eq!(rational_output, integer_output);
+        assert!(psg.port_a_is_output() && psg.port_b_is_output());
+        assert_eq!([psg.port_a_output(), psg.port_b_output()], [0x33; 2]);
     }
 
     #[test]
-    fn separate_channels_sum_to_the_mono_mix() {
-        let mut mono = Ay38910::new();
-        for (register, value) in [(0, 0x40), (2, 0x55), (7, 0x2C), (8, 15), (9, 12), (10, 9)] {
-            mono.address_w(register);
-            mono.data_w(value);
+    fn restored_psg_continues_bit_identically() {
+        const SPLIT: u64 = 100_003;
+        const WAITING: u64 = SPLIT + 700;
+        const END: u64 = 400_000;
+        for seed in 0..4 {
+            let mut mixer = StereoMixer::default();
+            let mut original = psg::<PSG_VARIANT_YM2149>();
+            let start = random_writes(seed, 0..SPLIT);
+            play(&mut original, &mut mixer, &start, 20_000, 0..SPLIT);
+            for write in random_writes(seed + 100, SPLIT..WAITING) {
+                write_register(&mut original, write);
+            }
+
+            let encoded = save_state::encode_runtime_state(&original.capture_state());
+            let decoded = save_state::decode_runtime_state(&encoded, 1 << 16).unwrap();
+            let mut restored = psg::<PSG_VARIANT_YM2149>();
+            restored.restore_state(decoded).unwrap();
+            assert_eq!(restored.state, original.state);
+            let mut restored_mixer = StereoMixer::default();
+            restored_mixer.restore_state(mixer.capture_state()).unwrap();
+
+            let rest = random_writes(seed + 200, WAITING..END);
+            let expected = play(&mut original, &mut mixer, &rest, 20_000, SPLIT..END);
+            let output = play(
+                &mut restored,
+                &mut restored_mixer,
+                &rest,
+                20_000,
+                SPLIT..END,
+            );
+            assert!(output.iter().any(|sample| *sample > 0.1));
+            assert_eq!(output, expected);
         }
-        mono.configure_audio(2_000_000, Clock::new(Rate::from_hertz(8_000_000)));
-        let mut separate = mono.clone();
-        let mut sums = Vec::new();
-        separate.render_channels(80_000, |channels| sums.push(channels.iter().sum::<i32>()));
-        mono.sync(80_000);
-        assert_eq!(sums.len(), 480);
-        assert_eq!(sums, mono.state.pending_samples);
-        assert!(separate.state.pending_samples.is_empty());
     }
 
     #[test]
-    fn timed_write_changes_only_later_samples() {
-        let mut psg = Ym2149::new();
-        psg.configure_audio(SLOW_INPUT_CLOCK_HZ, SLOW_CYCLE_CLOCK);
-        psg.address_w(0x07);
-        psg.data_w(0x3F);
-        psg.address_w(0x08);
-        psg.data_w_at(0x0F, 500);
-
-        let mut output = [0.0; 200];
-        assert_eq!(psg.mix_samples(1_000, 1.0, &mut output), 200);
-        assert_eq!(output[..100], [0.0; 100]);
-        assert!(output[100..].iter().all(|&sample| sample > 0.0));
+    fn invalid_states_are_rejected() {
+        let mut target = psg::<PSG_VARIANT_AY_3_8910>();
+        let mut disordered = psg::<PSG_VARIANT_AY_3_8910>();
+        write_register(&mut disordered, (20, 8, 1));
+        write_register(&mut disordered, (10, 8, 2));
+        assert!(target.restore_state(disordered.capture_state()).is_err());
+        let other_clock = Ay38910::new(INPUT_CLOCK_HZ, 1, Clock::new(Rate::from_hertz(5_000_000)));
+        assert!(target.restore_state(other_clock.capture_state()).is_err());
+        let mut state = target.capture_state();
+        state.address = 16;
+        assert!(target.restore_state(state).is_err());
     }
 
     #[test]
-    fn register_writes_do_not_change_pending_audio() {
-        fn configured() -> Ym2149 {
-            let mut psg = Ym2149::new();
-            psg.configure_audio(SLOW_INPUT_CLOCK_HZ, SLOW_CYCLE_CLOCK);
-            psg.address_w(0x07);
-            psg.data_w(0x3F);
-            psg.address_w(0x08);
-            psg.data_w(0x0F);
-            psg
-        }
-
-        let mut uninterrupted = configured();
-        let mut expected = [0.0; 200];
-        uninterrupted.mix_samples(1_000, 1.0, &mut expected);
-
-        let mut buffered = configured();
-        let mut first = [0.0; 20];
-        buffered.mix_samples(1_000, 1.0, &mut first);
-        buffered.data_w_at(0, 1_000);
-        let mut second = [0.0; 180];
-        buffered.mix_samples(1_000, 1.0, &mut second);
-
-        assert_eq!(&expected[..20], &first);
-        assert_eq!(&expected[20..], &second);
-        let mut after_write = [0.0; 20];
-        buffered.mix_samples(1_100, 1.0, &mut after_write);
-        assert_eq!(after_write, [0.0; 20]);
-    }
-
-    #[test]
-    fn save_state_preserves_pending_native_samples() {
-        let mut psg = Ym2149::new();
-        psg.configure_audio(SLOW_INPUT_CLOCK_HZ, SLOW_CYCLE_CLOCK);
-        psg.address_w(0x07);
-        psg.data_w(0x3F);
-        psg.address_w(0x08);
-        psg.data_w(0x0F);
-        let mut small_output = [0.0; 20];
-        psg.mix_samples(1_000, 1.0, &mut small_output);
-        assert_eq!(psg.state.pending_samples.len(), 90);
-
-        let encoded = save_state::encode_runtime_state(&psg.capture_state());
-        let decoded = save_state::decode_runtime_state(&encoded, 1 << 20).unwrap();
-        let mut restored = Ym2149::new();
-        restored.configure_audio(SLOW_INPUT_CLOCK_HZ, SLOW_CYCLE_CLOCK);
-        restored.restore_state(decoded).unwrap();
-
-        assert_eq!(restored.state.pending_samples, psg.state.pending_samples);
-    }
-
-    #[test]
-    fn uneven_steps_mix_exactly_the_complete_output_frames() {
-        const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(3_579_545));
-        let mut psg = Ym2149::new();
-        psg.configure_audio(1_789_773, CYCLE_CLOCK);
-        let mut output = [0.0; 2_048];
-        let mut cycle = 0;
-        let mut values = 0;
-        for step in 0..10_000 {
-            cycle += step * 7_919 % 30_000;
-            values += psg.mix_samples(cycle, 1.0, &mut output);
-            assert_eq!(values as u64 / 2, CYCLE_CLOCK.time(cycle).frame());
-        }
+    fn blocks_make_no_allocation() {
+        const BLOCK_CYCLES: u64 = 20_000;
+        let mut mixer = StereoMixer::default();
+        let mut psg = psg::<PSG_VARIANT_AY_3_8910>();
+        let mut output = [0.0; 480];
+        let mut play_blocks = |psg: &mut Ay38910, blocks: Range<u64>| {
+            count_allocations(|| {
+                for block in blocks {
+                    let start = block * BLOCK_CYCLES;
+                    for write in 0..RESERVED_EVENTS as u64 {
+                        psg.address_w(write as u8 % 14);
+                        psg.data_w((write * 7 + block) as u8, start + write * 9);
+                    }
+                    mixer.open_block(CYCLE_CLOCK.time(start + BLOCK_CYCLES));
+                    psg.write(&mut mixer);
+                    mixer.read(1.0, &mut output);
+                }
+            })
+            .0
+        };
+        assert_eq!(play_blocks(&mut psg, 0..20), 0);
+        let state = psg.capture_state();
+        psg.restore_state(state).unwrap();
+        assert_eq!(play_blocks(&mut psg, 20..40), 0);
     }
 }

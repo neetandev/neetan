@@ -7,24 +7,19 @@
 //! - Four drum resonators, triggered by port B of the third PSG.
 //! - An 8253 timer whose counter 2 raises the interrupt of the board.
 //!
-//! # Drum voices
+//! # Sound
 //!
-//! The drum voices were derived as educated guesses from photos of the board:
-//! - The frequencies and decay times were calculated from the resistor and
-//!   capacitor values that were readable in the photos. The circuit itself was
-//!   inferred, since the traces could not be followed.
-//! - The high tom was the least certain. The marking of its capacitor C1 was
-//!   unreadable and its value of 18 nF was assumed.
-//! - The assignment of the trigger bits to the drums and the relative loudness
-//!   were taken from NP21W. No measurement of a real board confirmed them.
+//! The PSGs and the drums write to the mixer with the times of their register
+//! writes. The volume stage scales all of them at the CPU cycle of the write.
 
-use std::f64::consts::TAU;
+mod drums;
 
-use step_synthesis::{Clock, Rate};
+use drums::{Drums, DrumsState};
+use step_synthesis::{Clock, Rate, StereoMixer};
 
 use crate::{
     i8253_pit::{I8253Pit, I8253PitState, PIT_CTRL_RL, WriteResult},
-    psg::{Ay38910, CHANNEL_PEAK, PsgState},
+    psg::{Ay38910, FULL_VOLUME, PsgState},
 };
 
 save_state::runtime_state_enum! {
@@ -81,29 +76,18 @@ const CONTROL_ADDRESS_SELECT: u8 = 0x40;
 
 /// Trigger bits of the drum port that drive a resonator.
 const DRUM_TRIGGER_MASK: u8 = 0x0F;
-/// Number of drum resonators.
-const DRUM_COUNT: usize = 4;
-/// Sounding time of a drum, in decay time constants (104 dB of decay).
-const DRUM_LENGTH_TIME_CONSTANTS: f64 = 12.0;
-/// Rounding margin for the energy of a restored drum.
-const DRUM_ENERGY_TOLERANCE: f64 = 1.0E-6;
-
-/// Full volume of the volume stage.
-const VOLUME_MAXIMUM: f32 = 255.0;
-
 /// Output level of one PSG channel at full volume. It equals the level of one
 /// SSG channel of the PC-9801-26K.
 const CHANNEL_OUTPUT_PEAK: f32 = 1.0 / 6.0;
-/// Factor from a PSG channel level to the output.
-const PSG_SCALE: f32 = CHANNEL_OUTPUT_PEAK / CHANNEL_PEAK;
 /// Share of channel B on each side. Both sides together carry the power of one
 /// full channel.
 const CENTER_LEVEL: f32 = std::f32::consts::FRAC_1_SQRT_2;
-/// Peak of a square wave channel in the units of the drum amplitudes.
-const DRUM_REFERENCE_PEAK: f64 = 3072.0;
-/// Factor from a drum amplitude to the output. A PSG channel swings by half of
-/// its peak level around its center.
-const DRUM_SCALE: f64 = CHANNEL_OUTPUT_PEAK as f64 / 2.0 / DRUM_REFERENCE_PEAK;
+/// Left and right level of the three channels of a PSG: left, center and right.
+const CHANNEL_GAINS: [[f32; 2]; 3] = [
+    [CHANNEL_OUTPUT_PEAK, 0.0],
+    [CHANNEL_OUTPUT_PEAK * CENTER_LEVEL; 2],
+    [0.0, CHANNEL_OUTPUT_PEAK],
+];
 
 /// Bits of a timer control word that select the counter.
 const TIMER_SELECT_SHIFT: u8 = 6;
@@ -252,115 +236,16 @@ pub struct SoundboardAmd98State {
 }}
 
 save_state::runtime_state! {
-/// Oscillation of one drum resonator.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-struct DrumState {
-    current: f64,
-    next: f64,
-    remaining_samples: u32,
-}}
-
-save_state::runtime_state! {
 /// Complete AMD-98 synthesis, timer and pending-action state.
 #[derive(Debug, Clone)]
 pub struct SoundboardAmd98RuntimeState {
     board: SoundboardAmd98State,
     timer: I8253PitState,
     psgs: [PsgState; PSG_COUNT],
-    drums: [DrumState; DRUM_COUNT],
-    pending_samples: Vec<[f32; 2]>,
+    drums: DrumsState,
     cpu_clock_hz: u32,
-    sample_rate: u32,
     pending_actions: Vec<SoundboardAmd98Action>,
 }}
-
-/// Sound of one drum resonator: a decaying sine wave.
-struct DrumVoice {
-    frequency_hz: f64,
-    time_constant_seconds: f64,
-    amplitude: f64,
-}
-
-/// The drums in the order of their trigger bits: bass drum, low tom, high tom and
-/// snare drum. All values were derived as educated guesses from photos of the
-/// board, see the module documentation.
-const DRUM_VOICES: [DrumVoice; DRUM_COUNT] = [
-    DrumVoice {
-        frequency_hz: 50.3,
-        time_constant_seconds: 0.1,
-        amplitude: 24_000.0,
-    },
-    DrumVoice {
-        frequency_hz: 172.5,
-        time_constant_seconds: 0.0385,
-        amplitude: 6_400.0,
-    },
-    DrumVoice {
-        frequency_hz: 206.0,
-        time_constant_seconds: 0.039,
-        amplitude: 9_600.0,
-    },
-    DrumVoice {
-        frequency_hz: 172.5,
-        time_constant_seconds: 0.0385,
-        amplitude: 12_000.0,
-    },
-];
-
-/// Coefficients of the two-pole recursion that generates one drum.
-#[derive(Debug, Clone, Copy)]
-struct DrumRecursion {
-    current_factor: f64,
-    previous_factor: f64,
-    first_sample: f64,
-    length_samples: u32,
-}
-
-impl DrumRecursion {
-    /// Derives the recursion of a drum for the given sample rate.
-    fn new(voice: &DrumVoice, sample_rate: u32) -> Self {
-        let sample_rate = f64::from(sample_rate);
-        let angle = TAU * voice.frequency_hz / sample_rate;
-        let decay = (-1.0 / (voice.time_constant_seconds * sample_rate)).exp();
-        Self {
-            current_factor: 2.0 * decay * angle.cos(),
-            previous_factor: -decay * decay,
-            first_sample: voice.amplitude * DRUM_SCALE * decay * angle.sin(),
-            length_samples: (DRUM_LENGTH_TIME_CONSTANTS * voice.time_constant_seconds * sample_rate)
-                as u32,
-        }
-    }
-
-    /// Returns the state of a resonator at the start of its oscillation.
-    fn trigger(&self) -> DrumState {
-        DrumState {
-            current: 0.0,
-            next: self.first_sample,
-            remaining_samples: self.length_samples,
-        }
-    }
-
-    /// Returns whether a triggered resonator can have the given state. The energy of
-    /// the oscillation is highest at the trigger and only falls afterward.
-    fn can_reach(&self, state: &DrumState) -> bool {
-        let energy = state.next * state.next
-            - self.current_factor * state.next * state.current
-            - self.previous_factor * state.current * state.current;
-        let trigger_energy = self.first_sample * self.first_sample;
-        state.remaining_samples <= self.length_samples
-            && energy <= trigger_energy * (1.0 + DRUM_ENERGY_TOLERANCE)
-    }
-
-    /// Returns the current sample and advances the oscillation.
-    fn advance(&self, state: &mut DrumState) -> f32 {
-        let sample = state.current;
-        let following = self.current_factor * state.next + self.previous_factor * state.current;
-        state.current = state.next;
-        state.next = following;
-        state.remaining_samples -= 1;
-        sample as f32
-    }
-}
 
 /// System Sacom AMD-98 sound board.
 pub struct SoundboardAmd98 {
@@ -368,12 +253,8 @@ pub struct SoundboardAmd98 {
     pub state: SoundboardAmd98State,
     timer: I8253Pit,
     psgs: [Ay38910; PSG_COUNT],
-    drums: [DrumState; DRUM_COUNT],
-    drum_recursions: [DrumRecursion; DRUM_COUNT],
-    /// Mixed stereo samples not yet collected, without the host volume.
-    pending_samples: Vec<[f32; 2]>,
+    drums: Drums,
     cpu_clock_hz: u32,
-    sample_rate: u32,
     drum_warning_issued: bool,
     /// Actions accumulated since the last `drain_actions()`.
     pending_actions: Vec<SoundboardAmd98Action>,
@@ -382,13 +263,11 @@ pub struct SoundboardAmd98 {
 }
 
 impl SoundboardAmd98 {
-    /// Creates a board in the power-on state for the given CPU clock and sample
-    /// rate.
-    pub fn new(cpu_clock_hz: u32, sample_rate: u32) -> Self {
+    /// Creates a board in the power-on state for the given CPU clock.
+    pub fn new(cpu_clock_hz: u32) -> Self {
         let cycle_clock = Clock::new(Rate::from_hertz(cpu_clock_hz));
         let psgs = std::array::from_fn(|_| {
-            let mut psg = Ay38910::new();
-            psg.configure_audio(PSG_CLOCK_HZ, cycle_clock);
+            let mut psg = Ay38910::new(PSG_CLOCK_HZ, 1, cycle_clock);
             psg.set_port_a_input(JOYSTICK_IDLE);
             psg.set_port_b_input(PORT_PULL_UP);
             psg
@@ -407,29 +286,22 @@ impl SoundboardAmd98 {
             },
             timer: I8253Pit::new_zeroed(),
             psgs,
-            drums: [DrumState::default(); DRUM_COUNT],
-            drum_recursions: DRUM_VOICES
-                .each_ref()
-                .map(|voice| DrumRecursion::new(voice, sample_rate)),
-            pending_samples: Vec::with_capacity(sample_rate as usize / 10),
+            drums: Drums::new(cycle_clock),
             cpu_clock_hz,
-            sample_rate,
             drum_warning_issued: false,
             pending_actions: Vec::new(),
             action_buffer: Vec::new(),
         }
     }
 
-    /// Captures registers, phases, timing, pending audio and pending actions.
+    /// Captures registers, phases, timing, waiting sound changes and pending actions.
     pub fn capture_state(&self) -> SoundboardAmd98RuntimeState {
         SoundboardAmd98RuntimeState {
             board: self.state.clone(),
             timer: self.timer.capture_state(),
             psgs: self.psgs.each_ref().map(Ay38910::capture_state),
-            drums: self.drums,
-            pending_samples: self.pending_samples.clone(),
+            drums: self.drums.capture_state(),
             cpu_clock_hz: self.cpu_clock_hz,
-            sample_rate: self.sample_rate,
             pending_actions: self.pending_actions.clone(),
         }
     }
@@ -441,28 +313,19 @@ impl SoundboardAmd98 {
         state: SoundboardAmd98RuntimeState,
         current_cycle: u64,
     ) -> Result<(), save_state::StateValidationError> {
-        if state.cpu_clock_hz != self.cpu_clock_hz || state.sample_rate != self.sample_rate {
+        if state.cpu_clock_hz != self.cpu_clock_hz {
             return Err(save_state::StateValidationError::new(
                 "AMD-98 clock configuration differs",
             ));
         }
         if state.board.irq_line != self.state.irq_line
             || state.board.timer_cycle_remainder >= u64::from(TIMER_CLOCK_HZ)
-            || state
-                .drums
-                .iter()
-                .zip(&self.drum_recursions)
-                .any(|(drum, recursion)| !recursion.can_reach(drum))
-            || state
-                .pending_samples
-                .iter()
-                .flatten()
-                .any(|sample| !sample.is_finite())
         {
             return Err(save_state::StateValidationError::new(
-                "AMD-98 interrupt, timer or audio state is invalid",
+                "AMD-98 interrupt or timer state is invalid",
             ));
         }
+        self.drums.validate_state(&state.drums)?;
         let mut timer = I8253Pit::new_zeroed();
         timer.restore_state(state.timer);
         if let Some(fire_cycle) = state.board.timer_fire_cycle
@@ -479,10 +342,7 @@ impl SoundboardAmd98 {
         self.psgs = psgs;
         self.state = state.board;
         self.timer = timer;
-        self.drums = state.drums;
-        self.pending_samples.clear();
-        self.pending_samples
-            .extend_from_slice(&state.pending_samples);
+        self.drums.restore_state(state.drums);
         self.pending_actions = state.pending_actions;
         self.action_buffer.clear();
         Ok(())
@@ -524,13 +384,12 @@ impl SoundboardAmd98 {
         if !self.state.psg_selected[index] {
             return;
         }
-        self.sync(current_cycle);
-        self.psgs[index].data_w(value);
+        self.psgs[index].data_w(value, current_cycle);
         if matches!(
             self.psgs[index].selected_register(),
             REGISTER_MIXER | REGISTER_PORT_B
         ) {
-            self.update_third_psg_bus();
+            self.update_third_psg_bus(current_cycle);
         }
     }
 
@@ -640,61 +499,21 @@ impl SoundboardAmd98 {
         !self.pending_actions.is_empty()
     }
 
-    /// Mixes the stereo audio elapsed through `current_cycle` into `output`
-    /// (`[L, R, ...]`).
-    pub fn generate_samples(&mut self, current_cycle: u64, volume: f32, output: &mut [f32]) {
-        self.sync(current_cycle);
-        let frame_count = self.pending_samples.len().min(output.len() / 2);
-        for (frame, sample) in output
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(self.pending_samples.drain(..frame_count))
-        {
-            frame[0] += sample[0] * volume;
-            frame[1] += sample[1] * volume;
-        }
-    }
-
-    /// Renders all sound sources through `current_cycle` into the pending samples.
-    fn sync(&mut self, current_cycle: u64) {
-        let start = self.pending_samples.len();
+    /// Writes the sound of the open block of `mixer`.
+    pub fn write(&mut self, mixer: &mut StereoMixer) {
         for psg in &mut self.psgs {
-            let mut position = start;
-            psg.render_channels(current_cycle, |channels| {
-                if position == self.pending_samples.len() {
-                    self.pending_samples.push([0.0; 2]);
-                }
-                let [left, center, right] = channels.map(|level| level as f32 * PSG_SCALE);
-                let frame = &mut self.pending_samples[position];
-                frame[0] += left + center * CENTER_LEVEL;
-                frame[1] += right + center * CENTER_LEVEL;
-                position += 1;
-            });
+            psg.write_stereo(mixer, CHANNEL_GAINS);
         }
-        for (drum, recursion) in self.drums.iter_mut().zip(&self.drum_recursions) {
-            for frame in &mut self.pending_samples[start..] {
-                if drum.remaining_samples == 0 {
-                    break;
-                }
-                let sample = recursion.advance(drum);
-                frame[0] += sample;
-                frame[1] += sample;
-            }
-        }
-        let volume = self.board_volume();
-        for sample in self.pending_samples[start..].iter_mut().flatten() {
-            *sample *= volume;
-        }
+        self.drums.write(mixer);
     }
 
-    /// Returns the linear gain of the volume stage.
-    fn board_volume(&self) -> f32 {
+    /// Returns the linear volume of the volume stage.
+    fn board_volume(&self) -> u8 {
         let psg = &self.psgs[THIRD_PSG];
         if self.state.volume_written && psg.port_a_is_output() {
-            f32::from(psg.port_a_output()) / VOLUME_MAXIMUM
+            psg.port_a_output()
         } else {
-            1.0
+            FULL_VOLUME
         }
     }
 
@@ -717,7 +536,7 @@ impl SoundboardAmd98 {
     /// Applies the present levels of the data and control lines to the third PSG.
     /// Its latches are open for as long as BDIR is active. The address latch also
     /// decides whether the chip takes part in the following data cycles.
-    fn update_third_psg_bus(&mut self) {
+    fn update_third_psg_bus(&mut self, current_cycle: u64) {
         let data = self.port_b_pins(SoundboardAmd98Psg::First);
         let control = self.port_b_pins(SoundboardAmd98Psg::Second);
         let bus_cycle = ThirdPsgBusCycle::from_control_lines(control);
@@ -734,43 +553,42 @@ impl SoundboardAmd98 {
             }
             ThirdPsgBusCycle::WriteData => {
                 if changed {
-                    self.write_third_psg(data);
+                    self.write_third_psg(data, current_cycle);
                 }
             }
         }
     }
 
     /// Writes the selected register of the third PSG.
-    fn write_third_psg(&mut self, value: u8) {
+    fn write_third_psg(&mut self, value: u8, current_cycle: u64) {
         if !self.state.psg_selected[THIRD_PSG] {
             return;
         }
         let psg = &mut self.psgs[THIRD_PSG];
         let previous_triggers = psg.port_b_output();
-        psg.data_w(value);
+        psg.data_w(value, current_cycle);
         match psg.selected_register() {
             REGISTER_PORT_A => self.state.volume_written = true,
-            REGISTER_PORT_B => self.trigger_drums(value, previous_triggers),
+            REGISTER_PORT_B => self.trigger_drums(value, previous_triggers, current_cycle),
             _ => {}
         }
+        let volume = self.board_volume();
+        for psg in &mut self.psgs {
+            psg.set_volume(volume, current_cycle);
+        }
+        self.drums.set_volume(volume, current_cycle);
     }
 
     /// Starts the drums whose trigger line rises and issues a warning the first
     /// time an unconnected trigger bit is set.
-    fn trigger_drums(&mut self, value: u8, previous: u8) {
+    fn trigger_drums(&mut self, value: u8, previous: u8, current_cycle: u64) {
         if !self.drum_warning_issued && value & !DRUM_TRIGGER_MASK != 0 {
             self.drum_warning_issued = true;
             common::warn!("AMD-98: the game sets unused bits of the drum port ({value:02X}h)");
         }
-        if !self.psgs[THIRD_PSG].port_b_is_output() {
-            return;
-        }
-        let rising = value & !previous;
-        for (bit, (drum, recursion)) in self.drums.iter_mut().zip(&self.drum_recursions).enumerate()
-        {
-            if rising & (1 << bit) != 0 {
-                *drum = recursion.trigger();
-            }
+        if self.psgs[THIRD_PSG].port_b_is_output() {
+            let rising = value & !previous & DRUM_TRIGGER_MASK;
+            self.drums.trigger(rising, current_cycle);
         }
     }
 
@@ -864,10 +682,16 @@ impl SoundboardAmd98 {
 
 #[cfg(test)]
 mod tests {
+    use allocation_counter::count_allocations;
+
     use super::*;
 
     const CPU_CLOCK: u32 = 8_000_000;
-    const SAMPLE_RATE: u32 = 48_000;
+    const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(CPU_CLOCK));
+    /// Delay of the mixer in frames.
+    const MIXER_DELAY: usize = 47;
+    /// Frames from a change until the output is settled.
+    const SETTLED_FRAMES: usize = 100;
     const CPU_CYCLES_PER_TIMER_TICK: u64 = 4;
 
     /// Amplitude register of channel A.
@@ -876,11 +700,7 @@ mod tests {
     const REGISTER_AMPLITUDE_C: u8 = 0x0A;
 
     fn new_board() -> SoundboardAmd98 {
-        SoundboardAmd98::new(CPU_CLOCK, SAMPLE_RATE)
-    }
-
-    fn cycle_of_sample(sample: u64) -> u64 {
-        (sample * u64::from(CPU_CLOCK)).div_ceil(u64::from(SAMPLE_RATE))
+        SoundboardAmd98::new(CPU_CLOCK)
     }
 
     fn write_register(
@@ -925,18 +745,22 @@ mod tests {
         strobe(board, value, &[0x41, 0x00], cycle);
     }
 
-    fn render(board: &mut SoundboardAmd98, first: u64, count: u64) -> Vec<[f32; 2]> {
-        let mut output = vec![0.0; count as usize * 2];
-        board.generate_samples(cycle_of_sample(first + count), 1.0, &mut output);
-        output.as_chunks::<2>().0.to_vec()
+    /// Plays the block of `mixer` up to `end_cycle`.
+    fn play_block(
+        board: &mut SoundboardAmd98,
+        mixer: &mut StereoMixer,
+        end_cycle: u64,
+    ) -> Vec<[f32; 2]> {
+        mixer.open_block(CYCLE_CLOCK.time(end_cycle));
+        board.write(mixer);
+        let mut output = vec![0.0; 100_000];
+        let count = mixer.read(1.0, &mut output);
+        output[..count].as_chunks::<2>().0.to_vec()
     }
 
-    fn render_drum(bit: u8, count: u64) -> Vec<[f32; 2]> {
-        let mut board = new_board();
-        enable_third_psg(&mut board);
-        write_third(&mut board, REGISTER_MIXER, 0xFF, 0);
-        write_third(&mut board, REGISTER_PORT_B, 1 << bit, 0);
-        render(&mut board, 0, count)
+    /// Plays the logged changes of a new board up to `end_cycle`.
+    fn play(board: &mut SoundboardAmd98, end_cycle: u64) -> Vec<[f32; 2]> {
+        play_block(board, &mut StereoMixer::default(), end_cycle)
     }
 
     #[test]
@@ -1015,7 +839,7 @@ mod tests {
                         write_third(&mut board, register, 0x0F, 0);
                     }
                 }
-                for frame in render(&mut board, 0, 32) {
+                for frame in &play(&mut board, 50_000)[SETTLED_FRAMES..] {
                     assert!((frame[0] - levels[0]).abs() < 1.0E-6);
                     assert!((frame[1] - levels[1]).abs() < 1.0E-6);
                 }
@@ -1023,39 +847,62 @@ mod tests {
         }
     }
 
+    /// Time of a step in frames from its samples, which end at `level`.
+    fn step_frame(samples: impl Iterator<Item = f32>, level: f32) -> f64 {
+        let missing: f64 = samples
+            .map(|sample| 1.0 - f64::from(sample) / f64::from(level))
+            .sum();
+        missing - 0.5 - MIXER_DELAY as f64
+    }
+
     #[test]
     fn register_writes_take_effect_at_their_cycle() {
-        let mut board = new_board();
-        enable_third_psg(&mut board);
+        const WRITE_CYCLE: u64 = 16_777;
+        let expected = WRITE_CYCLE as f64 * 48_000.0 / f64::from(CPU_CLOCK);
+        let register = REGISTER_AMPLITUDE_A;
+        let mut first = new_board();
+        enable_third_psg(&mut first);
         write_register(
-            &mut board,
+            &mut first,
             SoundboardAmd98Psg::First,
-            REGISTER_AMPLITUDE_A,
+            register,
             0x0F,
-            cycle_of_sample(100),
+            WRITE_CYCLE,
         );
-        let samples = render(&mut board, 0, 200);
-        assert!(samples[..100].iter().all(|frame| frame[0] == 0.0));
-        assert!(samples[100..].iter().all(|frame| frame[0] > 0.0));
+        let mut third = new_board();
+        enable_third_psg(&mut third);
+        write_third(&mut third, REGISTER_MIXER, 0xFF, 0);
+        write_third(&mut third, register, 0x0F, WRITE_CYCLE);
+        for board in [&mut first, &mut third] {
+            let samples = play(board, 50_000);
+            let left = samples.iter().map(|frame| frame[0]);
+            let error = step_frame(left, CHANNEL_OUTPUT_PEAK) - expected;
+            assert!(error.abs() < 1.0E-3, "{error} frames");
+        }
     }
 
     #[test]
     fn volume_register_scales_the_whole_board_at_its_cycle() {
+        const VOLUME_CYCLE: u64 = 100_001;
+        const VOLUME_FRAME: usize = 600;
         let mut reference = new_board();
         let mut scaled = new_board();
         for board in [&mut reference, &mut scaled] {
             enable_third_psg(board);
-            write_third(board, REGISTER_MIXER, 0xFF, 0);
+            write_third(board, REGISTER_MIXER, 0xF8, 0);
+            write_third(board, 0x00, 0x80, 0);
             for register in REGISTER_AMPLITUDE_A..=REGISTER_AMPLITUDE_C {
                 write_register(board, SoundboardAmd98Psg::First, register, 0x0F, 0);
+                write_third(board, register, 0x0C, 0);
             }
             write_third(board, REGISTER_PORT_B, 0x01, 0);
         }
-        write_third(&mut scaled, REGISTER_PORT_A, 51, cycle_of_sample(100));
-        let reference = render(&mut reference, 0, 200);
-        let scaled = render(&mut scaled, 0, 200);
-        assert_eq!(reference[..100], scaled[..100]);
-        for (full, quiet) in reference[100..].iter().zip(&scaled[100..]) {
+        write_third(&mut scaled, REGISTER_PORT_A, 51, VOLUME_CYCLE);
+        let reference = play(&mut reference, 400_000);
+        let scaled = play(&mut scaled, 400_000);
+        assert_eq!(reference[..VOLUME_FRAME], scaled[..VOLUME_FRAME]);
+        let settled = VOLUME_FRAME + SETTLED_FRAMES;
+        for (full, quiet) in reference[settled..].iter().zip(&scaled[settled..]) {
             for side in 0..2 {
                 assert!((full[side] * 0.2 - quiet[side]).abs() < 1.0E-6);
             }
@@ -1063,75 +910,80 @@ mod tests {
     }
 
     #[test]
-    fn drums_ring_with_their_frequency_decay_and_level() {
-        let expected = [
-            (50.3, 0.1, 24_000.0),
-            (172.5, 0.0385, 6_400.0),
-            (206.0, 0.039, 9_600.0),
-            (172.5, 0.0385, 12_000.0),
-        ];
-        for (bit, (frequency, time_constant, amplitude)) in expected.into_iter().enumerate() {
-            let samples = render_drum(bit as u8, 12_000);
-            assert!(samples.iter().all(|frame| frame[0] == frame[1]));
-            let left: Vec<f64> = samples.iter().map(|frame| f64::from(frame[0])).collect();
+    fn volume_change_has_the_exact_time_of_its_cycle() {
+        const VOLUME_CYCLE: u64 = 16_777;
+        let mut board = new_board();
+        enable_third_psg(&mut board);
+        write_third(&mut board, REGISTER_MIXER, 0xFF, 0);
+        write_third(&mut board, REGISTER_PORT_A, 0, 0);
+        write_register(
+            &mut board,
+            SoundboardAmd98Psg::Second,
+            REGISTER_AMPLITUDE_C,
+            0x0F,
+            0,
+        );
+        write_third(&mut board, REGISTER_PORT_A, 102, VOLUME_CYCLE);
+        let samples = play(&mut board, 50_000);
+        let right = samples.iter().map(|frame| frame[1]);
+        let expected = VOLUME_CYCLE as f64 * 48_000.0 / f64::from(CPU_CLOCK);
+        let error = step_frame(right, 0.4 * CHANNEL_OUTPUT_PEAK) - expected;
+        assert!(error.abs() < 1.0E-3, "{error} frames");
+    }
 
-            let crossings: Vec<f64> = left
-                .windows(2)
-                .enumerate()
-                .skip(1)
-                .filter(|(_, pair)| pair[0] < 0.0 && pair[1] >= 0.0)
-                .map(|(index, pair)| index as f64 + pair[0] / (pair[0] - pair[1]))
-                .collect();
-            let periods = (crossings.len() - 1) as f64;
-            let measured_frequency =
-                periods * f64::from(SAMPLE_RATE) / (crossings[crossings.len() - 1] - crossings[0]);
-            assert!((measured_frequency / frequency - 1.0).abs() < 0.001);
+    #[test]
+    fn volume_stage_is_open_without_an_output_port() {
+        let mut board = new_board();
+        enable_third_psg(&mut board);
+        write_register(
+            &mut board,
+            SoundboardAmd98Psg::First,
+            REGISTER_AMPLITUDE_A,
+            0x0F,
+            0,
+        );
+        write_third(&mut board, REGISTER_PORT_A, 0, 0);
+        write_third(&mut board, REGISTER_MIXER, 0xFF, 50_000);
+        write_third(&mut board, REGISTER_MIXER, 0xBF, 100_000);
+        let samples = play(&mut board, 150_000);
+        assert!((samples[290][0] - CHANNEL_OUTPUT_PEAK).abs() < 1.0E-6);
+        assert!(samples[590][0].abs() < 1.0E-6);
+        assert!((samples[890][0] - CHANNEL_OUTPUT_PEAK).abs() < 1.0E-6);
+    }
 
-            let period_samples = (f64::from(SAMPLE_RATE) / frequency).round() as usize;
-            let energy = |start: usize| -> f64 {
-                left[start..start + period_samples]
-                    .iter()
-                    .map(|sample| sample * sample)
-                    .sum()
-            };
-            let distance = 4 * period_samples;
-            let measured_time_constant = 2.0 * distance as f64
-                / f64::from(SAMPLE_RATE)
-                / (energy(0) / energy(distance)).ln();
-            assert!((measured_time_constant / time_constant - 1.0).abs() < 0.01);
-
-            let quarter_period = 0.25 / frequency;
-            let peak = left[(quarter_period * f64::from(SAMPLE_RATE)).round() as usize];
-            let expected_peak = amplitude * DRUM_SCALE * (-quarter_period / time_constant).exp();
-            assert!((peak / expected_peak - 1.0).abs() < 0.01);
+    /// Plays the bass drum with `writes` to the trigger register.
+    fn play_bass_drum(writes: &[(u64, u8)]) -> Vec<[f32; 2]> {
+        let mut board = new_board();
+        enable_third_psg(&mut board);
+        write_third(&mut board, REGISTER_MIXER, 0xFF, 0);
+        for &(cycle, value) in writes {
+            write_third(&mut board, REGISTER_PORT_B, value, cycle);
         }
+        play(&mut board, 400_000)
     }
 
     #[test]
     fn drum_starts_on_the_rising_trigger_and_restarts() {
-        let mut board = new_board();
-        enable_third_psg(&mut board);
-        write_third(&mut board, REGISTER_MIXER, 0xFF, 0);
-        write_third(&mut board, REGISTER_PORT_B, 0x01, 0);
-        let first_hit = render(&mut board, 0, 300);
-
-        write_third(&mut board, REGISTER_PORT_B, 0x01, cycle_of_sample(300));
-        let held = render(&mut board, 300, 300);
-        assert_eq!([first_hit.clone(), held].concat(), render_drum(0, 600));
-
-        write_third(&mut board, REGISTER_PORT_B, 0x00, cycle_of_sample(600));
-        write_third(&mut board, REGISTER_PORT_B, 0x01, cycle_of_sample(600));
-        assert_eq!(render(&mut board, 600, 300), first_hit);
-    }
-
-    #[test]
-    fn drum_ends_in_silence() {
-        let samples = render_drum(1, u64::from(SAMPLE_RATE));
+        // 100000 cycles are 600 frames.
+        let single = play_bass_drum(&[(0, 0x01)]);
+        assert!(single.iter().any(|frame| frame[0] > 0.1));
         assert!(
-            samples[SAMPLE_RATE as usize / 2..]
+            single[..MIXER_DELAY - 1]
                 .iter()
-                .all(|frame| *frame == [0.0; 2])
+                .all(|frame| frame[0].abs() < 1.0E-3)
         );
+        let held = play_bass_drum(&[(0, 0x01), (100_000, 0x01)]);
+        assert_eq!(held, single);
+
+        let released = play_bass_drum(&[(0, 0x01), (100_000, 0x00)]);
+        assert_eq!(released, single);
+        let restarted = play_bass_drum(&[(0, 0x01), (90_000, 0x00), (100_000, 0x01)]);
+        for (restarted, first) in restarted[600 + SETTLED_FRAMES..]
+            .iter()
+            .zip(&single[SETTLED_FRAMES..])
+        {
+            assert!((restarted[0] - first[0]).abs() < 1.0E-6);
+        }
     }
 
     #[test]
@@ -1202,7 +1054,7 @@ mod tests {
 
     #[test]
     fn timer_period_does_not_drift_on_an_uneven_cpu_clock() {
-        let mut board = SoundboardAmd98::new(4_915_200, SAMPLE_RATE);
+        let mut board = SoundboardAmd98::new(4_915_200);
         program_timer(&mut board, 0xB6, &[0x80, 0x3E]);
         let interrupts = interrupt_cycles(&mut board, 4_915_200 * 10);
         assert_eq!(interrupts.len(), 1_250);
@@ -1323,8 +1175,17 @@ mod tests {
         write_third(&mut board, REGISTER_PORT_B, 0x05, 0);
         strobe(&mut board, 0x09, &[0x40, 0x43], 0);
         program_timer(&mut board, 0xB6, &[0x80, 0x3E]);
-        let mut short_output = [0.0; 200];
-        board.generate_samples(50_123, 1.0, &mut short_output);
+        let mut mixer = StereoMixer::default();
+        play_block(&mut board, &mut mixer, 50_123);
+        write_register(
+            &mut board,
+            SoundboardAmd98Psg::First,
+            REGISTER_AMPLITUDE_A,
+            0x0E,
+            50_200,
+        );
+        write_third(&mut board, REGISTER_PORT_A, 180, 50_300);
+        write_third(&mut board, REGISTER_PORT_B, 0x0F, 50_400);
 
         let encoded = save_state::encode_runtime_state(&board.capture_state());
         let decoded: SoundboardAmd98RuntimeState =
@@ -1332,17 +1193,27 @@ mod tests {
         let mut restored = new_board();
         restored.restore_state(decoded.clone(), 50_123).unwrap();
         assert!(
-            SoundboardAmd98::new(CPU_CLOCK * 2, SAMPLE_RATE)
+            SoundboardAmd98::new(CPU_CLOCK * 2)
                 .restore_state(decoded, 50_123)
                 .is_err()
         );
 
+        let mut restored_mixer = StereoMixer::default();
+        restored_mixer.restore_state(mixer.capture_state()).unwrap();
+
         let mut outputs = Vec::new();
-        for board in [&mut board, &mut restored] {
+        for (board, mixer) in [
+            (&mut board, &mut mixer),
+            (&mut restored, &mut restored_mixer),
+        ] {
             strobe(board, 0x0B, &[0x40, 0x41, 0x40], 60_000);
             let counter = board.read_timer_counter(61_000);
             let interrupts = interrupt_cycles(board, 400_000);
-            outputs.push((counter, interrupts, render(board, 0, 4_000)));
+            let sound = [
+                play_block(board, mixer, 300_000),
+                play_block(board, mixer, 600_000),
+            ];
+            outputs.push((counter, interrupts, sound));
         }
         assert_eq!(outputs[0], outputs[1]);
         assert_eq!(
@@ -1353,16 +1224,19 @@ mod tests {
 
     #[test]
     fn restore_accepts_every_reachable_drum_and_timer_state() {
-        let mut board = SoundboardAmd98::new(4_915_200, SAMPLE_RATE);
+        let mut board = SoundboardAmd98::new(4_915_200);
         enable_third_psg(&mut board);
         write_third(&mut board, REGISTER_MIXER, 0xFF, 0);
         write_third(&mut board, REGISTER_PORT_B, 0x0F, 0);
         program_timer(&mut board, 0xB6, &[0x80, 0x3E]);
-        let mut output = [0.0; 4_000];
+        let mut mixer = StereoMixer::default();
+        let cycle_clock = Clock::new(Rate::from_hertz(4_915_200));
         for step in 1..400 {
             let cycle = step * 12_345;
-            board.generate_samples(cycle, 1.0, &mut output);
-            SoundboardAmd98::new(4_915_200, SAMPLE_RATE)
+            mixer.open_block(cycle_clock.time(cycle));
+            board.write(&mut mixer);
+            mixer.read(1.0, &mut []);
+            SoundboardAmd98::new(4_915_200)
                 .restore_state(board.capture_state(), cycle)
                 .unwrap();
             if board.state.timer_fire_cycle.unwrap() <= cycle {
@@ -1372,32 +1246,13 @@ mod tests {
     }
 
     #[test]
-    fn restore_rejects_unreachable_drum_and_timer_states() {
+    fn restore_rejects_unreachable_timer_states() {
         let mut board = new_board();
         enable_third_psg(&mut board);
         write_third(&mut board, REGISTER_MIXER, 0xFF, 0);
         write_third(&mut board, REGISTER_PORT_B, 0x01, 0);
         program_timer(&mut board, 0xB6, &[0xE8, 0x03]);
         let valid = board.capture_state();
-        let length = valid.drums[0].remaining_samples;
-        let peak = valid.drums[0].next;
-
-        let drums = [
-            (0.0, f64::NAN, length),
-            (f64::MAX, -f64::MAX, length),
-            (peak * 10.0, -peak * 10.0, length),
-            (0.0, peak, length + 1),
-        ];
-        for (current, next, remaining_samples) in drums {
-            let mut state = valid.clone();
-            state.drums[0] = DrumState {
-                current,
-                next,
-                remaining_samples,
-            };
-            assert!(board.restore_state(state, 0).is_err());
-        }
-
         for (fire_cycle, current_cycle) in [
             (3_999, 0),
             (4_002, 0),
@@ -1413,5 +1268,37 @@ mod tests {
                 .restore_state(valid, 4_000 + u64::from(CPU_CLOCK))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn blocks_make_no_allocation() {
+        const BLOCK_CYCLES: u64 = 40_000;
+        let mut board = new_board();
+        enable_third_psg(&mut board);
+        let mut mixer = StereoMixer::default();
+        let mut output = [0.0; 480];
+        let mut play_blocks = |board: &mut SoundboardAmd98, blocks: std::ops::Range<u64>| {
+            count_allocations(|| {
+                for block in blocks {
+                    let start = block * BLOCK_CYCLES;
+                    for write in 0..100 {
+                        let cycle = start + write * 300;
+                        let psg = SoundboardAmd98Psg::First;
+                        write_register(board, psg, write as u8 % 7, block as u8, cycle);
+                        write_register(board, psg, REGISTER_AMPLITUDE_A, write as u8, cycle);
+                        write_third(board, REGISTER_PORT_A, write as u8, cycle);
+                        write_third(board, REGISTER_PORT_B, write as u8 % 16, cycle);
+                    }
+                    mixer.open_block(CYCLE_CLOCK.time(start + BLOCK_CYCLES));
+                    board.write(&mut mixer);
+                    mixer.read(1.0, &mut output);
+                }
+            })
+            .0
+        };
+        assert_eq!(play_blocks(&mut board, 0..20), 0);
+        let state = board.capture_state();
+        board.restore_state(state, 20 * BLOCK_CYCLES).unwrap();
+        assert_eq!(play_blocks(&mut board, 20..40), 0);
     }
 }

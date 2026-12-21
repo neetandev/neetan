@@ -253,7 +253,7 @@ impl<T: TraceSink> MsxBus<T> {
             keyboard: MsxKeyboard::new(model.keyboard_layout()),
             psg: MsxPsg::new(
                 model.psg_keyboard_layout_bit(),
-                u64::from(model.clock_profile().master_clock_hz),
+                model.clock_profile().master_clock_hz,
                 PSG_CLOCK_DIVISOR,
                 model.main_clock_hz(),
             ),
@@ -682,6 +682,7 @@ impl<T: TraceSink> MsxBus<T> {
     /// sources add to the read frames.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
         self.mixer.open_block(CYCLE_CLOCK.time(self.current_cycle));
+        self.psg.write(&mut self.mixer);
         self.keyboard_click
             .write(&mut self.mixer, KEYBOARD_CLICK_VOLUME);
         self.memory
@@ -691,7 +692,6 @@ impl<T: TraceSink> MsxBus<T> {
         let output = &mut output[..count];
 
         let cpu_clock_hz = self.model.main_clock_hz();
-        self.psg.mix_samples(self.current_cycle, volume, output);
         self.memory.mix_cartridge_samples(
             self.current_cycle,
             cpu_clock_hz,
@@ -1729,6 +1729,14 @@ mod tests {
     }
 
     #[test]
+    fn psg_register_write_steps_at_its_exact_cycle() {
+        assert_exact_step(0.75 / 3.0, |bus| {
+            write_psg(bus, 7, 0x3F);
+            write_psg(bus, 8, 0x0F);
+        });
+    }
+
+    #[test]
     fn cartridge_dac_steps_at_its_exact_cycle() {
         assert_exact_step(0.75 * 8.0 / 7.0 * 0.5, |bus| {
             insert_with_mapper(bus, &[0; 0x2_0000], crate::CartridgeMapper::Majutsushi);
@@ -1894,5 +1902,52 @@ mod tests {
                 "{delay} frames instead of {expected} after {uptime_steps} audio steps"
             );
         }
+    }
+
+    fn write_psg(bus: &mut MsxBus, register: u8, value: u8) {
+        bus.psg.address_write(register);
+        bus.psg.data_write(value, bus.current_cycle);
+    }
+
+    #[test]
+    fn restored_bus_continues_the_psg_bit_identically() {
+        let play = |bus: &mut MsxBus| {
+            let mut frames = Vec::new();
+            for step in 1..=20 {
+                if step == 10 {
+                    write_psg(bus, 8, 0x1F);
+                }
+                bus.set_current_cycle(100_000 + step * 20_000);
+                let mut output = [0.0; 600];
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                frames.extend_from_slice(&output[..count]);
+            }
+            frames
+        };
+        let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
+        for (register, value) in [
+            (0, 0x35),
+            (6, 3),
+            (7, 0x2E),
+            (8, 12),
+            (10, 9),
+            (11, 90),
+            (13, 14),
+        ] {
+            write_psg(&mut bus, register, value);
+        }
+        bus.set_current_cycle(50_000);
+        bus.generate_audio_samples(1.0, &mut [0.0; 20]);
+        bus.set_current_cycle(100_000);
+        write_psg(&mut bus, 0, 0x41);
+        let state = bus.capture_runtime_state().expect("the state is captured");
+        let mut restored = MsxBus::new(MsxModel::Msx, 48_000);
+        restored
+            .restore_runtime_state(state)
+            .expect("the state is restored");
+
+        let expected = play(&mut bus);
+        assert!(expected.iter().any(|sample| *sample > 0.1));
+        assert_eq!(play(&mut restored), expected);
     }
 }

@@ -757,12 +757,6 @@ impl<C: OpnChip> OpnFm<C> {
         resampler
     }
 
-    /// Returns the constant delay between a register write and its sound in
-    /// output frames.
-    pub fn output_delay_frames(&self) -> usize {
-        self.resampler.primed_delay()
-    }
-
     /// Captures chip, timer, pending sample, and resampler history.
     pub fn capture_state(&self) -> OpnFmState<C::State, C::Native> {
         OpnFmState {
@@ -1343,7 +1337,7 @@ mod tests {
     #[test]
     fn output_delay_is_constant_over_the_playing_time() {
         let fm = OpnFm::<Ym2151>::new(4_000_000, 48_000, 4_000_000);
-        let expected = fm.output_delay_frames();
+        let expected = fm.resampler.primed_delay();
         for warmup_frames in [0, 1, 60, 3_600] {
             let delay = key_on_delay(warmup_frames);
             assert!(
@@ -1406,7 +1400,7 @@ mod tests {
         fm.reset(400_000);
         let mut output = vec![0.0f32; 9_600 * 2];
         fm.generate_samples(800_000, CPU_CLOCK_HZ, 1.0, &mut output);
-        let reset_frame = 4_800 + fm.output_delay_frames();
+        let reset_frame = 4_800 + fm.resampler.primed_delay();
         let before = &output[2_400..(reset_frame - 100) * 2];
         let after = &output[(reset_frame + 100) * 2..];
         assert!(before.iter().any(|sample| sample.abs() > 0.1));
