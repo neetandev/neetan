@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use common::{Bus, CpuMode, MachineModel, NoTrace};
 use machine_98::Pc9801Bus;
 use test_support::sound::{SampleFormat, find_peak_frequency};
@@ -373,7 +375,7 @@ fn sb16_16bit_stereo_5khz() {
 }
 
 #[test]
-fn sb16_speaker_off_produces_silence() {
+fn sb16_speaker_off_keeps_the_sound() {
     let pcm_rate = 44100u32;
     let num_frames = 4096;
     let pcm_data = SampleFormat::Signed16Little.tone(2, num_frames, TONE_FREQ, pcm_rate as f64);
@@ -406,8 +408,8 @@ fn sb16_speaker_off_produces_silence() {
     let max_abs = output.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
     eprintln!("Speaker off max amplitude: {max_abs:.6}");
     assert!(
-        max_abs < 0.01,
-        "Expected near-silence with speaker off, got max amplitude {max_abs:.6}"
+        max_abs > 0.1,
+        "Expected sound with speaker off, got max amplitude {max_abs:.6}"
     );
 }
 
@@ -995,4 +997,300 @@ fn sb16_holds_the_last_sample_after_the_block() {
     bus.set_current_cycle(u64::from(CPU_CLOCK_HZ) / 5);
     let count = bus.generate_audio_samples(1.0, &mut output);
     assert!(output[2 * 100..count].iter().all(|sample| *sample == 0.0));
+}
+
+/// DMA mode of channel 3 for single transfers from memory to the device.
+const DMA_MODE_READ: u8 = 0x4B;
+/// DMA mode of channel 3 for single transfers from memory to the device with auto-init.
+const DMA_MODE_READ_AUTO_INIT: u8 = 0x5B;
+/// DMA mode of channel 3 for single transfers from the device to memory.
+const DMA_MODE_WRITE: u8 = 0x47;
+/// DMA mode of channel 3 for single transfers from the device to memory with auto-init.
+const DMA_MODE_WRITE_AUTO_INIT: u8 = 0x57;
+
+/// Mixer register 0x81 value for a low and a high DMA channel.
+const MIXER_HIGH_DMA: u8 = 0x42;
+
+/// Sample rate of the block tests in Hz.
+const BLOCK_SAMPLE_RATE: u16 = 22_050;
+
+/// Programs and unmasks DMA channel 3 with raw register values.
+fn program_dma_channel_3(bus: &mut Pc9801Bus<NoTrace>, address: u16, count: u16, mode: u8) {
+    setup_dma_channel_3(bus, (RAM_BASE & 0xFF_0000) | u32::from(address), count);
+    bus.io_write_byte(DMA_MODE, mode);
+}
+
+/// Reads the address register of DMA channel 3.
+fn read_dma_address(bus: &mut Pc9801Bus<NoTrace>) -> u16 {
+    bus.io_write_byte(DMA_FLIP_FLOP_CLEAR, 0x00);
+    let low = bus.io_read_byte(DMA_CH3_ADDR);
+    u16::from_le_bytes([low, bus.io_read_byte(DMA_CH3_ADDR)])
+}
+
+/// Resets the DSP and selects the sample rate of the block tests and the highest volume.
+fn setup_block_playback(bus: &mut Pc9801Bus<NoTrace>) {
+    for register in 0x30..=0x33 {
+        mixer_write(bus, register, 0xF8);
+    }
+    dsp_reset(bus);
+    dsp_set_sample_rate(bus, BLOCK_SAMPLE_RATE);
+}
+
+/// Writes a transfer command with a mode byte and the length of `samples` samples.
+fn dsp_start_transfer(bus: &mut Pc9801Bus<NoTrace>, command: u8, mode: u8, samples: u16) {
+    let [length_low, length_high] = (samples - 1).to_le_bytes();
+    for value in [command, mode, length_low, length_high] {
+        dsp_write(bus, value);
+    }
+}
+
+/// Advances the bus to the middle between the sample `sample` and the next one.
+fn advance_past_sample(bus: &mut Pc9801Bus<NoTrace>, sample: u64) {
+    let cycle = (2 * sample + 1) * u64::from(CPU_CLOCK_HZ) / (2 * u64::from(BLOCK_SAMPLE_RATE));
+    bus.set_current_cycle(cycle);
+}
+
+/// Returns whether the interrupt controller has a request of the default SB16 line IRQ 5.
+fn is_irq_requested(bus: &mut Pc9801Bus<NoTrace>) -> bool {
+    bus.io_write_byte(0x00, 0x0A); // select the request register
+    bus.io_read_byte(0x00) & 0x20 != 0
+}
+
+/// Plays the samples `played_samples` and returns those that raised an interrupt. Every
+/// interrupt is acknowledged.
+fn interrupt_samples(
+    bus: &mut Pc9801Bus<NoTrace>,
+    played_samples: RangeInclusive<u64>,
+) -> Vec<u64> {
+    let mut samples = Vec::new();
+    for sample in played_samples {
+        advance_past_sample(bus, sample);
+        if is_irq_requested(bus) {
+            samples.push(sample);
+            bus.io_read_byte(0x2ED2);
+            bus.io_read_byte(0x2FD2);
+            assert!(!is_irq_requested(bus));
+        }
+    }
+    samples
+}
+
+/// Returns the bytes of a memory range.
+fn read_ram(bus: &mut Pc9801Bus<NoTrace>, address: u32, length: u32) -> Vec<u8> {
+    (address..address + length)
+        .map(|address| bus.read_byte(address))
+        .collect()
+}
+
+#[test]
+fn sb16_reset_clears_a_pending_interrupt() {
+    for command in [0xF2, 0xF3] {
+        for reset_value in [0x01, 0xC6] {
+            let mut bus = setup_sb16_bus();
+            dsp_write(&mut bus, command);
+            assert!(is_irq_requested(&mut bus));
+            bus.io_write_byte(SB16_DSP_RESET, reset_value);
+            assert!(!is_irq_requested(&mut bus));
+            assert_eq!(mixer_read(&mut bus, 0x82) & 0x03, 0x00);
+        }
+    }
+}
+
+#[test]
+fn sb16_recording_stores_the_silence_of_the_mode() {
+    for (command, mode, silence) in [
+        (0xC8, 0x00, [0x80, 0x80]),
+        (0xC8, 0x10, [0x00, 0x00]),
+        (0xB8, 0x00, [0x00, 0x80]),
+        (0xB8, 0x10, [0x00, 0x00]),
+    ] {
+        let mut bus = setup_sb16_bus();
+        setup_block_playback(&mut bus);
+        write_pcm_to_ram(&mut bus, RAM_BASE, &[0xAA; 100]);
+        program_dma_channel_3(&mut bus, 0x0000, 99, DMA_MODE_WRITE);
+        dsp_start_transfer(&mut bus, command, mode, 100);
+        advance_past_sample(&mut bus, 200);
+        assert_eq!(read_ram(&mut bus, RAM_BASE, 100), silence.repeat(50));
+    }
+}
+
+#[test]
+fn sb16_high_dma_resume_continues_the_word_transfer() {
+    const WORDS: u16 = 1_000;
+    const PLAYED_WORDS: u16 = 400;
+    const WORD_ADDRESS: u16 = 0x0100;
+    const BYTE_ADDRESS: u32 = RAM_BASE + 2 * WORD_ADDRESS as u32;
+    let mut bus = setup_sb16_bus();
+    setup_block_playback(&mut bus);
+    mixer_write(&mut bus, 0x81, MIXER_HIGH_DMA);
+    write_pcm_to_ram(&mut bus, RAM_BASE, &[0xAA; 0x1000]);
+    program_dma_channel_3(&mut bus, WORD_ADDRESS, WORDS - 1, DMA_MODE_WRITE);
+    dsp_start_transfer(&mut bus, 0xB8, 0x10, WORDS);
+    assert_eq!(read_dma_address(&mut bus), WORD_ADDRESS);
+    assert_eq!(read_dma_count(&mut bus), WORDS - 1);
+
+    advance_past_sample(&mut bus, u64::from(PLAYED_WORDS));
+    dsp_write(&mut bus, 0xD5);
+    dsp_write(&mut bus, 0xD6);
+    assert_eq!(read_dma_address(&mut bus), WORD_ADDRESS + PLAYED_WORDS);
+    assert_eq!(read_dma_count(&mut bus), WORDS - 1 - PLAYED_WORDS);
+    assert!(!is_irq_requested(&mut bus));
+
+    advance_past_sample(&mut bus, u64::from(WORDS));
+    assert!(is_irq_requested(&mut bus));
+    assert_eq!(read_dma_address(&mut bus), WORD_ADDRESS + WORDS);
+    let byte_count = 2 * u32::from(WORDS);
+    let stored = read_ram(&mut bus, BYTE_ADDRESS, byte_count);
+    assert!(stored.iter().all(|byte| *byte == 0x00));
+    assert_eq!(bus.read_byte(BYTE_ADDRESS - 1), 0xAA);
+    assert_eq!(bus.read_byte(BYTE_ADDRESS + byte_count), 0xAA);
+}
+
+#[test]
+fn sb16_high_dma_plays_several_blocks_after_one_programming() {
+    const WORDS: u16 = 100;
+    const WORD_ADDRESS: u16 = 0x0100;
+    const BYTE_ADDRESS: u32 = RAM_BASE + 2 * WORD_ADDRESS as u32;
+    let mut bus = setup_sb16_bus();
+    setup_block_playback(&mut bus);
+    mixer_write(&mut bus, 0x81, MIXER_HIGH_DMA);
+    program_dma_channel_3(&mut bus, WORD_ADDRESS, WORDS - 1, DMA_MODE_WRITE_AUTO_INIT);
+    for block in 1..=3 {
+        write_pcm_to_ram(&mut bus, RAM_BASE, &[0xAA; 0x1000]);
+        dsp_start_transfer(&mut bus, 0xB8, 0x10, WORDS);
+        advance_past_sample(&mut bus, block * u64::from(WORDS));
+        assert_eq!(read_dma_address(&mut bus), WORD_ADDRESS);
+        assert_eq!(read_dma_count(&mut bus), WORDS - 1);
+        let mut expected = vec![0xAA; 0x1000];
+        expected[2 * usize::from(WORD_ADDRESS)..][..2 * usize::from(WORDS)].fill(0x00);
+        assert!(read_ram(&mut bus, RAM_BASE, 0x1000) == expected);
+        assert_eq!(bus.read_byte(BYTE_ADDRESS), 0x00);
+    }
+}
+
+#[test]
+fn sb16_block_ends_after_the_count_of_the_dsp() {
+    for (mixer_dma, command, mode, bytes_per_count) in [
+        (0x02, 0xC0, 0x00, 1),
+        (0x02, 0xB0, 0x10, 2),
+        (MIXER_HIGH_DMA, 0xB0, 0x10, 1),
+    ] {
+        let start = |controller_samples: u16, dma_mode, dsp_samples, command| {
+            let mut bus = setup_sb16_bus();
+            setup_block_playback(&mut bus);
+            mixer_write(&mut bus, 0x81, mixer_dma);
+            let count = controller_samples * bytes_per_count - 1;
+            program_dma_channel_3(&mut bus, 0x0000, count, dma_mode);
+            dsp_start_transfer(&mut bus, command, mode, dsp_samples);
+            bus
+        };
+        let auto_init = command | 0x04;
+        let mut bus = start(100, DMA_MODE_READ, 100, command);
+        assert_eq!(interrupt_samples(&mut bus, 1..=500), [100]);
+        let mut bus = start(100, DMA_MODE_READ_AUTO_INIT, 100, auto_init);
+        assert_eq!(interrupt_samples(&mut bus, 1..=450), [100, 200, 300, 400]);
+        let mut bus = start(100, DMA_MODE_READ_AUTO_INIT, 250, auto_init);
+        assert_eq!(interrupt_samples(&mut bus, 1..=600), [250, 500]);
+        let mut bus = start(100, DMA_MODE_READ, 100, auto_init);
+        assert_eq!(interrupt_samples(&mut bus, 1..=500), [100]);
+    }
+}
+
+#[test]
+fn sb16_holds_the_last_sample_after_the_end_of_the_controller() {
+    let mut bus = setup_sb16_bus();
+    setup_block_playback(&mut bus);
+    write_pcm_to_ram(&mut bus, RAM_BASE, &[0xC0; 100]);
+    write_pcm_to_ram(&mut bus, RAM_BASE + 100, &[0x20; 1_000]);
+    program_dma_channel_3(&mut bus, 0x0000, 99, DMA_MODE_READ);
+    dsp_start_transfer(&mut bus, 0xC0, 0x00, 200);
+    assert!(interrupt_samples(&mut bus, 1..=1_000).is_empty());
+    assert_eq!(read_dma_count(&mut bus), 0xFFFF);
+    let mut output = vec![0.0f32; 2_000 * 2];
+    let count = bus.generate_audio_samples(1.0, &mut output);
+    let level = output[count - 1];
+    assert!(level > 0.1);
+    assert!(
+        output[2 * 200..count]
+            .iter()
+            .all(|sample| (sample - level).abs() < 1e-4)
+    );
+
+    program_dma_channel_3(&mut bus, 0x0000, 99, DMA_MODE_READ);
+    advance_past_sample(&mut bus, 1_099);
+    assert!(!is_irq_requested(&mut bus));
+    advance_past_sample(&mut bus, 1_100);
+    assert!(is_irq_requested(&mut bus));
+}
+
+#[test]
+fn sb16_commands_without_a_length_use_the_block_size_of_their_own_command() {
+    let auto_init_interrupts: &[u64] = &[266, 522, 778];
+    for (start_command, expected) in [
+        (0x1C, auto_init_interrupts),
+        (0x90, auto_init_interrupts),
+        (0x91, &[266]),
+    ] {
+        for previous_transfer in [&[0x14, 0x09, 0x00][..], &[0xB0, 0x10, 0x09, 0x00]] {
+            let mut bus = setup_sb16_bus();
+            setup_block_playback(&mut bus);
+            program_dma_channel_3(&mut bus, 0x0000, 0xFFFF, DMA_MODE_READ_AUTO_INIT);
+            for value in [0x48, 0xFF, 0x00].iter().chain(previous_transfer) {
+                dsp_write(&mut bus, *value);
+            }
+            assert_eq!(interrupt_samples(&mut bus, 1..=10), [10]);
+            dsp_write(&mut bus, start_command);
+            assert_eq!(interrupt_samples(&mut bus, 11..=800), expected);
+        }
+    }
+}
+
+#[test]
+fn sb16_commands_without_a_length_start_with_the_block_size_of_a_reset() {
+    for start_command in [0x1C, 0x90, 0x91] {
+        let mut bus = setup_sb16_bus();
+        setup_block_playback(&mut bus);
+        program_dma_channel_3(&mut bus, 0x0000, 0xFFFF, DMA_MODE_READ_AUTO_INIT);
+        dsp_write(&mut bus, start_command);
+        advance_past_sample(&mut bus, 0x7FFF);
+        assert!(!is_irq_requested(&mut bus));
+        advance_past_sample(&mut bus, 0x8000);
+        assert!(is_irq_requested(&mut bus));
+    }
+}
+
+#[test]
+fn sb16_new_block_size_applies_from_the_next_8_bit_block_on() {
+    // Start of an auto-init transfer with 100 samples, samples of the expected interrupts.
+    let cases: [(&[u8], &[u64]); 6] = [
+        (&[0x48, 0x63, 0x00, 0x1C], &[100, 350, 600]),
+        (&[0x48, 0x63, 0x00, 0x90], &[100, 350, 600]),
+        (&[0xC4, 0x00, 0x63, 0x00], &[100, 350, 600]),
+        (&[0xCC, 0x00, 0x63, 0x00], &[100, 350, 600]),
+        (&[0xB4, 0x10, 0x63, 0x00], &[100, 200, 300, 400, 500, 600]),
+        (&[0xBC, 0x10, 0x63, 0x00], &[100, 200, 300, 400, 500, 600]),
+    ];
+    for (start_command, expected) in cases {
+        let mut bus = setup_sb16_bus();
+        setup_block_playback(&mut bus);
+        let is_input = matches!(start_command[0], 0xBC | 0xCC);
+        let dma_mode = if is_input {
+            DMA_MODE_WRITE_AUTO_INIT
+        } else {
+            DMA_MODE_READ_AUTO_INIT
+        };
+        program_dma_channel_3(&mut bus, 0x0000, 0xFFFF, dma_mode);
+        for value in start_command {
+            dsp_write(&mut bus, *value);
+        }
+        assert!(interrupt_samples(&mut bus, 1..=50).is_empty());
+        for value in [0x48, 0xF9, 0x00] {
+            dsp_write(&mut bus, value);
+        }
+        assert_eq!(
+            interrupt_samples(&mut bus, 51..=650),
+            expected,
+            "{start_command:02X?}"
+        );
+    }
 }

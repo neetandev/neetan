@@ -315,15 +315,30 @@ impl I8237Dma {
     /// increments or decrements the address per mode bit 5, and decrements
     /// the count register. When the 16-bit address wraps at a 64KB boundary,
     /// the page register is auto-incremented according to the channel's bound
-    /// mode. Terminal count fires when the count wraps from 0 to 0xFFFF.
+    /// mode. Terminal count fires when the count wraps from 0 to 0xFFFF. It
+    /// masks the channel or reloads the registers in auto-init mode.
     pub fn transfer_step(&mut self, channel: usize) -> DmaStep {
+        self.transfer_unit(channel, 0)
+    }
+
+    /// Performs one 16-bit transfer cycle on the given channel.
+    ///
+    /// The address and count registers count words. The byte address within the
+    /// 64KB page is the address register shifted left by one bit.
+    pub fn transfer_word_step(&mut self, channel: usize) -> DmaStep {
+        self.transfer_unit(channel, 1)
+    }
+
+    /// Performs one transfer cycle of `1 << address_shift` bytes.
+    fn transfer_unit(&mut self, channel: usize, address_shift: u32) -> DmaStep {
         let ch = &mut self.state.channels[channel];
+        let page_offset = ch.address << address_shift;
         let increment = ch.mode & MODE_DECREMENT_BIT == 0;
         let verify = ch.mode & MODE_TRANSFER_TYPE_MASK == MODE_TRANSFER_VERIFY;
         let address =
-            ((ch.extended_page as u32) << 24) | ((ch.page as u32) << 16) | (ch.address as u32);
+            ((ch.extended_page as u32) << 24) | ((ch.page as u32) << 16) | (page_offset as u32);
 
-        if increment && ch.address == 0xFFFF {
+        if increment && page_offset == u16::MAX << address_shift {
             match ch.bound {
                 BOUND_MODE_1MB => {
                     ch.page = (ch.page.wrapping_add(1) & PAGE_LOW_NIBBLE_MASK)
@@ -347,6 +362,7 @@ impl I8237Dma {
                 ch.count = ch.start_count;
             } else {
                 ch.count = 0xFFFF;
+                self.state.mask |= 1 << channel;
             }
             return DmaStep {
                 address,
@@ -411,10 +427,10 @@ impl I8237Dma {
     }
 }
 
-/// One byte transfer cycle of a DMA channel.
+/// One transfer cycle of a DMA channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DmaStep {
-    /// Physical address of the transferred byte.
+    /// Physical address of the first transferred byte.
     pub address: u32,
     /// Whether the cycle reached terminal count.
     pub terminal_count: bool,
@@ -544,6 +560,43 @@ mod tests {
         assert_eq!(result.writes[2], (0x020000, 0xCC)); // Page now 0x02
         assert_eq!(result.writes[3], (0x020001, 0xDD));
         assert!(result.terminal_count);
+    }
+
+    #[test]
+    fn terminal_count_masks_the_channel_without_auto_init() {
+        for (mode, is_unmasked) in [(0x4B, false), (0x5B, true)] {
+            let mut dma = I8237Dma::new();
+            dma.write_all_mask(0x00);
+            dma.write_mode(mode);
+            dma.state.channels[3].count = 1;
+            dma.transfer_step(3);
+            assert!(dma.channel_unmasked(3));
+            assert!(dma.transfer_step(3).terminal_count);
+            assert_eq!(dma.channel_unmasked(3), is_unmasked);
+            assert!(dma.channel_unmasked(2));
+        }
+    }
+
+    #[test]
+    fn word_steps_count_words() {
+        let mut dma = I8237Dma::new();
+        dma.write_mode(0x5B); // Single mode, auto-init, read, channel 3
+        for byte in [0xFE, 0x7F] {
+            dma.write_address(3, byte);
+        }
+        for byte in [0x02, 0x00] {
+            dma.write_count(3, byte);
+        }
+        dma.write_page(3, 0x02);
+        dma.write_bound(0x07); // 1 MB boundary, channel 3
+        let steps = [(); 3].map(|()| dma.transfer_word_step(3));
+        assert_eq!(
+            steps.map(|step| step.address),
+            [0x2_FFFC, 0x2_FFFE, 0x3_0000]
+        );
+        assert_eq!(steps.map(|step| step.terminal_count), [false, false, true]);
+        assert_eq!(dma.state.channels[3].address, 0x7FFE);
+        assert_eq!(dma.state.channels[3].count, 2);
     }
 
     #[test]

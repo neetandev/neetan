@@ -6,7 +6,7 @@
 //! them. A separate page-register file at ports 0x80-0x8F supplies the upper
 //! address bits.
 
-use crate::i8237_dma::{DmaReadTransferResult, DmaTransferResult, I8237Dma, I8237DmaChannelState};
+use crate::i8237_dma::{DmaReadTransferResult, DmaTransferResult, I8237Dma};
 
 /// Mode register bit 5 (0 = increment, 1 = decrement).
 const MODE_DECREMENT_BIT: u8 = 0x20;
@@ -216,7 +216,8 @@ impl AtDma {
     ///
     /// For byte channels the physical address is `page << 16 | address`; for
     /// word channels it is `(page & 0xFE) << 16 | address << 1`, with the
-    /// address and count registers counting words.
+    /// address and count registers counting words. The terminal count masks the
+    /// channel or reloads the registers in auto-init mode.
     pub fn transfer_step(&mut self, channel: usize) -> AtDmaStep {
         let page = self.pages[Self::page_index_for_channel(channel)];
         let is_word = channel >= FIRST_WORD_CHANNEL;
@@ -234,10 +235,18 @@ impl AtDma {
         };
         let verify = ch.mode & MODE_TRANSFER_TYPE_MASK == MODE_VERIFY_TRANSFER;
         let increment = ch.mode & MODE_DECREMENT_BIT == 0;
+        let auto_init = ch.mode & MODE_AUTO_INIT_BIT != 0;
         advance_address(&mut ch.address, increment);
-        let terminal_count = step_count(ch);
+        let terminal_count = ch.count == 0;
+        ch.count = ch.count.wrapping_sub(1);
         if terminal_count {
             state.status |= 1 << local;
+            if auto_init {
+                ch.address = ch.start_address;
+                ch.count = ch.start_count;
+            } else {
+                state.mask |= 1 << local;
+            }
         }
         AtDmaStep {
             address,
@@ -310,21 +319,4 @@ fn advance_address(address: &mut u16, increment: bool) {
     } else {
         address.wrapping_sub(1)
     };
-}
-
-/// Decrements a channel count register, applying auto-init reload at terminal
-/// count. Returns whether terminal count was reached this step.
-fn step_count(ch: &mut I8237DmaChannelState) -> bool {
-    if ch.count == 0 {
-        if ch.mode & MODE_AUTO_INIT_BIT != 0 {
-            ch.address = ch.start_address;
-            ch.count = ch.start_count;
-        } else {
-            ch.count = 0xFFFF;
-        }
-        true
-    } else {
-        ch.count -= 1;
-        false
-    }
 }
