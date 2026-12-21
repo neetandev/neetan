@@ -1,0 +1,15 @@
+[package]
+name = "step_synthesis"
+version = "0.1.0"
+publish = false
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common = { workspace = true, features = ["std"] }
+save_state.workspace = true
+
+[dev-dependencies]
+allocation_counter.workspace = true

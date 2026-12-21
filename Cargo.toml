@@ -267,6 +267,10 @@ codegen-units = 1
 opt-level = 3
 codegen-units = 1
 
+[profile.dev.package.step_synthesis]
+opt-level = 3
+codegen-units = 1
+
 [profile.dev.package.text_extractor]
 opt-level = 3
 codegen-units = 1

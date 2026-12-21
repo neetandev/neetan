@@ -1,0 +1,312 @@
+//! Loops that add the contributions of a source to the timeline.
+//!
+//! All contributions of one output frame are summed in a local buffer and stored once. A source
+//! with equal channels uses one buffer for both.
+
+use crate::{
+    Delay,
+    table::{
+        KernelTable, PHASES, TABLE_FOR_DELAY_15, TABLE_FOR_DELAY_31, TABLE_FOR_DELAY_47,
+        TAPS_FOR_DELAY_15, TAPS_FOR_DELAY_31, TAPS_FOR_DELAY_47,
+    },
+    time::Clock,
+    timeline::{CHANNELS, Timeline},
+};
+
+/// Channel buffers of a source with equal channels.
+const EQUAL_CHANNELS: usize = 1;
+
+/// Highest number of level changes in one step.
+pub(crate) const CHANGES_PER_STEP: usize = 64;
+
+/// Shortest sample period in output frames for [`join_streams`]. It limits the number of added rows.
+const SHORTEST_JOINED_PERIOD: f64 = 1.0 / 32.0;
+
+/// New level of a source at a tick of its clock.
+#[derive(Clone, Copy)]
+pub(crate) struct LevelChange {
+    pub(crate) tick: u64,
+    pub(crate) level: [f32; CHANNELS],
+}
+
+/// Adds up to [`CHANGES_PER_STEP`] level changes to the open block and updates `level`.
+///
+/// `equal_channels` states that both channels of all levels are equal. A change outside of the block
+/// takes effect at the nearest time inside.
+pub(crate) fn add_level_changes(
+    delay: Delay,
+    timeline: &mut Timeline,
+    clock: &ClockInBlock,
+    level: &mut [f32; CHANNELS],
+    changes: &[LevelChange],
+    equal_channels: bool,
+) {
+    macro_rules! add {
+        ($table:expr) => {
+            if equal_channels {
+                add_level_change_rows::<_, EQUAL_CHANNELS>(timeline, $table, clock, level, changes)
+            } else {
+                add_level_change_rows::<_, CHANNELS>(timeline, $table, clock, level, changes)
+            }
+        };
+    }
+    match delay {
+        Delay::_15 => add!(&TABLE_FOR_DELAY_15),
+        Delay::_31 => add!(&TABLE_FOR_DELAY_31),
+        Delay::_47 => add!(&TABLE_FOR_DELAY_47),
+    }
+}
+
+/// Adds uniform samples. The first sample has the number `tick` of `clock`.
+///
+/// `impulse_table` holds the rows of a kernel with the length for `delay`.
+pub(crate) fn add_samples<const INPUT_CHANNELS: usize>(
+    delay: Delay,
+    timeline: &mut Timeline,
+    impulse_table: &[f32],
+    clock: &ClockInBlock,
+    tick: u64,
+    gain: [f32; CHANNELS],
+    samples: &[[f32; INPUT_CHANNELS]],
+) {
+    macro_rules! add {
+        ($taps:expr) => {{
+            let rows = impulse_table.as_chunks::<{ $taps }>().0;
+            if INPUT_CHANNELS == EQUAL_CHANNELS && gain[0] == gain[1] {
+                add_sample_rows::<_, EQUAL_CHANNELS, _>(timeline, rows, clock, tick, gain, samples)
+            } else {
+                add_sample_rows::<_, CHANNELS, _>(timeline, rows, clock, tick, gain, samples)
+            }
+        }};
+    }
+    match delay {
+        Delay::_15 => add!(TAPS_FOR_DELAY_15),
+        Delay::_31 => add!(TAPS_FOR_DELAY_31),
+        Delay::_47 => add!(TAPS_FOR_DELAY_47),
+    }
+}
+
+/// Joins two streams at a change of the rate with a constant level.
+///
+/// Both clocks have an impulse table. Tick 0 of `previous` is the first sample after the end of the
+/// previous stream. Tick 0 of `next` is the first sample of the next stream and is in the open block. The
+/// function adds the constant `level` as samples of the previous stream from its end on, and removes it
+/// as samples of the next stream from its start on. Both parts cancel after the length of the kernel.
+///
+/// The streams stay separate when the next stream starts one previous period or more after the end of the
+/// previous stream, or when a period is shorter than [`SHORTEST_JOINED_PERIOD`].
+pub(crate) fn join_streams(
+    delay: Delay,
+    timeline: &mut Timeline,
+    previous: (&ClockInBlock, &[f32]),
+    next: (&ClockInBlock, &[f32]),
+    level: [f32; CHANNELS],
+) {
+    let start = next.0.frames_at(0);
+    let period = previous.0.clock.period();
+    if start - previous.0.frames_at(0) >= period
+        || period.min(next.0.clock.period()) < SHORTEST_JOINED_PERIOD
+    {
+        return;
+    }
+    let frame = start as usize;
+    let parts = [(previous, 1.0), (next, -1.0)];
+    match delay {
+        Delay::_15 => join_stream_rows::<TAPS_FOR_DELAY_15>(timeline, frame, parts, level),
+        Delay::_31 => join_stream_rows::<TAPS_FOR_DELAY_31>(timeline, frame, parts, level),
+        Delay::_47 => join_stream_rows::<TAPS_FOR_DELAY_47>(timeline, frame, parts, level),
+    }
+}
+
+/// Clock of a source together with the position of the open block.
+pub(crate) struct ClockInBlock {
+    pub(crate) clock: Clock,
+    /// First frame of the block.
+    pub(crate) start_frame: u64,
+    /// End of the block in frames after the start.
+    pub(crate) end: f64,
+}
+
+impl ClockInBlock {
+    /// Time of `tick` in frames after the start of the block.
+    pub(crate) fn frames_at(&self, tick: u64) -> f64 {
+        self.clock.time(tick).frames_since(self.start_frame)
+    }
+}
+
+fn add_level_change_rows<const TAPS: usize, const BUFFERS: usize>(
+    timeline: &mut Timeline,
+    table: &KernelTable<TAPS>,
+    clock: &ClockInBlock,
+    level: &mut [f32; CHANNELS],
+    changes: &[LevelChange],
+) {
+    let Some(first) = changes.first() else {
+        return;
+    };
+    let first_time = clock.frames_at(first.tick);
+    let period = clock.clock.period();
+    let mut times = [0.0; CHANGES_PER_STEP];
+    for (time, change) in times.iter_mut().zip(changes) {
+        let ticks = change.tick.wrapping_sub(first.tick) as i64;
+        *time = (first_time + ticks as f64 * period).clamp(0.0, clock.end);
+    }
+    let last_frame = timeline.block_frames();
+    let mut open_frame = None;
+    let mut sums = [[0.0; TAPS]; BUFFERS];
+    for (change, time) in changes.iter().zip(times) {
+        if change.level == *level {
+            continue;
+        }
+        let frame = (time as usize).min(last_frame);
+        if open_frame != Some(frame) {
+            if let Some(open_frame) = open_frame {
+                store(timeline, open_frame, &sums);
+                sums = [[0.0; TAPS]; BUFFERS];
+            }
+            open_frame = Some(frame);
+        }
+        for channel in 0..CHANNELS {
+            let difference = f64::from(change.level[channel]) - f64::from(level[channel]);
+            timeline.add_level_change(channel, frame, difference);
+        }
+        let differences = std::array::from_fn(|channel| change.level[channel] - level[channel]);
+        let phase = (time - frame as f64) * PHASES as f64;
+        add_row(&mut sums, &table.step_residue, phase, differences);
+        *level = change.level;
+    }
+    if let Some(open_frame) = open_frame {
+        store(timeline, open_frame, &sums);
+    }
+}
+
+fn add_sample_rows<const TAPS: usize, const BUFFERS: usize, const INPUT_CHANNELS: usize>(
+    timeline: &mut Timeline,
+    rows: &[[f32; TAPS]],
+    clock: &ClockInBlock,
+    tick: u64,
+    gain: [f32; CHANNELS],
+    samples: &[[f32; INPUT_CHANNELS]],
+) {
+    let units_per_frame = clock.clock.units_per_frame();
+    let phase_per_unit = PHASES as f64 / f64::from(units_per_frame);
+    let (whole_step, partial_step) = clock.clock.split_step();
+    let weight = clock.clock.period() as f32;
+    let gain = gain.map(|gain| gain * weight);
+    let first_time = clock.clock.time(tick);
+    let mut frame = first_time.frame().saturating_sub(clock.start_frame);
+    let mut units = first_time.remainder();
+    let mut remaining = samples;
+    while !remaining.is_empty() {
+        let store_frame = frame;
+        let mut sums = [[0.0; TAPS]; BUFFERS];
+        while frame == store_frame
+            && let Some((sample, rest)) = remaining.split_first()
+        {
+            let weights = std::array::from_fn(|channel| {
+                gain[channel] * sample[channel.min(INPUT_CHANNELS - 1)]
+            });
+            add_row(&mut sums, rows, f64::from(units) * phase_per_unit, weights);
+            remaining = rest;
+            frame += whole_step;
+            let next_units = u64::from(units) + u64::from(partial_step);
+            if next_units >= u64::from(units_per_frame) {
+                frame += 1;
+                units = (next_units - u64::from(units_per_frame)) as u32;
+            } else {
+                units = next_units as u32;
+            }
+        }
+        store(timeline, store_frame as usize, &sums);
+    }
+}
+
+/// Adds `level` times the signed sum of constant streams to the timeline from `first_frame` on.
+///
+/// Every part has a clock, an impulse table and a sign.
+fn join_stream_rows<const TAPS: usize>(
+    timeline: &mut Timeline,
+    first_frame: usize,
+    parts: [((&ClockInBlock, &[f32]), f64); 2],
+    level: [f32; CHANNELS],
+) {
+    let mut sum = [0.0; TAPS];
+    for ((clock, impulse_table), sign) in parts {
+        let rows = impulse_table.as_chunks::<TAPS>().0;
+        let period = clock.clock.period();
+        let weight = [(sign * period) as f32];
+        let first_time = clock.frames_at(0) - first_frame as f64;
+        let count = ((TAPS as f64 - first_time) / period).ceil() as usize;
+        for index in 0..count {
+            let time = first_time + index as f64 * period;
+            let frame = time.floor();
+            let phase = (time - frame) * PHASES as f64;
+            let mut values = [[0.0; TAPS]; EQUAL_CHANNELS];
+            add_row(&mut values, rows, phase, weight);
+            let skipped_values = (-frame).max(0.0) as usize;
+            let values = values[0].iter().skip(skipped_values);
+            for (sum, value) in sum.iter_mut().skip(frame.max(0.0) as usize).zip(values) {
+                *sum += value;
+            }
+        }
+    }
+    for (channel, level) in level.into_iter().enumerate() {
+        timeline.add_samples(channel, first_frame, &sum.map(|value| value * level));
+    }
+}
+
+/// Adds the row at `phase` times every weight. `phase` is in table rows.
+#[inline(always)]
+fn add_row<const TAPS: usize, const BUFFERS: usize>(
+    sums: &mut [[f32; TAPS]; BUFFERS],
+    rows: &[[f32; TAPS]],
+    phase: f64,
+    weights: [f32; BUFFERS],
+) {
+    let row = (phase as usize).min(PHASES - 1);
+    let fraction = (phase - row as f64) as f32;
+    let (lower, upper) = (&rows[row], &rows[row + 1]);
+    if BUFFERS == EQUAL_CHANNELS {
+        let upper_weight = weights[0] * fraction;
+        let lower_weight = weights[0] - upper_weight;
+        for ((sum, lower), upper) in sums[0].iter_mut().zip(lower).zip(upper) {
+            *sum = multiply_add(
+                upper_weight,
+                *upper,
+                multiply_add(lower_weight, *lower, *sum),
+            );
+        }
+    } else {
+        let mut values = [0.0; TAPS];
+        for ((value, lower), upper) in values.iter_mut().zip(lower).zip(upper) {
+            *value = multiply_add(fraction, upper - lower, *lower);
+        }
+        for (sums, weight) in sums.iter_mut().zip(weights) {
+            for (sum, value) in sums.iter_mut().zip(&values) {
+                *sum = multiply_add(weight, *value, *sum);
+            }
+        }
+    }
+}
+
+/// Adds the local buffers to the timeline from `frame` on.
+#[inline(always)]
+fn store<const TAPS: usize, const BUFFERS: usize>(
+    timeline: &mut Timeline,
+    frame: usize,
+    sums: &[[f32; TAPS]; BUFFERS],
+) {
+    for channel in 0..CHANNELS {
+        timeline.add_samples(channel, frame, &sums[channel.min(BUFFERS - 1)]);
+    }
+}
+
+/// `factor * value + sum`, fused on targets with an instruction for it.
+#[inline(always)]
+fn multiply_add(factor: f32, value: f32, sum: f32) -> f32 {
+    if cfg!(any(target_feature = "fma", target_arch = "aarch64")) {
+        factor.mul_add(value, sum)
+    } else {
+        factor * value + sum
+    }
+}

@@ -473,6 +473,15 @@ name = "stack_vec"
 version = "0.1.0"
 
 [[package]]
+name = "step_synthesis"
+version = "0.1.0"
+dependencies = [
+ "allocation_counter",
+ "common",
+ "save_state",
+]
+
+[[package]]
 name = "text_extractor"
 version = "0.1.0"
 dependencies = [
