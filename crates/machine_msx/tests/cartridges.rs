@@ -80,6 +80,7 @@ fn synthetic_konami_scc_cartridge_uses_standard_mix_level() {
     bus.set_current_cycle(current_cycle);
 
     let mut unmixed = StandardScc::new();
+    unmixed.configure_audio(bus.cpu_clock_hz());
     for (address, value) in [
         (0x00, 0x80),
         (0x01, 0x7F),
@@ -94,13 +95,7 @@ fn synthetic_konami_scc_cartridge_uses_standard_mix_level() {
     let mut output = vec![0.0; 2_000];
     let mut unmixed_output = vec![0.0; output.len()];
     let written = bus.generate_audio_samples(1.0, &mut output);
-    unmixed.mix_samples(
-        current_cycle,
-        bus.cpu_clock_hz(),
-        48_000,
-        1.0,
-        &mut unmixed_output,
-    );
+    unmixed.mix_samples(current_cycle, 1.0, &mut unmixed_output);
 
     assert!(written > 0);
     assert!(

@@ -1713,12 +1713,8 @@ impl Soundboard86 {
     ) {
         self.core
             .generate_samples(current_cycle, cpu_clock_hz, volume, output);
-        if output.is_empty() {
-            self.pcm86.last_generate_cycle = current_cycle;
-        } else {
-            self.pcm86
-                .generate_samples(current_cycle, cpu_clock_hz, volume, output);
-        }
+        self.pcm86
+            .generate_samples(current_cycle, cpu_clock_hz, volume, output);
     }
 }
 

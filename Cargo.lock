@@ -131,11 +131,13 @@ version = "0.1.0"
 name = "device"
 version = "0.1.0"
 dependencies = [
+ "allocation_counter",
  "common",
  "munt_oxide",
  "nuked_sc55_oxide",
  "resampler",
  "save_state",
+ "step_synthesis",
  "ymfm_oxide",
 ]
 
@@ -190,6 +192,7 @@ dependencies = [
  "save_state",
  "software_renderer",
  "stack_vec",
+ "step_synthesis",
  "ymfm_oxide",
 ]
 
@@ -204,6 +207,7 @@ dependencies = [
  "save_state",
  "software_renderer",
  "stack_vec",
+ "step_synthesis",
 ]
 
 [[package]]
@@ -218,6 +222,7 @@ dependencies = [
  "save_state",
  "software_renderer",
  "stack_vec",
+ "step_synthesis",
 ]
 
 [[package]]
@@ -236,6 +241,7 @@ dependencies = [
  "save_state",
  "software_renderer",
  "stack_vec",
+ "step_synthesis",
 ]
 
 [[package]]
@@ -250,6 +256,7 @@ dependencies = [
  "save_state",
  "software_renderer",
  "stack_vec",
+ "step_synthesis",
 ]
 
 [[package]]
@@ -282,6 +289,7 @@ dependencies = [
  "save_state",
  "software_renderer",
  "stack_vec",
+ "step_synthesis",
 ]
 
 [[package]]
@@ -295,6 +303,7 @@ dependencies = [
  "save_state",
  "software_renderer",
  "stack_vec",
+ "step_synthesis",
  "ymfm_oxide",
 ]
 
@@ -310,6 +319,7 @@ dependencies = [
  "save_state",
  "software_renderer",
  "stack_vec",
+ "step_synthesis",
 ]
 
 [[package]]
@@ -323,6 +333,7 @@ dependencies = [
  "save_state",
  "software_renderer",
  "stack_vec",
+ "step_synthesis",
  "ymfm_oxide",
 ]
 
@@ -338,6 +349,7 @@ dependencies = [
  "save_state",
  "software_renderer",
  "stack_vec",
+ "step_synthesis",
 ]
 
 [[package]]

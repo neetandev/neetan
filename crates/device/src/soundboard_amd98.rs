@@ -20,6 +20,8 @@
 
 use std::f64::consts::TAU;
 
+use step_synthesis::{Clock, Rate};
+
 use crate::{
     i8253_pit::{I8253Pit, I8253PitState, PIT_CTRL_RL, WriteResult},
     psg::{Ay38910, CHANNEL_PEAK, PsgState},
@@ -383,9 +385,10 @@ impl SoundboardAmd98 {
     /// Creates a board in the power-on state for the given CPU clock and sample
     /// rate.
     pub fn new(cpu_clock_hz: u32, sample_rate: u32) -> Self {
+        let cycle_clock = Clock::new(Rate::from_hertz(cpu_clock_hz));
         let psgs = std::array::from_fn(|_| {
             let mut psg = Ay38910::new();
-            psg.configure_audio(PSG_CLOCK_HZ, cpu_clock_hz, sample_rate);
+            psg.configure_audio(PSG_CLOCK_HZ, cycle_clock);
             psg.set_port_a_input(JOYSTICK_IDLE);
             psg.set_port_b_input(PORT_PULL_UP);
             psg

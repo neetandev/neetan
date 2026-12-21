@@ -29,10 +29,15 @@ use save_state::ResourceBinding;
 use crate::{context::Sc55Context, state::Sc55State};
 
 const OUTPUT_RATE: u32 = 48_000;
-const STEP_FRAMES: u32 = 240;
+/// Output frames in the queue and in the running render together. The module lags the
+/// machine by this time.
+const QUEUE_FRAMES: usize = 240;
+/// Most output frames that one pass of the resampler makes.
+const PASS_FRAMES: usize = 240;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MIDI_BUFFER_SIZE: usize = 32768;
 const MAX_AUDIO_BUFFER_SIZE: usize = 8192;
+const CHANNELS: usize = 2;
 
 /// Complete mutable state owned by the SC-55 render actor.
 #[derive(Clone)]
@@ -42,7 +47,7 @@ pub struct Sc55WorkerState {
     native_rate: u32,
 }
 
-/// Complete SC-55 actor state including machine-side pending buffers.
+/// Complete SC-55 actor state including the machine-side queue and MIDI buffer.
 #[derive(Clone)]
 pub struct Sc55ActorState {
     worker: Box<Sc55WorkerState>,
@@ -65,7 +70,11 @@ crate::impl_state_codec!(Sc55ActorState {
 });
 
 enum Sc55Command {
-    Render { midi: Vec<u8>, audio: Vec<f32> },
+    Render {
+        midi: Vec<u8>,
+        audio: Vec<f32>,
+        frames: usize,
+    },
     Capture,
     PrepareRestore(Box<Sc55WorkerState>),
     CommitRestore,
@@ -89,7 +98,10 @@ pub struct Sc55Actor {
     response_receiver: Receiver<Sc55Response>,
     join_handle: Option<JoinHandle<()>>,
     midi_buffer: Option<Vec<u8>>,
-    pending_audio: Option<Vec<f32>>,
+    /// Transfer buffer for the audio of one render.
+    audio_buffer: Option<Vec<f32>>,
+    /// Rendered audio that no exchange has mixed.
+    pending_audio: Vec<f32>,
     render_pending: bool,
     prepared_frontend: Option<(Vec<f32>, Vec<u8>)>,
     resource_bindings: Vec<ResourceBinding>,
@@ -123,7 +135,8 @@ impl Sc55Actor {
                 response_receiver,
                 join_handle: Some(join_handle),
                 midi_buffer: Some(Vec::with_capacity(MAX_MIDI_BUFFER_SIZE)),
-                pending_audio: Some(Vec::with_capacity(MAX_AUDIO_BUFFER_SIZE)),
+                audio_buffer: Some(Vec::with_capacity(MAX_AUDIO_BUFFER_SIZE)),
+                pending_audio: silent_queue(),
                 render_pending: false,
                 prepared_frontend: None,
                 resource_bindings,
@@ -145,38 +158,40 @@ impl Sc55Actor {
         &self.resource_bindings
     }
 
-    /// Exchanges one audio chunk and queues the next MIDI batch.
+    /// Mixes the frames of `output` and orders the render of as many new frames.
+    ///
+    /// The render takes the MIDI bytes of `fill`. An empty `output` has no effect.
     pub fn exchange(
         &mut self,
         volume: f32,
         output: &mut [f32],
         fill: impl FnOnce(&mut [u8]) -> usize,
     ) {
-        if self.complete_render().is_err() {
+        if output.is_empty() || self.complete_render().is_err() {
             return;
         }
-        let Some(pending_audio) = self.pending_audio.as_ref() else {
+        let (Some(mut midi), Some(audio)) = (self.midi_buffer.take(), self.audio_buffer.take())
+        else {
             return;
         };
-        for (target, sample) in output.iter_mut().zip(pending_audio) {
-            *target += *sample * volume;
+        midi.resize(MAX_MIDI_BUFFER_SIZE, 0);
+        let midi_length = fill(&mut midi).min(MAX_MIDI_BUFFER_SIZE);
+        midi.truncate(midi_length);
+        let command = Sc55Command::Render {
+            midi,
+            audio,
+            frames: output.len() / CHANNELS,
+        };
+        if self.command_sender.send(command).is_err() {
+            return;
         }
-        let Some(midi_buffer) = self.midi_buffer.as_mut() else {
+        self.render_pending = true;
+        if self.pending_audio.len() < output.len() && self.complete_render().is_err() {
             return;
-        };
-        midi_buffer.resize(MAX_MIDI_BUFFER_SIZE, 0);
-        let midi_length = fill(midi_buffer).min(MAX_MIDI_BUFFER_SIZE);
-        midi_buffer.truncate(midi_length);
-        let Some(midi) = self.midi_buffer.take() else {
-            return;
-        };
-        let Some(audio) = self.pending_audio.take() else {
-            self.midi_buffer = Some(midi);
-            return;
-        };
-        let command = Sc55Command::Render { midi, audio };
-        if self.command_sender.send(command).is_ok() {
-            self.render_pending = true;
+        }
+        let count = output.len().min(self.pending_audio.len());
+        for (target, sample) in output.iter_mut().zip(self.pending_audio.drain(..count)) {
+            *target += sample * volume;
         }
     }
 
@@ -197,13 +212,9 @@ impl Sc55Actor {
             .midi_buffer
             .as_ref()
             .ok_or_else(|| Sc55Error::InvalidActorState("MIDI buffer is in flight".to_owned()))?;
-        let pending_audio = self
-            .pending_audio
-            .as_ref()
-            .ok_or_else(|| Sc55Error::InvalidActorState("audio buffer is in flight".to_owned()))?;
         Ok(Sc55ActorState {
             worker,
-            pending_audio: pending_audio.clone(),
+            pending_audio: self.pending_audio.clone(),
             midi_buffer: midi_buffer.clone(),
         })
     }
@@ -215,11 +226,11 @@ impl Sc55Actor {
                 "a restore is already prepared".to_owned(),
             ));
         }
-        if state.pending_audio.len() > MAX_AUDIO_BUFFER_SIZE
+        if state.pending_audio.len() != QUEUE_FRAMES * CHANNELS
             || state.midi_buffer.len() > MAX_MIDI_BUFFER_SIZE
         {
             return Err(Sc55Error::InvalidActorState(
-                "frontend buffer is too large".to_owned(),
+                "frontend buffer length is invalid".to_owned(),
             ));
         }
         state
@@ -254,7 +265,7 @@ impl Sc55Actor {
         self.send(Sc55Command::CommitRestore)?;
         match self.receive()? {
             Sc55Response::RestoreCommitted => {
-                self.pending_audio = Some(pending_audio);
+                self.pending_audio = pending_audio;
                 self.midi_buffer = Some(midi_buffer);
                 self.render_pending = false;
                 Ok(())
@@ -286,9 +297,8 @@ impl Sc55Actor {
         self.send(Sc55Command::Reset)?;
         match self.receive()? {
             Sc55Response::ResetComplete => {
-                if let Some(pending_audio) = &mut self.pending_audio {
-                    pending_audio.clear();
-                }
+                self.pending_audio.clear();
+                self.pending_audio.resize(QUEUE_FRAMES * CHANNELS, 0.0);
                 if let Some(midi_buffer) = &mut self.midi_buffer {
                     midi_buffer.clear();
                 }
@@ -305,7 +315,8 @@ impl Sc55Actor {
         match self.receive()? {
             Sc55Response::Rendered { midi, audio } => {
                 self.midi_buffer = Some(midi);
-                self.pending_audio = Some(audio);
+                self.pending_audio.extend_from_slice(&audio);
+                self.audio_buffer = Some(audio);
                 self.render_pending = false;
                 Ok(())
             }
@@ -369,12 +380,7 @@ fn render_actor_main(
     command_receiver: Receiver<Sc55Command>,
     response_sender: SyncSender<Sc55Response>,
 ) {
-    let native_frames_per_chunk =
-        (u64::from(native_rate) * u64::from(STEP_FRAMES)).div_ceil(u64::from(OUTPUT_RATE)) as u32;
-    let native_sample_count = native_frames_per_chunk as usize * 2;
-    let mut native_buffer = vec![0.0f32; native_sample_count];
-    let mut resampler = new_resampler(native_rate);
-    let mut resample_output = vec![0.0f32; resampler.buffer_size_output()];
+    let mut output_stream = OutputStream::new(native_rate);
     let mut prepared: Option<(Sc55State, ResamplerFir)> = None;
     let initial_context_state = context.capture_state();
 
@@ -383,19 +389,15 @@ fn render_actor_main(
             Sc55Command::Render {
                 mut midi,
                 mut audio,
+                frames,
             } => {
                 for byte in midi.iter().copied() {
                     context.post_midi(byte);
                 }
                 midi.clear();
-                context.render(&mut native_buffer, native_frames_per_chunk);
                 audio.clear();
-                if let Ok((_consumed, produced)) =
-                    resampler.resample(&native_buffer, &mut resample_output)
-                {
-                    let copy_length = produced.min(audio.capacity());
-                    audio.extend_from_slice(&resample_output[..copy_length]);
-                }
+                audio.resize(frames * CHANNELS, 0.0);
+                output_stream.render(&mut audio, |buffer| context.render(buffer));
                 if response_sender
                     .send(Sc55Response::Rendered { midi, audio })
                     .is_err()
@@ -406,7 +408,7 @@ fn render_actor_main(
             Sc55Command::Capture => {
                 let state = Sc55WorkerState {
                     context: context.capture_state(),
-                    resampler: resampler.capture_state(),
+                    resampler: output_stream.resampler.capture_state(),
                     native_rate,
                 };
                 if response_sender
@@ -443,7 +445,7 @@ fn render_actor_main(
             Sc55Command::CommitRestore => {
                 if let Some((state, candidate_resampler)) = prepared.take() {
                     context.restore_state(state);
-                    resampler = candidate_resampler;
+                    output_stream.resampler = candidate_resampler;
                 }
                 if response_sender
                     .send(Sc55Response::RestoreCommitted)
@@ -460,7 +462,7 @@ fn render_actor_main(
             }
             Sc55Command::Reset => {
                 context.restore_state(initial_context_state.clone());
-                resampler = new_resampler(native_rate);
+                output_stream.resampler = new_resampler(native_rate);
                 prepared = None;
                 if response_sender.send(Sc55Response::ResetComplete).is_err() {
                     break;
@@ -471,14 +473,50 @@ fn render_actor_main(
     }
 }
 
+/// Creates the queue of a new actor.
+fn silent_queue() -> Vec<f32> {
+    let mut queue = Vec::with_capacity(MAX_AUDIO_BUFFER_SIZE);
+    queue.resize(QUEUE_FRAMES * CHANNELS, 0.0);
+    queue
+}
+
+/// Converter from the native stream to an exact number of output frames.
+struct OutputStream {
+    resampler: ResamplerFir,
+    native_buffer: Vec<f32>,
+}
+
+impl OutputStream {
+    fn new(native_rate: u32) -> Self {
+        Self {
+            resampler: new_resampler(native_rate),
+            native_buffer: Vec::new(),
+        }
+    }
+
+    /// Fills `audio` with output frames. `render_native` fills its buffer with the native
+    /// frames that these output frames need.
+    fn render(&mut self, audio: &mut [f32], mut render_native: impl FnMut(&mut [f32])) {
+        for pass in audio.chunks_mut(PASS_FRAMES * CHANNELS) {
+            let native_frames = self.resampler.required_input_frames(pass.len() / CHANNELS);
+            self.native_buffer.resize(native_frames * CHANNELS, 0.0);
+            render_native(&mut self.native_buffer);
+            let result = self.resampler.resample(&self.native_buffer, pass);
+            debug_assert_eq!(result.ok(), Some((self.native_buffer.len(), pass.len())));
+        }
+    }
+}
+
 fn new_resampler(native_rate: u32) -> ResamplerFir {
-    ResamplerFir::new_from_hz(
-        2,
+    let mut resampler = ResamplerFir::new_from_hz(
+        CHANNELS,
         native_rate,
         OUTPUT_RATE,
         Latency::default(),
         Attenuation::default(),
-    )
+    );
+    resampler.prime();
+    resampler
 }
 
 /// Errors returned by the SC-55 actor.
@@ -527,21 +565,30 @@ impl std::error::Error for Sc55Error {}
 mod tests {
     use super::*;
 
-    #[test]
-    fn capture_reports_worker_timeout() {
-        let (command_sender, _command_receiver) = mpsc::sync_channel(4);
-        let (_response_sender, response_receiver) = mpsc::sync_channel(4);
-        let mut actor = Sc55Actor {
+    fn create_actor(
+        command_sender: SyncSender<Sc55Command>,
+        response_receiver: Receiver<Sc55Response>,
+        response_timeout: Duration,
+    ) -> Sc55Actor {
+        Sc55Actor {
             command_sender,
             response_receiver,
             join_handle: None,
             midi_buffer: Some(Vec::new()),
-            pending_audio: Some(Vec::new()),
+            audio_buffer: Some(Vec::new()),
+            pending_audio: silent_queue(),
             render_pending: false,
             prepared_frontend: None,
             resource_bindings: Vec::new(),
-            response_timeout: Duration::from_millis(1),
-        };
+            response_timeout,
+        }
+    }
+
+    #[test]
+    fn capture_reports_worker_timeout() {
+        let (command_sender, _command_receiver) = mpsc::sync_channel(4);
+        let (_response_sender, response_receiver) = mpsc::sync_channel(4);
+        let mut actor = create_actor(command_sender, response_receiver, Duration::from_millis(1));
 
         assert!(matches!(
             actor.capture_state(),
@@ -554,24 +601,107 @@ mod tests {
         let (command_sender, _command_receiver) = mpsc::sync_channel(4);
         let (response_sender, response_receiver) = mpsc::sync_channel(4);
         drop(response_sender);
-        let mut actor = Sc55Actor {
-            command_sender,
-            response_receiver,
-            join_handle: None,
-            midi_buffer: Some(Vec::new()),
-            pending_audio: Some(Vec::new()),
-            render_pending: false,
-            prepared_frontend: None,
-            resource_bindings: Vec::new(),
-            response_timeout: RESPONSE_TIMEOUT,
-        };
+        let mut actor = create_actor(command_sender, response_receiver, RESPONSE_TIMEOUT);
 
         assert!(matches!(
             actor.capture_state(),
             Err(Sc55Error::WorkerDisconnected)
         ));
     }
+
+    /// Starts an actor whose worker numbers the rendered values from 1 on.
+    fn start_counting_actor() -> Sc55Actor {
+        let (command_sender, command_receiver) = mpsc::sync_channel(2);
+        let (response_sender, response_receiver) = mpsc::sync_channel(2);
+        let join_handle = thread::spawn(move || {
+            let mut value = 0;
+            while let Ok(Sc55Command::Render {
+                mut midi,
+                mut audio,
+                frames,
+            }) = command_receiver.recv()
+            {
+                midi.clear();
+                audio.clear();
+                audio.extend((0..frames * CHANNELS).map(|_| {
+                    value += 1;
+                    value as f32
+                }));
+                if response_sender
+                    .send(Sc55Response::Rendered { midi, audio })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut actor = create_actor(command_sender, response_receiver, RESPONSE_TIMEOUT);
+        actor.join_handle = Some(join_handle);
+        actor
+    }
+
+    #[test]
+    fn exchanges_of_any_size_lose_no_frame() {
+        let mut actor = start_counting_actor();
+        let mut mixed = Vec::new();
+        let mut fills = 0;
+        let sizes = [240, 239, 0, 1, 7, 241, 480, 5_000, 0, 240];
+        for frames in sizes.into_iter().cycle().take(100) {
+            let mut output = vec![0.0; frames * CHANNELS];
+            actor.exchange(1.0, &mut output, |_| {
+                fills += 1;
+                0
+            });
+            mixed.extend(output);
+        }
+        assert_eq!(fills, 80, "an empty exchange takes no MIDI bytes");
+        let silence = QUEUE_FRAMES * CHANNELS;
+        assert!(mixed[..silence].iter().all(|sample| *sample == 0.0));
+        for (index, sample) in mixed[silence..].iter().enumerate() {
+            assert_eq!(*sample, (index + 1) as f32);
+        }
+    }
+
+    /// Renders a native tone in outputs of `sizes` and returns the native frame count.
+    fn render_tone(native_rate: u32, sizes: &[usize]) -> (Vec<f32>, u64) {
+        let mut stream = OutputStream::new(native_rate);
+        let mut native_count = 0;
+        let mut output = Vec::new();
+        for frames in sizes {
+            let mut audio = vec![0.0; frames * CHANNELS];
+            stream.render(&mut audio, |buffer| {
+                for frame in buffer.as_chunks_mut::<CHANNELS>().0 {
+                    let time = native_count as f64 / f64::from(native_rate);
+                    frame.fill((time * 1_000.0 * std::f64::consts::TAU).sin() as f32);
+                    native_count += 1;
+                }
+            });
+            output.extend(audio);
+        }
+        (output, native_count)
+    }
+
+    #[test]
+    fn native_frames_follow_the_output_frames() {
+        let sizes: Vec<usize> = [240, 239, 0, 1, 7, 1_000]
+            .into_iter()
+            .cycle()
+            .take(3_000)
+            .collect();
+        let frames: usize = sizes.iter().sum();
+        for native_rate in [32_000, 64_000, 66_207] {
+            let (output, native_count) = render_tone(native_rate, &sizes);
+            assert_eq!(output.len(), frames * CHANNELS);
+            let expected = frames as u64 * u64::from(native_rate) / u64::from(OUTPUT_RATE);
+            assert!(native_count.abs_diff(expected) <= 2, "{native_count}");
+            let (whole, _) = render_tone(native_rate, &[frames]);
+            for (sample, expected) in output.iter().zip(&whole) {
+                assert!((sample - expected).abs() < 1e-5, "{sample} {expected}");
+            }
+        }
+    }
 }
+
 #[test]
 fn actor_snapshot_keeps_worker_state_off_the_stack() {
     assert!(size_of::<Sc55ActorState>() <= 128);

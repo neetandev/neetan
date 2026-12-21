@@ -15,4 +15,5 @@ save_state.workspace = true
 software_renderer = { workspace = true, features = ["std", "x1"] }
 rom_loader.workspace = true
 stack_vec.workspace = true
+step_synthesis.workspace = true
 ymfm_oxide.workspace = true

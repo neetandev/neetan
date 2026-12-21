@@ -321,8 +321,8 @@ pub trait AutomationDriver {
     /// Returns whether the guest requested a system shutdown.
     fn shutdown_requested(&self) -> bool;
 
-    /// Generates and discards audio covering `elapsed_ticks` for determinism.
-    fn drain_audio(&mut self, elapsed_ticks: u64);
+    /// Generates and discards the audio up to the current tick.
+    fn drain_audio(&mut self);
 }
 
 /// Drives an [`AutomationDriver`] through one bounded run request.
@@ -401,7 +401,7 @@ where
         }
         let budget = (tick_target - current).min(interval);
         let consumed = driver.run_for(budget);
-        driver.drain_audio(consumed);
+        driver.drain_audio();
         if consumed == 0 && driver.epoch_ticks() == current {
             return StopReason::TargetReached;
         }
@@ -433,7 +433,7 @@ where
         }
         driver.arm_presentation_yield(frames_now + 1);
         let consumed = driver.run_for(tick_limit - current_ticks);
-        driver.drain_audio(consumed);
+        driver.drain_audio();
         if consumed == 0 && driver.epoch_ticks() == current_ticks {
             return StopReason::TickLimit;
         }

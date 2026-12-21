@@ -131,9 +131,9 @@ pub struct Sc55State {
     pub operand_data: u16,
     pub opcode_extended: u8,
 
+    /// Native stereo frames that no render has returned. One PCM step can post
+    /// two frames. The surplus frame of a render is the first frame of the next one.
     pub render_output: Vec<f32>,
-    pub render_frames_written: u32,
-    pub render_frames_requested: u32,
 }
 
 impl Default for Sc55State {
@@ -203,8 +203,6 @@ impl Default for Sc55State {
             operand_data: 0,
             opcode_extended: 0,
             render_output: Vec::new(),
-            render_frames_written: 0,
-            render_frames_requested: 0,
         }
     }
 }
@@ -229,8 +227,7 @@ impl Sc55State {
         }
         if self.pcm.select_channel >= 32
             || self.pcm.irq_channel >= 32
-            || self.render_frames_written > self.render_frames_requested
-            || self.render_output.len() < self.render_frames_requested as usize * 2
+            || !matches!(self.render_output.len(), 0 | 2)
         {
             return Err("SC-55 render state is invalid".to_owned());
         }
@@ -295,8 +292,6 @@ crate::impl_state_codec!(Sc55State {
     operand_data,
     opcode_extended,
     render_output,
-    render_frames_written,
-    render_frames_requested,
 } defaults {
     rom1: ImmutableResource::new([0; ROM1_SIZE]),
     rom2: ImmutableResource::new(Vec::new()),

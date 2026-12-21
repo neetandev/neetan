@@ -17,6 +17,7 @@ use device::{
     video_pc88va::VideoVa,
 };
 use software_renderer::va::VaRenderer;
+use step_synthesis::{Clock, Rate, StereoMixer};
 
 use super::{Pc88VaBus, sgp::SgpState};
 use crate::{
@@ -72,7 +73,8 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             display_height: 0,
             presented_frames: 0,
             host_date_time_source: common::default_host_date_time_source(),
-            automation_audio_remainder: 0,
+            cycle_clock: Clock::new(Rate::from_hertz(clocks.main_clock_hz)),
+            mixer: StereoMixer::default(),
             sub_mem: Pc80s31kMemory::new(),
             sub_cycle: 0,
             sub_to_main_shift,

@@ -35,6 +35,7 @@ use software_renderer::{
     GraphicsMode88, Pc88Renderer, RenderInputs88,
     pc88::{PC88_MAX_HEIGHT, PC88_WIDTH},
 };
+use step_synthesis::{Clock, StereoMixer, StereoMixerState};
 
 use crate::{
     config::{BootMode, ClockConfig, Pc8801Model},
@@ -204,7 +205,7 @@ pub(crate) struct Pc8801BusState {
     display_width: u32,
     display_height: u32,
     presented_frames: u64,
-    automation_audio_remainder: u64,
+    mixer: StereoMixerState,
     sub_memory: device::pc80s31k::Pc80s31kMemoryState,
     sub_cycle: u64,
     sub_clock_credit: u64,
@@ -247,8 +248,10 @@ pub struct Pc8801Bus<T: TraceSink = NoTrace> {
     pub(crate) serial: I8251Serial,
     /// Host BCD local-time source used by the RTC's TIME_READ command.
     pub(crate) host_date_time_source: SharedHostDateTimeSource,
-    /// Carried fractional-sample accumulator for deterministic audio draining.
-    pub(crate) automation_audio_remainder: u64,
+    /// Clock of the current cycle.
+    cycle_clock: Clock,
+    /// Sum of the band limited sources. Its frame count applies to every source.
+    mixer: StereoMixer,
     /// Port 0x10 write latch (RTC command/data lines and printer data).
     pub(crate) port10: u8,
     /// Level-1 kanji ROM read-window address latch (ports 0xE8/0xE9).
@@ -540,7 +543,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
             display_width: self.display_width,
             display_height: self.display_height,
             presented_frames: self.presented_frames,
-            automation_audio_remainder: self.automation_audio_remainder,
+            mixer: self.mixer.capture_state(),
             sub_memory: self.sub_mem.capture_state(),
             sub_cycle: self.sub_cycle,
             sub_clock_credit: self.sub_clock_credit,
@@ -563,13 +566,13 @@ impl<T: TraceSink> Pc8801Bus<T> {
             || !(1..=PC88_WIDTH as u32).contains(&state.display_width)
             || !(1..=PC88_MAX_HEIGHT as u32).contains(&state.display_height)
             || state.sub_clock_credit > state.current_cycle
-            || state.automation_audio_remainder >= self.automation_timebase().0
         {
             return Err(save_state::StateValidationError::new(
                 "PC-88 machine state invariant is invalid",
             )
             .into());
         }
+        self.mixer.validate_state(&state.mixer)?;
         state.fdc.validate_runtime_state()?;
         self.memory.restore_state(state.memory)?;
         self.scheduler.restore_state(state.scheduler)?;
@@ -617,7 +620,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.display_width = state.display_width;
         self.display_height = state.display_height;
         self.presented_frames = state.presented_frames;
-        self.automation_audio_remainder = state.automation_audio_remainder;
+        self.mixer.restore_state(state.mixer)?;
         self.sub_cycle = state.sub_cycle;
         self.sub_clock_credit = state.sub_clock_credit;
         self.fdc.state = state.fdc;
@@ -675,22 +678,10 @@ impl<T: TraceSink> Pc8801Bus<T> {
         }
     }
 
-    /// Generates and discards audio covering `elapsed_ticks` for determinism.
-    ///
-    /// Sample counts use integer-remainder accounting so the generated sequence
-    /// is identical across two identical runs.
-    pub(crate) fn drain_automation_audio(&mut self, elapsed_ticks: u64) {
-        let (numerator, denominator) = self.automation_timebase();
-        let accumulator =
-            elapsed_ticks as u128 * denominator as u128 * self.clocks.sample_rate as u128
-                + self.automation_audio_remainder as u128;
-        let frames = (accumulator / numerator as u128) as usize;
-        self.automation_audio_remainder = (accumulator % numerator as u128) as u64;
-        if frames == 0 {
-            return;
-        }
-        let mut scratch = vec![0.0f32; frames * 2];
-        let _ = self.generate_audio_samples(1.0, &mut scratch);
+    /// Generates and discards the audio up to the current cycle.
+    pub(crate) fn drain_automation_audio(&mut self) {
+        let mut scratch = [0.0f32; 480];
+        while self.generate_audio_samples(1.0, &mut scratch) == scratch.len() {}
     }
 
     /// Sets the N88-BASIC boot mode (DIP setting), supplied by the application
@@ -900,25 +891,24 @@ impl<T: TraceSink> Pc8801Bus<T> {
         }
     }
 
-    /// Generates and mixes one audio frame from the OPNA and the beeper into
-    /// `output` (interleaved stereo), returning the number of samples written.
+    /// Generates the audio up to the current cycle into `output` (interleaved
+    /// stereo), returning the number of samples written.
+    ///
+    /// Band limited sources write into the open block of the mixer. The other
+    /// sources add to the read frames.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
-        let current_cycle = self.current_cycle;
-        let cpu_clock_hz = self.clocks.main_clock_hz;
-        let sample_rate = self.clocks.sample_rate;
-        // The beeper writes the buffer (it has no system PIT, so the main clock
-        // drives its period); the OPNA then mixes on top, matching the PC-98
-        // ordering where the beeper runs first.
-        let count = self.beeper.generate_samples(
-            current_cycle,
-            cpu_clock_hz,
-            cpu_clock_hz,
-            sample_rate,
+        self.mixer
+            .open_block(self.cycle_clock.time(self.current_cycle));
+        self.beeper.write(&mut self.mixer);
+        let count = self.mixer.read(volume, output);
+        let output = &mut output[..count];
+
+        self.soundboard_ii.generate_samples(
+            self.current_cycle,
+            self.clocks.main_clock_hz,
             volume,
             output,
         );
-        self.soundboard_ii
-            .generate_samples(current_cycle, cpu_clock_hz, volume, output);
         self.cdrom.generate_audio_samples(volume, output);
         self.apply_sound_timers();
         count
@@ -2819,17 +2809,108 @@ mod tests {
         assert!(bus.restore_runtime_state(state).is_err());
     }
 
-    #[test]
-    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
-        let mut bus = bus_8mhz();
-        let mut state = bus
-            .capture_runtime_state()
-            .expect("capture of the bus state");
-        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
-        bus.restore_runtime_state(state.clone())
-            .expect("a partial sample restores");
+    /// Plays 10000 uneven audio steps and checks that no output frame is lost.
+    fn assert_frames_follow_the_elapsed_time(create_bus: impl Fn() -> Pc8801Bus) {
+        const STEPS: u64 = 10_000;
+        for buffer_frames in [7, 240] {
+            let mut bus = create_bus();
+            let clock_hz = bus.automation_timebase().0;
+            let buffer_cycles = clock_hz * buffer_frames / 48_000;
+            let mut output = vec![0.0f32; 2 * buffer_frames as usize];
+            let mut cycle = 0;
+            let mut values = 0;
+            for step in 0..STEPS {
+                cycle += match step % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2 * buffer_cycles + step % 97,
+                    _ => buffer_cycles + step % 89,
+                };
+                bus.set_current_cycle(cycle);
+                values += bus.generate_audio_samples(1.0, &mut output);
+            }
+            loop {
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                values += count;
+                if count < output.len() {
+                    break;
+                }
+            }
+            assert_eq!(values as u64 / 2, cycle * 48_000 / clock_hz);
+        }
+    }
 
-        state.automation_audio_remainder = bus.automation_timebase().0;
-        assert!(bus.restore_runtime_state(state).is_err());
+    #[test]
+    fn audio_frames_follow_the_elapsed_time_of_uneven_steps() {
+        assert_frames_follow_the_elapsed_time(bus_8mhz);
+    }
+
+    /// Starts the tone of the beeper.
+    fn start_tone(bus: &mut Pc8801Bus) {
+        bus.io_write(0x40, PORT40_BEEP_ENABLE);
+    }
+
+    /// Closes the gate of the beeper.
+    fn stop_tone(bus: &mut Pc8801Bus) {
+        bus.io_write(0x40, 0);
+    }
+
+    #[test]
+    fn beeper_changes_take_effect_at_their_cycle() {
+        const START_CYCLE: u64 = 12_345;
+        const STOP_CYCLE: u64 = 123_457;
+        const END_CYCLE: u64 = 150_001;
+        let mut bus = bus_8mhz();
+        let mut beeper = Beeper::new(bus.beeper.kind(), bus.cycle_clock, bus.clocks.main_clock_hz);
+        bus.set_current_cycle(START_CYCLE);
+        start_tone(&mut bus);
+        beeper.set_buzzer_enabled(true, START_CYCLE);
+        bus.set_current_cycle(STOP_CYCLE);
+        stop_tone(&mut bus);
+        beeper.set_buzzer_enabled(false, STOP_CYCLE);
+        bus.set_current_cycle(END_CYCLE);
+
+        let mut output = vec![0.0; 8_192];
+        let count = bus.generate_audio_samples(0.5, &mut output);
+        let mut mixer = StereoMixer::default();
+        let mut expected = vec![0.0; 8_192];
+        mixer.open_block(bus.cycle_clock.time(END_CYCLE));
+        beeper.write(&mut mixer);
+        assert_eq!(count, mixer.read(0.5, &mut expected));
+        assert_eq!(output, expected);
+        assert!(output.iter().any(|sample| *sample < -0.2));
+    }
+
+    #[test]
+    fn restored_bus_continues_the_sound_bit_identically() {
+        let play = |bus: &mut Pc8801Bus| {
+            let mut frames = Vec::new();
+            for step in 1..=20 {
+                if step == 10 {
+                    stop_tone(bus);
+                }
+                bus.set_current_cycle(100_000 + step * 20_000);
+                let mut output = [0.0; 600];
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                frames.extend_from_slice(&output[..count]);
+            }
+            frames
+        };
+        let mut bus = bus_8mhz();
+        start_tone(&mut bus);
+        bus.set_current_cycle(50_000);
+        bus.generate_audio_samples(1.0, &mut [0.0; 20]);
+        bus.set_current_cycle(100_000);
+        stop_tone(&mut bus);
+        start_tone(&mut bus);
+        let state = bus.capture_runtime_state().expect("the state is captured");
+        let mut restored = bus_8mhz();
+        restored
+            .restore_runtime_state(state)
+            .expect("the state is restored");
+
+        let expected = play(&mut bus);
+        assert!(expected.iter().any(|sample| *sample != 0.0));
+        assert_eq!(play(&mut restored), expected);
     }
 }

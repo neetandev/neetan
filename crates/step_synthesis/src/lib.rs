@@ -8,9 +8,9 @@
 //! # Sources
 //!
 //! A [`LevelSource`] holds a level and changes it at ticks of its [`Clock`]. Every change adds a
-//! band limited step. A [`SampleSource`] has a uniform [`Rate`]. Every sample adds a band limited
-//! impulse. The rate can change while the stream runs. [`StereoMixer::prepare_rates`] prepares the
-//! low passes for the rates below 44100 Hz.
+//! band limited step. A [`LevelLog`] keeps the changes between two blocks. A [`SampleSource`] has a
+//! uniform [`Rate`]. Every sample adds a band limited impulse. The rate can change while the stream
+//! runs. [`StereoMixer::prepare_rates`] prepares the low passes for the rates below 44100 Hz.
 //!
 //! # Kernels
 //!
@@ -58,6 +58,7 @@ mod coefficients;
 mod delay;
 mod design;
 mod kernel;
+mod level_log;
 mod level_source;
 mod low_rate;
 #[cfg(test)]
@@ -70,6 +71,7 @@ mod time;
 mod timeline;
 
 pub use delay::Delay;
+pub use level_log::LevelLog;
 pub use level_source::LevelSource;
 pub use mixer::{StereoMixer, StereoMixerState};
 pub use sample_source::SampleSource;

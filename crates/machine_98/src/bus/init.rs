@@ -1,4 +1,4 @@
-use common::{BeeperKind, CpuMode, CpuType, LineDoubling, MachineModel};
+use common::{CpuMode, CpuType, LineDoubling, MachineModel};
 use device::{
     beeper::Beeper,
     cgrom::Cgrom,
@@ -25,6 +25,7 @@ use device::{
     upd52611_crtc::Upd52611Crtc,
 };
 use software_renderer::SoftwareRenderer;
+use step_synthesis::{Clock, Rate, StereoMixer};
 
 use crate::{
     ClockConfig, Pc9801Bus, TraceSink,
@@ -186,6 +187,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             pit_clock_hz: machine_model.pit_clock_hz(cpu_mode),
             sample_rate,
         };
+        let cycle_clock = Clock::new(Rate::from_hertz(clocks.cpu_clock_hz));
         let is_8mhz_lineage = machine_model.is_8mhz_pit_lineage(cpu_mode);
         let bus_timing = BusTiming::of_model(machine_model, cpu_mode);
         let timing_table =
@@ -229,10 +231,15 @@ impl<T: TraceSink> Pc9801Bus<T> {
             sound_blaster_16: None,
             soundboard_amd98: None,
             ga1280a: None,
-            beeper: Beeper::new(machine_model.beeper_kind(), clocks.pit_clock_hz),
+            beeper: Beeper::new(
+                machine_model.beeper_kind(),
+                cycle_clock,
+                clocks.pit_clock_hz,
+            ),
             rtc: Upd4990aRtc::new(),
             host_date_time_source: common::default_host_date_time_source(),
-            automation_audio_remainder: 0,
+            cycle_clock,
+            mixer: StereoMixer::default(),
             mpu401: Mpu401::new(),
             #[cfg(feature = "mt32")]
             mt32: None,
@@ -953,26 +960,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.memory.load_sound_rom(None);
         }
 
-        // Beeper: muted at boot (port C bit 3 = 1 means buzzer off).
-        self.beeper.state.buzzer_enabled = (self.system_ppi.state.port_c & 0x08) == 0;
-        // For PIT-driven beepers (VM and later) the audible tone follows PIT ch1.
-        // For Fixed-frequency beepers (PC-9801F) PIT ch1 is the memory-refresh
-        // generator and must not affect the tone, so we keep the boot reload
-        // computed by Beeper::new from BeeperKind::Fixed { hz }.
-        match self.machine_model.beeper_kind() {
-            BeeperKind::PitDriven => {
-                self.beeper.state.pit_reload = self.pit.state.channels[1].value;
-                self.beeper.state.pit_last_load_cycle = self.pit.state.channels[1].last_load_cycle;
-            }
-            BeeperKind::Fixed { hz } if hz > 0 => {
-                self.beeper.state.pit_reload = (self.clocks.pit_clock_hz / hz) as u16;
-                self.beeper.state.pit_last_load_cycle = 0;
-            }
-            BeeperKind::Fixed { .. } => {
-                self.beeper.state.pit_reload = 0;
-                self.beeper.state.pit_last_load_cycle = 0;
-            }
-        }
+        // Beeper: muted at boot (port C bit 3 = 1 means buzzer off). The tone of a
+        // PIT-driven beeper (VM and later) follows PIT ch1.
+        self.beeper
+            .set_buzzer_enabled(self.system_ppi.state.port_c & 0x08 == 0, self.current_cycle);
+        self.beeper
+            .set_pit_reload(self.pit.state.channels[1].value, self.current_cycle);
 
         // Mouse PPI: reset to defaults.
         let mouse_port_c = match self.machine_model {

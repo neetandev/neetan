@@ -1,5 +1,7 @@
 //! Konami 051649 SCC sound generator.
 
+use step_synthesis::{Clock, OUTPUT_SAMPLE_RATE, Rate};
+
 /// Number of SCC sound channels.
 const CHANNEL_COUNT: usize = 5;
 /// Number of signed samples in one waveform.
@@ -73,11 +75,10 @@ impl Channel {
 pub struct Scc<const VARIANT: u8> {
     channels: [Channel; CHANNEL_COUNT],
     test: u8,
-    cpu_clock_hz: u32,
-    sample_rate: u32,
+    cycle_clock: Option<Clock>,
+    clocks_per_sample: f64,
     frame_start_cycle: u64,
     pending_samples: Vec<i16>,
-    sample_remainder: f64,
     clock_accumulator: f64,
 }
 
@@ -100,11 +101,9 @@ save_state::runtime_state! {
 pub struct SccState {
     channels: [crate::scc::SccChannelState; CHANNEL_COUNT],
     test: u8,
-    cpu_clock_hz: u32,
-    sample_rate: u32,
+    cycle_clock: Option<Clock>,
     frame_start_cycle: u64,
     pending_samples: Vec<i16>,
-    sample_remainder: f64,
     clock_accumulator: f64,
 }}
 
@@ -126,11 +125,10 @@ impl<const VARIANT: u8> Scc<VARIANT> {
                 Channel::new(),
             ],
             test: 0,
-            cpu_clock_hz: 0,
-            sample_rate: 0,
+            cycle_clock: None,
+            clocks_per_sample: 0.0,
             frame_start_cycle: 0,
             pending_samples: Vec::new(),
-            sample_remainder: 0.0,
             clock_accumulator: 0.0,
         }
     }
@@ -143,21 +141,19 @@ impl<const VARIANT: u8> Scc<VARIANT> {
         self.test = 0;
         self.frame_start_cycle = 0;
         self.pending_samples.clear();
-        self.sample_remainder = 0.0;
         self.clock_accumulator = 0.0;
     }
 
-    /// Configures the CPU and host audio clocks.
-    pub fn configure_audio(&mut self, cpu_clock_hz: u32, sample_rate: u32) {
-        self.cpu_clock_hz = cpu_clock_hz;
-        self.sample_rate = sample_rate;
+    /// Configures the clock of the chip and of all cycle parameters.
+    pub fn configure_audio(&mut self, cpu_clock_hz: u32) {
+        self.cycle_clock = Some(Clock::new(Rate::from_hertz(cpu_clock_hz)));
+        self.clocks_per_sample = f64::from(cpu_clock_hz) / f64::from(OUTPUT_SAMPLE_RATE);
     }
 
     /// Aligns the audio frame origin after runtime device insertion.
     pub fn synchronize(&mut self, current_cycle: u64) {
         self.frame_start_cycle = current_cycle;
         self.pending_samples.clear();
-        self.sample_remainder = 0.0;
         self.clock_accumulator = 0.0;
     }
 
@@ -174,11 +170,9 @@ impl<const VARIANT: u8> Scc<VARIANT> {
                 waveform: channel.waveform,
             }),
             test: self.test,
-            cpu_clock_hz: self.cpu_clock_hz,
-            sample_rate: self.sample_rate,
+            cycle_clock: self.cycle_clock,
             frame_start_cycle: self.frame_start_cycle,
             pending_samples: self.pending_samples.clone(),
-            sample_remainder: self.sample_remainder,
             clock_accumulator: self.clock_accumulator,
         }
     }
@@ -188,11 +182,8 @@ impl<const VARIANT: u8> Scc<VARIANT> {
         &mut self,
         state: SccState,
     ) -> Result<(), save_state::StateValidationError> {
-        if state.cpu_clock_hz != self.cpu_clock_hz
-            || state.sample_rate != self.sample_rate
-            || !state.sample_remainder.is_finite()
+        if state.cycle_clock != self.cycle_clock
             || !state.clock_accumulator.is_finite()
-            || !(0.0..1.0).contains(&state.sample_remainder)
             || !(0.0..1.0).contains(&state.clock_accumulator)
             || state.channels.iter().any(|channel| {
                 channel.counter >= WAVEFORM_LENGTH as u8
@@ -216,7 +207,6 @@ impl<const VARIANT: u8> Scc<VARIANT> {
         self.test = state.test;
         self.frame_start_cycle = state.frame_start_cycle;
         self.pending_samples = state.pending_samples;
-        self.sample_remainder = state.sample_remainder;
         self.clock_accumulator = state.clock_accumulator;
         Ok(())
     }
@@ -298,22 +288,17 @@ impl<const VARIANT: u8> Scc<VARIANT> {
 
     /// Buffers native samples elapsed through `current_cycle`.
     pub fn sync(&mut self, current_cycle: u64) {
-        let frame_cycles = current_cycle.saturating_sub(self.frame_start_cycle);
-        if frame_cycles == 0 || self.cpu_clock_hz == 0 || self.sample_rate == 0 {
-            self.frame_start_cycle = current_cycle;
+        let start_cycle = std::mem::replace(&mut self.frame_start_cycle, current_cycle);
+        let sample_count = self
+            .cycle_clock
+            .map_or(0, |clock| clock.frames_between(start_cycle, current_cycle));
+        if sample_count == 0 {
             return;
         }
 
-        let exact_samples = frame_cycles as f64 * f64::from(self.sample_rate)
-            / f64::from(self.cpu_clock_hz)
-            + self.sample_remainder;
-        let sample_count = exact_samples as usize;
-        self.sample_remainder = exact_samples - sample_count as f64;
-        let clocks_per_sample = f64::from(self.cpu_clock_hz) / f64::from(self.sample_rate);
-
         self.pending_samples.reserve(sample_count);
         for _ in 0..sample_count {
-            self.clock_accumulator += clocks_per_sample;
+            self.clock_accumulator += self.clocks_per_sample;
             let mut sample = 0;
             while self.clock_accumulator >= 1.0 {
                 sample = self.clock();
@@ -321,7 +306,6 @@ impl<const VARIANT: u8> Scc<VARIANT> {
             }
             self.pending_samples.push(sample);
         }
-        self.frame_start_cycle = current_cycle;
     }
 
     /// Synchronizes elapsed audio before writing one SCC register.
@@ -330,23 +314,11 @@ impl<const VARIANT: u8> Scc<VARIANT> {
         self.write(address, value)
     }
 
-    /// Mixes elapsed SCC output into interleaved stereo samples.
-    pub fn mix_samples(
-        &mut self,
-        frame_end_cycle: u64,
-        cpu_clock_hz: u32,
-        sample_rate: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) -> usize {
-        if cpu_clock_hz == 0 || sample_rate == 0 {
-            return 0;
-        }
-        if self.cpu_clock_hz == 0 && self.sample_rate == 0 {
-            self.configure_audio(cpu_clock_hz, sample_rate);
-        }
-        debug_assert_eq!(self.cpu_clock_hz, cpu_clock_hz);
-        debug_assert_eq!(self.sample_rate, sample_rate);
+    /// Adds the waiting sound up to `frame_end_cycle` to the interleaved stereo
+    /// samples of `output`. Samples that do not fit wait for the next call.
+    /// Returns the number of mixed `f32` values. A chip without a configured
+    /// clock is silent.
+    pub fn mix_samples(&mut self, frame_end_cycle: u64, volume: f32, output: &mut [f32]) -> usize {
         self.sync(frame_end_cycle);
 
         let frame_count = self.pending_samples.len().min(output.len() / 2);
@@ -405,6 +377,9 @@ impl<const VARIANT: u8> Default for Scc<VARIANT> {
 mod tests {
     use super::*;
 
+    /// Ten cycles for each output sample.
+    const SLOW_CLOCK_HZ: u32 = 480_000;
+
     #[test]
     fn channel_four_and_five_share_waveform_ram() {
         let mut scc = StandardScc::new();
@@ -461,7 +436,7 @@ mod tests {
     fn host_audio_is_identical_across_frame_chunks() {
         fn configured() -> StandardScc {
             let mut scc = StandardScc::new();
-            scc.configure_audio(1_000, 100);
+            scc.configure_audio(SLOW_CLOCK_HZ);
             scc.write(0, 0x40);
             scc.write(0x80, 9);
             scc.write(0x81, 0);
@@ -472,19 +447,13 @@ mod tests {
 
         let mut whole = configured();
         let mut whole_output = [0.0; 200];
-        assert_eq!(
-            whole.mix_samples(1_000, 1_000, 100, 1.0, &mut whole_output),
-            200
-        );
+        assert_eq!(whole.mix_samples(1_000, 1.0, &mut whole_output), 200);
 
         let mut chunked = configured();
         let mut first = [0.0; 80];
         let mut second = [0.0; 120];
-        assert_eq!(chunked.mix_samples(400, 1_000, 100, 1.0, &mut first), 80);
-        assert_eq!(
-            chunked.mix_samples(1_000, 1_000, 100, 1.0, &mut second),
-            120
-        );
+        assert_eq!(chunked.mix_samples(400, 1.0, &mut first), 80);
+        assert_eq!(chunked.mix_samples(1_000, 1.0, &mut second), 120);
         assert_eq!(&whole_output[..80], &first);
         assert_eq!(&whole_output[80..], &second);
     }
@@ -492,30 +461,25 @@ mod tests {
     #[test]
     fn save_state_preserves_pending_native_samples() {
         let mut scc = StandardScc::new();
-        scc.configure_audio(1_000, 100);
+        scc.configure_audio(SLOW_CLOCK_HZ);
         let mut small_output = [0.0; 20];
-        assert_eq!(
-            scc.mix_samples(1_000, 1_000, 100, 1.0, &mut small_output),
-            20
-        );
+        assert_eq!(scc.mix_samples(1_000, 1.0, &mut small_output), 20);
         assert_eq!(scc.pending_samples.len(), 90);
-        assert_eq!(scc.sample_remainder, 0.0);
 
         let encoded = save_state::encode_runtime_state(&scc.capture_state());
         let decoded = save_state::decode_runtime_state(&encoded, 1 << 20).unwrap();
         let mut restored = StandardScc::new();
-        restored.configure_audio(1_000, 100);
+        restored.configure_audio(SLOW_CLOCK_HZ);
         restored.restore_state(decoded).unwrap();
 
         assert_eq!(restored.pending_samples.len(), 90);
-        assert_eq!(restored.sample_remainder, 0.0);
     }
 
     #[test]
     fn register_writes_do_not_change_pending_audio() {
         fn configured() -> StandardScc {
             let mut scc = StandardScc::new();
-            scc.configure_audio(1_000, 100);
+            scc.configure_audio(SLOW_CLOCK_HZ);
             for address in 0..WAVEFORM_LENGTH as u8 {
                 scc.write(address, 0x40);
             }
@@ -528,21 +492,36 @@ mod tests {
 
         let mut uninterrupted = configured();
         let mut expected = [0.0; 200];
-        uninterrupted.mix_samples(1_000, 1_000, 100, 1.0, &mut expected);
+        uninterrupted.mix_samples(1_000, 1.0, &mut expected);
 
         let mut buffered = configured();
         let mut first = [0.0; 20];
-        buffered.mix_samples(1_000, 1_000, 100, 1.0, &mut first);
+        buffered.mix_samples(1_000, 1.0, &mut first);
         assert_eq!(buffered.pending_samples.len(), 90);
         assert!(buffered.write_at(0x8F, 0, 1_000));
 
         let mut second = [0.0; 180];
-        buffered.mix_samples(1_000, 1_000, 100, 1.0, &mut second);
+        buffered.mix_samples(1_000, 1.0, &mut second);
         assert_eq!(&expected[..20], &first);
         assert_eq!(&expected[20..], &second);
 
         let mut after_write = [1.0; 20];
-        buffered.mix_samples(1_100, 1_000, 100, 1.0, &mut after_write);
+        buffered.mix_samples(1_100, 1.0, &mut after_write);
         assert_eq!(after_write, [1.0; 20]);
+    }
+
+    #[test]
+    fn uneven_steps_mix_exactly_the_complete_output_frames() {
+        const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(3_579_545));
+        let mut scc = StandardScc::new();
+        scc.configure_audio(3_579_545);
+        let mut output = [0.0; 2_048];
+        let mut cycle = 0;
+        let mut values = 0;
+        for step in 0..10_000 {
+            cycle += step * 7_919 % 30_000;
+            values += scc.mix_samples(cycle, 1.0, &mut output);
+            assert_eq!(values as u64 / 2, CYCLE_CLOCK.time(cycle).frame());
+        }
     }
 }

@@ -10,6 +10,8 @@ use machine_fm7::{BootMode, Fm7Bus, SubBusView};
 const MAIN_CLOCK_HZ: u64 = 1_798_000;
 /// Configured audio sample rate for the synthetic-ROM harness.
 const SAMPLE_RATE_HZ: u64 = 48_000;
+/// Frames after which a level change is complete in the output.
+const MIXER_SETTLE_FRAMES: usize = 100;
 
 /// Writes a PSG register through the `0xFD0D`/`0xFD0E` command latch.
 fn write_psg_register(bus: &mut Fm7Bus, register: u8, value: u8) {
@@ -82,11 +84,13 @@ fn buzzer_continuous_gate_sounds_while_held() {
     let written = bus.generate_audio_samples(1.0, &mut buffer);
     assert!(any_non_silent(&buffer, written));
 
-    // Gate released: the following frame is silent.
+    // Gate released: the output settles to silence after the delay of the mixer.
     bus.write_byte(0xFD03, 0x00);
     bus.set_current_cycle(80_000);
     let written = bus.generate_audio_samples(1.0, &mut buffer);
-    assert!(!any_non_silent(&buffer, written));
+    let settled = &buffer[2 * MIXER_SETTLE_FRAMES..written];
+    assert!(settled.len() > 1_000);
+    assert!(settled.iter().all(|sample| *sample == 0.0));
 }
 
 #[test]

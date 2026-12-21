@@ -172,6 +172,17 @@ impl Clock {
         u64::try_from(distance.div_ceil(u128::from(self.step()))).unwrap_or(u64::MAX)
     }
 
+    /// Number of output frames that are complete at `end_tick` and not at `start_tick`.
+    ///
+    /// The counts of consecutive spans sum up to the count of the whole span.
+    pub fn frames_between(&self, start_tick: u64, end_tick: u64) -> usize {
+        let frames = self
+            .time(end_tick)
+            .frame
+            .saturating_sub(self.time(start_tick).frame);
+        usize::try_from(frames).unwrap_or(usize::MAX)
+    }
+
     /// Distance of two ticks in units of `1 / rate.numerator` output frames.
     const fn step(&self) -> u64 {
         self.rate.denominator as u64 * OUTPUT_SAMPLE_RATE as u64
@@ -240,6 +251,29 @@ mod tests {
             assert_eq!((time.frame, time.remainder), (frame, 0));
             assert_eq!(clock.ticks_before(time), tick);
         }
+    }
+
+    #[test]
+    fn frame_counts_of_uneven_spans_sum_up_over_an_hour() {
+        for hertz in [1_798_000, 3_579_545, 7_987_200, 16_666_667, 66_000_000] {
+            let clock = Clock::new(Rate::from_hertz(hertz));
+            let mut tick = 0;
+            let mut frames = 0;
+            for step in 0..720_000 {
+                let start_tick = tick;
+                tick += u64::from(hertz / 200) + step % 7;
+                frames += clock.frames_between(start_tick, tick) as u64;
+            }
+            let expected = u128::from(tick) * u128::from(OUTPUT_SAMPLE_RATE) / u128::from(hertz);
+            assert_eq!(u128::from(frames), expected);
+        }
+    }
+
+    #[test]
+    fn empty_and_reversed_spans_have_no_frames() {
+        let clock = Clock::new(Rate::from_hertz(1_000));
+        assert_eq!(clock.frames_between(500, 500), 0);
+        assert_eq!(clock.frames_between(500, 400), 0);
     }
 
     #[test]

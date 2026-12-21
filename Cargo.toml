@@ -46,6 +46,7 @@ sdl3 = { path = "crates/sdl3" }
 sdl3_backend = { path = "crates/sdl3_backend" }
 software_renderer = { path = "crates/software_renderer" }
 stack_vec = { path = "crates/stack_vec" }
+step_synthesis = { path = "crates/step_synthesis" }
 softfloat = { path = "crates/softfloat" }
 text_extractor = { path = "crates/text_extractor" }
 munt_oxide = { path = "crates/munt_oxide" }

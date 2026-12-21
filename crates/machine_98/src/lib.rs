@@ -63,7 +63,7 @@ pub enum Pc98InspectionCpuState {
 /// Read-only PC-98 compatibility inspection view.
 ///
 /// This type is for focused hardware assertions and cannot be restored.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Pc98InspectionState {
     /// CPU register snapshot.
     pub cpu: Pc98InspectionCpuState,

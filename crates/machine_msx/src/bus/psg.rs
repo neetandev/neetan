@@ -3,6 +3,7 @@
 use device::psg::Ym2149;
 
 use super::controller::{MsxControllerDevice, MsxControllerPort};
+use crate::clock::CYCLE_CLOCK;
 
 /// Number of MSX controller ports.
 const CONTROLLER_PORT_COUNT: usize = 2;
@@ -33,15 +34,9 @@ impl MsxPsg {
         input_clock_numerator: u64,
         input_clock_denominator: u32,
         cpu_clock_hz: u32,
-        sample_rate: u32,
     ) -> Self {
         let mut psg = Ym2149::new();
-        psg.configure_audio_rational(
-            input_clock_numerator,
-            input_clock_denominator,
-            cpu_clock_hz,
-            sample_rate,
-        );
+        psg.configure_audio_rational(input_clock_numerator, input_clock_denominator, CYCLE_CLOCK);
         Self {
             psg,
             controllers: [MsxControllerPort::new(), MsxControllerPort::new()],
@@ -127,27 +122,9 @@ impl MsxPsg {
         Ok(())
     }
 
-    /// Generates stereo PSG samples through the current machine cycle.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn generate_samples(
-        &mut self,
-        frame_end_cycle: u64,
-        input_clock_numerator: u64,
-        input_clock_denominator: u32,
-        cpu_clock_hz: u32,
-        sample_rate: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) -> usize {
-        self.psg.generate_samples_rational(
-            frame_end_cycle,
-            input_clock_numerator,
-            input_clock_denominator,
-            cpu_clock_hz,
-            sample_rate,
-            volume,
-            output,
-        )
+    /// Adds the PSG sound up to `frame_end_cycle` to the stereo samples.
+    pub(crate) fn mix_samples(&mut self, frame_end_cycle: u64, volume: f32, output: &mut [f32]) {
+        self.psg.mix_samples(frame_end_cycle, volume, output);
     }
 
     /// Applies PSG port B to both controller ports.

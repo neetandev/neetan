@@ -14,8 +14,8 @@ use save_state::ResourceBinding;
 ///
 /// Each audio chunk the emulation thread:
 /// 1. Waits for the render thread to finish the previous chunk.
-/// 2. Mixes the rendered audio into the output.
-/// 3. Fills new MIDI data and signals the render thread.
+/// 2. Fills new MIDI data and signals the render thread.
+/// 3. Mixes the rendered audio into the output.
 pub struct Mt32 {
     actor: MuntActor,
 }
@@ -28,8 +28,8 @@ impl Mt32 {
         })
     }
 
-    /// Waits for the render thread to finish, mixes audio into `output`,
-    /// then fills new MIDI data via `fill` and signals the render thread.
+    /// Waits for the render thread to finish, fills new MIDI data via `fill`
+    /// and signals the render thread, then mixes audio into `output`.
     pub fn exchange(
         &mut self,
         volume: f32,

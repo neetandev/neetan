@@ -7,6 +7,9 @@ use machine_msx::{
     MainBusView, MsxBus, MsxControllerDevice, MsxJoystickState, MsxMachine, MsxModel,
 };
 
+/// Frames after which a level change is complete in the output.
+const MIXER_SETTLE_FRAMES: usize = 100;
+
 fn write_psg_register(view: &mut MainBusView<'_>, register: u8, value: u8) {
     view.io_write_byte(0xA0, register);
     view.io_write_byte(0xA1, value);
@@ -306,9 +309,10 @@ fn keyboard_click_uses_hb_f1xdj_mix_level() {
     let written = bus.generate_audio_samples(volume, &mut output);
     let expected = volume * 127.0 / 504.0 * 0.75;
 
-    assert!(written > 0);
+    let settled = &output[2 * MIXER_SETTLE_FRAMES..written];
+    assert!(!settled.is_empty());
     assert!(
-        output[..written]
+        settled
             .iter()
             .all(|sample| (*sample - expected).abs() < f32::EPSILON)
     );
@@ -359,12 +363,12 @@ fn ym2413_sequence_uses_hb_f1xdj_mix_level() {
     let volume = 0.75;
     let mut output = vec![0.0; 4_096];
     let mut unmixed_output = vec![0.0; output.len()];
-    bus.generate_audio_samples(volume, &mut output);
+    let written = bus.generate_audio_samples(volume, &mut output);
     unmixed.generate_samples(
         current_cycle,
         model.main_clock_hz(),
         volume,
-        &mut unmixed_output,
+        &mut unmixed_output[..written],
     );
 
     assert!(unmixed_output.iter().any(|sample| *sample != 0.0));

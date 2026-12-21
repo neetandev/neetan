@@ -1,6 +1,11 @@
 //! Exact clock conversion for the MSX family.
 
-use crate::MsxClockProfile;
+use step_synthesis::{Clock, Rate};
+
+use crate::{MsxClockProfile, MsxModel};
+
+/// Clock of the CPU cycles. All models have the same clock.
+pub(crate) const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(MsxModel::Msx.main_clock_hz()));
 
 /// Scanlines in one Japanese NTSC frame.
 pub(crate) const NTSC_TOTAL_SCANLINES: u16 = 262;

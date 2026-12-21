@@ -27,6 +27,7 @@ use device::{
     wd17xx_fdc::{WD17XX_PLATFORM_FM7, Wd17xxFdc},
 };
 use software_renderer::{Fm7Renderer, RenderInputsFm7};
+use step_synthesis::{Clock, Rate, StereoMixer, StereoMixerState};
 
 use crate::{
     config::{
@@ -169,7 +170,7 @@ pub(crate) struct Fm7BusState {
     scheduler: common::SchedulerState,
     current_cycle: u64,
     presented_frames: u64,
-    automation_audio_remainder: u64,
+    mixer: StereoMixerState,
     wait_cycles: i64,
     clock_fast: bool,
     clock_reanchor_pending: bool,
@@ -201,8 +202,6 @@ pub(crate) struct Fm7BusState {
     mouse: device::mouse_fm7::MouseFm7,
     mouse_selected: bool,
     opn_mouse_enabled: bool,
-    audio_frame_start_cycle: u64,
-    audio_frame_remainder: u64,
     beeper: device::beeper::BeeperState,
     beeper_continuous_gate: bool,
     beeper_one_shot_active: bool,
@@ -294,10 +293,6 @@ pub struct Fm7Bus<T: TraceSink = NoTrace> {
     mouse_selected: bool,
     /// Whether the mouse interrupt path is enabled (`0xFD17` bit 2).
     opn_mouse_enabled: bool,
-    /// Cycle at which the current OPN audio output frame started.
-    audio_frame_start_cycle: u64,
-    /// Fractional audio-frame carry between two OPN audio output frames.
-    audio_frame_remainder: u64,
     /// Fixed 1200 Hz buzzer gated through `0xFD03` and the sub CPU beep request.
     beeper: Beeper,
     /// Whether the continuous buzzer gate (`0xFD03` bit 7) is held.
@@ -330,8 +325,10 @@ pub struct Fm7Bus<T: TraceSink = NoTrace> {
     frame_number: u64,
     /// Number of frames presented within the current automation epoch.
     presented_frames: u64,
-    /// Fractional audio-sample carry for deterministic automation audio draining.
-    automation_audio_remainder: u64,
+    /// Clock of the current cycle.
+    cycle_clock: Clock,
+    /// Sum of the band limited sources. Its frame count applies to every source.
+    mixer: StereoMixer,
     scanline: u16,
     /// Cycle at which the current frame began, anchoring beam-position reads.
     frame_start_cycle: u64,
@@ -393,8 +390,9 @@ impl<T: TraceSink> Fm7Bus<T> {
             main_clock_hz: model.main_clock_hz(),
             sample_rate,
         };
+        let cycle_clock = Clock::new(Rate::from_hertz(model.main_clock_hz()));
         let mut psg = Ay38910::new();
-        psg.configure_audio(PSG_CLOCK_HZ, model.main_clock_hz(), sample_rate);
+        psg.configure_audio(PSG_CLOCK_HZ, cycle_clock);
         let mut bus = Self {
             model,
             clocks,
@@ -440,12 +438,11 @@ impl<T: TraceSink> Fm7Bus<T> {
             mouse: MouseFm7::new(),
             mouse_selected: true,
             opn_mouse_enabled: false,
-            audio_frame_start_cycle: 0,
-            audio_frame_remainder: 0,
             beeper: Beeper::new(
                 BeeperKind::Fixed {
                     hz: BEEPER_FREQUENCY_HZ,
                 },
+                cycle_clock,
                 BEEPER_TICK_CLOCK_HZ,
             ),
             beeper_continuous_gate: false,
@@ -465,7 +462,8 @@ impl<T: TraceSink> Fm7Bus<T> {
             display_height: DISPLAY_HEIGHT,
             frame_number: 0,
             presented_frames: 0,
-            automation_audio_remainder: 0,
+            cycle_clock,
+            mixer: StereoMixer::default(),
             scanline: 0,
             frame_start_cycle: 0,
             rom_bindings: Vec::new(),
@@ -531,7 +529,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             scheduler: self.scheduler.capture_state(),
             current_cycle: self.current_cycle,
             presented_frames: self.presented_frames,
-            automation_audio_remainder: self.automation_audio_remainder,
+            mixer: self.mixer.capture_state(),
             wait_cycles: self.wait_cycles,
             clock_fast: self.clock_fast,
             clock_reanchor_pending: self.clock_reanchor_pending,
@@ -563,8 +561,6 @@ impl<T: TraceSink> Fm7Bus<T> {
             mouse: self.mouse.clone(),
             mouse_selected: self.mouse_selected,
             opn_mouse_enabled: self.opn_mouse_enabled,
-            audio_frame_start_cycle: self.audio_frame_start_cycle,
-            audio_frame_remainder: self.audio_frame_remainder,
             beeper: self.beeper.capture_state(),
             beeper_continuous_gate: self.beeper_continuous_gate,
             beeper_one_shot_active: self.beeper_one_shot_active,
@@ -601,15 +597,13 @@ impl<T: TraceSink> Fm7Bus<T> {
             || state.scanline >= TOTAL_SCANLINES as u16
             || state.display_width != DISPLAY_WIDTH
             || state.display_height != DISPLAY_HEIGHT
-            // The fast main clock is the largest automation timebase.
-            || state.automation_audio_remainder >= u64::from(self.clocks.main_clock_hz)
-            || state.audio_frame_remainder >= u64::from(self.clocks.main_clock_hz)
         {
             return Err(save_state::StateValidationError::new(
                 "FM-7 machine state invariant is invalid",
             )
             .into());
         }
+        self.mixer.validate_state(&state.mixer)?;
         state.keyboard.validate_runtime_state()?;
         state.encoder.validate_runtime_state()?;
         match (&mut self.opn, state.opn) {
@@ -635,7 +629,7 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.encoder = state.encoder;
         self.current_cycle = state.current_cycle;
         self.presented_frames = state.presented_frames;
-        self.automation_audio_remainder = state.automation_audio_remainder;
+        self.mixer.restore_state(state.mixer)?;
         self.wait_cycles = state.wait_cycles;
         self.clock_fast = state.clock_fast;
         self.clock_reanchor_pending = state.clock_reanchor_pending;
@@ -664,8 +658,6 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.mouse = state.mouse;
         self.mouse_selected = state.mouse_selected;
         self.opn_mouse_enabled = state.opn_mouse_enabled;
-        self.audio_frame_start_cycle = state.audio_frame_start_cycle;
-        self.audio_frame_remainder = state.audio_frame_remainder;
         self.beeper_continuous_gate = state.beeper_continuous_gate;
         self.beeper_one_shot_active = state.beeper_one_shot_active;
         self.joystick_port_a = state.joystick_port_a;
@@ -1220,39 +1212,25 @@ impl<T: TraceSink> Fm7Bus<T> {
         );
     }
 
-    /// Generates audio samples into `output` for the main-clock cycles elapsed
-    /// since the previous call and returns the number of interleaved stereo
+    /// Generates the audio up to the current cycle, returning the number of
     /// samples written.
     ///
-    /// The PSG is the base writer: it overwrites the buffer and its returned
-    /// count is authoritative for host speed pacing. The buzzer mixes additively
-    /// on top without changing that count. Both devices track their own frame
-    /// span, so they stay in step across calls.
+    /// Band limited sources write into the open block of the mixer. The other
+    /// sources add to the read frames.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
-        if self.opn.is_some() {
-            return self.generate_opn_audio(volume, output);
+        self.mixer
+            .open_block(self.cycle_clock.time(self.current_cycle));
+        self.beeper.write(&mut self.mixer);
+        let count = self.mixer.read(volume, output);
+        let output = &mut output[..count];
+
+        let main_clock_hz = self.clocks.main_clock_hz;
+        if let Some(opn) = &mut self.opn {
+            opn.generate_samples(self.current_cycle, main_clock_hz, volume, output);
+            self.apply_opn_timers();
+        } else {
+            self.psg.mix_samples(self.current_cycle, volume, output);
         }
-
-        let cpu_clock_hz = self.clocks.main_clock_hz;
-        let sample_rate = self.clocks.sample_rate;
-        let frame_end = self.current_cycle;
-
-        let count = self.psg.generate_samples(
-            frame_end,
-            PSG_CLOCK_HZ,
-            cpu_clock_hz,
-            sample_rate,
-            volume,
-            output,
-        );
-        self.beeper.mix_samples(
-            frame_end,
-            cpu_clock_hz,
-            BEEPER_TICK_CLOCK_HZ,
-            sample_rate,
-            volume,
-            output,
-        );
         count
     }
 
@@ -1688,22 +1666,10 @@ impl<T: TraceSink> Fm7Bus<T> {
         }
     }
 
-    /// Generates and discards audio covering `elapsed_ticks` for determinism.
-    ///
-    /// Sample counts use integer-remainder accounting so the generated sequence
-    /// is identical across two identical runs.
-    pub(crate) fn drain_automation_audio(&mut self, elapsed_ticks: u64) {
-        let (numerator, denominator) = self.automation_timebase();
-        let accumulator =
-            elapsed_ticks as u128 * denominator as u128 * self.clocks.sample_rate as u128
-                + self.automation_audio_remainder as u128;
-        let frames = (accumulator / numerator as u128) as usize;
-        self.automation_audio_remainder = (accumulator % numerator as u128) as u64;
-        if frames == 0 {
-            return;
-        }
-        let mut scratch = vec![0.0f32; frames * 2];
-        let _ = self.generate_audio_samples(1.0, &mut scratch);
+    /// Generates and discards the audio up to the current cycle.
+    pub(crate) fn drain_automation_audio(&mut self) {
+        let mut scratch = [0.0f32; 480];
+        while self.generate_audio_samples(1.0, &mut scratch) == scratch.len() {}
     }
 
     /// Schedules the next periodic timer IRQ event.
@@ -2161,18 +2127,114 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
-        let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
-        let mut state = bus
-            .capture_runtime_state()
-            .expect("capture of the bus state");
-        state.automation_audio_remainder = u64::from(bus.clocks.main_clock_hz) - 1;
-        bus.restore_runtime_state(state.clone())
-            .expect("a partial sample restores");
+    /// Plays 10000 uneven audio steps and checks that no output frame is lost.
+    fn assert_frames_follow_the_elapsed_time(create_bus: impl Fn() -> Fm7Bus) {
+        const STEPS: u64 = 10_000;
+        for buffer_frames in [7, 240] {
+            let mut bus = create_bus();
+            let clock_hz = bus.automation_timebase().0;
+            let buffer_cycles = clock_hz * buffer_frames / 48_000;
+            let mut output = vec![0.0f32; 2 * buffer_frames as usize];
+            let mut cycle = 0;
+            let mut values = 0;
+            for step in 0..STEPS {
+                cycle += match step % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2 * buffer_cycles + step % 97,
+                    _ => buffer_cycles + step % 89,
+                };
+                bus.set_current_cycle(cycle);
+                values += bus.generate_audio_samples(1.0, &mut output);
+            }
+            loop {
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                values += count;
+                if count < output.len() {
+                    break;
+                }
+            }
+            assert_eq!(values as u64 / 2, cycle * 48_000 / clock_hz);
+        }
+    }
 
-        state.automation_audio_remainder = u64::from(bus.clocks.main_clock_hz);
-        assert!(bus.restore_runtime_state(state).is_err());
+    #[test]
+    fn audio_frames_follow_the_elapsed_time_of_uneven_steps() {
+        assert_frames_follow_the_elapsed_time(|| {
+            Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000)
+        });
+        assert_frames_follow_the_elapsed_time(|| {
+            Fm7Bus::new(Fm7Model::Fm77Av, BootMode::Basic, 48_000)
+        });
+    }
+
+    /// Starts the tone of the beeper.
+    fn start_tone(bus: &mut Fm7Bus) {
+        bus.write_beeper_control(0x80);
+    }
+
+    /// Closes the gate of the beeper.
+    fn stop_tone(bus: &mut Fm7Bus) {
+        bus.write_beeper_control(0x00);
+    }
+
+    #[test]
+    fn beeper_changes_take_effect_at_their_cycle() {
+        const START_CYCLE: u64 = 12_345;
+        const STOP_CYCLE: u64 = 123_457;
+        const END_CYCLE: u64 = 150_001;
+        let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+        let mut beeper = Beeper::new(bus.beeper.kind(), bus.cycle_clock, BEEPER_TICK_CLOCK_HZ);
+        bus.set_current_cycle(START_CYCLE);
+        start_tone(&mut bus);
+        beeper.set_buzzer_enabled(true, START_CYCLE);
+        bus.set_current_cycle(STOP_CYCLE);
+        stop_tone(&mut bus);
+        beeper.set_buzzer_enabled(false, STOP_CYCLE);
+        bus.set_current_cycle(END_CYCLE);
+
+        let mut output = vec![0.0; 8_192];
+        let count = bus.generate_audio_samples(0.5, &mut output);
+        let mut mixer = StereoMixer::default();
+        let mut expected = vec![0.0; 8_192];
+        mixer.open_block(bus.cycle_clock.time(END_CYCLE));
+        beeper.write(&mut mixer);
+        assert_eq!(count, mixer.read(0.5, &mut expected));
+        assert_eq!(output, expected);
+        assert!(output.iter().any(|sample| *sample < -0.2));
+    }
+
+    #[test]
+    fn restored_bus_continues_the_sound_bit_identically() {
+        let play = |bus: &mut Fm7Bus| {
+            let mut frames = Vec::new();
+            for step in 1..=20 {
+                if step == 10 {
+                    stop_tone(bus);
+                }
+                bus.set_current_cycle(100_000 + step * 20_000);
+                let mut output = [0.0; 600];
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                frames.extend_from_slice(&output[..count]);
+            }
+            frames
+        };
+        let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+        start_tone(&mut bus);
+        bus.set_current_cycle(50_000);
+        bus.generate_audio_samples(1.0, &mut [0.0; 20]);
+        bus.set_current_cycle(100_000);
+        stop_tone(&mut bus);
+        start_tone(&mut bus);
+        let state = bus.capture_runtime_state().expect("the state is captured");
+        let mut restored = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+        restored
+            .restore_runtime_state(state)
+            .expect("the state is restored");
+
+        let expected = play(&mut bus);
+        assert!(expected.iter().any(|sample| *sample != 0.0));
+        assert_eq!(play(&mut restored), expected);
     }
 
     /// Confirms the OPN frames of many short steps cover the whole elapsed time.

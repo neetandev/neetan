@@ -5,6 +5,14 @@
 
 extern crate alloc;
 
+#[cfg(test)]
+use allocation_counter::CountingAllocator;
+
+/// The global allocator of the test binary. It counts the allocations of each thread.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
 /// Adds direct capture and restore accessors to a state-backed device.
 ///
 /// Use this only when the device's `state` field is its complete authoritative

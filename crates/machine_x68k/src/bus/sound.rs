@@ -96,10 +96,17 @@ impl<T: TraceSink> X68kBus<T> {
         self.retime_adpcm_byte_event(old_period);
     }
 
-    /// Generates one frame of mixed motherboard audio into `output`
-    /// (interleaved stereo), returning the number of samples written.
+    /// Generates the audio up to the current cycle into `output` (interleaved
+    /// stereo), returning the number of samples written.
+    ///
+    /// Band limited sources write into the open block of the mixer. The other
+    /// sources add to the read frames.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
-        output.fill(0.0);
+        self.mixer
+            .open_block(self.cycle_clock.time(self.current_cycle));
+        let count = self.mixer.read(volume, output);
+        let output = &mut output[..count];
+
         let cpu_clock_hz = self.cpu_clock_hz as u32;
         self.opm
             .generate_samples(self.current_cycle, cpu_clock_hz, volume, output);
@@ -126,7 +133,7 @@ impl<T: TraceSink> X68kBus<T> {
                 }
             });
         }
-        output.len() & !1
+        count
     }
 }
 
@@ -247,6 +254,7 @@ mod tests {
     fn keyed_channel_produces_audio_and_idle_output_stays_silent() {
         let mut bus = bus(X68kModel::X68000);
         let mut output = [0.5; 1024];
+        bus.set_current_cycle(200_000);
         assert_eq!(bus.generate_audio_samples(1.0, &mut output), 1024);
         assert!(output.iter().all(|sample| *sample == 0.0));
 

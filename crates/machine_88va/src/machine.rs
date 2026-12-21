@@ -70,8 +70,8 @@ impl common::AutomationDriver for Pc88VaMachine<common::tracing::ApplicationTrac
         false
     }
 
-    fn drain_audio(&mut self, elapsed_ticks: u64) {
-        self.bus.drain_automation_audio(elapsed_ticks);
+    fn drain_audio(&mut self) {
+        self.bus.drain_automation_audio();
     }
 }
 
