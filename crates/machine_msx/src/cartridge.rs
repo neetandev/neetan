@@ -14,6 +14,9 @@ use device::{
     opn_fm::{OpnFm, Ym2413},
     scc::{SccPlus, StandardScc},
 };
+use step_synthesis::StereoMixer;
+
+use crate::clock::CYCLE_CLOCK;
 
 /// Size of one 8 KiB cartridge bank.
 const BANK_SIZE_8K: usize = 0x2000;
@@ -957,7 +960,7 @@ impl Cartridge {
                 mapper,
                 CartridgeMapper::Majutsushi | CartridgeMapper::Synthesizer
             )
-            .then(EightBitDac::new),
+            .then(|| EightBitDac::new(CYCLE_CLOCK)),
             opll: None,
             persistence,
             resource_identity: save_state::ResourceIdentity::from_bytes(&resource_bytes),
@@ -1083,13 +1086,10 @@ impl Cartridge {
         current_cycle: u64,
     ) {
         if let Some(scc) = self.scc.as_mut() {
-            scc.configure_audio(cpu_clock_hz, sample_rate);
+            scc.configure_audio(cpu_clock_hz);
         }
         if let Some(scc) = self.scc_plus.as_mut() {
-            scc.configure_audio(cpu_clock_hz, sample_rate);
-        }
-        if let Some(dac) = self.dac.as_mut() {
-            dac.configure_audio(cpu_clock_hz, sample_rate);
+            scc.configure_audio(cpu_clock_hz);
         }
         if matches!(self.layout, Layout::FmPac { .. }) {
             let mut opll = OpnFm::new(cpu_clock_hz, sample_rate, cpu_clock_hz);
@@ -1699,49 +1699,43 @@ impl Cartridge {
         readable || decoded
     }
 
-    pub(crate) fn mix_scc_samples(
+    /// Writes the DAC sound into the open block of `mixer`.
+    pub(crate) fn write_dac(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        if let Some(dac) = self.dac.as_mut() {
+            dac.write(mixer, gain);
+        }
+    }
+
+    /// Adds the sound of the SCC and FM-PAC chips to the stereo samples. The
+    /// inactive chip of an SCC+ cartridge advances silently.
+    pub(crate) fn mix_samples(
         &mut self,
         frame_end_cycle: u64,
         cpu_clock_hz: u32,
-        sample_rate: u32,
         volume: f32,
         output: &mut [f32],
-    ) -> usize {
+    ) {
         let plus_mode =
             matches!(self.layout, Layout::SccPlus { control, .. } if control & 0x20 != 0);
-        let scc_written = if plus_mode {
-            0
+        let (scc_volume, plus_volume) = if plus_mode {
+            (0.0, volume)
         } else {
-            self.scc.as_mut().map_or(0, |scc| {
-                scc.mix_samples(frame_end_cycle, cpu_clock_hz, sample_rate, volume, output)
-            })
+            (volume, 0.0)
         };
-        let dac_written = self.dac.as_mut().map_or(0, |dac| {
-            dac.mix_samples(frame_end_cycle, cpu_clock_hz, sample_rate, volume, output)
-        });
-        let plus_written = if plus_mode {
-            self.scc_plus.as_mut().map_or(0, |scc| {
-                scc.mix_samples(frame_end_cycle, cpu_clock_hz, sample_rate, volume, output)
-            })
-        } else {
-            0
-        };
-        let opll_written = self.opll.as_mut().map_or(0, |opll| {
+        if let Some(scc) = self.scc.as_mut() {
+            scc.mix_samples(frame_end_cycle, scc_volume, output);
+        }
+        if let Some(scc) = self.scc_plus.as_mut() {
+            scc.mix_samples(frame_end_cycle, plus_volume, output);
+        }
+        if let Some(opll) = self.opll.as_mut() {
             opll.generate_samples(frame_end_cycle, cpu_clock_hz, volume, output);
-            output.len()
-        });
-        scc_written
-            .max(dac_written)
-            .max(plus_written)
-            .max(opll_written)
+        }
     }
 
     pub(crate) fn synchronize_audio(&mut self, current_cycle: u64) {
         if let Some(scc) = self.scc.as_mut() {
             scc.synchronize(current_cycle);
-        }
-        if let Some(dac) = self.dac.as_mut() {
-            dac.synchronize(current_cycle);
         }
         if let Some(scc) = self.scc_plus.as_mut() {
             scc.synchronize(current_cycle);
@@ -2424,7 +2418,7 @@ mod tests {
             cartridge.write_at(0x7FF5, value, 0);
         }
         let mut output = vec![0.0; 4_096];
-        cartridge.mix_scc_samples(200_000, 3_579_545, 48_000, 1.0, &mut output);
+        cartridge.mix_samples(200_000, 3_579_545, 1.0, &mut output);
         assert!(output.iter().any(|sample| *sample != 0.0));
 
         cartridge.write(0x7FF6, 1);

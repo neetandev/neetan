@@ -15,6 +15,7 @@ use device::{
     upd4990a_rtc::Upd4990aRtc,
 };
 use software_renderer::Pc88Renderer;
+use step_synthesis::{Clock, Rate, StereoMixer};
 
 use crate::{
     bus::Pc8801Bus,
@@ -54,6 +55,8 @@ impl<T: TraceSink> Pc8801Bus<T> {
             sub_clock_hz: model.sub_clock_hz(),
             sample_rate,
         };
+
+        let cycle_clock = Clock::new(Rate::from_hertz(clocks.main_clock_hz));
 
         let mut memory = Pc8801Memory::new(model);
         memory.set_boot_mode(DEFAULT_BOOT_MODE);
@@ -101,12 +104,14 @@ impl<T: TraceSink> Pc8801Bus<T> {
                 BeeperKind::Fixed {
                     hz: BEEP_FREQUENCY_HZ,
                 },
+                cycle_clock,
                 clocks.main_clock_hz,
             ),
             rtc: Upd4990aRtc::new(),
             serial: I8251Serial::new(),
             host_date_time_source: common::default_host_date_time_source(),
-            automation_audio_remainder: 0,
+            cycle_clock,
+            mixer: StereoMixer::default(),
             port10: 0,
             kanji1_addr: 0,
             kanji2_addr: 0,

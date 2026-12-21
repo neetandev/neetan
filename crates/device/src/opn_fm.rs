@@ -1026,14 +1026,6 @@ impl<C: OpnChip> OpnFm<C> {
         volume: f32,
         output: &mut [f32],
     ) {
-        if output.is_empty() {
-            self.sync(current_cycle);
-            self.pending_native.clear();
-            self.audio_frame_start_cycle = current_cycle;
-            self.fm_sync_cursor = current_cycle;
-            return;
-        }
-
         let gap_cycles = current_cycle.saturating_sub(self.fm_sync_cursor);
         let remaining_from_timing = if gap_cycles > 0 {
             let native_rate = u64::from(self.native_rate);
@@ -1422,12 +1414,27 @@ mod tests {
     }
 
     #[test]
-    fn empty_output_advances_cursors() {
-        let mut fm = OpnFm::<Ym2608>::new(8_000_000, 48_000, 7_987_200);
-        let mut empty: [f32; 0] = [];
-        fm.generate_samples(1_000, 8_000_000, 1.0, &mut empty);
-        assert_eq!(fm.timing().fm_sync_cursor, 1_000);
-        assert_eq!(fm.timing().audio_frame_start_cycle, 1_000);
+    fn empty_output_loses_no_sample() {
+        const CPU_CLOCK_HZ: u32 = 8_000_000;
+        const STEP_CYCLES: u64 = 40_000;
+        let play = |empty_cycles: &[u64]| {
+            let mut fm = OpnFm::<Ym2608>::new(CPU_CLOCK_HZ, 48_000, 7_987_200);
+            for (register, value) in [(0x00, 0x80), (0x01, 0x00), (0x07, 0x3E), (0x08, 0x0F)] {
+                fm.write_address(register, 0);
+                fm.write_data(value, 0);
+            }
+            for &cycle in empty_cycles {
+                fm.generate_samples(cycle, CPU_CLOCK_HZ, 1.0, &mut []);
+                assert_eq!(fm.timing().fm_sync_cursor, cycle);
+                assert_eq!(fm.timing().audio_frame_start_cycle, cycle);
+            }
+            let mut output = [0.0; 480];
+            fm.generate_samples(STEP_CYCLES, CPU_CLOCK_HZ, 1.0, &mut output);
+            output
+        };
+        let expected = play(&[]);
+        assert!(expected.iter().any(|sample| *sample != 0.0));
+        assert_eq!(play(&[1_000, 1_001, 17_000]), expected);
     }
 
     #[test]

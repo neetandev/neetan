@@ -275,10 +275,11 @@ mod tests {
         );
         let expected_cycles = 1280 * u64::from(byte_count);
         let mut output = vec![0.0f32; 4096];
+        let expected_frames = bus.current_cycle() * 48_000 / 10_000_000;
         assert_eq!(
-            bus.generate_audio_samples(1.0, &mut output),
-            4096,
-            "audio generation must cover the transfer window"
+            bus.generate_audio_samples(1.0, &mut output) as u64,
+            expected_frames * 2,
+            "audio generation must cover the elapsed time"
         );
         // Port C has not enabled the output lines yet, so the decoded stream
         // stays silent even though every byte was consumed.

@@ -43,6 +43,13 @@ impl LevelSource {
         &self.clock
     }
 
+    /// Replaces the clock of the following changes. The level is held.
+    ///
+    /// The changes of one block stay in time order across all clocks.
+    pub const fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
+    }
+
     /// Adds changes with one level for both channels. Every item is a tick and the new level.
     ///
     /// `gain` holds the gain of the left and the right channel. The changes are in time order. Their
@@ -313,6 +320,54 @@ mod tests {
         mixer.read(1.0, &mut output);
         assert!((output[2 * 90] - 0.5).abs() < 1e-3);
         assert_eq!(output[2 * 250], 0.25);
+    }
+
+    #[test]
+    fn alternating_clocks_place_every_change_at_its_exact_time() {
+        const FAST_CLOCK: Clock = Clock::new(Rate::from_hertz(66_000_000));
+        const SLOW_CLOCK: Clock = Clock::new(Rate::from_hertz(1_193_182));
+        const CHANGES: [(Clock, u64, f32); 4] = [
+            (SLOW_CLOCK, 2_000, 0.5),
+            (FAST_CLOCK, 200_001, -0.25),
+            (SLOW_CLOCK, 5_003, 1.0),
+            (FAST_CLOCK, 300_007, 0.125),
+        ];
+        const BLOCK_END: u64 = 400;
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(OutputTime::from_frame(BLOCK_END));
+        let mut alternating = LevelSource::new(FAST_CLOCK);
+        for (clock, tick, level) in CHANGES {
+            alternating.set_clock(clock);
+            assert_eq!(alternating.clock(), &clock);
+            alternating.write_mono(&mut mixer, [1.0; 2], [(tick, level)]);
+        }
+        let mut output = [0.0; 2 * BLOCK_END as usize];
+        mixer.read(1.0, &mut output);
+
+        let mut expected_mixer = StereoMixer::default();
+        expected_mixer.open_block(OutputTime::from_frame(BLOCK_END));
+        let mut level = 0.0;
+        for (clock, tick, next_level) in CHANGES {
+            LevelSource::new(clock).write_mono(
+                &mut expected_mixer,
+                [1.0; 2],
+                [(tick, next_level - level)],
+            );
+            level = next_level;
+        }
+        let mut expected = [0.0; 2 * BLOCK_END as usize];
+        expected_mixer.read(1.0, &mut expected);
+        for (output, expected) in output.iter().zip(expected) {
+            assert!((output - expected).abs() < 1e-6);
+        }
+        assert_eq!(output[output.len() - 1], 0.125);
+
+        let encoded = save_state::encode_runtime_state(&alternating);
+        let mut restored: LevelSource = save_state::decode_runtime_state(&encoded, 0).unwrap();
+        assert_eq!(restored, alternating);
+        restored.set_clock(SLOW_CLOCK);
+        let held = write_block(&mut mixer, &mut restored, 2 * BLOCK_END, [1.0; 2], &[]);
+        assert!(held.iter().all(|frame| *frame == [0.125; 2]));
     }
 
     #[test]

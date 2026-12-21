@@ -159,8 +159,8 @@ impl<const CPU_MODEL: u8> common::AutomationDriver
         self.bus.power_off_requested()
     }
 
-    fn drain_audio(&mut self, elapsed_ticks: u64) {
-        self.bus.drain_automation_audio(elapsed_ticks);
+    fn drain_audio(&mut self) {
+        self.bus.drain_automation_audio();
     }
 }
 

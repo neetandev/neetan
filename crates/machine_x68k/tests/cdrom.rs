@@ -8,7 +8,7 @@ mod harness;
 #[path = "common/spc.rs"]
 mod spc;
 
-use common::{Machine, temporary::TemporaryFolder};
+use common::{Bus, Machine, temporary::TemporaryFolder};
 use harness::machine;
 use machine_x68k::{X68kMachine, X68kModel};
 use spc::{read_data_in, read_status_and_message, select, send_command};
@@ -77,6 +77,16 @@ fn acknowledge_unit_attention(machine: &mut X68kMachine) {
     assert_eq!(read_status_and_message(machine), STATUS_CHECK_CONDITION);
     let sense = request_sense(machine);
     assert_eq!(sense[2] & 0x0F, SENSE_KEY_UNIT_ATTENTION);
+}
+
+/// Advances the bus by `cycles` and returns the audio up to the new cycle.
+fn play_for(machine: &mut X68kMachine, cycles: u64) -> Vec<f32> {
+    let end_cycle = machine.bus.current_cycle() + cycles;
+    machine.bus.set_current_cycle(end_cycle);
+    let mut output = vec![0.0f32; 8192];
+    let written = machine.generate_audio_samples(1.0, &mut output);
+    output.truncate(written);
+    output
 }
 
 #[test]
@@ -166,16 +176,15 @@ fn play_audio_mixes_cdda_and_pause_silences_it() {
     assert_eq!(read_status_and_message(&mut machine), STATUS_GOOD);
 
     // The playing track mixes nonzero CDDA into the motherboard output.
-    let mut output = vec![0.0f32; 2048];
-    machine.generate_audio_samples(1.0, &mut output);
+    let output = play_for(&mut machine, 200_000);
     assert!(output.iter().any(|&sample| sample != 0.0));
 
     // PAUSE stops the mix immediately.
     select(&mut machine, 6);
     send_command(&mut machine, &[0x4B, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(read_status_and_message(&mut machine), STATUS_GOOD);
-    let mut output = vec![0.0f32; 2048];
-    machine.generate_audio_samples(1.0, &mut output);
+    let output = play_for(&mut machine, 200_000);
+    assert!(!output.is_empty());
     assert!(output.iter().all(|&sample| sample == 0.0));
 }
 

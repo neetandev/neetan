@@ -3,6 +3,8 @@
 use core::fmt;
 use std::path::Path;
 
+use step_synthesis::StereoMixer;
+
 use crate::{
     CartridgeError, CartridgeLoadInfo, CartridgeMapper, FirmwarePlacement, FirmwareRegion,
     LoadedFirmware, LoadedFirmwareRegion, MsxModel, MsxSlot, MsxSlotDevice, MsxSlotDeviceKind,
@@ -544,26 +546,24 @@ impl MsxMemory {
         Ok(())
     }
 
-    pub(crate) fn mix_scc_samples(
+    /// Writes the cartridge DACs into the open block of `mixer`.
+    pub(crate) fn write_cartridge_dacs(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        for cartridge in self.cartridges.iter_mut().flatten() {
+            cartridge.write_dac(mixer, gain);
+        }
+    }
+
+    /// Adds the other cartridge sound devices to the stereo samples.
+    pub(crate) fn mix_cartridge_samples(
         &mut self,
         frame_end_cycle: u64,
         cpu_clock_hz: u32,
-        sample_rate: u32,
         volume: f32,
         output: &mut [f32],
-    ) -> usize {
-        self.cartridges
-            .iter_mut()
-            .flatten()
-            .fold(0, |written, cartridge| {
-                written.max(cartridge.mix_scc_samples(
-                    frame_end_cycle,
-                    cpu_clock_hz,
-                    sample_rate,
-                    volume,
-                    output,
-                ))
-            })
+    ) {
+        for cartridge in self.cartridges.iter_mut().flatten() {
+            cartridge.mix_samples(frame_end_cycle, cpu_clock_hz, volume, output);
+        }
     }
 
     pub(crate) const fn primary_slot_register(&self) -> u8 {

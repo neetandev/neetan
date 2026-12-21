@@ -66,6 +66,7 @@ use software_renderer::{
     GraphicsInput, PegcRenderInputs, RenderInputs, SoftwareRenderer, compose_ga1280a,
 };
 use stack_vec::StackVec;
+use step_synthesis::{Clock, StereoMixer, StereoMixerState};
 
 use crate::{
     NoTrace, TraceSink,
@@ -344,7 +345,7 @@ save_state::runtime_state! {
 pub(crate) struct Pc9801BusState {
     current_cycle: u64,
     presented_frames: u64,
-    automation_audio_remainder: u64,
+    mixer: StereoMixerState,
     nmi_enabled: bool,
     memory: crate::Pc9801MemoryState,
     pic: device::i8259a_pic::I8259aPicState,
@@ -488,8 +489,10 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
     rtc: Upd4990aRtc,
     /// Source of the current host local time, used by the RTC and DOS HLE.
     host_date_time_source: SharedHostDateTimeSource,
-    /// Carried fractional-sample accumulator for deterministic audio draining.
-    automation_audio_remainder: u64,
+    /// Clock of the current cycle.
+    cycle_clock: Clock,
+    /// Sum of the band limited sources. Its frame count applies to every source.
+    mixer: StereoMixer,
     /// MPU-PC98II MIDI interface (C-Bus, default base 0xE0D0).
     mpu401: device::mpu401::Mpu401,
     /// MT-32 sound module (optional, requires munt).
@@ -1250,22 +1253,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    /// Generates and discards audio covering `elapsed_ticks` for determinism.
-    ///
-    /// Sample counts use integer-remainder accounting so the generated sequence
-    /// is identical across two identical runs.
-    pub(crate) fn drain_automation_audio(&mut self, elapsed_ticks: u64) {
-        let (numerator, denominator) = self.automation_timebase();
-        let accumulator =
-            elapsed_ticks as u128 * denominator as u128 * self.clocks.sample_rate as u128
-                + self.automation_audio_remainder as u128;
-        let frames = (accumulator / numerator as u128) as usize;
-        self.automation_audio_remainder = (accumulator % numerator as u128) as u64;
-        if frames == 0 {
-            return;
-        }
-        let mut scratch = vec![0.0f32; frames * 2];
-        let _ = self.generate_audio_samples(1.0, &mut scratch);
+    /// Generates and discards the audio up to the current cycle.
+    pub(crate) fn drain_automation_audio(&mut self) {
+        let mut scratch = [0.0f32; 480];
+        while self.generate_audio_samples(1.0, &mut scratch) == scratch.len() {}
     }
 
     /// Enables/disables the 16-color graphics extension board.
@@ -1518,7 +1509,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Returns a reference to the beeper's saveable state (buzzer enable,
     /// pit reload, etc.).
     pub fn beeper_state(&self) -> &device::beeper::BeeperState {
-        &self.beeper.state
+        self.beeper.state()
     }
 
     /// Returns the beeper hardware architecture variant for this machine.
@@ -2066,18 +2057,17 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.software_renderer.render(&inputs);
     }
 
-    /// Generates audio samples for the current frame.
+    /// Generates the audio up to the current cycle, returning the number of
+    /// samples written.
     ///
-    /// Mixes beeper (PIT ch1 square wave) with YM2203 FM + SSG output.
+    /// Band limited sources write into the open block of the mixer. The other
+    /// sources add to the read frames.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
-        let beeper_count = self.beeper.generate_samples(
-            self.current_cycle,
-            self.clocks.cpu_clock_hz,
-            self.clocks.pit_clock_hz,
-            self.clocks.sample_rate,
-            volume,
-            output,
-        );
+        self.mixer
+            .open_block(self.cycle_clock.time(self.current_cycle));
+        self.beeper.write(&mut self.mixer);
+        let count = self.mixer.read(volume, output);
+        let output = &mut output[..count];
 
         if let Some(ref mut sb86) = self.soundboard_86 {
             sb86.generate_samples(self.current_cycle, self.clocks.cpu_clock_hz, volume, output);
@@ -2109,7 +2099,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             sc55.exchange(volume, output, |buffer| self.mpu401.flush_midi_into(buffer));
         }
 
-        beeper_count
+        count
     }
 
     /// Reads a single byte directly from the full address space without side effects.
@@ -2197,7 +2187,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         Ok(Pc9801BusState {
             current_cycle: self.current_cycle,
             presented_frames: self.presented_frames,
-            automation_audio_remainder: self.automation_audio_remainder,
+            mixer: self.mixer.capture_state(),
             nmi_enabled: self.nmi_enabled,
             memory: self.memory.state.clone(),
             pic: self.pic.capture_state(),
@@ -2377,12 +2367,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             )
             .into());
         }
-        if state.automation_audio_remainder >= self.automation_timebase().0 {
-            return Err(save_state::StateValidationError::new(
-                "PC-98 state has an audio remainder of a whole sample",
-            )
-            .into());
-        }
+        self.mixer.validate_state(&state.mixer)?;
         self.validate_bus_timing_state(&state)?;
         for sequencer_state in &state.fdc_sequencers {
             FdcSequencer::validate_state(sequencer_state)?;
@@ -2470,7 +2455,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
             self.current_cycle = state.current_cycle;
             self.presented_frames = state.presented_frames;
-            self.automation_audio_remainder = state.automation_audio_remainder;
+            self.mixer.restore_state(state.mixer)?;
             self.nmi_enabled = state.nmi_enabled;
             self.memory.restore_state(state.memory);
             self.scheduler.state = state.scheduler;
@@ -2682,7 +2667,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             sound_blaster_16: self.sound_blaster_16.as_ref().map(|sb| sb.save_state()),
             soundboard_amd98: self.soundboard_amd98.as_ref().map(|sb| sb.save_state()),
             ga1280a: self.ga1280a.as_ref().map(|ga| ga.state.clone()),
-            beeper: self.beeper.state.clone(),
+            beeper: self.beeper.capture_state(),
             mouse_ppi: self.mouse_ppi.state.clone(),
             mouse_timer_setting: self.mouse_timer_setting,
             hole_15m_control: self.hole_15m_control,
@@ -4327,9 +4312,11 @@ mod tests {
         TraceSink,
     };
     use device::{
+        beeper::Beeper,
         cdrom::CdImage,
         disk::{HddFormat, HddGeometry, HddImage, HddSizeType},
     };
+    use step_synthesis::StereoMixer;
 
     use super::{
         DOS310_STATE_TAG, DOS620_STATE_TAG, EXTENDED_RAM_START, HleDosVersion, NoTrace, Pc9801Bus,
@@ -5730,17 +5717,118 @@ mod tests {
         assert!(bus.take_drive_activity().is_idle());
     }
 
-    #[test]
-    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
-        let mut bus = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
-        let mut state = bus
-            .capture_runtime_state()
-            .expect("capture of the bus state");
-        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
-        bus.restore_runtime_state(state.clone())
-            .expect("a partial sample restores");
+    /// Plays 10000 uneven audio steps and checks that no output frame is lost.
+    fn assert_frames_follow_the_elapsed_time(create_bus: impl Fn() -> Pc9801Bus) {
+        const STEPS: u64 = 10_000;
+        for buffer_frames in [7, 240] {
+            let mut bus = create_bus();
+            let clock_hz = bus.automation_timebase().0;
+            let buffer_cycles = clock_hz * buffer_frames / 48_000;
+            let mut output = vec![0.0f32; 2 * buffer_frames as usize];
+            let mut cycle = 0;
+            let mut values = 0;
+            for step in 0..STEPS {
+                cycle += match step % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2 * buffer_cycles + step % 97,
+                    _ => buffer_cycles + step % 89,
+                };
+                bus.set_current_cycle(cycle);
+                values += bus.generate_audio_samples(1.0, &mut output);
+            }
+            loop {
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                values += count;
+                if count < output.len() {
+                    break;
+                }
+            }
+            assert_eq!(values as u64 / 2, cycle * 48_000 / clock_hz);
+        }
+    }
 
-        state.automation_audio_remainder = bus.automation_timebase().0;
-        assert!(bus.restore_runtime_state(state).is_err());
+    #[test]
+    fn audio_frames_follow_the_elapsed_time_of_uneven_steps() {
+        assert_frames_follow_the_elapsed_time(|| {
+            Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48_000)
+        });
+    }
+
+    /// Reload value of the tone, about 1 kHz to 2 kHz.
+    const TONE_RELOAD: u16 = 998;
+
+    /// Starts the tone of the beeper.
+    fn start_tone(bus: &mut Pc9801Bus) {
+        let [low, high] = TONE_RELOAD.to_le_bytes();
+        bus.io_write_byte(0x77, 0x76);
+        bus.io_write_byte(0x73, low);
+        bus.io_write_byte(0x73, high);
+        bus.io_write_byte(0x37, 0x06);
+    }
+
+    /// Closes the gate of the beeper.
+    fn stop_tone(bus: &mut Pc9801Bus) {
+        bus.io_write_byte(0x37, 0x07);
+    }
+
+    #[test]
+    fn beeper_changes_take_effect_at_their_cycle() {
+        const START_CYCLE: u64 = 12_345;
+        const STOP_CYCLE: u64 = 123_457;
+        const END_CYCLE: u64 = 150_001;
+        let mut bus = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
+        let mut beeper = Beeper::new(bus.beeper.kind(), bus.cycle_clock, bus.clocks.pit_clock_hz);
+        bus.set_current_cycle(START_CYCLE);
+        start_tone(&mut bus);
+        beeper.set_pit_reload(TONE_RELOAD, START_CYCLE);
+        beeper.set_buzzer_enabled(true, START_CYCLE);
+        bus.set_current_cycle(STOP_CYCLE);
+        stop_tone(&mut bus);
+        beeper.set_buzzer_enabled(false, STOP_CYCLE);
+        bus.set_current_cycle(END_CYCLE);
+
+        let mut output = vec![0.0; 8_192];
+        let count = bus.generate_audio_samples(0.5, &mut output);
+        let mut mixer = StereoMixer::default();
+        let mut expected = vec![0.0; 8_192];
+        mixer.open_block(bus.cycle_clock.time(END_CYCLE));
+        beeper.write(&mut mixer);
+        assert_eq!(count, mixer.read(0.5, &mut expected));
+        assert_eq!(output, expected);
+        assert!(output.iter().any(|sample| *sample < -0.2));
+    }
+
+    #[test]
+    fn restored_bus_continues_the_sound_bit_identically() {
+        let play = |bus: &mut Pc9801Bus| {
+            let mut frames = Vec::new();
+            for step in 1..=20 {
+                if step == 10 {
+                    stop_tone(bus);
+                }
+                bus.set_current_cycle(100_000 + step * 20_000);
+                let mut output = [0.0; 600];
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                frames.extend_from_slice(&output[..count]);
+            }
+            frames
+        };
+        let mut bus = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
+        start_tone(&mut bus);
+        bus.set_current_cycle(50_000);
+        bus.generate_audio_samples(1.0, &mut [0.0; 20]);
+        bus.set_current_cycle(100_000);
+        stop_tone(&mut bus);
+        start_tone(&mut bus);
+        let state = bus.capture_runtime_state().expect("the state is captured");
+        let mut restored = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
+        restored
+            .restore_runtime_state(state)
+            .expect("the state is restored");
+
+        let expected = play(&mut bus);
+        assert!(expected.iter().any(|sample| *sample != 0.0));
+        assert_eq!(play(&mut restored), expected);
     }
 }

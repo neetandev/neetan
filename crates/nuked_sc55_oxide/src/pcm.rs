@@ -359,6 +359,7 @@ pub(crate) fn pcm_read(state: &mut Sc55State, address: u32) -> u8 {
 
 pub(crate) fn pcm_reset(state: &mut Sc55State) {
     state.pcm = PcmState::default();
+    state.render_output.clear();
 }
 
 #[inline]
@@ -662,12 +663,9 @@ fn mcu_post_sample(state: &mut Sc55State, tt: &mut [i32; 2]) {
     // 16-bit full scale.
     const DIV_REC: f32 = 1.0 / (1u32 << 30) as f32;
 
-    if state.render_frames_written < state.render_frames_requested {
-        let offset = (state.render_frames_written as usize) * 2;
-        state.render_output[offset] = tt[0] as f32 * DIV_REC;
-        state.render_output[offset + 1] = tt[1] as f32 * DIV_REC;
-        state.render_frames_written += 1;
-    }
+    state
+        .render_output
+        .extend_from_slice(&[tt[0] as f32 * DIV_REC, tt[1] as f32 * DIV_REC]);
 }
 
 #[allow(

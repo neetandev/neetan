@@ -191,8 +191,17 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         }
     }
 
-    /// Generates resampled OPNA audio into `output` and reconciles the timers.
+    /// Generates the audio up to the current cycle and reconciles the timers.
+    /// Returns the number of samples written.
+    ///
+    /// Band limited sources write into the open block of the mixer. The other
+    /// sources add to the read frames.
     pub(crate) fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
+        self.mixer
+            .open_block(self.cycle_clock.time(self.current_cycle));
+        let count = self.mixer.read(volume, output);
+        let output = &mut output[..count];
+
         self.soundboard.generate_samples(
             self.current_cycle,
             self.clocks.main_clock_hz,
@@ -200,6 +209,6 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             output,
         );
         self.apply_sound_timers();
-        output.len()
+        count
     }
 }

@@ -39,6 +39,7 @@ use device::{
 use software_renderer::{
     RenderInputsVga, VGA_FALLBACK_HEIGHT, VGA_FALLBACK_WIDTH, VgaRenderMode, VgaRenderer,
 };
+use step_synthesis::{Clock, Rate, StereoMixer, StereoMixerState};
 
 use crate::{
     cmos::initial_cmos,
@@ -116,7 +117,7 @@ pub(crate) struct AtBusState {
     display_width: u32,
     display_height: u32,
     presented_frames: u64,
-    automation_audio_remainder: u64,
+    mixer: StereoMixerState,
     last_vsync_start_cycle: u64,
     beeper: device::beeper::BeeperState,
     sound_blaster_16: device::sound_blaster_16::SoundBlaster16RuntimeState,
@@ -232,8 +233,10 @@ pub struct AtBus<T: TraceSink = NoTrace> {
     unhandled_write_logged: Box<[u64; PORT_BITMAP_WORDS]>,
     /// Source of the host local time, used to seed the RTC.
     host_date_time_source: SharedHostDateTimeSource,
-    /// Carried fractional-sample accumulator for deterministic audio draining.
-    automation_audio_remainder: u64,
+    /// Clock of the current cycle.
+    cycle_clock: Clock,
+    /// Sum of the band limited sources. Its frame count applies to every source.
+    mixer: StereoMixer,
     /// TraceSink sink.
     pub(crate) tracer: T,
 }
@@ -251,6 +254,7 @@ impl<T: TraceSink> AtBus<T> {
         let cmos_seed = initial_cmos(ram_size as usize);
         let seed = source.now();
         let hle_bios = roms.hle;
+        let cycle_clock = Clock::new(Rate::from_hertz(cpu_clock_hz));
 
         let mut bus = Self {
             memory: AtMemory::new(ram_size, roms.system_bios, roms.vga_bios),
@@ -274,7 +278,7 @@ impl<T: TraceSink> AtBus<T> {
             display_height: VGA_FALLBACK_HEIGHT,
             presented_frames: 0,
             last_vsync_start_cycle: 0,
-            beeper: Beeper::new(common::BeeperKind::PitDriven, PIT_CLOCK_HZ),
+            beeper: Beeper::new(common::BeeperKind::PitDriven, cycle_clock, PIT_CLOCK_HZ),
             sound_blaster_16: SoundBlaster16::new(cpu_clock_hz, sample_rate),
             mpu401: Mpu401::new(),
             uart_com1: Ins8250Uart::new(cpu_clock_hz),
@@ -299,7 +303,8 @@ impl<T: TraceSink> AtBus<T> {
             unhandled_read_logged: Box::new([0; PORT_BITMAP_WORDS]),
             unhandled_write_logged: Box::new([0; PORT_BITMAP_WORDS]),
             host_date_time_source: source,
-            automation_audio_remainder: 0,
+            cycle_clock,
+            mixer: StereoMixer::default(),
             tracer,
         };
         bus.memory.refresh_uma(&bus.chipset);
@@ -353,7 +358,7 @@ impl<T: TraceSink> AtBus<T> {
             display_width: self.display_width,
             display_height: self.display_height,
             presented_frames: self.presented_frames,
-            automation_audio_remainder: self.automation_audio_remainder,
+            mixer: self.mixer.capture_state(),
             last_vsync_start_cycle: self.last_vsync_start_cycle,
             beeper: self.beeper.capture_state(),
             sound_blaster_16: self.sound_blaster_16.capture_state(),
@@ -411,12 +416,7 @@ impl<T: TraceSink> AtBus<T> {
                 save_state::StateValidationError::new("PC/AT MIDI configuration differs").into(),
             );
         }
-        if state.automation_audio_remainder >= self.automation_timebase().0 {
-            return Err(save_state::StateValidationError::new(
-                "PC/AT state has an audio remainder of a whole sample",
-            )
-            .into());
-        }
+        self.mixer.validate_state(&state.mixer)?;
 
         #[cfg(feature = "mt32")]
         let mut mt32_prepared = false;
@@ -467,7 +467,7 @@ impl<T: TraceSink> AtBus<T> {
             self.display_width = state.display_width;
             self.display_height = state.display_height;
             self.presented_frames = state.presented_frames;
-            self.automation_audio_remainder = state.automation_audio_remainder;
+            self.mixer.restore_state(state.mixer)?;
             self.last_vsync_start_cycle = state.last_vsync_start_cycle;
             self.serial_mouse.restore_state(state.serial_mouse);
             self.timer2_gate = state.timer2_gate;
@@ -569,22 +569,10 @@ impl<T: TraceSink> AtBus<T> {
         }
     }
 
-    /// Generates and discards audio covering `elapsed_ticks` for determinism.
-    ///
-    /// Sample counts use integer-remainder accounting so the generated sequence
-    /// is identical across two identical runs.
-    pub(crate) fn drain_automation_audio(&mut self, elapsed_ticks: u64) {
-        let (numerator, denominator) = self.automation_timebase();
-        let accumulator =
-            elapsed_ticks as u128 * denominator as u128 * self.clocks.sample_rate as u128
-                + self.automation_audio_remainder as u128;
-        let frames = (accumulator / numerator as u128) as usize;
-        self.automation_audio_remainder = (accumulator % numerator as u128) as u64;
-        if frames == 0 {
-            return;
-        }
-        let mut scratch = vec![0.0f32; frames * 2];
-        let _ = self.generate_audio_samples(1.0, &mut scratch);
+    /// Generates and discards the audio up to the current cycle.
+    pub(crate) fn drain_automation_audio(&mut self) {
+        let mut scratch = [0.0f32; 480];
+        while self.generate_audio_samples(1.0, &mut scratch) == scratch.len() {}
     }
 
     /// A shared reference to the bus-activity tracer.
@@ -681,26 +669,24 @@ impl<T: TraceSink> AtBus<T> {
         (self.display_width, self.display_height)
     }
 
-    /// Mixes every sound source into the output buffer for one audio frame.
+    /// Generates the audio up to the current cycle, returning the number of
+    /// samples written.
     ///
-    /// The buffer arrives pre-zeroed from the audio engine, so each source mixes
-    /// additively: the PC speaker, the Sound Blaster 16 (OPL3 FM plus DSP PCM),
-    /// and any MIDI module driven from the MPU-401.
+    /// Band limited sources write into the open block of the mixer. The other
+    /// sources add to the read frames.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
-        let frame_end = self.current_cycle;
-        let cpu_clock_hz = self.clocks.cpu_clock_hz;
+        self.mixer
+            .open_block(self.cycle_clock.time(self.current_cycle));
+        self.beeper.write(&mut self.mixer);
+        let count = self.mixer.read(volume, output);
+        let output = &mut output[..count];
 
-        self.beeper.mix_samples(
-            frame_end,
-            cpu_clock_hz,
-            PIT_CLOCK_HZ,
-            self.clocks.sample_rate,
+        self.sound_blaster_16.generate_samples(
+            self.current_cycle,
+            self.clocks.cpu_clock_hz,
             volume,
             output,
         );
-
-        self.sound_blaster_16
-            .generate_samples(frame_end, cpu_clock_hz, volume, output);
 
         self.ide_secondary.generate_cd_audio_samples(volume, output);
 
@@ -713,7 +699,7 @@ impl<T: TraceSink> AtBus<T> {
             sc55.exchange(volume, output, |buffer| self.mpu401.flush_midi_into(buffer));
         }
 
-        output.len()
+        count
     }
 
     /// Returns the drive types with a guest data transfer since the last call
@@ -1558,10 +1544,11 @@ mod tests {
         TraceContext, TraceEvent, TraceInterrupt, TraceInterruptAction, TraceSink,
         temporary::TemporaryFile,
     };
-    use device::{cdrom::CdImage, disk::HddImage, floppy::FloppyImage};
+    use device::{beeper::Beeper, cdrom::CdImage, disk::HddImage, floppy::FloppyImage};
+    use step_synthesis::StereoMixer;
 
     use super::AtBus;
-    use crate::{rom::LoadedRoms, scheduler::EventAt};
+    use crate::{config::PIT_CLOCK_HZ, rom::LoadedRoms, scheduler::EventAt};
 
     #[derive(Default)]
     struct AccessTrace {
@@ -1984,18 +1971,117 @@ mod tests {
         assert!(bus.take_drive_activity().is_idle());
     }
 
-    #[test]
-    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
-        let mut bus = plain_bus();
-        let mut state = bus
-            .capture_runtime_state()
-            .expect("capture of the bus state");
-        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
-        bus.restore_runtime_state(state.clone())
-            .expect("a partial sample restores");
+    /// Plays 10000 uneven audio steps and checks that no output frame is lost.
+    fn assert_frames_follow_the_elapsed_time(create_bus: impl Fn() -> AtBus<NoTrace>) {
+        const STEPS: u64 = 10_000;
+        for buffer_frames in [7, 240] {
+            let mut bus = create_bus();
+            let clock_hz = bus.automation_timebase().0;
+            let buffer_cycles = clock_hz * buffer_frames / 48_000;
+            let mut output = vec![0.0f32; 2 * buffer_frames as usize];
+            let mut cycle = 0;
+            let mut values = 0;
+            for step in 0..STEPS {
+                cycle += match step % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2 * buffer_cycles + step % 97,
+                    _ => buffer_cycles + step % 89,
+                };
+                bus.set_current_cycle(cycle);
+                values += bus.generate_audio_samples(1.0, &mut output);
+            }
+            loop {
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                values += count;
+                if count < output.len() {
+                    break;
+                }
+            }
+            assert_eq!(values as u64 / 2, cycle * 48_000 / clock_hz);
+        }
+    }
 
-        state.automation_audio_remainder = bus.automation_timebase().0;
-        assert!(bus.restore_runtime_state(state).is_err());
+    #[test]
+    fn audio_frames_follow_the_elapsed_time_of_uneven_steps() {
+        assert_frames_follow_the_elapsed_time(plain_bus);
+    }
+
+    /// Reload value of the tone, about 1 kHz to 2 kHz.
+    const TONE_RELOAD: u16 = 1193;
+
+    /// Starts the tone of the beeper.
+    fn start_tone(bus: &mut AtBus<NoTrace>) {
+        let [low, high] = TONE_RELOAD.to_le_bytes();
+        Bus::io_write_byte(bus, 0x43, 0xB6);
+        Bus::io_write_byte(bus, 0x42, low);
+        Bus::io_write_byte(bus, 0x42, high);
+        Bus::io_write_byte(bus, 0x61, 0x03);
+    }
+
+    /// Closes the gate of the beeper.
+    fn stop_tone(bus: &mut AtBus<NoTrace>) {
+        Bus::io_write_byte(bus, 0x61, 0x00);
+    }
+
+    #[test]
+    fn beeper_changes_take_effect_at_their_cycle() {
+        const START_CYCLE: u64 = 12_345;
+        const STOP_CYCLE: u64 = 123_457;
+        const END_CYCLE: u64 = 150_001;
+        let mut bus = plain_bus();
+        let mut beeper = Beeper::new(bus.beeper.kind(), bus.cycle_clock, PIT_CLOCK_HZ);
+        bus.set_current_cycle(START_CYCLE);
+        start_tone(&mut bus);
+        beeper.set_pit_reload(TONE_RELOAD, START_CYCLE);
+        beeper.set_buzzer_enabled(true, START_CYCLE);
+        bus.set_current_cycle(STOP_CYCLE);
+        stop_tone(&mut bus);
+        beeper.set_buzzer_enabled(false, STOP_CYCLE);
+        bus.set_current_cycle(END_CYCLE);
+
+        let mut output = vec![0.0; 8_192];
+        let count = bus.generate_audio_samples(0.5, &mut output);
+        let mut mixer = StereoMixer::default();
+        let mut expected = vec![0.0; 8_192];
+        mixer.open_block(bus.cycle_clock.time(END_CYCLE));
+        beeper.write(&mut mixer);
+        assert_eq!(count, mixer.read(0.5, &mut expected));
+        assert_eq!(output, expected);
+        assert!(output.iter().any(|sample| *sample < -0.2));
+    }
+
+    #[test]
+    fn restored_bus_continues_the_sound_bit_identically() {
+        let play = |bus: &mut AtBus<NoTrace>| {
+            let mut frames = Vec::new();
+            for step in 1..=20 {
+                if step == 10 {
+                    stop_tone(bus);
+                }
+                bus.set_current_cycle(100_000 + step * 20_000);
+                let mut output = [0.0; 600];
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                frames.extend_from_slice(&output[..count]);
+            }
+            frames
+        };
+        let mut bus = plain_bus();
+        start_tone(&mut bus);
+        bus.set_current_cycle(50_000);
+        bus.generate_audio_samples(1.0, &mut [0.0; 20]);
+        bus.set_current_cycle(100_000);
+        stop_tone(&mut bus);
+        start_tone(&mut bus);
+        let state = bus.capture_runtime_state().expect("the state is captured");
+        let mut restored = plain_bus();
+        restored
+            .restore_runtime_state(state)
+            .expect("the state is restored");
+
+        let expected = play(&mut bus);
+        assert!(expected.iter().any(|sample| *sample != 0.0));
+        assert_eq!(play(&mut restored), expected);
     }
 
     /// Closes the 8042 Gate A20 through the output port and checks the gate.

@@ -363,21 +363,11 @@ impl Sc55Context {
         mcu::mcu_post_uart(&mut self.state, byte);
     }
 
-    pub(crate) fn render(&mut self, output: &mut [f32], num_frames: u32) {
-        if num_frames == 0 {
-            return;
-        }
-        assert!(output.len() >= (num_frames as usize) * 2);
-
+    /// Fills `output` with the next native stereo frames.
+    pub(crate) fn render(&mut self, output: &mut [f32]) {
         let state = &mut self.state;
 
-        // Set up render output buffer.
-        state.render_output.clear();
-        state.render_output.resize((num_frames as usize) * 2, 0.0);
-        state.render_frames_written = 0;
-        state.render_frames_requested = num_frames;
-
-        while state.render_frames_written < num_frames {
+        while state.render_output.len() < output.len() {
             if state.mcu.ex_ignore == 0 {
                 mcu_interrupt::mcu_interrupt_handle(state);
             } else {
@@ -403,9 +393,8 @@ impl Sc55Context {
             mcu::mcu_update_analog(state, state.mcu.cycles);
         }
 
-        // Copy rendered samples to output.
-        let produced = state.render_frames_written as usize * 2;
-        output[..produced].copy_from_slice(&state.render_output[..produced]);
+        output.copy_from_slice(&state.render_output[..output.len()]);
+        state.render_output.drain(..output.len());
     }
 
     pub(crate) fn sample_rate(&self) -> u32 {
@@ -461,5 +450,99 @@ impl std::fmt::Display for Sc55ContextError {
                 path.display()
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use save_state::{StateDecode, StateDecoder, StateEncode};
+
+    use super::*;
+
+    /// Register value for two frames in each PCM step and the widest noise.
+    const OVERSAMPLED_NOISE: u8 = 0x7C;
+
+    /// Creates a context with a sleeping CPU. The dither noise of the PCM chip
+    /// gives each frame its own value.
+    fn create_noise_context() -> Sc55Context {
+        let mut state = Sc55State {
+            mcu_mk1: true,
+            ..Sc55State::default()
+        };
+        state.mcu.sleep = 1;
+        state.pcm.config_reg_3c = OVERSAMPLED_NOISE;
+        state.pcm.config_reg_3d = 23;
+        state.pcm.ram2[30][10] = 0xACE1;
+        Sc55Context {
+            state,
+            native_sample_rate: 64_000,
+            resource_bindings: Vec::new(),
+        }
+    }
+
+    fn render_frames(context: &mut Sc55Context, frames: usize) -> Vec<f32> {
+        let mut output = vec![0.0; frames * 2];
+        context.render(&mut output);
+        output
+    }
+
+    #[test]
+    fn renders_of_any_size_give_the_same_stream() {
+        const FRAMES: usize = 6_000;
+        let expected = render_frames(&mut create_noise_context(), FRAMES);
+        let changes = expected
+            .windows(4)
+            .filter(|frames| frames[..2] != frames[2..]);
+        assert!(changes.count() > FRAMES);
+        for sizes in [&[1][..], &[2], &[3], &[319, 321], &[1, 0, 2, 7, 320, 5]] {
+            let mut context = create_noise_context();
+            let mut output = Vec::new();
+            for &frames in sizes.iter().cycle() {
+                let frames = frames.min(FRAMES - output.len() / 2);
+                output.extend(render_frames(&mut context, frames));
+                assert!(context.state.render_output.len() <= 2);
+                if output.len() == expected.len() {
+                    break;
+                }
+            }
+            assert!(output == expected, "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn restored_state_continues_with_the_surplus_frame() {
+        let mut context = create_noise_context();
+        render_frames(&mut context, 321);
+        assert_eq!(context.state.render_output.len(), 2);
+
+        let mut bytes = Vec::new();
+        context.capture_state().encode_state(&mut bytes);
+        let mut state = Sc55State::decode_state(&mut StateDecoder::new(&bytes, bytes.len()))
+            .expect("the state is decoded");
+        context.attach_resources(&mut state);
+        assert_eq!(state.validate_for_restore(), Ok(()));
+        let mut restored = create_noise_context();
+        restored.restore_state(state);
+
+        let expected = render_frames(&mut context, 500);
+        assert!(render_frames(&mut restored, 500) == expected);
+    }
+
+    #[test]
+    fn restore_rejects_an_impossible_number_of_waiting_frames() {
+        for values in [1, 3, 4] {
+            let mut state = create_noise_context().capture_state();
+            state.render_output = vec![0.0; values];
+            assert!(state.validate_for_restore().is_err());
+        }
+    }
+
+    #[test]
+    fn reset_discards_the_surplus_frame() {
+        let mut context = create_noise_context();
+        render_frames(&mut context, 1);
+        assert_eq!(context.state.render_output.len(), 2);
+        pcm::pcm_reset(&mut context.state);
+        assert!(context.state.render_output.is_empty());
     }
 }

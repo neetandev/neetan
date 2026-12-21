@@ -67,8 +67,8 @@ impl common::AutomationDriver for X68kMachine<common::tracing::ApplicationTraceS
         self.bus.shutdown_requested()
     }
 
-    fn drain_audio(&mut self, elapsed_ticks: u64) {
-        self.bus.drain_automation_audio(elapsed_ticks);
+    fn drain_audio(&mut self) {
+        self.bus.drain_automation_audio();
     }
 }
 
@@ -755,6 +755,7 @@ mod tests {
                 .all(|pixel| *pixel == [0, 0, 0, 0xFF])
         );
         let mut audio = [1.0; 8];
+        machine.bus.set_current_cycle(1_000);
         assert_eq!(machine.generate_audio_samples(1.0, &mut audio), 8);
         assert_eq!(audio, [0.0; 8]);
     }

@@ -11,11 +11,7 @@
 use common::{JoystickState, TraceSink};
 use device::opn_fm::FmTimerAction;
 
-use crate::{
-    bus::Fm7Bus,
-    config::{BEEP_ONE_SHOT_MILLIS, BEEPER_TICK_CLOCK_HZ},
-    scheduler::EventFm7,
-};
+use crate::{bus::Fm7Bus, config::BEEP_ONE_SHOT_MILLIS, scheduler::EventFm7};
 
 /// PSG command selecting a register read on the next `0xFD0E` read.
 const PSG_COMMAND_READ: u8 = 1;
@@ -269,7 +265,7 @@ impl<T: TraceSink> Fm7Bus<T> {
 
     /// Drains the OPN's pending FM-timer schedule / cancel requests onto the
     /// scheduler and mirrors the chip IRQ output onto the main IRQ line.
-    fn apply_opn_timers(&mut self) {
+    pub(crate) fn apply_opn_timers(&mut self) {
         let mut actions: [Option<FmTimerAction>; 2] = [None, None];
         let irq_change;
         {
@@ -312,47 +308,6 @@ impl<T: TraceSink> Fm7Bus<T> {
                 &mut self.tracer,
             );
         }
-    }
-
-    /// Generates FM-77AV OPN audio into `output`, returning the number of
-    /// interleaved stereo samples written (two per frame) for host-speed pacing.
-    /// The OPN is the base writer (the PSG is absent on the AV); the buzzer mixes
-    /// additively on top.
-    pub(crate) fn generate_opn_audio(&mut self, volume: f32, output: &mut [f32]) -> usize {
-        let cpu_clock_hz = self.clocks.main_clock_hz;
-        let sample_rate = self.clocks.sample_rate;
-        let frame_end = self.current_cycle();
-        let elapsed = frame_end.saturating_sub(self.audio_frame_start_cycle);
-        self.audio_frame_start_cycle = frame_end;
-
-        let capacity = output.len() / 2;
-        let count = if cpu_clock_hz == 0 || sample_rate == 0 {
-            0
-        } else {
-            let accumulator = u128::from(elapsed) * u128::from(sample_rate)
-                + u128::from(self.audio_frame_remainder);
-            let cpu_clock_hz = u128::from(cpu_clock_hz);
-            self.audio_frame_remainder = (accumulator % cpu_clock_hz) as u64;
-            usize::try_from(accumulator / cpu_clock_hz)
-                .unwrap_or(capacity)
-                .min(capacity)
-        };
-
-        let span = &mut output[..count * 2];
-        span.fill(0.0);
-        if let Some(opn) = self.opn.as_mut() {
-            opn.generate_samples(frame_end, cpu_clock_hz, volume, span);
-        }
-        self.beeper.mix_samples(
-            frame_end,
-            cpu_clock_hz,
-            BEEPER_TICK_CLOCK_HZ,
-            sample_rate,
-            volume,
-            span,
-        );
-        self.apply_opn_timers();
-        count * 2
     }
 
     /// Handles a write to the buzzer control port `0xFD03`.

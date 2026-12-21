@@ -40,6 +40,7 @@ use device::{
 };
 use sgp::SgpState;
 use software_renderer::va::{HsyncModeVa, RenderInputsVa, VaRenderer};
+use step_synthesis::{Clock, StereoMixer, StereoMixerState};
 
 use crate::{
     config::{ClockConfig, Pc88VaModel},
@@ -94,7 +95,7 @@ pub(crate) struct Pc88VaBusState {
     display_width: u32,
     display_height: u32,
     presented_frames: u64,
-    automation_audio_remainder: u64,
+    mixer: StereoMixerState,
     sub_memory: device::pc80s31k::Pc80s31kMemoryState,
     current_cycle: u64,
     sub_cycle: u64,
@@ -166,8 +167,10 @@ pub struct Pc88VaBus<T: TraceSink = NoTrace> {
     pub(crate) presented_frames: u64,
     /// Host BCD local-time source used by the RTC's TIME_READ command.
     pub(crate) host_date_time_source: SharedHostDateTimeSource,
-    /// Carried fractional-sample accumulator for deterministic audio draining.
-    pub(crate) automation_audio_remainder: u64,
+    /// Clock of the current cycle.
+    cycle_clock: Clock,
+    /// Sum of the band limited sources. Its frame count applies to every source.
+    mixer: StereoMixer,
     /// Floppy sub-CPU (PC80S31K) 64 KiB memory: ROM, init pattern, and RAM.
     pub(crate) sub_mem: Pc80s31kMemory,
     /// Sub-CPU T-state position, tracked separately from `current_cycle`.
@@ -305,7 +308,7 @@ impl<T: TraceSink> Pc88VaBus<T> {
             display_width: self.display_width,
             display_height: self.display_height,
             presented_frames: self.presented_frames,
-            automation_audio_remainder: self.automation_audio_remainder,
+            mixer: self.mixer.capture_state(),
             sub_memory: self.sub_mem.capture_state(),
             current_cycle: self.current_cycle,
             sub_cycle: self.sub_cycle,
@@ -328,7 +331,6 @@ impl<T: TraceSink> Pc88VaBus<T> {
         state: Pc88VaBusState,
     ) -> Result<(), save_state::SaveStateError> {
         if state.sub_clock_credit > state.current_cycle
-            || state.automation_audio_remainder >= self.automation_timebase().0
             || state.display_width > software_renderer::va::VA_SURFACE_WIDTH as u32
             || state.display_height > software_renderer::va::VA_SURFACE_HEIGHT as u32
             || state.dma.selected_channel >= 4
@@ -338,6 +340,7 @@ impl<T: TraceSink> Pc88VaBus<T> {
             )
             .into());
         }
+        self.mixer.validate_state(&state.mixer)?;
         state.fdc.validate_runtime_state()?;
         state.mouse.validate_runtime_state()?;
         state.tsp.validate_runtime_state()?;
@@ -364,7 +367,7 @@ impl<T: TraceSink> Pc88VaBus<T> {
         self.display_width = state.display_width;
         self.display_height = state.display_height;
         self.presented_frames = state.presented_frames;
-        self.automation_audio_remainder = state.automation_audio_remainder;
+        self.mixer.restore_state(state.mixer)?;
         self.current_cycle = state.current_cycle;
         self.sub_cycle = state.sub_cycle;
         self.sub_clock_credit = state.sub_clock_credit;
@@ -412,22 +415,10 @@ impl<T: TraceSink> Pc88VaBus<T> {
         "pc88va2"
     }
 
-    /// Generates and discards audio covering `elapsed_ticks` for determinism.
-    ///
-    /// Sample counts use integer-remainder accounting so the generated sequence
-    /// is identical across two identical runs.
-    pub(crate) fn drain_automation_audio(&mut self, elapsed_ticks: u64) {
-        let (numerator, denominator) = self.automation_timebase();
-        let accumulator =
-            elapsed_ticks as u128 * denominator as u128 * self.clocks.sample_rate as u128
-                + self.automation_audio_remainder as u128;
-        let frames = (accumulator / numerator as u128) as usize;
-        self.automation_audio_remainder = (accumulator % numerator as u128) as u64;
-        if frames == 0 {
-            return;
-        }
-        let mut scratch = vec![0.0f32; frames * 2];
-        let _ = self.generate_audio_samples(1.0, &mut scratch);
+    /// Generates and discards the audio up to the current cycle.
+    pub(crate) fn drain_automation_audio(&mut self) {
+        let mut scratch = [0.0f32; 480];
+        while self.generate_audio_samples(1.0, &mut scratch) == scratch.len() {}
     }
 
     /// The cycle of the next scheduled event, if any.
@@ -1282,10 +1273,10 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use common::LineDoubling;
+    use common::{Bus, LineDoubling};
     use software_renderer::va::va_color_to_rgba;
 
-    use super::test_support::test_bus;
+    use super::{Pc88VaBus, test_support::test_bus};
 
     /// Sprite color of the picture raster (palette entry 1).
     const SPRITE_COLOR: u16 = 0xFC00;
@@ -1405,17 +1396,39 @@ mod tests {
         assert!(bus.restore_runtime_state(state).is_err());
     }
 
-    #[test]
-    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
-        let mut bus = test_bus();
-        let mut state = bus
-            .capture_runtime_state()
-            .expect("capture of the bus state");
-        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
-        bus.restore_runtime_state(state.clone())
-            .expect("a partial sample restores");
+    /// Plays 10000 uneven audio steps and checks that no output frame is lost.
+    fn assert_frames_follow_the_elapsed_time(create_bus: impl Fn() -> Pc88VaBus) {
+        const STEPS: u64 = 10_000;
+        for buffer_frames in [7, 240] {
+            let mut bus = create_bus();
+            let clock_hz = bus.automation_timebase().0;
+            let buffer_cycles = clock_hz * buffer_frames / 48_000;
+            let mut output = vec![0.0f32; 2 * buffer_frames as usize];
+            let mut cycle = 0;
+            let mut values = 0;
+            for step in 0..STEPS {
+                cycle += match step % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2 * buffer_cycles + step % 97,
+                    _ => buffer_cycles + step % 89,
+                };
+                bus.set_current_cycle(cycle);
+                values += bus.generate_audio_samples(1.0, &mut output);
+            }
+            loop {
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                values += count;
+                if count < output.len() {
+                    break;
+                }
+            }
+            assert_eq!(values as u64 / 2, cycle * 48_000 / clock_hz);
+        }
+    }
 
-        state.automation_audio_remainder = bus.automation_timebase().0;
-        assert!(bus.restore_runtime_state(state).is_err());
+    #[test]
+    fn audio_frames_follow_the_elapsed_time_of_uneven_steps() {
+        assert_frames_follow_the_elapsed_time(test_bus);
     }
 }

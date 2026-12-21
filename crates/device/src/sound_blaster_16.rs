@@ -1327,14 +1327,6 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         volume: f32,
         output: &mut [f32],
     ) {
-        if output.is_empty() {
-            self.sync_to_cycle(current_cycle);
-            self.opl3_pending_native.clear();
-            self.state.audio_frame_start_cycle = current_cycle;
-            self.state.fm_sync_cursor = current_cycle;
-            return;
-        }
-
         // Rebuild PCM resampler if sample rate changed
         if self.pcm_rate_dirty {
             self.pcm_rate_dirty = false;
@@ -1454,7 +1446,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         self.opl3_pending_native = carried;
 
         // PCM mixing from DSP ring buffer
-        if self.state.dsp.speaker_enabled && self.state.dsp.pcm_buffered > 0 {
+        if !output.is_empty() && self.state.dsp.speaker_enabled && self.state.dsp.pcm_buffered > 0 {
             let pcm_vol_left = mixer_volume_scale(self.state.mixer.registers[0x32]);
             let pcm_vol_right = mixer_volume_scale(self.state.mixer.registers[0x33]);
             let master_left = mixer_volume_scale(self.state.mixer.registers[0x30]);

@@ -27,6 +27,7 @@ use device::{
     wd17xx_fdc::{WD17XX_PLATFORM_MSX, Wd17xxFdc},
 };
 use software_renderer::{MsxRenderer, RenderInputsMsx};
+use step_synthesis::{StereoMixer, StereoMixerState};
 
 pub use self::controller::{MsxControllerDevice, MsxJoystickState};
 use self::{
@@ -39,7 +40,7 @@ use self::{
 use crate::{
     CartridgeError, CartridgeLoadInfo, FirmwareInstallError, LoadedFirmware, MsxDiskController,
     MsxModel,
-    clock::{MsxClock, NTSC_TOTAL_SCANLINES},
+    clock::{CYCLE_CLOCK, MsxClock, NTSC_TOTAL_SCANLINES},
     memory::{MsxMemory, OPEN_BUS, SecondarySlotChange},
     scheduler::{EventMsx, MsxScheduler},
 };
@@ -188,7 +189,8 @@ pub struct MsxBus<T: TraceSink = NoTrace> {
     vblank_count: u64,
     frame_number: u64,
     presented_frames: u64,
-    automation_audio_remainder: u64,
+    /// Sum of the band limited sources. Its frame count applies to every source.
+    mixer: StereoMixer,
     tracer: T,
 }
 
@@ -218,7 +220,7 @@ pub(crate) struct MsxBusState {
     scheduler: common::SchedulerState,
     current_cycle: u64,
     presented_frames: u64,
-    automation_audio_remainder: u64,
+    mixer: StereoMixerState,
     wait_cycles: i64,
     scanline: u16,
     completed_scanlines: u64,
@@ -244,8 +246,6 @@ impl<T: TraceSink> MsxBus<T> {
                 Some(controller)
             }
         };
-        let mut keyboard_click = device::one_bit_dac::OneBitDac::new();
-        keyboard_click.configure_audio(model.main_clock_hz(), sample_rate);
         let mut bus = Self {
             model,
             memory: MsxMemory::new(model),
@@ -256,7 +256,6 @@ impl<T: TraceSink> MsxBus<T> {
                 u64::from(model.clock_profile().master_clock_hz),
                 PSG_CLOCK_DIVISOR,
                 model.main_clock_hz(),
-                sample_rate,
             ),
             fdc,
             fdc_drive_control: 0,
@@ -277,7 +276,7 @@ impl<T: TraceSink> MsxBus<T> {
             vdp: MsxVdp::new(model.vdp_version(), model.vram_size()),
             renderer: MsxRenderer::new_for_version(model.vdp_version()),
             cassette: device::cassette::CassetteDeck::new(),
-            keyboard_click,
+            keyboard_click: device::one_bit_dac::OneBitDac::new(CYCLE_CLOCK),
             sample_rate,
             clock,
             scheduler,
@@ -288,7 +287,7 @@ impl<T: TraceSink> MsxBus<T> {
             vblank_count: 0,
             frame_number: 0,
             presented_frames: 0,
-            automation_audio_remainder: 0,
+            mixer: StereoMixer::default(),
             tracer,
         };
         bus.schedule_vertical_blank();
@@ -337,21 +336,10 @@ impl<T: TraceSink> MsxBus<T> {
         }
     }
 
-    /// Generates and discards audio covering `elapsed_ticks` for determinism.
-    ///
-    /// Sample counts use integer-remainder accounting so the generated sequence
-    /// is identical across two identical runs.
-    pub(crate) fn drain_automation_audio(&mut self, elapsed_ticks: u64) {
-        let (numerator, denominator) = self.automation_timebase();
-        let accumulator = elapsed_ticks as u128 * denominator as u128 * self.sample_rate as u128
-            + self.automation_audio_remainder as u128;
-        let frames = (accumulator / numerator as u128) as usize;
-        self.automation_audio_remainder = (accumulator % numerator as u128) as u64;
-        if frames == 0 {
-            return;
-        }
-        let mut scratch = vec![0.0f32; frames * 2];
-        let _ = self.generate_audio_samples(1.0, &mut scratch);
+    /// Generates and discards the audio up to the current cycle.
+    pub(crate) fn drain_automation_audio(&mut self) {
+        let mut scratch = [0.0f32; 480];
+        while self.generate_audio_samples(1.0, &mut scratch) == scratch.len() {}
     }
 
     /// Returns identities for installed firmware and cartridges.
@@ -424,7 +412,7 @@ impl<T: TraceSink> MsxBus<T> {
             scheduler: self.scheduler.capture_state(),
             current_cycle: self.current_cycle,
             presented_frames: self.presented_frames,
-            automation_audio_remainder: self.automation_audio_remainder,
+            mixer: self.mixer.capture_state(),
             wait_cycles: self.wait_cycles,
             scanline: self.scanline,
             completed_scanlines: self.completed_scanlines,
@@ -454,12 +442,7 @@ impl<T: TraceSink> MsxBus<T> {
                 save_state::StateValidationError::new("MSX timing configuration differs").into(),
             );
         }
-        if state.automation_audio_remainder >= self.automation_timebase().0 {
-            return Err(save_state::StateValidationError::new(
-                "MSX state has an audio remainder of a whole sample",
-            )
-            .into());
-        }
+        self.mixer.validate_state(&state.mixer)?;
         match (&mut self.fdc, state.fdc) {
             (Some(fdc), Some(fdc_state)) => fdc.restore_state(fdc_state, state.current_cycle)?,
             (None, None) => {}
@@ -535,7 +518,7 @@ impl<T: TraceSink> MsxBus<T> {
         self.system_flags = state.system_flags;
         self.current_cycle = state.current_cycle;
         self.presented_frames = state.presented_frames;
-        self.automation_audio_remainder = state.automation_audio_remainder;
+        self.mixer.restore_state(state.mixer)?;
         self.wait_cycles = state.wait_cycles;
         self.scanline = state.scanline;
         self.completed_scanlines = state.completed_scanlines;
@@ -692,26 +675,29 @@ impl<T: TraceSink> MsxBus<T> {
         self.msx_audio.is_some()
     }
 
-    /// Generates YM2149, YM2413, SCC and keyboard-click audio.
+    /// Generates the audio up to the current cycle, returning the number of
+    /// samples written.
+    ///
+    /// Band limited sources write into the open block of the mixer. The other
+    /// sources add to the read frames.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
+        self.mixer.open_block(CYCLE_CLOCK.time(self.current_cycle));
+        self.keyboard_click
+            .write(&mut self.mixer, KEYBOARD_CLICK_VOLUME);
+        self.memory
+            .write_cartridge_dacs(&mut self.mixer, SCC_VOLUME);
         let volume = volume * MSX_MIX_VOLUME;
-        let written = self.psg.generate_samples(
+        let count = self.mixer.read(volume, output);
+        let output = &mut output[..count];
+
+        let cpu_clock_hz = self.model.main_clock_hz();
+        self.psg.mix_samples(self.current_cycle, volume, output);
+        self.memory.mix_cartridge_samples(
             self.current_cycle,
-            u64::from(self.model.clock_profile().master_clock_hz),
-            PSG_CLOCK_DIVISOR,
-            self.cpu_clock_hz(),
-            self.sample_rate,
-            volume,
-            output,
-        );
-        let scc_written = self.memory.mix_scc_samples(
-            self.current_cycle,
-            self.cpu_clock_hz(),
-            self.sample_rate,
+            cpu_clock_hz,
             volume * SCC_VOLUME,
             output,
         );
-        let cpu_clock_hz = self.model.main_clock_hz();
         if let Some(opll) = self.opll.as_mut() {
             opll.generate_samples(
                 self.current_cycle,
@@ -728,14 +714,7 @@ impl<T: TraceSink> MsxBus<T> {
                 output,
             );
         }
-        let click_written = self.keyboard_click.mix_samples(
-            self.current_cycle,
-            self.cpu_clock_hz(),
-            self.sample_rate,
-            volume * KEYBOARD_CLICK_VOLUME,
-            output,
-        );
-        written.max(scc_written).max(click_written)
+        count
     }
 
     /// Installs a test-owned Z80 program at address zero.
@@ -1671,18 +1650,193 @@ mod tests {
         assert_eq!(view.drain_wait_cycles(), 0);
     }
 
-    #[test]
-    fn state_restore_rejects_an_audio_remainder_of_a_whole_sample() {
-        let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
-        let mut state = bus
-            .capture_runtime_state()
-            .expect("capture of the bus state");
-        state.automation_audio_remainder = bus.automation_timebase().0 - 1;
-        bus.restore_runtime_state(state.clone())
-            .expect("a partial sample restores");
+    /// Plays 10000 uneven audio steps and checks that no output frame is lost.
+    fn assert_frames_follow_the_elapsed_time(create_bus: impl Fn() -> MsxBus) {
+        const STEPS: u64 = 10_000;
+        for buffer_frames in [7, 240] {
+            let mut bus = create_bus();
+            let clock_hz = bus.automation_timebase().0;
+            let buffer_cycles = clock_hz * buffer_frames / 48_000;
+            let mut output = vec![0.0f32; 2 * buffer_frames as usize];
+            let mut cycle = 0;
+            let mut values = 0;
+            for step in 0..STEPS {
+                cycle += match step % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2 * buffer_cycles + step % 97,
+                    _ => buffer_cycles + step % 89,
+                };
+                bus.set_current_cycle(cycle);
+                values += bus.generate_audio_samples(1.0, &mut output);
+            }
+            loop {
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                values += count;
+                if count < output.len() {
+                    break;
+                }
+            }
+            assert_eq!(values as u64 / 2, cycle * 48_000 / clock_hz);
+        }
+    }
 
-        state.automation_audio_remainder = bus.automation_timebase().0;
-        assert!(bus.restore_runtime_state(state).is_err());
+    #[test]
+    fn audio_frames_follow_the_elapsed_time_of_uneven_steps() {
+        assert_frames_follow_the_elapsed_time(|| MsxBus::new(MsxModel::Msx, 48_000));
+        assert_frames_follow_the_elapsed_time(|| MsxBus::new(MsxModel::Msx2Plus, 48_000));
+    }
+
+    /// Sets the keyboard click output through the PPI.
+    fn set_keyboard_click(bus: &mut MsxBus, high: bool) {
+        let mut view = MainBusView { bus };
+        view.io_write_byte(0xAB, 0x82);
+        view.io_write_byte(0xAA, if high { 0x80 } else { 0x00 });
+    }
+
+    /// Returns the time of an upward step in frames and its settled level.
+    fn step_time_and_level(output: &[f32]) -> (f64, f32) {
+        let level = output[output.len() - 1];
+        let missing_frames: f64 = output
+            .iter()
+            .step_by(2)
+            .map(|sample| 1.0 - f64::from(sample / level))
+            .sum();
+        (missing_frames - 0.5, level)
+    }
+
+    /// Changes one output at three cycles and checks the time and the level of the step.
+    fn assert_exact_step(expected_level: f32, change: impl Fn(&mut MsxBus)) {
+        // The common delay of the mixer in frames.
+        const DELAY: f64 = 47.0;
+        for cycle in [1_000u64, 7_777, 12_345] {
+            let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
+            bus.set_current_cycle(cycle);
+            change(&mut bus);
+            bus.set_current_cycle(40_000);
+            let mut output = [0.0; 2_048];
+            let count = bus.generate_audio_samples(1.0, &mut output);
+            let (frame, level) = step_time_and_level(&output[..count]);
+            let expected_frame = cycle as f64 * 48_000.0 / f64::from(bus.cpu_clock_hz());
+            assert!((frame - DELAY - expected_frame).abs() < 1e-3, "{frame}");
+            assert!((level - expected_level).abs() < 1e-6, "{level}");
+        }
+    }
+
+    #[test]
+    fn keyboard_click_steps_at_its_exact_cycle() {
+        assert_exact_step(0.75 * 127.0 / 504.0, |bus| set_keyboard_click(bus, true));
+    }
+
+    #[test]
+    fn cartridge_dac_steps_at_its_exact_cycle() {
+        assert_exact_step(0.75 * 8.0 / 7.0 * 0.5, |bus| {
+            insert_with_mapper(bus, &[0; 0x2_0000], crate::CartridgeMapper::Majutsushi);
+            bus.poke_byte(0x5000, 0xC0);
+        });
+    }
+
+    /// Inserts a cartridge into connector 0 and selects it for pages 1 and 2.
+    fn insert_with_mapper(bus: &mut MsxBus, image: &[u8], mapper: crate::CartridgeMapper) {
+        bus.memory
+            .insert_cartridge_with_mapper(0, image, mapper, None, bus.current_cycle)
+            .expect("the cartridge inserts");
+        bus.memory.configure_cartridge_audio(
+            0,
+            bus.cpu_clock_hz(),
+            bus.sample_rate,
+            bus.current_cycle,
+        );
+        bus.memory.set_primary_slot_register(0x14);
+    }
+
+    /// Returns the output frame of the first audible sample after a mode switch
+    /// of an SCC+ cartridge that follows `uptime_steps` audio steps of 5 ms.
+    fn scc_plus_key_on_delay(plus_mode: bool, uptime_steps: u64) -> usize {
+        const STEP_CYCLES: u64 = 17_898;
+        let render = |bus: &mut MsxBus, step: u64| {
+            bus.set_current_cycle((step + 1) * STEP_CYCLES);
+            let mut output = [0.0f32; 1_024];
+            let written = bus.generate_audio_samples(1.0, &mut output);
+            output[..written].to_vec()
+        };
+        let select_mode = |bus: &mut MsxBus, plus_mode: bool| {
+            bus.poke_byte(0xBFFE, if plus_mode { 0x20 } else { 0x00 });
+        };
+        let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
+        insert_with_mapper(&mut bus, &[], crate::CartridgeMapper::SccPlus);
+        select_mode(&mut bus, !plus_mode);
+        for step in 0..uptime_steps {
+            render(&mut bus, step);
+        }
+        select_mode(&mut bus, plus_mode);
+        let (bank_register, bank, window, registers) = if plus_mode {
+            (0xB000, 0x80, 0xB800, 0xA0)
+        } else {
+            (0x9000, 0x3F, 0x9800, 0x80)
+        };
+        bus.poke_byte(bank_register, bank);
+        for offset in 0..32 {
+            bus.poke_byte(window + offset, 0x40);
+        }
+        for (register, value) in [(0x00, 100), (0x0A, 15), (0x0F, 1)] {
+            bus.poke_byte(window + registers + register, value);
+        }
+        let output: Vec<f32> = (uptime_steps..uptime_steps + 40)
+            .flat_map(|step| render(&mut bus, step))
+            .collect();
+        output
+            .iter()
+            .position(|sample| *sample != 0.0)
+            .expect("the note is audible")
+            / 2
+    }
+
+    #[test]
+    fn both_scc_plus_modes_play_without_a_delay_after_a_mode_switch() {
+        for plus_mode in [false, true] {
+            let expected = scc_plus_key_on_delay(plus_mode, 0);
+            for uptime_steps in [1, 200, 2_000] {
+                let delay = scc_plus_key_on_delay(plus_mode, uptime_steps);
+                assert!(
+                    delay.abs_diff(expected) <= 2,
+                    "{delay} frames instead of {expected} after {uptime_steps} audio steps"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restored_bus_continues_the_sound_bit_identically() {
+        let play = |bus: &mut MsxBus| {
+            let mut frames = Vec::new();
+            for step in 1..=20 {
+                if step == 10 {
+                    set_keyboard_click(bus, false);
+                }
+                bus.set_current_cycle(100_000 + step * 20_000);
+                let mut output = [0.0; 600];
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                frames.extend_from_slice(&output[..count]);
+            }
+            frames
+        };
+        let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
+        set_keyboard_click(&mut bus, true);
+        bus.set_current_cycle(50_000);
+        bus.generate_audio_samples(1.0, &mut [0.0; 20]);
+        bus.set_current_cycle(100_000);
+        set_keyboard_click(&mut bus, false);
+        set_keyboard_click(&mut bus, true);
+        let state = bus.capture_runtime_state().expect("the state is captured");
+        let mut restored = MsxBus::new(MsxModel::Msx, 48_000);
+        restored
+            .restore_runtime_state(state)
+            .expect("the state is restored");
+
+        let expected = play(&mut bus);
+        assert!(expected.iter().any(|sample| *sample != 0.0));
+        assert_eq!(play(&mut restored), expected);
     }
 
     /// Returns the output frame of the first audible sample of an FM-PAC key-on
