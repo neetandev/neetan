@@ -138,7 +138,7 @@ impl<T: TraceSink> TownsBus<T> {
             // Sound mute latch (bit 1 gates FM, bit 0 gates PCM).
             0x04D5 => {
                 self.sound_mute = value & 0x03;
-                self.update_fm_mute();
+                self.update_sound_gains();
             }
             // OPN2 register access: 0x04D8 address / 0x04DA data (bank 0),
             // 0x04DC address / 0x04DE data (bank 1, channels 3-5).
@@ -162,25 +162,31 @@ impl<T: TraceSink> TownsBus<T> {
             // data and flags writes are accepted and dropped.
             0x04E7 | 0x04E8 => {}
             // Electronic-volume attenuators: data/command port pairs.
-            0x04E0 => self.elevol[0].write_data(value),
-            0x04E1 => self.elevol[0].write_command(value),
-            0x04E2 => self.elevol[1].write_data(value),
-            0x04E3 => self.elevol[1].write_command(value),
+            0x04E0..=0x04E3 => {
+                let volume = &mut self.elevol[usize::from((port >> 1) & 1)];
+                if port & 1 == 0 {
+                    volume.write_data(value);
+                } else {
+                    volume.write_command(value);
+                }
+                self.update_sound_gains();
+            }
             // RF5C68 interrupt-bank mask.
             0x04EA => {
-                self.pcm.set_interrupt_mask(value);
-                self.refresh_sound_irq();
+                self.pcm.set_interrupt_mask(value, self.current_cycle);
+                self.reschedule_pcm_interrupt();
             }
             // Audio-out latch (bit 6 = master output enable).
             0x04EC => {
                 self.sound_audio = value;
-                self.update_fm_mute();
+                self.update_sound_gains();
             }
             // RF5C68 PCM registers (envelope, pan, freq, loop, start, control,
             // channel on/off).
             0x04F0..=0x04F8 => {
-                self.pcm.write_register((port - 0x04F0) as u8, value);
-                self.refresh_sound_irq();
+                self.pcm
+                    .write_register((port - 0x04F0) as u8, value, self.current_cycle);
+                self.reschedule_pcm_interrupt();
             }
 
             // Memory wait latches (first-generation alias at 0x05E0). Stored

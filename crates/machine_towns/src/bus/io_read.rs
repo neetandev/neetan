@@ -131,6 +131,7 @@ impl<T: TraceSink> TownsBus<T> {
             // Sound-IRQ reason: bit 0 = FM timer, bit 3 = RF5C68 PCM.
             0x04E9 => {
                 let mut reason = 0;
+                self.pcm.sync(self.current_cycle);
                 if self.fm.irq_asserted() {
                     reason |= 0x01;
                 }
@@ -153,8 +154,8 @@ impl<T: TraceSink> TownsBus<T> {
             // read-clears).
             0x04EA => self.pcm.interrupt_mask(),
             0x04EB => {
-                let pending = self.pcm.take_interrupt_pending();
-                self.refresh_sound_irq();
+                let pending = self.pcm.take_interrupt_pending(self.current_cycle);
+                self.reschedule_pcm_interrupt();
                 pending
             }
             // Electronic-volume / audio-out latch.

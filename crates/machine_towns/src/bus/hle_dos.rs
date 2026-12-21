@@ -103,6 +103,7 @@ impl<T: TraceSink> TownsBus<T> {
                 scsi: &mut self.scsi,
                 cdrom: &mut self.cdc,
                 os_rom: hle_os_rom_image(),
+                current_cycle: self.current_cycle,
             };
             let mut trace = TraceSinkBridge {
                 sink: &mut self.tracer,

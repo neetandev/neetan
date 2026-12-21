@@ -195,6 +195,7 @@ impl AtapiState {
         &mut self,
         cdrom: Option<&CdImage>,
         cd_audio: &mut CdAudioPlayer,
+        current_cycle: u64,
     ) -> (bool, bool) {
         let opcode = self.packet[0];
         match opcode {
@@ -206,12 +207,12 @@ impl AtapiState {
             0x25 => self.cmd_read_capacity(cdrom),
             0x28 => self.cmd_read_10(cdrom),
             0x2B => self.cmd_seek(cdrom),
-            0x42 => self.cmd_read_sub_channel(cdrom, cd_audio),
+            0x42 => self.cmd_read_sub_channel(cdrom, cd_audio, current_cycle),
             0x43 => self.cmd_read_toc(cdrom),
-            0x45 => self.cmd_play_audio(cdrom, cd_audio),
+            0x45 => self.cmd_play_audio(cdrom, cd_audio, current_cycle),
             0x46 => self.cmd_get_configuration(),
-            0x47 => self.cmd_play_audio_msf(cdrom, cd_audio),
-            0x4B => self.cmd_pause_resume(cdrom, cd_audio),
+            0x47 => self.cmd_play_audio_msf(cdrom, cd_audio, current_cycle),
+            0x4B => self.cmd_pause_resume(cdrom, cd_audio, current_cycle),
             0x55 => self.cmd_mode_select_10(),
             0x5A => self.cmd_mode_sense_10(cdrom),
             0xB9 => self.cmd_read_cd_msf(cdrom),
@@ -515,12 +516,13 @@ impl AtapiState {
         &mut self,
         cdrom: Option<&CdImage>,
         cd_audio: &CdAudioPlayer,
+        current_cycle: u64,
     ) -> (bool, bool) {
         if let Err(result) = self.check_media_with_sense() {
             return result;
         }
 
-        let audio_status = audio_status_byte(cd_audio.state());
+        let audio_status = audio_status_byte(cd_audio.state(current_cycle));
 
         let sub_q = self.packet[2] & 0x40 != 0;
         let format = self.packet[3];
@@ -529,7 +531,7 @@ impl AtapiState {
 
         if sub_q && format == 0x01 {
             // Format 0x01: Current Position - return 16-byte response.
-            let (current_lba, _, _) = cd_audio.current_position();
+            let (current_lba, _, _) = cd_audio.current_position(current_cycle);
             let payload = sub_channel_position_payload(
                 cdrom,
                 current_lba,
@@ -637,19 +639,20 @@ impl AtapiState {
         &mut self,
         cdrom: Option<&CdImage>,
         cd_audio: &mut CdAudioPlayer,
+        current_cycle: u64,
     ) -> (bool, bool) {
         if let Err(result) = self.check_media_with_sense() {
             return result;
         }
-        let Some(cdrom) = cdrom else {
+        if cdrom.is_none() {
             return self.cmd_error(SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT, ASCQ_NO_QUALIFIER);
-        };
+        }
         let start_lba = u32::from(self.packet[2]) << 24
             | u32::from(self.packet[3]) << 16
             | u32::from(self.packet[4]) << 8
             | u32::from(self.packet[5]);
         let transfer_length = u16::from(self.packet[7]) << 8 | u16::from(self.packet[8]);
-        cd_audio.play(cdrom, start_lba, u32::from(transfer_length));
+        cd_audio.play(cdrom, start_lba, u32::from(transfer_length), current_cycle);
         self.cmd_complete_no_data()
     }
 
@@ -679,13 +682,14 @@ impl AtapiState {
         &mut self,
         cdrom: Option<&CdImage>,
         cd_audio: &mut CdAudioPlayer,
+        current_cycle: u64,
     ) -> (bool, bool) {
         if let Err(result) = self.check_media_with_sense() {
             return result;
         }
-        let Some(cdrom) = cdrom else {
+        if cdrom.is_none() {
             return self.cmd_error(SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT, ASCQ_NO_QUALIFIER);
-        };
+        }
         let start_m = decode_msf_byte(self.packet[3], self.bcd_msf_mode);
         let start_s = decode_msf_byte(self.packet[4], self.bcd_msf_mode);
         let start_f = decode_msf_byte(self.packet[5], self.bcd_msf_mode);
@@ -695,7 +699,7 @@ impl AtapiState {
         let start_lba = msf_to_lba(start_m, start_s, start_f);
         let end_lba = msf_to_lba(end_m, end_s, end_f);
         let sector_count = end_lba.saturating_sub(start_lba);
-        cd_audio.play(cdrom, start_lba, sector_count);
+        cd_audio.play(cdrom, start_lba, sector_count, current_cycle);
         self.cmd_complete_no_data()
     }
 
@@ -704,14 +708,13 @@ impl AtapiState {
         &mut self,
         cdrom: Option<&CdImage>,
         cd_audio: &mut CdAudioPlayer,
+        current_cycle: u64,
     ) -> (bool, bool) {
         let resume = self.packet[8] & 0x01 != 0;
         if resume {
-            if let Some(cdrom) = cdrom {
-                cd_audio.resume(cdrom);
-            }
+            cd_audio.resume(current_cycle);
         } else {
-            cd_audio.stop();
+            cd_audio.pause(cdrom, current_cycle);
         }
         self.cmd_complete_no_data()
     }
@@ -1269,6 +1272,7 @@ pub(super) fn route_write_data_word(
     state: &mut AtapiState,
     optical: &mut ScsiCdrom,
     value: u16,
+    current_cycle: u64,
     access: &DriveAccessFlag,
 ) -> IdeAction {
     let phase = lle.atapi_phase();
@@ -1277,7 +1281,7 @@ pub(super) fn route_write_data_word(
             let complete = state.receive_packet_word(value);
             if complete {
                 let (media, audio) = optical.media_and_audio_mut();
-                let (has_data, is_error) = state.execute_packet(media, audio);
+                let (has_data, is_error) = state.execute_packet(media, audio, current_cycle);
                 if is_error {
                     lle.atapi_command_error(state);
                 } else if has_data {
@@ -1326,12 +1330,16 @@ pub(super) fn route_read_data_word(
 
 #[cfg(test)]
 mod tests {
+    use step_synthesis::{Clock, Rate};
+
     use super::*;
     use crate::{
         cd_audio::{CdAudioPlayer, CdAudioState},
         cdrom::CdImage,
         scsi::cdrom::{bcd_to_hex, hex_to_bcd, lba_to_msf, store_address},
     };
+
+    const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(8_000_000));
 
     fn make_test_cdimage() -> CdImage {
         let cue = r#"FILE "test.bin" BINARY
@@ -1849,8 +1857,8 @@ mod tests {
 
         state.packet = [0x42, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0];
 
-        let cd_audio = CdAudioPlayer::new(44100);
-        let (has_data, is_error) = state.cmd_read_sub_channel(Some(&cdrom), &cd_audio);
+        let cd_audio = CdAudioPlayer::new(CYCLE_CLOCK);
+        let (has_data, is_error) = state.cmd_read_sub_channel(Some(&cdrom), &cd_audio, 0);
         assert!(has_data);
         assert!(!is_error);
         assert_eq!(state.data_buffer[1], 0x15); // No audio status.
@@ -1904,8 +1912,8 @@ mod tests {
         // packet[1] bit 1 = MSF, packet[2] bit 6 = Sub-Q, packet[3] = format 0x01.
         state.packet = [0x42, 0x02, 0x40, 0x01, 0, 0, 0, 0, 16, 0, 0, 0];
 
-        let cd_audio = CdAudioPlayer::new(44100);
-        let (has_data, is_error) = state.cmd_read_sub_channel(Some(&cdrom), &cd_audio);
+        let cd_audio = CdAudioPlayer::new(CYCLE_CLOCK);
+        let (has_data, is_error) = state.cmd_read_sub_channel(Some(&cdrom), &cd_audio, 0);
         assert!(has_data);
         assert!(!is_error);
 
@@ -2309,13 +2317,13 @@ mod tests {
         let mut state = AtapiState::new();
         state.media_loaded = true;
         let cdrom = make_multi_track_cdimage();
-        let mut cd_audio = CdAudioPlayer::new(44100);
+        let mut cd_audio = CdAudioPlayer::new(CYCLE_CLOCK);
         // PLAY AUDIO(10): start LBA 150, length 50 sectors.
         state.packet = [0x45, 0, 0, 0, 0, 150, 0, 0, 50, 0, 0, 0];
-        let (has_data, is_error) = state.cmd_play_audio(Some(&cdrom), &mut cd_audio);
+        let (has_data, is_error) = state.cmd_play_audio(Some(&cdrom), &mut cd_audio, 0);
         assert!(!has_data);
         assert!(!is_error);
-        assert_eq!(cd_audio.state(), CdAudioState::Playing);
+        assert_eq!(cd_audio.state(0), CdAudioState::Playing);
     }
 
     #[test]
@@ -2323,13 +2331,13 @@ mod tests {
         let mut state = AtapiState::new();
         state.media_loaded = true;
         let cdrom = make_multi_track_cdimage();
-        let mut cd_audio = CdAudioPlayer::new(44100);
+        let mut cd_audio = CdAudioPlayer::new(CYCLE_CLOCK);
         // PLAY AUDIO MSF: start 0:04:00 (LBA 150), end 0:04:50 (LBA 200).
         state.packet = [0x47, 0, 0, 0, 4, 0, 0, 4, 50, 0, 0, 0];
-        let (has_data, is_error) = state.cmd_play_audio_msf(Some(&cdrom), &mut cd_audio);
+        let (has_data, is_error) = state.cmd_play_audio_msf(Some(&cdrom), &mut cd_audio, 0);
         assert!(!has_data);
         assert!(!is_error);
-        assert_eq!(cd_audio.state(), CdAudioState::Playing);
+        assert_eq!(cd_audio.state(0), CdAudioState::Playing);
     }
 
     #[test]
@@ -2343,17 +2351,17 @@ mod tests {
 "#;
         let bin_data = vec![0xAAu8; 2352 * 1400];
         let cdrom = CdImage::from_cue(cue, bin_data).unwrap();
-        let mut cd_audio = CdAudioPlayer::new(44100);
+        let mut cd_audio = CdAudioPlayer::new(CYCLE_CLOCK);
 
         // PLAY AUDIO MSF in NEC BCD mode:
         // start 0:12:34 (LBA 784), end 0:12:35 (LBA 785).
         state.packet = [0x47, 0, 0, 0x00, 0x12, 0x34, 0x00, 0x12, 0x35, 0, 0, 0];
-        let (has_data, is_error) = state.cmd_play_audio_msf(Some(&cdrom), &mut cd_audio);
+        let (has_data, is_error) = state.cmd_play_audio_msf(Some(&cdrom), &mut cd_audio, 0);
         assert!(!has_data);
         assert!(!is_error);
-        assert_eq!(cd_audio.state(), CdAudioState::Playing);
+        assert_eq!(cd_audio.state(0), CdAudioState::Playing);
 
-        let (_, start_lba, end_lba) = cd_audio.current_position();
+        let (_, start_lba, end_lba) = cd_audio.current_position(0);
         assert_eq!(start_lba, 784);
         assert_eq!(end_lba, 785);
     }
@@ -2363,22 +2371,22 @@ mod tests {
         let mut state = AtapiState::new();
         state.media_loaded = true;
         let cdrom = make_multi_track_cdimage();
-        let mut cd_audio = CdAudioPlayer::new(44100);
+        let mut cd_audio = CdAudioPlayer::new(CYCLE_CLOCK);
         // Start playback first.
         state.packet = [0x45, 0, 0, 0, 0, 150, 0, 0, 50, 0, 0, 0];
-        state.cmd_play_audio(Some(&cdrom), &mut cd_audio);
+        state.cmd_play_audio(Some(&cdrom), &mut cd_audio, 0);
         // Pause.
         state.packet = [0x4B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let (has_data, is_error) = state.cmd_pause_resume(Some(&cdrom), &mut cd_audio);
+        let (has_data, is_error) = state.cmd_pause_resume(Some(&cdrom), &mut cd_audio, 0);
         assert!(!has_data);
         assert!(!is_error);
-        assert_eq!(cd_audio.state(), CdAudioState::Paused);
+        assert_eq!(cd_audio.state(0), CdAudioState::Paused);
         // Resume.
         state.packet = [0x4B, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
-        let (has_data, is_error) = state.cmd_pause_resume(Some(&cdrom), &mut cd_audio);
+        let (has_data, is_error) = state.cmd_pause_resume(Some(&cdrom), &mut cd_audio, 0);
         assert!(!has_data);
         assert!(!is_error);
-        assert_eq!(cd_audio.state(), CdAudioState::Playing);
+        assert_eq!(cd_audio.state(0), CdAudioState::Playing);
     }
 
     #[test]

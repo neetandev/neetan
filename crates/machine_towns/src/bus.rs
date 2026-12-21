@@ -31,7 +31,7 @@ use device::{
     keyboard_towns::TownsKeyboard,
     msm58321_rtc::Msm58321Rtc,
     opn_fm::{FmTimerAction, OpnFm, Ymf276},
-    rf5c68::Rf5c68,
+    rf5c68::{RF5C68_SAMPLE_RATE, Rf5c68},
     scsi::{ScsiDmaRequest, TownsScsiController},
     sprite_towns::TownsSprite,
     timer_towns::{TIMER_CLOCK_HZ, TownsTimer},
@@ -183,7 +183,7 @@ pub(crate) struct TownsBusState {
     beeper: device::beeper::BeeperState,
     buzzer_memio: bool,
     fm: device::opn_fm::Ymf276RuntimeState,
-    pcm: device::rf5c68::Rf5c68RuntimeState,
+    pcm: Rf5c68,
     sound_mute: u8,
     sound_audio: u8,
     elevol: [device::electronic_volume_towns::ElectronicVolumeState; 2],
@@ -364,13 +364,13 @@ impl<T: TraceSink> TownsBus<T> {
             dmac: [Upd71071Dma::new(), Upd71071Dma::new()],
             rtc,
             keyboard: TownsKeyboard::new(),
-            cdc: TownsCdController::new(clocks.sample_rate, clocks.cpu_clock_hz),
+            cdc: TownsCdController::new(clocks.cpu_clock_hz),
             fdc: Wd17xxFdc::new(clocks.cpu_clock_hz, FDC_TIMING),
             scsi: TownsScsiController::new(clocks.cpu_clock_hz),
             beeper: Beeper::new(BeeperKind::PitDriven, cycle_clock, TIMER_CLOCK_HZ),
             buzzer_memio: false,
             fm: OpnFm::new(clocks.cpu_clock_hz, OPN2_INPUT_CLOCK_HZ),
-            pcm: Rf5c68::new(clocks.sample_rate),
+            pcm: Rf5c68::new(cycle_clock),
             sound_mute: 0,
             sound_audio: 0,
             elevol: [ElectronicVolume::new(), ElectronicVolume::new()],
@@ -408,7 +408,8 @@ impl<T: TraceSink> TownsBus<T> {
             sc55: None,
             tracer,
         };
-        bus.update_fm_mute();
+        bus.mixer.prepare_rates(&[RF5C68_SAMPLE_RATE]);
+        bus.update_sound_gains();
         bus.schedule_next_vsync();
         bus
     }
@@ -450,7 +451,7 @@ impl<T: TraceSink> TownsBus<T> {
             beeper: self.beeper.capture_state(),
             buzzer_memio: self.buzzer_memio,
             fm: self.fm.capture_state(),
-            pcm: self.pcm.capture_state(),
+            pcm: self.pcm.clone(),
             sound_mute: self.sound_mute,
             sound_audio: self.sound_audio,
             elevol: [
@@ -552,6 +553,20 @@ impl<T: TraceSink> TownsBus<T> {
             }
         }
         self.mixer.validate_state(&state.mixer)?;
+        self.pcm.validate_state(&state.pcm)?;
+        let pcm_event = state
+            .scheduler
+            .fire_cycles
+            .get(EventTowns::PcmInterrupt as usize)
+            .copied()
+            .flatten();
+        let pcm_interrupt = state.pcm.next_interrupt_cycle();
+        if pcm_event.is_some() != pcm_interrupt.is_some() || pcm_event > pcm_interrupt {
+            return Err(save_state::StateValidationError::new(
+                "FM Towns PCM interrupt event and chip differ",
+            )
+            .into());
+        }
 
         let mut restored_dos = state.dos;
         if let Some(dos) = restored_dos.as_mut() {
@@ -1167,7 +1182,7 @@ impl<T: TraceSink> TownsBus<T> {
 
     /// Inserts a CD-ROM disc image into the drive.
     pub(crate) fn insert_cdrom(&mut self, image: device::cdrom::CdImage) {
-        self.cdc.insert(image);
+        self.cdc.insert(image, self.current_cycle);
         self.invalidate_dos_cdrom();
         self.refresh_cdrom_irq();
         self.reschedule_cdrom();
@@ -1175,7 +1190,7 @@ impl<T: TraceSink> TownsBus<T> {
 
     /// Ejects the CD-ROM disc, if any.
     pub(crate) fn eject_cdrom(&mut self) {
-        self.cdc.eject();
+        self.cdc.eject(self.current_cycle);
         self.invalidate_dos_cdrom();
         self.refresh_cdrom_irq();
         self.reschedule_cdrom();
@@ -1432,6 +1447,7 @@ impl<T: TraceSink> TownsBus<T> {
             scsi: &mut self.scsi,
             cdrom: &mut self.cdc,
             os_rom: crate::rom::hle_os_rom_image(),
+            current_cycle: self.current_cycle,
         };
         dos::filesystem::towns_partition::read_partition_table(
             dos::drive_map::fm_towns::scsi_device_id(target),
@@ -1513,54 +1529,65 @@ impl<T: TraceSink> TownsBus<T> {
         self.update_next_event_cycle();
     }
 
-    /// Passes the mute latch and the audio-out enable to the FM chip.
-    pub(crate) fn update_fm_mute(&mut self) {
-        let is_audible =
-            self.sound_audio & AUDIO_OUT_ENABLE != 0 && self.sound_mute & MUTE_FM_AUDIBLE != 0;
-        let gain = if is_audible { [1.0; 2] } else { [0.0; 2] };
-        self.fm.set_fm_gain(gain, self.current_cycle);
+    /// Synchronizes the RF5C68, updates the sound IRQ and schedules the next PCM interrupt.
+    fn reschedule_pcm_interrupt(&mut self) {
+        self.pcm.sync(self.current_cycle);
+        self.refresh_sound_irq();
+        match self.pcm.next_interrupt_cycle() {
+            Some(cycle) => self.scheduler.schedule(EventTowns::PcmInterrupt, cycle),
+            None => self.scheduler.cancel(EventTowns::PcmInterrupt),
+        }
+        self.update_next_event_cycle();
+    }
+
+    /// Passes the mute latch, the audio-out enable and the CD electronic volume to the sources.
+    fn update_sound_gains(&mut self) {
+        let output_gain = if self.sound_audio & AUDIO_OUT_ENABLE != 0 {
+            1.0
+        } else {
+            0.0
+        };
+        let gain = |audible_bit: u8| {
+            if self.sound_mute & audible_bit != 0 {
+                output_gain
+            } else {
+                0.0
+            }
+        };
+        let (fm_gain, pcm_gain) = (gain(MUTE_FM_AUDIBLE), gain(MUTE_PCM_AUDIBLE));
+        let cd_gain = [ELEVOL_CD_LEFT, ELEVOL_CD_RIGHT]
+            .map(|channel| output_gain * self.elevol[ELEVOL_CD].channel_ratio(channel));
+        self.fm.set_fm_gain([fm_gain; 2], self.current_cycle);
+        self.pcm.set_output_gain(pcm_gain, self.current_cycle);
+        self.cdc.set_audio_gain(cd_gain, self.current_cycle);
     }
 
     /// Generates the audio up to the current cycle into `output` (interleaved
     /// stereo), returning the number of samples written.
     ///
-    /// Band limited sources write into the open block of the mixer. The other
-    /// sources add to the read frames.
+    /// The audio ends before a PCM interrupt that the machine did not serve
+    /// yet. Band limited sources write into the open block of the mixer. The
+    /// other sources add to the read frames.
     ///
     /// The mute latch, the audio-out enable, and the CD electronic volume gate
-    /// the mix only: muted chips still advance so their timers, interrupts, and
-    /// sample times stay aligned.
+    /// the mix only: muted chips still advance.
     pub(crate) fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
-        self.mixer
-            .open_block(self.cycle_clock.time(self.current_cycle));
+        let end_cycle = self
+            .scheduler
+            .event_cycle(EventTowns::PcmInterrupt)
+            .map_or(self.current_cycle, |cycle| {
+                self.current_cycle.min(cycle.saturating_sub(1))
+            });
+        self.mixer.open_block(self.cycle_clock.time(end_cycle));
         self.beeper.write(&mut self.mixer);
         self.fm.write(&mut self.mixer, FM_OUTPUT_GAIN);
+        self.pcm.write(&mut self.mixer, 1.0);
+        self.cdc.write_audio(&mut self.mixer, 1.0);
         let count = self.mixer.read(volume, output);
+        #[cfg(any(feature = "mt32", feature = "sc55"))]
         let output = &mut output[..count];
 
-        let current_cycle = self.current_cycle;
-        let cpu_clock_hz = self.clocks.cpu_clock_hz;
-
-        let output_enabled = self.sound_audio & AUDIO_OUT_ENABLE != 0;
-        let pcm_volume = if output_enabled && self.sound_mute & MUTE_PCM_AUDIBLE != 0 {
-            volume
-        } else {
-            0.0
-        };
-        let cd_volumes = if output_enabled {
-            [
-                volume * self.elevol[ELEVOL_CD].channel_ratio(ELEVOL_CD_LEFT),
-                volume * self.elevol[ELEVOL_CD].channel_ratio(ELEVOL_CD_RIGHT),
-            ]
-        } else {
-            [0.0, 0.0]
-        };
-
         self.apply_sound_timers();
-        self.pcm
-            .generate_samples(current_cycle, cpu_clock_hz, pcm_volume, output);
-        self.refresh_sound_irq();
-        self.cdc.generate_audio_samples(cd_volumes, output);
 
         // FM Towns RS-MIDI: bytes the guest transmits on the RS-232C port are
         // captured by the USART and forwarded to whichever module is installed.
@@ -1690,6 +1717,9 @@ impl<T: TraceSink> TownsBus<T> {
                 EventTowns::FloppyArrival => {
                     self.on_floppy_arrival();
                 }
+                EventTowns::PcmInterrupt => {
+                    self.reschedule_pcm_interrupt();
+                }
             }
         }
         self.update_next_event_cycle();
@@ -1745,8 +1775,11 @@ impl<T: TraceSink> TownsBus<T> {
     /// map, without charging waits.
     fn write_byte_data(&mut self, address: u32, value: u8) {
         if (RF5C68_WAVE_WINDOW_BASE..RF5C68_WAVE_WINDOW_END).contains(&address) {
-            self.pcm
-                .write_wave_ram((address - RF5C68_WAVE_WINDOW_BASE) as u16, value);
+            self.pcm.write_wave_ram(
+                (address - RF5C68_WAVE_WINDOW_BASE) as u16,
+                value,
+                self.current_cycle,
+            );
             return;
         }
         if address == TOWNSMEMIO_BUZZER_CONTROL && self.memory.fmr_window_mapped() {
@@ -2110,8 +2143,13 @@ mod tests {
         Bus, CpuMode, TraceAccess, TraceAccessKind, TraceAccessWidth, TraceContext, TraceEvent,
         TraceInterrupt, TraceInterruptAction, TraceSink,
     };
-    use device::{beeper::Beeper, timer_towns::TIMER_CLOCK_HZ};
+    use device::{beeper::Beeper, cdrom::CdImage, timer_towns::TIMER_CLOCK_HZ};
     use step_synthesis::StereoMixer;
+    use test_support::{
+        allocation::count_allocations,
+        encoded_state::overwrite_after,
+        sound::{assert_close, rise_frame},
+    };
 
     use super::TownsBus;
     use crate::{config::TownsModel, rom::LoadedRoms};
@@ -2392,6 +2430,7 @@ mod tests {
             scsi: &mut bus.scsi,
             cdrom: &mut bus.cdc,
             os_rom: crate::rom::hle_os_rom_image(),
+            current_cycle: bus.current_cycle,
         };
         assert!(disk.read_sectors(0xB0, 1, 2).is_ok());
         assert!(disk.write_sectors(0xB0, 3, &[0x5A; 512]).is_ok());
@@ -2408,6 +2447,7 @@ mod tests {
             scsi: &mut bus.scsi,
             cdrom: &mut bus.cdc,
             os_rom: crate::rom::hle_os_rom_image(),
+            current_cycle: bus.current_cycle,
         };
         assert!(disk.read_sectors(0x20, 0, 1).is_ok());
         assert!(disk.write_sectors(0x20, 1, &[0x33; 256]).is_ok());
@@ -2434,6 +2474,7 @@ mod tests {
             scsi: &mut bus.scsi,
             cdrom: &mut bus.cdc,
             os_rom: crate::rom::hle_os_rom_image(),
+            current_cycle: bus.current_cycle,
         };
         assert_eq!(DiskIo::total_sectors(&disk, 0xB0), Some(256));
         assert_eq!(disk.sector_size(0x20), Some(256));
@@ -2614,5 +2655,278 @@ mod tests {
         let expected = play(&mut bus);
         assert!(expected.iter().any(|sample| *sample != 0.0));
         assert_eq!(play(&mut restored), expected);
+    }
+
+    /// Advances the bus event by event up to `end` and returns the number of served events.
+    fn run_events_until(bus: &mut TownsBus, end: u64) -> usize {
+        let mut events = 0;
+        while bus.next_event_cycle <= end {
+            bus.set_current_cycle(bus.next_event_cycle.max(bus.current_cycle));
+            events += 1;
+        }
+        bus.set_current_cycle(end);
+        events
+    }
+
+    /// Opens all outputs and starts one looping PCM channel with an interrupt of its first bank.
+    fn start_pcm(bus: &mut TownsBus) {
+        for (port, value) in [(0x04EC, 0x40), (0x04D5, 0x03), (0x04F7, 0x00)] {
+            Bus::io_write_byte(bus, port, value);
+        }
+        for offset in 0..0x1000 {
+            let value = if (offset / 40) % 2 == 0 { 0xC0 } else { 0x40 };
+            Bus::write_byte(bus, super::RF5C68_WAVE_WINDOW_BASE + offset, value);
+        }
+        Bus::write_byte(bus, super::RF5C68_WAVE_WINDOW_BASE + 0xFFF, 0xFF);
+        let registers = [
+            (0x04EA, 0x01),
+            (0x04F7, 0xC0),
+            (0x04F0, 0xFF),
+            (0x04F1, 0xFF),
+            (0x04F2, 0x00),
+            (0x04F3, 0x0C),
+            (0x04F6, 0x00),
+            (0x04F7, 0x80),
+            (0x04F8, 0xFE),
+        ];
+        for (port, value) in registers {
+            Bus::io_write_byte(bus, port, value);
+        }
+    }
+
+    /// Inserts a disc of four seconds with a constant level and plays its first second.
+    fn start_cd(bus: &mut TownsBus, is_repeated: bool) {
+        let cue = "FILE \"test.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n";
+        let image = CdImage::from_cue(cue, vec![0x20; 2352 * 300]).unwrap();
+        bus.insert_cdrom(image);
+        play_first_second(bus, is_repeated);
+    }
+
+    fn play_first_second(bus: &mut TownsBus, is_repeated: bool) {
+        for parameter in [0, 2, 0, 0, 3, 0, u8::from(is_repeated), 0] {
+            Bus::io_write_byte(bus, 0x04C4, parameter);
+        }
+        Bus::io_write_byte(bus, 0x04C2, 0x04);
+    }
+
+    /// Reads the audio up to the current cycle.
+    fn read_audio(bus: &mut TownsBus) -> Vec<f32> {
+        let mut output = vec![0.0; 1 << 17];
+        let count = bus.generate_audio_samples(1.0, &mut output);
+        output.truncate(count);
+        output
+    }
+
+    #[test]
+    fn pcm_interrupts_come_at_the_cycle_of_their_sample() {
+        const START_CYCLE: u64 = 100_000;
+        let mut bus = hle_bus();
+        let cycles_per_second = u64::from(bus.clocks.cpu_clock_hz);
+        bus.scheduler.cancel(super::EventTowns::VsyncStart);
+        bus.set_current_cycle(START_CYCLE);
+        start_pcm(&mut bus);
+        // 4095 wave bytes at 1.5 bytes a sample. The first sample plays the first byte, and the
+        // sample of the interrupt plays the first byte again.
+        let interrupt_cycle = |samples: u64| {
+            let sample = START_CYCLE * 8_000_000 / (384 * cycles_per_second) + samples;
+            (sample * 384 * cycles_per_second).div_ceil(8_000_000)
+        };
+        let is_pending = |bus: &TownsBus| bus.pic.state.chips[1].irr & 0x20 != 0;
+        let mut events = 0;
+        for samples in [2_731, 2_731 + 2_730] {
+            let cycle = interrupt_cycle(samples);
+            events += run_events_until(&mut bus, cycle - 1);
+            assert!(!is_pending(&bus), "{samples}");
+            // The generation of audio leaves the interrupt to its event.
+            read_audio(&mut bus);
+            assert!(!is_pending(&bus), "{samples}");
+            events += run_events_until(&mut bus, cycle);
+            assert!(is_pending(&bus), "{samples}");
+            assert_eq!(Bus::io_read_byte(&mut bus, 0x04E9), 0x08);
+            assert_eq!(Bus::io_read_byte(&mut bus, 0x04EB), 0x01);
+            assert!(!is_pending(&bus), "{samples}");
+        }
+        assert!(events < 40, "{events}");
+    }
+
+    #[test]
+    fn audio_ends_before_an_overdue_pcm_interrupt() {
+        let started_bus = || {
+            let mut bus = hle_bus();
+            bus.scheduler.cancel(super::EventTowns::VsyncStart);
+            start_pcm(&mut bus);
+            bus
+        };
+        let mut late = started_bus();
+        let event = late
+            .scheduler
+            .event_cycle(super::EventTowns::PcmInterrupt)
+            .unwrap();
+        let end = event + 500_000;
+        late.current_cycle = end;
+        let mut output = read_audio(&mut late);
+        assert!(!late.pcm.interrupt_asserted());
+        let frames = event as f64 * 48_000.0 / f64::from(late.clocks.cpu_clock_hz);
+        assert!((output.len() as f64 / 2.0 - frames).abs() <= 1.0);
+        run_events_until(&mut late, end);
+        output.extend(read_audio(&mut late));
+
+        let mut punctual = started_bus();
+        run_events_until(&mut punctual, end);
+        assert!(punctual.pcm.interrupt_asserted());
+        assert!(late.pcm.interrupt_asserted());
+        assert_close(&output, &read_audio(&mut punctual), 1e-6);
+    }
+
+    #[test]
+    fn audio_is_equal_for_every_block_split() {
+        let play = |step: u64| {
+            let mut bus = hle_bus();
+            start_pcm(&mut bus);
+            start_cd(&mut bus, true);
+            let mut output = Vec::new();
+            let end = u64::from(bus.clocks.cpu_clock_hz) * 13 / 10;
+            while bus.current_cycle < end {
+                let target = (bus.current_cycle + step).min(end);
+                run_events_until(&mut bus, target);
+                output.extend(read_audio(&mut bus));
+            }
+            output
+        };
+        let expected = play(u64::MAX / 2);
+        assert!(expected.iter().any(|level| level.abs() > 0.1));
+        for step in [1_000_003, 77_777] {
+            assert_close(&play(step), &expected, 1e-5);
+        }
+    }
+
+    #[test]
+    fn cd_audio_starts_in_time_with_the_command_and_repeats_without_a_gap() {
+        let mut bus = hle_bus();
+        for (port, value) in [(0x04EC, 0x40), (0x04E3, 0x0C), (0x04E3, 0x0D)] {
+            Bus::io_write_byte(&mut bus, port, value);
+        }
+        let cycles_per_second = u64::from(bus.clocks.cpu_clock_hz);
+        run_events_until(&mut bus, 1_234_567);
+        start_cd(&mut bus, true);
+        // The controller starts the playback with its task.
+        let task = bus.scheduler.event_cycle(super::EventTowns::CdTask);
+        let start = task.unwrap() as f64 / cycles_per_second as f64;
+        run_events_until(&mut bus, 5 * cycles_per_second / 2);
+        let left: Vec<f32> = read_audio(&mut bus).iter().step_by(2).copied().collect();
+        let level = f64::from(0x2020) / 32_768.0;
+        // The edge of the level lies half a sample period before the first sample.
+        let expected = (start - 0.5 / 44_100.0) * 48_000.0;
+        let rise = rise_frame(&left[..20_000 + expected as usize], level, 47);
+        assert!((rise - expected).abs() < 0.05, "{rise} {expected}");
+        for sample in &left[expected as usize + 200..] {
+            assert!((f64::from(*sample) - level).abs() < 1e-4, "{sample}");
+        }
+    }
+
+    #[test]
+    fn cd_volume_acts_at_the_cycle_of_the_write() {
+        let mut bus = hle_bus();
+        for (port, value) in [(0x04EC, 0x40), (0x04E3, 0x0C), (0x04E3, 0x0D)] {
+            Bus::io_write_byte(&mut bus, port, value);
+        }
+        start_cd(&mut bus, true);
+        run_events_until(&mut bus, 6_600_000);
+        // The left channel is disabled at 0.1 s, and the audio-out latch closes at 0.15 s.
+        Bus::io_write_byte(&mut bus, 0x04E3, 0x00);
+        run_events_until(&mut bus, 9_900_000);
+        Bus::io_write_byte(&mut bus, 0x04EC, 0x00);
+        run_events_until(&mut bus, 13_200_000);
+        let output = read_audio(&mut bus);
+        let level = f32::from(0x2020_i16) / 32_768.0;
+        for (frame, left, right) in [
+            (4_800, level, level),
+            (4_900, 0.0, level),
+            (7_200, 0.0, level),
+            (7_300, 0.0, 0.0),
+        ] {
+            assert!((output[2 * frame] - left).abs() < 1e-4, "left, {frame}");
+            assert!(
+                (output[2 * frame + 1] - right).abs() < 1e-4,
+                "right, {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn restored_bus_continues_pcm_and_cd_audio_bit_identically() {
+        let play = |bus: &mut TownsBus| {
+            let mut output = Vec::new();
+            for _ in 0..20 {
+                let end = bus.current_cycle + 1_000_000;
+                run_events_until(bus, end);
+                Bus::io_read_byte(bus, 0x04EB);
+                output.extend(read_audio(bus));
+            }
+            output
+        };
+        let mut bus = hle_bus();
+        start_pcm(&mut bus);
+        start_cd(&mut bus, false);
+        run_events_until(&mut bus, 5_000_000);
+        read_audio(&mut bus);
+        run_events_until(&mut bus, 5_100_000);
+        let state = bus.capture_runtime_state().unwrap();
+        let expected = play(&mut bus);
+        bus.restore_runtime_state(state).unwrap();
+        assert_eq!(play(&mut bus), expected);
+    }
+
+    #[test]
+    fn state_without_the_pcm_interrupt_event_is_rejected() {
+        let mut bus = hle_bus();
+        start_pcm(&mut bus);
+        bus.scheduler.cancel(super::EventTowns::PcmInterrupt);
+        let state = bus.capture_runtime_state().unwrap();
+        assert!(hle_bus().restore_runtime_state(state).is_err());
+    }
+
+    #[test]
+    fn states_with_a_broken_pcm_chip_are_rejected() {
+        /// Offset of the play position of channel 0 in the encoded chip.
+        const POSITION_OFFSET: usize = 7;
+        let mut bus = hle_bus();
+        start_pcm(&mut bus);
+        let cycle_clock = save_state::encode_runtime_state(&bus.cycle_clock);
+        let encoded = save_state::encode_runtime_state(&bus.pcm);
+        // The denominator of the cycle clock and the numerator of the stream clock.
+        let [denominator, numerator] = [4, cycle_clock.len()].map(|distance| {
+            let mut changed = encoded.clone();
+            overwrite_after(&mut changed, &cycle_clock, distance, &[0; 4]);
+            changed
+        });
+        let mut position = encoded;
+        position[POSITION_OFFSET..POSITION_OFFSET + 4].fill(0xFF);
+        for chip in [denominator, numerator, position] {
+            let mut state = bus.capture_runtime_state().unwrap();
+            state.pcm = save_state::decode_runtime_state(&chip, 1 << 20).unwrap();
+            assert!(bus.restore_runtime_state(state).is_err());
+        }
+    }
+
+    #[test]
+    fn audio_makes_no_allocation() {
+        let mut bus = hle_bus();
+        start_pcm(&mut bus);
+        start_cd(&mut bus, true);
+        // The rendered frames, the CD-ROM task and the first FM timer actions belong to the setup.
+        run_events_until(&mut bus, 100_000);
+        bus.apply_sound_timers();
+        let mut output = [0.0; 2_048];
+        let mut play = |bus: &mut TownsBus| {
+            count_allocations(|| {
+                for _ in 0..100 {
+                    bus.current_cycle += 660_000;
+                    bus.reschedule_pcm_interrupt();
+                    bus.generate_audio_samples(1.0, &mut output);
+                }
+            })
+        };
+        assert_eq!(play(&mut bus).0, 0);
     }
 }

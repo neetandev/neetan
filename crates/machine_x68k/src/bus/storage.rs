@@ -47,7 +47,8 @@ impl<T: TraceSink> X68kBus<T> {
                     // probes it and relies on this pattern.
                     return if address & 0x02 == 0 { 0 } else { 0xFF };
                 }
-                self.spc.read_register(((address & 0x1F) >> 1) as usize)
+                self.spc
+                    .read_register(((address & 0x1F) >> 1) as usize, self.current_cycle)
             }
         };
         self.sync_storage_lines();
@@ -214,10 +215,10 @@ impl<T: TraceSink> X68kBus<T> {
             )),
             X68kStorageController::InternalScsi => {
                 match self.spc.target_mut(SCSI_CDROM_ID) {
-                    Some(ScsiTarget::Cdrom(cdrom)) => cdrom.insert_media(image),
+                    Some(ScsiTarget::Cdrom(cdrom)) => cdrom.insert_media(image, self.current_cycle),
                     Some(ScsiTarget::Disk(_)) | None => {
-                        let mut cdrom = ScsiCdrom::new(self.sample_rate);
-                        cdrom.insert_media(image);
+                        let mut cdrom = ScsiCdrom::new(self.cycle_clock);
+                        cdrom.insert_media(image, self.current_cycle);
                         self.spc
                             .insert_target(SCSI_CDROM_ID, ScsiTarget::Cdrom(cdrom));
                     }
@@ -230,7 +231,7 @@ impl<T: TraceSink> X68kBus<T> {
     /// Ejects the CD-ROM media, keeping the drive attached to the bus.
     pub fn eject_cdrom(&mut self) {
         if let Some(ScsiTarget::Cdrom(cdrom)) = self.spc.target_mut(SCSI_CDROM_ID) {
-            cdrom.eject_media();
+            cdrom.eject_media(self.current_cycle);
         }
     }
 
@@ -333,9 +334,9 @@ mod tests {
         let disc = device::cdrom::CdImage::from_cue(cue, vec![0; 2048 * 20]).unwrap();
         bus.insert_cdrom(disc).unwrap();
         let cdrom = bus.spc.target_mut(6).expect("CD-ROM at ID 6");
-        cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
-        cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
-        cdrom.data_in(&[opcode::READ_TOC, 0, 0, 0, 0, 0, 0, 0, 12, 0]);
+        cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0], 0);
+        cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0], 0);
+        cdrom.data_in(&[opcode::READ_TOC, 0, 0, 0, 0, 0, 0, 0, 12, 0], 0);
         let state = bus
             .capture_runtime_state()
             .expect("capture of the bus state");
@@ -344,7 +345,10 @@ mod tests {
         assert!(bus.take_drive_activity().is_idle());
 
         let read = [opcode::READ10, 0, 0, 0, 0, 1, 0, 0, 1, 0];
-        bus.spc.target_mut(0).expect("disk at ID 0").data_in(&read);
+        bus.spc
+            .target_mut(0)
+            .expect("disk at ID 0")
+            .data_in(&read, 0);
         assert_eq!(
             bus.take_drive_activity(),
             common::DriveActivity {
@@ -355,7 +359,7 @@ mod tests {
         bus.spc
             .target_mut(6)
             .expect("CD-ROM at ID 6")
-            .data_in(&read);
+            .data_in(&read, 0);
         assert_eq!(
             bus.take_drive_activity(),
             common::DriveActivity {

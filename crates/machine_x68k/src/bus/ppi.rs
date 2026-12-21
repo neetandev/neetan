@@ -86,13 +86,15 @@ impl<T: TraceSink> X68kBus<T> {
     /// Routes the port C latch to the ADPCM divider and output lines.
     fn apply_ppi_port_c(&mut self) {
         let value = self.ppi.port_c();
-        let old_period = self.adpcm_byte_period();
+        let cycle = self.cycle_after_waits();
+        let was_paced = self.adpcm.divider_ratio().is_some();
         self.adpcm
-            .set_divider((value >> PORT_C_ADPCM_DIVIDER_SHIFT) & 3);
-        self.retime_adpcm_byte_event(old_period);
+            .set_divider((value >> PORT_C_ADPCM_DIVIDER_SHIFT) & 3, cycle);
+        self.retime_adpcm_byte_event(was_paced);
         self.adpcm.set_output_enable(
             value & PORT_C_ADPCM_LEFT_OFF == 0,
             value & PORT_C_ADPCM_RIGHT_OFF == 0,
+            cycle,
         );
     }
 }

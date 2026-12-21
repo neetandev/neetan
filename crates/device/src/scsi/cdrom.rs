@@ -7,9 +7,10 @@
 //! behind the same CDB interface as [`crate::scsi::ScsiDisk`].
 
 use common::DriveAccessFlag;
+use step_synthesis::{Clock, StereoMixer};
 
 use crate::{
-    cd_audio::{CdAudioPlayer, CdAudioPlayerState, CdAudioState},
+    cd_audio::{AudioChannelControl, CdAudioPlayer, CdAudioState},
     cdrom::{CdImage, TrackType},
     scsi::command::{
         Direction, SenseData, asc, cdb_lun, opcode, read_write_lba_length, sense_key, status,
@@ -20,7 +21,7 @@ save_state::runtime_state! {
 /// Complete SCSI CD-ROM electronics state and retained media identity.
 #[derive(Clone)]
 pub struct ScsiCdromState {
-    audio: CdAudioPlayerState,
+    audio: CdAudioPlayer,
     sense: SenseData,
     media_loaded: bool,
     media_changed: bool,
@@ -481,11 +482,11 @@ pub struct ScsiCdrom {
 }
 
 impl ScsiCdrom {
-    /// Creates an empty CD-ROM target mixing audio at the given sample rate.
-    pub fn new(output_sample_rate: u32) -> Self {
+    /// Creates an empty CD-ROM target. `cycle_clock` is the clock of all cycle parameters.
+    pub fn new(cycle_clock: Clock) -> Self {
         Self {
             media: None,
-            audio: CdAudioPlayer::new(output_sample_rate),
+            audio: CdAudioPlayer::new(cycle_clock),
             sense: SenseData::CLEAR,
             media_loaded: false,
             media_changed: false,
@@ -503,7 +504,7 @@ impl ScsiCdrom {
     /// Captures target electronics, audio history, and disc identity.
     pub fn capture_state(&self) -> ScsiCdromState {
         ScsiCdromState {
-            audio: self.audio.capture_state(),
+            audio: self.audio.clone(),
             sense: self.sense,
             media_loaded: self.media_loaded,
             media_changed: self.media_changed,
@@ -541,8 +542,8 @@ impl ScsiCdrom {
     }
 
     /// Inserts a disc, raising a unit attention for the media change.
-    pub fn insert_media(&mut self, image: CdImage) {
-        self.audio.reset();
+    pub fn insert_media(&mut self, image: CdImage, current_cycle: u64) {
+        self.audio.reset(self.media.as_ref(), current_cycle);
         self.media = Some(image);
         self.media_loaded = true;
         self.media_changed = true;
@@ -553,8 +554,8 @@ impl ScsiCdrom {
     }
 
     /// Removes the disc, raising a media change.
-    pub fn eject_media(&mut self) {
-        self.audio.reset();
+    pub fn eject_media(&mut self, current_cycle: u64) {
+        self.audio.reset(self.media.as_ref(), current_cycle);
         self.media = None;
         self.media_loaded = false;
         self.media_changed = true;
@@ -576,9 +577,28 @@ impl ScsiCdrom {
         &self.audio
     }
 
-    /// Mutable access to the audio playback engine.
-    pub fn audio_mut(&mut self) -> &mut CdAudioPlayer {
-        &mut self.audio
+    /// Plays `sector_count` sectors from `start_lba` on. Without a disc the call changes nothing.
+    pub fn play_audio(&mut self, start_lba: u32, sector_count: u32, current_cycle: u64) {
+        if self.media.is_some() {
+            self.audio
+                .play(self.media.as_ref(), start_lba, sector_count, current_cycle);
+        }
+    }
+
+    /// Resumes a paused audio playback.
+    pub fn resume_audio(&mut self, current_cycle: u64) {
+        self.audio.resume(current_cycle);
+    }
+
+    /// Pauses a running audio playback.
+    pub fn pause_audio(&mut self, current_cycle: u64) {
+        self.audio.pause(self.media.as_ref(), current_cycle);
+    }
+
+    /// Sets the audio channel mapping and volume.
+    pub fn set_audio_channels(&mut self, control: AudioChannelControl, current_cycle: u64) {
+        self.audio
+            .set_channels(self.media.as_ref(), control, current_cycle);
     }
 
     /// Splits the target into the media reference and the audio engine for
@@ -587,11 +607,9 @@ impl ScsiCdrom {
         (self.media.as_ref(), &mut self.audio)
     }
 
-    /// Mixes any playing CD audio into the interleaved stereo output buffer.
-    pub fn generate_audio_samples(&mut self, volumes: [f32; 2], output: &mut [f32]) {
-        if let Some(media) = self.media.as_ref() {
-            self.audio.generate_samples(media, volumes, output);
-        }
+    /// Writes the CD audio before the end of the open block of `mixer`.
+    pub fn write_audio(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.audio.write(self.media.as_ref(), mixer, gain);
     }
 
     /// Flushes pending state; a read-only target has nothing to persist.
@@ -669,7 +687,7 @@ impl ScsiCdrom {
     }
 
     /// Executes a command with no data phase and returns the STATUS byte.
-    pub fn execute_no_data(&mut self, cdb: &[u8]) -> u8 {
+    pub fn execute_no_data(&mut self, cdb: &[u8], current_cycle: u64) -> u8 {
         if let Some(bad) = self.check_lun(cdb) {
             return bad;
         }
@@ -682,21 +700,21 @@ impl ScsiCdrom {
                 Ok(()) => self.ok(),
                 Err(bad) => bad,
             },
-            opcode::START_STOP => self.start_stop(cdb),
+            opcode::START_STOP => self.start_stop(cdb, current_cycle),
             opcode::PREVENT_ALLOW => {
                 self.prevent_removal = cdb.get(4).unwrap_or(&0) & 0x01 != 0;
                 self.ok()
             }
             opcode::SEEK6 | opcode::SEEK10 => self.seek(cdb),
-            opcode::PLAY_AUDIO10 => self.play_audio_10(cdb),
-            opcode::PLAY_AUDIO_MSF => self.play_audio_msf(cdb),
-            opcode::PAUSE_RESUME => self.pause_resume(cdb),
+            opcode::PLAY_AUDIO10 => self.play_audio_10(cdb, current_cycle),
+            opcode::PLAY_AUDIO_MSF => self.play_audio_msf(cdb, current_cycle),
+            opcode::PAUSE_RESUME => self.pause_resume(cdb, current_cycle),
             _ => self.fail(sense_key::ILLEGAL_REQUEST, asc::INVALID_COMMAND),
         }
     }
 
     /// Produces the DATA IN bytes for a read-type command, plus its STATUS byte.
-    pub fn data_in(&mut self, cdb: &[u8]) -> (Vec<u8>, u8) {
+    pub fn data_in(&mut self, cdb: &[u8], current_cycle: u64) -> (Vec<u8>, u8) {
         if let Some(bad) = self.check_lun(cdb) {
             return (Vec::new(), bad);
         }
@@ -722,7 +740,7 @@ impl ScsiCdrom {
             opcode::MODE_SENSE6 => self.mode_sense_6(cdb),
             opcode::READ6 | opcode::READ10 => self.read_data(cdb),
             opcode::READ_TOC => self.read_toc(cdb),
-            opcode::READ_SUB_CHANNEL => self.read_sub_channel(cdb),
+            opcode::READ_SUB_CHANNEL => self.read_sub_channel(cdb, current_cycle),
             _ => (
                 Vec::new(),
                 self.fail(sense_key::ILLEGAL_REQUEST, asc::INVALID_COMMAND),
@@ -739,7 +757,7 @@ impl ScsiCdrom {
         }
     }
 
-    fn start_stop(&mut self, cdb: &[u8]) -> u8 {
+    fn start_stop(&mut self, cdb: &[u8], current_cycle: u64) -> u8 {
         let flags = *cdb.get(4).unwrap_or(&0);
         let load_eject = flags & 0x02 != 0;
         let start = flags & 0x01 != 0;
@@ -748,7 +766,7 @@ impl ScsiCdrom {
             if self.prevent_removal {
                 return self.fail(sense_key::ILLEGAL_REQUEST, asc::INVALID_FIELD_IN_CDB);
             }
-            self.audio.reset();
+            self.audio.reset(self.media.as_ref(), current_cycle);
             self.media_loaded = false;
             self.media_changed = true;
         } else if load_eject && start && self.media.is_some() && !self.media_loaded {
@@ -782,11 +800,10 @@ impl ScsiCdrom {
         self.ok()
     }
 
-    fn play_audio_10(&mut self, cdb: &[u8]) -> u8 {
+    fn play_audio_10(&mut self, cdb: &[u8], current_cycle: u64) -> u8 {
         if let Err(bad) = self.check_ready(false) {
             return bad;
         }
-        let media = self.media.as_ref().expect("checked by check_ready");
         let start_lba = u32::from_be_bytes([
             *cdb.get(2).unwrap_or(&0),
             *cdb.get(3).unwrap_or(&0),
@@ -795,15 +812,14 @@ impl ScsiCdrom {
         ]);
         let sector_count =
             u32::from(*cdb.get(7).unwrap_or(&0)) << 8 | u32::from(*cdb.get(8).unwrap_or(&0));
-        self.audio.play(media, start_lba, sector_count);
+        self.play_audio(start_lba, sector_count, current_cycle);
         self.ok()
     }
 
-    fn play_audio_msf(&mut self, cdb: &[u8]) -> u8 {
+    fn play_audio_msf(&mut self, cdb: &[u8], current_cycle: u64) -> u8 {
         if let Err(bad) = self.check_ready(false) {
             return bad;
         }
-        let media = self.media.as_ref().expect("checked by check_ready");
         let start_m = u32::from(*cdb.get(3).unwrap_or(&0));
         let start_s = u32::from(*cdb.get(4).unwrap_or(&0));
         let start_f = u32::from(*cdb.get(5).unwrap_or(&0));
@@ -813,18 +829,16 @@ impl ScsiCdrom {
         let start_lba = msf_to_lba(start_m, start_s, start_f);
         let end_lba = msf_to_lba(end_m, end_s, end_f);
         let sector_count = end_lba.saturating_sub(start_lba);
-        self.audio.play(media, start_lba, sector_count);
+        self.play_audio(start_lba, sector_count, current_cycle);
         self.ok()
     }
 
-    fn pause_resume(&mut self, cdb: &[u8]) -> u8 {
+    fn pause_resume(&mut self, cdb: &[u8], current_cycle: u64) -> u8 {
         let resume = cdb.get(8).unwrap_or(&0) & 0x01 != 0;
         if resume {
-            if let Some(media) = self.media.as_ref() {
-                self.audio.resume(media);
-            }
+            self.resume_audio(current_cycle);
         } else {
-            self.audio.stop();
+            self.pause_audio(current_cycle);
         }
         self.ok()
     }
@@ -882,12 +896,12 @@ impl ScsiCdrom {
         (truncate_to(data, allocation_length), self.ok())
     }
 
-    fn read_sub_channel(&mut self, cdb: &[u8]) -> (Vec<u8>, u8) {
+    fn read_sub_channel(&mut self, cdb: &[u8], current_cycle: u64) -> (Vec<u8>, u8) {
         if let Err(bad) = self.check_ready(false) {
             return (Vec::new(), bad);
         }
 
-        let audio_status = audio_status_byte(self.audio.state());
+        let audio_status = audio_status_byte(self.audio.state(current_cycle));
         let sub_q = cdb.get(2).unwrap_or(&0) & 0x40 != 0;
         let format = *cdb.get(3).unwrap_or(&0);
         let msf = cdb.get(1).unwrap_or(&0) & 0x02 != 0;
@@ -895,7 +909,7 @@ impl ScsiCdrom {
             usize::from(*cdb.get(7).unwrap_or(&0)) << 8 | usize::from(*cdb.get(8).unwrap_or(&0));
 
         if sub_q && format == 0x01 {
-            let (current_lba, _, _) = self.audio.current_position();
+            let (current_lba, _, _) = self.audio.current_position(current_cycle);
             let data = sub_channel_position_payload(
                 self.media.as_ref(),
                 current_lba,
@@ -1007,8 +1021,12 @@ fn truncate_to(mut data: Vec<u8>, allocation_length: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use step_synthesis::Rate;
+
     use super::*;
     use crate::cdrom::CdImage;
+
+    const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(10_000_000));
 
     /// Builds a small mixed-mode image: one 2048-byte data track (16 sectors)
     /// and one audio track (75 sectors).
@@ -1025,19 +1043,19 @@ mod tests {
     }
 
     fn ready_cdrom() -> ScsiCdrom {
-        let mut cdrom = ScsiCdrom::new(44100);
-        cdrom.insert_media(make_mixed_image());
+        let mut cdrom = ScsiCdrom::new(CYCLE_CLOCK);
+        cdrom.insert_media(make_mixed_image(), 0);
         // Acknowledge the insertion unit attention.
-        let first = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
+        let first = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0], 0);
         assert_eq!(first, status::CHECK_CONDITION);
-        cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
+        cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0], 0);
         cdrom
     }
 
     #[test]
     fn inquiry_reports_removable_cdrom() {
-        let mut cdrom = ScsiCdrom::new(44100);
-        let (data, st) = cdrom.data_in(&[opcode::INQUIRY, 0, 0, 0, 36, 0]);
+        let mut cdrom = ScsiCdrom::new(CYCLE_CLOCK);
+        let (data, st) = cdrom.data_in(&[opcode::INQUIRY, 0, 0, 0, 36, 0], 0);
         assert_eq!(st, status::GOOD);
         assert_eq!(data[0], 0x05);
         assert_eq!(data[1], 0x80);
@@ -1046,25 +1064,25 @@ mod tests {
 
     #[test]
     fn unit_attention_on_insertion_then_ready() {
-        let mut cdrom = ScsiCdrom::new(44100);
-        cdrom.insert_media(make_mixed_image());
+        let mut cdrom = ScsiCdrom::new(CYCLE_CLOCK);
+        cdrom.insert_media(make_mixed_image(), 0);
 
-        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
+        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0], 0);
         assert_eq!(st, status::CHECK_CONDITION);
-        let (sense, _) = cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
+        let (sense, _) = cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0], 0);
         assert_eq!(sense[2], sense_key::UNIT_ATTENTION);
         assert_eq!(sense[12], asc::NOT_READY_TO_READY_TRANSITION);
 
-        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
+        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0], 0);
         assert_eq!(st, status::GOOD);
     }
 
     #[test]
     fn no_medium_reports_not_ready() {
-        let mut cdrom = ScsiCdrom::new(44100);
-        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
+        let mut cdrom = ScsiCdrom::new(CYCLE_CLOCK);
+        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0], 0);
         assert_eq!(st, status::CHECK_CONDITION);
-        let (sense, _) = cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
+        let (sense, _) = cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0], 0);
         assert_eq!(sense[2], sense_key::NOT_READY);
         assert_eq!(sense[12], asc::MEDIUM_NOT_PRESENT);
     }
@@ -1073,7 +1091,7 @@ mod tests {
     fn read_capacity_reports_block_size_2048() {
         let expected_last_lba = make_mixed_image().total_sectors() - 1;
         let mut cdrom = ready_cdrom();
-        let (data, st) = cdrom.data_in(&[opcode::READ_CAPACITY, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let (data, st) = cdrom.data_in(&[opcode::READ_CAPACITY, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0);
         assert_eq!(st, status::GOOD);
         assert_eq!(
             u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
@@ -1086,7 +1104,7 @@ mod tests {
     #[test]
     fn read_10_returns_data_sectors() {
         let mut cdrom = ready_cdrom();
-        let (data, st) = cdrom.data_in(&[opcode::READ10, 0, 0, 0, 0, 2, 0, 0, 2, 0]);
+        let (data, st) = cdrom.data_in(&[opcode::READ10, 0, 0, 0, 0, 2, 0, 0, 2, 0], 0);
         assert_eq!(st, status::GOOD);
         assert_eq!(data.len(), 2 * 2048);
         assert_eq!(data[0], 3);
@@ -1096,10 +1114,10 @@ mod tests {
     #[test]
     fn read_out_of_range_sets_sense() {
         let mut cdrom = ready_cdrom();
-        let (data, st) = cdrom.data_in(&[opcode::READ10, 0, 0, 0x10, 0, 0, 0, 0, 1, 0]);
+        let (data, st) = cdrom.data_in(&[opcode::READ10, 0, 0, 0x10, 0, 0, 0, 0, 1, 0], 0);
         assert_eq!(st, status::CHECK_CONDITION);
         assert!(data.is_empty());
-        let (sense, _) = cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
+        let (sense, _) = cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0], 0);
         assert_eq!(sense[2], sense_key::ILLEGAL_REQUEST);
         assert_eq!(sense[12], asc::LBA_OUT_OF_RANGE);
     }
@@ -1107,7 +1125,7 @@ mod tests {
     #[test]
     fn read_toc_format_0_lists_tracks_and_lead_out() {
         let mut cdrom = ready_cdrom();
-        let (data, st) = cdrom.data_in(&[opcode::READ_TOC, 0, 0, 0, 0, 0, 0, 4, 0, 0]);
+        let (data, st) = cdrom.data_in(&[opcode::READ_TOC, 0, 0, 0, 0, 0, 0, 4, 0, 0], 0);
         assert_eq!(st, status::GOOD);
         assert_eq!(data[2], 1);
         assert_eq!(data[3], 2);
@@ -1123,25 +1141,27 @@ mod tests {
     fn play_and_sub_channel_report_playback() {
         let mut cdrom = ready_cdrom();
         // PLAY AUDIO(10) at the audio track start (LBA 16), 75 sectors.
-        let st = cdrom.execute_no_data(&[opcode::PLAY_AUDIO10, 0, 0, 0, 0, 16, 0, 0, 75, 0]);
+        let st = cdrom.execute_no_data(&[opcode::PLAY_AUDIO10, 0, 0, 0, 0, 16, 0, 0, 75, 0], 0);
         assert_eq!(st, status::GOOD);
-        assert_eq!(cdrom.audio().state(), CdAudioState::Playing);
+        assert_eq!(cdrom.audio().state(0), CdAudioState::Playing);
 
-        let (data, st) =
-            cdrom.data_in(&[opcode::READ_SUB_CHANNEL, 0, 0x40, 0x01, 0, 0, 0, 0, 16, 0]);
+        let (data, st) = cdrom.data_in(
+            &[opcode::READ_SUB_CHANNEL, 0, 0x40, 0x01, 0, 0, 0, 0, 16, 0],
+            0,
+        );
         assert_eq!(st, status::GOOD);
         assert_eq!(data[1], 0x11); // Audio status: playing.
         assert_eq!(data[6], 2); // Track number.
 
         // PAUSE.
-        let st = cdrom.execute_no_data(&[opcode::PAUSE_RESUME, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let st = cdrom.execute_no_data(&[opcode::PAUSE_RESUME, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0);
         assert_eq!(st, status::GOOD);
-        assert_eq!(cdrom.audio().state(), CdAudioState::Paused);
+        assert_eq!(cdrom.audio().state(0), CdAudioState::Paused);
 
         // RESUME.
-        let st = cdrom.execute_no_data(&[opcode::PAUSE_RESUME, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+        let st = cdrom.execute_no_data(&[opcode::PAUSE_RESUME, 0, 0, 0, 0, 0, 0, 0, 1, 0], 0);
         assert_eq!(st, status::GOOD);
-        assert_eq!(cdrom.audio().state(), CdAudioState::Playing);
+        assert_eq!(cdrom.audio().state(0), CdAudioState::Playing);
     }
 
     #[test]
@@ -1149,7 +1169,7 @@ mod tests {
         let mut cdrom = ready_cdrom();
         assert!(!cdrom.take_drive_access());
 
-        let (_, st) = cdrom.data_in(&[opcode::READ10, 0, 0, 0, 0, 2, 0, 0, 1, 0]);
+        let (_, st) = cdrom.data_in(&[opcode::READ10, 0, 0, 0, 0, 2, 0, 0, 1, 0], 0);
         assert_eq!(st, status::GOOD);
         assert!(cdrom.take_drive_access());
         assert!(!cdrom.take_drive_access());
@@ -1157,22 +1177,26 @@ mod tests {
 
     #[test]
     fn metadata_audio_and_media_handling_record_no_drive_access() {
-        let mut cdrom = ScsiCdrom::new(44100);
-        cdrom.insert_media(make_mixed_image());
-        cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
-        cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
-        cdrom.data_in(&[opcode::INQUIRY, 0, 0, 0, 36, 0]);
-        cdrom.data_in(&[opcode::READ_CAPACITY, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        cdrom.data_in(&[opcode::READ_TOC, 0, 0, 0, 0, 0, 0, 4, 0, 0]);
-        cdrom.data_in(&[opcode::MODE_SENSE6, 0, 0x3F, 0, 0xFF, 0]);
-        cdrom.data_in(&[opcode::READ10, 0, 0, 0x10, 0, 0, 0, 0, 1, 0]);
-        cdrom.execute_no_data(&[opcode::PLAY_AUDIO10, 0, 0, 0, 0, 16, 0, 0, 75, 0]);
-        cdrom.data_in(&[opcode::READ_SUB_CHANNEL, 0, 0x40, 0x01, 0, 0, 0, 0, 16, 0]);
-        let mut output = vec![0.0; 256];
-        cdrom.generate_audio_samples([1.0, 1.0], &mut output);
+        let mut cdrom = ScsiCdrom::new(CYCLE_CLOCK);
+        cdrom.insert_media(make_mixed_image(), 0);
+        cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0], 0);
+        cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0], 0);
+        cdrom.data_in(&[opcode::INQUIRY, 0, 0, 0, 36, 0], 0);
+        cdrom.data_in(&[opcode::READ_CAPACITY, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0);
+        cdrom.data_in(&[opcode::READ_TOC, 0, 0, 0, 0, 0, 0, 4, 0, 0], 0);
+        cdrom.data_in(&[opcode::MODE_SENSE6, 0, 0x3F, 0, 0xFF, 0], 0);
+        cdrom.data_in(&[opcode::READ10, 0, 0, 0x10, 0, 0, 0, 0, 1, 0], 0);
+        cdrom.execute_no_data(&[opcode::PLAY_AUDIO10, 0, 0, 0, 0, 16, 0, 0, 75, 0], 0);
+        cdrom.data_in(
+            &[opcode::READ_SUB_CHANNEL, 0, 0x40, 0x01, 0, 0, 0, 0, 16, 0],
+            0,
+        );
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(CYCLE_CLOCK.time(100_000));
+        cdrom.write_audio(&mut mixer, 1.0);
         let state = cdrom.capture_state();
         cdrom.restore_state(state).expect("restore of the state");
-        cdrom.eject_media();
+        cdrom.eject_media(0);
 
         assert!(!cdrom.take_drive_access());
     }
@@ -1181,9 +1205,9 @@ mod tests {
     fn play_audio_msf_selects_range() {
         let mut cdrom = ready_cdrom();
         // 00:02:16 to 00:03:16 -> LBA 16 to 91.
-        let st = cdrom.execute_no_data(&[opcode::PLAY_AUDIO_MSF, 0, 0, 0, 2, 16, 0, 3, 16, 0]);
+        let st = cdrom.execute_no_data(&[opcode::PLAY_AUDIO_MSF, 0, 0, 0, 2, 16, 0, 3, 16, 0], 0);
         assert_eq!(st, status::GOOD);
-        let (_, start, end) = cdrom.audio().current_position();
+        let (_, start, end) = cdrom.audio().current_position(0);
         assert_eq!(start, 16);
         assert_eq!(end, 91);
     }
@@ -1193,32 +1217,32 @@ mod tests {
         let mut cdrom = ready_cdrom();
         // Prevent removal, then try to eject.
         assert_eq!(
-            cdrom.execute_no_data(&[opcode::PREVENT_ALLOW, 0, 0, 0, 1, 0]),
+            cdrom.execute_no_data(&[opcode::PREVENT_ALLOW, 0, 0, 0, 1, 0], 0),
             status::GOOD
         );
         assert_eq!(
-            cdrom.execute_no_data(&[opcode::START_STOP, 0, 0, 0, 0x02, 0]),
+            cdrom.execute_no_data(&[opcode::START_STOP, 0, 0, 0, 0x02, 0], 0),
             status::CHECK_CONDITION
         );
         // Allow removal, eject succeeds and the drive reports not ready.
         assert_eq!(
-            cdrom.execute_no_data(&[opcode::PREVENT_ALLOW, 0, 0, 0, 0, 0]),
+            cdrom.execute_no_data(&[opcode::PREVENT_ALLOW, 0, 0, 0, 0, 0], 0),
             status::GOOD
         );
         assert_eq!(
-            cdrom.execute_no_data(&[opcode::START_STOP, 0, 0, 0, 0x02, 0]),
+            cdrom.execute_no_data(&[opcode::START_STOP, 0, 0, 0, 0x02, 0], 0),
             status::GOOD
         );
-        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
+        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0], 0);
         assert_eq!(st, status::CHECK_CONDITION);
-        let (sense, _) = cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
+        let (sense, _) = cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0], 0);
         assert_eq!(sense[12], asc::MEDIUM_NOT_PRESENT);
     }
 
     #[test]
     fn mode_sense_6_reports_medium_and_block_descriptor() {
         let mut cdrom = ready_cdrom();
-        let (data, st) = cdrom.data_in(&[opcode::MODE_SENSE6, 0, 0x3F, 0, 255, 0]);
+        let (data, st) = cdrom.data_in(&[opcode::MODE_SENSE6, 0, 0x3F, 0, 255, 0], 0);
         assert_eq!(st, status::GOOD);
         assert_eq!(data[0] as usize, data.len() - 1);
         assert_eq!(data[1], 0x03); // Mixed data and audio.
@@ -1231,26 +1255,66 @@ mod tests {
     #[test]
     fn media_change_after_reinsert_raises_attention() {
         let mut cdrom = ready_cdrom();
-        cdrom.eject_media();
-        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
+        cdrom.eject_media(0);
+        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0], 0);
         assert_eq!(st, status::CHECK_CONDITION);
-        cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
+        cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0], 0);
 
-        cdrom.insert_media(make_mixed_image());
-        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
+        cdrom.insert_media(make_mixed_image(), 0);
+        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0], 0);
         assert_eq!(st, status::CHECK_CONDITION);
-        let (sense, _) = cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0]);
+        let (sense, _) = cdrom.data_in(&[opcode::REQUEST_SENSE, 0, 0, 0, 18, 0], 0);
         assert_eq!(sense[2], sense_key::UNIT_ATTENTION);
-        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0]);
+        let st = cdrom.execute_no_data(&[opcode::TEST_UNIT_READY, 0, 0, 0, 0, 0], 0);
         assert_eq!(st, status::GOOD);
     }
 
     #[test]
-    fn generate_audio_produces_samples_while_playing() {
+    fn write_audio_produces_samples_while_playing() {
         let mut cdrom = ready_cdrom();
-        cdrom.execute_no_data(&[opcode::PLAY_AUDIO10, 0, 0, 0, 0, 16, 0, 0, 75, 0]);
-        let mut output = vec![0f32; 512];
-        cdrom.generate_audio_samples([1.0, 1.0], &mut output);
+        cdrom.execute_no_data(&[opcode::PLAY_AUDIO10, 0, 0, 0, 0, 16, 0, 0, 75, 0], 0);
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(CYCLE_CLOCK.time(100_000));
+        cdrom.write_audio(&mut mixer, 1.0);
+        let mut output = vec![0f32; 1024];
+        mixer.read(1.0, &mut output);
         assert!(output.iter().any(|sample| *sample != 0.0));
+    }
+
+    /// Returns the audio status and the absolute sector of the sub-channel at `cycle`.
+    fn read_position(cdrom: &mut ScsiCdrom, cycle: u64) -> (u8, u8) {
+        let command = [opcode::READ_SUB_CHANNEL, 0, 0x40, 0x01, 0, 0, 0, 0, 16, 0];
+        let (data, st) = cdrom.data_in(&command, cycle);
+        assert_eq!(st, status::GOOD);
+        (data[1], data[11])
+    }
+
+    #[test]
+    fn sub_channel_reports_the_position_without_a_collection_of_the_sound() {
+        let mut cdrom = ready_cdrom();
+        cdrom.execute_no_data(&[opcode::PLAY_AUDIO10, 0, 0, 0, 0, 16, 0, 0, 10, 0], 500);
+        // A sector lasts 133,333.3 cycles.
+        assert_eq!(read_position(&mut cdrom, 500), (0x11, 16));
+        assert_eq!(read_position(&mut cdrom, 500 + 133_332), (0x11, 16));
+        assert_eq!(read_position(&mut cdrom, 500 + 133_335), (0x11, 17));
+        assert_eq!(read_position(&mut cdrom, 500 + 1_333_332), (0x11, 25));
+        assert_eq!(read_position(&mut cdrom, 500 + 1_333_335), (0x15, 26));
+    }
+
+    #[test]
+    fn play_of_length_zero_ends_a_playback() {
+        let play = [opcode::PLAY_AUDIO10, 0, 0, 0, 0, 16, 0, 0, 75, 0];
+        // 00:02:30 to 00:02:20 ends before its start.
+        for empty_play in [
+            [opcode::PLAY_AUDIO10, 0, 0, 0, 0, 30, 0, 0, 0, 0],
+            [opcode::PLAY_AUDIO_MSF, 0, 0, 0, 2, 30, 0, 2, 20, 0],
+        ] {
+            let mut cdrom = ready_cdrom();
+            cdrom.execute_no_data(&play, 0);
+            assert_eq!(cdrom.execute_no_data(&empty_play, 5_000), status::GOOD);
+            assert_eq!(cdrom.audio().state(5_000), CdAudioState::Stopped);
+            assert_eq!(cdrom.audio().current_position(5_000), (30, 30, 30));
+            assert_eq!(read_position(&mut cdrom, 5_000), (0x15, 30));
+        }
     }
 }

@@ -124,6 +124,8 @@ pub(super) struct DosDiskIo<'a> {
     pub(super) cdrom: &'a mut TownsCdController,
     /// OS ROM image of the drive `42h`.
     pub(super) os_rom: &'a [u8],
+    /// CPU cycle of the access.
+    pub(super) current_cycle: u64,
 }
 
 /// Block device behind a device id.
@@ -257,7 +259,10 @@ impl DosDiskIo<'_> {
     fn read_scsi(&mut self, target: usize, lba: u32, count: u32) -> Result<Vec<u8>, u8> {
         let blocks = u16::try_from(count).map_err(|_| STATUS_SECTOR_ERROR)?;
         let command = scsi_transfer_command(SCSI_READ10, lba, blocks);
-        match self.scsi.execute_data_in_direct(target, &command) {
+        match self
+            .scsi
+            .execute_data_in_direct(target, &command, self.current_cycle)
+        {
             Some((data, SCSI_GOOD)) if data.len() == count as usize * SCSI_BLOCK_SIZE => Ok(data),
             Some(_) => Err(STATUS_SECTOR_ERROR),
             None => Err(STATUS_NOT_READY),

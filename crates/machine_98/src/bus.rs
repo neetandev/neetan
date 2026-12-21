@@ -955,7 +955,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Only available on PC-9821 models with IDE.
     pub fn insert_cdrom(&mut self, image: CdImage) {
         if self.machine_model.has_ide() {
-            self.ide.insert_cdrom(image);
+            self.ide.insert_cdrom(image, self.current_cycle);
             self.update_device_pages();
         }
     }
@@ -963,7 +963,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Ejects the CD-ROM image from the IDE controller.
     pub fn eject_cdrom(&mut self) {
         if self.machine_model.has_ide() {
-            self.ide.eject_cdrom();
+            self.ide.eject_cdrom(self.current_cycle);
         }
     }
 
@@ -991,8 +991,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
 
         let player = self.ide.cd_audio_player();
-        let (current_lba, start_lba, end_lba) = player.current_position();
-        let state = match player.state() {
+        let (current_lba, start_lba, end_lba) = player.current_position(self.current_cycle);
+        let state = match player.state(self.current_cycle) {
             device::cd_audio::CdAudioState::Stopped => common::CdAudioState::Stopped,
             device::cd_audio::CdAudioState::Playing => common::CdAudioState::Playing,
             device::cd_audio::CdAudioState::Paused => common::CdAudioState::Paused,
@@ -2078,13 +2078,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if let Some(ref mut sb16) = self.sound_blaster_16 {
             sb16.write(&mut self.mixer, 1.0);
         }
+        self.ide.write_cd_audio(&mut self.mixer, 1.0);
         let count = self.mixer.read(volume, output);
+        #[cfg(any(feature = "mt32", feature = "sc55"))]
         let output = &mut output[..count];
 
         self.process_soundboard_86_actions();
         self.process_soundboard_sb16_actions();
-
-        self.ide.generate_cd_audio_samples(volume, output);
 
         #[cfg(feature = "mt32")]
         if let Some(ref mut mt32) = self.mt32 {
@@ -3751,7 +3751,7 @@ impl<T: TraceSink> common::Bus for Pc9801Bus<T> {
             // IDE 16-bit data register.
             0x0640 if self.machine_model.has_ide() => {
                 self.add_io_wait();
-                let action = self.ide.write_data_word(value);
+                let action = self.ide.write_data_word(value, self.current_cycle);
                 self.process_ide_action(action);
                 trace_access!(T, self, MAIN_IO, Write, port, Word, value);
             }

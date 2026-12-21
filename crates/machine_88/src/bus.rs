@@ -873,12 +873,12 @@ impl<T: TraceSink> Pc8801Bus<T> {
 
     /// Inserts a CD-ROM disc image into the CD-ROM drive.
     pub fn insert_cdrom(&mut self, image: CdImage) {
-        self.cdrom.insert(image);
+        self.cdrom.insert(image, self.current_cycle);
     }
 
     /// Ejects the CD-ROM disc, if any.
     pub fn eject_cdrom(&mut self) {
-        self.cdrom.eject();
+        self.cdrom.eject(self.current_cycle);
     }
 
     /// Returns the drive types with a guest data transfer since the last call
@@ -894,17 +894,14 @@ impl<T: TraceSink> Pc8801Bus<T> {
     /// Generates the audio up to the current cycle into `output` (interleaved
     /// stereo), returning the number of samples written.
     ///
-    /// Band limited sources write into the open block of the mixer. The other
-    /// sources add to the read frames.
+    /// All sources write into the open block of the mixer.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
         self.mixer
             .open_block(self.cycle_clock.time(self.current_cycle));
         self.beeper.write(&mut self.mixer);
         self.soundboard_ii.write(&mut self.mixer, 1.0);
+        self.cdrom.write_audio(&mut self.mixer, 1.0);
         let count = self.mixer.read(volume, output);
-        let output = &mut output[..count];
-
-        self.cdrom.generate_audio_samples(volume, output);
         self.apply_sound_timers();
         count
     }
@@ -1707,11 +1704,11 @@ impl<T: TraceSink> Pc8801Bus<T> {
             0x60..=0x68 => self.dma.write_io(port & 0x0F, value),
             0x90 => self.cdrom.write_select(value),
             0x91 => {
-                self.cdrom.write_data(value);
+                self.cdrom.write_data(value, self.current_cycle);
                 self.run_cdrom_dma();
             }
-            0x94 => self.cdrom.write_reset(value),
-            0x98 => self.cdrom.write_fader(value),
+            0x94 => self.cdrom.write_reset(value, self.current_cycle),
+            0x98 => self.cdrom.write_fader(value, self.current_cycle),
             0x99 => {
                 let bank_enabled = self.cdrom.write_rom_bank(value);
                 self.memory.state.cdrom_bank = bank_enabled;
@@ -2115,6 +2112,7 @@ impl<T: TraceSink> common::Bus for SubBusView<'_, T> {
 #[cfg(test)]
 mod tests {
     use common::{TraceAccess, TraceInterrupt, trace_clock, trace_source};
+    use test_support::sound::{assert_close, rise_frame};
 
     use super::*;
     use crate::config::ClockSelect;
@@ -2907,5 +2905,82 @@ mod tests {
         let expected = play(&mut bus);
         assert!(expected.iter().any(|sample| *sample != 0.0));
         assert_eq!(play(&mut restored), expected);
+    }
+
+    /// Sends a SCSI command to the CD-ROM drive.
+    fn send_cd_command(bus: &mut Pc8801Bus, command: [u8; 10]) {
+        for value in [0x01, 0x00] {
+            bus.io_write(0x90, value);
+        }
+        for value in command {
+            bus.io_write(0x91, value);
+        }
+    }
+
+    /// Plays one second from sector 10 of a disc with a constant level.
+    fn start_cd(bus: &mut Pc8801Bus) {
+        let cue = "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n";
+        bus.insert_cdrom(CdImage::from_cue(cue, vec![0x20; 2352 * 100]).unwrap());
+        bus.io_write(0x9F, 0x01);
+        send_cd_command(bus, [0xD8, 0x01, 0, 0, 0, 10, 0, 0, 0, 0x00]);
+        // Status and message byte.
+        bus.io_read(0x91);
+        bus.io_read(0x91);
+        send_cd_command(bus, [0xD9, 0x03, 0, 0, 0, 85, 0, 0, 0, 0x00]);
+        bus.io_read(0x91);
+        bus.io_read(0x91);
+    }
+
+    #[test]
+    fn cd_audio_plays_in_time_and_ends_without_a_collection_of_the_audio() {
+        const START_CYCLE: u64 = 123_456;
+        let mut bus = bus_8mhz();
+        let second = u64::from(bus.clocks.main_clock_hz);
+        bus.set_current_cycle(START_CYCLE);
+        start_cd(&mut bus);
+        bus.set_current_cycle(START_CYCLE + second / 4);
+        let mut output = vec![0.0; 1 << 16];
+        let count = bus.generate_audio_samples(1.0, &mut output);
+        let left: Vec<f32> = output[..count].iter().step_by(2).copied().collect();
+        // The edge of the level lies half a sample period before the first sample.
+        let expected = (START_CYCLE as f64 / second as f64 - 0.5 / 44_100.0) * 48_000.0;
+        let rise = rise_frame(&left, f64::from(0x2020) / 32_768.0, 47);
+        assert!((rise - expected).abs() < 0.05, "{rise} {expected}");
+
+        for (cycles, status, frame) in [
+            (second / 2, 0x00, 0x47),
+            (second - 100, 0x00, 0x09),
+            (second + 100, 0x03, 0x10),
+        ] {
+            bus.set_current_cycle(START_CYCLE + cycles);
+            send_cd_command(&mut bus, [0xDD, 0x0A, 0, 0, 0, 0, 0, 0, 0, 0]);
+            let data: Vec<u8> = (0..12).map(|_| bus.io_read(0x91).0).collect();
+            assert_eq!((data[0], data[9]), (status, frame));
+        }
+    }
+
+    #[test]
+    fn cd_audio_is_equal_for_every_block_split_and_after_a_restore() {
+        let mut bus = bus_8mhz();
+        start_cd(&mut bus);
+        bus.set_current_cycle(100_000);
+        bus.generate_audio_samples(1.0, &mut [0.0; 4_096]);
+        bus.set_current_cycle(150_000);
+        let outputs = [1, 17, 400].map(|blocks| {
+            let state = bus.capture_runtime_state().expect("the state is captured");
+            let mut frames = Vec::new();
+            let mut output = vec![0.0; 1 << 17];
+            for _ in 0..blocks {
+                bus.set_current_cycle(bus.current_cycle + 9_520_000 / blocks);
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                frames.extend_from_slice(&output[..count]);
+            }
+            bus.restore_runtime_state(state)
+                .expect("the state is restored");
+            frames
+        });
+        assert!(outputs[0].iter().any(|sample| *sample > 0.1));
+        assert_close(&outputs[1], &outputs[0], 1e-5);
+        assert_close(&outputs[2], &outputs[0], 1e-5);
     }
 }

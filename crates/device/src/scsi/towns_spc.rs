@@ -396,9 +396,14 @@ impl TownsScsiController {
 
     /// Runs a read-type command on the target at `id` without a bus phase and
     /// returns its DATA IN bytes and STATUS byte. Returns `None` without a target.
-    pub fn execute_data_in_direct(&mut self, id: usize, cdb: &[u8]) -> Option<(Vec<u8>, u8)> {
+    pub fn execute_data_in_direct(
+        &mut self,
+        id: usize,
+        cdb: &[u8],
+        current_cycle: u64,
+    ) -> Option<(Vec<u8>, u8)> {
         let target = self.targets.get_mut(id)?.as_mut()?;
-        Some(target.data_in(cdb))
+        Some(target.data_in(cdb, current_cycle))
     }
 
     /// Runs a write-type command with `data` on the target at `id` without a bus
@@ -619,7 +624,7 @@ impl TownsScsiController {
 
         match disk.direction(&command) {
             Direction::In => {
-                let (data, status_byte) = disk.data_in(&command);
+                let (data, status_byte) = disk.data_in(&command, current_cycle);
                 self.status_byte = status_byte;
                 self.data_in_buffer = data;
                 self.data_in_offset = 0;
@@ -643,7 +648,7 @@ impl TownsScsiController {
                 );
             }
             Direction::None => {
-                self.status_byte = disk.execute_no_data(&command);
+                self.status_byte = disk.execute_no_data(&command, current_cycle);
                 self.enter_status(current_cycle);
             }
         }
@@ -1013,14 +1018,14 @@ mod tests {
         spc.io_read(0x0C30, 0);
         spc.io_read(0x0C30, 0);
         let capacity = [opcode::READ_CAPACITY, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert!(spc.execute_data_in_direct(0, &capacity).is_some());
+        assert!(spc.execute_data_in_direct(0, &capacity, 0).is_some());
         let state = spc.capture_state().expect("capture of the state");
         spc.restore_state(state).expect("restore of the state");
         spc.flush().expect("flush succeeds");
         assert!(spc.take_drive_activity().is_idle());
 
         let read = [opcode::READ10, 0, 0, 0, 0, 0, 0, 0, 1, 0];
-        assert!(spc.execute_data_in_direct(0, &read).is_some());
+        assert!(spc.execute_data_in_direct(0, &read, 0).is_some());
         spc.clear_target_drive_activity(0);
         assert!(spc.take_drive_activity().is_idle());
     }

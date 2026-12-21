@@ -21,10 +21,11 @@ pub use at::{AtIdeController, AtIdeControllerState};
 pub use at_atapi::{AtAtapiController, AtAtapiControllerState};
 use common::DriveAccessFlag;
 pub use lle::{IdeAction, IdePhase};
+use step_synthesis::{Clock, StereoMixer};
 
 pub use crate::disk_hle::{buffer_address, drive_index, sector_position, transfer_size};
 use crate::{
-    cd_audio::CdAudioPlayer,
+    cd_audio::{AudioChannelControl, CdAudioPlayer},
     cdrom::CdImage,
     disk::{HddGeometry, HddImage, MountedHdd, pc98_ide, pc98_sasi},
     scsi::cdrom::{ScsiCdrom, ScsiCdromState},
@@ -73,20 +74,14 @@ pub struct IdeController {
     cdrom_access: DriveAccessFlag,
 }
 
-impl Default for IdeController {
-    fn default() -> Self {
-        Self::new(44100)
-    }
-}
-
 impl IdeController {
-    /// Creates a new idle IDE controller.
-    pub fn new(output_sample_rate: u32) -> Self {
+    /// Creates a new idle IDE controller. `cycle_clock` is the clock of all cycle parameters.
+    pub fn new(cycle_clock: Clock) -> Self {
         Self {
             lle_controller: lle::Controller::new(),
             rom: None,
             drives: [None, None],
-            optical: ScsiCdrom::new(output_sample_rate),
+            optical: ScsiCdrom::new(cycle_clock),
             atapi_state: atapi::AtapiState::new(),
             work_area_mapped: false,
             hard_disk_access: DriveAccessFlag::new(),
@@ -239,16 +234,16 @@ impl IdeController {
 
     /// Inserts a CD-ROM image on channel 1.
     /// Installs the expansion ROM on the first insertion.
-    pub fn insert_cdrom(&mut self, image: CdImage) {
-        self.optical.insert_media(image);
+    pub fn insert_cdrom(&mut self, image: CdImage, current_cycle: u64) {
+        self.optical.insert_media(image, current_cycle);
         self.atapi_state.media_inserted();
         self.lle_controller.initialize_atapi_drive();
         self.install_rom();
     }
 
     /// Ejects the CD-ROM image from channel 1.
-    pub fn eject_cdrom(&mut self) {
-        self.optical.eject_media();
+    pub fn eject_cdrom(&mut self, current_cycle: u64) {
+        self.optical.eject_media(current_cycle);
         self.atapi_state.media_ejected();
     }
 
@@ -278,37 +273,35 @@ impl IdeController {
         Some(length)
     }
 
-    /// Returns a mutable reference to the CD audio player.
-    pub fn cd_audio_player_mut(&mut self) -> &mut CdAudioPlayer {
-        self.optical.audio_mut()
-    }
-
     /// Returns a reference to the CD audio player.
     pub fn cd_audio_player(&self) -> &CdAudioPlayer {
         self.optical.audio()
     }
 
-    /// Generates CD audio samples, borrowing the CD image and audio player
-    /// simultaneously from within the controller.
-    pub fn generate_cd_audio_samples(&mut self, volume: f32, output: &mut [f32]) {
+    /// Writes the CD audio before the end of the open block of `mixer`.
+    pub fn write_cd_audio(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.optical.write_audio(mixer, gain);
+    }
+
+    /// Starts CD audio playback.
+    pub fn play_cd_audio(&mut self, start_lba: u32, sector_count: u32, current_cycle: u64) {
         self.optical
-            .generate_audio_samples([volume, volume], output);
+            .play_audio(start_lba, sector_count, current_cycle);
     }
 
-    /// Starts CD audio playback, splitting the internal borrow.
-    pub fn play_cd_audio(&mut self, start_lba: u32, sector_count: u32) {
-        let (media, audio) = self.optical.media_and_audio_mut();
-        if let Some(media) = media {
-            audio.play(media, start_lba, sector_count);
-        }
+    /// Pauses CD audio playback.
+    pub fn pause_cd_audio(&mut self, current_cycle: u64) {
+        self.optical.pause_audio(current_cycle);
     }
 
-    /// Resumes CD audio playback, splitting the internal borrow.
-    pub fn resume_cd_audio(&mut self) {
-        let (media, audio) = self.optical.media_and_audio_mut();
-        if let Some(media) = media {
-            audio.resume(media);
-        }
+    /// Resumes CD audio playback.
+    pub fn resume_cd_audio(&mut self, current_cycle: u64) {
+        self.optical.resume_audio(current_cycle);
+    }
+
+    /// Sets the channel mapping and volume of the CD audio.
+    pub fn set_cd_audio_channels(&mut self, control: AudioChannelControl, current_cycle: u64) {
+        self.optical.set_audio_channels(control, current_cycle);
     }
 
     /// Returns true if the specified HDD slot (0 or 1) has a drive image loaded.
@@ -645,9 +638,9 @@ impl IdeController {
     }
 
     /// Writes the 16-bit data register (port 0x0640).
-    pub fn write_data_word(&mut self, value: u16) -> IdeAction {
+    pub fn write_data_word(&mut self, value: u16, current_cycle: u64) -> IdeAction {
         if self.lle_controller.is_atapi_channel_active() {
-            return self.atapi_write_data_word(value);
+            return self.atapi_write_data_word(value, current_cycle);
         }
         self.lle_controller
             .write_data_word(value, &mut self.drives, &self.hard_disk_access)
@@ -795,12 +788,13 @@ impl IdeController {
         atapi::route_command(&mut self.lle_controller, &mut self.atapi_state, command)
     }
 
-    fn atapi_write_data_word(&mut self, value: u16) -> IdeAction {
+    fn atapi_write_data_word(&mut self, value: u16, current_cycle: u64) -> IdeAction {
         atapi::route_write_data_word(
             &mut self.lle_controller,
             &mut self.atapi_state,
             &mut self.optical,
             value,
+            current_cycle,
             &self.cdrom_access,
         )
     }
@@ -813,6 +807,7 @@ impl IdeController {
 #[cfg(test)]
 mod tests {
     use common::temporary::TemporaryFile;
+    use step_synthesis::Rate;
 
     use super::*;
     use crate::{
@@ -822,6 +817,8 @@ mod tests {
             test_support::{image_in_image_geometry, neetan_formatted_sasi_in_cylinder_0},
         },
     };
+
+    const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(8_000_000));
 
     fn make_test_drive() -> HddImage {
         let geometry = HddGeometry {
@@ -850,7 +847,7 @@ mod tests {
 
     #[test]
     fn bios_functions_on_units_two_to_fifteen_report_absent_drive() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, make_test_drive(), None);
         ide.insert_drive(1, make_test_drive(), None);
         for drive_select in (0x82u8..=0x8F).chain(0x02..=0x0F) {
@@ -878,7 +875,7 @@ mod tests {
             (HddSizeType::IdeMb500, 7521),
         ];
         for (size, last_cylinder) in expected_last_cylinders {
-            let mut ide = IdeController::new(44100);
+            let mut ide = IdeController::new(CYCLE_CLOCK);
             ide.insert_drive(0, blank_hdd_image(size), None);
 
             let drive0: Vec<u8> = (0..PARAMETER_TABLE_SIZE)
@@ -903,7 +900,7 @@ mod tests {
 
     #[test]
     fn format_fills_a_track_of_17_sectors() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, blank_hdd_image(HddSizeType::IdeMb500), None);
 
         assert_eq!(ide.execute_format(0, 17), 0x00);
@@ -928,7 +925,7 @@ mod tests {
         let original = image_in_image_geometry(977, 10, 17);
         let file = TemporaryFile::new("ide_test", "migrate.hdi", &original.to_bytes());
 
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, original.clone(), Some(file.path().to_path_buf()));
         assert_eq!(
             std::fs::read(file.path()).unwrap(),
@@ -955,7 +952,7 @@ mod tests {
         std::fs::write(&path, original.to_bytes()).unwrap();
         std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, original.clone(), Some(path.clone()));
         let guest_sector = vec![0xA5u8; 512];
         assert!(ide.write_sector_raw(0, 5000, &guest_sector));
@@ -970,7 +967,7 @@ mod tests {
     #[test]
     fn mount_of_a_256_byte_sector_image_migrates_it_to_the_nec_layout() {
         let original = neetan_formatted_sasi_in_cylinder_0(HddSizeType::Mb40.geometry().0);
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive_backed(0, original, common::MediaBacking::Ram);
 
         assert_eq!(
@@ -986,7 +983,7 @@ mod tests {
     #[test]
     fn ram_backed_mount_migrates_the_image_in_memory() {
         let original = image_in_image_geometry(977, 10, 17);
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive_backed(0, original.clone(), common::MediaBacking::Ram);
 
         assert_ne!(ide.drive_image_bytes(0).unwrap(), original.to_bytes());
@@ -998,7 +995,7 @@ mod tests {
         let folder = common::temporary::TemporaryFolder::new("ide_unwritable");
         let path = folder.path().join("missing").join("disk.hdi");
 
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, image_in_image_geometry(977, 10, 17), Some(path));
 
         assert!(ide.flush_all_drives().is_ok());
@@ -1016,7 +1013,7 @@ mod tests {
         for (lba, sector) in data.as_chunks_mut::<512>().0.iter_mut().enumerate() {
             sector[..4].copy_from_slice(&(lba as u32).to_le_bytes());
         }
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, HddImage::from_raw(geometry, HddFormat::Hdi, data), None);
 
         ide.write_device_head(0xA2);
@@ -1041,7 +1038,7 @@ mod tests {
         for (lba, sector) in data.as_chunks_mut::<256>().0.iter_mut().enumerate() {
             sector[..4].copy_from_slice(&(lba as u32).to_le_bytes());
         }
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, blank_hdd_image(HddSizeType::IdeMb80), None);
         ide.insert_drive(0, HddImage::from_raw(geometry, HddFormat::Thd, data), None);
 
@@ -1057,7 +1054,7 @@ mod tests {
 
     #[test]
     fn rom_image_has_correct_signature() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         assert!(!ide.rom_installed());
 
         ide.insert_drive(0, make_test_drive(), None);
@@ -1070,7 +1067,7 @@ mod tests {
 
     #[test]
     fn work_area_port_read_write() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         assert_eq!(ide.read_work_area_port(), 0x80);
 
         ide.write_work_area_port(0x81);
@@ -1085,28 +1082,28 @@ mod tests {
 
     #[test]
     fn cdrom_insert_installs_rom() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         assert!(!ide.rom_installed());
 
-        ide.insert_cdrom(make_test_cdimage());
+        ide.insert_cdrom(make_test_cdimage(), 0);
         assert!(ide.rom_installed());
         assert!(ide.has_cdrom());
     }
 
     #[test]
     fn cdrom_eject() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         assert!(ide.has_cdrom());
 
-        ide.eject_cdrom();
+        ide.eject_cdrom(0);
         assert!(!ide.has_cdrom());
     }
 
     #[test]
     fn atapi_identify_device_returns_signature() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
 
         // Switch to channel 1.
         ide.write_bank(1, 0x01);
@@ -1125,8 +1122,8 @@ mod tests {
 
     #[test]
     fn atapi_identify_packet_device() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
 
         // Switch to channel 1.
         ide.write_bank(1, 0x01);
@@ -1152,8 +1149,8 @@ mod tests {
 
     #[test]
     fn atapi_packet_inquiry() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
 
         // Switch to channel 1.
         ide.write_bank(1, 0x01);
@@ -1168,12 +1165,12 @@ mod tests {
 
         // Write INQUIRY CDB (12 bytes = 6 words).
         // INQUIRY: opcode=0x12, allocation_length=36 in byte 4.
-        ide.write_data_word(0x0012); // byte[0]=0x12, byte[1]=0x00
-        ide.write_data_word(0x0000); // byte[2]=0x00, byte[3]=0x00
-        ide.write_data_word(0x0024); // byte[4]=0x24 (36), byte[5]=0x00
-        ide.write_data_word(0x0000);
-        ide.write_data_word(0x0000);
-        ide.write_data_word(0x0000);
+        ide.write_data_word(0x0012, 0); // byte[0]=0x12, byte[1]=0x00
+        ide.write_data_word(0x0000, 0); // byte[2]=0x00, byte[3]=0x00
+        ide.write_data_word(0x0024, 0); // byte[4]=0x24 (36), byte[5]=0x00
+        ide.write_data_word(0x0000, 0);
+        ide.write_data_word(0x0000, 0);
+        ide.write_data_word(0x0000, 0);
 
         // Read INQUIRY response data.
         let (first_word, _) = ide.read_data_word();
@@ -1184,8 +1181,8 @@ mod tests {
 
     #[test]
     fn atapi_packet_read_sector() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
 
         // Directly clear the media change state so we can test READ without
         // the UNIT_ATTENTION handshake.
@@ -1202,12 +1199,12 @@ mod tests {
 
         // READ(10) CDB: opcode=0x28, LBA=42 (bytes 2-5 BE), count=1 (bytes 7-8 BE).
         // receive_packet_word(v): packet[pos]=v as u8, packet[pos+1]=(v>>8) as u8.
-        ide.write_data_word(0x0028); // byte[0]=0x28 (opcode), byte[1]=0x00
-        ide.write_data_word(0x0000); // byte[2]=0x00, byte[3]=0x00
-        ide.write_data_word(0x2A00); // byte[4]=0x00, byte[5]=0x2A (LBA low = 42)
-        ide.write_data_word(0x0000); // byte[6]=0x00, byte[7]=0x00
-        ide.write_data_word(0x0001); // byte[8]=0x01, byte[9]=0x00 (count = 1)
-        ide.write_data_word(0x0000); // byte[10]=0x00, byte[11]=0x00 (control)
+        ide.write_data_word(0x0028, 0); // byte[0]=0x28 (opcode), byte[1]=0x00
+        ide.write_data_word(0x0000, 0); // byte[2]=0x00, byte[3]=0x00
+        ide.write_data_word(0x2A00, 0); // byte[4]=0x00, byte[5]=0x2A (LBA low = 42)
+        ide.write_data_word(0x0000, 0); // byte[6]=0x00, byte[7]=0x00
+        ide.write_data_word(0x0001, 0); // byte[8]=0x01, byte[9]=0x00 (count = 1)
+        ide.write_data_word(0x0000, 0); // byte[10]=0x00, byte[11]=0x00 (control)
 
         // Read first word of sector data.
         let (first_word, _) = ide.read_data_word();
@@ -1218,9 +1215,9 @@ mod tests {
 
     #[test]
     fn hdd_still_works_with_cdrom() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, make_test_drive(), None);
-        ide.insert_cdrom(make_test_cdimage());
+        ide.insert_cdrom(make_test_cdimage(), 0);
 
         // Channel 0 (HDD): IDENTIFY DEVICE should work.
         let action = ide.write_command(0xEC);
@@ -1245,8 +1242,8 @@ mod tests {
 
     #[test]
     fn presence_returns_0x02_when_channel1_selected_and_cdrom() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         // Channel 1 not yet selected: returns 0x00.
         assert_eq!(ide.read_presence(), 0x00);
         // Select channel 1, CD-ROM present: returns 0x02.
@@ -1256,16 +1253,16 @@ mod tests {
 
     #[test]
     fn connection_flags_hdd_and_cdrom() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, make_test_drive(), None);
-        ide.insert_cdrom(make_test_cdimage());
+        ide.insert_cdrom(make_test_cdimage(), 0);
         // Compatibility mode: only HDD bits set.
         assert_eq!(ide.compute_connection_flags(), 0x01);
     }
 
     #[test]
     fn connection_flags_hdd_only() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, make_test_drive(), None);
         // No CD-ROM, non-compmode: HDD on slot 0.
         assert_eq!(ide.compute_connection_flags(), 0x01);
@@ -1273,32 +1270,32 @@ mod tests {
 
     #[test]
     fn connection_flags_two_hdds_and_cdrom() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, make_test_drive(), None);
         ide.insert_drive(1, make_test_drive(), None);
-        ide.insert_cdrom(make_test_cdimage());
+        ide.insert_cdrom(make_test_cdimage(), 0);
         // Compatibility mode: both HDD bits set.
         assert_eq!(ide.compute_connection_flags(), 0x03);
     }
 
     #[test]
     fn connection_flags_cdrom_only() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         // Compatibility mode, no HDDs: 0x00.
         assert_eq!(ide.compute_connection_flags(), 0x00);
     }
 
     #[test]
     fn connection_flags_nothing() {
-        let ide = IdeController::new(44100);
+        let ide = IdeController::new(CYCLE_CLOCK);
         assert_eq!(ide.compute_connection_flags(), 0x00);
     }
 
     #[test]
     fn cdrom_insert_sets_atapi_signature_on_channel1() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
 
         ide.write_bank(1, 0x01);
         assert_eq!(ide.read_cylinder_low(), 0x14);
@@ -1311,8 +1308,8 @@ mod tests {
 
     #[test]
     fn execute_diagnostic_on_atapi_sets_signature() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.write_bank(1, 0x01);
 
         // Clobber registers.
@@ -1328,8 +1325,8 @@ mod tests {
 
     #[test]
     fn set_features_write_cache_succeeds_on_atapi() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.write_bank(1, 0x01);
 
         // SET FEATURES with subcommand 0x02 (enable write cache).
@@ -1342,8 +1339,8 @@ mod tests {
 
     #[test]
     fn set_features_transfer_mode_succeeds_on_atapi() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.write_bank(1, 0x01);
 
         ide.write_features(0x03);
@@ -1354,8 +1351,8 @@ mod tests {
 
     #[test]
     fn set_features_invalid_aborts_on_atapi() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.write_bank(1, 0x01);
 
         ide.write_features(0xFF);
@@ -1366,8 +1363,8 @@ mod tests {
 
     #[test]
     fn media_lock_succeeds_on_atapi() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.write_bank(1, 0x01);
 
         let action = ide.write_command(0xDE);
@@ -1378,8 +1375,8 @@ mod tests {
 
     #[test]
     fn media_unlock_succeeds_on_atapi() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.write_bank(1, 0x01);
 
         let action = ide.write_command(0xDF);
@@ -1390,8 +1387,8 @@ mod tests {
 
     #[test]
     fn atapi_packet_command_returns_none_action() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.write_bank(1, 0x01);
         ide.write_cylinder_low(0xFE);
         ide.write_cylinder_high(0xFF);
@@ -1405,8 +1402,8 @@ mod tests {
 
     #[test]
     fn atapi_read_status_signals_irq_deassertion() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.write_bank(1, 0x01);
 
         // IDENTIFY PACKET DEVICE sets interrupt_pending.
@@ -1421,8 +1418,8 @@ mod tests {
 
     #[test]
     fn srst_on_atapi_channel_preserves_signature() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.write_bank(1, 0x01);
 
         // Software reset.
@@ -1438,8 +1435,8 @@ mod tests {
 
     #[test]
     fn packet_command_status_has_drdy_dsc_drq() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.write_bank(1, 0x01);
         ide.write_cylinder_low(0xFE);
         ide.write_cylinder_high(0xFF);
@@ -1455,48 +1452,48 @@ mod tests {
 
     #[test]
     fn additional_status_no_drives() {
-        let ide = IdeController::new(44100);
+        let ide = IdeController::new(CYCLE_CLOCK);
         assert_eq!(ide.read_additional_status(), 0x02);
     }
 
     #[test]
     fn additional_status_with_hdd() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, make_test_drive(), None);
         assert_eq!(ide.read_additional_status(), 0x00);
     }
 
     #[test]
     fn additional_status_cdrom_only() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         assert_eq!(ide.read_additional_status(), 0x02);
     }
 
     #[test]
     fn has_any_hdd_empty() {
-        let ide = IdeController::new(44100);
+        let ide = IdeController::new(CYCLE_CLOCK);
         assert!(!ide.has_any_hdd());
     }
 
     #[test]
     fn has_any_hdd_with_drive() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, make_test_drive(), None);
         assert!(ide.has_any_hdd());
     }
 
     #[test]
     fn has_any_hdd_cdrom_only() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         assert!(!ide.has_any_hdd());
     }
 
     #[test]
     fn data_in_phase_has_dsc_drq() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
 
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
@@ -1507,12 +1504,12 @@ mod tests {
         ide.write_command(0xA0);
 
         // Send INQUIRY CDB.
-        ide.write_data_word(0x0012);
-        ide.write_data_word(0x0000);
-        ide.write_data_word(0x0024);
-        ide.write_data_word(0x0000);
-        ide.write_data_word(0x0000);
-        ide.write_data_word(0x0000);
+        ide.write_data_word(0x0012, 0);
+        ide.write_data_word(0x0000, 0);
+        ide.write_data_word(0x0024, 0);
+        ide.write_data_word(0x0000, 0);
+        ide.write_data_word(0x0000, 0);
+        ide.write_data_word(0x0000, 0);
 
         let status = ide.read_alt_status();
         // DSC (0x10) and DRQ (0x08) must be set during data-in.
@@ -1529,18 +1526,21 @@ mod tests {
 
     fn send_read10_cdb(ide: &mut IdeController, lba: u32, count: u16) {
         // READ(10): opcode=0x28, LBA in bytes 2-5 BE, count in bytes 7-8 BE.
-        ide.write_data_word(0x0028);
-        ide.write_data_word(((lba >> 8) & 0xFF) as u16 | (((lba >> 24) & 0xFF) as u16) << 8);
-        ide.write_data_word((lba & 0xFF) as u16 | (((lba >> 16) & 0xFF) as u16) << 8);
-        ide.write_data_word((count >> 8) & 0xFF);
-        ide.write_data_word(count & 0xFF);
-        ide.write_data_word(0x0000);
+        ide.write_data_word(0x0028, 0);
+        ide.write_data_word(
+            ((lba >> 8) & 0xFF) as u16 | (((lba >> 24) & 0xFF) as u16) << 8,
+            0,
+        );
+        ide.write_data_word((lba & 0xFF) as u16 | (((lba >> 16) & 0xFF) as u16) << 8, 0);
+        ide.write_data_word((count >> 8) & 0xFF, 0);
+        ide.write_data_word(count & 0xFF, 0);
+        ide.write_data_word(0x0000, 0);
     }
 
     #[test]
     fn multi_sector_read_fires_interrupt_per_chunk() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
 
@@ -1583,8 +1583,8 @@ mod tests {
 
     #[test]
     fn single_sector_read_fires_completion_at_end() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
 
@@ -1603,8 +1603,8 @@ mod tests {
 
     #[test]
     fn large_byte_count_limit_delivers_per_sector_chunks() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
 
@@ -1651,27 +1651,27 @@ mod tests {
     ) {
         let sub_q_byte = if sub_q { 0x40u8 } else { 0x00u8 };
         let byte1 = if msf { 0x02u8 } else { 0x00u8 };
-        ide.write_data_word(cdb_word(0x42, byte1));
-        ide.write_data_word(cdb_word(sub_q_byte, format));
-        ide.write_data_word(cdb_word(0x00, 0x00));
-        ide.write_data_word(cdb_word(0x00, (alloc_len >> 8) as u8));
-        ide.write_data_word(cdb_word(alloc_len as u8, 0x00));
-        ide.write_data_word(cdb_word(0x00, 0x00));
+        ide.write_data_word(cdb_word(0x42, byte1), 0);
+        ide.write_data_word(cdb_word(sub_q_byte, format), 0);
+        ide.write_data_word(cdb_word(0x00, 0x00), 0);
+        ide.write_data_word(cdb_word(0x00, (alloc_len >> 8) as u8), 0);
+        ide.write_data_word(cdb_word(alloc_len as u8, 0x00), 0);
+        ide.write_data_word(cdb_word(0x00, 0x00), 0);
     }
 
     fn send_read_cd_cdb(ide: &mut IdeController, lba: u32, count: u32, flags: u8) {
-        ide.write_data_word(cdb_word(0xBE, 0x00));
-        ide.write_data_word(cdb_word((lba >> 24) as u8, (lba >> 16) as u8));
-        ide.write_data_word(cdb_word((lba >> 8) as u8, lba as u8));
-        ide.write_data_word(cdb_word((count >> 16) as u8, (count >> 8) as u8));
-        ide.write_data_word(cdb_word(count as u8, flags));
-        ide.write_data_word(cdb_word(0x00, 0x00));
+        ide.write_data_word(cdb_word(0xBE, 0x00), 0);
+        ide.write_data_word(cdb_word((lba >> 24) as u8, (lba >> 16) as u8), 0);
+        ide.write_data_word(cdb_word((lba >> 8) as u8, lba as u8), 0);
+        ide.write_data_word(cdb_word((count >> 16) as u8, (count >> 8) as u8), 0);
+        ide.write_data_word(cdb_word(count as u8, flags), 0);
+        ide.write_data_word(cdb_word(0x00, 0x00), 0);
     }
 
     #[test]
     fn read_sub_channel_no_subq_returns_header_only() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
 
@@ -1689,8 +1689,8 @@ mod tests {
 
     #[test]
     fn read_sub_channel_format_01_returns_16_bytes() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
 
@@ -1716,8 +1716,8 @@ mod tests {
 
     #[test]
     fn read_sub_channel_format_01_bcd_mode() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
         ide.atapi_state.bcd_msf_mode = true;
@@ -1741,19 +1741,19 @@ mod tests {
 
     #[test]
     fn read_toc_clears_media_changed() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
 
         setup_atapi_for_packet(&mut ide, 0xFFFE);
         // READ TOC CDB: format 0, MSF=0, alloc_length=0x00FF.
-        ide.write_data_word(cdb_word(0x43, 0x00));
-        ide.write_data_word(cdb_word(0x00, 0x00));
-        ide.write_data_word(cdb_word(0x00, 0x00));
-        ide.write_data_word(cdb_word(0x00, 0x00));
-        ide.write_data_word(cdb_word(0xFF, 0x00));
-        ide.write_data_word(cdb_word(0x00, 0x00));
+        ide.write_data_word(cdb_word(0x43, 0x00), 0);
+        ide.write_data_word(cdb_word(0x00, 0x00), 0);
+        ide.write_data_word(cdb_word(0x00, 0x00), 0);
+        ide.write_data_word(cdb_word(0x00, 0x00), 0);
+        ide.write_data_word(cdb_word(0xFF, 0x00), 0);
+        ide.write_data_word(cdb_word(0x00, 0x00), 0);
 
         // Drain response.
         for _ in 0..64 {
@@ -1768,8 +1768,8 @@ mod tests {
 
     #[test]
     fn read_cd_header_only_flag() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
 
@@ -1784,8 +1784,8 @@ mod tests {
 
     #[test]
     fn read_cd_sync_without_header_not_returned() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
 
@@ -1806,8 +1806,8 @@ mod tests {
 
     #[test]
     fn read_cd_sync_with_header_both_returned() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
 
@@ -1842,8 +1842,8 @@ mod tests {
 
     #[test]
     fn read_cd_sub_header_only() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_mode2_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_mode2_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
 
@@ -1863,14 +1863,12 @@ mod tests {
 
     #[test]
     fn state_restores_electronics_and_retains_ide_media_writes() {
-        let mut controller = IdeController::new(44100);
+        let mut controller = IdeController::new(CYCLE_CLOCK);
         controller.insert_drive(0, make_test_drive(), None);
-        controller.insert_cdrom(make_test_cdimage());
+        controller.insert_cdrom(make_test_cdimage(), 0);
         controller.write_bank(1, 0x01);
         controller.write_work_area_port(0x81);
-        controller.play_cd_audio(4, 12);
-        let mut warmup = [0.0f32; 73];
-        controller.generate_cd_audio_samples(1.0, &mut warmup);
+        controller.play_cd_audio(4, 12, 1_000);
         let encoded = save_state::encode_runtime_state(&controller.capture_state().unwrap());
         let state =
             save_state::decode_runtime_state::<IdeControllerState>(&encoded, 1 << 20).unwrap();
@@ -1879,24 +1877,29 @@ mod tests {
         assert!(controller.write_sector_raw(0, 3, &replacement));
         controller.write_bank(1, 0x00);
         controller.write_work_area_port(0x80);
+        controller.play_cd_audio(7, 0, 2_000);
         controller.restore_state(state).unwrap();
 
+        assert_eq!(
+            controller.cd_audio_player().current_position(1_000),
+            (4, 4, 16)
+        );
         assert_eq!(controller.read_bank(1), 0x01);
         assert_eq!(controller.read_work_area_port(), 0x81);
         assert_eq!(controller.read_sector(0, 3).unwrap(), replacement);
         assert_eq!(
-            controller.cd_audio_player().state(),
+            controller.cd_audio_player().state(0),
             crate::cd_audio::CdAudioState::Playing
         );
     }
 
     #[test]
     fn state_rejects_missing_cdrom_resource() {
-        let mut source = IdeController::new(44100);
-        source.insert_cdrom(make_test_cdimage());
+        let mut source = IdeController::new(CYCLE_CLOCK);
+        source.insert_cdrom(make_test_cdimage(), 0);
         let state = source.capture_state().unwrap();
 
-        source.eject_cdrom();
+        source.eject_cdrom(0);
         assert!(source.restore_state(state).is_err());
     }
 
@@ -1912,17 +1915,17 @@ mod tests {
     }
 
     fn send_play_audio_cdb(ide: &mut IdeController, lba: u32, length: u16) {
-        ide.write_data_word(cdb_word(0x45, 0x00));
-        ide.write_data_word(cdb_word((lba >> 24) as u8, (lba >> 16) as u8));
-        ide.write_data_word(cdb_word((lba >> 8) as u8, lba as u8));
-        ide.write_data_word(cdb_word(0x00, (length >> 8) as u8));
-        ide.write_data_word(cdb_word(length as u8, 0x00));
-        ide.write_data_word(cdb_word(0x00, 0x00));
+        ide.write_data_word(cdb_word(0x45, 0x00), 0);
+        ide.write_data_word(cdb_word((lba >> 24) as u8, (lba >> 16) as u8), 0);
+        ide.write_data_word(cdb_word((lba >> 8) as u8, lba as u8), 0);
+        ide.write_data_word(cdb_word(0x00, (length >> 8) as u8), 0);
+        ide.write_data_word(cdb_word(length as u8, 0x00), 0);
+        ide.write_data_word(cdb_word(0x00, 0x00), 0);
     }
 
     #[test]
     fn hard_disk_sector_read_and_write_record_hard_disk_access() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, make_test_drive(), None);
         assert!(!ide.take_hard_disk_access());
 
@@ -1936,7 +1939,7 @@ mod tests {
         issue_lba_sector_command(&mut ide, 0x30, 7);
         assert!(!ide.take_hard_disk_access());
         for _ in 0..256 {
-            ide.write_data_word(0xA55A);
+            ide.write_data_word(0xA55A, 0);
         }
         assert!(ide.take_hard_disk_access());
         assert_eq!(ide.read_sector(0, 7).unwrap()[..2], [0x5A, 0xA5]);
@@ -1945,7 +1948,7 @@ mod tests {
 
     #[test]
     fn hard_disk_commands_without_data_record_no_access() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, make_test_drive(), None);
         ide.write_command(0xEC);
         for _ in 0..256 {
@@ -1957,7 +1960,7 @@ mod tests {
 
     #[test]
     fn hard_disk_read_verify_records_hard_disk_access() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, make_test_drive(), None);
         issue_lba_sector_command(&mut ide, 0x40, 3);
         assert!(ide.take_hard_disk_access());
@@ -1966,7 +1969,7 @@ mod tests {
 
     #[test]
     fn bios_transfers_record_hard_disk_access() {
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, make_test_drive(), None);
 
         assert_eq!(ide.execute_read(0, 512, 0, 0, |_, _| {}), 0x00);
@@ -1986,8 +1989,8 @@ mod tests {
 
     #[test]
     fn atapi_data_reads_record_cdrom_access() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
         assert!(!ide.take_cdrom_access());
@@ -2008,8 +2011,8 @@ mod tests {
 
     #[test]
     fn bios_and_dos_cdrom_reads_record_cdrom_access() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         let mut buffer = [0u8; 2352];
 
         assert!(ide.read_cdrom_boot_sector().is_some());
@@ -2023,21 +2026,21 @@ mod tests {
 
     #[test]
     fn cd_audio_playback_and_disc_queries_record_no_cdrom_access() {
-        let mut ide = IdeController::new(44100);
-        ide.insert_cdrom(make_test_cdimage());
+        let mut ide = IdeController::new(CYCLE_CLOCK);
+        ide.insert_cdrom(make_test_cdimage(), 0);
         ide.atapi_state.media_loaded = true;
         ide.atapi_state.media_changed = false;
 
         setup_atapi_for_packet(&mut ide, 0xFFFE);
         send_play_audio_cdb(&mut ide, 4, 12);
         assert_eq!(
-            ide.cd_audio_player().state(),
+            ide.cd_audio_player().state(0),
             crate::cd_audio::CdAudioState::Playing
         );
-        let mut samples = [0.0f32; 512];
-        ide.generate_cd_audio_samples(1.0, &mut samples);
-        ide.play_cd_audio(4, 12);
-        ide.generate_cd_audio_samples(1.0, &mut samples);
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(CYCLE_CLOCK.time(100_000));
+        ide.write_cd_audio(&mut mixer, 1.0);
+        ide.play_cd_audio(4, 12, 100_000);
         setup_atapi_for_packet(&mut ide, 0xFFFE);
         send_sub_channel_cdb(&mut ide, true, 0x01, 16, false);
         assert_eq!(ide.execute_cdrom_sense(), 0x0F);
@@ -2049,15 +2052,15 @@ mod tests {
     fn media_handling_and_state_record_no_drive_access() {
         let image = make_test_drive();
         let file = TemporaryFile::new("ide_access", "image.hdi", &image.to_bytes());
-        let mut ide = IdeController::new(44100);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, image, Some(file.path().to_path_buf()));
-        ide.insert_cdrom(make_test_cdimage());
+        ide.insert_cdrom(make_test_cdimage(), 0);
         assert!(ide.write_sector_raw(0, 2, &[0x44; 512]));
         assert!(ide.take_hard_disk_access());
         ide.flush_all_drives().expect("flush succeeds");
         let state = ide.capture_state().unwrap();
         ide.restore_state(state).unwrap();
-        ide.eject_cdrom();
+        ide.eject_cdrom(0);
 
         assert!(!ide.take_hard_disk_access());
         assert!(!ide.take_cdrom_access());

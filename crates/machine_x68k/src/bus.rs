@@ -30,7 +30,7 @@ use device::{
     keyboard_x68k::{KEYBOARD_X68K_TICKS_PER_SECOND, KeyboardX68k},
     mc68901_mfp::{MC68901_CLOCK_HZ, Mc68901Mfp},
     mouse_x68k::MouseX68k,
-    msm6258::Msm6258,
+    msm6258::{MSM6258_SAMPLE_RATES, Msm6258},
     opn_fm::{OpnFm, Ym2151},
     rp5c15_rtc::{RP5C15_CLOCK_HZ, Rp5c15Rtc},
     sasi::X68kSasiHdc,
@@ -225,12 +225,11 @@ pub(crate) struct X68kBusState {
     spc: device::scsi::Mb89352SpcState,
     spc_irq_line: bool,
     opm: device::opn_fm::Ym2151RuntimeState,
-    adpcm: device::msm6258::Msm6258State,
+    adpcm: Msm6258,
     midi_card: Option<Ym3802>,
     mt32: Option<X68kMt32State>,
     sc55: Option<X68kSc55State>,
     fdc_forced_ready: bool,
-    adpcm_cycle_remainder: u64,
     renderer: software_renderer::x68k::X68kRendererState,
     scheduler: common::SchedulerState,
     crtc_last_cycle: u64,
@@ -365,7 +364,6 @@ pub struct X68kBus<T: TraceSink = NoTrace> {
     #[cfg(feature = "sc55")]
     sc55: Option<device::sc55::Sc55>,
     fdc_forced_ready: bool,
-    adpcm_cycle_remainder: u64,
     renderer: X68kRenderer,
     scheduler: X68kScheduler,
     sample_rate: u32,
@@ -439,6 +437,9 @@ impl<T: TraceSink> X68kBus<T> {
             None
         };
         let cpu_clock_hz = u64::from(model.cpu_clock_hz(cpu_mode));
+        let cycle_clock = Clock::new(Rate::from_hertz(model.cpu_clock_hz(cpu_mode)));
+        let mut mixer = StereoMixer::default();
+        mixer.prepare_rates(&MSM6258_SAMPLE_RATES);
         let mut bus = Self {
             model,
             cpu_mode,
@@ -480,14 +481,13 @@ impl<T: TraceSink> X68kBus<T> {
             floppy_drives: [None, None, None, None],
             floppy_access: common::DriveAccessFlag::new(),
             opm: OpnFm::new(model.cpu_clock_hz(cpu_mode), OPM_CLOCK_HZ),
-            adpcm: Msm6258::new(sample_rate),
+            adpcm: Msm6258::new(cycle_clock),
             midi_card: None,
             #[cfg(feature = "mt32")]
             mt32: None,
             #[cfg(feature = "sc55")]
             sc55: None,
             fdc_forced_ready: false,
-            adpcm_cycle_remainder: 0,
             renderer: X68kRenderer::new(),
             scheduler: X68kScheduler::new(),
             sample_rate,
@@ -502,8 +502,8 @@ impl<T: TraceSink> X68kBus<T> {
             host_date_time_source: common::default_host_date_time_source(),
             current_cycle: 0,
             presented_frames: 0,
-            cycle_clock: Clock::new(Rate::from_hertz(model.cpu_clock_hz(cpu_mode))),
-            mixer: StereoMixer::default(),
+            cycle_clock,
+            mixer,
             tracer,
         };
         bus.initialize_device_pins();
@@ -592,7 +592,7 @@ impl<T: TraceSink> X68kBus<T> {
             spc: self.spc.capture_state()?,
             spc_irq_line: self.spc_irq_line,
             opm: self.opm.capture_state(),
-            adpcm: self.adpcm.capture_state(),
+            adpcm: self.adpcm.clone(),
             midi_card: self.midi_card.as_ref().map(Ym3802::capture_state),
             #[cfg(feature = "mt32")]
             mt32: self
@@ -613,7 +613,6 @@ impl<T: TraceSink> X68kBus<T> {
             #[cfg(not(feature = "sc55"))]
             sc55: None,
             fdc_forced_ready: self.fdc_forced_ready,
-            adpcm_cycle_remainder: self.adpcm_cycle_remainder,
             renderer: self.renderer.capture_state(),
             scheduler: self.scheduler.capture_state(),
             crtc_last_cycle: self.crtc_last_cycle,
@@ -652,6 +651,19 @@ impl<T: TraceSink> X68kBus<T> {
         {
             return Err(save_state::StateValidationError::new(
                 "X68000 hardware or memory configuration differs",
+            )
+            .into());
+        }
+        self.adpcm.validate_state(&state.adpcm)?;
+        let adpcm_event = state
+            .scheduler
+            .fire_cycles
+            .get(EventX68k::Adpcm as usize)
+            .copied()
+            .flatten();
+        if adpcm_event != state.adpcm.next_byte_cycle() {
+            return Err(save_state::StateValidationError::new(
+                "X68000 ADPCM event and playback differ",
             )
             .into());
         }
@@ -732,7 +744,6 @@ impl<T: TraceSink> X68kBus<T> {
             self.sync_floppy_arrival_event();
             self.spc_irq_line = state.spc_irq_line;
             self.fdc_forced_ready = state.fdc_forced_ready;
-            self.adpcm_cycle_remainder = state.adpcm_cycle_remainder;
             self.crtc_last_cycle = state.crtc_last_cycle;
             self.crtc_remainder = state.crtc_remainder;
             self.wait_cycles = state.wait_cycles;
@@ -1069,7 +1080,7 @@ impl<T: TraceSink> X68kBus<T> {
                 EventX68k::Spc => self.on_storage_spc_due(),
                 EventX68k::OpmTimerA => self.on_opm_timer_expired(0, event.fire_cycle),
                 EventX68k::OpmTimerB => self.on_opm_timer_expired(1, event.fire_cycle),
-                EventX68k::Adpcm => self.on_adpcm_byte_tick(event.fire_cycle),
+                EventX68k::Adpcm => self.on_adpcm_byte_tick(),
             }
         }
         self.pump_dmac();
@@ -1131,12 +1142,11 @@ impl<T: TraceSink> X68kBus<T> {
         self.spc.hard_reset();
         self.spc_irq_line = false;
         self.opm.reset(self.current_cycle);
-        self.adpcm.reset();
+        self.adpcm.reset(self.current_cycle);
         if let Some(chip) = self.midi_card.as_mut() {
             chip.reset();
         }
         self.fdc_forced_ready = false;
-        self.adpcm_cycle_remainder = 0;
         self.sync_fdc_ready_lines();
         self.crtc_last_cycle = self.current_cycle;
         self.crtc_remainder = 0;

@@ -271,7 +271,7 @@ impl<T: TraceSink> AtBus<T> {
             fdc: AtFloppyController::new(),
             fdc_reset_poll_pending: false,
             ide: AtIdeController::new(),
-            ide_secondary: AtAtapiController::new(sample_rate),
+            ide_secondary: AtAtapiController::new(cycle_clock),
             rtc: Mc146818Rtc::new(seed, &cmos_seed),
             kbc: I8042Kbc::new(),
             vga: Vga::new(),
@@ -682,10 +682,10 @@ impl<T: TraceSink> AtBus<T> {
             .open_block(self.cycle_clock.time(self.current_cycle));
         self.beeper.write(&mut self.mixer);
         self.sound_blaster_16.write(&mut self.mixer, 1.0);
+        self.ide_secondary.write_cd_audio(&mut self.mixer, 1.0);
         let count = self.mixer.read(volume, output);
+        #[cfg(any(feature = "mt32", feature = "sc55"))]
         let output = &mut output[..count];
-
-        self.ide_secondary.generate_cd_audio_samples(volume, output);
 
         #[cfg(feature = "mt32")]
         if let Some(ref mut mt32) = self.mt32 {
@@ -716,8 +716,8 @@ impl<T: TraceSink> AtBus<T> {
         }
 
         let player = self.ide_secondary.cd_audio_player();
-        let (current_lba, start_lba, end_lba) = player.current_position();
-        let state = match player.state() {
+        let (current_lba, start_lba, end_lba) = player.current_position(self.current_cycle);
+        let state = match player.state(self.current_cycle) {
             device::cd_audio::CdAudioState::Stopped => common::CdAudioState::Stopped,
             device::cd_audio::CdAudioState::Playing => common::CdAudioState::Playing,
             device::cd_audio::CdAudioState::Paused => common::CdAudioState::Paused,
@@ -1543,7 +1543,7 @@ mod tests {
     };
     use device::{beeper::Beeper, cdrom::CdImage, disk::HddImage, floppy::FloppyImage};
     use step_synthesis::{Clock, Delay, LevelSource, Rate, StereoMixer};
-    use test_support::sound::{sine_counts, sine_level_and_distortion};
+    use test_support::sound::{assert_close, rise_frame, sine_counts, sine_level_and_distortion};
 
     use super::AtBus;
     use crate::{config::PIT_CLOCK_HZ, rom::LoadedRoms, scheduler::EventAt};
@@ -1936,10 +1936,64 @@ mod tests {
             bus.cd_audio_status().expect("disc inserted").state,
             CdAudioState::Playing
         );
-        let mut samples = [0.0f32; 512];
-        bus.ide_secondary
-            .generate_cd_audio_samples(1.0, &mut samples);
+        bus.set_current_cycle(1_000_000);
+        bus.generate_audio_samples(1.0, &mut [0.0; 4_096]);
         assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn cd_audio_plays_in_time_and_ends_without_a_collection_of_the_audio() {
+        const START_CYCLE: u64 = 1_234_567;
+        const CYCLES_PER_SECOND: u64 = 50_000_000;
+        let mut bus = plain_bus();
+        bus.insert_cdrom(audio_disc()).expect("insert succeeds");
+        clear_media_attention(&mut bus);
+        bus.set_current_cycle(START_CYCLE);
+        run_packet(&mut bus, [0x45, 0, 0, 0, 0, 10, 0, 0, 75, 0, 0, 0], 0);
+        assert_eq!(bus.current_cycle, START_CYCLE);
+
+        let mut left = Vec::new();
+        play_cycles(&mut bus, CYCLES_PER_SECOND / 40, &mut left);
+        // The edge of the level lies half a sample period before the first sample.
+        let expected = (START_CYCLE as f64 / CYCLES_PER_SECOND as f64 - 0.5 / 44_100.0) * 48_000.0;
+        let rise = rise_frame(&left, f64::from(0x1111) / 32_768.0, 47);
+        assert!((rise - expected).abs() < 0.05, "{rise} {expected}");
+
+        for (cycle, state, sector) in [
+            (CYCLES_PER_SECOND / 2, CdAudioState::Playing, 47),
+            (CYCLES_PER_SECOND - 100, CdAudioState::Playing, 84),
+            (CYCLES_PER_SECOND + 100, CdAudioState::Stopped, 85),
+        ] {
+            bus.set_current_cycle(START_CYCLE + cycle);
+            let status = bus.cd_audio_status().expect("disc inserted");
+            assert_eq!((status.state, status.current_lba), (state, sector));
+            assert_eq!((status.start_lba, status.end_lba), (10, 85));
+        }
+    }
+
+    #[test]
+    fn restored_bus_continues_the_cd_audio_for_every_block_split() {
+        let mut bus = plain_bus();
+        bus.insert_cdrom(audio_disc()).expect("insert succeeds");
+        clear_media_attention(&mut bus);
+        run_packet(&mut bus, [0x45, 0, 0, 0, 0, 10, 0, 0, 20, 0, 0, 0], 0);
+        play_cycles(&mut bus, 1_000_000, &mut Vec::new());
+        bus.set_current_cycle(1_300_000);
+        let mut outputs = [1, 13, 200].map(|blocks| {
+            let state = bus.capture_runtime_state().expect("the state is captured");
+            let mut frames = Vec::new();
+            for _ in 0..blocks {
+                play_cycles(&mut bus, 15_600_000 / blocks, &mut frames);
+            }
+            bus.restore_runtime_state(state)
+                .expect("the state is restored");
+            frames
+        });
+        let [expected, others @ ..] = &mut outputs;
+        assert!(expected.iter().any(|sample| *sample > 0.1));
+        for output in others {
+            assert_close(output, expected, 1e-5);
+        }
     }
 
     #[test]
@@ -2052,7 +2106,7 @@ mod tests {
     /// Runs `bus` for `cycles` and appends the left channel of its sound to `frames`.
     fn play_cycles(bus: &mut AtBus<NoTrace>, cycles: u64, frames: &mut Vec<f32>) {
         bus.set_current_cycle(bus.current_cycle + cycles);
-        let mut output = [0.0; 4_096];
+        let mut output = vec![0.0; 1 << 16];
         let count = bus.generate_audio_samples(1.0, &mut output);
         frames.extend(output[..count].iter().step_by(2));
     }

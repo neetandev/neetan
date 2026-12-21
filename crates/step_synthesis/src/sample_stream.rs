@@ -60,6 +60,11 @@ impl<Frame: SampleFrame> SampleStream<Frame> {
         self.clock.time(self.made_samples)
     }
 
+    /// Time of the sample that follows the next `samples` samples.
+    pub fn time_after(&self, samples: u64) -> OutputTime {
+        self.clock.time(self.made_samples.saturating_add(samples))
+    }
+
     /// Number of missing samples up to `time`, with a sample at this instant included.
     pub fn due_samples(&self, time: OutputTime) -> usize {
         let samples = self.clock.ticks_until(time);
@@ -81,6 +86,16 @@ impl<Frame: SampleFrame> SampleStream<Frame> {
     /// Changes the distance of the samples. The next sample keeps its time.
     pub fn set_rate(&mut self, rate: Rate) {
         self.restart(rate, self.next_sample_time());
+    }
+
+    /// Changes the distance of the samples at `time`.
+    ///
+    /// The rest of the present period scales with the distance of the samples. A next sample at `time`
+    /// or before it keeps its time.
+    pub fn set_rate_at(&mut self, rate: Rate, time: OutputTime) {
+        let clock =
+            Clock::after_rate_change(rate, self.clock.rate(), self.next_sample_time(), time);
+        self.restart(rate, clock.time(0));
     }
 
     /// Changes the rate and the time of the next sample.
@@ -275,6 +290,24 @@ mod tests {
                 assert_eq!(stream.samples.is_empty(), written == next_sample);
             }
         }
+    }
+
+    #[test]
+    fn rate_change_at_a_time_scales_the_rest_of_the_period() {
+        let mut stream = new_stream();
+        play_until(&mut stream, 1_000);
+        assert_eq!(CYCLE_CLOCK.ticks_before(stream.next_sample_time()), 1_008);
+        assert_eq!(CYCLE_CLOCK.ticks_before(stream.time_after(2)), 1_296);
+        stream.set_rate_at(RATES[1], CYCLE_CLOCK.time(1_000));
+        assert_eq!(CYCLE_CLOCK.ticks_before(stream.next_sample_time()), 1_004);
+        assert_eq!(CYCLE_CLOCK.ticks_before(stream.time_after(1)), 1_076);
+        stream.set_rate_at(RATES[0], CYCLE_CLOCK.time(1_001));
+        assert_eq!(CYCLE_CLOCK.ticks_before(stream.next_sample_time()), 1_007);
+        stream.set_rate_at(RATES[2], CYCLE_CLOCK.time(1_007));
+        assert_eq!(CYCLE_CLOCK.ticks_before(stream.next_sample_time()), 1_007);
+        assert_eq!(CYCLE_CLOCK.ticks_before(stream.time_after(1)), 1_055);
+        assert_eq!(stream.changes.len(), 1);
+        assert_eq!(stream.samples.len(), 6);
     }
 
     #[test]

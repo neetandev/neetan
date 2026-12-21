@@ -8,6 +8,7 @@
 //! the active channel once a disc is inserted.
 
 use common::DriveAccessFlag;
+use step_synthesis::{Clock, StereoMixer};
 
 use super::{
     atapi,
@@ -38,12 +39,13 @@ pub struct AtAtapiController {
 }
 
 impl AtAtapiController {
-    /// Creates an idle controller with no disc inserted.
-    pub fn new(output_sample_rate: u32) -> Self {
+    /// Creates an idle controller with no disc inserted. `cycle_clock` is the clock of all cycle
+    /// parameters.
+    pub fn new(cycle_clock: Clock) -> Self {
         Self {
             controller: lle::Controller::new(),
             drives: [None, None],
-            optical: ScsiCdrom::new(output_sample_rate),
+            optical: ScsiCdrom::new(cycle_clock),
             atapi_state: atapi::AtapiState::new(),
             access: DriveAccessFlag::new(),
         }
@@ -108,16 +110,16 @@ impl AtAtapiController {
     }
 
     /// Inserts a CD-ROM image and activates the ATAPI drive on channel 1.
-    pub fn insert_cdrom(&mut self, image: CdImage) {
-        self.optical.insert_media(image);
+    pub fn insert_cdrom(&mut self, image: CdImage, current_cycle: u64) {
+        self.optical.insert_media(image, current_cycle);
         self.atapi_state.media_inserted();
         self.controller.initialize_atapi_drive();
         self.controller.select_channel(1);
     }
 
     /// Ejects the CD-ROM image.
-    pub fn eject_cdrom(&mut self) {
-        self.optical.eject_media();
+    pub fn eject_cdrom(&mut self, current_cycle: u64) {
+        self.optical.eject_media(current_cycle);
         self.atapi_state.media_ejected();
     }
 
@@ -136,15 +138,9 @@ impl AtAtapiController {
         self.optical.audio()
     }
 
-    /// Returns a mutable reference to the CD audio player.
-    pub fn cd_audio_player_mut(&mut self) -> &mut CdAudioPlayer {
-        self.optical.audio_mut()
-    }
-
-    /// Mixes CD audio into the output buffer for one audio frame.
-    pub fn generate_cd_audio_samples(&mut self, volume: f32, output: &mut [f32]) {
-        self.optical
-            .generate_audio_samples([volume, volume], output);
+    /// Writes the CD audio before the end of the open block of `mixer`.
+    pub fn write_cd_audio(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.optical.write_audio(mixer, gain);
     }
 
     /// Reads the 16-bit data register (port 0x170).
@@ -158,13 +154,14 @@ impl AtAtapiController {
     }
 
     /// Writes the 16-bit data register (port 0x170).
-    pub fn write_data_word(&mut self, value: u16) -> IdeAction {
+    pub fn write_data_word(&mut self, value: u16, current_cycle: u64) -> IdeAction {
         if self.controller.is_atapi_channel_active() {
             return atapi::route_write_data_word(
                 &mut self.controller,
                 &mut self.atapi_state,
                 &mut self.optical,
                 value,
+                current_cycle,
                 &self.access,
             );
         }

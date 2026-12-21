@@ -11,9 +11,10 @@
 //! over the IDE interface (see [`crate::ide`]).
 
 use common::DriveAccessFlag;
+use step_synthesis::{Clock, StereoMixer};
 
 use crate::{
-    cd_audio::{CdAudioPlayer, CdAudioPlayerState, CdAudioState},
+    cd_audio::{CdAudioPlayer, CdAudioState},
     cdrom::{CdImage, TrackType},
 };
 
@@ -114,7 +115,7 @@ save_state::runtime_state! {
 #[derive(Clone)]
 pub struct Pc88CdromState {
     media_identity: Option<save_state::ResourceIdentity>,
-    audio: CdAudioPlayerState,
+    audio: CdAudioPlayer,
     phase: u8,
     request: bool,
     select_line: bool,
@@ -131,7 +132,6 @@ pub struct Pc88CdromState {
     drive_enable: bool,
     dma_enable: bool,
     clock_heartbeat: bool,
-    cdda_gain: f32,
     audio_status: u8,
     audio_play_mode: u8,
     start_frame: u32,
@@ -166,7 +166,6 @@ pub struct Pc88Cdrom {
     dma_enable: bool,
     clock_heartbeat: bool,
 
-    cdda_gain: f32,
     audio_status: AudioStatus,
     audio_play_mode: u8,
     start_frame: u32,
@@ -178,11 +177,11 @@ pub struct Pc88Cdrom {
 }
 
 impl Pc88Cdrom {
-    /// Creates the controller targeting the given audio output sample rate.
-    pub fn new(sample_rate: u32) -> Self {
+    /// Creates the controller without a disc. `cycle_clock` is the clock of all cycle parameters.
+    pub fn new(cycle_clock: Clock) -> Self {
         Self {
             image: None,
-            audio: CdAudioPlayer::new(sample_rate),
+            audio: CdAudioPlayer::new(cycle_clock),
             phase: Phase::BusFree,
             request: false,
             select_line: false,
@@ -199,7 +198,6 @@ impl Pc88Cdrom {
             drive_enable: false,
             dma_enable: false,
             clock_heartbeat: false,
-            cdda_gain: 1.0,
             audio_status: AudioStatus::Off,
             audio_play_mode: PLAY_MODE_STOP,
             start_frame: 0,
@@ -217,18 +215,18 @@ impl Pc88Cdrom {
     }
 
     /// Inserts a disc image.
-    pub fn insert(&mut self, image: CdImage) {
+    pub fn insert(&mut self, image: CdImage, current_cycle: u64) {
+        self.audio.reset(self.image.as_ref(), current_cycle);
         self.last_frame = image.total_sectors();
         self.image = Some(image);
         self.sense_key = SENSE_UNIT_ATTENTION;
-        self.audio.reset();
         self.audio_status = AudioStatus::Off;
     }
 
     /// Removes the current disc image, if any.
-    pub fn eject(&mut self) {
+    pub fn eject(&mut self, current_cycle: u64) {
+        self.audio.reset(self.image.as_ref(), current_cycle);
         self.image = None;
-        self.audio.reset();
         self.audio_status = AudioStatus::Off;
         self.sense_key = SENSE_UNIT_ATTENTION;
     }
@@ -252,7 +250,7 @@ impl Pc88Cdrom {
     pub fn capture_state(&self) -> Pc88CdromState {
         Pc88CdromState {
             media_identity: self.media_identity(),
-            audio: self.audio.capture_state(),
+            audio: self.audio.clone(),
             phase: self.phase as u8,
             request: self.request,
             select_line: self.select_line,
@@ -269,7 +267,6 @@ impl Pc88Cdrom {
             drive_enable: self.drive_enable,
             dma_enable: self.dma_enable,
             clock_heartbeat: self.clock_heartbeat,
-            cdda_gain: self.cdda_gain,
             audio_status: self.audio_status as u8,
             audio_play_mode: self.audio_play_mode,
             start_frame: self.start_frame,
@@ -288,7 +285,6 @@ impl Pc88Cdrom {
             || state.command_length > state.command.len()
             || state.command_position > state.command_length
             || state.data_position > state.data.len()
-            || !state.cdda_gain.is_finite()
             || state.audio_play_mode > PLAY_MODE_ONCE
         {
             return Err(save_state::StateValidationError::new(
@@ -335,7 +331,6 @@ impl Pc88Cdrom {
         self.drive_enable = state.drive_enable;
         self.dma_enable = state.dma_enable;
         self.clock_heartbeat = state.clock_heartbeat;
-        self.cdda_gain = state.cdda_gain;
         self.audio_status = audio_status;
         self.audio_play_mode = state.audio_play_mode;
         self.start_frame = state.start_frame;
@@ -345,22 +340,16 @@ impl Pc88Cdrom {
         Ok(())
     }
 
-    /// Updates the audio output sample rate.
-    pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        self.audio.set_sample_rate(sample_rate);
+    /// Writes the CD audio before the end of the open block of `mixer`.
+    pub fn write_audio(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.audio.write(self.image.as_ref(), mixer, gain);
     }
 
-    /// Additively mixes CD-DA audio into `output` (interleaved stereo), scaled by
-    /// the host `volume` and the current fader gain.
-    pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) {
-        let Some(image) = self.image.as_ref() else {
-            return;
-        };
-        let gained_volume = volume * self.cdda_gain;
-        self.audio
-            .generate_samples(image, [gained_volume, gained_volume], output);
-        if self.audio.state() == CdAudioState::Stopped {
-            self.audio_status = AudioStatus::Off;
+    /// Returns the audio status at `current_cycle`.
+    fn audio_status(&self, current_cycle: u64) -> AudioStatus {
+        match self.audio.state(current_cycle) {
+            CdAudioState::Stopped => AudioStatus::Off,
+            CdAudioState::Playing | CdAudioState::Paused => self.audio_status,
         }
     }
 
@@ -430,7 +419,7 @@ impl Pc88Cdrom {
     }
 
     /// Port 0x91 write: one byte to the SCSI data bus, advancing the phase.
-    pub fn write_data(&mut self, value: u8) {
+    pub fn write_data(&mut self, value: u8, current_cycle: u64) {
         match self.phase {
             Phase::Command => {
                 if self.command_position < self.command.len() {
@@ -441,7 +430,7 @@ impl Pc88Cdrom {
                 }
                 self.command_position += 1;
                 if self.command_position >= self.command_length {
-                    self.execute_command();
+                    self.execute_command(current_cycle);
                 }
             }
             Phase::DataOut => {
@@ -457,7 +446,7 @@ impl Pc88Cdrom {
     }
 
     /// Port 0x94 write: SCSI bus reset (bit 7).
-    pub fn write_reset(&mut self, value: u8) {
+    pub fn write_reset(&mut self, value: u8, current_cycle: u64) {
         if value & RESET_ASSERT != 0 {
             self.phase = Phase::BusFree;
             self.request = false;
@@ -466,7 +455,7 @@ impl Pc88Cdrom {
             self.data.clear();
             self.data_position = 0;
             self.data_out_remaining = 0;
-            self.audio.reset();
+            self.audio.reset(self.image.as_ref(), current_cycle);
             self.audio_status = AudioStatus::Off;
         }
     }
@@ -482,15 +471,17 @@ impl Pc88Cdrom {
     }
 
     /// Port 0x98 write: CD-DA fader control (bits 0-2).
-    pub fn write_fader(&mut self, value: u8) {
+    pub fn write_fader(&mut self, value: u8, current_cycle: u64) {
         // Bits 1-2 select the action; the ramp duration in bit 0 is approximated
         // by jumping straight to the target gain.
-        self.cdda_gain = match (value >> 1) & 0x03 {
+        let gain = match (value >> 1) & 0x03 {
             0 => 1.0, // enable
             1 => 0.0, // disable
             2 => 1.0, // fade-in (target full)
             _ => 0.0, // fade-out (target silent)
         };
+        self.audio
+            .set_gain(self.image.as_ref(), [gain; 2], current_cycle);
     }
 
     /// Port 0x99 read: board identifier.
@@ -572,7 +563,7 @@ impl Pc88Cdrom {
         }
     }
 
-    fn execute_command(&mut self) {
+    fn execute_command(&mut self, current_cycle: u64) {
         let opcode = self.command[0];
         self.data.clear();
         self.data_position = 0;
@@ -592,10 +583,10 @@ impl Pc88Cdrom {
             CMD_READ_CAPACITY => self.cmd_read_capacity(),
             CMD_READ_6 | CMD_READ_10 => self.cmd_read(),
             CMD_READ_TOC => self.cmd_read_toc(),
-            CMD_NEC_AUDIO_START => self.cmd_nec_audio_start(),
-            CMD_NEC_AUDIO_END => self.cmd_nec_audio_end(),
-            CMD_NEC_PAUSE => self.cmd_nec_pause(),
-            CMD_NEC_GET_SUBQ => self.cmd_nec_get_subq(),
+            CMD_NEC_AUDIO_START => self.cmd_nec_audio_start(current_cycle),
+            CMD_NEC_AUDIO_END => self.cmd_nec_audio_end(current_cycle),
+            CMD_NEC_PAUSE => self.cmd_nec_pause(current_cycle),
+            CMD_NEC_GET_SUBQ => self.cmd_nec_get_subq(current_cycle),
             CMD_NEC_GET_DIR_INFO => self.cmd_nec_get_dir_info(),
             _ => self.complete_check(SENSE_ILLEGAL_REQUEST, ASC_INVALID_COMMAND, 0x00),
         }
@@ -752,7 +743,7 @@ impl Pc88Cdrom {
         self.send_data(length);
     }
 
-    fn cmd_nec_audio_start(&mut self) {
+    fn cmd_nec_audio_start(&mut self, current_cycle: u64) {
         if !self.has_disc() {
             self.return_no_disc();
             return;
@@ -774,16 +765,16 @@ impl Pc88Cdrom {
             } else {
                 play_mode
             };
-            self.start_audio();
+            self.start_audio(current_cycle);
         } else {
             // Position only; the end-position command will start playback.
-            self.audio.stop();
+            self.audio.pause(self.image.as_ref(), current_cycle);
             self.audio_play_mode = PLAY_MODE_ONCE;
         }
         self.complete_good();
     }
 
-    fn cmd_nec_audio_end(&mut self) {
+    fn cmd_nec_audio_end(&mut self, current_cycle: u64) {
         if !self.has_disc() {
             self.return_no_disc();
             return;
@@ -796,38 +787,39 @@ impl Pc88Cdrom {
         self.audio_play_mode = self.command[1] & 0x03;
 
         if self.audio_play_mode != PLAY_MODE_STOP {
-            self.start_audio();
+            self.start_audio(current_cycle);
         } else {
-            self.audio.reset();
+            self.audio.reset(self.image.as_ref(), current_cycle);
             self.audio_status = AudioStatus::Off;
             self.end_frame = self.last_frame;
         }
         self.complete_good();
     }
 
-    fn cmd_nec_pause(&mut self) {
+    fn cmd_nec_pause(&mut self, current_cycle: u64) {
         if !self.has_disc() {
             self.return_no_disc();
             return;
         }
-        if self.audio_status != AudioStatus::Off {
-            self.current_frame = self.audio.current_position().0;
-            self.audio.stop();
+        if self.audio_status(current_cycle) != AudioStatus::Off {
+            self.current_frame = self.audio.next_lba(current_cycle);
+            self.audio.pause(self.image.as_ref(), current_cycle);
             self.audio_status = AudioStatus::Paused;
         }
         self.complete_good();
     }
 
-    fn cmd_nec_get_subq(&mut self) {
+    fn cmd_nec_get_subq(&mut self, current_cycle: u64) {
         if !self.has_disc() {
             self.return_no_disc();
             return;
         }
-        let frame = match self.audio_status {
+        let audio_status = self.audio_status(current_cycle);
+        let frame = match audio_status {
             AudioStatus::Off => self.current_frame,
-            _ => self.audio.current_position().0,
+            _ => self.audio.current_position(current_cycle).0,
         };
-        let status = match self.audio_status {
+        let status = match audio_status {
             AudioStatus::Playing => 0x00,
             AudioStatus::Paused => 0x02,
             AudioStatus::Off => 0x03,
@@ -907,12 +899,10 @@ impl Pc88Cdrom {
     }
 
     /// Starts CD-DA playback from the current position to the end position. In
-    /// repeat mode the playback continues at the start position each time it
-    /// reaches the end position. An empty range ends the playback.
-    fn start_audio(&mut self) {
-        let Some(image) = self.image.as_ref() else {
-            return;
-        };
+    /// repeat mode the playback continues at the start position without a gap each
+    /// time it reaches the end position. An empty range ends the playback.
+    fn start_audio(&mut self, current_cycle: u64) {
+        let image = self.image.as_ref();
         let end_frame = self.end_frame.min(self.last_frame);
         if self.audio_play_mode == PLAY_MODE_REPEAT {
             let first_frame = if self.current_frame < end_frame {
@@ -920,18 +910,22 @@ impl Pc88Cdrom {
             } else {
                 self.start_frame
             };
-            self.audio
-                .play_repeating(image, first_frame, end_frame, self.start_frame);
-        } else if self.current_frame < end_frame {
-            let count = end_frame - self.current_frame;
-            self.audio.play(image, self.current_frame, count);
+            self.audio.play_repeating(
+                image,
+                first_frame,
+                end_frame,
+                self.start_frame,
+                current_cycle,
+            );
         } else {
-            self.audio.reset();
+            self.audio.play(
+                image,
+                self.current_frame,
+                end_frame.saturating_sub(self.current_frame),
+                current_cycle,
+            );
         }
-        self.audio_status = match self.audio.state() {
-            CdAudioState::Playing => AudioStatus::Playing,
-            _ => AudioStatus::Off,
-        };
+        self.audio_status = AudioStatus::Playing;
     }
 
     /// Decodes a NEC audio start/stop position CDB into an absolute LBA.
@@ -1029,7 +1023,20 @@ fn bcd_to_dec(value: u8) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use step_synthesis::{Rate, StereoMixerState};
+
     use super::*;
+
+    const CYCLE_HERTZ: u64 = 4_000_000;
+    const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(CYCLE_HERTZ as u32));
+    /// Cycles of a CD sector, rounded up.
+    const SECTOR_CYCLES: u64 = CYCLE_HERTZ.div_ceil(75);
+    /// CD samples of a sector.
+    const SAMPLES_PER_SECTOR: u64 = 588;
+    /// Output frames of a sector.
+    const FRAMES_PER_SECTOR: usize = 640;
+    /// Highest number of output frames between a sound and its end in the output.
+    const MAXIMUM_DELAY_FRAMES: usize = 96;
 
     /// Builds a disc with a data track of 16 sectors and an audio track of 75
     /// sectors.
@@ -1042,20 +1049,72 @@ mod tests {
         CdImage::from_cue_files(cue, vec![bin]).unwrap()
     }
 
-    fn ready_cdrom() -> Pc88Cdrom {
-        let mut cdrom = Pc88Cdrom::new(44_100);
-        cdrom.insert(mixed_image());
+    fn ready_cdrom() -> Drive {
+        let mut cdrom = Drive::new(CYCLE_HERTZ);
+        cdrom.insert(mixed_image(), 0);
         cdrom.write_control(CONTROL_DRIVE_ENABLE);
         cdrom
     }
 
-    /// Selects the target, sends `command` and returns the bytes of the data
-    /// phase and the status byte.
-    fn run_data_command(cdrom: &mut Pc88Cdrom, command: &[u8]) -> (Vec<u8>, u8) {
+    /// A drive with the cycle of its commands and a mixer for its sound.
+    struct Drive {
+        cdrom: Pc88Cdrom,
+        cycle_hertz: u64,
+        /// Cycle of the commands and end of the collected sound.
+        cycle: u64,
+        mixer: StereoMixer,
+        /// Sectors of sound since cycle 0.
+        sectors: u64,
+    }
+
+    /// Captured drive with its time and its mixer.
+    type DriveState = (Pc88CdromState, u64, StereoMixerState, u64);
+
+    impl Drive {
+        /// Creates a drive without a disc and with a cycle clock of `cycle_hertz`.
+        fn new(cycle_hertz: u64) -> Self {
+            Self {
+                cdrom: Pc88Cdrom::new(Clock::new(Rate::from_hertz(cycle_hertz as u32))),
+                cycle_hertz,
+                cycle: 0,
+                mixer: StereoMixer::default(),
+                sectors: 0,
+            }
+        }
+
+        fn capture(&self) -> DriveState {
+            let mixer = self.mixer.capture_state();
+            (self.cdrom.capture_state(), self.cycle, mixer, self.sectors)
+        }
+
+        fn restore(&mut self, (cdrom, cycle, mixer, sectors): DriveState) {
+            self.cdrom.restore_state(cdrom).unwrap();
+            self.mixer.restore_state(mixer).unwrap();
+            self.cycle = cycle;
+            self.sectors = sectors;
+        }
+    }
+
+    impl std::ops::Deref for Drive {
+        type Target = Pc88Cdrom;
+
+        fn deref(&self) -> &Pc88Cdrom {
+            &self.cdrom
+        }
+    }
+
+    impl std::ops::DerefMut for Drive {
+        fn deref_mut(&mut self) -> &mut Pc88Cdrom {
+            &mut self.cdrom
+        }
+    }
+
+    /// Runs `command` at `cycle` and returns the status byte and the data.
+    fn run_command_at(cdrom: &mut Pc88Cdrom, command: &[u8], cycle: u64) -> (u8, Vec<u8>) {
         cdrom.write_select(0x01);
         cdrom.write_select(0x00);
         for &byte in command {
-            cdrom.write_data(byte);
+            cdrom.write_data(byte, cycle);
         }
         let mut data = Vec::new();
         while cdrom.phase == Phase::DataIn {
@@ -1063,34 +1122,42 @@ mod tests {
         }
         let status = cdrom.read_data();
         cdrom.read_data();
+        (status, data)
+    }
+
+    /// Selects the target, sends `command` at the cycle of the drive and returns the bytes of the
+    /// data phase and the status byte.
+    fn run_data_command(cdrom: &mut Drive, command: &[u8]) -> (Vec<u8>, u8) {
+        let cycle = cdrom.cycle;
+        let (status, data) = run_command_at(cdrom, command, cycle);
         (data, status)
     }
 
     /// Runs `command` and returns the status byte.
-    fn run_command(cdrom: &mut Pc88Cdrom, command: &[u8]) -> u8 {
+    fn run_command(cdrom: &mut Drive, command: &[u8]) -> u8 {
         run_data_command(cdrom, command).1
     }
 
     /// Sends a NEC audio position command with a frame number.
-    fn audio_command(cdrom: &mut Pc88Cdrom, opcode: u8, play_mode: u8, frame: u8) {
+    fn audio_command(cdrom: &mut Drive, opcode: u8, play_mode: u8, frame: u8) {
         let command = [opcode, play_mode, 0, 0, 0, frame, 0, 0, 0, 0];
         assert_eq!(run_command(cdrom, &command), SCSI_GOOD);
     }
 
     /// Plays the frames from `start` up to `end` in `play_mode`.
-    fn play_range(cdrom: &mut Pc88Cdrom, start: u8, end: u8, play_mode: u8) {
+    fn play_range(cdrom: &mut Drive, start: u8, end: u8, play_mode: u8) {
         audio_command(cdrom, CMD_NEC_AUDIO_START, PLAY_MODE_STOP, start);
         audio_command(cdrom, CMD_NEC_AUDIO_END, play_mode, end);
     }
 
     /// Sends the NEC pause command.
-    fn pause(cdrom: &mut Pc88Cdrom) {
+    fn pause(cdrom: &mut Drive) {
         let command = [CMD_NEC_PAUSE, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(run_command(cdrom, &command), SCSI_GOOD);
     }
 
     /// Returns the audio status byte and the absolute frame of the SUBQ data.
-    fn audio_position(cdrom: &mut Pc88Cdrom) -> (u8, u32) {
+    fn audio_position(cdrom: &mut Drive) -> (u8, u32) {
         let command = [CMD_NEC_GET_SUBQ, 0x0A, 0, 0, 0, 0, 0, 0, 0, 0];
         let (data, status) = run_data_command(cdrom, &command);
         assert_eq!(status, SCSI_GOOD);
@@ -1099,26 +1166,56 @@ mod tests {
         (data[0], total - LEAD_IN_FRAMES)
     }
 
-    /// Generates `sectors` CD sectors of audio in one output buffer.
-    fn samples(cdrom: &mut Pc88Cdrom, sectors: usize) -> Vec<f32> {
-        let mut output = vec![0.0; sectors * 588 * 2];
-        cdrom.generate_audio_samples(1.0, &mut output);
+    /// Advances the drive by `sectors` CD sectors of sound and returns the output of this time in
+    /// one buffer.
+    fn samples(cdrom: &mut Drive, sectors: usize) -> Vec<f32> {
+        cdrom.sectors += sectors as u64;
+        let samples = cdrom.sectors * SAMPLES_PER_SECTOR;
+        cdrom.cycle = (samples * cdrom.cycle_hertz).div_ceil(44_100) - 1;
+        let Drive {
+            cdrom: drive,
+            cycle,
+            mixer,
+            cycle_hertz,
+            ..
+        } = cdrom;
+        mixer.open_block(Clock::new(Rate::from_hertz(*cycle_hertz as u32)).time(*cycle));
+        drive.write_audio(mixer, 1.0);
+        let mut output = vec![0.0; (sectors + 1) * FRAMES_PER_SECTOR * 2];
+        let count = mixer.read(1.0, &mut output);
+        output.truncate(count);
         output
     }
 
+    /// Whether `output` is silent after the sound before its start.
+    fn is_silent(output: &[f32]) -> bool {
+        output[2 * MAXIMUM_DELAY_FRAMES..]
+            .iter()
+            .all(|&sample| sample == 0.0)
+    }
+
     /// Checks that the playback fills `sectors` CD sectors and then stops.
-    fn assert_plays_sectors(cdrom: &mut Pc88Cdrom, sectors: usize) {
+    fn assert_plays_sectors(cdrom: &mut Drive, sectors: usize) {
         let output = samples(cdrom, sectors + 2);
-        let (played, silent) = output.split_at(sectors * 588 * 2);
-        let last_sector = &played[(sectors - 1) * 588 * 2..];
+        let (played, silent) = output.split_at(sectors * FRAMES_PER_SECTOR * 2);
+        let last_sector = &played[(sectors - 1) * FRAMES_PER_SECTOR * 2..];
         assert!(last_sector.iter().any(|&sample| sample != 0.0));
-        assert!(silent.iter().all(|&sample| sample == 0.0));
+        assert!(is_silent(silent));
         assert_eq!(audio_position(cdrom).0, 0x03);
     }
 
     /// Returns a drive with a disc of the layout `cue` that holds the sectors
     /// `frames` of `mixed_image`.
-    fn cdrom_with_sectors(cue: &str, frames: impl IntoIterator<Item = u32>) -> Pc88Cdrom {
+    fn cdrom_with_sectors(cue: &str, frames: impl IntoIterator<Item = u32>) -> Drive {
+        cdrom_with_sectors_at(cue, frames, CYCLE_HERTZ)
+    }
+
+    /// Returns a drive of `cdrom_with_sectors` with a cycle clock of `cycle_hertz`.
+    fn cdrom_with_sectors_at(
+        cue: &str,
+        frames: impl IntoIterator<Item = u32>,
+        cycle_hertz: u64,
+    ) -> Drive {
         let image = mixed_image();
         let mut bin = Vec::new();
         for frame in frames {
@@ -1126,15 +1223,15 @@ mod tests {
             image.read_sector_raw(frame, &mut sector).unwrap();
             bin.extend_from_slice(&sector);
         }
-        let mut cdrom = Pc88Cdrom::new(44_100);
-        cdrom.insert(CdImage::from_cue_files(cue, vec![bin]).unwrap());
+        let mut cdrom = Drive::new(cycle_hertz);
+        cdrom.insert(CdImage::from_cue_files(cue, vec![bin]).unwrap(), 0);
         cdrom.write_control(CONTROL_DRIVE_ENABLE);
         cdrom
     }
 
     /// Returns a drive with a disc whose track 1 holds the frames 0 to 9 and
     /// whose track 2 has a pregap at frame 10 and its start at frame 14.
-    fn pregap_cdrom() -> Pc88Cdrom {
+    fn pregap_cdrom() -> Drive {
         let cue = "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 00 00:00:10\n    INDEX 01 00:00:14\n";
         cdrom_with_sectors(cue, 20..40)
     }
@@ -1151,7 +1248,7 @@ mod tests {
 
     /// Returns a drive with a disc that holds the sectors `frames` of
     /// `mixed_image` in sequence.
-    fn sequence_cdrom(frames: impl IntoIterator<Item = u32>) -> Pc88Cdrom {
+    fn sequence_cdrom(frames: impl IntoIterator<Item = u32>) -> Drive {
         let cue = "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n";
         cdrom_with_sectors(cue, frames)
     }
@@ -1165,6 +1262,64 @@ mod tests {
         let output = samples(&mut cdrom, sectors);
         assert_eq!(cdrom.audio_status, AudioStatus::Playing);
         output
+    }
+
+    /// Runs an audio start or end command with the absolute sector `lba`.
+    fn run_position_command(cdrom: &mut Pc88Cdrom, opcode: u8, mode: u8, lba: u8, cycle: u64) {
+        let command = [opcode, mode, 0, 0, 0, lba, 0, 0, 0, 0x00];
+        assert_eq!(run_command_at(cdrom, &command, cycle).0, SCSI_GOOD);
+    }
+
+    /// Returns the audio status byte and the sector of a SUBQ command.
+    fn read_subq(cdrom: &mut Pc88Cdrom, cycle: u64) -> (u8, u32) {
+        let command = [CMD_NEC_GET_SUBQ, 0x0A, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (status, data) = run_command_at(cdrom, &command, cycle);
+        assert_eq!(status, SCSI_GOOD);
+        let [minutes, seconds, frames] =
+            [data[7], data[8], data[9]].map(|byte| u32::from(bcd_to_dec(byte)));
+        (
+            data[0],
+            (minutes * 60 + seconds) * 75 + frames - LEAD_IN_FRAMES,
+        )
+    }
+
+    #[test]
+    fn subq_reports_position_and_end_without_a_collection_of_the_sound() {
+        let mut cdrom = ready_cdrom();
+        run_position_command(&mut cdrom, CMD_NEC_AUDIO_START, 0, 20, 1_000);
+        run_position_command(&mut cdrom, CMD_NEC_AUDIO_END, PLAY_MODE_ONCE, 30, 2_000);
+        assert_eq!(read_subq(&mut cdrom, 2_000), (0x00, 20));
+        assert_eq!(read_subq(&mut cdrom, 2_000 + 4 * SECTOR_CYCLES), (0x00, 24));
+        assert_eq!(
+            read_subq(&mut cdrom, 1_990 + 10 * SECTOR_CYCLES - 10),
+            (0x00, 29)
+        );
+        let end = 2_000 + 10 * SECTOR_CYCLES;
+        assert_eq!(read_subq(&mut cdrom, end), (0x03, 20));
+        let pause = [CMD_NEC_PAUSE, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(run_command_at(&mut cdrom, &pause, end).0, SCSI_GOOD);
+        assert_eq!(read_subq(&mut cdrom, end), (0x03, 20));
+    }
+
+    #[test]
+    fn playback_continues_with_the_sector_of_the_pause() {
+        let mut cdrom = ready_cdrom();
+        run_position_command(&mut cdrom, CMD_NEC_AUDIO_START, 1, 20, 0);
+        let pause = [CMD_NEC_PAUSE, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cycle = 5 * SECTOR_CYCLES + 1_000;
+        assert_eq!(run_command_at(&mut cdrom, &pause, cycle).0, SCSI_GOOD);
+        assert_eq!(read_subq(&mut cdrom, 3 * cycle), (0x02, 25));
+        run_position_command(&mut cdrom, CMD_NEC_AUDIO_END, PLAY_MODE_ONCE, 40, 3 * cycle);
+        assert_eq!(read_subq(&mut cdrom, 3 * cycle), (0x00, 25));
+        assert_eq!(read_subq(&mut cdrom, 4 * cycle), (0x00, 30));
+    }
+
+    #[test]
+    fn empty_window_ends_a_running_playback() {
+        let mut cdrom = ready_cdrom();
+        run_position_command(&mut cdrom, CMD_NEC_AUDIO_START, 1, 20, 0);
+        run_position_command(&mut cdrom, CMD_NEC_AUDIO_END, PLAY_MODE_ONCE, 20, 100_000);
+        assert_eq!(read_subq(&mut cdrom, 100_000), (0x03, 20));
     }
 
     #[test]
@@ -1214,11 +1369,13 @@ mod tests {
             assert_eq!(run_command(&mut cdrom, command), SCSI_GOOD);
         }
         assert_eq!(cdrom.audio_status, AudioStatus::Playing);
-        cdrom.generate_audio_samples(1.0, &mut [0.0; 256]);
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(CYCLE_CLOCK.time(100_000));
+        cdrom.write_audio(&mut mixer, 1.0);
         let state = cdrom.capture_state();
         cdrom.restore_state(state).unwrap();
-        cdrom.eject();
-        cdrom.insert(mixed_image());
+        cdrom.eject(0);
+        cdrom.insert(mixed_image(), 0);
 
         assert!(!cdrom.take_drive_access());
     }
@@ -1285,7 +1442,7 @@ mod tests {
         for cdrom in [&mut repeating, &mut sequence] {
             samples(cdrom, 5);
             pause(cdrom);
-            assert!(samples(cdrom, 1).iter().all(|&sample| sample == 0.0));
+            assert!(is_silent(&samples(cdrom, 1)));
         }
         let paused = audio_position(&mut repeating);
         assert_eq!(paused, audio_position(&mut sequence));
@@ -1296,7 +1453,11 @@ mod tests {
         audio_command(&mut sequence, CMD_NEC_AUDIO_END, PLAY_MODE_ONCE, 60);
         let output = samples(&mut repeating, 25);
         assert!(output == samples(&mut sequence, 25));
-        assert!(output[24 * 588 * 2..].iter().any(|&sample| sample != 0.0));
+        assert!(
+            output[24 * FRAMES_PER_SECTOR * 2..]
+                .iter()
+                .any(|&sample| sample != 0.0)
+        );
         assert_eq!(audio_position(&mut repeating).0, 0x00);
     }
 
@@ -1313,21 +1474,28 @@ mod tests {
 
     #[test]
     fn stop_reset_and_media_change_end_a_repeat() {
-        let endings: [fn(&mut Pc88Cdrom); 4] = [
+        let endings: [fn(&mut Drive); 4] = [
             |cdrom| audio_command(cdrom, CMD_NEC_AUDIO_END, PLAY_MODE_STOP, 23),
-            |cdrom| cdrom.write_reset(RESET_ASSERT),
             |cdrom| {
-                cdrom.eject();
-                cdrom.insert(mixed_image());
+                let cycle = cdrom.cycle;
+                cdrom.write_reset(RESET_ASSERT, cycle);
             },
-            |cdrom| cdrom.insert(mixed_image()),
+            |cdrom| {
+                let cycle = cdrom.cycle;
+                cdrom.eject(cycle);
+                cdrom.insert(mixed_image(), cycle);
+            },
+            |cdrom| {
+                let cycle = cdrom.cycle;
+                cdrom.insert(mixed_image(), cycle);
+            },
         ];
         for end_repeat in endings {
             let mut cdrom = ready_cdrom();
             play_range(&mut cdrom, 20, 23, PLAY_MODE_REPEAT);
             samples(&mut cdrom, 5);
             end_repeat(&mut cdrom);
-            assert!(samples(&mut cdrom, 2).iter().all(|&sample| sample == 0.0));
+            assert!(is_silent(&samples(&mut cdrom, 2)));
             assert_eq!(audio_position(&mut cdrom).0, 0x03);
 
             play_range(&mut cdrom, 20, 23, PLAY_MODE_ONCE);
@@ -1342,7 +1510,7 @@ mod tests {
         play_range(&mut cdrom, 20, 23, PLAY_MODE_REPEAT);
         samples(&mut cdrom, 5);
         audio_command(&mut cdrom, CMD_NEC_AUDIO_START, PLAY_MODE_STOP, 40);
-        assert!(samples(&mut cdrom, 2).iter().all(|&sample| sample == 0.0));
+        assert!(is_silent(&samples(&mut cdrom, 2)));
         assert_eq!(audio_position(&mut cdrom).0, 0x02);
     }
 
@@ -1354,7 +1522,7 @@ mod tests {
             samples(&mut cdrom, 5);
             play_range(&mut cdrom, start, end, PLAY_MODE_REPEAT);
             assert_eq!(audio_position(&mut cdrom).0, 0x03);
-            assert!(samples(&mut cdrom, 2).iter().all(|&sample| sample == 0.0));
+            assert!(is_silent(&samples(&mut cdrom, 2)));
         }
     }
 
@@ -1372,8 +1540,8 @@ mod tests {
         let mut cdrom = ready_cdrom();
         play_range(&mut cdrom, 20, 23, PLAY_MODE_REPEAT);
         samples(&mut cdrom, 2);
-        let state = cdrom.capture_state();
-        let continue_and_resume = |cdrom: &mut Pc88Cdrom| {
+        let state = cdrom.capture();
+        let continue_and_resume = |cdrom: &mut Drive| {
             let mut output = samples(cdrom, 10);
             pause(cdrom);
             audio_command(cdrom, CMD_NEC_AUDIO_END, PLAY_MODE_REPEAT, 23);
@@ -1384,7 +1552,7 @@ mod tests {
 
         play_range(&mut cdrom, 40, 45, PLAY_MODE_ONCE);
         samples(&mut cdrom, 10);
-        cdrom.restore_state(state).unwrap();
+        cdrom.restore(state);
         assert!(expected == continue_and_resume(&mut cdrom));
         assert_eq!(audio_position(&mut cdrom).0, 0x00);
     }
@@ -1415,7 +1583,8 @@ mod tests {
             let mut cdrom = pregap_cdrom();
             audio_command(&mut cdrom, CMD_NEC_AUDIO_START, PLAY_MODE_STOP, 0);
             assert_eq!(run_command(&mut cdrom, &command), SCSI_GOOD);
-            assert_eq!(cdrom.audio.current_position().2, 10);
+            let cycle = cdrom.cycle;
+            assert_eq!(cdrom.audio.current_position(cycle).2, 10);
             assert_plays_sectors(&mut cdrom, 10);
         }
     }
@@ -1438,10 +1607,11 @@ mod tests {
         play_range(&mut cdrom, 20, 23, PLAY_MODE_ONCE);
         let mut sequence = sequence_cdrom((0..23).chain((20..23).cycle().take(16)));
         play_range(&mut sequence, 20, 39, PLAY_MODE_ONCE);
+        // The pause comes after the last sample of the range.
         for cdrom in [&mut cdrom, &mut sequence] {
-            samples(cdrom, 2);
+            samples(cdrom, 3);
             pause(cdrom);
-            assert_eq!(audio_position(cdrom), (0x02, 23));
+            assert_eq!(audio_position(cdrom), (0x02, 22));
         }
         audio_command(&mut cdrom, CMD_NEC_AUDIO_END, PLAY_MODE_REPEAT, 23);
         audio_command(&mut sequence, CMD_NEC_AUDIO_END, PLAY_MODE_ONCE, 39);
@@ -1450,17 +1620,22 @@ mod tests {
     }
 
     #[test]
-    fn play_mode_1_repeats_without_a_gap_at_other_output_rates() {
-        for sample_rate in [22_050, 48_000] {
-            let mut cdrom = ready_cdrom();
-            cdrom.set_sample_rate(sample_rate);
+    fn play_mode_1_repeats_without_a_gap_at_other_cycle_clocks() {
+        for cycle_hertz in [3_993_600, 7_987_200] {
+            let mut cdrom = Drive::new(cycle_hertz);
+            cdrom.insert(mixed_image(), 0);
+            cdrom.write_control(CONTROL_DRIVE_ENABLE);
             play_range(&mut cdrom, 20, 23, PLAY_MODE_REPEAT);
-            let mut sequence = sequence_cdrom((20..23).cycle().take(40));
-            sequence.set_sample_rate(sample_rate);
+            let cue = "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n";
+            let mut sequence = cdrom_with_sectors_at(cue, (20..23).cycle().take(40), cycle_hertz);
             play_range(&mut sequence, 0, 40, PLAY_MODE_ONCE);
             let output = samples(&mut cdrom, 12);
             assert!(output == samples(&mut sequence, 12));
-            assert!(output[11 * 588 * 2..].iter().any(|&sample| sample != 0.0));
+            assert!(
+                output[11 * FRAMES_PER_SECTOR * 2..]
+                    .iter()
+                    .any(|&sample| sample != 0.0)
+            );
             assert_eq!(audio_position(&mut cdrom).0, 0x00);
         }
     }

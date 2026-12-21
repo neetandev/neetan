@@ -154,6 +154,8 @@ pub(super) struct DosDiskIo<'a> {
     pub ide: &'a mut IdeController,
     /// Whether the machine has a CD-ROM drive on its IDE channel.
     pub cdrom_drive: bool,
+    /// CPU cycle of the access.
+    pub current_cycle: u64,
 }
 
 /// Floppy geometry parameters derived from the device address.
@@ -401,21 +403,22 @@ impl CdromIo for DosDiskIo<'_> {
     }
 
     fn audio_play(&mut self, start_lba: u32, sector_count: u32) {
-        self.ide.play_cd_audio(start_lba, sector_count);
+        self.ide
+            .play_cd_audio(start_lba, sector_count, self.current_cycle);
     }
 
     fn audio_stop(&mut self) {
-        self.ide.cd_audio_player_mut().stop();
+        self.ide.pause_cd_audio(self.current_cycle);
     }
 
     fn audio_resume(&mut self) {
-        self.ide.resume_cd_audio();
+        self.ide.resume_cd_audio(self.current_cycle);
     }
 
     fn audio_state(&self) -> CdAudioStatus {
         let player = self.ide.cd_audio_player();
-        let (current_lba, start_lba, end_lba) = player.current_position();
-        let state = match player.state() {
+        let (current_lba, start_lba, end_lba) = player.current_position(self.current_cycle);
+        let state = match player.state(self.current_cycle) {
             DeviceCdAudioState::Stopped => CdAudioState::Stopped,
             DeviceCdAudioState::Playing => CdAudioState::Playing,
             DeviceCdAudioState::Paused => CdAudioState::Paused,
@@ -438,32 +441,35 @@ impl CdromIo for DosDiskIo<'_> {
 
     fn set_audio_channel_info(&mut self, info: &AudioChannelInfo) {
         use device::cd_audio::AudioChannelControl;
-        self.ide
-            .cd_audio_player_mut()
-            .set_channels(AudioChannelControl {
-                input_channel: info.input_channel,
-                volume: info.volume,
-            });
+        let control = AudioChannelControl {
+            input_channel: info.input_channel,
+            volume: info.volume,
+        };
+        self.ide.set_cd_audio_channels(control, self.current_cycle);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use device::disk::{HddSizeType, blank_hdd_image};
+    use step_synthesis::{Clock, Rate};
 
     use super::*;
+
+    const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(66_000_000));
 
     #[test]
     fn ide_drive_geometry_is_the_bios_geometry() {
         let mut floppy = FloppyController::new();
         let mut sasi = SasiController::new();
-        let mut ide = IdeController::new(48000);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, blank_hdd_image(HddSizeType::IdeMb500), None);
         let disk_io = DosDiskIo {
             floppy: &mut floppy,
             sasi: &mut sasi,
             ide: &mut ide,
             cdrom_drive: true,
+            current_cycle: 0,
         };
 
         assert_eq!(disk_io.drive_geometry(0x80), Some((7522, 8, 17)));
@@ -473,15 +479,19 @@ mod tests {
     fn dos_sector_reads_record_the_access_of_their_drive_type() {
         let mut floppy = FloppyController::new();
         let mut sasi = SasiController::new();
-        let mut ide = IdeController::new(48000);
+        let mut ide = IdeController::new(CYCLE_CLOCK);
         ide.insert_drive(0, blank_hdd_image(HddSizeType::IdeMb40), None);
         let cue = "FILE \"test.bin\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n";
-        ide.insert_cdrom(device::cdrom::CdImage::from_cue(cue, vec![0; 2048 * 20]).unwrap());
+        ide.insert_cdrom(
+            device::cdrom::CdImage::from_cue(cue, vec![0; 2048 * 20]).unwrap(),
+            0,
+        );
         let mut disk_io = DosDiskIo {
             floppy: &mut floppy,
             sasi: &mut sasi,
             ide: &mut ide,
             cdrom_drive: true,
+            current_cycle: 0,
         };
 
         assert!(disk_io.read_sectors(0x80, 0, 1).is_ok());

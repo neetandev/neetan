@@ -99,7 +99,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
             palette: Pc88Palette::new(),
             renderer: Pc88Renderer::new(&[]),
             soundboard_ii: SoundboardII::new(clocks.main_clock_hz),
-            cdrom: Pc88Cdrom::new(clocks.sample_rate),
+            cdrom: Pc88Cdrom::new(cycle_clock),
             beeper: Beeper::new(
                 BeeperKind::Fixed {
                     hz: BEEP_FREQUENCY_HZ,
