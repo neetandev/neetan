@@ -1007,7 +1007,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         // Memory switches at text VRAM (stride 4).
         // MSW3 bits 0-2 encode conventional memory in 128 KB units above
         // the base 128 KB: 0x04 = 4 * 128 KB + 128 KB = 640 KB.
-        let year_bcd = self.host_date_time_source.now().to_bcd_bytes()[0];
+        let year_bcd = self.rtc.calendar(self.host_date_time_source.now())[0];
         let msw4 = self.memory_switch_4_expansion_roms();
         let msw_values: [u8; 8] = [0x48, 0x05, 0x04, msw4, 0x01, 0x00, 0x00, year_bcd];
         let msw_offsets: [usize; 8] = [

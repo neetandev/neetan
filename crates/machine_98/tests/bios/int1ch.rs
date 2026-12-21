@@ -163,8 +163,8 @@ fn int1ch_vector_ra() {
 // §13 AH=00h - Get Date/Time
 // ============================================================================
 
-// The VM uses a µPD1990A calendar LSI which has no year register. The VM BIOS
-// reads the year from Memory Switch 8 (text VRAM at A000:3FFEh) instead.
+// AH=00h returns the time of the calendar clock, the year included, on every
+// machine model.
 #[test]
 fn get_datetime_reads_calendar_f() {
     let mut machine = create_machine_f();
@@ -366,6 +366,77 @@ fn set_datetime_completes_ra() {
         0xAA,
         "AH=01h should complete and execution should continue"
     );
+}
+
+/// Pulses the uPD4990A line `line` of port 0x20 with `command` on C0-C2.
+fn rtc_pulse(bus: &mut impl Bus, command: u8, line: u8) {
+    for value in [command, command | line, command] {
+        bus.io_write_byte(0x20, value);
+    }
+}
+
+/// Reads the calendar clock through ports 0x20 and 0x33.
+fn read_rtc_ports(bus: &mut impl Bus) -> [u8; 6] {
+    rtc_pulse(bus, 0x03, 0x08);
+    rtc_pulse(bus, 0x01, 0x08);
+    let mut calendar = [0u8; 6];
+    for index in 0..48 {
+        calendar[5 - index / 8] |= (bus.io_read_byte(0x33) & 0x01) << (index % 8);
+        rtc_pulse(bus, 0x01, 0x10);
+    }
+    calendar
+}
+
+/// Sets the calendar clock through port 0x20 with serial commands.
+fn set_rtc_ports(bus: &mut impl Bus, calendar: [u8; 6]) {
+    let bits = |value: u8, count: u8| (0..count).map(move |bit| (value >> bit & 1) << 5);
+    for command_bit in bits(0x01, 4) {
+        rtc_pulse(bus, command_bit, 0x10);
+    }
+    rtc_pulse(bus, 0x07, 0x08);
+    for calendar_bit in calendar.iter().rev().flat_map(|&byte| bits(byte, 8)) {
+        rtc_pulse(bus, calendar_bit, 0x10);
+    }
+    for command_bit in bits(0x02, 4) {
+        rtc_pulse(bus, command_bit, 0x10);
+    }
+    rtc_pulse(bus, 0x07, 0x08);
+}
+
+#[test]
+fn set_datetime_agrees_with_get_datetime_and_the_clock_ports_vm() {
+    let mut machine = create_machine_vm();
+    boot_to_halt!(machine);
+    let set_host_time_after = |machine: &mut machine_98::Pc9801Vm, seconds: u64| {
+        let host_time =
+            HostDateTime::from_unix_seconds(test_local_time().to_unix_seconds() + seconds);
+        machine
+            .set_host_date_time_source(std::sync::Arc::new(common::FixedHostDateTime(host_time)));
+    };
+    let get_datetime = |machine: &mut machine_98::Pc9801Vm| {
+        write_vm_test_code(&mut machine.bus, TEST_CODE, GET_DATETIME_CODE);
+        start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+        machine.run_for(INT1CH_BUDGET);
+        std::array::from_fn::<u8, 6, _>(|index| machine.bus.read_byte(RESULT + index as u32))
+    };
+
+    set_host_time_after(&mut machine, 0);
+    let calendar = [0x95, 0xA3, 0x31, 0x23, 0x59, 0x45];
+    write_bytes(&mut machine.bus, RESULT, &calendar);
+    write_vm_test_code(&mut machine.bus, TEST_CODE, SET_DATETIME_CODE);
+    start_cpu(&mut machine.cpu, TEST_CODE as u16, 0x4000);
+    machine.run_for(INT1CH_BUDGET);
+    assert_eq!(get_datetime(&mut machine), calendar);
+    assert_eq!(read_rtc_ports(&mut machine.bus), calendar);
+
+    set_host_time_after(&mut machine, 20);
+    let advanced = [0x95, 0xB4, 0x01, 0x00, 0x00, 0x05];
+    assert_eq!(get_datetime(&mut machine), advanced);
+    assert_eq!(read_rtc_ports(&mut machine.bus), advanced);
+
+    let port_calendar = [0x89, 0x10, 0x08, 0x12, 0x34, 0x56];
+    set_rtc_ports(&mut machine.bus, port_calendar);
+    assert_eq!(get_datetime(&mut machine), port_calendar);
 }
 
 // ============================================================================
@@ -579,6 +650,29 @@ fn set_datetime_stores_year_in_msw8_vm() {
         "AH=01h should store year byte ({:#04X}) in MSW8 (text VRAM 0x3FFE)",
         SET_DATE[0]
     );
+}
+
+#[test]
+fn reset_and_host_time_source_keep_the_set_year_in_msw8_vm() {
+    const SET_CALENDAR: [u8; 6] = [0x89, 0x10, 0x08, 0x12, 0x34, 0x56];
+
+    let host_time_source = std::sync::Arc::new(common::FixedHostDateTime(test_local_time()));
+    let mut machine = create_machine_vm();
+    machine.set_host_date_time_source(host_time_source.clone());
+    boot_to_halt!(machine);
+    set_rtc_ports(&mut machine.bus, SET_CALENDAR);
+    let year = |machine: &machine_98::Pc9801Vm| machine.inspection_state().memory.text_vram[0x3FFE];
+    assert_eq!(year(&machine), 0x26, "port 0x20 leaves MSW8 unchanged");
+
+    // SHUT0 = 1 and SHUT1 = 1 select the cold reset.
+    machine.bus.io_write_byte(0x37, 0x0F);
+    machine.bus.io_write_byte(0x37, 0x0B);
+    machine.bus.io_write_byte(0xF0, 0x00);
+    machine.run_for(INT1CH_BUDGET);
+    assert_eq!(year(&machine), SET_CALENDAR[0]);
+
+    machine.set_host_date_time_source(host_time_source);
+    assert_eq!(year(&machine), SET_CALENDAR[0]);
 }
 
 #[test]

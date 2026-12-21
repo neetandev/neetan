@@ -58,6 +58,76 @@ fn rtc_time_read_shifts_out_calendar() {
     assert_eq!(rtc_cdat(&mut machine), 1);
 }
 
+/// Runs a serial command: four command bits, then C0-C2 = 7 and an STB pulse.
+fn rtc_serial_command(machine: &mut Pc88VaMachine, command: u8) {
+    for bit in 0..4 {
+        machine
+            .bus
+            .io_write_byte(0x010, ((command >> bit) & 1) << 3);
+        rtc_clock_pulse(machine);
+    }
+    rtc_stb_command(machine, 0x07);
+}
+
+/// Reads the clock with serial commands.
+fn rtc_read(machine: &mut Pc88VaMachine) -> [u8; 6] {
+    rtc_serial_command(machine, 0x03);
+    rtc_serial_command(machine, 0x01);
+    let mut calendar = [0u8; 6];
+    for index in 0..48 {
+        calendar[5 - index / 8] |= rtc_cdat(machine) << (index % 8);
+        rtc_clock_pulse(machine);
+    }
+    calendar
+}
+
+/// Shifts `calendar` into the active shift register with `command` on C0-C2,
+/// the last byte first.
+fn rtc_shift_in(machine: &mut Pc88VaMachine, command: u8, calendar: &[u8]) {
+    for byte in calendar.iter().rev() {
+        for bit in 0..8 {
+            machine
+                .bus
+                .io_write_byte(0x010, command | (byte >> bit & 1) << 3);
+            rtc_clock_pulse(machine);
+        }
+    }
+}
+
+/// Sets the host time to the test time plus `seconds`.
+fn set_host_time_after(machine: &mut Pc88VaMachine, seconds: u64) {
+    let host_time = HostDateTime::from_unix_seconds(test_time().to_unix_seconds() + seconds);
+    machine.set_host_date_time_source(std::sync::Arc::new(common::FixedHostDateTime(host_time)));
+}
+
+#[test]
+fn rtc_serial_time_set_starts_a_running_clock() {
+    let mut machine = machine();
+    set_host_time_after(&mut machine, 0);
+
+    let calendar = [0x87, 0xC4, 0x31, 0x23, 0x59, 0x00];
+    rtc_serial_command(&mut machine, 0x01);
+    rtc_shift_in(&mut machine, 0x00, &calendar);
+    rtc_serial_command(&mut machine, 0x02);
+    assert_eq!(rtc_read(&mut machine), calendar);
+
+    set_host_time_after(&mut machine, 61);
+    assert_eq!(rtc_read(&mut machine), [0x88, 0x15, 0x01, 0x00, 0x00, 0x01]);
+}
+
+#[test]
+fn rtc_parallel_time_set_keeps_the_year() {
+    let mut machine = machine();
+    set_host_time_after(&mut machine, 0);
+
+    rtc_stb_command(&mut machine, 0x01);
+    rtc_shift_in(&mut machine, 0x01, &[0x45, 0x30, 0x23, 0x59, 0x59]);
+    rtc_stb_command(&mut machine, 0x02);
+
+    set_host_time_after(&mut machine, 1);
+    assert_eq!(rtc_read(&mut machine), [0x26, 0x56, 0x01, 0x00, 0x00, 0x00]);
+}
+
 #[test]
 fn mode_switch_round_trips_through_0x150_0x151() {
     let mut machine = machine();

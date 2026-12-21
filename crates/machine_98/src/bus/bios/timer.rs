@@ -82,8 +82,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
         request_interrupt_mask_change(cpu, change);
     }
 
+    /// AH=00h: writes the time of the calendar clock to ES:BX in BCD.
     fn int1ch_get_datetime(&mut self, cpu: &mut impl Cpu) {
-        let time = self.host_date_time_source.now().to_bcd_bytes();
+        let time = self.rtc.calendar(self.host_date_time_source.now());
         for (i, &byte) in time.iter().enumerate() {
             self.hle_write_byte(
                 cpu,
@@ -94,6 +95,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
+    /// AH=01h: sets the calendar clock to the BCD time at ES:BX and stores the
+    /// year in memory switch 8.
     fn int1ch_set_datetime(&mut self, cpu: &mut impl Cpu) {
         let mut buf = [0u8; 6];
         for (i, buf_byte) in buf.iter_mut().enumerate() {
@@ -104,7 +107,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         // Store year in Memory Switch 8 (text VRAM offset 0x3FFE).
         self.memory.state.text_vram[0x3FFE] = buf[0];
 
-        self.rtc.load_shift_register(&buf);
+        self.rtc.set_calendar(buf, self.host_date_time_source.now());
     }
 
     /// AH=02h: stores the INT 07h callback and the count, starts the 10 ms

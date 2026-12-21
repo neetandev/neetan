@@ -169,7 +169,7 @@ const fn is_leap_year(year: u16) -> bool {
 }
 
 /// Returns the number of days in `month` (1 through 12) of `year`.
-const fn days_in_month(year: u16, month: u8) -> u8 {
+pub const fn days_in_month(year: u16, month: u8) -> u8 {
     match month {
         2 if is_leap_year(year) => 29,
         2 => 28,

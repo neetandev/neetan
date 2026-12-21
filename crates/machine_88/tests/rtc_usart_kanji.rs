@@ -91,11 +91,82 @@ fn rtc_serial_command(machine: &mut Pc8801Machine, bit_writes: [u8; 4]) {
     rtc_pulse(machine, RTC_STB);
 }
 
+/// Port 0x10 writes of the serial commands of the BASIC ROM.
+const REGISTER_HOLD_WRITES: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
+const REGISTER_SHIFT_WRITES: [u8; 4] = [0x08, 0x04, 0x02, 0x01];
+const TIME_SET_WRITES: [u8; 4] = [0x10, 0x08, 0x04, 0x02];
+const TIME_READ_WRITES: [u8; 4] = [0x18, 0x0C, 0x06, 0x03];
+
+/// Sets the clock with the serial command sequence of the BASIC ROM.
+fn rtc_basic_rom_set(machine: &mut Pc8801Machine, calendar: [u8; 6]) {
+    rtc_serial_command(machine, REGISTER_HOLD_WRITES);
+    rtc_serial_command(machine, REGISTER_SHIFT_WRITES);
+    for index in 0..48 {
+        let bit = (calendar[5 - index / 8] >> (index % 8)) & 1;
+        machine.bus.io_write(0x10, bit << 3);
+        rtc_pulse(machine, RTC_CLK);
+    }
+    rtc_serial_command(machine, TIME_SET_WRITES);
+}
+
+/// Reads the clock with the serial command sequence of the BASIC ROM.
+fn rtc_basic_rom_read(machine: &mut Pc8801Machine) -> [u8; 6] {
+    rtc_serial_command(machine, TIME_READ_WRITES);
+    rtc_serial_command(machine, REGISTER_SHIFT_WRITES);
+    let mut calendar = [0u8; 6];
+    for index in 0..48 {
+        calendar[5 - index / 8] |= rtc_dout(machine) << (index % 8);
+        rtc_pulse(machine, RTC_CLK);
+    }
+    calendar
+}
+
+/// Sets the host time to the fixed test time plus `seconds`.
+fn set_host_time_after(machine: &mut Pc8801Machine, seconds: u64) {
+    let host_time = HostDateTime::from_unix_seconds(fixed_rtc_time().to_unix_seconds() + seconds);
+    machine.set_host_date_time_source(std::sync::Arc::new(common::FixedHostDateTime(host_time)));
+}
+
+#[test]
+fn rtc_basic_rom_sequence_sets_a_running_clock() {
+    let mut machine = build_machine_with_rom(&[0u8; 0x8000]);
+    set_host_time_after(&mut machine, 0);
+
+    let calendar = [0x99, 0xC5, 0x31, 0x00, 0x00, 0x00];
+    rtc_basic_rom_set(&mut machine, calendar);
+    assert_eq!(rtc_basic_rom_read(&mut machine), calendar);
+
+    set_host_time_after(&mut machine, 83);
+    assert_eq!(
+        rtc_basic_rom_read(&mut machine),
+        [0x99, 0xC5, 0x31, 0x00, 0x01, 0x23]
+    );
+
+    set_host_time_after(&mut machine, 86_400);
+    assert_eq!(
+        rtc_basic_rom_read(&mut machine),
+        [0x00, 0x16, 0x01, 0x00, 0x00, 0x00]
+    );
+}
+
+#[test]
+fn rtc_set_clock_survives_a_save_state() {
+    let mut machine = build_machine_with_rom(&[0u8; 0x8000]);
+    set_host_time_after(&mut machine, 0);
+    rtc_basic_rom_set(&mut machine, [0x88, 0x23, 0x28, 0x23, 0x59, 0x58]);
+    let snapshot = machine.capture_state().expect("capture succeeds");
+
+    let mut restored = build_machine_with_rom(&[0u8; 0x8000]);
+    restored.restore_state(&snapshot).expect("restore succeeds");
+    set_host_time_after(&mut restored, 2);
+    assert_eq!(
+        rtc_basic_rom_read(&mut restored),
+        [0x88, 0x24, 0x29, 0x00, 0x00, 0x00]
+    );
+}
+
 #[test]
 fn rtc_basic_rom_sequence_reads_host_time_repeatedly() {
-    const TIME_READ_WRITES: [u8; 4] = [0x18, 0x0C, 0x06, 0x03];
-    const REGISTER_SHIFT_WRITES: [u8; 4] = [0x08, 0x04, 0x02, 0x01];
-
     let mut machine = build_machine_with_rom(&[0u8; 0x8000]);
     let second_time = HostDateTime {
         year: 1999,
@@ -115,15 +186,7 @@ fn rtc_basic_rom_sequence_reads_host_time_repeatedly() {
     for (host_time, expected) in reads {
         machine
             .set_host_date_time_source(std::sync::Arc::new(common::FixedHostDateTime(host_time)));
-        rtc_serial_command(&mut machine, TIME_READ_WRITES);
-        rtc_serial_command(&mut machine, REGISTER_SHIFT_WRITES);
-
-        let mut calendar = [0u8; 6];
-        for index in 0..48 {
-            calendar[5 - index / 8] |= rtc_dout(&mut machine) << (index % 8);
-            rtc_pulse(&mut machine, RTC_CLK);
-        }
-        assert_eq!(calendar, expected);
+        assert_eq!(rtc_basic_rom_read(&mut machine), expected);
     }
 }
 
