@@ -14,6 +14,10 @@
 //! The tone changes at ticks of the PIT clock, the gate at cycles of the CPU
 //! clock. The square wave has the mode 3 shape of the PIT: the high part of an
 //! odd period is one tick longer than the low part.
+//!
+//! The speaker gets the output of the counter only while the buzzer is enabled. The output of a
+//! counter with a closed gate is high, and the buzzer bit alone drives the speaker. A capacitor
+//! removes the mean level: a tone swings around 0, and a level that is held decays to 0.
 
 use std::{iter, mem};
 
@@ -27,6 +31,18 @@ const BEEPER_LEVEL: f32 = 0.5;
 /// has only its mean level in the output band.
 const HIGHEST_SQUARE_WAVE_HERTZ: u32 = 96_000;
 
+/// Step of the speaker between the low and the high output.
+const SPEAKER_SWING: f32 = 2.0 * BEEPER_LEVEL;
+
+/// Rate of the steps of a decaying level. The steps are above the output band.
+const DECAY_STEP_HERTZ: u32 = 40_000;
+
+/// Factor of one decay step. The time constant is 25.6 ms, a high pass at 6.2 Hz.
+const DECAY_FACTOR: f32 = 1.0 - 1.0 / 1_024.0;
+
+/// Magnitude below which a decaying level is 0.
+const DECAY_END: f32 = 1e-5;
+
 /// Lowest reload value with a tone.
 const LOWEST_RELOAD: u16 = 2;
 
@@ -39,6 +55,8 @@ save_state::runtime_state! {
 pub struct BeeperState {
     /// Whether the buzzer is enabled (PPI port C bit 3 inverted: 0 = sound on).
     pub buzzer_enabled: bool,
+    /// Whether the gate of the PIT channel is open.
+    pub counter_gate: bool,
     /// Last count written to the PIT channel of the beeper.
     pub pit_reload: u16,
     /// Changes after the last written block in time order.
@@ -47,21 +65,33 @@ pub struct BeeperState {
     tone: Tone,
     /// Count that waits for its boundary in the tone.
     waiting_reload: Option<WaitingReload>,
-    /// Whether the gate is open at `next_tick`.
-    gate_open: bool,
+    /// Gates at `next_tick`.
+    gates: Gates,
+    /// Level of the speaker at `next_tick` while its input has no tone.
+    held_level: f32,
     /// First PIT tick that is not written.
     next_tick: u64,
     source: LevelSource,
 }}
 
 save_state::runtime_state! {
-/// One change of the gate or of the PIT counter.
+/// Gates between the counter clock and the speaker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Gates {
+    /// Whether the speaker gets the output of the counter.
+    buzzer: bool,
+    /// Whether the counter runs.
+    counter: bool,
+}}
+
+save_state::runtime_state! {
+/// One change of the gates or of the PIT counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BeeperEvent {
     cycle: u64,
     load: Option<CounterLoad>,
-    /// The gate after the change.
-    gate_open: bool,
+    /// The gates after the change.
+    gates: Gates,
 }}
 
 save_state::runtime_state! {
@@ -170,6 +200,14 @@ impl Tone {
     }
 }
 
+/// Input of the speaker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpeakerInput {
+    Low,
+    High,
+    Tone,
+}
+
 /// Beeper device.
 pub struct Beeper {
     /// Embedded state for save/restore.
@@ -194,6 +232,7 @@ impl Beeper {
         Self {
             state: BeeperState {
                 buzzer_enabled: false,
+                counter_gate: true,
                 pit_reload: reload,
                 events: Vec::with_capacity(RESERVED_EVENTS),
                 tone: Tone {
@@ -202,7 +241,11 @@ impl Beeper {
                     starts_high: true,
                 },
                 waiting_reload: None,
-                gate_open: false,
+                gates: Gates {
+                    buzzer: false,
+                    counter: true,
+                },
+                held_level: 0.0,
                 next_tick: 0,
                 source: LevelSource::new(cycle_clock),
             },
@@ -236,10 +279,16 @@ impl Beeper {
         self.kind
     }
 
-    /// Opens or closes the gate at `cycle`.
+    /// Enables or disables the buzzer at `cycle`.
     pub fn set_buzzer_enabled(&mut self, enabled: bool, cycle: u64) {
-        if enabled != self.state.buzzer_enabled {
-            self.state.buzzer_enabled = enabled;
+        self.set_gates(enabled, self.state.counter_gate, cycle);
+    }
+
+    /// Changes the buzzer and the gate of the PIT channel together at `cycle`.
+    pub fn set_gates(&mut self, buzzer_enabled: bool, counter_gate: bool, cycle: u64) {
+        if (buzzer_enabled, counter_gate) != (self.state.buzzer_enabled, self.state.counter_gate) {
+            self.state.buzzer_enabled = buzzer_enabled;
+            self.state.counter_gate = counter_gate;
             self.log(cycle, None);
         }
     }
@@ -275,7 +324,10 @@ impl Beeper {
         self.state.events.push(BeeperEvent {
             cycle,
             load,
-            gate_open: self.state.buzzer_enabled,
+            gates: Gates {
+                buzzer: self.state.buzzer_enabled,
+                counter: self.state.counter_gate,
+            },
         });
     }
 
@@ -291,15 +343,16 @@ impl Beeper {
                 self.state.waiting_reload =
                     boundary.map(|boundary| WaitingReload { reload, boundary });
                 if boundary.is_none() {
-                    self.state.tone = Tone {
+                    let tone = Tone {
                         reload,
                         start_tick: tick,
                         starts_high: true,
                     };
+                    self.change_input(|state| state.tone = tone);
                 }
             }
-            if event.gate_open != self.state.gate_open {
-                self.state.gate_open = event.gate_open;
+            if event.gates != self.state.gates {
+                self.change_input(|state| state.gates = event.gates);
                 // The tick before the cycle gives the level at the cycle.
                 let level = self.level(tick.saturating_sub(1));
                 self.state.source.set_clock(self.cycle_clock);
@@ -317,7 +370,7 @@ impl Beeper {
             let start_tick = tone.boundary_tick(self.state.next_tick, boundary);
             if start_tick < end_tick {
                 self.write_wave(mixer, start_tick);
-                self.state.tone = tone.with_reload(reload, start_tick);
+                self.change_input(|state| state.tone = tone.with_reload(reload, start_tick));
                 self.state.waiting_reload = None;
             }
         }
@@ -329,7 +382,9 @@ impl Beeper {
         let start_tick = self.state.next_tick;
         self.state.next_tick = end_tick.max(start_tick);
         self.state.source.set_clock(self.pit_clock);
-        if self.has_square_wave() {
+        if self.speaker_input() != SpeakerInput::Tone {
+            self.write_held_level(mixer, start_tick, end_tick);
+        } else if self.has_square_wave() {
             let tone = self.state.tone;
             let edges = iter::successors(Some(start_tick), |tick| Some(tone.next_edge(*tick)))
                 .take_while(|tick| *tick < end_tick)
@@ -341,6 +396,62 @@ impl Beeper {
         }
     }
 
+    /// Writes the held level from `start_tick` up to `end_tick` and lets it decay.
+    fn write_held_level(&mut self, mixer: &mut StereoMixer, start_tick: u64, end_tick: u64) {
+        let step_ticks = u64::from((self.pit_clock_hz / DECAY_STEP_HERTZ).max(1));
+        let mut level = self.state.held_level;
+        let mut next_tick = start_tick;
+        let changes = iter::from_fn(|| {
+            if next_tick >= end_tick {
+                return None;
+            }
+            let tick = next_tick;
+            if tick.is_multiple_of(step_ticks) {
+                level *= DECAY_FACTOR;
+                if level.abs() < DECAY_END {
+                    level = 0.0;
+                }
+            }
+            next_tick = if level == 0.0 {
+                end_tick
+            } else {
+                (tick / step_ticks + 1) * step_ticks
+            };
+            Some((tick, level))
+        });
+        self.write_changes(mixer, changes);
+        self.state.held_level = level;
+    }
+
+    /// Applies `change` to the gates or to the tone and adds the step of the speaker input to the
+    /// held level.
+    fn change_input(&mut self, change: impl FnOnce(&mut BeeperState)) {
+        let previous = self.speaker_input();
+        change(&mut self.state);
+        match (previous, self.speaker_input()) {
+            (_, SpeakerInput::Tone) => self.state.held_level = 0.0,
+            (SpeakerInput::Tone, SpeakerInput::High) => self.state.held_level = BEEPER_LEVEL,
+            (SpeakerInput::Low, SpeakerInput::High) => self.state.held_level += SPEAKER_SWING,
+            (SpeakerInput::High, SpeakerInput::Low) => self.state.held_level -= SPEAKER_SWING,
+            (SpeakerInput::Tone | SpeakerInput::Low, SpeakerInput::Low)
+            | (SpeakerInput::High, SpeakerInput::High) => {}
+        }
+    }
+
+    /// Input of the speaker at the next tick.
+    fn speaker_input(&self) -> SpeakerInput {
+        let Gates { buzzer, counter } = self.state.gates;
+        if !buzzer {
+            SpeakerInput::Low
+        } else if !counter {
+            SpeakerInput::High
+        } else if self.state.tone.reload < LOWEST_RELOAD {
+            SpeakerInput::Low
+        } else {
+            SpeakerInput::Tone
+        }
+    }
+
     fn write_changes(
         &mut self,
         mixer: &mut StereoMixer,
@@ -349,20 +460,17 @@ impl Beeper {
         self.state.source.write_mono(mixer, [1.0; 2], changes);
     }
 
-    /// Whether the output is a square wave. Otherwise the level is constant.
+    /// Whether the tone is written as a square wave. Otherwise its level is constant.
     fn has_square_wave(&self) -> bool {
-        let reload = self.state.tone.reload;
-        self.state.gate_open
-            && reload >= LOWEST_RELOAD
-            && u64::from(reload) * u64::from(HIGHEST_SQUARE_WAVE_HERTZ)
-                >= u64::from(self.pit_clock_hz)
+        u64::from(self.state.tone.reload) * u64::from(HIGHEST_SQUARE_WAVE_HERTZ)
+            >= u64::from(self.pit_clock_hz)
     }
 
     /// Output level from `tick` on.
     fn level(&self, tick: u64) -> f32 {
         let tone = self.state.tone;
-        if !self.state.gate_open || tone.reload < LOWEST_RELOAD {
-            0.0
+        if self.speaker_input() != SpeakerInput::Tone {
+            self.state.held_level
         } else if self.has_square_wave() {
             tone.level(tick)
         } else {
@@ -416,6 +524,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Action {
         Gate(bool),
+        /// The buzzer and the gate of the counter.
+        Gates(bool, bool),
         Load(u16),
         Reload(u16, ReloadBoundary),
     }
@@ -443,6 +553,9 @@ mod tests {
     fn apply(beeper: &mut Beeper, cycle: u64, action: Action) {
         match action {
             Action::Gate(enabled) => beeper.set_buzzer_enabled(enabled, cycle),
+            Action::Gates(enabled, counter_gate) => {
+                beeper.set_gates(enabled, counter_gate, cycle);
+            }
             Action::Load(reload) => beeper.set_pit_reload(reload, cycle),
             Action::Reload(reload, boundary) => beeper.defer_pit_reload(reload, boundary, cycle),
         }
@@ -477,7 +590,10 @@ mod tests {
 
     /// Steps a counter tick by tick and writes its level at every cycle of a change.
     fn play_reference(actions: &[(u64, Action)], reload: u16, end: u64) -> Vec<f32> {
-        let (mut reload, mut count, mut gate_open) = (reload, 0, false);
+        let (mut reload, mut count) = (reload, 0);
+        let (mut gate_open, mut counter_gate) = (false, true);
+        // Voltages of the speaker input and of the capacitor. The low output is at 0.
+        let (mut charge, mut previous_input) = (0.0f64, None);
         let mut waiting_load = None;
         let mut waiting_reload = None;
         let mut changes = Vec::new();
@@ -485,6 +601,7 @@ mod tests {
             for &(_, action) in actions.iter().filter(|(at, _)| *at == cycle) {
                 match action {
                     Action::Gate(enabled) => gate_open = enabled,
+                    Action::Gates(enabled, gate) => (gate_open, counter_gate) = (enabled, gate),
                     Action::Load(reload) => {
                         (waiting_load, waiting_reload) = (Some(reload), None);
                     }
@@ -510,11 +627,22 @@ mod tests {
                     }
                 }
             }
-            let level = match (gate_open && reload > 1, count < reload.div_ceil(2)) {
-                (false, _) => 0.0,
-                (true, true) => 0.5,
-                (true, false) => -0.5,
+            let input = match (gate_open, counter_gate) {
+                (true, false) => Some(1.0),
+                (true, true) if reload > 1 => None,
+                (false, _) | (true, true) => Some(0.0),
             };
+            charge = match (previous_input, input) {
+                (_, None) => 0.5,
+                (None, Some(0.0)) => 0.0,
+                (_, Some(input)) if cycle % (CYCLES_PER_TICK * 49) == 0 => {
+                    charge + (input - charge) / 1_024.0
+                }
+                (_, Some(_)) => charge,
+            };
+            previous_input = input;
+            let high = f64::from(count < reload.div_ceil(2));
+            let level = (input.unwrap_or(high) - charge) as f32;
             if changes.last().is_none_or(|(_, last)| *last != level) {
                 changes.push((cycle, level));
             }
@@ -596,6 +724,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn closed_counter_gate_connects_the_buzzer_bit_for_every_block_split() {
+        let scene = [
+            (0, Action::Load(1_500)),
+            (1_001, Action::Gates(true, false)),
+            (5_002, Action::Gates(false, false)),
+            (9_003, Action::Gates(true, false)),
+            (20_000, Action::Gates(false, true)),
+            (30_001, Action::Gates(true, true)),
+            (80_002, Action::Gates(true, false)),
+            (85_000, Action::Load(700)),
+            (120_000, Action::Gates(true, true)),
+            (150_003, Action::Gates(false, false)),
+            (170_000, Action::Gates(true, false)),
+            (180_000, Action::Load(0)),
+            (190_000, Action::Gates(true, true)),
+        ];
+        let expected = play_reference(&scene, 0, SCENE_END);
+        for block_cycles in [SCENE_END, 39_936, 1_237, 4, 3] {
+            let output = play(
+                &mut beeper(BeeperKind::PitDriven),
+                &mut StereoMixer::default(),
+                &scene,
+                block_cycles,
+                0..SCENE_END,
+            );
+            assert_eq!(output.len(), expected.len());
+            for (output, expected) in output.iter().zip(&expected) {
+                assert!((output - expected).abs() < 2e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn toggled_buzzer_bit_has_the_level_of_a_tone() {
+        const HALF_PERIOD_CYCLES: u64 = 4_000;
+        const END: u64 = 4_000_000;
+        let toggles: Vec<_> = (0..END / HALF_PERIOD_CYCLES)
+            .map(|half| {
+                (
+                    half * HALF_PERIOD_CYCLES,
+                    Action::Gates(half % 2 == 0, false),
+                )
+            })
+            .collect();
+        let tone = [(0, Action::Load(2_000)), (0, Action::Gate(true))];
+        let [direct, tone] = [&toggles[..], &tone[..]].map(|actions| {
+            play(
+                &mut beeper(BeeperKind::PitDriven),
+                &mut StereoMixer::default(),
+                actions,
+                39_936,
+                0..END,
+            )
+        });
+        for (direct, tone) in direct.iter().zip(&tone).skip(20_000) {
+            assert!((direct - tone).abs() < 0.03, "{direct} {tone}");
+        }
+    }
+
+    #[test]
+    fn held_buzzer_bit_decays_to_silence() {
+        const END: u64 = 4_000_000;
+        let actions = [
+            (0, Action::Load(2_000)),
+            (0, Action::Gate(true)),
+            (100_000, Action::Gates(true, false)),
+        ];
+        let mut beeper = beeper(BeeperKind::PitDriven);
+        let output = play(
+            &mut beeper,
+            &mut StereoMixer::default(),
+            &actions,
+            39_936,
+            0..END,
+        );
+        assert!(output.iter().all(|sample| sample.abs() < 0.6));
+        assert_eq!(beeper.state().held_level, 0.0);
+        assert!(output[20_000..].iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
@@ -709,6 +918,8 @@ mod tests {
                 SPLIT + 1_400,
                 Action::Reload(4_000, ReloadBoundary::HalfPeriod),
             ),
+            (SPLIT + 9_000, Action::Gates(true, false)),
+            (SPLIT + 15_000, Action::Gates(true, true)),
         ];
         for (cycle, action) in waiting {
             apply(&mut original, cycle, action);

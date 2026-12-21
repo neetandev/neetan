@@ -2051,6 +2051,47 @@ mod tests {
         assert!(output.iter().any(|sample| *sample < -0.2));
     }
 
+    /// Runs `bus` for `cycles` and appends the left channel of its sound to `frames`.
+    fn play_cycles(bus: &mut AtBus<NoTrace>, cycles: u64, frames: &mut Vec<f32>) {
+        bus.set_current_cycle(bus.current_cycle + cycles);
+        let mut output = [0.0; 4_096];
+        let count = bus.generate_audio_samples(1.0, &mut output);
+        frames.extend(output[..count].iter().step_by(2));
+    }
+
+    #[test]
+    fn speaker_bit_makes_a_sound_with_a_closed_timer_gate() {
+        const HALF_PERIOD_CYCLES: u64 = 25_000;
+        let mut bus = plain_bus();
+        let mut frames = Vec::new();
+        for _ in 0..500 {
+            for port_b in [0x02, 0x00] {
+                Bus::io_write_byte(&mut bus, 0x61, port_b);
+                play_cycles(&mut bus, HALF_PERIOD_CYCLES, &mut frames);
+            }
+        }
+        // The capacitor is charged after 0.25 s.
+        for period in frames[12_000..].as_chunks::<48>().0 {
+            let high = period.iter().filter(|sample| **sample > 0.4).count();
+            let low = period.iter().filter(|sample| **sample < -0.4).count();
+            assert!((22..=24).contains(&high) && (22..=24).contains(&low));
+        }
+    }
+
+    #[test]
+    fn speaker_bit_that_stays_set_is_silent() {
+        let mut bus = plain_bus();
+        let mut frames = Vec::new();
+        start_tone(&mut bus);
+        play_cycles(&mut bus, 1_000_000, &mut frames);
+        Bus::io_write_byte(&mut bus, 0x61, 0x02);
+        for _ in 0..40 {
+            play_cycles(&mut bus, 1_000_000, &mut frames);
+        }
+        assert!(frames.iter().all(|sample| sample.abs() < 0.6));
+        assert!(frames[24_000..].iter().all(|sample| *sample == 0.0));
+    }
+
     #[test]
     fn restored_bus_continues_the_sound_bit_identically() {
         let play = |bus: &mut AtBus<NoTrace>| {
