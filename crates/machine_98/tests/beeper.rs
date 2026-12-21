@@ -80,6 +80,29 @@ fn pc9801vm_beeper_follows_pit_ch1() {
 }
 
 #[test]
+fn pc9801vm_beeper_follows_a_count_without_a_control_word() {
+    const FFT_SIZE: usize = 4096;
+    let mut bus = setup_bus(MachineModel::PC9801VM, CpuMode::High);
+    write_pit_ch1_reload(&mut bus, 2_000);
+    bus.io_write_byte(PPI_CONTROL_PORT, PORT_C_BSR_BUZ_ON);
+    let _ = capture_beeper_samples(&mut bus, FFT_SIZE, OUTPUT_SAMPLE_RATE);
+
+    for reload in [500u16, 1_200] {
+        let [low, high] = reload.to_le_bytes();
+        bus.io_write_byte(PIT_CH1_PORT, low);
+        bus.io_write_byte(PIT_CH1_PORT, high);
+        let _ = capture_beeper_samples(&mut bus, FFT_SIZE, OUTPUT_SAMPLE_RATE);
+        let samples = capture_beeper_samples(&mut bus, FFT_SIZE, OUTPUT_SAMPLE_RATE);
+        let peak_hz = dominant_frequency(&samples, OUTPUT_SAMPLE_RATE);
+        let expected_hz = f64::from(bus.pit_clock_hz()) / f64::from(reload);
+        assert!(
+            (peak_hz - expected_hz).abs() < 25.0,
+            "count {reload}: {peak_hz:.1} Hz, expected {expected_hz:.1} Hz"
+        );
+    }
+}
+
+#[test]
 fn pc9801f_beeper_buzzer_gating_via_port_c() {
     let mut bus = setup_bus(MachineModel::PC9801F, CpuMode::High);
 

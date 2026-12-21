@@ -39,12 +39,14 @@ save_state::runtime_state! {
 pub struct BeeperState {
     /// Whether the buzzer is enabled (PPI port C bit 3 inverted: 0 = sound on).
     pub buzzer_enabled: bool,
-    /// PIT channel 1 reload value.
+    /// Last count written to the PIT channel of the beeper.
     pub pit_reload: u16,
     /// Changes after the last written block in time order.
     events: Vec<BeeperEvent>,
     /// Tone at `next_tick`.
     tone: Tone,
+    /// Count that waits for its boundary in the tone.
+    waiting_reload: Option<WaitingReload>,
     /// Whether the gate is open at `next_tick`.
     gate_open: bool,
     /// First PIT tick that is not written.
@@ -57,10 +59,36 @@ save_state::runtime_state! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BeeperEvent {
     cycle: u64,
-    /// The reload value of a counter load.
-    load: Option<u16>,
+    load: Option<CounterLoad>,
     /// The gate after the change.
     gate_open: bool,
+}}
+
+save_state::runtime_state! {
+/// Load of the PIT counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CounterLoad {
+    reload: u16,
+    /// Start of the new count in the running tone. Without it a new period starts at once.
+    boundary: Option<ReloadBoundary>,
+}}
+
+save_state::runtime_state! {
+/// Count that starts at a boundary of the running tone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaitingReload {
+    reload: u16,
+    boundary: ReloadBoundary,
+}}
+
+save_state::runtime_state_enum! {
+/// Point in a period that starts a waiting count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadBoundary {
+    /// Next edge of the square wave, as in mode 3 of the PIT.
+    HalfPeriod = 0,
+    /// Next start of a period, as in mode 2 of the PIT.
+    Period = 1,
 }}
 
 save_state::runtime_state! {
@@ -68,14 +96,21 @@ save_state::runtime_state! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Tone {
     reload: u16,
-    /// First tick of the high part of a period.
-    load_tick: u64,
+    /// First tick of the high part or of the low part of a period.
+    start_tick: u64,
+    /// Whether the high part is at `start_tick`.
+    starts_high: bool,
 }}
 
 impl Tone {
     /// Position of `tick` in the period.
     fn position(self, tick: u64) -> u64 {
-        tick.saturating_sub(self.load_tick) % u64::from(self.reload)
+        let start_position = if self.starts_high {
+            0
+        } else {
+            self.high_ticks()
+        };
+        (start_position + tick.saturating_sub(self.start_tick)) % u64::from(self.reload)
     }
 
     /// Ticks of the high part of a period.
@@ -108,6 +143,31 @@ impl Tone {
         };
         tick + part_end - position
     }
+
+    /// First tick from `tick` on with the boundary `boundary`.
+    fn boundary_tick(self, tick: u64, boundary: ReloadBoundary) -> u64 {
+        if self.reload < LOWEST_RELOAD {
+            return tick;
+        }
+        let edge = if tick <= self.start_tick {
+            self.start_tick
+        } else {
+            self.next_edge(tick - 1)
+        };
+        match boundary {
+            ReloadBoundary::Period if self.position(edge) != 0 => self.next_edge(edge),
+            ReloadBoundary::Period | ReloadBoundary::HalfPeriod => edge,
+        }
+    }
+
+    /// Returns the tone with a new count from the edge at `tick` on.
+    fn with_reload(self, reload: u16, tick: u64) -> Self {
+        Self {
+            reload,
+            start_tick: tick,
+            starts_high: self.reload < LOWEST_RELOAD || self.position(tick) < self.high_ticks(),
+        }
+    }
 }
 
 /// Beeper device.
@@ -138,8 +198,10 @@ impl Beeper {
                 events: Vec::with_capacity(RESERVED_EVENTS),
                 tone: Tone {
                     reload,
-                    load_tick: 0,
+                    start_tick: 0,
+                    starts_high: true,
                 },
+                waiting_reload: None,
                 gate_open: false,
                 next_tick: 0,
                 source: LevelSource::new(cycle_clock),
@@ -188,16 +250,28 @@ impl Beeper {
     /// memory-refresh generator and writes must not change the audible tone -
     /// this function is a no-op in that case.
     pub fn set_pit_reload(&mut self, reload: u16, cycle: u64) {
+        self.load_counter(reload, None, cycle);
+    }
+
+    /// Writes a new count at `cycle` while the PIT counter runs. The count takes effect at the
+    /// first `boundary` of the tone from this cycle on.
+    ///
+    /// The rules of [`Self::set_pit_reload`] for [`BeeperKind::Fixed`] apply.
+    pub fn defer_pit_reload(&mut self, reload: u16, boundary: ReloadBoundary, cycle: u64) {
+        self.load_counter(reload, Some(boundary), cycle);
+    }
+
+    fn load_counter(&mut self, reload: u16, boundary: Option<ReloadBoundary>, cycle: u64) {
         match self.kind {
             BeeperKind::Fixed { .. } => {}
             BeeperKind::PitDriven => {
                 self.state.pit_reload = reload;
-                self.log(cycle, Some(reload));
+                self.log(cycle, Some(CounterLoad { reload, boundary }));
             }
         }
     }
 
-    fn log(&mut self, cycle: u64, load: Option<u16>) {
+    fn log(&mut self, cycle: u64, load: Option<CounterLoad>) {
         self.state.events.push(BeeperEvent {
             cycle,
             load,
@@ -213,11 +287,16 @@ impl Beeper {
                 .pit_clock
                 .ticks_before(self.cycle_clock.time(event.cycle));
             self.write_tone(mixer, tick);
-            if let Some(reload) = event.load {
-                self.state.tone = Tone {
-                    reload,
-                    load_tick: tick,
-                };
+            if let Some(CounterLoad { reload, boundary }) = event.load {
+                self.state.waiting_reload =
+                    boundary.map(|boundary| WaitingReload { reload, boundary });
+                if boundary.is_none() {
+                    self.state.tone = Tone {
+                        reload,
+                        start_tick: tick,
+                        starts_high: true,
+                    };
+                }
             }
             if event.gate_open != self.state.gate_open {
                 self.state.gate_open = event.gate_open;
@@ -231,8 +310,22 @@ impl Beeper {
         self.write_tone(mixer, self.pit_clock.ticks_before(mixer.block_end()));
     }
 
-    /// Writes the tone from the next tick up to `end_tick`.
+    /// Writes the tone from the next tick up to `end_tick` and starts a waiting count.
     fn write_tone(&mut self, mixer: &mut StereoMixer, end_tick: u64) {
+        if let Some(WaitingReload { reload, boundary }) = self.state.waiting_reload {
+            let tone = self.state.tone;
+            let start_tick = tone.boundary_tick(self.state.next_tick, boundary);
+            if start_tick < end_tick {
+                self.write_wave(mixer, start_tick);
+                self.state.tone = tone.with_reload(reload, start_tick);
+                self.state.waiting_reload = None;
+            }
+        }
+        self.write_wave(mixer, end_tick);
+    }
+
+    /// Writes the wave of the present count from the next tick up to `end_tick`.
+    fn write_wave(&mut self, mixer: &mut StereoMixer, end_tick: u64) {
         let start_tick = self.state.next_tick;
         self.state.next_tick = end_tick.max(start_tick);
         self.state.source.set_clock(self.pit_clock);
@@ -285,7 +378,7 @@ impl save_state::ValidateState for BeeperState {
                 "beeper events are not in time order",
             ));
         }
-        if self.tone.load_tick > self.next_tick {
+        if self.tone.start_tick > self.next_tick {
             return Err(save_state::StateValidationError::new(
                 "beeper tone starts after its first tick",
             ));
@@ -324,6 +417,7 @@ mod tests {
     enum Action {
         Gate(bool),
         Load(u16),
+        Reload(u16, ReloadBoundary),
     }
 
     const SCENE_END: u64 = 400_000;
@@ -350,6 +444,7 @@ mod tests {
         match action {
             Action::Gate(enabled) => beeper.set_buzzer_enabled(enabled, cycle),
             Action::Load(reload) => beeper.set_pit_reload(reload, cycle),
+            Action::Reload(reload, boundary) => beeper.defer_pit_reload(reload, boundary, cycle),
         }
     }
 
@@ -384,12 +479,16 @@ mod tests {
     fn play_reference(actions: &[(u64, Action)], reload: u16, end: u64) -> Vec<f32> {
         let (mut reload, mut count, mut gate_open) = (reload, 0, false);
         let mut waiting_load = None;
+        let mut waiting_reload = None;
         let mut changes = Vec::new();
         for cycle in 0..end {
             for &(_, action) in actions.iter().filter(|(at, _)| *at == cycle) {
                 match action {
                     Action::Gate(enabled) => gate_open = enabled,
-                    Action::Load(reload) => waiting_load = Some(reload),
+                    Action::Load(reload) => {
+                        (waiting_load, waiting_reload) = (Some(reload), None);
+                    }
+                    Action::Reload(reload, boundary) => waiting_reload = Some((reload, boundary)),
                 }
             }
             if cycle % CYCLES_PER_TICK == 0 {
@@ -399,6 +498,16 @@ mod tests {
                 }
                 if let Some(value) = waiting_load.take() {
                     (reload, count) = (value, 0);
+                }
+                if let Some((value, boundary)) = waiting_reload {
+                    let falls = boundary == ReloadBoundary::HalfPeriod
+                        && reload > 1
+                        && count == reload.div_ceil(2);
+                    if count == 0 || falls {
+                        count = if falls { value.div_ceil(2) } else { 0 };
+                        reload = value;
+                        waiting_reload = None;
+                    }
                 }
             }
             let level = match (gate_open && reload > 1, count < reload.div_ceil(2)) {
@@ -443,6 +552,53 @@ mod tests {
     }
 
     #[test]
+    fn deferred_counts_start_at_their_boundary_for_every_block_split() {
+        const END: u64 = 60_000;
+        // The first period starts at tick 0. The falling edge is at tick 500 and the period ends
+        // at tick 999.
+        let half_period = |cycle, reload| {
+            let boundary = ReloadBoundary::HalfPeriod;
+            (cycle, Action::Reload(reload, boundary))
+        };
+        let period = |cycle, reload| (cycle, Action::Reload(reload, ReloadBoundary::Period));
+        let scenes: [&[(u64, Action)]; 11] = [
+            &[half_period(1_000, 400)],
+            &[half_period(1_999, 401)],
+            &[half_period(2_000, 401)],
+            &[half_period(2_001, 401)],
+            &[half_period(3_996, 700)],
+            &[period(1_000, 401)],
+            &[period(2_001, 25)],
+            &[half_period(1_000, 400), half_period(1_100, 2_001)],
+            &[half_period(1_000, 400), (1_500, Action::Load(777))],
+            &[half_period(1_000, 1), half_period(5_000, 333)],
+            &[
+                half_period(5, 30),
+                half_period(9_001, 29),
+                period(9_100, 801),
+            ],
+        ];
+        for (scene, reloads) in scenes.iter().enumerate() {
+            let mut actions = vec![(0, Action::Load(999)), (0, Action::Gate(true))];
+            actions.extend_from_slice(reloads);
+            let expected = play_reference(&actions, 0, END);
+            for block_cycles in [END, 1_237, 4, 3] {
+                let output = play(
+                    &mut beeper(BeeperKind::PitDriven),
+                    &mut StereoMixer::default(),
+                    &actions,
+                    block_cycles,
+                    0..END,
+                );
+                assert_eq!(output.len(), expected.len());
+                for (output, expected) in output.iter().zip(&expected) {
+                    assert!((output - expected).abs() < 3e-6, "scene {scene}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fixed_oscillator_runs_free_and_ignores_the_counter() {
         let mut fixed = beeper(BeeperKind::Fixed { hz: 2_400 });
         assert_eq!(fixed.state().pit_reload, 832);
@@ -450,6 +606,7 @@ mod tests {
             (100, Action::Load(40)),
             (20_001, Action::Gate(true)),
             (30_000, Action::Load(70)),
+            (40_000, Action::Reload(50, ReloadBoundary::HalfPeriod)),
         ];
         let output = play(
             &mut fixed,
@@ -540,11 +697,18 @@ mod tests {
         const SPLIT: u64 = 100_003;
         let mut mixer = StereoMixer::default();
         let mut original = beeper(BeeperKind::PitDriven);
-        play(&mut original, &mut mixer, &SCENE, 39_936, 0..SPLIT);
+        let mut start = SCENE[..6].to_vec();
+        start.push((SPLIT - 2, Action::Reload(555, ReloadBoundary::Period)));
+        play(&mut original, &mut mixer, &start, 39_936, 0..SPLIT);
+        assert!(original.state().waiting_reload.is_some());
         let waiting = [
             (SPLIT + 5, Action::Load(500)),
             (SPLIT + 900, Action::Gate(false)),
             (SPLIT + 1_301, Action::Gate(true)),
+            (
+                SPLIT + 1_400,
+                Action::Reload(4_000, ReloadBoundary::HalfPeriod),
+            ),
         ];
         for (cycle, action) in waiting {
             apply(&mut original, cycle, action);
@@ -578,7 +742,7 @@ mod tests {
         disordered.set_buzzer_enabled(false, 10);
         assert!(target.restore_state(disordered.capture_state()).is_err());
         let mut state = target.capture_state();
-        state.tone.load_tick = 1;
+        state.tone.start_tick = 1;
         assert!(target.restore_state(state).is_err());
     }
 
@@ -595,6 +759,7 @@ mod tests {
                         let cycle = start + change * 79;
                         beeper.set_buzzer_enabled(change % 2 == 0, cycle);
                         beeper.set_pit_reload(20 + change as u16, cycle);
+                        beeper.defer_pit_reload(30, ReloadBoundary::HalfPeriod, cycle);
                     }
                     mixer.open_block(CYCLE_CLOCK.time(start + 39_936));
                     beeper.write(&mut mixer);

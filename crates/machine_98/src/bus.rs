@@ -4312,7 +4312,7 @@ mod tests {
         TraceSink,
     };
     use device::{
-        beeper::Beeper,
+        beeper::{Beeper, ReloadBoundary},
         cdrom::CdImage,
         disk::{HddFormat, HddGeometry, HddImage, HddSizeType},
     };
@@ -5797,6 +5797,45 @@ mod tests {
         assert_eq!(count, mixer.read(0.5, &mut expected));
         assert_eq!(output, expected);
         assert!(output.iter().any(|sample| *sample < -0.2));
+    }
+
+    #[test]
+    fn beeper_count_without_a_control_word_waits_for_its_boundary() {
+        const RELOAD_CYCLE: u64 = 40_000;
+        const END_CYCLE: u64 = 150_001;
+        const NEXT_RELOAD: u16 = 700;
+        for (control, boundary) in [
+            (0x74, ReloadBoundary::Period),
+            (0x76, ReloadBoundary::HalfPeriod),
+            (0x7C, ReloadBoundary::Period),
+            (0x7E, ReloadBoundary::HalfPeriod),
+        ] {
+            let mut bus = Pc9801Bus::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
+            let mut beeper =
+                Beeper::new(bus.beeper.kind(), bus.cycle_clock, bus.clocks.pit_clock_hz);
+            start_tone(&mut bus);
+            let [low, high] = TONE_RELOAD.to_le_bytes();
+            bus.io_write_byte(0x77, control);
+            bus.io_write_byte(0x73, low);
+            bus.io_write_byte(0x73, high);
+            beeper.set_pit_reload(TONE_RELOAD, 0);
+            beeper.set_buzzer_enabled(true, 0);
+            bus.set_current_cycle(RELOAD_CYCLE);
+            let [low, high] = NEXT_RELOAD.to_le_bytes();
+            bus.io_write_byte(0x73, low);
+            bus.io_write_byte(0x73, high);
+            beeper.defer_pit_reload(NEXT_RELOAD, boundary, RELOAD_CYCLE);
+            bus.set_current_cycle(END_CYCLE);
+
+            let mut output = vec![0.0; 8_192];
+            let count = bus.generate_audio_samples(0.5, &mut output);
+            let mut mixer = StereoMixer::default();
+            let mut expected = vec![0.0; 8_192];
+            mixer.open_block(bus.cycle_clock.time(END_CYCLE));
+            beeper.write(&mut mixer);
+            assert_eq!(count, mixer.read(0.5, &mut expected));
+            assert_eq!(output, expected, "control word {control:#04X}");
+        }
     }
 
     #[test]
