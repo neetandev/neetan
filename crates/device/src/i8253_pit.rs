@@ -434,6 +434,20 @@ impl I8253Pit {
         count_period(&self.channels[channel])
     }
 
+    /// Returns the period of the square wave of a channel in PIT ticks.
+    ///
+    /// A count of 0 gives the longest period in the periodic modes 2 and 3. In the other modes it
+    /// gives 0.
+    pub fn square_wave_ticks(&self, channel: usize) -> u32 {
+        let state = &self.channels[channel];
+        let is_periodic = matches!((state.ctrl >> 1) & 7, 2 | 3 | 6 | 7);
+        if state.value == 0 && !is_periodic {
+            0
+        } else {
+            count_period(state) as u32
+        }
+    }
+
     /// Returns the timer 0 reload period expressed in CPU cycles.
     pub fn timer0_period_cycles(&self, cpu_clock_hz: u32, pit_clock_hz: u32) -> u64 {
         let ch = &self.channels[0];

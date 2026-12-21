@@ -47,7 +47,7 @@ fn pc9801vm_beeper_kind_is_pit_driven() {
 fn pc9801f_beeper_ignores_pit_ch1_writes() {
     let mut bus = setup_bus(MachineModel::PC9801F, CpuMode::High);
     let initial_reload = bus.beeper_state().pit_reload;
-    let expected_reload = (bus.pit_clock_hz() / 2400) as u16;
+    let expected_reload = bus.pit_clock_hz() / 2400;
     assert_eq!(initial_reload, expected_reload);
 
     // Write a sequence of distinct reloads that would change the audible pitch
@@ -73,7 +73,7 @@ fn pc9801vm_beeper_follows_pit_ch1() {
         bus.set_current_cycle(bus.current_cycle() + 256);
         assert_eq!(
             bus.beeper_state().pit_reload,
-            reload,
+            u32::from(reload),
             "PC-9801VM beeper pit_reload should follow PIT ch1 write of {reload:#06X}",
         );
     }

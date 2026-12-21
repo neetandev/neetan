@@ -5781,7 +5781,7 @@ mod tests {
         let mut beeper = Beeper::new(bus.beeper.kind(), bus.cycle_clock, bus.clocks.pit_clock_hz);
         bus.set_current_cycle(START_CYCLE);
         start_tone(&mut bus);
-        beeper.set_pit_reload(TONE_RELOAD, START_CYCLE);
+        beeper.set_pit_reload(u32::from(TONE_RELOAD), START_CYCLE);
         beeper.set_buzzer_enabled(true, START_CYCLE);
         bus.set_current_cycle(STOP_CYCLE);
         stop_tone(&mut bus);
@@ -5818,13 +5818,13 @@ mod tests {
             bus.io_write_byte(0x77, control);
             bus.io_write_byte(0x73, low);
             bus.io_write_byte(0x73, high);
-            beeper.set_pit_reload(TONE_RELOAD, 0);
+            beeper.set_pit_reload(u32::from(TONE_RELOAD), 0);
             beeper.set_buzzer_enabled(true, 0);
             bus.set_current_cycle(RELOAD_CYCLE);
             let [low, high] = NEXT_RELOAD.to_le_bytes();
             bus.io_write_byte(0x73, low);
             bus.io_write_byte(0x73, high);
-            beeper.defer_pit_reload(NEXT_RELOAD, boundary, RELOAD_CYCLE);
+            beeper.defer_pit_reload(u32::from(NEXT_RELOAD), boundary, RELOAD_CYCLE);
             bus.set_current_cycle(END_CYCLE);
 
             let mut output = vec![0.0; 8_192];
@@ -5836,6 +5836,55 @@ mod tests {
             assert_eq!(count, mixer.read(0.5, &mut expected));
             assert_eq!(output, expected, "control word {control:#04X}");
         }
+    }
+
+    /// Opens the gate of the beeper after `writes` to I/O ports and returns the left channel of
+    /// the sound.
+    fn beeper_frames(writes: &[(u16, u8)], count: usize) -> Vec<f32> {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
+        for &(port, value) in writes.iter().chain(&[(0x37, 0x06)]) {
+            bus.io_write_byte(port, value);
+        }
+        let mut frames = Vec::new();
+        while frames.len() < count {
+            let cycles = u64::from(bus.clocks.cpu_clock_hz) / 100;
+            bus.set_current_cycle(bus.current_cycle + cycles);
+            let mut output = [0.0; 4_096];
+            let values = bus.generate_audio_samples(1.0, &mut output);
+            frames.extend(output[..values].iter().step_by(2));
+        }
+        frames
+    }
+
+    #[test]
+    fn beeper_counts_have_the_period_of_the_timer() {
+        for (control, count, period_ticks) in [
+            (0x76, 0x0000, 65_536),
+            (0x74, 0x0000, 65_536),
+            (0x77, 0x0000, 10_000),
+            (0x77, 0x4000, 4_000),
+        ] {
+            let [low, high] = u16::to_le_bytes(count);
+            let writes = [(0x77, control), (0x73, low), (0x73, high)];
+            // The sound has a delay of 47 frames.
+            let quarter_frame =
+                |quarter: u64| (quarter * period_ticks * 12_000 / 2_457_600) as usize + 47;
+            let frames = beeper_frames(&writes, quarter_frame(12));
+            for half in 0..6 {
+                let expected = if half % 2 == 0 { 0.5 } else { -0.5 };
+                let sample = frames[quarter_frame(2 * half + 1)];
+                assert!(
+                    (sample - expected).abs() < 0.05,
+                    "control {control:#04X}, count {count:#06X}, half {half}: {sample}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn beeper_with_a_count_of_one_is_silent() {
+        let frames = beeper_frames(&[(0x77, 0x76), (0x73, 0x01), (0x73, 0x00)], 4_800);
+        assert!(frames.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]

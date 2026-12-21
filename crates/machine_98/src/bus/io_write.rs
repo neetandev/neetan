@@ -999,7 +999,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Passes the new count of channel 1 to the beeper. The mode bits 6 and 7 select the modes 2
     /// and 3. A running counter of these modes takes the count at a boundary of its period.
     fn load_beeper_count(&mut self, mode: u8, is_running: bool) {
-        let count = self.pit.channels[1].value;
+        let count = self.pit.square_wave_ticks(1);
         let boundary = match mode {
             2 | 6 if is_running => ReloadBoundary::Period,
             3 | 7 if is_running => ReloadBoundary::HalfPeriod,

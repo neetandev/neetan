@@ -40,7 +40,7 @@ impl<T: TraceSink> AtBus<T> {
                     if channel == 0 {
                         self.reschedule_pit_channel0();
                     } else if channel == 2 {
-                        let reload = self.pit.channels[2].value;
+                        let reload = self.pit.square_wave_ticks(2);
                         self.beeper.set_pit_reload(reload, self.current_cycle);
                     }
                 }

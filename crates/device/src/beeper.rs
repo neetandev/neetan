@@ -44,7 +44,7 @@ const DECAY_FACTOR: f32 = 1.0 - 1.0 / 1_024.0;
 const DECAY_END: f32 = 1e-5;
 
 /// Lowest reload value with a tone.
-const LOWEST_RELOAD: u16 = 2;
+const LOWEST_RELOAD: u32 = 2;
 
 /// Changes that fit into the log without an allocation.
 const RESERVED_EVENTS: usize = 2_048;
@@ -57,8 +57,9 @@ pub struct BeeperState {
     pub buzzer_enabled: bool,
     /// Whether the gate of the PIT channel is open.
     pub counter_gate: bool,
-    /// Last count written to the PIT channel of the beeper.
-    pub pit_reload: u16,
+    /// Period of the last count written to the PIT channel of the beeper in ticks. The value is 0
+    /// before the first count.
+    pub pit_reload: u32,
     /// Changes after the last written block in time order.
     events: Vec<BeeperEvent>,
     /// Tone at `next_tick`.
@@ -98,7 +99,7 @@ save_state::runtime_state! {
 /// Load of the PIT counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CounterLoad {
-    reload: u16,
+    reload: u32,
     /// Start of the new count in the running tone. Without it a new period starts at once.
     boundary: Option<ReloadBoundary>,
 }}
@@ -107,7 +108,7 @@ save_state::runtime_state! {
 /// Count that starts at a boundary of the running tone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WaitingReload {
-    reload: u16,
+    reload: u32,
     boundary: ReloadBoundary,
 }}
 
@@ -125,7 +126,7 @@ save_state::runtime_state! {
 /// Square wave in ticks of the PIT clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Tone {
-    reload: u16,
+    reload: u32,
     /// First tick of the high part or of the low part of a period.
     start_tick: u64,
     /// Whether the high part is at `start_tick`.
@@ -134,7 +135,7 @@ struct Tone {
 
 impl Tone {
     /// Creates a tone with the start of its first period at `start_tick`.
-    fn new(reload: u16, start_tick: u64) -> Self {
+    fn new(reload: u32, start_tick: u64) -> Self {
         Self {
             reload,
             start_tick,
@@ -159,7 +160,7 @@ impl Tone {
 
     /// Mean level of a period.
     fn mean_level(self) -> f32 {
-        BEEPER_LEVEL * f32::from(self.reload % 2) / f32::from(self.reload)
+        BEEPER_LEVEL * (self.reload % 2) as f32 / self.reload as f32
     }
 
     /// Level of the square wave from `tick` on.
@@ -200,7 +201,7 @@ impl Tone {
     }
 
     /// Returns the tone with a new count from the edge at `tick` on.
-    fn with_reload(self, reload: u16, tick: u64) -> Self {
+    fn with_reload(self, reload: u32, tick: u64) -> Self {
         Self {
             reload,
             start_tick: tick,
@@ -235,7 +236,7 @@ impl Beeper {
     /// at the start of the output.
     pub fn new(kind: BeeperKind, cycle_clock: Clock, pit_clock_hz: u32) -> Self {
         let reload = match kind {
-            BeeperKind::Fixed { hz } if hz > 0 => (pit_clock_hz / hz) as u16,
+            BeeperKind::Fixed { hz } if hz > 0 => pit_clock_hz / hz,
             BeeperKind::Fixed { .. } | BeeperKind::PitDriven => 0,
         };
         Self {
@@ -299,12 +300,13 @@ impl Beeper {
         }
     }
 
-    /// Loads the PIT counter at `cycle`. The tone starts a new period.
+    /// Loads the PIT counter at `cycle`. The tone starts a new period of `reload` ticks. A period
+    /// below 2 ticks is silent.
     ///
     /// On [`BeeperKind::Fixed`] machines (PC-9801 first/E/F/M) PIT ch1 is the
     /// memory-refresh generator and writes must not change the audible tone -
     /// this function is a no-op in that case.
-    pub fn set_pit_reload(&mut self, reload: u16, cycle: u64) {
+    pub fn set_pit_reload(&mut self, reload: u32, cycle: u64) {
         self.load_counter(reload, None, cycle);
     }
 
@@ -312,11 +314,11 @@ impl Beeper {
     /// first `boundary` of the tone from this cycle on.
     ///
     /// The rules of [`Self::set_pit_reload`] for [`BeeperKind::Fixed`] apply.
-    pub fn defer_pit_reload(&mut self, reload: u16, boundary: ReloadBoundary, cycle: u64) {
+    pub fn defer_pit_reload(&mut self, reload: u32, boundary: ReloadBoundary, cycle: u64) {
         self.load_counter(reload, Some(boundary), cycle);
     }
 
-    fn load_counter(&mut self, reload: u16, boundary: Option<ReloadBoundary>, cycle: u64) {
+    fn load_counter(&mut self, reload: u32, boundary: Option<ReloadBoundary>, cycle: u64) {
         match self.kind {
             BeeperKind::Fixed { .. } => {}
             BeeperKind::PitDriven => {
@@ -537,8 +539,8 @@ mod tests {
         Gate(bool),
         /// The buzzer and the gate of the counter.
         Gates(bool, bool),
-        Load(u16),
-        Reload(u16, ReloadBoundary),
+        Load(u32),
+        Reload(u32, ReloadBoundary),
     }
 
     const SCENE_END: u64 = 400_000;
@@ -600,7 +602,7 @@ mod tests {
     }
 
     /// Steps a counter tick by tick and writes its level at every cycle of a change.
-    fn play_reference(actions: &[(u64, Action)], reload: u16, end: u64) -> Vec<f32> {
+    fn play_reference(actions: &[(u64, Action)], reload: u32, end: u64) -> Vec<f32> {
         let (mut reload, mut count) = (reload, 0);
         let (mut gate_open, mut counter_gate) = (false, true);
         // Voltages of the speaker input and of the capacitor. The low output is at 0.
@@ -858,7 +860,7 @@ mod tests {
         let cycle_clock = Clock::new(Rate::from_hertz(cycle_hertz));
         let mut beeper = Beeper::new(BeeperKind::PitDriven, cycle_clock, pit_clock_hz);
         let mut mixer = StereoMixer::default();
-        beeper.set_pit_reload(u16::MAX, 0);
+        beeper.set_pit_reload(65_536, 0);
         beeper.set_buzzer_enabled(true, gate_cycle);
         let end = cycle_clock.ticks_before(Clock::new(Rate::from_hertz(48_000)).time(END_FRAME));
         mixer.open_block(cycle_clock.time(end));
@@ -890,7 +892,7 @@ mod tests {
     }
 
     /// Returns the settled output of a gated tone.
-    fn settled_output(reload: u16) -> Vec<f32> {
+    fn settled_output(reload: u32) -> Vec<f32> {
         let actions = [(0, Action::Load(reload)), (0, Action::Gate(true))];
         let output = play(
             &mut beeper(BeeperKind::PitDriven),
@@ -909,12 +911,25 @@ mod tests {
             let mean = if reload % 2 == 0 {
                 0.0
             } else {
-                0.5 / f32::from(reload)
+                0.5 / reload as f32
             };
             for sample in settled_output(reload) {
                 assert!((sample - mean).abs() < 1e-5, "reload {reload}: {sample}");
             }
         }
+    }
+
+    #[test]
+    fn longest_period_has_two_equal_parts() {
+        let actions = [(0, Action::Load(65_536)), (0, Action::Gate(true))];
+        let output = play(
+            &mut beeper(BeeperKind::PitDriven),
+            &mut StereoMixer::default(),
+            &actions,
+            39_936,
+            0..SCENE_END,
+        );
+        assert_close(&output, &play_reference(&actions, 0, SCENE_END));
     }
 
     #[test]
@@ -992,7 +1007,7 @@ mod tests {
                     for change in 0..500 {
                         let cycle = start + change * 79;
                         beeper.set_buzzer_enabled(change % 2 == 0, cycle);
-                        beeper.set_pit_reload(20 + change as u16, cycle);
+                        beeper.set_pit_reload(20 + change as u32, cycle);
                         beeper.defer_pit_reload(30, ReloadBoundary::HalfPeriod, cycle);
                     }
                     mixer.open_block(CYCLE_CLOCK.time(start + 39_936));
