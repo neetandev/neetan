@@ -186,16 +186,17 @@ impl<T: TraceSink> AtBus<T> {
         while let Some(request) = self.sound_blaster_16.dma_request(self.current_cycle) {
             let mut data: StackVec<u8, 4> = StackVec::new();
             let mut transferred_bytes = 0;
-            let mut terminal_count = false;
-            while transferred_bytes < request.byte_count && !terminal_count {
+            while transferred_bytes < request.byte_count
+                && self.dma.channel_unmasked(request.channel)
+            {
                 let step = self.dma.transfer_step(request.channel);
                 transferred_bytes += step.byte_count;
-                terminal_count = step.terminal_count;
                 if step.verify {
                     continue;
                 }
                 for address in step.address..step.address + step.byte_count as u32 {
-                    if let Some(byte) = request.recorded_byte {
+                    if let Some(recorded_data) = request.recorded_data {
+                        let byte = recorded_data[data.len()];
                         self.memory.write_physical(address, byte);
                         data.push(byte);
                     } else {
@@ -204,7 +205,7 @@ impl<T: TraceSink> AtBus<T> {
                 }
             }
             self.sound_blaster_16
-                .complete_dma_request(&data, terminal_count, self.current_cycle);
+                .complete_dma_request(&data, self.current_cycle);
         }
         self.schedule_sb16_dma();
         self.process_sb16_actions();

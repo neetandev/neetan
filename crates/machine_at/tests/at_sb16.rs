@@ -29,7 +29,9 @@ fn build_bus() -> AtBus {
         vga_bios: vec![0u8; 0x8000],
         hle: false,
     };
-    AtBus::new(CPU_CLOCK_HZ, 16 << 20, roms, OUTPUT_SAMPLE_RATE)
+    let mut bus = AtBus::new(CPU_CLOCK_HZ, 16 << 20, roms, OUTPUT_SAMPLE_RATE);
+    bus.io_write_byte(0xD4, 0x00); // unmask the cascade channel 4
+    bus
 }
 
 fn dsp_reset(bus: &mut AtBus) {
@@ -166,7 +168,7 @@ fn at_sb16_8bit_mono_1khz_on_channel_1() {
     let cycles_needed = (num_frames as u64 * CPU_CLOCK_HZ as u64).div_ceil(pcm_rate as u64);
     advance_clock_with_events(&mut bus, cycles_needed);
 
-    // Terminal count on a single transfer raises the 8-bit IRQ.
+    // The end of a single transfer raises the 8-bit IRQ.
     assert_eq!(mixer_read(&mut bus, 0x82) & 0x01, 0x01, "8-bit IRQ pending");
 
     let mut output = vec![0.0f32; 10_000 * 2];
@@ -202,7 +204,7 @@ fn at_sb16_16bit_mono_1khz_on_channel_5() {
     let cycles_needed = (num_frames as u64 * CPU_CLOCK_HZ as u64).div_ceil(pcm_rate as u64);
     advance_clock_with_events(&mut bus, cycles_needed);
 
-    // Terminal count on a single transfer raises the 16-bit IRQ.
+    // The end of a single transfer raises the 16-bit IRQ.
     assert_eq!(
         mixer_read(&mut bus, 0x82) & 0x02,
         0x02,
@@ -242,4 +244,131 @@ fn at_sb16_dma_counter_follows_the_played_samples() {
             u64::from(FRAMES) - 1 - sample
         );
     }
+}
+
+/// Sample rate of the block tests in Hz.
+const BLOCK_SAMPLE_RATE: u16 = 22_050;
+
+/// Writes a transfer command with a mode byte and the length of `samples` samples.
+fn dsp_start_transfer(bus: &mut AtBus, command: u8, mode: u8, samples: u16) {
+    let [length_low, length_high] = (samples - 1).to_le_bytes();
+    for value in [command, mode, length_low, length_high] {
+        dsp_write(bus, value);
+    }
+}
+
+/// Advances the bus to the middle between the sample `sample` and the next one.
+fn advance_past_sample(bus: &mut AtBus, sample: u64) {
+    let cycle = (2 * sample + 1) * u64::from(CPU_CLOCK_HZ) / (2 * u64::from(BLOCK_SAMPLE_RATE));
+    bus.set_current_cycle(cycle);
+}
+
+/// Returns whether the interrupt controller has a request of the default SB16 line IRQ 5.
+fn is_irq_requested(bus: &mut AtBus) -> bool {
+    bus.io_write_byte(0x20, 0x0A); // select the request register
+    bus.io_read_byte(0x20) & 0x20 != 0
+}
+
+/// Plays up to `last_sample` and returns the samples that raised an interrupt. Every interrupt
+/// is acknowledged.
+fn interrupt_samples(bus: &mut AtBus, last_sample: u64) -> Vec<u64> {
+    let mut samples = Vec::new();
+    for sample in 1..=last_sample {
+        advance_past_sample(bus, sample);
+        if is_irq_requested(bus) {
+            samples.push(sample);
+            bus.io_read_byte(0x022E);
+            bus.io_read_byte(0x022F);
+            assert!(!is_irq_requested(bus));
+        }
+    }
+    samples
+}
+
+#[test]
+fn at_sb16_reset_clears_a_pending_interrupt() {
+    for command in [0xF2, 0xF3] {
+        let mut bus = build_bus();
+        dsp_write(&mut bus, command);
+        assert!(is_irq_requested(&mut bus));
+        bus.io_write_byte(SB16_DSP_RESET, 0x01);
+        assert!(!is_irq_requested(&mut bus));
+        assert_eq!(mixer_read(&mut bus, 0x82) & 0x03, 0x00);
+    }
+}
+
+#[test]
+fn at_sb16_recording_stores_the_silence_of_the_mode() {
+    for (command, mode, silence) in [
+        (0xC8, 0x00, [0x80, 0x80]),
+        (0xC8, 0x10, [0x00, 0x00]),
+        (0xB8, 0x00, [0x00, 0x80]),
+        (0xB8, 0x10, [0x00, 0x00]),
+    ] {
+        let mut bus = build_bus();
+        setup_voice(&mut bus);
+        write_pcm_to_ram(&mut bus, RAM_BASE, &[0xAA; 100]);
+        program_dma_channel1(&mut bus, RAM_BASE, 100);
+        bus.io_write_byte(0x0B, 0x45); // single, write, increment, channel 1
+        program_dma_channel5(&mut bus, RAM_BASE, 50);
+        bus.io_write_byte(0xD6, 0x45); // single, write, increment, local channel 1
+        dsp_start_transfer(&mut bus, command, mode, 100);
+        advance_past_sample(&mut bus, 200);
+        for (index, expected) in (0..100).zip(silence.into_iter().cycle()) {
+            assert_eq!(bus.read_byte(RAM_BASE + index), expected);
+        }
+    }
+}
+
+#[test]
+fn at_sb16_block_ends_after_the_count_of_the_dsp() {
+    for (command, mode) in [(0xC0, 0x00), (0xB0, 0x10)] {
+        let start = |controller_samples, auto_init_bit: u8, dsp_samples, command| {
+            let mut bus = build_bus();
+            setup_voice(&mut bus);
+            dsp_set_sample_rate(&mut bus, BLOCK_SAMPLE_RATE);
+            program_dma_channel1(&mut bus, RAM_BASE, controller_samples);
+            bus.io_write_byte(0x0B, 0x49 | auto_init_bit);
+            program_dma_channel5(&mut bus, RAM_BASE, controller_samples);
+            bus.io_write_byte(0xD6, 0x49 | auto_init_bit);
+            dsp_start_transfer(&mut bus, command, mode, dsp_samples);
+            bus
+        };
+        let auto_init = command | 0x04;
+        let mut bus = start(100, 0x00, 100, command);
+        assert_eq!(interrupt_samples(&mut bus, 500), [100]);
+        let mut bus = start(100, 0x10, 100, auto_init);
+        assert_eq!(interrupt_samples(&mut bus, 450), [100, 200, 300, 400]);
+        let mut bus = start(100, 0x10, 250, auto_init);
+        assert_eq!(interrupt_samples(&mut bus, 600), [250, 500]);
+        let mut bus = start(100, 0x00, 100, auto_init);
+        assert_eq!(interrupt_samples(&mut bus, 500), [100]);
+    }
+}
+
+#[test]
+fn at_sb16_holds_the_last_sample_after_the_end_of_the_controller() {
+    let mut bus = build_bus();
+    setup_voice(&mut bus);
+    dsp_set_sample_rate(&mut bus, BLOCK_SAMPLE_RATE);
+    write_pcm_to_ram(&mut bus, RAM_BASE, &[0xC0; 100]);
+    write_pcm_to_ram(&mut bus, RAM_BASE + 100, &[0x20; 1_000]);
+    program_dma_channel1(&mut bus, RAM_BASE, 100);
+    dsp_start_transfer(&mut bus, 0xC0, 0x00, 200);
+    assert!(interrupt_samples(&mut bus, 1_000).is_empty());
+    let mut output = vec![0.0f32; 2_000 * 2];
+    let count = bus.generate_audio_samples(1.0, &mut output);
+    let level = output[count - 1];
+    assert!(level > 0.1);
+    assert!(
+        output[2 * 200..count]
+            .iter()
+            .all(|sample| (sample - level).abs() < 1e-4)
+    );
+
+    program_dma_channel1(&mut bus, RAM_BASE, 100);
+    advance_past_sample(&mut bus, 1_099);
+    assert!(!is_irq_requested(&mut bus));
+    advance_past_sample(&mut bus, 1_100);
+    assert!(is_irq_requested(&mut bus));
 }

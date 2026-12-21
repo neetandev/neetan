@@ -2823,9 +2823,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
     fn process_soundboard_sb16_actions(&mut self) {
         if let Some(ref mut sb16) = self.sound_blaster_16 {
             let next_dma_cycle = sb16.next_dma_cycle();
-            let dsp_dma_format = sb16.state.dsp.dma_format;
-            let dsp_dma_channel = sb16.state.dsp.dma_channel as usize;
-            let dsp_dma_channel_register = sb16.state.dsp.dma_channel_register;
             for action in sb16.drain_actions() {
                 match *action {
                     SoundboardSb16Action::ScheduleTimer { kind, fire_cycle } => {
@@ -2855,25 +2852,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
                         );
                     }
                     SoundboardSb16Action::StartDma { channel: _ } => {
-                        // When high-DMA channels are configured and the
-                        // transfer is 16-bit, the software may have
-                        // programmed the DMA controller with ISA-style word
-                        // count and word address. Convert to byte-based
-                        // values for the PC-98 8-bit DMA controller.
-                        let high_dma_16bit = dsp_dma_channel_register & 0xE0 != 0
-                            && device::sound_blaster_16::dma_format_is_16bit(dsp_dma_format);
-                        if high_dma_16bit {
-                            let ch = &mut self.dma.state.channels[dsp_dma_channel];
-                            // Word count -> byte count.
-                            let byte_count = (u32::from(ch.start_count) + 1) * 2 - 1;
-                            ch.start_count = byte_count as u16;
-                            ch.count = ch.start_count;
-                            // Word address -> byte address (within 64K page).
-                            let byte_address = ch.start_address.wrapping_shl(1);
-                            ch.start_address = byte_address;
-                            ch.address = byte_address;
-                        }
-
                         if let Some(cycle) = next_dma_cycle {
                             self.scheduler.schedule(Event98::Sb16DspDma, cycle);
                         }
@@ -2930,20 +2908,25 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .and_then(|sb16| sb16.dma_request(self.current_cycle))
         {
             let mut data: StackVec<u8, 4> = StackVec::new();
-            let mut terminal_count = false;
-            while data.len() < request.byte_count && !terminal_count {
-                let step = self.dma.transfer_step(request.channel);
-                terminal_count = step.terminal_count;
-                let address = step.address & address_mask;
-                if let Some(byte) = request.recorded_byte {
-                    self.write_byte_with_access_page(address, byte);
-                    data.push(byte);
+            while data.len() < request.byte_count && self.dma.channel_unmasked(request.channel) {
+                let (step, step_bytes) = if request.counts_words {
+                    (self.dma.transfer_word_step(request.channel), 2)
                 } else {
-                    data.push(self.read_byte_with_access_page(address));
+                    (self.dma.transfer_step(request.channel), 1)
+                };
+                for address in step.address..step.address + step_bytes {
+                    let address = address & address_mask;
+                    if let Some(recorded_data) = request.recorded_data {
+                        let byte = recorded_data[data.len()];
+                        self.write_byte_with_access_page(address, byte);
+                        data.push(byte);
+                    } else {
+                        data.push(self.read_byte_with_access_page(address));
+                    }
                 }
             }
             if let Some(ref mut sb16) = self.sound_blaster_16 {
-                sb16.complete_dma_request(&data, terminal_count, self.current_cycle);
+                sb16.complete_dma_request(&data, self.current_cycle);
             }
         }
         if let Some(cycle) = self

@@ -189,3 +189,24 @@ fn transfer_steps_report_address_width_and_terminal_count() {
     assert!(dma.transfer_step(1).verify);
     assert_eq!(dma.controllers[0].state.channels[1].count, 4);
 }
+
+#[test]
+fn terminal_count_masks_the_channel_without_auto_init() {
+    for channel in [1, 5] {
+        for (mode, is_unmasked) in [(0x49, false), (0x59, true)] {
+            let mut dma = AtDma::new();
+            dma.io_write(0x0F, 0x00);
+            dma.io_write(0xDE, 0x00);
+            dma.io_write(if channel == 1 { 0x0B } else { 0xD6 }, mode);
+            if channel == 1 {
+                program_byte_channel(&mut dma, channel, 0x1000, 1);
+            } else {
+                program_word_channel(&mut dma, channel, 0x1000, 1);
+            }
+            dma.transfer_step(channel);
+            assert!(dma.channel_unmasked(channel));
+            assert!(dma.transfer_step(channel).terminal_count);
+            assert_eq!(dma.channel_unmasked(channel), is_unmasked);
+        }
+    }
+}

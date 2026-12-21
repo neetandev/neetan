@@ -67,6 +67,12 @@ const LARGEST_RATE_DIVISOR: u32 = 256;
 /// Largest DMA block in bytes. It has 65536 samples of 16 bits.
 const LARGEST_DMA_BLOCK_BYTES: u32 = 0x2_0000;
 
+/// Largest block size of 8-bit samples in bytes that a program selects.
+const LARGEST_PROGRAMMED_BLOCK_BYTES: u32 = 0x1_0000;
+
+/// Block size of 8-bit samples in bytes after a reset.
+const RESET_BLOCK_BYTES: u32 = 0x8000;
+
 /// Largest number of parameter bytes of a DSP command.
 const MOST_COMMAND_PARAMETERS: usize = 3;
 
@@ -102,30 +108,70 @@ const AT_MIXER_IRQ_5: u8 = 0x02;
 /// PC/AT mixer register 0x81 value selecting 8-bit DMA 1 (bit 1) and 16-bit DMA 5 (bit 5).
 const AT_MIXER_DMA_1_AND_5: u8 = 0x22;
 
+/// Mixer register 0x81 bits that select a high DMA channel.
+const MIXER_HIGH_DMA_CHANNELS: u8 = 0xE0;
+
+/// Mode byte bit of the commands 0xBx and 0xCx for signed samples.
+const TRANSFER_MODE_SIGNED: u8 = 0x10;
+/// Mode byte bit of the commands 0xBx and 0xCx for stereo samples.
+const TRANSFER_MODE_STEREO: u8 = 0x20;
+
+/// DMA format without flags, unsigned 8-bit mono samples.
 const DMA_FORMAT_UNSIGNED_8_MONO: u8 = 0;
-const DMA_FORMAT_UNSIGNED_8_STEREO: u8 = 1;
-const DMA_FORMAT_SIGNED_16_MONO: u8 = 2;
-const DMA_FORMAT_SIGNED_16_STEREO: u8 = 3;
+/// DMA format flag of two channels.
+const DMA_FORMAT_STEREO: u8 = 0x01;
+/// DMA format flag of 16-bit samples.
+const DMA_FORMAT_16BIT: u8 = 0x02;
+/// DMA format flag of signed samples.
+const DMA_FORMAT_SIGNED: u8 = 0x04;
+/// All flags of a DMA format.
+const DMA_FORMAT_FLAGS: u8 = DMA_FORMAT_STEREO | DMA_FORMAT_16BIT | DMA_FORMAT_SIGNED;
+
+/// Bytes of the largest sample frame.
+const LARGEST_FRAME_BYTES: usize = 4;
 
 /// Returns the number of bytes per sample frame for the given DMA format.
 pub(crate) fn dma_format_bytes_per_sample(format: u8) -> u32 {
-    match format {
-        DMA_FORMAT_UNSIGNED_8_MONO => 1,
-        DMA_FORMAT_UNSIGNED_8_STEREO => 2,
-        DMA_FORMAT_SIGNED_16_MONO => 2,
-        DMA_FORMAT_SIGNED_16_STEREO => 4,
-        _ => 1,
-    }
+    (1 + u32::from(dma_format_is_16bit(format))) * (1 + u32::from(dma_format_is_stereo(format)))
 }
 
 /// Returns whether the given DMA format uses 16-bit samples.
-pub fn dma_format_is_16bit(format: u8) -> bool {
-    format == DMA_FORMAT_SIGNED_16_MONO || format == DMA_FORMAT_SIGNED_16_STEREO
+fn dma_format_is_16bit(format: u8) -> bool {
+    format & DMA_FORMAT_16BIT != 0
 }
 
 /// Returns whether the given DMA format has two channels.
 fn dma_format_is_stereo(format: u8) -> bool {
-    format == DMA_FORMAT_UNSIGNED_8_STEREO || format == DMA_FORMAT_SIGNED_16_STEREO
+    format & DMA_FORMAT_STEREO != 0
+}
+
+/// Returns whether the given DMA format uses signed samples.
+fn dma_format_is_signed(format: u8) -> bool {
+    format & DMA_FORMAT_SIGNED != 0
+}
+
+/// Returns the DMA format of a command 0xBx or 0xCx with the mode byte `mode`.
+fn dma_format_of_mode(mode: u8, is_16bit: bool) -> u8 {
+    let mut format = DMA_FORMAT_UNSIGNED_8_MONO;
+    if is_16bit {
+        format |= DMA_FORMAT_16BIT;
+    }
+    if mode & TRANSFER_MODE_STEREO != 0 {
+        format |= DMA_FORMAT_STEREO;
+    }
+    if mode & TRANSFER_MODE_SIGNED != 0 {
+        format |= DMA_FORMAT_SIGNED;
+    }
+    format
+}
+
+/// Returns the bytes of a silent sample frame in the given DMA format.
+fn silent_frame(format: u8) -> [u8; LARGEST_FRAME_BYTES] {
+    match (dma_format_is_signed(format), dma_format_is_16bit(format)) {
+        (true, _) => [0x00; LARGEST_FRAME_BYTES],
+        (false, false) => [0x80; LARGEST_FRAME_BYTES],
+        (false, true) => [0x00, 0x80, 0x00, 0x80],
+    }
 }
 
 fn mixer_default_registers() -> [u8; 256] {
@@ -179,7 +225,7 @@ pub struct Sb16DspState {
     pub output_buffer: VecDeque<u8>,
     /// Test register (written via 0xE4, read via 0xE8).
     pub test_register: u8,
-    /// Speaker on/off state.
+    /// Speaker status that the command 0xD8 returns.
     pub speaker_enabled: bool,
     /// Clock of the sample rate in Hz.
     pub rate_clock_hz: u32,
@@ -191,10 +237,14 @@ pub struct Sb16DspState {
     pub dma_active: bool,
     /// Whether auto-init mode is enabled.
     pub dma_auto_init: bool,
-    /// DMA PCM format (DMA_FORMAT_* constants).
+    /// DMA PCM format (DMA_FORMAT_* flags).
     pub dma_format: u8,
-    /// Block transfer size in bytes (set by command 0x48 or DMA start commands).
-    pub dma_block_size: u32,
+    /// Block size in bytes for the 8-bit start commands without a length parameter and for the
+    /// next blocks of an 8-bit auto-init transfer.
+    pub programmed_block_size: u32,
+    /// Block size in bytes of the last 16-bit start command for the next blocks of a 16-bit
+    /// auto-init transfer.
+    pub block_size_16bit: u32,
     /// Bytes remaining in current block.
     pub dma_bytes_remaining: u32,
     /// Active DMA channel used for the current transfer.
@@ -229,7 +279,8 @@ impl Default for Sb16DspState {
             dma_active: false,
             dma_auto_init: false,
             dma_format: DMA_FORMAT_UNSIGNED_8_MONO,
-            dma_block_size: 0,
+            programmed_block_size: RESET_BLOCK_BYTES,
+            block_size_16bit: 0,
             dma_bytes_remaining: 0,
             dma_channel: 3,
             dma_channel_low: 1,
@@ -268,8 +319,9 @@ impl Sb16DspState {
             && is_channel_valid
             && is_low_channel(self.dma_channel_low)
             && is_high_channel(self.dma_channel_high)
-            && self.dma_format <= DMA_FORMAT_SIGNED_16_STEREO
-            && self.dma_block_size <= LARGEST_DMA_BLOCK_BYTES
+            && self.dma_format <= DMA_FORMAT_FLAGS
+            && (1..=LARGEST_PROGRAMMED_BLOCK_BYTES).contains(&self.programmed_block_size)
+            && self.block_size_16bit <= LARGEST_DMA_BLOCK_BYTES
             && self.dma_bytes_remaining <= LARGEST_DMA_BLOCK_BYTES
             && self.input_buffer.len() + usize::from(self.params_needed) <= MOST_COMMAND_PARAMETERS
     }
@@ -425,12 +477,16 @@ fn dsp_params_needed(cmd: u8) -> u8 {
         0x14 => 2,        // 8-bit DMA single (length_lo, length_hi)
         0x16 | 0x17 => 2, // 2-bit ADPCM
         0x1C => 0,        // 8-bit auto-init
+        0x24 => 2,        // 8-bit DMA single input (length_lo, length_hi)
+        0x2C => 0,        // 8-bit auto-init input
         0x40 => 1,        // Set time constant
         0x41 | 0x42 => 2, // Set sample rate (rate_hi, rate_lo)
         0x48 => 2,        // Set block size (size_lo, size_hi)
         0x74..=0x77 => 2, // 4-bit ADPCM
         0x7D..=0x7F => 0, // ADPCM auto-init
         0x80 => 2,        // Pause DAC duration
+        0x90 => 0,        // 8-bit high-speed auto-init
+        0x91 => 0,        // 8-bit high-speed DMA single
         0xB0..=0xBF => 3, // 16-bit DMA (mode, length_lo, length_hi)
         0xC0..=0xCF => 3, // 8-bit DMA (mode, length_lo, length_hi)
         0xD0 => 0,        // Pause 8-bit DMA
@@ -460,8 +516,10 @@ pub struct Sb16DmaRequest {
     pub channel: usize,
     /// Number of bytes.
     pub byte_count: usize,
-    /// Value of every byte that a recording stores in memory. A playback reads the bytes.
-    pub recorded_byte: Option<u8>,
+    /// Whether the address and count registers of the channel count 16-bit words.
+    pub counts_words: bool,
+    /// Bytes that a recording stores in memory. A playback reads the bytes.
+    pub recorded_data: Option<[u8; LARGEST_FRAME_BYTES]>,
 }
 
 /// Creative Sound Blaster 16, specialized at compile time for `PLATFORM`
@@ -542,7 +600,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             &state.converter,
             board.dsp.sample_rate(),
             board.dsp.dma_format,
-            Self::transfer_bytes(board.dsp.dma_format),
+            Self::transfer_bytes(&board.dsp),
         )?;
         self.opl3.restore_state(state.opl3)?;
         self.converter.replace_state(state.converter)?;
@@ -585,7 +643,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         }
     }
 
-    /// Passes the volumes of the mixer and the speaker switch to the OPL3 and the converter.
+    /// Passes the volumes of the mixer to the OPL3 and the converter.
     fn apply_gains(&mut self, current_cycle: u64) {
         let registers = &self.state.mixer.registers;
         let volumes = |left: usize, right: usize| {
@@ -595,11 +653,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             ]
         };
         let opl3_gain = volumes(0x34, 0x35);
-        let voice_gain = if self.state.dsp.speaker_enabled {
-            volumes(0x32, 0x33)
-        } else {
-            [0.0; 2]
-        };
+        let voice_gain = volumes(0x32, 0x33);
         self.opl3.set_fm_gain(opl3_gain, current_cycle);
         self.sync_converter(current_cycle);
         self.converter.set_gain(voice_gain, current_cycle);
@@ -610,12 +664,13 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         self.sync_converter(current_cycle);
         if value == 0xC6 {
             // Special reset used by Creative's PC-98 driver for ASP detection.
-            // Clears output buffer and resets command state, but does NOT
-            // push 0xAA and does NOT block subsequent commands.
+            // Clears output buffer, pending interrupts and command state, but
+            // does NOT push 0xAA and does NOT block subsequent commands.
             self.state.dsp.output_buffer.clear();
             self.state.dsp.command = 0;
             self.state.dsp.params_needed = 0;
             self.state.dsp.input_buffer.clear();
+            self.clear_dsp_interrupts();
             if self.state.dsp.dma_active {
                 self.state.dsp.dma_active = false;
                 self.pending_dsp_actions.push(SoundboardSb16Action::StopDma);
@@ -627,6 +682,9 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             self.state.dsp.params_needed = 0;
             self.state.dsp.input_buffer.clear();
             self.state.dsp.output_buffer.clear();
+            self.state.dsp.speaker_enabled = false;
+            self.state.dsp.programmed_block_size = RESET_BLOCK_BYTES;
+            self.clear_dsp_interrupts();
             self.converter.reset(current_cycle);
             if self.state.dsp.dma_active {
                 self.state.dsp.dma_active = false;
@@ -637,6 +695,13 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             self.state.dsp.reset_active = false;
             self.state.dsp.output_buffer.push_back(0xAA);
         }
+    }
+
+    /// Clears the pending 8-bit and 16-bit interrupts of the DSP.
+    fn clear_dsp_interrupts(&mut self) {
+        self.state.dsp.irq_pending_8bit = false;
+        self.state.dsp.irq_pending_16bit = false;
+        self.update_merged_irq();
     }
 
     /// Reads the DSP reset port.
@@ -734,24 +799,35 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
                     .write_direct(unsigned_level(params[0]), current_cycle);
             }
 
-            // 8-bit DMA single transfer
-            0x14 if params.len() >= 2 => {
+            // 8-bit DMA single output or input
+            0x14 | 0x24 if params.len() >= 2 => {
                 let length = params[0] as u32 | ((params[1] as u32) << 8);
                 self.start_dma(
                     DMA_FORMAT_UNSIGNED_8_MONO,
                     length + 1,
                     false,
-                    false,
+                    cmd == 0x24,
                     current_cycle,
                 );
             }
 
-            // 8-bit auto-init DMA
-            0x1C => {
+            // 8-bit auto-init DMA output or input
+            0x1C | 0x2C | 0x90 => {
                 self.start_dma(
                     DMA_FORMAT_UNSIGNED_8_MONO,
-                    self.state.dsp.dma_block_size,
+                    self.state.dsp.programmed_block_size,
                     true,
+                    cmd == 0x2C,
+                    current_cycle,
+                );
+            }
+
+            // 8-bit high-speed DMA single output
+            0x91 => {
+                self.start_dma(
+                    DMA_FORMAT_UNSIGNED_8_MONO,
+                    self.state.dsp.programmed_block_size,
+                    false,
                     false,
                     current_cycle,
                 );
@@ -777,7 +853,8 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
 
             // Set block size
             0x48 if params.len() >= 2 => {
-                self.state.dsp.dma_block_size = (params[0] as u32 | ((params[1] as u32) << 8)) + 1;
+                self.state.dsp.programmed_block_size =
+                    (params[0] as u32 | ((params[1] as u32) << 8)) + 1;
             }
 
             // Pause DAC duration (stub)
@@ -789,15 +866,11 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
                 let is_input = cmd & 0x08 != 0;
                 let mode = params[0];
                 let length = (params[1] as u32 | ((params[2] as u32) << 8)) + 1;
-                let stereo = mode & 0x20 != 0;
-                let format = if stereo {
-                    DMA_FORMAT_SIGNED_16_STEREO
-                } else {
-                    DMA_FORMAT_SIGNED_16_MONO
-                };
+                let format = dma_format_of_mode(mode, true);
                 // Length counts individual 16-bit samples (both channels
                 // interleaved for stereo). Each sample is 2 bytes.
                 let byte_length = length * 2;
+                self.state.dsp.block_size_16bit = byte_length;
                 self.start_dma(format, byte_length, auto_init, is_input, current_cycle);
             }
 
@@ -807,12 +880,8 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
                 let is_input = cmd & 0x08 != 0;
                 let mode = params[0];
                 let length = (params[1] as u32 | ((params[2] as u32) << 8)) + 1;
-                let stereo = mode & 0x20 != 0;
-                let format = if stereo {
-                    DMA_FORMAT_UNSIGNED_8_STEREO
-                } else {
-                    DMA_FORMAT_UNSIGNED_8_MONO
-                };
+                let format = dma_format_of_mode(mode, false);
+                self.state.dsp.programmed_block_size = length;
                 self.start_dma(format, length, auto_init, is_input, current_cycle);
             }
 
@@ -825,13 +894,11 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             // Speaker on
             0xD1 => {
                 self.state.dsp.speaker_enabled = true;
-                self.apply_gains(current_cycle);
             }
 
             // Speaker off
             0xD3 => {
                 self.state.dsp.speaker_enabled = false;
-                self.apply_gains(current_cycle);
             }
 
             // Continue 8-bit DMA
@@ -941,10 +1008,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         self.state.dsp.dma_format = format;
         self.state.dsp.dma_auto_init = auto_init;
         self.state.dsp.dma_is_recording = recording;
-        if byte_length > 0 {
-            self.state.dsp.dma_block_size = byte_length;
-        }
-        self.state.dsp.dma_bytes_remaining = self.state.dsp.dma_block_size;
+        self.state.dsp.dma_bytes_remaining = byte_length;
         if PLATFORM == SB16_PLATFORM_ISA_AT {
             // The PC/AT routes 8-bit transfers through the low channel and
             // 16-bit transfers through the high channel.
@@ -958,13 +1022,19 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         self.continue_dma(current_cycle);
     }
 
-    /// Bytes of one DMA cycle in the DMA format `format`.
-    fn transfer_bytes(format: u8) -> usize {
-        if PLATFORM == SB16_PLATFORM_ISA_AT && dma_format_is_16bit(format) {
-            2
-        } else {
-            1
-        }
+    /// Returns whether the registers of the DMA channel count 16-bit words.
+    ///
+    /// The PC/AT transfers 16-bit samples on a word channel. A PC-98 program that selects a high
+    /// DMA channel in the mixer writes a word address and a word count to the single controller.
+    fn counts_words(dsp: &Sb16DspState) -> bool {
+        dma_format_is_16bit(dsp.dma_format)
+            && (PLATFORM == SB16_PLATFORM_ISA_AT
+                || dsp.dma_channel_register & MIXER_HIGH_DMA_CHANNELS != 0)
+    }
+
+    /// Bytes of one DMA cycle.
+    fn transfer_bytes(dsp: &Sb16DspState) -> usize {
+        1 + usize::from(Self::counts_words(dsp))
     }
 
     /// Transfers the rest of the present block.
@@ -1146,7 +1216,12 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             // high-DMA detection during 16-bit transfers, and both low and
             // high channels collapse onto PC-98 DMA channel 0 or 3.
             let masked = value & !0x14;
+            let counted_words = Self::counts_words(&self.state.dsp);
             self.state.dsp.dma_channel_register = masked;
+            if Self::counts_words(&self.state.dsp) != counted_words {
+                // A word cycle does not fit into a frame with an odd number of bytes.
+                self.converter.discard_incomplete_frame();
+            }
             if masked & 0x21 != 0 {
                 self.state.dsp.dma_channel = 0;
             }
@@ -1195,23 +1270,20 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         if !dsp.dma_active || !self.converter.is_sample_due(current_cycle) {
             return None;
         }
-        let recorded_byte = if dma_format_is_16bit(dsp.dma_format) {
-            0x00
-        } else {
-            0x80
-        };
         Some(Sb16DmaRequest {
             channel: usize::from(dsp.dma_channel),
             byte_count: self.converter.missing_bytes(dsp.dma_format),
-            recorded_byte: dsp.dma_is_recording.then_some(recorded_byte),
+            counts_words: Self::counts_words(dsp),
+            recorded_data: dsp.dma_is_recording.then(|| silent_frame(dsp.dma_format)),
         })
     }
 
     /// Completes the transfer of [`Self::dma_request`].
     ///
     /// `data` holds the transferred bytes. The DMA controller transfers less than requested in
-    /// verify mode or at its terminal count. A terminal count also ends the block of the DSP.
-    pub fn complete_dma_request(&mut self, data: &[u8], terminal_count: bool, current_cycle: u64) {
+    /// verify mode or while its channel is masked. Only the transferred bytes count for the block
+    /// of the DSP.
+    pub fn complete_dma_request(&mut self, data: &[u8], current_cycle: u64) {
         let dsp = &mut self.state.dsp;
         if dsp.dma_is_recording {
             self.converter.hold();
@@ -1219,15 +1291,16 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
             self.converter.play(dsp.dma_format, data, current_cycle);
         }
         dsp.dma_bytes_remaining = dsp.dma_bytes_remaining.saturating_sub(data.len() as u32);
-        if terminal_count || dsp.dma_bytes_remaining == 0 {
+        if dsp.dma_bytes_remaining == 0 {
             self.dma_block_complete();
         }
     }
 
     /// Ends the present block with its interrupt. An auto-init transfer starts the next block.
     fn dma_block_complete(&mut self) {
+        let is_16bit = dma_format_is_16bit(self.state.dsp.dma_format);
         // Fire IRQ
-        if dma_format_is_16bit(self.state.dsp.dma_format) {
+        if is_16bit {
             self.state.dsp.irq_pending_16bit = true;
         } else {
             self.state.dsp.irq_pending_8bit = true;
@@ -1236,7 +1309,11 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
 
         if self.state.dsp.dma_auto_init {
             // Restart block
-            self.state.dsp.dma_bytes_remaining = self.state.dsp.dma_block_size;
+            self.state.dsp.dma_bytes_remaining = if is_16bit {
+                self.state.dsp.block_size_16bit
+            } else {
+                self.state.dsp.programmed_block_size
+            };
         } else {
             // Stop DMA
             self.state.dsp.dma_bytes_remaining = 0;
@@ -1495,7 +1572,7 @@ mod tests {
         sb16.write_dsp_command(0x48, 0);
         sb16.write_dsp_command(0xFF, 0);
         sb16.write_dsp_command(0x07, 0);
-        assert_eq!(sb16.state.dsp.dma_block_size, 2048);
+        assert_eq!(sb16.state.dsp.programmed_block_size, 2048);
     }
 
     #[test]
@@ -1604,7 +1681,7 @@ mod tests {
         sb16.write_mixer_data(0x22, 0); // low = 1, high = 5
 
         // 8-bit auto-init DMA (0x1C) uses the low channel.
-        sb16.state.dsp.dma_block_size = 64;
+        sb16.state.dsp.programmed_block_size = 64;
         sb16.write_dsp_command(0x1C, 0);
         assert_eq!(sb16.state.dsp.dma_channel, 1);
 
@@ -1705,7 +1782,7 @@ mod tests {
             for (index, slot) in (0..).zip(data.iter_mut()) {
                 *slot = byte(cycle + index);
             }
-            sb16.complete_dma_request(data, false, cycle);
+            sb16.complete_dma_request(data, cycle);
             cycles.push(cycle);
         }
         cycles
@@ -1878,7 +1955,7 @@ mod tests {
     }
 
     #[test]
-    fn volume_and_speaker_act_on_the_next_sample() {
+    fn volume_acts_on_the_next_sample() {
         const CHANGE: u64 = 100_000;
         const END: u64 = 200_000;
         for (register, value) in [(0x32, 0x00), (0x30, 0x00)] {
@@ -1892,14 +1969,215 @@ mod tests {
             let error = frame + 0.5 * 48_000.0 / 44_100.0 - next as f64 * 0.006;
             assert!(error.abs() < 1e-2, "{register:02X}: {error} frames");
         }
-        let mut sb16 = make_playing_sb16();
-        write_command(&mut sb16, &[0xD3], 0);
-        write_command(&mut sb16, &[0x41, 0xAC, 0x44, 0xC6, 0x00, 0xFF, 0x0F], 0);
-        assert!(
+    }
+
+    #[test]
+    fn speaker_commands_change_only_the_status() {
+        const END: u64 = 200_000;
+        let play = |speaker_command: u8| {
+            let mut sb16 = make_playing_sb16();
+            write_command(&mut sb16, &[0x41, 0xAC, 0x44, 0xC6, 0x00, 0xFF, 0x0F], 0);
+            transfer(&mut sb16, |_| 0xC0, END / 2);
+            write_command(&mut sb16, &[speaker_command], END / 2);
             play_constant(&mut sb16, 0xC0, END)
-                .iter()
-                .all(|sample| *sample == 0.0)
-        );
+        };
+        let speaker_off = play(0xD3);
+        assert!((speaker_off[speaker_off.len() - 1] - 0.5).abs() < 1e-3);
+        assert_eq!(speaker_off, play(0xD1));
+    }
+
+    #[test]
+    fn reset_clears_the_interrupts_and_the_speaker_status() {
+        for command in [0xF2, 0xF3] {
+            for (reset_value, speaker_status) in [(0x01, 0x00), (0xC6, 0xFF)] {
+                let mut sb16 = make_sb16();
+                write_command(&mut sb16, &[0xD1, command], 0);
+                sb16.drain_actions();
+                sb16.write_dsp_reset(reset_value, 0);
+                assert!(!sb16.state.irq_asserted);
+                assert!(
+                    sb16.drain_actions()
+                        .iter()
+                        .any(|action| matches!(action, SoundboardSb16Action::DeassertIrq { .. }))
+                );
+                sb16.write_mixer_address(0x82);
+                assert_eq!(sb16.read_mixer_data(), 0x00);
+                sb16.write_dsp_reset(0x00, 0);
+                sb16.state.dsp.output_buffer.clear();
+                write_command(&mut sb16, &[0xD8], 0);
+                assert_eq!(sb16.read_dsp_data(), speaker_status);
+            }
+        }
+    }
+
+    #[test]
+    fn mode_byte_selects_signed_and_stereo_samples() {
+        const END: u64 = 400_000;
+        // The levels 0.5 on the left and -0.25 on the right side.
+        let cases: [(u8, u8, &[u8]); 8] = [
+            (0xC6, 0x00, &[0xC0]),
+            (0xC6, 0x10, &[0x40]),
+            (0xC6, 0x20, &[0xC0, 0x60]),
+            (0xC6, 0x30, &[0x40, 0xE0]),
+            (0xB6, 0x00, &[0x00, 0xC0]),
+            (0xB6, 0x10, &[0x00, 0x40]),
+            (0xB6, 0x20, &[0x00, 0xC0, 0x00, 0x60]),
+            (0xB6, 0x30, &[0x00, 0x40, 0x00, 0xE0]),
+        ];
+        for (command, mode, frame) in cases {
+            let mut sb16 = make_playing_sb16();
+            write_command(&mut sb16, &[command, mode, 0xFF, 0x0F], 0);
+            while let Some(request) = sb16.dma_request(END) {
+                assert_eq!(request.byte_count, frame.len());
+                sb16.complete_dma_request(frame, END);
+            }
+            let output = play_block(&mut sb16, &mut StereoMixer::default(), END);
+            let [.., left, right] = output[..] else {
+                panic!("the block has no output");
+            };
+            let expected_right = if mode & 0x20 != 0 { -0.25 } else { 0.5 };
+            assert!(
+                (left - 0.5).abs() < 1e-3,
+                "{command:02X} {mode:02X}: {left}"
+            );
+            assert!(
+                (right - expected_right).abs() < 1e-3,
+                "{command:02X} {mode:02X}: {right}"
+            );
+        }
+    }
+
+    #[test]
+    fn recording_stores_the_silence_of_the_format() {
+        for stereo in [0x00, 0x20] {
+            for (command, mode, silence) in [
+                (0xCE, 0x00, [0x80; 4]),
+                (0xCE, 0x10, [0x00; 4]),
+                (0xBE, 0x00, [0x00, 0x80, 0x00, 0x80]),
+                (0xBE, 0x10, [0x00; 4]),
+            ] {
+                let mut sb16 = make_sb16();
+                write_command(&mut sb16, &[command, mode | stereo, 0xFF, 0x0F], 0);
+                let request = sb16.dma_request(10_000).unwrap();
+                assert_eq!(request.recorded_data, Some(silence));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_transfer_commands_use_their_block_size() {
+        const BLOCK_SIZE: usize = 0x105;
+        // Command, bytes that set the block size, auto-init, recording.
+        let cases: [(&[u8], bool, bool); 6] = [
+            (&[0x14, 0x04, 0x01], false, false),
+            (&[0x24, 0x04, 0x01], false, true),
+            (&[0x48, 0x04, 0x01, 0x1C], true, false),
+            (&[0x48, 0x04, 0x01, 0x2C], true, true),
+            (&[0x48, 0x04, 0x01, 0x90], true, false),
+            (&[0x48, 0x04, 0x01, 0x91], false, false),
+        ];
+        for (command, is_auto_init, is_recording) in cases {
+            let mut sb16 = make_sb16();
+            write_command(&mut sb16, command, 0);
+            assert_eq!(sb16.state.dsp.params_needed, 0);
+            for sample in 1..=BLOCK_SIZE {
+                assert!(!sb16.state.dsp.irq_pending_8bit, "{command:02X?}");
+                let request = sb16.dma_request(u64::from(CPU_CLOCK_HZ)).unwrap();
+                assert_eq!(request.byte_count, 1);
+                assert_eq!(request.recorded_data.is_some(), is_recording);
+                sb16.complete_dma_request(&[sample as u8], u64::from(CPU_CLOCK_HZ));
+            }
+            assert!(sb16.state.dsp.irq_pending_8bit, "{command:02X?}");
+            assert_eq!(sb16.state.dsp.dma_active, is_auto_init, "{command:02X?}");
+        }
+    }
+
+    #[test]
+    fn commands_without_a_length_use_the_programmed_block_size() {
+        // Commands before the start command and the expected block size.
+        let cases: [(&[u8], u32); 6] = [
+            (&[], RESET_BLOCK_BYTES),
+            (&[0x48, 0xFF, 0x00, 0x14, 0x09, 0x00], 256),
+            (&[0x48, 0xFF, 0x00, 0x24, 0x09, 0x00], 256),
+            (&[0x48, 0xFF, 0x00, 0xB0, 0x10, 0x09, 0x00], 256),
+            (&[0xC0, 0x00, 0x09, 0x00], 10),
+            (&[0xC8, 0x20, 0x09, 0x00, 0x48, 0xFF, 0x00], 256),
+        ];
+        for (commands, block_size) in cases {
+            for start_command in [0x1C, 0x2C, 0x90, 0x91] {
+                let mut sb16 = make_sb16();
+                write_command(&mut sb16, commands, 0);
+                write_command(&mut sb16, &[start_command], 0);
+                assert_eq!(sb16.state.dsp.dma_bytes_remaining, block_size);
+            }
+        }
+    }
+
+    #[test]
+    fn new_block_size_applies_from_the_next_8_bit_block_on() {
+        // Start of an auto-init transfer with 10 samples, bytes of the next blocks.
+        let cases: [(&[u8], u32); 7] = [
+            (&[0x48, 0x09, 0x00, 0x1C], 256),
+            (&[0x48, 0x09, 0x00, 0x2C], 256),
+            (&[0x48, 0x09, 0x00, 0x90], 256),
+            (&[0xC4, 0x00, 0x09, 0x00], 256),
+            (&[0xCC, 0x00, 0x09, 0x00], 256),
+            (&[0xB4, 0x10, 0x09, 0x00], 20),
+            (&[0xBC, 0x10, 0x09, 0x00], 20),
+        ];
+        for (start_command, next_block_bytes) in cases {
+            let mut sb16 = make_sb16();
+            write_command(&mut sb16, start_command, 0);
+            let first_block_bytes = sb16.state.dsp.dma_bytes_remaining;
+            sb16.complete_dma_request(&[0x80; 2], 0);
+            write_command(&mut sb16, &[0x48, 0xFF, 0x00, 0xD0, 0xD4], 0);
+            let mut remaining = first_block_bytes - 2;
+            for next_block in [next_block_bytes, next_block_bytes] {
+                while remaining > 0 {
+                    assert_eq!(sb16.state.dsp.dma_bytes_remaining, remaining);
+                    sb16.complete_dma_request(&[0x80; 2], 0);
+                    remaining -= 2;
+                }
+                remaining = next_block;
+            }
+            assert_eq!(sb16.state.dsp.dma_bytes_remaining, next_block_bytes);
+        }
+    }
+
+    #[test]
+    fn reset_restores_the_programmed_block_size() {
+        for (reset_value, block_size) in [(0x01, RESET_BLOCK_BYTES), (0xC6, 256)] {
+            let mut sb16 = make_sb16();
+            write_command(&mut sb16, &[0x48, 0xFF, 0x00], 0);
+            sb16.write_dsp_reset(reset_value, 0);
+            assert_eq!(sb16.state.dsp.programmed_block_size, block_size);
+        }
+    }
+
+    #[test]
+    fn high_dma_channels_count_words_for_16_bit_samples() {
+        fn counts_words<const PLATFORM: u8>(channels: u8, command: u8) -> bool {
+            let mut sb16 = SoundBlaster16::<PLATFORM>::new(CPU_CLOCK_HZ);
+            write_mixer(&mut sb16, 0x81, channels, 0);
+            write_command(&mut sb16, &[command, 0x30, 0xFF, 0x0F], 0);
+            sb16.dma_request(10_000).unwrap().counts_words
+        }
+        assert!(counts_words::<SB16_PLATFORM_PC98>(0x42, 0xB6));
+        assert!(!counts_words::<SB16_PLATFORM_PC98>(0x42, 0xC6));
+        assert!(!counts_words::<SB16_PLATFORM_PC98>(0x02, 0xB6));
+        assert!(counts_words::<SB16_PLATFORM_ISA_AT>(0x22, 0xB6));
+        assert!(!counts_words::<SB16_PLATFORM_ISA_AT>(0x22, 0xC6));
+    }
+
+    #[test]
+    fn change_to_words_discards_an_incomplete_frame() {
+        let mut sb16 = make_sb16();
+        write_command(&mut sb16, &[0xB6, 0x30, 0xFF, 0x0F], 0);
+        assert_eq!(sb16.dma_request(400).unwrap().byte_count, 4);
+        sb16.complete_dma_request(&[0x00], 400);
+        assert_eq!(sb16.dma_request(800).unwrap().byte_count, 3);
+        write_mixer(&mut sb16, 0x81, 0x42, 400);
+        assert_eq!(sb16.dma_request(800).unwrap().byte_count, 4);
     }
 
     #[test]
@@ -1945,10 +2223,10 @@ mod tests {
         // 16 bit stereo
         write_command(&mut sb16, &[0x41, 0x1F, 0x40, 0xB6, 0x30, 0xFF, 0x00], 0);
         assert_eq!(sb16.dma_request(1_000).unwrap().byte_count, 4);
-        sb16.complete_dma_request(&[0x00, 0x40, 0x00], false, 1_000);
+        sb16.complete_dma_request(&[0x00, 0x40, 0x00], 1_000);
         assert_eq!(sb16.dma_request(1_999), None);
         assert_eq!(sb16.dma_request(2_000).unwrap().byte_count, 1);
-        sb16.complete_dma_request(&[0xC0], false, 2_000);
+        sb16.complete_dma_request(&[0xC0], 2_000);
         transfer(
             &mut sb16,
             |cycle| if cycle % 1_000 == 1 { 0x40 } else { 0 },
@@ -2007,7 +2285,9 @@ mod tests {
         let valid = target.capture_state();
         let other_clock: SoundBlaster16<SB16_PLATFORM_PC98> = SoundBlaster16::new(20_000_000);
         assert!(target.restore_state(other_clock.capture_state()).is_err());
-        let changes: [fn(&mut SoundBlaster16RuntimeState); 6] = [
+        let changes: [fn(&mut SoundBlaster16RuntimeState); 8] = [
+            |state| state.board.dsp.programmed_block_size = 0,
+            |state| state.board.dsp.programmed_block_size = 0x1_0001,
             |state| state.board.dsp.rate_divisor = 0,
             |state| state.board.dsp.rate_clock_hz = 1_999,
             |state| state.board.dsp.rate_clock_hz = 8_000,
@@ -2036,7 +2316,7 @@ mod tests {
                 let end = (block + 1) * BLOCK_CYCLES;
                 while let Some(cycle) = sb16.next_dma_cycle().filter(|cycle| *cycle <= end) {
                     let request = sb16.dma_request(cycle).expect("a sample is due");
-                    sb16.complete_dma_request(&[0x55; 4][..request.byte_count], false, cycle);
+                    sb16.complete_dma_request(&[0x55; 4][..request.byte_count], cycle);
                     sb16.drain_actions();
                 }
                 mixer.open_block(sb16.cycle_clock.time(end));

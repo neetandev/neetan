@@ -15,13 +15,13 @@
 use save_state::{StateValidationError, ValidateState};
 use step_synthesis::{Clock, LevelLog, OutputTime, Rate, SampleFrame, SampleStream, StereoMixer};
 
-use super::{dma_format_bytes_per_sample, dma_format_is_16bit, dma_format_is_stereo};
+use super::{
+    LARGEST_FRAME_BYTES, dma_format_bytes_per_sample, dma_format_is_16bit, dma_format_is_signed,
+    dma_format_is_stereo,
+};
 
 /// Sample frames that wait for the end of a block without an allocation.
 const RESERVED_FRAMES: usize = 8192;
-
-/// Bytes of the largest sample frame.
-const LARGEST_FRAME_BYTES: usize = 4;
 
 save_state::runtime_state! {
 /// D/A converter of the DSP with its waiting sound.
@@ -214,11 +214,20 @@ impl DspConverter {
 
 /// Returns the levels of a sample frame in the DMA format `format`.
 fn decode_frame(format: u8, data: [u8; LARGEST_FRAME_BYTES]) -> [f32; 2] {
+    // The highest bit of a sample is the only difference between the signed and the unsigned code.
+    let sign_flip = if dma_format_is_signed(format) {
+        0x80
+    } else {
+        0x00
+    };
     let samples = if dma_format_is_16bit(format) {
-        let sample = |low, high| f32::from(i16::from_le_bytes([low, high])) / 32_768.0;
+        let sample = |low, high| {
+            let value = u16::from_le_bytes([low, high ^ sign_flip]);
+            (f32::from(value) - 32_768.0) / 32_768.0
+        };
         [sample(data[0], data[1]), sample(data[2], data[3])]
     } else {
-        [data[0], data[1]].map(unsigned_level)
+        [data[0], data[1]].map(|byte| unsigned_level(byte ^ sign_flip))
     };
     if dma_format_is_stereo(format) {
         samples
@@ -244,7 +253,7 @@ mod tests {
     /// Transfers all due sample frames up to `end`.
     fn transfer<const PLATFORM: u8>(sb16: &mut SoundBlaster16<PLATFORM>, end: u64) {
         while let Some(request) = sb16.dma_request(end) {
-            sb16.complete_dma_request(&[0x40; 4][..request.byte_count], false, end);
+            sb16.complete_dma_request(&[0x40; 4][..request.byte_count], end);
         }
     }
 
