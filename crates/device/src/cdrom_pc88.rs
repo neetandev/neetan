@@ -790,13 +790,11 @@ impl Pc88Cdrom {
             self.return_no_disc();
             return;
         }
-        if self.audio_status == AudioStatus::Off {
-            self.complete_check(SENSE_NO_SENSE, 0x00, 0x00);
-            return;
+        if self.audio_status != AudioStatus::Off {
+            self.current_frame = self.audio.current_position().0;
+            self.audio.stop();
+            self.audio_status = AudioStatus::Paused;
         }
-        self.current_frame = self.audio.current_position().0;
-        self.audio.stop();
-        self.audio_status = AudioStatus::Paused;
         self.complete_good();
     }
 
@@ -1025,6 +1023,14 @@ mod tests {
         assert_eq!(run_command(&mut cdrom, &read_10), SCSI_GOOD);
         assert!(cdrom.take_drive_access());
         assert!(!cdrom.take_drive_access());
+    }
+
+    #[test]
+    fn nec_pause_without_audio_playback_completes_good() {
+        let mut cdrom = ready_cdrom();
+        let pause = [CMD_NEC_PAUSE, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(run_command(&mut cdrom, &pause), SCSI_GOOD);
+        assert_eq!(cdrom.audio_status, AudioStatus::Off);
     }
 
     #[test]
