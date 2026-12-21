@@ -89,11 +89,8 @@ impl AudioEngine {
     /// Returns how many new stereo frames the emulator should produce to
     /// maintain the target buffer level. Returns 0 when the buffer is full.
     ///
-    /// Always returns a fixed chunk size (`STEP_FRAMES`) to ensure uniform
-    /// audio generation intervals. Variable chunk sizes cause the FM
-    /// resampler to produce fewer output frames than expected (the native
-    /// FM rate ~7987 Hz means small chunks can round to 0 native samples),
-    /// leaving silence gaps that manifest as crackling.
+    /// The step always has [`STEP_FRAMES`] frames. The sample buffer holds one step, and the
+    /// machine fills it with one read after it ran for the time of the step.
     pub fn frames_needed(&self) -> u32 {
         let current = self.buffered_frames() as usize;
         if current >= TARGET_BUFFER_FRAMES {

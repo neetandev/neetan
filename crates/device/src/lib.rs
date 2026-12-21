@@ -129,6 +129,7 @@ pub mod soundboard_ii;
 pub mod soundboard_opm;
 pub mod sprite_towns;
 pub mod sprite_x68k;
+mod ssg_sound;
 pub mod subcontroller_pc6000;
 pub mod subcontroller_x1;
 pub mod system_port_pc88va;

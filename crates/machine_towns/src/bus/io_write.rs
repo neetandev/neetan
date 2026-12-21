@@ -136,7 +136,10 @@ impl<T: TraceSink> TownsBus<T> {
             0x04D6 => self.gameport.write_output(self.current_cycle, value),
 
             // Sound mute latch (bit 1 gates FM, bit 0 gates PCM).
-            0x04D5 => self.sound_mute = value & 0x03,
+            0x04D5 => {
+                self.sound_mute = value & 0x03;
+                self.update_fm_mute();
+            }
             // OPN2 register access: 0x04D8 address / 0x04DA data (bank 0),
             // 0x04DC address / 0x04DE data (bank 1, channels 3-5).
             0x04D8 => {
@@ -169,7 +172,10 @@ impl<T: TraceSink> TownsBus<T> {
                 self.refresh_sound_irq();
             }
             // Audio-out latch (bit 6 = master output enable).
-            0x04EC => self.sound_audio = value,
+            0x04EC => {
+                self.sound_audio = value;
+                self.update_fm_mute();
+            }
             // RF5C68 PCM registers (envelope, pan, freq, loop, start, control,
             // channel on/off).
             0x04F0..=0x04F8 => {

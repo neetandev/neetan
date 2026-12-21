@@ -68,8 +68,6 @@ impl SampleSource {
     /// longer gap. The start is rounded up to the time grid of the new rate, and a gap just below one
     /// period can count as a full period. A stream that holds its level for a longer time writes
     /// repeated samples at the old rate.
-    ///
-    /// A change from or to a rate above 1.5 MHz has no such connection of the levels.
     pub fn set_rate(&mut self, rate: Rate, start: OutputTime) {
         let previous_clock = if self.next_sample == 0 {
             self.previous_clock
@@ -504,6 +502,69 @@ mod tests {
                             "{delay:?} {rates:?} {offset} {block_cycles}: {deviation} dB"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// Highest deviation from a constant level of 1 while a stream changes its rate after every 1 to
+    /// `longest_stretch` samples, and highest deviation after the last change.
+    fn quick_change_deviation(delay: Delay, rates: &[Rate], longest_stretch: u64) -> [f64; 2] {
+        const CHANGING_FRAMES: u64 = 10_000;
+        const FRAMES: u64 = 12_000;
+        const FRAMES_PER_BLOCK: usize = 400;
+        let mut mixer = StereoMixer::new(delay);
+        let mut source = SampleSource::new(rates[0], OutputTime::from_frame(0));
+        let changes_end = OutputTime::from_frame(CHANGING_FRAMES);
+        let mut random = 1_u32;
+        let mut remaining = 1;
+        let mut output = Vec::new();
+        for block_end in (0..=FRAMES).step_by(FRAMES_PER_BLOCK).skip(1) {
+            mixer.open_block(OutputTime::from_frame(block_end));
+            while source.samples_before(mixer.block_end()) > 0 {
+                source.write_mono(&mut mixer, [1.0; 2], &[1.0]);
+                remaining -= 1;
+                if remaining == 0 {
+                    random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    remaining = u64::from(random >> 16) % longest_stretch + 1;
+                    let rate = rates[(random >> 8) as usize % rates.len()];
+                    let start = source.next_sample_time();
+                    if source.samples_before(changes_end) > 0 {
+                        source.set_rate(rate, start);
+                    } else {
+                        remaining = u64::MAX;
+                    }
+                }
+            }
+            output.extend(read_frames(&mut mixer).iter().map(|frame| frame[0]));
+        }
+        let settled = CHANGING_FRAMES as usize + 2 * delay.taps();
+        [2 * delay.taps()..settled, settled..output.len()].map(|frames| {
+            let errors = output[frames].iter().map(|sample| (sample - 1.0).abs());
+            f64::from(errors.fold(0.0, f32::max))
+        })
+    }
+
+    #[test]
+    fn quick_rate_changes_keep_a_constant_level() {
+        const CHIP_RATES: [Rate; 3] = [
+            Rate::new(166_400, 3),
+            Rate::new(332_800, 3),
+            Rate::from_hertz(166_400),
+        ];
+        const MIXED_RATES: [Rate; 4] = [
+            Rate::from_hertz(8_000),
+            Rate::from_hertz(44_100),
+            Rate::from_hertz(48_000),
+            Rate::from_hertz(3_000_000),
+        ];
+        for delay in Delay::ALL {
+            for longest_stretch in [1, 3, 200] {
+                for (rates, limit) in [(&CHIP_RATES[..], 8e-6), (&MIXED_RATES[..], 7e-5)] {
+                    let [changing, settled] = quick_change_deviation(delay, rates, longest_stretch);
+                    let case = format!("{delay:?} {rates:?} {longest_stretch}");
+                    assert!(changing < limit, "{case}: {changing} during the changes");
+                    assert!(settled < limit, "{case}: {settled} after the changes");
                 }
             }
         }

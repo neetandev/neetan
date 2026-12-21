@@ -369,7 +369,7 @@ impl<T: TraceSink> TownsBus<T> {
             scsi: TownsScsiController::new(clocks.cpu_clock_hz),
             beeper: Beeper::new(BeeperKind::PitDriven, cycle_clock, TIMER_CLOCK_HZ),
             buzzer_memio: false,
-            fm: OpnFm::new(clocks.cpu_clock_hz, clocks.sample_rate, OPN2_INPUT_CLOCK_HZ),
+            fm: OpnFm::new(clocks.cpu_clock_hz, OPN2_INPUT_CLOCK_HZ),
             pcm: Rf5c68::new(clocks.sample_rate),
             sound_mute: 0,
             sound_audio: 0,
@@ -408,6 +408,7 @@ impl<T: TraceSink> TownsBus<T> {
             sc55: None,
             tracer,
         };
+        bus.update_fm_mute();
         bus.schedule_next_vsync();
         bus
     }
@@ -1512,6 +1513,13 @@ impl<T: TraceSink> TownsBus<T> {
         self.update_next_event_cycle();
     }
 
+    /// Passes the mute latch and the audio-out enable to the FM chip.
+    pub(crate) fn update_fm_mute(&mut self) {
+        let is_audible =
+            self.sound_audio & AUDIO_OUT_ENABLE != 0 && self.sound_mute & MUTE_FM_AUDIBLE != 0;
+        self.fm.set_fm_muted(!is_audible, self.current_cycle);
+    }
+
     /// Generates the audio up to the current cycle into `output` (interleaved
     /// stereo), returning the number of samples written.
     ///
@@ -1520,11 +1528,12 @@ impl<T: TraceSink> TownsBus<T> {
     ///
     /// The mute latch, the audio-out enable, and the CD electronic volume gate
     /// the mix only: muted chips still advance so their timers, interrupts, and
-    /// resamplers stay aligned.
+    /// sample times stay aligned.
     pub(crate) fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
         self.mixer
             .open_block(self.cycle_clock.time(self.current_cycle));
         self.beeper.write(&mut self.mixer);
+        self.fm.write(&mut self.mixer, FM_OUTPUT_GAIN);
         let count = self.mixer.read(volume, output);
         let output = &mut output[..count];
 
@@ -1532,11 +1541,6 @@ impl<T: TraceSink> TownsBus<T> {
         let cpu_clock_hz = self.clocks.cpu_clock_hz;
 
         let output_enabled = self.sound_audio & AUDIO_OUT_ENABLE != 0;
-        let fm_volume = if output_enabled && self.sound_mute & MUTE_FM_AUDIBLE != 0 {
-            volume * FM_OUTPUT_GAIN
-        } else {
-            0.0
-        };
         let pcm_volume = if output_enabled && self.sound_mute & MUTE_PCM_AUDIBLE != 0 {
             volume
         } else {
@@ -1551,8 +1555,6 @@ impl<T: TraceSink> TownsBus<T> {
             [0.0, 0.0]
         };
 
-        self.fm
-            .generate_samples(current_cycle, cpu_clock_hz, fm_volume, output);
         self.apply_sound_timers();
         self.pcm
             .generate_samples(current_cycle, cpu_clock_hz, pcm_volume, output);

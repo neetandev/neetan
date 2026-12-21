@@ -210,7 +210,7 @@ pub(crate) struct MsxBusState {
     s1985: Option<crate::bus::s1985::S1985State>,
     switched_io_device: u8,
     kanji: Option<crate::bus::kanji::MsxKanjiState>,
-    opll: Option<device::opn_fm::OpnFmState<ymfm_oxide::Ym2413, ymfm_oxide::YmfmOutput2>>,
+    opll: Option<device::opn_fm::Ym2413RuntimeState>,
     msx_audio: Option<device::msx_audio::FsCa1State>,
     system_flags: u8,
     vdp: device::video_msx::MsxVdpState,
@@ -267,7 +267,6 @@ impl<T: TraceSink> MsxBus<T> {
             opll: model.has_msx_music().then(|| {
                 OpnFm::new(
                     model.main_clock_hz(),
-                    sample_rate,
                     model.clock_profile().master_clock_hz / OPLL_CLOCK_DIVISOR,
                 )
             }),
@@ -547,7 +546,7 @@ impl<T: TraceSink> MsxBus<T> {
         }
         self.msx_audio = firmware
             .msx_audio()
-            .and_then(|bytes| FsCa1::new(bytes, self.cpu_clock_hz(), self.sample_rate));
+            .and_then(|bytes| FsCa1::new(bytes, self.cpu_clock_hz()));
         Ok(())
     }
 
@@ -558,12 +557,8 @@ impl<T: TraceSink> MsxBus<T> {
         image: &[u8],
     ) -> Result<CartridgeLoadInfo, CartridgeError> {
         let info = self.memory.insert_cartridge(slot, image)?;
-        self.memory.configure_cartridge_audio(
-            slot,
-            self.cpu_clock_hz(),
-            self.sample_rate,
-            self.current_cycle,
-        );
+        self.memory
+            .configure_cartridge_audio(slot, self.cpu_clock_hz(), self.current_cycle);
         Ok(info)
     }
 
@@ -575,12 +570,8 @@ impl<T: TraceSink> MsxBus<T> {
         path: &Path,
     ) -> Result<CartridgeLoadInfo, CartridgeError> {
         let info = self.memory.insert_cartridge_from_path(slot, image, path)?;
-        self.memory.configure_cartridge_audio(
-            slot,
-            self.cpu_clock_hz(),
-            self.sample_rate,
-            self.current_cycle,
-        );
+        self.memory
+            .configure_cartridge_audio(slot, self.cpu_clock_hz(), self.current_cycle);
         Ok(info)
     }
 
@@ -674,8 +665,7 @@ impl<T: TraceSink> MsxBus<T> {
     /// Generates the audio up to the current cycle, returning the number of
     /// samples written.
     ///
-    /// Band limited sources write into the open block of the mixer. The other
-    /// sources add to the read frames.
+    /// The sources write into the open block of the mixer.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
         self.mixer.open_block(CYCLE_CLOCK.time(self.current_cycle));
         self.psg.write(&mut self.mixer);
@@ -683,34 +673,13 @@ impl<T: TraceSink> MsxBus<T> {
             .write(&mut self.mixer, KEYBOARD_CLICK_VOLUME);
         self.memory
             .write_cartridge_sound(&mut self.mixer, SCC_VOLUME);
-        let volume = volume * MSX_MIX_VOLUME;
-        let count = self.mixer.read(volume, output);
-        let output = &mut output[..count];
-
-        let cpu_clock_hz = self.model.main_clock_hz();
-        self.memory.mix_cartridge_samples(
-            self.current_cycle,
-            cpu_clock_hz,
-            volume * SCC_VOLUME,
-            output,
-        );
         if let Some(opll) = self.opll.as_mut() {
-            opll.generate_samples(
-                self.current_cycle,
-                cpu_clock_hz,
-                volume * MSX_MUSIC_VOLUME,
-                output,
-            );
+            opll.write(&mut self.mixer, MSX_MUSIC_VOLUME);
         }
         if let Some(msx_audio) = self.msx_audio.as_mut() {
-            msx_audio.generate_samples(
-                self.current_cycle,
-                cpu_clock_hz,
-                volume * MSX_AUDIO_VOLUME,
-                output,
-            );
+            msx_audio.write(&mut self.mixer, MSX_AUDIO_VOLUME);
         }
-        count
+        self.mixer.read(volume * MSX_MIX_VOLUME, output)
     }
 
     /// Installs a test-owned Z80 program at address zero.
@@ -1893,12 +1862,8 @@ mod tests {
         bus.memory
             .insert_cartridge_with_mapper(0, image, mapper, None)
             .expect("the cartridge inserts");
-        bus.memory.configure_cartridge_audio(
-            0,
-            bus.cpu_clock_hz(),
-            bus.sample_rate,
-            bus.current_cycle,
-        );
+        bus.memory
+            .configure_cartridge_audio(0, bus.cpu_clock_hz(), bus.current_cycle);
         bus.memory.set_primary_slot_register(0x14);
     }
 
@@ -1999,7 +1964,7 @@ mod tests {
             steps
                 .flat_map(|step| {
                     bus.set_current_cycle((step + 1) * STEP_CYCLES);
-                    let mut output = [0.0f32; 480];
+                    let mut output = [0.0f32; 1_024];
                     let written = bus.generate_audio_samples(1.0, &mut output);
                     output[..written].to_vec()
                 })
@@ -2010,12 +1975,8 @@ mod tests {
         bus.memory
             .insert_cartridge_with_mapper(0, &[0; 0x1_0000], crate::CartridgeMapper::FmPac, None)
             .expect("the FM-PAC inserts");
-        bus.memory.configure_cartridge_audio(
-            0,
-            bus.cpu_clock_hz(),
-            bus.sample_rate,
-            bus.current_cycle,
-        );
+        bus.memory
+            .configure_cartridge_audio(0, bus.cpu_clock_hz(), bus.current_cycle);
         bus.memory.set_primary_slot_register(0x04);
         let mut view = MainBusView { bus: &mut bus };
         view.write_byte(0x7FF6, 0x01);

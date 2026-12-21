@@ -150,8 +150,8 @@ pub(crate) struct X1BusState {
     crtc: device::hd6845_crtc::Hd6845State,
     ctc: device::z80_ctc::Z80Ctc,
     ppi: crate::bus::ppi_link::PpiLinkState,
-    psg: device::psg::PsgState,
-    fm: Option<device::opn_fm::OpnFmState<ymfm_oxide::Ym2151, ymfm_oxide::YmfmOutput2>>,
+    psg: device::psg::Ay38910State,
+    fm: Option<device::opn_fm::Ym2151RuntimeState>,
     sound_ctc: device::z80_ctc::Z80Ctc,
     fdc: device::wd17xx_fdc::Wd17xxFdcState,
     dma: device::z80_dma::Z80DmaState,
@@ -291,7 +291,7 @@ impl<T: TraceSink> X1Bus<T> {
         let cycle_clock = Clock::new(Rate::from_hertz(clocks.main_clock_hz));
         let fm = model
             .has_fm()
-            .then(|| SoundBoardOpm::new(clocks.main_clock_hz, sample_rate));
+            .then(|| SoundBoardOpm::new(clocks.main_clock_hz));
         Self {
             model,
             clocks,
@@ -769,25 +769,16 @@ impl<T: TraceSink> X1Bus<T> {
     /// Generates the audio up to the current cycle, returning the number of
     /// `f32` values written. Output is stereo interleaved.
     ///
-    /// Band limited sources write into the open block of the mixer. The other
-    /// sources add to the read frames.
+    /// The sources write into the open block of the mixer.
     pub(crate) fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
         self.mixer
             .open_block(self.cycle_clock.time(self.current_cycle));
         self.psg.write(&mut self.mixer);
-        let count = self.mixer.read(volume, output);
-        let output = &mut output[..count];
-
         if let Some(fm) = &mut self.fm {
-            fm.generate_samples(
-                self.current_cycle,
-                self.clocks.main_clock_hz,
-                volume,
-                output,
-            );
+            fm.write(&mut self.mixer, 1.0);
         }
         self.apply_fm_timers();
-        count
+        self.mixer.read(volume, output)
     }
 
     /// Processes all events due at the current cycle.
@@ -1724,9 +1715,15 @@ impl<T: TraceSink> common::Bus for MainBusView<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::TAU;
+
     use common::Bus as _;
+    use ymfm_oxide::{Ym2151, YmfmOutput2};
 
     use super::*;
+
+    /// Common delay of the mixer in frames.
+    const MIXER_DELAY: f64 = 47.0;
 
     #[derive(Default)]
     struct RecordingTrace {
@@ -1864,48 +1861,72 @@ mod tests {
         );
     }
 
-    /// Returns the frames from `writes` to the first audible change. The writes follow
-    /// `steps` audio steps with a fixed host buffer and an uneven length.
-    fn sound_delay(steps: u64, writes: &[(u16, u8)]) -> usize {
-        const BUFFER_FRAMES: usize = 512;
+    /// Plays `steps` uneven steps of about 10 ms, writes `writes` and plays ten more steps. Returns
+    /// the cycle of the writes and the left output from the frame of this cycle on with the number
+    /// of this frame.
+    fn play_after(steps: u64, writes: &[(u16, u8)]) -> (u64, u64, Vec<f32>) {
+        const BUFFER_FRAMES: usize = 1_024;
         const STEP_CYCLES: u64 = 42_667;
         let mut bus = make_bus(X1Model::X1Turbo);
-        let render = |bus: &mut X1Bus, step: u64| {
+        let render = |bus: &mut X1Bus, step: u64| -> Vec<f32> {
             bus.set_current_cycle((step + 1) * STEP_CYCLES + step % 3 * 40);
             let mut output = [0.0f32; BUFFER_FRAMES * 2];
             let written = bus.generate_audio_samples(1.0, &mut output);
-            output[..written].to_vec()
+            output[..written].iter().step_by(2).copied().collect()
         };
-        let frames_before: usize = (0..steps)
-            .map(|step| render(&mut bus, step).len() / 2)
-            .sum();
-        let write_frame = bus.cycle_clock.time(bus.current_cycle).frame() as usize;
+        let frames_before: usize = (0..steps).map(|step| render(&mut bus, step).len()).sum();
+        let write_cycle = bus.current_cycle;
         for &(port, value) in writes {
             bus.io_write(port, value);
         }
-        let output: Vec<f32> = (steps..steps + 10)
+        let output = (steps..steps + 10)
             .flat_map(|step| render(&mut bus, step))
             .collect();
-        let onset = output
-            .iter()
-            .position(|sample| sample.abs() > 0.02)
-            .expect("the sound is audible")
-            / 2;
-        frames_before + onset - write_frame
+        (write_cycle, frames_before as u64, output)
     }
 
-    #[test]
-    fn psg_and_fm_delays_are_constant_over_a_long_playing_time() {
-        // A constant level on PSG channel A.
-        let psg_writes = [
+    /// Phase of a sine with `hertz` in samples with a time in seconds.
+    fn phase(samples: impl Iterator<Item = (f64, f64)>, hertz: f64) -> f64 {
+        let samples: Vec<(f64, f64)> = samples.collect();
+        let count = samples.len() as f64;
+        let (mut in_phase, mut quadrature) = (0.0, 0.0);
+        for (index, (time, sample)) in samples.into_iter().enumerate() {
+            let weight = 1.0 - (TAU * index as f64 / count).cos();
+            let angle = TAU * hertz * time;
+            in_phase += weight * sample * angle.sin();
+            quadrature += weight * sample * angle.cos();
+        }
+        quadrature.atan2(in_phase)
+    }
+
+    /// Delay of a level change of the PSG in frames after `steps` steps.
+    fn psg_delay(steps: u64) -> f64 {
+        let writes = [
             (0x1C00, 0x07),
             (0x1B00, 0x3F),
             (0x1C00, 0x08),
             (0x1B00, 0x0F),
         ];
+        let (write_cycle, first_frame, output) = play_after(steps, &writes);
+        let level = f64::from(output[output.len() - 1]);
+        assert!(level > 0.3);
+        let missing: f64 = output
+            .iter()
+            .map(|sample| 1.0 - f64::from(*sample) / level)
+            .sum();
+        let write_frame = write_cycle as f64 * 48_000.0 / 4_000_000.0;
+        first_frame as f64 + missing - 0.5 - write_frame
+    }
+
+    /// Delay of the FM tone in frames after `steps` steps. It is the distance between the output and
+    /// the samples of a bare chip at their times.
+    fn fm_delay(steps: u64) -> f64 {
+        const SAMPLE_CLOCKS: u64 = 64;
+        /// The note A of octave 4 with an input clock of 4 MHz.
+        const HERTZ: f64 = 440.0 * 4_000_000.0 / 3_579_545.0;
         // Algorithm 7 on both outputs with a full level and the fastest attack
         // of operator 1 of OPM channel 0.
-        let fm_writes: Vec<(u16, u8)> = [
+        let registers = [
             (0x20, 0xC7),
             (0x28, 0x4A),
             (0x40, 0x01),
@@ -1913,19 +1934,55 @@ mod tests {
             (0x80, 0x1F),
             (0xE0, 0x0F),
             (0x08, 0x08),
-        ]
-        .into_iter()
-        .flat_map(|(register, value)| [(0x0700, register), (0x0701, value)])
-        .collect();
-        for writes in [&psg_writes[..], &fm_writes] {
-            let expected = sound_delay(1, writes);
-            for steps in [60, 3_600] {
-                let delay = sound_delay(steps, writes);
-                assert!(
-                    delay.abs_diff(expected) <= 2,
-                    "{delay} frames after {steps} steps and {expected} after one step"
-                );
+        ];
+        let writes: Vec<(u16, u8)> = registers
+            .into_iter()
+            .flat_map(|(register, value)| [(0x0700, register), (0x0701, value)])
+            .collect();
+        let (write_cycle, first_frame, output) = play_after(steps, &writes);
+
+        let silence = YmfmOutput2 { data: [0; 2] };
+        let samples_before = write_cycle / SAMPLE_CLOCKS;
+        let mut chip = Ym2151::new();
+        chip.reset();
+        chip.generate(&mut vec![silence; samples_before as usize]);
+        for (register, value) in registers {
+            chip.write_address(register);
+            chip.write_data(value);
+        }
+        let mut samples = vec![silence; 6_000];
+        chip.generate(&mut samples);
+
+        // Both windows cover the same 80 ms of the tone.
+        let start = write_cycle as f64 / 4_000_000.0 + 0.01;
+        let window = start..start + 0.08;
+        let expected = samples.iter().enumerate().map(|(index, sample)| {
+            let clocks = (samples_before + index as u64 + 1) * SAMPLE_CLOCKS;
+            (clocks as f64 / 4_000_000.0, f64::from(sample.data[0]))
+        });
+        let output = output.iter().enumerate().map(|(index, sample)| {
+            let frame = (first_frame + index as u64) as f64 - MIXER_DELAY;
+            (frame / 48_000.0, f64::from(*sample))
+        });
+        let expected = phase(expected.filter(|(time, _)| window.contains(time)), HERTZ);
+        let output = phase(output.filter(|(time, _)| window.contains(time)), HERTZ);
+        let turns = (expected - output) / TAU;
+        MIXER_DELAY + (turns - turns.round()) * 48_000.0 / HERTZ
+    }
+
+    #[test]
+    fn psg_and_fm_have_the_same_delay_over_a_long_playing_time() {
+        for steps in [1, 60, 3_600] {
+            let delays = [psg_delay(steps), fm_delay(steps)];
+            for delay in delays {
+                let error = delay - MIXER_DELAY;
+                assert!(error.abs() < 0.05, "{delays:?} frames after {steps} steps");
             }
+            let difference = delays[0] - delays[1];
+            assert!(
+                difference.abs() < 0.05,
+                "{delays:?} frames after {steps} steps"
+            );
         }
     }
 
@@ -2308,7 +2365,6 @@ mod tests {
     #[test]
     fn psg_register_write_steps_at_its_exact_cycle() {
         // The common delay of the mixer in frames.
-        const DELAY: f64 = 47.0;
         const CHANNEL_LEVEL: f64 = 1.0 / 3.0;
         for cycle in [1_001u64, 7_777, 12_345] {
             let mut bus = make_bus(X1Model::X1);
@@ -2324,7 +2380,7 @@ mod tests {
                 .map(|sample| 1.0 - f64::from(*sample) / CHANNEL_LEVEL)
                 .sum();
             let expected = cycle as f64 * 48_000.0 / f64::from(bus.clocks.main_clock_hz);
-            let error = missing - 0.5 - DELAY - expected;
+            let error = missing - 0.5 - MIXER_DELAY - expected;
             assert!(error.abs() < 1e-3, "{error} frames");
         }
     }

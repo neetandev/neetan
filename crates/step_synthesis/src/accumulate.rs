@@ -5,6 +5,8 @@
 
 use crate::{
     Delay,
+    selection::uses_shared_kernel,
+    stream_start::{SHIFT, shift_weights},
     table::{
         KernelTable, PHASES, TABLE_FOR_DELAY_15, TABLE_FOR_DELAY_31, TABLE_FOR_DELAY_47,
         TAPS_FOR_DELAY_15, TAPS_FOR_DELAY_31, TAPS_FOR_DELAY_47,
@@ -18,9 +20,6 @@ const EQUAL_CHANNELS: usize = 1;
 
 /// Highest number of level changes in one step.
 pub(crate) const CHANGES_PER_STEP: usize = 64;
-
-/// Shortest sample period in output frames for [`join_streams`]. It limits the number of added rows.
-const SHORTEST_JOINED_PERIOD: f64 = 1.0 / 32.0;
 
 /// New level of a source at a tick of its clock.
 #[derive(Clone, Copy)]
@@ -94,7 +93,7 @@ pub(crate) fn add_samples<const INPUT_CHANNELS: usize>(
 /// as samples of the next stream from its start on. Both parts cancel after the length of the kernel.
 ///
 /// The streams stay separate when the next stream starts one previous period or more after the end of the
-/// previous stream, or when a period is shorter than [`SHORTEST_JOINED_PERIOD`].
+/// previous stream.
 pub(crate) fn join_streams(
     delay: Delay,
     timeline: &mut Timeline,
@@ -103,18 +102,15 @@ pub(crate) fn join_streams(
     level: [f32; CHANNELS],
 ) {
     let start = next.0.frames_at(0);
-    let period = previous.0.clock.period();
-    if start - previous.0.frames_at(0) >= period
-        || period.min(next.0.clock.period()) < SHORTEST_JOINED_PERIOD
-    {
+    if start - previous.0.frames_at(0) >= previous.0.clock.period() {
         return;
     }
     let frame = start as usize;
     let parts = [(previous, 1.0), (next, -1.0)];
     match delay {
-        Delay::_15 => join_stream_rows::<TAPS_FOR_DELAY_15>(timeline, frame, parts, level),
-        Delay::_31 => join_stream_rows::<TAPS_FOR_DELAY_31>(timeline, frame, parts, level),
-        Delay::_47 => join_stream_rows::<TAPS_FOR_DELAY_47>(timeline, frame, parts, level),
+        Delay::_15 => join_stream_rows(timeline, &TABLE_FOR_DELAY_15, frame, parts, level),
+        Delay::_31 => join_stream_rows(timeline, &TABLE_FOR_DELAY_31, frame, parts, level),
+        Delay::_47 => join_stream_rows(timeline, &TABLE_FOR_DELAY_47, frame, parts, level),
     }
 }
 
@@ -223,36 +219,95 @@ fn add_sample_rows<const TAPS: usize, const BUFFERS: usize, const INPUT_CHANNELS
 
 /// Adds `level` times the signed sum of constant streams to the timeline from `first_frame` on.
 ///
-/// Every part has a clock, an impulse table and a sign.
+/// `table` belongs to the shared kernel. Every part has a clock, an impulse table and a sign.
 fn join_stream_rows<const TAPS: usize>(
     timeline: &mut Timeline,
+    table: &KernelTable<TAPS>,
     first_frame: usize,
-    parts: [((&ClockInBlock, &[f32]), f64); 2],
+    parts: [((&ClockInBlock, &[f32]), f32); 2],
     level: [f32; CHANNELS],
 ) {
-    let mut sum = [0.0; TAPS];
+    let mut window = StreamWindow([[0.0; TAPS]; 3]);
     for ((clock, impulse_table), sign) in parts {
-        let rows = impulse_table.as_chunks::<TAPS>().0;
+        let start = clock.frames_at(0) - first_frame as f64;
         let period = clock.clock.period();
-        let weight = [(sign * period) as f32];
-        let first_time = clock.frames_at(0) - first_frame as f64;
-        let count = ((TAPS as f64 - first_time) / period).ceil() as usize;
-        for index in 0..count {
-            let time = first_time + index as f64 * period;
-            let frame = time.floor();
-            let phase = (time - frame) * PHASES as f64;
-            let mut values = [[0.0; TAPS]; EQUAL_CHANNELS];
-            add_row(&mut values, rows, phase, weight);
-            let skipped_values = (-frame).max(0.0) as usize;
-            let values = values[0].iter().skip(skipped_values);
-            for (sum, value) in sum.iter_mut().skip(frame.max(0.0) as usize).zip(values) {
-                *sum += value;
-            }
+        if uses_shared_kernel(clock.clock.rate()) {
+            window.add_shared_kernel_stream(table, start, period, sign);
+        } else {
+            let rows = impulse_table.as_chunks::<TAPS>().0;
+            window.add_low_rate_stream(rows, start, period, sign);
         }
     }
+    let [_, sum, _] = window.0;
     for (channel, level) in level.into_iter().enumerate() {
         timeline.add_samples(channel, first_frame, &sum.map(|value| value * level));
     }
+}
+
+/// Sum of constant streams for one kernel length. Times are in frames after the start of the middle part.
+///
+/// The parts before and after it take the ends of kernels that are only partly inside.
+struct StreamWindow<const TAPS: usize>([[f32; TAPS]; 3]);
+
+impl<const TAPS: usize> StreamWindow<TAPS> {
+    /// Adds a stream of the shared kernel from `start` on, in the closed form of `stream_start.rs`.
+    ///
+    /// The number of added rows is the same for every period.
+    fn add_shared_kernel_stream(
+        &mut self,
+        table: &KernelTable<TAPS>,
+        start: f64,
+        period: f64,
+        level: f32,
+    ) {
+        let (frame, phase) = split_time(start);
+        let step_target = self.0.as_flattened_mut();
+        let first = ((frame + TAPS as f64) as usize).min(step_target.len());
+        if let Some((step, complete)) = step_target[first..].split_first_chunk_mut::<TAPS>() {
+            step.iter_mut().for_each(|sum| *sum += level);
+            complete.iter_mut().for_each(|sum| *sum += level);
+            let step = std::array::from_mut(step);
+            add_row(step, &table.step_residue, phase, [level]);
+        }
+        self.add_kernel(&table.impulse, start, 0.5 * period as f32 * level);
+        let weights = shift_weights(period);
+        for (index, weight) in weights.into_iter().enumerate() {
+            let shift = (index + 1) as f64 * SHIFT;
+            let weight = weight as f32 * level;
+            self.add_kernel(&table.impulse, start + shift, weight);
+            self.add_kernel(&table.impulse, start - shift, -weight);
+        }
+    }
+
+    /// Adds a stream of a low rate kernel from `start` on, sample by sample.
+    ///
+    /// A period of a low rate is longer than an output frame. It limits the number of added rows.
+    fn add_low_rate_stream(&mut self, rows: &[[f32; TAPS]], start: f64, period: f64, level: f32) {
+        let count = ((TAPS as f64 - start) / period).ceil() as usize;
+        for index in 0..count {
+            let time = start + index as f64 * period;
+            self.add_kernel(rows, time, period as f32 * level);
+        }
+    }
+
+    /// Adds the kernel for one sample at `time`.
+    fn add_kernel(&mut self, rows: &[[f32; TAPS]], time: f64, weight: f32) {
+        let (frame, phase) = split_time(time);
+        let first = frame + TAPS as f64;
+        if first < 0.0 {
+            return;
+        }
+        let target = self.0.as_flattened_mut().get_mut(first as usize..);
+        if let Some(target) = target.and_then(|values| values.first_chunk_mut::<TAPS>()) {
+            add_row(std::array::from_mut(target), rows, phase, [weight]);
+        }
+    }
+}
+
+/// Splits a time in frames into its frame and its phase in table rows.
+fn split_time(time: f64) -> (f64, f64) {
+    let frame = time.floor();
+    (frame, (time - frame) * PHASES as f64)
 }
 
 /// Adds the row at `phase` times every weight. `phase` is in table rows.

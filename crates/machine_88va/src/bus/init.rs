@@ -60,7 +60,7 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             video: VideoVa::new(),
             gactrlva: GraphicsAccessVa::new(),
             sgp: SgpState::new(),
-            soundboard: SoundboardII::new(clocks.main_clock_hz, clocks.sample_rate),
+            soundboard: SoundboardII::new(clocks.main_clock_hz),
             mouse: MouseVa::default(),
             joystick_port_a: 0xFF,
             joystick_port_b: 0xFF,

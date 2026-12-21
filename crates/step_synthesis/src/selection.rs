@@ -106,7 +106,7 @@ impl KernelSelection {
 }
 
 /// Whether a stream of `rate` uses the shared kernel.
-fn uses_shared_kernel(rate: Rate) -> bool {
+pub(crate) fn uses_shared_kernel(rate: Rate) -> bool {
     rate.whole_hertz() >= LOWEST_SHARED_HERTZ
 }
 

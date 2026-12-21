@@ -22,28 +22,26 @@ pub struct YmfmOutput4 {
     pub data: [i32; 4],
 }}
 
-save_state::runtime_state_enum! {
-/// Output fidelity level controlling the internal sample rate.
-///
-/// Higher fidelity produces more samples per second, increasing accuracy
-/// of the SSG resampling at the cost of more CPU. At a 4 MHz input clock
-/// the effective output rates are:
-///
-/// | Fidelity | Output rate  |
-/// |----------|-------------|
-/// | `Max`    | clock / 4   |
-/// | `Med`    | clock / 12  |
-/// | `Min`    | clock / 24  |
-#[repr(u8)]
-#[derive(Clone, Copy)]
-pub enum YmfmOpnFidelity {
-    /// Highest fidelity (default). Matches the fastest SSG rate.
-    Max = 0,
-    /// Lowest fidelity. Matches the fastest FM rate.
-    Min = 1,
-    /// Medium fidelity. FM is never smeared across output samples.
-    Med = 2,
+save_state::runtime_state! {
+/// Write to a register of the SSG part of an FM chip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SsgWrite {
+    /// Number of the register, below [`SSG_GENERATOR_REGISTERS`](crate::SSG_GENERATOR_REGISTERS).
+    pub register: u8,
+    /// Written value.
+    pub value: u8,
 }}
+
+impl save_state::ValidateState for SsgWrite {
+    fn validate_state(&self, _context: &()) -> Result<(), save_state::StateValidationError> {
+        if usize::from(self.register) >= crate::SSG_GENERATOR_REGISTERS {
+            return Err(save_state::StateValidationError::new(
+                "SSG write has an invalid register",
+            ));
+        }
+        Ok(())
+    }
+}
 
 save_state::runtime_state! {
 /// Two-channel output sample from the OPN2 family (YM2612/YM3438/YMF276).

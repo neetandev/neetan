@@ -6,7 +6,7 @@ mod golden {
 }
 
 use common::{harness::*, signals::*};
-use ymfm_oxide::{Ym2608, YmfmOpnFidelity};
+use ymfm_oxide::Ym2608;
 
 const RHYTHM_ROM_SIZE: usize = 8192;
 
@@ -20,7 +20,7 @@ fn generate_adpcm_a_samples_with_rom(data: &[u8], count: usize) -> Vec<[i32; 3]>
     let mut chip = Ym2608::new();
     chip.set_adpcm_a_rom(data);
     chip.reset();
-    chip.set_fidelity(YmfmOpnFidelity::Max);
+    let mut chip = GoldenView::new(chip, GoldenRate::Max);
     key_on_adpcm_a_channel_0(&mut chip);
     generate_3(&mut chip, count)
 }
@@ -30,7 +30,7 @@ fn adpcm_a_key_on() {
     let adpcm_data = create_adpcm_rom();
     let mut chip = setup_ym2608_with_adpcm_data(adpcm_data);
     chip.reset();
-    chip.set_fidelity(YmfmOpnFidelity::Max);
+    let mut chip = GoldenView::new(chip, GoldenRate::Max);
     write_reg_2608(&mut chip, 0x29, 0x80);
     add_ssg_bg_2608(&mut chip);
 
@@ -50,7 +50,7 @@ fn adpcm_a_key_on_off() {
     let adpcm_data = create_adpcm_rom();
     let mut chip = setup_ym2608_with_adpcm_data(adpcm_data);
     chip.reset();
-    chip.set_fidelity(YmfmOpnFidelity::Max);
+    let mut chip = GoldenView::new(chip, GoldenRate::Max);
     write_reg_2608(&mut chip, 0x29, 0x80);
     add_ssg_bg_2608(&mut chip);
 
@@ -79,7 +79,7 @@ fn adpcm_a_empty_rom_panics() {
 fn adpcm_a_missing_rom_does_not_panic() {
     let mut chip = Ym2608::new();
     chip.reset();
-    chip.set_fidelity(YmfmOpnFidelity::Max);
+    let mut chip = GoldenView::new(chip, GoldenRate::Max);
     key_on_adpcm_a_channel_0(&mut chip);
 
     let samples = generate_3(&mut chip, 64);
@@ -92,7 +92,7 @@ fn adpcm_a_cleared_rom_does_not_panic() {
     chip.set_adpcm_a_rom(&[0x77]);
     chip.clear_adpcm_a_rom();
     chip.reset();
-    chip.set_fidelity(YmfmOpnFidelity::Max);
+    let mut chip = GoldenView::new(chip, GoldenRate::Max);
     key_on_adpcm_a_channel_0(&mut chip);
 
     let samples = generate_3(&mut chip, 64);
@@ -115,7 +115,7 @@ fn adpcm_a_all_6_channels() {
     let adpcm_data = create_adpcm_rom();
     let mut chip = setup_ym2608_with_adpcm_data(adpcm_data);
     chip.reset();
-    chip.set_fidelity(YmfmOpnFidelity::Max);
+    let mut chip = GoldenView::new(chip, GoldenRate::Max);
     write_reg_2608(&mut chip, 0x29, 0x80);
     add_ssg_bg_2608(&mut chip);
 
@@ -137,7 +137,7 @@ fn adpcm_b_playback() {
     let adpcm_data = create_adpcm_rom();
     let mut chip = setup_ym2608_with_adpcm_data(adpcm_data);
     chip.reset();
-    chip.set_fidelity(YmfmOpnFidelity::Max);
+    let mut chip = GoldenView::new(chip, GoldenRate::Max);
     write_reg_2608(&mut chip, 0x29, 0x80);
     add_ssg_bg_2608(&mut chip);
 
@@ -166,7 +166,7 @@ fn adpcm_b_end_of_sample() {
     let adpcm_data = create_adpcm_rom();
     let mut chip = setup_ym2608_with_adpcm_data(adpcm_data);
     chip.reset();
-    chip.set_fidelity(YmfmOpnFidelity::Max);
+    let mut chip = GoldenView::new(chip, GoldenRate::Max);
     write_reg_2608(&mut chip, 0x29, 0x80);
     add_ssg_bg_2608(&mut chip);
 
@@ -199,7 +199,7 @@ fn external_write() {
     let mut chip = Ym2608::new();
     chip.reset();
     chip.set_adpcm_b_ram(vec![0; 256 * 1024]);
-    chip.set_fidelity(YmfmOpnFidelity::Max);
+    let mut chip = GoldenView::new(chip, GoldenRate::Max);
     write_reg_2608(&mut chip, 0x29, 0x80);
     add_ssg_bg_2608(&mut chip);
     chip.take_signals();

@@ -1,13 +1,25 @@
 //! FM-7 / FM-77AV built-in OPN sound: a YM2203 (FM 3ch + SSG 3ch) driven
-//! through the resampling [`OpnFm`] core.
+//! through the [`OpnFm`] core.
 
+use step_synthesis::{Rate, StereoMixer};
 use ymfm_oxide::Ym2203;
 
-use crate::opn_fm::{FmTimerAction, OpnFm};
+use crate::opn_fm::{FmTimerAction, OpnFm, Ym2203RuntimeState};
 
 /// YM2203 input clock on the FM-7 / FM-77AV: the 4.9152 MHz sound master
 /// clock divided by 4.
 const YM2203_CLOCK_HZ: u32 = 1_228_800;
+
+/// Input clocks of one FM sample for each prescaler value of the YM2203.
+const FM_SAMPLE_CLOCKS: [u32; 3] = [72, 36, 24];
+
+/// FM sample rates of the board, one for each prescaler value. A mixer needs prepared kernels for
+/// the rates below its output rate.
+pub const FM_SAMPLE_RATES: [Rate; 3] = [
+    Rate::new(YM2203_CLOCK_HZ, FM_SAMPLE_CLOCKS[0]),
+    Rate::new(YM2203_CLOCK_HZ, FM_SAMPLE_CLOCKS[1]),
+    Rate::new(YM2203_CLOCK_HZ, FM_SAMPLE_CLOCKS[2]),
+];
 
 /// Prescaler select address setting the /3 FM ratio (SSG clock /2). The FM-7
 /// powers the chip up in this state, which pitch-matches the SSG part to the
@@ -27,10 +39,10 @@ save_state::runtime_state! {
 /// Complete mutable FM-7 OPN state.
 #[derive(Clone)]
 pub struct Fm7OpnState {
-    core: crate::opn_fm::OpnFmState<ymfm_oxide::Ym2203, ymfm_oxide::YmfmOutput4>,
+    core: Ym2203RuntimeState,
 }}
 
-/// FM-7 / FM-77AV built-in YM2203 (OPN) sound source with resampling.
+/// FM-7 / FM-77AV built-in YM2203 (OPN) sound source.
 pub struct Fm7Opn {
     core: OpnFm<Ym2203>,
 }
@@ -38,8 +50,8 @@ pub struct Fm7Opn {
 impl Fm7Opn {
     /// Creates a new OPN sound source. `cpu_clock_hz` is the main CPU clock
     /// domain used to convert FM-timer periods into scheduler cycles.
-    pub fn new(cpu_clock_hz: u32, sample_rate: u32) -> Self {
-        let mut core = OpnFm::<Ym2203>::new(cpu_clock_hz, sample_rate, YM2203_CLOCK_HZ);
+    pub fn new(cpu_clock_hz: u32) -> Self {
+        let mut core = OpnFm::<Ym2203>::new(cpu_clock_hz, YM2203_CLOCK_HZ);
         core.write_address(ADDRESS_PRESCALE_DIV3, POWER_ON_CYCLE);
         core.write_address(ADDRESS_TIMER_CONTROL, POWER_ON_CYCLE);
         core.write_data(0x00, POWER_ON_CYCLE);
@@ -94,31 +106,38 @@ impl Fm7Opn {
         self.core.irq_asserted()
     }
 
-    /// Generates resampled FM + SSG audio and mixes it into `output` (interleaved
-    /// stereo) at `volume`.
-    pub fn generate_samples(
-        &mut self,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) {
-        self.core
-            .generate_samples(current_cycle, cpu_clock_hz, volume, output);
+    /// Writes the FM and SSG sound of the open block of `mixer`.
+    pub fn write(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.core.write(mixer, gain);
     }
 
-    /// Captures chip, timer, and resampler state.
+    /// Captures chip, timer, and stream state.
     pub fn capture_state(&self) -> Fm7OpnState {
         Fm7OpnState {
             core: self.core.capture_state(),
         }
     }
 
-    /// Restores chip, timer, and resampler state.
+    /// Restores chip, timer, and stream state.
     pub fn restore_state(
         &mut self,
         state: Fm7OpnState,
     ) -> Result<(), save_state::StateValidationError> {
         self.core.restore_state(state.core)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::opn_fm::OpnChip;
+
+    #[test]
+    fn sample_rates_match_the_prescaler_of_the_chip() {
+        let mut chip = Ym2203::create();
+        for (address, sample_clocks) in [0x2D, 0x2E, 0x2F].into_iter().zip(FM_SAMPLE_CLOCKS) {
+            OpnChip::write_address(&mut chip, address);
+            assert_eq!(chip.sample_clocks(), sample_clocks);
+        }
     }
 }

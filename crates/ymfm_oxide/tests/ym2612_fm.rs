@@ -8,8 +8,6 @@ mod golden {
 use common::harness::*;
 use ymfm_oxide::{OPN2_VARIANT_YM2612, Ym2612};
 
-const CLOCK: u32 = 7_670_454;
-
 fn check(name: &str, expected: &[[i32; 2]]) {
     let mut chip = opn2_scenario::<OPN2_VARIANT_YM2612>(name);
     let samples = generate_2_opn2(&mut chip, expected.len());
@@ -17,10 +15,10 @@ fn check(name: &str, expected: &[[i32; 2]]) {
 }
 
 #[test]
-fn sample_rate() {
+fn sample_clocks() {
     // Fixed prescaler 6, 24 operators: native FM rate is clock / 144.
     let chip: Ym2612 = setup_opn2();
-    assert_eq!(chip.sample_rate(CLOCK), CLOCK / 144);
+    assert_eq!(chip.sample_clocks(), 144);
 }
 
 #[test]

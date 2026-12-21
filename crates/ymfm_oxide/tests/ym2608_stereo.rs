@@ -1,7 +1,6 @@
 mod common;
 
 use common::harness::*;
-use ymfm_oxide::YmfmOpnFidelity;
 
 #[allow(dead_code)]
 mod golden {
@@ -10,7 +9,7 @@ mod golden {
 
 #[test]
 fn default_pan_center() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2608(GoldenRate::Max);
     add_ssg_bg_2608(&mut chip);
     setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
     key_on_2608(&mut chip, 0);
@@ -20,7 +19,7 @@ fn default_pan_center() {
 
 #[test]
 fn pan_left_only() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2608(GoldenRate::Max);
     add_ssg_bg_2608(&mut chip);
     setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
     write_reg_2608(&mut chip, 0xB4, 0x80);
@@ -31,7 +30,7 @@ fn pan_left_only() {
 
 #[test]
 fn pan_right_only() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2608(GoldenRate::Max);
     add_ssg_bg_2608(&mut chip);
     setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
     write_reg_2608(&mut chip, 0xB4, 0x40);
@@ -42,7 +41,7 @@ fn pan_right_only() {
 
 #[test]
 fn pan_both() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2608(GoldenRate::Max);
     add_ssg_bg_2608(&mut chip);
     setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
     write_reg_2608(&mut chip, 0xB4, 0xC0);
@@ -53,7 +52,7 @@ fn pan_both() {
 
 #[test]
 fn pan_mute() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2608(GoldenRate::Max);
     add_ssg_bg_2608(&mut chip);
     setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
     write_reg_2608(&mut chip, 0xB4, 0x00);
@@ -64,7 +63,7 @@ fn pan_mute() {
 
 #[test]
 fn per_channel_independent_panning() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2608(GoldenRate::Max);
     add_ssg_bg_2608(&mut chip);
     setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
     write_reg_2608(&mut chip, 0xB4, 0x80);
@@ -80,7 +79,7 @@ fn per_channel_independent_panning() {
 
 #[test]
 fn high_bank_panning() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2608(GoldenRate::Max);
     add_ssg_bg_2608(&mut chip);
     setup_ym2608_simple_tone(&mut chip, 3, 7, 0);
     write_reg_hi(&mut chip, 0xB4, 0x80);

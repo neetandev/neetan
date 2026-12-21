@@ -7,16 +7,14 @@ mod golden {
 
 use common::harness::*;
 
-const CLOCK: u32 = 33_868_800;
-
 fn check(name: &str, expected: &[[i32; 6]]) {
     assert_samples_6(&ymf278b_fm_scenario(name), expected);
 }
 
 #[test]
-fn sample_rate() {
+fn sample_clocks() {
     let chip = setup_ymf278b();
-    assert_eq!(chip.sample_rate(CLOCK), 44_100);
+    assert_eq!(chip.sample_clocks(), 768);
 }
 
 #[test]

@@ -22,7 +22,7 @@ use device::{
     mb61vh010_alu::{AluMemory, Mb61vh010Alu},
     mouse_fm7::MouseFm7,
     psg::Ay38910,
-    soundboard_fm7::Fm7Opn,
+    soundboard_fm7::{FM_SAMPLE_RATES, Fm7Opn},
     video_fm7::{SubMemory, VideoState},
     wd17xx_fdc::{WD17XX_PLATFORM_FM7, Wd17xxFdc},
 };
@@ -191,7 +191,7 @@ pub(crate) struct Fm7BusState {
     sub_nmi_masked: bool,
     sub_beep_requested: bool,
     sub_reset_pending: bool,
-    psg: device::psg::PsgState,
+    psg: device::psg::Ay38910State,
     psg_command: u8,
     psg_data_latch: u8,
     opn: Option<device::soundboard_fm7::Fm7OpnState>,
@@ -391,6 +391,11 @@ impl<T: TraceSink> Fm7Bus<T> {
             sample_rate,
         };
         let cycle_clock = Clock::new(Rate::from_hertz(model.main_clock_hz()));
+        let opn = model.has_opn().then(|| Fm7Opn::new(model.main_clock_hz()));
+        let mut mixer = StereoMixer::default();
+        if opn.is_some() {
+            mixer.prepare_rates(&FM_SAMPLE_RATES);
+        }
         let mut bus = Self {
             model,
             clocks,
@@ -424,11 +429,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             psg: Ay38910::new(PSG_CLOCK_HZ, 1, cycle_clock),
             psg_command: 0,
             psg_data_latch: 0,
-            opn: if model.has_opn() {
-                Some(Fm7Opn::new(model.main_clock_hz(), sample_rate))
-            } else {
-                None
-            },
+            opn,
             opn_command: 0,
             opn_data_latch: 0,
             opn_address_latch: 0,
@@ -461,7 +462,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             frame_number: 0,
             presented_frames: 0,
             cycle_clock,
-            mixer: StereoMixer::default(),
+            mixer,
             scanline: 0,
             frame_start_cycle: 0,
             rom_bindings: Vec::new(),
@@ -1213,24 +1214,17 @@ impl<T: TraceSink> Fm7Bus<T> {
     /// Generates the audio up to the current cycle, returning the number of
     /// samples written.
     ///
-    /// Band limited sources write into the open block of the mixer. The other
-    /// sources add to the read frames.
+    /// The sources write into the open block of the mixer.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
         self.mixer
             .open_block(self.cycle_clock.time(self.current_cycle));
         self.beeper.write(&mut self.mixer);
-        if self.opn.is_none() {
-            self.psg.write(&mut self.mixer);
+        match &mut self.opn {
+            Some(opn) => opn.write(&mut self.mixer, 1.0),
+            None => self.psg.write(&mut self.mixer),
         }
-        let count = self.mixer.read(volume, output);
-        let output = &mut output[..count];
-
-        let main_clock_hz = self.clocks.main_clock_hz;
-        if let Some(opn) = &mut self.opn {
-            opn.generate_samples(self.current_cycle, main_clock_hz, volume, output);
-            self.apply_opn_timers();
-        }
-        count
+        self.apply_opn_timers();
+        self.mixer.read(volume, output)
     }
 
     /// Converts elapsed main-clock cycles into the sub CPU cycles it owes,

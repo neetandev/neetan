@@ -35,7 +35,7 @@ pub const SB16_PLATFORM_ISA_AT: u8 = 1;
 use resampler::{Attenuation, Latency, ResamplerFir, ResamplerFirState};
 use ymfm_oxide::{Ymf262, YmfmOutput4, YmfmTimerUpdate};
 
-use crate::soundboard_26k::FmSampleRemainder;
+use crate::soundboard_86::FmSampleRemainder;
 
 const YMF262_CLOCK: u32 = 14_318_181;
 
@@ -454,7 +454,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         let mut opl3 = Ymf262::new();
         opl3.reset();
 
-        let opl3_native_rate = opl3.sample_rate(YMF262_CLOCK);
+        let opl3_native_rate = YMF262_CLOCK / opl3.sample_clocks();
         let opl3_resampler = create_opl3_resampler(opl3_native_rate, sample_rate);
         let opl3_resample_output_size = opl3_resampler.buffer_size_output();
 
@@ -1584,7 +1584,7 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         self.opl3_action_cycle = current_cycle;
         self.opl3 = Ymf262::new();
         self.opl3.reset();
-        self.opl3_native_rate = self.opl3.sample_rate(YMF262_CLOCK);
+        self.opl3_native_rate = YMF262_CLOCK / self.opl3.sample_clocks();
         self.opl3_resampler = create_opl3_resampler(self.opl3_native_rate, sample_rate);
         self.opl3_resample_output
             .resize(self.opl3_resampler.buffer_size_output(), 0.0);

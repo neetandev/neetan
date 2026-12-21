@@ -6,6 +6,7 @@ use device::{
 use machine_msx::{
     MainBusView, MsxBus, MsxControllerDevice, MsxJoystickState, MsxMachine, MsxModel,
 };
+use step_synthesis::{Clock, Rate, StereoMixer};
 
 /// Frames after which a level change is complete in the output.
 const MIXER_SETTLE_FRAMES: usize = 100;
@@ -347,8 +348,7 @@ fn ym2413_sequence_uses_hb_f1xdj_mix_level() {
     let current_cycle = u64::from(model.main_clock_hz()) / 20;
     let register_writes = [(0x30, 0x10), (0x10, 0x98), (0x20, 0x15)];
     let mut bus = MsxBus::new(model, sample_rate);
-    let mut unmixed =
-        OpnFm::<Ym2413>::new(model.main_clock_hz(), sample_rate, model.main_clock_hz());
+    let mut unmixed = OpnFm::<Ym2413>::new(model.main_clock_hz(), model.main_clock_hz());
     {
         let mut view = MainBusView { bus: &mut bus };
         for (register, value) in register_writes {
@@ -364,12 +364,11 @@ fn ym2413_sequence_uses_hb_f1xdj_mix_level() {
     let mut output = vec![0.0; 4_096];
     let mut unmixed_output = vec![0.0; output.len()];
     let written = bus.generate_audio_samples(volume, &mut output);
-    unmixed.generate_samples(
-        current_cycle,
-        model.main_clock_hz(),
-        volume,
-        &mut unmixed_output[..written],
-    );
+    let cycle_clock = Clock::new(Rate::from_hertz(model.main_clock_hz()));
+    let mut mixer = StereoMixer::default();
+    mixer.open_block(cycle_clock.time(current_cycle));
+    unmixed.write(&mut mixer, 1.0);
+    assert_eq!(mixer.read(volume, &mut unmixed_output), written);
 
     assert!(unmixed_output.iter().any(|sample| *sample != 0.0));
     for (sample, unmixed_sample) in output.iter().zip(unmixed_output) {

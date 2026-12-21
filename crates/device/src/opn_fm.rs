@@ -1,32 +1,58 @@
-//! Shared OPN/OPNA FM audio driver.
+//! Shared FM audio driver.
 //!
-//! Encapsulates the machinery common to every YMFM OPN-family sound device:
-//! clocking the chip up to the current cycle on each port access
-//! ([`OpnFm::sync`]), busy-flag timing, FM-timer scheduling, coalesced IRQ-edge
-//! reporting, and FIR resampling of the native output to the device rate. The
-//! board-specific port maps, IRQ routing, and any extra subsystems (PCM86,
-//! ADPCM control, mailboxes) stay in the individual board wrappers.
+//! Encapsulates the machinery common to every YMFM sound device: clocking the
+//! chip up to the current cycle on each port access, busy-flag timing, FM-timer
+//! scheduling, coalesced IRQ-edge reporting, and the streams of the FM and the
+//! SSG part. The board-specific port maps, IRQ routing, and any extra subsystems
+//! (PCM86, ADPCM control, mailboxes) stay in the individual board wrappers.
 //!
-//! The driver is generic over [`OpnChip`], implemented here for the YM2203
-//! (mono OPN) and YM2608 (stereo OPNA). It is decoupled from any scheduler
+//! The driver is generic over [`OpnChip`]. It is decoupled from any scheduler
 //! enum or interrupt controller: [`OpnFm::drain_timers`] returns
 //! [`FmTimerAction`]s keyed by `timer_id`, and [`OpnFm::take_irq_change`]
 //! reports the chip IRQ edge, leaving each consumer to map those onto its own
 //! scheduler events and IRQ wiring.
+//!
+//! # Time of the FM samples
+//!
+//! The chip makes an FM sample after a fixed number of input clocks. The samples have exact times on
+//! this grid. An access to the chip first runs it up to the cycle of the access, with the sample at
+//! this instant included. Status, timers and the ADPCM memory depend on the samples before an
+//! access. A register write acts on the next sample. The samples wait in a buffer until the sound of
+//! the block is written.
+//!
+//! # Prescaler
+//!
+//! The prescaler of the YM2203 and YM2608 changes the clocks of the FM samples and of the SSG ticks
+//! together. The next sample and the next tick keep their time. The new distance applies after
+//! them. A held level continues without a step.
+//!
+//! # SSG part
+//!
+//! The SSG part has its own clock and changes its level at exact ticks. Both parts have the delay of
+//! the mixer.
 
-use resampler::{Attenuation, Latency, ResamplerFir, ResamplerFirState};
-pub use ymfm_oxide::{Y8950, YM2413_INSTRUMENT_DATA_SIZE, Ym2151, Ym2203, Ym2413, Ymf276};
-use ymfm_oxide::{
-    Ym2608, Ym2608State, YmfmOpnFidelity, YmfmOutput1, YmfmOutput2, YmfmOutput3, YmfmOutput4,
-    YmfmTimerUpdate,
-};
+mod chips;
 
-const FIDELITY: YmfmOpnFidelity = YmfmOpnFidelity::Max;
-const RESAMPLER_LATENCY: Latency = Latency::Sample64;
-const RESAMPLER_ATTENUATION: Attenuation = Attenuation::Db60;
+use save_state::ValidateState;
+use step_synthesis::{Clock, OutputTime, Rate, SampleSource, StereoMixer};
+use ymfm_oxide::{SSG_VARIANT_OPN, Ym2608State, YmfmTimerUpdate};
+pub use ymfm_oxide::{Y8950, YM2413_INSTRUMENT_DATA_SIZE, Ym2151, Ym2203, Ym2413, Ym2608, Ymf276};
 
-/// Initial scratch capacity (native samples) for the generation buffers.
-const INITIAL_NATIVE_CAPACITY: usize = 4096;
+use self::chips::SSG_FULL_SCALE;
+pub use self::chips::{FmFrame, OpnChip};
+use crate::ssg_sound::{InputClock, Routing, SsgSound, SsgSoundState};
+
+/// FM samples that wait for the end of a block without an allocation.
+const RESERVED_SAMPLES: usize = 4096;
+
+/// Rate changes that wait for the end of a block without an allocation.
+const RESERVED_RATE_CHANGES: usize = RESERVED_SAMPLES;
+
+/// Samples that the chip makes in one step.
+const SAMPLES_PER_STEP: usize = 64;
+
+/// SSG part of an FM chip.
+type FmSsgSound = SsgSound<SSG_VARIANT_OPN>;
 
 /// YM2608 ADPCM-A rhythm ROM size (`ym2608.rom`).
 pub const RHYTHM_ROM_SIZE: usize = 8192;
@@ -38,20 +64,6 @@ pub const RHYTHM_ROM_SIZE: usize = 8192;
 /// consumer that does not supply its own rhythm data.
 pub static EVOLVED_RHYTHM_ROM: &[u8; RHYTHM_ROM_SIZE] =
     include_bytes!("../../../utils/rhythm/rhythm.bin");
-
-save_state::runtime_state! {
-/// Fractional sample remainder for drift-free FM sample-count accumulation.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FmSampleRemainder(pub f64);
-}
-
-impl Eq for FmSampleRemainder {}
-
-impl Default for FmSampleRemainder {
-    fn default() -> Self {
-        Self(0.0)
-    }
-}
 
 /// FM timer scheduling request emitted by [`OpnFm::drain_timers`].
 ///
@@ -109,689 +121,168 @@ impl save_state::StateDecode for FmTimerAction {
     }
 }
 
-/// A YMFM OPN-family chip driven by [`OpnFm`].
-///
-/// The hi-bank methods default to no-op / open-bus and are only meaningful on
-/// the YM2608 (OPNA). `mix_sample` writes [`OpnChip::CHANNELS`] float samples,
-/// encoding the per-chip output scaling.
-pub trait OpnChip {
-    /// Native output sample type produced by `generate`.
-    type Native: Copy + save_state::RuntimeState;
-
-    /// Complete mutable chip state.
-    type State: save_state::RuntimeState;
-
-    /// Number of output channels written by `mix_sample` (1 mono, 2 stereo).
-    const CHANNELS: usize;
-
-    /// Creates a reset chip at the driver fidelity.
-    fn create() -> Self;
-
-    /// Captures complete mutable chip state.
-    fn capture_state(&self) -> Self::State;
-
-    /// Validates state against retained chip resources.
-    fn validate_state(&self, state: &Self::State) -> Result<(), save_state::StateValidationError>;
-
-    /// Replaces mutable chip state after validation.
-    fn replace_state(&mut self, state: Self::State);
-
-    /// Returns a zeroed native sample (used to grow scratch buffers).
-    fn native_zero() -> Self::Native;
-
-    /// Returns the native output sample rate for the given input clock.
-    fn sample_rate(&mut self, clock: u32) -> u32;
-
-    /// Generates native samples into `out`.
-    fn generate(&mut self, out: &mut [Self::Native]);
-
-    /// Mixes one native sample into `out` (`CHANNELS` floats), scaled to f32.
-    fn mix_sample(sample: &Self::Native, out: &mut [f32]);
-
-    /// Reads the low-bank status register.
-    fn read_status(&mut self, busy: bool) -> u8;
-
-    /// Reads data from the currently addressed low-bank register.
-    fn read_data(&mut self) -> u8;
-
-    /// Latches the low-bank register address, returning busy clocks.
-    fn write_address(&mut self, value: u8) -> u32;
-
-    /// Writes the addressed low-bank register, returning busy clocks.
-    fn write_data(&mut self, value: u8) -> u32;
-
-    /// Latches the high-bank register address, returning busy clocks.
-    fn write_address_hi(&mut self, _value: u8) -> u32 {
-        0
-    }
-
-    /// Writes the addressed high-bank register, returning busy clocks.
-    fn write_data_hi(&mut self, _value: u8) -> u32 {
-        0
-    }
-
-    /// Reads the high-bank status register.
-    fn read_status_hi(&mut self, _busy: bool) -> u8 {
-        0xFF
-    }
-
-    /// Reads data from the currently addressed high-bank register.
-    fn read_data_hi(&mut self) -> u8 {
-        0xFF
-    }
-
-    /// Notifies the chip that timer `timer_id` has expired.
-    fn timer_expired(&mut self, timer_id: u32);
-
-    /// Sets the value read back from an SSG parallel I/O input port (port 0 is
-    /// A, port 1 is B). No-op on chips without an SSG I/O port.
-    fn set_io_input(&mut self, _port: u8, _value: u8) {}
-
-    /// Returns and clears the pending timer update for `timer_id`.
-    fn take_timer_update(&mut self, timer_id: u8) -> Option<YmfmTimerUpdate>;
-
-    /// Returns and clears the pending IRQ-output edge.
-    fn take_irq_update(&mut self) -> Option<bool>;
-
-    /// Returns and clears the pending CT-output change. Only the OPM has CT
-    /// output pins; other chips never produce a value.
-    fn take_ct_update(&mut self) -> Option<u8> {
-        None
-    }
-}
-
-impl OpnChip for Ym2203 {
-    type Native = YmfmOutput4;
-    type State = Self;
-    const CHANNELS: usize = 1;
-
-    fn create() -> Self {
-        let mut chip = Ym2203::new();
-        chip.reset();
-        chip.set_fidelity(FIDELITY);
-        chip
-    }
-
-    fn capture_state(&self) -> Self::State {
-        Ym2203::capture_state(self)
-    }
-
-    fn validate_state(&self, state: &Self::State) -> Result<(), save_state::StateValidationError> {
-        save_state::ValidateState::validate_state(state, &())
-    }
-
-    fn replace_state(&mut self, state: Self::State) {
-        *self = state;
-    }
-
-    fn native_zero() -> Self::Native {
-        YmfmOutput4 { data: [0; 4] }
-    }
-
-    fn sample_rate(&mut self, clock: u32) -> u32 {
-        Ym2203::sample_rate(self, clock)
-    }
-
-    fn generate(&mut self, out: &mut [Self::Native]) {
-        Ym2203::generate(self, out);
-    }
-
-    fn mix_sample(sample: &Self::Native, out: &mut [f32]) {
-        const FM_SCALE: f32 = 1.0 / 32768.0;
-        const SSG_SCALE: f32 = (1.0 / 3.0) / 32768.0;
-        out[0] = sample.data[0] as f32 * FM_SCALE
-            + sample.data[1] as f32 * SSG_SCALE
-            + sample.data[2] as f32 * SSG_SCALE
-            + sample.data[3] as f32 * SSG_SCALE;
-    }
-
-    fn read_status(&mut self, busy: bool) -> u8 {
-        Ym2203::read_status(self, busy)
-    }
-
-    fn read_data(&mut self) -> u8 {
-        Ym2203::read_data(self)
-    }
-
-    fn write_address(&mut self, value: u8) -> u32 {
-        Ym2203::write_address(self, value)
-    }
-
-    fn write_data(&mut self, value: u8) -> u32 {
-        Ym2203::write_data(self, value)
-    }
-
-    fn timer_expired(&mut self, timer_id: u32) {
-        Ym2203::timer_expired(self, timer_id);
-    }
-
-    fn set_io_input(&mut self, port: u8, value: u8) {
-        Ym2203::set_io_input(self, port, value);
-    }
-
-    fn take_timer_update(&mut self, timer_id: u8) -> Option<YmfmTimerUpdate> {
-        Ym2203::take_timer_update(self, timer_id)
-    }
-
-    fn take_irq_update(&mut self) -> Option<bool> {
-        Ym2203::take_irq_update(self)
-    }
-}
-
-impl OpnChip for Ym2608 {
-    type Native = YmfmOutput3;
-    type State = Ym2608State;
-    const CHANNELS: usize = 2;
-
-    fn create() -> Self {
-        let mut chip = Ym2608::new();
-        chip.reset();
-        chip.set_fidelity(FIDELITY);
-        chip
-    }
-
-    fn capture_state(&self) -> Self::State {
-        Ym2608::capture_state(self)
-    }
-
-    fn validate_state(&self, state: &Self::State) -> Result<(), save_state::StateValidationError> {
-        let mut probe = self.clone();
-        probe.restore_state(state.clone())
-    }
-
-    fn replace_state(&mut self, state: Self::State) {
-        self.restore_state(state)
-            .expect("validated YM2608 state must restore");
-    }
-
-    fn native_zero() -> Self::Native {
-        YmfmOutput3 { data: [0; 3] }
-    }
-
-    fn sample_rate(&mut self, clock: u32) -> u32 {
-        Ym2608::sample_rate(self, clock)
-    }
-
-    fn generate(&mut self, out: &mut [Self::Native]) {
-        Ym2608::generate(self, out);
-    }
-
-    fn mix_sample(sample: &Self::Native, out: &mut [f32]) {
-        const FM_SCALE: f32 = 2.0 / 32768.0;
-        const SSG_SCALE: f32 = 0.5 / 32768.0;
-        let ssg = sample.data[2] as f32 * SSG_SCALE;
-        out[0] = sample.data[0] as f32 * FM_SCALE + ssg;
-        out[1] = sample.data[1] as f32 * FM_SCALE + ssg;
-    }
-
-    fn read_status(&mut self, busy: bool) -> u8 {
-        Ym2608::read_status(self, busy)
-    }
-
-    fn read_data(&mut self) -> u8 {
-        Ym2608::read_data(self)
-    }
-
-    fn write_address(&mut self, value: u8) -> u32 {
-        Ym2608::write_address(self, value)
-    }
-
-    fn write_data(&mut self, value: u8) -> u32 {
-        Ym2608::write_data(self, value)
-    }
-
-    fn write_address_hi(&mut self, value: u8) -> u32 {
-        Ym2608::write_address_hi(self, value)
-    }
-
-    fn write_data_hi(&mut self, value: u8) -> u32 {
-        Ym2608::write_data_hi(self, value)
-    }
-
-    fn read_status_hi(&mut self, busy: bool) -> u8 {
-        Ym2608::read_status_hi(self, busy)
-    }
-
-    fn read_data_hi(&mut self) -> u8 {
-        Ym2608::read_data_hi(self)
-    }
-
-    fn timer_expired(&mut self, timer_id: u32) {
-        Ym2608::timer_expired(self, timer_id);
-    }
-
-    fn take_timer_update(&mut self, timer_id: u8) -> Option<YmfmTimerUpdate> {
-        Ym2608::take_timer_update(self, timer_id)
-    }
-
-    fn take_irq_update(&mut self) -> Option<bool> {
-        Ym2608::take_irq_update(self)
-    }
-}
-
-impl OpnChip for Ymf276 {
-    type Native = YmfmOutput2;
-    type State = Self;
-    const CHANNELS: usize = 2;
-
-    fn create() -> Self {
-        let mut chip = Ymf276::new();
-        chip.reset();
-        chip
-    }
-
-    fn capture_state(&self) -> Self::State {
-        Ymf276::capture_state(self)
-    }
-
-    fn validate_state(&self, state: &Self::State) -> Result<(), save_state::StateValidationError> {
-        save_state::ValidateState::validate_state(state, &())
-    }
-
-    fn replace_state(&mut self, state: Self::State) {
-        *self = state;
-    }
-
-    fn native_zero() -> Self::Native {
-        YmfmOutput2 { data: [0; 2] }
-    }
-
-    fn sample_rate(&mut self, clock: u32) -> u32 {
-        Ymf276::sample_rate(self, clock)
-    }
-
-    fn generate(&mut self, out: &mut [Self::Native]) {
-        Ymf276::generate(self, out);
-    }
-
-    fn mix_sample(sample: &Self::Native, out: &mut [f32]) {
-        // The YMF276 output is clamped to the 16-bit range, so normalize
-        // straight to [-1.0, 1.0].
-        const FM_SCALE: f32 = 1.0 / 32768.0;
-        out[0] = sample.data[0] as f32 * FM_SCALE;
-        out[1] = sample.data[1] as f32 * FM_SCALE;
-    }
-
-    fn read_status(&mut self, busy: bool) -> u8 {
-        Ymf276::read_status(self, busy)
-    }
-
-    fn read_data(&mut self) -> u8 {
-        Ymf276::read_data(self)
-    }
-
-    fn write_address(&mut self, value: u8) -> u32 {
-        Ymf276::write_address(self, value)
-    }
-
-    fn write_data(&mut self, value: u8) -> u32 {
-        Ymf276::write_data(self, value)
-    }
-
-    fn write_address_hi(&mut self, value: u8) -> u32 {
-        Ymf276::write_address_hi(self, value)
-    }
-
-    fn write_data_hi(&mut self, value: u8) -> u32 {
-        Ymf276::write_data_hi(self, value)
-    }
-
-    fn timer_expired(&mut self, timer_id: u32) {
-        Ymf276::timer_expired(self, timer_id);
-    }
-
-    fn take_timer_update(&mut self, timer_id: u8) -> Option<YmfmTimerUpdate> {
-        Ymf276::take_timer_update(self, timer_id)
-    }
-
-    fn take_irq_update(&mut self) -> Option<bool> {
-        Ymf276::take_irq_update(self)
-    }
-}
-
-impl OpnChip for Ym2151 {
-    type Native = YmfmOutput2;
-    type State = Self;
-    const CHANNELS: usize = 2;
-
-    fn create() -> Self {
-        let mut chip = Ym2151::new();
-        chip.reset();
-        chip
-    }
-
-    fn capture_state(&self) -> Self::State {
-        Ym2151::capture_state(self)
-    }
-
-    fn validate_state(&self, state: &Self::State) -> Result<(), save_state::StateValidationError> {
-        save_state::ValidateState::validate_state(state, &())
-    }
-
-    fn replace_state(&mut self, state: Self::State) {
-        *self = state;
-    }
-
-    fn native_zero() -> Self::Native {
-        YmfmOutput2 { data: [0; 2] }
-    }
-
-    fn sample_rate(&mut self, clock: u32) -> u32 {
-        Ym2151::sample_rate(self, clock)
-    }
-
-    fn generate(&mut self, out: &mut [Self::Native]) {
-        Ym2151::generate(self, out);
-    }
-
-    fn mix_sample(sample: &Self::Native, out: &mut [f32]) {
-        // The OPM output is a full-range 16-bit stereo pair; normalize straight
-        // to [-1.0, 1.0].
-        const FM_SCALE: f32 = 1.0 / 32768.0;
-        out[0] = sample.data[0] as f32 * FM_SCALE;
-        out[1] = sample.data[1] as f32 * FM_SCALE;
-    }
-
-    fn read_status(&mut self, busy: bool) -> u8 {
-        Ym2151::read_status(self, busy)
-    }
-
-    fn read_data(&mut self) -> u8 {
-        // The OPM has no readable data register (only the status port).
-        0xFF
-    }
-
-    fn write_address(&mut self, value: u8) -> u32 {
-        Ym2151::write_address(self, value)
-    }
-
-    fn write_data(&mut self, value: u8) -> u32 {
-        Ym2151::write_data(self, value)
-    }
-
-    fn timer_expired(&mut self, timer_id: u32) {
-        Ym2151::timer_expired(self, timer_id);
-    }
-
-    fn take_timer_update(&mut self, timer_id: u8) -> Option<YmfmTimerUpdate> {
-        Ym2151::take_timer_update(self, timer_id)
-    }
-
-    fn take_irq_update(&mut self) -> Option<bool> {
-        Ym2151::take_irq_update(self)
-    }
-
-    fn take_ct_update(&mut self) -> Option<u8> {
-        Ym2151::take_ct_update(self)
-    }
-}
-
-impl OpnChip for Ym2413 {
-    type Native = YmfmOutput2;
-    type State = Self;
-    const CHANNELS: usize = 1;
-
-    fn create() -> Self {
-        let mut chip = Ym2413::new();
-        chip.reset();
-        chip
-    }
-
-    fn capture_state(&self) -> Self::State {
-        Ym2413::capture_state(self)
-    }
-
-    fn validate_state(&self, state: &Self::State) -> Result<(), save_state::StateValidationError> {
-        save_state::ValidateState::validate_state(state, &())
-    }
-
-    fn replace_state(&mut self, state: Self::State) {
-        *self = state;
-    }
-
-    fn native_zero() -> Self::Native {
-        YmfmOutput2 { data: [0; 2] }
-    }
-
-    fn sample_rate(&mut self, clock: u32) -> u32 {
-        Ym2413::sample_rate(self, clock)
-    }
-
-    fn generate(&mut self, out: &mut [Self::Native]) {
-        Ym2413::generate(self, out);
-    }
-
-    fn mix_sample(sample: &Self::Native, out: &mut [f32]) {
-        /// YM2413 averaged nine-bit DAC output scale.
-        const OPLL_SCALE: f32 = 1.0 / 8192.0;
-        out[0] = (sample.data[0] + sample.data[1]) as f32 * OPLL_SCALE;
-    }
-
-    fn read_status(&mut self, _busy: bool) -> u8 {
-        0xFF
-    }
-
-    fn read_data(&mut self) -> u8 {
-        0xFF
-    }
-
-    fn write_address(&mut self, value: u8) -> u32 {
-        Ym2413::write_address(self, value)
-    }
-
-    fn write_data(&mut self, value: u8) -> u32 {
-        Ym2413::write_data(self, value)
-    }
-
-    fn timer_expired(&mut self, _timer_id: u32) {}
-
-    fn take_timer_update(&mut self, _timer_id: u8) -> Option<YmfmTimerUpdate> {
-        None
-    }
-
-    fn take_irq_update(&mut self) -> Option<bool> {
-        None
-    }
-}
-
-impl OpnChip for Y8950 {
-    type Native = YmfmOutput1;
-    type State = Self;
-    const CHANNELS: usize = 1;
-
-    fn create() -> Self {
-        let mut chip = Y8950::new();
-        chip.reset();
-        chip
-    }
-
-    fn capture_state(&self) -> Self::State {
-        Y8950::capture_state(self)
-    }
-
-    fn validate_state(&self, state: &Self::State) -> Result<(), save_state::StateValidationError> {
-        save_state::ValidateState::validate_state(state, &())
-    }
-
-    fn replace_state(&mut self, state: Self::State) {
-        *self = state;
-    }
-
-    fn native_zero() -> Self::Native {
-        YmfmOutput1 { data: [0] }
-    }
-
-    fn sample_rate(&mut self, clock: u32) -> u32 {
-        Y8950::sample_rate(self, clock)
-    }
-
-    fn generate(&mut self, out: &mut [Self::Native]) {
-        Y8950::generate(self, out);
-    }
-
-    fn mix_sample(sample: &Self::Native, out: &mut [f32]) {
-        /// Y8950 signed output scale.
-        const Y8950_SCALE: f32 = 1.0 / 32768.0;
-        out[0] = sample.data[0] as f32 * Y8950_SCALE;
-    }
-
-    fn read_status(&mut self, _busy: bool) -> u8 {
-        Y8950::read_status(self)
-    }
-
-    fn read_data(&mut self) -> u8 {
-        Y8950::read_data(self)
-    }
-
-    fn write_address(&mut self, value: u8) -> u32 {
-        Y8950::write_address(self, value)
-    }
-
-    fn write_data(&mut self, value: u8) -> u32 {
-        Y8950::write_data(self, value)
-    }
-
-    fn timer_expired(&mut self, timer_id: u32) {
-        Y8950::timer_expired(self, timer_id);
-    }
-
-    fn take_timer_update(&mut self, timer_id: u8) -> Option<YmfmTimerUpdate> {
-        Y8950::take_timer_update(self, timer_id)
-    }
-
-    fn take_irq_update(&mut self) -> Option<bool> {
-        Y8950::take_irq_update(self)
-    }
-
-    fn set_io_input(&mut self, port: u8, value: u8) {
-        Y8950::set_io_input(self, port, value);
-    }
-}
+save_state::runtime_state! {
+/// Change of the FM sample rate between two waiting samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RateChange {
+    /// Number of waiting samples before the change.
+    samples_before: u64,
+    /// Input clocks of one sample after the change.
+    sample_clocks: u32,
+}}
 
 save_state::runtime_state! {
-/// Authoritative OPN driver and streaming state.
+/// Authoritative FM driver and streaming state.
 #[derive(Clone)]
-pub struct OpnFmState<ChipState, NativeSample> {
+pub struct OpnFmState<ChipState, Frame> {
     chip: ChipState,
     cpu_clock_hz: u32,
     chip_clock_hz: u32,
-    sample_rate: u32,
-    native_rate: u32,
+    sample_clocks: u32,
+    sample_clock: Clock,
+    made_samples: u64,
+    samples: Vec<Frame>,
+    rate_changes: Vec<RateChange>,
+    source: SampleSource,
+    ssg: Option<SsgSoundState<SSG_VARIANT_OPN>>,
+    is_fm_muted: bool,
     chip_action_cycle: u64,
-    pending_native: Vec<NativeSample>,
-    resampler: ResamplerFirState,
-    sample_remainder: FmSampleRemainder,
-    fm_sync_cursor: u64,
     busy_end_cycle: u64,
-    audio_frame_start_cycle: u64,
     irq_asserted: bool,
     timer_actions: Vec<FmTimerAction>,
 }}
 
+/// Authoritative YM2203 driver and streaming state.
+pub type Ym2203RuntimeState = OpnFmState<Ym2203, f32>;
+/// Authoritative YM2608 driver and streaming state.
+pub type Ym2608RuntimeState = OpnFmState<Ym2608State, [f32; 2]>;
 /// Authoritative YMF276 driver and streaming state.
-pub type Ymf276RuntimeState = OpnFmState<Ymf276, YmfmOutput2>;
+pub type Ymf276RuntimeState = OpnFmState<Ymf276, [f32; 2]>;
 /// Authoritative YM2151 driver and streaming state.
-pub type Ym2151RuntimeState = OpnFmState<Ym2151, YmfmOutput2>;
+pub type Ym2151RuntimeState = OpnFmState<Ym2151, [f32; 2]>;
+/// Authoritative YM2413 driver and streaming state.
+pub type Ym2413RuntimeState = OpnFmState<Ym2413, f32>;
+/// Authoritative Y8950 driver and streaming state.
+pub type Y8950RuntimeState = OpnFmState<Y8950, f32>;
 
-/// Generic OPN audio driver with exact chip and resampler state.
+/// Generic FM audio driver with exact chip and stream state.
 pub struct OpnFm<C: OpnChip> {
     chip: C,
     cpu_clock_hz: u32,
     chip_clock_hz: u32,
-    sample_rate: u32,
-    native_rate: u32,
+    /// Clock of all cycle parameters.
+    cycle_clock: Clock,
+    /// Input clocks of one FM sample.
+    sample_clocks: u32,
+    /// Clock of the FM samples since the last change of their rate.
+    sample_clock: Clock,
+    /// Samples that the chip made since the last change of their rate.
+    made_samples: u64,
+    /// Samples that wait for the end of the block.
+    samples: Vec<C::Frame>,
+    /// Rate changes between the waiting samples.
+    rate_changes: Vec<RateChange>,
+    source: SampleSource,
+    ssg: Option<FmSsgSound>,
+    /// Whether the chip makes silent FM samples.
+    is_fm_muted: bool,
     chip_action_cycle: u64,
-    native_buffer: Vec<C::Native>,
-    pending_native: Vec<C::Native>,
-    resampler: ResamplerFir,
-    resample_input: Vec<f32>,
-    resample_output: Vec<f32>,
-    sample_remainder: FmSampleRemainder,
-    fm_sync_cursor: u64,
     busy_end_cycle: u64,
-    audio_frame_start_cycle: u64,
     irq_asserted: bool,
     timer_actions: Vec<FmTimerAction>,
 }
 
 impl<C: OpnChip> OpnFm<C> {
-    /// Creates a driver around a reset chip and a configured resampler.
-    /// `chip_clock_hz` is the board's chip input clock, which scales the
-    /// native sample rate, the busy window, and the FM timer periods.
-    pub fn new(cpu_clock_hz: u32, sample_rate: u32, chip_clock_hz: u32) -> Self {
-        let mut chip = C::create();
-        let native_rate = chip.sample_rate(chip_clock_hz);
-        let resampler = Self::create_resampler(native_rate, sample_rate);
-        let resample_output_size = resampler.buffer_size_output();
+    /// Creates a driver around a reset chip that starts at cycle 0.
+    /// `chip_clock_hz` is the board's chip input clock, which scales the FM
+    /// sample rate, the busy window, and the FM timer periods.
+    pub fn new(cpu_clock_hz: u32, chip_clock_hz: u32) -> Self {
+        Self::starting_at(cpu_clock_hz, chip_clock_hz, 0)
+    }
+
+    /// Creates a driver as [`Self::new`] with a chip that starts at `start_cycle`.
+    pub fn starting_at(cpu_clock_hz: u32, chip_clock_hz: u32, start_cycle: u64) -> Self {
+        let chip = C::create();
+        let input_clock = InputClock {
+            hertz: chip_clock_hz,
+            divisor: 1,
+        };
+        let cycle_clock = Clock::new(Rate::from_hertz(cpu_clock_hz));
+        let chip_clock = Clock::starting_at(
+            Rate::from_hertz(chip_clock_hz),
+            cycle_clock.time(start_cycle),
+        );
+        let first_sample = chip_clock.time(u64::from(C::FIRST_SAMPLE_CLOCKS));
+        let sample_clocks = chip.sample_clocks();
+        let sample_rate = input_clock.rate(sample_clocks);
+        let ssg = chip.ssg_tick_clocks().map(|tick_clocks| {
+            FmSsgSound::new(input_clock, tick_clocks, cycle_clock, first_sample)
+        });
         Self {
             chip,
             cpu_clock_hz,
             chip_clock_hz,
-            sample_rate,
-            native_rate,
-            chip_action_cycle: 0,
-            native_buffer: vec![C::native_zero(); INITIAL_NATIVE_CAPACITY],
-            pending_native: Vec::new(),
-            resampler,
-            resample_input: vec![0.0; INITIAL_NATIVE_CAPACITY * C::CHANNELS],
-            resample_output: vec![0.0; resample_output_size],
-            sample_remainder: FmSampleRemainder::default(),
-            fm_sync_cursor: 0,
-            busy_end_cycle: 0,
-            audio_frame_start_cycle: 0,
+            cycle_clock,
+            sample_clocks,
+            sample_clock: Clock::starting_at(sample_rate, first_sample),
+            made_samples: 0,
+            samples: Vec::with_capacity(RESERVED_SAMPLES),
+            rate_changes: Vec::with_capacity(RESERVED_RATE_CHANGES),
+            source: SampleSource::new(sample_rate, first_sample),
+            ssg,
+            is_fm_muted: false,
+            chip_action_cycle: start_cycle,
+            busy_end_cycle: start_cycle,
             irq_asserted: false,
             timer_actions: Vec::new(),
         }
     }
 
-    /// Creates a primed resampler from the native rate to the output rate.
-    fn create_resampler(native_rate: u32, sample_rate: u32) -> ResamplerFir {
-        let mut resampler = ResamplerFir::new_from_hz(
-            C::CHANNELS,
-            native_rate,
-            sample_rate,
-            RESAMPLER_LATENCY,
-            RESAMPLER_ATTENUATION,
-        );
-        resampler.prime();
-        resampler
-    }
-
-    /// Captures chip, timer, pending sample, and resampler history.
-    pub fn capture_state(&self) -> OpnFmState<C::State, C::Native> {
+    /// Captures chip, timer, and stream state.
+    pub fn capture_state(&self) -> OpnFmState<C::State, C::Frame> {
         OpnFmState {
             chip: self.chip.capture_state(),
             cpu_clock_hz: self.cpu_clock_hz,
             chip_clock_hz: self.chip_clock_hz,
-            sample_rate: self.sample_rate,
-            native_rate: self.native_rate,
+            sample_clocks: self.sample_clocks,
+            sample_clock: self.sample_clock,
+            made_samples: self.made_samples,
+            samples: self.samples.clone(),
+            rate_changes: self.rate_changes.clone(),
+            source: self.source,
+            ssg: self.ssg.as_ref().map(FmSsgSound::capture_state),
+            is_fm_muted: self.is_fm_muted,
             chip_action_cycle: self.chip_action_cycle,
-            pending_native: self.pending_native.clone(),
-            resampler: self.resampler.capture_state(),
-            sample_remainder: self.sample_remainder,
-            fm_sync_cursor: self.fm_sync_cursor,
             busy_end_cycle: self.busy_end_cycle,
-            audio_frame_start_cycle: self.audio_frame_start_cycle,
             irq_asserted: self.irq_asserted,
             timer_actions: self.timer_actions.clone(),
         }
     }
 
-    /// Validates captured state against retained clocks and filter resources.
+    /// Validates captured state against retained clocks and chip resources.
     pub fn validate_state(
         &self,
-        state: &OpnFmState<C::State, C::Native>,
+        state: &OpnFmState<C::State, C::Frame>,
     ) -> Result<(), save_state::StateValidationError> {
-        if state.cpu_clock_hz != self.cpu_clock_hz
-            || state.chip_clock_hz != self.chip_clock_hz
-            || state.sample_rate != self.sample_rate
-            || state.native_rate != self.native_rate
-        {
+        if state.cpu_clock_hz != self.cpu_clock_hz || state.chip_clock_hz != self.chip_clock_hz {
             return Err(save_state::StateValidationError::new(
                 "OPN driver clock configuration differs",
             ));
         }
-        if !state.sample_remainder.0.is_finite()
+        state.source.validate_state(&())?;
+        state.sample_clock.validate_state(&())?;
+        let waiting_samples = state.samples.len() as u64;
+        let changes = &state.rate_changes;
+        if state.sample_clocks == 0
+            || state.sample_clock.rate() != self.sample_rate(state.sample_clocks)
+            || changes
+                .iter()
+                .any(|change| change.sample_clocks == 0 || change.samples_before > waiting_samples)
+            || !changes.is_sorted_by_key(|change| change.samples_before)
+            || match changes.last() {
+                Some(change) => change.sample_clocks != state.sample_clocks,
+                None => state.source.rate() != state.sample_clock.rate(),
+            }
             || state.timer_actions.iter().any(|action| match action {
                 FmTimerAction::Schedule { timer_id, .. } | FmTimerAction::Cancel { timer_id } => {
                     *timer_id > 1
@@ -802,35 +293,41 @@ impl<C: OpnChip> OpnFm<C> {
                 "OPN streaming state is invalid",
             ));
         }
-        self.chip.validate_state(&state.chip)?;
-        self.resampler.validate_state(&state.resampler)
+        match (&self.ssg, &state.ssg) {
+            (Some(ssg), Some(state)) => ssg.validate_state(state)?,
+            (None, None) => {}
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(save_state::StateValidationError::new(
+                    "OPN driver has a different SSG part",
+                ));
+            }
+        }
+        self.chip.validate_state(&state.chip)
     }
 
     /// Restores exact streaming state without recreating the chip.
     pub fn restore_state(
         &mut self,
-        state: OpnFmState<C::State, C::Native>,
+        state: OpnFmState<C::State, C::Frame>,
     ) -> Result<(), save_state::StateValidationError> {
         self.validate_state(&state)?;
-        self.resampler.restore_state(state.resampler.clone())?;
         self.chip.replace_state(state.chip);
+        self.sample_clocks = state.sample_clocks;
+        self.sample_clock = state.sample_clock;
+        self.made_samples = state.made_samples;
+        self.samples.clear();
+        self.samples.extend_from_slice(&state.samples);
+        self.rate_changes.clear();
+        self.rate_changes.extend_from_slice(&state.rate_changes);
+        self.source = state.source;
+        if let (Some(ssg), Some(state)) = (&mut self.ssg, state.ssg) {
+            ssg.replace_state(state);
+        }
+        self.is_fm_muted = state.is_fm_muted;
         self.chip_action_cycle = state.chip_action_cycle;
-        self.pending_native = state.pending_native;
-        self.sample_remainder = state.sample_remainder;
-        self.fm_sync_cursor = state.fm_sync_cursor;
         self.busy_end_cycle = state.busy_end_cycle;
-        self.audio_frame_start_cycle = state.audio_frame_start_cycle;
         self.irq_asserted = state.irq_asserted;
         self.timer_actions = state.timer_actions;
-        self.native_buffer.clear();
-        self.native_buffer
-            .resize(INITIAL_NATIVE_CAPACITY, C::native_zero());
-        self.resample_input.clear();
-        self.resample_input
-            .resize(INITIAL_NATIVE_CAPACITY * C::CHANNELS, 0.0);
-        self.resample_output.clear();
-        self.resample_output
-            .resize(self.resampler.buffer_size_output(), 0.0);
         Ok(())
     }
 
@@ -844,14 +341,23 @@ impl<C: OpnChip> OpnFm<C> {
         self.chip.set_io_input(port, value);
     }
 
-    /// Returns the native output sample rate.
-    pub fn native_rate(&self) -> u32 {
-        self.native_rate
-    }
-
     /// Returns whether the chip IRQ output is currently asserted.
     pub fn irq_asserted(&self) -> bool {
         self.irq_asserted
+    }
+
+    /// Returns the CPU cycle at which the busy flag clears.
+    pub fn busy_end_cycle(&self) -> u64 {
+        self.busy_end_cycle
+    }
+
+    /// Silences the FM part from the first sample after `current_cycle` on, or ends the silence.
+    /// The chip continues to run.
+    pub fn set_fm_muted(&mut self, is_muted: bool, current_cycle: u64) {
+        if is_muted != self.is_fm_muted {
+            self.sync(current_cycle);
+            self.is_fm_muted = is_muted;
+        }
     }
 
     fn apply_busy(&mut self, busy_clocks: u32, current_cycle: u64) {
@@ -866,33 +372,72 @@ impl<C: OpnChip> OpnFm<C> {
         current_cycle < self.busy_end_cycle
     }
 
-    /// Advances the chip clock to `current_cycle`, buffering native samples for
-    /// the next [`OpnFm::generate_samples`] so the chip's internal clock is
-    /// always up to date when registers are accessed.
+    /// Rate of FM samples with `sample_clocks` input clocks.
+    fn sample_rate(&self, sample_clocks: u32) -> Rate {
+        Rate::new(self.chip_clock_hz, sample_clocks)
+    }
+
+    /// Runs the chip up to `current_cycle`. The samples wait for the end of the
+    /// block, and the internal clock of the chip is up to date when registers are
+    /// accessed.
     pub fn sync(&mut self, current_cycle: u64) {
-        let elapsed_cycles = current_cycle.saturating_sub(self.fm_sync_cursor);
-        if elapsed_cycles == 0 {
+        self.run_until(self.cycle_clock.time(current_cycle));
+    }
+
+    /// Makes all FM samples up to `time`, with the sample at this instant included.
+    fn run_until(&mut self, time: OutputTime) {
+        let due_samples = self.sample_clock.ticks_until(time);
+        let mut remaining = due_samples.saturating_sub(self.made_samples) as usize;
+        self.made_samples = self.made_samples.max(due_samples);
+        let mut native = [C::SILENCE; SAMPLES_PER_STEP];
+        while remaining > 0 {
+            let step = &mut native[..remaining.min(SAMPLES_PER_STEP)];
+            self.chip.generate(step);
+            remaining -= step.len();
+            if self.is_fm_muted {
+                let samples = self.samples.len() + step.len();
+                self.samples.resize(samples, C::Frame::default());
+            } else {
+                self.samples
+                    .extend(step.iter().map(|sample| C::scale(*sample)));
+            }
+        }
+    }
+
+    /// Passes the effect of a register or address write on the SSG part and on the prescaler to the
+    /// streams.
+    fn update_streams(&mut self, current_cycle: u64) {
+        let Some(ssg) = &mut self.ssg else {
             return;
+        };
+        if let Some(write) = self.chip.take_ssg_write() {
+            ssg.write_register(write.register, write.value, current_cycle);
         }
-
-        let native_rate = u64::from(self.native_rate);
-        let exact_native = (elapsed_cycles as f64 * native_rate as f64)
-            / f64::from(self.cpu_clock_hz)
-            + self.sample_remainder.0;
-        let native_count = exact_native as usize;
-        if native_count == 0 {
-            return;
+        let sample_clocks = self.chip.sample_clocks();
+        if sample_clocks != self.sample_clocks {
+            if let Some(tick_clocks) = self.chip.ssg_tick_clocks() {
+                ssg.set_tick_clocks(tick_clocks, current_cycle);
+            }
+            self.change_sample_clocks(sample_clocks);
         }
+    }
 
-        self.sample_remainder = FmSampleRemainder(exact_native - native_count as f64);
-        self.fm_sync_cursor = current_cycle;
-
-        if self.native_buffer.len() < native_count {
-            self.native_buffer.resize(native_count, C::native_zero());
+    /// Changes the distance of the FM samples. The next sample keeps its time.
+    fn change_sample_clocks(&mut self, sample_clocks: u32) {
+        let next_sample = self.sample_clock.time(self.made_samples);
+        self.sample_clock = Clock::starting_at(self.sample_rate(sample_clocks), next_sample);
+        self.made_samples = 0;
+        self.sample_clocks = sample_clocks;
+        let samples_before = self.samples.len() as u64;
+        match self.rate_changes.last_mut() {
+            Some(change) if change.samples_before == samples_before => {
+                change.sample_clocks = sample_clocks;
+            }
+            _ => self.rate_changes.push(RateChange {
+                samples_before,
+                sample_clocks,
+            }),
         }
-        self.chip.generate(&mut self.native_buffer[..native_count]);
-        self.pending_native
-            .extend_from_slice(&self.native_buffer[..native_count]);
     }
 
     /// Records the cycle at which the current chip access happens (used as the
@@ -937,6 +482,7 @@ impl<C: OpnChip> OpnFm<C> {
         self.chip_action_cycle = current_cycle;
         let busy_clocks = self.chip.write_address(value);
         self.apply_busy(busy_clocks, current_cycle);
+        self.update_streams(current_cycle);
     }
 
     /// Writes the addressed low-bank register.
@@ -945,6 +491,7 @@ impl<C: OpnChip> OpnFm<C> {
         self.chip_action_cycle = current_cycle;
         let busy_clocks = self.chip.write_data(value);
         self.apply_busy(busy_clocks, current_cycle);
+        self.update_streams(current_cycle);
     }
 
     /// Latches the high-bank register address (OPNA only).
@@ -953,6 +500,7 @@ impl<C: OpnChip> OpnFm<C> {
         self.chip_action_cycle = current_cycle;
         let busy_clocks = self.chip.write_address_hi(value);
         self.apply_busy(busy_clocks, current_cycle);
+        self.update_streams(current_cycle);
     }
 
     /// Writes the addressed high-bank register (OPNA only).
@@ -961,6 +509,7 @@ impl<C: OpnChip> OpnFm<C> {
         self.chip_action_cycle = current_cycle;
         let busy_clocks = self.chip.write_data_hi(value);
         self.apply_busy(busy_clocks, current_cycle);
+        self.update_streams(current_cycle);
     }
 
     /// Notifies the chip that timer `timer_id` has expired.
@@ -1010,262 +559,200 @@ impl<C: OpnChip> OpnFm<C> {
         self.chip.take_ct_update()
     }
 
-    /// Generates resampled FM+SSG audio and additively mixes it into `output`
-    /// (interleaved stereo `[L, R, L, R, ...]`) at `volume`. A mono chip is
-    /// duplicated to both channels; a stereo chip is mixed per channel.
-    pub fn generate_samples(
-        &mut self,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) {
-        let gap_cycles = current_cycle.saturating_sub(self.fm_sync_cursor);
-        let remaining_from_timing = if gap_cycles > 0 {
-            let native_rate = u64::from(self.native_rate);
-            let exact_native = (gap_cycles as f64 * native_rate as f64) / f64::from(cpu_clock_hz)
-                + self.sample_remainder.0;
-            let count = exact_native as usize;
-            self.sample_remainder = FmSampleRemainder(exact_native - count as f64);
-            count
-        } else {
-            0
-        };
-
-        let pending_count = self.pending_native.len();
-        let total_from_timing = pending_count + remaining_from_timing;
-
-        // The elapsed time covers the output of a caller that requests frames in
-        // emulated time. A caller with a fixed buffer size can request more.
-        let output_frames = output.len() / 2;
-        let total_native =
-            total_from_timing.max(self.resampler.required_input_frames(output_frames));
-        let remaining_native = total_native - pending_count;
-
-        if remaining_native > 0 {
-            if self.native_buffer.len() < remaining_native {
-                self.native_buffer
-                    .resize(remaining_native, C::native_zero());
-            }
-            self.chip
-                .generate(&mut self.native_buffer[..remaining_native]);
-        }
-
-        let total_interleaved = total_native * C::CHANNELS;
-        if self.resample_input.len() < total_interleaved {
-            self.resample_input.resize(total_interleaved, 0.0);
-        }
-
-        for i in 0..pending_count {
-            let base = i * C::CHANNELS;
-            C::mix_sample(
-                &self.pending_native[i],
-                &mut self.resample_input[base..base + C::CHANNELS],
-            );
-        }
-        for i in 0..remaining_native {
-            let base = (pending_count + i) * C::CHANNELS;
-            C::mix_sample(
-                &self.native_buffer[i],
-                &mut self.resample_input[base..base + C::CHANNELS],
-            );
-        }
-
-        let consumed_native = if C::CHANNELS == 1 {
-            self.mix_mono_into(total_interleaved, volume, output)
-        } else {
-            self.mix_interleaved_into(total_interleaved, volume, output) / C::CHANNELS
-        };
-
-        // Carry the native samples the resampler has not consumed yet into
-        // the next call, which keeps the sample stream of the chip
-        // continuous across audio-frame boundaries.
-        if consumed_native < total_native {
-            let mut carried = Vec::with_capacity(total_native - consumed_native);
-            for i in consumed_native..total_native {
-                let sample = if i < pending_count {
-                    self.pending_native[i]
-                } else {
-                    self.native_buffer[i - pending_count]
-                };
-                carried.push(sample);
-            }
-            self.pending_native = carried;
-        } else {
-            self.pending_native.clear();
-        }
-
-        self.audio_frame_start_cycle = current_cycle;
-        self.fm_sync_cursor = current_cycle;
-    }
-
-    /// Mono path: resample, then duplicate each output sample to L and R.
-    /// Returns the number of native input samples consumed by the resampler. The
-    /// resampler can fill the output from its buffered input alone.
-    fn mix_mono_into(&mut self, total_native: usize, volume: f32, output: &mut [f32]) -> usize {
-        let mut input_offset = 0;
-        let mut output_frame_offset = 0;
-        let frame_count = output.len() / 2;
-        while output_frame_offset < frame_count {
-            // Cap the resampler's output to the frames still needed so it never
-            // produces (and then discards) more than fits.
-            let out_len = (frame_count - output_frame_offset).min(self.resample_output.len());
-            let Ok((consumed, produced)) = self.resampler.resample(
-                &self.resample_input[input_offset..total_native],
-                &mut self.resample_output[..out_len],
-            ) else {
+    /// Writes the sound before the end of the open block of `mixer`. A mono chip
+    /// has the same sound on both sides.
+    pub fn write(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.run_until(mixer.block_end());
+        let mut written = 0;
+        let mut applied_changes = 0;
+        loop {
+            let change = self.rate_changes.get(applied_changes).copied();
+            let end = change.map_or(self.samples.len(), |change| change.samples_before as usize);
+            let waiting = &self.samples[written..end];
+            let count = self
+                .source
+                .samples_before(mixer.block_end())
+                .min(waiting.len());
+            C::Frame::write(&mut self.source, mixer, gain, &waiting[..count]);
+            written += count;
+            let Some(change) = change.filter(|_| written == end) else {
                 break;
             };
-            for i in 0..produced {
-                let sample = self.resample_output[i] * volume;
-                output[(output_frame_offset + i) * 2] += sample;
-                output[(output_frame_offset + i) * 2 + 1] += sample;
-            }
-            input_offset += consumed;
-            output_frame_offset += produced;
-            if consumed == 0 && produced == 0 {
-                break;
-            }
+            let sample_rate = self.sample_rate(change.sample_clocks);
+            self.source
+                .set_rate(sample_rate, self.source.next_sample_time());
+            applied_changes += 1;
         }
-        input_offset
-    }
-
-    /// Stereo path: resample interleaved L/R directly into the output.
-    /// Returns the number of interleaved input samples consumed by the resampler.
-    /// The resampler can fill the output from its buffered input alone.
-    fn mix_interleaved_into(
-        &mut self,
-        total_interleaved: usize,
-        volume: f32,
-        output: &mut [f32],
-    ) -> usize {
-        let mut input_offset = 0;
-        let mut output_offset = 0;
-        let sample_count = output.len();
-        while output_offset < sample_count {
-            // Cap the resampler's output to the samples still needed so it never
-            // produces (and then discards) more than fits.
-            let out_len = (sample_count - output_offset).min(self.resample_output.len());
-            let Ok((consumed, produced)) = self.resampler.resample(
-                &self.resample_input[input_offset..total_interleaved],
-                &mut self.resample_output[..out_len],
-            ) else {
-                break;
+        self.samples.drain(..written);
+        self.rate_changes.drain(..applied_changes);
+        for change in &mut self.rate_changes {
+            change.samples_before -= written as u64;
+        }
+        if let Some(ssg) = &mut self.ssg {
+            let routing = Routing::Mono {
+                full_scale: SSG_FULL_SCALE,
+                gain,
             };
-            for (out, &resampled) in output[output_offset..output_offset + produced]
-                .iter_mut()
-                .zip(&self.resample_output[..produced])
-            {
-                *out += resampled * volume;
-            }
-            input_offset += consumed;
-            output_offset += produced;
-            if consumed == 0 && produced == 0 {
-                break;
-            }
+            ssg.write(mixer, routing);
         }
-        input_offset
-    }
-
-    /// Returns the timing scalars for save/restore.
-    pub fn timing(&self) -> OpnFmTiming {
-        OpnFmTiming {
-            sample_remainder: self.sample_remainder,
-            fm_sync_cursor: self.fm_sync_cursor,
-            busy_end_cycle: self.busy_end_cycle,
-            audio_frame_start_cycle: self.audio_frame_start_cycle,
-            irq_asserted: self.irq_asserted,
-        }
-    }
-
-    /// Restores the timing scalars from a saved snapshot.
-    pub fn set_timing(&mut self, timing: OpnFmTiming) {
-        self.sample_remainder = timing.sample_remainder;
-        self.fm_sync_cursor = timing.fm_sync_cursor;
-        self.busy_end_cycle = timing.busy_end_cycle;
-        self.audio_frame_start_cycle = timing.audio_frame_start_cycle;
-        self.irq_asserted = timing.irq_asserted;
-    }
-
-    /// Aligns the chip clock and the audio stream with `current_cycle`. The time
-    /// before it produces no sound.
-    pub fn align_to(&mut self, current_cycle: u64) {
-        self.pending_native.clear();
-        self.sample_remainder = FmSampleRemainder::default();
-        self.fm_sync_cursor = current_cycle;
-        self.audio_frame_start_cycle = current_cycle;
-        self.chip_action_cycle = current_cycle;
-        self.busy_end_cycle = self.busy_end_cycle.max(current_cycle);
     }
 
     /// Resets the chip at `current_cycle`. The sound up to the reset keeps its
-    /// place in the output stream, and the output keeps its constant delay.
+    /// place in the output stream, and the times of the FM samples continue.
     /// The reset reports no IRQ change and cancels no scheduled timer event.
     /// The caller resets its own IRQ line and timer events.
     pub fn reset(&mut self, current_cycle: u64) {
         self.sync(current_cycle);
         self.chip = C::create();
+        if let Some(ssg) = &mut self.ssg {
+            ssg.reset(current_cycle);
+        }
+        self.update_streams(current_cycle);
         self.chip_action_cycle = current_cycle;
         self.busy_end_cycle = current_cycle;
         self.irq_asserted = false;
         self.timer_actions.clear();
     }
-
-    /// Recreates the chip and resampler for the given clock/rate (save/load).
-    /// The caller reapplies any board-specific chip configuration via
-    /// [`OpnFm::chip_mut`] afterward.
-    pub fn reload(&mut self, cpu_clock_hz: u32, sample_rate: u32, current_cycle: u64) {
-        self.cpu_clock_hz = cpu_clock_hz;
-        self.sample_rate = sample_rate;
-        self.chip_action_cycle = current_cycle;
-        self.chip = C::create();
-        self.native_rate = self.chip.sample_rate(self.chip_clock_hz);
-        self.resampler = Self::create_resampler(self.native_rate, sample_rate);
-        self.resample_output
-            .resize(self.resampler.buffer_size_output(), 0.0);
-        self.pending_native.clear();
-    }
-}
-
-/// Saveable timing scalars of an [`OpnFm`] driver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OpnFmTiming {
-    /// Fractional sample remainder carried across frames.
-    pub sample_remainder: FmSampleRemainder,
-    /// CPU cycle up to which the chip has been clocked.
-    pub fm_sync_cursor: u64,
-    /// CPU cycle at which the busy flag clears.
-    pub busy_end_cycle: u64,
-    /// CPU cycle at which the current audio frame started.
-    pub audio_frame_start_cycle: u64,
-    /// Whether the chip IRQ output is currently asserted.
-    pub irq_asserted: bool,
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
+    use allocation_counter::count_allocations;
+
     use super::*;
+    use crate::measurement::{MIXER_DELAY, SETTLED_FRAMES};
+
+    const CPU_CLOCK_HZ: u32 = 8_000_000;
+    const YM2203_CLOCK_HZ: u32 = 3_993_600;
+    const YM2608_CLOCK_HZ: u32 = 7_987_200;
+    const YM2151_CLOCK_HZ: u32 = 4_000_000;
+    /// Input clock of a chip with FM sample rates below the output rate.
+    const LOW_CLOCK_HZ: u32 = 1_228_800;
+    /// Cycles of a block of 2.5 ms.
+    const BLOCK_CYCLES: u64 = 20_000;
+
+    /// Address writes that select the prescaler.
+    const PRESCALER_ADDRESSES: [u8; 3] = [0x2D, 0x2E, 0x2F];
+
+    /// Writes of a sustained tone on the first OPN channel.
+    const TONE: [(u8, u8); 14] = [
+        (0xB0, 0x07),
+        (0xB4, 0xC0),
+        (0x30, 0x01),
+        (0x40, 0x00),
+        (0x44, 0x7F),
+        (0x48, 0x7F),
+        (0x4C, 0x7F),
+        (0x50, 0x1F),
+        (0x60, 0x00),
+        (0x70, 0x00),
+        (0x80, 0x0F),
+        (0xA4, 0x22),
+        (0xA0, 0x69),
+        (0x28, 0xF0),
+    ];
+
+    /// Writes that stop the phase of the tone. The tone holds its last level.
+    const HOLD: [(u8, u8); 2] = [(0xA4, 0x00), (0xA0, 0x00)];
+
+    /// Writes of a sustained tone on the first OPM channel.
+    const OPM_TONE: [(u8, u8); 6] = [
+        (0x20, 0xC7),
+        (0x28, 0x4A),
+        (0x40, 0x01),
+        (0x60, 0x00),
+        (0x80, 0x1F),
+        (0x08, 0x08),
+    ];
+
+    fn write_all<C: OpnChip>(fm: &mut OpnFm<C>, writes: &[(u8, u8)], cycle: u64) {
+        for &(register, value) in writes {
+            fm.write_address(register, cycle);
+            fm.write_data(value, cycle);
+        }
+    }
+
+    fn test_mixer() -> StereoMixer {
+        let mut mixer = StereoMixer::default();
+        mixer.prepare_rates(&[72, 36].map(|clocks| Rate::new(LOW_CLOCK_HZ, clocks)));
+        mixer
+    }
+
+    /// Plays one block up to `end` and returns its interleaved output.
+    fn play_block<C: OpnChip>(fm: &mut OpnFm<C>, mixer: &mut StereoMixer, end: u64) -> Vec<f32> {
+        mixer.open_block(fm.cycle_clock.time(end));
+        fm.write(mixer, 1.0);
+        let mut output = vec![0.0; 48_000];
+        let count = mixer.read(1.0, &mut output);
+        output.truncate(count);
+        output
+    }
+
+    /// Left side of an interleaved output.
+    fn left(output: &[f32]) -> Vec<f32> {
+        output.iter().step_by(2).copied().collect()
+    }
+
+    /// Pseudo random numbers of a linear congruential generator.
+    struct Random(u32);
+
+    impl Random {
+        fn next(&mut self, range: Range<u32>) -> u32 {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            range.start + (self.0 >> 8) % (range.end - range.start)
+        }
+    }
+
+    /// Plays random notes, SSG writes and prescaler changes in `cycles`. The blocks end at the
+    /// multiples of `block_cycles`.
+    fn play_random<C: OpnChip>(
+        fm: &mut OpnFm<C>,
+        mixer: &mut StereoMixer,
+        seed: u32,
+        cycles: Range<u64>,
+        block_cycles: u64,
+    ) -> Vec<f32> {
+        let mut random = Random(seed);
+        let mut output = Vec::new();
+        let mut cycle = cycles.start;
+        let mut block_end = (cycles.start + block_cycles).min(cycles.end);
+        loop {
+            cycle += u64::from(random.next(0..3_000));
+            while block_end <= cycle.min(cycles.end) {
+                output.extend(play_block(fm, mixer, block_end));
+                if block_end == cycles.end {
+                    return output;
+                }
+                block_end = (block_end + block_cycles).min(cycles.end);
+            }
+            let value = random.next(0..256) as u8;
+            match random.next(0..8) {
+                0 => {
+                    let address = PRESCALER_ADDRESSES[usize::from(value % 3)];
+                    fm.write_address(address, cycle);
+                }
+                1 => write_all(fm, &[(0x28, value & 0xF0)], cycle),
+                2 => write_all(fm, &[(0xA4, value & 0x3F), (0xA0, value)], cycle),
+                3 => write_all(fm, &[(0x40, value & 0x1F)], cycle),
+                4 => write_all(fm, &[(0x08, value & 0x1F), (0x07, value | 0xC0)], cycle),
+                _ => write_all(fm, &[(value % 14, value)], cycle),
+            }
+        }
+    }
 
     #[test]
     fn schedule_then_cancel_timer_a_round_trip() {
-        let mut fm = OpnFm::<Ym2608>::new(8_000_000, 48_000, 7_987_200);
-        // Program timer A and enable/load it: set period registers then the
-        // timer control (reg 0x27) load bits.
-        fm.write_address(0x24, 0);
-        fm.write_data(0xFF, 0);
-        fm.write_address(0x25, 0);
-        fm.write_data(0x03, 0);
-        fm.write_address(0x27, 0);
-        fm.write_data(0x01, 0); // load + enable timer A
+        let mut fm = OpnFm::<Ym2608>::new(CPU_CLOCK_HZ, YM2608_CLOCK_HZ);
+        write_all(&mut fm, &[(0x24, 0xFF), (0x25, 0x03), (0x27, 0x01)], 0);
         let scheduled = fm
             .drain_timers()
             .iter()
             .any(|a| matches!(a, FmTimerAction::Schedule { timer_id: 0, .. }));
         assert!(scheduled, "loading timer A should schedule it");
 
-        // Clear the load bit: the timer is cancelled.
-        fm.write_address(0x27, 0);
-        fm.write_data(0x00, 0);
+        write_all(&mut fm, &[(0x27, 0x00)], 0);
         let cancelled = fm
             .drain_timers()
             .iter()
@@ -1274,191 +761,279 @@ mod tests {
     }
 
     #[test]
-    fn mono_generation_is_non_silent_after_key_on() {
-        let mut fm = OpnFm::<Ym2203>::new(4_000_000, 48_000, 3_993_600);
-        // A minimal FM note: set a total level and key it on.
-        fm.write_address(0x40, 0);
-        fm.write_data(0x00, 0); // operator 1 total level = max volume
-        fm.write_address(0x28, 0);
-        fm.write_data(0xF0, 0); // key on channel 0, all operators
-        let mut out = vec![0.0f32; 256 * 2];
-        fm.generate_samples(48_000, 4_000_000, 1.0, &mut out);
-        // The driver must at least fill the buffer without panicking; mono is
-        // duplicated to both channels.
-        assert_eq!(out.len(), 256 * 2);
-    }
-
-    /// Returns the output frames between a key-on and the first audible sample
-    /// after `warmup_frames` audio frames of 60 Hz.
-    fn key_on_delay(warmup_frames: u64) -> usize {
-        const CPU_CLOCK_HZ: u32 = 4_000_000;
-        const SAMPLE_RATE: u64 = 48_000;
-        const FRAME_CYCLES: u64 = 66_667;
-        let mut fm = OpnFm::<Ym2151>::new(CPU_CLOCK_HZ, SAMPLE_RATE as u32, CPU_CLOCK_HZ);
-        let mut cycle = 0;
-        let mut written_frames = 0;
-        let mut next_frame = |fm: &mut OpnFm<Ym2151>| {
-            cycle += FRAME_CYCLES;
-            let frames = cycle * SAMPLE_RATE / u64::from(CPU_CLOCK_HZ) - written_frames;
-            written_frames += frames;
-            let mut output = vec![0.0f32; frames as usize * 2];
-            fm.generate_samples(cycle, CPU_CLOCK_HZ, 1.0, &mut output);
-            output
-        };
-        for _ in 0..warmup_frames {
-            next_frame(&mut fm);
-        }
-        // Algorithm 7 on both outputs with a full level and the fastest attack
-        // of operator 1 of channel 0.
-        let key_on_cycle = warmup_frames * FRAME_CYCLES;
-        for (register, value) in [
-            (0x20, 0xC7),
-            (0x28, 0x4A),
-            (0x40, 0x01),
-            (0x60, 0x00),
-            (0x80, 0x1F),
-            (0xE0, 0x0F),
-            (0x08, 0x08),
-        ] {
-            fm.write_address(register, key_on_cycle);
-            fm.write_data(value, key_on_cycle);
-        }
-        let mut output = Vec::new();
-        for _ in 0..10 {
-            output.extend(next_frame(&mut fm));
-        }
-        output
-            .iter()
-            .position(|sample| sample.abs() > 0.02)
-            .expect("the note is audible")
-            / 2
-    }
-
-    #[test]
-    fn output_delay_is_constant_over_the_playing_time() {
-        let fm = OpnFm::<Ym2151>::new(4_000_000, 48_000, 4_000_000);
-        let expected = fm.resampler.primed_delay();
-        for warmup_frames in [0, 1, 60, 3_600] {
-            let delay = key_on_delay(warmup_frames);
-            assert!(
-                delay.abs_diff(expected) <= 2,
-                "{delay} frames instead of {expected} after {warmup_frames} audio frames"
-            );
-        }
-    }
-
-    #[test]
-    fn a_step_without_elapsed_time_plays_the_buffered_samples() {
-        const CPU_CLOCK_HZ: u32 = 4_000_000;
-        const BUFFER_CYCLES: u64 = 20_000;
-        let play = |end_cycles: [u64; 6]| {
-            let mut fm = OpnFm::<Ym2151>::new(CPU_CLOCK_HZ, 48_000, CPU_CLOCK_HZ);
-            for (register, value) in [
-                (0x20, 0xC7),
-                (0x28, 0x4A),
-                (0x40, 0x01),
-                (0x60, 0x00),
-                (0x80, 0x1F),
-                (0x08, 0x08),
-            ] {
-                fm.write_address(register, 0);
-                fm.write_data(value, 0);
+    fn samples_have_the_times_of_the_input_clock_for_every_prescaler() {
+        let mut fm = OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, YM2203_CLOCK_HZ);
+        let mut mixer = StereoMixer::default();
+        let mut random = Random(1);
+        let input_clock = Clock::new(Rate::from_hertz(YM2203_CLOCK_HZ));
+        let (mut cycle, mut block_end) = (0, 0);
+        let mut next_sample = 4;
+        let mut sample_clocks = 72;
+        for _ in 0..20_000 {
+            cycle += u64::from(random.next(0..200));
+            if cycle > block_end {
+                block_end += BLOCK_CYCLES;
+                assert!(cycle <= block_end);
+                fm.sync(cycle - 1);
             }
-            end_cycles
-                .into_iter()
-                .flat_map(|end| {
-                    let mut output = [0.0f32; 480];
-                    fm.generate_samples(end * BUFFER_CYCLES, CPU_CLOCK_HZ, 1.0, &mut output);
-                    output
-                })
-                .collect::<Vec<f32>>()
-        };
-        let even = play([1, 2, 3, 4, 5, 6]);
-        let uneven = play([1, 3, 3, 4, 6, 6]);
-        assert!(even.iter().any(|sample| sample.abs() > 0.1));
-        assert!(
-            even.iter()
-                .zip(&uneven)
-                .all(|(left, right)| (left - right).abs() < 1.0e-3)
-        );
+            let choice = random.next(0..3) as usize;
+            fm.write_address(PRESCALER_ADDRESSES[choice], cycle);
+            let elapsed_clocks = cycle * u64::from(YM2203_CLOCK_HZ);
+            while next_sample * u64::from(CPU_CLOCK_HZ) <= elapsed_clocks {
+                next_sample += sample_clocks;
+            }
+            sample_clocks = u64::from(fm.chip.sample_clocks());
+            let time = fm.sample_clock.time(fm.made_samples);
+            assert_eq!(input_clock.ticks_before(time), next_sample);
+            assert_eq!(input_clock.ticks_until(time), next_sample + 1);
+            if random.next(0..50) == 0 {
+                play_block(&mut fm, &mut mixer, cycle);
+                block_end = cycle;
+            }
+        }
+        let time = fm.source.next_sample_time();
+        let first_waiting = next_sample - input_clock.ticks_before(time);
+        assert!(first_waiting <= 72 * (fm.samples.len() as u64 + 1));
+    }
+
+    #[test]
+    fn both_parts_change_at_their_exact_time() {
+        for (chip_clock_hz, prescaler) in [
+            (YM2203_CLOCK_HZ, 0x2D),
+            (YM2203_CLOCK_HZ, 0x2E),
+            (YM2203_CLOCK_HZ, 0x2F),
+            (LOW_CLOCK_HZ, 0x2D),
+            (LOW_CLOCK_HZ, 0x2E),
+        ] {
+            /// Cycle of the changes.
+            const CHANGE: u64 = 200_123;
+            const END: u64 = 230_000;
+            /// Frame before the change.
+            const FIRST_FRAME: usize = 1_150;
+            let play = |write: (u8, u8)| {
+                let mut fm = OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, chip_clock_hz);
+                let mut mixer = test_mixer();
+                fm.write_address(prescaler, 0);
+                write_all(&mut fm, &TONE, 0);
+                write_all(&mut fm, &HOLD, 20_000);
+                write_all(&mut fm, &[(0x07, 0x3F)], 0);
+                write_all(&mut fm, &[write], CHANGE);
+                let next_sample = fm.sample_clock.time(fm.made_samples);
+                let output = left(&play_block(&mut fm, &mut mixer, END));
+                let (first, last) = (output[FIRST_FRAME], output[output.len() - 1]);
+                assert!((last - first).abs() > 0.05, "{first} {last}");
+                let missing: f64 = output[FIRST_FRAME..]
+                    .iter()
+                    .map(|sample| f64::from((last - sample) / (last - first)))
+                    .sum();
+                let frame = FIRST_FRAME as f64 + missing - 0.5 - MIXER_DELAY;
+                (frame, next_sample, fm.sample_clocks)
+            };
+            let frames_per_cycle = 48_000.0 / f64::from(CPU_CLOCK_HZ);
+
+            let (frame, _, _) = play((0x08, 0x0F));
+            let error = frame - CHANGE as f64 * frames_per_cycle;
+            assert!(error.abs() < 2e-3, "SSG {prescaler:02X}: {error} frames");
+
+            // The level changes in the middle between two samples.
+            let (frame, next_sample, sample_clocks) = play((0x40, 0x7F));
+            let fine = Clock::new(Rate::from_hertz(48_000_000));
+            let next_frame = fine.ticks_before(next_sample) as f64 / 1_000.0;
+            let sample_frames = f64::from(sample_clocks) * 48_000.0 / f64::from(chip_clock_hz);
+            let error = frame - (next_frame - 0.5 * sample_frames);
+            assert!(error.abs() < 3e-3, "FM {prescaler:02X}: {error} frames");
+        }
+    }
+
+    #[test]
+    fn a_held_level_has_no_step_at_a_prescaler_change() {
+        for (chip_clock_hz, highest_error) in [(YM2203_CLOCK_HZ, 1e-5), (LOW_CLOCK_HZ, 3e-5)] {
+            let mut fm = OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, chip_clock_hz);
+            let mut mixer = test_mixer();
+            write_all(&mut fm, &TONE, 0);
+            write_all(&mut fm, &HOLD, 20_000);
+            write_all(&mut fm, &[(0x07, 0x3F), (0x08, 0x0B)], 0);
+            let mut random = Random(7);
+            let mut cycle = 20_000;
+            let mut output = Vec::new();
+            for block in 1..80 {
+                let end = block * BLOCK_CYCLES;
+                while cycle < end {
+                    let address = PRESCALER_ADDRESSES[random.next(0..3) as usize];
+                    fm.write_address(address, cycle);
+                    cycle += u64::from(random.next(1..2_000));
+                }
+                output.extend(play_block(&mut fm, &mut mixer, end));
+            }
+            let held = &left(&output)[400..];
+            assert!(held[0].abs() > 0.1, "{}", held[0]);
+            let error = held
+                .iter()
+                .map(|sample| (sample - held[0]).abs())
+                .fold(0.0, f32::max);
+            assert!(error < highest_error, "{chip_clock_hz} Hz: {error}");
+        }
+    }
+
+    #[test]
+    fn output_is_independent_of_the_blocks() {
+        const END: u64 = 400_000;
+        fn check<C: OpnChip>(chip_clock_hz: u32) {
+            for seed in 0..4 {
+                let play = |block_cycles| {
+                    let mut fm = OpnFm::<C>::new(CPU_CLOCK_HZ, chip_clock_hz);
+                    write_all(&mut fm, &TONE, 0);
+                    let mut mixer = test_mixer();
+                    play_random(&mut fm, &mut mixer, seed, 0..END, block_cycles)
+                };
+                let expected = play(BLOCK_CYCLES);
+                assert!(expected.iter().any(|sample| *sample > 0.1));
+                for block_cycles in [END, 1_237, 160, 41] {
+                    let output = play(block_cycles);
+                    assert_eq!(output.len(), expected.len());
+                    for (left, right) in output.iter().zip(&expected) {
+                        assert!((left - right).abs() < 1e-5);
+                    }
+                }
+            }
+        }
+        check::<Ym2203>(YM2203_CLOCK_HZ);
+        check::<Ym2203>(LOW_CLOCK_HZ);
+        check::<Ym2608>(YM2608_CLOCK_HZ);
+    }
+
+    #[test]
+    fn encoded_state_continues_bit_identically() {
+        const SPLIT: u64 = 100_003;
+        const WAITING: u64 = 110_001;
+        const END: u64 = 400_000;
+        let new_chip = || OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, LOW_CLOCK_HZ);
+        for seed in 0..4 {
+            let mut original = new_chip();
+            let mut mixer = test_mixer();
+            write_all(&mut original, &TONE, 0);
+            play_random(&mut original, &mut mixer, seed, 0..SPLIT, BLOCK_CYCLES);
+            for (address, cycle) in [(0x2F, SPLIT + 900), (0x2D, SPLIT + 4_000)] {
+                original.write_address(address, cycle);
+                write_all(&mut original, &[(0x08, 0x0C)], cycle + 10);
+            }
+            original.sync(WAITING);
+            assert!(!original.samples.is_empty() && !original.rate_changes.is_empty());
+
+            let encoded = save_state::encode_runtime_state(&original.capture_state());
+            let decoded: Ym2203RuntimeState =
+                save_state::decode_runtime_state(&encoded, 1 << 20).unwrap();
+            let mut restored = new_chip();
+            restored.restore_state(decoded).unwrap();
+            let mut restored_mixer = test_mixer();
+            restored_mixer.restore_state(mixer.capture_state()).unwrap();
+            let play_rest = |fm: &mut OpnFm<Ym2203>, mixer: &mut StereoMixer| {
+                play_random(fm, mixer, seed + 9, WAITING..END, BLOCK_CYCLES)
+            };
+            let expected = play_rest(&mut original, &mut mixer);
+            assert!(expected.iter().any(|sample| *sample > 0.1));
+            assert_eq!(play_rest(&mut restored, &mut restored_mixer), expected);
+        }
+    }
+
+    #[test]
+    fn states_with_other_clocks_or_disordered_changes_are_rejected() {
+        let mut target = OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, YM2203_CLOCK_HZ);
+        let other = OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, LOW_CLOCK_HZ);
+        assert!(target.restore_state(other.capture_state()).is_err());
+        let mut state = target.capture_state();
+        state.sample_clocks = 36;
+        assert!(target.restore_state(state).is_err());
+        let mut state = target.capture_state();
+        state.rate_changes.push(RateChange {
+            samples_before: 1,
+            sample_clocks: 36,
+        });
+        assert!(target.restore_state(state).is_err());
+        let mut state = target.capture_state();
+        state.ssg = None;
+        assert!(target.restore_state(state).is_err());
+        assert!(target.restore_state(target.capture_state()).is_ok());
     }
 
     #[test]
     fn reset_silences_the_chip_and_keeps_the_sound_before_it() {
-        const CPU_CLOCK_HZ: u32 = 4_000_000;
-        let mut fm = OpnFm::<Ym2151>::new(CPU_CLOCK_HZ, 48_000, CPU_CLOCK_HZ);
-        for (register, value) in [
-            (0x20, 0xC7),
-            (0x40, 0x01),
-            (0x60, 0x00),
-            (0x80, 0x1F),
-            (0x08, 0x08),
-        ] {
-            fm.write_address(register, 0);
-            fm.write_data(value, 0);
+        const RESET: u64 = 400_000;
+        fn check<C: OpnChip>(chip_clock_hz: u32, writes: &[(u8, u8)]) {
+            let mut fm = OpnFm::<C>::new(CPU_CLOCK_HZ, chip_clock_hz);
+            let mut mixer = StereoMixer::default();
+            write_all(&mut fm, writes, 0);
+            fm.reset(RESET);
+            assert_eq!(fm.sample_clocks, fm.chip.sample_clocks());
+            let output = left(&play_block(&mut fm, &mut mixer, 2 * RESET));
+            let reset_frame = 2_400 + MIXER_DELAY as usize;
+            let before = &output[SETTLED_FRAMES..reset_frame - 50];
+            let after = &output[reset_frame + 50..];
+            for part in before.chunks(500) {
+                assert!(part.iter().any(|sample| sample.abs() > 0.1));
+            }
+            assert!(after.iter().all(|sample| sample.abs() < 1e-6));
         }
-        fm.reset(400_000);
-        let mut output = vec![0.0f32; 9_600 * 2];
-        fm.generate_samples(800_000, CPU_CLOCK_HZ, 1.0, &mut output);
-        let reset_frame = 4_800 + fm.resampler.primed_delay();
-        let before = &output[2_400..(reset_frame - 100) * 2];
-        let after = &output[(reset_frame + 100) * 2..];
-        assert!(before.iter().any(|sample| sample.abs() > 0.1));
-        assert!(after.iter().all(|sample| *sample == 0.0));
+        check::<Ym2151>(YM2151_CLOCK_HZ, &OPM_TONE);
+        check::<Ym2203>(YM2203_CLOCK_HZ, &TONE);
+        check::<Ym2608>(YM2608_CLOCK_HZ, &[(0x07, 0x3F), (0x08, 0x0F)]);
     }
 
     #[test]
-    fn empty_output_loses_no_sample() {
-        const CPU_CLOCK_HZ: u32 = 8_000_000;
-        const STEP_CYCLES: u64 = 40_000;
-        let play = |empty_cycles: &[u64]| {
-            let mut fm = OpnFm::<Ym2608>::new(CPU_CLOCK_HZ, 48_000, 7_987_200);
-            for (register, value) in [(0x00, 0x80), (0x01, 0x00), (0x07, 0x3E), (0x08, 0x0F)] {
-                fm.write_address(register, 0);
-                fm.write_data(value, 0);
-            }
-            for &cycle in empty_cycles {
-                fm.generate_samples(cycle, CPU_CLOCK_HZ, 1.0, &mut []);
-                assert_eq!(fm.timing().fm_sync_cursor, cycle);
-                assert_eq!(fm.timing().audio_frame_start_cycle, cycle);
-            }
-            let mut output = [0.0; 480];
-            fm.generate_samples(STEP_CYCLES, CPU_CLOCK_HZ, 1.0, &mut output);
-            output
+    fn muted_samples_are_silent_and_the_chip_continues() {
+        const MUTE: u64 = 200_000;
+        const END_OF_MUTE: u64 = 300_000;
+        let play = |is_muted| {
+            let mut fm = OpnFm::<Ym2151>::new(CPU_CLOCK_HZ, YM2151_CLOCK_HZ);
+            write_all(&mut fm, &OPM_TONE, 0);
+            fm.set_fm_muted(is_muted, MUTE);
+            fm.set_fm_muted(false, END_OF_MUTE);
+            left(&play_block(&mut fm, &mut StereoMixer::default(), 800_000))
         };
-        let expected = play(&[]);
-        assert!(expected.iter().any(|sample| *sample != 0.0));
-        assert_eq!(play(&[1_000, 1_001, 17_000]), expected);
+        let (muted, audible) = (play(true), play(false));
+        assert_eq!(muted[..1_190], audible[..1_190]);
+        assert!(muted[1_300..1_800].iter().all(|sample| *sample == 0.0));
+        assert!(audible[1_300..1_800].iter().any(|sample| *sample > 0.1));
+        assert_eq!(muted[1_900..], audible[1_900..]);
     }
 
     #[test]
-    fn encoded_state_replays_chip_and_resampler_exactly() {
-        let mut original = OpnFm::<Ym2203>::new(4_000_000, 48_000, 3_993_600);
-        original.write_address(0xA0, 0);
-        original.write_data(0x34, 0);
-        original.write_address(0xA4, 0);
-        original.write_data(0x22, 0);
-        original.write_address(0x28, 0);
-        original.write_data(0xF0, 0);
-        let mut warmup = vec![0.0f32; 137];
-        original.generate_samples(12_003, 4_000_000, 1.0, &mut warmup);
+    fn a_late_start_shifts_the_samples() {
+        let first_sample = |start_cycle| {
+            let fm = OpnFm::<Ym2413>::starting_at(3_579_545, 3_579_545, start_cycle);
+            fm.cycle_clock.ticks_before(fm.sample_clock.time(0))
+        };
+        assert_eq!(first_sample(0), 72);
+        assert_eq!(first_sample(100_001), 100_073);
+    }
 
-        let encoded = save_state::encode_runtime_state(&original.capture_state());
-        let decoded =
-            save_state::decode_runtime_state::<OpnFmState<Ym2203, YmfmOutput4>>(&encoded, 1 << 20)
-                .unwrap();
-        let mut restored = OpnFm::<Ym2203>::new(4_000_000, 48_000, 3_993_600);
-        restored.restore_state(decoded).unwrap();
-
-        let mut expected = vec![0.0f32; 211];
-        let mut actual = vec![0.0f32; 211];
-        original.generate_samples(19_777, 4_000_000, 1.0, &mut expected);
-        restored.generate_samples(19_777, 4_000_000, 1.0, &mut actual);
-        assert!(
-            expected
-                .iter()
-                .zip(actual)
-                .all(|(left, right)| left.to_bits() == right.to_bits())
-        );
+    #[test]
+    fn blocks_make_no_allocation() {
+        let mut fm = OpnFm::<Ym2608>::new(CPU_CLOCK_HZ, YM2608_CLOCK_HZ);
+        let mut mixer = StereoMixer::default();
+        let mut output = [0.0; 480];
+        let mut play_blocks = |fm: &mut OpnFm<Ym2608>, blocks: Range<u64>| {
+            count_allocations(|| {
+                for block in blocks {
+                    let start = block * BLOCK_CYCLES;
+                    for write in 0..400 {
+                        let cycle = start + write * 50;
+                        fm.write_address(PRESCALER_ADDRESSES[(write % 3) as usize], cycle);
+                        write_all(fm, &[(write as u8 % 14, write as u8)], cycle);
+                    }
+                    fm.write_address(0x2F, start + BLOCK_CYCLES - 1);
+                    fm.drain_timers();
+                    mixer.open_block(fm.cycle_clock.time(start + BLOCK_CYCLES));
+                    fm.write(&mut mixer, 1.0);
+                    mixer.read(1.0, &mut output);
+                }
+            })
+            .0
+        };
+        play_blocks(&mut fm, 0..1);
+        assert_eq!(play_blocks(&mut fm, 1..20), 0);
+        let state = fm.capture_state();
+        fm.restore_state(state).unwrap();
+        assert_eq!(play_blocks(&mut fm, 20..40), 0);
     }
 }

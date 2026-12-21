@@ -8,8 +8,6 @@ mod golden {
 use common::harness::*;
 use ymfm_oxide::YmfmTimerUpdate;
 
-const CLOCK: u32 = 3_579_545;
-
 fn check(name: &str, expected: &[[i32; 2]]) {
     let mut chip = ym2164_scenario(name);
     let samples = generate_2_ym2164(&mut chip, expected.len());
@@ -17,9 +15,9 @@ fn check(name: &str, expected: &[[i32; 2]]) {
 }
 
 #[test]
-fn sample_rate() {
+fn sample_clocks() {
     let chip = setup_ym2164();
-    assert_eq!(chip.sample_rate(CLOCK), CLOCK / 64);
+    assert_eq!(chip.sample_clocks(), 64);
 }
 
 #[test]

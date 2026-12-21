@@ -16,7 +16,6 @@ save_state.workspace = true
 software_renderer = { workspace = true, features = ["std", "msx"] }
 stack_vec.workspace = true
 step_synthesis.workspace = true
-ymfm_oxide.workspace = true
 
 [dev-dependencies]
 software_renderer = { workspace = true, features = ["std", "msx"] }

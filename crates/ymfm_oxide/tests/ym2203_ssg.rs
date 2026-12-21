@@ -1,7 +1,6 @@
 mod common;
 
 use common::harness::*;
-use ymfm_oxide::YmfmOpnFidelity;
 
 #[allow(dead_code)]
 mod golden {
@@ -10,14 +9,14 @@ mod golden {
 
 #[test]
 fn silence_after_reset() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     let samples = generate_4(&mut chip, golden::SILENCE.len());
     assert_samples_4(&samples, golden::SILENCE);
 }
 
 #[test]
 fn tone_channel_a() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_fm_bg_2203(&mut chip);
     write_reg(&mut chip, 0x00, 0x10);
     write_reg(&mut chip, 0x01, 0x00);
@@ -29,7 +28,7 @@ fn tone_channel_a() {
 
 #[test]
 fn all_three_channels_independent() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_fm_bg_2203(&mut chip);
     write_reg(&mut chip, 0x00, 0x10);
     write_reg(&mut chip, 0x01, 0x00);
@@ -47,7 +46,7 @@ fn all_three_channels_independent() {
 
 #[test]
 fn noise_channel() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_fm_bg_2203(&mut chip);
     write_reg(&mut chip, 0x06, 0x01);
     write_reg(&mut chip, 0x07, 0x37);
@@ -59,7 +58,7 @@ fn noise_channel() {
 #[test]
 fn tone_plus_noise_mixer() {
     // Tone only
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_fm_bg_2203(&mut chip);
     write_reg(&mut chip, 0x00, 0x10);
     write_reg(&mut chip, 0x01, 0x00);
@@ -70,7 +69,7 @@ fn tone_plus_noise_mixer() {
     assert_samples_4(&samples, golden::MIXER_TONE_ONLY);
 
     // Noise only
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_fm_bg_2203(&mut chip);
     write_reg(&mut chip, 0x00, 0x10);
     write_reg(&mut chip, 0x01, 0x00);
@@ -81,7 +80,7 @@ fn tone_plus_noise_mixer() {
     assert_samples_4(&samples, golden::MIXER_NOISE_ONLY);
 
     // Both tone + noise
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_fm_bg_2203(&mut chip);
     write_reg(&mut chip, 0x00, 0x10);
     write_reg(&mut chip, 0x01, 0x00);
@@ -94,7 +93,7 @@ fn tone_plus_noise_mixer() {
 
 #[test]
 fn envelope_mode() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_fm_bg_2203(&mut chip);
     write_reg(&mut chip, 0x00, 0x10);
     write_reg(&mut chip, 0x01, 0x00);
@@ -129,7 +128,7 @@ fn all_16_envelope_shapes() {
     ];
 
     for shape in 0..16u8 {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x00, 0x10);
         write_reg(&mut chip, 0x01, 0x00);
@@ -146,7 +145,7 @@ fn all_16_envelope_shapes() {
 
 #[test]
 fn ssg_register_readback() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
 
     for &(addr, value, mask, expected_readback) in golden::REGISTER_READBACK {
         write_reg(&mut chip, addr, value);
@@ -161,15 +160,15 @@ fn ssg_register_readback() {
 }
 
 #[test]
-fn ssg_output_at_different_fidelities() {
-    let cases: [(&[[i32; 4]], YmfmOpnFidelity); 3] = [
-        (golden::FIDELITY_MAX, YmfmOpnFidelity::Max),
-        (golden::FIDELITY_MED, YmfmOpnFidelity::Med),
-        (golden::FIDELITY_MIN, YmfmOpnFidelity::Min),
+fn ssg_output_at_different_rates() {
+    let cases: [(&[[i32; 4]], GoldenRate); 3] = [
+        (golden::FIDELITY_MAX, GoldenRate::Max),
+        (golden::FIDELITY_MED, GoldenRate::Med),
+        (golden::FIDELITY_MIN, GoldenRate::Min),
     ];
 
-    for (expected, fidelity) in cases {
-        let mut chip = setup_ym2203(fidelity);
+    for (expected, rate) in cases {
+        let mut chip = setup_ym2203(rate);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x00, 0x10);
         write_reg(&mut chip, 0x01, 0x00);
@@ -190,7 +189,7 @@ fn amplitude_levels() {
     ];
 
     for (amp, expected) in cases {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x00, 0x10);
         write_reg(&mut chip, 0x01, 0x00);

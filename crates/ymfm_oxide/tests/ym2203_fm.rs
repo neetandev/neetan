@@ -1,7 +1,7 @@
 mod common;
 
 use common::harness::*;
-use ymfm_oxide::{Ym2203, YmfmOpnFidelity};
+use ymfm_oxide::Ym2203;
 
 #[allow(dead_code)]
 mod golden {
@@ -10,14 +10,14 @@ mod golden {
 
 #[test]
 fn silence_after_reset() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     let samples = generate_4(&mut chip, golden::SILENCE.len());
     assert_samples_4(&samples, golden::SILENCE);
 }
 
 #[test]
 fn single_tone_algo7_produces_sound() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip);
     setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
     key_on_2203(&mut chip, 0);
@@ -39,7 +39,7 @@ fn all_8_algorithms_produce_distinct_output() {
     ];
 
     for (algo, expected) in golden_algos.iter().enumerate() {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
 
         write_reg(&mut chip, 0xB0, algo as u8);
@@ -74,7 +74,7 @@ fn feedback_sweep_produces_distinct_output() {
     ];
 
     for (fb, expected) in golden_fbs.iter().enumerate() {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         setup_ym2203_simple_tone(&mut chip, 0, 0, fb as u8);
         key_on_2203(&mut chip, 0);
@@ -97,7 +97,7 @@ fn detune_produces_different_pitch() {
     ];
 
     for (dt, expected) in golden_detunes.iter().enumerate() {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         write_reg(&mut chip, 0xB0, 0x07);
         for op_offset in [0x00, 0x04, 0x08, 0x0C] {
@@ -119,7 +119,7 @@ fn detune_produces_different_pitch() {
 
 #[test]
 fn multiple_zero_is_half() {
-    let mut chip0 = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip0 = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip0);
     setup_ym2203_simple_tone(&mut chip0, 0, 7, 0);
     for op_offset in [0x00, 0x04, 0x08, 0x0C] {
@@ -129,7 +129,7 @@ fn multiple_zero_is_half() {
     let samples0 = generate_4(&mut chip0, golden::MULTIPLE_0.len());
     assert_samples_4(&samples0, golden::MULTIPLE_0);
 
-    let mut chip1 = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip1 = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip1);
     setup_ym2203_simple_tone(&mut chip1, 0, 7, 0);
     for op_offset in [0x00, 0x04, 0x08, 0x0C] {
@@ -142,7 +142,7 @@ fn multiple_zero_is_half() {
 
 #[test]
 fn full_adsr_envelope_cycle() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip);
 
     write_reg(&mut chip, 0xB0, 0x07);
@@ -169,7 +169,7 @@ fn full_adsr_envelope_cycle() {
 
 #[test]
 fn max_attack_rate_immediate_volume() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip);
     setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
     key_on_2203(&mut chip, 0);
@@ -179,7 +179,7 @@ fn max_attack_rate_immediate_volume() {
 
 #[test]
 fn zero_attack_rate_no_sound() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip);
 
     write_reg(&mut chip, 0xB0, 0x07);
@@ -202,14 +202,14 @@ fn zero_attack_rate_no_sound() {
 
 #[test]
 fn key_on_individual_operators() {
-    let mut chip_all = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip_all = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip_all);
     setup_ym2203_simple_tone(&mut chip_all, 0, 7, 0);
     key_on_2203(&mut chip_all, 0);
     let samples_all = generate_4(&mut chip_all, golden::KEY_ON_ALL_OPS.len());
     assert_samples_4(&samples_all, golden::KEY_ON_ALL_OPS);
 
-    let mut chip_op1 = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip_op1 = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip_op1);
     setup_ym2203_simple_tone(&mut chip_op1, 0, 7, 0);
     write_reg(&mut chip_op1, 0x28, 0x10);
@@ -219,14 +219,14 @@ fn key_on_individual_operators() {
 
 #[test]
 fn multi_channel_produces_combined_output() {
-    let mut chip1 = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip1 = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip1);
     setup_ym2203_simple_tone(&mut chip1, 0, 7, 0);
     key_on_2203(&mut chip1, 0);
     let samples_1ch = generate_4(&mut chip1, golden::ONE_CHANNEL.len());
     assert_samples_4(&samples_1ch, golden::ONE_CHANNEL);
 
-    let mut chip2 = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip2 = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip2);
     setup_ym2203_simple_tone(&mut chip2, 0, 7, 0);
     setup_ym2203_simple_tone(&mut chip2, 1, 7, 0);
@@ -242,7 +242,7 @@ fn multi_channel_produces_combined_output() {
 fn channel2_multi_freq_mode() {
     let mut chip = Ym2203::new();
     chip.reset();
-    chip.set_fidelity(YmfmOpnFidelity::Max);
+    let mut chip = GoldenView::new(chip, GoldenRate::Max);
     add_ssg_bg_2203(&mut chip);
 
     write_reg(&mut chip, 0x27, 0x40);
@@ -264,7 +264,7 @@ fn channel2_multi_freq_mode() {
 fn csm_mode_timer_a_triggers_keyon() {
     let mut chip = Ym2203::new();
     chip.reset();
-    chip.set_fidelity(YmfmOpnFidelity::Max);
+    let mut chip = GoldenView::new(chip, GoldenRate::Max);
     add_ssg_bg_2203(&mut chip);
 
     setup_ym2203_simple_tone(&mut chip, 2, 7, 0);
@@ -296,7 +296,7 @@ fn ssg_eg_modes_produce_different_envelopes() {
     ];
 
     for (mode, expected) in golden_ssg.iter().enumerate() {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
 
         write_reg(&mut chip, 0xB0, 0x07);
@@ -320,7 +320,7 @@ fn ssg_eg_modes_produce_different_envelopes() {
 
 #[test]
 fn key_reon_during_release() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip);
 
     write_reg(&mut chip, 0xB0, 0x07);
@@ -351,7 +351,7 @@ fn key_reon_during_release() {
 
 #[test]
 fn frequency_zero_no_oscillation() {
-    let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip);
     setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
     write_reg(&mut chip, 0xA4, 0x00);
@@ -363,14 +363,14 @@ fn frequency_zero_no_oscillation() {
 
 #[test]
 fn freq_write_order_high_then_low() {
-    let mut chip_normal = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip_normal = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip_normal);
     setup_ym2203_simple_tone(&mut chip_normal, 0, 7, 0);
     key_on_2203(&mut chip_normal, 0);
     let samples_normal = generate_4(&mut chip_normal, golden::FREQ_ORDER_NORMAL.len());
     assert_samples_4(&samples_normal, golden::FREQ_ORDER_NORMAL);
 
-    let mut chip_reverse = setup_ym2203(YmfmOpnFidelity::Max);
+    let mut chip_reverse = setup_ym2203(GoldenRate::Max);
     add_ssg_bg_2203(&mut chip_reverse);
     write_reg(&mut chip_reverse, 0xB0, 0x07);
     for op_offset in [0x00, 0x04, 0x08, 0x0C] {

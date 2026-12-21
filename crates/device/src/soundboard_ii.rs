@@ -1,8 +1,9 @@
 //! PC-8801 Sound Board II: the internal YM2608 (OPNA).
 
+use step_synthesis::StereoMixer;
 use ymfm_oxide::Ym2608;
 
-use crate::opn_fm::{EVOLVED_RHYTHM_ROM, FmTimerAction, OpnFm};
+use crate::opn_fm::{EVOLVED_RHYTHM_ROM, FmTimerAction, OpnFm, Ym2608RuntimeState};
 
 /// 256 KiB ADPCM-B sample RAM.
 const ADPCM_B_RAM_SIZE: usize = 256 * 1024;
@@ -17,13 +18,13 @@ save_state::runtime_state! {
 /// Complete mutable Sound Board II state.
 #[derive(Clone)]
 pub struct SoundboardIIState {
-    core: crate::opn_fm::OpnFmState<ymfm_oxide::Ym2608State, ymfm_oxide::YmfmOutput3>,
+    core: Ym2608RuntimeState,
     address_low: u8,
     joyport_a: u8,
     joyport_b: u8,
 }}
 
-/// PC-8801 Sound Board II: YM2608 (OPNA) FM + SSG + ADPCM with resampling.
+/// PC-8801 Sound Board II: YM2608 (OPNA) FM + SSG + ADPCM.
 pub struct SoundboardII {
     core: OpnFm<Ym2608>,
     address_low: u8,
@@ -33,8 +34,8 @@ pub struct SoundboardII {
 
 impl SoundboardII {
     /// Creates a Sound Board II with the embedded rhythm ROM and ADPCM-B RAM.
-    pub fn new(cpu_clock_hz: u32, sample_rate: u32) -> Self {
-        let mut core = OpnFm::<Ym2608>::new(cpu_clock_hz, sample_rate, YM2608_CLOCK_HZ);
+    pub fn new(cpu_clock_hz: u32) -> Self {
+        let mut core = OpnFm::<Ym2608>::new(cpu_clock_hz, YM2608_CLOCK_HZ);
         core.chip_mut()
             .set_adpcm_a_rom(EVOLVED_RHYTHM_ROM.as_slice());
         core.chip_mut().set_adpcm_b_ram(vec![0; ADPCM_B_RAM_SIZE]);
@@ -122,19 +123,12 @@ impl SoundboardII {
         self.core.irq_asserted()
     }
 
-    /// Generates resampled stereo OPNA audio and mixes it into `output`.
-    pub fn generate_samples(
-        &mut self,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) {
-        self.core
-            .generate_samples(current_cycle, cpu_clock_hz, volume, output);
+    /// Writes the FM, ADPCM and SSG sound of the open block of `mixer`.
+    pub fn write(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.core.write(mixer, gain);
     }
 
-    /// Captures the chip, resampler, timer, and port state.
+    /// Captures the chip, stream, timer, and port state.
     pub fn capture_state(&self) -> SoundboardIIState {
         SoundboardIIState {
             core: self.core.capture_state(),
@@ -144,7 +138,7 @@ impl SoundboardII {
         }
     }
 
-    /// Restores the chip, resampler, timer, and port state.
+    /// Restores the chip, stream, timer, and port state.
     pub fn restore_state(
         &mut self,
         state: SoundboardIIState,
@@ -163,7 +157,7 @@ mod tests {
 
     #[test]
     fn loading_timer_a_schedules_it() {
-        let mut board = SoundboardII::new(7_987_200, 48_000);
+        let mut board = SoundboardII::new(7_987_200);
         board.write_address(0x24, 0);
         board.write_data(0xFF, 0);
         board.write_address(0x25, 0);
@@ -179,7 +173,7 @@ mod tests {
 
     #[test]
     fn ssg_io_ports_read_back_idle_joystick() {
-        let mut board = SoundboardII::new(7_987_200, 48_000);
+        let mut board = SoundboardII::new(7_987_200);
         board.write_address(0x0E, 0);
         assert_eq!(board.read_data(0), JOYSTICK_IDLE);
         board.write_address(0x0F, 0);

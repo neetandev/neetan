@@ -1,11 +1,11 @@
 mod common;
 
 use common::{harness::*, signals::*};
-use ymfm_oxide::{Ym2610, Ym2610b, YmfmOpnFidelity};
+use ymfm_oxide::{Ym2610, Ym2610b};
 
 #[test]
 fn timer_a_configuration() {
-    let mut chip: Ym2610 = setup_ym2610(YmfmOpnFidelity::Max, false);
+    let mut chip: GoldenView<Ym2610> = setup_ym2610(GoldenRate::Max, false);
     chip.take_signals();
 
     write_reg_2610(&mut chip, 0x24, 0xFF);
@@ -28,7 +28,7 @@ fn timer_a_configuration() {
 
 #[test]
 fn timer_b_configuration() {
-    let mut chip: Ym2610b = setup_ym2610(YmfmOpnFidelity::Max, false);
+    let mut chip: GoldenView<Ym2610b> = setup_ym2610(GoldenRate::Max, false);
     chip.take_signals();
 
     write_reg_2610(&mut chip, 0x26, 0x80);
@@ -50,7 +50,7 @@ fn timer_b_configuration() {
 
 #[test]
 fn timer_expiry_sets_status_flags() {
-    let mut chip: Ym2610 = setup_ym2610(YmfmOpnFidelity::Max, false);
+    let mut chip: GoldenView<Ym2610> = setup_ym2610(GoldenRate::Max, false);
 
     write_reg_2610(&mut chip, 0x24, 0xFF);
     write_reg_2610(&mut chip, 0x25, 0x03);
@@ -68,7 +68,7 @@ fn timer_expiry_sets_status_flags() {
 
 #[test]
 fn timer_irq_assert_deassert() {
-    let mut chip: Ym2610 = setup_ym2610(YmfmOpnFidelity::Max, false);
+    let mut chip: GoldenView<Ym2610> = setup_ym2610(GoldenRate::Max, false);
 
     write_reg_2610(&mut chip, 0x24, 0xFF);
     write_reg_2610(&mut chip, 0x25, 0x03);

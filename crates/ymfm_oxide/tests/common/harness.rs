@@ -1,8 +1,10 @@
 use ymfm_oxide::{
-    OpllFamily, Opn2Family, Y8950, Ym2149, Ym2151, Ym2164, Ym2203, Ym2413, Ym2414, Ym2608,
-    Ym2610Family, Ym3526, Ym3806, Ym3812, Ymf262, Ymf278b, Ymf288, Ymf289b, YmfmOpnFidelity,
-    YmfmOutput1, YmfmOutput2, YmfmOutput3, YmfmOutput4, YmfmOutput6,
+    OpllFamily, Opn2Family, PsgFamily, Y8950, Ym2151, Ym2164, Ym2203, Ym2413, Ym2414, Ym2608,
+    Ym2610Family, Ym3526, Ym3806, Ym3812, Ymf262, Ymf278b, Ymf288, Ymf289b, YmfmOutput1,
+    YmfmOutput2, YmfmOutput3, YmfmOutput4, YmfmOutput6,
 };
+
+pub use super::golden_view::{GoldenRate, GoldenView, RegisterWrite};
 
 /// Redistributable YM2413 instrument table adapted from emu2413.
 ///
@@ -39,31 +41,24 @@ pub const EMU2413_YM2413_INSTRUMENTS: [u8; 144] = [
 pub const EMU2413_YM2413_PRESET_CAPTURE_STARTS: [usize; 15] =
     [379, 1, 2, 251, 175, 187, 166, 67, 195, 37, 18, 1, 2, 11, 3];
 
-pub fn write_reg(chip: &mut Ym2203, addr: u8, data: u8) {
-    chip.write_address(addr);
-    chip.write_data(data);
+pub fn write_reg(chip: &mut impl RegisterWrite, addr: u8, data: u8) {
+    chip.write_register(u16::from(addr), data);
 }
 
-pub fn write_reg_2608(chip: &mut Ym2608, addr: u8, data: u8) {
-    chip.write_address(addr);
-    chip.write_data(data);
+pub fn write_reg_2608(chip: &mut impl RegisterWrite, addr: u8, data: u8) {
+    chip.write_register(u16::from(addr), data);
 }
 
-pub fn write_reg_hi(chip: &mut Ym2608, addr: u8, data: u8) {
-    chip.write_address_hi(addr);
-    chip.write_data_hi(data);
+pub fn write_reg_hi(chip: &mut impl RegisterWrite, addr: u8, data: u8) {
+    chip.write_register(0x100 | u16::from(addr), data);
 }
 
-pub fn generate_4(chip: &mut Ym2203, count: usize) -> Vec<[i32; 4]> {
-    let mut output = vec![YmfmOutput4 { data: [0; 4] }; count];
-    chip.generate(&mut output);
-    output.iter().map(|s| s.data).collect()
+pub fn generate_4(chip: &mut GoldenView<Ym2203>, count: usize) -> Vec<[i32; 4]> {
+    chip.generate_split_ssg(count)
 }
 
-pub fn generate_3(chip: &mut Ym2608, count: usize) -> Vec<[i32; 3]> {
-    let mut output = vec![YmfmOutput3 { data: [0; 3] }; count];
-    chip.generate(&mut output);
-    output.iter().map(|s| s.data).collect()
+pub fn generate_3(chip: &mut GoldenView<Ym2608>, count: usize) -> Vec<[i32; 3]> {
+    chip.generate_mixed_ssg(count)
 }
 
 pub fn assert_samples_4(actual: &[[i32; 4]], expected: &[[i32; 4]]) {
@@ -114,7 +109,12 @@ pub fn print_golden_3(samples: &[[i32; 3]]) {
     println!("]");
 }
 
-pub fn setup_ym2203_simple_tone(chip: &mut Ym2203, channel: u8, algorithm: u8, feedback: u8) {
+pub fn setup_ym2203_simple_tone(
+    chip: &mut impl RegisterWrite,
+    channel: u8,
+    algorithm: u8,
+    feedback: u8,
+) {
     let fb_algo = (feedback << 3) | (algorithm & 0x07);
     write_reg(chip, 0xB0 + channel, fb_algo);
 
@@ -134,7 +134,12 @@ pub fn setup_ym2203_simple_tone(chip: &mut Ym2203, channel: u8, algorithm: u8, f
     write_reg(chip, 0xA0 + channel, 0x69); // F-num low=0x69
 }
 
-pub fn setup_ym2608_simple_tone(chip: &mut Ym2608, channel: u8, algorithm: u8, feedback: u8) {
+pub fn setup_ym2608_simple_tone(
+    chip: &mut impl RegisterWrite,
+    channel: u8,
+    algorithm: u8,
+    feedback: u8,
+) {
     let fb_algo = (feedback << 3) | (algorithm & 0x07);
 
     if channel < 3 {
@@ -172,15 +177,15 @@ pub fn setup_ym2608_simple_tone(chip: &mut Ym2608, channel: u8, algorithm: u8, f
     }
 }
 
-pub fn key_on_2203(chip: &mut Ym2203, channel: u8) {
+pub fn key_on_2203(chip: &mut impl RegisterWrite, channel: u8) {
     write_reg(chip, 0x28, 0xF0 | (channel & 0x03));
 }
 
-pub fn key_off_2203(chip: &mut Ym2203, channel: u8) {
+pub fn key_off_2203(chip: &mut impl RegisterWrite, channel: u8) {
     write_reg(chip, 0x28, channel & 0x03);
 }
 
-pub fn key_on_2608(chip: &mut Ym2608, channel: u8) {
+pub fn key_on_2608(chip: &mut impl RegisterWrite, channel: u8) {
     // For YM2608, channel 0-2 = low bank, 3-5 = high bank (encoded as 4-6 in reg 0x28)
     let ch_bits = if channel < 3 {
         channel
@@ -190,7 +195,7 @@ pub fn key_on_2608(chip: &mut Ym2608, channel: u8) {
     write_reg_2608(chip, 0x28, 0xF0 | ch_bits);
 }
 
-pub fn key_off_2608(chip: &mut Ym2608, channel: u8) {
+pub fn key_off_2608(chip: &mut impl RegisterWrite, channel: u8) {
     let ch_bits = if channel < 3 {
         channel
     } else {
@@ -199,17 +204,16 @@ pub fn key_off_2608(chip: &mut Ym2608, channel: u8) {
     write_reg_2608(chip, 0x28, ch_bits);
 }
 
-pub fn setup_ym2203(fidelity: YmfmOpnFidelity) -> Ym2203 {
+pub fn setup_ym2203(rate: GoldenRate) -> GoldenView<Ym2203> {
     let mut chip = Ym2203::new();
     chip.reset();
-    chip.set_fidelity(fidelity);
-    chip
+    GoldenView::new(chip, rate)
 }
 
-pub fn setup_ym2608(fidelity: YmfmOpnFidelity) -> Ym2608 {
+pub fn setup_ym2608(rate: GoldenRate) -> GoldenView<Ym2608> {
     let mut chip = Ym2608::new();
     chip.reset();
-    chip.set_fidelity(fidelity);
+    let mut chip = GoldenView::new(chip, rate);
     // Enable extended 6-channel FM mode (bit 7 of reg 0x29)
     write_reg_2608(&mut chip, 0x29, 0x80);
     chip
@@ -222,7 +226,7 @@ pub fn setup_ym2608_with_adpcm_data(data: Vec<u8>) -> Ym2608 {
     chip
 }
 
-pub fn add_ssg_bg_2203(chip: &mut Ym2203) {
+pub fn add_ssg_bg_2203(chip: &mut impl RegisterWrite) {
     write_reg(chip, 0x00, 0x10);
     write_reg(chip, 0x01, 0x00);
     write_reg(chip, 0x02, 0x20);
@@ -235,7 +239,7 @@ pub fn add_ssg_bg_2203(chip: &mut Ym2203) {
     write_reg(chip, 0x0A, 0x08);
 }
 
-pub fn add_fm_bg_2203(chip: &mut Ym2203) {
+pub fn add_fm_bg_2203(chip: &mut impl RegisterWrite) {
     setup_ym2203_simple_tone(chip, 2, 7, 0);
     key_on_2203(chip, 2);
 }
@@ -475,31 +479,31 @@ pub fn opn2_scenario<const VARIANT: u8>(name: &str) -> Opn2Family<VARIANT> {
 
 // --- OPN3L (YMF288) helpers ---
 
-pub fn write_reg_ymf288(chip: &mut Ymf288, addr: u8, data: u8) {
-    chip.write_address(addr);
-    chip.write_data(data);
+pub fn write_reg_ymf288(chip: &mut GoldenView<Ymf288>, addr: u8, data: u8) {
+    chip.write_register(u16::from(addr), data);
 }
 
-pub fn write_reg_ymf288_hi(chip: &mut Ymf288, addr: u8, data: u8) {
-    chip.write_address_hi(addr);
-    chip.write_data_hi(data);
+pub fn write_reg_ymf288_hi(chip: &mut GoldenView<Ymf288>, addr: u8, data: u8) {
+    chip.write_register(0x100 | u16::from(addr), data);
 }
 
-pub fn generate_3_ymf288(chip: &mut Ymf288, count: usize) -> Vec<[i32; 3]> {
-    let mut output = vec![YmfmOutput3 { data: [0; 3] }; count];
-    chip.generate(&mut output);
-    output.iter().map(|s| s.data).collect()
+pub fn generate_3_ymf288(chip: &mut GoldenView<Ymf288>, count: usize) -> Vec<[i32; 3]> {
+    chip.generate_mixed_ssg(count)
 }
 
-pub fn setup_ymf288(fidelity: YmfmOpnFidelity) -> Ymf288 {
+pub fn setup_ymf288(rate: GoldenRate) -> GoldenView<Ymf288> {
     let mut chip = Ymf288::new();
     chip.reset();
-    chip.set_fidelity(fidelity);
-    chip
+    GoldenView::new(chip, rate)
 }
 
 /// A simple 4-operator tone on the given channel (0-5).
-pub fn setup_ymf288_simple_tone(chip: &mut Ymf288, channel: u8, algorithm: u8, feedback: u8) {
+pub fn setup_ymf288_simple_tone(
+    chip: &mut GoldenView<Ymf288>,
+    channel: u8,
+    algorithm: u8,
+    feedback: u8,
+) {
     let fb_algo = (feedback << 3) | (algorithm & 0x07);
     let high = channel >= 3;
     let ch = if high { channel - 3 } else { channel };
@@ -526,7 +530,7 @@ pub fn setup_ymf288_simple_tone(chip: &mut Ymf288, channel: u8, algorithm: u8, f
     write(0xB4 + ch, 0xC0);
 }
 
-pub fn key_on_ymf288(chip: &mut Ymf288, channel: u8) {
+pub fn key_on_ymf288(chip: &mut GoldenView<Ymf288>, channel: u8) {
     let ch_bits = if channel < 3 { channel } else { channel + 1 };
     write_reg_ymf288(chip, 0x28, 0xF0 | ch_bits);
 }
@@ -558,13 +562,13 @@ pub const YMF288_FM_SCENARIOS: &[&str] = &[
 ];
 
 /// Builds the named YMF288 FM or SSG scenario.
-pub fn ymf288_fm_scenario(name: &str) -> Ymf288 {
-    let fidelity = match name {
-        "FIDELITY_MIN" => YmfmOpnFidelity::Min,
-        "FIDELITY_MED" => YmfmOpnFidelity::Med,
-        _ => YmfmOpnFidelity::Max,
+pub fn ymf288_fm_scenario(name: &str) -> GoldenView<Ymf288> {
+    let rate = match name {
+        "FIDELITY_MIN" => GoldenRate::Min,
+        "FIDELITY_MED" => GoldenRate::Med,
+        _ => GoldenRate::Max,
     };
-    let mut chip = setup_ymf288(fidelity);
+    let mut chip = setup_ymf288(rate);
     match name {
         "SILENCE" => {}
         "TONE_CH0" | "FIDELITY_MIN" | "FIDELITY_MED" => {
@@ -653,13 +657,13 @@ pub const YMF288_RHYTHM_SCENARIOS: &[&str] = &[
 ];
 
 /// Builds the named YMF288 rhythm scenario.
-pub fn ymf288_rhythm_scenario(name: &str) -> Ymf288 {
+pub fn ymf288_rhythm_scenario(name: &str) -> GoldenView<Ymf288> {
     let mut chip = Ymf288::new();
     if name != "RHYTHM_MISSING_ROM" {
         chip.set_adpcm_a_rom(&create_adpcm_rom());
     }
     chip.reset();
-    chip.set_fidelity(YmfmOpnFidelity::Max);
+    let mut chip = GoldenView::new(chip, GoldenRate::Max);
     write_reg_ymf288(&mut chip, 0x11, 0x3F);
     match name {
         "RHYTHM_BASS_DRUM" | "RHYTHM_MISSING_ROM" => {
@@ -688,7 +692,7 @@ pub fn ymf288_rhythm_scenario(name: &str) -> Ymf288 {
     chip
 }
 
-pub fn add_ssg_bg_2608(chip: &mut Ym2608) {
+pub fn add_ssg_bg_2608(chip: &mut impl RegisterWrite) {
     write_reg_2608(chip, 0x00, 0x10);
     write_reg_2608(chip, 0x01, 0x00);
     write_reg_2608(chip, 0x07, 0x3E);
@@ -1996,27 +2000,30 @@ pub fn ym2414_fuzz(seed: u32) -> Vec<u64> {
     checksums
 }
 
-// --- SSG (YM2149) helpers ---
+// --- PSG (AY-3-8910 and YM2149) helpers ---
 
-pub fn write_reg_ym2149(chip: &mut Ym2149, addr: u8, data: u8) {
+pub fn write_reg_psg<const VARIANT: u8>(chip: &mut PsgFamily<VARIANT>, addr: u8, data: u8) {
     chip.write_address(addr);
     chip.write_data(data);
 }
 
-pub fn generate_3_ym2149(chip: &mut Ym2149, count: usize) -> Vec<[i32; 3]> {
+pub fn generate_3_psg<const VARIANT: u8>(
+    chip: &mut PsgFamily<VARIANT>,
+    count: usize,
+) -> Vec<[i32; 3]> {
     let mut output = vec![YmfmOutput3 { data: [0; 3] }; count];
     chip.generate(&mut output);
     output.iter().map(|s| s.data).collect()
 }
 
-pub fn setup_ym2149() -> Ym2149 {
-    let mut chip = Ym2149::new();
+pub fn setup_psg<const VARIANT: u8>() -> PsgFamily<VARIANT> {
+    let mut chip = PsgFamily::new();
     chip.reset();
     chip
 }
 
-/// Names of the YM2149 golden scenarios.
-pub const YM2149_SCENARIOS: &[&str] = &[
+/// Names of the PSG golden scenarios.
+pub const PSG_SCENARIOS: &[&str] = &[
     "SILENCE",
     "TONE_A",
     "THREE_CHANNELS",
@@ -2047,97 +2054,97 @@ pub const YM2149_SCENARIOS: &[&str] = &[
     "BUS_INTERFACE",
 ];
 
-/// Number of samples in each YM2149 golden scenario.
-pub const YM2149_SCENARIO_SAMPLES: usize = 512;
+/// Number of samples in each PSG golden scenario.
+pub const PSG_SCENARIO_SAMPLES: usize = 512;
 
-/// Runs the named YM2149 scenario and returns its samples.
-pub fn ym2149_scenario(name: &str) -> Vec<[i32; 3]> {
-    let mut chip = setup_ym2149();
+/// Runs the named PSG scenario and returns its samples.
+pub fn psg_scenario<const VARIANT: u8>(name: &str) -> Vec<[i32; 3]> {
+    let mut chip = setup_psg::<VARIANT>();
     if let Some(shape) = name.strip_prefix("ENVELOPE_SHAPE_") {
         let shape = u8::from_str_radix(shape, 16).unwrap();
-        write_reg_ym2149(&mut chip, 0x07, 0x3F);
-        write_reg_ym2149(&mut chip, 0x08, 0x10);
-        write_reg_ym2149(&mut chip, 0x0B, 0x02);
-        write_reg_ym2149(&mut chip, 0x0C, 0x00);
-        write_reg_ym2149(&mut chip, 0x0D, shape);
-        return generate_3_ym2149(&mut chip, YM2149_SCENARIO_SAMPLES);
+        write_reg_psg(&mut chip, 0x07, 0x3F);
+        write_reg_psg(&mut chip, 0x08, 0x10);
+        write_reg_psg(&mut chip, 0x0B, 0x02);
+        write_reg_psg(&mut chip, 0x0C, 0x00);
+        write_reg_psg(&mut chip, 0x0D, shape);
+        return generate_3_psg(&mut chip, PSG_SCENARIO_SAMPLES);
     }
     match name {
         "SILENCE" => {}
         "TONE_A" => {
-            write_reg_ym2149(&mut chip, 0x00, 0x10);
-            write_reg_ym2149(&mut chip, 0x01, 0x00);
-            write_reg_ym2149(&mut chip, 0x07, 0x3E);
-            write_reg_ym2149(&mut chip, 0x08, 0x0F);
+            write_reg_psg(&mut chip, 0x00, 0x10);
+            write_reg_psg(&mut chip, 0x01, 0x00);
+            write_reg_psg(&mut chip, 0x07, 0x3E);
+            write_reg_psg(&mut chip, 0x08, 0x0F);
         }
         "THREE_CHANNELS" => {
-            write_reg_ym2149(&mut chip, 0x00, 0x10);
-            write_reg_ym2149(&mut chip, 0x02, 0x23);
-            write_reg_ym2149(&mut chip, 0x03, 0x00);
-            write_reg_ym2149(&mut chip, 0x04, 0x07);
-            write_reg_ym2149(&mut chip, 0x05, 0xF1);
-            write_reg_ym2149(&mut chip, 0x07, 0xF8);
-            write_reg_ym2149(&mut chip, 0x08, 0x0F);
-            write_reg_ym2149(&mut chip, 0x09, 0x0A);
-            write_reg_ym2149(&mut chip, 0x0A, 0x05);
+            write_reg_psg(&mut chip, 0x00, 0x10);
+            write_reg_psg(&mut chip, 0x02, 0x23);
+            write_reg_psg(&mut chip, 0x03, 0x00);
+            write_reg_psg(&mut chip, 0x04, 0x07);
+            write_reg_psg(&mut chip, 0x05, 0xF1);
+            write_reg_psg(&mut chip, 0x07, 0xF8);
+            write_reg_psg(&mut chip, 0x08, 0x0F);
+            write_reg_psg(&mut chip, 0x09, 0x0A);
+            write_reg_psg(&mut chip, 0x0A, 0x05);
         }
         "TONE_PERIOD_ZERO" => {
-            write_reg_ym2149(&mut chip, 0x07, 0x3C);
-            write_reg_ym2149(&mut chip, 0x08, 0x0F);
-            write_reg_ym2149(&mut chip, 0x02, 0x01);
-            write_reg_ym2149(&mut chip, 0x09, 0x0F);
+            write_reg_psg(&mut chip, 0x07, 0x3C);
+            write_reg_psg(&mut chip, 0x08, 0x0F);
+            write_reg_psg(&mut chip, 0x02, 0x01);
+            write_reg_psg(&mut chip, 0x09, 0x0F);
         }
         "NOISE" => {
-            write_reg_ym2149(&mut chip, 0x06, 0x05);
-            write_reg_ym2149(&mut chip, 0x07, 0x07);
-            write_reg_ym2149(&mut chip, 0x08, 0x0F);
-            write_reg_ym2149(&mut chip, 0x09, 0x0C);
-            write_reg_ym2149(&mut chip, 0x0A, 0x08);
+            write_reg_psg(&mut chip, 0x06, 0x05);
+            write_reg_psg(&mut chip, 0x07, 0x07);
+            write_reg_psg(&mut chip, 0x08, 0x0F);
+            write_reg_psg(&mut chip, 0x09, 0x0C);
+            write_reg_psg(&mut chip, 0x0A, 0x08);
         }
         "NOISE_PERIOD_ZERO" => {
-            write_reg_ym2149(&mut chip, 0x06, 0x00);
-            write_reg_ym2149(&mut chip, 0x07, 0x37);
-            write_reg_ym2149(&mut chip, 0x08, 0x0F);
+            write_reg_psg(&mut chip, 0x06, 0x00);
+            write_reg_psg(&mut chip, 0x07, 0x37);
+            write_reg_psg(&mut chip, 0x08, 0x0F);
         }
         "TONE_AND_NOISE" => {
-            write_reg_ym2149(&mut chip, 0x00, 0x0C);
-            write_reg_ym2149(&mut chip, 0x06, 0x1F);
-            write_reg_ym2149(&mut chip, 0x07, 0x36);
-            write_reg_ym2149(&mut chip, 0x08, 0x0F);
+            write_reg_psg(&mut chip, 0x00, 0x0C);
+            write_reg_psg(&mut chip, 0x06, 0x1F);
+            write_reg_psg(&mut chip, 0x07, 0x36);
+            write_reg_psg(&mut chip, 0x08, 0x0F);
         }
         "AMPLITUDES" => {
-            write_reg_ym2149(&mut chip, 0x07, 0x3F);
+            write_reg_psg(&mut chip, 0x07, 0x3F);
             let mut samples = Vec::new();
             for amplitude in 0..16u8 {
-                write_reg_ym2149(&mut chip, 0x08, amplitude);
-                write_reg_ym2149(&mut chip, 0x09, 15 - amplitude);
-                write_reg_ym2149(&mut chip, 0x0A, amplitude | 0xE0);
-                samples.extend(generate_3_ym2149(&mut chip, YM2149_SCENARIO_SAMPLES / 16));
+                write_reg_psg(&mut chip, 0x08, amplitude);
+                write_reg_psg(&mut chip, 0x09, 15 - amplitude);
+                write_reg_psg(&mut chip, 0x0A, amplitude | 0xE0);
+                samples.extend(generate_3_psg(&mut chip, PSG_SCENARIO_SAMPLES / 16));
             }
             return samples;
         }
         "ENVELOPE_PERIOD_ZERO" => {
-            write_reg_ym2149(&mut chip, 0x07, 0x3F);
-            write_reg_ym2149(&mut chip, 0x09, 0x10);
-            write_reg_ym2149(&mut chip, 0x0D, 0x0E);
+            write_reg_psg(&mut chip, 0x07, 0x3F);
+            write_reg_psg(&mut chip, 0x09, 0x10);
+            write_reg_psg(&mut chip, 0x0D, 0x0E);
         }
         "ENVELOPE_TONE" => {
-            write_reg_ym2149(&mut chip, 0x04, 0x05);
-            write_reg_ym2149(&mut chip, 0x07, 0x3B);
-            write_reg_ym2149(&mut chip, 0x0A, 0x10);
-            write_reg_ym2149(&mut chip, 0x0B, 0x04);
-            write_reg_ym2149(&mut chip, 0x0D, 0x0A);
+            write_reg_psg(&mut chip, 0x04, 0x05);
+            write_reg_psg(&mut chip, 0x07, 0x3B);
+            write_reg_psg(&mut chip, 0x0A, 0x10);
+            write_reg_psg(&mut chip, 0x0B, 0x04);
+            write_reg_psg(&mut chip, 0x0D, 0x0A);
         }
         "ENVELOPE_RESTART" => {
-            write_reg_ym2149(&mut chip, 0x07, 0x3F);
-            write_reg_ym2149(&mut chip, 0x08, 0x10);
-            write_reg_ym2149(&mut chip, 0x0B, 0x03);
-            write_reg_ym2149(&mut chip, 0x0D, 0x0D);
-            let mut samples = generate_3_ym2149(&mut chip, 50);
-            write_reg_ym2149(&mut chip, 0x0D, 0x0D);
-            samples.extend(generate_3_ym2149(&mut chip, 70));
-            write_reg_ym2149(&mut chip, 0x0D, 0x04);
-            samples.extend(generate_3_ym2149(&mut chip, YM2149_SCENARIO_SAMPLES - 120));
+            write_reg_psg(&mut chip, 0x07, 0x3F);
+            write_reg_psg(&mut chip, 0x08, 0x10);
+            write_reg_psg(&mut chip, 0x0B, 0x03);
+            write_reg_psg(&mut chip, 0x0D, 0x0D);
+            let mut samples = generate_3_psg(&mut chip, 50);
+            write_reg_psg(&mut chip, 0x0D, 0x0D);
+            samples.extend(generate_3_psg(&mut chip, 70));
+            write_reg_psg(&mut chip, 0x0D, 0x04);
+            samples.extend(generate_3_psg(&mut chip, PSG_SCENARIO_SAMPLES - 120));
             return samples;
         }
         "BUS_INTERFACE" => {
@@ -2149,15 +2156,15 @@ pub fn ym2149_scenario(name: &str) -> Vec<[i32; 3]> {
             chip.write(1, 0x09);
             chip.write(2, 0x0B);
             chip.write(1, 0x00);
-            let mut samples = generate_3_ym2149(&mut chip, YM2149_SCENARIO_SAMPLES / 2);
+            let mut samples = generate_3_psg(&mut chip, PSG_SCENARIO_SAMPLES / 2);
             chip.write(0, 0x18);
             chip.write(2, 0x06);
-            samples.extend(generate_3_ym2149(&mut chip, YM2149_SCENARIO_SAMPLES / 2));
+            samples.extend(generate_3_psg(&mut chip, PSG_SCENARIO_SAMPLES / 2));
             return samples;
         }
         _ => panic!("unknown YM2149 scenario {name}"),
     }
-    generate_3_ym2149(&mut chip, YM2149_SCENARIO_SAMPLES)
+    generate_3_psg(&mut chip, PSG_SCENARIO_SAMPLES)
 }
 
 // --- OPL helpers ---
@@ -2543,45 +2550,40 @@ pub fn create_y8950_adpcm_data() -> Vec<u8> {
 }
 
 pub fn write_reg_2610<const FM_CHANNEL_MASK: u32>(
-    chip: &mut Ym2610Family<FM_CHANNEL_MASK>,
+    chip: &mut GoldenView<Ym2610Family<FM_CHANNEL_MASK>>,
     addr: u8,
     data: u8,
 ) {
-    chip.write_address(addr);
-    chip.write_data(data);
+    chip.write_register(u16::from(addr), data);
 }
 
 pub fn write_reg_2610_hi<const FM_CHANNEL_MASK: u32>(
-    chip: &mut Ym2610Family<FM_CHANNEL_MASK>,
+    chip: &mut GoldenView<Ym2610Family<FM_CHANNEL_MASK>>,
     addr: u8,
     data: u8,
 ) {
-    chip.write_address_hi(addr);
-    chip.write_data_hi(data);
+    chip.write_register(0x100 | u16::from(addr), data);
 }
 
 pub fn generate_3_2610<const FM_CHANNEL_MASK: u32>(
-    chip: &mut Ym2610Family<FM_CHANNEL_MASK>,
+    chip: &mut GoldenView<Ym2610Family<FM_CHANNEL_MASK>>,
     count: usize,
 ) -> Vec<[i32; 3]> {
-    let mut output = vec![YmfmOutput3 { data: [0; 3] }; count];
-    chip.generate(&mut output);
-    output.iter().map(|s| s.data).collect()
+    chip.generate_mixed_ssg(count)
 }
 
 /// Creates a reset YM2610 family chip. `with_roms` attaches the synthetic ADPCM ROMs.
 pub fn setup_ym2610<const FM_CHANNEL_MASK: u32>(
-    fidelity: YmfmOpnFidelity,
+    rate: GoldenRate,
     with_roms: bool,
-) -> Ym2610Family<FM_CHANNEL_MASK> {
+) -> GoldenView<Ym2610Family<FM_CHANNEL_MASK>> {
     let mut chip = Ym2610Family::<FM_CHANNEL_MASK>::new();
     if with_roms {
         chip.set_adpcm_a_rom(create_ym2610_adpcm_a_rom());
         chip.set_adpcm_b_rom(create_ym2610_adpcm_b_rom());
     }
     chip.reset();
-    chip.set_fidelity(fidelity);
-    chip
+    GoldenView::new(chip, rate)
 }
 
 /// Synthetic 192 KiB ADPCM-A ROM. Samples above 64 KiB need the 8-bit address shift.
@@ -2599,7 +2601,7 @@ pub fn create_ym2610_adpcm_b_rom() -> Vec<u8> {
 }
 
 pub fn setup_ym2610_simple_tone<const FM_CHANNEL_MASK: u32>(
-    chip: &mut Ym2610Family<FM_CHANNEL_MASK>,
+    chip: &mut GoldenView<Ym2610Family<FM_CHANNEL_MASK>>,
     channel: u8,
     algorithm: u8,
     feedback: u8,
@@ -2631,14 +2633,16 @@ pub fn setup_ym2610_simple_tone<const FM_CHANNEL_MASK: u32>(
 }
 
 pub fn key_on_2610<const FM_CHANNEL_MASK: u32>(
-    chip: &mut Ym2610Family<FM_CHANNEL_MASK>,
+    chip: &mut GoldenView<Ym2610Family<FM_CHANNEL_MASK>>,
     channel: u8,
 ) {
     let ch_bits = if channel < 3 { channel } else { channel + 1 };
     write_reg_2610(chip, 0x28, 0xF0 | ch_bits);
 }
 
-pub fn add_ssg_tone_2610<const FM_CHANNEL_MASK: u32>(chip: &mut Ym2610Family<FM_CHANNEL_MASK>) {
+pub fn add_ssg_tone_2610<const FM_CHANNEL_MASK: u32>(
+    chip: &mut GoldenView<Ym2610Family<FM_CHANNEL_MASK>>,
+) {
     write_reg_2610(chip, 0x00, 0x10);
     write_reg_2610(chip, 0x01, 0x00);
     write_reg_2610(chip, 0x07, 0x3E);
@@ -2646,7 +2650,9 @@ pub fn add_ssg_tone_2610<const FM_CHANNEL_MASK: u32>(chip: &mut Ym2610Family<FM_
 }
 
 /// Keys on ADPCM-A channel 0 (start/end 0x0123, both sides) and channel 5 (start/end 0x0200, left).
-pub fn start_ym2610_adpcm_a<const FM_CHANNEL_MASK: u32>(chip: &mut Ym2610Family<FM_CHANNEL_MASK>) {
+pub fn start_ym2610_adpcm_a<const FM_CHANNEL_MASK: u32>(
+    chip: &mut GoldenView<Ym2610Family<FM_CHANNEL_MASK>>,
+) {
     for (addr, data) in [
         (0x10, 0x23),
         (0x18, 0x01),
@@ -2666,7 +2672,9 @@ pub fn start_ym2610_adpcm_a<const FM_CHANNEL_MASK: u32>(chip: &mut Ym2610Family<
 }
 
 /// Starts ADPCM-B playback of 0x0100-0x0100. Control 1 also sets the record bit, which the chip ignores.
-pub fn start_ym2610_adpcm_b<const FM_CHANNEL_MASK: u32>(chip: &mut Ym2610Family<FM_CHANNEL_MASK>) {
+pub fn start_ym2610_adpcm_b<const FM_CHANNEL_MASK: u32>(
+    chip: &mut GoldenView<Ym2610Family<FM_CHANNEL_MASK>>,
+) {
     for (addr, data) in [
         (0x11, 0xC0),
         (0x12, 0x00),

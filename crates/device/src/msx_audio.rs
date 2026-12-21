@@ -1,6 +1,8 @@
 //! Panasonic FS-CA1 MSX-AUDIO expansion.
 
-use crate::opn_fm::{FmTimerAction, OpnFm, Y8950};
+use step_synthesis::StereoMixer;
+
+use crate::opn_fm::{FmTimerAction, OpnFm, Y8950, Y8950RuntimeState};
 
 /// Panasonic FS-CA1 firmware size.
 const FIRMWARE_SIZE: usize = 0x20_000;
@@ -10,7 +12,6 @@ const MAPPED_RAM_SIZE: usize = 0x1000;
 const ADPCM_RAM_SIZE: usize = 0x8000;
 /// Panasonic FS-CA1 Y8950 input clock.
 const Y8950_CLOCK_HZ: u32 = 3_579_545;
-
 /// Panasonic FS-CA1 MSX-AUDIO expansion.
 pub struct FsCa1 {
     firmware: Box<[u8]>,
@@ -27,16 +28,16 @@ pub struct FsCa1State {
     mapped_ram: Vec<u8>,
     bank: u8,
     io_control: u8,
-    y8950: crate::opn_fm::OpnFmState<ymfm_oxide::Y8950, ymfm_oxide::YmfmOutput1>,
+    y8950: Y8950RuntimeState,
 }}
 
 impl FsCa1 {
     /// Creates the expansion from validated firmware.
-    pub fn new(firmware: &[u8], cpu_clock_hz: u32, sample_rate: u32) -> Option<Self> {
+    pub fn new(firmware: &[u8], cpu_clock_hz: u32) -> Option<Self> {
         if firmware.len() != FIRMWARE_SIZE {
             return None;
         }
-        let mut y8950 = OpnFm::<Y8950>::new(cpu_clock_hz, sample_rate, Y8950_CLOCK_HZ);
+        let mut y8950 = OpnFm::<Y8950>::new(cpu_clock_hz, Y8950_CLOCK_HZ);
         y8950.chip_mut().set_adpcm_memory(vec![0; ADPCM_RAM_SIZE]);
         y8950.chip_mut().set_io_input(0, 0);
         Some(Self {
@@ -159,16 +160,9 @@ impl FsCa1 {
         self.y8950.irq_asserted()
     }
 
-    /// Mixes Y8950 output into the machine stream.
-    pub fn generate_samples(
-        &mut self,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) {
-        self.y8950
-            .generate_samples(current_cycle, cpu_clock_hz, volume, output);
+    /// Writes the FM and ADPCM sound of the open block of `mixer`.
+    pub fn write(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.y8950.write(mixer, gain);
     }
 }
 
@@ -182,7 +176,7 @@ mod tests {
 
     #[test]
     fn banking_and_ram_overlays_follow_fs_ca1_decode() {
-        let mut audio = FsCa1::new(&firmware(), 3_579_545, 48_000).unwrap();
+        let mut audio = FsCa1::new(&firmware(), 3_579_545).unwrap();
         assert_eq!(audio.read_memory(0x0000), 0);
         assert_eq!(audio.read_memory(0x8000), 0);
         audio.write_memory(0x3000, 0x55);
@@ -198,7 +192,7 @@ mod tests {
 
     #[test]
     fn port_pairs_are_enabled_independently() {
-        let mut audio = FsCa1::new(&firmware(), 3_579_545, 48_000).unwrap();
+        let mut audio = FsCa1::new(&firmware(), 3_579_545).unwrap();
         assert_eq!(audio.read_io(0xC0, 0), None);
         audio.write_memory(0x7FFF, 1);
         assert!(audio.write_io(0xC0, 0x19, 0));
@@ -211,7 +205,7 @@ mod tests {
 
     #[test]
     fn y8950_timer_requests_are_exposed_to_the_machine() {
-        let mut audio = FsCa1::new(&firmware(), 3_579_545, 48_000).unwrap();
+        let mut audio = FsCa1::new(&firmware(), 3_579_545).unwrap();
         audio.write_memory(0x7FFF, 1);
         audio.write_io(0xC0, 0x02, 0);
         audio.write_io(0xC1, 0xF0, 0);

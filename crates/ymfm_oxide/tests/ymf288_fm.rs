@@ -6,34 +6,11 @@ mod golden {
 }
 
 use common::harness::*;
-use ymfm_oxide::YmfmOpnFidelity;
-
-const CLOCK: u32 = 33_868_800;
 
 fn check(name: &str, expected: &[[i32; 3]]) {
     let mut chip = ymf288_fm_scenario(name);
     let samples = generate_3_ymf288(&mut chip, expected.len());
     assert_samples_3(&samples, expected);
-}
-
-#[test]
-fn sample_rate_follows_fidelity() {
-    assert_eq!(
-        setup_ymf288(YmfmOpnFidelity::Max).sample_rate(CLOCK),
-        CLOCK / 16
-    );
-    assert_eq!(
-        setup_ymf288(YmfmOpnFidelity::Med).sample_rate(CLOCK),
-        CLOCK / 144
-    );
-    assert_eq!(
-        setup_ymf288(YmfmOpnFidelity::Min).sample_rate(CLOCK),
-        CLOCK / 144
-    );
-    assert_eq!(
-        setup_ymf288(YmfmOpnFidelity::Max).ssg_effective_clock(CLOCK),
-        CLOCK / 4
-    );
 }
 
 #[test]
@@ -122,12 +99,12 @@ fn ssg_envelope() {
 }
 
 #[test]
-fn fidelity_min() {
+fn rate_min() {
     check("FIDELITY_MIN", golden::FIDELITY_MIN);
 }
 
 #[test]
-fn fidelity_med() {
+fn rate_med() {
     check("FIDELITY_MED", golden::FIDELITY_MED);
 }
 

@@ -6,26 +6,17 @@ mod golden {
 }
 
 use common::harness::*;
-use ymfm_oxide::YmfmOpnFidelity;
-
-const YM2608_CLOCK: u32 = 7_987_200;
-
-#[test]
-fn sample_rate() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
-    assert_eq!(chip.sample_rate(YM2608_CLOCK), 998_400);
-}
 
 #[test]
 fn silence_after_reset() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2608(GoldenRate::Max);
     let samples = generate_3(&mut chip, golden::SILENCE.len());
     assert_samples_3(&samples, golden::SILENCE);
 }
 
 #[test]
 fn low_bank_single_tone() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2608(GoldenRate::Max);
     add_ssg_bg_2608(&mut chip);
     setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
     key_on_2608(&mut chip, 0);
@@ -35,7 +26,7 @@ fn low_bank_single_tone() {
 
 #[test]
 fn high_bank_channels_3_5() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2608(GoldenRate::Max);
     add_ssg_bg_2608(&mut chip);
     setup_ym2608_simple_tone(&mut chip, 3, 7, 0);
     key_on_2608(&mut chip, 3);
@@ -45,7 +36,7 @@ fn high_bank_channels_3_5() {
 
 #[test]
 fn all_6_channels_simultaneous() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2608(GoldenRate::Max);
     add_ssg_bg_2608(&mut chip);
 
     let freqs: [(u8, u8); 6] = [
@@ -88,7 +79,7 @@ fn all_8_algorithms() {
     ];
 
     for algo in 0..8u8 {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
 
         write_reg_2608(&mut chip, 0xB0, algo);
@@ -118,7 +109,7 @@ fn all_8_algorithms() {
 fn lfo_enable_and_modulation() {
     // LFO off
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
 
         write_reg_2608(&mut chip, 0xB0, 0x00);
@@ -144,7 +135,7 @@ fn lfo_enable_and_modulation() {
 
     // LFO on
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
 
         write_reg_2608(&mut chip, 0x22, 0x0F); // LFO on, rate=7
@@ -184,7 +175,7 @@ fn lfo_rate_sweep() {
     ];
 
     for rate in 0..8u8 {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
 
         write_reg_2608(&mut chip, 0x22, 0x08 | rate);
@@ -213,7 +204,7 @@ fn lfo_rate_sweep() {
 
 #[test]
 fn ssg_output_in_ym2608() {
-    let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+    let mut chip = setup_ym2608(GoldenRate::Max);
     setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
     key_on_2608(&mut chip, 0);
 

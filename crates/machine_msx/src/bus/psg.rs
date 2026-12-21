@@ -23,7 +23,7 @@ save_state::runtime_state! {
 /// Mutable MSX PSG and controller-port state.
 #[derive(Clone)]
 pub(crate) struct MsxPsgState {
-    psg: device::psg::PsgState,
+    psg: device::psg::Ym2149State,
     controllers: [crate::bus::controller::MsxControllerPortState; CONTROLLER_PORT_COUNT],
     kana_led: bool,
 }}
