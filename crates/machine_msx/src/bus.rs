@@ -557,9 +557,7 @@ impl<T: TraceSink> MsxBus<T> {
         slot: usize,
         image: &[u8],
     ) -> Result<CartridgeLoadInfo, CartridgeError> {
-        let info = self
-            .memory
-            .insert_cartridge(slot, image, self.current_cycle)?;
+        let info = self.memory.insert_cartridge(slot, image)?;
         self.memory.configure_cartridge_audio(
             slot,
             self.cpu_clock_hz(),
@@ -576,9 +574,7 @@ impl<T: TraceSink> MsxBus<T> {
         image: &[u8],
         path: &Path,
     ) -> Result<CartridgeLoadInfo, CartridgeError> {
-        let info = self
-            .memory
-            .insert_cartridge_from_path(slot, image, path, self.current_cycle)?;
+        let info = self.memory.insert_cartridge_from_path(slot, image, path)?;
         self.memory.configure_cartridge_audio(
             slot,
             self.cpu_clock_hz(),
@@ -686,7 +682,7 @@ impl<T: TraceSink> MsxBus<T> {
         self.keyboard_click
             .write(&mut self.mixer, KEYBOARD_CLICK_VOLUME);
         self.memory
-            .write_cartridge_dacs(&mut self.mixer, SCC_VOLUME);
+            .write_cartridge_sound(&mut self.mixer, SCC_VOLUME);
         let volume = volume * MSX_MIX_VOLUME;
         let count = self.mixer.read(volume, output);
         let output = &mut output[..count];
@@ -732,7 +728,7 @@ impl<T: TraceSink> MsxBus<T> {
 
     /// Reads the currently selected memory without tracing.
     pub fn peek_byte(&self, address: u16) -> u8 {
-        self.memory.read(address).value
+        self.memory.read_at(address, self.current_cycle).value
     }
 
     /// Writes the currently selected memory without tracing.
@@ -1744,10 +1740,158 @@ mod tests {
         });
     }
 
+    /// Writes the bank that enables the SCC window at 9800h and a constant waveform on channel 1. The
+    /// frequency 100 starts it.
+    fn play_constant_scc_level(bus: &mut MsxBus) {
+        bus.poke_byte(0x9000, 0x3F);
+        for offset in 0..32 {
+            bus.poke_byte(0x9800 + offset, 0x40);
+        }
+        bus.poke_byte(0x988A, 15);
+        bus.poke_byte(0x988F, 1);
+        bus.poke_byte(0x9880, 100);
+    }
+
+    /// Output level of a constant SCC waveform with the samples 40h.
+    const SCC_LEVEL: f32 = 0.75 * 8.0 / 7.0 * 60.0 / 1_024.0;
+
+    #[test]
+    fn scc_steps_at_its_exact_cycle() {
+        let cartridges: [(&[u8], _); 2] = [
+            (&[0; 0x2_0000], crate::CartridgeMapper::KonamiScc),
+            (&[], crate::CartridgeMapper::SccPlus),
+        ];
+        for (image, mapper) in cartridges {
+            assert_exact_step(SCC_LEVEL, |bus| {
+                insert_with_mapper(bus, image, mapper);
+                play_constant_scc_level(bus);
+            });
+        }
+    }
+
+    #[test]
+    fn scc_plus_mode_switch_steps_at_its_exact_cycle() {
+        assert_exact_step(SCC_LEVEL, |bus| {
+            let cycle = bus.current_cycle();
+            bus.set_current_cycle(0);
+            insert_with_mapper(bus, &[], crate::CartridgeMapper::SccPlus);
+            play_constant_scc_level(bus);
+            bus.poke_byte(0xBFFE, 0x20);
+            bus.set_current_cycle(cycle);
+            bus.poke_byte(0xBFFE, 0x00);
+        });
+    }
+
+    #[test]
+    fn rotated_scc_waveform_follows_every_cycle() {
+        const START: u64 = 5_000;
+        let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
+        insert_with_mapper(&mut bus, &[0; 0x2_0000], crate::CartridgeMapper::KonamiScc);
+        bus.poke_byte(0x9000, 0x3F);
+        for offset in 0..32 {
+            bus.poke_byte(0x9800 + offset, offset as u8);
+        }
+        bus.poke_byte(0x98E0, 0x40);
+        bus.set_current_cycle(START);
+        bus.poke_byte(0x9880, 9);
+        for cycle in 0..1_000 {
+            bus.set_current_cycle(START + cycle);
+            // The first sample starts with the write. Each of them lasts 10 cycles.
+            let position = cycle.saturating_sub(1) / 10 % 32;
+            let mut view = MainBusView { bus: &mut bus };
+            assert_eq!(u64::from(view.read_byte(0x9800)), position, "{cycle}");
+        }
+    }
+
+    #[test]
+    fn sccs_in_both_connectors_play_together() {
+        let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
+        for (slot, slot_register) in [(0, 0x14), (1, 0x28)] {
+            bus.memory
+                .insert_cartridge_with_mapper(
+                    slot,
+                    &[0; 0x2_0000],
+                    crate::CartridgeMapper::KonamiScc,
+                    None,
+                )
+                .expect("the cartridge inserts");
+            bus.memory.set_primary_slot_register(slot_register);
+            play_constant_scc_level(&mut bus);
+        }
+        bus.set_current_cycle(40_000);
+        let mut output = [0.0; 2_048];
+        let count = bus.generate_audio_samples(1.0, &mut output);
+        assert!((output[count - 1] - 2.0 * SCC_LEVEL).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cartridge_change_in_the_middle_of_a_tone_leaves_silence() {
+        const BLOCK_CYCLES: u64 = 17_898;
+        type Change = fn(&mut MsxBus);
+        let changes: [Change; 2] = [
+            |bus| bus.eject_cartridge(0).expect("the cartridge ejects"),
+            |bus| insert_with_mapper(bus, &[0; 0x2_0000], crate::CartridgeMapper::KonamiScc),
+        ];
+        for change in changes {
+            let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
+            insert_with_mapper(&mut bus, &[0; 0x2_0000], crate::CartridgeMapper::KonamiScc);
+            play_constant_scc_level(&mut bus);
+            let mut output = [0.0; 1_024];
+            bus.set_current_cycle(BLOCK_CYCLES);
+            let count = bus.generate_audio_samples(1.0, &mut output);
+            assert!((output[count - 1] - SCC_LEVEL).abs() < 1e-6);
+
+            bus.set_current_cycle(BLOCK_CYCLES + 1_000);
+            change(&mut bus);
+            bus.set_current_cycle(2 * BLOCK_CYCLES);
+            let count = bus.generate_audio_samples(1.0, &mut output);
+            assert!(output[200..count].iter().all(|sample| *sample == 0.0));
+
+            // A new SCC starts from the level 0.
+            insert_with_mapper(&mut bus, &[0; 0x2_0000], crate::CartridgeMapper::KonamiScc);
+            play_constant_scc_level(&mut bus);
+            bus.set_current_cycle(3 * BLOCK_CYCLES);
+            let count = bus.generate_audio_samples(1.0, &mut output);
+            assert!((output[count - 1] - SCC_LEVEL).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn restored_bus_replaces_the_state_of_a_sounding_scc() {
+        const BLOCK_CYCLES: u64 = 17_898;
+        let render = |bus: &mut MsxBus, blocks: std::ops::Range<u64>| -> Vec<f32> {
+            blocks
+                .flat_map(|block| {
+                    bus.set_current_cycle((block + 1) * BLOCK_CYCLES);
+                    let mut output = [0.0; 1_024];
+                    let count = bus.generate_audio_samples(1.0, &mut output);
+                    output[..count].to_vec()
+                })
+                .collect()
+        };
+        let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
+        insert_with_mapper(&mut bus, &[0; 0x2_0000], crate::CartridgeMapper::KonamiScc);
+        render(&mut bus, 0..3);
+        let silent = bus.capture_runtime_state().expect("the state is captured");
+        play_constant_scc_level(&mut bus);
+        bus.poke_byte(0x9803, 0x90);
+        render(&mut bus, 3..6);
+        let sounding = bus.capture_runtime_state().expect("the state is captured");
+        let expected = render(&mut bus, 6..10);
+        assert!(expected.iter().any(|sample| *sample > 0.04));
+
+        bus.restore_runtime_state(silent)
+            .expect("the state is restored");
+        assert!(render(&mut bus, 3..7).iter().all(|sample| *sample == 0.0));
+        bus.restore_runtime_state(sounding)
+            .expect("the state is restored");
+        assert_eq!(render(&mut bus, 6..10), expected);
+    }
+
     /// Inserts a cartridge into connector 0 and selects it for pages 1 and 2.
     fn insert_with_mapper(bus: &mut MsxBus, image: &[u8], mapper: crate::CartridgeMapper) {
         bus.memory
-            .insert_cartridge_with_mapper(0, image, mapper, None, bus.current_cycle)
+            .insert_cartridge_with_mapper(0, image, mapper, None)
             .expect("the cartridge inserts");
         bus.memory.configure_cartridge_audio(
             0,
@@ -1864,13 +2008,7 @@ mod tests {
         let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
         render(&mut bus, 0..uptime_steps);
         bus.memory
-            .insert_cartridge_with_mapper(
-                0,
-                &[0; 0x1_0000],
-                crate::CartridgeMapper::FmPac,
-                None,
-                bus.current_cycle,
-            )
+            .insert_cartridge_with_mapper(0, &[0; 0x1_0000], crate::CartridgeMapper::FmPac, None)
             .expect("the FM-PAC inserts");
         bus.memory.configure_cartridge_audio(
             0,

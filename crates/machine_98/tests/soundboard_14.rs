@@ -1,4 +1,7 @@
-use common::{Bus, CpuMode, MachineModel, NoTrace};
+use common::{
+    AutomatedMachine, Bus, CpuMode, MachineModel, NoTrace, RunRequest, RunTarget, StopReason,
+    TraceSink, tracing::ApplicationTraceSink,
+};
 use machine_98::Pc9801Bus;
 
 const OUTPUT_SAMPLE_RATE: u32 = 48_000;
@@ -108,4 +111,96 @@ fn soundboard_14_enable_mask_round_trips() {
     assert_eq!(bus.io_read_byte(ENABLE_MASK), 0x5A);
     // Port 0x018A is a mirror; it should return the same value.
     assert_eq!(bus.io_read_byte(ENABLE_MASK_MIRROR), 0x5A);
+}
+
+/// Loads `key` into the first `channels` channels through the handshake on port C.
+fn write_keys<T: TraceSink>(bus: &mut Pc9801Bus<T>, channels: usize, key: u8) {
+    bus.io_write_byte(PPI_PORT_C, 0x00);
+    bus.io_write_byte(PPI_PORT_C, 0x80);
+    for _ in 0..channels {
+        bus.io_write_byte(PPI_PORT_C, 0x80 | key);
+        bus.io_write_byte(PPI_PORT_C, 0xC0 | key);
+        bus.io_write_byte(PPI_PORT_C, 0x80 | key);
+    }
+}
+
+#[test]
+fn soundboard_14_pulse_comes_47_frames_after_its_writes() {
+    /// Delay of the mixer in frames.
+    const DELAY: f64 = 47.0;
+    /// Lowest key. Its first edge follows after 46 frames.
+    const LOWEST_KEY: u8 = 0x01;
+    /// Level of a side channel with four low feet.
+    const LOW_LEVEL: f64 = -0.878_906_25;
+    let cpu_clock_hz = MachineModel::PC9801VM.cpu_clock_hz(CpuMode::High);
+    let frames = |cycle: u64| cycle as f64 * 48_000.0 / f64::from(cpu_clock_hz);
+    for (start, end) in [(1_003, 2_003), (20_011, 27_777), (47_777, 48_000)] {
+        let mut bus = setup_14_bus(MachineModel::PC9801VM);
+        write_keys(&mut bus, 3, LOWEST_KEY);
+        bus.set_current_cycle(start);
+        bus.io_write_byte(ENABLE_MASK, 0x04);
+        bus.set_current_cycle(end);
+        bus.io_write_byte(ENABLE_MASK, 0x00);
+        bus.set_current_cycle(200_000);
+        let mut output = [0.0; 4_096];
+        let count = bus.generate_audio_samples(1.0, &mut output);
+
+        // The area and the center of a band limited pulse are those of the exact pulse.
+        let (mut area, mut moment) = (0.0, 0.0);
+        for (frame, [left, right]) in output[..count].as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(*right, 0.0);
+            let part = f64::from(*left) / LOW_LEVEL;
+            area += part;
+            moment += part * frame as f64;
+        }
+        let length = frames(end) - frames(start);
+        assert!((area - length).abs() < 0.001, "{area} {length}");
+        let center = moment / area - DELAY;
+        let expected = 0.5 * (frames(start) + frames(end));
+        assert!((center - expected).abs() < 0.01, "{center} {expected}");
+    }
+}
+
+/// Builds a PC-9801VM that plays tones on all channels.
+fn build_machine(with_board: bool) -> Box<dyn AutomatedMachine> {
+    let model = MachineModel::PC9801VM;
+    let mut bus = Pc9801Bus::new_with_trace_sink(
+        model,
+        CpuMode::High,
+        OUTPUT_SAMPLE_RATE,
+        ApplicationTraceSink::default(),
+    );
+    if with_board {
+        bus.install_soundboard_14();
+        write_keys(&mut bus, 8, 0x2A);
+        bus.io_write_byte(ENABLE_MASK, 0xFF);
+    }
+    machine_98::build_automated_machine(model, bus)
+}
+
+fn run_frames(machine: &mut dyn AutomatedMachine, frames: u64) {
+    let outcome = machine.run_automation(RunRequest {
+        target: RunTarget::Frames(frames),
+        max_ticks: 50_000_000,
+        audio_drain_interval_ticks: 1_000_000,
+    });
+    assert_eq!(outcome.stop_reason, StopReason::TargetReached);
+}
+
+#[test]
+fn soundboard_14_saved_state_restores_and_replays_exactly() {
+    let mut machine = build_machine(true);
+    run_frames(machine.as_mut(), 3);
+    let snapshot = machine.capture_state().expect("capture succeeds");
+    run_frames(machine.as_mut(), 5);
+    let expected = machine.capture_state().expect("capture succeeds");
+
+    machine
+        .restore_state(&snapshot)
+        .expect("the state of the same machine restores");
+    run_frames(machine.as_mut(), 5);
+    let actual = machine.capture_state().expect("capture succeeds");
+    assert!(actual.payload() == expected.payload());
+
+    assert!(build_machine(false).restore_state(&snapshot).is_err());
 }

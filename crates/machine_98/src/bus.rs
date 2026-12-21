@@ -1403,8 +1403,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Installs the PC-9801-14 Music Generator board (TMS3631).
     pub fn install_soundboard_14(&mut self) {
-        let sample_rate = self.clocks.sample_rate;
-        self.soundboard_14 = Some(Soundboard14::new(self.clocks.cpu_clock_hz, sample_rate));
+        self.soundboard_14 = Some(Soundboard14::new(self.clocks.cpu_clock_hz));
     }
 
     /// Installs the PC-9801-86 sound board (YM2608 OPNA + PCM86).
@@ -2065,6 +2064,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.mixer
             .open_block(self.cycle_clock.time(self.current_cycle));
         self.beeper.write(&mut self.mixer);
+        if let Some(ref mut sb14) = self.soundboard_14 {
+            sb14.write(&mut self.mixer);
+        }
         if let Some(ref mut amd98) = self.soundboard_amd98 {
             amd98.write(&mut self.mixer);
         }
@@ -2077,9 +2079,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.process_soundboard_86_actions();
         if let Some(ref mut sb26k) = self.soundboard_26k {
             sb26k.generate_samples(self.current_cycle, self.clocks.cpu_clock_hz, volume, output);
-        }
-        if let Some(ref mut sb14) = self.soundboard_14 {
-            sb14.generate_samples(volume, output);
         }
         if let Some(ref mut sb16) = self.sound_blaster_16 {
             sb16.generate_samples(self.current_cycle, self.clocks.cpu_clock_hz, volume, output);
