@@ -173,7 +173,7 @@ fn design_grid(specification: &Specification) -> Vec<GridPoint> {
 /// Solves an overdetermined system with Householder reflections.
 ///
 /// Every row holds `unknowns` factors and the right hand side.
-fn solve_least_squares(rows: &mut [Vec<f64>], unknowns: usize) -> Vec<f64> {
+pub(crate) fn solve_least_squares(rows: &mut [Vec<f64>], unknowns: usize) -> Vec<f64> {
     for column in 0..unknowns {
         let norm = rows[column..]
             .iter()

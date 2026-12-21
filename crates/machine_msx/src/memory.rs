@@ -510,11 +510,10 @@ impl MsxMemory {
         &mut self,
         slot: usize,
         cpu_clock_hz: u32,
-        sample_rate: u32,
         current_cycle: u64,
     ) {
         if let Some(cartridge) = self.cartridges.get_mut(slot).and_then(Option::as_mut) {
-            cartridge.configure_audio(cpu_clock_hz, sample_rate, current_cycle);
+            cartridge.configure_audio(cpu_clock_hz, current_cycle);
         }
     }
 
@@ -544,19 +543,6 @@ impl MsxMemory {
     pub(crate) fn write_cartridge_sound(&mut self, mixer: &mut StereoMixer, gain: f32) {
         for cartridge in self.cartridges.iter_mut().flatten() {
             cartridge.write_sound(mixer, gain);
-        }
-    }
-
-    /// Adds the sound of the FM-PAC cartridges to the stereo samples.
-    pub(crate) fn mix_cartridge_samples(
-        &mut self,
-        frame_end_cycle: u64,
-        cpu_clock_hz: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) {
-        for cartridge in self.cartridges.iter_mut().flatten() {
-            cartridge.mix_samples(frame_end_cycle, cpu_clock_hz, volume, output);
         }
     }
 

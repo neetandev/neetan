@@ -58,7 +58,7 @@ const VOICE_MIX_LEVEL: f32 = 0.4;
 /// The PSG/FM device: the discrete AY-3-8910 on the earlier machines, or the
 /// YM2203 (OPN) on the SR generation, whose SSG answers the same PSG ports.
 enum SoundChip {
-    Ay(Ay38910),
+    Ay(Box<Ay38910>),
     Opn(Box<OpnFm<Ym2203>>),
 }
 
@@ -71,8 +71,8 @@ pub(crate) struct Pc6000BusState {
     interrupt: crate::interrupt::InterruptController,
     ppi: crate::bus::ppi_link::PpiLinkState,
     sub: device::subcontroller_pc6000::SubHle,
-    sound_ay: Option<device::psg::PsgState>,
-    sound_opn: Option<device::opn_fm::OpnFmState<ymfm_oxide::Ym2203, ymfm_oxide::YmfmOutput4>>,
+    sound_ay: Option<device::psg::Ay38910State>,
+    sound_opn: Option<device::opn_fm::Ym2203RuntimeState>,
     voice: Upd7752State,
     serial: device::i8251_serial::I8251SerialState,
     cassette: device::cassette::CassetteDeckState,
@@ -267,11 +267,10 @@ impl<T: TraceSink> Pc6000Bus<T> {
         let sound = if model.has_fm() {
             SoundChip::Opn(Box::new(OpnFm::new(
                 model.main_clock_hz(),
-                sample_rate,
                 OPN_INPUT_CLOCK_HZ,
             )))
         } else {
-            SoundChip::Ay(Ay38910::new(AY_INPUT_CLOCK_HZ, 1, cycle_clock))
+            SoundChip::Ay(Box::new(Ay38910::new(AY_INPUT_CLOCK_HZ, 1, cycle_clock)))
         };
         let (width, height) = display_dimensions(model);
         let mut mixer = StereoMixer::default();
@@ -715,22 +714,16 @@ impl<T: TraceSink> Pc6000Bus<T> {
     /// Generates the audio up to the current cycle, returning the number of
     /// `f32` values written.
     ///
-    /// Band limited sources write into the open block of the mixer. The other
-    /// sources add to the read frames.
+    /// The sources write into the open block of the mixer.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
         self.mixer
             .open_block(self.cycle_clock.time(self.current_cycle));
-        if let SoundChip::Ay(ay) = &mut self.sound {
-            ay.write(&mut self.mixer);
+        match &mut self.sound {
+            SoundChip::Ay(ay) => ay.write(&mut self.mixer),
+            SoundChip::Opn(opn) => opn.write(&mut self.mixer, 1.0),
         }
         self.voice.write_sound(&mut self.mixer, VOICE_MIX_LEVEL);
         let count = self.mixer.read(volume, output);
-        let output = &mut output[..count];
-
-        let main_clock_hz = self.clocks.main_clock_hz;
-        if let SoundChip::Opn(opn) = &mut self.sound {
-            opn.generate_samples(self.current_cycle, main_clock_hz, volume, output);
-        }
         self.apply_fm_timers();
         count
     }

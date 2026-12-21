@@ -1,12 +1,10 @@
 //! PC-9801-86 sound board: YM2608 (OPNA) stereo FM + SSG + ADPCM + PCM86 DAC.
 
 use resampler::{Attenuation, Latency, ResamplerFir, ResamplerFirState};
-use ymfm_oxide::{Ym2608, Ym2608State, YmfmOutput3};
+use step_synthesis::StereoMixer;
+use ymfm_oxide::Ym2608;
 
-use crate::{
-    opn_fm::{EVOLVED_RHYTHM_ROM, FmTimerAction, OpnFm, OpnFmState},
-    soundboard_26k::FmSampleRemainder,
-};
+use crate::opn_fm::{EVOLVED_RHYTHM_ROM, FmTimerAction, OpnFm, Ym2608RuntimeState};
 
 /// Timer outputs exposed by the PC-9801-86 board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +236,20 @@ const RESAMPLER_ATTENUATION: Attenuation = Attenuation::Db60;
 const RESAMPLER_LATENCY: Latency = Latency::Sample64;
 
 save_state::runtime_state! {
+/// Fractional sample remainder for drift-free sample-count accumulation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FmSampleRemainder(pub f64);
+}
+
+impl Eq for FmSampleRemainder {}
+
+impl Default for FmSampleRemainder {
+    fn default() -> Self {
+        Self(0.0)
+    }
+}
+
+save_state::runtime_state! {
 /// Register and timing state of the PC-9801-86 sound board.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Soundboard86State {
@@ -253,14 +265,6 @@ pub struct Soundboard86State {
     pub pcm86_irq_asserted: bool,
     /// CPU cycle at which the busy flag clears.
     pub busy_end_cycle: u64,
-    /// CPU cycle at which the current audio output frame started.
-    /// Only advanced by `generate_samples()`.
-    pub audio_frame_start_cycle: u64,
-    /// CPU cycle up to which the FM chip has been clocked.
-    /// Advanced by `sync_to_cycle()` on every port access.
-    pub fm_sync_cursor: u64,
-    /// Fractional sample remainder carried across frames.
-    pub sample_remainder: FmSampleRemainder,
     /// Whether extended mode (6-ch FM + ADPCM) is enabled.
     pub extend_enabled: bool,
     /// Whether the 256 KiB ADPCM-B sample RAM upgrade is installed.
@@ -280,9 +284,6 @@ impl Default for Soundboard86State {
             irq_asserted: false,
             pcm86_irq_asserted: false,
             busy_end_cycle: 0,
-            audio_frame_start_cycle: 0,
-            fm_sync_cursor: 0,
-            sample_remainder: FmSampleRemainder::default(),
             extend_enabled: false,
             adpcm_ram: true,
             last_written_data: 0,
@@ -372,7 +373,7 @@ save_state::runtime_state! {
 #[derive(Clone)]
 pub struct Soundboard86RuntimeState {
     board: Soundboard86State,
-    core: OpnFmState<Ym2608State, YmfmOutput3>,
+    core: Ym2608RuntimeState,
     pcm86: Pcm86RuntimeState,
     cpu_clock_hz: u32,
     chip_action_cycle: u64,
@@ -1399,7 +1400,7 @@ impl Soundboard86 {
         pit_clock_hz: u32,
     ) -> Self {
         let rom_data = rhythm_rom.unwrap_or(EVOLVED_RHYTHM_ROM.as_slice());
-        let mut core = OpnFm::<Ym2608>::new(cpu_clock_hz, sample_rate, YM2608_CLOCK_HZ);
+        let mut core = OpnFm::<Ym2608>::new(cpu_clock_hz, YM2608_CLOCK_HZ);
         core.chip_mut().set_adpcm_a_rom(rom_data);
         if adpcm_ram {
             core.chip_mut().set_adpcm_b_ram(vec![0; ADPCM_B_RAM_SIZE]);
@@ -1435,13 +1436,9 @@ impl Soundboard86 {
 
     /// Creates a snapshot of the current board state.
     pub fn capture_board_state(&self) -> Soundboard86State {
-        let timing = self.core.timing();
         let mut state = self.state.clone();
-        state.sample_remainder = timing.sample_remainder;
-        state.fm_sync_cursor = timing.fm_sync_cursor;
-        state.busy_end_cycle = timing.busy_end_cycle;
-        state.audio_frame_start_cycle = timing.audio_frame_start_cycle;
-        state.irq_asserted = timing.irq_asserted;
+        state.busy_end_cycle = self.core.busy_end_cycle();
+        state.irq_asserted = self.core.irq_asserted();
         state.pcm86 = self.pcm86.state.clone();
         state
     }
@@ -1701,18 +1698,21 @@ impl Soundboard86 {
         self.action_buffer.as_slice()
     }
 
-    /// Generates resampled stereo audio and mixes it into `output`.
+    /// Writes the FM, ADPCM and SSG sound of the open block of `mixer`.
+    pub fn write(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.core.write(mixer, gain);
+    }
+
+    /// Generates resampled PCM86 audio and mixes it into `output`.
     ///
     /// `output` is interleaved stereo (`[L, R, L, R, ...]`).
-    pub fn generate_samples(
+    pub fn generate_pcm86_samples(
         &mut self,
         current_cycle: u64,
         cpu_clock_hz: u32,
         volume: f32,
         output: &mut [f32],
     ) {
-        self.core
-            .generate_samples(current_cycle, cpu_clock_hz, volume, output);
         self.pcm86
             .generate_samples(current_cycle, cpu_clock_hz, volume, output);
     }

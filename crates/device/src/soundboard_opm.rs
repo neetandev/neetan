@@ -1,35 +1,36 @@
 //! Sharp X1 CZ-8BS1 FM sound board: the YM2151 (OPM).
 
+use step_synthesis::StereoMixer;
 use ymfm_oxide::Ym2151;
 
-use crate::opn_fm::{FmTimerAction, OpnFm, OpnFmState};
+use crate::opn_fm::{FmTimerAction, OpnFm, Ym2151RuntimeState};
 
 /// YM2151 input clock on the CZ-8BS1 board: 4 MHz (internal FM sample clock
 /// 4 MHz / 64).
 const YM2151_CLOCK_HZ: u32 = 4_000_000;
 
-/// Sharp X1 CZ-8BS1 FM sound board: YM2151 (OPM) with resampling.
+/// Sharp X1 CZ-8BS1 FM sound board: YM2151 (OPM).
 pub struct SoundBoardOpm {
     core: OpnFm<Ym2151>,
 }
 
 impl SoundBoardOpm {
     /// Creates a CZ-8BS1 sound board.
-    pub fn new(cpu_clock_hz: u32, sample_rate: u32) -> Self {
+    pub fn new(cpu_clock_hz: u32) -> Self {
         Self {
-            core: OpnFm::<Ym2151>::new(cpu_clock_hz, sample_rate, YM2151_CLOCK_HZ),
+            core: OpnFm::<Ym2151>::new(cpu_clock_hz, YM2151_CLOCK_HZ),
         }
     }
 
-    /// Captures the complete OPM and resampler state.
-    pub fn capture_state(&self) -> OpnFmState<ymfm_oxide::Ym2151, ymfm_oxide::YmfmOutput2> {
+    /// Captures the complete OPM and stream state.
+    pub fn capture_state(&self) -> Ym2151RuntimeState {
         self.core.capture_state()
     }
 
-    /// Restores the complete OPM and resampler state.
+    /// Restores the complete OPM and stream state.
     pub fn restore_state(
         &mut self,
-        state: OpnFmState<ymfm_oxide::Ym2151, ymfm_oxide::YmfmOutput2>,
+        state: Ym2151RuntimeState,
     ) -> Result<(), save_state::StateValidationError> {
         self.core.restore_state(state)
     }
@@ -74,15 +75,8 @@ impl SoundBoardOpm {
         self.core.irq_asserted()
     }
 
-    /// Generates resampled stereo OPM audio and mixes it into `output`.
-    pub fn generate_samples(
-        &mut self,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) {
-        self.core
-            .generate_samples(current_cycle, cpu_clock_hz, volume, output);
+    /// Writes the FM sound of the open block of `mixer`.
+    pub fn write(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.core.write(mixer, gain);
     }
 }

@@ -7,8 +7,6 @@ mod golden {
 
 use common::harness::*;
 
-const CLOCK: u32 = 3_579_545;
-
 fn check(name: &str, expected: &[[i32; 2]]) {
     assert_samples_2(&ym3806_scenario(name), expected);
 }
@@ -23,9 +21,9 @@ fn check_long(name: &str, expected: &[u64]) {
 }
 
 #[test]
-fn sample_rate() {
+fn sample_clocks() {
     let chip = setup_ym3806();
-    assert_eq!(chip.sample_rate(CLOCK), CLOCK / 64);
+    assert_eq!(chip.sample_clocks(), 64);
 }
 
 #[test]

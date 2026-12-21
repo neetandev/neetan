@@ -1,6 +1,9 @@
-//! PC-9801-26K sound board: YM2203 (OPN) FM + SSG synthesis with resampling.
+//! PC-9801-26K sound board: YM2203 (OPN) FM + SSG synthesis.
 
-use ymfm_oxide::{Ym2203, YmfmOutput4};
+use step_synthesis::StereoMixer;
+use ymfm_oxide::Ym2203;
+
+use crate::opn_fm::{FmTimerAction, OpnFm, Ym2203RuntimeState};
 
 /// Timer outputs exposed by the PC-9801-26K board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,9 +17,6 @@ pub enum Soundboard26kTimer {
     /// Alternate-board timer B.
     FmTimer2B,
 }
-
-pub use crate::opn_fm::FmSampleRemainder;
-use crate::opn_fm::{FmTimerAction, OpnFm, OpnFmState, OpnFmTiming};
 
 /// YM2203 input clock on the PC-9801-26K board: the 15.9744 MHz system clock
 /// divided by 4.
@@ -34,14 +34,6 @@ pub struct Soundboard26kState {
     pub irq_asserted: bool,
     /// CPU cycle at which the busy flag clears.
     pub busy_end_cycle: u64,
-    /// CPU cycle at which the current audio output frame started.
-    /// Only advanced by `generate_samples()`.
-    pub audio_frame_start_cycle: u64,
-    /// CPU cycle up to which the FM chip has been clocked.
-    /// Advanced by `sync()` on every port access.
-    pub fm_sync_cursor: u64,
-    /// Fractional sample remainder carried across frames.
-    pub sample_remainder: FmSampleRemainder,
     /// Whether this board uses alternate timer event kinds (dual-board config).
     pub alternate_timers: bool,
 }}
@@ -51,7 +43,7 @@ save_state::runtime_state! {
 #[derive(Clone)]
 pub struct Soundboard26kRuntimeState {
     board: Soundboard26kState,
-    core: OpnFmState<Ym2203, YmfmOutput4>,
+    core: Ym2203RuntimeState,
 }}
 
 impl Default for Soundboard26kState {
@@ -61,9 +53,6 @@ impl Default for Soundboard26kState {
             irq_line: 12,
             irq_asserted: false,
             busy_end_cycle: 0,
-            audio_frame_start_cycle: 0,
-            fm_sync_cursor: 0,
-            sample_remainder: FmSampleRemainder::default(),
             alternate_timers: false,
         }
     }
@@ -96,7 +85,7 @@ pub enum Soundboard26kAction {
     },
 }
 
-/// PC-9801-26K sound board: YM2203 (OPN) FM + SSG synthesis with resampling.
+/// PC-9801-26K sound board: YM2203 (OPN) FM + SSG synthesis.
 pub struct Soundboard26k {
     /// Current device state (saveable).
     pub state: Soundboard26kState,
@@ -109,8 +98,8 @@ impl Soundboard26k {
     ///
     /// When `alternate_timers` is `true`, uses `FmTimer2A`/`FmTimer2B` event
     /// kinds instead of `FmTimerA`/`FmTimerB` (for dual-board configurations).
-    pub fn new(cpu_clock_hz: u32, sample_rate: u32, alternate_timers: bool) -> Self {
-        let core = OpnFm::<Ym2203>::new(cpu_clock_hz, sample_rate, YM2203_CLOCK_HZ);
+    pub fn new(cpu_clock_hz: u32, alternate_timers: bool) -> Self {
+        let core = OpnFm::<Ym2203>::new(cpu_clock_hz, YM2203_CLOCK_HZ);
         let state = Soundboard26kState {
             alternate_timers,
             ..Default::default()
@@ -122,7 +111,7 @@ impl Soundboard26k {
         }
     }
 
-    /// Captures complete board, YM2203, and resampler state.
+    /// Captures complete board, YM2203, and stream state.
     pub fn capture_state(&self) -> Soundboard26kRuntimeState {
         Soundboard26kRuntimeState {
             board: self.save_state(),
@@ -249,50 +238,17 @@ impl Soundboard26k {
         self.action_buffer.as_slice()
     }
 
-    /// Generates resampled FM+SSG audio and mixes it into `output`.
-    ///
-    /// `output` is interleaved stereo (`[L, R, L, R, …]`); the YM2203 (mono)
-    /// output is duplicated to both channels.
-    pub fn generate_samples(
-        &mut self,
-        current_cycle: u64,
-        cpu_clock_hz: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) {
-        self.core
-            .generate_samples(current_cycle, cpu_clock_hz, volume, output);
+    /// Writes the FM and SSG sound of the open block of `mixer`.
+    pub fn write(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        self.core.write(mixer, gain);
     }
 
-    /// Creates a snapshot of the current state for save/restore.
+    /// Creates a snapshot of the current board state.
     pub fn save_state(&self) -> Soundboard26kState {
-        let timing = self.core.timing();
         let mut state = self.state.clone();
-        state.sample_remainder = timing.sample_remainder;
-        state.fm_sync_cursor = timing.fm_sync_cursor;
-        state.busy_end_cycle = timing.busy_end_cycle;
-        state.audio_frame_start_cycle = timing.audio_frame_start_cycle;
-        state.irq_asserted = timing.irq_asserted;
+        state.busy_end_cycle = self.core.busy_end_cycle();
+        state.irq_asserted = self.core.irq_asserted();
         state
-    }
-
-    /// Restores from a saved state, recreating the ymfm chip.
-    pub fn load_state(
-        &mut self,
-        saved: &Soundboard26kState,
-        cpu_clock_hz: u32,
-        sample_rate: u32,
-        current_cycle: u64,
-    ) {
-        self.state = saved.clone();
-        self.core.reload(cpu_clock_hz, sample_rate, current_cycle);
-        self.core.set_timing(OpnFmTiming {
-            sample_remainder: saved.sample_remainder,
-            fm_sync_cursor: saved.fm_sync_cursor,
-            busy_end_cycle: saved.busy_end_cycle,
-            audio_frame_start_cycle: saved.audio_frame_start_cycle,
-            irq_asserted: saved.irq_asserted,
-        });
     }
 }
 
@@ -302,7 +258,7 @@ mod tests {
 
     #[test]
     fn loading_timer_a_schedules_with_board_event_kind() {
-        let mut board = Soundboard26k::new(4_000_000, 48_000, false);
+        let mut board = Soundboard26k::new(4_000_000, false);
         board.write_address(0x24, 0);
         board.write_data(0xFF, 0);
         board.write_address(0x25, 0);
@@ -323,7 +279,7 @@ mod tests {
 
     #[test]
     fn alternate_timers_use_secondary_event_kinds() {
-        let mut board = Soundboard26k::new(4_000_000, 48_000, true);
+        let mut board = Soundboard26k::new(4_000_000, true);
         board.write_address(0x24, 0);
         board.write_data(0xFF, 0);
         board.write_address(0x25, 0);
@@ -343,15 +299,16 @@ mod tests {
     }
 
     #[test]
-    fn save_state_round_trips_timing() {
-        let mut board = Soundboard26k::new(4_000_000, 48_000, false);
+    fn board_state_shows_the_busy_time_and_the_interrupt() {
+        let mut board = Soundboard26k::new(3_993_600, false);
         board.write_address(0x28, 100);
         board.write_data(0xF0, 100);
-        let mut out = vec![0.0f32; 64 * 2];
-        board.generate_samples(2_000, 4_000_000, 1.0, &mut out);
         let saved = board.save_state();
-        let mut restored = Soundboard26k::new(4_000_000, 48_000, false);
-        restored.load_state(&saved, 4_000_000, 48_000, 2_000);
+        assert!(saved.busy_end_cycle > 100);
+        assert_eq!(board.read_status(saved.busy_end_cycle - 1) & 0x80, 0x80);
+        assert_eq!(board.read_status(saved.busy_end_cycle) & 0x80, 0);
+        let mut restored = Soundboard26k::new(3_993_600, false);
+        restored.restore_state(board.capture_state()).unwrap();
         assert_eq!(restored.save_state(), saved);
     }
 }

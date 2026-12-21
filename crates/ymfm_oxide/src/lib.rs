@@ -1,41 +1,45 @@
 //! # ymfm_oxide
 //!
 //! Safe Rust reimplementation of [ymfm](https://github.com/aaronsgiles/ymfm) for Yamaha FM
-//! synthesis chips.
+//! synthesis chips and for programmable sound generators by General Instrument and Yamaha.
 //!
 //! ## Supported chips
 //!
-//! | Chip    | Family    | Features                                             |
-//! |---------|-----------|------------------------------------------------------|
-//! | YM2149  | SSG       | 3-ch square wave + noise + envelope, I/O ports       |
-//! | YM2203  | OPN       | 3-ch FM + 3-ch SSG                                   |
-//! | YM2608  | OPNA      | 6-ch stereo FM + SSG + ADPCM-A + ADPCM-B             |
-//! | YM2610  | OPNB      | 4-ch stereo FM + SSG + ADPCM-A + ADPCM-B             |
-//! | YM2610B | OPNB2     | 6-ch stereo FM + SSG + ADPCM-A + ADPCM-B             |
-//! | YM2612  | OPN2      | 6-ch stereo FM + channel-6 DAC, 9-bit DAC output     |
-//! | YM3438  | OPN2C     | 6-ch stereo FM + channel-6 DAC                       |
-//! | YMF276  | OPN2L     | 6-ch stereo FM + channel-6 DAC, 16-bit output        |
-//! | YMF288  | OPN3L     | 6-ch stereo FM + SSG + ADPCM-A                       |
-//! | YM2151  | OPM       | 8-ch stereo FM + noise + LFO                         |
-//! | YM2164  | OPP       | YM2151 variant                                       |
-//! | YM2414  | OPZ       | 8-ch stereo FM, 8 waveforms, 2 LFOs, fixed frequency |
-//! | YM3806  | OPQ       | 8-ch stereo FM, 2 waveforms, reverb                  |
-//! | YM3533  | OPQ       | YM3806 variant                                       |
-//! | YM3526  | OPL       | 9-ch mono FM                                         |
-//! | Y8950   | MSX-Audio | 9-ch mono FM + ADPCM-B                               |
-//! | YM3812  | OPL2      | 9-ch mono FM, 4 waveforms                            |
-//! | YMF262  | OPL3      | 18-ch 4-output FM, 8 waveforms, 4-op mode            |
-//! | YMF289B | OPL3L     | 18-ch 2-output FM, readable registers                |
-//! | YMF278B | OPL4      | OPL3 FM + 24-ch wavetable PCM                        |
-//! | YM2413  | OPLL      | 9-ch mono FM + rhythm, 15 instruments                |
-//! | YM2423  | OPLL-X    | YM2413 with its own instrument set                   |
-//! | YMF281  | OPLLP     | YM2413 with its own instrument set                   |
-//! | DS1001  | VRC7      | YM2413 with the Konami VRC7 instrument set           |
+//! | Chip      | Family    | Features                                                      |
+//! |-----------|-----------|---------------------------------------------------------------|
+//! | AY-3-8910 | PSG       | 3-ch square wave + noise + envelope with 16 levels, I/O ports |
+//! | YM2149    | SSG       | 3-ch square wave + noise + envelope with 32 levels, I/O ports |
+//! | YM2203    | OPN       | 3-ch FM + SSG, prescaler, I/O ports                           |
+//! | YM2608    | OPNA      | 6-ch stereo FM + SSG + ADPCM-A + ADPCM-B, prescaler           |
+//! | YM2610    | OPNB      | 4-ch stereo FM + SSG + ADPCM-A + ADPCM-B                      |
+//! | YM2610B   | OPNB2     | 6-ch stereo FM + SSG + ADPCM-A + ADPCM-B                      |
+//! | YM2612    | OPN2      | 6-ch stereo FM + channel-6 DAC, 9-bit DAC output              |
+//! | YM3438    | OPN2C     | 6-ch stereo FM + channel-6 DAC                                |
+//! | YMF276    | OPN2L     | 6-ch stereo FM + channel-6 DAC, 16-bit output                 |
+//! | YMF288    | OPN3L     | 6-ch stereo FM + SSG + ADPCM-A                                |
+//! | YM2151    | OPM       | 8-ch stereo FM + noise + LFO                                  |
+//! | YM2164    | OPP       | YM2151 variant                                                |
+//! | YM2414    | OPZ       | 8-ch stereo FM, 8 waveforms, 2 LFOs, fixed frequency          |
+//! | YM3806    | OPQ       | 8-ch stereo FM, 2 waveforms, reverb                           |
+//! | YM3533    | OPQ       | YM3806 variant                                                |
+//! | YM3526    | OPL       | 9-ch mono FM                                                  |
+//! | Y8950     | MSX-Audio | 9-ch mono FM + ADPCM-B                                        |
+//! | YM3812    | OPL2      | 9-ch mono FM, 4 waveforms                                     |
+//! | YMF262    | OPL3      | 18-ch 4-output FM, 8 waveforms, 4-op mode                     |
+//! | YMF289B   | OPL3L     | 18-ch 2-output FM, readable registers                         |
+//! | YMF278B   | OPL4      | OPL3 FM + 24-ch wavetable PCM                                 |
+//! | YM2413    | OPLL      | 9-ch mono FM + rhythm, 15 instruments                         |
+//! | YM2423    | OPLL-X    | YM2413 with its own instrument set                            |
+//! | YMF281    | OPLLP     | YM2413 with its own instrument set                            |
+//! | DS1001    | VRC7      | YM2413 with the Konami VRC7 instrument set                    |
 //!
-//! # Usage
+//! ## Usage
 //!
-//! ```no_run
-//! use ymfm_oxide::{Ym2203, YmfmOutput4};
+//! Every chip generates its samples at its own rate. `sample_clocks()` returns the input clocks of
+//! one sample.
+//!
+//! ```
+//! use ymfm_oxide::{SSG_VARIANT_OPN, Ssg, Ym2203, YmfmOutput1};
 //!
 //! let mut chip = Ym2203::new();
 //! chip.reset();
@@ -44,10 +48,37 @@
 //! chip.write_address(0x28); // Key on/off register
 //! chip.write_data(0xF0); // Key-on all operators, channel 0
 //!
-//! // Generate audio samples.
-//! let mut output = [YmfmOutput4 { data: [0; 4] }; 128];
+//! // Generate audio samples of the FM part, one for every 72 input clocks.
+//! assert_eq!(chip.sample_clocks(), 72);
+//! let mut output = [YmfmOutput1 { data: [0] }; 128];
 //! chip.generate(&mut output);
+//!
+//! // Play the SSG part with its own generators.
+//! let mut ssg = Ssg::<SSG_VARIANT_OPN>::new();
+//! chip.write_address(0x08); // Amplitude of SSG channel A
+//! chip.write_data(0x0F);
+//! if let Some(write) = chip.take_ssg_write() {
+//!     ssg.write(write.register, write.value);
+//! }
+//!
+//! // Get the levels at the ticks with a change, one tick takes 16 input clocks.
+//! assert_eq!(chip.ssg_tick_clocks(), 16);
+//! while let Some(tick) = ssg.advance_to_event(1_000) {
+//!     let [a, b, c] = ssg.channel_levels();
+//!     println!("{tick}: {a} {b} {c}");
+//! }
 //! ```
+//!
+//! ## SSG part of the FM chips
+//!
+//! The YM2203, YM2608, YM2610, YM2610B and YMF288 have an FM and an SSG part with different sample
+//! rates. `generate()` gives the FM and ADPCM samples. The register file of the SSG part is in the
+//! chip. An `Ssg` holds its generators and plays the writes that `take_ssg_write()` returns. Take the
+//! write after each data write to the low bank. The level of the SSG part changes only at some ticks.
+//! The generators skip all other ticks.
+//!
+//! The AY-3-8910, the YM2149 and the SSG part of the FM chips share the counting logic of `Ssg`. The
+//! type parameter selects the levels of the chip.
 //!
 //! ## Signal updates
 //!
@@ -78,6 +109,7 @@ pub(crate) mod opn;
 pub(crate) mod opq;
 pub(crate) mod opz;
 pub(crate) mod pcm;
+mod psg;
 pub(crate) mod ssg;
 mod sys;
 pub(crate) mod tables;
@@ -89,14 +121,17 @@ use opl::{
     OpllRegisters,
 };
 use opm::OpmRegisters;
-use opn::{OpnRegisters, OpnaRegisters, SsgResampler};
+use opn::{OpnRegisters, OpnaRegisters};
 use opq::OpqRegisters;
 use opz::OpzRegisters;
 use pcm::{PCM_ALL_CHANNELS, PCM_OUTPUTS, PcmEngine, PcmMemory};
-use ssg::{SsgEngine, SsgOutput};
+pub use psg::{Ay38910, PsgFamily, Ym2149};
+pub use ssg::{
+    PSG_TICK_CLOCKS, SSG_CHANNEL_PEAK, SSG_CHANNELS, SSG_GENERATOR_REGISTERS, SSG_REGISTERS,
+    SSG_VARIANT_AY_3_8910, SSG_VARIANT_OPN, SSG_VARIANT_YM2149, Ssg, SsgRegisters,
+};
 pub use sys::{
-    YmfmOpnFidelity, YmfmOutput1, YmfmOutput2, YmfmOutput3, YmfmOutput4, YmfmOutput6,
-    YmfmTimerUpdate,
+    SsgWrite, YmfmOutput1, YmfmOutput2, YmfmOutput3, YmfmOutput4, YmfmOutput6, YmfmTimerUpdate,
 };
 
 const YM2608_ADPCM_A_ROM_SIZE: usize = 8192;
@@ -226,9 +261,9 @@ impl<const VARIANT: u8> OpllFamily<VARIANT> {
         self.fm.invalidate_caches();
     }
 
-    /// Returns the native output sample rate for `input_clock`.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        input_clock / (OpllRegisters::OPERATORS as u32 * self.fm.clock_prescale())
+    /// Returns the input clocks of one output sample.
+    pub fn sample_clocks(&self) -> u32 {
+        OpllRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
     /// Latches the register address for a subsequent data write.
@@ -267,13 +302,9 @@ save_state::runtime_state! {
 #[derive(Clone)]
 pub struct Ym2203 {
     fm: FmEngine<OpnRegisters>,
-    ssg: SsgEngine,
-    ssg_resampler: SsgResampler,
-    fidelity: YmfmOpnFidelity,
+    ssg: SsgRegisters,
+    ssg_write: Option<SsgWrite>,
     address: u8,
-    fm_samples_per_output: u32,
-    last_fm: [i32; 1],
-    io_input: [u8; 2],
 }}
 
 impl Ym2203 {
@@ -282,20 +313,12 @@ impl Ym2203 {
     /// The chip is not automatically reset; call [`reset`](Self::reset)
     /// before first use.
     pub fn new() -> Self {
-        let fm = FmEngine::new();
-        let prescale = fm.clock_prescale();
-        let mut chip = Self {
-            fm,
-            ssg: SsgEngine::new(),
-            ssg_resampler: SsgResampler::new(false, 1),
-            fidelity: YmfmOpnFidelity::Max,
+        Self {
+            fm: FmEngine::new(),
+            ssg: SsgRegisters::new(),
+            ssg_write: None,
             address: 0,
-            fm_samples_per_output: 0,
-            last_fm: [0],
-            io_input: [0; 2],
-        };
-        chip.update_prescale(prescale);
-        chip
+        }
     }
 
     /// Captures the complete chip state.
@@ -311,37 +334,34 @@ impl Ym2203 {
     /// Sets the value read back from an SSG parallel I/O port when that port is
     /// configured as an input. Port 0 is A, port 1 is B.
     pub fn set_io_input(&mut self, port: u8, value: u8) {
-        if let Some(input) = self.io_input.get_mut(port as usize) {
-            *input = value;
-        }
+        self.ssg.set_port_input(port, value);
     }
 
     /// Resets the chip to its initial power-on state.
     pub fn reset(&mut self) {
         self.fm.reset();
         self.ssg.reset();
+        self.ssg_write = None;
     }
 
-    /// Sets the output fidelity level, which controls the internal sample
-    /// rate relative to the input clock.
-    pub fn set_fidelity(&mut self, fidelity: YmfmOpnFidelity) {
-        self.fidelity = fidelity;
-        let prescale = self.fm.clock_prescale();
-        self.update_prescale(prescale);
+    /// Returns the input clocks of one output sample. The prescaler selects 72,
+    /// 36 or 24 clocks.
+    pub fn sample_clocks(&self) -> u32 {
+        OpnRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
+    /// Returns the input clocks of one tick of the [`Ssg`]. The prescaler
+    /// selects 16, 8 or 4 clocks.
+    pub fn ssg_tick_clocks(&self) -> u32 {
+        opn::OPN_SSG_CLOCKS * opn::ssg_prescale(self.fm.clock_prescale())
+    }
+
+    /// Returns and clears the last register write that changes the SSG part.
     ///
-    /// The result depends on the current fidelity setting. For example, at
-    /// [`YmfmOpnFidelity::Max`] the output rate is `input_clock / 4`.
-    pub fn sample_rate(&mut self, input_clock: u32) -> u32 {
-        // Fidelity controls the output sample rate divisor:
-        //   Min = clock/24, Med = clock/12, Max = clock/4
-        match self.fidelity {
-            YmfmOpnFidelity::Min => input_clock / 24,
-            YmfmOpnFidelity::Med => input_clock / 12,
-            YmfmOpnFidelity::Max => input_clock / 4,
-        }
+    /// A write to the [`Ssg`] with this value plays it. A reset of the chip also
+    /// resets the SSG part and gives no write.
+    pub fn take_ssg_write(&mut self) -> Option<SsgWrite> {
+        self.ssg_write.take()
     }
 
     /// Reads the chip status register.
@@ -361,16 +381,7 @@ impl Ym2203 {
     /// write-only.
     pub fn read_data(&mut self) -> u8 {
         if self.address < 0x10 {
-            let register = self.address as u32 & 0x0F;
-            // Port A/B read back the external input when configured as inputs
-            // (register 0x07 bits 6/7 clear).
-            if register == 0x0E && self.ssg.read(0x07) & 0x40 == 0 {
-                return self.io_input[0];
-            }
-            if register == 0x0F && self.ssg.read(0x07) & 0x80 == 0 {
-                return self.io_input[1];
-            }
-            self.ssg.read(register)
+            self.ssg.read(self.address)
         } else {
             0
         }
@@ -387,11 +398,11 @@ impl Ym2203 {
         // Writing 0x2F sets prescale to 2.
         if self.address >= 0x2D && self.address <= 0x2F {
             if self.address == 0x2D {
-                self.update_prescale(6);
+                self.fm.set_clock_prescale(6);
             } else if self.address == 0x2E && self.fm.clock_prescale() == 6 {
-                self.update_prescale(3);
+                self.fm.set_clock_prescale(3);
             } else if self.address == 0x2F {
-                self.update_prescale(2);
+                self.fm.set_clock_prescale(2);
             }
         }
         0
@@ -401,7 +412,7 @@ impl Ym2203 {
     pub fn write_data(&mut self, data: u8) -> u32 {
         // 00-0F: write to SSG
         if self.address < 0x10 {
-            self.ssg.write(self.address as u32 & 0x0F, data);
+            self.write_ssg(self.address, data);
         } else {
             // 10-FF: write to FM
             self.fm.write(self.address as u16, data);
@@ -410,43 +421,13 @@ impl Ym2203 {
         32 * self.fm.clock_prescale()
     }
 
-    /// Generates audio samples into `output`.
+    /// Generates audio samples of the FM part into `output`.
     ///
-    /// Fills `output.len()` samples, each containing four channels:
-    /// `[FM, SSG-A, SSG-B, SSG-C]`.
-    pub fn generate(&mut self, output: &mut [YmfmOutput4]) {
-        let sampindex = self.ssg_resampler.sampindex();
-
-        // FM output is just repeated the prescale number of times;
-        // fm_samples_per_output == 0 is a special 1.5:1 case.
-        if self.fm_samples_per_output != 0 {
-            for (samp, out) in output.iter_mut().enumerate() {
-                if (sampindex + samp as u32).is_multiple_of(self.fm_samples_per_output) {
-                    self.clock_fm();
-                }
-                out.data[0] = self.last_fm[0];
-            }
-        } else {
-            // 1.5:1 ratio: clock FM on steps 0 and 1 of every 3, averaging
-            // the two results on step 1 to approximate the half-sample offset.
-            for (samp, out) in output.iter_mut().enumerate() {
-                let step = (sampindex + samp as u32) % 3;
-                if step == 0 {
-                    self.clock_fm();
-                }
-                out.data[0] = self.last_fm[0];
-                if step == 1 {
-                    self.clock_fm();
-                    out.data[0] = (out.data[0] + self.last_fm[0]) / 2;
-                }
-            }
+    /// Each sample contains the mono FM output `[FM]`.
+    pub fn generate(&mut self, output: &mut [YmfmOutput1]) {
+        for sample in output {
+            sample.data = self.clock_fm();
         }
-
-        // Resample the SSG as configured.
-        self.ssg_resampler.resample(
-            &mut self.ssg,
-            output.iter_mut().map(|sample| &mut sample.data),
-        );
     }
 
     /// Notifies the chip that the specified timer has expired.
@@ -473,71 +454,22 @@ impl Ym2203 {
         self.fm.irq_asserted()
     }
 
-    fn clock_fm(&mut self) {
+    fn write_ssg(&mut self, register: u8, value: u8) {
+        if self.ssg.write(register, value) {
+            self.ssg_write = Some(SsgWrite { register, value });
+        }
+    }
+
+    fn clock_fm(&mut self) -> [i32; 1] {
         self.fm.clock(OpnRegisters::ALL_CHANNELS);
 
         // Update the FM content; OPN is full 14-bit with no intermediate clipping.
-        self.last_fm = [0];
+        let mut output = [0];
         self.fm
-            .output_mut(&mut self.last_fm, 0, 32767, OpnRegisters::ALL_CHANNELS);
+            .output_mut(&mut output, 0, 32767, OpnRegisters::ALL_CHANNELS);
 
         // Convert to 10.3 floating point value for the DAC and back.
-        self.last_fm[0] = helpers::roundtrip_fp(self.last_fm[0]) as i32;
-    }
-
-    fn update_prescale(&mut self, prescale: u32) {
-        self.fm.set_clock_prescale(prescale);
-
-        // Fidelity:   ---- minimum ----    ---- medium -----    ---- maximum-----
-        //              rate = clock/24      rate = clock/12      rate = clock/4
-        // Prescale    FM rate  SSG rate    FM rate  SSG rate    FM rate  SSG rate
-        //     6          3:1     2:3          6:1     4:3         18:1     4:1
-        //     3        1.5:1     1:3          3:1     2:3          9:1     2:1
-        //     2          1:1     1:6          2:1     1:3          6:1     1:1
-        match self.fidelity {
-            YmfmOpnFidelity::Min => match prescale {
-                3 => {
-                    self.fm_samples_per_output = 0; // 1.5:1
-                    self.ssg_resampler.configure(1, 3);
-                }
-                2 => {
-                    self.fm_samples_per_output = 1;
-                    self.ssg_resampler.configure(1, 6);
-                }
-                _ => {
-                    self.fm_samples_per_output = 3;
-                    self.ssg_resampler.configure(2, 3);
-                }
-            },
-            YmfmOpnFidelity::Med => match prescale {
-                3 => {
-                    self.fm_samples_per_output = 3;
-                    self.ssg_resampler.configure(2, 3);
-                }
-                2 => {
-                    self.fm_samples_per_output = 2;
-                    self.ssg_resampler.configure(1, 3);
-                }
-                _ => {
-                    self.fm_samples_per_output = 6;
-                    self.ssg_resampler.configure(4, 3);
-                }
-            },
-            YmfmOpnFidelity::Max => match prescale {
-                3 => {
-                    self.fm_samples_per_output = 9;
-                    self.ssg_resampler.configure(2, 1);
-                }
-                2 => {
-                    self.fm_samples_per_output = 6;
-                    self.ssg_resampler.configure(1, 1);
-                }
-                _ => {
-                    self.fm_samples_per_output = 18;
-                    self.ssg_resampler.configure(4, 1);
-                }
-            },
-        }
+        [helpers::roundtrip_fp(output[0]) as i32]
     }
 }
 
@@ -550,15 +482,12 @@ save_state::runtime_state! {
 #[derive(Clone)]
 pub struct Ym2608State {
     fm: FmEngine<OpnaRegisters>,
-    ssg: SsgEngine,
-    ssg_resampler: SsgResampler,
+    ssg: SsgRegisters,
+    ssg_write: Option<SsgWrite>,
     adpcm_a: AdpcmAEngine,
     adpcm_b: AdpcmBEngine,
     adpcm_b_ram: Option<Vec<u8>>,
-    fidelity: YmfmOpnFidelity,
     address: u16,
-    fm_samples_per_output: u32,
-    last_fm: [i32; 2],
     irq_enable: u8,
     flag_control: u8,
     adpcm_a_rom_identity: save_state::ResourceIdentity,
@@ -571,16 +500,13 @@ pub struct Ym2608State {
 #[derive(Clone)]
 pub struct Ym2608 {
     fm: FmEngine<OpnaRegisters>,
-    ssg: SsgEngine,
-    ssg_resampler: SsgResampler,
+    ssg: SsgRegisters,
+    ssg_write: Option<SsgWrite>,
     adpcm_a: AdpcmAEngine,
     adpcm_b: AdpcmBEngine,
     adpcm_a_rom: Vec<u8>,
     adpcm_b_ram: Option<Vec<u8>>,
-    fidelity: YmfmOpnFidelity,
     address: u16,
-    fm_samples_per_output: u32,
-    last_fm: [i32; 2],
     irq_enable: u8,
     flag_control: u8,
 }
@@ -588,25 +514,18 @@ pub struct Ym2608 {
 impl Ym2608 {
     /// Creates a new YM2608 instance.
     pub fn new() -> Self {
-        let fm = FmEngine::new();
-        let prescale = fm.clock_prescale();
-        let mut chip = Self {
-            fm,
-            ssg: SsgEngine::new(),
-            ssg_resampler: SsgResampler::new(true, 2),
+        Self {
+            fm: FmEngine::new(),
+            ssg: SsgRegisters::new(),
+            ssg_write: None,
             adpcm_a: AdpcmAEngine::new(0),
             adpcm_b: AdpcmBEngine::new(0),
             adpcm_a_rom: SILENT_ADPCM_MEMORY.to_vec(),
             adpcm_b_ram: None,
-            fidelity: YmfmOpnFidelity::Max,
             address: 0,
-            fm_samples_per_output: 0,
-            last_fm: [0, 0],
             irq_enable: 0x1F,
             flag_control: 0x1C,
-        };
-        chip.update_prescale(prescale);
-        chip
+        }
     }
 
     /// Captures mutable chip state and the retained rhythm ROM identity.
@@ -614,14 +533,11 @@ impl Ym2608 {
         Ym2608State {
             fm: self.fm.clone(),
             ssg: self.ssg.clone(),
-            ssg_resampler: self.ssg_resampler.clone(),
+            ssg_write: self.ssg_write,
             adpcm_a: self.adpcm_a.clone(),
             adpcm_b: self.adpcm_b.clone(),
             adpcm_b_ram: self.adpcm_b_ram.clone(),
-            fidelity: self.fidelity,
             address: self.address,
-            fm_samples_per_output: self.fm_samples_per_output,
-            last_fm: self.last_fm,
             irq_enable: self.irq_enable,
             flag_control: self.flag_control,
             adpcm_a_rom_identity: save_state::ResourceIdentity::from_bytes(&self.adpcm_a_rom),
@@ -641,6 +557,7 @@ impl Ym2608 {
     pub fn reset(&mut self) {
         self.fm.reset();
         self.ssg.reset();
+        self.ssg_write = None;
         self.adpcm_a.reset();
         self.adpcm_b.reset();
 
@@ -701,22 +618,24 @@ impl Ym2608 {
         self.adpcm_b_ram.as_deref_mut()
     }
 
-    /// Sets the output fidelity level.
-    pub fn set_fidelity(&mut self, fidelity: YmfmOpnFidelity) {
-        self.fidelity = fidelity;
-        let prescale = self.fm.clock_prescale();
-        self.update_prescale(prescale);
+    /// Returns the input clocks of one output sample. The prescaler selects 144,
+    /// 72 or 48 clocks.
+    pub fn sample_clocks(&self) -> u32 {
+        OpnaRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
-    pub fn sample_rate(&mut self, input_clock: u32) -> u32 {
-        // Fidelity controls the output sample rate divisor:
-        //   Min = clock/48, Med = clock/24, Max = clock/8
-        match self.fidelity {
-            YmfmOpnFidelity::Min => input_clock / 48,
-            YmfmOpnFidelity::Med => input_clock / 24,
-            YmfmOpnFidelity::Max => input_clock / 8,
-        }
+    /// Returns the input clocks of one tick of the [`Ssg`]. The prescaler
+    /// selects 32, 16 or 8 clocks.
+    pub fn ssg_tick_clocks(&self) -> u32 {
+        opn::OPNA_SSG_CLOCKS * opn::ssg_prescale(self.fm.clock_prescale())
+    }
+
+    /// Returns and clears the last register write that changes the SSG part.
+    ///
+    /// A write to the [`Ssg`] with this value plays it. A reset of the chip also
+    /// resets the SSG part and gives no write.
+    pub fn take_ssg_write(&mut self) -> Option<SsgWrite> {
+        self.ssg_write.take()
     }
 
     /// Reads the chip status register (low).
@@ -732,8 +651,8 @@ impl Ym2608 {
     /// Reads data from the currently addressed register (low bank).
     pub fn read_data(&mut self) -> u8 {
         if self.address < 0x10 {
-            // 00-0F: Read from SSG
-            self.ssg.read(self.address as u32 & 0x0F)
+            // 00-0F: Read from SSG. The ports return the written value.
+            self.ssg.latch(self.address as u8)
         } else if self.address == 0xFF {
             // FF: ID code (1 = YM2608)
             1
@@ -791,11 +710,11 @@ impl Ym2608 {
         // 2D-2F: prescaler select
         if (0x2D..=0x2F).contains(&data) {
             if data == 0x2D {
-                self.update_prescale(6);
+                self.fm.set_clock_prescale(6);
             } else if data == 0x2E && self.fm.clock_prescale() == 6 {
-                self.update_prescale(3);
+                self.fm.set_clock_prescale(3);
             } else if data == 0x2F {
-                self.update_prescale(2);
+                self.fm.set_clock_prescale(2);
             }
         }
         0
@@ -810,7 +729,7 @@ impl Ym2608 {
 
         if self.address < 0x10 {
             // 00-0F: write to SSG
-            self.ssg.write(self.address as u32 & 0x0F, data);
+            self.write_ssg(self.address as u8, data);
         } else if self.address < 0x20 {
             // 10-1F: write to ADPCM-A
             self.adpcm_a.write(self.address as u32 & 0x0F, data);
@@ -867,45 +786,13 @@ impl Ym2608 {
         32 * self.fm.clock_prescale()
     }
 
-    /// Generates audio samples into `output`.
+    /// Generates audio samples of the FM and ADPCM parts into `output`.
     ///
-    /// Each sample contains three channels: `[FM_L, FM_R, SSG]`.
-    pub fn generate(&mut self, output: &mut [YmfmOutput3]) {
-        let sampindex = self.ssg_resampler.sampindex();
-
-        // FM output is just repeated the prescale number of times;
-        // fm_samples_per_output == 0 is a special 1.5:1 case.
-        if self.fm_samples_per_output != 0 {
-            for (samp, out) in output.iter_mut().enumerate() {
-                if (sampindex + samp as u32).is_multiple_of(self.fm_samples_per_output) {
-                    self.clock_fm_and_adpcm();
-                }
-                out.data[0] = self.last_fm[0];
-                out.data[1] = self.last_fm[1];
-            }
-        } else {
-            // 1.5:1 ratio: clock FM on steps 0 and 1 of every 3, averaging
-            // the two results on step 1 to approximate the half-sample offset.
-            for (samp, out) in output.iter_mut().enumerate() {
-                let step = (sampindex + samp as u32) % 3;
-                if step == 0 {
-                    self.clock_fm_and_adpcm();
-                }
-                out.data[0] = self.last_fm[0];
-                out.data[1] = self.last_fm[1];
-                if step == 1 {
-                    self.clock_fm_and_adpcm();
-                    out.data[0] = (out.data[0] + self.last_fm[0]) / 2;
-                    out.data[1] = (out.data[1] + self.last_fm[1]) / 2;
-                }
-            }
+    /// Each sample contains the stereo output `[LEFT, RIGHT]`.
+    pub fn generate(&mut self, output: &mut [YmfmOutput2]) {
+        for sample in output {
+            sample.data = self.clock_fm_and_adpcm();
         }
-
-        // Resample the SSG as configured.
-        self.ssg_resampler.resample(
-            &mut self.ssg,
-            output.iter_mut().map(|sample| &mut sample.data),
-        );
     }
 
     /// Notifies the chip that the specified timer has expired.
@@ -928,7 +815,13 @@ impl Ym2608 {
         self.fm.irq_asserted()
     }
 
-    fn clock_fm_and_adpcm(&mut self) {
+    fn write_ssg(&mut self, register: u8, value: u8) {
+        if self.ssg.write(register, value) {
+            self.ssg_write = Some(SsgWrite { register, value });
+        }
+    }
+
+    fn clock_fm_and_adpcm(&mut self) -> [i32; 2] {
         // Top bit of the IRQ enable flags controls 3-channel vs 6-channel mode.
         let fmmask = if helpers::bit(self.irq_enable as u32, 7) != 0 {
             0x3F
@@ -953,71 +846,14 @@ impl Ym2608 {
         self.adpcm_b.clock(self.adpcm_b_ram.as_deref_mut());
 
         // Update the FM content; OPNA is 13-bit with no intermediate clipping.
-        self.last_fm = [0, 0];
-        self.fm.output_mut(&mut self.last_fm, 1, 32767, fmmask);
+        let mut output = [0; 2];
+        self.fm.output_mut(&mut output, 1, 32767, fmmask);
 
         // Mix in the ADPCM and clamp.
-        self.adpcm_a.output::<2>(&mut self.last_fm, 0x3F);
-        self.adpcm_b.output::<2>(&mut self.last_fm, 1);
+        self.adpcm_a.output::<2>(&mut output, 0x3F);
+        self.adpcm_b.output::<2>(&mut output, 1);
 
-        for v in &mut self.last_fm {
-            *v = (*v).clamp(-32768, 32767);
-        }
-    }
-
-    fn update_prescale(&mut self, prescale: u32) {
-        self.fm.set_clock_prescale(prescale);
-
-        // Fidelity:   ---- minimum ----    ---- medium -----    ---- maximum-----
-        //              rate = clock/48      rate = clock/24      rate = clock/8
-        // Prescale    FM rate  SSG rate    FM rate  SSG rate    FM rate  SSG rate
-        //     6          3:1     2:3          6:1     4:3         18:1     4:1
-        //     3        1.5:1     1:3          3:1     2:3          9:1     2:1
-        //     2          1:1     1:6          2:1     1:3          6:1     1:1
-        match self.fidelity {
-            YmfmOpnFidelity::Min => match prescale {
-                3 => {
-                    self.fm_samples_per_output = 0; // 1.5:1
-                    self.ssg_resampler.configure(1, 3);
-                }
-                2 => {
-                    self.fm_samples_per_output = 1;
-                    self.ssg_resampler.configure(1, 6);
-                }
-                _ => {
-                    self.fm_samples_per_output = 3;
-                    self.ssg_resampler.configure(2, 3);
-                }
-            },
-            YmfmOpnFidelity::Med => match prescale {
-                3 => {
-                    self.fm_samples_per_output = 3;
-                    self.ssg_resampler.configure(2, 3);
-                }
-                2 => {
-                    self.fm_samples_per_output = 2;
-                    self.ssg_resampler.configure(1, 3);
-                }
-                _ => {
-                    self.fm_samples_per_output = 6;
-                    self.ssg_resampler.configure(4, 3);
-                }
-            },
-            YmfmOpnFidelity::Max => match prescale {
-                3 => {
-                    self.fm_samples_per_output = 9;
-                    self.ssg_resampler.configure(2, 1);
-                }
-                2 => {
-                    self.fm_samples_per_output = 6;
-                    self.ssg_resampler.configure(1, 1);
-                }
-                _ => {
-                    self.fm_samples_per_output = 18;
-                    self.ssg_resampler.configure(4, 1);
-                }
-            },
-        }
+        output.map(|value| value.clamp(-32768, 32767))
     }
 }
 
@@ -1031,13 +867,10 @@ save_state::runtime_state! {
 #[derive(Clone)]
 pub struct Ymf288State {
     fm: FmEngine<OpnaRegisters>,
-    ssg: SsgEngine,
-    ssg_resampler: SsgResampler,
+    ssg: SsgRegisters,
+    ssg_write: Option<SsgWrite>,
     adpcm_a: AdpcmAEngine,
-    fidelity: YmfmOpnFidelity,
     address: u16,
-    fm_samples_per_output: u32,
-    last_fm: [i32; 2],
     irq_enable: u8,
     flag_control: u8,
     adpcm_a_rom_identity: save_state::ResourceIdentity,
@@ -1051,14 +884,11 @@ pub struct Ymf288State {
 #[derive(Clone)]
 pub struct Ymf288 {
     fm: FmEngine<OpnaRegisters>,
-    ssg: SsgEngine,
-    ssg_resampler: SsgResampler,
+    ssg: SsgRegisters,
+    ssg_write: Option<SsgWrite>,
     adpcm_a: AdpcmAEngine,
     adpcm_a_rom: Vec<u8>,
-    fidelity: YmfmOpnFidelity,
     address: u16,
-    fm_samples_per_output: u32,
-    last_fm: [i32; 2],
     irq_enable: u8,
     flag_control: u8,
 }
@@ -1066,21 +896,16 @@ pub struct Ymf288 {
 impl Ymf288 {
     /// Creates a new YMF288 instance.
     pub fn new() -> Self {
-        let mut chip = Self {
+        Self {
             fm: FmEngine::new(),
-            ssg: SsgEngine::new(),
-            ssg_resampler: SsgResampler::new(true, 2),
+            ssg: SsgRegisters::new(),
+            ssg_write: None,
             adpcm_a: AdpcmAEngine::new(0),
             adpcm_a_rom: SILENT_ADPCM_MEMORY.to_vec(),
-            fidelity: YmfmOpnFidelity::Max,
             address: 0,
-            fm_samples_per_output: 0,
-            last_fm: [0, 0],
             irq_enable: 0x03,
             flag_control: 0x03,
-        };
-        chip.update_prescale();
-        chip
+        }
     }
 
     /// Captures mutable chip state and the retained rhythm ROM identity.
@@ -1088,12 +913,9 @@ impl Ymf288 {
         Ymf288State {
             fm: self.fm.clone(),
             ssg: self.ssg.clone(),
-            ssg_resampler: self.ssg_resampler.clone(),
+            ssg_write: self.ssg_write,
             adpcm_a: self.adpcm_a.clone(),
-            fidelity: self.fidelity,
             address: self.address,
-            fm_samples_per_output: self.fm_samples_per_output,
-            last_fm: self.last_fm,
             irq_enable: self.irq_enable,
             flag_control: self.flag_control,
             adpcm_a_rom_identity: save_state::ResourceIdentity::from_bytes(&self.adpcm_a_rom),
@@ -1113,6 +935,7 @@ impl Ymf288 {
     pub fn reset(&mut self) {
         self.fm.reset();
         self.ssg.reset();
+        self.ssg_write = None;
         self.adpcm_a.reset();
 
         // Configure ADPCM percussion sounds; these are present in an embedded ROM.
@@ -1148,23 +971,22 @@ impl Ymf288 {
         self.adpcm_a_rom.extend_from_slice(&SILENT_ADPCM_MEMORY);
     }
 
-    /// Sets the output fidelity level.
-    pub fn set_fidelity(&mut self, fidelity: YmfmOpnFidelity) {
-        self.fidelity = fidelity;
-        self.update_prescale();
+    /// Returns the input clocks of one output sample.
+    pub fn sample_clocks(&self) -> u32 {
+        OpnaRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        match self.fidelity {
-            YmfmOpnFidelity::Min | YmfmOpnFidelity::Med => input_clock / 144,
-            YmfmOpnFidelity::Max => input_clock / 16,
-        }
+    /// Returns the input clocks of one tick of the [`Ssg`].
+    pub fn ssg_tick_clocks(&self) -> u32 {
+        opn::OPNA_SSG_CLOCKS * opn::ssg_prescale(self.fm.clock_prescale())
     }
 
-    /// Returns the effective SSG clock in Hz for the given `input_clock` in Hz.
-    pub fn ssg_effective_clock(&self, input_clock: u32) -> u32 {
-        input_clock / 4
+    /// Returns and clears the last register write that changes the SSG part.
+    ///
+    /// A write to the [`Ssg`] with this value plays it. A reset of the chip also
+    /// resets the SSG part and gives no write.
+    pub fn take_ssg_write(&mut self) -> Option<SsgWrite> {
+        self.ssg_write.take()
     }
 
     /// Reads the chip status register (low).
@@ -1183,7 +1005,7 @@ impl Ymf288 {
     pub fn read_data(&mut self) -> u8 {
         if self.address < 0x0E {
             // 00-0D: Read from SSG
-            self.ssg.read(self.address as u32 & 0x0F)
+            self.ssg.latch(self.address as u8)
         } else if self.address < 0x10 {
             // 0E-0F: I/O ports not supported
             0xFF
@@ -1229,7 +1051,7 @@ impl Ymf288 {
         let mut busy_clocks = self.data_busy_clocks();
         if self.address < 0x0E {
             // 00-0D: write to SSG
-            self.ssg.write(self.address as u32 & 0x0F, data);
+            self.write_ssg(self.address as u8, data);
         } else if self.address < 0x10 {
             // 0E-0F: I/O ports not supported
         } else if self.address < 0x20 {
@@ -1281,25 +1103,13 @@ impl Ymf288 {
         busy_clocks
     }
 
-    /// Generates audio samples into `output`.
+    /// Generates audio samples of the FM and ADPCM parts into `output`.
     ///
-    /// Each sample contains three channels: `[FM_L, FM_R, SSG]`.
-    pub fn generate(&mut self, output: &mut [YmfmOutput3]) {
-        let sampindex = self.ssg_resampler.sampindex();
-
-        for (samp, out) in output.iter_mut().enumerate() {
-            if (sampindex + samp as u32).is_multiple_of(self.fm_samples_per_output) {
-                self.clock_fm_and_adpcm();
-            }
-            out.data[0] = self.last_fm[0];
-            out.data[1] = self.last_fm[1];
+    /// Each sample contains the stereo output `[LEFT, RIGHT]`.
+    pub fn generate(&mut self, output: &mut [YmfmOutput2]) {
+        for sample in output {
+            sample.data = self.clock_fm_and_adpcm();
         }
-
-        // Resample the SSG as configured.
-        self.ssg_resampler.resample(
-            &mut self.ssg,
-            output.iter_mut().map(|sample| &mut sample.data),
-        );
     }
 
     /// Notifies the chip that the specified timer has expired.
@@ -1345,7 +1155,13 @@ impl Ymf288 {
         }
     }
 
-    fn clock_fm_and_adpcm(&mut self) {
+    fn write_ssg(&mut self, register: u8, value: u8) {
+        if self.ssg.write(register, value) {
+            self.ssg_write = Some(SsgWrite { register, value });
+        }
+    }
+
+    fn clock_fm_and_adpcm(&mut self) -> [i32; 2] {
         // Top bit of the IRQ enable flags controls 3-channel vs 6-channel mode.
         let fmmask = if helpers::bit(self.irq_enable as u32, 7) != 0 {
             0x3F
@@ -1367,28 +1183,12 @@ impl Ymf288 {
         }
 
         // Update the FM content; OPNA is 13-bit with no intermediate clipping.
-        self.last_fm = [0, 0];
-        self.fm.output_mut(&mut self.last_fm, 1, 32767, fmmask);
+        let mut output = [0; 2];
+        self.fm.output_mut(&mut output, 1, 32767, fmmask);
 
         // Mix in the ADPCM.
-        self.adpcm_a.output::<2>(&mut self.last_fm, 0x3F);
-    }
-
-    fn update_prescale(&mut self) {
-        // Fidelity:   ---- minimum ----    ---- medium -----    ---- maximum-----
-        //              rate = clock/144     rate = clock/144     rate = clock/16
-        // Prescale    FM rate  SSG rate    FM rate  SSG rate    FM rate  SSG rate
-        //     6          1:1     2:9          1:1     2:9         9:1     2:1
-        match self.fidelity {
-            YmfmOpnFidelity::Min | YmfmOpnFidelity::Med => {
-                self.fm_samples_per_output = 1;
-                self.ssg_resampler.configure(2, 9);
-            }
-            YmfmOpnFidelity::Max => {
-                self.fm_samples_per_output = 9;
-                self.ssg_resampler.configure(2, 1);
-            }
-        }
+        self.adpcm_a.output::<2>(&mut output, 0x3F);
+        output
     }
 }
 
@@ -1415,6 +1215,9 @@ impl save_state::ValidateState<save_state::ResourceIdentity> for Ymf288State {
                 "YMF288 state topology is invalid",
             ));
         }
+        if let Some(write) = &self.ssg_write {
+            write.validate_state(&())?;
+        }
         Ok(())
     }
 }
@@ -1430,12 +1233,9 @@ impl save_state::RestoreTarget for Ymf288 {
     fn replace_state(&mut self, state: Self::State) {
         self.fm = state.fm;
         self.ssg = state.ssg;
-        self.ssg_resampler = state.ssg_resampler;
+        self.ssg_write = state.ssg_write;
         self.adpcm_a = state.adpcm_a;
-        self.fidelity = state.fidelity;
         self.address = state.address;
-        self.fm_samples_per_output = state.fm_samples_per_output;
-        self.last_fm = state.last_fm;
         self.irq_enable = state.irq_enable;
         self.flag_control = state.flag_control;
     }
@@ -1463,14 +1263,11 @@ save_state::runtime_state! {
 #[derive(Clone)]
 pub struct Ym2610FamilyState<const FM_CHANNEL_MASK: u32> {
     fm: FmEngine<OpnaRegisters>,
-    ssg: SsgEngine,
-    ssg_resampler: SsgResampler,
+    ssg: SsgRegisters,
+    ssg_write: Option<SsgWrite>,
     adpcm_a: AdpcmAEngine,
     adpcm_b: AdpcmBEngine,
-    fidelity: YmfmOpnFidelity,
     address: u16,
-    fm_samples_per_output: u32,
-    last_fm: [i32; 2],
     eos_status: u8,
     flag_mask: u8,
     adpcm_a_rom_identity: save_state::ResourceIdentity,
@@ -1493,16 +1290,13 @@ pub type Ym2610RomIdentities = (save_state::ResourceIdentity, save_state::Resour
 #[derive(Clone)]
 pub struct Ym2610Family<const FM_CHANNEL_MASK: u32> {
     fm: FmEngine<OpnaRegisters>,
-    ssg: SsgEngine,
-    ssg_resampler: SsgResampler,
+    ssg: SsgRegisters,
+    ssg_write: Option<SsgWrite>,
     adpcm_a: AdpcmAEngine,
     adpcm_b: AdpcmBEngine,
     adpcm_a_rom: Vec<u8>,
     adpcm_b_rom: Option<Vec<u8>>,
-    fidelity: YmfmOpnFidelity,
     address: u16,
-    fm_samples_per_output: u32,
-    last_fm: [i32; 2],
     eos_status: u8,
     flag_mask: u8,
 }
@@ -1515,23 +1309,18 @@ pub type Ym2610b = Ym2610Family<YM2610B_FM_CHANNEL_MASK>;
 impl<const FM_CHANNEL_MASK: u32> Ym2610Family<FM_CHANNEL_MASK> {
     /// Creates a new YM2610 family instance.
     pub fn new() -> Self {
-        let mut chip = Self {
+        Self {
             fm: FmEngine::new(),
-            ssg: SsgEngine::new(),
-            ssg_resampler: SsgResampler::new(true, 2),
+            ssg: SsgRegisters::new(),
+            ssg_write: None,
             adpcm_a: AdpcmAEngine::new(YM2610_ADPCM_ADDRESS_SHIFT),
             adpcm_b: AdpcmBEngine::new(YM2610_ADPCM_ADDRESS_SHIFT),
             adpcm_a_rom: SILENT_ADPCM_MEMORY.to_vec(),
             adpcm_b_rom: None,
-            fidelity: YmfmOpnFidelity::Max,
             address: 0,
-            fm_samples_per_output: 0,
-            last_fm: [0, 0],
             eos_status: 0x00,
             flag_mask: YM2610_EOS_FLAGS_MASK,
-        };
-        chip.update_prescale();
-        chip
+        }
     }
 
     /// Captures mutable chip state and the identities of the attached ROMs.
@@ -1540,13 +1329,10 @@ impl<const FM_CHANNEL_MASK: u32> Ym2610Family<FM_CHANNEL_MASK> {
         Ym2610FamilyState {
             fm: self.fm.clone(),
             ssg: self.ssg.clone(),
-            ssg_resampler: self.ssg_resampler.clone(),
+            ssg_write: self.ssg_write,
             adpcm_a: self.adpcm_a.clone(),
             adpcm_b: self.adpcm_b.clone(),
-            fidelity: self.fidelity,
             address: self.address,
-            fm_samples_per_output: self.fm_samples_per_output,
-            last_fm: self.last_fm,
             eos_status: self.eos_status,
             flag_mask: self.flag_mask,
             adpcm_a_rom_identity,
@@ -1567,6 +1353,7 @@ impl<const FM_CHANNEL_MASK: u32> Ym2610Family<FM_CHANNEL_MASK> {
     pub fn reset(&mut self) {
         self.fm.reset();
         self.ssg.reset();
+        self.ssg_write = None;
         self.adpcm_a.reset();
         self.adpcm_b.reset();
 
@@ -1600,18 +1387,22 @@ impl<const FM_CHANNEL_MASK: u32> Ym2610Family<FM_CHANNEL_MASK> {
         self.adpcm_b_rom = None;
     }
 
-    /// Sets the output fidelity level.
-    pub fn set_fidelity(&mut self, fidelity: YmfmOpnFidelity) {
-        self.fidelity = fidelity;
-        self.update_prescale();
+    /// Returns the input clocks of one output sample.
+    pub fn sample_clocks(&self) -> u32 {
+        OpnaRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
-    pub fn sample_rate(&mut self, input_clock: u32) -> u32 {
-        match self.fidelity {
-            YmfmOpnFidelity::Min | YmfmOpnFidelity::Med => input_clock / 144,
-            YmfmOpnFidelity::Max => input_clock / 16,
-        }
+    /// Returns the input clocks of one tick of the [`Ssg`].
+    pub fn ssg_tick_clocks(&self) -> u32 {
+        opn::OPNA_SSG_CLOCKS * opn::ssg_prescale(self.fm.clock_prescale())
+    }
+
+    /// Returns and clears the last register write that changes the SSG part.
+    ///
+    /// A write to the [`Ssg`] with this value plays it. A reset of the chip also
+    /// resets the SSG part and gives no write.
+    pub fn take_ssg_write(&mut self) -> Option<SsgWrite> {
+        self.ssg_write.take()
     }
 
     /// Reads the chip status register (low).
@@ -1628,7 +1419,7 @@ impl<const FM_CHANNEL_MASK: u32> Ym2610Family<FM_CHANNEL_MASK> {
     pub fn read_data(&mut self) -> u8 {
         if self.address < 0x0E {
             // 00-0D: Read from SSG
-            self.ssg.read(self.address as u32 & 0x0F)
+            self.ssg.latch(self.address as u8)
         } else if self.address < 0x10 {
             // 0E-0F: I/O ports are not present
             0xFF
@@ -1667,7 +1458,7 @@ impl<const FM_CHANNEL_MASK: u32> Ym2610Family<FM_CHANNEL_MASK> {
 
         if self.address < 0x0E {
             // 00-0D: write to SSG
-            self.ssg.write(self.address as u32 & 0x0F, data);
+            self.write_ssg(self.address as u8, data);
         } else if self.address < 0x10 {
             // 0E-0F: I/O ports are not present
         } else if self.address < 0x1C {
@@ -1718,25 +1509,13 @@ impl<const FM_CHANNEL_MASK: u32> Ym2610Family<FM_CHANNEL_MASK> {
         32 * self.fm.clock_prescale()
     }
 
-    /// Generates audio samples into `output`.
+    /// Generates audio samples of the FM and ADPCM parts into `output`.
     ///
-    /// Each sample contains three channels: `[FM_L, FM_R, SSG]`.
-    pub fn generate(&mut self, output: &mut [YmfmOutput3]) {
-        let sampindex = self.ssg_resampler.sampindex();
-
-        for (samp, out) in output.iter_mut().enumerate() {
-            if (sampindex + samp as u32).is_multiple_of(self.fm_samples_per_output) {
-                self.clock_fm_and_adpcm();
-            }
-            out.data[0] = self.last_fm[0];
-            out.data[1] = self.last_fm[1];
+    /// Each sample contains the stereo output `[LEFT, RIGHT]`.
+    pub fn generate(&mut self, output: &mut [YmfmOutput2]) {
+        for sample in output {
+            sample.data = self.clock_fm_and_adpcm();
         }
-
-        // Resample the SSG as configured.
-        self.ssg_resampler.resample(
-            &mut self.ssg,
-            output.iter_mut().map(|sample| &mut sample.data),
-        );
     }
 
     /// Notifies the chip that the specified timer has expired.
@@ -1766,7 +1545,13 @@ impl<const FM_CHANNEL_MASK: u32> Ym2610Family<FM_CHANNEL_MASK> {
         )
     }
 
-    fn clock_fm_and_adpcm(&mut self) {
+    fn write_ssg(&mut self, register: u8, value: u8) {
+        if self.ssg.write(register, value) {
+            self.ssg_write = Some(SsgWrite { register, value });
+        }
+    }
+
+    fn clock_fm_and_adpcm(&mut self) -> [i32; 2] {
         let env_counter = self.fm.clock(FM_CHANNEL_MASK);
 
         // Clock all ADPCM-A channels on every envelope cycle.
@@ -1790,34 +1575,14 @@ impl<const FM_CHANNEL_MASK: u32> Ym2610Family<FM_CHANNEL_MASK> {
         }
 
         // OPNB is 13-bit with no intermediate clipping.
-        self.last_fm = [0, 0];
-        self.fm
-            .output_mut(&mut self.last_fm, 1, 32767, FM_CHANNEL_MASK);
+        let mut output = [0; 2];
+        self.fm.output_mut(&mut output, 1, 32767, FM_CHANNEL_MASK);
 
         self.adpcm_a
-            .output::<2>(&mut self.last_fm, YM2610_ADPCM_A_ALL_CHANNELS);
-        self.adpcm_b.output::<2>(&mut self.last_fm, 1);
+            .output::<2>(&mut output, YM2610_ADPCM_A_ALL_CHANNELS);
+        self.adpcm_b.output::<2>(&mut output, 1);
 
-        for value in &mut self.last_fm {
-            *value = (*value).clamp(-32768, 32767);
-        }
-    }
-
-    fn update_prescale(&mut self) {
-        // Fidelity:   ---- minimum ----    ---- medium -----    ---- maximum-----
-        //              rate = clock/144     rate = clock/144     rate = clock/16
-        // Prescale    FM rate  SSG rate    FM rate  SSG rate    FM rate  SSG rate
-        //     6          1:1     2:9          1:1     2:9         9:1     2:1
-        match self.fidelity {
-            YmfmOpnFidelity::Min | YmfmOpnFidelity::Med => {
-                self.fm_samples_per_output = 1;
-                self.ssg_resampler.configure(2, 9);
-            }
-            YmfmOpnFidelity::Max => {
-                self.fm_samples_per_output = 9;
-                self.ssg_resampler.configure(2, 1);
-            }
-        }
+        output.map(|value| value.clamp(-32768, 32767))
     }
 }
 
@@ -1851,6 +1616,9 @@ impl<const FM_CHANNEL_MASK: u32> save_state::ValidateState<Ym2610RomIdentities>
                 "YM2610 state topology is invalid",
             ));
         }
+        if let Some(write) = &self.ssg_write {
+            write.validate_state(&())?;
+        }
         Ok(())
     }
 }
@@ -1866,13 +1634,10 @@ impl<const FM_CHANNEL_MASK: u32> save_state::RestoreTarget for Ym2610Family<FM_C
     fn replace_state(&mut self, state: Self::State) {
         self.fm = state.fm;
         self.ssg = state.ssg;
-        self.ssg_resampler = state.ssg_resampler;
+        self.ssg_write = state.ssg_write;
         self.adpcm_a = state.adpcm_a;
         self.adpcm_b = state.adpcm_b;
-        self.fidelity = state.fidelity;
         self.address = state.address;
-        self.fm_samples_per_output = state.fm_samples_per_output;
-        self.last_fm = state.last_fm;
         self.eos_status = state.eos_status;
         self.flag_mask = state.flag_mask;
     }
@@ -1931,12 +1696,12 @@ impl<const VARIANT: u8> Opn2Family<VARIANT> {
         self.fm.reset();
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
+    /// Returns the input clocks of one output sample.
     ///
-    /// The OPN2 has a fixed prescaler of 6 and 24 operators, so the native FM
-    /// rate is `input_clock / (prescale * 24)`.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        input_clock / (self.fm.clock_prescale() * OpnaRegisters::OPERATORS as u32)
+    /// The OPN2 has a fixed prescaler of 6 and 24 operators. One sample takes
+    /// 144 clocks.
+    pub fn sample_clocks(&self) -> u32 {
+        self.fm.clock_prescale() * OpnaRegisters::OPERATORS as u32
     }
 
     /// Reads the chip status register.
@@ -2163,9 +1928,9 @@ impl Ym3526 {
         self.fm.reset();
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        input_clock / (OplRegisters::OPERATORS as u32 * self.fm.clock_prescale())
+    /// Returns the input clocks of one output sample.
+    pub fn sample_clocks(&self) -> u32 {
+        OplRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
     /// Reads the chip status register.
@@ -2299,9 +2064,9 @@ impl Y8950 {
         self.io_output.get_mut(port as usize).and_then(Option::take)
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        input_clock / (OplRegisters::OPERATORS as u32 * self.fm.clock_prescale())
+    /// Returns the input clocks of one output sample.
+    pub fn sample_clocks(&self) -> u32 {
+        OplRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
     /// Reads the chip status register.
@@ -2473,9 +2238,9 @@ impl Ym3812 {
         self.fm.reset();
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        input_clock / (Opl2Registers::OPERATORS as u32 * self.fm.clock_prescale())
+    /// Returns the input clocks of one output sample.
+    pub fn sample_clocks(&self) -> u32 {
+        Opl2Registers::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
     /// Reads the chip status register.
@@ -2562,9 +2327,9 @@ impl Ymf262 {
         self.fm.reset();
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        input_clock / (Opl3Registers::OPERATORS as u32 * self.fm.clock_prescale())
+    /// Returns the input clocks of one output sample.
+    pub fn sample_clocks(&self) -> u32 {
+        Opl3Registers::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
     /// Reads the chip status register.
@@ -2673,9 +2438,9 @@ impl Ymf289b {
         self.fm.reset();
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        input_clock / (Opl3Registers::OPERATORS as u32 * self.fm.clock_prescale())
+    /// Returns the input clocks of one output sample.
+    pub fn sample_clocks(&self) -> u32 {
+        Opl3Registers::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
     /// Reads the chip status register. In YMF289B mode the busy flags are set
@@ -2771,6 +2536,8 @@ impl Default for Ymf289b {
     }
 }
 
+/// Input clocks of one output sample.
+const YMF278B_SAMPLE_CLOCKS: u32 = 768;
 /// Busy time in input clocks of a YMF278B FM register write.
 const YMF278B_FM_BUSY_CLOCKS: u32 = 56;
 /// Busy time in input clocks of a YMF278B PCM register write.
@@ -2898,9 +2665,9 @@ impl Ymf278b {
         &mut self.pcm_ram
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        input_clock / 768
+    /// Returns the input clocks of one output sample.
+    pub fn sample_clocks(&self) -> u32 {
+        YMF278B_SAMPLE_CLOCKS
     }
 
     /// Reads the chip status register. The BUSY bit is set while `busy` is true.
@@ -3182,12 +2949,12 @@ impl Ym2151 {
         self.fm.reset();
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
+    /// Returns the input clocks of one output sample.
     ///
-    /// The OPM has a fixed prescaler of 2 and 32 operators, so the native FM
-    /// rate is `input_clock / (prescale * 32)`.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        input_clock / (OpmRegisters::OPERATORS as u32 * self.fm.clock_prescale())
+    /// The OPM has a fixed prescaler of 2 and 32 operators. One sample takes
+    /// 64 clocks.
+    pub fn sample_clocks(&self) -> u32 {
+        OpmRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
     /// Reads the chip status register.
@@ -3281,129 +3048,6 @@ impl Default for Ym2151 {
 pub type Ym2164 = Ym2151;
 
 save_state::runtime_state! {
-/// Yamaha YM2149 (SSG) authoritative state and emulator.
-#[derive(Clone)]
-pub struct Ym2149 {
-    ssg: SsgEngine,
-    address: u8,
-    io_input: [u8; 2],
-    io_output: [Option<u8>; 2],
-}}
-
-impl Ym2149 {
-    /// Creates a new YM2149 instance.
-    ///
-    /// The chip is not automatically reset; call [`reset`](Self::reset)
-    /// before first use.
-    pub fn new() -> Self {
-        Self {
-            ssg: SsgEngine::new(),
-            address: 0,
-            io_input: [0; 2],
-            io_output: [None; 2],
-        }
-    }
-
-    /// Captures the complete chip state.
-    pub fn capture_state(&self) -> Self {
-        self.clone()
-    }
-
-    /// Restores the complete chip state.
-    pub fn restore_state(&mut self, state: Self) -> Result<(), save_state::StateValidationError> {
-        save_state::restore_root(self, state, &())
-    }
-
-    /// Resets the SSG engine. The address latch keeps its value.
-    pub fn reset(&mut self) {
-        self.ssg.reset();
-    }
-
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        input_clock / 8 / 8
-    }
-
-    /// Sets the value read back from a parallel I/O port when that port is
-    /// configured as an input. Port 0 is A, port 1 is B.
-    pub fn set_io_input(&mut self, port: u8, value: u8) {
-        if let Some(input) = self.io_input.get_mut(port as usize) {
-            *input = value;
-        }
-    }
-
-    /// Returns and clears the last value written to a parallel I/O port that
-    /// is configured as an output. Port 0 is A, port 1 is B.
-    pub fn take_io_output(&mut self, port: u8) -> Option<u8> {
-        self.io_output.get_mut(port as usize).and_then(Option::take)
-    }
-
-    /// Reads the currently addressed register.
-    pub fn read_data(&mut self) -> u8 {
-        let register = self.address as u32 & 0x0F;
-        if register == 0x0E && self.ssg.read(0x07) & 0x40 == 0 {
-            return self.io_input[0];
-        }
-        if register == 0x0F && self.ssg.read(0x07) & 0x80 == 0 {
-            return self.io_input[1];
-        }
-        self.ssg.read(register)
-    }
-
-    /// Reads through the bus interface. Offset bits 1 and 0 are BC2 and BC1.
-    pub fn read(&mut self, offset: u32) -> u8 {
-        match offset & 3 {
-            3 => self.read_data(),
-            _ => 0xFF,
-        }
-    }
-
-    /// Latches the register address for a subsequent
-    /// [`write_data`](Self::write_data) or [`read_data`](Self::read_data).
-    pub fn write_address(&mut self, data: u8) {
-        self.address = data;
-    }
-
-    /// Writes a value to the previously addressed register.
-    pub fn write_data(&mut self, data: u8) {
-        let register = self.address as u32 & 0x0F;
-        self.ssg.write(register, data);
-        if register == 0x0E && self.ssg.read(0x07) & 0x40 != 0 {
-            self.io_output[0] = Some(data);
-        } else if register == 0x0F && self.ssg.read(0x07) & 0x80 != 0 {
-            self.io_output[1] = Some(data);
-        }
-    }
-
-    /// Writes through the bus interface. Offset bits 1 and 0 are BC2 and BC1.
-    pub fn write(&mut self, offset: u32, data: u8) {
-        match offset & 3 {
-            0 | 3 => self.write_address(data),
-            2 => self.write_data(data),
-            _ => {}
-        }
-    }
-
-    /// Generates audio samples into `output`.
-    ///
-    /// Each sample holds the three unmixed SSG channels `[A, B, C]`.
-    pub fn generate(&mut self, output: &mut [YmfmOutput3]) {
-        let mut sample = SsgOutput { data: [0; 3] };
-        for out in output.iter_mut() {
-            self.ssg.clock();
-            self.ssg.output(&mut sample);
-            out.data = sample.data;
-        }
-    }
-}
-
-impl Default for Ym2149 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-save_state::runtime_state! {
 /// Yamaha YM3806 (OPQ) authoritative state and emulator.
 #[derive(Clone)]
 pub struct Ym3806 {
@@ -3436,9 +3080,9 @@ impl Ym3806 {
         self.fm.reset();
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        input_clock / (OpqRegisters::OPERATORS as u32 * self.fm.clock_prescale())
+    /// Returns the input clocks of one output sample.
+    pub fn sample_clocks(&self) -> u32 {
+        OpqRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
     /// Reads the chip status register. Bit 2 is the timer B flag.
@@ -3555,9 +3199,9 @@ impl Ym2414 {
         self.fm.reset();
     }
 
-    /// Returns the output sample rate in Hz for the given `input_clock` in Hz.
-    pub fn sample_rate(&self, input_clock: u32) -> u32 {
-        input_clock / (OpzRegisters::OPERATORS as u32 * self.fm.clock_prescale())
+    /// Returns the input clocks of one output sample.
+    pub fn sample_clocks(&self) -> u32 {
+        OpzRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
     /// Reads the chip status register.
@@ -3665,25 +3309,6 @@ impl Default for Ym2414 {
     }
 }
 
-impl save_state::ValidateState for Ym2149 {
-    fn validate_state(&self, _context: &()) -> Result<(), save_state::StateValidationError> {
-        Ok(())
-    }
-}
-
-impl save_state::AfterRestore for Ym2149 {
-    fn after_restore(&mut self) {}
-}
-
-impl save_state::RestoreTarget for Ym2149 {
-    type State = Self;
-    type ValidationContext = ();
-
-    fn replace_state(&mut self, state: Self::State) {
-        *self = state;
-    }
-}
-
 impl save_state::ValidateState<save_state::ResourceIdentity> for Ym2608State {
     fn validate_state(
         &self,
@@ -3702,6 +3327,9 @@ impl save_state::ValidateState<save_state::ResourceIdentity> for Ym2608State {
                 "YM2608 state topology is invalid",
             ));
         }
+        if let Some(write) = &self.ssg_write {
+            write.validate_state(&())?;
+        }
         Ok(())
     }
 }
@@ -3717,14 +3345,11 @@ impl save_state::RestoreTarget for Ym2608 {
     fn replace_state(&mut self, state: Self::State) {
         self.fm = state.fm;
         self.ssg = state.ssg;
-        self.ssg_resampler = state.ssg_resampler;
+        self.ssg_write = state.ssg_write;
         self.adpcm_a = state.adpcm_a;
         self.adpcm_b = state.adpcm_b;
         self.adpcm_b_ram = state.adpcm_b_ram;
-        self.fidelity = state.fidelity;
         self.address = state.address;
-        self.fm_samples_per_output = state.fm_samples_per_output;
-        self.last_fm = state.last_fm;
         self.irq_enable = state.irq_enable;
         self.flag_control = state.flag_control;
     }
@@ -3779,6 +3404,9 @@ impl save_state::ValidateState for Ym2203 {
             return Err(save_state::StateValidationError::new(
                 "YM2203 engine topology is invalid",
             ));
+        }
+        if let Some(write) = &self.ssg_write {
+            write.validate_state(&())?;
         }
         Ok(())
     }
@@ -3893,15 +3521,15 @@ mod state_tests {
         chip.write_data(0x22);
         chip.write_address(0x28);
         chip.write_data(0xF0);
-        chip.generate(&mut [YmfmOutput4 { data: [0; 4] }; 37]);
+        chip.generate(&mut [YmfmOutput1 { data: [0; 1] }; 37]);
 
         let encoded = save_state::encode_runtime_state(&chip.capture_state());
         let decoded = save_state::decode_runtime_state::<Ym2203>(&encoded, 1 << 20).unwrap();
         let mut restored = Ym2203::new();
         restored.restore_state(decoded).unwrap();
 
-        let mut expected = [YmfmOutput4 { data: [0; 4] }; 64];
-        let mut actual = [YmfmOutput4 { data: [0; 4] }; 64];
+        let mut expected = [YmfmOutput1 { data: [0; 1] }; 64];
+        let mut actual = [YmfmOutput1 { data: [0; 1] }; 64];
         chip.generate(&mut expected);
         restored.generate(&mut actual);
         assert!(
@@ -3924,7 +3552,7 @@ mod state_tests {
         chip.write_data(0x24);
         chip.write_address(0x28);
         chip.write_data(0xF0);
-        chip.generate(&mut [YmfmOutput3 { data: [0; 3] }; 41]);
+        chip.generate(&mut [YmfmOutput2 { data: [0; 2] }; 41]);
 
         let encoded = save_state::encode_runtime_state(&chip.capture_state());
         let decoded = save_state::decode_runtime_state::<Ym2608State>(&encoded, 1 << 20).unwrap();
@@ -3932,8 +3560,8 @@ mod state_tests {
         restored.set_adpcm_a_rom(&rhythm_rom);
         restored.restore_state(decoded).unwrap();
 
-        let mut expected = [YmfmOutput3 { data: [0; 3] }; 64];
-        let mut actual = [YmfmOutput3 { data: [0; 3] }; 64];
+        let mut expected = [YmfmOutput2 { data: [0; 2] }; 64];
+        let mut actual = [YmfmOutput2 { data: [0; 2] }; 64];
         chip.generate(&mut expected);
         restored.generate(&mut actual);
         assert!(
@@ -3942,6 +3570,30 @@ mod state_tests {
                 .zip(actual)
                 .all(|(left, right)| left.data == right.data)
         );
+    }
+
+    /// Writes the last generator register and one invalid register into a state and restores both.
+    macro_rules! assert_ssg_write_is_validated {
+        ($chip:ty) => {
+            let mut chip = <$chip>::new();
+            for (register, is_valid) in [(SSG_GENERATOR_REGISTERS - 1, true), (200, false)] {
+                let mut state = chip.capture_state();
+                state.ssg_write = Some(SsgWrite {
+                    register: register as u8,
+                    value: 0,
+                });
+                assert_eq!(chip.restore_state(state).is_ok(), is_valid);
+            }
+        };
+    }
+
+    #[test]
+    fn ssg_write_to_an_invalid_register_is_rejected() {
+        assert_ssg_write_is_validated!(Ym2203);
+        assert_ssg_write_is_validated!(Ym2608);
+        assert_ssg_write_is_validated!(Ymf288);
+        assert_ssg_write_is_validated!(Ym2610);
+        assert_ssg_write_is_validated!(Ym2610b);
     }
 
     #[test]
@@ -4004,7 +3656,7 @@ mod state_tests {
             chip.write_address(address);
             chip.write_data(data);
         }
-        chip.generate(&mut [YmfmOutput3 { data: [0; 3] }; 41]);
+        chip.generate(&mut [YmfmOutput2 { data: [0; 2] }; 41]);
 
         let encoded = save_state::encode_runtime_state(&chip.capture_state());
         let decoded = save_state::decode_runtime_state::<Ymf288State>(&encoded, 1 << 20).unwrap();
@@ -4012,11 +3664,11 @@ mod state_tests {
         restored.set_adpcm_a_rom(&rhythm_rom);
         restored.restore_state(decoded).unwrap();
 
-        let mut expected = [YmfmOutput3 { data: [0; 3] }; 64];
-        let mut actual = [YmfmOutput3 { data: [0; 3] }; 64];
+        let mut expected = [YmfmOutput2 { data: [0; 2] }; 64];
+        let mut actual = [YmfmOutput2 { data: [0; 2] }; 64];
         chip.generate(&mut expected);
         restored.generate(&mut actual);
-        assert!(expected.iter().any(|sample| sample.data != [0; 3]));
+        assert!(expected.iter().any(|sample| sample.data != [0; 2]));
         assert!(
             expected
                 .iter()
@@ -4068,43 +3720,6 @@ mod state_tests {
                 .iter()
                 .zip(actual)
                 .all(|(left, right)| left.data == right.data)
-        );
-    }
-
-    #[test]
-    fn ym2149_state_replays_exact_samples() {
-        let mut chip = Ym2149::new();
-        chip.reset();
-        for (address, data) in [
-            (0x00, 0x21),
-            (0x06, 0x07),
-            (0x07, 0x30),
-            (0x08, 0x0F),
-            (0x09, 0x10),
-            (0x0A, 0x09),
-            (0x0B, 0x05),
-            (0x0D, 0x0E),
-        ] {
-            chip.write_address(address);
-            chip.write_data(data);
-        }
-        chip.generate(&mut [YmfmOutput3 { data: [0; 3] }; 77]);
-
-        let encoded = save_state::encode_runtime_state(&chip.capture_state());
-        let decoded = save_state::decode_runtime_state::<Ym2149>(&encoded, 1 << 20).unwrap();
-        let mut restored = Ym2149::new();
-        restored.restore_state(decoded).unwrap();
-
-        let mut expected = [YmfmOutput3 { data: [0; 3] }; 256];
-        let mut actual = [YmfmOutput3 { data: [0; 3] }; 256];
-        chip.generate(&mut expected);
-        restored.generate(&mut actual);
-        assert!(expected.iter().any(|sample| sample.data != [0; 3]));
-        assert!(
-            expected
-                .iter()
-                .zip(actual)
-                .all(|(expected, actual)| expected.data == actual.data)
         );
     }
 
@@ -4278,7 +3893,7 @@ mod state_tests {
         let adpcm_a_rom = [0x5Au8; 0x1000];
         let adpcm_b_rom = [0x3Cu8; 0x800];
         let mut chip = ym2610_family_playing::<FM_CHANNEL_MASK>(&adpcm_a_rom, &adpcm_b_rom);
-        chip.generate(&mut [YmfmOutput3 { data: [0; 3] }; 41]);
+        chip.generate(&mut [YmfmOutput2 { data: [0; 2] }; 41]);
 
         let encoded = save_state::encode_runtime_state(&chip.capture_state());
         let decoded = save_state::decode_runtime_state::<Ym2610FamilyState<FM_CHANNEL_MASK>>(
@@ -4291,8 +3906,8 @@ mod state_tests {
         restored.set_adpcm_b_rom(adpcm_b_rom.to_vec());
         restored.restore_state(decoded).unwrap();
 
-        let mut expected = [YmfmOutput3 { data: [0; 3] }; 256];
-        let mut actual = [YmfmOutput3 { data: [0; 3] }; 256];
+        let mut expected = [YmfmOutput2 { data: [0; 2] }; 256];
+        let mut actual = [YmfmOutput2 { data: [0; 2] }; 256];
         chip.generate(&mut expected);
         restored.generate(&mut actual);
         assert!(expected.iter().any(|sample| sample.data[0] != 0));

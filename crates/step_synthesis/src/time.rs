@@ -144,7 +144,7 @@ impl Clock {
     }
 
     /// Rate of the ticks.
-    pub(crate) const fn rate(&self) -> Rate {
+    pub const fn rate(&self) -> Rate {
         self.rate
     }
 
@@ -170,6 +170,19 @@ impl Clock {
             + u128::from(scale_remainder_up(time, self.rate.numerator));
         let distance = end.saturating_sub(u128::from(self.start_remainder));
         u64::try_from(distance.div_ceil(u128::from(self.step()))).unwrap_or(u64::MAX)
+    }
+
+    /// Number of ticks with a time before `time` or at `time`.
+    pub fn ticks_until(&self, time: OutputTime) -> u64 {
+        let Some(frames) = time.frame.checked_sub(self.start_frame) else {
+            return 0;
+        };
+        let end = u128::from(frames) * u128::from(self.rate.numerator)
+            + u128::from(scale_remainder_down(time, self.rate.numerator));
+        let Some(distance) = end.checked_sub(u128::from(self.start_remainder)) else {
+            return 0;
+        };
+        u64::try_from(distance / u128::from(self.step()) + 1).unwrap_or(u64::MAX)
     }
 
     /// Number of output frames that are complete at `end_tick` and not at `start_tick`.
@@ -220,6 +233,11 @@ impl ValidateState for Clock {
 /// Position of `time` inside of its frame in units of `1 / units`, rounded up.
 fn scale_remainder_up(time: OutputTime, units: u32) -> u64 {
     (u64::from(time.remainder) * u64::from(units)).div_ceil(u64::from(time.denominator))
+}
+
+/// Position of `time` inside of its frame in units of `1 / units`, rounded down.
+fn scale_remainder_down(time: OutputTime, units: u32) -> u64 {
+    u64::from(time.remainder) * u64::from(units) / u64::from(time.denominator)
 }
 
 #[cfg(test)]
@@ -283,12 +301,19 @@ mod tests {
         for tick in (0..100_000).step_by(37) {
             let time = clock.time(tick);
             assert_eq!(clock.ticks_before(time), tick);
-            let later = OutputTime {
+            assert_eq!(clock.ticks_until(time), tick + 1);
+            let near = |remainder| OutputTime {
                 frame: time.frame,
-                remainder: time.remainder * 2 + 1,
+                remainder,
                 denominator: time.denominator * 2,
             };
+            let later = near(time.remainder * 2 + 1);
             assert_eq!(clock.ticks_before(later), tick + 1);
+            assert_eq!(clock.ticks_until(later), tick + 1);
+            if let Some(remainder) = (time.remainder * 2).checked_sub(1) {
+                assert_eq!(clock.ticks_before(near(remainder)), tick);
+                assert_eq!(clock.ticks_until(near(remainder)), tick);
+            }
         }
     }
 
@@ -299,6 +324,11 @@ mod tests {
             let start = cycles.time(cycle);
             let clock = Clock::starting_at(Rate::from_hertz(44_100), start);
             assert_eq!(clock.ticks_before(start), 0);
+            assert!(clock.ticks_until(start) <= 1);
+            assert_eq!(clock.ticks_until(clock.time(0)), 1);
+            if cycle > 0 {
+                assert_eq!(clock.ticks_until(cycles.time(cycle - 1)), 0);
+            }
             let error = clock.time(0).frames_since(start.frame) - start.frames_since(start.frame);
             assert!((0.0..1.0 / 44_100.0 + 1e-12).contains(&error), "{error}");
         }
@@ -311,8 +341,10 @@ mod tests {
         let end = slow.time(u64::MAX);
         assert_eq!(end.frame, u64::MAX);
         assert_eq!(fast.ticks_before(end), u64::MAX);
+        assert_eq!(fast.ticks_until(end), u64::MAX);
         let late = Clock::starting_at(Rate::from_hertz(1), end);
         assert_eq!(late.ticks_before(OutputTime::from_frame(0)), 0);
+        assert_eq!(late.ticks_until(OutputTime::from_frame(0)), 0);
         assert_eq!(late.time(u64::MAX).frame, u64::MAX);
     }
 

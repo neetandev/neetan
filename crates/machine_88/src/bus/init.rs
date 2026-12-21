@@ -98,7 +98,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
             dma: I8257Dma::new(),
             palette: Pc88Palette::new(),
             renderer: Pc88Renderer::new(&[]),
-            soundboard_ii: SoundboardII::new(clocks.main_clock_hz, clocks.sample_rate),
+            soundboard_ii: SoundboardII::new(clocks.main_clock_hz),
             cdrom: Pc88Cdrom::new(clocks.sample_rate),
             beeper: Beeper::new(
                 BeeperKind::Fixed {

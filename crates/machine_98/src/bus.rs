@@ -1391,10 +1391,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// where the 86 board uses the primary timer events). Memory switch 4
     /// declares the sound BIOS ROM of the board at CC000h.
     pub fn install_soundboard_26k(&mut self, alternate_timers: bool) {
-        let sample_rate = self.clocks.sample_rate;
         self.soundboard_26k = Some(Soundboard26k::new(
             self.clocks.cpu_clock_hz,
-            sample_rate,
             alternate_timers,
         ));
         self.resolve_dual_soundboard_irq_conflict();
@@ -2070,16 +2068,24 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if let Some(ref mut amd98) = self.soundboard_amd98 {
             amd98.write(&mut self.mixer);
         }
+        if let Some(ref mut sb86) = self.soundboard_86 {
+            sb86.write(&mut self.mixer, 1.0);
+        }
+        if let Some(ref mut sb26k) = self.soundboard_26k {
+            sb26k.write(&mut self.mixer, 1.0);
+        }
         let count = self.mixer.read(volume, output);
         let output = &mut output[..count];
 
         if let Some(ref mut sb86) = self.soundboard_86 {
-            sb86.generate_samples(self.current_cycle, self.clocks.cpu_clock_hz, volume, output);
+            sb86.generate_pcm86_samples(
+                self.current_cycle,
+                self.clocks.cpu_clock_hz,
+                volume,
+                output,
+            );
         }
         self.process_soundboard_86_actions();
-        if let Some(ref mut sb26k) = self.soundboard_26k {
-            sb26k.generate_samples(self.current_cycle, self.clocks.cpu_clock_hz, volume, output);
-        }
         if let Some(ref mut sb16) = self.sound_blaster_16 {
             sb16.generate_samples(self.current_cycle, self.clocks.cpu_clock_hz, volume, output);
         }

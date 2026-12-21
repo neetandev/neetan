@@ -201,7 +201,16 @@ pub(crate) fn opl_key_scale_atten(block: u32, fnum_4msb: u32) -> u32 {
     if result > 0 { result as u32 } else { 0 }
 }
 
-pub(crate) static SSG_AMPLITUDES: [i16; 32] = [
+/// AY-3-8910 levels for the 32 steps of the envelope. Two steps share one of the 16 levels of the
+/// chip.
+pub(crate) static AY_3_8910_LEVELS: [i16; 32] = [
+    0, 0, 128, 128, 181, 181, 256, 256, 362, 362, 512, 512, 724, 724, 1024, 1024, 1448, 1448, 2048,
+    2048, 2896, 2896, 4096, 4096, 5793, 5793, 8192, 8192, 11584, 11584, 16382, 16382,
+];
+
+/// YM2149 levels for the 32 steps of the envelope. The SSG of the OPN chips has the same levels.
+/// They come from the table of MAME with an offset that gives the level 0 for the first step.
+pub(crate) static YM2149_LEVELS: [i16; 32] = [
     0, 32, 78, 141, 178, 222, 262, 306, 369, 441, 509, 585, 701, 836, 965, 1112, 1334, 1595, 1853,
     2146, 2576, 3081, 3576, 4135, 5000, 6006, 7023, 8155, 9963, 11976, 14132, 16382,
 ];

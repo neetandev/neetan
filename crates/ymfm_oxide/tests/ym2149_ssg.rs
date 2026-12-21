@@ -6,9 +6,10 @@ mod golden {
 }
 
 use common::harness::*;
+use ymfm_oxide::SSG_VARIANT_YM2149;
 
 fn check(name: &str, expected: &[[i32; 3]]) {
-    let samples = ym2149_scenario(name);
+    let samples = psg_scenario::<SSG_VARIANT_YM2149>(name);
     assert_samples_3(&samples, expected);
 }
 

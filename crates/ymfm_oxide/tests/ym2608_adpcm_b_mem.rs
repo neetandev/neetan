@@ -271,11 +271,10 @@ fn adpcm_b_mem_rw15() {
 
 #[test]
 fn adpcm_b_mem_no_ram_reads_zero() {
-    use ymfm_oxide::{Ym2608, YmfmOpnFidelity};
+    use ymfm_oxide::Ym2608;
 
     let mut chip = Ym2608::new();
     chip.reset();
-    chip.set_fidelity(YmfmOpnFidelity::Max);
 
     // Set up external read mode: control1=0x20 (external only), dram_8bit=1
     write_reg_hi(&mut chip, 0x10, 0x80); // Flag control: reset flags
@@ -308,12 +307,11 @@ fn adpcm_b_empty_ram_panics() {
 
 #[test]
 fn adpcm_b_mem_write_then_read_roundtrip() {
-    use ymfm_oxide::{Ym2608, YmfmOpnFidelity};
+    use ymfm_oxide::Ym2608;
 
     let mut chip = Ym2608::new();
     chip.reset();
     chip.set_adpcm_b_ram(vec![0; 256 * 1024]);
-    chip.set_fidelity(YmfmOpnFidelity::Max);
 
     // Write 4 bytes in record mode at address 0x0000.
     write_reg_hi(&mut chip, 0x10, 0x80);
@@ -347,12 +345,11 @@ fn adpcm_b_mem_write_then_read_roundtrip() {
 
 #[test]
 fn adpcm_b_mem_limit_wrapping() {
-    use ymfm_oxide::{Ym2608, YmfmOpnFidelity};
+    use ymfm_oxide::Ym2608;
 
     let mut chip = Ym2608::new();
     chip.reset();
     chip.set_adpcm_b_ram(vec![0; 256 * 1024]);
-    chip.set_fidelity(YmfmOpnFidelity::Max);
 
     // With dram_8bit=1 (shift=5), each unit is 32 bytes.
     // Set limit=0x0001: when the unit address reaches 1, the address wraps to 0.
@@ -399,12 +396,11 @@ fn adpcm_b_mem_limit_wrapping() {
 
 #[test]
 fn adpcm_b_mem_start_stop_range() {
-    use ymfm_oxide::{Ym2608, YmfmOpnFidelity};
+    use ymfm_oxide::Ym2608;
 
     let mut chip = Ym2608::new();
     chip.reset();
     chip.set_adpcm_b_ram(vec![0; 256 * 1024]);
-    chip.set_fidelity(YmfmOpnFidelity::Max);
 
     // Write a known pattern at two different address ranges using record mode.
     // Range 1: unit 0x0000 (bytes 0x00..0x1F) - fill with 0xAA

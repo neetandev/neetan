@@ -66,6 +66,7 @@ mod measurement;
 mod mixer;
 mod sample_source;
 mod selection;
+mod stream_start;
 mod table;
 mod time;
 mod timeline;

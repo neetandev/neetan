@@ -104,12 +104,10 @@ impl<T: TraceSink> X68kBus<T> {
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
         self.mixer
             .open_block(self.cycle_clock.time(self.current_cycle));
+        self.opm.write(&mut self.mixer, 1.0);
         let count = self.mixer.read(volume, output);
         let output = &mut output[..count];
 
-        let cpu_clock_hz = self.cpu_clock_hz as u32;
-        self.opm
-            .generate_samples(self.current_cycle, cpu_clock_hz, volume, output);
         self.apply_sound_timers();
         self.adpcm.generate_samples(volume, output);
         self.spc.generate_cd_audio_samples([volume, volume], output);

@@ -19,7 +19,7 @@ use step_synthesis::{Clock, Rate, StereoMixer};
 
 use crate::{
     i8253_pit::{I8253Pit, I8253PitState, PIT_CTRL_RL, WriteResult},
-    psg::{Ay38910, FULL_VOLUME, PsgState},
+    psg::{Ay38910, Ay38910State, FULL_VOLUME},
 };
 
 save_state::runtime_state_enum! {
@@ -241,7 +241,7 @@ save_state::runtime_state! {
 pub struct SoundboardAmd98RuntimeState {
     board: SoundboardAmd98State,
     timer: I8253PitState,
-    psgs: [PsgState; PSG_COUNT],
+    psgs: [Ay38910State; PSG_COUNT],
     drums: DrumsState,
     cpu_clock_hz: u32,
     pending_actions: Vec<SoundboardAmd98Action>,

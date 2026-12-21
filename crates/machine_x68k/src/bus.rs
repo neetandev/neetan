@@ -479,7 +479,7 @@ impl<T: TraceSink> X68kBus<T> {
             spc_irq_line: false,
             floppy_drives: [None, None, None, None],
             floppy_access: common::DriveAccessFlag::new(),
-            opm: OpnFm::new(model.cpu_clock_hz(cpu_mode), sample_rate, OPM_CLOCK_HZ),
+            opm: OpnFm::new(model.cpu_clock_hz(cpu_mode), OPM_CLOCK_HZ),
             adpcm: Msm6258::new(sample_rate),
             midi_card: None,
             #[cfg(feature = "mt32")]

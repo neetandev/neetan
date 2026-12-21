@@ -900,15 +900,10 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.mixer
             .open_block(self.cycle_clock.time(self.current_cycle));
         self.beeper.write(&mut self.mixer);
+        self.soundboard_ii.write(&mut self.mixer, 1.0);
         let count = self.mixer.read(volume, output);
         let output = &mut output[..count];
 
-        self.soundboard_ii.generate_samples(
-            self.current_cycle,
-            self.clocks.main_clock_hz,
-            volume,
-            output,
-        );
         self.cdrom.generate_audio_samples(volume, output);
         self.apply_sound_timers();
         count

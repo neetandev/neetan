@@ -741,7 +741,7 @@ pub(crate) struct CartridgeState {
     scc: Option<device::scc::SccState>,
     scc_plus: Option<device::scc::SccState>,
     dac: Option<device::eight_bit_dac::EightBitDacState>,
-    opll: Option<device::opn_fm::OpnFmState<ymfm_oxide::Ym2413, ymfm_oxide::YmfmOutput2>>,
+    opll: Option<device::opn_fm::Ym2413RuntimeState>,
 }}
 
 pub(crate) struct Cartridge {
@@ -1079,15 +1079,9 @@ impl Cartridge {
 
     /// Configures cartridge sound devices for the machine stream. A new FM-PAC
     /// chip starts at `current_cycle`.
-    pub(crate) fn configure_audio(
-        &mut self,
-        cpu_clock_hz: u32,
-        sample_rate: u32,
-        current_cycle: u64,
-    ) {
+    pub(crate) fn configure_audio(&mut self, cpu_clock_hz: u32, current_cycle: u64) {
         if matches!(self.layout, Layout::FmPac { .. }) {
-            let mut opll = OpnFm::new(cpu_clock_hz, sample_rate, cpu_clock_hz);
-            opll.align_to(current_cycle);
+            let opll = OpnFm::starting_at(cpu_clock_hz, cpu_clock_hz, current_cycle);
             self.opll = Some(opll);
         }
     }
@@ -1682,7 +1676,7 @@ impl Cartridge {
         readable || decoded
     }
 
-    /// Writes the sound of the DAC and of the SCC chips into the open block of `mixer`.
+    /// Writes the sound of the DAC, the SCC chips and the FM-PAC chip into the open block of `mixer`.
     pub(crate) fn write_sound(&mut self, mixer: &mut StereoMixer, gain: f32) {
         if let Some(dac) = self.dac.as_mut() {
             dac.write(mixer, gain);
@@ -1693,18 +1687,8 @@ impl Cartridge {
         if let Some(scc) = self.scc_plus.as_mut() {
             scc.write_sound(mixer, gain);
         }
-    }
-
-    /// Adds the sound of the FM-PAC chip to the stereo samples.
-    pub(crate) fn mix_samples(
-        &mut self,
-        frame_end_cycle: u64,
-        cpu_clock_hz: u32,
-        volume: f32,
-        output: &mut [f32],
-    ) {
         if let Some(opll) = self.opll.as_mut() {
-            opll.generate_samples(frame_end_cycle, cpu_clock_hz, volume, output);
+            opll.write(mixer, gain);
         }
     }
 
@@ -2375,13 +2359,16 @@ mod tests {
     fn fm_pac_drives_ym2413_through_memory_and_io_registers() {
         let image = banked_image(BANK_SIZE_16K, 4);
         let mut cartridge = Cartridge::with_mapper(&image, CartridgeMapper::FmPac).unwrap();
-        cartridge.configure_audio(3_579_545, 48_000, 0);
+        cartridge.configure_audio(3_579_545, 0);
         for (register, value) in [(0x30, 0x10), (0x10, 0x98), (0x20, 0x15)] {
             cartridge.write_at(0x7FF4, register, 0);
             cartridge.write_at(0x7FF5, value, 0);
         }
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(CYCLE_CLOCK.time(200_000));
+        cartridge.write_sound(&mut mixer, 1.0);
         let mut output = vec![0.0; 4_096];
-        cartridge.mix_samples(200_000, 3_579_545, 1.0, &mut output);
+        mixer.read(1.0, &mut output);
         assert!(output.iter().any(|sample| *sample != 0.0));
 
         cartridge.write(0x7FF6, 1);

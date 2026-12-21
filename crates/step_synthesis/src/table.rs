@@ -2,7 +2,9 @@
 
 use std::sync::LazyLock;
 
-use crate::{Delay, coefficients::kernel_for_delay, kernel::Kernel};
+use crate::{
+    Delay, coefficients::kernel_for_delay, kernel::Kernel, stream_start::prepare_shift_weights,
+};
 
 /// Kernel length for a delay of 15 frames.
 pub(crate) const TAPS_FOR_DELAY_15: usize = 32;
@@ -64,8 +66,9 @@ impl<const TAPS: usize> KernelTable<TAPS> {
     }
 }
 
-/// Builds the shared table for `delay` if it does not exist.
+/// Builds the shared table for `delay` and the weights for the start of a stream if they do not exist.
 pub(crate) fn prepare_table(delay: Delay) {
+    prepare_shift_weights();
     match delay {
         Delay::_15 => {
             LazyLock::force(&TABLE_FOR_DELAY_15);

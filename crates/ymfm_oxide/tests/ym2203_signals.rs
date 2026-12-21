@@ -102,8 +102,7 @@ fn signal_and_busy_reporting() {
 
 #[test]
 fn generate_does_not_crash_after_signal_setup() {
-    let mut chip = Ym2203::new();
-    chip.reset();
+    let mut chip = setup_ym2203(GoldenRate::Max);
 
     setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
     key_on_2203(&mut chip, 0);

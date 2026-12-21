@@ -5,366 +5,213 @@
 //! AY-3-8910 logarithmic volume law (16 levels) or the YM2149 law (32 envelope
 //! levels).
 //!
-//! # Time
-//!
-//! Tones, noise and the envelope change the level at ticks of the input clock
-//! divided by 8. A register write changes the level at its CPU cycle. Port and
-//! register reads see a write at once. The generators get the writes from a log
-//! when the sound of a block is written.
-//!
-//! # Ultrasonic tones
-//!
-//! Every edge of a tone is written, also far above the output band. The mixer
-//! removes the edges and keeps the mean level, half of the amplitude. Software
-//! plays samples with such a tone and a changing amplitude. A tone period of 0
-//! equals a period of 1.
+//! Port and register reads see a write at once. The sound follows at the cycle of the write.
 
-mod generators;
-
-use std::{iter, mem};
-
-use generators::{
-    AY_3_8910_LEVELS, CHANNEL_PEAK, CHANNELS, GENERATOR_REGISTERS, Generators,
-    REGISTER_ENVELOPE_SHAPE, YM2149_LEVELS,
+use step_synthesis::{Clock, StereoMixer};
+use ymfm_oxide::{
+    PSG_TICK_CLOCKS, SSG_CHANNEL_PEAK, SSG_CHANNELS, SSG_REGISTERS, SSG_VARIANT_AY_3_8910,
+    SSG_VARIANT_YM2149, SsgRegisters,
 };
-use step_synthesis::{Clock, LevelSource, Rate, StereoMixer};
 
-/// Internal divider between the input clock and the generator tick rate.
-const CLOCK_DIVIDER: u32 = 8;
+pub use crate::ssg_sound::FULL_VOLUME;
+use crate::ssg_sound::{InputClock, Routing, SsgSound, SsgSoundState};
 
 /// Sum of the three channel peaks, used to normalize the mixed output.
-const MIX_PEAK: f32 = (CHANNELS as i32 * CHANNEL_PEAK) as f32;
+const MIX_PEAK: f32 = (SSG_CHANNELS as i32 * SSG_CHANNEL_PEAK) as f32;
 
-/// Volume without an attenuation.
-pub const FULL_VOLUME: u8 = u8::MAX;
+/// Mask of the register address. The chip decodes four bits.
+const ADDRESS_MASK: u8 = SSG_REGISTERS as u8 - 1;
 
-/// Changes that fit into the log without an allocation.
-const RESERVED_EVENTS: usize = 2_048;
-
-/// Number of registers.
-const REGISTERS: usize = 0x10;
-/// Register of the tone and noise enables and of the port directions.
-const REGISTER_MIXER: usize = 0x07;
-/// Register of parallel port A.
-const REGISTER_PORT_A: u8 = 0x0E;
-/// Register of parallel port B.
-const REGISTER_PORT_B: u8 = 0x0F;
-/// Direction bit of parallel port A. A set bit selects the output.
-const MIXER_PORT_A_OUTPUT: u8 = 0x40;
-/// Direction bit of parallel port B. A set bit selects the output.
-const MIXER_PORT_B_OUTPUT: u8 = 0x80;
-
-/// AY-3-8910 specialization selector for [`Psg`].
-pub const PSG_VARIANT_AY_3_8910: u8 = 0;
-/// YM2149 specialization selector for [`Psg`].
-pub const PSG_VARIANT_YM2149: u8 = 1;
-
-save_state::runtime_state_enum! {
-/// Target of a [`PsgEvent`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PsgEventKind {
-    Register = 0,
-    Volume = 1,
-}}
-
-save_state::runtime_state! {
-/// Write of a register or of the volume at a CPU cycle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PsgEvent {
-    cycle: u64,
-    kind: PsgEventKind,
-    /// Number of the written register.
-    register: u8,
-    value: u8,
-}}
+/// Number of parallel port A.
+const PORT_A: u8 = 0;
+/// Number of parallel port B.
+const PORT_B: u8 = 1;
+/// Level of a port input without a connected device. The chip has pull-up resistors.
+const OPEN_PORT: u8 = 0xFF;
 
 save_state::runtime_state! {
 /// Authoritative PSG device state.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PsgState {
-    registers: [u8; REGISTERS],
+pub struct PsgState<const VARIANT: u8> {
+    registers: SsgRegisters,
     address: u8,
-    port_a_input: u8,
-    port_b_input: u8,
     volume: u8,
-    /// Changes after the last written block in time order.
-    events: Vec<PsgEvent>,
-    generators: Generators,
-    /// Volume at the end of the written sound.
-    written_volume: u8,
-    source: LevelSource,
+    sound: SsgSoundState<VARIANT>,
 }}
 
-/// Channel routing to the stereo output.
-#[derive(Clone, Copy)]
-enum Routing {
-    /// The sum of all channels on both sides.
-    Mono,
-    /// Left and right gain of each channel.
-    Stereo([[f32; 2]; CHANNELS]),
-}
+/// Authoritative state of an AY-3-8910.
+pub type Ay38910State = PsgState<SSG_VARIANT_AY_3_8910>;
 
-impl Routing {
-    /// Adds changes of the channel levels to the open block of `mixer`.
-    fn write(
-        self,
-        mixer: &mut StereoMixer,
-        source: &mut LevelSource,
-        volume: u8,
-        changes: impl Iterator<Item = (u64, [i32; CHANNELS])>,
-    ) {
-        let volume = f32::from(volume) / f32::from(FULL_VOLUME);
-        match self {
-            Self::Mono => {
-                let sums = changes.map(|(tick, levels)| (tick, levels.iter().sum::<i32>() as f32));
-                source.write_mono(mixer, [volume / MIX_PEAK; 2], sums);
-            }
-            Self::Stereo(gains) => {
-                let sides = changes.map(|(tick, levels)| {
-                    let mut sides = [0.0; 2];
-                    for (level, gains) in levels.into_iter().zip(gains) {
-                        sides[0] += level as f32 * gains[0];
-                        sides[1] += level as f32 * gains[1];
-                    }
-                    (tick, sides)
-                });
-                source.write_stereo(mixer, [volume / CHANNEL_PEAK as f32; 2], sides);
-            }
-        }
-    }
-}
+/// Authoritative state of a YM2149.
+pub type Ym2149State = PsgState<SSG_VARIANT_YM2149>;
 
 /// Programmable sound generator specialized for one chip variant.
 #[derive(Debug, Clone)]
 pub struct Psg<const VARIANT: u8> {
-    state: PsgState,
-    cycle_clock: Clock,
-    tick_clock: Clock,
+    registers: SsgRegisters,
+    address: u8,
+    volume: u8,
+    sound: SsgSound<VARIANT>,
 }
 
 /// General Instrument AY-3-8910 programmable sound generator.
-pub type Ay38910 = Psg<PSG_VARIANT_AY_3_8910>;
+pub type Ay38910 = Psg<SSG_VARIANT_AY_3_8910>;
 
 /// Yamaha YM2149 programmable sound generator.
-pub type Ym2149 = Psg<PSG_VARIANT_YM2149>;
+pub type Ym2149 = Psg<SSG_VARIANT_YM2149>;
 
 impl<const VARIANT: u8> Psg<VARIANT> {
-    /// Levels of the envelope steps.
-    const LEVELS: &'static [i16; 32] = if VARIANT == PSG_VARIANT_YM2149 {
-        &YM2149_LEVELS
-    } else {
-        &AY_3_8910_LEVELS
-    };
-
     /// Creates a PSG in the power-on state.
     ///
     /// The input clock is `clock_hz / clock_divisor`. `cycle_clock` is the clock
     /// of all cycle parameters.
     pub fn new(clock_hz: u32, clock_divisor: u32, cycle_clock: Clock) -> Self {
-        let tick_rate = Rate::new(clock_hz, clock_divisor * CLOCK_DIVIDER);
+        let input_clock = InputClock {
+            hertz: clock_hz,
+            divisor: clock_divisor,
+        };
+        let mut registers = SsgRegisters::new();
+        for port in [PORT_A, PORT_B] {
+            registers.set_port_input(port, OPEN_PORT);
+        }
         Self {
-            state: PsgState {
-                registers: [0; REGISTERS],
-                address: 0,
-                port_a_input: 0xFF,
-                port_b_input: 0xFF,
-                volume: FULL_VOLUME,
-                events: Vec::with_capacity(RESERVED_EVENTS),
-                generators: Generators::new(),
-                written_volume: FULL_VOLUME,
-                source: LevelSource::new(cycle_clock),
-            },
-            cycle_clock,
-            tick_clock: Clock::new(tick_rate),
+            registers,
+            address: 0,
+            volume: FULL_VOLUME,
+            sound: SsgSound::new(
+                input_clock,
+                PSG_TICK_CLOCKS,
+                cycle_clock,
+                cycle_clock.time(0),
+            ),
         }
     }
 
     /// Captures registers, generators and waiting changes.
-    pub fn capture_state(&self) -> PsgState {
-        self.state.clone()
+    pub fn capture_state(&self) -> PsgState<VARIANT> {
+        PsgState {
+            registers: self.registers.clone(),
+            address: self.address,
+            volume: self.volume,
+            sound: self.sound.capture_state(),
+        }
     }
 
     /// Restores complete PSG state.
     pub fn restore_state(
         &mut self,
-        state: PsgState,
+        state: PsgState<VARIANT>,
     ) -> Result<(), save_state::StateValidationError> {
-        let source_clock = state.source.clock();
-        if usize::from(state.address) >= REGISTERS
-            || (*source_clock != self.cycle_clock && *source_clock != self.tick_clock)
-        {
+        if state.address > ADDRESS_MASK {
             return Err(save_state::StateValidationError::new(
-                "PSG address or clock is invalid",
+                "PSG address is invalid",
             ));
         }
-        if !state.events.is_sorted_by_key(|event| event.cycle)
-            || state
-                .events
-                .iter()
-                .any(|event| usize::from(event.register) >= GENERATOR_REGISTERS)
-        {
-            return Err(save_state::StateValidationError::new(
-                "PSG events are invalid",
-            ));
-        }
-        self.state = state;
-        let waiting = self.state.events.len();
-        self.state
-            .events
-            .reserve(RESERVED_EVENTS.saturating_sub(waiting));
+        self.sound.validate_state(&state.sound)?;
+        self.sound.replace_state(state.sound);
+        self.registers = state.registers;
+        self.address = state.address;
+        self.volume = state.volume;
         Ok(())
     }
 
     /// Latches the register address (port 0xA0).
     pub fn address_w(&mut self, value: u8) {
-        self.state.address = value & 0x0F;
+        self.address = value & ADDRESS_MASK;
     }
 
     /// Writes the latched register at `cycle` (port 0xA1).
     pub fn data_w(&mut self, value: u8, cycle: u64) {
-        let register = self.state.address;
-        let previous = mem::replace(&mut self.state.registers[usize::from(register)], value);
-        let has_effect = value != previous || register == REGISTER_ENVELOPE_SHAPE;
-        if usize::from(register) < GENERATOR_REGISTERS && has_effect {
-            self.state.events.push(PsgEvent {
-                cycle,
-                kind: PsgEventKind::Register,
-                register,
-                value,
-            });
+        if self.registers.write(self.address, value) {
+            self.sound.write_register(self.address, value, cycle);
         }
     }
 
     /// Changes the linear volume of the chip output at `cycle`. [`FULL_VOLUME`]
     /// is the volume at power-on.
     pub fn set_volume(&mut self, volume: u8, cycle: u64) {
-        if volume != self.state.volume {
-            self.state.volume = volume;
-            self.state.events.push(PsgEvent {
-                cycle,
-                kind: PsgEventKind::Volume,
-                register: 0,
-                value: volume,
-            });
+        if volume != self.volume {
+            self.volume = volume;
+            self.sound.set_volume(volume, cycle);
         }
     }
 
     /// Reads the latched register (port 0xA2). The two parallel I/O ports
     /// return their external input when configured as inputs.
     pub fn data_r(&self) -> u8 {
-        match self.state.address {
-            REGISTER_PORT_A if !self.port_a_is_output() => self.state.port_a_input,
-            REGISTER_PORT_B if !self.port_b_is_output() => self.state.port_b_input,
-            address => self.state.registers[usize::from(address)],
-        }
+        self.registers.read(self.address)
     }
 
     /// Returns the currently selected register.
     pub const fn selected_register(&self) -> u8 {
-        self.state.address
+        self.address
     }
 
     /// Drives the external input of parallel port A (joystick state plus the
     /// sync flags on the PC-6001).
     pub fn set_port_a_input(&mut self, value: u8) {
-        self.state.port_a_input = value;
+        self.registers.set_port_input(PORT_A, value);
     }
 
     /// Drives the external input of parallel port B.
     pub fn set_port_b_input(&mut self, value: u8) {
-        self.state.port_b_input = value;
+        self.registers.set_port_input(PORT_B, value);
     }
 
     /// Whether parallel port A is configured as an output.
     pub fn port_a_is_output(&self) -> bool {
-        self.state.registers[REGISTER_MIXER] & MIXER_PORT_A_OUTPUT != 0
+        self.registers.port_is_output(PORT_A)
     }
 
     /// Whether parallel port B is configured as an output.
     pub fn port_b_is_output(&self) -> bool {
-        self.state.registers[REGISTER_MIXER] & MIXER_PORT_B_OUTPUT != 0
+        self.registers.port_is_output(PORT_B)
     }
 
     /// Returns the parallel port A output latch.
     pub fn port_a_output(&self) -> u8 {
-        self.state.registers[usize::from(REGISTER_PORT_A)]
+        self.registers.port_output(PORT_A)
     }
 
     /// Returns the parallel port B output latch (the joystick multiplexer
     /// control on the PC-6001).
     pub fn port_b_output(&self) -> u8 {
-        self.state.registers[usize::from(REGISTER_PORT_B)]
+        self.registers.port_output(PORT_B)
     }
 
     /// Writes the sound of the open block of `mixer` with all channels on both
     /// sides. Three channels at their peak have the level 1.
     pub fn write(&mut self, mixer: &mut StereoMixer) {
-        self.write_block(mixer, Routing::Mono);
+        let routing = Routing::Mono {
+            full_scale: MIX_PEAK,
+            gain: 1.0,
+        };
+        self.sound.write(mixer, routing);
     }
 
     /// Writes the sound of the open block of `mixer`. `gains` holds the levels of
     /// each channel on the left and the right side at its peak.
-    pub fn write_stereo(&mut self, mixer: &mut StereoMixer, gains: [[f32; 2]; CHANNELS]) {
-        self.write_block(mixer, Routing::Stereo(gains));
-    }
-
-    /// Replays the logged changes and writes the levels up to the end of the block.
-    fn write_block(&mut self, mixer: &mut StereoMixer, routing: Routing) {
-        let mut events = mem::take(&mut self.state.events);
-        for event in events.drain(..) {
-            let tick = self
-                .tick_clock
-                .ticks_before(self.cycle_clock.time(event.cycle));
-            self.write_ticks(mixer, routing, tick);
-            let changes_level = match event.kind {
-                PsgEventKind::Register => self.state.generators.write(event.register, event.value),
-                PsgEventKind::Volume => {
-                    self.state.written_volume = event.value;
-                    true
-                }
-            };
-            if changes_level {
-                let state = &mut self.state;
-                let levels = state.generators.channel_levels(Self::LEVELS);
-                state.source.set_clock(self.cycle_clock);
-                routing.write(
-                    mixer,
-                    &mut state.source,
-                    state.written_volume,
-                    iter::once((event.cycle, levels)),
-                );
-            }
-        }
-        self.state.events = events;
-        let end_tick = self.tick_clock.ticks_before(mixer.block_end());
-        self.write_ticks(mixer, routing, end_tick);
-    }
-
-    /// Writes the level changes of the generators before `end_tick`.
-    fn write_ticks(&mut self, mixer: &mut StereoMixer, routing: Routing, end_tick: u64) {
-        let state = &mut self.state;
-        let generators = &mut state.generators;
-        let changes = iter::from_fn(|| {
-            let tick = generators.advance_to_event(end_tick)?;
-            Some((tick, generators.channel_levels(Self::LEVELS)))
-        });
-        state.source.set_clock(self.tick_clock);
-        routing.write(mixer, &mut state.source, state.written_volume, changes);
+    pub fn write_stereo(&mut self, mixer: &mut StereoMixer, gains: [[f32; 2]; SSG_CHANNELS]) {
+        self.sound.write(mixer, Routing::Stereo(gains));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
+        array,
         f64::consts::{PI, TAU},
         ops::Range,
     };
 
     use allocation_counter::count_allocations;
+    use step_synthesis::{LevelSource, Rate};
+    use ymfm_oxide::Ssg;
 
     use super::*;
-    use crate::measurement::{
-        MIXER_DELAY, SETTLED_FRAMES, assert_close, highest_foreign_component, sine,
+    use crate::{
+        measurement::{MIXER_DELAY, SETTLED_FRAMES, assert_close, highest_foreign_component, sine},
+        ssg_sound::RESERVED_EVENTS,
     };
 
     const INPUT_CLOCK_HZ: u32 = 2_000_000;
@@ -382,6 +229,18 @@ mod tests {
 
     fn psg<const VARIANT: u8>() -> Psg<VARIANT> {
         Psg::new(INPUT_CLOCK_HZ, 1, CYCLE_CLOCK)
+    }
+
+    /// Levels of the 32 envelope steps of a chip.
+    fn chip_levels<const VARIANT: u8>() -> [i16; 32] {
+        let mut generators = Ssg::<VARIANT>::new();
+        for (register, value) in [(7, 0x3F), (8, 0x10), (0x0B, 1), (0x0D, 0x0D)] {
+            generators.write(register, value);
+        }
+        array::from_fn(|step| {
+            while generators.advance_to_event(step as u64).is_some() {}
+            generators.channel_levels()[0] as i16
+        })
     }
 
     fn write_register<const VARIANT: u8>(psg: &mut Psg<VARIANT>, (cycle, register, value): Write) {
@@ -425,7 +284,7 @@ mod tests {
             .iter()
             .map(|(register, value)| (0, *register, *value))
             .collect();
-        let mut psg = psg::<PSG_VARIANT_AY_3_8910>();
+        let mut psg = psg::<SSG_VARIANT_AY_3_8910>();
         play(
             &mut psg,
             &mut StereoMixer::default(),
@@ -566,8 +425,8 @@ mod tests {
             }
         }
         for seed in 0..8 {
-            check::<PSG_VARIANT_AY_3_8910>(seed, &AY_3_8910_LEVELS);
-            check::<PSG_VARIANT_YM2149>(seed, &YM2149_LEVELS);
+            check::<SSG_VARIANT_AY_3_8910>(seed, &chip_levels::<SSG_VARIANT_AY_3_8910>());
+            check::<SSG_VARIANT_YM2149>(seed, &chip_levels::<SSG_VARIANT_YM2149>());
         }
     }
 
@@ -622,6 +481,7 @@ mod tests {
     /// Writes of a sine wave with `frequency` to the amplitude register of channel A at 16 kHz.
     fn sample_writes(frequency: f64, end: u64) -> Vec<Write> {
         const SAMPLE_CYCLES: u64 = 251;
+        let levels = chip_levels::<SSG_VARIANT_AY_3_8910>();
         (0..end / SAMPLE_CYCLES)
             .map(|sample| {
                 let cycle = sample * SAMPLE_CYCLES;
@@ -629,8 +489,8 @@ mod tests {
                 let level = 0.5 + 0.45 * phase.sin();
                 let nearest = (0..16u8)
                     .min_by_key(|amplitude| {
-                        let level_of = f64::from(AY_3_8910_LEVELS[2 * usize::from(*amplitude)]);
-                        ((level_of / f64::from(CHANNEL_PEAK) - level).abs() * 1e6) as u64
+                        let level_of = f64::from(levels[2 * usize::from(*amplitude)]);
+                        ((level_of / f64::from(SSG_CHANNEL_PEAK) - level).abs() * 1e6) as u64
                     })
                     .unwrap();
                 (cycle, 8, nearest)
@@ -646,7 +506,7 @@ mod tests {
         let play_with = |mixer_value| {
             let mut writes = vec![(0, 7, mixer_value)];
             writes.extend_from_slice(&samples);
-            let mut psg = psg::<PSG_VARIANT_AY_3_8910>();
+            let mut psg = psg::<SSG_VARIANT_AY_3_8910>();
             play(
                 &mut psg,
                 &mut StereoMixer::default(),
@@ -718,8 +578,8 @@ mod tests {
             for write_cycle in [377, 1_001, 5_003] {
                 let expected = write_cycle as f64 * 48_000.0 / f64::from(cycle_hertz);
                 for edge in [
-                    edge_frame::<PSG_VARIANT_AY_3_8910>(clock, cycle_hertz, write_cycle),
-                    edge_frame::<PSG_VARIANT_YM2149>(clock, cycle_hertz, write_cycle),
+                    edge_frame::<SSG_VARIANT_AY_3_8910>(clock, cycle_hertz, write_cycle),
+                    edge_frame::<SSG_VARIANT_YM2149>(clock, cycle_hertz, write_cycle),
                 ] {
                     let error = edge - expected;
                     assert!(error.abs() < 1e-3, "{cycle_hertz} Hz: {error} frames");
@@ -732,7 +592,7 @@ mod tests {
     fn channels_have_their_gains_on_both_sides() {
         const GAINS: [[f32; 2]; 3] = [[0.5, 0.0], [0.25, 0.125], [0.0, 1.0]];
         for (channel, gains) in GAINS.into_iter().enumerate() {
-            let mut psg = psg::<PSG_VARIANT_AY_3_8910>();
+            let mut psg = psg::<SSG_VARIANT_AY_3_8910>();
             write_register(&mut psg, (0, 7, 0x3F));
             write_register(&mut psg, (0, 8 + channel as u8, 15));
             write_register(&mut psg, (0, VOLUME, 51));
@@ -750,7 +610,7 @@ mod tests {
 
     #[test]
     fn register_write_and_read_round_trips() {
-        let mut psg = psg::<PSG_VARIANT_AY_3_8910>();
+        let mut psg = psg::<SSG_VARIANT_AY_3_8910>();
         write_register(&mut psg, (0, 0x08, 0x0F));
         assert_eq!(psg.selected_register(), 0x08);
         assert_eq!(psg.data_r(), 0x0F);
@@ -758,7 +618,7 @@ mod tests {
 
     #[test]
     fn ports_read_the_external_state_as_inputs_and_the_latch_as_outputs() {
-        let mut psg = psg::<PSG_VARIANT_AY_3_8910>();
+        let mut psg = psg::<SSG_VARIANT_AY_3_8910>();
         psg.set_port_a_input(0xA5);
         psg.set_port_b_input(0x5A);
         for (register, input) in [(0x0E, 0xA5), (0x0F, 0x5A)] {
@@ -780,7 +640,7 @@ mod tests {
         const END: u64 = 400_000;
         for seed in 0..4 {
             let mut mixer = StereoMixer::default();
-            let mut original = psg::<PSG_VARIANT_YM2149>();
+            let mut original = psg::<SSG_VARIANT_YM2149>();
             let start = random_writes(seed, 0..SPLIT);
             play(&mut original, &mut mixer, &start, 20_000, 0..SPLIT);
             for write in random_writes(seed + 100, SPLIT..WAITING) {
@@ -789,9 +649,9 @@ mod tests {
 
             let encoded = save_state::encode_runtime_state(&original.capture_state());
             let decoded = save_state::decode_runtime_state(&encoded, 1 << 16).unwrap();
-            let mut restored = psg::<PSG_VARIANT_YM2149>();
+            let mut restored = psg::<SSG_VARIANT_YM2149>();
             restored.restore_state(decoded).unwrap();
-            assert_eq!(restored.state, original.state);
+            assert_eq!(restored.capture_state(), original.capture_state());
             let mut restored_mixer = StereoMixer::default();
             restored_mixer.restore_state(mixer.capture_state()).unwrap();
 
@@ -811,8 +671,8 @@ mod tests {
 
     #[test]
     fn invalid_states_are_rejected() {
-        let mut target = psg::<PSG_VARIANT_AY_3_8910>();
-        let mut disordered = psg::<PSG_VARIANT_AY_3_8910>();
+        let mut target = psg::<SSG_VARIANT_AY_3_8910>();
+        let mut disordered = psg::<SSG_VARIANT_AY_3_8910>();
         write_register(&mut disordered, (20, 8, 1));
         write_register(&mut disordered, (10, 8, 2));
         assert!(target.restore_state(disordered.capture_state()).is_err());
@@ -827,7 +687,7 @@ mod tests {
     fn blocks_make_no_allocation() {
         const BLOCK_CYCLES: u64 = 20_000;
         let mut mixer = StereoMixer::default();
-        let mut psg = psg::<PSG_VARIANT_AY_3_8910>();
+        let mut psg = psg::<SSG_VARIANT_AY_3_8910>();
         let mut output = [0.0; 480];
         let mut play_blocks = |psg: &mut Ay38910, blocks: Range<u64>| {
             count_allocations(|| {

@@ -5,8 +5,8 @@ use std::fmt::Write;
 use common::{harness::*, signals::*};
 use ymfm_oxide::{
     OPLL_VARIANT_DS1001, OPLL_VARIANT_YM2413, OPLL_VARIANT_YM2423, OPLL_VARIANT_YMF281,
-    OPN2_VARIANT_YM2612, OPN2_VARIANT_YM3438, OPN2_VARIANT_YMF276, Y8950, Ym2203, Ym2608, Ym2610,
-    Ym2610b, Ym3526, Ymf262, YmfmOpnFidelity,
+    OPN2_VARIANT_YM2612, OPN2_VARIANT_YM3438, OPN2_VARIANT_YMF276, SSG_VARIANT_YM2149, Y8950,
+    Ym2203, Ym2608, Ym2610, Ym2610b, Ym3526, Ymf262,
 };
 
 const SAMPLES: usize = 256;
@@ -82,13 +82,13 @@ fn gen_ym2203_fm(dir: &str) {
 
     // silence_after_reset
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         f.push_str(&fmt4("SILENCE", &generate_4(&mut chip, SAMPLES)));
     }
 
     // single_tone_algo7
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
         key_on_2203(&mut chip, 0);
@@ -97,7 +97,7 @@ fn gen_ym2203_fm(dir: &str) {
 
     // all 8 algorithms (moderate TL on modulators)
     for algo in 0..8u8 {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         write_reg(&mut chip, 0xB0, algo);
         for (op_offset, tl) in [(0x00, 0x20), (0x04, 0x20), (0x08, 0x20), (0x0C, 0x00)] {
@@ -120,7 +120,7 @@ fn gen_ym2203_fm(dir: &str) {
 
     // feedback sweep
     for fb in 0..8u8 {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         setup_ym2203_simple_tone(&mut chip, 0, 0, fb);
         key_on_2203(&mut chip, 0);
@@ -132,7 +132,7 @@ fn gen_ym2203_fm(dir: &str) {
 
     // detune sweep
     for dt in 0..8u8 {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         write_reg(&mut chip, 0xB0, 0x07);
         for op_offset in [0x00, 0x04, 0x08, 0x0C] {
@@ -155,7 +155,7 @@ fn gen_ym2203_fm(dir: &str) {
 
     // multiple=0 (x0.5) and multiple=1 (x1)
     for mul in [0u8, 1] {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
         for op_offset in [0x00, 0x04, 0x08, 0x0C] {
@@ -170,7 +170,7 @@ fn gen_ym2203_fm(dir: &str) {
 
     // ADSR: sustain phase
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         write_reg(&mut chip, 0xB0, 0x07);
         for op_offset in [0x00, 0x04, 0x08, 0x0C] {
@@ -192,7 +192,7 @@ fn gen_ym2203_fm(dir: &str) {
 
     // max attack rate (first 16 samples)
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
         key_on_2203(&mut chip, 0);
@@ -201,7 +201,7 @@ fn gen_ym2203_fm(dir: &str) {
 
     // zero attack rate
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         write_reg(&mut chip, 0xB0, 0x07);
         for op_offset in [0x00, 0x04, 0x08, 0x0C] {
@@ -221,14 +221,14 @@ fn gen_ym2203_fm(dir: &str) {
 
     // key on: all ops vs op1 only (algo 7)
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
         key_on_2203(&mut chip, 0);
         f.push_str(&fmt4("KEY_ON_ALL_OPS", &generate_4(&mut chip, SAMPLES)));
     }
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
         write_reg(&mut chip, 0x28, 0x10); // Only op1
@@ -237,14 +237,14 @@ fn gen_ym2203_fm(dir: &str) {
 
     // multi channel: 1ch and 2ch
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
         key_on_2203(&mut chip, 0);
         f.push_str(&fmt4("ONE_CHANNEL", &generate_4(&mut chip, SAMPLES)));
     }
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
         setup_ym2203_simple_tone(&mut chip, 1, 7, 0);
@@ -259,7 +259,7 @@ fn gen_ym2203_fm(dir: &str) {
     {
         let mut chip = Ym2203::new();
         chip.reset();
-        chip.set_fidelity(YmfmOpnFidelity::Max);
+        let mut chip = GoldenView::new(chip, GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         write_reg(&mut chip, 0x27, 0x40);
         setup_ym2203_simple_tone(&mut chip, 2, 7, 0);
@@ -277,7 +277,7 @@ fn gen_ym2203_fm(dir: &str) {
     {
         let mut chip = Ym2203::new();
         chip.reset();
-        chip.set_fidelity(YmfmOpnFidelity::Max);
+        let mut chip = GoldenView::new(chip, GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         setup_ym2203_simple_tone(&mut chip, 2, 7, 0);
         write_reg(&mut chip, 0x24, 0xFF);
@@ -290,7 +290,7 @@ fn gen_ym2203_fm(dir: &str) {
 
     // SSG-EG modes 0-7
     for mode in 0..8u8 {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         write_reg(&mut chip, 0xB0, 0x07);
         for op_offset in [0x00, 0x04, 0x08, 0x0C] {
@@ -313,7 +313,7 @@ fn gen_ym2203_fm(dir: &str) {
 
     // key re-on during release
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         write_reg(&mut chip, 0xB0, 0x07);
         for op_offset in [0x00, 0x04, 0x08, 0x0C] {
@@ -337,7 +337,7 @@ fn gen_ym2203_fm(dir: &str) {
 
     // frequency zero
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
         write_reg(&mut chip, 0xA4, 0x00);
@@ -348,14 +348,14 @@ fn gen_ym2203_fm(dir: &str) {
 
     // freq write order: normal (high then low) and reverse
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
         key_on_2203(&mut chip, 0);
         f.push_str(&fmt4("FREQ_ORDER_NORMAL", &generate_4(&mut chip, SAMPLES)));
     }
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_ssg_bg_2203(&mut chip);
         write_reg(&mut chip, 0xB0, 0x07);
         for op_offset in [0x00, 0x04, 0x08, 0x0C] {
@@ -383,13 +383,13 @@ fn gen_ym2203_ssg(dir: &str) {
 
     // silence
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         f.push_str(&fmt4("SILENCE", &generate_4(&mut chip, SAMPLES)));
     }
 
     // tone channel A
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x00, 0x10);
         write_reg(&mut chip, 0x01, 0x00);
@@ -400,7 +400,7 @@ fn gen_ym2203_ssg(dir: &str) {
 
     // all three channels
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x00, 0x10);
         write_reg(&mut chip, 0x01, 0x00);
@@ -417,7 +417,7 @@ fn gen_ym2203_ssg(dir: &str) {
 
     // noise
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x06, 0x01);
         write_reg(&mut chip, 0x07, 0x37);
@@ -427,7 +427,7 @@ fn gen_ym2203_ssg(dir: &str) {
 
     // tone+noise mixer: tone only, noise only, both
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x00, 0x10);
         write_reg(&mut chip, 0x01, 0x00);
@@ -437,7 +437,7 @@ fn gen_ym2203_ssg(dir: &str) {
         f.push_str(&fmt4("MIXER_TONE_ONLY", &generate_4(&mut chip, 512)));
     }
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x00, 0x10);
         write_reg(&mut chip, 0x01, 0x00);
@@ -447,7 +447,7 @@ fn gen_ym2203_ssg(dir: &str) {
         f.push_str(&fmt4("MIXER_NOISE_ONLY", &generate_4(&mut chip, 512)));
     }
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x00, 0x10);
         write_reg(&mut chip, 0x01, 0x00);
@@ -459,7 +459,7 @@ fn gen_ym2203_ssg(dir: &str) {
 
     // envelope mode
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x00, 0x10);
         write_reg(&mut chip, 0x01, 0x00);
@@ -473,7 +473,7 @@ fn gen_ym2203_ssg(dir: &str) {
 
     // all 16 envelope shapes
     for shape in 0..16u8 {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x00, 0x10);
         write_reg(&mut chip, 0x01, 0x00);
@@ -488,13 +488,13 @@ fn gen_ym2203_ssg(dir: &str) {
         ));
     }
 
-    // fidelity outputs
-    for (name, fidelity) in [
-        ("FIDELITY_MAX", YmfmOpnFidelity::Max),
-        ("FIDELITY_MED", YmfmOpnFidelity::Med),
-        ("FIDELITY_MIN", YmfmOpnFidelity::Min),
+    // rate outputs
+    for (name, rate) in [
+        ("FIDELITY_MAX", GoldenRate::Max),
+        ("FIDELITY_MED", GoldenRate::Med),
+        ("FIDELITY_MIN", GoldenRate::Min),
     ] {
-        let mut chip = setup_ym2203(fidelity);
+        let mut chip = setup_ym2203(rate);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x00, 0x10);
         write_reg(&mut chip, 0x01, 0x00);
@@ -505,7 +505,7 @@ fn gen_ym2203_ssg(dir: &str) {
 
     // amplitude levels
     for amp in [0x00u8, 0x05, 0x0A, 0x0F] {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         add_fm_bg_2203(&mut chip);
         write_reg(&mut chip, 0x00, 0x10);
         write_reg(&mut chip, 0x01, 0x00);
@@ -519,7 +519,7 @@ fn gen_ym2203_ssg(dir: &str) {
 
     // register readback values
     {
-        let mut chip = setup_ym2203(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2203(GoldenRate::Max);
         let test_values: [(u8, u8, u8); 6] = [
             (0x00, 0xAB, 0xFF),
             (0x01, 0x05, 0x0F),
@@ -553,13 +553,13 @@ fn gen_ym2608_fm(dir: &str) {
 
     // silence
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         f.push_str(&fmt3("SILENCE", &generate_3(&mut chip, SAMPLES)));
     }
 
     // low bank single tone
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
         key_on_2608(&mut chip, 0);
@@ -568,7 +568,7 @@ fn gen_ym2608_fm(dir: &str) {
 
     // high bank channel 3
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         setup_ym2608_simple_tone(&mut chip, 3, 7, 0);
         key_on_2608(&mut chip, 3);
@@ -577,7 +577,7 @@ fn gen_ym2608_fm(dir: &str) {
 
     // all 6 channels
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         let freqs: [(u8, u8); 6] = [
             (0x22, 0x69),
@@ -604,7 +604,7 @@ fn gen_ym2608_fm(dir: &str) {
 
     // all 8 algorithms (moderate TL)
     for algo in 0..8u8 {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         write_reg_2608(&mut chip, 0xB0, algo);
         for (op_offset, tl) in [(0x00, 0x20), (0x04, 0x20), (0x08, 0x20), (0x0C, 0x00)] {
@@ -628,7 +628,7 @@ fn gen_ym2608_fm(dir: &str) {
 
     // LFO: without and with
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         write_reg_2608(&mut chip, 0xB0, 0x00);
         for (op_offset, tl) in [(0x00, 0x20), (0x04, 0x20), (0x08, 0x20), (0x0C, 0x00)] {
@@ -647,7 +647,7 @@ fn gen_ym2608_fm(dir: &str) {
         f.push_str(&fmt3("LFO_OFF", &generate_3(&mut chip, 1024)));
     }
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         write_reg_2608(&mut chip, 0x22, 0x0F); // LFO on, rate=7
         write_reg_2608(&mut chip, 0xB0, 0x00);
@@ -669,7 +669,7 @@ fn gen_ym2608_fm(dir: &str) {
 
     // LFO rate sweep
     for rate in 0..8u8 {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         write_reg_2608(&mut chip, 0x22, 0x08 | rate);
         write_reg_2608(&mut chip, 0xB0, 0x00);
@@ -694,7 +694,7 @@ fn gen_ym2608_fm(dir: &str) {
 
     // SSG output via YM2608
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
         key_on_2608(&mut chip, 0);
         write_reg_2608(&mut chip, 0x00, 0x10);
@@ -713,7 +713,7 @@ fn gen_ym2608_stereo(dir: &str) {
 
     // center pan (default)
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
         key_on_2608(&mut chip, 0);
@@ -722,7 +722,7 @@ fn gen_ym2608_stereo(dir: &str) {
 
     // left only
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
         write_reg_2608(&mut chip, 0xB4, 0x80);
@@ -732,7 +732,7 @@ fn gen_ym2608_stereo(dir: &str) {
 
     // right only
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
         write_reg_2608(&mut chip, 0xB4, 0x40);
@@ -742,7 +742,7 @@ fn gen_ym2608_stereo(dir: &str) {
 
     // both (explicit)
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
         write_reg_2608(&mut chip, 0xB4, 0xC0);
@@ -752,7 +752,7 @@ fn gen_ym2608_stereo(dir: &str) {
 
     // mute
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
         write_reg_2608(&mut chip, 0xB4, 0x00);
@@ -762,7 +762,7 @@ fn gen_ym2608_stereo(dir: &str) {
 
     // per-channel independent: ch0 left, ch1 right
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         setup_ym2608_simple_tone(&mut chip, 0, 7, 0);
         write_reg_2608(&mut chip, 0xB4, 0x80);
@@ -777,7 +777,7 @@ fn gen_ym2608_stereo(dir: &str) {
 
     // high bank panning
     {
-        let mut chip = setup_ym2608(YmfmOpnFidelity::Max);
+        let mut chip = setup_ym2608(GoldenRate::Max);
         add_ssg_bg_2608(&mut chip);
         setup_ym2608_simple_tone(&mut chip, 3, 7, 0);
         write_reg_hi(&mut chip, 0xB4, 0x80);
@@ -800,7 +800,7 @@ fn gen_ym2608_adpcm(dir: &str) {
         let adpcm_data = create_adpcm_rom();
         let mut chip = setup_ym2608_with_adpcm_data(adpcm_data);
         chip.reset();
-        chip.set_fidelity(YmfmOpnFidelity::Max);
+        let mut chip = GoldenView::new(chip, GoldenRate::Max);
         write_reg_2608(&mut chip, 0x29, 0x80);
         add_ssg_bg_2608(&mut chip);
         // ADPCM-A register 8: channel 0 pan(L+R=0xC0) + level(0x1F)
@@ -817,7 +817,7 @@ fn gen_ym2608_adpcm(dir: &str) {
         let adpcm_data = create_adpcm_rom();
         let mut chip = setup_ym2608_with_adpcm_data(adpcm_data);
         chip.reset();
-        chip.set_fidelity(YmfmOpnFidelity::Max);
+        let mut chip = GoldenView::new(chip, GoldenRate::Max);
         write_reg_2608(&mut chip, 0x29, 0x80);
         add_ssg_bg_2608(&mut chip);
         write_reg_2608(&mut chip, 0x18, 0xDF);
@@ -834,7 +834,7 @@ fn gen_ym2608_adpcm(dir: &str) {
         let adpcm_data = create_adpcm_rom();
         let mut chip = setup_ym2608_with_adpcm_data(adpcm_data);
         chip.reset();
-        chip.set_fidelity(YmfmOpnFidelity::Max);
+        let mut chip = GoldenView::new(chip, GoldenRate::Max);
         write_reg_2608(&mut chip, 0x29, 0x80);
         add_ssg_bg_2608(&mut chip);
         // Set pan+level for all 6 channels (register 8+ch via bus 0x18+ch)
@@ -854,7 +854,7 @@ fn gen_ym2608_adpcm(dir: &str) {
         let adpcm_data = create_adpcm_rom();
         let mut chip = setup_ym2608_with_adpcm_data(adpcm_data);
         chip.reset();
-        chip.set_fidelity(YmfmOpnFidelity::Max);
+        let mut chip = GoldenView::new(chip, GoldenRate::Max);
         write_reg_2608(&mut chip, 0x29, 0x80);
         add_ssg_bg_2608(&mut chip);
         // ADPCM-B register 1: pan L+R
@@ -880,7 +880,7 @@ fn gen_ym2608_adpcm(dir: &str) {
         let adpcm_data = create_adpcm_rom();
         let mut chip = setup_ym2608_with_adpcm_data(adpcm_data);
         chip.reset();
-        chip.set_fidelity(YmfmOpnFidelity::Max);
+        let mut chip = GoldenView::new(chip, GoldenRate::Max);
         write_reg_2608(&mut chip, 0x29, 0x80);
         add_ssg_bg_2608(&mut chip);
         write_reg_hi(&mut chip, 0x01, 0xC0);
@@ -912,7 +912,7 @@ fn gen_ym2608_adpcm(dir: &str) {
     {
         let mut chip = Ym2608::new();
         chip.reset();
-        chip.set_fidelity(YmfmOpnFidelity::Max);
+        let mut chip = GoldenView::new(chip, GoldenRate::Max);
         write_reg_2608(&mut chip, 0x29, 0x80);
         add_ssg_bg_2608(&mut chip);
         chip.take_signals();
@@ -946,12 +946,12 @@ fn gen_ym2610_fm(dir: &str) {
     let mut f = header();
 
     {
-        let mut chip: Ym2610 = setup_ym2610(YmfmOpnFidelity::Max, false);
+        let mut chip: GoldenView<Ym2610> = setup_ym2610(GoldenRate::Max, false);
         f.push_str(&fmt3("SILENCE", &generate_3_2610(&mut chip, SAMPLES)));
     }
 
     {
-        let mut chip: Ym2610 = setup_ym2610(YmfmOpnFidelity::Max, false);
+        let mut chip: GoldenView<Ym2610> = setup_ym2610(GoldenRate::Max, false);
         add_ssg_tone_2610(&mut chip);
         setup_ym2610_simple_tone(&mut chip, 1, 7, 0);
         key_on_2610(&mut chip, 1);
@@ -962,7 +962,7 @@ fn gen_ym2610_fm(dir: &str) {
     }
 
     {
-        let mut chip: Ym2610 = setup_ym2610(YmfmOpnFidelity::Max, false);
+        let mut chip: GoldenView<Ym2610> = setup_ym2610(GoldenRate::Max, false);
         setup_ym2610_simple_tone(&mut chip, 0, 4, 3);
         key_on_2610(&mut chip, 0);
         f.push_str(&fmt3(
@@ -972,7 +972,7 @@ fn gen_ym2610_fm(dir: &str) {
     }
 
     {
-        let mut chip: Ym2610b = setup_ym2610(YmfmOpnFidelity::Max, false);
+        let mut chip: GoldenView<Ym2610b> = setup_ym2610(GoldenRate::Max, false);
         setup_ym2610_simple_tone(&mut chip, 0, 4, 3);
         key_on_2610(&mut chip, 0);
         f.push_str(&fmt3(
@@ -982,7 +982,7 @@ fn gen_ym2610_fm(dir: &str) {
     }
 
     {
-        let mut chip: Ym2610 = setup_ym2610(YmfmOpnFidelity::Max, false);
+        let mut chip: GoldenView<Ym2610> = setup_ym2610(GoldenRate::Max, false);
         setup_ym2610_simple_tone(&mut chip, 4, 7, 0);
         key_on_2610(&mut chip, 4);
         f.push_str(&fmt3(
@@ -992,13 +992,13 @@ fn gen_ym2610_fm(dir: &str) {
     }
 
     {
-        let mut chip: Ym2610 = setup_ym2610(YmfmOpnFidelity::Min, false);
+        let mut chip: GoldenView<Ym2610> = setup_ym2610(GoldenRate::Min, false);
         add_ssg_tone_2610(&mut chip);
         f.push_str(&fmt3("SSG_MIN", &generate_3_2610(&mut chip, SAMPLES)));
     }
 
     {
-        let mut chip: Ym2610 = setup_ym2610(YmfmOpnFidelity::Med, false);
+        let mut chip: GoldenView<Ym2610> = setup_ym2610(GoldenRate::Med, false);
         add_ssg_tone_2610(&mut chip);
         setup_ym2610_simple_tone(&mut chip, 2, 7, 0);
         key_on_2610(&mut chip, 2);
@@ -1013,7 +1013,7 @@ fn gen_ym2610_adpcm(dir: &str) {
     let mut f = header();
 
     {
-        let mut chip: Ym2610 = setup_ym2610(YmfmOpnFidelity::Min, true);
+        let mut chip: GoldenView<Ym2610> = setup_ym2610(GoldenRate::Min, true);
         start_ym2610_adpcm_a(&mut chip);
         f.push_str(&fmt3("ADPCM_A", &generate_3_2610(&mut chip, SAMPLES)));
         generate_3_2610(&mut chip, 2048);
@@ -1025,7 +1025,7 @@ fn gen_ym2610_adpcm(dir: &str) {
     }
 
     {
-        let mut chip: Ym2610 = setup_ym2610(YmfmOpnFidelity::Min, true);
+        let mut chip: GoldenView<Ym2610> = setup_ym2610(GoldenRate::Min, true);
         start_ym2610_adpcm_b(&mut chip);
         f.push_str(&fmt3("ADPCM_B", &generate_3_2610(&mut chip, SAMPLES)));
         generate_3_2610(&mut chip, 8192);
@@ -1100,8 +1100,8 @@ fn gen_ym2164_fm(dir: &str) {
 
 fn gen_ym2149_ssg(dir: &str) {
     let mut f = header();
-    for name in YM2149_SCENARIOS {
-        f.push_str(&fmt3(name, &ym2149_scenario(name)));
+    for name in PSG_SCENARIOS {
+        f.push_str(&fmt3(name, &psg_scenario::<SSG_VARIANT_YM2149>(name)));
     }
     std::fs::write(format!("{dir}/ym2149_ssg.rs"), f).unwrap();
     println!("  wrote ym2149_ssg.rs");
@@ -2217,12 +2217,12 @@ fn gen_ymf262_stereo(dir: &str) {
 fn gen_ym2203_fidelity(dir: &str) {
     let mut f = header();
 
-    for (name, fidelity) in [
-        ("FIDELITY_MAX", YmfmOpnFidelity::Max),
-        ("FIDELITY_MED", YmfmOpnFidelity::Med),
-        ("FIDELITY_MIN", YmfmOpnFidelity::Min),
+    for (name, rate) in [
+        ("FIDELITY_MAX", GoldenRate::Max),
+        ("FIDELITY_MED", GoldenRate::Med),
+        ("FIDELITY_MIN", GoldenRate::Min),
     ] {
-        let mut chip = setup_ym2203(fidelity);
+        let mut chip = setup_ym2203(rate);
         setup_ym2203_simple_tone(&mut chip, 0, 7, 0);
         key_on_2203(&mut chip, 0);
         f.push_str(&fmt4(name, &generate_4(&mut chip, 64)));
