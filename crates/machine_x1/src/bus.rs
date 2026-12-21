@@ -18,7 +18,6 @@ use common::{
     TraceInterruptKind, TracePresentation, TraceSink, trace_id,
 };
 use device::{
-    audio_delay_line::AudioDelayLine,
     cassette::{CassetteDeck, CassetteError, load_cassette},
     hd6845_crtc::Hd6845,
     mouse_x1::MouseX1,
@@ -152,7 +151,6 @@ pub(crate) struct X1BusState {
     ctc: device::z80_ctc::Z80Ctc,
     ppi: crate::bus::ppi_link::PpiLinkState,
     psg: device::psg::PsgState,
-    psg_delay: device::audio_delay_line::AudioDelayLine,
     fm: Option<device::opn_fm::OpnFmState<ymfm_oxide::Ym2151, ymfm_oxide::YmfmOutput2>>,
     sound_ctc: device::z80_ctc::Z80Ctc,
     fdc: device::wd17xx_fdc::Wd17xxFdcState,
@@ -202,9 +200,6 @@ pub struct X1Bus<T: TraceSink = NoTrace> {
     ctc: Z80Ctc,
     ppi: PpiLink,
     psg: Ay38910,
-    /// Delays the PSG by the resampler delay of the FM sound board. The line is
-    /// empty without the board.
-    psg_delay: AudioDelayLine,
     /// CZ-8BS1 FM sound board (YM2151); present only on the turbo.
     fm: Option<SoundBoardOpm>,
     /// Sound-board Z80 CTC (`ctc_ym`); used only when the FM board is present.
@@ -294,13 +289,9 @@ impl<T: TraceSink> X1Bus<T> {
         let crtc = Hd6845::new();
         let frame_params = latch_frame_params(&crtc, model, 0);
         let cycle_clock = Clock::new(Rate::from_hertz(clocks.main_clock_hz));
-        let mut psg = Ay38910::new();
-        psg.configure_audio(PSG_CLOCK_HZ, cycle_clock);
         let fm = model
             .has_fm()
             .then(|| SoundBoardOpm::new(clocks.main_clock_hz, sample_rate));
-        let psg_delay =
-            AudioDelayLine::new(fm.as_ref().map_or(0, SoundBoardOpm::output_delay_frames));
         Self {
             model,
             clocks,
@@ -311,8 +302,7 @@ impl<T: TraceSink> X1Bus<T> {
             crtc,
             ctc: Z80Ctc::new(),
             ppi: PpiLink::new(),
-            psg,
-            psg_delay,
+            psg: Ay38910::new(PSG_CLOCK_HZ, 1, cycle_clock),
             fm,
             sound_ctc: Z80Ctc::new(),
             fdc: Wd17xxFdc::new(clocks.main_clock_hz, fdc::FDC_TIMING),
@@ -447,7 +437,6 @@ impl<T: TraceSink> X1Bus<T> {
             ctc: self.ctc.capture_state(),
             ppi: self.ppi.capture_state(),
             psg: self.psg.capture_state(),
-            psg_delay: self.psg_delay.capture_state(),
             fm: self.fm.as_ref().map(SoundBoardOpm::capture_state),
             sound_ctc: self.sound_ctc.capture_state(),
             fdc: self.fdc.capture_state()?,
@@ -530,7 +519,6 @@ impl<T: TraceSink> X1Bus<T> {
         self.sub.restore_state(state.sub)?;
         self.renderer.restore_state(state.renderer)?;
         self.psg.restore_state(state.psg)?;
-        self.psg_delay.restore_state(state.psg_delay)?;
         self.scheduler.restore_state(state.scheduler)?;
         self.interrupt = state.interrupt;
         self.crtc.state = state.crtc;
@@ -786,12 +774,10 @@ impl<T: TraceSink> X1Bus<T> {
     pub(crate) fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
         self.mixer
             .open_block(self.cycle_clock.time(self.current_cycle));
+        self.psg.write(&mut self.mixer);
         let count = self.mixer.read(volume, output);
         let output = &mut output[..count];
 
-        self.psg.mix_samples(self.current_cycle, volume, output);
-        // The delay line holds only the PSG. The FM board mixes on top of it.
-        self.psg_delay.process(output);
         if let Some(fm) = &mut self.fm {
             fm.generate_samples(
                 self.current_cycle,
@@ -1878,9 +1864,9 @@ mod tests {
         );
     }
 
-    /// Returns the output frame of the first audible change after `writes`, which
-    /// follow 3600 audio steps with a fixed host buffer and an uneven length.
-    fn sound_onset(writes: &[(u16, u8)]) -> usize {
+    /// Returns the frames from `writes` to the first audible change. The writes follow
+    /// `steps` audio steps with a fixed host buffer and an uneven length.
+    fn sound_delay(steps: u64, writes: &[(u16, u8)]) -> usize {
         const BUFFER_FRAMES: usize = 512;
         const STEP_CYCLES: u64 = 42_667;
         let mut bus = make_bus(X1Model::X1Turbo);
@@ -1890,31 +1876,33 @@ mod tests {
             let written = bus.generate_audio_samples(1.0, &mut output);
             output[..written].to_vec()
         };
-        for step in 0..3_600 {
-            render(&mut bus, step);
-        }
+        let frames_before: usize = (0..steps)
+            .map(|step| render(&mut bus, step).len() / 2)
+            .sum();
+        let write_frame = bus.cycle_clock.time(bus.current_cycle).frame() as usize;
         for &(port, value) in writes {
             bus.io_write(port, value);
         }
-        let output: Vec<f32> = (3_600..3_610)
+        let output: Vec<f32> = (steps..steps + 10)
             .flat_map(|step| render(&mut bus, step))
             .collect();
-        output
+        let onset = output
             .iter()
             .position(|sample| sample.abs() > 0.02)
             .expect("the sound is audible")
-            / 2
+            / 2;
+        frames_before + onset - write_frame
     }
 
     #[test]
-    fn psg_and_fm_sound_at_the_same_time_after_a_long_playing_time() {
+    fn psg_and_fm_delays_are_constant_over_a_long_playing_time() {
         // A constant level on PSG channel A.
-        let psg = sound_onset(&[
+        let psg_writes = [
             (0x1C00, 0x07),
             (0x1B00, 0x3F),
             (0x1C00, 0x08),
             (0x1B00, 0x0F),
-        ]);
+        ];
         // Algorithm 7 on both outputs with a full level and the fastest attack
         // of operator 1 of OPM channel 0.
         let fm_writes: Vec<(u16, u8)> = [
@@ -1929,11 +1917,16 @@ mod tests {
         .into_iter()
         .flat_map(|(register, value)| [(0x0700, register), (0x0701, value)])
         .collect();
-        let fm = sound_onset(&fm_writes);
-        assert!(
-            psg.abs_diff(fm) <= 2,
-            "the PSG sounds at frame {psg} and the FM at frame {fm}"
-        );
+        for writes in [&psg_writes[..], &fm_writes] {
+            let expected = sound_delay(1, writes);
+            for steps in [60, 3_600] {
+                let delay = sound_delay(steps, writes);
+                assert!(
+                    delay.abs_diff(expected) <= 2,
+                    "{delay} frames after {steps} steps and {expected} after one step"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2305,5 +2298,76 @@ mod tests {
     fn audio_frames_follow_the_elapsed_time_of_uneven_steps() {
         assert_frames_follow_the_elapsed_time(|| make_bus(X1Model::X1));
         assert_frames_follow_the_elapsed_time(|| make_bus(X1Model::X1Turbo));
+    }
+
+    fn write_psg(bus: &mut X1Bus, register: u8, value: u8) {
+        bus.io_write(0x1C00, register);
+        bus.io_write(0x1B00, value);
+    }
+
+    #[test]
+    fn psg_register_write_steps_at_its_exact_cycle() {
+        // The common delay of the mixer in frames.
+        const DELAY: f64 = 47.0;
+        const CHANNEL_LEVEL: f64 = 1.0 / 3.0;
+        for cycle in [1_001u64, 7_777, 12_345] {
+            let mut bus = make_bus(X1Model::X1);
+            bus.set_current_cycle(cycle);
+            write_psg(&mut bus, 7, 0x3F);
+            write_psg(&mut bus, 8, 0x0F);
+            bus.set_current_cycle(40_000);
+            let mut output = [0.0; 4_096];
+            let count = bus.generate_audio_samples(1.0, &mut output);
+            let missing: f64 = output[..count]
+                .iter()
+                .step_by(2)
+                .map(|sample| 1.0 - f64::from(*sample) / CHANNEL_LEVEL)
+                .sum();
+            let expected = cycle as f64 * 48_000.0 / f64::from(bus.clocks.main_clock_hz);
+            let error = missing - 0.5 - DELAY - expected;
+            assert!(error.abs() < 1e-3, "{error} frames");
+        }
+    }
+
+    #[test]
+    fn restored_bus_continues_the_psg_bit_identically() {
+        let play = |bus: &mut X1Bus| {
+            let mut frames = Vec::new();
+            for step in 1..=20 {
+                if step == 10 {
+                    write_psg(bus, 8, 0x1F);
+                }
+                bus.set_current_cycle(100_000 + step * 20_000);
+                let mut output = [0.0; 600];
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                frames.extend_from_slice(&output[..count]);
+            }
+            frames
+        };
+        let mut bus = make_bus(X1Model::X1);
+        for (register, value) in [
+            (0, 0x35),
+            (6, 3),
+            (7, 0x2E),
+            (8, 12),
+            (10, 9),
+            (11, 90),
+            (13, 14),
+        ] {
+            write_psg(&mut bus, register, value);
+        }
+        bus.set_current_cycle(50_000);
+        bus.generate_audio_samples(1.0, &mut [0.0; 20]);
+        bus.set_current_cycle(100_000);
+        write_psg(&mut bus, 0, 0x41);
+        let state = bus.capture_runtime_state().expect("the state is captured");
+        let mut restored = make_bus(X1Model::X1);
+        restored
+            .restore_runtime_state(state)
+            .expect("the state is restored");
+
+        let expected = play(&mut bus);
+        assert!(expected.iter().any(|sample| *sample > 0.1));
+        assert_eq!(play(&mut restored), expected);
     }
 }

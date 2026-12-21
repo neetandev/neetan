@@ -391,8 +391,6 @@ impl<T: TraceSink> Fm7Bus<T> {
             sample_rate,
         };
         let cycle_clock = Clock::new(Rate::from_hertz(model.main_clock_hz()));
-        let mut psg = Ay38910::new();
-        psg.configure_audio(PSG_CLOCK_HZ, cycle_clock);
         let mut bus = Self {
             model,
             clocks,
@@ -423,7 +421,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             sub_nmi_masked: false,
             sub_beep_requested: false,
             sub_reset_pending: false,
-            psg,
+            psg: Ay38910::new(PSG_CLOCK_HZ, 1, cycle_clock),
             psg_command: 0,
             psg_data_latch: 0,
             opn: if model.has_opn() {
@@ -1221,6 +1219,9 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.mixer
             .open_block(self.cycle_clock.time(self.current_cycle));
         self.beeper.write(&mut self.mixer);
+        if self.opn.is_none() {
+            self.psg.write(&mut self.mixer);
+        }
         let count = self.mixer.read(volume, output);
         let output = &mut output[..count];
 
@@ -1228,8 +1229,6 @@ impl<T: TraceSink> Fm7Bus<T> {
         if let Some(opn) = &mut self.opn {
             opn.generate_samples(self.current_cycle, main_clock_hz, volume, output);
             self.apply_opn_timers();
-        } else {
-            self.psg.mix_samples(self.current_cycle, volume, output);
         }
         count
     }
@@ -2253,5 +2252,79 @@ mod tests {
             })
             .sum();
         assert_eq!(frames, STEPS * step_cycles * SAMPLE_RATE / cpu_clock_hz);
+    }
+
+    fn write_psg(bus: &mut Fm7Bus, register: u8, value: u8) {
+        for (command, data) in [(3, register), (2, value)] {
+            bus.write_psg_command(0);
+            bus.write_psg_data(data);
+            bus.write_psg_command(command);
+        }
+    }
+
+    #[test]
+    fn psg_register_write_steps_at_its_exact_cycle() {
+        // The common delay of the mixer in frames.
+        const DELAY: f64 = 47.0;
+        const CHANNEL_LEVEL: f64 = 1.0 / 3.0;
+        for cycle in [1_001u64, 7_777, 12_345] {
+            let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+            bus.set_current_cycle(cycle);
+            write_psg(&mut bus, 7, 0x3F);
+            write_psg(&mut bus, 8, 0x0F);
+            bus.set_current_cycle(40_000);
+            let mut output = [0.0; 4_096];
+            let count = bus.generate_audio_samples(1.0, &mut output);
+            let missing: f64 = output[..count]
+                .iter()
+                .step_by(2)
+                .map(|sample| 1.0 - f64::from(*sample) / CHANNEL_LEVEL)
+                .sum();
+            let expected = cycle as f64 * 48_000.0 / f64::from(bus.clocks.main_clock_hz);
+            let error = missing - 0.5 - DELAY - expected;
+            assert!(error.abs() < 1e-3, "{error} frames");
+        }
+    }
+
+    #[test]
+    fn restored_bus_continues_the_psg_bit_identically() {
+        let play = |bus: &mut Fm7Bus| {
+            let mut frames = Vec::new();
+            for step in 1..=20 {
+                if step == 10 {
+                    write_psg(bus, 8, 0x1F);
+                }
+                bus.set_current_cycle(100_000 + step * 20_000);
+                let mut output = [0.0; 600];
+                let count = bus.generate_audio_samples(1.0, &mut output);
+                frames.extend_from_slice(&output[..count]);
+            }
+            frames
+        };
+        let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+        for (register, value) in [
+            (0, 0x35),
+            (6, 3),
+            (7, 0x2E),
+            (8, 12),
+            (10, 9),
+            (11, 90),
+            (13, 14),
+        ] {
+            write_psg(&mut bus, register, value);
+        }
+        bus.set_current_cycle(50_000);
+        bus.generate_audio_samples(1.0, &mut [0.0; 20]);
+        bus.set_current_cycle(100_000);
+        write_psg(&mut bus, 0, 0x41);
+        let state = bus.capture_runtime_state().expect("the state is captured");
+        let mut restored = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+        restored
+            .restore_runtime_state(state)
+            .expect("the state is restored");
+
+        let expected = play(&mut bus);
+        assert!(expected.iter().any(|sample| *sample > 0.1));
+        assert_eq!(play(&mut restored), expected);
     }
 }

@@ -1,6 +1,7 @@
 //! MSX YM2149 wiring.
 
 use device::psg::Ym2149;
+use step_synthesis::StereoMixer;
 
 use super::controller::{MsxControllerDevice, MsxControllerPort};
 use crate::clock::CYCLE_CLOCK;
@@ -31,14 +32,12 @@ impl MsxPsg {
     /// Creates the machine PSG and its two controller ports.
     pub(crate) fn new(
         keyboard_layout_bit: u8,
-        input_clock_numerator: u64,
-        input_clock_denominator: u32,
+        master_clock_hz: u32,
+        clock_divisor: u32,
         cpu_clock_hz: u32,
     ) -> Self {
-        let mut psg = Ym2149::new();
-        psg.configure_audio_rational(input_clock_numerator, input_clock_denominator, CYCLE_CLOCK);
         Self {
-            psg,
+            psg: Ym2149::new(master_clock_hz, clock_divisor, CYCLE_CLOCK),
             controllers: [MsxControllerPort::new(), MsxControllerPort::new()],
             keyboard_layout_bit,
             kana_led: false,
@@ -53,7 +52,7 @@ impl MsxPsg {
 
     /// Writes the selected PSG register.
     pub(crate) fn data_write(&mut self, value: u8, current_cycle: u64) {
-        self.psg.data_w_at(value, current_cycle);
+        self.psg.data_w(value, current_cycle);
         self.apply_port_b_output(current_cycle);
     }
 
@@ -122,9 +121,9 @@ impl MsxPsg {
         Ok(())
     }
 
-    /// Adds the PSG sound up to `frame_end_cycle` to the stereo samples.
-    pub(crate) fn mix_samples(&mut self, frame_end_cycle: u64, volume: f32, output: &mut [f32]) {
-        self.psg.mix_samples(frame_end_cycle, volume, output);
+    /// Writes the PSG sound of the open block of `mixer`.
+    pub(crate) fn write(&mut self, mixer: &mut StereoMixer) {
+        self.psg.write(mixer);
     }
 
     /// Applies PSG port B to both controller ports.

@@ -99,11 +99,12 @@ fn render(bus: &mut Pc9801Bus<NoTrace>) -> Vec<[f32; 2]> {
     output.as_chunks::<2>().0.to_vec()
 }
 
-/// Counts the rising steps of one side of the audio.
+/// Counts the rising steps of one side of the audio through the middle of a square wave.
 fn rising_edges(audio: &[[f32; 2]], side: usize) -> usize {
+    const MIDDLE_LEVEL: f32 = 1.0 / 12.0;
     audio
         .windows(2)
-        .filter(|pair| pair[1][side] - pair[0][side] > 0.05)
+        .filter(|pair| pair[0][side] < MIDDLE_LEVEL && pair[1][side] >= MIDDLE_LEVEL)
         .count()
 }
 
@@ -154,6 +155,26 @@ fn tone_of_the_first_psg_plays_on_the_left() {
     let audio = render(&mut bus);
     assert!((99..=101).contains(&rising_edges(&audio, 0)));
     assert_eq!(rising_edges(&audio, 1), 0);
+}
+
+#[test]
+fn register_write_steps_at_its_exact_cycle() {
+    // The common delay of the mixer in frames.
+    const DELAY: f64 = 47.0;
+    const CHANNEL_LEVEL: f64 = 1.0 / 6.0;
+    for cycle in [1_001u64, 77_777] {
+        let mut bus = setup_amd98_bus(MachineModel::PC9801VM);
+        bus.set_current_cycle(cycle);
+        write_psg1(&mut bus, 7, 0xBF);
+        write_psg1(&mut bus, 8, 0x0F);
+        let missing: f64 = render(&mut bus)
+            .iter()
+            .map(|frame| 1.0 - f64::from(frame[0]) / CHANNEL_LEVEL)
+            .sum();
+        let expected = cycle as f64 * f64::from(OUTPUT_SAMPLE_RATE) / f64::from(bus.cpu_clock_hz());
+        let error = missing - 0.5 - DELAY - expected;
+        assert!(error.abs() < 1e-3, "{error} frames");
+    }
 }
 
 #[test]
