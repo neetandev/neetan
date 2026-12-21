@@ -84,8 +84,9 @@ impl<T: TraceSink> AtBus<T> {
                     self.pit.channels[2].last_load_cycle = self.current_cycle;
                 }
                 self.timer2_gate = effects.timer2_gate;
-                self.beeper.set_buzzer_enabled(
-                    effects.timer2_gate && effects.speaker_data,
+                self.beeper.set_gates(
+                    effects.speaker_data,
+                    effects.timer2_gate,
                     self.current_cycle,
                 );
             }
