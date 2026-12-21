@@ -151,6 +151,21 @@
       "version": "2026.12.3"
     },
     {
+      "title": "Wings",
+      "title-original": "ウィングス",
+      "developer": "Broderbund Japan",
+      "publisher": "Broderbund Japan",
+      "year": 1989,
+      "genre": "Shooter",
+      "notes": {
+        "en": "Long loading after the title screen is normal",
+        "ja": "タイトル画面の後、読み込みが長く続きますが、正常な動作です"
+      },
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.9"
+    },
+    {
       "title": "Ys",
       "title-original": "イース",
       "developer": "Nihon Falcom",
