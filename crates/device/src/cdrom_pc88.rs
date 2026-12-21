@@ -562,6 +562,7 @@ impl Pc88Cdrom {
     fn execute_command(&mut self) {
         let opcode = self.command[0];
         self.data.clear();
+        self.data_position = 0;
         match opcode {
             CMD_TEST_UNIT_READY => {
                 if self.has_disc() {
@@ -1023,6 +1024,18 @@ mod tests {
         assert_eq!(run_command(&mut cdrom, &read_10), SCSI_GOOD);
         assert!(cdrom.take_drive_access());
         assert!(!cdrom.take_drive_access());
+    }
+
+    #[test]
+    fn capture_state_after_a_command_restores_without_stale_data_position() {
+        let mut cdrom = ready_cdrom();
+        let read_10 = [CMD_READ_10, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+        assert_eq!(run_command(&mut cdrom, &read_10), SCSI_GOOD);
+        let test_unit_ready = [CMD_TEST_UNIT_READY, 0, 0, 0, 0, 0];
+        assert_eq!(run_command(&mut cdrom, &test_unit_ready), SCSI_GOOD);
+        let state = cdrom.capture_state();
+        assert_eq!(state.data_position, 0);
+        cdrom.restore_state(state).unwrap();
     }
 
     #[test]
