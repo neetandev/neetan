@@ -966,6 +966,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
     fn write_pit_counter(&mut self, channel: usize, value: u8) {
         let result = self.pit.write_counter(channel, value);
         if result == WriteResult::Skip {
+            if channel == 1 && self.pit.waits_for_second_byte(1) {
+                self.beeper.write_first_count_byte(self.current_cycle);
+            }
             return;
         }
 
@@ -999,7 +1002,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Passes the new count of channel 1 to the beeper. The mode bits 6 and 7 select the modes 2
     /// and 3. A running counter of these modes takes the count at a boundary of its period.
     fn load_beeper_count(&mut self, mode: u8, is_running: bool) {
-        let count = self.pit.square_wave_ticks(1);
+        let count = self.pit.count_ticks(1);
         let boundary = match mode {
             2 | 6 if is_running => ReloadBoundary::Period,
             3 | 7 if is_running => ReloadBoundary::HalfPeriod,
@@ -1029,6 +1032,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.clocks.cpu_clock_hz,
             self.clocks.pit_clock_hz,
         );
+        if channel == 1 && is_mode_set {
+            self.beeper.write_control_word(value, self.current_cycle);
+        }
         if channel == 0 && is_mode_set {
             self.clear_pic_irq(0);
             self.pit.channels[0].flag |= PIT_FLAG_I;

@@ -1,4 +1,4 @@
-//! Square wave beeper with a gate.
+//! Beeper with a PIT channel and a gate.
 //!
 //! Two hardware variants exist (per undoc98 `io_tcu.txt`):
 //!
@@ -11,13 +11,24 @@
 //!   drives a 1-bit DAC speaker, so the beep frequency follows the PIT ch1
 //!   reload value.
 //!
-//! The tone changes at ticks of the PIT clock, the gate at cycles of the CPU
-//! clock. The square wave has the mode 3 shape of the PIT: the high part of an
-//! odd period is one tick longer than the low part.
+//! The output of the counter follows the mode of the PIT channel:
 //!
-//! The speaker gets the output of the counter only while the buzzer is enabled. The output of a
-//! counter with a closed gate is high, and the buzzer bit alone drives the speaker. A capacitor
-//! removes the mean level: a tone swings around 0, and a level that is held decays to 0.
+//! * Mode 0: low from the control word or a new count on, and high after the count. A closed gate
+//!   stops the count.
+//! * Mode 1: high, with a low pulse of the length of the count after a rising gate.
+//! * Modes 2 and 3: a square wave with the shape of mode 3. The high part of an odd period is one
+//!   tick longer than the low part. A closed gate holds the output high.
+//! * Modes 4 and 5: high. The strobe of one tick is omitted.
+//!
+//! A control word sets the output at once: low in mode 0 and high in the other modes. A stream of
+//! counts in mode 0 or 1 is sound with pulse width modulation.
+//!
+//! The counter changes its output at ticks of the PIT clock. Register writes and gates change it at
+//! cycles of the CPU clock.
+//!
+//! The speaker gets the output of the counter only while the buzzer is enabled. The buzzer bit alone
+//! drives the speaker while the output of the counter is high. A capacitor removes the mean level: a
+//! tone swings around 0, and a level that is held decays to 0.
 
 use std::{iter, mem};
 
@@ -60,16 +71,25 @@ pub struct BeeperState {
     /// Period of the last count written to the PIT channel of the beeper in ticks. The value is 0
     /// before the first count.
     pub pit_reload: u32,
+    /// Mode of the last control word.
+    counter_mode: CounterMode,
     /// Changes after the last written block in time order.
     events: Vec<BeeperEvent>,
-    /// Tone at `next_tick`.
+    /// Output of the counter at `next_tick`.
+    output: CounterOutput,
+    /// Tone of [`CounterOutput::Tone`].
     tone: Tone,
     /// Count that waits for its boundary in the tone.
     waiting_reload: Option<WaitingReload>,
+    /// Count of the low pulse in the modes 0 and 1.
+    pulse: Pulse,
     /// Gates at `next_tick`.
     gates: Gates,
     /// Level of the speaker at `next_tick` while its input has no tone.
     held_level: f32,
+    /// Correction of the next decay step in level ticks. It holds the difference between the past
+    /// level of the step and `held_level`.
+    decay_correction: f32,
     /// First PIT tick that is not written.
     next_tick: u64,
     source: LevelSource,
@@ -85,23 +105,120 @@ struct Gates {
     counter: bool,
 }}
 
+save_state::runtime_state_enum! {
+/// Mode of the PIT counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CounterMode {
+    /// Mode 0.
+    TerminalCount = 0,
+    /// Mode 1.
+    OneShot = 1,
+    /// Modes 2 and 3.
+    Periodic = 2,
+    /// Modes 4 and 5.
+    Strobe = 3,
+}}
+
+impl CounterMode {
+    /// Mode of a control word. The mode bits 6 and 7 select the modes 2 and 3.
+    fn from_control_word(control_word: u8) -> Self {
+        match (control_word >> 1) & 7 {
+            0 => Self::TerminalCount,
+            1 => Self::OneShot,
+            4 | 5 => Self::Strobe,
+            _ => Self::Periodic,
+        }
+    }
+}
+
+save_state::runtime_state_enum! {
+/// Output of the PIT counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CounterOutput {
+    /// The tone of the modes 2 and 3.
+    Tone = 0,
+    /// High until the next write or trigger.
+    High = 1,
+    /// Low until the next count.
+    Low = 2,
+    /// Low until the end of the pulse.
+    Pulse = 3,
+    /// Low with a pulse that is stopped by the gate.
+    StoppedPulse = 4,
+    /// High until the load tick of the pulse.
+    Triggered = 5,
+}}
+
 save_state::runtime_state! {
-/// One change of the gates or of the PIT counter.
+/// Count of a low pulse in ticks of the PIT clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pulse {
+    /// First tick that decreases the count. The tick before it loads the count.
+    start_tick: u64,
+    count: u32,
+}}
+
+impl Pulse {
+    /// Creates a pulse with the load of `count` at `load_tick`.
+    fn new(count: u32, load_tick: u64) -> Self {
+        Self {
+            start_tick: load_tick + 1,
+            count,
+        }
+    }
+
+    /// Tick that loads the count.
+    fn load_tick(self) -> u64 {
+        self.start_tick.saturating_sub(1)
+    }
+
+    /// Tick that decreases the count to 0.
+    fn end_tick(self) -> u64 {
+        self.load_tick().saturating_add(u64::from(self.count))
+    }
+
+    /// Returns the rest of the pulse from `tick` on. The tick is not after the end.
+    fn stopped_at(self, tick: u64) -> Self {
+        let elapsed = tick.saturating_sub(self.start_tick);
+        Self {
+            start_tick: self.start_tick.max(tick),
+            count: self.count.saturating_sub(elapsed as u32),
+        }
+    }
+
+    /// Returns the pulse that counts again from `tick` on.
+    fn continued_at(self, tick: u64) -> Self {
+        Self {
+            start_tick: self.start_tick.max(tick),
+            count: self.count,
+        }
+    }
+}
+
+save_state::runtime_state! {
+/// One change of the gates or one write to the PIT channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BeeperEvent {
     cycle: u64,
-    load: Option<CounterLoad>,
+    kind: EventKind,
+    /// The mode after the change.
+    mode: CounterMode,
+    /// The last written count.
+    reload: u32,
+    /// Start of a new count in the running tone. Without it a new period starts at once.
+    boundary: Option<ReloadBoundary>,
     /// The gates after the change.
     gates: Gates,
 }}
 
-save_state::runtime_state! {
-/// Load of the PIT counter.
+save_state::runtime_state_enum! {
+/// Kind of a [`BeeperEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CounterLoad {
-    reload: u32,
-    /// Start of the new count in the running tone. Without it a new period starts at once.
-    boundary: Option<ReloadBoundary>,
+enum EventKind {
+    Gates = 0,
+    ControlWord = 1,
+    FirstCountByte = 2,
+    Count = 3,
 }}
 
 save_state::runtime_state! {
@@ -213,9 +330,22 @@ impl Tone {
 /// Input of the speaker.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpeakerInput {
+    /// Low without a counter output.
+    Off,
     Low,
     High,
     Tone,
+}
+
+impl SpeakerInput {
+    /// Voltage of the input. A tone has its mean voltage.
+    fn voltage(self) -> f32 {
+        match self {
+            Self::Off | Self::Low => 0.0,
+            Self::High => SPEAKER_SWING,
+            Self::Tone => BEEPER_LEVEL,
+        }
+    }
 }
 
 /// Beeper device.
@@ -244,14 +374,18 @@ impl Beeper {
                 buzzer_enabled: false,
                 counter_gate: true,
                 pit_reload: reload,
+                counter_mode: CounterMode::Periodic,
                 events: Vec::with_capacity(RESERVED_EVENTS),
+                output: CounterOutput::Tone,
                 tone: Tone::new(reload, 0),
                 waiting_reload: None,
+                pulse: Pulse::new(0, 0),
                 gates: Gates {
                     buzzer: false,
                     counter: true,
                 },
                 held_level: 0.0,
+                decay_correction: 0.0,
                 next_tick: 0,
                 source: LevelSource::new(cycle_clock),
             },
@@ -291,17 +425,39 @@ impl Beeper {
     }
 
     /// Changes the buzzer and the gate of the PIT channel together at `cycle`. A rising gate
-    /// starts a new period of the tone.
+    /// starts a new period of the tone and the pulse of mode 1.
     pub fn set_gates(&mut self, buzzer_enabled: bool, counter_gate: bool, cycle: u64) {
         if (buzzer_enabled, counter_gate) != (self.state.buzzer_enabled, self.state.counter_gate) {
             self.state.buzzer_enabled = buzzer_enabled;
             self.state.counter_gate = counter_gate;
-            self.log(cycle, None);
+            self.log(cycle, EventKind::Gates, None);
         }
     }
 
-    /// Loads the PIT counter at `cycle`. The tone starts a new period of `reload` ticks. A period
-    /// below 2 ticks is silent.
+    /// Writes a control word of the PIT channel with a new mode at `cycle`. The counter waits for
+    /// a count.
+    ///
+    /// The rules of [`Self::set_pit_reload`] for [`BeeperKind::Fixed`] apply.
+    pub fn write_control_word(&mut self, control_word: u8, cycle: u64) {
+        match self.kind {
+            BeeperKind::Fixed { .. } => {}
+            BeeperKind::PitDriven => {
+                self.state.counter_mode = CounterMode::from_control_word(control_word);
+                self.log(cycle, EventKind::ControlWord, None);
+            }
+        }
+    }
+
+    /// Writes the first byte of a count with two bytes at `cycle`. It stops the count of mode 0.
+    pub fn write_first_count_byte(&mut self, cycle: u64) {
+        if self.state.counter_mode == CounterMode::TerminalCount {
+            self.log(cycle, EventKind::FirstCountByte, None);
+        }
+    }
+
+    /// Writes a complete count of `reload` ticks to the PIT counter at `cycle`. The tone starts a
+    /// new period. A period below 2 ticks is silent. Mode 0 starts a low pulse, and mode 1 keeps
+    /// the count for the next rising gate.
     ///
     /// On [`BeeperKind::Fixed`] machines (PC-9801 first/E/F/M) PIT ch1 is the
     /// memory-refresh generator and writes must not change the audible tone -
@@ -323,15 +479,18 @@ impl Beeper {
             BeeperKind::Fixed { .. } => {}
             BeeperKind::PitDriven => {
                 self.state.pit_reload = reload;
-                self.log(cycle, Some(CounterLoad { reload, boundary }));
+                self.log(cycle, EventKind::Count, boundary);
             }
         }
     }
 
-    fn log(&mut self, cycle: u64, load: Option<CounterLoad>) {
+    fn log(&mut self, cycle: u64, kind: EventKind, boundary: Option<ReloadBoundary>) {
         self.state.events.push(BeeperEvent {
             cycle,
-            load,
+            kind,
+            mode: self.state.counter_mode,
+            reload: self.state.pit_reload,
+            boundary,
             gates: Gates {
                 buzzer: self.state.buzzer_enabled,
                 counter: self.state.counter_gate,
@@ -346,26 +505,9 @@ impl Beeper {
             let tick = self
                 .pit_clock
                 .ticks_before(self.cycle_clock.time(event.cycle));
-            self.write_tone(mixer, tick);
-            if let Some(CounterLoad { reload, boundary }) = event.load {
-                self.state.waiting_reload =
-                    boundary.map(|boundary| WaitingReload { reload, boundary });
-                if boundary.is_none() {
-                    self.change_input(|state| state.tone = Tone::new(reload, tick));
-                }
-            }
-            if event.gates != self.state.gates {
-                let restarts = event.gates.counter && !self.state.gates.counter;
-                self.change_input(|state| {
-                    state.gates = event.gates;
-                    if restarts {
-                        let reload = match state.waiting_reload.take() {
-                            Some(waiting) => waiting.reload,
-                            None => state.tone.reload,
-                        };
-                        state.tone = Tone::new(reload, tick);
-                    }
-                });
+            self.write_ticks(mixer, tick);
+            self.change_input(tick, |state| state.apply(event, tick));
+            if event.kind != EventKind::Count || event.mode != CounterMode::Periodic {
                 // The tick before the cycle gives the level at the cycle.
                 let level = self.level(tick.saturating_sub(1));
                 self.state.source.set_clock(self.cycle_clock);
@@ -373,19 +515,16 @@ impl Beeper {
             }
         }
         self.state.events = events;
-        self.write_tone(mixer, self.pit_clock.ticks_before(mixer.block_end()));
+        self.write_ticks(mixer, self.pit_clock.ticks_before(mixer.block_end()));
     }
 
-    /// Writes the tone from the next tick up to `end_tick` and starts a waiting count.
-    fn write_tone(&mut self, mixer: &mut StereoMixer, end_tick: u64) {
-        if let Some(WaitingReload { reload, boundary }) = self.state.waiting_reload {
-            let tone = self.state.tone;
-            let start_tick = tone.boundary_tick(self.state.next_tick, boundary);
-            if start_tick < end_tick {
-                self.write_wave(mixer, start_tick);
-                self.change_input(|state| state.tone = tone.with_reload(reload, start_tick));
-                self.state.waiting_reload = None;
-            }
+    /// Writes the sound from the next tick up to `end_tick` and runs the counter.
+    fn write_ticks(&mut self, mixer: &mut StereoMixer, end_tick: u64) {
+        while let Some(tick) = self.state.output_change_tick()
+            && tick < end_tick
+        {
+            self.write_wave(mixer, tick);
+            self.change_input(tick, |state| state.change_output(tick));
         }
         self.write_wave(mixer, end_tick);
     }
@@ -409,10 +548,18 @@ impl Beeper {
         }
     }
 
-    /// Writes the held level from `start_tick` up to `end_tick` and lets it decay.
+    /// Ticks of one decay step.
+    fn decay_step_ticks(&self) -> u32 {
+        (self.pit_clock_hz / DECAY_STEP_HERTZ).max(1)
+    }
+
+    /// Writes the held level from `start_tick` up to `end_tick` and lets it decay. A decay step is
+    /// proportional to the mean level since the last step.
     fn write_held_level(&mut self, mixer: &mut StereoMixer, start_tick: u64, end_tick: u64) {
-        let step_ticks = u64::from((self.pit_clock_hz / DECAY_STEP_HERTZ).max(1));
+        let step_ticks = u64::from(self.decay_step_ticks());
+        let correction_factor = (1.0 - DECAY_FACTOR) / step_ticks as f32;
         let mut level = self.state.held_level;
+        let mut correction = self.state.decay_correction;
         let mut next_tick = start_tick;
         let changes = iter::from_fn(|| {
             if next_tick >= end_tick {
@@ -420,12 +567,13 @@ impl Beeper {
             }
             let tick = next_tick;
             if tick.is_multiple_of(step_ticks) {
-                level *= DECAY_FACTOR;
+                level = level * DECAY_FACTOR - correction * correction_factor;
+                correction = 0.0;
                 if level.abs() < DECAY_END {
                     level = 0.0;
                 }
             }
-            next_tick = if level == 0.0 {
+            next_tick = if level == 0.0 && correction == 0.0 {
                 end_tick
             } else {
                 (tick / step_ticks + 1) * step_ticks
@@ -434,34 +582,49 @@ impl Beeper {
         });
         self.write_changes(mixer, changes);
         self.state.held_level = level;
+        self.state.decay_correction = correction;
     }
 
-    /// Applies `change` to the gates or to the tone and adds the step of the speaker input to the
-    /// held level.
-    fn change_input(&mut self, change: impl FnOnce(&mut BeeperState)) {
+    /// Applies `change` to the counter or to the gates at `tick` and adds the step of the speaker
+    /// input to the held level.
+    fn change_input(&mut self, tick: u64, change: impl FnOnce(&mut BeeperState)) {
         let previous = self.speaker_input();
         change(&mut self.state);
-        match (previous, self.speaker_input()) {
-            (_, SpeakerInput::Tone) => self.state.held_level = 0.0,
-            (SpeakerInput::Tone, SpeakerInput::High) => self.state.held_level = BEEPER_LEVEL,
-            (SpeakerInput::Low, SpeakerInput::High) => self.state.held_level += SPEAKER_SWING,
-            (SpeakerInput::High, SpeakerInput::Low) => self.state.held_level -= SPEAKER_SWING,
-            (SpeakerInput::Tone | SpeakerInput::Low, SpeakerInput::Low)
-            | (SpeakerInput::High, SpeakerInput::High) => {}
+        let input = self.speaker_input();
+        let step = input.voltage() - previous.voltage();
+        match (previous, input) {
+            (_, SpeakerInput::Tone) | (SpeakerInput::Tone, SpeakerInput::Off) => {
+                self.state.held_level = 0.0;
+                self.state.decay_correction = 0.0;
+            }
+            (SpeakerInput::Tone, SpeakerInput::Low | SpeakerInput::High) => {
+                self.state.held_level = step;
+            }
+            (
+                SpeakerInput::Off | SpeakerInput::Low | SpeakerInput::High,
+                SpeakerInput::Off | SpeakerInput::Low | SpeakerInput::High,
+            ) => {
+                let step_ticks = u64::from(self.decay_step_ticks());
+                let past_ticks = (tick + step_ticks - 1) % step_ticks + 1;
+                self.state.decay_correction -= step * past_ticks as f32;
+                self.state.held_level += step;
+            }
         }
     }
 
     /// Input of the speaker at the next tick.
     fn speaker_input(&self) -> SpeakerInput {
-        let Gates { buzzer, counter } = self.state.gates;
-        if !buzzer {
-            SpeakerInput::Low
-        } else if !counter {
-            SpeakerInput::High
-        } else if self.state.tone.reload < LOWEST_RELOAD {
-            SpeakerInput::Low
-        } else {
-            SpeakerInput::Tone
+        if !self.state.gates.buzzer {
+            return SpeakerInput::Off;
+        }
+        match self.state.output {
+            CounterOutput::Tone if !self.state.gates.counter => SpeakerInput::High,
+            CounterOutput::Tone if self.state.tone.reload < LOWEST_RELOAD => SpeakerInput::Off,
+            CounterOutput::Tone => SpeakerInput::Tone,
+            CounterOutput::High | CounterOutput::Triggered => SpeakerInput::High,
+            CounterOutput::Low | CounterOutput::Pulse | CounterOutput::StoppedPulse => {
+                SpeakerInput::Low
+            }
         }
     }
 
@@ -488,6 +651,112 @@ impl Beeper {
             tone.level(tick)
         } else {
             tone.mean_level()
+        }
+    }
+}
+
+impl BeeperState {
+    /// Applies `event`. The counter gets it at `tick`, the first tick from its cycle on.
+    fn apply(&mut self, event: BeeperEvent, tick: u64) {
+        let opens = event.gates.counter && !self.gates.counter;
+        let closes = !event.gates.counter && self.gates.counter;
+        self.gates = event.gates;
+        match event.kind {
+            EventKind::Gates if opens => self.open_counter_gate(event, tick),
+            EventKind::Gates if closes && self.output == CounterOutput::Pulse => {
+                if event.mode == CounterMode::TerminalCount {
+                    self.pulse = self.pulse.stopped_at(tick);
+                    self.output = CounterOutput::StoppedPulse;
+                }
+            }
+            EventKind::Gates => {}
+            EventKind::ControlWord => {
+                self.waiting_reload = None;
+                self.output = match event.mode {
+                    CounterMode::TerminalCount => CounterOutput::Low,
+                    CounterMode::OneShot | CounterMode::Periodic | CounterMode::Strobe => {
+                        CounterOutput::High
+                    }
+                };
+            }
+            EventKind::FirstCountByte => self.output = CounterOutput::Low,
+            EventKind::Count => self.load_count(event, tick),
+        }
+    }
+
+    /// Opens the gate of the counter at `tick`.
+    fn open_counter_gate(&mut self, event: BeeperEvent, tick: u64) {
+        match (event.mode, self.output) {
+            (CounterMode::TerminalCount, CounterOutput::StoppedPulse) => {
+                self.pulse = self.pulse.continued_at(tick);
+                self.output = CounterOutput::Pulse;
+            }
+            (CounterMode::OneShot, output) if event.reload > 0 => {
+                self.pulse = Pulse::new(event.reload, tick);
+                if output != CounterOutput::Pulse {
+                    self.output = CounterOutput::Triggered;
+                }
+            }
+            (CounterMode::Periodic, CounterOutput::Tone) => {
+                let reload = match self.waiting_reload.take() {
+                    Some(waiting) => waiting.reload,
+                    None => self.tone.reload,
+                };
+                self.tone = Tone::new(reload, tick);
+            }
+            _ => {}
+        }
+    }
+
+    /// Loads a complete count at `tick`.
+    fn load_count(&mut self, event: BeeperEvent, tick: u64) {
+        let reload = event.reload;
+        match (event.mode, event.boundary) {
+            (CounterMode::TerminalCount, _) => {
+                self.pulse = Pulse::new(reload, tick);
+                self.output = if self.gates.counter {
+                    CounterOutput::Pulse
+                } else {
+                    CounterOutput::StoppedPulse
+                };
+            }
+            (CounterMode::Periodic, Some(boundary)) if self.output == CounterOutput::Tone => {
+                self.waiting_reload = Some(WaitingReload { reload, boundary });
+            }
+            (CounterMode::Periodic, _) => {
+                self.waiting_reload = None;
+                self.tone = Tone::new(reload, tick);
+                self.output = CounterOutput::Tone;
+            }
+            (CounterMode::OneShot | CounterMode::Strobe, _) => {}
+        }
+    }
+
+    /// Next tick with a change that the counter makes without a write.
+    fn output_change_tick(&self) -> Option<u64> {
+        let tick = match self.output {
+            CounterOutput::Tone => {
+                let boundary = self.waiting_reload?.boundary;
+                self.tone.boundary_tick(self.next_tick, boundary)
+            }
+            CounterOutput::Triggered => self.pulse.load_tick(),
+            CounterOutput::Pulse => self.pulse.end_tick(),
+            CounterOutput::High | CounterOutput::Low | CounterOutput::StoppedPulse => return None,
+        };
+        Some(tick.max(self.next_tick))
+    }
+
+    /// Makes the change of [`Self::output_change_tick`] at `tick`.
+    fn change_output(&mut self, tick: u64) {
+        match self.output {
+            CounterOutput::Tone => {
+                if let Some(waiting) = self.waiting_reload.take() {
+                    self.tone = self.tone.with_reload(waiting.reload, tick);
+                }
+            }
+            CounterOutput::Triggered => self.output = CounterOutput::Pulse,
+            CounterOutput::Pulse => self.output = CounterOutput::High,
+            CounterOutput::High | CounterOutput::Low | CounterOutput::StoppedPulse => {}
         }
     }
 }
@@ -541,6 +810,9 @@ mod tests {
         Gates(bool, bool),
         Load(u32),
         Reload(u32, ReloadBoundary),
+        /// Control word with a mode.
+        Mode(u8),
+        FirstByte,
     }
 
     const SCENE_END: u64 = 400_000;
@@ -571,6 +843,8 @@ mod tests {
             }
             Action::Load(reload) => beeper.set_pit_reload(reload, cycle),
             Action::Reload(reload, boundary) => beeper.defer_pit_reload(reload, boundary, cycle),
+            Action::Mode(mode) => beeper.write_control_word(mode << 1, cycle),
+            Action::FirstByte => beeper.write_first_count_byte(cycle),
         }
     }
 
@@ -603,28 +877,55 @@ mod tests {
 
     /// Steps a counter tick by tick and writes its level at every cycle of a change.
     fn play_reference(actions: &[(u64, Action)], reload: u32, end: u64) -> Vec<f32> {
+        const DECAY_TICKS: u64 = 49;
+        let (mut mode, mut has_tone) = (3, true);
         let (mut reload, mut count) = (reload, 0);
         let (mut gate_open, mut counter_gate) = (false, true);
-        // Voltages of the speaker input and of the capacitor. The low output is at 0.
-        let (mut charge, mut previous_input) = (0.0f64, None);
         let mut waiting_load = None;
         let mut waiting_reload = None;
+        // Output of the counter without a tone, with the count of the one shot and its latch.
+        let (mut output, mut latch) = (true, 0);
+        let (mut waiting_shot, mut shot) = (None, None);
+        // Voltage of the capacitor and sum of the speaker input since its last step.
+        let (mut charge, mut input_sum) = (0.0f64, 0.0);
+        let mut previous_input = Some(0.0);
         let mut changes = Vec::new();
         for cycle in 0..end {
+            let tick = cycle.div_ceil(CYCLES_PER_TICK);
             for &(_, action) in actions.iter().filter(|(at, _)| *at == cycle) {
                 match action {
                     Action::Gate(enabled) => gate_open = enabled,
                     Action::Gates(enabled, gate) => {
                         if gate && !counter_gate {
-                            let waiting = waiting_reload.take().map(|(reload, _)| reload);
-                            waiting_load = waiting_load.or(waiting).or(Some(reload));
+                            if mode == 1 {
+                                waiting_shot = Some(latch);
+                            } else if has_tone {
+                                let waiting = waiting_reload.take().map(|(reload, _)| reload);
+                                waiting_load = waiting_load.or(waiting).or(Some(reload));
+                            }
                         }
                         (gate_open, counter_gate) = (enabled, gate);
                     }
-                    Action::Load(reload) => {
+                    Action::Mode(new_mode) => {
+                        (mode, has_tone, output) = (new_mode, false, new_mode != 0);
+                        (waiting_load, waiting_reload) = (None, None);
+                        (waiting_shot, shot) = (None, None);
+                    }
+                    Action::FirstByte if mode == 0 => {
+                        (output, waiting_shot, shot) = (false, None, None);
+                    }
+                    Action::FirstByte => {}
+                    Action::Load(reload) | Action::Reload(reload, _) if mode == 0 => {
+                        (output, waiting_shot, shot) = (false, Some(reload), None);
+                    }
+                    Action::Load(reload) | Action::Reload(reload, _) if mode == 1 => latch = reload,
+                    Action::Load(_) | Action::Reload(..) if mode > 3 => {}
+                    Action::Reload(reload, boundary) if has_tone => {
+                        waiting_reload = Some((reload, boundary));
+                    }
+                    Action::Load(reload) | Action::Reload(reload, _) => {
                         (waiting_load, waiting_reload) = (Some(reload), None);
                     }
-                    Action::Reload(reload, boundary) => waiting_reload = Some((reload, boundary)),
                 }
             }
             if cycle % CYCLES_PER_TICK == 0 {
@@ -633,7 +934,7 @@ mod tests {
                     count = 0;
                 }
                 if let Some(value) = waiting_load.take() {
-                    (reload, count) = (value, 0);
+                    (reload, count, has_tone) = (value, 0, true);
                 }
                 if let Some((value, boundary)) = waiting_reload {
                     let falls = boundary == ReloadBoundary::HalfPeriod
@@ -645,21 +946,40 @@ mod tests {
                         waiting_reload = None;
                     }
                 }
-            }
-            let input = match (gate_open, counter_gate) {
-                (true, false) => Some(1.0),
-                (true, true) if reload > 1 => None,
-                (false, _) | (true, true) => Some(0.0),
-            };
-            charge = match (previous_input, input) {
-                (_, None) => 0.5,
-                (None, Some(0.0)) => 0.0,
-                (_, Some(input)) if cycle % (CYCLES_PER_TICK * 49) == 0 => {
-                    charge + (input - charge) / 1_024.0
+                if let Some(value) = waiting_shot.take() {
+                    (shot, output) = (Some(value), false);
+                } else if let Some(value) = shot
+                    && (mode == 1 || counter_gate)
+                {
+                    shot = (value > 1).then_some(value - 1);
+                    output = shot.is_none();
                 }
-                (_, Some(_)) => charge,
+            }
+            let is_off = !gate_open || (has_tone && counter_gate && reload < 2);
+            let input = if is_off {
+                Some(0.0)
+            } else if has_tone {
+                (!counter_gate).then_some(1.0)
+            } else {
+                Some(f64::from(output))
             };
+            match (previous_input, input) {
+                (_, None) => charge = 0.5,
+                (None, Some(input)) => {
+                    charge = if is_off { 0.0 } else { charge };
+                    let past_ticks = (tick + DECAY_TICKS - 1) % DECAY_TICKS + 1;
+                    input_sum = input * past_ticks as f64;
+                }
+                (Some(_), Some(_)) => {}
+            }
             previous_input = input;
+            if cycle % CYCLES_PER_TICK == 0 {
+                if tick % DECAY_TICKS == 0 && input.is_some() {
+                    charge += (input_sum / DECAY_TICKS as f64 - charge) / 1_024.0;
+                    input_sum = 0.0;
+                }
+                input_sum += input.unwrap_or(0.0);
+            }
             let high = f64::from(count < reload.div_ceil(2));
             let level = (input.unwrap_or(high) - charge) as f32;
             if changes.last().is_none_or(|(_, last)| *last != level) {
@@ -781,6 +1101,161 @@ mod tests {
             for (output, expected) in output.iter().zip(&expected) {
                 assert!((output - expected).abs() < 2e-5);
             }
+        }
+    }
+
+    /// Compares `scene` with the stepped counter for every block split.
+    fn assert_scene_matches(name: &str, scene: &[(u64, Action)], end: u64) {
+        let expected = play_reference(scene, 0, end);
+        assert!(expected.iter().any(|sample| sample.abs() > 0.1), "{name}");
+        for block_cycles in [end, 39_936, 1_237, 4, 3] {
+            let output = play(
+                &mut beeper(BeeperKind::PitDriven),
+                &mut StereoMixer::default(),
+                scene,
+                block_cycles,
+                0..end,
+            );
+            assert_eq!(output.len(), expected.len());
+            for (frame, (output, expected)) in output.iter().zip(&expected).enumerate() {
+                let error = (output - expected).abs();
+                assert!(error < 3e-5, "{name}, frame {frame}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_count_matches_a_stepped_counter_for_every_block_split() {
+        let scene = [
+            (0, Action::Gate(true)),
+            (1_001, Action::Mode(0)),
+            (5_000, Action::Load(1_000)),
+            // The count ends at the tick of the next count and one tick before it.
+            (20_000, Action::Load(100)),
+            (20_400, Action::Load(100)),
+            (20_804, Action::Load(1)),
+            (30_002, Action::Load(3_000)),
+            (35_000, Action::FirstByte),
+            (45_003, Action::Load(500)),
+            (45_402, Action::Gates(true, false)),
+            (50_001, Action::Gates(true, true)),
+            // The gate closes before the load tick, and it opens after a new count.
+            (60_001, Action::Load(700)),
+            (60_002, Action::Gates(true, false)),
+            (60_003, Action::Gates(true, true)),
+            (70_001, Action::Gates(true, false)),
+            (70_100, Action::Load(300)),
+            (75_000, Action::Gates(true, true)),
+            (90_000, Action::Load(5_000)),
+            (95_000, Action::Gates(false, true)),
+            (100_000, Action::Gates(true, true)),
+            (130_000, Action::Load(5_000)),
+            (135_000, Action::Mode(0)),
+            (160_000, Action::Load(65_536)),
+        ];
+        assert_scene_matches("mode 0", &scene, 500_000);
+    }
+
+    #[test]
+    fn one_shot_matches_a_stepped_counter_for_every_block_split() {
+        let trigger = |cycle| {
+            [
+                (cycle, Action::Gates(true, false)),
+                (cycle + 1, Action::Gates(true, true)),
+            ]
+        };
+        let mut scene = vec![
+            (0, Action::Gates(true, false)),
+            (1_001, Action::Mode(1)),
+            (2_000, Action::Load(1_000)),
+        ];
+        scene.extend(trigger(9_002));
+        // The new count waits for the next trigger.
+        scene.push((9_500, Action::Load(200)));
+        scene.extend(trigger(20_000));
+        // A trigger during the pulse starts it again.
+        scene.extend(trigger(20_401));
+        // The closed gate keeps the count running.
+        scene.push((30_000, Action::Load(2_000)));
+        scene.extend(trigger(31_000));
+        scene.push((32_000, Action::Gates(true, false)));
+        scene.push((50_000, Action::Mode(1)));
+        assert_scene_matches("mode 1", &scene, 100_000);
+    }
+
+    #[test]
+    fn control_word_sets_the_output_at_once() {
+        for mode in 0..=5 {
+            let scene = [
+                (0, Action::Load(999)),
+                (0, Action::Gate(true)),
+                (50_002, Action::Mode(mode)),
+                (150_001, Action::Load(777)),
+                (200_001, Action::Mode(mode)),
+                (250_003, Action::Reload(1_400, ReloadBoundary::HalfPeriod)),
+                (300_002, Action::Mode(3)),
+                (300_005, Action::Load(600)),
+            ];
+            assert_scene_matches(&format!("mode {mode}"), &scene, SCENE_END);
+        }
+    }
+
+    /// Counts of a sine wave with 16000 counts a second and the control word before them.
+    fn pulse_width_stream(cycles: std::ops::Range<u64>) -> Vec<(u64, Action)> {
+        const COUNT_CYCLES: u64 = 499;
+        let mut actions = vec![
+            (cycles.start, Action::Mode(0)),
+            (cycles.start, Action::Gate(true)),
+        ];
+        for cycle in cycles.step_by(COUNT_CYCLES as usize) {
+            let sine = (cycle as f64 * std::f64::consts::TAU / 18_000.0).sin();
+            actions.push((cycle, Action::Load((62.0 + 50.0 * sine) as u32)));
+        }
+        actions
+    }
+
+    #[test]
+    fn pulse_width_stream_matches_a_stepped_counter_for_every_block_split() {
+        assert_scene_matches("stream", &pulse_width_stream(1_001..500_000), 500_000);
+    }
+
+    #[test]
+    fn restored_beeper_continues_a_pulse_width_stream_bit_identically() {
+        const END: u64 = 400_000;
+        const COUNT_CYCLES: u64 = 499;
+        let stream = pulse_width_stream(0..END);
+        // The splits are at different places of a pulse. One count waits in the log.
+        for split in [200_000, 200_077, 200_400] {
+            let mut mixer = StereoMixer::default();
+            let mut original = beeper(BeeperKind::PitDriven);
+            play(&mut original, &mut mixer, &stream, 39_936, 0..split);
+            let waiting = split.div_ceil(COUNT_CYCLES) * COUNT_CYCLES;
+            apply(&mut original, waiting, Action::Load(90));
+
+            let encoded = save_state::encode_runtime_state(&original.capture_state());
+            let decoded =
+                save_state::decode_runtime_state::<BeeperState>(&encoded, 1 << 16).unwrap();
+            let mut restored = beeper(BeeperKind::PitDriven);
+            restored.restore_state(decoded).unwrap();
+            assert_eq!(restored.state(), original.state());
+            let mut restored_mixer = StereoMixer::default();
+            restored_mixer.restore_state(mixer.capture_state()).unwrap();
+
+            let rest: Vec<_> = stream
+                .iter()
+                .copied()
+                .filter(|(cycle, _)| *cycle > waiting)
+                .collect();
+            let expected = play(&mut original, &mut mixer, &rest, 39_936, split..END);
+            let output = play(
+                &mut restored,
+                &mut restored_mixer,
+                &rest,
+                39_936,
+                split..END,
+            );
+            assert!(output.iter().any(|sample| sample.abs() > 0.1));
+            assert_eq!(output, expected);
         }
     }
 
@@ -1006,6 +1481,7 @@ mod tests {
                     let start = block * 39_936;
                     for change in 0..500 {
                         let cycle = start + change * 79;
+                        beeper.write_control_word((change as u8 % 6) << 1, cycle);
                         beeper.set_buzzer_enabled(change % 2 == 0, cycle);
                         beeper.set_pit_reload(20 + change as u32, cycle);
                         beeper.defer_pit_reload(30, ReloadBoundary::HalfPeriod, cycle);

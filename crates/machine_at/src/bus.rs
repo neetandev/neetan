@@ -1546,7 +1546,7 @@ mod tests {
         temporary::TemporaryFile,
     };
     use device::{beeper::Beeper, cdrom::CdImage, disk::HddImage, floppy::FloppyImage};
-    use step_synthesis::StereoMixer;
+    use step_synthesis::{Clock, LevelSource, Rate, StereoMixer};
 
     use super::AtBus;
     use crate::{config::PIT_CLOCK_HZ, rom::LoadedRoms, scheduler::EventAt};
@@ -2170,11 +2170,142 @@ mod tests {
     #[test]
     fn beeper_without_a_valid_count_is_silent() {
         let one = [(0x43, 0xB6), (0x42, 0x01), (0x42, 0x00)];
-        let zero_without_a_period = [(0x43, 0xB0), (0x42, 0x00), (0x42, 0x00)];
-        for writes in [&[][..], &one[..], &zero_without_a_period[..]] {
+        for writes in [&[][..], &one[..]] {
             let frames = beeper_frames(writes, 4_800);
             assert!(frames.iter().all(|sample| *sample == 0.0), "{writes:?}");
         }
+    }
+
+    /// Frames of the settled part of a sound.
+    const SETTLED_FRAMES: usize = 4_800;
+
+    /// Frequency of the sine wave in a stream of counts. The settled part holds 44 periods.
+    const SINE_HERTZ: f64 = 440.0;
+
+    /// Returns the cycles and the counts of a sine wave for 0.4 seconds at 16000 counts a second.
+    fn sine_counts(cpu_clock_hz: u32, middle: f64, amplitude: f64) -> Vec<(u64, u8)> {
+        (0..6_400)
+            .map(|index| {
+                let seconds = f64::from(index) / 16_000.0;
+                let sine = (std::f64::consts::TAU * SINE_HERTZ * seconds).sin();
+                let cycle = (seconds * f64::from(cpu_clock_hz)).round() as u64;
+                (cycle, (middle + amplitude * sine).round() as u8)
+            })
+            .collect()
+    }
+
+    /// Steps the counter tick by tick. Every count starts a low pulse, and `falls_at_write` selects
+    /// the start of the pulse at the write or at the next tick. A capacitor removes the mean level.
+    fn stepped_pulses(
+        counts: &[(u64, u8)],
+        clocks: [Clock; 2],
+        pit_clock_hz: u32,
+        falls_at_write: bool,
+        end: u64,
+    ) -> Vec<f32> {
+        let [cycle_clock, pit_clock] = clocks;
+        // The time constant is 1024 steps of about 25 us with a whole number of ticks.
+        let decay = 1.0 / f64::from(1_024 * (pit_clock_hz / 40_000));
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(cycle_clock.time(end));
+        let end_tick = pit_clock.ticks_before(cycle_clock.time(end));
+        let mut source = LevelSource::new(pit_clock);
+        let mut counts = counts.iter().peekable();
+        let (mut input, mut charge, mut remaining) = (0.0, 0.0, 0);
+        for tick in 0..end_tick {
+            let mut is_loaded = false;
+            while let Some((cycle, count)) = counts
+                .next_if(|(cycle, _)| pit_clock.ticks_before(cycle_clock.time(*cycle)) <= tick)
+            {
+                (input, remaining, is_loaded) = (0.0, u32::from(*count), true);
+                if falls_at_write {
+                    source.set_clock(cycle_clock);
+                    source.write_mono(&mut mixer, [1.0; 2], [(*cycle, -charge as f32)]);
+                }
+            }
+            if !is_loaded && remaining > 0 {
+                remaining -= 1;
+                input = f64::from(remaining == 0);
+            }
+            source.set_clock(pit_clock);
+            source.write_mono(&mut mixer, [1.0; 2], [(tick, (input - charge) as f32)]);
+            charge += (input - charge) * decay;
+        }
+        let mut output = vec![0.0; 40_000];
+        let count = mixer.read(1.0, &mut output);
+        output[..count].iter().copied().step_by(2).collect()
+    }
+
+    /// Returns the level of the sine wave and the level of all other tones below 5 kHz in relation
+    /// to it. The level is negative for an inverted wave.
+    fn sine_level_and_distortion(frames: &[f32]) -> (f64, f64) {
+        let frames = &frames[frames.len() - SETTLED_FRAMES..];
+        // The sound has a delay of 47 frames.
+        let project = |hertz: f64| {
+            let [mut sine, mut cosine] = [0.0; 2];
+            for (frame, sample) in frames.iter().enumerate() {
+                let phase = std::f64::consts::TAU * hertz * (frame as f64 - 47.0) / 48_000.0;
+                sine += f64::from(*sample) * phase.sin();
+                cosine += f64::from(*sample) * phase.cos();
+            }
+            [sine, cosine].map(|sum| sum * 2.0 / SETTLED_FRAMES as f64)
+        };
+        let [level, _] = project(SINE_HERTZ);
+        let other_power: f64 = (2..500)
+            .map(|bin| f64::from(bin) * 10.0)
+            .filter(|hertz| *hertz != SINE_HERTZ)
+            .map(|hertz| project(hertz).iter().map(|part| part * part).sum::<f64>())
+            .sum();
+        (level, other_power.sqrt() / level.abs())
+    }
+
+    #[test]
+    fn stream_of_counts_plays_a_sine_wave() {
+        const AMPLITUDE: f64 = 28.0;
+        // Mode 1 starts a pulse with the rising timer gate.
+        for (control, mode) in [(0x90, 0), (0x92, 1)] {
+            let mut bus = plain_bus();
+            let counts = sine_counts(bus.clocks.cpu_clock_hz, 37.0, AMPLITUDE);
+            Bus::io_write_byte(&mut bus, 0x43, control);
+            Bus::io_write_byte(&mut bus, 0x61, 0x03);
+            let mut frames = Vec::new();
+            for (index, &(cycle, count)) in counts.iter().enumerate() {
+                let cycles = cycle - bus.current_cycle;
+                if index % 160 == 7 {
+                    play_cycles(&mut bus, cycles, &mut frames);
+                }
+                bus.set_current_cycle(cycle);
+                Bus::io_write_byte(&mut bus, 0x42, count);
+                if mode == 1 {
+                    Bus::io_write_byte(&mut bus, 0x61, 0x02);
+                    Bus::io_write_byte(&mut bus, 0x61, 0x03);
+                }
+            }
+            let end = u64::from(bus.clocks.cpu_clock_hz) * 2 / 5;
+            let cycles = end - bus.current_cycle;
+            play_cycles(&mut bus, cycles, &mut frames);
+
+            let clocks = [bus.cycle_clock, Clock::new(Rate::from_hertz(PIT_CLOCK_HZ))];
+            let expected = stepped_pulses(&counts, clocks, PIT_CLOCK_HZ, mode == 0, end);
+            assert_eq!(frames.len(), expected.len());
+            for (frame, (sample, expected)) in frames.iter().zip(&expected).enumerate() {
+                let error = (sample - expected).abs();
+                assert!(error < 1e-3, "mode {mode}, frame {frame}: {error}");
+            }
+            let (level, distortion) = sine_level_and_distortion(&frames);
+            let expected_level = -AMPLITUDE * 16_000.0 / f64::from(PIT_CLOCK_HZ);
+            assert!((level / expected_level - 1.0).abs() < 0.01, "{level}");
+            assert!(distortion < 0.05, "{distortion}");
+        }
+    }
+
+    #[test]
+    fn longest_count_in_mode_0_ends_after_65536_ticks() {
+        let writes = [(0x43, 0xB0), (0x42, 0x00), (0x42, 0x00)];
+        let frames = beeper_frames(&writes, 4_800);
+        // The count ends at frame 2636.4, and the sound has a delay of 47 frames.
+        assert!(frames[..2_636].iter().all(|sample| *sample == 0.0));
+        assert!((frames[2_736] - 0.95).abs() < 0.03, "{}", frames[2_736]);
     }
 
     #[test]

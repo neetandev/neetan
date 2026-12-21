@@ -965,7 +965,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.beeper
             .set_buzzer_enabled(self.system_ppi.state.port_c & 0x08 == 0, self.current_cycle);
         self.beeper
-            .set_pit_reload(self.pit.square_wave_ticks(1), self.current_cycle);
+            .write_control_word(self.pit.channels[1].ctrl, self.current_cycle);
+        self.beeper
+            .set_pit_reload(self.pit.count_ticks(1), self.current_cycle);
 
         // Mouse PPI: reset to defaults.
         let mouse_port_c = match self.machine_model {
