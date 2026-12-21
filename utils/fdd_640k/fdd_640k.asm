@@ -17,8 +17,22 @@ TRAP_PORT               equ 0x07ED
 MASTER_PIC_CMD          equ 0x00
 SLAVE_PIC_CMD           equ 0x08
 
-IPL_SEGMENT             equ 0x1FC0
-IPL_SIZE                equ 0x0100
+; Load segment and size of the IPL on an FM and on an MFM track.
+IPL_SEGMENT_FM          equ 0x1FE0
+IPL_SIZE_FM             equ 0x0200
+IPL_SEGMENT_MFM         equ 0x1FC0
+IPL_SIZE_MFM            equ 0x0400
+
+; INT 1Bh commands. Bit 6 of AH selects MFM, bit 5 turns the retries off.
+FDD_RECALIBRATE         equ 0x27
+FDD_READ_ID_FM          equ 0x2A
+FDD_READ_ID_MFM         equ 0x6A
+FDD_READ_FM             equ 0x06
+FDD_READ_MFM            equ 0x46
+
+; Far pointer to the loaded IPL.
+IPL_ENTRY               equ 0x04AC
+
 FDD_1M_DEVICE_BASE      equ 0x90
 FDD_640K_DEVICE_BASE    equ 0x70
 
@@ -154,23 +168,40 @@ boot_fdd_unit:
     clc
     ret
 
+; Boots from the unit in BL with the device type in BH. READ ID finds the
+; recording mode and the size code (CH) of track 0.
 boot_fdd_unit_with_base:
     or bl, bh
-    mov ax, 0x0600
     mov al, bl
-    push bx
-    mov cx, IPL_SEGMENT
-    mov es, cx
-    xor bp, bp
-    mov bx, IPL_SIZE
-    mov cx, 0x0100
-    xor dx, dx
-    mov dl, 0x01
+    mov ah, FDD_RECALIBRATE
     int 0x1B
-    pop bx
+    mov dh, 0x00
+    mov ah, FDD_READ_ID_FM
+    int 0x1B
+    jc .read_id_mfm
+    mov bx, IPL_SIZE_FM
+    mov si, IPL_SEGMENT_FM
+    mov ah, FDD_READ_FM
+    jmp short .load_ipl
+.read_id_mfm:
+    mov dh, 0x00
+    mov ah, FDD_READ_ID_MFM
+    int 0x1B
     jc .not_present
-    mov [0x0584], bl
-    call far IPL_SEGMENT:0x0000
+    mov bx, IPL_SIZE_MFM
+    mov si, IPL_SEGMENT_MFM
+    mov ah, FDD_READ_MFM
+.load_ipl:
+    mov cl, 0x00
+    mov dx, 0x0001
+    mov es, si
+    xor bp, bp
+    int 0x1B
+    jc .not_present
+    mov [0x0584], al
+    mov [IPL_ENTRY], bp
+    mov [IPL_ENTRY + 2], es
+    call far [IPL_ENTRY]
     clc
     ret
 .not_present:

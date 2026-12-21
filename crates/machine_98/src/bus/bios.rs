@@ -21,6 +21,7 @@ mod timer;
 
 use common::{Cpu, CpuAccess, SegmentRegister, inspect::capture_x86_snapshot, warn};
 use device::upd765a_fdc::Upd765aFdc;
+pub(super) use disk::FddCall;
 pub(super) use graphics::{PRXDUPD_5MHZ_ALLOWED, PRXDUPD_ADDRESS};
 pub(super) use port_writes::PORT_WRITE_CAPACITY;
 
@@ -448,8 +449,8 @@ mod tests {
         floppy::{
             FloppyImage,
             d88::{
-                D88_SINGLE_DENSITY_FLAG, D88_STATUS_NO_ID_ADDRESS_MARK, D88Disk, D88MediaType,
-                D88Sector,
+                D88_SINGLE_DENSITY_FLAG, D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_ID_ADDRESS_MARK,
+                D88Disk, D88MediaType, D88Sector,
             },
         },
     };
@@ -1259,6 +1260,102 @@ mod tests {
             };
             check_transfer_case(MachineModel::PC9801RA, &case);
         }
+    }
+
+    #[test]
+    fn int1bh_fdd_read_id_needs_the_density_and_mode_of_the_track() {
+        let cases = [
+            (D88MediaType::Disk2HD, false, (0x4A, 0x90), 0x00),
+            (D88MediaType::Disk2HD, false, (0x4A, 0x10), 0xE0),
+            (D88MediaType::Disk2HD, false, (0x4A, 0xF0), 0x00),
+            (D88MediaType::Disk2HD, false, (0x0A, 0x90), 0xE0),
+            (D88MediaType::Disk2HD, true, (0x0A, 0x90), 0x00),
+            (D88MediaType::Disk2HD, true, (0x4A, 0x90), 0xE0),
+            (D88MediaType::Disk2DD, false, (0x4A, 0x10), 0x00),
+            (D88MediaType::Disk2DD, false, (0x4A, 0xF0), 0xE0),
+            (D88MediaType::Disk2DD, false, (0x4A, 0x90), 0xE0),
+        ];
+        for (media_type, single_density, command, result) in cases {
+            let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VX, CpuMode::High, 48000);
+            let track = test_track(0, 1..=3, 1);
+            let track = if single_density {
+                recorded_in_fm(track)
+            } else {
+                track
+            };
+            bus.insert_floppy(0, test_floppy_of_media(media_type, track, Vec::new()), None);
+
+            assert_eq!(
+                int1bh_floppy_call(&mut bus, command, (0, 0, 0, 0), 0),
+                result,
+                "{media_type:?}, FM {single_density}, call {command:02X?}"
+            );
+        }
+    }
+
+    /// Runs the INT 1Bh read ID `ax` on cylinder 0, head 0 and returns AH and
+    /// the record number in DL.
+    fn int1bh_read_id_record(bus: &mut Pc9801Bus<NoTrace>, ax: u16) -> (u8, u8) {
+        let mut cpu = TestCpu::default();
+        cpu.set_ax(ax);
+        bus.hle_int1bh(&mut cpu);
+        (cpu.ah(), cpu.dl())
+    }
+
+    #[test]
+    fn int1bh_fdd_read_id_skips_a_sector_without_id_mark() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VX, CpuMode::High, 48000);
+        let track = without_id_mark(test_track(0, 1..=3, 1), 2);
+        bus.insert_floppy(0, test_floppy_from_tracks(track, Vec::new()), None);
+
+        let results = [(); 3].map(|()| int1bh_read_id_record(&mut bus, 0x4A90));
+        assert_eq!(results, [(0x00, 1), (0x00, 3), (0x00, 1)]);
+    }
+
+    #[test]
+    fn int1bh_fdd_read_id_retries_after_an_id_crc_error() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VX, CpuMode::High, 48000);
+        bus.insert_floppy(0, test_defect_floppy(D88_STATUS_ID_CRC_ERROR), None);
+
+        let results = [(); 3].map(|()| int1bh_read_id_record(&mut bus, 0x4A90));
+        assert_eq!(results, [(0x00, 1), (0x00, 3), (0x00, 1)]);
+        assert_eq!(int1bh_read_id_record(&mut bus, 0x6A90), (0xA0, 2));
+        assert_eq!(int1bh_read_id_record(&mut bus, 0x6A90), (0x00, 3));
+    }
+
+    #[test]
+    fn int1bh_fdd_read_id_reports_the_crc_error_after_eight_attempts() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VX, CpuMode::High, 48000);
+        let mut track = test_track(0, 1..=3, 1);
+        for sector in &mut track {
+            sector.status = D88_STATUS_ID_CRC_ERROR;
+        }
+        bus.insert_floppy(0, test_floppy_from_tracks(track, Vec::new()), None);
+
+        let results = [(); 5].map(|()| int1bh_read_id_record(&mut bus, 0x4A90));
+        assert_eq!(
+            results,
+            [(0xA0, 2), (0xA0, 1), (0xA0, 3), (0xA0, 2), (0xA0, 1)]
+        );
+    }
+
+    #[test]
+    fn int1bh_fdd_read_id_keeps_the_seek_of_a_failed_call() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VX, CpuMode::High, 48000);
+        let image = FloppyImage::from_hdm_bytes(&vec![0u8; 77 * 2 * 8 * 1024]).unwrap();
+        bus.insert_floppy(0, image, None);
+
+        let mut cpu = TestCpu::default();
+        cpu.set_ax(0x1A90);
+        cpu.set_cx(0x0002);
+        bus.hle_int1bh(&mut cpu);
+        assert_eq!(cpu.ah(), 0xE0);
+
+        let mut cpu = TestCpu::default();
+        cpu.set_ax(0x4A90);
+        bus.hle_int1bh(&mut cpu);
+        assert_eq!(cpu.ah(), 0x00);
+        assert_eq!(cpu.cl(), 2);
     }
 
     #[test]

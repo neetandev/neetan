@@ -422,9 +422,9 @@ fn fdd_hle_read_single_sector_copies_to_buffer() {
         bus.write_byte(0x20000 + index, 0x00);
     }
 
-    // AH=0x06 read, AL=0x70 (640KB FDD drive 0), BX=512, CL=0 (cyl), DH=0
+    // AH=0x46 MFM read, AL=0x70 (640KB FDD drive 0), BX=512, CL=0 (cyl), DH=0
     // (head), DL=1 (record), CH=2 (N=2 -> 512 bytes).
-    let frame = Fdd640kTestFrame::new(&mut bus, 0x0670, 0x0200, 0x0200, 0x0001, 0x0000, 0x2000);
+    let frame = Fdd640kTestFrame::new(&mut bus, 0x4670, 0x0200, 0x0200, 0x0001, 0x0000, 0x2000);
     bus.execute_fdd640k_hle(frame.ss_base, frame.sp);
 
     assert_eq!(frame.result_ah(&mut bus), 0x00, "read should succeed");
@@ -453,7 +453,7 @@ fn fdd_hle_read_90h_rejects_2dd_image_for_boot_fallback() {
 }
 
 #[test]
-fn fdd_hle_read_90h_uses_actual_128_byte_sectors_for_2hd_image() {
+fn fdd_hle_read_90h_needs_the_size_code_of_the_sectors() {
     let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::High, 48000);
     bus.insert_floppy(0, make_xanadu_style_2hd_floppy(), None);
 
@@ -461,17 +461,53 @@ fn fdd_hle_read_90h_uses_actual_128_byte_sectors_for_2hd_image() {
         bus.write_byte(0x20000 + index, 0x00);
     }
 
-    // The PC-9801F extension asks for one 256-byte sector (N=1), but this
-    // disk stores two 128-byte sectors (N=0), like Xanadu's IPL track.
+    // A read with N=1 finds no sector on a track of 128-byte sectors.
     let frame = Fdd640kTestFrame::new(&mut bus, 0x0690, 0x0100, 0x0100, 0x0001, 0x0000, 0x2000);
     bus.execute_fdd640k_hle(frame.ss_base, frame.sp);
+    assert_eq!(frame.result_ah(&mut bus), 0xC0, "no sector with N=1");
+    assert!(frame.result_cf(&mut bus));
+    assert_eq!(bus.read_byte(0x20000), 0x00);
 
+    // The size code of READ ID (CH) reads both sectors.
+    let frame = Fdd640kTestFrame::new(&mut bus, 0x0690, 0x0100, 0x0000, 0x0001, 0x0000, 0x2000);
+    bus.execute_fdd640k_hle(frame.ss_base, frame.sp);
     assert_eq!(frame.result_ah(&mut bus), 0x00, "read should succeed");
     assert!(!frame.result_cf(&mut bus));
     assert_eq!(bus.read_byte(0x20000), 0x11, "first sector copied");
     assert_eq!(bus.read_byte(0x2007F), 0x11, "end of first sector");
     assert_eq!(bus.read_byte(0x20080), 0x22, "second sector copied");
     assert_eq!(bus.read_byte(0x200FF), 0x22, "end of second sector");
+}
+
+#[test]
+fn fdd_hle_commands_need_the_recording_mode_of_the_track() {
+    // Verify, diagnostic read, write, read and read ID.
+    for function in [0x01u16, 0x02, 0x05, 0x06, 0x0A] {
+        for (mode, result) in [(0x40u16, 0x00u8), (0x00, 0xE0)] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::High, 48000);
+            bus.insert_floppy(0, make_test_2dd_floppy(), None);
+            let ax = (function | mode) << 8 | 0x70;
+            let frame = Fdd640kTestFrame::new(&mut bus, ax, 0x0200, 0x0200, 0x0001, 0, 0x2000);
+            bus.execute_fdd640k_hle(frame.ss_base, frame.sp);
+
+            assert_eq!(frame.result_ah(&mut bus), result, "AX={ax:04X}");
+            assert_eq!(frame.result_cf(&mut bus), result != 0, "AX={ax:04X}");
+        }
+    }
+}
+
+#[test]
+fn fdd_hle_verify_reports_a_missing_sector_and_keeps_the_memory() {
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::High, 48000);
+    bus.insert_floppy(0, make_test_2dd_floppy(), None);
+    bus.write_byte(0x20002, 0xAA);
+
+    for (record, result) in [(1u16, 0x00u8), (2, 0xC0)] {
+        let frame = Fdd640kTestFrame::new(&mut bus, 0x4170, 0x0200, 0x0200, record, 0, 0x2000);
+        bus.execute_fdd640k_hle(frame.ss_base, frame.sp);
+        assert_eq!(frame.result_ah(&mut bus), result, "record {record}");
+    }
+    assert_eq!(bus.read_byte(0x20002), 0xAA);
 }
 
 #[test]
@@ -492,8 +528,8 @@ fn fdd_hle_read_id_returns_chrn_in_registers() {
     let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::High, 48000);
     bus.insert_floppy(0, make_test_2dd_floppy(), None);
 
-    // AH=0x0A read-id, AL=0x70 (drive 0), CL=0 (cyl), DH=0 (head).
-    let frame = Fdd640kTestFrame::new(&mut bus, 0x0A70, 0, 0x0000, 0x0000, 0, 0);
+    // AH=0x4A MFM read-id, AL=0x70 (drive 0), CL=0 (cyl), DH=0 (head).
+    let frame = Fdd640kTestFrame::new(&mut bus, 0x4A70, 0, 0x0000, 0x0000, 0, 0);
     bus.execute_fdd640k_hle(frame.ss_base, frame.sp);
 
     assert_eq!(frame.result_ah(&mut bus), 0x00);
@@ -517,18 +553,18 @@ fn fdd_hle_write_modifies_image_and_reads_back() {
         bus.write_byte(0x20000 + index, 0xCC);
     }
 
-    // AH=0x05 write, AL=0x70, BX=512, CL=0, DH=0, DL=1, CH=2.
-    let frame = Fdd640kTestFrame::new(&mut bus, 0x0570, 0x0200, 0x0200, 0x0001, 0x0000, 0x2000);
+    // AH=0x45 MFM write, AL=0x70, BX=512, CL=0, DH=0, DL=1, CH=2.
+    let frame = Fdd640kTestFrame::new(&mut bus, 0x4570, 0x0200, 0x0200, 0x0001, 0x0000, 0x2000);
     bus.execute_fdd640k_hle(frame.ss_base, frame.sp);
 
     assert_eq!(frame.result_ah(&mut bus), 0x00, "write should succeed");
 
-    // Read back with AH=0x06 to a different buffer.
+    // Read back with AH=0x46 to a different buffer.
     for index in 0..SECTOR_512 as u32 {
         bus.write_byte(0x30000 + index, 0x00);
     }
     let read_frame =
-        Fdd640kTestFrame::new(&mut bus, 0x0670, 0x0200, 0x0200, 0x0001, 0x0000, 0x3000);
+        Fdd640kTestFrame::new(&mut bus, 0x4670, 0x0200, 0x0200, 0x0001, 0x0000, 0x3000);
     bus.execute_fdd640k_hle(read_frame.ss_base, read_frame.sp);
 
     assert_eq!(read_frame.result_ah(&mut bus), 0x00);
@@ -632,7 +668,7 @@ fn fdd_hle_summary_trace_emitted() {
     );
     bus.insert_floppy(0, make_test_2dd_floppy(), None);
 
-    let frame = Fdd640kTestFrame::new(&mut bus, 0x0670, 0x0200, 0x0200, 0x0001, 0x0000, 0x2000);
+    let frame = Fdd640kTestFrame::new(&mut bus, 0x4670, 0x0200, 0x0200, 0x0001, 0x0000, 0x2000);
     bus.execute_fdd640k_hle(frame.ss_base, frame.sp);
 
     let trace = bus.tracer();
@@ -648,7 +684,7 @@ fn fdd_hle_summary_trace_emitted() {
     };
     assert_eq!(
         field("function"),
-        Some(&common::OwnedTraceValue::Unsigned(0x06))
+        Some(&common::OwnedTraceValue::Unsigned(0x46))
     );
     assert_eq!(
         field("subfunction"),
