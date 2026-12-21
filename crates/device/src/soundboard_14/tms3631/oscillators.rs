@@ -20,6 +20,10 @@
 //! the feet 4', 8' and 16'. The 2' foot of the highest octave is the undivided
 //! TOS output.
 //!
+//! The highest key K49 is a C above the four octaves. A divider of its own makes
+//! C8 = FCLK/239 (Figure 3) for its 2' foot. 239 is half of the divisor 478 of C7.
+//! The feet 4', 8' and 16' of K49 are the notes C7, C6 and C5 of the chain.
+//!
 //! Example (p. 263, CLK): key 34 (data 0x2A, octave 2, note A) gives A = 440 Hz
 //! at FCLK = 440 * 284 * 2^4 = 1.999360 MHz. The TOS output is
 //! 1999360 / 284 = 7040 Hz. The octave 2 divides it by 2 and the 16' foot by 8:
@@ -41,12 +45,31 @@
 //! half period of the 2' foot = divisor * 2^(3 - octave) ticks
 //! ```
 //!
-//! # Phase of the channels
+//! # Common dividers
 //!
-//! The chip has one TOS and one divider chain for all channels, and all its
-//! outputs are synchronous (p. 266, wired OR). This model gives each channel its
-//! own dividers. They hold their phase while the channel is silent, and a new
-//! key continues the phase.
+//! The chip has one TOS and one divider chain for all channels (Figures 2 and 3,
+//! p. 262). The latch of a channel only selects the outputs of the chain through
+//! the sound cross point matrix. All outputs of the chip are synchronous (p. 266,
+//! wired OR).
+//!
+//! The model counts the ticks since the reset for the whole chip. The count always
+//! runs, also with all channels off. The state of every divider follows from it:
+//!
+//! ```text
+//! feet counter = floor(ticks / half period of the 2' foot) mod 16
+//! bit 0 = 2' foot, bit 1 = 4' foot, bit 2 = 8' foot, bit 3 = 16' foot
+//! ```
+//!
+//! A new key or a new enable mask changes the selection at its CPU cycle. Channels
+//! with the same key have the same phase.
+//!
+//! Assumptions of the model without a source in the datasheet:
+//!
+//! - All twelve notes and C8 start in phase at the reset with a low level.
+//! - A SYNC pulse leaves the running dividers unchanged. The datasheet uses it to
+//!   start the TOS and the dividers after power on (p. 263).
+//! - The dividers run from the reset on. The model leaves out the sound protector,
+//!   which keeps the chip silent before the first SYNC pulse (p. 263).
 
 use save_state::StateValidationError;
 
@@ -94,9 +117,11 @@ const TOP_OCTAVE_DIVISORS: [u32; 12] = [
 
 /// Bits D4 to D1 of a key: the note (datasheet Figure 4, p. 264).
 ///
-/// 0 is silent, 1 is C, 2 is C#, ..., 12 is B. The chip has 49 keys. Key 49 (data
-/// 0x3D) is the C above the highest octave with its own divider FCLK/239
-/// (Figure 3). This model keeps key 49 silent, like the undefined notes 14 and 15.
+/// 0 is silent, 1 is C, 2 is C#, ..., 12 is B. The chip has 49 keys. The note 13
+/// exists only in the high octave as [`HIGHEST_KEY`].
+///
+/// The datasheet does not define the note 13 of the octaves 0 to 2 and the notes 14
+/// and 15 of all octaves. Their silence is an assumption of the model.
 const KEY_NOTE_MASK: u8 = 0x0F;
 /// Position of the bits D6 and D5 of a key: the octave (datasheet Figure 4).
 ///
@@ -106,6 +131,21 @@ const KEY_OCTAVE_SHIFT: u32 = 4;
 pub(super) const KEY_MASK: u8 = 0x3F;
 /// Highest octave of a key. Its 2' foot is the undivided TOS output.
 const HIGHEST_OCTAVE: u32 = 3;
+
+/// Key 49 of Figure 4 (p. 264): data 111101, the C above the high octave.
+const HIGHEST_KEY: u8 = 0x3D;
+/// Divisor of the 2' foot of [`HIGHEST_KEY`] from Figure 3 (p. 262): C8 = FCLK/239.
+///
+/// The value is half of the divisor 478 of C7. The feet at both clocks:
+///
+/// ```text
+/// foot  signal  1.999360 MHz  board clock 1.9968 MHz
+/// 2'    C8      8365.52 Hz    8354.81 Hz
+/// 4'    C7      4182.76 Hz    4177.41 Hz
+/// 8'    C6      2091.38 Hz    2088.70 Hz
+/// 16'   C5      1045.69 Hz    1044.35 Hz
+/// ```
+const HIGHEST_KEY_DIVISOR: u32 = 239;
 
 /// Default foot volumes, in `[2', 4', 8', 16']` order.
 ///
@@ -126,17 +166,41 @@ const FEET_MASK: u8 = 0x0F;
 
 /// Bits by which the feet mix is scaled up in 16 bit levels.
 const LEVEL_SHIFT: u32 = 5;
-/// Default output gain of a channel.
-const DEFAULT_CHANNEL_LEVEL: i32 = 15;
-/// Output gain of the center channels CH1 and CH2: 15 << 5 = 480.
-const CENTER_LEVEL: i32 = DEFAULT_CHANNEL_LEVEL << LEVEL_SHIFT;
-/// Output gain of the side channels CH3 to CH8.
-const SIDE_LEVEL: i32 = DEFAULT_CHANNEL_LEVEL;
-/// Weight of a center channel against a side channel: 480 / 15 = 32.
+/// Default output gain of a channel. All channels have the same gain.
 ///
-/// This balance belongs to this model. The datasheet has no levels for the mix of
-/// the channels.
-const CENTER_WEIGHT: i32 = CENTER_LEVEL / SIDE_LEVEL;
+/// The equal gain agrees with the example synthesizer of the article (Figure 16,
+/// p. 270). See [`CH1_AMPLITUDE`]. The value 15 belongs to this model.
+const DEFAULT_CHANNEL_LEVEL: i32 = 15;
+/// Amplitude of CH1 in units of the 2' foot of the other channels: sqrt(85).
+///
+/// CH1 has only a 2' output (Figure 9(b), p. 266). Figure 16 (p. 270) shows the mix
+/// of the example synthesizer of the article:
+///
+/// ```text
+/// foot output     diode 1S1588, 33k to the control voltage of the foot, 33k to
+///                 the channel amplifier
+/// channel         amplifier 4558 with 9.8k feedback, 33k to the sum
+/// control voltage one slider for each foot length, common to all channels.
+///                 CH1 uses the voltage of the 2' feet.
+/// ```
+///
+/// All channels have the same resistors. CH2 to CH8 have equal levels in this
+/// circuit. CH1 has the level of one 2' foot of another channel. With the feet
+/// weights 1, 2, 4 and 8 this is an amplitude of 1 unit. Its RMS ratio to another
+/// channel is 1 / sqrt(85) = 0.108 or -19.3 dB.
+///
+/// The article does not describe the PC-9801-14 board. The mix of the board has no
+/// source here. The model deliberately deviates from the example synthesizer: CH1
+/// gets the RMS level of the feet mix of the other channels with the same key.
+///
+/// The RMS of a square wave with a duty of 50 % is its amplitude. The four feet have
+/// the frequency ratios 1:2:4:8 and the mean product of two of them is 0. The
+/// squares of the RMS levels add up:
+///
+/// ```text
+/// sqrt(1^2 + 2^2 + 4^2 + 8^2) = sqrt(1 + 4 + 16 + 64) = sqrt(85) = 9.2195
+/// ```
+const CH1_AMPLITUDE: f32 = 9.219_544;
 
 /// Gain of the board in the mix of the machine. This value belongs to this model
 /// and has no source in the datasheet.
@@ -145,24 +209,34 @@ const MIX_GAIN: i32 = 4;
 const FULL_SCALE: f32 = 32_768.0;
 /// Output level for one unit of [`Oscillators::levels`].
 ///
-/// One unit is the 2' foot of a side channel. Its 16 bit level is
+/// One unit is the 2' foot of a channel with four feet. Its 16 bit level is
 /// `(1 << 5) * 15 = 480`. The output level is `480 * 4 / 32768 = 0.05859375`.
 ///
-/// The peaks of the channels follow from it:
+/// The peaks and the RMS levels of the channels follow from it:
 ///
 /// ```text
-/// CH1         1 * 32 * 0.05859375 =  1.875       both sides
-/// CH2        15 * 32 * 0.05859375 = 28.125       both sides
-/// CH3 to CH5 15 *      0.05859375 =  0.87890625  left
-/// CH6 to CH8 15 *      0.05859375 =  0.87890625  right
+///             peak                                RMS
+/// CH1         sqrt(85) * 0.05859375 = 0.54020768  0.54020768  both sides
+/// CH2               15 * 0.05859375 = 0.87890625  0.54020768  both sides
+/// CH3 to CH5        15 * 0.05859375 = 0.87890625  0.54020768  left
+/// CH6 to CH8        15 * 0.05859375 = 0.87890625  0.54020768  right
 /// ```
-pub(super) const OUTPUT_SCALE: f32 = ((SIDE_LEVEL << LEVEL_SHIFT) * MIX_GAIN) as f32 / FULL_SCALE;
+///
+/// CH2 to CH8 have the same four outputs (Figure 9(b), p. 266). Their equal level
+/// follows from the equal outputs with equal mixing resistors, as in the example
+/// synthesizer (Figure 16, p. 270). Equal resistors on the PC-9801-14 board, the
+/// level of CH1, the sides and the total gain are assumptions of the model.
+pub(super) const OUTPUT_SCALE: f32 =
+    ((DEFAULT_CHANNEL_LEVEL << LEVEL_SHIFT) * MIX_GAIN) as f32 / FULL_SCALE;
 
 /// Ticks of half a period of the 2' foot. A silent key gives `None`.
 ///
 /// The half period of the TOS output is `divisor / 2` clocks or `divisor` ticks.
-/// Every octave below the highest one doubles it.
+/// Every octave below the highest one doubles it. [`HIGHEST_KEY`] has its own divider.
 fn half_period(key: u8) -> Option<u32> {
+    if key & KEY_MASK == HIGHEST_KEY {
+        return Some(HIGHEST_KEY_DIVISOR);
+    }
     let note = usize::from(key & KEY_NOTE_MASK).checked_sub(1)?;
     let octave = u32::from((key & KEY_MASK) >> KEY_OCTAVE_SHIFT);
     let divisor = TOP_OCTAVE_DIVISORS.get(note)?;
@@ -188,74 +262,24 @@ fn feet_mix(feet: u8) -> i32 {
         .sum()
 }
 
-save_state::runtime_state! {
-/// Oscillator of one channel with its octave dividers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Oscillator {
-    /// Ticks of half a period of the 2' foot for the last audible key.
-    half_period: u32,
-    /// Ticks since the last edge of the 2' foot.
-    count: u32,
-    /// Levels of the feet as a counter of the edges. See [`FEET_MASK`].
-    feet: u8,
-    /// Whether the present key is audible.
-    has_key: bool,
-}}
-
-impl Oscillator {
-    /// Creates an oscillator without a key.
-    const fn new() -> Self {
-        Self {
-            half_period: TOP_OCTAVE_DIVISORS[0],
-            count: 0,
-            feet: 0,
-            has_key: false,
-        }
-    }
-
-    /// Changes the key. The phase stays the same.
-    fn set_key(&mut self, key: u8) {
-        let half_period = half_period(key);
-        self.has_key = half_period.is_some();
-        if let Some(half_period) = half_period {
-            self.count = self.count * half_period / self.half_period;
-            self.half_period = half_period;
-        }
-    }
-
-    /// Counts `ticks`.
-    fn advance(&mut self, ticks: u64) {
-        let count = u64::from(self.count) + ticks;
-        let half_period = u64::from(self.half_period);
-        let edges = count / half_period;
-        self.feet = self.feet.wrapping_add(edges as u8) & FEET_MASK;
-        self.count = (count % half_period) as u32;
-    }
-
-    /// Level of the 2' foot alone.
-    const fn shortest_foot_level(&self) -> i32 {
-        if self.feet & 1 != 0 {
-            DEFAULT_FEET[0]
-        } else {
-            -DEFAULT_FEET[0]
-        }
-    }
-
-    /// Whether the chip can reach this state.
-    fn is_valid(&self) -> bool {
-        self.feet <= FEET_MASK
-            && self.count < self.half_period
-            && (0..=KEY_MASK).any(|key| half_period(key) == Some(self.half_period))
+/// Level of the 2' foot alone with the volume 1 of [`DEFAULT_FEET`].
+const fn shortest_foot(feet: u8) -> i32 {
+    if feet & 1 != 0 {
+        DEFAULT_FEET[0]
+    } else {
+        -DEFAULT_FEET[0]
     }
 }
 
 save_state::runtime_state! {
-/// Oscillators at the end of the written sound.
+/// Common dividers and the selection of the channels at the end of the written sound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Oscillators {
-    channels: [Oscillator; CHANNELS],
+    /// Latched keys of CH1 to CH8.
+    keys: [u8; CHANNELS],
+    /// Enabled channels. Bit 0 is CH1.
     enable_mask: u8,
-    /// Number of counted ticks.
+    /// Number of counted ticks since the reset. It holds the state of all dividers.
     elapsed_ticks: u64,
 }}
 
@@ -263,7 +287,7 @@ impl Oscillators {
     /// Creates the oscillators without keys and with all channels disabled.
     pub(super) const fn new() -> Self {
         Self {
-            channels: [Oscillator::new(); CHANNELS],
+            keys: [0; CHANNELS],
             enable_mask: 0,
             elapsed_ticks: 0,
         }
@@ -271,7 +295,7 @@ impl Oscillators {
 
     /// Checks if the chip can reach this state.
     pub(super) fn validate_state(&self) -> Result<(), StateValidationError> {
-        if self.channels.iter().all(Oscillator::is_valid) {
+        if self.keys.iter().all(|key| *key <= KEY_MASK) {
             Ok(())
         } else {
             Err(StateValidationError::new(
@@ -280,10 +304,15 @@ impl Oscillators {
         }
     }
 
+    /// Whether the selection consists of `keys` and `enable_mask`.
+    pub(super) fn has_selection(&self, keys: &[u8; CHANNELS], enable_mask: u8) -> bool {
+        self.keys == *keys && self.enable_mask == enable_mask
+    }
+
     /// Changes the key of a channel.
     pub(super) fn set_key(&mut self, channel: u8, key: u8) {
-        if let Some(oscillator) = self.channels.get_mut(usize::from(channel)) {
-            oscillator.set_key(key);
+        if let Some(latch) = self.keys.get_mut(usize::from(channel)) {
+            *latch = key;
         }
     }
 
@@ -292,29 +321,28 @@ impl Oscillators {
         self.enable_mask = mask;
     }
 
-    /// Whether a channel is enabled and has a key. All other channels are silent and hold their
-    /// phase.
-    fn is_active(&self, channel: usize) -> bool {
-        self.enable_mask >> channel & 1 != 0 && self.channels[channel].has_key
+    /// Numbers of the enabled channels with an audible key and the half periods of their 2' feet.
+    fn audible_channels(&self) -> impl Iterator<Item = (usize, u64)> {
+        self.keys
+            .iter()
+            .enumerate()
+            .filter(|(channel, _)| self.enable_mask >> channel & 1 != 0)
+            .filter_map(|(channel, key)| Some((channel, u64::from(half_period(*key)?))))
     }
 
     /// Counts up to the next tick with an edge and returns this tick. Without an edge before
     /// `end_tick` it counts up to `end_tick`.
+    ///
+    /// The tick 0 at the reset counts. The first edge of a square wave is at the tick
+    /// `half period - 1`.
     pub(super) fn advance_to_edge(&mut self, end_tick: u64) -> Option<u64> {
         let remaining = end_tick.saturating_sub(self.elapsed_ticks);
-        let next_edge = (0..CHANNELS)
-            .filter(|channel| self.is_active(*channel))
-            .map(|channel| self.channels[channel])
-            .map(|oscillator| u64::from(oscillator.half_period - oscillator.count))
+        let next_edge = self
+            .audible_channels()
+            .map(|(_, half_period)| half_period - self.elapsed_ticks % half_period)
             .min()
             .filter(|ticks| *ticks <= remaining);
-        let ticks = next_edge.unwrap_or(remaining);
-        for channel in 0..CHANNELS {
-            if self.is_active(channel) {
-                self.channels[channel].advance(ticks);
-            }
-        }
-        self.elapsed_ticks += ticks;
+        self.elapsed_ticks += next_edge.unwrap_or(remaining);
         next_edge.map(|_| self.elapsed_ticks - 1)
     }
 
@@ -323,24 +351,22 @@ impl Oscillators {
     /// The feet of the channels follow datasheet Figure 9(b) (p. 266). The article
     /// gives no sides. The sides belong to the model of the PC-9801-14 board.
     ///
-    /// - CH1: single 2' foot output, center
+    /// - CH1: single 2' foot output with [`CH1_AMPLITUDE`], center
     /// - CH2: full drawbar (16', 8', 4', 2'), center
     /// - CH3 to CH5: full drawbar, left only
     /// - CH6 to CH8: full drawbar, right only
-    pub(super) fn levels(&self) -> [i32; 2] {
-        let [mut center, mut left, mut right] = [0; 3];
-        for (channel, oscillator) in self.channels.iter().enumerate() {
-            if !self.is_active(channel) {
-                continue;
-            }
+    pub(super) fn levels(&self) -> [f32; 2] {
+        let [mut single, mut center, mut left, mut right] = [0; 4];
+        for (channel, half_period) in self.audible_channels() {
+            let feet = (self.elapsed_ticks / half_period) as u8 & FEET_MASK;
             match channel {
-                0 => center += oscillator.shortest_foot_level(),
-                1 => center += feet_mix(oscillator.feet),
-                2..=4 => left += feet_mix(oscillator.feet),
-                _ => right += feet_mix(oscillator.feet),
+                0 => single = shortest_foot(feet),
+                1 => center = feet_mix(feet),
+                2..=4 => left += feet_mix(feet),
+                _ => right += feet_mix(feet),
             }
         }
-        [left, right].map(|side| CENTER_WEIGHT * center + side)
+        [left, right].map(|side| CH1_AMPLITUDE * single as f32 + (center + side) as f32)
     }
 }
 
@@ -367,6 +393,54 @@ mod tests {
         (268, 7_460.299, 7_458.560, 1.000_233),
         (253, 7_902.609, 7_902.080, 1.000_067),
     ];
+
+    /// Data of the keys K1 to K49 of Figure 4 (p. 264).
+    fn keys() -> impl Iterator<Item = u8> {
+        (0..4)
+            .flat_map(|octave| (1..=12).map(move |note| octave << 4 | note))
+            .chain([0b11_1101])
+    }
+
+    /// Oscillators with one key on the channels of `mask`.
+    fn oscillators_with_key(mask: u8, key: u8) -> Oscillators {
+        let mut oscillators = Oscillators::new();
+        for channel in (0..CHANNELS as u8).filter(|channel| mask >> channel & 1 != 0) {
+            oscillators.set_key(channel, key);
+        }
+        oscillators.set_enable_mask(mask);
+        oscillators
+    }
+
+    /// Counts up to `end_tick` over all edges.
+    fn run_to(oscillators: &mut Oscillators, end_tick: u64) {
+        while oscillators.advance_to_edge(end_tick).is_some() {}
+    }
+
+    /// RMS of both sides in the ticks 0 to `end_tick`.
+    fn rms(oscillators: &mut Oscillators, end_tick: u64) -> [f64; 2] {
+        let mut sums = [0.0; 2];
+        let mut start = 0;
+        while start < end_tick {
+            let levels = oscillators.levels();
+            let end = oscillators
+                .advance_to_edge(end_tick)
+                .map_or(end_tick, |tick| tick + 1);
+            for (sum, level) in sums.iter_mut().zip(levels) {
+                *sum += f64::from(level).powi(2) * (end - start) as f64;
+            }
+            start = end;
+        }
+        sums.map(|sum| (sum / end_tick as f64).sqrt())
+    }
+
+    /// Whether the foot with the bit number `foot` is high after `ticks`.
+    fn is_foot_high(key: u8, foot: u32, ticks: u64) -> bool {
+        // The levels -15 to 15 of Figure 13(b) are 16 steps of 2.
+        let mut oscillators = oscillators_with_key(0x04, key);
+        run_to(&mut oscillators, ticks);
+        let step = (oscillators.levels()[0] as i32 + 15) / 2;
+        step >> foot & 1 != 0
+    }
 
     /// Frequency of the foot with the bit number `foot` in Hz at a chip clock.
     fn foot_frequency(key: u8, foot: u32, chip_clock: f64) -> f64 {
@@ -420,10 +494,128 @@ mod tests {
     }
 
     #[test]
-    fn notes_outside_of_the_scale_are_silent() {
-        for octave in 0..4u8 {
-            for note in [0, 13, 14, 15] {
-                assert_eq!(half_period(octave << 4 | note), None);
+    fn key_49_is_the_c_above_the_highest_octave() {
+        // Data 111101 of Figure 4 (p. 264) and the divider 239 of Figure 3 (p. 262).
+        const KEY_49: u8 = 0b11_1101;
+        const HIGHEST_C: u8 = 0b11_0001;
+        let board_clock = f64::from(TMS3631_FCLK);
+        for (foot, expected) in (0..).zip([8_354.81, 4_177.41, 2_088.70, 1_044.35]) {
+            let frequency = foot_frequency(KEY_49, foot, board_clock);
+            assert!(
+                (frequency - expected).abs() < 0.005,
+                "{foot}: {frequency} Hz"
+            );
+            let divided = board_clock / 239.0 / f64::from(1u32 << foot);
+            assert!((frequency - divided).abs() < 1e-9);
+        }
+        // C8 is an octave above C7 of Table 2. The feet 4', 8' and 16' are C7, C6 and C5.
+        for foot in 1..4 {
+            assert_eq!(
+                foot_frequency(KEY_49, foot, DATASHEET_CLOCK),
+                foot_frequency(HIGHEST_C, foot - 1, DATASHEET_CLOCK)
+            );
+        }
+    }
+
+    #[test]
+    fn undefined_codes_are_silent() {
+        let undefined = [
+            0x00, 0x10, 0x20, 0x30, 0x0D, 0x1D, 0x2D, 0x0E, 0x1E, 0x2E, 0x3E, 0x0F, 0x1F, 0x2F,
+            0x3F,
+        ];
+        // Figure 4 defines 49 of the 64 codes.
+        assert_eq!(keys().count(), 49);
+        assert_eq!(undefined.len(), 64 - 49);
+        for key in undefined {
+            assert_eq!(half_period(key), None);
+            let mut oscillators = oscillators_with_key(0xFF, key);
+            assert_eq!(oscillators.levels(), [0.0; 2]);
+            assert_eq!(oscillators.advance_to_edge(100_000), None);
+            assert_eq!(oscillators.levels(), [0.0; 2]);
+        }
+        for key in keys() {
+            assert_ne!(oscillators_with_key(0x24, key).levels(), [0.0; 2]);
+        }
+    }
+
+    #[test]
+    fn center_channels_have_the_rms_of_a_side_channel() {
+        for key in keys() {
+            // One period of the 16' foot has 16 half periods of the 2' foot.
+            let period = 16 * u64::from(half_period(key).unwrap());
+            let rms_of = |mask| rms(&mut oscillators_with_key(mask, key), period);
+            let side = rms_of(0x04)[0];
+            assert_eq!(rms_of(0x04), [side, 0.0]);
+            assert_eq!(rms_of(0x20), [0.0, side]);
+            // The square waves 1, 2, 4 and 8 of Figure 13(b) (p. 267): 1 + 4 + 16 + 64 = 85.
+            assert!((side - 85.0f64.sqrt()).abs() < 1e-9);
+            for (channel, mask) in [(1, 0x01), (2, 0x02)] {
+                for center in rms_of(mask) {
+                    let difference = 20.0 * (center / side).log10();
+                    assert!(
+                        difference.abs() < 0.000_01,
+                        "CH{channel}, key {key:02X}: {difference} dB"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn channels_with_one_key_add_up_after_every_history() {
+        const HISTORY_TICKS: u64 = 50_000;
+        for key in keys() {
+            // The channels play other keys and pause at other times.
+            let mut oscillators = Oscillators::new();
+            for (step, history_key) in (1..).zip(keys()) {
+                let channel = (step * 5 % 8) as u8;
+                oscillators.set_key(channel, history_key);
+                oscillators.set_enable_mask((step * 37) as u8);
+                run_to(&mut oscillators, step * 1_013);
+            }
+            for channel in 0..CHANNELS as u8 {
+                oscillators.set_key(channel, key);
+            }
+            let mut single = oscillators_with_key(0x04, key);
+            let mut end_tick = HISTORY_TICKS;
+            for _ in 0..40 {
+                run_to(&mut oscillators, end_tick);
+                run_to(&mut single, end_tick);
+                let [level, _] = single.levels();
+                for (mask, expected) in [
+                    (0x02, [level; 2]),
+                    (0x04, [level, 0.0]),
+                    (0x0C, [2.0 * level, 0.0]),
+                    (0x18, [2.0 * level, 0.0]),
+                    (0x1C, [3.0 * level, 0.0]),
+                    (0x60, [0.0, 2.0 * level]),
+                    (0xE0, [0.0, 3.0 * level]),
+                    (0xFE, [4.0 * level; 2]),
+                ] {
+                    oscillators.set_enable_mask(mask);
+                    assert_eq!(oscillators.levels(), expected, "mask {mask:02X}");
+                }
+                end_tick += 577;
+            }
+        }
+    }
+
+    #[test]
+    fn a_foot_equals_the_next_longer_foot_of_the_next_octave() {
+        // The 8' foot of C1 to B1 and the 16' foot of C2 to B2 are the same wire in Figure 3.
+        for (key, next_octave) in (0..3)
+            .flat_map(|octave| (1..=12).map(move |note| octave << 4 | note))
+            .map(|key| (key, key + 0x10))
+            .chain([(0x31, 0x3D)])
+        {
+            for ticks in (0..200_000).step_by(1_999) {
+                for foot in 0..3 {
+                    assert_eq!(
+                        is_foot_high(key, foot, ticks),
+                        is_foot_high(next_octave, foot + 1, ticks),
+                        "key {key:02X}, foot {foot}, tick {ticks}"
+                    );
+                }
             }
         }
     }
@@ -444,10 +636,13 @@ mod tests {
 
     #[test]
     fn levels_follow_from_the_gains_of_the_channels() {
-        assert_eq!(CENTER_WEIGHT, 32);
+        let squares: i32 = DEFAULT_FEET.into_iter().map(|volume| volume * volume).sum();
+        assert_eq!(squares, 85);
+        assert_eq!(CH1_AMPLITUDE, 85.0f32.sqrt());
+        assert!((CH1_AMPLITUDE * OUTPUT_SCALE - 0.540_207_7).abs() < 1e-7);
         assert_eq!(OUTPUT_SCALE, 0.058_593_75);
         // 16 bit level of a full side channel: (15 << 5) * 15 = 7200.
-        let full_side = (feet_mix(15) << LEVEL_SHIFT) * SIDE_LEVEL;
+        let full_side = (feet_mix(15) << LEVEL_SHIFT) * DEFAULT_CHANNEL_LEVEL;
         assert_eq!(full_side, 7_200);
         let level = (full_side * MIX_GAIN) as f32 / FULL_SCALE;
         assert_eq!(level, feet_mix(15) as f32 * OUTPUT_SCALE);
