@@ -1,6 +1,4 @@
-use device::floppy::{D88MediaType, FloppyImage};
-
-use crate::{Pc9801Bus, TraceSink, bus::bios};
+use crate::{Pc9801Bus, TraceSink, bus::bios::FddCall};
 
 impl<T: TraceSink> Pc9801Bus<T> {
     /// Returns `true` if a 640KB FDD HLE trap is pending.
@@ -33,6 +31,17 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let function = function_code & 0x0F;
         let drive = (device_select & 0x03) as usize;
         let device_type = device_select & 0xF0;
+        let mut call = FddCall {
+            command: function_code,
+            device: device_select,
+            transfer_bytes: bx,
+            cylinder: cx as u8,
+            head: (dx >> 8) as u8,
+            record: dx as u8,
+            size_code: (cx >> 8) as u8,
+            buffer_offset: bp,
+            buffer_address: (u32::from(es) << 4) + u32::from(bp),
+        };
         self.trace_call(
             common::trace_id::provider::PC98_FDD_640K,
             common::TraceCallInterface::Named(common::trace_id::interface::EXTENSION_ROM),
@@ -52,33 +61,29 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     }
                     0x00
                 }
-                0x01 => {
-                    if self.floppy.has_drive(drive) {
-                        0x00
-                    } else {
-                        0x60
-                    }
-                }
-                0x02 | 0x06 => self.execute_fdd640k_read(
-                    function_code,
-                    device_select,
-                    bx,
-                    cx,
-                    dx,
-                    bp,
-                    es,
-                    function == 0x02,
-                ),
+                0x01 => self.int1bh_fdd_verify(&call, drive),
+                0x02 => self.int1bh_fdd_read_diagnostic(&call, drive),
                 0x03 => self.execute_fdd640k_init(),
                 0x04 => self.execute_fdd640k_sense(ax, drive),
-                0x05 => {
-                    self.execute_fdd640k_write(function_code, device_select, bx, cx, dx, bp, es)
+                0x05 => self.int1bh_fdd_write(&call, drive),
+                0x06 => self.int1bh_fdd_read(&call, drive),
+                0x07 => {
+                    self.fdd_seek_cylinder[drive] = 0;
+                    0x00
                 }
-                0x07 => 0x00,
-                0x0A => self.execute_fdd640k_read_id(stack_base, cx, dx, drive),
-                0x0D => {
-                    self.execute_fdd640k_format(function_code, device_select, bx, cx, dx, bp, es)
+                0x0A => {
+                    let result = self.int1bh_fdd_read_id(&mut call, drive);
+                    for (offset, byte) in [
+                        (0x04, call.cylinder),
+                        (0x05, call.size_code),
+                        (0x06, call.record),
+                        (0x07, call.head),
+                    ] {
+                        self.memory.write_byte(stack_base + offset, byte);
+                    }
+                    result
                 }
+                0x0D => self.int1bh_fdd_format(&call, drive),
                 0x0E => self.execute_fdd640k_set_operation_mode(function_code, device_select),
                 _ => 0x40,
             }
@@ -171,312 +176,178 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.write_byte_with_access_page(mode_address, mode);
         0x00
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn execute_fdd640k_read(
-        &mut self,
-        function_code: u8,
-        device_select: u8,
-        bx: u16,
+#[cfg(test)]
+mod tests {
+    use common::{Bus, CpuMode, MachineModel};
+    use device::floppy::{
+        FloppyImage,
+        d88::{
+            D88_STATUS_ID_CRC_ERROR, D88_STATUS_NO_ID_ADDRESS_MARK, D88Disk, D88MediaType,
+            D88Sector,
+        },
+    };
+
+    use crate::{NoTrace, Pc9801Bus};
+
+    fn test_hdm_floppy() -> FloppyImage {
+        let data = vec![0u8; 77 * 2 * 8 * 1024];
+        FloppyImage::from_hdm_bytes(&data).unwrap()
+    }
+
+    fn write_word(bus: &mut Pc9801Bus<NoTrace>, address: u32, value: u16) {
+        bus.write_byte(address, value as u8);
+        bus.write_byte(address + 1, (value >> 8) as u8);
+    }
+
+    fn read_word(bus: &mut Pc9801Bus<NoTrace>, address: u32) -> u16 {
+        let low = u16::from(bus.read_byte(address));
+        let high = u16::from(bus.read_byte(address + 1));
+        low | (high << 8)
+    }
+
+    /// Calls the 640 KB FDD extension with AX, CX and DX and returns the result
+    /// AH, CX, DX and the flags the trap leaves on the stack frame.
+    fn fdd640k_call(
+        bus: &mut Pc9801Bus<NoTrace>,
+        ax: u16,
         cx: u16,
         dx: u16,
-        bp: u16,
-        es: u16,
-        diagnostic: bool,
-    ) -> u8 {
-        let drive = (device_select & 0x03) as usize;
-        let device_type = device_select & 0xF0;
-        if !self.floppy.has_drive(drive) {
-            return 0x60;
+    ) -> (u8, u16, u16, u16) {
+        let stack = 0x3000u32;
+        for offset in (0..0x18).step_by(2) {
+            write_word(bus, stack + offset, 0);
         }
-        if !Self::fdd640k_device_matches_media(device_type, self.floppy.drive(drive)) {
-            return if diagnostic { 0x00 } else { 0xE0 };
-        }
-
-        let c = cx as u8;
-        let mut h = (dx >> 8) as u8;
-        let mut hd = (h ^ (device_select >> 2)) & 1;
-        let r = dx as u8;
-        let n = (cx >> 8) as u8;
-        let requested_sector_size = 128usize << n;
-        let transfer_bytes = if bx == 0 {
-            requested_sector_size
-        } else {
-            bx as usize
-        };
-
-        if Self::fdd640k_segment_wraps(bp, transfer_bytes) {
-            return if diagnostic { 0x00 } else { 0x20 };
-        }
-        if function_code & 0x10 != 0 {
-            self.fdd_seek_cylinder[drive] = c;
-        }
-
-        let multi_track = function_code & 0x80 != 0;
-        let mut track_index = (self.fdd_seek_cylinder[drive] as usize) * 2 + hd as usize;
-        let mut offset = 0usize;
-        let mut current_record = r;
-
-        while offset < transfer_bytes {
-            if let Some(data) =
-                self.read_fdd_hle_sector_data(drive, track_index, c, h, current_record, n)
-            {
-                if !diagnostic {
-                    let copy_len = data.len().min(transfer_bytes - offset);
-                    for (index, &byte) in data.iter().take(copy_len).enumerate() {
-                        let address =
-                            self.fdd640k_buffer_address(es, bp, (offset + index) as u32, true);
-                        self.write_byte_with_access_page(address, byte);
-                    }
-                }
-                offset += data.len().min(transfer_bytes - offset);
-            } else if multi_track && hd == 0 {
-                hd = 1;
-                h = 1;
-                track_index = (self.fdd_seek_cylinder[drive] as usize) * 2 + 1;
-                current_record = 1;
-                if let Some(data) =
-                    self.read_fdd_hle_sector_data(drive, track_index, c, h, current_record, n)
-                {
-                    if !diagnostic {
-                        let copy_len = data.len().min(transfer_bytes - offset);
-                        for (index, &byte) in data.iter().take(copy_len).enumerate() {
-                            let address =
-                                self.fdd640k_buffer_address(es, bp, (offset + index) as u32, true);
-                            self.write_byte_with_access_page(address, byte);
-                        }
-                    }
-                    offset += data.len().min(transfer_bytes - offset);
-                } else {
-                    return if diagnostic { 0x00 } else { 0xE0 };
-                }
-            } else {
-                return if diagnostic { 0x00 } else { 0xE0 };
-            }
-            current_record += 1;
-        }
-        0x00
+        write_word(bus, stack, ax);
+        write_word(bus, stack + 4, cx);
+        write_word(bus, stack + 6, dx);
+        bus.execute_fdd640k_hle(stack, 0);
+        (
+            bus.read_byte(stack + 1),
+            read_word(bus, stack + 4),
+            read_word(bus, stack + 6),
+            read_word(bus, stack + 0x16),
+        )
     }
 
-    fn read_fdd_hle_sector_data(
-        &self,
-        drive: usize,
-        track_index: usize,
-        c: u8,
-        h: u8,
-        r: u8,
-        n: u8,
-    ) -> Option<Vec<u8>> {
-        if let Some(data) = self.floppy.read_sector_data(drive, track_index, c, h, r, n) {
-            return Some(data.to_vec());
-        }
+    #[test]
+    fn read_id_advances_through_track_sectors_and_wraps() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::Low, 48000);
+        bus.insert_floppy(0, test_hdm_floppy(), None);
 
-        for size_code in 0..=7 {
-            if size_code == n {
-                continue;
-            }
-            if let Some(data) = self
-                .floppy
-                .read_sector_data(drive, track_index, c, h, r, size_code)
-            {
-                return Some(data.to_vec());
-            }
+        for record in 1..=8u8 {
+            let (ah, cx, dx, flags) = fdd640k_call(&mut bus, 0x7A90, 0x0300, 0);
+            assert_eq!(ah, 0);
+            assert_eq!(cx, 0x0300);
+            assert_eq!(dx, u16::from(record));
+            assert_eq!(flags & 1, 0);
         }
-
-        None
+        let (ah, cx, dx, _) = fdd640k_call(&mut bus, 0x7A90, 0x0300, 0);
+        assert_eq!(ah, 0);
+        assert_eq!(cx, 0x0300);
+        assert_eq!(dx, 1);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn execute_fdd640k_write(
-        &mut self,
-        function_code: u8,
-        device_select: u8,
-        bx: u16,
-        cx: u16,
-        dx: u16,
-        bp: u16,
-        es: u16,
-    ) -> u8 {
-        let drive = (device_select & 0x03) as usize;
-        let c = cx as u8;
-        let mut h = (dx >> 8) as u8;
-        let r = dx as u8;
-        let n = (cx >> 8) as u8;
-        let sector_size = 128usize << n;
-        let transfer_bytes = if bx == 0 { sector_size } else { bx as usize };
-        let sector_count = transfer_bytes / sector_size;
+    #[test]
+    fn read_id_with_seek_selects_the_requested_cylinder_and_head() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::Low, 48000);
+        bus.insert_floppy(0, test_hdm_floppy(), None);
 
-        if !self.floppy.has_drive(drive) {
-            return 0x60;
-        }
-        if self.floppy.is_write_protected(drive) {
-            return 0x70;
-        }
-        if Self::fdd640k_segment_wraps(bp, transfer_bytes) {
-            return 0x20;
-        }
-        if function_code & 0x10 != 0 {
-            self.fdd_seek_cylinder[drive] = c;
-        }
+        let (ah, cx, dx, _) = fdd640k_call(&mut bus, 0x5A90, 0x0301, 0);
+        assert_eq!(ah, 0);
+        assert_eq!(cx, 0x0301);
+        assert_eq!(dx, 0x0001);
 
-        let mut hd = (h ^ (device_select >> 2)) & 1;
-        let multi_track = function_code & 0x80 != 0;
-        let mut track_index = (self.fdd_seek_cylinder[drive] as usize) * 2 + hd as usize;
-        let mut offset = 0u32;
-        let mut current_record = r;
-
-        for _ in 0..sector_count {
-            let mut data = vec![0u8; sector_size];
-            for (index, byte) in data.iter_mut().enumerate() {
-                let address = self.fdd640k_buffer_address(es, bp, offset + index as u32, false);
-                *byte = self.read_byte_with_access_page(address);
-            }
-
-            if !self.floppy.write_sector_data(
-                drive,
-                track_index,
-                c,
-                h,
-                current_record,
-                n,
-                &data,
-                false,
-            ) {
-                if multi_track && hd == 0 {
-                    hd = 1;
-                    h = 1;
-                    track_index = (self.fdd_seek_cylinder[drive] as usize) * 2 + 1;
-                    current_record = 1;
-                    if !self.floppy.write_sector_data(
-                        drive,
-                        track_index,
-                        c,
-                        h,
-                        current_record,
-                        n,
-                        &data,
-                        false,
-                    ) {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            offset += sector_size as u32;
-            current_record += 1;
-        }
-
-        if offset == 0 { 0xE0 } else { 0x00 }
+        let (ah, cx, dx, _) = fdd640k_call(&mut bus, 0x4A94, 0x0300, 0);
+        assert_eq!(ah, 0);
+        assert_eq!(cx, 0x0301);
+        assert_eq!(dx, 0x0102);
     }
 
-    fn execute_fdd640k_read_id(&mut self, stack_base: u32, cx: u16, dx: u16, drive: usize) -> u8 {
-        if !self.floppy.has_drive(drive) {
-            return 0x60;
-        }
+    #[test]
+    fn read_id_after_recalibrate_reads_cylinder_zero() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::Low, 48000);
+        bus.insert_floppy(0, test_hdm_floppy(), None);
 
-        let c = cx as u8;
-        let h = (dx >> 8) as u8;
-        let track_index = c as usize * 2 + h as usize;
-        if let Some(disk) = self.floppy.drive(drive)
-            && let Some(sector) = disk.sector_at_index(track_index, 0)
-        {
-            let new_cx = u16::from(sector.cylinder) | (u16::from(sector.size_code) << 8);
-            let new_dx = (u16::from(sector.head) << 8) | u16::from(sector.record);
-            self.memory.write_byte(stack_base + 0x04, new_cx as u8);
-            self.memory
-                .write_byte(stack_base + 0x05, (new_cx >> 8) as u8);
-            self.memory.write_byte(stack_base + 0x06, new_dx as u8);
-            self.memory
-                .write_byte(stack_base + 0x07, (new_dx >> 8) as u8);
-            0x00
-        } else {
-            0xE0
+        let (ah, cx, _, _) = fdd640k_call(&mut bus, 0x5A90, 0x0305, 0);
+        assert_eq!(ah, 0);
+        assert_eq!(cx, 0x0305);
+
+        let (ah, _, _, _) = fdd640k_call(&mut bus, 0x0790, 0, 0);
+        assert_eq!(ah, 0);
+
+        let (ah, cx, _, _) = fdd640k_call(&mut bus, 0x4A90, 0x0305, 0);
+        assert_eq!(ah, 0);
+        assert_eq!(cx, 0x0300);
+    }
+
+    #[test]
+    fn read_id_of_other_density_reports_missing_address_mark() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::Low, 48000);
+        bus.insert_floppy(0, test_hdm_floppy(), None);
+
+        let (ah, _, _, flags) = fdd640k_call(&mut bus, 0x5A70, 0x0300, 0);
+        assert_eq!(ah, 0xE0);
+        assert_eq!(flags & 1, 1);
+    }
+
+    /// Builds a 2DD floppy with the sectors R1 to R3 on track 0. Sector R2
+    /// carries `status`.
+    fn test_defect_floppy(status: u8) -> FloppyImage {
+        let track = (1..=3u8)
+            .map(|record| D88Sector {
+                cylinder: 0,
+                head: 0,
+                record,
+                size_code: 2,
+                sector_count: 3,
+                mfm_flag: 0,
+                deleted: 0,
+                status: if record == 2 { status } else { 0 },
+                reserved: [0; 5],
+                data: vec![record; 512],
+                source_offset: None,
+            })
+            .collect();
+        FloppyImage::from_d88(D88Disk::from_tracks(
+            String::new(),
+            false,
+            D88MediaType::Disk2DD,
+            vec![Some(track)],
+        ))
+    }
+
+    #[test]
+    fn a_defect_id_ends_a_read_and_read_id_takes_the_next_id() {
+        for (status, read_result) in [
+            (D88_STATUS_NO_ID_ADDRESS_MARK, 0xE0),
+            (D88_STATUS_ID_CRC_ERROR, 0xA0),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::Low, 48000);
+            bus.insert_floppy(0, test_defect_floppy(status), None);
+
+            let records = [(); 3].map(|()| {
+                let (ah, _, dx, _) = fdd640k_call(&mut bus, 0x4A70, 0, 0);
+                assert_eq!(ah, 0);
+                dx
+            });
+            assert_eq!(records, [1, 3, 1]);
+
+            let (ah, ..) = fdd640k_call(&mut bus, 0x4670, 0x0200, 0x0002);
+            assert_eq!(ah, read_result);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn execute_fdd640k_format(
-        &mut self,
-        function_code: u8,
-        device_select: u8,
-        bx: u16,
-        cx: u16,
-        dx: u16,
-        bp: u16,
-        es: u16,
-    ) -> u8 {
-        let drive = (device_select & 0x03) as usize;
-        if !self.floppy.has_drive(drive) {
-            return 0x60;
-        }
-        if self.floppy.is_write_protected(drive) {
-            return 0x70;
-        }
-        if function_code & 0x10 != 0 {
-            self.fdd_seek_cylinder[drive] = cx as u8;
-        }
+    #[test]
+    fn read_id_without_retries_reports_an_id_crc_error() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::Low, 48000);
+        bus.insert_floppy(0, test_defect_floppy(D88_STATUS_ID_CRC_ERROR), None);
 
-        let h = (dx >> 8) as u8;
-        let hd = (h ^ (device_select >> 2)) & 1;
-        let track_index = (self.fdd_seek_cylinder[drive] as usize) * 2 + hd as usize;
-        let sector_count = bx as usize / 4;
-        let mut chrn = Vec::with_capacity(sector_count);
-
-        for index in 0..sector_count {
-            let base = (index as u32) * 4;
-            let c_addr = self.fdd640k_buffer_address(es, bp, base, false);
-            let h_addr = self.fdd640k_buffer_address(es, bp, base + 1, false);
-            let r_addr = self.fdd640k_buffer_address(es, bp, base + 2, false);
-            let n_addr = self.fdd640k_buffer_address(es, bp, base + 3, false);
-            let c = self.read_byte_with_access_page(c_addr);
-            let h = self.read_byte_with_access_page(h_addr);
-            let r = self.read_byte_with_access_page(r_addr);
-            let n = self.read_byte_with_access_page(n_addr);
-            chrn.push((c, h, r, n));
-        }
-
-        let mfm_recording = function_code & 0x40 != 0;
-        self.floppy.format_track(
-            drive,
-            track_index,
-            &chrn,
-            (cx >> 8) as u8,
-            dx as u8,
-            mfm_recording,
-        );
-        0x00
-    }
-
-    fn fdd640k_buffer_address(&mut self, es: u16, bp: u16, offset: u32, write: bool) -> u32 {
-        let linear = (u32::from(es) << 4)
-            .wrapping_add(u32::from(bp))
-            .wrapping_add(offset);
-        if write {
-            bios::hle_page_translate_write(self.hle_cr0, self.hle_cr3, linear, &mut self.memory)
-        } else {
-            bios::hle_page_translate_read(self.hle_cr0, self.hle_cr3, linear, &mut self.memory)
-        }
-    }
-
-    fn fdd640k_segment_wraps(bp: u16, length: usize) -> bool {
-        if length == 0 {
-            return false;
-        }
-        let start = u32::from(bp);
-        let end = start.wrapping_add(length as u32 - 1);
-        (start & 0xFFFF) > (end & 0xFFFF)
-    }
-
-    fn fdd640k_device_matches_media(device_type: u8, image: Option<&FloppyImage>) -> bool {
-        let Some(image) = image else {
-            return true;
-        };
-
-        match device_type {
-            0x90 => image.media_type == D88MediaType::Disk2HD,
-            0x50 | 0x70 => image.media_type != D88MediaType::Disk2HD,
-            _ => true,
-        }
+        let results = [(); 3].map(|()| {
+            let (ah, _, dx, flags) = fdd640k_call(&mut bus, 0x6A70, 0, 0);
+            (ah, dx, flags & 1)
+        });
+        assert_eq!(results, [(0x00, 1, 0), (0xA0, 2, 1), (0x00, 3, 0)]);
     }
 }

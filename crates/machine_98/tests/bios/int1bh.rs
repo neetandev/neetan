@@ -1846,6 +1846,33 @@ fn int1bh_fdd_read_id_sequence_advances_record_ra() {
     }
 }
 
+#[test]
+fn int1bh_fdd_read_id_after_recalibrate_reads_cylinder_zero_ra() {
+    #[rustfmt::skip]
+    let code = vec![
+        0xB9, 0x05, 0x00,             // MOV CX, 0005h (cylinder 5)
+        0xBA, 0x00, 0x00,             // MOV DX, 0
+        0xB8, DA_FDD_1MB_DRIVE0, 0x5A, // MOV AX, 5A:DA (MF+SEEK+ReadID)
+        0xCD, 0x1B,                   // INT 1Bh
+        0x89, 0x0E, 0x02, 0x06,       // MOV [RESULT+2], CX
+        0xB8, DA_FDD_1MB_DRIVE0, 0x07, // MOV AX, 07:DA (Recalibrate)
+        0xCD, 0x1B,                   // INT 1Bh
+        0xB8, DA_FDD_1MB_DRIVE0, 0x4A, // MOV AX, 4A:DA (MF+ReadID)
+        0xCD, 0x1B,                   // INT 1Bh
+        0xA3, 0x00, 0x06,             // MOV [RESULT], AX
+        0x89, 0x0E, 0x04, 0x06,       // MOV [RESULT+4], CX
+        0xF4,                         // HLT
+    ];
+    let disk = FloppyImage::from_hdm_bytes(&vec![0u8; 77 * 2 * 8 * 1024]).unwrap();
+    let machine = boot_and_run_fdd_ra(&code, Some((0, disk)), INT1BH_BUDGET);
+    let state = machine.inspection_state();
+    let result = RESULT as usize;
+
+    assert_result_ah(&state.memory.ram, 0x00, "read ID after recalibrate");
+    assert_eq!(read_ram_u16(&state.memory.ram, result + 2), 0x0305);
+    assert_eq!(read_ram_u16(&state.memory.ram, result + 4), 0x0300);
+}
+
 // ============================================================================
 // §12.2 FDD Write - Sector Not Found (AH=0x55: MF+SEEK+Write)
 // ============================================================================
