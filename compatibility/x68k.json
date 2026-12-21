@@ -173,6 +173,17 @@
       "machine": "X68000",
       "status": "working",
       "version": "2026.12.3"
+    },
+    {
+      "title": "Ys III: Wanderers from Ys",
+      "title-original": "イース III - ワンダラーズ フロム イース",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1990,
+      "genre": "Action RPG",
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.9"
     }
   ]
 }
