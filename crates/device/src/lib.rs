@@ -87,6 +87,8 @@ pub mod keyboard_x68k;
 pub mod mb61vh010_alu;
 pub mod mc146818_rtc;
 pub mod mc68901_mfp;
+#[cfg(test)]
+mod measurement;
 mod media_identity;
 pub mod mouse_fm7;
 pub mod mouse_pc88va;

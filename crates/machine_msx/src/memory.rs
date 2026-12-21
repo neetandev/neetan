@@ -434,7 +434,6 @@ impl MsxMemory {
         &mut self,
         slot: usize,
         image: &[u8],
-        current_cycle: u64,
     ) -> Result<CartridgeLoadInfo, CartridgeError> {
         let connector = self
             .cartridges
@@ -443,8 +442,7 @@ impl MsxMemory {
         if let Some(cartridge) = connector.as_mut() {
             cartridge.flush()?;
         }
-        let (mut cartridge, info) = Cartridge::detect(image)?;
-        cartridge.synchronize_audio(current_cycle);
+        let (cartridge, info) = Cartridge::detect(image)?;
         *connector = Some(cartridge);
         Ok(info)
     }
@@ -454,7 +452,6 @@ impl MsxMemory {
         slot: usize,
         image: &[u8],
         path: &Path,
-        current_cycle: u64,
     ) -> Result<CartridgeLoadInfo, CartridgeError> {
         let connector = self
             .cartridges
@@ -463,8 +460,7 @@ impl MsxMemory {
         if let Some(cartridge) = connector.as_mut() {
             cartridge.flush()?;
         }
-        let (mut cartridge, info) = Cartridge::detect_with_path(image, Some(path))?;
-        cartridge.synchronize_audio(current_cycle);
+        let (cartridge, info) = Cartridge::detect_with_path(image, Some(path))?;
         *connector = Some(cartridge);
         Ok(info)
     }
@@ -475,7 +471,6 @@ impl MsxMemory {
         image: &[u8],
         mapper: CartridgeMapper,
         path: Option<&Path>,
-        current_cycle: u64,
     ) -> Result<CartridgeLoadInfo, CartridgeError> {
         let connector = self
             .cartridges
@@ -484,8 +479,7 @@ impl MsxMemory {
         if let Some(cartridge) = connector.as_mut() {
             cartridge.flush()?;
         }
-        let mut cartridge = Cartridge::with_mapper_and_path(image, mapper, path)?;
-        cartridge.synchronize_audio(current_cycle);
+        let cartridge = Cartridge::with_mapper_and_path(image, mapper, path)?;
         *connector = Some(cartridge);
         Ok(CartridgeLoadInfo {
             digest: rom_loader::blake3_hex(image),
@@ -546,14 +540,14 @@ impl MsxMemory {
         Ok(())
     }
 
-    /// Writes the cartridge DACs into the open block of `mixer`.
-    pub(crate) fn write_cartridge_dacs(&mut self, mixer: &mut StereoMixer, gain: f32) {
+    /// Writes the sound of the cartridges into the open block of `mixer`.
+    pub(crate) fn write_cartridge_sound(&mut self, mixer: &mut StereoMixer, gain: f32) {
         for cartridge in self.cartridges.iter_mut().flatten() {
-            cartridge.write_dac(mixer, gain);
+            cartridge.write_sound(mixer, gain);
         }
     }
 
-    /// Adds the other cartridge sound devices to the stereo samples.
+    /// Adds the sound of the FM-PAC cartridges to the stereo samples.
     pub(crate) fn mix_cartridge_samples(
         &mut self,
         frame_end_cycle: u64,
@@ -656,7 +650,14 @@ impl MsxMemory {
         }
     }
 
+    /// Reads the selected memory without elapsed cycles.
+    #[cfg(test)]
     pub(crate) fn read(&self, address: u16) -> MemoryRead {
+        self.read_at(address, 0)
+    }
+
+    /// Reads the selected memory at `current_cycle`.
+    pub(crate) fn read_at(&self, address: u16, current_cycle: u64) -> MemoryRead {
         if address == u16::MAX {
             let primary = self.primary_slot_for_page(3);
             if self.model.slot_layout().primary_is_expanded(primary) {
@@ -673,40 +674,7 @@ impl MsxMemory {
                 handled: false,
             };
         };
-        self.read_device(device, address)
-    }
-
-    /// Reads memory while synchronizing cycle-sensitive cartridge devices.
-    pub(crate) fn read_at(&mut self, address: u16, current_cycle: u64) -> MemoryRead {
-        if address == u16::MAX {
-            let primary = self.primary_slot_for_page(3);
-            if self.model.slot_layout().primary_is_expanded(primary) {
-                return MemoryRead {
-                    value: !self.secondary_slot_registers[usize::from(primary)],
-                    handled: true,
-                };
-            }
-        }
-
-        let Some(device) = self.selected_device(address).copied() else {
-            return MemoryRead {
-                value: OPEN_BUS,
-                handled: false,
-            };
-        };
-        if let MsxSlotDeviceKind::Cartridge(slot) = device.kind {
-            let value = self
-                .cartridges
-                .get_mut(usize::from(slot))
-                .and_then(Option::as_mut)
-                .and_then(|cartridge| cartridge.read_at(address, current_cycle));
-            MemoryRead {
-                value: value.unwrap_or(OPEN_BUS),
-                handled: value.is_some(),
-            }
-        } else {
-            self.read_device(&device, address)
-        }
+        self.read_device(device, address, current_cycle)
     }
 
     #[cfg(test)]
@@ -792,7 +760,7 @@ impl MsxMemory {
         }
     }
 
-    fn read_device(&self, device: &MsxSlotDevice, address: u16) -> MemoryRead {
+    fn read_device(&self, device: &MsxSlotDevice, address: u16, current_cycle: u64) -> MemoryRead {
         match device.kind {
             MsxSlotDeviceKind::Firmware(region) => MemoryRead {
                 value: self.read_firmware(region, device.slot, address),
@@ -815,7 +783,7 @@ impl MsxMemory {
                     .cartridges
                     .get(usize::from(slot))
                     .and_then(Option::as_ref)
-                    .and_then(|cartridge| cartridge.read(address));
+                    .and_then(|cartridge| cartridge.read_at(address, current_cycle));
                 MemoryRead {
                     value: value.unwrap_or(OPEN_BUS),
                     handled: value.is_some(),
@@ -1084,7 +1052,7 @@ mod tests {
 
         let image = vec![0xA5; 0x8000];
         memory
-            .insert_cartridge_with_mapper(0, &image, CartridgeMapper::Plain32, None, 0)
+            .insert_cartridge_with_mapper(0, &image, CartridgeMapper::Plain32, None)
             .unwrap();
         assert_eq!(memory.read(0x4000).value, 0xA5);
         assert_eq!(memory.read(0xBFFF).value, 0xA5);

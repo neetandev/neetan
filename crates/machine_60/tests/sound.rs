@@ -1,11 +1,13 @@
 //! Sound tests: the AY-3-8910 on the mkII, the YM2203 (OPN) on the SR, the SR
 //! FM timer interrupt path, and the joystick read through the PSG port A.
 
-use common::JoystickState;
+use common::{JoystickState, Machine};
+use device::upd7752::{SYNTHESIS_RATE, Upd7752};
 use machine_60::{Pc6000Bus, Pc6000Model};
+use step_synthesis::{Clock, Rate, StereoMixer};
 
 mod harness;
-use harness::{build_machine, fire_next_event};
+use harness::{build_machine, fire_next_event, run_bus_cycles};
 
 /// Programs an SSG square-wave tone on channel A through the address/data pair
 /// at `0xA0`/`0xA1` (shared by the AY-3-8910 and the YM2203 SSG block).
@@ -92,6 +94,142 @@ fn sr_voice_synthesizer_produces_audio() {
         has_audio(&mut machine.bus),
         "the uPD7752 produced no voice audio on the SR"
     );
+}
+
+/// Parameter frame with impulses and slow changes of the filter.
+const SPEECH_FRAME: [u8; 7] = [0x09, 0x55, 0x55, 0x55, 0x55, 0x55, 0xF3];
+
+/// Speaks `frames` frames with a polling host. The host writes each frame 400 cycles after its
+/// request. Returns the output of the bus and the cycles of the writes.
+fn speak(bus: &mut Pc6000Bus, frames: usize) -> (Vec<f32>, Vec<u64>) {
+    /// Cycles between two polls of the status register.
+    const POLL_CYCLES: u64 = 50;
+    /// Polls in a block of the audio output.
+    const BLOCK_POLLS: u64 = 400;
+    /// Polls until the host writes a requested frame.
+    const LATENCY_POLLS: u64 = 8;
+    let mut output = Vec::new();
+    let mut writes = Vec::new();
+    let mut requested_polls = 0;
+    let mut polls = 0;
+    while writes.len() < frames {
+        if bus.io_read(0xE0).0 & 0x40 != 0 {
+            requested_polls += 1;
+        }
+        if requested_polls > LATENCY_POLLS {
+            requested_polls = 0;
+            writes.push(bus.current_cycle());
+            for byte in SPEECH_FRAME {
+                bus.io_write(0xE0, byte);
+            }
+        }
+        run_bus_cycles(bus, POLL_CYCLES);
+        polls += 1;
+        if polls % BLOCK_POLLS == 0 {
+            read_audio(bus, &mut output);
+        }
+    }
+    read_audio(bus, &mut output);
+    (output, writes)
+}
+
+/// Appends the audio up to the current cycle.
+fn read_audio(bus: &mut Pc6000Bus, output: &mut Vec<f32>) {
+    let mut buffer = [0.0; 4_096];
+    let count = bus.generate_audio_samples(1.0, &mut buffer);
+    output.extend_from_slice(&buffer[..count]);
+}
+
+#[test]
+fn voice_frames_are_continuous_and_exact_in_time() {
+    /// Level of the voice in the mix of the machine.
+    const VOICE_LEVEL: f32 = 0.4;
+    for model in [
+        Pc6000Model::Pc6001Mk2,
+        Pc6000Model::Pc6601,
+        Pc6000Model::Pc6001Mk2Sr,
+        Pc6000Model::Pc6601Sr,
+    ] {
+        let mut machine = build_machine(model);
+        let bus = &mut machine.bus;
+        bus.set_current_cycle(1_234);
+        bus.io_write(0xE2, 0x00);
+        bus.io_write(0xE3, 0xFE);
+        let (output, writes) = speak(bus, 20);
+
+        // A frame lasts 10 ms. The host needs between 400 and 450 cycles after it.
+        let frame_cycles = u64::from(bus.cpu_clock_hz()) / 100;
+        for pair in writes.windows(2) {
+            let latency = pair[1] - pair[0] - frame_cycles;
+            assert!((400..=450).contains(&latency), "{latency}");
+        }
+
+        // The output equals a chip that gets the writes at the same cycles.
+        let clock = Clock::new(Rate::from_hertz(bus.cpu_clock_hz()));
+        let mut voice = Upd7752::new(clock);
+        voice.write(2, 0x00, 1_234);
+        voice.write(3, 0xFE, 1_234);
+        for cycle in writes {
+            voice.arm_request();
+            for byte in SPEECH_FRAME {
+                voice.write(0, byte, cycle);
+            }
+        }
+        let mut mixer = StereoMixer::default();
+        mixer.prepare_rates(&[SYNTHESIS_RATE]);
+        mixer.open_block(clock.time(bus.current_cycle()));
+        voice.write_sound(&mut mixer, VOICE_LEVEL);
+        let mut expected = vec![0.0; output.len()];
+        assert_eq!(mixer.read(1.0, &mut expected), output.len());
+        for (output, expected) in output.iter().zip(&expected) {
+            assert!((output - expected).abs() < 1e-5);
+        }
+
+        // The speech has no gap after its first 20 ms.
+        let speech = &output[2_000..];
+        assert!(speech.iter().any(|sample| *sample > 0.1));
+        assert!(
+            speech
+                .chunks(64)
+                .all(|part| part.iter().any(|sample| *sample != 0.0))
+        );
+    }
+}
+
+#[test]
+fn restored_machine_continues_the_voice_bit_identically() {
+    let mut original = build_machine(Pc6000Model::Pc6001Mk2);
+    original.bus.io_write(0xE2, 0x00);
+    original.bus.io_write(0xE3, 0xFE);
+    speak(&mut original.bus, 5);
+    // The state lies in the middle of a frame.
+    run_bus_cycles(&mut original.bus, 10_000);
+    let snapshot = original.capture_state().expect("the state is captured");
+
+    let mut restored = build_machine(Pc6000Model::Pc6001Mk2);
+    restored
+        .restore_state(&snapshot)
+        .expect("the state is restored");
+    let expected = speak(&mut original.bus, 5);
+    assert!(expected.0.iter().any(|sample| *sample > 0.1));
+    assert_eq!(speak(&mut restored.bus, 5), expected);
+}
+
+#[test]
+fn stopped_voice_leaves_silence() {
+    let mut machine = build_machine(Pc6000Model::Pc6001Mk2);
+    let bus = &mut machine.bus;
+    bus.io_write(0xE2, 0x00);
+    bus.io_write(0xE3, 0xFE);
+    speak(bus, 5);
+    bus.io_write(0xE3, 0xFF);
+    // The present frame and the delay of the mixer last less than 15 ms.
+    run_bus_cycles(bus, 60_000);
+    read_audio(bus, &mut Vec::new());
+    run_bus_cycles(bus, 60_000);
+    let mut output = Vec::new();
+    read_audio(bus, &mut output);
+    assert!(output.iter().all(|sample| *sample == 0.0));
 }
 
 #[test]

@@ -37,6 +37,11 @@ impl SampleSource {
         }
     }
 
+    /// Rate of the samples. After [`Self::set_rate`] it is the new rate.
+    pub const fn rate(&self) -> Rate {
+        self.clock.rate()
+    }
+
     /// Sets the time of the next sample. The stream is silent until then.
     pub fn restart(&mut self, start: OutputTime) {
         *self = Self::new(self.clock.rate(), start);
@@ -637,7 +642,9 @@ mod tests {
     fn rate_change_before_the_first_sample_equals_a_new_source() {
         let start = OutputTime::from_frame(7);
         let mut source = SampleSource::new(RATES[0], OutputTime::from_frame(0));
+        assert_eq!(source.rate(), RATES[0]);
         source.set_rate(RATES[2], start);
+        assert_eq!(source.rate(), RATES[2]);
         assert_eq!(source, SampleSource::new(RATES[2], start));
     }
 

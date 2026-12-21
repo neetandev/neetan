@@ -1,111 +1,88 @@
-//! Konami 051649 SCC sound generator.
+//! Konami 051649 SCC and 052539 SCC+ sound generators.
+//!
+//! Five channels play a waveform of 32 signed samples. A channel latches its next sample after as
+//! many CPU cycles as its frequency register plus 1. Channels with a frequency up to 8 are halted
+//! and hold their level.
+//!
+//! # Time
+//!
+//! Every latch lies at an exact CPU cycle. A new frequency latches a sample in the cycle of the
+//! write. A new waveform, volume or key takes effect with the next latch. Register reads see a write
+//! at once. The channels get the writes from a log when the sound of a block is written.
+//!
+//! # High frequencies
+//!
+//! Every latch is written, also far above the output band. The mixer keeps the mean level of the
+//! waveform.
 
-use step_synthesis::{Clock, OUTPUT_SAMPLE_RATE, Rate};
+mod generators;
 
-/// Number of SCC sound channels.
-const CHANNEL_COUNT: usize = 5;
-/// Number of signed samples in one waveform.
-const WAVEFORM_LENGTH: usize = 32;
-/// Maximum frequency register value.
-const FREQUENCY_MASK: u16 = 0x0FFF;
-/// Frequencies at or below this value halt a channel.
-const HALTED_FREQUENCY: u16 = 8;
-/// Output divisor used by the reference device.
-const OUTPUT_DIVISOR: f32 = 1024.0;
+use std::iter;
+
+use generators::Generators;
+use save_state::{StateValidationError, ValidateState};
+use step_synthesis::{Clock, LevelSource, StereoMixer};
+
+/// Sum of the channel levels that has the output level 1.
+const FULL_LEVEL: f32 = 1024.0;
+/// Changes that fit into the log without an allocation. The fastest store instructions of a Z80 make
+/// about 3000 writes in 5 ms.
+const RESERVED_EVENTS: usize = 4_096;
+
 /// Standard SCC specialization selector for [`Scc`].
 pub const SCC_VARIANT_STANDARD: u8 = 0;
 /// SCC+ specialization selector for [`Scc`].
 pub const SCC_VARIANT_PLUS: u8 = 1;
 
-#[derive(Debug, Clone)]
-struct Channel {
-    counter: u8,
-    clock: u16,
-    frequency: u16,
-    volume: u8,
-    sample: i16,
-    key: bool,
-    waveform: [i8; WAVEFORM_LENGTH],
-}
+save_state::runtime_state_enum! {
+/// Target of an [`SccEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SccEventKind {
+    Register = 0,
+    OutputConnection = 1,
+}}
 
-impl Channel {
-    const fn new() -> Self {
-        Self {
-            counter: 0,
-            clock: 0,
-            frequency: 0,
-            volume: 0x0F,
-            sample: 0,
-            key: false,
-            waveform: [0; WAVEFORM_LENGTH],
+save_state::runtime_state! {
+/// Write of a register or of the output connection at a CPU cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SccEvent {
+    cycle: u64,
+    kind: SccEventKind,
+    /// Address of the written register.
+    address: u8,
+    value: u8,
+}}
+
+impl SccEvent {
+    /// Applies the change to `generators` at their cycle.
+    fn apply<const VARIANT: u8>(self, generators: &mut Generators) {
+        match self.kind {
+            SccEventKind::Register => {
+                generators.write::<VARIANT>(self.address, self.value);
+            }
+            SccEventKind::OutputConnection => generators.set_output_connected(self.value != 0),
         }
     }
-
-    fn reset(&mut self) {
-        self.counter = 0;
-        self.clock = 0;
-        self.frequency = 0;
-        self.volume = 0x0F;
-        self.sample = 0;
-        self.key = false;
-    }
-
-    fn clock(&mut self) -> i16 {
-        if self.frequency > HALTED_FREQUENCY {
-            self.clock = self.clock.wrapping_add(1);
-            if self.clock > self.frequency {
-                self.counter = self.counter.wrapping_add(1) & 0x1F;
-                self.clock = 0;
-            }
-            if self.clock == 0 {
-                let sample = if self.key {
-                    i16::from(self.waveform[usize::from(self.counter)])
-                } else {
-                    0
-                };
-                self.sample = sample * i16::from(self.volume);
-            }
-        }
-        self.sample >> 4
-    }
 }
+
+save_state::runtime_state! {
+/// Complete Konami SCC family sound state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SccState {
+    /// Registers and channels at the last write.
+    registers: Generators,
+    /// Changes after the last written block in time order.
+    events: Vec<SccEvent>,
+    /// Registers and channels at the end of the written sound.
+    sound: Generators,
+    source: LevelSource,
+}}
 
 /// Konami SCC family sound generator specialized for one chip variant.
 #[derive(Debug, Clone)]
 pub struct Scc<const VARIANT: u8> {
-    channels: [Channel; CHANNEL_COUNT],
-    test: u8,
-    cycle_clock: Option<Clock>,
-    clocks_per_sample: f64,
-    frame_start_cycle: u64,
-    pending_samples: Vec<i16>,
-    clock_accumulator: f64,
+    state: SccState,
 }
-
-save_state::runtime_state! {
-/// Mutable state of one SCC sound channel.
-#[derive(Debug, Clone)]
-pub struct SccChannelState {
-    counter: u8,
-    clock: u16,
-    frequency: u16,
-    volume: u8,
-    sample: i16,
-    key: bool,
-    waveform: [i8; WAVEFORM_LENGTH],
-}}
-
-save_state::runtime_state! {
-/// Complete Konami SCC family sound state.
-#[derive(Debug, Clone)]
-pub struct SccState {
-    channels: [crate::scc::SccChannelState; CHANNEL_COUNT],
-    test: u8,
-    cycle_clock: Option<Clock>,
-    frame_start_cycle: u64,
-    pending_samples: Vec<i16>,
-    clock_accumulator: f64,
-}}
 
 /// Standard Konami 051649 SCC sound generator.
 pub type StandardScc = Scc<SCC_VARIANT_STANDARD>;
@@ -114,414 +91,671 @@ pub type StandardScc = Scc<SCC_VARIANT_STANDARD>;
 pub type SccPlus = Scc<SCC_VARIANT_PLUS>;
 
 impl<const VARIANT: u8> Scc<VARIANT> {
-    /// Creates a reset SCC family device.
-    pub const fn new() -> Self {
+    /// Creates a chip in the power-on state.
+    ///
+    /// `cycle_clock` is the clock of the channels and of all cycle parameters.
+    pub fn new(cycle_clock: Clock, is_output_connected: bool) -> Self {
+        let generators = Generators::new(is_output_connected);
         Self {
-            channels: [
-                Channel::new(),
-                Channel::new(),
-                Channel::new(),
-                Channel::new(),
-                Channel::new(),
-            ],
-            test: 0,
-            cycle_clock: None,
-            clocks_per_sample: 0.0,
-            frame_start_cycle: 0,
-            pending_samples: Vec::new(),
-            clock_accumulator: 0.0,
+            state: SccState {
+                registers: generators.clone(),
+                events: Vec::with_capacity(RESERVED_EVENTS),
+                sound: generators,
+                source: LevelSource::new(cycle_clock),
+            },
         }
     }
 
-    /// Resets registers and channel phases without clearing waveform RAM.
-    pub fn reset(&mut self) {
-        for channel in &mut self.channels {
-            channel.reset();
-        }
-        self.test = 0;
-        self.frame_start_cycle = 0;
-        self.pending_samples.clear();
-        self.clock_accumulator = 0.0;
-    }
-
-    /// Configures the clock of the chip and of all cycle parameters.
-    pub fn configure_audio(&mut self, cpu_clock_hz: u32) {
-        self.cycle_clock = Some(Clock::new(Rate::from_hertz(cpu_clock_hz)));
-        self.clocks_per_sample = f64::from(cpu_clock_hz) / f64::from(OUTPUT_SAMPLE_RATE);
-    }
-
-    /// Aligns the audio frame origin after runtime device insertion.
-    pub fn synchronize(&mut self, current_cycle: u64) {
-        self.frame_start_cycle = current_cycle;
-        self.pending_samples.clear();
-        self.clock_accumulator = 0.0;
-    }
-
-    /// Captures registers, wave RAM, channel phases, and audio timing.
+    /// Captures registers, waveforms, channels and waiting changes.
     pub fn capture_state(&self) -> SccState {
-        SccState {
-            channels: self.channels.each_ref().map(|channel| SccChannelState {
-                counter: channel.counter,
-                clock: channel.clock,
-                frequency: channel.frequency,
-                volume: channel.volume,
-                sample: channel.sample,
-                key: channel.key,
-                waveform: channel.waveform,
-            }),
-            test: self.test,
-            cycle_clock: self.cycle_clock,
-            frame_start_cycle: self.frame_start_cycle,
-            pending_samples: self.pending_samples.clone(),
-            clock_accumulator: self.clock_accumulator,
-        }
+        self.state.clone()
     }
 
-    /// Restores registers, wave RAM, channel phases, and audio timing.
-    pub fn restore_state(
-        &mut self,
-        state: SccState,
-    ) -> Result<(), save_state::StateValidationError> {
-        if state.cycle_clock != self.cycle_clock
-            || !state.clock_accumulator.is_finite()
-            || !(0.0..1.0).contains(&state.clock_accumulator)
-            || state.channels.iter().any(|channel| {
-                channel.counter >= WAVEFORM_LENGTH as u8
-                    || channel.frequency > FREQUENCY_MASK
-                    || channel.volume > 0x0F
-            })
-        {
-            return Err(save_state::StateValidationError::new(
-                "SCC state is invalid",
+    /// Restores a complete state. The chip keeps its own state on an error.
+    pub fn restore_state(&mut self, state: SccState) -> Result<(), StateValidationError> {
+        state.source.validate_state(&())?;
+        if state.source.clock() != self.state.source.clock() {
+            return Err(StateValidationError::new("SCC clock differs"));
+        }
+        state.registers.validate_state()?;
+        state.sound.validate_state()?;
+        if !state.events.is_sorted_by_key(|event| event.cycle) {
+            return Err(StateValidationError::new(
+                "SCC changes are not in time order",
             ));
         }
-        for (channel, channel_state) in self.channels.iter_mut().zip(state.channels) {
-            channel.counter = channel_state.counter;
-            channel.clock = channel_state.clock;
-            channel.frequency = channel_state.frequency;
-            channel.volume = channel_state.volume;
-            channel.sample = channel_state.sample;
-            channel.key = channel_state.key;
-            channel.waveform = channel_state.waveform;
-        }
-        self.test = state.test;
-        self.frame_start_cycle = state.frame_start_cycle;
-        self.pending_samples = state.pending_samples;
-        self.clock_accumulator = state.clock_accumulator;
+        self.state = state;
+        let waiting = self.state.events.len();
+        self.state
+            .events
+            .reserve(RESERVED_EVENTS.saturating_sub(waiting));
         Ok(())
     }
 
-    /// Reads one SCC register, returning `None` for write-only registers.
-    pub fn read(&self, address: u8) -> Option<u8> {
-        let waveform_end = if VARIANT == SCC_VARIANT_PLUS {
-            0x9F
-        } else {
-            0x7F
-        };
-        match address {
-            0x00..=0x9F if address <= waveform_end => {
-                let channel = usize::from(address >> 5);
-                let counter = if VARIANT == SCC_VARIANT_PLUS {
-                    if self.test & 0x40 != 0 {
-                        self.channels[channel].counter
-                    } else {
-                        0
-                    }
-                } else if self.test & 0xC0 == 0 {
-                    0
-                } else if address >= 0x60 && self.test & 0xC0 != 0xC0 {
-                    self.channels[3 + usize::from((self.test >> 6) & 1)].counter
-                } else if self.test & 0x40 != 0 {
-                    self.channels[channel].counter
-                } else {
-                    0
-                };
-                let index = usize::from(address.wrapping_add(counter) & 0x1F);
-                Some(self.channels[channel].waveform[index] as u8)
-            }
-            0xC0..=0xDF if VARIANT == SCC_VARIANT_PLUS => Some(0xFF),
-            0xE0..=0xFF if VARIANT == SCC_VARIANT_STANDARD => Some(0xFF),
-            _ => None,
+    /// Reads a register at `cycle`. Registers without a read function give `None`.
+    pub fn read(&self, address: u8, cycle: u64) -> Option<u8> {
+        self.state.registers.read::<VARIANT>(address, cycle)
+    }
+
+    /// Writes a register at `cycle` and returns whether the chip decodes its address.
+    pub fn write(&mut self, address: u8, value: u8, cycle: u64) -> bool {
+        self.state.registers.advance_to(cycle);
+        let is_decoded = self.state.registers.write::<VARIANT>(address, value);
+        if is_decoded {
+            self.state.events.push(SccEvent {
+                cycle,
+                kind: SccEventKind::Register,
+                address,
+                value,
+            });
+        }
+        is_decoded
+    }
+
+    /// Connects or disconnects the output at `cycle`. The channels continue without the output.
+    pub fn set_output_connected(&mut self, is_connected: bool, cycle: u64) {
+        if is_connected != self.state.registers.is_output_connected() {
+            self.state.registers.set_output_connected(is_connected);
+            self.state.events.push(SccEvent {
+                cycle,
+                kind: SccEventKind::OutputConnection,
+                address: 0,
+                value: u8::from(is_connected),
+            });
         }
     }
 
-    /// Writes one SCC register and reports whether it was decoded.
-    pub fn write(&mut self, address: u8, value: u8) -> bool {
-        match address {
-            0x00..=0x7F if VARIANT == SCC_VARIANT_STANDARD => self.write_waveform(address, value),
-            0x00..=0x9F if VARIANT == SCC_VARIANT_PLUS => self.write_waveform(address, value),
-            0x80..=0x89 | 0x90..=0x99 if VARIANT == SCC_VARIANT_STANDARD => {
-                self.write_frequency((address & 0x0F) as usize, value)
-            }
-            0x8A..=0x8E | 0x9A..=0x9E if VARIANT == SCC_VARIANT_STANDARD => {
-                let channel = usize::from((address & 0x0F) - 0x0A);
-                self.channels[channel].volume = value & 0x0F;
-            }
-            0x8F | 0x9F if VARIANT == SCC_VARIANT_STANDARD => {
-                for (channel, voice) in self.channels.iter_mut().enumerate() {
-                    voice.key = value & (1 << channel) != 0;
+    /// Writes the sound of the open block of `mixer` on both sides with `gain`.
+    pub fn write_sound(&mut self, mixer: &mut StereoMixer, gain: f32) {
+        let SccState {
+            events,
+            sound,
+            source,
+            ..
+        } = &mut self.state;
+        let end_cycle = source.clock().ticks_before(mixer.block_end());
+        let mut waiting = events.iter().peekable();
+        let changes = iter::from_fn(|| {
+            loop {
+                let next_event_cycle = waiting.peek().map_or(end_cycle, |event| event.cycle);
+                if let Some(cycle) = sound.advance_to_change(next_event_cycle) {
+                    return Some((cycle, sound.level() as f32));
+                }
+                let event = waiting.next()?;
+                event.apply::<VARIANT>(sound);
+                if event.kind == SccEventKind::OutputConnection {
+                    return Some((event.cycle, sound.level() as f32));
                 }
             }
-            0xA0..=0xA9 | 0xB0..=0xB9 if VARIANT == SCC_VARIANT_PLUS => {
-                self.write_frequency((address & 0x0F) as usize, value)
-            }
-            0xAA..=0xAE | 0xBA..=0xBE if VARIANT == SCC_VARIANT_PLUS => {
-                let channel = usize::from((address & 0x0F) - 0x0A);
-                self.channels[channel].volume = value & 0x0F;
-            }
-            0xAF | 0xBF if VARIANT == SCC_VARIANT_PLUS => {
-                for (channel, voice) in self.channels.iter_mut().enumerate() {
-                    voice.key = value & (1 << channel) != 0;
-                }
-            }
-            0xC0..=0xDF if VARIANT == SCC_VARIANT_PLUS => self.test = value,
-            0xE0..=0xFF if VARIANT == SCC_VARIANT_STANDARD => self.test = value,
-            _ => return false,
-        }
-        true
-    }
-
-    /// Advances one SCC input clock and returns the signed mixed output.
-    pub fn clock(&mut self) -> i16 {
-        self.channels.iter_mut().map(Channel::clock).sum()
-    }
-
-    /// Buffers native samples elapsed through `current_cycle`.
-    pub fn sync(&mut self, current_cycle: u64) {
-        let start_cycle = std::mem::replace(&mut self.frame_start_cycle, current_cycle);
-        let sample_count = self
-            .cycle_clock
-            .map_or(0, |clock| clock.frames_between(start_cycle, current_cycle));
-        if sample_count == 0 {
-            return;
-        }
-
-        self.pending_samples.reserve(sample_count);
-        for _ in 0..sample_count {
-            self.clock_accumulator += self.clocks_per_sample;
-            let mut sample = 0;
-            while self.clock_accumulator >= 1.0 {
-                sample = self.clock();
-                self.clock_accumulator -= 1.0;
-            }
-            self.pending_samples.push(sample);
-        }
-    }
-
-    /// Synchronizes elapsed audio before writing one SCC register.
-    pub fn write_at(&mut self, address: u8, value: u8, current_cycle: u64) -> bool {
-        self.sync(current_cycle);
-        self.write(address, value)
-    }
-
-    /// Adds the waiting sound up to `frame_end_cycle` to the interleaved stereo
-    /// samples of `output`. Samples that do not fit wait for the next call.
-    /// Returns the number of mixed `f32` values. A chip without a configured
-    /// clock is silent.
-    pub fn mix_samples(&mut self, frame_end_cycle: u64, volume: f32, output: &mut [f32]) -> usize {
-        self.sync(frame_end_cycle);
-
-        let frame_count = self.pending_samples.len().min(output.len() / 2);
-        for (frame, &sample) in self.pending_samples[..frame_count].iter().enumerate() {
-            let mixed = f32::from(sample) * volume / OUTPUT_DIVISOR;
-            output[frame * 2] += mixed;
-            output[frame * 2 + 1] += mixed;
-        }
-        self.pending_samples.drain(..frame_count);
-        frame_count * 2
-    }
-
-    fn write_waveform(&mut self, address: u8, value: u8) {
-        if self.test & 0x40 != 0
-            || VARIANT == SCC_VARIANT_STANDARD && self.test & 0x80 != 0 && address >= 0x60
-        {
-            return;
-        }
-        let index = usize::from(address & 0x1F);
-        if VARIANT == SCC_VARIANT_STANDARD && address >= 0x60 {
-            self.channels[3].waveform[index] = value as i8;
-            self.channels[4].waveform[index] = value as i8;
-        } else {
-            self.channels[usize::from(address >> 5)].waveform[index] = value as i8;
-        }
-    }
-
-    fn write_frequency(&mut self, register: usize, value: u8) {
-        let high = register & 1 != 0;
-        let channel = register >> 1;
-        if channel >= CHANNEL_COUNT {
-            return;
-        }
-        if high {
-            self.channels[channel].frequency =
-                (self.channels[channel].frequency & 0x00FF) | (u16::from(value) << 8 & 0x0F00);
-        } else {
-            self.channels[channel].frequency =
-                (self.channels[channel].frequency & 0x0F00) | u16::from(value);
-        }
-        self.channels[channel].frequency &= FREQUENCY_MASK;
-        if self.test & 0x20 != 0 {
-            self.channels[channel].counter = 0;
-        }
-        self.channels[channel].clock = u16::MAX;
-    }
-}
-
-impl<const VARIANT: u8> Default for Scc<VARIANT> {
-    fn default() -> Self {
-        Self::new()
+        });
+        source.write_mono(mixer, [gain / FULL_LEVEL; 2], changes);
+        events.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{f64::consts::TAU, iter::Peekable, ops::Range, slice::Iter};
+
+    use allocation_counter::count_allocations;
+    use step_synthesis::Rate;
+
     use super::*;
+    use crate::measurement::{
+        SETTLED_FRAMES, assert_close, highest_foreign_component, rise_frame, sine,
+    };
 
-    /// Ten cycles for each output sample.
-    const SLOW_CLOCK_HZ: u32 = 480_000;
+    const CYCLE_HERTZ: u32 = 3_579_545;
+    const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(CYCLE_HERTZ));
+    /// Pseudo address for the connection of the output.
+    const OUTPUT: u16 = 0x100;
 
-    #[test]
-    fn channel_four_and_five_share_waveform_ram() {
-        let mut scc = StandardScc::new();
-        assert!(scc.write(0x60, 0xA5));
-        assert_eq!(scc.read(0x60), Some(0xA5));
-        assert_eq!(scc.read(0x7F), Some(0));
+    /// Cycle, address and value of a write.
+    type Write = (u64, u16, u8);
+
+    fn scc<const VARIANT: u8>() -> Scc<VARIANT> {
+        Scc::new(CYCLE_CLOCK, true)
     }
 
-    #[test]
-    fn halted_frequency_keeps_silence() {
-        let mut scc = StandardScc::new();
-        scc.write(0, 0x7F);
-        scc.write(0x80, HALTED_FREQUENCY as u8);
-        scc.write(0x8F, 1);
-        assert!((0..64).all(|_| scc.clock() == 0));
-    }
-
-    #[test]
-    fn frequency_and_volume_drive_signed_output() {
-        let mut scc = StandardScc::new();
-        scc.write(0, 0x80);
-        scc.write(1, 0x7F);
-        scc.write(0x80, 9);
-        scc.write(0x81, 0);
-        scc.write(0x8A, 0x0F);
-        scc.write(0x8F, 1);
-        assert_eq!(scc.clock(), -120);
-        assert!((0..9).all(|_| scc.clock() == -120));
-        assert_eq!(scc.clock(), 119);
-    }
-
-    #[test]
-    fn plus_has_an_independent_fifth_waveform() {
-        let mut scc = SccPlus::new();
-        scc.write(0x60, 0x11);
-        scc.write(0x80, 0x22);
-        assert_eq!(scc.read(0x60), Some(0x11));
-        assert_eq!(scc.read(0x80), Some(0x22));
-    }
-
-    #[test]
-    fn plus_uses_its_native_frequency_register_block() {
-        let mut scc = SccPlus::new();
-        scc.write(0x80, 0x44);
-        scc.write(0xA8, 9);
-        scc.write(0xA9, 0);
-        scc.write(0xAE, 15);
-        scc.write(0xAF, 0x10);
-        assert_eq!(scc.read(0x80), Some(0x44));
-        assert_eq!(scc.clock(), 63);
-    }
-
-    #[test]
-    fn host_audio_is_identical_across_frame_chunks() {
-        fn configured() -> StandardScc {
-            let mut scc = StandardScc::new();
-            scc.configure_audio(SLOW_CLOCK_HZ);
-            scc.write(0, 0x40);
-            scc.write(0x80, 9);
-            scc.write(0x81, 0);
-            scc.write(0x8A, 15);
-            scc.write(0x8F, 1);
-            scc
+    /// Address of the frequency register of channel 1. The volume and key registers follow.
+    const fn control_start<const VARIANT: u8>() -> u16 {
+        if VARIANT == SCC_VARIANT_PLUS {
+            0xA0
+        } else {
+            0x80
         }
-
-        let mut whole = configured();
-        let mut whole_output = [0.0; 200];
-        assert_eq!(whole.mix_samples(1_000, 1.0, &mut whole_output), 200);
-
-        let mut chunked = configured();
-        let mut first = [0.0; 80];
-        let mut second = [0.0; 120];
-        assert_eq!(chunked.mix_samples(400, 1.0, &mut first), 80);
-        assert_eq!(chunked.mix_samples(1_000, 1.0, &mut second), 120);
-        assert_eq!(&whole_output[..80], &first);
-        assert_eq!(&whole_output[80..], &second);
     }
 
-    #[test]
-    fn save_state_preserves_pending_native_samples() {
-        let mut scc = StandardScc::new();
-        scc.configure_audio(SLOW_CLOCK_HZ);
-        let mut small_output = [0.0; 20];
-        assert_eq!(scc.mix_samples(1_000, 1.0, &mut small_output), 20);
-        assert_eq!(scc.pending_samples.len(), 90);
-
-        let encoded = save_state::encode_runtime_state(&scc.capture_state());
-        let decoded = save_state::decode_runtime_state(&encoded, 1 << 20).unwrap();
-        let mut restored = StandardScc::new();
-        restored.configure_audio(SLOW_CLOCK_HZ);
-        restored.restore_state(decoded).unwrap();
-
-        assert_eq!(restored.pending_samples.len(), 90);
-    }
-
-    #[test]
-    fn register_writes_do_not_change_pending_audio() {
-        fn configured() -> StandardScc {
-            let mut scc = StandardScc::new();
-            scc.configure_audio(SLOW_CLOCK_HZ);
-            for address in 0..WAVEFORM_LENGTH as u8 {
-                scc.write(address, 0x40);
+    fn write_register<const VARIANT: u8>(
+        scc: &mut Scc<VARIANT>,
+        (cycle, address, value): Write,
+    ) -> bool {
+        match u8::try_from(address) {
+            Ok(address) => scc.write(address, value, cycle),
+            Err(_) => {
+                scc.set_output_connected(value != 0, cycle);
+                true
             }
-            scc.write(0x80, 9);
-            scc.write(0x81, 0);
-            scc.write(0x8A, 15);
-            scc.write(0x8F, 1);
-            scc
+        }
+    }
+
+    /// Writes the block up to `end_cycle` and returns its left channel.
+    fn play_block<const VARIANT: u8>(
+        scc: &mut Scc<VARIANT>,
+        mixer: &mut StereoMixer,
+        end_cycle: u64,
+    ) -> Vec<f32> {
+        mixer.open_block(CYCLE_CLOCK.time(end_cycle));
+        scc.write_sound(mixer, 1.0);
+        let mut frames = Vec::new();
+        let mut output = [0.0; 1_024];
+        loop {
+            let count = mixer.read(1.0, &mut output);
+            let read_frames = output[..count].as_chunks::<2>().0;
+            assert!(read_frames.iter().all(|[left, right]| left == right));
+            frames.extend(read_frames.iter().map(|[left, _]| *left));
+            if count < output.len() {
+                return frames;
+            }
+        }
+    }
+
+    /// Plays `writes` in blocks that end at multiples of `block_cycles` and at the end of `cycles`.
+    fn play<const VARIANT: u8>(
+        scc: &mut Scc<VARIANT>,
+        mixer: &mut StereoMixer,
+        writes: &[Write],
+        block_cycles: u64,
+        cycles: Range<u64>,
+    ) -> Vec<f32> {
+        let mut frames = Vec::new();
+        let mut start = cycles.start;
+        let mut writes = writes.iter().copied().peekable();
+        while start < cycles.end {
+            let end = cycles.end.min((start / block_cycles + 1) * block_cycles);
+            while let Some(write) = writes.next_if(|(cycle, ..)| *cycle < end) {
+                write_register(scc, write);
+            }
+            frames.extend(play_block(scc, mixer, end));
+            start = end;
+        }
+        frames
+    }
+
+    /// Channel that counts single clocks.
+    #[derive(Clone, Copy, Default)]
+    struct SteppedChannel {
+        counter: usize,
+        clock: u32,
+        frequency: u32,
+        volume: i32,
+        product: i32,
+        key: bool,
+        waveform: [i8; 32],
+    }
+
+    /// Chip that executes clock by clock.
+    struct SteppedChip<'a, const VARIANT: u8> {
+        channels: [SteppedChannel; 5],
+        test: u8,
+        is_connected: bool,
+        writes: Peekable<Iter<'a, Write>>,
+    }
+
+    impl SccState {
+        /// Registers and channels after the clocks before `cycle`.
+        fn registers_at(&self, cycle: u64) -> Generators {
+            let mut registers = self.registers.clone();
+            registers.advance_to(cycle);
+            registers
+        }
+    }
+
+    impl<'a, const VARIANT: u8> SteppedChip<'a, VARIANT> {
+        fn new(writes: &'a [Write]) -> Self {
+            let channel = SteppedChannel {
+                volume: 15,
+                ..SteppedChannel::default()
+            };
+            Self {
+                channels: [channel; 5],
+                test: 0,
+                is_connected: true,
+                writes: writes.iter().peekable(),
+            }
         }
 
-        let mut uninterrupted = configured();
-        let mut expected = [0.0; 200];
-        uninterrupted.mix_samples(1_000, 1.0, &mut expected);
+        fn write(&mut self, address: u16, value: u8) {
+            let control = control_start::<VARIANT>();
+            let is_plus = VARIANT == SCC_VARIANT_PLUS;
+            let test = if is_plus { 0xC0..0xE0 } else { 0xE0..0x100 };
+            if address == OUTPUT {
+                self.is_connected = value != 0;
+            } else if address < control {
+                let is_shared = !is_plus && address >= 0x60;
+                if self.test & 0x40 == 0 && !(is_shared && self.test & 0x80 != 0) {
+                    let [channel, index] = [usize::from(address / 32), usize::from(address % 32)];
+                    self.channels[channel].waveform[index] = value as i8;
+                    if is_shared {
+                        self.channels[4].waveform[index] = value as i8;
+                    }
+                }
+            } else if address < control + 0x20 {
+                match usize::from(address % 16) {
+                    register @ 0..10 => {
+                        let channel = &mut self.channels[register / 2];
+                        channel.frequency = if register % 2 == 0 {
+                            channel.frequency & 0xF00 | u32::from(value)
+                        } else {
+                            channel.frequency & 0x0FF | u32::from(value % 16) << 8
+                        };
+                        channel.clock = u32::MAX;
+                        if self.test & 0x20 != 0 {
+                            channel.counter = 0;
+                        }
+                    }
+                    register @ 10..15 => {
+                        self.channels[register - 10].volume = i32::from(value % 16);
+                    }
+                    _ => {
+                        for (index, channel) in self.channels.iter_mut().enumerate() {
+                            channel.key = value >> index & 1 != 0;
+                        }
+                    }
+                }
+            } else if test.contains(&address) {
+                self.test = value;
+            }
+        }
 
-        let mut buffered = configured();
-        let mut first = [0.0; 20];
-        buffered.mix_samples(1_000, 1.0, &mut first);
-        assert_eq!(buffered.pending_samples.len(), 90);
-        assert!(buffered.write_at(0x8F, 0, 1_000));
+        fn read(&self, address: u8) -> Option<u8> {
+            let is_plus = VARIANT == SCC_VARIANT_PLUS;
+            let address = usize::from(address);
+            let channel = address / 32;
+            if address >= if is_plus { 0xA0 } else { 0x80 } {
+                let test = if is_plus { 0xC0..0xE0 } else { 0xE0..0x100 };
+                return test.contains(&address).then_some(0xFF);
+            }
+            let rotation = match (is_plus, self.test >> 6) {
+                (_, 0) | (true, 2) => 0,
+                (true, _) | (false, 3) => self.channels[channel].counter,
+                (false, 1) if channel == 3 => self.channels[4].counter,
+                (false, 1) => self.channels[channel].counter,
+                (false, _) if channel == 3 => self.channels[3].counter,
+                (false, _) => 0,
+            };
+            Some(self.channels[channel].waveform[(address + rotation) % 32] as u8)
+        }
 
-        let mut second = [0.0; 180];
-        buffered.mix_samples(1_000, 1.0, &mut second);
-        assert_eq!(&expected[..20], &first);
-        assert_eq!(&expected[20..], &second);
+        /// Executes the writes and the clock of `cycle` and returns the level.
+        fn step(&mut self, cycle: u64) -> i32 {
+            while let Some((_, address, value)) = self.writes.next_if(|(at, ..)| *at == cycle) {
+                self.write(*address, *value);
+            }
+            let mut level = 0;
+            for channel in &mut self.channels {
+                if channel.frequency > 8 {
+                    channel.clock = channel.clock.wrapping_add(1);
+                    if channel.clock > channel.frequency {
+                        channel.clock = 0;
+                        channel.counter = (channel.counter + 1) % 32;
+                    }
+                    if channel.clock == 0 {
+                        let sample = i32::from(channel.waveform[channel.counter]);
+                        channel.product = sample * channel.volume * i32::from(channel.key);
+                    }
+                }
+                level += channel.product >> 4;
+            }
+            if self.is_connected { level } else { 0 }
+        }
+    }
 
-        let mut after_write = [1.0; 20];
-        buffered.mix_samples(1_100, 1.0, &mut after_write);
-        assert_eq!(after_write, [1.0; 20]);
+    /// Plays the levels of a stepped chip.
+    fn play_reference<const VARIANT: u8>(writes: &[Write], end: u64) -> Vec<f32> {
+        let mut chip = SteppedChip::<VARIANT>::new(writes);
+        let mut last_level = 0;
+        let mut changes = Vec::new();
+        for cycle in 0..end {
+            let level = chip.step(cycle);
+            if level != last_level {
+                changes.push((cycle, level as f32 / 1_024.0));
+                last_level = level;
+            }
+        }
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(CYCLE_CLOCK.time(end));
+        LevelSource::new(CYCLE_CLOCK).write_mono(&mut mixer, [1.0; 2], changes);
+        let mut output = vec![0.0; 200_000];
+        let count = mixer.read(1.0, &mut output);
+        output[..count].iter().copied().step_by(2).collect()
+    }
+
+    /// Reproducible numbers below a limit.
+    fn random_numbers(seed: u32) -> impl FnMut(u32) -> u32 {
+        let mut state = seed;
+        move |limit| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % limit
+        }
+    }
+
+    /// Reproducible writes to all registers at uneven cycles.
+    fn random_writes<const VARIANT: u8>(seed: u32, cycles: Range<u64>) -> Vec<Write> {
+        let mut random = random_numbers(seed);
+        let control = control_start::<VARIANT>();
+        let test = if VARIANT == SCC_VARIANT_PLUS {
+            0xC5
+        } else {
+            0xE5
+        };
+        let mut writes = Vec::new();
+        let mut cycle = cycles.start;
+        while cycle < cycles.end {
+            let (address, limit) = match random(12) {
+                0..=4 => (random(u32::from(control)) as u16, 256),
+                5..=7 => {
+                    let register = random(10) as u16;
+                    // One frequency in four is long.
+                    let limit = match (register % 2, random(4)) {
+                        (0, _) => 40,
+                        (_, 0) => 256,
+                        _ => 1,
+                    };
+                    (control + 0x10 * random(2) as u16 + register, limit)
+                }
+                8 | 9 => (control + 10 + random(5) as u16, 256),
+                10 => (control + 15, 256),
+                _ if random(3) == 0 => (OUTPUT, 4),
+                // The upper bits protect the waveforms. They are set in one write of four.
+                _ if random(4) == 0 => (test, 256),
+                _ => (test, 64),
+            };
+            writes.push((cycle, address, random(limit) as u8));
+            let longest_pause = if random(3) == 0 { 4_000 } else { 60 };
+            cycle += u64::from(random(longest_pause));
+        }
+        writes
     }
 
     #[test]
-    fn uneven_steps_mix_exactly_the_complete_output_frames() {
-        const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(3_579_545));
-        let mut scc = StandardScc::new();
-        scc.configure_audio(3_579_545);
-        let mut output = [0.0; 2_048];
-        let mut cycle = 0;
-        let mut values = 0;
-        for step in 0..10_000 {
-            cycle += step * 7_919 % 30_000;
-            values += scc.mix_samples(cycle, 1.0, &mut output);
-            assert_eq!(values as u64 / 2, CYCLE_CLOCK.time(cycle).frame());
+    fn every_level_matches_a_stepped_chip_for_every_block_split() {
+        const END: u64 = 400_000;
+        fn check<const VARIANT: u8>(seed: u32) {
+            let writes = random_writes::<VARIANT>(seed, 0..END);
+            let expected = play_reference::<VARIANT>(&writes, END);
+            assert!(expected.iter().any(|sample| sample.abs() > 0.05));
+            for block_cycles in [END, 17_898, 1_237, 16, 7] {
+                let mut mixer = StereoMixer::default();
+                let mut scc = scc::<VARIANT>();
+                let output = play(&mut scc, &mut mixer, &writes, block_cycles, 0..END);
+                assert_close(&output, &expected);
+                assert_eq!(scc.state.sound, scc.state.registers_at(END));
+            }
         }
+        for seed in 0..8 {
+            check::<SCC_VARIANT_STANDARD>(seed);
+            check::<SCC_VARIANT_PLUS>(seed);
+        }
+    }
+
+    #[test]
+    fn reads_match_a_stepped_chip_at_every_cycle() {
+        const END: u64 = 200_000;
+        fn check<const VARIANT: u8>(seed: u32) {
+            let writes = random_writes::<VARIANT>(seed, 0..END);
+            let mut chip = SteppedChip::<VARIANT>::new(&writes);
+            let mut random = random_numbers(seed);
+            let mut scc = scc::<VARIANT>();
+            let mut waiting = writes.iter().copied().peekable();
+            let mut differs_from_the_waveform = false;
+            for cycle in 0..END {
+                // The chip reads before the writes and the clock of the cycle.
+                let address = random(256) as u8;
+                let value = scc.read(address, cycle);
+                assert_eq!(value, chip.read(address), "{address:02X} at {cycle}");
+                differs_from_the_waveform |= value != scc.read(address, 0);
+                while let Some(write) = waiting.next_if(|(at, ..)| *at == cycle) {
+                    write_register(&mut scc, write);
+                }
+                chip.step(cycle);
+            }
+            assert!(differs_from_the_waveform);
+        }
+        for seed in 0..8 {
+            check::<SCC_VARIANT_STANDARD>(seed);
+            check::<SCC_VARIANT_PLUS>(seed);
+        }
+    }
+
+    /// Writes that play `waveform` with `frequency` and full volume on channel 1.
+    fn tone_writes<const VARIANT: u8>(waveform: [i8; 32], frequency: u16) -> Vec<Write> {
+        let control = control_start::<VARIANT>();
+        let [low, high] = frequency.to_le_bytes();
+        let samples = (0..32).zip(waveform.map(|sample| sample as u8));
+        samples
+            .chain([
+                (control + 10, 15),
+                (control + 15, 1),
+                (control, low),
+                (control + 1, high),
+            ])
+            .map(|(address, value)| (0, address, value))
+            .collect()
+    }
+
+    fn sine_waveform() -> [i8; 32] {
+        std::array::from_fn(|index| (127.0 * (TAU * index as f64 / 32.0).sin()).round() as i8)
+    }
+
+    fn play_tone(waveform: [i8; 32], frequency: u16, end: u64) -> Vec<f32> {
+        let writes = tone_writes::<SCC_VARIANT_STANDARD>(waveform, frequency);
+        let mut mixer = StereoMixer::default();
+        play(
+            &mut scc::<SCC_VARIANT_STANDARD>(),
+            &mut mixer,
+            &writes,
+            17_898,
+            0..end,
+        )
+    }
+
+    #[test]
+    fn tones_have_their_frequency_and_level() {
+        for frequency in [9, 63, 127, 253, 1_015, 4_095] {
+            let output = play_tone(sine_waveform(), frequency, 3_579_545);
+            let hertz = f64::from(CYCLE_HERTZ) / 32.0 / f64::from(frequency + 1);
+            let (amplitude, _) = sine(&output[SETTLED_FRAMES..], hertz, 0.0);
+            // The held samples lower the level of the first harmonic of 32 steps.
+            let hold = 32.0 / std::f64::consts::PI * (std::f64::consts::PI / 32.0).sin();
+            let expected = 127.0 * 15.0 / 16.0 / 1_024.0 * hold;
+            let error = 20.0 * (amplitude / expected).log10();
+            assert!(error.abs() < 0.05, "frequency {frequency}: {error} dB");
+        }
+    }
+
+    #[test]
+    fn constant_waveforms_have_the_level_of_their_samples() {
+        for (sample, level) in [(0x40, 60.0), (127, 119.0), (-128, -120.0), (-1, -1.0)] {
+            let output = play_tone([sample; 32], 9, 100_000);
+            let expected = level / 1_024.0;
+            assert!((output[output.len() - 1] - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn tones_have_no_foreign_components() {
+        let mut random = random_numbers(5);
+        let noise: [i8; 32] = std::array::from_fn(|_| random(256) as i8);
+        for frequency in [9, 10, 11, 13, 17, 31, 63, 127, 253] {
+            for waveform in [sine_waveform(), noise] {
+                let output = play_tone(waveform, frequency, 1_000_000);
+                let tone = f64::from(CYCLE_HERTZ) / 32.0 / f64::from(frequency + 1);
+                let highest =
+                    highest_foreign_component(&output[SETTLED_FRAMES..][..8_192], |hertz| {
+                        (hertz / tone).round() * tone
+                    });
+                assert!(highest < -96.0, "frequency {frequency}: {highest} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn highest_tone_has_the_mean_level_of_its_waveform() {
+        let waveform: [i8; 32] = std::array::from_fn(|index| if index < 8 { 96 } else { 0 });
+        let output = play_tone(waveform, 9, 2_000_000);
+        let mean = output[SETTLED_FRAMES..].iter().sum::<f32>();
+        let mean = mean / (output.len() - SETTLED_FRAMES) as f32;
+        assert!((mean - 90.0 / 4.0 / 1_024.0).abs() < 1e-5, "{mean}");
+    }
+
+    #[test]
+    fn frequency_writes_start_a_sample_at_their_cycle() {
+        for cycle in [377, 1_001, 5_003] {
+            let mut scc = scc::<SCC_VARIANT_STANDARD>();
+            for (_, address, value) in tone_writes::<SCC_VARIANT_STANDARD>([64; 32], 0) {
+                scc.write(address as u8, value, 0);
+            }
+            scc.write(0x80, 100, cycle);
+            let output = play_block(&mut scc, &mut StereoMixer::default(), 40_000);
+            let expected = cycle as f64 * 48_000.0 / f64::from(CYCLE_HERTZ);
+            let error = rise_frame(&output) - expected;
+            assert!(error.abs() < 1e-3, "{error} frames");
+        }
+    }
+
+    #[test]
+    fn disconnected_output_is_silent_and_the_channels_continue() {
+        const END: u64 = 300_000;
+        let mut writes = tone_writes::<SCC_VARIANT_PLUS>(sine_waveform(), 253);
+        let mut mixer = StereoMixer::default();
+        let expected = play(
+            &mut scc::<SCC_VARIANT_PLUS>(),
+            &mut mixer,
+            &writes,
+            17_898,
+            0..END,
+        );
+        writes.push((100_000, OUTPUT, 0));
+        writes.push((200_000, OUTPUT, 1));
+        let mut mixer = StereoMixer::default();
+        let output = play(
+            &mut scc::<SCC_VARIANT_PLUS>(),
+            &mut mixer,
+            &writes,
+            17_898,
+            0..END,
+        );
+        let frame = |cycle| CYCLE_CLOCK.time(cycle).frame() as usize;
+        assert!(
+            output[frame(100_000) + 100..frame(200_000)]
+                .iter()
+                .all(|sample| *sample == 0.0)
+        );
+        let resumed = frame(200_000) + 100;
+        assert_close(&output[resumed..], &expected[resumed..]);
+    }
+
+    #[test]
+    fn undecoded_addresses_are_reported() {
+        let mut standard = scc::<SCC_VARIANT_STANDARD>();
+        let mut plus = scc::<SCC_VARIANT_PLUS>();
+        for address in 0..=0xFF {
+            let decoded = [standard.write(address, 0, 0), plus.write(address, 0, 0)];
+            let expected = [!(0xA0..0xE0).contains(&address), address < 0xE0];
+            assert_eq!(decoded, expected, "{address:02X}");
+        }
+    }
+
+    #[test]
+    fn restored_chip_continues_bit_identically() {
+        const SPLIT: u64 = 100_003;
+        const WAITING: u64 = SPLIT + 700;
+        const END: u64 = 400_000;
+        for seed in 0..4 {
+            let mut mixer = StereoMixer::default();
+            let mut original = scc::<SCC_VARIANT_PLUS>();
+            let start = random_writes::<SCC_VARIANT_PLUS>(seed, 0..SPLIT);
+            play(&mut original, &mut mixer, &start, 17_898, 0..SPLIT);
+            for write in random_writes::<SCC_VARIANT_PLUS>(seed + 100, SPLIT..WAITING) {
+                write_register(&mut original, write);
+            }
+
+            let encoded = save_state::encode_runtime_state(&original.capture_state());
+            let decoded = save_state::decode_runtime_state(&encoded, 1 << 16).unwrap();
+            let mut restored = scc::<SCC_VARIANT_PLUS>();
+            restored.restore_state(decoded).unwrap();
+            assert_eq!(restored.state, original.state);
+            let mut restored_mixer = StereoMixer::default();
+            restored_mixer.restore_state(mixer.capture_state()).unwrap();
+
+            let rest = random_writes::<SCC_VARIANT_PLUS>(seed + 200, WAITING..END);
+            let expected = play(&mut original, &mut mixer, &rest, 17_898, SPLIT..END);
+            let output = play(
+                &mut restored,
+                &mut restored_mixer,
+                &rest,
+                17_898,
+                SPLIT..END,
+            );
+            assert!(output.iter().any(|sample| *sample > 0.05));
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_states_are_rejected() {
+        let mut target = scc::<SCC_VARIANT_STANDARD>();
+        let mut disordered = scc::<SCC_VARIANT_STANDARD>();
+        disordered.write(0x8A, 1, 20);
+        disordered.write(0x8A, 2, 10);
+        assert!(target.restore_state(disordered.capture_state()).is_err());
+        let other_clock = Clock::new(Rate::from_hertz(5_000_000));
+        let other_clock = StandardScc::new(other_clock, true);
+        assert!(target.restore_state(other_clock.capture_state()).is_err());
+        assert!(target.restore_state(target.capture_state()).is_ok());
+    }
+
+    #[test]
+    fn chip_that_disappears_with_a_level_leaves_silence() {
+        let mut mixer = StereoMixer::default();
+        let mut scc = scc::<SCC_VARIANT_STANDARD>();
+        for write in tone_writes::<SCC_VARIANT_STANDARD>([127; 32], 9) {
+            write_register(&mut scc, write);
+        }
+        let held = play_block(&mut scc, &mut mixer, 100_003);
+        assert!(held[held.len() - 1] > 0.1);
+        drop(scc);
+        mixer.open_block(CYCLE_CLOCK.time(200_000));
+        let mut output = [0.0; 4_096];
+        let count = mixer.read(1.0, &mut output);
+        assert!(output[200..count].iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn blocks_make_no_allocation() {
+        const BLOCK_CYCLES: u64 = 17_898;
+        let mut mixer = StereoMixer::default();
+        let mut scc = scc::<SCC_VARIANT_PLUS>();
+        let mut output = [0.0; 480];
+        let mut play_blocks = |scc: &mut SccPlus, blocks: Range<u64>| {
+            count_allocations(|| {
+                for block in blocks {
+                    let start = block * BLOCK_CYCLES;
+                    for write in 0..RESERVED_EVENTS as u64 {
+                        let value = (write * 7 + block) as u8;
+                        scc.write(write as u8 % 0xE0, value, start + write * 4);
+                    }
+                    mixer.open_block(CYCLE_CLOCK.time(start + BLOCK_CYCLES));
+                    scc.write_sound(&mut mixer, 1.0);
+                    mixer.read(1.0, &mut output);
+                }
+            })
+            .0
+        };
+        assert_eq!(play_blocks(&mut scc, 0..20), 0);
+        let state = scc.capture_state();
+        scc.restore_state(state).unwrap();
+        assert_eq!(play_blocks(&mut scc, 20..40), 0);
     }
 }

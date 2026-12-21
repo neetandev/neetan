@@ -6,8 +6,9 @@
 //! - An 8253 PIT with only counter #2 accessible, wired through a strap
 //!   switch to one of INT0/INT41/INT5/INT6 (default INT5 = IRQ 12).
 
-pub mod tms3631;
+mod tms3631;
 
+use step_synthesis::{Clock, Rate, StereoMixer};
 use tms3631::{Tms3631, Tms3631State};
 
 save_state::runtime_state_enum! {
@@ -24,7 +25,7 @@ const DEFAULT_IRQ_LINE: u8 = 12;
 /// Port 0x008E read: I/O-address DIP switch value (per undoc98).
 const DIP_SWITCH_VALUE: u8 = 0x08;
 
-/// Port 0x018E read: interrupt strap = INT5 (bits 7:6 = 11b).
+/// Port 0x018E read: interrupt strap = INT5 (bits 7:6 = 10b, per undoc98).
 const STRAP_SWITCH_VALUE: u8 = 0x80;
 
 /// 8253 PIT counter #2 input clock: 1.9968 MHz / 8.
@@ -162,7 +163,7 @@ pub struct Soundboard14State {
 
 save_state::runtime_state! {
 /// Complete PC-9801-14 synthesis and pending-action state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Soundboard14RuntimeState {
     board: Soundboard14State,
     chip: Tms3631State,
@@ -199,21 +200,20 @@ pub struct Soundboard14 {
 }
 
 impl Soundboard14 {
-    /// Creates a new board instance configured for the given CPU and sample
-    /// rate.
-    pub fn new(cpu_clock_hz: u32, sample_rate: u32) -> Self {
+    /// Creates a new board instance for the given CPU clock.
+    pub fn new(cpu_clock_hz: u32) -> Self {
         let mut state = Soundboard14State::default();
         state.pit.cpu_clock_hz = cpu_clock_hz;
         Self {
             state,
-            chip: Tms3631::new(sample_rate),
+            chip: Tms3631::new(Clock::new(Rate::from_hertz(cpu_clock_hz))),
             cpu_clock_hz,
             pending_actions: Vec::new(),
             action_buffer: Vec::new(),
         }
     }
 
-    /// Captures phases, registers, timing, and pending actions.
+    /// Captures phases, registers, timing, waiting sound changes, and pending actions.
     pub fn capture_state(&self) -> Soundboard14RuntimeState {
         Soundboard14RuntimeState {
             board: self.state.clone(),
@@ -223,21 +223,21 @@ impl Soundboard14 {
         }
     }
 
-    /// Restores synthesis state without resetting the TMS3631.
+    /// Restores a complete state. The board keeps its own state on an error.
     pub fn restore_state(
         &mut self,
         state: Soundboard14RuntimeState,
     ) -> Result<(), save_state::StateValidationError> {
         if state.cpu_clock_hz != self.cpu_clock_hz
             || state.board.pit.cpu_clock_hz != self.cpu_clock_hz
-            || state.board.port_c.channel >= tms3631::CHANNEL_COUNT as u8
+            || state.board.port_c.channel >= state.board.keys.len() as u8
         {
             return Err(save_state::StateValidationError::new(
                 "PC-9801-14 configuration or channel state differs",
             ));
         }
+        self.chip.restore_state(state.chip)?;
         self.state = state.board;
-        self.chip.restore_state(state.chip);
         self.pending_actions = state.pending_actions;
         self.action_buffer.clear();
         Ok(())
@@ -283,9 +283,24 @@ impl Soundboard14 {
         self.state.port_b = value;
     }
 
-    /// Write 0x008C: run the TMS3631 key-write handshake, latching the
-    /// current channel's key when a valid WCLK strobe arrives.
-    pub fn write_port_c(&mut self, value: u8) {
+    /// Write 0x008C at `current_cycle`: run the TMS3631 key-write handshake,
+    /// latching the current channel's key when a valid WCLK strobe arrives.
+    ///
+    /// Protocol of the chip (Transistor Gijutsu June 1983, pp. 262-265,
+    /// Figures 6 to 8):
+    /// 1. CE = L clears the channel counter and blocks WCLK. CE = H starts a
+    ///    write cycle.
+    /// 2. The host sets the key data and gives a pulse on WCLK. The pulses 1 to 8
+    ///    latch the keys of CH1 to CH8 in this order.
+    /// 3. The ninth pulse is the SYNC signal. It starts the TOS and the dividers
+    ///    after power on. The sound protector keeps the chip silent before it.
+    ///    Later write cycles need no SYNC.
+    /// 4. CE = L ends the cycle. The host can end it after any channel.
+    ///
+    /// The model arms the latch at the rising edge of CE and at every falling edge
+    /// of WCLK. The first write after that gives the key. The channel counter has
+    /// three bits, and the ninth key goes to CH1. The sound needs no SYNC.
+    pub fn write_port_c(&mut self, value: u8, current_cycle: u64) {
         let previous = self.state.port_c.last;
         let ce_high = value & 0x80 != 0;
         let ce_previously_high = previous & 0x80 != 0;
@@ -303,7 +318,7 @@ impl Soundboard14 {
                 self.state.port_c.sync = false;
                 let ch = self.state.port_c.channel & 0x07;
                 self.state.keys[ch as usize] = key;
-                self.chip.set_key(ch, key);
+                self.chip.set_key(ch, key, current_cycle);
             } else if !wclk_high && wclk_previously_high {
                 // WCLK falling edge: advance to the next channel and re-arm.
                 self.state.port_c.sync = true;
@@ -320,9 +335,9 @@ impl Soundboard14 {
         self.state.ppi_mode = value;
     }
 
-    /// Write 0x0188 / 0x018A: TMS3631 channel-enable mask.
-    pub fn write_enable_mask(&mut self, value: u8) {
-        self.chip.set_enable(value);
+    /// Write 0x0188 / 0x018A at `current_cycle`: TMS3631 channel-enable mask.
+    pub fn write_enable_mask(&mut self, value: u8, current_cycle: u64) {
+        self.chip.set_enable(value, current_cycle);
     }
 
     /// Read 0x0188 / 0x018A: current channel-enable mask (write-only on the real board).
@@ -419,37 +434,14 @@ impl Soundboard14 {
         !self.pending_actions.is_empty()
     }
 
-    /// Renders the board's stereo audio into `output`, additively.
-    pub fn generate_samples(&mut self, volume: f32, output: &mut [f32]) {
-        // 32767 is the nominal i16 peak; feet values are ~(15 << 5) * 15 = 7200
-        // and CH1 adds up to 4 * 15 (scaled). The combined peak fits inside i16.
-        const BASE_SCALE: f32 = 1.0 / 32768.0;
-        self.chip.render(output, BASE_SCALE * volume);
+    /// Writes the sound of the open block of `mixer`.
+    pub fn write(&mut self, mixer: &mut StereoMixer) {
+        self.chip.write(mixer);
     }
 
-    /// Creates a snapshot of the current state for save/restore.
+    /// Creates a snapshot of the bus and timer state.
     pub fn save_state(&self) -> Soundboard14State {
         self.state.clone()
-    }
-
-    /// Restores from a saved state.
-    pub fn load_state(
-        &mut self,
-        saved: &Soundboard14State,
-        cpu_clock_hz: u32,
-        _sample_rate: u32,
-        _current_cycle: u64,
-    ) {
-        self.state = saved.clone();
-        self.state.pit.cpu_clock_hz = cpu_clock_hz;
-        self.cpu_clock_hz = cpu_clock_hz;
-        // Re-synthesize the TMS3631 state from the saved key values.
-        self.chip.reset();
-        for (ch, key) in self.state.keys.iter().enumerate() {
-            self.chip.set_key(ch as u8, *key);
-        }
-        // The enable mask is not captured separately from the chip; the
-        // last-known chip setting is restored on the next write.
     }
 }
 
@@ -458,30 +450,29 @@ mod tests {
     use super::*;
 
     const CPU_CLOCK: u32 = 10_000_000;
-    const SAMPLE_RATE: u32 = 48_000;
 
     #[test]
     fn port_c_handshake_programs_each_channel_sequentially() {
-        let mut board = Soundboard14::new(CPU_CLOCK, SAMPLE_RATE);
+        let mut board = Soundboard14::new(CPU_CLOCK);
 
         // CE rising: sync armed, channel reset to 0.
-        board.write_port_c(0x80); // CE high, WCLK low, key=0
+        board.write_port_c(0x80, 0); // CE high, WCLK low, key=0
         // Next write with CE still high: latch key into CH0.
         let key0 = (3u8 << 4) | 10; // top octave A
-        board.write_port_c(0x80 | key0);
+        board.write_port_c(0x80 | key0, 0);
         assert_eq!(board.state.keys[0], key0);
 
         // Toggle WCLK high then low to advance to CH1.
-        board.write_port_c(0xC0); // WCLK rising (bit 6 on)
-        board.write_port_c(0x80); // WCLK falling -> advance channel to 1
+        board.write_port_c(0xC0, 0); // WCLK rising (bit 6 on)
+        board.write_port_c(0x80, 0); // WCLK falling -> advance channel to 1
         let key1 = (3u8 << 4) | 1; // top octave C
-        board.write_port_c(0x80 | key1);
+        board.write_port_c(0x80 | key1, 0);
         assert_eq!(board.state.keys[1], key1);
     }
 
     #[test]
     fn read_ports_return_expected_values() {
-        let board = Soundboard14::new(CPU_CLOCK, SAMPLE_RATE);
+        let board = Soundboard14::new(CPU_CLOCK);
         assert_eq!(board.read_dip_switch(), 0x08);
         assert_eq!(board.read_strap_switch(), 0x80);
         assert_eq!(board.read_enable_mask(), 0);
@@ -489,14 +480,14 @@ mod tests {
 
     #[test]
     fn enable_mask_round_trip() {
-        let mut board = Soundboard14::new(CPU_CLOCK, SAMPLE_RATE);
-        board.write_enable_mask(0x5A);
+        let mut board = Soundboard14::new(CPU_CLOCK);
+        board.write_enable_mask(0x5A, 0);
         assert_eq!(board.read_enable_mask(), 0x5A);
     }
 
     #[test]
     fn write_control_cancels_scheduled_timer() {
-        let mut board = Soundboard14::new(CPU_CLOCK, SAMPLE_RATE);
+        let mut board = Soundboard14::new(CPU_CLOCK);
         board.write_pit_control(0xB6, 0);
         let actions = board.drain_actions();
         assert_eq!(
@@ -509,7 +500,7 @@ mod tests {
 
     #[test]
     fn program_mode3_schedules_timer() {
-        let mut board = Soundboard14::new(CPU_CLOCK, SAMPLE_RATE);
+        let mut board = Soundboard14::new(CPU_CLOCK);
         board.write_pit_control(0xB6, 0); // mode 3, LSB then MSB
         let _ = board.drain_actions();
         board.write_pit_counter(0xFF, 0); // LSB
@@ -526,7 +517,7 @@ mod tests {
 
     #[test]
     fn timer_expired_asserts_irq_and_reschedules_in_mode3() {
-        let mut board = Soundboard14::new(CPU_CLOCK, SAMPLE_RATE);
+        let mut board = Soundboard14::new(CPU_CLOCK);
         board.write_pit_control(0xB6, 0); // mode 3, LSB then MSB
         let _ = board.drain_actions();
         board.write_pit_counter(0xFF, 0);

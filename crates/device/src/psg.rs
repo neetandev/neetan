@@ -363,15 +363,14 @@ mod tests {
     use allocation_counter::count_allocations;
 
     use super::*;
+    use crate::measurement::{
+        MIXER_DELAY, SETTLED_FRAMES, assert_close, highest_foreign_component, sine,
+    };
 
     const INPUT_CLOCK_HZ: u32 = 2_000_000;
     const CYCLES_PER_TICK: u64 = 16;
     const CYCLE_HERTZ: u32 = 4_000_000;
     const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(CYCLE_HERTZ));
-    /// Delay of the mixer in frames.
-    const MIXER_DELAY: f64 = 47.0;
-    /// Frames after which the output of a start at cycle 0 is settled.
-    const SETTLED_FRAMES: usize = 200;
     /// Level of one channel at its peak in the mono output.
     const CHANNEL_LEVEL: f64 = 1.0 / 3.0;
 
@@ -547,14 +546,6 @@ mod tests {
         writes
     }
 
-    fn assert_close(output: &[f32], expected: &[f32]) {
-        assert_eq!(output.len(), expected.len());
-        for (frame, (output, expected)) in output.iter().zip(expected).enumerate() {
-            let error = (output - expected).abs();
-            assert!(error < 1e-5, "frame {frame}: {error}");
-        }
-    }
-
     #[test]
     fn every_level_matches_a_stepped_chip_for_every_block_split() {
         const END: u64 = 400_000;
@@ -580,74 +571,13 @@ mod tests {
         }
     }
 
-    /// Amplitudes of the components up to 20 kHz with their distance in Hz. The window is a
-    /// Blackman-Harris window with a main lobe of 4 components on each side.
-    fn spectrum(output: &[f32]) -> (Vec<f64>, f64) {
-        let length = output.len() as f64;
-        let mut weight_sum = 0.0;
-        let weighted: Vec<f64> = output
-            .iter()
-            .enumerate()
-            .map(|(index, sample)| {
-                let angle = TAU * index as f64 / length;
-                let weight = 0.358_75 - 0.488_29 * angle.cos() + 0.141_28 * (2.0 * angle).cos()
-                    - 0.011_68 * (3.0 * angle).cos();
-                weight_sum += weight;
-                f64::from(*sample) * weight
-            })
-            .collect();
-        let distance = 48_000.0 / length;
-        let components = (0..(20_000.0 / distance) as usize)
-            .map(|component| {
-                let (sine, cosine) = (TAU * component as f64 / length).sin_cos();
-                let (mut real, mut imaginary) = (1.0, 0.0);
-                let (mut real_sum, mut imaginary_sum) = (0.0, 0.0);
-                for sample in &weighted {
-                    real_sum += sample * real;
-                    imaginary_sum += sample * imaginary;
-                    (real, imaginary) = (
-                        real * cosine - imaginary * sine,
-                        real * sine + imaginary * cosine,
-                    );
-                }
-                2.0 * f64::hypot(real_sum, imaginary_sum) / weight_sum
-            })
-            .collect();
-        (components, distance)
-    }
-
     /// Highest component in dB of a full scale sine that belongs to neither the mean level nor the
     /// odd harmonics of `frequency`.
     fn aliasing(output: &[f32], frequency: f64) -> f64 {
-        let (components, distance) = spectrum(output);
-        let highest = components
-            .iter()
-            .enumerate()
-            .filter(|(component, _)| {
-                let hertz = *component as f64 * distance;
-                let harmonic = 2.0 * ((hertz / frequency - 1.0) / 2.0).round().max(0.0) + 1.0;
-                hertz > 5.0 * distance && (hertz - harmonic * frequency).abs() > 5.0 * distance
-            })
-            .fold(0.0, |highest: f64, (_, component)| highest.max(*component));
-        20.0 * highest.log10()
-    }
-
-    /// Amplitude and phase of a sine with `frequency` from the frame `start` on.
-    fn sine(output: &[f32], frequency: f64, start: f64) -> (f64, f64) {
-        let mean = output.iter().map(|sample| f64::from(*sample)).sum::<f64>();
-        let mean = mean / output.len() as f64;
-        let (mut in_phase, mut quadrature, mut weight_sum) = (0.0, 0.0, 0.0);
-        for (index, sample) in output.iter().enumerate() {
-            let weight = 1.0 - (TAU * index as f64 / output.len() as f64).cos();
-            let angle = TAU * frequency / 48_000.0 * (start + index as f64);
-            in_phase += weight * (f64::from(*sample) - mean) * angle.sin();
-            quadrature += weight * (f64::from(*sample) - mean) * angle.cos();
-            weight_sum += weight;
-        }
-        (
-            2.0 * f64::hypot(in_phase, quadrature) / weight_sum,
-            quadrature.atan2(in_phase),
-        )
+        highest_foreign_component(output, |hertz| {
+            let harmonic = 2.0 * ((hertz / frequency - 1.0) / 2.0).round().max(0.0) + 1.0;
+            harmonic * frequency
+        })
     }
 
     #[test]

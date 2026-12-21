@@ -950,12 +950,12 @@ impl Cartridge {
                     | CartridgeMapper::Snatcher
                     | CartridgeMapper::SdSnatcher
             )
-            .then(StandardScc::new),
+            .then(|| StandardScc::new(CYCLE_CLOCK, true)),
             scc_plus: matches!(
                 mapper,
                 CartridgeMapper::SccPlus | CartridgeMapper::Snatcher | CartridgeMapper::SdSnatcher
             )
-            .then(SccPlus::new),
+            .then(|| SccPlus::new(CYCLE_CLOCK, false)),
             dac: matches!(
                 mapper,
                 CartridgeMapper::Majutsushi | CartridgeMapper::Synthesizer
@@ -1085,12 +1085,6 @@ impl Cartridge {
         sample_rate: u32,
         current_cycle: u64,
     ) {
-        if let Some(scc) = self.scc.as_mut() {
-            scc.configure_audio(cpu_clock_hz);
-        }
-        if let Some(scc) = self.scc_plus.as_mut() {
-            scc.configure_audio(cpu_clock_hz);
-        }
         if matches!(self.layout, Layout::FmPac { .. }) {
             let mut opll = OpnFm::new(cpu_clock_hz, sample_rate, cpu_clock_hz);
             opll.align_to(current_cycle);
@@ -1098,10 +1092,20 @@ impl Cartridge {
         }
     }
 
+    /// Reads the cartridge without elapsed cycles.
+    #[cfg(test)]
     pub(crate) fn read(&self, address: u16) -> Option<u8> {
+        self.read_at(address, 0)
+    }
+
+    /// Reads the cartridge at `current_cycle`.
+    pub(crate) fn read_at(&self, address: u16, current_cycle: u64) -> Option<u8> {
         if let Layout::KonamiScc { enabled: true, .. } = self.layout
             && (0x9800..=0x9FFF).contains(&address)
-            && let Some(value) = self.scc.as_ref().and_then(|scc| scc.read(address as u8))
+            && let Some(value) = self
+                .scc
+                .as_ref()
+                .and_then(|scc| scc.read(address as u8, current_cycle))
         {
             return Some(value);
         }
@@ -1109,7 +1113,10 @@ impl Cartridge {
             if control & 0x20 == 0
                 && banks[2] & 0x3F == 0x3F
                 && (0x9800..=0x9FFF).contains(&address)
-                && let Some(value) = self.scc.as_ref().and_then(|scc| scc.read(address as u8))
+                && let Some(value) = self
+                    .scc
+                    .as_ref()
+                    .and_then(|scc| scc.read(address as u8, current_cycle))
             {
                 return Some(value);
             }
@@ -1119,7 +1126,7 @@ impl Cartridge {
                 && let Some(value) = self
                     .scc_plus
                     .as_ref()
-                    .and_then(|scc| scc.read(address as u8))
+                    .and_then(|scc| scc.read(address as u8, current_cycle))
             {
                 return Some(value);
             }
@@ -1288,37 +1295,6 @@ impl Cartridge {
         self.bytes.get(offset).copied()
     }
 
-    /// Synchronizes elapsed cartridge audio before a timed memory read.
-    pub(crate) fn read_at(&mut self, address: u16, current_cycle: u64) -> Option<u8> {
-        match self.layout {
-            Layout::KonamiScc { enabled: true, .. } if (0x9800..=0x9FFF).contains(&address) => {
-                if let Some(scc) = self.scc.as_mut() {
-                    scc.sync(current_cycle);
-                }
-            }
-            Layout::SccPlus { banks, control, .. }
-                if control & 0x20 == 0
-                    && banks[2] & 0x3F == 0x3F
-                    && (0x9800..=0x9FFF).contains(&address) =>
-            {
-                if let Some(scc) = self.scc.as_mut() {
-                    scc.sync(current_cycle);
-                }
-            }
-            Layout::SccPlus { banks, control, .. }
-                if control & 0x20 != 0
-                    && banks[3] & 0x80 != 0
-                    && (0xB800..=0xBFFF).contains(&address) =>
-            {
-                if let Some(scc) = self.scc_plus.as_mut() {
-                    scc.sync(current_cycle);
-                }
-            }
-            _ => {}
-        }
-        self.read(address)
-    }
-
     fn read_persistence(&self, offset: usize) -> Option<u8> {
         let persistence = self.persistence.as_ref()?;
         persistence.read(offset % persistence.bytes.len())
@@ -1355,7 +1331,7 @@ impl Cartridge {
     }
 
     pub(crate) fn write_at(&mut self, address: u16, value: u8, current_cycle: u64) -> bool {
-        let readable = self.read(address).is_some();
+        let readable = self.read_at(address, current_cycle).is_some();
         let mut decoded = false;
         let persistence = &mut self.persistence;
         match &mut self.layout {
@@ -1391,7 +1367,7 @@ impl Cartridge {
                     && self
                         .scc
                         .as_mut()
-                        .is_some_and(|scc| scc.write_at(address as u8, value, current_cycle))
+                        .is_some_and(|scc| scc.write(address as u8, value, current_cycle))
                 {
                     return true;
                 }
@@ -1653,6 +1629,13 @@ impl Cartridge {
                 if address == 0xBFFE || address == 0xBFFF {
                     *control = value;
                     decoded = true;
+                    let is_plus_mode = value & 0x20 != 0;
+                    if let Some(scc) = self.scc.as_mut() {
+                        scc.set_output_connected(!is_plus_mode, current_cycle);
+                    }
+                    if let Some(scc) = self.scc_plus.as_mut() {
+                        scc.set_output_connected(is_plus_mode, current_cycle);
+                    }
                 } else if (CARTRIDGE_START..0xC000).contains(&address) {
                     let window = usize::from(address - CARTRIDGE_START) / BANK_SIZE_8K;
                     let ram_enabled = *control & 0x10 != 0
@@ -1665,12 +1648,12 @@ impl Cartridge {
                         decoded |= self
                             .scc
                             .as_mut()
-                            .is_some_and(|scc| scc.write_at(address as u8, value, current_cycle));
+                            .is_some_and(|scc| scc.write(address as u8, value, current_cycle));
                     } else if !ram_enabled && plus_enabled && (0xB800..=0xBFFF).contains(&address) {
                         decoded |= self
                             .scc_plus
                             .as_mut()
-                            .is_some_and(|scc| scc.write_at(address as u8, value, current_cycle));
+                            .is_some_and(|scc| scc.write(address as u8, value, current_cycle));
                     } else if ram_enabled {
                         let bank = banks[window] & 0x0F;
                         if (*minimum_bank..=*maximum_bank).contains(&bank) {
@@ -1699,15 +1682,20 @@ impl Cartridge {
         readable || decoded
     }
 
-    /// Writes the DAC sound into the open block of `mixer`.
-    pub(crate) fn write_dac(&mut self, mixer: &mut StereoMixer, gain: f32) {
+    /// Writes the sound of the DAC and of the SCC chips into the open block of `mixer`.
+    pub(crate) fn write_sound(&mut self, mixer: &mut StereoMixer, gain: f32) {
         if let Some(dac) = self.dac.as_mut() {
             dac.write(mixer, gain);
         }
+        if let Some(scc) = self.scc.as_mut() {
+            scc.write_sound(mixer, gain);
+        }
+        if let Some(scc) = self.scc_plus.as_mut() {
+            scc.write_sound(mixer, gain);
+        }
     }
 
-    /// Adds the sound of the SCC and FM-PAC chips to the stereo samples. The
-    /// inactive chip of an SCC+ cartridge advances silently.
+    /// Adds the sound of the FM-PAC chip to the stereo samples.
     pub(crate) fn mix_samples(
         &mut self,
         frame_end_cycle: u64,
@@ -1715,33 +1703,8 @@ impl Cartridge {
         volume: f32,
         output: &mut [f32],
     ) {
-        let plus_mode =
-            matches!(self.layout, Layout::SccPlus { control, .. } if control & 0x20 != 0);
-        let (scc_volume, plus_volume) = if plus_mode {
-            (0.0, volume)
-        } else {
-            (volume, 0.0)
-        };
-        if let Some(scc) = self.scc.as_mut() {
-            scc.mix_samples(frame_end_cycle, scc_volume, output);
-        }
-        if let Some(scc) = self.scc_plus.as_mut() {
-            scc.mix_samples(frame_end_cycle, plus_volume, output);
-        }
         if let Some(opll) = self.opll.as_mut() {
             opll.generate_samples(frame_end_cycle, cpu_clock_hz, volume, output);
-        }
-    }
-
-    pub(crate) fn synchronize_audio(&mut self, current_cycle: u64) {
-        if let Some(scc) = self.scc.as_mut() {
-            scc.synchronize(current_cycle);
-        }
-        if let Some(scc) = self.scc_plus.as_mut() {
-            scc.synchronize(current_cycle);
-        }
-        if let Some(opll) = self.opll.as_mut() {
-            opll.sync(current_cycle);
         }
     }
 

@@ -461,7 +461,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // PC-9801-14 PPI port C write (TMS3631 key-data handshake).
             0x008C => {
                 if let Some(ref mut sb14) = self.soundboard_14 {
-                    sb14.write_port_c(value);
+                    sb14.write_port_c(value, self.current_cycle);
                 }
             }
             // PC-9801-14 PPI mode register write.
@@ -475,7 +475,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // PC-9801-14 channel-enable mask.
             0x0188 => {
                 if let Some(ref mut sb14) = self.soundboard_14 {
-                    sb14.write_enable_mask(value);
+                    sb14.write_enable_mask(value, self.current_cycle);
                 } else if let Some(ref mut sb86) = self.soundboard_86 {
                     sb86.write_address(value, self.current_cycle);
                     self.process_soundboard_86_actions();
@@ -488,7 +488,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // of 0x0188 on PC-9801-14.
             0x018A => {
                 if let Some(ref mut sb14) = self.soundboard_14 {
-                    sb14.write_enable_mask(value);
+                    sb14.write_enable_mask(value, self.current_cycle);
                 } else if let Some(ref mut sb86) = self.soundboard_86 {
                     sb86.write_data(value, self.current_cycle);
                     self.process_soundboard_86_actions();

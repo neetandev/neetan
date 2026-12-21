@@ -17,7 +17,7 @@ use device::{
     psg::Ay38910,
     subcontroller_pc6000::SubHle,
     upd765a_fdc::{FloppyController, Upd765aFdc},
-    upd7752::Upd7752,
+    upd7752::{self, Upd7752, Upd7752State},
 };
 use fdc::FdcReadState;
 use ppi_link::{PpiEffect, PpiLink};
@@ -55,9 +55,6 @@ const OPN_INPUT_CLOCK_HZ: u32 = 3_993_600;
 /// Mixing level for the uPD7752 voice relative to the PSG/FM output.
 const VOICE_MIX_LEVEL: f32 = 0.4;
 
-/// Internal synthesis rate of the uPD7752, used to pace its frame requests.
-const VOICE_SYNTHESIS_RATE_HZ: u64 = 10_000;
-
 /// The PSG/FM device: the discrete AY-3-8910 on the earlier machines, or the
 /// YM2203 (OPN) on the SR generation, whose SSG answers the same PSG ports.
 enum SoundChip {
@@ -76,7 +73,7 @@ pub(crate) struct Pc6000BusState {
     sub: device::subcontroller_pc6000::SubHle,
     sound_ay: Option<device::psg::PsgState>,
     sound_opn: Option<device::opn_fm::OpnFmState<ymfm_oxide::Ym2203, ymfm_oxide::YmfmOutput4>>,
-    voice: device::upd7752::Upd7752,
+    voice: Upd7752State,
     serial: device::i8251_serial::I8251SerialState,
     cassette: device::cassette::CassetteDeckState,
     cassette_active: bool,
@@ -277,6 +274,10 @@ impl<T: TraceSink> Pc6000Bus<T> {
             SoundChip::Ay(Ay38910::new(AY_INPUT_CLOCK_HZ, 1, cycle_clock))
         };
         let (width, height) = display_dimensions(model);
+        let mut mixer = StereoMixer::default();
+        if model.has_voice() {
+            mixer.prepare_rates(&[upd7752::SYNTHESIS_RATE]);
+        }
         let mut bus = Self {
             model,
             clocks,
@@ -286,7 +287,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             ppi: PpiLink::new(),
             sub: SubHle::new(model.has_extended_keyboard()),
             sound,
-            voice: Upd7752::new(sample_rate),
+            voice: Upd7752::new(cycle_clock),
             serial: I8251Serial::new(),
             cassette: CassetteDeck::new(),
             cassette_active: false,
@@ -331,7 +332,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             framebuffer: vec![0; width as usize * height as usize * BYTES_PER_PIXEL],
             presented_frames: 0,
             cycle_clock,
-            mixer: StereoMixer::default(),
+            mixer,
             tracer,
         };
         bus.schedule_frame();
@@ -499,7 +500,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             sub: self.sub.clone(),
             sound_ay,
             sound_opn,
-            voice: self.voice.clone(),
+            voice: self.voice.capture_state(),
             serial: self.serial.state.clone(),
             cassette: self.cassette.capture_state(),
             cassette_active: self.cassette_active,
@@ -548,6 +549,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             );
         }
         self.mixer.validate_state(&state.mixer)?;
+        self.voice.validate_state(&state.voice)?;
         state.fdc.validate_runtime_state()?;
         state.fdc_read.validate_runtime_state()?;
         state.interrupt.validate_runtime_state()?;
@@ -561,6 +563,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
                 .into());
             }
         }
+        self.voice.restore_state(state.voice)?;
         self.memory.restore_state(state.memory)?;
         self.floppy.restore_state(state.floppy)?;
         self.cassette.restore_state(state.cassette)?;
@@ -568,7 +571,6 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.interrupt = state.interrupt;
         self.ppi.restore_state(state.ppi);
         self.sub = state.sub;
-        self.voice = state.voice;
         self.serial.state = state.serial;
         self.cassette_active = state.cassette_active;
         self.fdc.state = state.fdc;
@@ -721,6 +723,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
         if let SoundChip::Ay(ay) = &mut self.sound {
             ay.write(&mut self.mixer);
         }
+        self.voice.write_sound(&mut self.mixer, VOICE_MIX_LEVEL);
         let count = self.mixer.read(volume, output);
         let output = &mut output[..count];
 
@@ -728,7 +731,6 @@ impl<T: TraceSink> Pc6000Bus<T> {
         if let SoundChip::Opn(opn) = &mut self.sound {
             opn.generate_samples(self.current_cycle, main_clock_hz, volume, output);
         }
-        self.voice.mix_into(output, volume * VOICE_MIX_LEVEL);
         self.apply_fm_timers();
         count
     }
@@ -814,7 +816,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
     /// and waiting for the next parameter byte; the SR voice driver feeds frames
     /// from that interrupt rather than blocking.
     fn voice_write(&mut self, offset: u8, value: u8) {
-        self.voice.write(offset, value);
+        self.voice.write(offset, value, self.current_cycle);
         self.after_voice_change();
     }
 
@@ -825,8 +827,8 @@ impl<T: TraceSink> Pc6000Bus<T> {
     /// is due.
     fn after_voice_change(&mut self) {
         if let Some(samples) = self.voice.pending_request_samples() {
-            let delay =
-                u64::from(self.clocks.main_clock_hz) * samples as u64 / VOICE_SYNTHESIS_RATE_HZ;
+            let delay = u64::from(self.clocks.main_clock_hz) * u64::from(samples)
+                / u64::from(upd7752::SYNTHESIS_RATE_HZ);
             self.scheduler
                 .schedule(Event60::VoiceRequest, self.current_cycle + delay);
         }

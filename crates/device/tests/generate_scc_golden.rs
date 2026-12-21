@@ -4,12 +4,13 @@ use std::{fmt::Write as _, path::PathBuf};
 
 use device::scc::{SccPlus, StandardScc};
 
+#[path = "fixture/scc_levels.rs"]
+mod scc_levels;
+
+use scc_levels::{SLOW_CLOCK, collect};
+
 /// Generated vector file relative to the device crate.
 const GOLDEN_OUTPUT: &str = "tests/golden/scc.rs";
-
-fn collect<const VARIANT: u8>(scc: &mut device::scc::Scc<VARIANT>, count: usize) -> Vec<i16> {
-    (0..count).map(|_| scc.clock()).collect()
-}
 
 fn write_vector(output: &mut String, name: &str, description: &str, samples: &[i16]) {
     writeln!(output, "/// {description}").unwrap();
@@ -25,8 +26,8 @@ fn write_vector(output: &mut String, name: &str, description: &str, samples: &[i
 }
 
 fn write_standard_frequency(scc: &mut StandardScc, channel: usize, frequency: u16) {
-    scc.write(0x80 + (channel * 2) as u8, frequency as u8);
-    scc.write(0x81 + (channel * 2) as u8, (frequency >> 8) as u8);
+    scc.write(0x80 + (channel * 2) as u8, frequency as u8, 0);
+    scc.write(0x81 + (channel * 2) as u8, (frequency >> 8) as u8, 0);
 }
 
 #[test]
@@ -38,7 +39,7 @@ fn generate_scc_golden_vectors() {
          // Regenerate: cargo test -p device --test generate_scc_golden -- --ignored\n\n",
     );
 
-    let mut silence = StandardScc::new();
+    let mut silence = StandardScc::new(SLOW_CLOCK, true);
     write_vector(
         &mut output,
         "RESET_SILENCE",
@@ -46,13 +47,13 @@ fn generate_scc_golden_vectors() {
         &collect(&mut silence, 32),
     );
 
-    let mut signed = StandardScc::new();
+    let mut signed = StandardScc::new(SLOW_CLOCK, true);
     for index in 0..32 {
-        signed.write(index, (index as i16 * 8 - 128) as u8);
+        signed.write(index, (index as i16 * 8 - 128) as u8, 0);
     }
     write_standard_frequency(&mut signed, 0, 9);
-    signed.write(0x8A, 15);
-    signed.write(0x8F, 1);
+    signed.write(0x8A, 15, 0);
+    signed.write(0x8F, 1, 0);
     write_vector(
         &mut output,
         "SIGNED_WAVEFORM",
@@ -60,7 +61,7 @@ fn generate_scc_golden_vectors() {
         &collect(&mut signed, 64),
     );
 
-    let mut mixed = StandardScc::new();
+    let mut mixed = StandardScc::new(SLOW_CLOCK, true);
     for channel in 0..5 {
         for index in 0..32 {
             let address = if channel == 4 {
@@ -68,12 +69,12 @@ fn generate_scc_golden_vectors() {
             } else {
                 channel * 0x20 + index
             };
-            mixed.write(address as u8, (16 * channel + index) as u8);
+            mixed.write(address as u8, (16 * channel + index) as u8, 0);
         }
         write_standard_frequency(&mut mixed, channel, 9 + channel as u16);
-        mixed.write(0x8A + channel as u8, 15 - channel as u8);
+        mixed.write(0x8A + channel as u8, 15 - channel as u8, 0);
     }
-    mixed.write(0x8F, 0x1F);
+    mixed.write(0x8F, 0x1F, 0);
     write_vector(
         &mut output,
         "FIVE_CHANNEL_MIX",
@@ -81,10 +82,10 @@ fn generate_scc_golden_vectors() {
         &collect(&mut mixed, 64),
     );
 
-    let mut halted = StandardScc::new();
-    halted.write(0, 127);
+    let mut halted = StandardScc::new(SLOW_CLOCK, true);
+    halted.write(0, 127, 0);
     write_standard_frequency(&mut halted, 0, 8);
-    halted.write(0x8F, 1);
+    halted.write(0x8F, 1, 0);
     write_vector(
         &mut output,
         "HALTED_PERIOD",
@@ -92,15 +93,15 @@ fn generate_scc_golden_vectors() {
         &collect(&mut halted, 16),
     );
 
-    let mut plus = SccPlus::new();
-    plus.write(0x60, 16);
-    plus.write(0x80, 64);
+    let mut plus = SccPlus::new(SLOW_CLOCK, true);
+    plus.write(0x60, 16, 0);
+    plus.write(0x80, 64, 0);
     for channel in [3, 4] {
-        plus.write(0xA0 + (channel * 2) as u8, 9);
-        plus.write(0xA1 + (channel * 2) as u8, 0);
-        plus.write(0xAA + channel as u8, 15);
+        plus.write(0xA0 + (channel * 2) as u8, 9, 0);
+        plus.write(0xA1 + (channel * 2) as u8, 0, 0);
+        plus.write(0xAA + channel as u8, 15, 0);
     }
-    plus.write(0xAF, 0x18);
+    plus.write(0xAF, 0x18, 0);
     write_vector(
         &mut output,
         "PLUS_INDEPENDENT_WAVEFORMS",

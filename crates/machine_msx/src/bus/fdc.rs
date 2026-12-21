@@ -229,7 +229,7 @@ impl<T: TraceSink> MsxBus<T> {
             && !self.memory.cartridge_present(1)
         {
             self.memory
-                .insert_cartridge_with_mapper(1, &[], mapper, None, self.current_cycle)
+                .insert_cartridge_with_mapper(1, &[], mapper, None)
                 .expect("automatic SCC+ cartridge has a valid slot and mapper");
         }
         let delay_cycles = floppy_drive::insert_delay_cycles(
