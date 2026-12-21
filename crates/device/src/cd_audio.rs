@@ -52,6 +52,7 @@ pub struct CdAudioPlayerState {
     start_lba: u32,
     end_lba: u32,
     current_lba: u32,
+    repeat_lba: Option<u32>,
     sector_buffer: Vec<f32>,
     buffer_position: usize,
     channels: AudioChannelControl,
@@ -82,6 +83,7 @@ pub struct CdAudioPlayer {
     start_lba: u32,
     end_lba: u32,
     current_lba: u32,
+    repeat_lba: Option<u32>,
     sector_buffer: Vec<f32>,
     buffer_position: usize,
     channels: AudioChannelControl,
@@ -109,6 +111,7 @@ impl CdAudioPlayer {
             start_lba: 0,
             end_lba: 0,
             current_lba: 0,
+            repeat_lba: None,
             sector_buffer: Vec::with_capacity(SAMPLES_PER_SECTOR * 2),
             buffer_position: 0,
             channels: AudioChannelControl::default(),
@@ -127,6 +130,7 @@ impl CdAudioPlayer {
             start_lba: self.start_lba,
             end_lba: self.end_lba,
             current_lba: self.current_lba,
+            repeat_lba: self.repeat_lba,
             sector_buffer: self.sector_buffer.clone(),
             buffer_position: self.buffer_position,
             channels: self.channels.clone(),
@@ -149,6 +153,9 @@ impl CdAudioPlayer {
             || state.resample_output_available > state.resample_output.len()
             || state.current_lba < state.start_lba
             || state.current_lba > state.end_lba.saturating_add(1)
+            || state.repeat_lba.is_some_and(|repeat_lba| {
+                repeat_lba >= state.end_lba || state.current_lba >= state.end_lba
+            })
         {
             return Err(save_state::StateValidationError::new(
                 "CD audio playback position is invalid",
@@ -168,6 +175,7 @@ impl CdAudioPlayer {
         self.start_lba = state.start_lba;
         self.end_lba = state.end_lba;
         self.current_lba = state.current_lba;
+        self.repeat_lba = state.repeat_lba;
         self.sector_buffer = state.sector_buffer;
         self.buffer_position = state.buffer_position;
         self.channels = state.channels;
@@ -179,9 +187,32 @@ impl CdAudioPlayer {
 
     /// Begins playback from `start_lba` for `sector_count` sectors.
     pub fn play(&mut self, cd_image: &CdImage, start_lba: u32, sector_count: u32) {
+        self.begin(cd_image, start_lba, start_lba + sector_count, None);
+    }
+
+    /// Begins playback from `start_lba` up to `end_lba` and continues at
+    /// `repeat_lba` each time it reaches `end_lba`. Both start positions have
+    /// to lie before `end_lba`. The player stops otherwise.
+    pub fn play_repeating(
+        &mut self,
+        cd_image: &CdImage,
+        start_lba: u32,
+        end_lba: u32,
+        repeat_lba: u32,
+    ) {
+        if start_lba >= end_lba || repeat_lba >= end_lba {
+            self.reset();
+            return;
+        }
+        self.begin(cd_image, start_lba, end_lba, Some(repeat_lba));
+    }
+
+    /// Loads the first sector of a range and starts the playback.
+    fn begin(&mut self, cd_image: &CdImage, start_lba: u32, end_lba: u32, repeat_lba: Option<u32>) {
         self.start_lba = start_lba;
-        self.end_lba = start_lba + sector_count;
+        self.end_lba = end_lba;
         self.current_lba = start_lba;
+        self.repeat_lba = repeat_lba;
         self.buffer_position = 0;
         self.sector_buffer.clear();
         self.resample_output_position = 0;
@@ -216,6 +247,7 @@ impl CdAudioPlayer {
         self.start_lba = 0;
         self.end_lba = 0;
         self.current_lba = 0;
+        self.repeat_lba = None;
         self.buffer_position = 0;
         self.sector_buffer.clear();
         self.resample_output_position = 0;
@@ -318,6 +350,7 @@ impl CdAudioPlayer {
 
     /// Loads the next audio sector from `cd_image` into the internal buffer,
     /// converting 16-bit signed LE samples to f32 with channel mapping applied.
+    /// The position of a repeating playback wraps with its last sector.
     fn load_sector(&mut self, cd_image: &CdImage) {
         self.sector_buffer.clear();
         self.buffer_position = 0;
@@ -327,6 +360,12 @@ impl CdAudioPlayer {
             return;
         };
         self.current_lba += 1;
+        if let Some(repeat_lba) = self.repeat_lba
+            && self.current_lba >= self.end_lba
+        {
+            self.start_lba = repeat_lba;
+            self.current_lba = repeat_lba;
+        }
 
         let left_input = self.channels.input_channel[0].min(1) as usize;
         let right_input = self.channels.input_channel[1].min(1) as usize;
@@ -344,5 +383,71 @@ impl CdAudioPlayer {
             self.sector_buffer.push(inputs[left_input] * left_volume);
             self.sector_buffer.push(inputs[right_input] * right_volume);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a disc with one audio track of 8 sectors.
+    fn audio_image() -> CdImage {
+        let cue = "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n";
+        let bin = (0..8 * SECTOR_BYTES)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        CdImage::from_cue_files(cue, vec![bin]).unwrap()
+    }
+
+    /// Generates `sectors` CD sectors of audio in one output buffer.
+    fn generate(player: &mut CdAudioPlayer, image: &CdImage, sectors: usize) -> Vec<f32> {
+        let mut output = vec![0.0; sectors * SAMPLES_PER_SECTOR * 2];
+        player.generate_samples(image, [1.0, 1.0], &mut output);
+        output
+    }
+
+    #[test]
+    fn repeating_an_empty_range_stops_the_player() {
+        let image = audio_image();
+        for (start_lba, end_lba, repeat_lba) in [(4, 4, 0), (5, 4, 0), (2, 4, 4), (2, 4, 5)] {
+            let mut player = CdAudioPlayer::new(44_100);
+            player.play(&image, 0, 8);
+            player.play_repeating(&image, start_lba, end_lba, repeat_lba);
+            assert_eq!(player.state(), CdAudioState::Stopped);
+        }
+    }
+
+    #[test]
+    fn repeating_an_unreadable_range_stops_the_player() {
+        let image = audio_image();
+        for (start_lba, repeat_lba) in [(6, 2), (20, 20)] {
+            let mut player = CdAudioPlayer::new(44_100);
+            player.play_repeating(&image, start_lba, 24, repeat_lba);
+            generate(&mut player, &image, 5);
+            assert_eq!(player.state(), CdAudioState::Stopped);
+        }
+    }
+
+    #[test]
+    fn play_after_a_repeat_stops_at_the_end() {
+        let image = audio_image();
+        let mut player = CdAudioPlayer::new(44_100);
+        player.play_repeating(&image, 2, 4, 2);
+        generate(&mut player, &image, 5);
+        assert_eq!(player.state(), CdAudioState::Playing);
+        player.play(&image, 2, 2);
+        generate(&mut player, &image, 5);
+        assert_eq!(player.state(), CdAudioState::Stopped);
+    }
+
+    #[test]
+    fn restore_rejects_a_repeat_outside_the_range() {
+        let image = audio_image();
+        let mut player = CdAudioPlayer::new(44_100);
+        player.play_repeating(&image, 2, 4, 2);
+        let mut state = player.capture_state();
+        player.restore_state(state.clone()).unwrap();
+        state.repeat_lba = Some(4);
+        assert!(player.restore_state(state).is_err());
     }
 }
