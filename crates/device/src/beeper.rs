@@ -133,6 +133,15 @@ struct Tone {
 }}
 
 impl Tone {
+    /// Creates a tone with the start of its first period at `start_tick`.
+    fn new(reload: u16, start_tick: u64) -> Self {
+        Self {
+            reload,
+            start_tick,
+            starts_high: true,
+        }
+    }
+
     /// Position of `tick` in the period.
     fn position(self, tick: u64) -> u64 {
         let start_position = if self.starts_high {
@@ -235,11 +244,7 @@ impl Beeper {
                 counter_gate: true,
                 pit_reload: reload,
                 events: Vec::with_capacity(RESERVED_EVENTS),
-                tone: Tone {
-                    reload,
-                    start_tick: 0,
-                    starts_high: true,
-                },
+                tone: Tone::new(reload, 0),
                 waiting_reload: None,
                 gates: Gates {
                     buzzer: false,
@@ -284,7 +289,8 @@ impl Beeper {
         self.set_gates(enabled, self.state.counter_gate, cycle);
     }
 
-    /// Changes the buzzer and the gate of the PIT channel together at `cycle`.
+    /// Changes the buzzer and the gate of the PIT channel together at `cycle`. A rising gate
+    /// starts a new period of the tone.
     pub fn set_gates(&mut self, buzzer_enabled: bool, counter_gate: bool, cycle: u64) {
         if (buzzer_enabled, counter_gate) != (self.state.buzzer_enabled, self.state.counter_gate) {
             self.state.buzzer_enabled = buzzer_enabled;
@@ -343,16 +349,21 @@ impl Beeper {
                 self.state.waiting_reload =
                     boundary.map(|boundary| WaitingReload { reload, boundary });
                 if boundary.is_none() {
-                    let tone = Tone {
-                        reload,
-                        start_tick: tick,
-                        starts_high: true,
-                    };
-                    self.change_input(|state| state.tone = tone);
+                    self.change_input(|state| state.tone = Tone::new(reload, tick));
                 }
             }
             if event.gates != self.state.gates {
-                self.change_input(|state| state.gates = event.gates);
+                let restarts = event.gates.counter && !self.state.gates.counter;
+                self.change_input(|state| {
+                    state.gates = event.gates;
+                    if restarts {
+                        let reload = match state.waiting_reload.take() {
+                            Some(waiting) => waiting.reload,
+                            None => state.tone.reload,
+                        };
+                        state.tone = Tone::new(reload, tick);
+                    }
+                });
                 // The tick before the cycle gives the level at the cycle.
                 let level = self.level(tick.saturating_sub(1));
                 self.state.source.set_clock(self.cycle_clock);
@@ -601,7 +612,13 @@ mod tests {
             for &(_, action) in actions.iter().filter(|(at, _)| *at == cycle) {
                 match action {
                     Action::Gate(enabled) => gate_open = enabled,
-                    Action::Gates(enabled, gate) => (gate_open, counter_gate) = (enabled, gate),
+                    Action::Gates(enabled, gate) => {
+                        if gate && !counter_gate {
+                            let waiting = waiting_reload.take().map(|(reload, _)| reload);
+                            waiting_load = waiting_load.or(waiting).or(Some(reload));
+                        }
+                        (gate_open, counter_gate) = (enabled, gate);
+                    }
                     Action::Load(reload) => {
                         (waiting_load, waiting_reload) = (Some(reload), None);
                     }
@@ -742,6 +759,12 @@ mod tests {
             (170_000, Action::Gates(true, false)),
             (180_000, Action::Load(0)),
             (190_000, Action::Gates(true, true)),
+            (200_001, Action::Load(1_600)),
+            (210_002, Action::Gates(false, false)),
+            (210_100, Action::Gates(true, true)),
+            (215_001, Action::Reload(900, ReloadBoundary::Period)),
+            (215_010, Action::Gates(true, false)),
+            (215_100, Action::Gates(true, true)),
         ];
         let expected = play_reference(&scene, 0, SCENE_END);
         for block_cycles in [SCENE_END, 39_936, 1_237, 4, 3] {

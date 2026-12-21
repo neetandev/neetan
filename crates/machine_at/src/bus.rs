@@ -307,6 +307,7 @@ impl<T: TraceSink> AtBus<T> {
             mixer: StereoMixer::default(),
             tracer,
         };
+        bus.beeper.set_gates(false, bus.timer2_gate, 0);
         bus.memory.refresh_uma(&bus.chipset);
         // The chipset GATEA20 input follows the 8042 output port, which leaves
         // reset with its A20 line high.
@@ -2076,6 +2077,36 @@ mod tests {
             let low = period.iter().filter(|sample| **sample < -0.4).count();
             assert!((22..=24).contains(&high) && (22..=24).contains(&low));
         }
+    }
+
+    #[test]
+    fn rising_timer_gate_restarts_the_tone() {
+        const CYCLES_PER_MILLISECOND: u64 = 50_000;
+        // The period is 8.4 ms and the output is low from 4.2 ms on.
+        let mut bus = plain_bus();
+        let mut frames = Vec::new();
+        for (port, value) in [(0x43, 0xB6), (0x42, 0x10), (0x42, 0x27), (0x61, 0x03)] {
+            Bus::io_write_byte(&mut bus, port, value);
+        }
+        play_cycles(&mut bus, 6 * CYCLES_PER_MILLISECOND, &mut frames);
+        Bus::io_write_byte(&mut bus, 0x61, 0x02);
+        play_cycles(&mut bus, CYCLES_PER_MILLISECOND, &mut frames);
+        Bus::io_write_byte(&mut bus, 0x61, 0x03);
+        let mut outputs = Vec::new();
+        for _ in 0..12 {
+            play_cycles(&mut bus, CYCLES_PER_MILLISECOND, &mut frames);
+            outputs.push(Bus::io_read_byte(&mut bus, 0x61) & 0x20 != 0);
+        }
+        // The sound has a delay of 47 frames.
+        for (index, output) in outputs.iter().enumerate().take(10) {
+            let expected = if *output { 0.5 } else { -0.5 };
+            let sample = frames[(8 + index) * 48 + 47];
+            assert!((sample - expected).abs() < 0.01, "{index}: {sample}");
+        }
+        assert_eq!(
+            outputs[..8],
+            [true, true, true, true, false, false, false, false]
+        );
     }
 
     #[test]
