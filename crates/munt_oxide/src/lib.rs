@@ -1,10 +1,19 @@
 //! Roland MT-32 emulation in pure Rust.
 //!
 //! Provides a render thread that accepts MIDI bytes and produces
-//! resampled 48 kHz stereo f32 audio chunks for mixing into the
-//! emulator's audio output.
+//! 48 kHz stereo f32 audio chunks for mixing into the emulator's
+//! audio output. The conversion from the native rate has the common
+//! delay of all sound sources.
 
 #![forbid(unsafe_code)]
+
+#[cfg(test)]
+use test_support::allocation::CountingAllocator;
+
+/// The global allocator of the test binary. It counts the allocations of each thread.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 /// Adds save-state codecs to existing MT-32 implementation structures.
 ///

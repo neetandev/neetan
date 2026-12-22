@@ -22,6 +22,13 @@ save_state::runtime_state! {
     }
 }
 
+impl StereoMixerState {
+    /// Number of complete frames that were not read.
+    pub fn unread_frames(&self) -> usize {
+        self.unread_frames
+    }
+}
+
 /// Sums band limited sources into stereo output frames.
 ///
 /// Output frame `n` shows the input at the time `n` minus the delay.
@@ -92,6 +99,15 @@ impl StereoMixer {
     /// End of the open block. The value is valid only while a block is open.
     pub fn block_end(&self) -> OutputTime {
         self.block_end
+    }
+
+    /// Start of the next block. It is the first frame after the open block or after the last block.
+    pub fn next_block_start(&self) -> OutputTime {
+        if self.is_open {
+            OutputTime::from_frame(self.block_end.frame())
+        } else {
+            OutputTime::from_frame(self.block_start)
+        }
     }
 
     /// Closes the open block and reads interleaved stereo frames.
@@ -804,6 +820,25 @@ pub(crate) mod tests {
             let (allocations, ()) = count_allocations(|| scene.render(&mut restored_mixer, BLOCKS));
             assert_eq!(allocations, 0, "{delay:?}: blocks after a restore");
         }
+    }
+
+    #[test]
+    fn next_block_start_and_unread_frames_follow_the_blocks() {
+        let mut mixer = StereoMixer::default();
+        assert_eq!(mixer.next_block_start().frame(), 0);
+        let end = CYCLE_CLOCK.time(20_000);
+        mixer.open_block(end);
+        assert_eq!(mixer.next_block_start().frame(), end.frame());
+        assert_eq!(mixer.read(1.0, &mut [0.0; 100]), 100);
+        assert_eq!(mixer.next_block_start().frame(), end.frame());
+        let state = mixer.capture_state();
+        assert_eq!(state.unread_frames(), end.frame() as usize - 50);
+
+        let mut restored = StereoMixer::default();
+        restored.restore_state(state).unwrap();
+        assert_eq!(restored.next_block_start().frame(), end.frame());
+        restored.read(1.0, &mut []);
+        assert_eq!(restored.capture_state().unread_frames(), 0);
     }
 
     #[test]
