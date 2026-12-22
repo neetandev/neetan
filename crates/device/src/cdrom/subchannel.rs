@@ -25,6 +25,21 @@ pub(super) fn read_sub_q(subchannel: &[u8], lba: u32) -> Option<SubQ> {
     subchannel.get(offset..)?.first_chunk().copied()
 }
 
+/// Returns the subchannel data of a sector in the layout of a SUB file. A byte of the raw subcode
+/// holds one bit of each channel, from the P channel in bit 7 to the W channel in bit 0.
+pub(super) fn deinterleave(
+    raw_subcode: &[u8; SUBCHANNEL_BYTES_PER_SECTOR],
+) -> [u8; SUBCHANNEL_BYTES_PER_SECTOR] {
+    let mut subchannel = [0; SUBCHANNEL_BYTES_PER_SECTOR];
+    for (index, &byte) in raw_subcode.iter().enumerate() {
+        for channel in 0..8 {
+            let bit = byte >> (7 - channel) & 1;
+            subchannel[channel * SUBCHANNEL_CHANNEL_BYTES + index / 8] |= bit << (7 - index % 8);
+        }
+    }
+    subchannel
+}
+
 /// Returns the CRC bytes that follow the first ten bytes of a Sub-Q block. The
 /// CRC-16 starts at zero and is stored inverted with the high byte first.
 pub(crate) fn sub_q_crc(data: &[u8]) -> [u8; 2] {
@@ -60,6 +75,25 @@ mod tests {
         assert_eq!(read_sub_q(&subchannel, 1), Some([0x5A; 12]));
         assert_eq!(read_sub_q(&subchannel, 2), None);
         assert_eq!(read_sub_q(&subchannel, u32::MAX), None);
+    }
+
+    /// Verifies the bit of each channel and the order of the bits in a channel.
+    #[test]
+    fn deinterleave_collects_the_bits_of_each_channel() {
+        assert_eq!(deinterleave(&[0; 96]), [0; 96]);
+        for (index, bit, position, value) in [
+            (0, 0x80, 0, 0x80),
+            (0, 0x40, 12, 0x80),
+            (15, 0x40, 13, 0x01),
+            (94, 0x20, 35, 0x02),
+            (95, 0x01, 95, 0x01),
+        ] {
+            let mut raw_subcode = [0; 96];
+            raw_subcode[index] = bit;
+            let mut expected = [0; 96];
+            expected[position] = value;
+            assert_eq!(deinterleave(&raw_subcode), expected);
+        }
     }
 
     #[test]

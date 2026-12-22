@@ -128,7 +128,8 @@ impl Hunk {
 
     /// Returns the range of the stored bytes in the file. It is empty for a hunk of zero bytes.
     ///
-    /// The range lies in the file, and its length is at most the size of a hunk.
+    /// The range lies in the file, and its length is at most the size of a hunk. All other hunks
+    /// have at least one stored byte.
     pub fn stored_range(&self) -> Range<u64> {
         match self.storage {
             Storage::Compressed { offset, length, .. } => offset..offset + u64::from(length),
@@ -275,7 +276,8 @@ fn decode_map(map: &[u8], header: &MapHeader, layout: &Layout) -> Option<Vec<Map
             TYPE_FIRST_CODEC..=TYPE_LAST_CODEC => {
                 let codec = layout.codecs[usize::from(hunk_type - TYPE_FIRST_CODEC)]?;
                 let length = reader.read(header.length_bits)?;
-                if length > hunk_size {
+                // No codec has a stream without bytes.
+                if length == 0 || length > hunk_size {
                     return None;
                 }
                 let hunk_checksum = reader.read(CHECKSUM_BITS)? as u16;
@@ -529,6 +531,20 @@ mod tests {
         assert!(open(&long_hunk.build()).is_ok());
         long_hunk.hunks[3] = TestHunk::Compressed(0, vec![0; FRAME_SIZE + 1], 0);
         assert_damaged(&long_hunk);
+    }
+
+    /// Verifies that a compressed hunk has at least one stored byte.
+    #[test]
+    fn compressed_hunks_without_bytes_are_refused() {
+        for index in 0..4 {
+            let mut image = image(4);
+            image.hunks[index] = TestHunk::Compressed(0, vec![0], 0);
+            let opened = open(&image.build()).unwrap();
+            let range = opened.hunk(index as u32).unwrap().stored_range();
+            assert_eq!(range.end - range.start, 1);
+            image.hunks[index] = TestHunk::Compressed(0, Vec::new(), 0);
+            assert_damaged(&image);
+        }
     }
 
     /// Verifies the error for a file without a map and for hunks behind the end of the file.
