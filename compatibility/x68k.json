@@ -38,6 +38,21 @@
       "version": "2026.12.3"
     },
     {
+      "title": "Asuka 120% BURNING Fest.",
+      "title-original": "あすか 120% BURNING Fest.",
+      "developer": "Fill in Café",
+      "publisher": "Family Soft",
+      "year": 1994,
+      "genre": "Fighting",
+      "notes": {
+        "en": "Long loading with a black screen after the opening logos is normal",
+        "ja": "オープニングロゴの後、黒い画面のまま読み込みが長く続きますが、正常な動作です"
+      },
+      "machine": "X68000",
+      "status": "working",
+      "version": "2026.12.9"
+    },
+    {
       "title": "Daimakaimura",
       "title-original": "大魔界村",
       "developer": "Capcom",
