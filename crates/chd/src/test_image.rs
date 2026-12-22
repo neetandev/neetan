@@ -2,14 +2,16 @@
 
 use common::cd_sector::{HEADER_OFFSET, P_PARITY_OFFSET, has_valid_sync_and_parity};
 use deflate::Encoder as DeflateEncoder;
-use flac::{FrameEncoder, FrameProperties, Level};
+use flac::{FrameEncoder, Level};
 use lzma::{EndMarker, LzmaEncoder};
 use zstd_oxide::{EncodeOptions, compress, compress_workspace_bound};
 
 use crate::{
-    ChdError, ChdImage, FRAME_SIZE, SECTOR_DATA_SIZE,
+    ChdError, ChdImage, FRAME_SIZE, HunkDecoder, Pregap, SECTOR_DATA_SIZE, SubcodeType, Track,
+    TrackType,
+    bit_writer::BitWriter,
     checksum::{Checksum, checksum},
-    decoder::flac_block_size,
+    decoder::flac_properties,
     header::{FILE_TAG, HEADER_LENGTH, VERSION},
     map::{
         MAP_HEADER_LENGTH, TYPE_REPEAT, TYPE_REPEAT_NEXT, TYPE_REPEAT_SAME, TYPE_UNCOMPRESSED,
@@ -24,35 +26,11 @@ const LENGTH_BITS: u8 = 24;
 /// Number of bits of the index of a repeated hunk in the map.
 const SOURCE_BITS: u8 = 20;
 
+/// Number of bits of a checksum in the map.
+const CHECKSUM_BITS: u8 = 16;
+
 /// The stored lengths of a code with 16 code words of 4 bits. Each code word is its symbol.
 const FLAT_CODE: [u32; 4] = [4, 1, 4, 12];
-
-/// Writer of big endian bit fields.
-#[derive(Default)]
-pub(crate) struct BitWriter {
-    /// All bits, the first bit of the output first.
-    bits: Vec<bool>,
-}
-
-impl BitWriter {
-    /// Appends a field.
-    pub(crate) fn write(&mut self, value: u32, count: u32) {
-        self.bits
-            .extend((0..count).rev().map(|bit| value >> bit & 1 != 0));
-    }
-
-    /// Returns the bytes with zero bits at the end.
-    pub(crate) fn finish(&self) -> Vec<u8> {
-        self.bits
-            .chunks(8)
-            .map(|bits| {
-                bits.iter()
-                    .enumerate()
-                    .fold(0, |byte, (index, &bit)| byte | u8::from(bit) << (7 - index))
-            })
-            .collect()
-    }
-}
 
 /// A hunk of a test file.
 #[derive(Clone, Debug)]
@@ -175,7 +153,7 @@ impl TestImage {
     fn append_compressed(&self, file: &mut Vec<u8>) {
         let first_offset = file.len() as u64;
         let mut types = Vec::new();
-        let mut fields = BitWriter::default();
+        let mut fields = Vec::new();
         let mut map_checksum = Checksum::new();
         let mut last_source = 0;
         for hunk in &self.hunks {
@@ -190,22 +168,22 @@ impl TestImage {
                 TestHunk::Compressed(codec, bytes, checksum) => {
                     let length = bytes.len() as u32;
                     file.extend_from_slice(bytes);
-                    fields.write(length, u32::from(LENGTH_BITS));
-                    fields.write(u32::from(*checksum), 16);
+                    fields.push((length, LENGTH_BITS));
+                    fields.push((u32::from(*checksum), CHECKSUM_BITS));
                     map_checksum.update(&expand_entry(*codec, length, offset, *checksum));
                     types.push(*codec);
                 }
                 TestHunk::Uncompressed(frames) => {
                     let (length, checksum) = (frames.len() as u32, checksum(frames));
                     file.extend_from_slice(frames);
-                    fields.write(u32::from(checksum), 16);
+                    fields.push((u32::from(checksum), CHECKSUM_BITS));
                     let entry = expand_entry(TYPE_UNCOMPRESSED, length, offset, checksum);
                     map_checksum.update(&entry);
                     types.push(TYPE_UNCOMPRESSED);
                 }
                 TestHunk::Repeat(_) | TestHunk::RepeatSame | TestHunk::RepeatNext => {
                     if repeat_type == TYPE_REPEAT {
-                        fields.write(source, u32::from(SOURCE_BITS));
+                        fields.push((source, SOURCE_BITS));
                     }
                     last_source = source;
                     map_checksum.update(&expand_entry(TYPE_REPEAT, 0, u64::from(source), 0));
@@ -222,7 +200,9 @@ impl TestImage {
         for &symbol in self.symbols.as_ref().unwrap_or(&types) {
             map.write(u32::from(symbol), 4);
         }
-        map.bits.append(&mut fields.bits);
+        for (value, count) in fields {
+            map.write(value, u32::from(count));
+        }
         let map = map.finish();
         set_map_offset(file);
         let mut header = [0; MAP_HEADER_LENGTH];
@@ -398,14 +378,46 @@ pub(crate) fn compress_zstandard(input: &[u8]) -> Vec<u8> {
 
 /// Compresses sector data with FLAC.
 pub(crate) fn compress_flac(input: &[u8]) -> Vec<u8> {
-    let properties = FrameProperties {
-        sample_rate: 44100,
-        channels: 2,
-        bits_per_sample: 16,
-        block_size: flac_block_size(input.len()),
-    };
-    let mut encoder = FrameEncoder::new(properties, Level::Balanced).unwrap();
+    let mut encoder = FrameEncoder::new(flac_properties(input.len()), Level::Balanced).unwrap();
     encode(input, |output| {
         encoder.encode_big_endian(input, output).unwrap()
     })
+}
+
+/// Returns consecutive tracks without gaps in one session.
+pub(crate) fn test_tracks(kinds: &[(TrackType, SubcodeType, u32)]) -> Vec<Track> {
+    let mut tracks: Vec<Track> = Vec::new();
+    for (number, &(track_type, subcode_type, frames)) in (1..).zip(kinds) {
+        tracks.push(Track {
+            number,
+            session: 1,
+            track_type,
+            subcode_type,
+            first_frame: tracks.last().map_or(0, Track::end_frame),
+            frames,
+            pregap: Pregap {
+                frames: 0,
+                track_type: TrackType::Mode1,
+                subcode_type: SubcodeType::None,
+                is_stored: false,
+            },
+            postgap_frames: 0,
+        });
+    }
+    tracks
+}
+
+/// Opens a file and decodes its frames without the frames after the last track.
+pub(crate) fn decode(file: &[u8]) -> (ChdImage, Vec<u8>) {
+    let image = open(file).unwrap();
+    let mut decoder = HunkDecoder::new(&image);
+    let mut frames = vec![0; image.hunk_count() as usize * image.hunk_size()];
+    for (index, output) in (0..).zip(frames.chunks_mut(image.hunk_size())) {
+        let hunk = image.hunk(index).unwrap();
+        decoder
+            .read_hunk(&mut std::io::Cursor::new(file), &hunk, output)
+            .unwrap();
+    }
+    frames.truncate(image.frame_count() as usize * FRAME_SIZE);
+    (image, frames)
 }

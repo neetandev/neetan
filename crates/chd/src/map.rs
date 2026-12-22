@@ -27,7 +27,7 @@ const MAXIMUM_CODE_LENGTH: usize = 64;
 const MAXIMUM_LENGTH_BITS: u32 = 24;
 
 /// Number of bits of a checksum.
-const CHECKSUM_BITS: u32 = 16;
+pub(crate) const CHECKSUM_BITS: u32 = 16;
 
 /// Number of bytes of an entry in an uncompressed map.
 const UNCOMPRESSED_ENTRY_LENGTH: usize = 4;

@@ -1,5 +1,7 @@
 //! The tracks of a disc.
 
+use crate::SUBCODE_SIZE;
+
 /// Each track takes a multiple of this number of frames in the file.
 pub(crate) const TRACK_PADDING: u32 = 4;
 
@@ -40,6 +42,20 @@ impl TrackType {
         }
     }
 
+    /// Returns the name that a written file has in its metadata.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Mode1 => "MODE1",
+            Self::Mode1Raw => "MODE1_RAW",
+            Self::Mode2 => "MODE2",
+            Self::Mode2Form1 => "MODE2_FORM1",
+            Self::Mode2Form2 => "MODE2_FORM2",
+            Self::Mode2FormMix => "MODE2_FORM_MIX",
+            Self::Mode2Raw => "MODE2_RAW",
+            Self::Audio => "AUDIO",
+        }
+    }
+
     /// Returns the number of bytes at the start of each frame that hold the sector.
     ///
     /// The subcode of the track, if it has any, follows directly after these bytes. The rest of
@@ -73,6 +89,23 @@ impl SubcodeType {
             "RW" => Some(Self::Cooked),
             "RW_RAW" => Some(Self::Raw),
             _ => None,
+        }
+    }
+
+    /// Returns the name in the metadata.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Cooked => "RW",
+            Self::Raw => "RW_RAW",
+        }
+    }
+
+    /// Returns the number of bytes of subcode in each frame.
+    pub fn data_size(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Cooked | Self::Raw => SUBCODE_SIZE,
         }
     }
 }
@@ -111,4 +144,43 @@ pub struct Track {
     pub pregap: Pregap,
     /// Number of frames of the postgap. The file never holds them.
     pub postgap_frames: u32,
+}
+
+impl Track {
+    /// Returns the index of the first frame after the track and its padding. The next track starts
+    /// there.
+    pub fn end_frame(&self) -> u32 {
+        self.first_frame
+            .saturating_add(self.frames)
+            .checked_next_multiple_of(TRACK_PADDING)
+            .unwrap_or(u32::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies that the reader knows the names of all types.
+    #[test]
+    fn names_are_readable() {
+        for track_type in [
+            TrackType::Mode1,
+            TrackType::Mode1Raw,
+            TrackType::Mode2,
+            TrackType::Mode2Form1,
+            TrackType::Mode2Form2,
+            TrackType::Mode2FormMix,
+            TrackType::Mode2Raw,
+            TrackType::Audio,
+        ] {
+            assert_eq!(TrackType::from_name(track_type.name()), Some(track_type));
+        }
+        for subcode_type in [SubcodeType::None, SubcodeType::Cooked, SubcodeType::Raw] {
+            assert_eq!(
+                SubcodeType::from_name(subcode_type.name()),
+                Some(subcode_type)
+            );
+        }
+    }
 }

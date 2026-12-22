@@ -4,9 +4,12 @@
 //! a Mode 1 track with a Mode 2 sector, a sector with a wrong parity and repeated sectors, and an
 //! audio track with a stored pregap. `track_types.chd` holds a track of each type with subcode.
 
-use std::io::Cursor;
+use std::{io::Cursor, num::NonZeroUsize, ops::ControlFlow};
 
-use chd::{ChdImage, FRAME_SIZE, HunkDecoder, Pregap, SUBCODE_SIZE, SubcodeType, Track, TrackType};
+use chd::{
+    ChdImage, DEFAULT_CODECS, FRAME_SIZE, HunkDecoder, Pregap, SUBCODE_SIZE, SubcodeType, Track,
+    TrackType, WriteOptions, write_chd,
+};
 
 /// The disc without compression.
 const UNCOMPRESSED: &[u8] = include_bytes!("fixtures/uncompressed.chd");
@@ -138,4 +141,38 @@ fn frames_of_each_track_type() {
         }
     }
     assert_eq!(first_frame, image.frame_count());
+}
+
+/// Verifies that a written file has the metadata and both SHA-1 values of the files of `chdman`.
+#[test]
+fn written_files_have_the_same_metadata_and_hashes() {
+    /// The place of both SHA-1 values in the header.
+    const HASHES: std::ops::Range<usize> = 64..104;
+    /// The end of the header and the start of the metadata.
+    const METADATA_START: usize = 124;
+
+    for file in [COMPRESSED[4].1, TRACK_TYPES] {
+        let (image, frames) = decode(file);
+        let mut output = Cursor::new(Vec::new());
+        write_chd(
+            &mut output,
+            image.tracks(),
+            &|track: &Track, frame, place: &mut [u8]| {
+                let start = (track.first_frame + frame) as usize * FRAME_SIZE;
+                place.copy_from_slice(&frames[start..start + place.len()]);
+            },
+            &WriteOptions {
+                codecs: &DEFAULT_CODECS,
+                thread_count: NonZeroUsize::MIN,
+            },
+            |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let written = output.into_inner();
+        assert_eq!(written[HASHES], file[HASHES]);
+        let metadata_end = image.hunk(0).unwrap().stored_range().start as usize;
+        let metadata = METADATA_START..metadata_end;
+        assert_eq!(written[metadata.clone()], file[metadata]);
+        assert!(decode(&written).1 == frames);
+    }
 }

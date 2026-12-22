@@ -32,7 +32,7 @@ const MAXIMUM_FRAMES: u64 =
 
 /// A codec of the frames of a CD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Codec {
+pub enum Codec {
     /// Deflate for the sector data and the subcode.
     Deflate,
     /// LZMA for the sector data and Deflate for the subcode.
@@ -52,6 +52,16 @@ impl Codec {
             b"cdzs" => Ok(Self::Zstandard),
             b"cdfl" => Ok(Self::Flac),
             _ => Err(ChdError::UnsupportedCodec(tag)),
+        }
+    }
+
+    /// Returns the tag that names the codec in the header of a file.
+    pub fn tag(self) -> [u8; 4] {
+        match self {
+            Self::Deflate => *b"cdzl",
+            Self::Lzma => *b"cdlz",
+            Self::Zstandard => *b"cdzs",
+            Self::Flac => *b"cdfl",
         }
     }
 }

@@ -1,4 +1,5 @@
-//! Reader of CHD files (Compressed Hunks of Data, version 5) that hold the image of a CD-ROM.
+//! Reader and writer of CHD files (Compressed Hunks of Data, version 5) that hold the image of a
+//! CD-ROM.
 //!
 //! # Format
 //!
@@ -9,7 +10,7 @@
 //! position in the file, and its checksum. A hunk can also repeat an earlier hunk. The metadata
 //! is a linked list of entries. One text entry describes each [track](Track).
 //!
-//! # Use
+//! # Read
 //!
 //! [`ChdImage::open`] reads and checks the header, the metadata and the map. A [`HunkDecoder`]
 //! turns the stored bytes of a [`Hunk`] into frames. One thread can read the stored bytes while
@@ -38,6 +39,59 @@
 //! # Ok::<(), ChdError>(())
 //! ```
 //!
+//! # Write
+//!
+//! [`write_chd`] writes a file from a list of [tracks](Track) and a function that gives their
+//! frames. A hunk of a written file has 8 frames. For each hunk the writer tries the
+//! [codecs](Codec) of a list and keeps the smallest result. A hunk with the frames of an earlier
+//! hunk becomes a repeat. Several threads compress the hunks. The number of threads has no effect
+//! on the file.
+//!
+//! ```
+//! use std::{io::Cursor, num::NonZeroUsize, ops::ControlFlow};
+//!
+//! use chd::{
+//!     ChdImage, ChdWriteError, DEFAULT_CODECS, Pregap, SubcodeType, Track, TrackType,
+//!     WriteOptions, write_chd,
+//! };
+//!
+//! let track = Track {
+//!     number: 1,
+//!     session: 1,
+//!     track_type: TrackType::Mode1,
+//!     subcode_type: SubcodeType::None,
+//!     first_frame: 0,
+//!     frames: 20,
+//!     pregap: Pregap {
+//!         frames: 0,
+//!         track_type: TrackType::Mode1,
+//!         subcode_type: SubcodeType::None,
+//!         is_stored: false,
+//!     },
+//!     postgap_frames: 0,
+//! };
+//! let sectors = vec![0x5A; 20 * 2048];
+//! let options = WriteOptions {
+//!     codecs: &DEFAULT_CODECS,
+//!     thread_count: NonZeroUsize::MIN,
+//! };
+//! let mut file = Cursor::new(Vec::new());
+//! let summary = write_chd(
+//!     &mut file,
+//!     &[track],
+//!     &|_: &Track, frame, output: &mut [u8]| {
+//!         let start = frame as usize * 2048;
+//!         output.copy_from_slice(&sectors[start..start + 2048]);
+//!     },
+//!     &options,
+//!     |_finished, _total| ControlFlow::Continue(()),
+//! )?;
+//! let image = ChdImage::open(&mut file).unwrap();
+//! assert_eq!(image.tracks(), [track]);
+//! assert_eq!(image.raw_sha1(), summary.raw_sha1);
+//! # Ok::<(), ChdWriteError>(())
+//! ```
+//!
 //! # Damaged files
 //!
 //! No content of a file causes a panic. The size of all buffers has a fixed limit. The checksum
@@ -52,26 +106,39 @@
 #![forbid(unsafe_code)]
 
 mod bit_reader;
+mod bit_writer;
 mod checksum;
 mod code_tree;
+mod compressor;
 mod decoder;
+mod disc;
 mod error;
 mod file_reader;
 mod header;
+mod hunk_encoder;
 mod image;
 mod map;
+mod map_writer;
 mod metadata;
+mod metadata_writer;
+mod repeats;
+mod sha1;
 #[cfg(test)]
 mod test_image;
 mod track;
+mod write_error;
+mod writer;
 
 pub use decoder::HunkDecoder;
 pub use error::ChdError;
+pub use header::Codec;
 pub use image::ChdImage;
 pub use map::Hunk;
 #[cfg(test)]
 use test_support::allocation::CountingAllocator;
 pub use track::{Pregap, SubcodeType, Track, TrackType};
+pub use write_error::ChdWriteError;
+pub use writer::{DEFAULT_CODECS, FAST_CODECS, WriteOptions, WriteSummary, write_chd};
 
 /// The global allocator of the test binary. It counts the allocations of each thread.
 #[cfg(test)]
