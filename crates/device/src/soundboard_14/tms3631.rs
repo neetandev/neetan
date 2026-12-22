@@ -286,7 +286,9 @@ mod tests {
     /// Key 49 (Figure 4, p. 264).
     const KEY_49: u8 = 0x3D;
     /// Peak of a channel with four feet.
-    const FULL_PEAK: f32 = 0.878_906_25;
+    const FULL_PEAK: f32 = 0.018_310_547;
+    /// Largest difference of two equal sounds.
+    const TOLERANCE: f32 = 1.2e-5 * FULL_PEAK;
     /// Divisors of Table 2 (p. 263) for the notes C to B.
     const DIVISORS: [u32; 12] = [478, 451, 426, 402, 379, 358, 338, 319, 301, 284, 268, 253];
     /// CPU cycles of one half cycle of the input clock.
@@ -474,9 +476,8 @@ mod tests {
         }
         let mut mixer = StereoMixer::default();
         mixer.open_block(CYCLE_CLOCK.time(end));
-        // The 16 bit level of one unit is (1 << 5) * 15 = 480. The gain of the board is 4 and the
-        // full scale is 32768.
-        let scale = 4.0 * 480.0 / 32_768.0;
+        // The 16 bit level of one unit is 40 and the full scale is 32768.
+        let scale = 40.0 / 32_768.0;
         LevelSource::new(CYCLE_CLOCK).write_stereo(&mut mixer, [scale; 2], changes);
         let mut output = vec![0.0; 200_000];
         let count = mixer.read(1.0, &mut output);
@@ -516,8 +517,8 @@ mod tests {
                 let mut chip = Tms3631::new(CYCLE_CLOCK);
                 let output = play(&mut chip, &mut mixer, &writes, block_cycles, 0..END);
                 for (output, expected) in output.iter().zip(&expected) {
-                    assert!(expected.iter().any(|sample| *sample > 0.3));
-                    assert_close(output, expected, 1e-5);
+                    assert!(expected.iter().any(|sample| *sample > 0.34 * FULL_PEAK));
+                    assert_close(output, expected, TOLERANCE);
                 }
             }
         }
@@ -583,8 +584,8 @@ mod tests {
         // The TOS gives FCLK / 284. The 16' foot is three stages below it.
         let lowest_foot = 1_996_800.0 / 284.0 / 8.0;
         assert!((lowest_foot - 878.87_f64).abs() < 0.01);
-        assert!(amplitude(lowest_foot) > 0.5);
-        assert!(amplitude(lowest_foot / 2.0) < 1e-4);
+        assert!(amplitude(lowest_foot) > 0.57 * f64::from(FULL_PEAK));
+        assert!(amplitude(lowest_foot / 2.0) < 1.2e-4 * f64::from(FULL_PEAK));
     }
 
     #[test]
@@ -596,15 +597,15 @@ mod tests {
                     .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
             });
             let expected = match channel {
-                // sqrt(85) * 480 * 4 / 32768
-                0 => [0.540_207_7; 2],
+                // sqrt(85) * 40 / 32768
+                0 => [0.011_254_33; 2],
                 1 => [FULL_PEAK; 2],
                 2..=4 => [FULL_PEAK, 0.0],
                 _ => [0.0, FULL_PEAK],
             };
             for (peak, expected) in peaks.into_iter().zip(expected) {
                 // The band limited edges have an overshoot.
-                let range = expected - 1e-5..=1.2 * expected;
+                let range = expected - TOLERANCE..=1.2 * expected;
                 assert!(range.contains(&peak), "channel {channel}: {peak}");
             }
         }
@@ -629,7 +630,7 @@ mod tests {
                 let highest = highest_foreign_component(&side, |hertz| {
                     (hertz / fundamental).round() * fundamental
                 });
-                assert!(highest < -110.0, "key {key:02X}: {highest} dB");
+                assert!(highest < -143.0, "key {key:02X}: {highest} dB");
             }
         }
     }
@@ -665,8 +666,12 @@ mod tests {
                 let mut output = vec![0.0; 2 * side.len()];
                 mixer.read(1.0, &mut output);
                 let expected: Vec<f32> = output.into_iter().step_by(2).collect();
-                assert!(expected.iter().any(|sample| sample.abs() > 0.05));
-                assert_close(&side, &expected, 1e-5);
+                assert!(
+                    expected
+                        .iter()
+                        .any(|sample| sample.abs() > 0.05 * FULL_PEAK)
+                );
+                assert_close(&side, &expected, TOLERANCE);
             }
         }
     }
@@ -711,7 +716,7 @@ mod tests {
                 let output = play_writes(&[start, pause].concat());
                 assert_ne!(output, expected);
                 for (output, expected) in output.iter().zip(&expected) {
-                    assert_close(&output[FIRST_FRAME..], &expected[FIRST_FRAME..], 1e-5);
+                    assert_close(&output[FIRST_FRAME..], &expected[FIRST_FRAME..], TOLERANCE);
                 }
             }
         }
@@ -735,11 +740,11 @@ mod tests {
             })
         };
         let expected = play_after(Vec::new());
-        assert!(expected[0].iter().any(|sample| *sample > 0.3));
+        assert!(expected[0].iter().any(|sample| *sample > 0.34 * FULL_PEAK));
         for seed in 0..8 {
             let output = play_after(random_writes(seed, 0..START));
             for (output, expected) in output.iter().zip(&expected) {
-                assert_close(output, expected, 1e-5);
+                assert_close(output, expected, TOLERANCE);
             }
         }
     }
@@ -759,7 +764,7 @@ mod tests {
                 let mut chip = Tms3631::new(CYCLE_CLOCK);
                 let [side, _] = play(&mut chip, &mut mixer, &writes, 40_000, 0..END);
                 let expected: Vec<f32> = single.iter().map(|sample| factor * sample).collect();
-                assert_close(&side[FIRST_FRAME..], &expected[FIRST_FRAME..], 1e-5);
+                assert_close(&side[FIRST_FRAME..], &expected[FIRST_FRAME..], TOLERANCE);
             }
         }
     }
@@ -795,7 +800,7 @@ mod tests {
                 40_000,
                 SPLIT..END,
             );
-            assert!(output[0].iter().any(|sample| *sample > 0.3));
+            assert!(output[0].iter().any(|sample| *sample > 0.34 * FULL_PEAK));
             assert_eq!(output, expected);
         }
     }
