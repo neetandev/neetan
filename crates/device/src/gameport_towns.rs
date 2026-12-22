@@ -17,9 +17,9 @@ use common::JoystickState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TownsPadType {
     /// Two-button pad.
+    #[default]
     TwoButton,
     /// Six-button pad with multiplexed extra buttons.
-    #[default]
     SixButton,
 }
 
@@ -154,9 +154,9 @@ impl PadPort {
         }
     }
 
-    /// 2-button pad: directions and A/B active-low, the face buttons gated by
-    /// the trigger lines. Bit 0 is up and bit 1 is down (swapped vs the
-    /// databook, per the Errata).
+    /// 2-button pad: directions (with Run/Select chords) and A/B active-low, the
+    /// face buttons gated by the trigger lines. Bit 0 is up and bit 1 is down
+    /// (swapped vs the databook, per the Errata).
     fn read_two_button(&self) -> u8 {
         let mut data = PAD_DIRECTION_BUTTON_MASK;
         if self.com {
@@ -173,6 +173,12 @@ impl PadPort {
         }
         if self.state.right {
             data &= !PAD_RIGHT;
+        }
+        if self.state.run {
+            data &= !PAD_RUN_CHORD;
+        }
+        if self.state.select {
+            data &= !PAD_SELECT_CHORD;
         }
         if self.state.trigger1 {
             data &= !PAD_BUTTON_A;
@@ -621,6 +627,29 @@ mod tests {
         // Bit 0 is up (pressed -> 0), bit 1 is down (released -> 1).
         assert_eq!(data & PAD_UP, 0);
         assert_eq!(data & PAD_DOWN, PAD_DOWN);
+    }
+
+    #[test]
+    fn two_button_pad_reports_run_and_select_chords() {
+        let mut port = TownsGamePort::new(CPU_HZ);
+        port.set_pad_type(TownsPadType::TwoButton);
+        port.write_output(0, OUTPUT_PORT0_COM | OUTPUT_TRIG_MASK);
+
+        port.set_pad(JoystickState {
+            run: true,
+            ..JoystickState::default()
+        });
+        let data = port.read_port_a();
+        assert_eq!(data & PAD_RUN_CHORD, 0);
+        assert_eq!(data & PAD_SELECT_CHORD, PAD_SELECT_CHORD);
+
+        port.set_pad(JoystickState {
+            select: true,
+            ..JoystickState::default()
+        });
+        let data = port.read_port_a();
+        assert_eq!(data & PAD_SELECT_CHORD, 0);
+        assert_eq!(data & PAD_RUN_CHORD, PAD_RUN_CHORD);
     }
 
     #[test]
