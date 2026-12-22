@@ -32,6 +32,12 @@ pub struct ScsiCdromState {
 /// CD-ROM sector size for data reads.
 pub(crate) const CDROM_SECTOR_SIZE: usize = 2048;
 
+/// ADR value of a Sub-Q block that holds the current position.
+const SUB_Q_ADR_POSITION: u8 = 0x01;
+
+/// Generator polynomial of the Sub-Q CRC, x^16 + x^12 + x^5 + 1.
+const SUB_Q_CRC_POLYNOMIAL: u16 = 0x1021;
+
 /// Converts a binary value to BCD (Binary-Coded Decimal).
 pub(crate) fn hex_to_bcd(val: u8) -> u8 {
     ((val / 10) % 10) << 4 | (val % 10)
@@ -125,6 +131,29 @@ pub(crate) fn store_address(buf: &mut [u8], lba: u32, msf: bool, bcd: bool) {
         buf[2] = (lba >> 8) as u8;
         buf[3] = lba as u8;
     }
+}
+
+/// Returns the CRC bytes that follow the first ten bytes of a Sub-Q block. The
+/// disc stores them inverted.
+fn sub_q_crc(data: &[u8]) -> [u8; 2] {
+    let mut crc = 0u16;
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ SUB_Q_CRC_POLYNOMIAL
+            } else {
+                crc << 1
+            };
+        }
+    }
+    (!crc).to_be_bytes()
+}
+
+/// Returns `true` if a Sub-Q block has a valid CRC and holds the current
+/// position. A block with another ADR carries the catalog number or the ISRC.
+fn sub_q_holds_position(sub_q: &[u8; 12]) -> bool {
+    sub_q[0] & 0x0F == SUB_Q_ADR_POSITION && sub_q[10..12] == sub_q_crc(&sub_q[..10])
 }
 
 /// Writes bytes 5..16 of a READ SUB-CHANNEL format-0x01 response from the
@@ -356,6 +385,9 @@ pub(crate) fn toc_format_2_payload(cdrom: &CdImage, bcd: bool) -> Vec<u8> {
 }
 
 /// Builds the 16-byte READ SUB-CHANNEL format-0x01 (current position) payload.
+///
+/// The position comes from the Sub-Q of the disc. The track layout gives the
+/// position of a sector without a valid position block.
 pub(crate) fn sub_channel_position_payload(
     cdrom: Option<&CdImage>,
     current_lba: u32,
@@ -370,7 +402,11 @@ pub(crate) fn sub_channel_position_payload(
     data[3] = 0x0C; // Sub-channel data length = 12.
     data[4] = 0x01; // Sub-Q format code: current position.
 
-    if let Some(sub_q) = cdrom.and_then(|cdrom| cdrom.read_subchannel_q(current_lba)) {
+    let disc_sub_q = cdrom
+        .and_then(|cdrom| cdrom.read_subchannel_q(current_lba))
+        .filter(sub_q_holds_position);
+
+    if let Some(sub_q) = disc_sub_q {
         decode_subq_into_response(&sub_q, &mut data, msf, bcd);
     } else if let Some(cdrom) = cdrom {
         let track = cdrom.track_for_lba(current_lba).or_else(|| cdrom.track(1));
@@ -1299,6 +1335,54 @@ mod tests {
         assert_eq!(read_position(&mut cdrom, 500 + 133_335), (0x11, 17));
         assert_eq!(read_position(&mut cdrom, 500 + 1_333_332), (0x11, 25));
         assert_eq!(read_position(&mut cdrom, 500 + 1_333_335), (0x15, 26));
+    }
+
+    /// Returns the position payload of LBA 1 on a disc with the given Sub-Q there.
+    fn position_payload_with_sub_q(sub_q: &[u8; 12]) -> [u8; 16] {
+        let mut subchannel = vec![0u8; 3 * 96];
+        subchannel[96 + 12..96 + 24].copy_from_slice(sub_q);
+        let image = CdImage::from_ccd(
+            "[TRACK 1]\nMODE=0\nINDEX 1=0\n",
+            vec![0u8; 3 * 2352],
+            Some(subchannel),
+        )
+        .unwrap();
+        sub_channel_position_payload(Some(&image), 1, 0x11, false, false)
+    }
+
+    #[test]
+    fn sub_channel_position_comes_from_a_valid_position_block() {
+        let payload = position_payload_with_sub_q(&[
+            0x01, 0x04, 0x01, 0x05, 0x16, 0x11, 0x00, 0x10, 0x56, 0x34, 0x9A, 0xE2,
+        ]);
+        assert_eq!(payload[5..8], [0x10, 4, 1]);
+        assert_eq!(payload[8..12], 49_084u32.to_be_bytes());
+        assert_eq!(payload[12..16], 23_711u32.to_be_bytes());
+    }
+
+    #[test]
+    fn sub_channel_position_falls_back_to_the_track_layout() {
+        for sub_q in [
+            // A position block with a wrong CRC.
+            [
+                0x41, 0x01, 0x01, 0x03, 0x58, 0x01, 0x00, 0x04, 0x00, 0x01, 0x8D, 0xB5,
+            ],
+            // A media catalog number block (ADR 2) with a valid CRC.
+            [
+                0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x11, 0xFB,
+            ],
+            // An ISRC block (ADR 3) with a valid CRC.
+            [
+                0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x38, 0xE7,
+            ],
+            // An empty block.
+            [0; 12],
+        ] {
+            let payload = position_payload_with_sub_q(&sub_q);
+            assert_eq!(payload[5..8], [0x10, 1, 1], "{sub_q:02X?}");
+            assert_eq!(payload[8..12], 1u32.to_be_bytes(), "{sub_q:02X?}");
+            assert_eq!(payload[12..16], 1u32.to_be_bytes(), "{sub_q:02X?}");
+        }
     }
 
     #[test]

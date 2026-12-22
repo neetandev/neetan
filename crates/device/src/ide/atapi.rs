@@ -1864,16 +1864,12 @@ mod tests {
         assert_eq!(state.data_buffer[1], 0x15); // No audio status.
     }
 
-    fn interleave_subq(q: &[u8; 12]) -> [u8; 96] {
-        let mut out = [0u8; 96];
-        for (byte_index, byte) in q.iter().enumerate() {
-            for bit in 0..8 {
-                if byte & (0x80 >> bit) != 0 {
-                    out[byte_index * 8 + bit] |= 0x40;
-                }
-            }
-        }
-        out
+    /// Builds the subchannel block of a sector with the given Q channel and
+    /// ones in all other channels.
+    fn subchannel_block(sub_q: &[u8; 12]) -> [u8; 96] {
+        let mut block = [0xFFu8; 96];
+        block[12..24].copy_from_slice(sub_q);
+        block
     }
 
     fn make_raw_data_sector_atapi(byte: u8) -> Vec<u8> {
@@ -1896,13 +1892,13 @@ mod tests {
         let img: Vec<u8> = (0..2)
             .flat_map(|_| make_raw_data_sector_atapi(0x00))
             .collect();
-        // Sub-Q for LBA 0: Control=4 (data), ADR=1, track 1, index 1,
-        // relative MSF 00:00:00 (BCD), absolute MSF 00:02:00 (BCD).
+        // Control=4 (data), ADR=1, track 1, index 1, relative MSF 03:58:01
+        // (BCD), absolute MSF 04:00:01 (BCD).
         let sub_q = [
-            0x41u8, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0xAB, 0xCD,
+            0x41u8, 0x01, 0x01, 0x03, 0x58, 0x01, 0x00, 0x04, 0x00, 0x01, 0x8D, 0xB4,
         ];
         let mut sub_data = Vec::new();
-        sub_data.extend_from_slice(&interleave_subq(&sub_q));
+        sub_data.extend_from_slice(&subchannel_block(&sub_q));
         sub_data.extend_from_slice(&[0u8; 96]);
 
         let cdrom = CdImage::from_ccd(ccd, img, Some(sub_data)).unwrap();
@@ -1922,9 +1918,9 @@ mod tests {
         assert_eq!(state.data_buffer[6], 1); // Track.
         assert_eq!(state.data_buffer[7], 1); // Index.
         // Absolute MSF.
-        assert_eq!(&state.data_buffer[8..12], &[0u8, 0, 2, 0]);
+        assert_eq!(&state.data_buffer[8..12], &[0u8, 4, 0, 1]);
         // Relative MSF.
-        assert_eq!(&state.data_buffer[12..16], &[0u8, 0, 0, 0]);
+        assert_eq!(&state.data_buffer[12..16], &[0u8, 3, 58, 1]);
     }
 
     #[test]
