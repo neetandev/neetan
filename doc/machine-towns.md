@@ -31,7 +31,7 @@ need no ROM files (see [ROM set](#rom-set)).
 | -------------------------- | --------------------------------------------------- | -------- |
 | `--towns-roms <PATH>`      | Directory with the FM Towns ROM set (optional)      | -        |
 | `--bios [on\|off]`         | Boot the real system and OS ROMs of the ROM set     | HLE BIOS |
-| `--towns-pad <2\|6>`       | Game pad type: `2` (2-button) or `6` (6-button)     | `6`      |
+| `--towns-pad <2\|6>`       | Game pad type: `2` (2-button) or `6` (6-button)     | `2`      |
 | `--cdrom-compat [on\|off]` | Slow/compatible CD-ROM drive timing                 | `off`    |
 | `--boot-device <DEVICE>`   | Boot device: `auto`, `fdd1`, `fdd2`, `hdd1`, `hdd2` | `auto`   |
 

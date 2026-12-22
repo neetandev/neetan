@@ -2040,9 +2040,9 @@ pub struct JoystickState {
     pub button_y: bool,
     /// Button Z held (6-button pad).
     pub button_z: bool,
-    /// Run / Start button held (6-button pad).
+    /// Run / Start button held (FM Towns pads).
     pub run: bool,
-    /// Select button held (6-button pad).
+    /// Select button held (FM Towns pads).
     pub select: bool,
 }
 

@@ -433,7 +433,7 @@ impl EmulatorConfig {
             #[cfg(feature = "at")]
             at_model: AtModel::At486Dx66,
             at_roms: None,
-            towns_pad: TownsPadType::SixButton,
+            towns_pad: TownsPadType::TwoButton,
             cartridge: None,
             cassette: None,
             pc60_composite_phase: 0,
