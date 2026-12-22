@@ -1,10 +1,10 @@
 //! ISO CD-ROM images: one data track of 2048-byte or raw 2352-byte sectors
 //! without a control file.
 
+use common::cd_sector::{MODE_OFFSET, SYNC_PATTERN};
+
 use super::{
-    CdError, RAW_MODE_BYTE_OFFSET, RAW_MODE1_DATA_OFFSET, RAW_MODE2_DATA_OFFSET,
-    SECTOR_SIZE_COOKED, SECTOR_SIZE_RAW,
-    sector_frame::RAW_SECTOR_SYNC,
+    CdError, RAW_MODE1_DATA_OFFSET, RAW_MODE2_DATA_OFFSET, SECTOR_SIZE_COOKED, SECTOR_SIZE_RAW,
     sheet::{DiscSheet, IndexPosition, SectorLayout, SheetTrack},
 };
 
@@ -28,10 +28,10 @@ const VOLUME_DESCRIPTOR_VERSION: u8 = 1;
 
 /// Returns the raw layout of a sector that starts with the sync pattern and holds mode 1 or 2.
 fn raw_sector_layout(sector: &[u8]) -> Option<SectorLayout> {
-    if !sector.starts_with(&RAW_SECTOR_SYNC) {
+    if !sector.starts_with(&SYNC_PATTERN) {
         return None;
     }
-    match sector.get(RAW_MODE_BYTE_OFFSET)? {
+    match sector.get(MODE_OFFSET)? {
         1 => Some(SectorLayout::RawMode1),
         2 => Some(SectorLayout::RawMode2),
         _ => None,
@@ -193,7 +193,7 @@ mod tests {
 
         let mut raw_buffer = [0u8; 2352];
         assert_eq!(image.read_sector_raw(5, &mut raw_buffer), Some(2352));
-        assert_eq!(raw_buffer[..RAW_SECTOR_SYNC.len()], RAW_SECTOR_SYNC);
+        assert_eq!(raw_buffer[..SYNC_PATTERN.len()], SYNC_PATTERN);
         assert_eq!(raw_buffer[12..16], [0x00, 0x02, 0x05, 0x01]);
         assert_eq!(
             &raw_buffer[RAW_MODE1_DATA_OFFSET..RAW_MODE1_DATA_OFFSET + COOKED],
@@ -317,8 +317,8 @@ mod tests {
     #[test]
     fn iso_cooked_length_of_both_sizes() {
         let mut data = make_cooked_iso(147, Some((ISO9660_IDENTIFIER, ISO9660_IDENTIFIER_OFFSET)));
-        data[..RAW_SECTOR_SYNC.len()].copy_from_slice(&RAW_SECTOR_SYNC);
-        data[RAW_MODE_BYTE_OFFSET] = 1;
+        data[..SYNC_PATTERN.len()].copy_from_slice(&SYNC_PATTERN);
+        data[MODE_OFFSET] = 1;
         assert_eq!(data.len(), 128 * RAW);
         assert_eq!(detect_iso_layout(&data).unwrap(), SectorLayout::Cooked);
     }
@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn iso_raw_length_of_both_sizes() {
         let mut data = make_raw_mode1_iso(128);
-        data[..RAW_SECTOR_SYNC.len()].fill(0);
+        data[..SYNC_PATTERN.len()].fill(0);
         assert_eq!(data.len(), 147 * COOKED);
         assert_eq!(detect_iso_layout(&data).unwrap(), SectorLayout::RawMode1);
     }
@@ -388,7 +388,7 @@ mod tests {
         let data: Vec<u8> = (0..3)
             .flat_map(|_| {
                 let mut sector = make_raw_data_sector(0x00);
-                sector[RAW_MODE_BYTE_OFFSET] = 0;
+                sector[MODE_OFFSET] = 0;
                 sector
             })
             .collect();

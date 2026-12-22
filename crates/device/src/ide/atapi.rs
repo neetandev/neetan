@@ -10,12 +10,15 @@
 
 use std::ops::Range;
 
-use common::DriveAccessFlag;
+use common::{
+    DriveAccessFlag,
+    cd_sector::{EDC_OFFSET, FRAME_SIZE, HEADER_END, HEADER_OFFSET},
+};
 
 use super::lle::{self, IdeAction, IdePhase};
 use crate::{
     cd_audio::CdAudioPlayer,
-    cdrom::{CdImage, EDC_OFFSET, FRAME_SIZE, HEADER_END, HEADER_OFFSET, TrackType, mode1_header},
+    cdrom::{CdImage, TrackType, mode1_header},
     scsi::cdrom::{
         CDROM_SECTOR_SIZE, ScsiCdrom, audio_status_byte, decode_msf_byte, medium_type, msf_to_lba,
         read_capacity_payload, read_data_sectors, sub_channel_position_payload,

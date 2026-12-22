@@ -27,6 +27,8 @@
 
 use std::{fmt, path::Path};
 
+use common::cd_sector::FRAME_SIZE;
+
 mod ccd;
 mod cue;
 mod iso;
@@ -34,7 +36,7 @@ mod sector_frame;
 mod sheet;
 pub(crate) mod subchannel;
 
-pub(crate) use sector_frame::{EDC_OFFSET, FRAME_SIZE, HEADER_END, HEADER_OFFSET, mode1_header};
+pub(crate) use sector_frame::mode1_header;
 use sheet::{DiscSheet, SectorLayout};
 use subchannel::{SUBCHANNEL_BYTES_PER_SECTOR, SubQ, read_sub_q};
 
@@ -47,9 +49,6 @@ const RAW_MODE1_DATA_OFFSET: usize = 16;
 
 /// Offset of user data within a raw Mode 2/XA sector.
 const RAW_MODE2_DATA_OFFSET: usize = 24;
-
-/// Offset of the mode byte within a raw sector.
-const RAW_MODE_BYTE_OFFSET: usize = 15;
 
 /// Number of frames (sectors) per second of CD audio.
 const FRAMES_PER_SECOND: u32 = 75;
@@ -462,10 +461,10 @@ impl CdImage {
     pub fn read_sector_raw(&self, lba: u32, buf: &mut [u8]) -> Option<usize> {
         let track = self.track_with_pregap_for_lba(lba)?;
 
-        let frame = buf.first_chunk_mut::<{ sector_frame::FRAME_SIZE }>()?;
+        let frame = buf.first_chunk_mut::<FRAME_SIZE>()?;
         let Some(byte_offset) = track.stored_offset(lba) else {
             frame.fill(0);
-            return Some(sector_frame::FRAME_SIZE);
+            return Some(FRAME_SIZE);
         };
         let stored = self
             .data
@@ -477,10 +476,10 @@ impl CdImage {
                 sector_frame::build_mode1_frame(lba, user_data, frame);
             }
             SectorLayout::RawMode1 | SectorLayout::RawMode2 | SectorLayout::Audio => {
-                frame.copy_from_slice(stored.first_chunk::<{ sector_frame::FRAME_SIZE }>()?);
+                frame.copy_from_slice(stored.first_chunk::<FRAME_SIZE>()?);
             }
         }
-        Some(sector_frame::FRAME_SIZE)
+        Some(FRAME_SIZE)
     }
 }
 
@@ -601,7 +600,9 @@ fn load_cd_image_iso(path: &Path) -> Result<(CdImage, String), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{sector_frame::RAW_SECTOR_SYNC, *};
+    use common::cd_sector::{SYNC_PATTERN, edc};
+
+    use super::*;
 
     #[test]
     fn path_identity_uses_layout_without_hashing_disc_content() {
@@ -630,7 +631,7 @@ mod tests {
     /// Builds a raw Mode 1 sector whose user data holds `user_data_byte`.
     pub(super) fn make_raw_data_sector(user_data_byte: u8) -> Vec<u8> {
         let mut sector = vec![0u8; 2352];
-        sector[..RAW_SECTOR_SYNC.len()].copy_from_slice(&RAW_SECTOR_SYNC);
+        sector[..SYNC_PATTERN.len()].copy_from_slice(&SYNC_PATTERN);
         // Header (4 bytes): minute, second, frame, mode.
         sector[12] = 0x00;
         sector[13] = 0x02;
@@ -679,12 +680,12 @@ mod tests {
 
         let mut frame = [0u8; 2352];
         assert_eq!(image.read_sector_raw(3, &mut frame), Some(2352));
-        assert_eq!(frame[..12], RAW_SECTOR_SYNC);
+        assert_eq!(frame[..12], SYNC_PATTERN);
         assert_eq!(frame[12..16], [0x00, 0x02, 0x03, 0x01]);
         assert!(frame[16..2064].iter().all(|&byte| byte == 0xCD));
         assert_eq!(
             u32::from_le_bytes(frame[2064..2068].try_into().unwrap()),
-            sector_frame::edc(&frame[..2064])
+            edc(&frame[..2064])
         );
         assert!(frame[2068..2076].iter().all(|&byte| byte == 0));
 
@@ -1039,7 +1040,7 @@ FILE \"2.bin\" BINARY
     /// Builds a raw Mode 2 sector whose user data holds `user_byte`.
     pub(super) fn make_raw_mode2_sector(user_byte: u8) -> Vec<u8> {
         let mut sector = vec![0u8; 2352];
-        sector[..RAW_SECTOR_SYNC.len()].copy_from_slice(&RAW_SECTOR_SYNC);
+        sector[..SYNC_PATTERN.len()].copy_from_slice(&SYNC_PATTERN);
         sector[12] = 0x00;
         sector[13] = 0x02;
         sector[14] = 0x00;

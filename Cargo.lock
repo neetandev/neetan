@@ -48,6 +48,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "chd"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "deflate",
+ "flac",
+ "lzma",
+ "test_support",
+ "zstd_oxide",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"

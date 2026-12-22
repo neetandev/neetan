@@ -1,0 +1,18 @@
+[package]
+name = "chd"
+version = "0.1.0"
+publish = false
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common.workspace = true
+deflate.workspace = true
+flac.workspace = true
+lzma.workspace = true
+zstd_oxide.workspace = true
+
+[dev-dependencies]
+test_support.workspace = true

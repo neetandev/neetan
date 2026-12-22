@@ -12,10 +12,10 @@
 //! All positions are LBAs. The sectors from LBA 0 to the start of the first track are its
 //! pregap.
 
-use common::to_bcd;
+use common::{cd_sector::MODE_OFFSET, to_bcd};
 
 use super::{
-    CdError, RAW_MODE_BYTE_OFFSET, SECTOR_SIZE_RAW,
+    CdError, SECTOR_SIZE_RAW,
     sheet::{DiscSheet, IndexPosition, MAX_TRACK_NUMBER, SectorLayout, SheetTrack},
     subchannel::{read_sub_q, sub_q_holds_position},
 };
@@ -396,7 +396,7 @@ fn read_sector_layout(track: &EntryTrack, image: &[u8]) -> Result<SectorLayout, 
     if !track.is_data {
         return Ok(SectorLayout::Audio);
     }
-    let offset = track.start as usize * usize::from(SECTOR_SIZE_RAW) + RAW_MODE_BYTE_OFFSET;
+    let offset = track.start as usize * usize::from(SECTOR_SIZE_RAW) + MODE_OFFSET;
     match image.get(offset) {
         Some(1) => Ok(SectorLayout::RawMode1),
         Some(2) => Ok(SectorLayout::RawMode2),

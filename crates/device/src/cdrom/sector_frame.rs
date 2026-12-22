@@ -1,168 +1,17 @@
-//! Mode 1 sector frames of ECMA-130: sync, header, user data, EDC and the
-//! Reed-Solomon P and Q parity.
+//! Construction of Mode 1 sector frames from the address and the user data of a sector.
+
+use common::cd_sector::{
+    EDC_OFFSET, FRAME_SIZE, HEADER_END, HEADER_OFFSET, MODE1, P_PARITY_OFFSET, SYNC_PATTERN,
+    ZERO_OFFSET, edc, write_parity,
+};
 
 use super::{FRAMES_PER_SECOND, SECONDS_PER_MINUTE};
-
-/// The 12-byte sync pattern at the start of a raw sector (ECMA-130).
-pub(super) const RAW_SECTOR_SYNC: [u8; 12] = [
-    0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
-];
-
-/// Size of a complete sector frame in bytes.
-pub(crate) const FRAME_SIZE: usize = 2352;
 
 /// Size of the user data of a Mode 1 sector in bytes.
 pub(super) const USER_DATA_SIZE: usize = 2048;
 
 /// Number of sectors in front of LBA 0 in the MSF address.
 const LEAD_IN_SECTORS: u32 = 150;
-
-/// Reflected generator polynomial of the EDC.
-const EDC_POLYNOMIAL: u32 = 0xD801_8001;
-
-/// Field generator polynomial of the GF(2^8) arithmetic of the ECC.
-const ECC_POLYNOMIAL: u16 = 0x11D;
-
-/// Offset of the header: minute, second, frame and mode.
-pub(crate) const HEADER_OFFSET: usize = 12;
-
-/// End of the header. The Mode 1 user data and the Mode 2 sub-header start here.
-pub(crate) const HEADER_END: usize = 16;
-
-/// Offset of the little-endian EDC of a Mode 1 sector, the end of its user data.
-pub(crate) const EDC_OFFSET: usize = 2064;
-
-/// Offset of the 8 zero bytes between the EDC and the P parity.
-const ZERO_OFFSET: usize = 2068;
-
-/// Offset of the P parity.
-const ECC_P_OFFSET: usize = 2076;
-
-/// Offset of the Q parity.
-const ECC_Q_OFFSET: usize = 2248;
-
-/// The mode byte of a Mode 1 sector.
-const MODE1: u8 = 1;
-
-/// Number of P parity vectors.
-const ECC_P_MAJOR_COUNT: usize = 86;
-
-/// Number of bytes in a P parity vector.
-const ECC_P_MINOR_COUNT: usize = 24;
-
-/// Distance between the first bytes of two P parity vector pairs.
-const ECC_P_MAJOR_STEP: usize = 2;
-
-/// Distance between two bytes of a P parity vector.
-const ECC_P_MINOR_STEP: usize = 86;
-
-/// Number of Q parity vectors.
-const ECC_Q_MAJOR_COUNT: usize = 52;
-
-/// Number of bytes in a Q parity vector.
-const ECC_Q_MINOR_COUNT: usize = 43;
-
-/// Distance between the first bytes of two Q parity vector pairs.
-const ECC_Q_MAJOR_STEP: usize = 86;
-
-/// Distance between two bytes of a Q parity vector.
-const ECC_Q_MINOR_STEP: usize = 88;
-
-/// CRC table of the EDC, one entry for each byte value.
-const EDC_TABLE: [u32; 256] = build_edc_table();
-
-/// Multiplication by 2 in GF(2^8), one entry for each byte value.
-const GF_DOUBLE: [u8; 256] = build_gf_double_table();
-
-/// Maps `value ^ 2 * value` back to `value` in GF(2^8), the division by 3.
-const GF_DIVIDE_BY_THREE: [u8; 256] = build_gf_divide_by_three_table();
-
-/// Builds the CRC table of the EDC.
-const fn build_edc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut index = 0;
-    while index < 256 {
-        let mut value = index as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            value = if value & 1 != 0 {
-                (value >> 1) ^ EDC_POLYNOMIAL
-            } else {
-                value >> 1
-            };
-            bit += 1;
-        }
-        table[index] = value;
-        index += 1;
-    }
-    table
-}
-
-/// Builds the table of the multiplication by 2 in GF(2^8).
-const fn build_gf_double_table() -> [u8; 256] {
-    let mut table = [0u8; 256];
-    let mut index = 0;
-    while index < 256 {
-        let doubled = (index as u16) << 1;
-        table[index] = if doubled & 0x100 != 0 {
-            (doubled ^ ECC_POLYNOMIAL) as u8
-        } else {
-            doubled as u8
-        };
-        index += 1;
-    }
-    table
-}
-
-/// Builds the table of the division by 3 in GF(2^8).
-const fn build_gf_divide_by_three_table() -> [u8; 256] {
-    let double = build_gf_double_table();
-    let mut table = [0u8; 256];
-    let mut index = 0;
-    while index < 256 {
-        table[(index as u8 ^ double[index]) as usize] = index as u8;
-        index += 1;
-    }
-    table
-}
-
-/// Computes the EDC of the given bytes.
-pub(super) fn edc(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0, |crc, &byte| {
-        (crc >> 8) ^ EDC_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize]
-    })
-}
-
-/// Computes the parity of one block of vectors over the frame from the header on. The two
-/// parity bytes of vector `n` go to `parity_offset + n` and `parity_offset + major_count + n`.
-fn ecc_block(
-    frame: &mut [u8; FRAME_SIZE],
-    major_count: usize,
-    minor_count: usize,
-    major_step: usize,
-    minor_step: usize,
-    parity_offset: usize,
-) {
-    let size = major_count * minor_count;
-    for major in 0..major_count {
-        let mut index = (major >> 1) * major_step + (major & 1);
-        let mut weighted = 0u8;
-        let mut sum = 0u8;
-        for _ in 0..minor_count {
-            let byte = frame[HEADER_OFFSET + index];
-            index += minor_step;
-            if index >= size {
-                index -= size;
-            }
-            weighted ^= byte;
-            sum ^= byte;
-            weighted = GF_DOUBLE[usize::from(weighted)];
-        }
-        let first = GF_DIVIDE_BY_THREE[usize::from(GF_DOUBLE[usize::from(weighted)] ^ sum)];
-        frame[parity_offset + major] = first;
-        frame[parity_offset + major + major_count] = first ^ sum;
-    }
-}
 
 /// Returns the BCD encoding of a value below 100.
 fn to_bcd(value: u32) -> u8 {
@@ -187,28 +36,13 @@ pub(super) fn build_mode1_frame(
     user_data: &[u8; USER_DATA_SIZE],
     frame: &mut [u8; FRAME_SIZE],
 ) {
-    frame[..HEADER_OFFSET].copy_from_slice(&RAW_SECTOR_SYNC);
+    frame[..HEADER_OFFSET].copy_from_slice(&SYNC_PATTERN);
     frame[HEADER_OFFSET..HEADER_END].copy_from_slice(&mode1_header(lba));
     frame[HEADER_END..EDC_OFFSET].copy_from_slice(user_data);
     let checksum = edc(&frame[..EDC_OFFSET]);
     frame[EDC_OFFSET..ZERO_OFFSET].copy_from_slice(&checksum.to_le_bytes());
-    frame[ZERO_OFFSET..ECC_P_OFFSET].fill(0);
-    ecc_block(
-        frame,
-        ECC_P_MAJOR_COUNT,
-        ECC_P_MINOR_COUNT,
-        ECC_P_MAJOR_STEP,
-        ECC_P_MINOR_STEP,
-        ECC_P_OFFSET,
-    );
-    ecc_block(
-        frame,
-        ECC_Q_MAJOR_COUNT,
-        ECC_Q_MINOR_COUNT,
-        ECC_Q_MAJOR_STEP,
-        ECC_Q_MINOR_STEP,
-        ECC_Q_OFFSET,
-    );
+    frame[ZERO_OFFSET..P_PARITY_OFFSET].fill(0);
+    write_parity(frame);
 }
 
 #[cfg(test)]
@@ -279,7 +113,7 @@ mod tests {
         tail: &[u8; 288],
     ) -> Vec<u8> {
         let mut frame = Vec::with_capacity(FRAME_SIZE);
-        frame.extend_from_slice(&RAW_SECTOR_SYNC);
+        frame.extend_from_slice(&SYNC_PATTERN);
         frame.extend_from_slice(&header);
         frame.extend_from_slice(user_data);
         frame.extend_from_slice(tail);
