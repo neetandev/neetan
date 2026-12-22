@@ -67,10 +67,14 @@ impl MscdexState {
 /// Converts an LBA to Red Book MSF address bytes.
 /// Returns (minute, second, frame). Adds the 150-frame (2-second) lead-in.
 fn lba_to_redbook(lba: u32) -> (u8, u8, u8) {
-    let adjusted = lba + 150;
-    let frame = (adjusted % 75) as u8;
-    let second = ((adjusted / 75) % 60) as u8;
-    let minute = (adjusted / 4500) as u8;
+    frames_to_msf(lba + 150)
+}
+
+/// Converts a number of frames to (minute, second, frame).
+fn frames_to_msf(frames: u32) -> (u8, u8, u8) {
+    let frame = (frames % 75) as u8;
+    let second = ((frames / 75) % 60) as u8;
+    let minute = (frames / 4500) as u8;
     (minute, second, frame)
 }
 
@@ -365,20 +369,24 @@ impl crate::NeetanDos {
 
                 // Track and index for current position.
                 let mut track_number = 0u8;
-                let mut track_relative_lba = 0u32;
+                let mut index = 1u8;
+                let mut track_frames = 0u32;
                 let count = cdrom.track_count();
                 for t in 1..=count {
                     if let Some(info) = cdrom.track_info(t) {
                         let next_start = if t < count {
                             cdrom
                                 .track_info(t + 1)
-                                .map_or(cdrom.leadout_lba(), |i| i.start_lba)
+                                .map_or(cdrom.leadout_lba(), |i| i.pregap_lba)
                         } else {
                             cdrom.leadout_lba()
                         };
-                        if status.current_lba >= info.start_lba && status.current_lba < next_start {
+                        if status.current_lba >= info.pregap_lba && status.current_lba < next_start
+                        {
                             track_number = t;
-                            track_relative_lba = status.current_lba - info.start_lba;
+                            // The track time counts down to zero in a pregap.
+                            index = u8::from(status.current_lba >= info.start_lba);
+                            track_frames = status.current_lba.abs_diff(info.start_lba);
                             break;
                         }
                     }
@@ -386,10 +394,10 @@ impl crate::NeetanDos {
 
                 memory.write_byte(transfer_addr + 1, control);
                 memory.write_byte(transfer_addr + 2, track_number);
-                memory.write_byte(transfer_addr + 3, 1); // index
+                memory.write_byte(transfer_addr + 3, index);
 
-                // Running time within track (Red Book).
-                let (rm, rs, rf) = lba_to_redbook(track_relative_lba);
+                // Running time within track.
+                let (rm, rs, rf) = frames_to_msf(track_frames);
                 memory.write_byte(transfer_addr + 4, rm);
                 memory.write_byte(transfer_addr + 5, rs);
                 memory.write_byte(transfer_addr + 6, rf);
@@ -571,7 +579,11 @@ mod tests {
     }
 
     /// A CD-ROM drive that reads a loaded disc image.
-    struct DiscCdrom(device::cdrom::CdImage);
+    struct DiscCdrom {
+        image: device::cdrom::CdImage,
+        /// Position of the audio playback.
+        audio_lba: u32,
+    }
 
     impl CdromIo for DiscCdrom {
         fn cdrom_present(&self) -> bool {
@@ -583,27 +595,33 @@ mod tests {
         }
 
         fn read_sector_cooked(&self, lba: u32, buf: &mut [u8]) -> Option<usize> {
-            self.0.read_sector(lba, buf)
+            self.image.read_sector(lba, buf)
         }
 
         fn read_sector_raw(&self, lba: u32, buf: &mut [u8]) -> Option<usize> {
-            self.0.read_sector_raw(lba, buf)
+            self.image.read_sector_raw(lba, buf)
         }
 
         fn track_count(&self) -> u8 {
-            self.0.track_count()
+            self.image.track_count()
         }
 
-        fn track_info(&self, _track_number: u8) -> Option<crate::CdromTrackInfo> {
-            None
+        fn track_info(&self, track_number: u8) -> Option<crate::CdromTrackInfo> {
+            let track = self.image.track(track_number)?;
+            Some(crate::CdromTrackInfo {
+                start_lba: track.start_lba,
+                pregap_lba: track.pregap_lba,
+                track_type: crate::CdromTrackType::Audio,
+                control: 0x10,
+            })
         }
 
         fn leadout_lba(&self) -> u32 {
-            self.0.total_sectors()
+            self.image.total_sectors()
         }
 
         fn total_sectors(&self) -> u32 {
-            self.0.total_sectors()
+            self.image.total_sectors()
         }
 
         fn audio_play(&mut self, _start_lba: u32, _sector_count: u32) {}
@@ -613,7 +631,10 @@ mod tests {
         fn audio_resume(&mut self) {}
 
         fn audio_state(&self) -> crate::CdAudioStatus {
-            crate::test_support::NoDrives.audio_state()
+            crate::CdAudioStatus {
+                current_lba: self.audio_lba,
+                ..crate::test_support::NoDrives.audio_state()
+            }
         }
 
         fn audio_channel_info(&self) -> crate::AudioChannelInfo {
@@ -629,7 +650,10 @@ mod tests {
         let mut data = vec![0u8; 10 * 2048];
         data[4 * 2048..5 * 2048].fill(0x44);
         data[5 * 2048..6 * 2048].fill(0x55);
-        DiscCdrom(device::cdrom::CdImage::from_cue(cue, data).unwrap())
+        DiscCdrom {
+            image: device::cdrom::CdImage::from_cue(cue, data).unwrap(),
+            audio_lba: 0,
+        }
     }
 
     /// Request header address of the READ LONG tests.
@@ -768,6 +792,46 @@ mod tests {
         assert_eq!(memory.read_word(REQUEST_ADDRESS + 3), STATUS_DONE);
         assert_eq!(memory.read_word(TRANSFER_ADDRESS + 1), 0x0048);
         assert_eq!(memory.read_word(TRANSFER_ADDRESS + 3), 0x0F00);
+    }
+
+    /// Verifies that IOCTL input code 12 reports the distance from the track start as the track
+    /// time, and the next track with index 0 in a pregap.
+    #[test]
+    fn ioctl_q_channel_follows_the_track_layout() {
+        let sheet = "FILE \"disc.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    PREGAP 00:02:00
+    INDEX 01 00:00:20
+";
+        let mut cdrom = DiscCdrom {
+            image: device::cdrom::CdImage::from_cue(sheet, vec![0; 40 * 2352]).unwrap(),
+            audio_lba: 0,
+        };
+        // Track, index, the track time and the disc time.
+        for (audio_lba, expected) in [
+            (0, [1, 1, 0, 0, 0, 0, 0, 2, 0]),
+            (19, [1, 1, 0, 0, 19, 0, 0, 2, 19]),
+            (20, [2, 0, 0, 2, 0, 0, 0, 2, 20]),
+            (169, [2, 0, 0, 0, 1, 0, 0, 4, 19]),
+            (170, [2, 1, 0, 0, 0, 0, 0, 4, 20]),
+            (171, [2, 1, 0, 0, 1, 0, 0, 4, 21]),
+        ] {
+            cdrom.audio_lba = audio_lba;
+            let mut memory = crate::test_support::MockMemory::with_extended_memory(0x10000, 0);
+            let mut dos = towns_dos();
+            memory.write_byte(REQUEST_ADDRESS + 2, COMMAND_IOCTL_INPUT);
+            memory.write_word(REQUEST_ADDRESS + 14, TRANSFER_OFFSET);
+            memory.write_word(REQUEST_ADDRESS + 16, TRANSFER_SEGMENT);
+            memory.write_byte(TRANSFER_ADDRESS, 12);
+            let driver_header = FarPointer::new(0x0F00, 0x0048);
+            dos.handle_device_request(&mut memory, &mut cdrom, REQUEST_ADDRESS, driver_header);
+            assert_eq!(memory.read_word(REQUEST_ADDRESS + 3), STATUS_DONE);
+            let mut position = [0; 9];
+            memory.read_block(TRANSFER_ADDRESS + 2, &mut position);
+            assert_eq!(position, expected, "LBA {audio_lba}");
+        }
     }
 
     /// Verifies that the trap of the built-in CD-ROM device on a data area

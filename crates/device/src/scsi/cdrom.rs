@@ -103,33 +103,38 @@ pub(crate) fn audio_status_byte(state: CdAudioState) -> u8 {
     }
 }
 
+/// Writes a number of frames as a 4-byte MSF field. When `bcd` is true, the
+/// values are BCD-encoded.
+fn store_msf(buf: &mut [u8], frames: u32, bcd: bool) {
+    let (m, s, f) = lba_to_msf(frames);
+    let encoded = match (bcd, m) {
+        (false, _) => [0, m, s, f],
+        (true, 0..=99) => [0, hex_to_bcd(m), hex_to_bcd(s), hex_to_bcd(f)],
+        (true, 100..) => [0, 0xFF, 0x59, 0x74],
+    };
+    buf.copy_from_slice(&encoded);
+}
+
 /// Writes a 4-byte address field as either MSF or LBA.
 /// For MSF: adds the standard 150-frame (2-second) lead-in offset per Red
 /// Book. When `bcd` is true, MSF values are BCD-encoded.
 pub(crate) fn store_address(buf: &mut [u8], lba: u32, msf: bool, bcd: bool) {
     if msf {
-        let (m, s, f) = lba_to_msf(lba + 150);
-        buf[0] = 0;
-        if bcd {
-            if m > 99 {
-                buf[1] = 0xFF;
-                buf[2] = 0x59;
-                buf[3] = 0x74;
-            } else {
-                buf[1] = hex_to_bcd(m);
-                buf[2] = hex_to_bcd(s);
-                buf[3] = hex_to_bcd(f);
-            }
-        } else {
-            buf[1] = m;
-            buf[2] = s;
-            buf[3] = f;
-        }
+        store_msf(buf, lba + 150, bcd);
     } else {
-        buf[0] = (lba >> 24) as u8;
-        buf[1] = (lba >> 16) as u8;
-        buf[2] = (lba >> 8) as u8;
-        buf[3] = lba as u8;
+        buf.copy_from_slice(&lba.to_be_bytes());
+    }
+}
+
+/// Writes the 4-byte distance from the track start as either MSF or LBA.
+///
+/// The distance is negative in a pregap. The LBA form is a two's complement
+/// number, the MSF form counts down to zero (SCSI-2, 14.1.1).
+fn store_relative_address(buf: &mut [u8], relative_lba: i32, msf: bool, bcd: bool) {
+    if msf {
+        store_msf(buf, relative_lba.unsigned_abs(), bcd);
+    } else {
+        buf.copy_from_slice(&relative_lba.to_be_bytes());
     }
 }
 
@@ -162,56 +167,23 @@ fn sub_q_holds_position(sub_q: &[u8; 12]) -> bool {
 /// Sub-Q byte 0 stores Control in the high nibble and ADR in the low nibble
 /// (Red Book); the MMC response byte 5 uses the opposite nibble order. The
 /// MSF fields in Sub-Q are BCD; the absolute MSF includes the standard
-/// 150-sector lead-in, the relative MSF does not.
+/// 150-sector lead-in, the relative MSF does not. A pregap has index 0.
 pub(crate) fn decode_subq_into_response(sub_q: &[u8; 12], buffer: &mut [u8], msf: bool, bcd: bool) {
     buffer[5] = ((sub_q[0] & 0x0F) << 4) | ((sub_q[0] & 0xF0) >> 4);
     buffer[6] = bcd_to_hex(sub_q[1]);
     buffer[7] = bcd_to_hex(sub_q[2]);
 
-    write_subq_address(
-        &mut buffer[8..12],
-        bcd_to_hex(sub_q[7]),
-        bcd_to_hex(sub_q[8]),
-        bcd_to_hex(sub_q[9]),
-        true,
-        msf,
-        bcd,
-    );
-    write_subq_address(
-        &mut buffer[12..16],
-        bcd_to_hex(sub_q[3]),
-        bcd_to_hex(sub_q[4]),
-        bcd_to_hex(sub_q[5]),
-        false,
-        msf,
-        bcd,
-    );
+    let absolute_lba = sub_q_frames(&sub_q[7..10]).saturating_sub(150);
+    store_address(&mut buffer[8..12], absolute_lba, msf, bcd);
+    let distance = sub_q_frames(&sub_q[3..6]) as i32;
+    let relative_lba = if sub_q[2] == 0 { -distance } else { distance };
+    store_relative_address(&mut buffer[12..16], relative_lba, msf, bcd);
 }
 
-fn write_subq_address(buf: &mut [u8], m: u8, s: u8, f: u8, absolute: bool, msf: bool, bcd: bool) {
-    if msf {
-        buf[0] = 0;
-        if bcd {
-            buf[1] = hex_to_bcd(m);
-            buf[2] = hex_to_bcd(s);
-            buf[3] = hex_to_bcd(f);
-        } else {
-            buf[1] = m;
-            buf[2] = s;
-            buf[3] = f;
-        }
-    } else {
-        let frames = u32::from(m) * 60 * 75 + u32::from(s) * 75 + u32::from(f);
-        let lba = if absolute {
-            frames.saturating_sub(150)
-        } else {
-            frames
-        };
-        buf[0] = (lba >> 24) as u8;
-        buf[1] = (lba >> 16) as u8;
-        buf[2] = (lba >> 8) as u8;
-        buf[3] = lba as u8;
-    }
+/// Returns the number of frames of a BCD MSF field in a Sub-Q block.
+fn sub_q_frames(msf: &[u8]) -> u32 {
+    let [m, s, f] = [msf[0], msf[1], msf[2]].map(|value| u32::from(bcd_to_hex(value)));
+    (m * 60 + s) * 75 + f
 }
 
 /// Builds the 8-byte READ CAPACITY(10) payload (last LBA and block size).
@@ -387,7 +359,8 @@ pub(crate) fn toc_format_2_payload(cdrom: &CdImage, bcd: bool) -> Vec<u8> {
 /// Builds the 16-byte READ SUB-CHANNEL format-0x01 (current position) payload.
 ///
 /// The position comes from the Sub-Q of the disc. The track layout gives the
-/// position of a sector without a valid position block.
+/// position of a sector without a valid position block. A sector in a pregap
+/// has the number of the track that follows and index 0.
 pub(crate) fn sub_channel_position_payload(
     cdrom: Option<&CdImage>,
     current_lba: u32,
@@ -409,23 +382,26 @@ pub(crate) fn sub_channel_position_payload(
     if let Some(sub_q) = disc_sub_q {
         decode_subq_into_response(&sub_q, &mut data, msf, bcd);
     } else if let Some(cdrom) = cdrom {
-        let track = cdrom.track_for_lba(current_lba).or_else(|| cdrom.track(1));
+        let track = cdrom
+            .track_with_pregap_for_lba(current_lba)
+            .or_else(|| cdrom.track(1));
+        let track_start = track.map_or(0, |t| t.start_lba);
         let adr_ctl = track.map_or(0x14, |t| match t.track_type {
             TrackType::Data => 0x14,
             TrackType::Audio => 0x10,
         });
         data[5] = adr_ctl;
         data[6] = track.map_or(1, |t| t.number);
-        data[7] = 0x01;
-        let track_relative_lba = track.map_or(0, |t| current_lba.saturating_sub(t.start_lba));
+        data[7] = u8::from(current_lba >= track_start);
         store_address(&mut data[8..12], current_lba, msf, bcd);
-        store_address(&mut data[12..16], track_relative_lba, msf, bcd);
+        let relative_lba = current_lba.wrapping_sub(track_start) as i32;
+        store_relative_address(&mut data[12..16], relative_lba, msf, bcd);
     } else {
         data[5] = 0x14;
         data[6] = 0x01;
         data[7] = 0x01;
         store_address(&mut data[8..12], 0, msf, bcd);
-        store_address(&mut data[12..16], 0, msf, bcd);
+        store_relative_address(&mut data[12..16], 0, msf, bcd);
     }
 
     data
@@ -1382,6 +1358,96 @@ mod tests {
             assert_eq!(payload[5..8], [0x10, 1, 1], "{sub_q:02X?}");
             assert_eq!(payload[8..12], 1u32.to_be_bytes(), "{sub_q:02X?}");
             assert_eq!(payload[12..16], 1u32.to_be_bytes(), "{sub_q:02X?}");
+        }
+    }
+
+    /// Checks track, index, absolute and relative address of the fallback position in the
+    /// LBA form and the relative address in the binary and the BCD MSF form.
+    fn assert_layout_position(
+        image: &CdImage,
+        lba: u32,
+        [track, index]: [u8; 2],
+        relative_lba: i32,
+        relative_msf: [u8; 4],
+    ) {
+        let payload = sub_channel_position_payload(Some(image), lba, 0x11, false, false);
+        assert_eq!(payload[5..8], [0x10, track, index], "LBA {lba}");
+        assert_eq!(payload[8..12], lba.to_be_bytes(), "LBA {lba}");
+        assert_eq!(payload[12..16], relative_lba.to_be_bytes(), "LBA {lba}");
+        let payload = sub_channel_position_payload(Some(image), lba, 0x11, true, false);
+        assert_eq!(payload[7], index, "LBA {lba}");
+        let (m, s, f) = lba_to_msf(lba + 150);
+        assert_eq!(payload[8..12], [0, m, s, f], "LBA {lba}");
+        assert_eq!(payload[12..16], relative_msf, "LBA {lba}");
+        let payload = sub_channel_position_payload(Some(image), lba, 0x11, true, true);
+        assert_eq!(payload[12..16], relative_msf.map(hex_to_bcd), "LBA {lba}");
+    }
+
+    #[test]
+    fn sub_channel_position_follows_the_track_layout() {
+        let sheet = "FILE \"disc.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    PREGAP 00:01:15
+    INDEX 01 00:00:10
+  TRACK 03 AUDIO
+    INDEX 00 00:00:20
+    INDEX 01 00:00:24
+";
+        let image = CdImage::from_cue(sheet, vec![0; 30 * 2352]).unwrap();
+        for (lba, track_and_index, relative_lba, relative_msf) in [
+            (0, [1, 1], 0, [0, 0, 0, 0]),
+            (9, [1, 1], 9, [0, 0, 0, 9]),
+            (10, [2, 0], -90, [0, 0, 1, 15]),
+            (99, [2, 0], -1, [0, 0, 0, 1]),
+            (100, [2, 1], 0, [0, 0, 0, 0]),
+            (101, [2, 1], 1, [0, 0, 0, 1]),
+            (110, [3, 0], -4, [0, 0, 0, 4]),
+            (113, [3, 0], -1, [0, 0, 0, 1]),
+            (114, [3, 1], 0, [0, 0, 0, 0]),
+            (115, [3, 1], 1, [0, 0, 0, 1]),
+        ] {
+            assert_layout_position(&image, lba, track_and_index, relative_lba, relative_msf);
+        }
+    }
+
+    #[test]
+    fn sub_channel_position_without_a_disc_has_a_relative_time_of_zero() {
+        let payload = sub_channel_position_payload(None, 0, 0x15, true, false);
+        assert_eq!(payload[8..12], [0, 0, 2, 0]);
+        assert_eq!(payload[12..16], [0; 4]);
+    }
+
+    #[test]
+    fn sub_channel_position_block_gives_a_signed_relative_lba() {
+        // The start of track 2 lies at the absolute time 00:44:30.
+        for (index, relative_time, absolute_time, relative_lba) in [
+            (0x00, [0x01, 0x74], [0x42, 0x31], -149i32),
+            (0x00, [0x00, 0x01], [0x44, 0x29], -1),
+            (0x01, [0x00, 0x00], [0x44, 0x30], 0),
+            (0x01, [0x00, 0x01], [0x44, 0x31], 1),
+        ] {
+            let mut sub_q = [0x01, 0x02, index, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            sub_q[4..6].copy_from_slice(&relative_time);
+            sub_q[8..10].copy_from_slice(&absolute_time);
+            let crc = sub_q_crc(&sub_q[..10]);
+            sub_q[10..].copy_from_slice(&crc);
+            let payload = position_payload_with_sub_q(&sub_q);
+            assert_eq!(payload[5..8], [0x10, 2, index]);
+            assert_eq!(payload[8..12], (3_180 + relative_lba).to_be_bytes());
+            assert_eq!(payload[12..16], relative_lba.to_be_bytes());
+
+            let mut msf_payload = [0; 16];
+            decode_subq_into_response(&sub_q, &mut msf_payload, true, true);
+            assert_eq!(
+                msf_payload[8..12],
+                [0, 0, absolute_time[0], absolute_time[1]]
+            );
+            assert_eq!(
+                msf_payload[12..16],
+                [0, 0, relative_time[0], relative_time[1]]
+            );
         }
     }
 

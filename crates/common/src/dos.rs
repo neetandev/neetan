@@ -302,6 +302,8 @@ impl<T: DiskIo + CdromIo + ?Sized> DriveIo for T {}
 pub struct CdromTrackInfo {
     /// LBA of the track start.
     pub start_lba: u32,
+    /// LBA of the pregap start. Equal to the track start for a track without a pregap.
+    pub pregap_lba: u32,
     /// Track type (data or audio).
     pub track_type: CdromTrackType,
     /// ADR/control byte.

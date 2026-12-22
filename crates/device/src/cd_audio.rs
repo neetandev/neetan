@@ -11,11 +11,15 @@
 //!
 //! The player reads the sectors when it makes their samples. All calls that can
 //! make samples take the disc image. Without an image the sectors are silent.
+//!
+//! # Data tracks
+//!
+//! The sectors of a data track and of its pregap are silent. The playback runs through them.
 
 use save_state::{StateValidationError, ValidateState};
 use step_synthesis::{Clock, OutputTime, Rate, SampleStream, StereoMixer};
 
-use crate::cdrom::CdImage;
+use crate::cdrom::{CdImage, TrackType};
 
 /// CD-DA sample rate.
 const CD_SAMPLE_RATE: Rate = Rate::from_hertz(44_100);
@@ -399,9 +403,14 @@ impl CdAudioPlayer {
     fn make_samples(&mut self, image: Option<&CdImage>, first_sample: usize, count: usize) {
         let lba = self.start_lba + (self.position / SAMPLES_PER_SECTOR) as u32;
         let mut sector = [0; SECTOR_BYTES];
-        let is_read = lba < self.readable_end_lba
-            && image.is_some_and(|image| image.read_sector_raw(lba, &mut sector).is_some());
-        if !is_read {
+        let is_audible = lba < self.readable_end_lba
+            && image.is_some_and(|image| {
+                image
+                    .track_with_pregap_for_lba(lba)
+                    .is_some_and(|track| track.track_type == TrackType::Audio)
+                    && image.read_sector_raw(lba, &mut sector).is_some()
+            });
+        if !is_audible {
             self.stream.extend(std::iter::repeat_n([0.0; 2], count));
             return;
         }
@@ -878,6 +887,126 @@ mod tests {
             .map(|index| (index % 251) as u8)
             .collect();
         CdImage::from_cue_files(cue, vec![bin]).unwrap()
+    }
+
+    #[test]
+    fn playback_runs_through_both_kinds_of_pregaps() {
+        let sheet = "FILE \"disc.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    PREGAP 00:00:02
+    INDEX 01 00:00:03
+  TRACK 03 AUDIO
+    INDEX 00 00:00:05
+    INDEX 01 00:00:07
+";
+        let bin: Vec<u8> = (0..9 * SECTOR_BYTES)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let image = CdImage::from_cue(sheet, bin.clone()).unwrap();
+        // The same sound as a single track without a pregap.
+        let mut sequence = bin;
+        sequence.splice(3 * SECTOR_BYTES..3 * SECTOR_BYTES, [0; 2 * SECTOR_BYTES]);
+        let sequence = CdImage::from_cue(
+            "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
+            sequence,
+        )
+        .unwrap();
+
+        let outputs = [&image, &sequence].map(|image| {
+            let mut player = CdAudioPlayer::new(CYCLE_CLOCK);
+            player.play(Some(image), 1, 10, 0);
+            assert_eq!(player.playback_end_lba, 11);
+            let mut mixer = StereoMixer::default();
+            mixer.open_block(CYCLE_CLOCK.time(cycle_after_sectors(0, 11)));
+            player.write(Some(image), &mut mixer, 1.0);
+            assert_eq!(
+                player.state(cycle_after_sectors(0, 11)),
+                CdAudioState::Stopped
+            );
+            let mut output = vec![0.0f32; 16_384];
+            let count = mixer.read(1.0, &mut output);
+            output.truncate(count);
+            output
+        });
+        assert!(outputs[0].iter().any(|&sample| sample != 0.0));
+        assert!(outputs[0] == outputs[1]);
+    }
+
+    /// Plays 7 sectors from `start_lba` of `image` with `play` and returns the output. Checks that
+    /// the player plays until the end of the range.
+    fn seven_sectors(
+        image: &CdImage,
+        play: impl Fn(&mut CdAudioPlayer, Option<&CdImage>, u32, u32, u64),
+        start_lba: u32,
+    ) -> Vec<f32> {
+        let mut player = CdAudioPlayer::new(CYCLE_CLOCK);
+        play(&mut player, Some(image), start_lba, 7, 0);
+        let end = cycle_after_sectors(0, 7);
+        assert_eq!(player.state(end - 200), CdAudioState::Playing);
+        assert_eq!(player.current_position(end - 200).0, start_lba + 6);
+        assert_eq!(player.state(end + 200), CdAudioState::Stopped);
+
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(CYCLE_CLOCK.time(end));
+        player.write(Some(image), &mut mixer, 1.0);
+        let mut output = vec![0.0f32; 16_384];
+        let count = mixer.read(1.0, &mut output);
+        output.truncate(count);
+        output
+    }
+
+    #[test]
+    fn playback_runs_silently_through_a_data_track() {
+        let bin: Vec<u8> = (0..12 * SECTOR_BYTES)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        // Track 1 holds the file sectors 0 to 2, the data track 3 to 7 and track 3 the rest.
+        for (indices, silent_sectors) in [
+            ("INDEX 00 00:00:03\n    INDEX 01 00:00:05", 5),
+            ("PREGAP 00:00:02\n    INDEX 01 00:00:03", 7),
+            ("INDEX 01 00:00:03", 5),
+        ] {
+            let sheet = format!(
+                "FILE \"disc.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 MODE1/2352
+    {indices}
+  TRACK 03 AUDIO
+    INDEX 01 00:00:08
+"
+            );
+            let image = CdImage::from_cue(&sheet, bin.clone()).unwrap();
+            // The same sound as a single audio track with zero sectors.
+            let mut sequence = bin.clone();
+            sequence.splice(
+                3 * SECTOR_BYTES..8 * SECTOR_BYTES,
+                vec![0; silent_sectors * SECTOR_BYTES],
+            );
+            let sequence = CdImage::from_cue(
+                "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
+                sequence,
+            )
+            .unwrap();
+            assert_eq!(image.total_sectors(), sequence.total_sectors());
+
+            // Starts in track 1, in the pregap or data and shortly before track 3.
+            let music_lba = image.track(3).unwrap().start_lba;
+            for start_lba in [2, 3, music_lba - 4] {
+                for play in [CdAudioPlayer::play, CdAudioPlayer::play_with_silence] {
+                    let output = seven_sectors(&image, play, start_lba);
+                    let expected = seven_sectors(&sequence, play, start_lba);
+                    assert!(output == expected, "{indices} {start_lba}");
+                }
+            }
+            let output = seven_sectors(&image, CdAudioPlayer::play, music_lba - 4);
+            let is_sound = |samples: &[f32]| samples.iter().any(|&sample| sample != 0.0);
+            // A CD sector lasts 640 output frames.
+            assert!(!is_sound(&output[..4 * 640 * 2]));
+            assert!(is_sound(&output[4 * 640 * 2..]));
+        }
     }
 
     /// First cycle after `sectors` sectors from `start` on.

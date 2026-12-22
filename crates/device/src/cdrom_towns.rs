@@ -1393,11 +1393,12 @@ impl TownsCdController {
         self.push_status(0, 0, 0, 0);
 
         let current_lba = self.cdda_current_lba(now);
+        // The track time counts down to zero in a pregap.
         let (track_number, track_relative_lba) = self
             .image
             .as_ref()
-            .and_then(|image| image.track_for_lba(current_lba))
-            .map(|track| (track.number, current_lba.saturating_sub(track.start_lba)))
+            .and_then(|image| image.track_with_pregap_for_lba(current_lba))
+            .map(|track| (track.number, current_lba.abs_diff(track.start_lba)))
             .unwrap_or((1, 0));
 
         let (track_m, track_s, track_f) = lba_to_msf(track_relative_lba);
@@ -1921,6 +1922,35 @@ mod tests {
         let sector_cycles = u64::from(CPU_HZ) / SECTORS_PER_SECOND;
         assert_eq!(cdc.cdda_current_lba(seam - sector_cycles / 2), 74);
         assert_eq!(cdc.cdda_current_lba(seam + sector_cycles / 2), paused_lba);
+    }
+
+    #[test]
+    fn sub_q_in_a_pregap_reports_the_next_track_and_the_countdown() {
+        let sheet = "FILE \"disc.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    PREGAP 00:02:00
+    INDEX 01 00:00:20
+";
+        let mut cdc = build_controller();
+        cdc.insert(CdImage::from_cue(sheet, vec![0; 40 * 2352]).unwrap(), 0);
+        cdc.disc_changed = false;
+        // The controller reports the end position of a playback that is over.
+        for (lba, track, track_time) in [
+            (19, 0x01, [0x00, 0x00, 0x19]),
+            (20, 0x02, [0x00, 0x02, 0x00]),
+            (169, 0x02, [0x00, 0x00, 0x01]),
+            (170, 0x02, [0x00, 0x00, 0x00]),
+        ] {
+            cdc.status_queue.clear();
+            cdc.cdda_end_lba = lba;
+            cdc.set_status_subq_read(0);
+            let status: Vec<u8> = cdc.status_queue.iter().copied().collect();
+            assert_eq!(status[4..8], [0x18, 0, track, 0], "LBA {lba}");
+            assert_eq!(status[8], 0x19);
+            assert_eq!(status[9..12], track_time, "LBA {lba}");
+        }
     }
 
     #[test]
