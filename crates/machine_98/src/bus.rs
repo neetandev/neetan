@@ -50,12 +50,10 @@ use device::{
     printer::Printer,
     sasi::SasiController,
     sdip::Sdip,
-    sound_blaster_16::{
-        COMMON_DSP_RATES, SB16_PLATFORM_PC98, SoundBlaster16, SoundboardSb16Action,
-    },
+    sound_blaster_16::{SB16_PLATFORM_PC98, SoundBlaster16, SoundboardSb16Action},
     soundboard_14::{Soundboard14, Soundboard14Action},
     soundboard_26k::{Soundboard26k, Soundboard26kAction},
-    soundboard_86::{PCM86_RATES, Soundboard86, Soundboard86Action},
+    soundboard_86::{Soundboard86, Soundboard86Action},
     soundboard_amd98::{SoundboardAmd98, SoundboardAmd98Action},
     upd765a_fdc::{FloppyController, sequencer::FdcSequencer},
     upd4990a_rtc::Upd4990aRtc,
@@ -1414,7 +1412,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// and adds extended register and PCM86 ports. Memory switch 4 declares
     /// the sound BIOS ROM of the board at CC000h.
     pub fn install_soundboard_86(&mut self, rhythm_rom: Option<&[u8]>, adpcm_ram: bool) {
-        self.mixer.prepare_rates(&PCM86_RATES);
         self.soundboard_86 = Some(Soundboard86::new(
             self.clocks.cpu_clock_hz,
             rhythm_rom,
@@ -1430,7 +1427,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// The SB16 uses completely different I/O ports (base + 0x2000 range)
     /// and can coexist with the NEC 26K/86 boards.
     pub fn install_sound_blaster_16(&mut self) {
-        self.mixer.prepare_rates(&COMMON_DSP_RATES);
         self.sound_blaster_16 = Some(SoundBlaster16::new(self.clocks.cpu_clock_hz));
     }
 

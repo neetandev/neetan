@@ -32,7 +32,7 @@ use device::{
     mc146818_rtc::Mc146818Rtc,
     mouse_serial::SerialMouse,
     mpu401::Mpu401,
-    sound_blaster_16::{COMMON_DSP_RATES, SB16_PLATFORM_ISA_AT, SoundBlaster16},
+    sound_blaster_16::{SB16_PLATFORM_ISA_AT, SoundBlaster16},
     upd765a_fdc::AtFloppyController,
     vga::{RetraceStatus, Vga, VgaRenderMode as DeviceVgaRenderMode},
 };
@@ -255,8 +255,7 @@ impl<T: TraceSink> AtBus<T> {
         let seed = source.now();
         let hle_bios = roms.hle;
         let cycle_clock = Clock::new(Rate::from_hertz(cpu_clock_hz));
-        let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&COMMON_DSP_RATES);
+        let mixer = StereoMixer::default();
 
         let mut bus = Self {
             memory: AtMemory::new(ram_size, roms.system_bios, roms.vga_bios),

@@ -578,12 +578,6 @@ mod tests {
         }
     }
 
-    fn test_mixer() -> StereoMixer {
-        let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&[72, 36].map(|clocks| Rate::new(LOW_CLOCK_HZ, clocks)));
-        mixer
-    }
-
     /// Plays one block up to `end` and returns its interleaved output.
     fn play_block<C: OpnChip>(fm: &mut OpnFm<C>, mixer: &mut StereoMixer, end: u64) -> Vec<f32> {
         mixer.open_block(fm.cycle_clock.time(end));
@@ -713,7 +707,7 @@ mod tests {
             const FIRST_FRAME: usize = 1_150;
             let play = |write: (u8, u8)| {
                 let mut fm = OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, chip_clock_hz);
-                let mut mixer = test_mixer();
+                let mut mixer = StereoMixer::default();
                 fm.write_address(prescaler, 0);
                 write_all(&mut fm, &TONE, 0);
                 write_all(&mut fm, &HOLD, 20_000);
@@ -750,7 +744,7 @@ mod tests {
     fn a_held_level_has_no_step_at_a_prescaler_change() {
         for (chip_clock_hz, highest_error) in [(YM2203_CLOCK_HZ, 1e-5), (LOW_CLOCK_HZ, 3e-5)] {
             let mut fm = OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, chip_clock_hz);
-            let mut mixer = test_mixer();
+            let mut mixer = StereoMixer::default();
             write_all(&mut fm, &TONE, 0);
             write_all(&mut fm, &HOLD, 20_000);
             write_all(&mut fm, &[(0x07, 0x3F), (0x08, 0x0B)], 0);
@@ -784,7 +778,7 @@ mod tests {
                 let play = |block_cycles| {
                     let mut fm = OpnFm::<C>::new(CPU_CLOCK_HZ, chip_clock_hz);
                     write_all(&mut fm, &TONE, 0);
-                    let mut mixer = test_mixer();
+                    let mut mixer = StereoMixer::default();
                     play_random(&mut fm, &mut mixer, seed, 0..END, block_cycles)
                 };
                 let expected = play(BLOCK_CYCLES);
@@ -811,7 +805,7 @@ mod tests {
         let new_chip = || OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, LOW_CLOCK_HZ);
         for seed in 0..4 {
             let mut original = new_chip();
-            let mut mixer = test_mixer();
+            let mut mixer = StereoMixer::default();
             write_all(&mut original, &TONE, 0);
             play_random(&mut original, &mut mixer, seed, 0..SPLIT, BLOCK_CYCLES);
             for (address, cycle) in [(0x2F, SPLIT + 900), (0x2D, SPLIT + 4_000)] {
@@ -830,7 +824,7 @@ mod tests {
                 save_state::decode_runtime_state(&encoded, 1 << 20).unwrap();
             let mut restored = new_chip();
             restored.restore_state(decoded).unwrap();
-            let mut restored_mixer = test_mixer();
+            let mut restored_mixer = StereoMixer::default();
             restored_mixer.restore_state(mixer.capture_state()).unwrap();
             let play_rest = |fm: &mut OpnFm<Ym2203>, mixer: &mut StereoMixer| {
                 play_random(fm, mixer, seed + 9, WAITING..END, BLOCK_CYCLES)

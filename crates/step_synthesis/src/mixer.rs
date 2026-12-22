@@ -59,20 +59,6 @@ impl StereoMixer {
         }
     }
 
-    /// Prepares the kernels for sample streams with these `rates`.
-    ///
-    /// A stream below 44100 Hz has a kernel for its rate in steps of 100 Hz. Without the preparation,
-    /// the first write of such a stream designs the kernel. This takes up to about 1 ms, allocates
-    /// memory and logs a warning. The kernels exist until the end of the process and are common to all
-    /// mixers. All kernels for a delay of 47 frames together have a size of about 43 MB.
-    ///
-    /// Rates from 44100 Hz need no preparation and are ignored.
-    pub fn prepare_rates(&mut self, rates: &[Rate]) {
-        for rate in rates {
-            self.kernels.prepare(*rate);
-        }
-    }
-
     /// Opens the block between the last block and `end`.
     ///
     /// The block has all frames that are complete at `end`. An incomplete last frame belongs to the
@@ -797,13 +783,15 @@ pub(crate) mod tests {
     #[test]
     fn blocks_make_no_allocation() {
         const BLOCKS: usize = 80;
-        let prepared_mixer = |delay| {
+        let mixer_with_kernels = |delay| {
             let mut mixer = StereoMixer::new(delay);
-            mixer.prepare_rates(&LOW_RATES);
+            for rate in LOW_RATES {
+                mixer.impulse_table(rate);
+            }
             mixer
         };
         for delay in Delay::ALL {
-            let mut mixer = prepared_mixer(delay);
+            let mut mixer = mixer_with_kernels(delay);
             let mut scene = DenseScene::new();
             let (allocations, ()) = count_allocations(|| scene.render(&mut mixer, 1));
             assert_eq!(allocations, 0, "{delay:?}: first block");
@@ -815,7 +803,7 @@ pub(crate) mod tests {
             let state: StereoMixerState =
                 save_state::decode_runtime_state(&encoded, 10_000).unwrap();
             assert!(state.unread_frames > 0);
-            let mut restored_mixer = prepared_mixer(delay);
+            let mut restored_mixer = mixer_with_kernels(delay);
             restored_mixer.restore_state(state).unwrap();
             let (allocations, ()) = count_allocations(|| scene.render(&mut restored_mixer, BLOCKS));
             assert_eq!(allocations, 0, "{delay:?}: blocks after a restore");

@@ -31,7 +31,7 @@ use device::{
     keyboard_towns::TownsKeyboard,
     msm58321_rtc::Msm58321Rtc,
     opn_fm::{FmTimerAction, OpnFm, Ymf276},
-    rf5c68::{RF5C68_SAMPLE_RATE, Rf5c68},
+    rf5c68::Rf5c68,
     scsi::{ScsiDmaRequest, TownsScsiController},
     sprite_towns::TownsSprite,
     timer_towns::{TIMER_CLOCK_HZ, TownsTimer},
@@ -408,7 +408,6 @@ impl<T: TraceSink> TownsBus<T> {
             sc55: None,
             tracer,
         };
-        bus.mixer.prepare_rates(&[RF5C68_SAMPLE_RATE]);
         bus.update_sound_gains();
         bus.schedule_next_vsync();
         bus
@@ -2147,9 +2146,10 @@ mod tests {
         beeper::Beeper,
         cdrom::CdImage,
         opn_fm::{OpnChip, Ymf276},
+        rf5c68::RF5C68_SAMPLE_RATE,
         timer_towns::TIMER_CLOCK_HZ,
     };
-    use step_synthesis::{Delay, StereoMixer};
+    use step_synthesis::{Clock, Delay, OUTPUT_SAMPLE_RATE, Rate, SampleSource, StereoMixer};
     use test_support::{
         allocation::count_allocations,
         encoded_state::overwrite_after,
@@ -3050,6 +3050,17 @@ mod tests {
         // The rendered frames, the CD-ROM task and the first FM timer actions belong to the setup.
         run_events_until(&mut bus, 100_000);
         bus.apply_sound_timers();
+        let start = bus.mixer.capture_state();
+        let block_start = bus.mixer.next_block_start();
+        let output_clock = Clock::new(Rate::from_hertz(OUTPUT_SAMPLE_RATE));
+        bus.mixer
+            .open_block(output_clock.time(block_start.frame() + 1));
+        SampleSource::new(RF5C68_SAMPLE_RATE, block_start).write_mono(
+            &mut bus.mixer,
+            [1.0; 2],
+            &[0.0],
+        );
+        bus.mixer.restore_state(start).unwrap();
         let mut output = [0.0; 2_048];
         let mut play = |bus: &mut TownsBus| {
             count_allocations(|| {

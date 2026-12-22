@@ -30,7 +30,7 @@ use device::{
     keyboard_x68k::{KEYBOARD_X68K_TICKS_PER_SECOND, KeyboardX68k},
     mc68901_mfp::{MC68901_CLOCK_HZ, Mc68901Mfp},
     mouse_x68k::MouseX68k,
-    msm6258::{MSM6258_SAMPLE_RATES, Msm6258},
+    msm6258::Msm6258,
     opn_fm::{OpnFm, Ym2151},
     rp5c15_rtc::{RP5C15_CLOCK_HZ, Rp5c15Rtc},
     sasi::X68kSasiHdc,
@@ -438,8 +438,7 @@ impl<T: TraceSink> X68kBus<T> {
         };
         let cpu_clock_hz = u64::from(model.cpu_clock_hz(cpu_mode));
         let cycle_clock = Clock::new(Rate::from_hertz(model.cpu_clock_hz(cpu_mode)));
-        let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&MSM6258_SAMPLE_RATES);
+        let mixer = StereoMixer::default();
         let mut bus = Self {
             model,
             cpu_mode,

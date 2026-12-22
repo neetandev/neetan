@@ -159,7 +159,7 @@ const DAC_CLOCK_HZ: u32 = 1_587_600;
 const DAC_FRAME_CLOCKS: [u32; 8] = [36, 48, 72, 96, 144, 192, 288, 384];
 
 /// Sampling rates of the D/A converter for the rate codes 0-7.
-pub const PCM86_RATES: [Rate; 8] = {
+pub(crate) const PCM86_RATES: [Rate; 8] = {
     let mut rates = [Rate::new(DAC_CLOCK_HZ, DAC_FRAME_CLOCKS[0]); 8];
     let mut code = 1;
     while code < rates.len() {
@@ -1775,7 +1775,6 @@ mod tests {
         for (code, clocks) in DAC_FRAME_CLOCKS.into_iter().enumerate() {
             let mut pcm = Pcm86::new(CPU_CLOCK_HZ, 1_996_800);
             let mut mixer = StereoMixer::default();
-            mixer.prepare_rates(&PCM86_RATES);
             pcm.write_port(PORT_DAC_CONTROL, 0x60, 0); // 8-bit L only
             pcm.write_port(PORT_FIFO_CONTROL, 0x80 | code as u8, 0);
             let mut written = 0u64;
@@ -2438,7 +2437,6 @@ mod tests {
         const END: u64 = 3_000_000;
         let play = |block_cycles| {
             let mut mixer = StereoMixer::default();
-            mixer.prepare_rates(&PCM86_RATES);
             let mut board = make_board();
             let output = play_random(&mut board, &mut mixer, 0..END, block_cycles);
             (output, board.pcm86.state)
@@ -2502,7 +2500,6 @@ mod tests {
     #[test]
     fn playing_makes_no_allocation() {
         let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&PCM86_RATES);
         let mut board = make_board();
         write_ports(&mut board, &[(PORT_DAC_CONTROL, 0x32)], 0);
         let mut output = [0.0; 1 << 12];

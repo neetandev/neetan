@@ -41,6 +41,7 @@ impl Rate {
     }
 
     /// Rate in Hz.
+    #[cfg(test)]
     pub(crate) fn hertz(self) -> f64 {
         f64::from(self.numerator) / f64::from(self.denominator)
     }

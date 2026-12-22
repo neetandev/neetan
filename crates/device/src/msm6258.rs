@@ -32,15 +32,6 @@ pub const MSM6258_CLOCK_HIGH_HZ: u32 = 8_000_000;
 /// Low master clock in Hz.
 pub const MSM6258_CLOCK_LOW_HZ: u32 = 4_000_000;
 
-/// All sampling rates of the chip.
-pub const MSM6258_SAMPLE_RATES: [Rate; 5] = [
-    Rate::new(MSM6258_CLOCK_LOW_HZ, 1024),
-    Rate::new(MSM6258_CLOCK_LOW_HZ, 768),
-    Rate::new(MSM6258_CLOCK_HIGH_HZ, 1024),
-    Rate::new(MSM6258_CLOCK_HIGH_HZ, 768),
-    Rate::new(MSM6258_CLOCK_HIGH_HZ, 512),
-];
-
 /// Samples that wait for the end of a block without an allocation.
 const RESERVED_SAMPLES: usize = 2048;
 
@@ -551,12 +542,6 @@ mod tests {
         chip
     }
 
-    fn new_mixer() -> StereoMixer {
-        let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&MSM6258_SAMPLE_RATES);
-        mixer
-    }
-
     /// Serves all decode ticks up to `end` with the bytes of a counter.
     fn serve_ticks(chip: &mut Msm6258, end: u64) {
         while let Some(cycle) = chip.next_byte_cycle().filter(|cycle| *cycle <= end) {
@@ -576,7 +561,7 @@ mod tests {
 
     /// The left side of a stream with the levels `samples` from `start` on.
     fn stream_output(rate: Rate, start: u64, samples: &[i32], end: u64) -> Vec<f32> {
-        let mut mixer = new_mixer();
+        let mut mixer = StereoMixer::default();
         let mut stream = SampleStream::new(rate, CYCLE_CLOCK.time(start), samples.len());
         stream.extend(samples.iter().map(|sample| *sample as f32 / 32_768.0));
         mixer.open_block(CYCLE_CLOCK.time(end));
@@ -595,7 +580,7 @@ mod tests {
     fn play_changes(block_cycles: u64) -> Vec<f32> {
         const END: u64 = 1_600_000;
         let mut chip = Msm6258::new(CYCLE_CLOCK);
-        let mut mixer = new_mixer();
+        let mut mixer = StereoMixer::default();
         let mut output = Vec::new();
         let mut block_end = block_cycles;
         for step in 0..=END / 10_007 {
@@ -822,7 +807,7 @@ mod tests {
                 }
             }
             let end = START + samples.len() as u64 * period;
-            let output = left(&read_block(&mut chip, &mut new_mixer(), end));
+            let output = left(&read_block(&mut chip, &mut StereoMixer::default(), end));
             let expected = stream_output(chip.sample_rate(), START, &samples, end);
             assert!(expected.iter().any(|sample| sample.abs() > 0.05));
             assert_close(&output, &expected, 1e-6);
@@ -912,7 +897,11 @@ mod tests {
         chip.write_data(0x08);
         chip.consume_byte_tick();
         let end = START + 4 * PERIOD;
-        let output = left(&read_block(&mut chip, &mut new_mixer(), end + 10_000));
+        let output = left(&read_block(
+            &mut chip,
+            &mut StereoMixer::default(),
+            end + 10_000,
+        ));
         let settled = &output[2 * DELAY..(end * 48_000 / 8_000_000) as usize];
         let level = 8_000.0 / 32_768.0;
         for sample in settled {
@@ -929,7 +918,7 @@ mod tests {
         chip.set_divider(3, 600);
         assert_eq!(chip.next_byte_cycle(), None);
         assert!(!chip.consume_byte_tick());
-        let output = read_block(&mut chip, &mut new_mixer(), 800_000);
+        let output = read_block(&mut chip, &mut StereoMixer::default(), 800_000);
         assert!(output[1_000..].iter().all(|sample| *sample == 0.0));
         assert_eq!((chip.held_sample, chip.pending_byte), (8_000, Some(0x12)));
 
@@ -997,7 +986,7 @@ mod tests {
         chip.set_output_enable(left, right, 0);
         chip.write_command(COMMAND_PLAY, 0);
         serve_ticks(&mut chip, 800_000);
-        let output = read_block(&mut chip, &mut new_mixer(), 800_000);
+        let output = read_block(&mut chip, &mut StereoMixer::default(), 800_000);
         assert!(output.iter().step_by(2).any(|sample| *sample != 0.0));
         assert!(
             output
@@ -1023,7 +1012,7 @@ mod tests {
                 chip.push_held_sample();
             }
             chip.held_sample = 0;
-            let output = left(&read_block(&mut chip, &mut new_mixer(), end));
+            let output = left(&read_block(&mut chip, &mut StereoMixer::default(), end));
             let tone = measure_tone(&output, frequency, AMPLITUDE, DELAY);
             assert!((tone.delay - DELAY as f64).abs() < 1e-3, "{tone:?}");
             assert!(tone.gain.abs() < 0.2, "{tone:?}");
@@ -1043,7 +1032,9 @@ mod tests {
     #[test]
     fn blocks_make_no_allocation() {
         const BLOCK_CYCLES: u64 = 80_000;
-        let mut mixer = new_mixer();
+        let rates = [MSM6258_CLOCK_LOW_HZ, MSM6258_CLOCK_HIGH_HZ]
+            .map(|clock_hz| [1024, 768, 512].map(|ratio| Rate::new(clock_hz, ratio)));
+        let mut mixer = crate::test_kernels::mixer_with_kernels(rates.as_flattened());
         let mut chip = Msm6258::new(CYCLE_CLOCK);
         let mut output = vec![0.0; 4_096];
         let mut play = |chip: &mut Msm6258, blocks: std::ops::Range<u64>| {
@@ -1084,8 +1075,8 @@ mod tests {
                 serve_ticks(chip, end);
             }
             assert_eq!(
-                read_block(&mut restored, &mut new_mixer(), end),
-                read_block(&mut chip, &mut new_mixer(), end)
+                read_block(&mut restored, &mut StereoMixer::default(), end),
+                read_block(&mut chip, &mut StereoMixer::default(), end)
             );
         }
     }

@@ -2,7 +2,7 @@
 //! FM timer interrupt path, and the joystick read through the PSG port A.
 
 use common::{JoystickState, Machine};
-use device::upd7752::{SYNTHESIS_RATE, Upd7752};
+use device::upd7752::Upd7752;
 use machine_60::{Pc6000Bus, Pc6000Model};
 use step_synthesis::{Clock, Rate, StereoMixer};
 
@@ -176,7 +176,6 @@ fn voice_frames_are_continuous_and_exact_in_time() {
             }
         }
         let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&[SYNTHESIS_RATE]);
         mixer.open_block(clock.time(bus.current_cycle()));
         voice.write_sound(&mut mixer, VOICE_LEVEL);
         let mut expected = vec![0.0; output.len()];

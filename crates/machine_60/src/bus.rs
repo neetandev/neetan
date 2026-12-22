@@ -273,10 +273,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             SoundChip::Ay(Box::new(Ay38910::new(AY_INPUT_CLOCK_HZ, 1, cycle_clock)))
         };
         let (width, height) = display_dimensions(model);
-        let mut mixer = StereoMixer::default();
-        if model.has_voice() {
-            mixer.prepare_rates(&[upd7752::SYNTHESIS_RATE]);
-        }
+        let mixer = StereoMixer::default();
         let mut bus = Self {
             model,
             clocks,
@@ -2048,7 +2045,6 @@ mod tests {
             })
             .collect();
         let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&[upd7752::SYNTHESIS_RATE]);
         mixer.open_block(bus.cycle_clock.time(bus.current_cycle));
         SampleSource::new(upd7752::SYNTHESIS_RATE, bus.cycle_clock.time(cycle)).write_mono(
             &mut mixer,

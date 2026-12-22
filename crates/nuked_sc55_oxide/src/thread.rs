@@ -494,13 +494,11 @@ struct OutputStream {
 }
 
 impl OutputStream {
-    /// Creates a stream at the start of the output and prepares the kernel for `native_rate`.
+    /// Creates a stream of `native_rate` at the start of the output.
     fn new(native_rate: u32) -> Self {
         let native_clock = Clock::new(Rate::from_hertz(native_rate));
-        let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&[native_clock.rate()]);
         Self {
-            mixer,
+            mixer: StereoMixer::default(),
             native_clock,
             native_buffer: Vec::with_capacity(most_native_frames(native_rate) * CHANNELS),
         }
@@ -841,6 +839,15 @@ mod tests {
         assert_eq!(target.render(&[500]), untouched.render(&[500]));
     }
 
+    /// Requests the kernel of the native rate in the mixer of `stream` and keeps the state of the stream.
+    fn request_kernel(stream: &mut OutputStream) {
+        let start = stream.capture_state();
+        stream.render(&mut [0.0; PASS_FRAMES * CHANNELS], |buffer| {
+            buffer.fill(0.0)
+        });
+        stream.restore_state(start).unwrap();
+    }
+
     #[test]
     fn renders_make_no_allocation() {
         let sizes = [1, 7, 239, 240, 241, 1_000, 0, 5_000];
@@ -852,9 +859,11 @@ mod tests {
         };
         for native_rate in NATIVE_RATES {
             let mut stream = ToneStream::new(native_rate);
+            request_kernel(&mut stream.stream);
             let (allocations, ()) = count_allocations(|| render(&mut stream.stream));
             assert_eq!(allocations, 0, "{native_rate} Hz: first renders");
             let mut restored = stream.restored();
+            request_kernel(&mut restored.stream);
             let (allocations, ()) = count_allocations(|| render(&mut restored.stream));
             assert_eq!(allocations, 0, "{native_rate} Hz: renders after a restore");
         }
