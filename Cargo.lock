@@ -144,6 +144,7 @@ version = "0.1.0"
 name = "device"
 version = "0.1.0"
 dependencies = [
+ "chd",
  "common",
  "munt_oxide",
  "nuked_sc55_oxide",

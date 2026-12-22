@@ -1,10 +1,11 @@
 //! CD-ROM disc image abstraction.
 //!
-//! Supports CUE/BIN, CloneCD (CCD/IMG/SUB) and ISO disc images. CUE sheets and
+//! Supports CUE/BIN, CloneCD (CCD/IMG/SUB), CHD and ISO disc images. CUE sheets and
 //! CCD control files describe the disc layout (tracks, indices, sector sizes)
 //! while the BIN/IMG file contains raw sector data. The optional SUB file
 //! that accompanies a CCD image carries 96 bytes of subchannel data per sector:
-//! the channels P to W one after the other with 12 bytes each.
+//! the channels P to W one after the other with 12 bytes each. A CHD file holds
+//! the layout, the compressed sectors and the subchannel data of the disc.
 //!
 //! Sector sizes:
 //! - 2048 bytes: cooked data (user data only, typical for MODE1/2048)
@@ -25,11 +26,20 @@
 //! - The CUE directive POSTGAP adds sectors after a track that the data file lacks. They read
 //!   as zero, belong to the track before them and shift all later tracks and the lead-out.
 
-use std::{fmt, path::Path};
+use std::{
+    fmt,
+    fs::File,
+    io::{Read, Seek},
+    num::NonZero,
+    path::Path,
+    thread::available_parallelism,
+};
 
+use chd::{ChdError, ChdImage};
 use common::cd_sector::FRAME_SIZE;
 
 mod ccd;
+mod chd_image;
 mod cue;
 mod iso;
 mod sector_frame;
@@ -151,6 +161,8 @@ pub enum CdError {
     ParseError(String),
     /// Unsupported format or feature.
     UnsupportedFormat(String),
+    /// The cause of a failed read of a CHD file.
+    Chd(String),
     /// The size of the SUB file does not match the number of sectors of the disc.
     SubchannelSizeMismatch {
         /// Expected size in bytes.
@@ -165,6 +177,7 @@ impl fmt::Display for CdError {
         match self {
             CdError::ParseError(msg) => write!(f, "parse error: {msg}"),
             CdError::UnsupportedFormat(msg) => write!(f, "unsupported format: {msg}"),
+            CdError::Chd(msg) => f.write_str(msg),
             CdError::SubchannelSizeMismatch { expected, actual } => {
                 write!(
                     f,
@@ -172,6 +185,12 @@ impl fmt::Display for CdError {
                 )
             }
         }
+    }
+}
+
+impl From<ChdError> for CdError {
+    fn from(error: ChdError) -> Self {
+        CdError::Chd(error.to_string())
     }
 }
 
@@ -304,6 +323,32 @@ impl CdImage {
         Self::build_from_sheet(&iso::iso_sheet(layout), vec![data])
     }
 
+    /// Decodes a CHD file with the image of a CD-ROM into a `CdImage`. Large files are decoded by
+    /// several threads.
+    pub fn from_chd(file: impl Read + Seek + Send) -> Result<Self, CdError> {
+        let maximum_threads = available_parallelism().map_or(1, NonZero::get);
+        Self::from_chd_with_threads(file, maximum_threads)
+    }
+
+    /// Decodes a CHD file with at most the given number of threads.
+    fn from_chd_with_threads(
+        mut file: impl Read + Seek + Send,
+        maximum_threads: usize,
+    ) -> Result<Self, CdError> {
+        let chd = ChdImage::open(&mut file)?;
+        let (sheet, data_length) = chd_image::chd_sheet(&chd)?;
+        let (tracks, total_sectors) = sheet::place_tracks(&sheet, &[data_length])?;
+        let (data, subchannel) = chd_image::decode_disc(
+            file,
+            &chd,
+            &tracks,
+            data_length,
+            total_sectors,
+            maximum_threads,
+        )?;
+        Ok(Self::from_parts(tracks, data, total_sectors, subchannel))
+    }
+
     /// Builds the tracks of a parsed sheet and takes over the data of its files.
     fn build_from_sheet(sheet: &DiscSheet, bin_files: Vec<Vec<u8>>) -> Result<Self, CdError> {
         if sheet.file_names.len() != bin_files.len() {
@@ -322,16 +367,26 @@ impl CdImage {
             bin_files.concat()
         };
 
+        Ok(Self::from_parts(tracks, data, total_sectors, None))
+    }
+
+    /// Creates an image with an anonymous identity.
+    fn from_parts(
+        tracks: Vec<Track>,
+        data: Vec<u8>,
+        total_sectors: u32,
+        subchannel: Option<Vec<u8>>,
+    ) -> Self {
         let mut image = CdImage {
             tracks,
             data,
             total_sectors,
-            subchannel: None,
+            subchannel,
             identity: save_state::ResourceIdentity::new([0; 32], 0),
             source_path: None,
         };
         image.assign_anonymous_identity();
-        Ok(image)
+        image
     }
 
     /// Returns `true` if subchannel data is attached to this image.
@@ -484,9 +539,9 @@ impl CdImage {
 }
 
 /// The file extensions of the CD-ROM disc images in lowercase without the dot.
-pub const CDROM_EXTENSIONS: &[&str] = &["cue", "ccd", "iso"];
+pub const CDROM_EXTENSIONS: &[&str] = &["cue", "ccd", "chd", "iso"];
 
-/// Loads a CD-ROM disc image (`.cue`, `.ccd` or `.iso`) with its companion data
+/// Loads a CD-ROM disc image (`.cue`, `.ccd`, `.chd` or `.iso`) with its companion data
 /// files, returning the image and a short description of the loaded disc.
 pub fn load_cd_image(path: &Path) -> Result<(CdImage, String), String> {
     let extension = path
@@ -497,6 +552,7 @@ pub fn load_cd_image(path: &Path) -> Result<(CdImage, String), String> {
     match extension.as_deref() {
         Some("cue") => load_cd_image_cue(path),
         Some("ccd") => load_cd_image_ccd(path),
+        Some("chd") => load_cd_image_chd(path),
         Some("iso") => load_cd_image_iso(path),
         _ => {
             let extensions: Vec<String> = CDROM_EXTENSIONS
@@ -575,6 +631,31 @@ fn load_cd_image_ccd(path: &Path) -> Result<(CdImage, String), String> {
         image.track_count(),
         image.total_sectors(),
         if has_sub { "CCD+SUB" } else { "CCD" }
+    );
+    Ok((image, description))
+}
+
+/// Loads a CHD file and describes the disc.
+fn load_cd_image_chd(path: &Path) -> Result<(CdImage, String), String> {
+    let file =
+        File::open(path).map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let mut image = CdImage::from_chd(file)
+        .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
+    image.assign_source_identity(path);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("image.chd");
+    let description = format!(
+        "{} ({} tracks, {} sectors, {})",
+        file_name,
+        image.track_count(),
+        image.total_sectors(),
+        if image.has_subchannel() {
+            "CHD+SUB"
+        } else {
+            "CHD"
+        }
     );
     Ok((image, description))
 }
@@ -1152,11 +1233,11 @@ FILE "track02.bin" BINARY
     fn load_cd_image_rejects_unknown_extension() {
         let error = load_cd_image(Path::new("disc.bin")).unwrap_err();
         assert!(error.contains("Unsupported CD-ROM image"), "{error}");
-        assert!(error.contains(".cue .ccd .iso"), "{error}");
+        assert!(error.contains(".cue .ccd .chd .iso"), "{error}");
 
         let error = load_cd_image(Path::new("disc")).unwrap_err();
         assert!(error.contains("Unsupported CD-ROM image"), "{error}");
-        assert!(error.contains(".cue .ccd .iso"), "{error}");
+        assert!(error.contains(".cue .ccd .chd .iso"), "{error}");
     }
 
     /// Verifies that a CUE and a CCD file with a byte order mark load.

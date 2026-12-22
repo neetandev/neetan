@@ -477,7 +477,11 @@ mod tests {
             let bytes = compress_hunk(codec, &frames);
             let longer = [bytes.as_slice(), &[0]].concat();
             assert_damaged(codec, &frames, longer);
-            for length in [0, 1, length_offset, length_offset + 1, bytes.len() - 1] {
+            assert!(matches!(
+                decode_bytes(codec, &frames, Vec::new()),
+                Err(ChdError::DamagedMap)
+            ));
+            for length in [1, length_offset, length_offset + 1, bytes.len() - 1] {
                 assert_damaged(codec, &frames, bytes[..length].to_vec());
             }
             if codec == *b"cdfl" {
