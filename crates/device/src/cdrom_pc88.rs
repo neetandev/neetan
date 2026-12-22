@@ -1425,7 +1425,7 @@ mod tests {
     #[test]
     fn start_command_with_play_mode_1_plays_once_to_the_end_of_the_disc() {
         let mut cdrom = ready_cdrom();
-        audio_command(&mut cdrom, CMD_NEC_AUDIO_START, PLAY_MODE_REPEAT, 85);
+        audio_command(&mut cdrom, CMD_NEC_AUDIO_START, PLAY_MODE_REPEAT, 88);
         assert_eq!(audio_position(&mut cdrom).0, 0x00);
         samples(&mut cdrom, 5);
         assert_eq!(audio_position(&mut cdrom).0, 0x03);
@@ -1527,10 +1527,10 @@ mod tests {
     #[test]
     fn repeat_with_an_end_position_after_the_disc_wraps_at_the_disc_end() {
         let mut cdrom = ready_cdrom();
-        assert_eq!(cdrom.last_frame, 88);
-        play_range(&mut cdrom, 85, 200, PLAY_MODE_REPEAT);
+        assert_eq!(cdrom.last_frame, 91);
+        play_range(&mut cdrom, 88, 200, PLAY_MODE_REPEAT);
         let output = samples(&mut cdrom, 12);
-        assert!(output == sequence_samples((85..88).cycle().take(16), 12));
+        assert!(output == sequence_samples((88..91).cycle().take(16), 12));
     }
 
     #[test]
@@ -1634,7 +1634,7 @@ mod tests {
             assert_eq!(cdrom.audio_end_frame(frame), end_frame);
         }
         let cdrom = ready_cdrom();
-        for frame in [0, 15, 16, 17, 88, 200] {
+        for frame in [0, 15, 16, 17, 91, 200] {
             assert_eq!(cdrom.audio_end_frame(frame), frame);
         }
     }

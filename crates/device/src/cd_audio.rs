@@ -934,6 +934,37 @@ mod tests {
         assert!(outputs[0] == outputs[1]);
     }
 
+    #[test]
+    fn playback_runs_through_postgaps() {
+        let sheet = "FILE \"disc.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+    POSTGAP 00:00:02
+  TRACK 02 AUDIO
+    INDEX 01 00:00:03
+    POSTGAP 00:00:02
+";
+        let bin: Vec<u8> = (0..5 * SECTOR_BYTES)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let image = CdImage::from_cue(sheet, bin.clone()).unwrap();
+        // The same sound as a single track with zero sectors.
+        let mut sequence = bin;
+        sequence.splice(3 * SECTOR_BYTES..3 * SECTOR_BYTES, [0; 2 * SECTOR_BYTES]);
+        sequence.extend([0; 2 * SECTOR_BYTES]);
+        let sequence = CdImage::from_cue(
+            "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
+            sequence,
+        )
+        .unwrap();
+        assert_eq!(image.total_sectors(), 9);
+        for start_lba in [0, 2] {
+            let output = seven_sectors(&image, CdAudioPlayer::play, start_lba);
+            assert!(output.iter().any(|&sample| sample != 0.0));
+            assert!(output == seven_sectors(&sequence, CdAudioPlayer::play, start_lba));
+        }
+    }
+
     /// Plays 7 sectors from `start_lba` of `image` with `play` and returns the output. Checks that
     /// the player plays until the end of the range.
     fn seven_sectors(

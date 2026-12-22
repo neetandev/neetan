@@ -1108,8 +1108,8 @@ impl ReadCdSectorType {
 
 /// Reads the sector at `lba` into `frame` and returns its sector type. The frame holds at
 /// least the selected fields. A cooked sector without selected sync and EDC/ECC gets its
-/// header and user data only. A data pregap that is not stored has the type of the first
-/// sector of its track.
+/// header and user data only. A gap of a data track that is not stored has the type of the
+/// first sector of its track.
 fn read_cd_frame(
     cdrom: &CdImage,
     lba: u32,
@@ -1121,7 +1121,7 @@ fn read_cd_frame(
         cdrom.read_sector_raw(lba, frame)?;
         return Some(ReadCdSectorType::Audio);
     }
-    if lba < track.start_lba && !track.has_stored_pregap {
+    if !track.is_stored(lba) {
         cdrom.read_sector_raw(track.start_lba, frame)?;
         let sector_type = ReadCdSectorType::of_data_frame(frame);
         frame.fill(0);
@@ -2599,6 +2599,28 @@ FILE \"3.bin\" BINARY
                 .iter()
                 .all(|&byte| byte == 0x22)
         );
+    }
+
+    /// Verifies that READ CD runs from a data track into its postgap with the field sizes of the
+    /// track.
+    #[test]
+    fn read_cd_runs_from_the_track_into_its_postgap() {
+        let cue = "FILE \"1.bin\" BINARY
+  TRACK 01 MODE1/2048
+    INDEX 01 00:00:00
+    POSTGAP 00:00:02
+";
+        let cdrom = CdImage::from_cue(cue, vec![0x11; 3 * 2048]).unwrap();
+        let mut state = AtapiState::new();
+        state.media_loaded = true;
+        for (flags, size) in [(0x10, 2048), (0xF8, 2352)] {
+            state.packet = [0xBE, 0, 0, 0, 0, 2, 0, 0, 3, flags, 0, 0];
+            assert_eq!(state.cmd_read_cd(Some(&cdrom)), (true, false));
+            assert_eq!(state.data_size, 3 * size);
+            let (track, postgap) = state.data_buffer.split_at(size);
+            assert!(track.contains(&0x11));
+            assert!(postgap.iter().all(|&byte| byte == 0));
+        }
     }
 
     /// Verifies that READ CD runs from a missing Mode 2 pregap into its track with the field

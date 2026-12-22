@@ -1,0 +1,370 @@
+//! CUE sheet parser.
+
+use super::{
+    CdError, FRAMES_PER_SECOND, SECONDS_PER_MINUTE,
+    sheet::{DiscSheet, IndexPosition, SectorLayout, SheetTrack},
+};
+
+/// A track of a CUE sheet whose directives are not complete.
+struct CueTrack {
+    number: u8,
+    sector_layout: SectorLayout,
+    index00: Option<IndexPosition>,
+    index01: Option<IndexPosition>,
+    pregap_sectors: u32,
+    postgap_sectors: u32,
+}
+
+/// Parses a "mm:ss:ff" time of a directive into a number of sectors.
+fn parse_time(time: &str, directive: &str) -> Result<u32, CdError> {
+    let invalid = || CdError::ParseError(format!("invalid time {time} in {directive}"));
+    let mut fields = [0u32; 3];
+    let mut parts = time.split(':');
+    for field in &mut fields {
+        *field = parts
+            .next()
+            .and_then(|part| part.parse().ok())
+            .ok_or_else(invalid)?;
+    }
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    let [minutes, seconds, frames] = fields;
+    minutes
+        .checked_mul(SECONDS_PER_MINUTE)
+        .and_then(|sum| sum.checked_add(seconds))
+        .and_then(|sum| sum.checked_mul(FRAMES_PER_SECOND))
+        .and_then(|sum| sum.checked_add(frames))
+        .ok_or_else(|| CdError::ParseError(format!("the time {time} in {directive} is too large")))
+}
+
+/// Returns the sector layout of a TRACK mode.
+fn parse_mode(mode: &str, track_number: u8) -> Result<SectorLayout, CdError> {
+    match mode.to_uppercase().as_str() {
+        "MODE1/2352" => Ok(SectorLayout::RawMode1),
+        "MODE2/2352" => Ok(SectorLayout::RawMode2),
+        "MODE1/2048" | "MODE2/2048" => Ok(SectorLayout::Cooked),
+        "AUDIO" => Ok(SectorLayout::Audio),
+        _ => Err(CdError::UnsupportedFormat(format!(
+            "track {track_number} has the unsupported mode {mode}"
+        ))),
+    }
+}
+
+/// Returns the argument of a directive at `position`.
+fn argument<'a>(tokens: &[&'a str], position: usize) -> Result<&'a str, CdError> {
+    tokens.get(position).copied().ok_or_else(|| {
+        CdError::ParseError(format!(
+            "{} directive missing arguments",
+            tokens[0].to_uppercase()
+        ))
+    })
+}
+
+/// Returns the track that a directive belongs to.
+fn current_track<'a>(
+    tracks: &'a mut [CueTrack],
+    directive: &str,
+) -> Result<&'a mut CueTrack, CdError> {
+    tracks
+        .last_mut()
+        .ok_or_else(|| CdError::ParseError(format!("{directive} before TRACK")))
+}
+
+/// Parses a FILE directive and returns the file name.
+fn parse_file(line: &str, tokens: &[&str]) -> Result<String, CdError> {
+    let name_token = argument(tokens, 1)?;
+    argument(tokens, 2)?;
+    let file_type = tokens[tokens.len() - 1].to_uppercase();
+    if file_type != "BINARY" {
+        return Err(CdError::UnsupportedFormat(format!(
+            "FILE directive with the type {file_type}. Only BINARY is supported"
+        )));
+    }
+    let arguments = line[tokens[0].len()..].trim();
+    let name = match arguments.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next().unwrap_or(""),
+        None => name_token,
+    };
+    Ok(name.to_string())
+}
+
+/// Parses the text of a CUE sheet.
+pub(super) fn parse_cue_sheet(content: &str) -> Result<DiscSheet, CdError> {
+    let mut tracks: Vec<CueTrack> = Vec::new();
+    let mut file_names = Vec::new();
+
+    for line in content.lines() {
+        let line = line.trim();
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(directive) = tokens.first() else {
+            continue;
+        };
+
+        match directive.to_uppercase().as_str() {
+            "FILE" => file_names.push(parse_file(line, &tokens)?),
+            "TRACK" => {
+                if file_names.is_empty() {
+                    return Err(CdError::ParseError("TRACK before FILE directive".into()));
+                }
+                let number_token = argument(&tokens, 1)?;
+                let number = number_token.parse::<u8>().map_err(|_| {
+                    CdError::ParseError(format!("invalid track number: {number_token}"))
+                })?;
+                tracks.push(CueTrack {
+                    number,
+                    sector_layout: parse_mode(argument(&tokens, 2)?, number)?,
+                    index00: None,
+                    index01: None,
+                    pregap_sectors: 0,
+                    postgap_sectors: 0,
+                });
+            }
+            "INDEX" => {
+                let track = current_track(&mut tracks, "INDEX")?;
+                let index_token = argument(&tokens, 1)?;
+                let index_number = index_token.parse::<u8>().map_err(|_| {
+                    CdError::ParseError(format!(
+                        "invalid index number {index_token} of track {}",
+                        track.number
+                    ))
+                })?;
+                let directive = format!("INDEX {index_number:02} of track {}", track.number);
+                let position = IndexPosition {
+                    file_index: file_names.len() - 1,
+                    sector: parse_time(argument(&tokens, 2)?, &directive)?,
+                };
+                match index_number {
+                    0 => track.index00 = Some(position),
+                    1 => track.index01 = Some(position),
+                    _ => {}
+                }
+            }
+            "PREGAP" => {
+                let track = current_track(&mut tracks, "PREGAP")?;
+                let directive = format!("PREGAP of track {}", track.number);
+                track.pregap_sectors = parse_time(argument(&tokens, 1)?, &directive)?;
+            }
+            "POSTGAP" => {
+                let track = current_track(&mut tracks, "POSTGAP")?;
+                let directive = format!("POSTGAP of track {}", track.number);
+                track.postgap_sectors = parse_time(argument(&tokens, 1)?, &directive)?;
+            }
+            _ => {}
+        }
+    }
+
+    if tracks.is_empty() {
+        return Err(CdError::ParseError("no tracks found in CUE sheet".into()));
+    }
+    let tracks = tracks
+        .into_iter()
+        .map(|track| {
+            let index01 = track.index01.ok_or_else(|| {
+                CdError::ParseError(format!("track {} missing INDEX 01", track.number))
+            })?;
+            Ok(SheetTrack {
+                number: track.number,
+                sector_layout: track.sector_layout,
+                index00: track.index00,
+                index01,
+                pregap_sectors: track.pregap_sectors,
+                postgap_sectors: track.postgap_sectors,
+            })
+        })
+        .collect::<Result<_, CdError>>()?;
+    Ok(DiscSheet { file_names, tracks })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::CdImage, *};
+
+    #[test]
+    fn cue_missing_file_directive() {
+        let cue = r#"TRACK 01 MODE1/2048
+    INDEX 01 00:00:00
+"#;
+        assert!(CdImage::from_cue(cue, vec![]).is_err());
+    }
+
+    #[test]
+    fn cue_missing_index01() {
+        let cue = r#"FILE "test.bin" BINARY
+  TRACK 01 MODE1/2048
+    INDEX 00 00:00:00
+"#;
+        assert!(CdImage::from_cue(cue, vec![]).is_err());
+    }
+
+    #[test]
+    fn cue_no_tracks() {
+        let cue = r#"FILE "test.bin" BINARY
+"#;
+        assert!(CdImage::from_cue(cue, vec![]).is_err());
+    }
+
+    #[test]
+    fn cue_unsupported_file_type() {
+        let cue = r#"FILE "test.wav" WAVE
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+"#;
+        assert!(CdImage::from_cue(cue, vec![]).is_err());
+    }
+
+    #[test]
+    fn cue_unsupported_track_mode() {
+        let cue = r#"FILE "test.bin" BINARY
+  TRACK 01 CDG
+    INDEX 01 00:00:00
+"#;
+        assert!(CdImage::from_cue(cue, vec![]).is_err());
+    }
+
+    #[test]
+    fn cue_with_remarks_and_metadata() {
+        let cue = r#"REM GENRE "Game"
+REM DATE 1995
+CATALOG 1234567890123
+PERFORMER "Test Artist"
+TITLE "Test Disc"
+FILE "test.bin" BINARY
+  TRACK 01 MODE1/2048
+    ISRC JPXXX1234567
+    FLAGS DCP
+    INDEX 01 00:00:00
+"#;
+        let bin_data = vec![0u8; 2048 * 10];
+        let image = CdImage::from_cue(cue, bin_data).unwrap();
+        assert_eq!(image.track_count(), 1);
+    }
+
+    /// Returns the message of the error of a sheet.
+    fn error_message(sheet: &str) -> String {
+        parse_cue_sheet(sheet).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn times_count_sectors() {
+        for (time, sectors) in [
+            ("00:00:00", 0),
+            ("00:00:01", 1),
+            ("00:02:00", 150),
+            ("01:02:03", 4_653),
+            ("72:30:00", 326_250),
+        ] {
+            assert_eq!(parse_time(time, "INDEX 01").unwrap(), sectors);
+        }
+        for time in [
+            "",
+            "00:00",
+            "aa:bb:cc",
+            "00:00:00:00",
+            "-1:00:00",
+            "00:00:4294967296",
+        ] {
+            let message = parse_time(time, "PREGAP of track 3")
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                message,
+                format!("parse error: invalid time {time} in PREGAP of track 3")
+            );
+        }
+        for time in ["4294967295:00:00", "00:4294967295:00", "954437:12:00"] {
+            let message = parse_time(time, "INDEX 01 of track 2")
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(time), "{message}");
+            assert!(
+                message.contains("INDEX 01 of track 2 is too large"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn indices_take_the_file_before_them() {
+        let sheet = parse_cue_sheet(
+            "FILE \"a b.bin\" BINARY
+  TRACK 01 MODE1/2048
+    INDEX 01 00:00:00
+    POSTGAP 00:00:07
+  TRACK 02 AUDIO
+    PREGAP 00:00:03
+    INDEX 00 00:00:20
+FILE b.bin BINARY
+    INDEX 01 00:00:01
+    INDEX 02 00:00:02
+",
+        )
+        .unwrap();
+        assert_eq!(sheet.file_names, ["a b.bin", "b.bin"]);
+        let [first, second] = sheet.tracks.as_slice() else {
+            panic!("two tracks");
+        };
+        assert_eq!((first.number, second.number), (1, 2));
+        assert_eq!(first.sector_layout, SectorLayout::Cooked);
+        assert_eq!(second.sector_layout, SectorLayout::Audio);
+        let position = |file_index, sector| IndexPosition { file_index, sector };
+        assert_eq!((first.index00, first.index01), (None, position(0, 0)));
+        assert_eq!(
+            (second.index00, second.index01),
+            (Some(position(0, 20)), position(1, 1))
+        );
+        assert_eq!((first.pregap_sectors, first.postgap_sectors), (0, 7));
+        assert_eq!((second.pregap_sectors, second.postgap_sectors), (3, 0));
+    }
+
+    #[test]
+    fn errors_name_the_directive_or_the_track() {
+        let track = "FILE \"a.bin\" BINARY\n  TRACK 07 AUDIO\n";
+        for (sheet, expected) in [
+            ("INDEX 01 00:00:00".into(), "INDEX before TRACK"),
+            ("PREGAP 00:00:00".into(), "PREGAP before TRACK"),
+            ("POSTGAP 00:00:00".into(), "POSTGAP before TRACK"),
+            ("FILE \"a.bin\"".into(), "FILE directive missing arguments"),
+            (
+                "FILE \"a.wav\" WAVE".into(),
+                "FILE directive with the type WAVE",
+            ),
+            (
+                format!("{track}TRACK 08"),
+                "TRACK directive missing arguments",
+            ),
+            (
+                format!("{track}TRACK 256 AUDIO"),
+                "invalid track number: 256",
+            ),
+            (
+                format!("{track}TRACK 08 CDG"),
+                "track 8 has the unsupported mode CDG",
+            ),
+            (
+                format!("{track}INDEX 01"),
+                "INDEX directive missing arguments",
+            ),
+            (
+                format!("{track}INDEX x 00:00:00"),
+                "invalid index number x of track 7",
+            ),
+            (
+                format!("{track}INDEX 00 0:0"),
+                "invalid time 0:0 in INDEX 00 of track 7",
+            ),
+            (
+                format!("{track}POSTGAP two"),
+                "invalid time two in POSTGAP of track 7",
+            ),
+            (
+                format!("{track}POSTGAP"),
+                "POSTGAP directive missing arguments",
+            ),
+            (track.into(), "track 7 missing INDEX 01"),
+        ] {
+            let message = error_message(&sheet);
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+}

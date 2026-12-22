@@ -2,12 +2,11 @@
 //! without a control file.
 
 use super::{
-    CdError, CueSheet, CueTrack, RAW_MODE1_DATA_OFFSET, RAW_MODE2_DATA_OFFSET, SECTOR_SIZE_COOKED,
-    SECTOR_SIZE_RAW, SectorLayout, TrackType, sector_frame::RAW_SECTOR_SYNC,
+    CdError, RAW_MODE_BYTE_OFFSET, RAW_MODE1_DATA_OFFSET, RAW_MODE2_DATA_OFFSET,
+    SECTOR_SIZE_COOKED, SECTOR_SIZE_RAW,
+    sector_frame::RAW_SECTOR_SYNC,
+    sheet::{DiscSheet, IndexPosition, SectorLayout, SheetTrack},
 };
-
-/// Offset of the mode byte within a raw sector.
-const RAW_MODE_BYTE_OFFSET: usize = 15;
 
 /// The sector that holds the first volume descriptor.
 const VOLUME_DESCRIPTOR_SECTOR: usize = 16;
@@ -97,22 +96,19 @@ pub(super) fn detect_iso_layout(data: &[u8]) -> Result<SectorLayout, CdError> {
 }
 
 /// Builds the sheet of the single data track of an ISO image.
-pub(super) fn iso_sheet(layout: SectorLayout) -> CueSheet {
-    let sector_size = match layout {
-        SectorLayout::Cooked => SECTOR_SIZE_COOKED,
-        SectorLayout::RawMode1 | SectorLayout::RawMode2 | SectorLayout::Audio => SECTOR_SIZE_RAW,
-    };
-    CueSheet {
+pub(super) fn iso_sheet(layout: SectorLayout) -> DiscSheet {
+    DiscSheet {
         file_names: vec!["image.iso".to_string()],
-        tracks: vec![CueTrack {
+        tracks: vec![SheetTrack {
             number: 1,
-            track_type: TrackType::Data,
-            sector_size,
             sector_layout: layout,
-            file_index: 0,
-            index00_lba: None,
-            index01_lba: Some(0),
+            index00: None,
+            index01: IndexPosition {
+                file_index: 0,
+                sector: 0,
+            },
             pregap_sectors: 0,
+            postgap_sectors: 0,
         }],
     }
 }
@@ -121,7 +117,7 @@ pub(super) fn iso_sheet(layout: SectorLayout) -> CueSheet {
 mod tests {
     use super::{
         super::{
-            CdImage,
+            CdImage, TrackType,
             tests::{make_raw_data_sector, make_raw_mode2_sector},
         },
         *,
