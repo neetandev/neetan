@@ -59,13 +59,8 @@ pub enum Soundboard14Action {
         /// Timer event kind.
         kind: Soundboard14Timer,
     },
-    /// Assert an IRQ line on the PIC.
+    /// Request an interrupt with a rising edge on an IRQ line of the PIC.
     AssertIrq {
-        /// IRQ line number.
-        irq: u8,
-    },
-    /// Deassert an IRQ line on the PIC.
-    DeassertIrq {
         /// IRQ line number.
         irq: u8,
     },
@@ -87,10 +82,6 @@ impl save_state::StateEncode for Soundboard14Action {
                 save_state::StateEncode::encode_state(&2u8, output);
                 save_state::StateEncode::encode_state(irq, output);
             }
-            Self::DeassertIrq { irq } => {
-                save_state::StateEncode::encode_state(&3u8, output);
-                save_state::StateEncode::encode_state(irq, output);
-            }
         }
     }
 }
@@ -108,9 +99,6 @@ impl save_state::StateDecode for Soundboard14Action {
                 kind: save_state::StateDecode::decode_state(decoder)?,
             }),
             2 => Ok(Self::AssertIrq {
-                irq: save_state::StateDecode::decode_state(decoder)?,
-            }),
-            3 => Ok(Self::DeassertIrq {
                 irq: save_state::StateDecode::decode_state(decoder)?,
             }),
             _ => Err(save_state::StateDecodeError::InvalidTag),
@@ -179,8 +167,6 @@ pub struct Soundboard14State {
     pub pit: Pit8253State,
     /// IRQ line on the PIC.
     pub irq_line: u8,
-    /// Whether the IRQ output is currently asserted.
-    pub irq_asserted: bool,
 }}
 
 save_state::runtime_state! {
@@ -203,7 +189,6 @@ impl Default for Soundboard14State {
             keys: [0; 8],
             pit: Pit8253State::default(),
             irq_line: DEFAULT_IRQ_LINE,
-            irq_asserted: false,
         }
     }
 }
@@ -419,19 +404,18 @@ impl Soundboard14 {
         });
     }
 
-    /// Called by the bus when the scheduler fires `MusicGen14Timer`.
+    /// Handles the terminal count of counter #2.
+    ///
+    /// The output of the counter drives the IRQ line without a latch on the board. Every
+    /// terminal count gives a rising edge and a new interrupt request.
     pub fn timer_expired(&mut self, current_cycle: u64) {
-        // Assert the IRQ.
-        if !self.state.irq_asserted {
-            self.state.irq_asserted = true;
-            self.pending_actions.push(Soundboard14Action::AssertIrq {
-                irq: self.state.irq_line,
-            });
-        }
+        self.pending_actions.push(Soundboard14Action::AssertIrq {
+            irq: self.state.irq_line,
+        });
         // Mode 2 (rate generator) and mode 3 (square wave) are periodic.
         let mode = (self.state.pit.control >> 1) & 0x07;
         let periodic = matches!(mode, 2 | 3 | 6 | 7);
-        if periodic && self.state.pit.reload != 0 {
+        if periodic {
             self.start_pit(current_cycle);
         } else {
             self.state.pit.running = false;
@@ -665,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn timer_expired_asserts_irq_and_reschedules_in_mode3() {
+    fn every_terminal_count_asserts_irq_and_reschedules_in_mode3() {
         let mut board = Soundboard14::new(CPU_CLOCK);
         board.write_pit_control(0xB6, 0); // mode 3, LSB then MSB
         let _ = board.drain_actions();
@@ -673,14 +657,34 @@ mod tests {
         board.write_pit_counter(0xFF, 0);
         let _ = board.drain_actions();
 
-        board.timer_expired(1_000_000);
-        let actions = board.drain_actions();
-        let has_assert = actions
-            .iter()
-            .any(|a| matches!(a, Soundboard14Action::AssertIrq { irq: 12 }));
-        let has_reschedule = actions
-            .iter()
-            .any(|a| matches!(a, Soundboard14Action::ScheduleTimer { .. }));
-        assert!(has_assert && has_reschedule);
+        for cycle in [1_000_000, 2_000_000, 3_000_000] {
+            board.timer_expired(cycle);
+            assert!(matches!(
+                board.drain_actions(),
+                [
+                    Soundboard14Action::AssertIrq { irq: 12 },
+                    Soundboard14Action::ScheduleTimer { .. }
+                ]
+            ));
+        }
+    }
+    #[test]
+    fn count_zero_repeats_with_a_period_of_65536_clocks() {
+        let mut board = Soundboard14::new(PIT_CLOCK_HZ);
+        board.write_pit_control(0xB6, 0); // mode 3, LSB then MSB
+        board.write_pit_counter(0x00, 0);
+        board.write_pit_counter(0x00, 0);
+        let _ = board.drain_actions();
+
+        for period in 1..=3 {
+            board.timer_expired(period * 0x10000);
+            assert_eq!(
+                board.drain_actions().last(),
+                Some(&Soundboard14Action::ScheduleTimer {
+                    kind: Soundboard14Timer::Timer,
+                    fire_cycle: (period + 1) * 0x10000,
+                })
+            );
+        }
     }
 }

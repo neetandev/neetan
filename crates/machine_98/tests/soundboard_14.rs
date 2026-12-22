@@ -113,6 +113,44 @@ fn soundboard_14_enable_mask_round_trips() {
     assert_eq!(bus.io_read_byte(ENABLE_MASK_MIRROR), 0x5A);
 }
 
+#[test]
+fn soundboard_14_timer_interrupts_again_after_each_end_of_interrupt() {
+    /// Interrupt vector of IRQ 12: the slave base 0x10 plus 4.
+    const TIMER_IRQ_VECTOR: u8 = 0x14;
+    /// CPU cycles of a count of 1000 on the 249.6 kHz clock of the counter.
+    const TIMER_PERIOD_CYCLES: u64 = 1000 * 20_000_000 / 249_600;
+    let mut bus = setup_14_bus(MachineModel::PC9801RA);
+    // Initialize both PICs and unmask only the cascade and IRQ 12.
+    for (port, value) in [
+        (0x00, 0x11),
+        (0x02, 0x08),
+        (0x02, 0x80),
+        (0x02, 0x1D),
+        (0x02, 0x7F),
+        (0x08, 0x11),
+        (0x0A, 0x10),
+        (0x0A, 0x07),
+        (0x0A, 0x09),
+        (0x0A, 0xEF),
+    ] {
+        bus.io_write_byte(port, value);
+    }
+    // Counter #2 as a square wave generator with a count of 1000.
+    bus.io_write_byte(PIT_CONTROL, 0xB6);
+    bus.io_write_byte(PIT_COUNTER, 0xE8);
+    bus.io_write_byte(PIT_COUNTER, 0x03);
+
+    for period in 1..=3 {
+        bus.set_current_cycle(period * TIMER_PERIOD_CYCLES - 1);
+        assert!(!bus.has_irq(), "period {period}");
+        bus.set_current_cycle(period * TIMER_PERIOD_CYCLES);
+        assert!(bus.has_irq(), "period {period}");
+        assert_eq!(bus.acknowledge_irq(), TIMER_IRQ_VECTOR);
+        bus.io_write_byte(0x08, 0x20);
+        bus.io_write_byte(0x00, 0x20);
+    }
+}
+
 /// Loads `key` into the first `channels` channels through the handshake on port C.
 fn write_keys<T: TraceSink>(bus: &mut Pc9801Bus<T>, channels: usize, key: u8) {
     bus.io_write_byte(PPI_PORT_C, 0x00);
