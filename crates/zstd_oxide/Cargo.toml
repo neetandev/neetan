@@ -1,0 +1,10 @@
+[package]
+name = "zstd_oxide"
+version = "0.1.0"
+license = "BSD-3-Clause"
+publish = false
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
