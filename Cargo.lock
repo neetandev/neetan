@@ -182,6 +182,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma"
+version = "0.1.0"
+
+[[package]]
 name = "machine_60"
 version = "2026.12.9"
 dependencies = [
