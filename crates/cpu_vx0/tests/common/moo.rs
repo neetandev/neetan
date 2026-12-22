@@ -12,8 +12,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use zlib_rs::{InflateConfig, ReturnCode, decompress_slice};
-
 /// Number of 16-bit registers of the MOO register set.
 pub const REGISTER_COUNT: usize = 14;
 
@@ -36,15 +34,6 @@ const CYCLE_RECORD_SIZE: usize = 15;
 
 /// Size of one entry of the `RAM ` chunk in bytes.
 const RAM_ENTRY_SIZE: usize = 5;
-
-/// Magic bytes at the start of a gzip stream.
-const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
-
-/// Largest ratio of decompressed to compressed size that deflate reaches.
-const DEFLATE_MAXIMUM_RATIO: usize = 1032;
-
-/// Size of the smallest gzip stream: header and trailer.
-const GZIP_MINIMUM_SIZE: usize = 18;
 
 /// Register values of a `REGS` chunk.
 #[derive(Debug, Clone, Copy, Default)]
@@ -182,9 +171,7 @@ impl MooFile {
     ///
     /// Panics with the file, the offset and the cause on malformed input.
     pub fn open(path: &Path) -> Self {
-        let compressed =
-            fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let data = gunzip(path, &compressed);
+        let data = read_gzip(path);
         let mut reader = ByteReader::new(path, &data, 0);
         let (tag, mut header) = reader.chunk();
         if &tag != b"MOO " {
@@ -235,36 +222,11 @@ impl MooFile {
     }
 }
 
-/// Decompresses a gzip stream with a single member.
-fn gunzip(path: &Path, compressed: &[u8]) -> Vec<u8> {
-    if compressed.len() < GZIP_MINIMUM_SIZE || compressed[..2] != GZIP_MAGIC {
-        panic!(
-            "{}: not a gzip file ({} bytes)",
-            path.display(),
-            compressed.len()
-        );
-    }
-    let size_field: [u8; 4] = compressed[compressed.len() - 4..].try_into().unwrap();
-    let output_length = u32::from_le_bytes(size_field) as usize;
-    if output_length > compressed.len().saturating_mul(DEFLATE_MAXIMUM_RATIO) {
-        panic!(
-            "{}: gzip size field {output_length} exceeds the deflate limit for {} compressed \
-             bytes, the file is truncated or corrupt",
-            path.display(),
-            compressed.len()
-        );
-    }
-    let mut output = vec![0u8; output_length];
-    let (decompressed, code) =
-        decompress_slice(&mut output, compressed, InflateConfig { window_bits: 31 });
-    if code != ReturnCode::Ok || decompressed.len() != output_length {
-        panic!(
-            "{}: inflate failed ({code:?}, {} of {output_length} bytes)",
-            path.display(),
-            decompressed.len()
-        );
-    }
-    output
+/// Reads and decompresses a gzip file.
+fn read_gzip(path: &Path) -> Vec<u8> {
+    let compressed = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    deflate::decompress_gzip(&compressed)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
 /// Bounds-checked little endian cursor over the payload of one chunk of the decompressed

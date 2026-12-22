@@ -2,8 +2,6 @@
 
 use std::{collections::HashSet, fs, path::Path};
 
-use zlib_rs::{InflateConfig, ReturnCode, decompress_slice};
-
 /// Register order of the REGS chunk of the 80286 suite.
 pub const REGISTER_ORDER: [&str; 14] = [
     "ax", "bx", "cx", "dx", "cs", "ss", "ds", "es", "sp", "bp", "si", "di", "ip", "flags",
@@ -246,14 +244,7 @@ fn parse_test(payload: &[u8]) -> MooTest {
 /// Reads and decompresses a gzip file.
 fn read_gzip(path: &Path) -> Vec<u8> {
     let compressed = fs::read(path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
-    let size: [u8; 4] = compressed[compressed.len() - 4..].try_into().unwrap();
-    let mut output = vec![0u8; u32::from_le_bytes(size) as usize];
-    let (decompressed, code) =
-        decompress_slice(&mut output, &compressed, InflateConfig { window_bits: 31 });
-    assert_eq!(code, ReturnCode::Ok, "{path:?}: inflate failed");
-    let length = decompressed.len();
-    output.truncate(length);
-    output
+    deflate::decompress_gzip(&compressed).unwrap_or_else(|error| panic!("{path:?}: {error}"))
 }
 
 /// Loads all tests of a MOO file.

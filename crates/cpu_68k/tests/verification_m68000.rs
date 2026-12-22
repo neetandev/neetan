@@ -4,7 +4,6 @@ use std::{collections::HashMap, fmt::Write, fs, path::Path, sync::LazyLock};
 
 use common::{Bus, CpuM68000};
 use cpu_68k::{M68000, M68000BusCycle, M68000BusDirection, M68000BusSize, M68000State};
-use zlib_rs::{InflateConfig, ReturnCode, decompress_slice};
 
 const REG_ORDER: [&str; 19] = [
     "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "a0", "a1", "a2", "a3", "a4", "a5", "a6",
@@ -116,16 +115,10 @@ fn read_tag(bytes: &[u8], offset: &mut usize) -> [u8; 4] {
     value
 }
 
+/// Reads and decompresses a gzip file.
 fn read_gzip_to_vec(path: &Path) -> Vec<u8> {
-    let compressed = fs::read(path).unwrap();
-    let isize_le: [u8; 4] = compressed[compressed.len() - 4..].try_into().unwrap();
-    let output_len = u32::from_le_bytes(isize_le) as usize;
-    let mut output = vec![0u8; output_len];
-    let (decompressed, code) =
-        decompress_slice(&mut output, &compressed, InflateConfig { window_bits: 31 });
-    assert_eq!(code, ReturnCode::Ok, "{path:?}: inflate failed ({code:?})");
-    assert_eq!(decompressed.len(), output_len);
-    output
+    let compressed = fs::read(path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+    deflate::decompress_gzip(&compressed).unwrap_or_else(|error| panic!("{path:?}: {error}"))
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
