@@ -11,7 +11,7 @@ use step_synthesis::{Clock, StereoMixer};
 
 use crate::{
     cd_audio::{AudioChannelControl, CdAudioPlayer, CdAudioState},
-    cdrom::{CdImage, TrackType},
+    cdrom::{CdImage, TrackType, subchannel::sub_q_holds_position},
     scsi::command::{
         Direction, SenseData, asc, cdb_lun, opcode, read_write_lba_length, sense_key, status,
     },
@@ -31,12 +31,6 @@ pub struct ScsiCdromState {
 
 /// CD-ROM sector size for data reads.
 pub(crate) const CDROM_SECTOR_SIZE: usize = 2048;
-
-/// ADR value of a Sub-Q block that holds the current position.
-const SUB_Q_ADR_POSITION: u8 = 0x01;
-
-/// Generator polynomial of the Sub-Q CRC, x^16 + x^12 + x^5 + 1.
-const SUB_Q_CRC_POLYNOMIAL: u16 = 0x1021;
 
 /// Converts a binary value to BCD (Binary-Coded Decimal).
 pub(crate) fn hex_to_bcd(val: u8) -> u8 {
@@ -136,29 +130,6 @@ fn store_relative_address(buf: &mut [u8], relative_lba: i32, msf: bool, bcd: boo
     } else {
         buf.copy_from_slice(&relative_lba.to_be_bytes());
     }
-}
-
-/// Returns the CRC bytes that follow the first ten bytes of a Sub-Q block. The
-/// disc stores them inverted.
-fn sub_q_crc(data: &[u8]) -> [u8; 2] {
-    let mut crc = 0u16;
-    for &byte in data {
-        crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ SUB_Q_CRC_POLYNOMIAL
-            } else {
-                crc << 1
-            };
-        }
-    }
-    (!crc).to_be_bytes()
-}
-
-/// Returns `true` if a Sub-Q block has a valid CRC and holds the current
-/// position. A block with another ADR carries the catalog number or the ISRC.
-fn sub_q_holds_position(sub_q: &[u8; 12]) -> bool {
-    sub_q[0] & 0x0F == SUB_Q_ADR_POSITION && sub_q[10..12] == sub_q_crc(&sub_q[..10])
 }
 
 /// Writes bytes 5..16 of a READ SUB-CHANNEL format-0x01 response from the
@@ -1036,7 +1007,7 @@ mod tests {
     use step_synthesis::Rate;
 
     use super::*;
-    use crate::cdrom::CdImage;
+    use crate::cdrom::{CdImage, subchannel::sub_q_crc};
 
     const CYCLE_CLOCK: Clock = Clock::new(Rate::from_hertz(10_000_000));
 
@@ -1410,6 +1381,29 @@ mod tests {
         ] {
             assert_layout_position(&image, lba, track_and_index, relative_lba, relative_msf);
         }
+    }
+
+    #[test]
+    fn sub_channel_position_in_a_postgap_continues_the_track() {
+        let sheet = "FILE \"disc.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+    POSTGAP 00:01:00
+  TRACK 02 AUDIO
+    INDEX 01 00:00:10
+    POSTGAP 00:00:05
+";
+        let image = CdImage::from_cue(sheet, vec![0; 20 * 2352]).unwrap();
+        for (lba, track_and_index, relative_lba, relative_msf) in [
+            (9, [1, 1], 9, [0, 0, 0, 9]),
+            (10, [1, 1], 10, [0, 0, 0, 10]),
+            (84, [1, 1], 84, [0, 0, 1, 9]),
+            (85, [2, 1], 0, [0, 0, 0, 0]),
+            (99, [2, 1], 14, [0, 0, 0, 14]),
+        ] {
+            assert_layout_position(&image, lba, track_and_index, relative_lba, relative_msf);
+        }
+        assert_eq!(read_capacity_payload(&image)[..4], 99u32.to_be_bytes());
     }
 
     #[test]
