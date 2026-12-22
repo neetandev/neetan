@@ -1,0 +1,10 @@
+[package]
+name = "lzma"
+version = "0.1.0"
+license = "0BSD"
+publish = false
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]

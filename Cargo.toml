@@ -26,6 +26,7 @@ device = { path = "crates/device" }
 dos = { path = "crates/dos" }
 gui = { path = "crates/gui" }
 i18n = { path = "crates/i18n" }
+lzma = { path = "crates/lzma" }
 machine_98 = { path = "crates/machine_98" }
 machine_at = { path = "crates/machine_at" }
 machine_60 = { path = "crates/machine_60" }
@@ -179,6 +180,10 @@ opt-level = 3
 codegen-units = 1
 
 [profile.dev.package.i18n]
+opt-level = 3
+codegen-units = 1
+
+[profile.dev.package.lzma]
 opt-level = 3
 codegen-units = 1
 
