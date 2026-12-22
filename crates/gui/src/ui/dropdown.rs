@@ -12,7 +12,7 @@ use super::{
 use crate::{Rect, RectStyle};
 
 /// The rows a dropdown popup shows before it scrolls.
-pub const POPUP_MAX_ROWS: usize = 8;
+pub const POPUP_MAX_ROWS: usize = 10;
 
 /// A button that shows the chosen value and opens a popup with the choices.
 ///
@@ -508,6 +508,30 @@ mod tests {
     }
 
     #[test]
+    fn a_dropdown_with_the_maximum_rows_does_not_scroll() {
+        let mut harness = Harness::new();
+        let last = POPUP_MAX_ROWS - 2;
+        let choices: Vec<String> = (0..=last).map(|index| format!("Choice {index}")).collect();
+        let mut value = Some(last);
+        harness.state.set_focus(UiId::from("model"));
+        for confirm in [false, true, false] {
+            harness.input.confirm = confirm;
+            harness.frame(|context| {
+                Dropdown::new("model", &choices)
+                    .inherited("System default")
+                    .show(context, FIELD, &mut value)
+            });
+        }
+        let list = harness
+            .state
+            .popup
+            .map(|popup| popup.list)
+            .expect("open popup");
+        assert_eq!(list.selected, POPUP_MAX_ROWS - 1);
+        assert_eq!(list.scroll, 0.0);
+    }
+
+    #[test]
     fn tab_stays_in_the_open_popup() {
         let mut harness = Harness::new();
         let mut value = Some(1);
@@ -587,7 +611,7 @@ mod tests {
         assert!(above.bottom() <= low.y);
         assert!(below.y >= FIELD.bottom());
         let theme = &harness.theme;
-        let rows = POPUP_MAX_ROWS as f32;
+        let rows = (MODELS.len() + 1) as f32;
         let expected = rows * theme.row_height + LIST_PADDING * 4.0 + theme.stroke * 3.0;
         assert_eq!(below.height, expected);
         assert_eq!(below.width, FIELD.width);
