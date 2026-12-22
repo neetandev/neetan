@@ -30,12 +30,12 @@
 //! WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //! USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use common::DriveAccessFlag;
+use common::{DriveAccessFlag, cd_sector::HEADER_END};
 use step_synthesis::{Clock, Rate, StereoMixer};
 
 use crate::{
     cd_audio::{CdAudioPlayer, CdAudioState},
-    cdrom::{CdImage, HEADER_END, TrackType},
+    cdrom::{CdImage, TrackType},
 };
 
 /// Cooked Mode 1 user-data sector size.

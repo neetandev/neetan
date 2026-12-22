@@ -24,6 +24,7 @@ use test_support::allocation::CountingAllocator;
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 mod automation;
+pub mod cd_sector;
 pub mod display;
 mod dos;
 mod drive_activity;
