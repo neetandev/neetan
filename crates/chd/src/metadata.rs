@@ -33,7 +33,7 @@ pub(crate) const OLD_TRACK_LIST_TAG: [u8; 4] = *b"CHCD";
 pub(crate) const GD_ROM_TAGS: [[u8; 4]; 2] = [*b"CHGD", *b"CHGT"];
 
 /// The start of a pregap type when the file holds the frames of the pregap.
-const STORED_PREGAP_PREFIX: char = 'V';
+pub(crate) const STORED_PREGAP_PREFIX: char = 'V';
 
 /// Reads the tracks from the list of entries that starts at `offset`.
 pub(crate) fn read_tracks(

@@ -8,7 +8,6 @@ use crate::{
     header::{Header, Layout},
     map::Map,
     metadata::read_tracks,
-    track::TRACK_PADDING,
 };
 
 /// The header, the tracks and the hunk map of a CHD file with a CD-ROM.
@@ -41,9 +40,7 @@ impl ChdImage {
         let header = Header::read(&mut reader)?;
         let tracks = read_tracks(&mut reader, header.metadata_offset)?;
         let layout = header.layout()?;
-        let track_end = tracks.last().map_or(0, |track| {
-            track.first_frame + track.frames.next_multiple_of(TRACK_PADDING)
-        });
+        let track_end = tracks.last().map_or(0, Track::end_frame);
         if track_end > layout.frame_count {
             return Err(ChdError::DamagedMetadata);
         }
@@ -115,6 +112,7 @@ mod tests {
     use crate::{
         HunkDecoder,
         test_image::{Random, TestHunk, TestImage, compress_hunk, open, test_frames, track_entry},
+        track::TRACK_PADDING,
     };
 
     /// Number of damaged files for each test file.

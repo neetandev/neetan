@@ -14,10 +14,10 @@ use crate::{
 };
 
 /// Hunks with at least this number of bytes have a stream length of 3 bytes.
-const LONG_STREAM_LENGTH_HUNK_SIZE: usize = 65536;
+pub(crate) const LONG_STREAM_LENGTH_HUNK_SIZE: usize = 65536;
 
 /// Smallest dictionary of the LZMA decoder.
-const MINIMUM_DICTIONARY_SIZE: usize = 4096;
+pub(crate) const MINIMUM_DICTIONARY_SIZE: usize = 4096;
 
 /// Number of bytes of a stereo sample.
 const STEREO_SAMPLE_SIZE: usize = 4;
@@ -61,13 +61,8 @@ impl HunkDecoder {
                     .expect("the size of a hunk is a valid dictionary size")
             }),
             flac: uses(Codec::Flac).then(|| {
-                FrameDecoder::new(FrameProperties {
-                    sample_rate: 44100,
-                    channels: 2,
-                    bits_per_sample: 16,
-                    block_size: flac_block_size(sector_data_size),
-                })
-                .expect("the properties of CD audio are valid")
+                FrameDecoder::new(flac_properties(sector_data_size))
+                    .expect("the properties of CD audio are valid")
             }),
             zstandard_workspace: if uses(Codec::Zstandard) {
                 vec![0; decompress_workspace_bound()]
@@ -278,9 +273,19 @@ fn decode_zstandard(input: &[u8], output: &mut [u8], workspace: &mut [u8]) -> Op
     (frame.read == input.len() && frame.written == output.len()).then_some(())
 }
 
+/// Returns the properties of the FLAC frames of a hunk.
+pub(crate) fn flac_properties(sector_data_size: usize) -> FrameProperties {
+    FrameProperties {
+        sample_rate: 44100,
+        channels: 2,
+        bits_per_sample: 16,
+        block_size: flac_block_size(sector_data_size),
+    }
+}
+
 /// Returns the number of stereo samples in a FLAC frame: all samples of the hunk, halved until
 /// they fit the largest block.
-pub(crate) fn flac_block_size(sector_data_size: usize) -> u16 {
+fn flac_block_size(sector_data_size: usize) -> u16 {
     let mut block_size = sector_data_size / STEREO_SAMPLE_SIZE;
     while block_size > MAXIMUM_BLOCK_SIZE {
         block_size /= 2;
