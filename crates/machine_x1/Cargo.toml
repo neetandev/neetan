@@ -18,4 +18,4 @@ stack_vec.workspace = true
 step_synthesis.workspace = true
 
 [dev-dependencies]
-ymfm_oxide.workspace = true
+test_support.workspace = true

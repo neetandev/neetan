@@ -17,3 +17,6 @@ rom_loader.workspace = true
 save_state = { workspace = true, features = ["std"] }
 stack_vec.workspace = true
 step_synthesis.workspace = true
+
+[dev-dependencies]
+test_support.workspace = true

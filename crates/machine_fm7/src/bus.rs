@@ -2078,6 +2078,15 @@ fn charges_io_wait(address: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use common::{Bus, TraceAccess};
+    use device::opn_fm::{OpnChip, Ym2203};
+    use step_synthesis::Delay;
+    use test_support::{
+        fm::{OPN_HOLD, OPN_MUTE, OPN_TONE, OPN_UNMUTE},
+        sound::{
+            SquareWave, assert_common_delay, gate_error, rise_frame, square_wave_delay, step_delay,
+            stream_edge,
+        },
+    };
 
     use super::*;
 
@@ -2258,8 +2267,6 @@ mod tests {
 
     #[test]
     fn psg_register_write_steps_at_its_exact_cycle() {
-        // The common delay of the mixer in frames.
-        const DELAY: f64 = 47.0;
         const CHANNEL_LEVEL: f64 = 1.0 / 3.0;
         for cycle in [1_001u64, 7_777, 12_345] {
             let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
@@ -2269,15 +2276,136 @@ mod tests {
             bus.set_current_cycle(40_000);
             let mut output = [0.0; 4_096];
             let count = bus.generate_audio_samples(1.0, &mut output);
-            let missing: f64 = output[..count]
-                .iter()
-                .step_by(2)
-                .map(|sample| 1.0 - f64::from(*sample) / CHANNEL_LEVEL)
-                .sum();
+            let left: Vec<f32> = output[..count].iter().step_by(2).copied().collect();
             let expected = cycle as f64 * 48_000.0 / f64::from(bus.clocks.main_clock_hz);
-            let error = missing - 0.5 - DELAY - expected;
+            let error = rise_frame(&left, CHANNEL_LEVEL, Delay::default().frames()) - expected;
             assert!(error.abs() < 1e-3, "{error} frames");
         }
+    }
+
+    /// Input clock of the YM2203 in Hz.
+    const OPN_INPUT_CLOCK_HZ: u64 = 1_228_800;
+
+    /// Input clocks of one FM sample with the prescaler of the power-on state.
+    const OPN_SAMPLE_CLOCKS: u64 = 36;
+
+    /// Change of the sound at a cycle.
+    #[derive(Clone, Copy)]
+    enum SoundChange {
+        /// Writes of PSG or OPN registers.
+        Registers(&'static [(u8, u8)]),
+        /// Opens the gate of the beeper.
+        Beeper,
+    }
+
+    /// Level of the high part of the beeper tone. The low part has the negative level.
+    const BEEPER_LEVEL: f64 = 0.5;
+
+    /// Applies the changes at their cycles and returns the left side of the sound up to `end`. The
+    /// host reads the sound every 5 ms.
+    fn play_changes(bus: &mut Fm7Bus, changes: &[(u64, SoundChange)], end: u64) -> Vec<f32> {
+        let block_cycles = u64::from(bus.clocks.main_clock_hz) / 200;
+        let mut left = Vec::new();
+        let mut read = |bus: &mut Fm7Bus, cycle: u64| {
+            bus.set_current_cycle(cycle);
+            let mut output = [0.0; 4_096];
+            let count = bus.generate_audio_samples(1.0, &mut output);
+            left.extend(output[..count].iter().step_by(2));
+        };
+        let mut next_read = block_cycles;
+        for &(cycle, change) in changes.iter().chain(&[(end, SoundChange::Registers(&[]))]) {
+            while next_read <= cycle {
+                read(bus, next_read);
+                next_read += block_cycles;
+            }
+            bus.set_current_cycle(cycle);
+            match change {
+                SoundChange::Registers(writes) => {
+                    for &(register, value) in writes {
+                        write_psg(bus, register, value);
+                    }
+                }
+                SoundChange::Beeper => start_tone(bus),
+            }
+        }
+        read(bus, end);
+        left
+    }
+
+    #[test]
+    fn all_sources_have_the_common_delay() {
+        let delay = Delay::default().frames();
+        let main_clock_hz = Fm7Model::Fm7.main_clock_hz();
+        assert_eq!(Fm7Model::Fm77Av.main_clock_hz(), main_clock_hz);
+        let frame = |cycle: u64| cycle as f64 * 48_000.0 / f64::from(main_clock_hz);
+        let millisecond = u64::from(main_clock_hz) / 1_000;
+
+        let period = u64::from(BEEPER_TICK_CLOCK_HZ / BEEPER_FREQUENCY_HZ);
+        let wave = SquareWave {
+            tick_hertz: f64::from(BEEPER_TICK_CLOCK_HZ),
+            period_ticks: period,
+            high_ticks: period.div_ceil(2),
+            level: BEEPER_LEVEL,
+        };
+        // The beeper oscillates from cycle 0 on. Its gate opens in a high part or, for the
+        // comparison, in the low part before.
+        let rise = 40 * millisecond / period * period;
+        let beeper_gates = [rise + period / 4 + 7, rise - period / 4 + 3];
+        let psg_start = 20 * millisecond + 7;
+        let play = |beeper_gate: u64| {
+            let changes = [
+                (0, SoundChange::Registers(&[(0x07, 0x3F)])),
+                (psg_start, SoundChange::Registers(&[(0x08, 0x0F)])),
+                (30 * millisecond, SoundChange::Registers(&[(0x08, 0x00)])),
+                (beeper_gate, SoundChange::Beeper),
+            ];
+            let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+            play_changes(&mut bus, &changes, 500 * millisecond)
+        };
+        let left = play(beeper_gates[0]);
+        let early = play(beeper_gates[1]);
+        let mut delays = vec![
+            ("PSG", step_delay(&left, frame(psg_start), delay)),
+            (
+                "beeper",
+                square_wave_delay(
+                    &left,
+                    wave.tick_hertz,
+                    wave.period_ticks,
+                    wave.high_ticks,
+                    delay,
+                ),
+            ),
+            (
+                "beeper gate",
+                delay as f64 + gate_error(&left, &early, wave, beeper_gates[1], beeper_gates[0]),
+            ),
+        ];
+
+        let mut bus = Fm7Bus::new(Fm7Model::Fm77Av, BootMode::Basic, 48_000);
+        let [fm_start, ssg_start] = [40 * millisecond + 5, 60 * millisecond + 11];
+        let changes = [
+            (0, SoundChange::Registers(&OPN_TONE)),
+            (0, SoundChange::Registers(&[(0x07, 0x3F)])),
+            (20 * millisecond, SoundChange::Registers(&OPN_HOLD)),
+            (fm_start, SoundChange::Registers(&OPN_UNMUTE)),
+            (50 * millisecond, SoundChange::Registers(&OPN_MUTE)),
+            (ssg_start, SoundChange::Registers(&[(0x08, 0x0F)])),
+            (70 * millisecond, SoundChange::Registers(&[(0x08, 0x00)])),
+        ];
+        let left = play_changes(&mut bus, &changes, 100 * millisecond);
+        let fm_edge = stream_edge(
+            fm_start,
+            u64::from(main_clock_hz),
+            u64::from(<Ym2203 as OpnChip>::FIRST_SAMPLE_CLOCKS),
+            OPN_SAMPLE_CLOCKS,
+            OPN_INPUT_CLOCK_HZ,
+        );
+        delays.extend([
+            ("FM", step_delay(&left, fm_edge, delay)),
+            ("AV SSG", step_delay(&left, frame(ssg_start), delay)),
+        ]);
+        assert_common_delay(&delays, delay);
     }
 
     #[test]

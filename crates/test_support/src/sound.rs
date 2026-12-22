@@ -37,6 +37,23 @@ const COUNTS_PER_SECOND: f64 = 16_000.0;
 /// Number of counts in a stream of counts. They last 0.4 seconds.
 const STREAM_COUNTS: u32 = 6_400;
 
+/// Smallest step that a step measurement accepts in relation to the full scale.
+const SMALLEST_STEP: f64 = 1e-3;
+
+/// Frames of a step measurement before the edge and after the response of the step.
+const STEP_MARGIN_FRAMES: usize = 16;
+
+/// Highest difference in frames between the measured delay of a source and the common delay, and
+/// between the delays of two sources of one machine.
+///
+/// One frame lasts 20.8 microseconds, and the tolerance is 21 nanoseconds. The edges of all sources
+/// have exact times, and the kernels of the mixer have linear phase. The rest of a measurement comes
+/// from the rounding of the samples to `f32` and from the ripple of the kernels below -96 dB. The
+/// tolerance catches an error of one output frame, of one sample of any stream and of one cycle of
+/// a CPU clock up to 48 MHz. One cycle of a CPU clock from 50 MHz to 66 MHz lasts 0.00073 to
+/// 0.00096 frames and lies below the tolerance.
+pub const DELAY_TOLERANCE: f64 = 1e-3;
+
 /// Number of samples at the end of the output that [`measure_tone`] and [`measure_aliasing`] analyze.
 pub const ANALYSIS_FRAMES: usize = 1 << 14;
 
@@ -222,6 +239,215 @@ pub fn rise_frame(output: &[f32], level: f64, delay: usize) -> f64 {
     );
     let missing: f64 = ratios.iter().map(|ratio| 1.0 - ratio).sum();
     missing - 0.5 - delay as f64
+}
+
+/// Delay in frames of a step of the output. The sound changes its level at the frame `edge`.
+///
+/// The measurement covers 16 frames before `edge` up to 16 frames after the response of the step.
+/// The response lasts `2 * (expected_delay + 1)` frames. In this window the output holds the step of
+/// one source and otherwise a constant level. Panics when the window has no step or does not fit into
+/// the output.
+pub fn step_delay(output: &[f32], edge: f64, expected_delay: usize) -> f64 {
+    let window = step_window(edge, expected_delay);
+    let start = window.start;
+    let samples: Vec<f64> = finite_samples(&output[window]).collect();
+    window_delay(&samples, start, edge)
+}
+
+/// Delay in frames of a tone that a gate opens at the frame `edge`.
+///
+/// `reference` holds the same tone without the gate. The tone changes slowly in the window of
+/// [`step_delay`] and has no zero crossing there. Both outputs hold no other sound in this window.
+pub fn gated_tone_delay(
+    output: &[f32],
+    reference: &[f32],
+    edge: f64,
+    expected_delay: usize,
+) -> f64 {
+    let window = step_window(edge, expected_delay);
+    let start = window.start;
+    let ratios: Vec<f64> = finite_samples(&output[window.clone()])
+        .zip(finite_samples(&reference[window]))
+        .map(|(sample, reference)| sample / reference)
+        .collect();
+    window_delay(&ratios, start, edge)
+}
+
+/// Frames of the measurement of a step at the frame `edge`.
+fn step_window(edge: f64, expected_delay: usize) -> std::ops::Range<usize> {
+    assert!(
+        edge >= STEP_MARGIN_FRAMES as f64,
+        "the edge {edge} is too early"
+    );
+    let start = edge.floor() as usize - STEP_MARGIN_FRAMES;
+    let end = edge.ceil() as usize + 2 * (expected_delay + 1) + STEP_MARGIN_FRAMES;
+    start..end
+}
+
+/// Delay of a step from the first to the last sample of a window that starts at the frame `start`.
+fn window_delay(samples: &[f64], start: usize, edge: f64) -> f64 {
+    let (first, last) = (samples[0], samples[samples.len() - 1]);
+    let step = last - first;
+    assert!(
+        step.abs() > SMALLEST_STEP,
+        "the output has no step at frame {edge}"
+    );
+    let missing: f64 = samples.iter().map(|sample| (last - sample) / step).sum();
+    start as f64 + missing - 0.5 - edge
+}
+
+/// Delay in frames of a square wave at the end of the output.
+///
+/// The wave has a period of `period_ticks` ticks of a clock with `tick_hertz`. Its high part starts
+/// at tick 0 and lasts `high_ticks`. The fundamental of the wave gives the delay. Other tones keep a
+/// distance of at least eight components from it.
+pub fn square_wave_delay(
+    output: &[f32],
+    tick_hertz: f64,
+    period_ticks: u64,
+    high_ticks: u64,
+    expected_delay: usize,
+) -> f64 {
+    let frequency = tick_hertz / period_ticks as f64;
+    // The fundamental is a cosine with its peak in the middle of the high part.
+    let origin_ticks = 0.5 * high_ticks as f64 - 0.25 * period_ticks as f64;
+    let origin = origin_ticks * OUTPUT_HERTZ / tick_hertz;
+    let analyzed = analyzed_part(output);
+    let start = (output.len() - analyzed.len()) as f64 - expected_delay as f64 - origin;
+    let (_, phase) = sine(analyzed, frequency, start);
+    expected_delay as f64 - phase / angular_step(frequency)
+}
+
+/// Square wave with a level of `level` in its high part and `-level` in its low part.
+///
+/// The wave has a period of `period_ticks` ticks of a clock with `tick_hertz`. Its high part starts
+/// at tick 0 and lasts `high_ticks`.
+#[derive(Clone, Copy, Debug)]
+pub struct SquareWave {
+    /// Rate of the ticks in Hz.
+    pub tick_hertz: f64,
+    /// Ticks of one period.
+    pub period_ticks: u64,
+    /// Ticks of the high part of a period.
+    pub high_ticks: u64,
+    /// Level of the high part.
+    pub level: f64,
+}
+
+impl SquareWave {
+    /// Level of the wave at `tick`.
+    pub fn level_at(&self, tick: u64) -> f64 {
+        if tick % self.period_ticks < self.high_ticks {
+            self.level
+        } else {
+            -self.level
+        }
+    }
+
+    /// Area of the wave from tick 0 up to `tick` in frames times the level.
+    fn area_before(&self, tick: u64) -> f64 {
+        let periods = tick / self.period_ticks;
+        let position = tick % self.period_ticks;
+        let low_ticks = self.period_ticks - self.high_ticks;
+        let part = if position < self.high_ticks {
+            position as f64
+        } else {
+            self.high_ticks as f64 - (position - self.high_ticks) as f64
+        };
+        let ticks = periods as f64 * (self.high_ticks as f64 - low_ticks as f64) + part;
+        ticks * self.level * OUTPUT_HERTZ / self.tick_hertz
+    }
+}
+
+/// Error in frames of the time at which a gate opens a square wave.
+///
+/// A gate passes `wave` from its opening on. `opened` is the output with a gate that opens at the
+/// tick `gate` in a high part. `early` is the same output with a gate that opens at the tick
+/// `early_gate` in a low part before. The outputs differ by the wave between both gates. A late
+/// gate adds the difference of the levels at both gates to the area of this part for each frame.
+pub fn gate_error(
+    opened: &[f32],
+    early: &[f32],
+    wave: SquareWave,
+    early_gate: u64,
+    gate: u64,
+) -> f64 {
+    assert_eq!(opened.len(), early.len());
+    assert!(early_gate < gate);
+    let swing = wave.level_at(gate) - wave.level_at(early_gate);
+    assert!(swing > 0.0, "the gates lie in parts with the same level");
+    let measured: f64 = early
+        .iter()
+        .zip(opened)
+        .map(|(early, opened)| f64::from(*early) - f64::from(*opened))
+        .sum();
+    let expected = wave.area_before(gate) - wave.area_before(early_gate);
+    (measured - expected) / swing
+}
+
+/// Frame of a level change in a stream of samples.
+///
+/// The samples have the ticks `first_tick + k * period_ticks` of a clock with `tick_hertz`. The new
+/// level starts with the first sample after the cycle `cycle` of a clock with `cycle_hertz`. The level
+/// changes in the middle between this sample and the one before.
+pub fn stream_edge(
+    cycle: u64,
+    cycle_hertz: u64,
+    first_tick: u64,
+    period_ticks: u64,
+    tick_hertz: u64,
+) -> f64 {
+    let elapsed = u128::from(cycle) * u128::from(tick_hertz);
+    let mut tick = u128::from(first_tick);
+    if tick * u128::from(cycle_hertz) <= elapsed {
+        let periods = (elapsed / u128::from(cycle_hertz) - tick) / u128::from(period_ticks) + 1;
+        tick += periods * u128::from(period_ticks);
+    }
+    let ticks = tick as f64 - 0.5 * period_ticks as f64;
+    ticks * OUTPUT_HERTZ / tick_hertz as f64
+}
+
+/// Time in frames by which `output` lags behind `reference`.
+///
+/// The outputs differ by a shift far below one frame. The slope of the reference comes from the
+/// difference of its neighbor samples. Panics when the reference is constant.
+pub fn time_shift(output: &[f32], reference: &[f32]) -> f64 {
+    assert_eq!(output.len(), reference.len());
+    let output: Vec<f64> = finite_samples(output).collect();
+    let reference: Vec<f64> = finite_samples(reference).collect();
+    let (mut product, mut power) = (0.0, 0.0);
+    for index in 1..reference.len() - 1 {
+        let slope = 0.5 * (reference[index + 1] - reference[index - 1]);
+        product += (reference[index] - output[index]) * slope;
+        power += slope * slope;
+    }
+    assert!(power > 0.0, "the reference is constant");
+    product / power
+}
+
+/// Checks the measured delays of the sources of a machine. Every delay differs from `expected` and
+/// from every other delay by less than [`DELAY_TOLERANCE`]. A source has a name and a delay in frames.
+pub fn assert_common_delay(delays: &[(&str, f64)], expected: usize) {
+    for (source, delay) in delays {
+        let error = delay - expected as f64;
+        assert!(
+            error.abs() < DELAY_TOLERANCE,
+            "{source} has a delay of {delay} frames: {delays:?}"
+        );
+    }
+    let lowest = delays
+        .iter()
+        .map(|(_, delay)| *delay)
+        .fold(f64::MAX, f64::min);
+    let highest = delays
+        .iter()
+        .map(|(_, delay)| *delay)
+        .fold(f64::MIN, f64::max);
+    assert!(
+        highest - lowest < DELAY_TOLERANCE,
+        "the delays differ by {} frames: {delays:?}",
+        highest - lowest
+    );
 }
 
 /// Compares two outputs sample by sample. Every difference is zero or below `tolerance`.
@@ -474,6 +700,127 @@ mod tests {
         // Three quarters of frame 60 have the full level.
         let frame = rise_frame(&output, f64::from(0.8_f32), 47);
         assert!((frame - 12.75).abs() < 1e-6, "{frame}");
+    }
+
+    /// Band limited step of `level` with its center at `center` in a constant level of 0.25.
+    fn smooth_step(frames: usize, center: f64, level: f64) -> Vec<f32> {
+        (0..frames)
+            .map(|frame| {
+                let distance = (frame as f64 - center) / 6.0;
+                0.25 + level * 0.5 * (1.0 + (distance * 0.5 * PI).tanh())
+            })
+            .map(|sample| sample as f32)
+            .collect()
+    }
+
+    #[test]
+    fn step_has_its_delay_from_the_edge() {
+        let output = smooth_step(400, 147.0 + 20.3, -0.5);
+        let delay = step_delay(&output, 120.3, 47);
+        assert!((delay - 47.0).abs() < 1e-5, "{delay}");
+    }
+
+    #[test]
+    fn gated_tone_has_its_delay_from_the_edge() {
+        let reference = tones(400, &[(0.5, 30.0, -200.0)]);
+        let gate = smooth_step(400, 147.0 + 20.3, 1.0);
+        let output: Vec<f32> = reference
+            .iter()
+            .zip(&gate)
+            .map(|(sample, gate)| sample * (gate - 0.25))
+            .collect();
+        let delay = gated_tone_delay(&output, &reference, 120.3, 47);
+        assert!((delay - 47.0).abs() < 1e-5, "{delay}");
+    }
+
+    #[test]
+    #[should_panic(expected = "the output has no step at frame 100.5")]
+    fn constant_output_has_no_step() {
+        step_delay(&[0.5; 300], 100.5, 47);
+    }
+
+    #[test]
+    fn square_wave_has_the_delay_of_its_fundamental() {
+        // 1000 ticks of 1 MHz with a high part of 501 ticks and a delay of 47.25 frames. The
+        // harmonics up to 20 kHz have the amplitudes of a pulse wave with a swing of 1.
+        let output: Vec<f32> = (0..ANALYSIS_FRAMES + 3_000)
+            .map(|frame| {
+                let ticks = (frame as f64 - 47.25) * 1e6 / OUTPUT_HERTZ - 250.5;
+                (1..20)
+                    .map(|harmonic| {
+                        let harmonic = f64::from(harmonic);
+                        let amplitude = 2.0 / (harmonic * PI) * (harmonic * PI * 0.501).sin();
+                        amplitude * (harmonic * TAU * ticks / 1_000.0).cos()
+                    })
+                    .sum::<f64>() as f32
+            })
+            .collect();
+        let delay = square_wave_delay(&output, 1e6, 1_000, 501, 47);
+        assert!((delay - 47.25).abs() < 1e-6, "{delay}");
+    }
+
+    /// Band limited output of `wave` from the tick `gate` on with a delay of `delay` frames.
+    fn gated_wave(wave: SquareWave, gate: f64, delay: f64, frames: usize) -> Vec<f32> {
+        let tick_frames = OUTPUT_HERTZ / wave.tick_hertz;
+        let mut changes = vec![(gate, wave.level_at(gate.ceil() as u64))];
+        for period in 0..frames as u64 {
+            let rise = period * wave.period_ticks;
+            for (tick, step) in [(rise, 2.0), (rise + wave.high_ticks, -2.0)] {
+                if tick as f64 > gate {
+                    changes.push((tick as f64, step * wave.level));
+                }
+            }
+        }
+        (0..frames)
+            .map(|frame| {
+                changes
+                    .iter()
+                    .map(|(tick, step)| {
+                        let distance = frame as f64 - delay - tick * tick_frames;
+                        step * 0.5 * (1.0 + (distance * 0.5).tanh())
+                    })
+                    .sum::<f64>() as f32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gate_error_is_the_delay_of_the_gate() {
+        // 300 ticks of 48 kHz times 100 with a high part of 150 ticks.
+        let wave = SquareWave {
+            tick_hertz: 4_800_000.0,
+            period_ticks: 300,
+            high_ticks: 150,
+            level: 0.5,
+        };
+        for late_ticks in [0.0, 0.48, 1.0] {
+            let opened = gated_wave(wave, 3_075.0 + late_ticks, 47.0, 400);
+            let early = gated_wave(wave, 2_925.0 + late_ticks, 47.0, 400);
+            let error = gate_error(&opened, &early, wave, 2_925, 3_075);
+            assert!(
+                (error - late_ticks / 100.0).abs() < 1e-5,
+                "{late_ticks}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_edge_lies_before_the_first_sample_after_the_cycle() {
+        // Samples at the ticks 4, 76, 148 and so on of a clock with 3 cycles a tick.
+        for (cycle, sample_tick) in [(0, 4), (11, 4), (12, 76), (227, 76), (228, 148)] {
+            let edge = stream_edge(cycle, 4_800_000, 4, 72, 1_600_000);
+            let expected = (f64::from(sample_tick) - 36.0) * 0.03;
+            assert!((edge - expected).abs() < 1e-9, "{cycle}: {edge}");
+        }
+    }
+
+    #[test]
+    fn time_shift_is_the_lag_of_the_output() {
+        let reference = tones(2_000, &[(0.5, 440.0, 0.0), (0.2, 1_000.0, 0.0)]);
+        let output = tones(2_000, &[(0.5, 440.0, 0.01), (0.2, 1_000.0, 0.01)]);
+        let shift = time_shift(&output, &reference);
+        assert!((shift - 0.01).abs() < 1e-4, "{shift}");
+        assert_eq!(time_shift(&reference, &reference), 0.0);
     }
 
     #[test]

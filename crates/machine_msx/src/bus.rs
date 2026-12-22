@@ -1573,6 +1573,12 @@ impl<T: TraceSink> MainBusView<'_, T> {
 #[cfg(test)]
 mod tests {
     use common::Bus as _;
+    use device::opn_fm::{OpnChip, Y8950, Ym2413};
+    use step_synthesis::Delay;
+    use test_support::{
+        fm::{OPL_HOLD, OPL_MUTE, OPL_TONE, OPL_UNMUTE},
+        sound::{assert_common_delay, rise_frame, step_delay, stream_edge},
+    };
 
     use super::*;
 
@@ -1659,21 +1665,8 @@ mod tests {
         view.io_write_byte(0xAA, if high { 0x80 } else { 0x00 });
     }
 
-    /// Returns the time of an upward step in frames and its settled level.
-    fn step_time_and_level(output: &[f32]) -> (f64, f32) {
-        let level = output[output.len() - 1];
-        let missing_frames: f64 = output
-            .iter()
-            .step_by(2)
-            .map(|sample| 1.0 - f64::from(sample / level))
-            .sum();
-        (missing_frames - 0.5, level)
-    }
-
     /// Changes one output at three cycles and checks the time and the level of the step.
     fn assert_exact_step(expected_level: f32, change: impl Fn(&mut MsxBus)) {
-        // The common delay of the mixer in frames.
-        const DELAY: f64 = 47.0;
         for cycle in [1_000u64, 7_777, 12_345] {
             let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
             bus.set_current_cycle(cycle);
@@ -1681,10 +1674,12 @@ mod tests {
             bus.set_current_cycle(40_000);
             let mut output = [0.0; 2_048];
             let count = bus.generate_audio_samples(1.0, &mut output);
-            let (frame, level) = step_time_and_level(&output[..count]);
+            let left: Vec<f32> = output[..count].iter().step_by(2).copied().collect();
+            let level = f64::from(expected_level);
+            let frame = rise_frame(&left, level, Delay::default().frames());
             let expected_frame = cycle as f64 * 48_000.0 / f64::from(bus.cpu_clock_hz());
-            assert!((frame - DELAY - expected_frame).abs() < 1e-3, "{frame}");
-            assert!((level - expected_level).abs() < 1e-6, "{level}");
+            assert!((frame - expected_frame).abs() < 1e-3, "{frame}");
+            assert!((left[left.len() - 1] - expected_level).abs() < 1e-6);
         }
     }
 
@@ -2001,6 +1996,262 @@ mod tests {
                 "{delay} frames instead of {expected} after {uptime_steps} audio steps"
             );
         }
+    }
+
+    /// Primary slot register that selects cartridge connector 0 in pages 1 and 2.
+    const CONNECTOR_0_SLOTS: u8 = 0x14;
+
+    /// Primary slot register that selects cartridge connector 1 in pages 1 and 2.
+    const CONNECTOR_1_SLOTS: u8 = 0x28;
+
+    /// Writes of a custom OPLL instrument with a sustained carrier and a silent modulator, and of a
+    /// tone of this instrument on channel 0 with the lowest volume.
+    const OPLL_TONE: [(u8, u8); 11] = [
+        (0x00, 0x21),
+        (0x01, 0x21),
+        (0x02, 0x3F),
+        (0x03, 0x00),
+        (0x04, 0xF0),
+        (0x05, 0xF0),
+        (0x06, 0x0F),
+        (0x07, 0x0F),
+        (0x30, 0x0F),
+        (0x10, 0x98),
+        (0x20, 0x15),
+    ];
+
+    /// Writes that stop the phase of the OPLL tone. The tone holds its last level.
+    const OPLL_HOLD: [(u8, u8); 2] = [(0x10, 0x00), (0x20, 0x10)];
+
+    /// I/O ports of the address and the data of the MSX-AUDIO.
+    const MSX_AUDIO_PORTS: (u8, u8) = (0xC0, 0xC1);
+
+    /// I/O ports of the address and the data of the MSX-MUSIC.
+    const MSX_MUSIC_PORTS: (u8, u8) = (OPLL_ADDRESS_PORT, OPLL_DATA_PORT);
+
+    /// Change of the sound at a cycle.
+    #[derive(Clone, Copy)]
+    enum SoundChange {
+        /// Writes of PSG registers.
+        Psg(&'static [(u8, u8)]),
+        /// Level of the keyboard click.
+        Click(bool),
+        /// Memory writes with a primary slot register.
+        Memory(u8, &'static [(u16, u8)]),
+        /// Writes of FM registers through a pair of address and data ports.
+        Fm((u8, u8), &'static [(u8, u8)]),
+    }
+
+    /// Applies the changes at their cycles and returns the left side of the sound up to `end`. The
+    /// host reads the sound every 5 ms.
+    fn play_changes(bus: &mut MsxBus, changes: &[(u64, SoundChange)], end: u64) -> Vec<f32> {
+        let block_cycles = u64::from(bus.cpu_clock_hz()) / 200;
+        let mut left = Vec::new();
+        let mut read = |bus: &mut MsxBus, cycle: u64| {
+            bus.set_current_cycle(cycle);
+            let mut output = [0.0; 4_096];
+            let count = bus.generate_audio_samples(1.0, &mut output);
+            left.extend(output[..count].iter().step_by(2));
+        };
+        let mut next_read = block_cycles;
+        for &(cycle, change) in changes.iter().chain(&[(end, SoundChange::Psg(&[]))]) {
+            while next_read <= cycle {
+                read(bus, next_read);
+                next_read += block_cycles;
+            }
+            bus.set_current_cycle(cycle);
+            match change {
+                SoundChange::Psg(writes) => {
+                    for &(register, value) in writes {
+                        write_psg(bus, register, value);
+                    }
+                }
+                SoundChange::Click(high) => set_keyboard_click(bus, high),
+                SoundChange::Memory(slots, writes) => {
+                    bus.memory.set_primary_slot_register(slots);
+                    for &(address, value) in writes {
+                        bus.poke_byte(address, value);
+                    }
+                }
+                SoundChange::Fm((address_port, data_port), writes) => {
+                    let mut view = MainBusView { bus };
+                    for &(register, value) in writes {
+                        view.io_write_byte(u16::from(address_port), register);
+                        view.io_write_byte(u16::from(data_port), value);
+                    }
+                }
+            }
+        }
+        read(bus, end);
+        left
+    }
+
+    /// Inserts a cartridge with `image` and `mapper` into `connector` at cycle 0.
+    fn insert_at_start(
+        bus: &mut MsxBus,
+        connector: usize,
+        image: &[u8],
+        mapper: crate::CartridgeMapper,
+    ) {
+        bus.memory
+            .insert_cartridge_with_mapper(connector, image, mapper, None)
+            .expect("the cartridge inserts");
+        bus.memory
+            .configure_cartridge_audio(connector, bus.cpu_clock_hz(), 0);
+    }
+
+    /// Fills the waveform of SCC channel 1 with a constant level and sets its full volume.
+    fn prepare_scc(bus: &mut MsxBus, slots: u8, waveform: u16) {
+        bus.memory.set_primary_slot_register(slots);
+        for offset in 0..32 {
+            bus.poke_byte(waveform + offset, 0x40);
+        }
+        bus.poke_byte(waveform + 0x8A, 15);
+        bus.poke_byte(waveform + 0x8F, 1);
+    }
+
+    /// Frame of an FM step on the sample grid of a chip with the clock of the CPU.
+    fn fm_edge(cycle: u64, first_clocks: u32, sample_clocks: u32, chip_clock_hz: u32) -> f64 {
+        let cpu_clock_hz = MsxModel::Msx.main_clock_hz();
+        stream_edge(
+            cycle,
+            u64::from(cpu_clock_hz),
+            u64::from(first_clocks),
+            u64::from(sample_clocks),
+            u64::from(chip_clock_hz),
+        )
+    }
+
+    #[test]
+    fn all_sources_have_the_common_delay() {
+        let delay = Delay::default().frames();
+        let cpu_clock_hz = MsxModel::Msx.main_clock_hz();
+        let frame = |cycle: u64| cycle as f64 * 48_000.0 / f64::from(cpu_clock_hz);
+        let millisecond = u64::from(cpu_clock_hz) / 1_000;
+        let starts: [u64; 5] = std::array::from_fn(|index| (20 * index as u64 + 40) * millisecond);
+        let [psg, click, dac, scc, msx_audio] = starts.map(|start| start + 7);
+        let [msx_music, fm_pac, scc_plus] = [40, 40, 60].map(|start| start * millisecond + 7);
+
+        let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
+        insert_at_start(
+            &mut bus,
+            0,
+            &[0; 0x2_0000],
+            crate::CartridgeMapper::Majutsushi,
+        );
+        insert_at_start(
+            &mut bus,
+            1,
+            &[0; 0x2_0000],
+            crate::CartridgeMapper::KonamiScc,
+        );
+        bus.memory.set_primary_slot_register(CONNECTOR_1_SLOTS);
+        bus.poke_byte(0x9000, 0x3F);
+        prepare_scc(&mut bus, CONNECTOR_1_SLOTS, 0x9800);
+        bus.msx_audio = FsCa1::new(&vec![0; 0x2_0000], cpu_clock_hz);
+        let audio = bus.msx_audio.as_mut().expect("the MSX-AUDIO is present");
+        audio.write_memory(0x7FFF, 0x01);
+        let ten_milliseconds = 10 * millisecond;
+        let changes = [
+            (0, SoundChange::Psg(&[(0x07, 0x3F)])),
+            (0, SoundChange::Fm(MSX_AUDIO_PORTS, &OPL_TONE)),
+            (
+                10 * millisecond,
+                SoundChange::Fm(MSX_AUDIO_PORTS, &OPL_HOLD),
+            ),
+            (psg, SoundChange::Psg(&[(0x08, 0x0F)])),
+            (psg + ten_milliseconds, SoundChange::Psg(&[(0x08, 0x00)])),
+            (click, SoundChange::Click(true)),
+            (click + ten_milliseconds, SoundChange::Click(false)),
+            (
+                dac,
+                SoundChange::Memory(CONNECTOR_0_SLOTS, &[(0x5000, 0xC0)]),
+            ),
+            (
+                dac + ten_milliseconds,
+                SoundChange::Memory(CONNECTOR_0_SLOTS, &[(0x5000, 0x80)]),
+            ),
+            (
+                scc,
+                SoundChange::Memory(CONNECTOR_1_SLOTS, &[(0x9880, 100)]),
+            ),
+            (
+                scc + ten_milliseconds,
+                SoundChange::Memory(CONNECTOR_1_SLOTS, &[(0x988A, 0)]),
+            ),
+            (msx_audio, SoundChange::Fm(MSX_AUDIO_PORTS, &OPL_UNMUTE)),
+            (
+                msx_audio + ten_milliseconds,
+                SoundChange::Fm(MSX_AUDIO_PORTS, &OPL_MUTE),
+            ),
+        ];
+        let left = play_changes(&mut bus, &changes, 200 * millisecond);
+        let y8950_clock_hz = 3_579_545;
+        let msx_audio_edge = fm_edge(
+            msx_audio,
+            <Y8950 as OpnChip>::FIRST_SAMPLE_CLOCKS,
+            Y8950::new().sample_clocks(),
+            y8950_clock_hz,
+        );
+        let mut delays = vec![
+            ("PSG", step_delay(&left, frame(psg), delay)),
+            ("keyboard click", step_delay(&left, frame(click), delay)),
+            ("cartridge DAC", step_delay(&left, frame(dac), delay)),
+            ("SCC", step_delay(&left, frame(scc), delay)),
+            ("MSX-AUDIO", step_delay(&left, msx_audio_edge, delay)),
+        ];
+
+        let mut bus = MsxBus::new(MsxModel::Msx2Plus, 48_000);
+        let opll_clock_hz = MsxModel::Msx2Plus.clock_profile().master_clock_hz / OPLL_CLOCK_DIVISOR;
+        let changes = [
+            (0, SoundChange::Fm(MSX_MUSIC_PORTS, &OPLL_TONE)),
+            (
+                10 * millisecond,
+                SoundChange::Fm(MSX_MUSIC_PORTS, &OPLL_HOLD),
+            ),
+            (msx_music, SoundChange::Fm(MSX_MUSIC_PORTS, &[(0x30, 0x00)])),
+        ];
+        let left = play_changes(&mut bus, &changes, 100 * millisecond);
+        let opll_edge = fm_edge(
+            msx_music,
+            <Ym2413 as OpnChip>::FIRST_SAMPLE_CLOCKS,
+            Ym2413::new().sample_clocks(),
+            opll_clock_hz,
+        );
+        delays.push(("MSX-MUSIC", step_delay(&left, opll_edge, delay)));
+
+        let mut bus = MsxBus::new(MsxModel::Msx, 48_000);
+        insert_at_start(&mut bus, 0, &[0; 0x1_0000], crate::CartridgeMapper::FmPac);
+        insert_at_start(&mut bus, 1, &[], crate::CartridgeMapper::SccPlus);
+        bus.memory.set_primary_slot_register(CONNECTOR_0_SLOTS);
+        bus.poke_byte(0x7FF6, 0x01);
+        bus.memory.set_primary_slot_register(CONNECTOR_1_SLOTS);
+        bus.poke_byte(0x9000, 0x3F);
+        prepare_scc(&mut bus, CONNECTOR_1_SLOTS, 0x9800);
+        let changes = [
+            (0, SoundChange::Fm(MSX_MUSIC_PORTS, &OPLL_TONE)),
+            (
+                10 * millisecond,
+                SoundChange::Fm(MSX_MUSIC_PORTS, &OPLL_HOLD),
+            ),
+            (fm_pac, SoundChange::Fm(MSX_MUSIC_PORTS, &[(0x30, 0x00)])),
+            (
+                scc_plus,
+                SoundChange::Memory(CONNECTOR_1_SLOTS, &[(0x9880, 100)]),
+            ),
+        ];
+        let left = play_changes(&mut bus, &changes, 100 * millisecond);
+        let fm_pac_edge = fm_edge(
+            fm_pac,
+            <Ym2413 as OpnChip>::FIRST_SAMPLE_CLOCKS,
+            Ym2413::new().sample_clocks(),
+            cpu_clock_hz,
+        );
+        delays.extend([
+            ("FM-PAC", step_delay(&left, fm_pac_edge, delay)),
+            ("SCC+", step_delay(&left, frame(scc_plus), delay)),
+        ]);
+        assert_common_delay(&delays, delay);
     }
 
     fn write_psg(bus: &mut MsxBus, register: u8, value: u8) {

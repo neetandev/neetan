@@ -188,6 +188,7 @@ dependencies = [
  "software_renderer",
  "stack_vec",
  "step_synthesis",
+ "test_support",
 ]
 
 [[package]]
@@ -218,6 +219,7 @@ dependencies = [
  "software_renderer",
  "stack_vec",
  "step_synthesis",
+ "test_support",
 ]
 
 [[package]]
@@ -285,6 +287,7 @@ dependencies = [
  "software_renderer",
  "stack_vec",
  "step_synthesis",
+ "test_support",
 ]
 
 [[package]]
@@ -299,6 +302,7 @@ dependencies = [
  "software_renderer",
  "stack_vec",
  "step_synthesis",
+ "test_support",
 ]
 
 [[package]]
@@ -329,7 +333,7 @@ dependencies = [
  "software_renderer",
  "stack_vec",
  "step_synthesis",
- "ymfm_oxide",
+ "test_support",
 ]
 
 [[package]]

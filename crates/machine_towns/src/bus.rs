@@ -2143,12 +2143,18 @@ mod tests {
         Bus, CpuMode, TraceAccess, TraceAccessKind, TraceAccessWidth, TraceContext, TraceEvent,
         TraceInterrupt, TraceInterruptAction, TraceSink,
     };
-    use device::{beeper::Beeper, cdrom::CdImage, timer_towns::TIMER_CLOCK_HZ};
-    use step_synthesis::StereoMixer;
+    use device::{
+        beeper::Beeper,
+        cdrom::CdImage,
+        opn_fm::{OpnChip, Ymf276},
+        timer_towns::TIMER_CLOCK_HZ,
+    };
+    use step_synthesis::{Delay, StereoMixer};
     use test_support::{
         allocation::count_allocations,
         encoded_state::overwrite_after,
-        sound::{assert_close, rise_frame},
+        fm::{OPN_HOLD, OPN_MUTE, OPN_TONE, OPN_UNMUTE},
+        sound::{assert_close, assert_common_delay, rise_frame, step_delay, stream_edge},
     };
 
     use super::TownsBus;
@@ -2822,6 +2828,133 @@ mod tests {
         for sample in &left[expected as usize + 200..] {
             assert!((f64::from(*sample) - level).abs() < 1e-4, "{sample}");
         }
+    }
+
+    /// Change of the sound at a cycle.
+    #[derive(Clone, Copy)]
+    enum SoundChange {
+        /// Writes to I/O ports.
+        Ports(&'static [(u16, u8)]),
+        /// Writes of FM registers.
+        Fm(&'static [(u8, u8)]),
+        /// Start of the first second of a disc with a constant level.
+        Cd,
+    }
+
+    /// Writes that open the outputs of all sources and set the volume of the CD.
+    const OPEN_OUTPUTS: [(u16, u8); 4] = [
+        (0x04EC, 0x40),
+        (0x04D5, 0x03),
+        (0x04E3, 0x0C),
+        (0x04E3, 0x0D),
+    ];
+
+    /// Writes that prepare PCM channel 1 with a constant level and a loop over the first bank.
+    const PCM_CHANNEL: [(u16, u8); 9] = [
+        (0x04F7, 0xC0),
+        (0x04F0, 0xFF),
+        (0x04F1, 0xFF),
+        (0x04F2, 0x00),
+        (0x04F3, 0x0C),
+        (0x04F4, 0x00),
+        (0x04F5, 0x00),
+        (0x04F6, 0x00),
+        (0x04F7, 0x80),
+    ];
+
+    /// Writes that load the longest count of the beeper timer. Its high part lasts 107 ms.
+    const BEEPER_COUNT: [(u16, u8); 3] = [(0x46, 0xB6), (0x44, 0x00), (0x44, 0x00)];
+
+    /// Applies the changes at their cycles and returns the left side of the sound up to `end` with
+    /// the cycle at which the CD starts. The host reads the sound every 5 ms.
+    fn play_changes(
+        bus: &mut TownsBus,
+        changes: &[(u64, SoundChange)],
+        end: u64,
+    ) -> (Vec<f32>, Option<u64>) {
+        let block_cycles = u64::from(bus.clocks.cpu_clock_hz) / 200;
+        let mut left = Vec::new();
+        let mut cd_start = None;
+        let mut next_read = block_cycles;
+        for &(cycle, change) in changes.iter().chain(&[(end, SoundChange::Ports(&[]))]) {
+            while next_read <= cycle {
+                run_events_until(bus, next_read);
+                left.extend(read_audio(bus).iter().step_by(2));
+                next_read += block_cycles;
+            }
+            run_events_until(bus, cycle);
+            match change {
+                SoundChange::Ports(writes) => {
+                    for &(port, value) in writes {
+                        Bus::io_write_byte(bus, port, value);
+                    }
+                }
+                SoundChange::Fm(writes) => {
+                    for &(register, value) in writes {
+                        Bus::io_write_byte(bus, 0x04D8, register);
+                        Bus::io_write_byte(bus, 0x04DA, value);
+                    }
+                }
+                SoundChange::Cd => {
+                    start_cd(bus, false);
+                    cd_start = bus.scheduler.event_cycle(super::EventTowns::CdTask);
+                }
+            }
+        }
+        left.extend(read_audio(bus).iter().step_by(2));
+        (left, cd_start)
+    }
+
+    #[test]
+    fn all_sources_have_the_common_delay() {
+        let delay = Delay::default().frames();
+        let mut bus = hle_bus();
+        for offset in 0..0xFFF {
+            Bus::write_byte(&mut bus, super::RF5C68_WAVE_WINDOW_BASE + offset, 0xC0);
+        }
+        Bus::write_byte(&mut bus, super::RF5C68_WAVE_WINDOW_BASE + 0xFFF, 0xFF);
+        let cpu_clock_hz = u64::from(bus.clocks.cpu_clock_hz);
+        let frame = |cycle: u64| cycle as f64 * 48_000.0 / cpu_clock_hz as f64;
+        let millisecond = cpu_clock_hz / 1_000;
+        let [fm_start, pcm_start, beeper_start, cd_command] = [
+            20 * millisecond + 5,
+            40 * millisecond + 11,
+            60 * millisecond + 3,
+            80 * millisecond,
+        ];
+        let changes = [
+            (0, SoundChange::Ports(&OPEN_OUTPUTS)),
+            (0, SoundChange::Ports(&PCM_CHANNEL)),
+            (0, SoundChange::Fm(&OPN_TONE)),
+            (10 * millisecond, SoundChange::Fm(&OPN_HOLD)),
+            (fm_start, SoundChange::Fm(&OPN_UNMUTE)),
+            (30 * millisecond, SoundChange::Fm(&OPN_MUTE)),
+            (pcm_start, SoundChange::Ports(&[(0x04F8, 0xFE)])),
+            (50 * millisecond, SoundChange::Ports(&[(0x04F8, 0xFF)])),
+            (beeper_start - 1_000, SoundChange::Ports(&BEEPER_COUNT)),
+            (beeper_start, SoundChange::Ports(&[(0x60, 0x04)])),
+            (70 * millisecond, SoundChange::Ports(&[(0x60, 0x00)])),
+            (cd_command, SoundChange::Cd),
+        ];
+        let (left, cd_start) = play_changes(&mut bus, &changes, 200 * millisecond);
+        let fm_edge = stream_edge(
+            fm_start,
+            cpu_clock_hz,
+            u64::from(<Ymf276 as OpnChip>::FIRST_SAMPLE_CLOCKS),
+            u64::from(Ymf276::new().sample_clocks()),
+            u64::from(super::OPN2_INPUT_CLOCK_HZ),
+        );
+        let pcm_edge = stream_edge(pcm_start, cpu_clock_hz, 0, 384, 8_000_000);
+        // The edge of the CD lies half a sample period before its first sample.
+        let cd_start = cd_start.expect("the controller starts the playback with its task");
+        let cd_edge = frame(cd_start) - 0.5 * 48_000.0 / 44_100.0;
+        let delays = [
+            ("FM", step_delay(&left, fm_edge, delay)),
+            ("PCM", step_delay(&left, pcm_edge, delay)),
+            ("beeper", step_delay(&left, frame(beeper_start), delay)),
+            ("CD", step_delay(&left, cd_edge, delay)),
+        ];
+        assert_common_delay(&delays, delay);
     }
 
     #[test]
