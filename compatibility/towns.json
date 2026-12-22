@@ -34,6 +34,21 @@
       }
     },
     {
+      "title": "Asuka 120% BURNING Fest.",
+      "title-original": "あすか 120% BURNING Fest.",
+      "developer": "Fill in Café",
+      "publisher": "Family Soft",
+      "year": 1994,
+      "genre": "Fighting",
+      "machine": "FMTowns",
+      "status": "working",
+      "version": "2026.12.10",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    },
+    {
       "title": "Genocide Square",
       "title-original": "ジェノサイド スクウェア",
       "developer": "Zoom",
