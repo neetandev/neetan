@@ -467,7 +467,7 @@ impl std::fmt::Display for Sc55ContextError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use save_state::{StateDecode, StateDecoder, StateEncode};
     use test_support::allocation::count_allocations;
 
@@ -478,7 +478,7 @@ mod tests {
 
     /// Creates a context with a sleeping CPU. The dither noise of the PCM chip
     /// gives each frame its own value.
-    fn create_noise_context() -> Sc55Context {
+    pub(crate) fn create_noise_context() -> Sc55Context {
         let mut state = Sc55State {
             mcu_mk1: true,
             ..Sc55State::default()
