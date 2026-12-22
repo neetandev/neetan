@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "automation"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "blake3",
  "common",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "machine_60"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "common",
  "cpu_z80",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "machine_88"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "common",
  "cpu_z80",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "machine_88va"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "common",
  "cpu_vx0",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "machine_98"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "common",
  "cpu",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "machine_at"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "common",
  "cpu",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "machine_factory"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "common",
  "device",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "machine_fm7"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "common",
  "cpu",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "machine_msx"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "common",
  "cpu_z80",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "machine_towns"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "common",
  "cpu",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "machine_x1"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "common",
  "cpu_z80",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "machine_x68k"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "common",
  "cpu_68k",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "neetan"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "automation",
  "common",
@@ -391,14 +391,14 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "r7rs"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "common",
 ]
 
 [[package]]
 name = "rom_loader"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "blake3",
  "common",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "user_interface"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "audio_engine",
  "common",
