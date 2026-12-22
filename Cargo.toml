@@ -24,6 +24,7 @@ cpu_z80 = { path = "crates/cpu_z80" }
 deflate = { path = "crates/deflate" }
 device = { path = "crates/device" }
 dos = { path = "crates/dos" }
+flac = { path = "crates/flac" }
 gui = { path = "crates/gui" }
 i18n = { path = "crates/i18n" }
 lzma = { path = "crates/lzma" }
@@ -172,6 +173,10 @@ opt-level = 3
 codegen-units = 1
 
 [profile.dev.package.dos]
+opt-level = 3
+codegen-units = 1
+
+[profile.dev.package.flac]
 opt-level = 3
 codegen-units = 1
 
