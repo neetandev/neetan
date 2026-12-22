@@ -547,3 +547,7 @@ version = "0.1.0"
 dependencies = [
  "save_state",
 ]
+
+[[package]]
+name = "zstd_oxide"
+version = "0.1.0"
