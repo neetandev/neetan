@@ -367,6 +367,7 @@ impl CdromIo for DosDiskIo<'_> {
         };
         Some(CdromTrackInfo {
             start_lba: track.start_lba,
+            pregap_lba: track.pregap_lba,
             track_type,
             control,
         })

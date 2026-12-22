@@ -1108,17 +1108,24 @@ impl ReadCdSectorType {
 
 /// Reads the sector at `lba` into `frame` and returns its sector type. The frame holds at
 /// least the selected fields. A cooked sector without selected sync and EDC/ECC gets its
-/// header and user data only.
+/// header and user data only. A data pregap that is not stored has the type of the first
+/// sector of its track.
 fn read_cd_frame(
     cdrom: &CdImage,
     lba: u32,
     fields: ReadCdFields,
     frame: &mut [u8; FRAME_SIZE],
 ) -> Option<ReadCdSectorType> {
-    let track = cdrom.track_for_lba(lba)?;
+    let track = cdrom.track_with_pregap_for_lba(lba)?;
     if track.track_type == TrackType::Audio {
         cdrom.read_sector_raw(lba, frame)?;
         return Some(ReadCdSectorType::Audio);
+    }
+    if lba < track.start_lba && !track.has_stored_pregap {
+        cdrom.read_sector_raw(track.start_lba, frame)?;
+        let sector_type = ReadCdSectorType::of_data_frame(frame);
+        frame.fill(0);
+        return Some(sector_type);
     }
     if usize::from(track.sector_size) == CDROM_SECTOR_SIZE && !fields.sync && !fields.edc_ecc {
         frame[HEADER_OFFSET..HEADER_END].copy_from_slice(&mode1_header(lba));
@@ -2553,6 +2560,79 @@ mod tests {
         assert!(!has_data);
         assert!(!is_error);
         assert_eq!(state.data_size, 0);
+    }
+
+    /// Verifies that READ CD returns zeros for a pregap that the data file lacks, with and
+    /// without a selected header, and continues from an audio pregap with its track.
+    #[test]
+    fn read_cd_of_missing_pregaps_returns_zeros() {
+        let cue = "FILE \"1.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+FILE \"2.bin\" BINARY
+  TRACK 02 MODE1/2048
+    PREGAP 00:00:02
+    INDEX 01 00:00:00
+FILE \"3.bin\" BINARY
+  TRACK 03 AUDIO
+    PREGAP 00:00:02
+    INDEX 01 00:00:00
+";
+        let files = vec![vec![0x33; 2352], vec![0x11; 3 * 2048], vec![0x22; 3 * 2352]];
+        let cdrom = CdImage::from_cue_files(cue, files).unwrap();
+        let mut state = AtapiState::new();
+        state.media_loaded = true;
+
+        for (flags, size) in [(0x10, 2048), (0x30, 2052), (0xF8, 2352)] {
+            state.packet = [0xBE, 0, 0, 0, 0, 1, 0, 0, 2, flags, 0, 0];
+            assert_eq!(state.cmd_read_cd(Some(&cdrom)), (true, false));
+            assert_eq!(state.data_size, 2 * size);
+            assert!(state.data_buffer.iter().all(|&byte| byte == 0));
+        }
+
+        state.packet = [0xBE, 0, 0, 0, 0, 6, 0, 0, 3, 0x10, 0, 0];
+        assert_eq!(state.cmd_read_cd(Some(&cdrom)), (true, false));
+        assert_eq!(state.data_size, 3 * 2352);
+        assert!(state.data_buffer[..2 * 2352].iter().all(|&byte| byte == 0));
+        assert!(
+            state.data_buffer[2 * 2352..]
+                .iter()
+                .all(|&byte| byte == 0x22)
+        );
+    }
+
+    /// Verifies that READ CD runs from a missing Mode 2 pregap into its track with the field
+    /// sizes of the track, for both forms.
+    #[test]
+    fn read_cd_runs_from_a_missing_mode2_pregap_into_the_track() {
+        let cue = "FILE \"1.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+FILE \"2.bin\" BINARY
+  TRACK 02 MODE2/2352
+    PREGAP 00:00:02
+    INDEX 01 00:00:00
+";
+        for (submode, user_data_size) in [(0x08, 2048), (SUBMODE_FORM2, 2324)] {
+            let mut sector = vec![0x55; FRAME_SIZE];
+            sector[FRAME_MODE_OFFSET] = 2;
+            sector[MODE2_SUBMODE_OFFSET] = submode;
+            let files = vec![vec![0x33; FRAME_SIZE], sector.repeat(2)];
+            let cdrom = CdImage::from_cue_files(cue, files).unwrap();
+            let mut state = AtapiState::new();
+            state.media_loaded = true;
+
+            // Sub-header and user data of LBA 1 to 4. The track starts at LBA 3.
+            state.packet = [0xBE, 0, 0, 0, 0, 1, 0, 0, 4, 0x50, 0, 0];
+            assert_eq!(state.cmd_read_cd(Some(&cdrom)), (true, false));
+            let sector_size = 8 + user_data_size;
+            assert_eq!(state.data_size, 4 * sector_size);
+            let (pregap, track) = state.data_buffer.split_at(2 * sector_size);
+            assert!(pregap.iter().all(|&byte| byte == 0));
+            for data in track.chunks(sector_size) {
+                assert_eq!(data, &sector[HEADER_END..HEADER_END + sector_size]);
+            }
+        }
     }
 
     /// Verifies that READ CD of a range past the end of the disc fails before it allocates

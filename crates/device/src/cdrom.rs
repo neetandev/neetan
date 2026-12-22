@@ -10,6 +10,14 @@
 //! - 2048 bytes: cooked data (user data only, typical for MODE1/2048)
 //! - 2352 bytes: raw sector (sync + header + user data + EDC/ECC for data;
 //!   raw audio for CDDA tracks, typical for MODE1/2352 and AUDIO)
+//!
+//! Pregaps:
+//! - The sectors from INDEX 00 to INDEX 01 are stored in the data file and read as stored.
+//! - The CUE directive PREGAP adds sectors that the data file lacks. They read as zero and
+//!   shift the start of their track, all later tracks and the lead-out. The track data
+//!   begins at INDEX 00 when the track has both.
+//! - PREGAP has no effect on the first track of the disc. It describes the 2 second lead-in
+//!   before LBA 0, which lies outside of the LBA range.
 
 use std::{fmt, path::Path};
 
@@ -71,13 +79,40 @@ pub struct Track {
     pub sector_size: u16,
     /// LBA of INDEX 01 (track start).
     pub start_lba: u32,
-    /// LBA of INDEX 00 (pregap start), or same as start_lba if no pregap in image.
+    /// LBA of the pregap start, or same as start_lba for a track without a pregap.
     pub pregap_lba: u32,
+    /// Whether the track has a pregap whose sectors are stored in the BIN file.
+    pub has_stored_pregap: bool,
     /// Number of sectors in this track (excluding pregap).
     pub sector_count: u32,
-    /// Byte offset into the BIN file where this track's first sector begins.
+    /// Byte offset of the sector at start_lba in the data of all BIN files.
     pub file_offset: u64,
     sector_layout: SectorLayout,
+}
+
+impl Track {
+    /// Returns the length of the pregap in sectors.
+    pub fn pregap_sectors(&self) -> u32 {
+        self.start_lba - self.pregap_lba
+    }
+
+    /// Returns the first LBA of the track whose sector is stored, with its byte offset.
+    fn stored_start(&self) -> (u32, u64) {
+        if self.has_stored_pregap {
+            let pregap_bytes = u64::from(self.pregap_sectors()) * u64::from(self.sector_size);
+            (self.pregap_lba, self.file_offset - pregap_bytes)
+        } else {
+            (self.start_lba, self.file_offset)
+        }
+    }
+
+    /// Returns the byte offset of the sector at `lba`, or `None` in a pregap that is not
+    /// stored. `lba` belongs to the track or its pregap.
+    fn stored_offset(&self, lba: u32) -> Option<usize> {
+        let (first_lba, first_offset) = self.stored_start();
+        let sector_index = lba.checked_sub(first_lba)?;
+        Some((first_offset + u64::from(sector_index) * u64::from(self.sector_size)) as usize)
+    }
 }
 
 /// A loaded CD-ROM disc image.
@@ -441,7 +476,7 @@ impl CdImage {
     }
 
     fn identity_structure(&self) -> Vec<u8> {
-        let mut layout = Vec::with_capacity(self.tracks.len() * 25 + 13);
+        let mut layout = Vec::with_capacity(self.tracks.len() * 26 + 13);
         layout.extend_from_slice(&self.total_sectors.to_le_bytes());
         layout.extend_from_slice(&(self.data.len() as u64).to_le_bytes());
         layout.push(u8::from(self.subchannel.is_some()));
@@ -460,6 +495,7 @@ impl CdImage {
             layout.extend_from_slice(&track.sector_size.to_le_bytes());
             layout.extend_from_slice(&track.start_lba.to_le_bytes());
             layout.extend_from_slice(&track.pregap_lba.to_le_bytes());
+            layout.push(u8::from(track.has_stored_pregap));
             layout.extend_from_slice(&track.sector_count.to_le_bytes());
             layout.extend_from_slice(&track.file_offset.to_le_bytes());
         }
@@ -580,8 +616,14 @@ impl CdImage {
         for (i, ct) in cue_sheet.tracks.iter().enumerate() {
             let index01_lba = ct.index01_lba.unwrap();
             let file_start_lba = ct.index00_lba.unwrap_or(index01_lba);
+            let has_pregap_directive = i > 0 && ct.pregap_sectors > 0;
+            let (pregap_sectors, data_start_lba) = if has_pregap_directive {
+                (ct.pregap_sectors, file_start_lba)
+            } else {
+                (index01_lba.saturating_sub(file_start_lba), index01_lba)
+            };
             let data_file_offset =
-                file_offsets[ct.file_index] + u64::from(index01_lba) * u64::from(ct.sector_size);
+                file_offsets[ct.file_index] + u64::from(data_start_lba) * u64::from(ct.sector_size);
 
             let sector_count = if i + 1 < cue_sheet.tracks.len()
                 && cue_sheet.tracks[i + 1].file_index == ct.file_index
@@ -589,13 +631,13 @@ impl CdImage {
                 let next_start = cue_sheet.tracks[i + 1]
                     .index00_lba
                     .unwrap_or_else(|| cue_sheet.tracks[i + 1].index01_lba.unwrap());
-                next_start.saturating_sub(index01_lba)
+                next_start.saturating_sub(data_start_lba)
             } else {
-                file_sector_counts[i].saturating_sub(index01_lba)
+                file_sector_counts[i].saturating_sub(data_start_lba)
             };
 
             let pregap_lba = next_disc_lba;
-            let start_lba = pregap_lba + index01_lba.saturating_sub(file_start_lba);
+            let start_lba = pregap_lba + pregap_sectors;
 
             tracks.push(Track {
                 number: ct.number,
@@ -603,6 +645,7 @@ impl CdImage {
                 sector_size: ct.sector_size,
                 start_lba,
                 pregap_lba,
+                has_stored_pregap: pregap_sectors > 0 && !has_pregap_directive,
                 sector_count,
                 file_offset: data_file_offset,
                 sector_layout: ct.sector_layout,
@@ -663,27 +706,33 @@ impl CdImage {
         &self.tracks
     }
 
-    /// Finds the track containing the given LBA.
+    /// Finds the track whose sectors from INDEX 01 on contain the given LBA.
+    ///
+    /// Returns `None` for an LBA in a pregap.
     pub fn track_for_lba(&self, lba: u32) -> Option<&Track> {
-        for track in self.tracks.iter().rev() {
-            if lba >= track.start_lba {
-                if lba < track.start_lba + track.sector_count {
-                    return Some(track);
-                }
-                return None;
-            }
-        }
-        None
+        self.track_with_pregap_for_lba(lba)
+            .filter(|track| lba >= track.start_lba)
+    }
+
+    /// Finds the track that owns the given LBA. A pregap belongs to the track that follows it.
+    pub fn track_with_pregap_for_lba(&self, lba: u32) -> Option<&Track> {
+        self.tracks
+            .iter()
+            .rev()
+            .find(|track| lba >= track.pregap_lba)
+            .filter(|track| lba < track.start_lba + track.sector_count)
     }
 
     /// Returns the first LBA from `lba` on that [`Self::read_sector_raw`] cannot read.
     pub fn first_unreadable_sector(&self, lba: u32) -> u32 {
         let mut lba = lba;
-        while let Some(track) = self.track_for_lba(lba) {
-            let stored_bytes = (self.data.len() as u64).saturating_sub(track.file_offset);
+        while let Some(track) = self.track_with_pregap_for_lba(lba) {
+            let (first_lba, first_offset) = track.stored_start();
+            let track_sectors = track.start_lba + track.sector_count - first_lba;
+            let stored_bytes = (self.data.len() as u64).saturating_sub(first_offset);
             let stored_sectors = stored_bytes / u64::from(track.sector_size);
-            let readable_sectors = stored_sectors.min(u64::from(track.sector_count)) as u32;
-            let readable_end = track.start_lba + readable_sectors;
+            let readable_sectors = stored_sectors.min(u64::from(track_sectors)) as u32;
+            let readable_end = first_lba + readable_sectors;
             if readable_end <= lba {
                 break;
             }
@@ -696,15 +745,13 @@ impl CdImage {
     ///
     /// For raw (2352-byte) sectors, extracts the 2048-byte user data portion
     /// starting at offset 16 (after sync + header). For cooked (2048-byte)
-    /// sectors, returns the sector data directly.
+    /// sectors, returns the sector data directly. A data pregap that is not stored reads as
+    /// zero.
     ///
-    /// Returns the number of bytes copied, or `None` if the LBA is out of range.
+    /// Returns the number of bytes copied, or `None` if the LBA is out of range or belongs
+    /// to an audio track or its pregap.
     pub fn read_sector(&self, lba: u32, buf: &mut [u8]) -> Option<usize> {
-        let track = self.track_for_lba(lba)?;
-        let sector_offset = lba - track.start_lba;
-        let byte_offset =
-            track.file_offset + u64::from(sector_offset) * u64::from(track.sector_size);
-        let byte_offset = byte_offset as usize;
+        let track = self.track_with_pregap_for_lba(lba)?;
 
         let copy_size = SECTOR_SIZE_COOKED as usize;
         if buf.len() < copy_size {
@@ -718,6 +765,11 @@ impl CdImage {
             SectorLayout::Audio => return None,
         };
 
+        let Some(byte_offset) = track.stored_offset(lba) else {
+            buf[..copy_size].fill(0);
+            return Some(copy_size);
+        };
+
         let start = byte_offset + data_offset;
         let end = start + copy_size;
         if end > self.data.len() {
@@ -729,19 +781,19 @@ impl CdImage {
     }
 
     /// Reads the 2352-byte frame of the sector at the given LBA. A cooked sector gets a
-    /// Mode 1 frame with sync, header, EDC and ECC.
+    /// Mode 1 frame with sync, header, EDC and ECC. A pregap that is not stored reads as zero.
     ///
     /// Returns the number of bytes copied. Returns `None` when the LBA lies outside every
-    /// track, when the buffer is shorter than 2352 bytes or when the image misses the data of
-    /// the sector.
+    /// track and pregap, when the buffer is shorter than 2352 bytes or when the image misses
+    /// the data of the sector.
     pub fn read_sector_raw(&self, lba: u32, buf: &mut [u8]) -> Option<usize> {
-        let track = self.track_for_lba(lba)?;
-        let sector_offset = lba - track.start_lba;
-        let byte_offset =
-            track.file_offset + u64::from(sector_offset) * u64::from(track.sector_size);
-        let byte_offset = byte_offset as usize;
+        let track = self.track_with_pregap_for_lba(lba)?;
 
         let frame = buf.first_chunk_mut::<{ sector_frame::FRAME_SIZE }>()?;
+        let Some(byte_offset) = track.stored_offset(lba) else {
+            frame.fill(0);
+            return Some(sector_frame::FRAME_SIZE);
+        };
         let stored = self
             .data
             .get(byte_offset..byte_offset + usize::from(track.sector_size))?;
@@ -1068,8 +1120,14 @@ mod tests {
         assert_eq!(image.track_for_lba(649).unwrap().number, 2);
 
         // Out of range.
-        assert!(image.track_for_lba(300).is_none()); // In pregap, not part of track 1 or track 2
+        assert!(image.track_for_lba(300).is_none()); // Pregap of track 2.
         assert!(image.track_for_lba(650).is_none());
+
+        // Track lookup with pregap.
+        for (lba, number) in [(0, 1), (299, 1), (300, 2), (449, 2), (450, 2), (649, 2)] {
+            assert_eq!(image.track_with_pregap_for_lba(lba).unwrap().number, number);
+        }
+        assert!(image.track_with_pregap_for_lba(650).is_none());
     }
 
     #[test]
@@ -1196,9 +1254,7 @@ FILE "track02.bin" BINARY
     PREGAP 00:02:00
     INDEX 01 00:10:00
 "#;
-        // Track 1: LBA 0, sectors until track 2 INDEX 01 = 750.
-        // Track 2: LBA 750, PREGAP is virtual (not in BIN file).
-        // Next track's index00 is None, index01 is 750. So track 1 count = 750.
+        // Track 1: LBA 0 to 749. Pregap of track 2: LBA 750 to 899. Track 2 starts at LBA 900.
         let bin_data = vec![0u8; 2048 * 750 + 2352 * 100];
         let image = CdImage::from_cue(cue, bin_data).unwrap();
 
@@ -1208,8 +1264,229 @@ FILE "track02.bin" BINARY
         assert_eq!(t1.sector_count, 750);
 
         let t2 = image.track(2).unwrap();
-        assert_eq!(t2.start_lba, 750);
-        assert_eq!(t2.pregap_lba, 750); // No INDEX 00, so pregap_lba == start_lba.
+        assert_eq!(t2.start_lba, 900);
+        assert_eq!(t2.pregap_lba, 750);
+        assert_eq!(t2.pregap_sectors(), 150);
+        assert!(!t2.has_stored_pregap);
+    }
+
+    /// Builds a file of raw audio sectors. Each byte of a sector holds its number.
+    fn numbered_sectors(numbers: std::ops::Range<u8>) -> Vec<u8> {
+        numbers.flat_map(|number| [number; 2352]).collect()
+    }
+
+    /// Checks number, pregap start, track start, sector count and pregap storage of all tracks.
+    fn assert_layout(image: &CdImage, expected: &[(u8, u32, u32, u32, bool)]) {
+        let layout: Vec<_> = image
+            .tracks()
+            .iter()
+            .map(|track| {
+                (
+                    track.number,
+                    track.pregap_lba,
+                    track.start_lba,
+                    track.sector_count,
+                    track.has_stored_pregap,
+                )
+            })
+            .collect();
+        assert_eq!(layout, expected);
+    }
+
+    /// Checks that the disc consists of raw sectors with the given bytes.
+    fn assert_raw_sectors(image: &CdImage, expected: &[u8]) {
+        assert_eq!(image.total_sectors(), expected.len() as u32);
+        let mut frame = [0xEE; 2352];
+        for (lba, &byte) in expected.iter().enumerate() {
+            assert_eq!(image.read_sector_raw(lba as u32, &mut frame), Some(2352));
+            assert!(frame.iter().all(|&value| value == byte), "LBA {lba}");
+        }
+        assert!(
+            image
+                .read_sector_raw(expected.len() as u32, &mut frame)
+                .is_none()
+        );
+        assert_eq!(image.first_unreadable_sector(0), expected.len() as u32);
+    }
+
+    #[test]
+    fn single_file_sheet_with_all_kinds_of_pregaps() {
+        let sheet = "FILE \"disc.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    PREGAP 00:00:02
+    INDEX 01 00:00:03
+  TRACK 03 AUDIO
+    INDEX 00 00:00:05
+    INDEX 01 00:00:06
+  TRACK 04 AUDIO
+    PREGAP 00:00:03
+    INDEX 00 00:00:08
+    INDEX 01 00:00:10
+  TRACK 05 AUDIO
+    INDEX 01 00:00:11
+";
+        let image = CdImage::from_cue(sheet, numbered_sectors(1..14)).unwrap();
+        assert_layout(
+            &image,
+            &[
+                (1, 0, 0, 3, false),
+                (2, 3, 5, 2, false),
+                (3, 7, 8, 2, true),
+                (4, 10, 13, 3, false),
+                (5, 16, 16, 2, false),
+            ],
+        );
+        assert_raw_sectors(
+            &image,
+            &[1, 2, 3, 0, 0, 4, 5, 6, 7, 8, 0, 0, 0, 9, 10, 11, 12, 13],
+        );
+    }
+
+    #[test]
+    fn multi_file_sheet_with_all_kinds_of_pregaps() {
+        let sheet = "FILE \"1.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+FILE \"2.bin\" BINARY
+  TRACK 02 AUDIO
+    PREGAP 00:00:02
+    INDEX 01 00:00:00
+FILE \"3.bin\" BINARY
+  TRACK 03 AUDIO
+    INDEX 00 00:00:00
+    INDEX 01 00:00:01
+FILE \"4.bin\" BINARY
+  TRACK 04 AUDIO
+    PREGAP 00:00:01
+    INDEX 00 00:00:00
+    INDEX 01 00:00:02
+";
+        let files = [1..3, 3..5, 5..8, 8..11].map(numbered_sectors);
+        let image = CdImage::from_cue_files(sheet, files.into()).unwrap();
+        assert_layout(
+            &image,
+            &[
+                (1, 0, 0, 2, false),
+                (2, 2, 4, 2, false),
+                (3, 6, 7, 2, true),
+                (4, 9, 10, 3, false),
+            ],
+        );
+        assert_raw_sectors(&image, &[1, 2, 0, 0, 3, 4, 5, 6, 7, 0, 8, 9, 10]);
+    }
+
+    #[test]
+    fn pregap_directive_has_no_effect_on_the_first_track() {
+        let sheet = "FILE \"disc.bin\" BINARY
+  TRACK 01 AUDIO
+    PREGAP 00:02:00
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    PREGAP 00:00:02
+    INDEX 01 00:00:03
+";
+        let image = CdImage::from_cue(sheet, numbered_sectors(1..6)).unwrap();
+        assert_layout(&image, &[(1, 0, 0, 3, false), (2, 3, 5, 2, false)]);
+        assert_raw_sectors(&image, &[1, 2, 3, 0, 0, 4, 5]);
+    }
+
+    #[test]
+    fn first_track_with_pregap_directive_keeps_its_stored_pregap() {
+        let sheet = "FILE \"disc.bin\" BINARY
+  TRACK 01 AUDIO
+    PREGAP 00:02:00
+    INDEX 00 00:00:00
+    INDEX 01 00:00:02
+  TRACK 02 AUDIO
+    PREGAP 00:00:01
+    INDEX 01 00:00:04
+";
+        let image = CdImage::from_cue(sheet, numbered_sectors(1..7)).unwrap();
+        assert_layout(&image, &[(1, 0, 2, 2, true), (2, 4, 5, 2, false)]);
+        assert_raw_sectors(&image, &[1, 2, 3, 4, 0, 5, 6]);
+    }
+
+    #[test]
+    fn only_a_data_pregap_gives_user_data() {
+        let sheet = "FILE \"1.bin\" BINARY
+  TRACK 01 MODE1/2352
+    INDEX 01 00:00:00
+FILE \"2.bin\" BINARY
+  TRACK 02 AUDIO
+    PREGAP 00:00:01
+    INDEX 01 00:00:00
+FILE \"3.bin\" BINARY
+  TRACK 03 MODE1/2352
+    PREGAP 00:00:01
+    INDEX 01 00:00:00
+FILE \"4.bin\" BINARY
+  TRACK 04 AUDIO
+    INDEX 00 00:00:00
+    INDEX 01 00:00:01
+FILE \"5.bin\" BINARY
+  TRACK 05 MODE1/2352
+    INDEX 00 00:00:00
+    INDEX 01 00:00:01
+";
+        let data_pregap = [make_raw_data_sector(0x55), make_raw_data_sector(0x66)].concat();
+        let files = vec![
+            make_raw_data_sector(0x11),
+            numbered_sectors(2..3),
+            make_raw_data_sector(0x33),
+            numbered_sectors(4..6),
+            data_pregap,
+        ];
+        let image = CdImage::from_cue_files(sheet, files).unwrap();
+        let expected = [
+            Some(0x11),
+            None,
+            None,
+            Some(0),
+            Some(0x33),
+            None,
+            None,
+            Some(0x55),
+            Some(0x66),
+        ];
+        assert_eq!(image.total_sectors(), expected.len() as u32);
+        for (lba, byte) in expected.into_iter().enumerate() {
+            let mut user_data = [0xEE; 2048];
+            let length = image.read_sector(lba as u32, &mut user_data);
+            assert_eq!(length, byte.map(|_| 2048), "LBA {lba}");
+            assert!(byte.is_none_or(|byte| user_data == [byte; 2048]));
+        }
+    }
+
+    #[test]
+    fn ccd_pregap_reads_as_stored() {
+        let ccd = "[TRACK 1]\nMODE=0\nINDEX 1=0\n[TRACK 2]\nMODE=0\nINDEX 0=2\nINDEX 1=4\n";
+        let image = CdImage::from_ccd(ccd, numbered_sectors(1..7), None).unwrap();
+        assert_layout(&image, &[(1, 0, 0, 2, false), (2, 2, 4, 2, true)]);
+        assert_raw_sectors(&image, &[1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn identity_tells_a_stored_from_a_missing_pregap() {
+        let identities = ["PREGAP 00:00:02", "INDEX 00 00:00:00"].map(|pregap| {
+            let sheet = format!(
+                "FILE \"1.bin\" BINARY
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+FILE \"2.bin\" BINARY
+  TRACK 02 AUDIO
+    {pregap}
+    INDEX 01 00:00:02
+"
+            );
+            let files = vec![numbered_sectors(1..2), numbered_sectors(2..7)];
+            let image = CdImage::from_cue_files(&sheet, files).unwrap();
+            assert_eq!(image.track(2).unwrap().start_lba, 3);
+            assert_eq!(image.track(2).unwrap().file_offset, 3 * 2352);
+            image.identity()
+        });
+        assert_ne!(identities[0], identities[1]);
     }
 
     #[test]
@@ -1240,11 +1517,14 @@ FILE "test.bin" BINARY
   TRACK 03 AUDIO
     INDEX 00 00:00:09
     INDEX 01 00:00:12
+  TRACK 04 AUDIO
+    PREGAP 00:00:03
+    INDEX 01 00:00:17
 ";
-        for sectors in [11, 12, 20] {
+        for sectors in [8, 11, 12, 17, 20] {
             let image = CdImage::from_cue(sheet, vec![1; sectors * 2352]).unwrap();
             let mut frame = [0; 2352];
-            for lba in 0..25 {
+            for lba in 0..30 {
                 let expected = (lba..)
                     .find(|&lba| image.read_sector_raw(lba, &mut frame).is_none())
                     .unwrap();
@@ -1254,6 +1534,7 @@ FILE "test.bin" BINARY
         // The end of the data is missing.
         let mut image = CdImage::from_cue(sheet, vec![1; 20 * 2352]).unwrap();
         image.data.truncate(15 * 2352 + 100);
+        assert_eq!(image.first_unreadable_sector(0), 15);
         assert_eq!(image.first_unreadable_sector(12), 15);
         assert_eq!(image.first_unreadable_sector(15), 15);
         assert_eq!(image.first_unreadable_sector(u32::MAX), u32::MAX);

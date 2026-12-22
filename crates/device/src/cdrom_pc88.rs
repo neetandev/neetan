@@ -826,21 +826,19 @@ impl Pc88Cdrom {
         };
 
         let image = self.image.as_ref().unwrap();
-        let track_number = image.track_for_lba(frame).map_or(1, |track| track.number);
-        let track_start = image
-            .track_for_lba(frame)
-            .map_or(0, |track| track.start_lba);
-        let control = image
-            .track_for_lba(frame)
-            .map_or(0x14, |track| track_control(track.track_type));
-        let (rel_m, rel_s, rel_f) = lba_to_msf(frame.saturating_sub(track_start));
+        let track = image.track_with_pregap_for_lba(frame);
+        let track_number = track.map_or(1, |track| track.number);
+        let track_start = track.map_or(0, |track| track.start_lba);
+        let control = track.map_or(0x14, |track| track_control(track.track_type));
+        // The relative time counts down to zero in a pregap.
+        let (rel_m, rel_s, rel_f) = lba_to_msf(frame.abs_diff(track_start));
         let (abs_m, abs_s, abs_f) = lba_to_msf(frame + LEAD_IN_FRAMES);
 
         let mut buffer = vec![0u8; 10];
         buffer[0] = status;
         buffer[1] = (control << 4) | 0x01;
         buffer[2] = dec_to_bcd(track_number);
-        buffer[3] = 0x01; // Index.
+        buffer[3] = u8::from(frame >= track_start); // Index.
         buffer[4] = dec_to_bcd(rel_m);
         buffer[5] = dec_to_bcd(rel_s);
         buffer[6] = dec_to_bcd(rel_f);
@@ -1587,6 +1585,46 @@ mod tests {
             assert_eq!(cdrom.audio.current_position(cycle).2, 10);
             assert_plays_sectors(&mut cdrom, 10);
         }
+    }
+
+    #[test]
+    fn sub_q_in_a_pregap_reports_the_next_track_with_index_0() {
+        let mut cdrom = pregap_cdrom();
+        for (frame, expected) in [
+            (9, [0x01, 0x01, 0x00, 0x00, 0x09]),
+            (10, [0x02, 0x00, 0x00, 0x00, 0x04]),
+            (13, [0x02, 0x00, 0x00, 0x00, 0x01]),
+            (14, [0x02, 0x01, 0x00, 0x00, 0x00]),
+        ] {
+            play_range(&mut cdrom, frame, 20, PLAY_MODE_ONCE);
+            let command = [CMD_NEC_GET_SUBQ, 0x0A, 0, 0, 0, 0, 0, 0, 0, 0];
+            let (data, status) = run_data_command(&mut cdrom, &command);
+            assert_eq!(status, SCSI_GOOD);
+            assert_eq!(data[2..7], expected, "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn play_without_an_end_position_runs_silently_through_a_data_track() {
+        // Track 1 holds the frames 0 to 9, the data track 10 to 16 and track 3 the frames 17 to 19.
+        let cue = "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 MODE1/2352\n    INDEX 00 00:00:10\n    INDEX 01 00:00:14\n  TRACK 03 AUDIO\n    INDEX 01 00:00:17\n";
+        let mut cdrom = cdrom_with_sectors(cue, 20..40);
+        audio_command(&mut cdrom, CMD_NEC_AUDIO_START, PLAY_MODE_ONCE, 0);
+        let track_1 = samples(&mut cdrom, 10);
+        assert!(!is_silent(&track_1));
+        assert!(is_silent(&samples(&mut cdrom, 7)));
+        assert_eq!(audio_position(&mut cdrom), (0x00, 16));
+        assert_plays_sectors(&mut cdrom, 3);
+    }
+
+    #[test]
+    fn play_runs_through_a_pregap() {
+        let mut cdrom = pregap_cdrom();
+        play_range(&mut cdrom, 8, 18, PLAY_MODE_ONCE);
+        let mut sequence = sequence_cdrom(20..40);
+        play_range(&mut sequence, 8, 18, PLAY_MODE_ONCE);
+        assert!(samples(&mut cdrom, 12) == samples(&mut sequence, 12));
+        assert_eq!(audio_position(&mut cdrom), audio_position(&mut sequence));
     }
 
     #[test]
