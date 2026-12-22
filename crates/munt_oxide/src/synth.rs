@@ -107,7 +107,8 @@ static CONTROL_ROM_MAPS: &[ControlROMMap] = &[
     ControlROMMap { short_name: "ctrl_cm32ln_1_00", feature_set: &CM32LN_COMPATIBLE,   pcm_table: 0x8100, pcm_count: 256, timbre_a_map: 0x8000, timbre_a_offset: 0x8000, timbre_a_compressed: true,  timbre_b_map: 0x8080, timbre_b_offset: 0x8000, timbre_b_compressed: true,  timbre_r_map: 0x8500, timbre_r_count: 64, rhythm_settings: 0x8580, rhythm_settings_count: 85, reserve_settings: 0x4EC7, pan_settings: 0x4EE2, program_settings: 0x4ED0, rhythm_max_table: 0x47FF, patch_max_table: 0x4803, system_max_table: 0x481C, timbre_max_table: 0x4833, sound_groups_table: 0x55A2, sound_groups_count: 19, startup_message: 0x1F59, sysex_error_message: 0x3F7C },
 ];
 
-fn get_control_rom_map(short_name: &str) -> Option<&'static ControlROMMap> {
+/// Returns the layout of the control ROM with `short_name`.
+pub(crate) fn get_control_rom_map(short_name: &str) -> Option<&'static ControlROMMap> {
     CONTROL_ROM_MAPS.iter().find(|m| m.short_name == short_name)
 }
 
@@ -276,6 +277,7 @@ fn init_timbres(
     true
 }
 
+/// Creates the four reverb models with their delay lines.
 fn init_reverb_models(state: &mut MuntState, mt32_compatible_mode: bool) {
     for (mode, reverb_model) in state.reverb_models.iter_mut().enumerate() {
         let reverb_mode = match mode {
@@ -285,6 +287,7 @@ fn init_reverb_models(state: &mut MuntState, mt32_compatible_mode: bool) {
             _ => ReverbMode::TapDelay,
         };
         *reverb_model = BReverbModelState::new(reverb_mode, mt32_compatible_mode);
+        reverb_model.open();
     }
 }
 
@@ -1123,7 +1126,7 @@ fn reset(state: &mut MuntState) {
         return;
     }
     partial_manager::deactivate_all(state);
-    state.mt32_ram = state.mt32_default.clone();
+    state.mt32_ram.raw.copy_from_slice(&state.mt32_default.raw);
     for i in 0..9 {
         part::reset(state, i);
         if i != 8 {

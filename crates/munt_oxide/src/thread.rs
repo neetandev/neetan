@@ -18,7 +18,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{self, SyncSender},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -30,6 +30,7 @@ use step_synthesis::{
 
 use crate::{
     context::{MuntContext, MuntContextError},
+    mailbox::{MailboxReceiver, MailboxSender, ReceiveTimeoutError, mailbox},
     state::MuntState,
 };
 
@@ -101,8 +102,8 @@ enum MuntResponse {
 
 /// Machine-side handle for the MT-32 render actor.
 pub struct MuntActor {
-    command_sender: SyncSender<MuntCommand>,
-    response_receiver: Receiver<MuntResponse>,
+    command_sender: MailboxSender<MuntCommand>,
+    response_receiver: MailboxReceiver<MuntResponse>,
     join_handle: Option<JoinHandle<()>>,
     midi_buffer: Option<Vec<u8>>,
     /// Transfer buffer for the audio of one render.
@@ -118,8 +119,8 @@ pub struct MuntActor {
 impl MuntActor {
     /// Starts the MT-32 actor and loads its ROM resources.
     pub fn start(rom_directory: &Path) -> Result<Self, MuntError> {
-        let (command_sender, command_receiver) = mpsc::sync_channel(2);
-        let (response_sender, response_receiver) = mpsc::sync_channel(2);
+        let (command_sender, command_receiver) = mailbox();
+        let (response_sender, response_receiver) = mailbox();
         let (initialization_sender, initialization_receiver) = mpsc::sync_channel(1);
         let rom_directory = rom_directory.to_owned();
 
@@ -339,10 +340,10 @@ impl MuntActor {
 
     fn receive(&self) -> Result<MuntResponse, MuntError> {
         self.response_receiver
-            .recv_timeout(self.response_timeout)
+            .receive_timeout(self.response_timeout)
             .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => MuntError::WorkerTimeout,
-                mpsc::RecvTimeoutError::Disconnected => MuntError::WorkerDisconnected,
+                ReceiveTimeoutError::Timeout => MuntError::WorkerTimeout,
+                ReceiveTimeoutError::Disconnected => MuntError::WorkerDisconnected,
             })
     }
 }
@@ -358,8 +359,8 @@ impl Drop for MuntActor {
 
 fn initialize_and_render(
     rom_directory: PathBuf,
-    command_receiver: Receiver<MuntCommand>,
-    response_sender: SyncSender<MuntResponse>,
+    command_receiver: MailboxReceiver<MuntCommand>,
+    response_sender: MailboxSender<MuntResponse>,
     initialization_sender: SyncSender<Result<Vec<ResourceBinding>, MuntError>>,
 ) {
     let context = match MuntContext::new(&rom_directory) {
@@ -384,29 +385,28 @@ fn initialize_and_render(
 fn render_actor_main(
     mut context: MuntContext,
     native_rate: u32,
-    command_receiver: Receiver<MuntCommand>,
-    response_sender: SyncSender<MuntResponse>,
+    command_receiver: MailboxReceiver<MuntCommand>,
+    response_sender: MailboxSender<MuntResponse>,
 ) {
     let mut output_stream = OutputStream::new(native_rate);
     let mut prepared: Option<(MuntState, StereoMixerState)> = None;
     let initial_context_state = context.capture_state();
 
-    while let Ok(command) = command_receiver.recv() {
+    while let Ok(command) = command_receiver.receive() {
         match command {
             MuntCommand::Render {
-                mut midi,
-                mut audio,
+                midi,
+                audio,
                 frames,
             } => {
-                context.parse_stream(&midi);
-                midi.clear();
-                audio.clear();
-                audio.resize(frames * CHANNELS, 0.0);
-                output_stream.render(&mut audio, |buffer, frames| context.render(buffer, frames));
-                if response_sender
-                    .send(MuntResponse::Rendered { midi, audio })
-                    .is_err()
-                {
+                if !answer_render(
+                    &mut context,
+                    &mut output_stream,
+                    &response_sender,
+                    midi,
+                    audio,
+                    frames,
+                ) {
                     break;
                 }
             }
@@ -473,6 +473,38 @@ fn render_actor_main(
             MuntCommand::Shutdown => break,
         }
     }
+}
+
+/// Renders the output of a render command and sends it with the emptied MIDI buffer. Returns
+/// false when the machine side is gone.
+fn answer_render(
+    context: &mut MuntContext,
+    output_stream: &mut OutputStream,
+    response_sender: &MailboxSender<MuntResponse>,
+    mut midi: Vec<u8>,
+    mut audio: Vec<f32>,
+    frames: usize,
+) -> bool {
+    render_midi(context, output_stream, &mut midi, &mut audio, frames);
+    response_sender
+        .send(MuntResponse::Rendered { midi, audio })
+        .is_ok()
+}
+
+/// Plays the MIDI bytes of `midi`, empties `midi` and fills `audio` with `frames` output
+/// frames.
+fn render_midi(
+    context: &mut MuntContext,
+    output_stream: &mut OutputStream,
+    midi: &mut Vec<u8>,
+    audio: &mut Vec<f32>,
+    frames: usize,
+) {
+    context.parse_stream(midi);
+    midi.clear();
+    audio.clear();
+    audio.resize(frames * CHANNELS, 0.0);
+    output_stream.render(audio, |buffer, frames| context.render(buffer, frames));
 }
 
 /// Creates the queue of a new actor.
@@ -611,18 +643,21 @@ mod tests {
     };
 
     use super::*;
+    use crate::context::tests::{
+        DEVICE_ID, REVERB_ADDRESS, data_set, note_offs, note_ons, test_context,
+    };
 
     fn create_actor(
-        command_sender: SyncSender<MuntCommand>,
-        response_receiver: Receiver<MuntResponse>,
+        command_sender: MailboxSender<MuntCommand>,
+        response_receiver: MailboxReceiver<MuntResponse>,
         response_timeout: Duration,
     ) -> MuntActor {
         MuntActor {
             command_sender,
             response_receiver,
             join_handle: None,
-            midi_buffer: Some(Vec::new()),
-            audio_buffer: Some(Vec::new()),
+            midi_buffer: Some(Vec::with_capacity(MAX_MIDI_BUFFER_SIZE)),
+            audio_buffer: Some(Vec::with_capacity(MAX_AUDIO_BUFFER_SIZE)),
             pending_audio: silent_queue(),
             render_pending: false,
             prepared_frontend: None,
@@ -633,8 +668,8 @@ mod tests {
 
     #[test]
     fn capture_reports_worker_timeout() {
-        let (command_sender, _command_receiver) = mpsc::sync_channel(4);
-        let (_response_sender, response_receiver) = mpsc::sync_channel(4);
+        let (command_sender, _command_receiver) = mailbox();
+        let (_response_sender, response_receiver) = mailbox();
         let mut actor = create_actor(command_sender, response_receiver, Duration::from_millis(1));
 
         assert!(matches!(
@@ -645,8 +680,8 @@ mod tests {
 
     #[test]
     fn capture_reports_worker_disconnect() {
-        let (command_sender, _command_receiver) = mpsc::sync_channel(4);
-        let (response_sender, response_receiver) = mpsc::sync_channel(4);
+        let (command_sender, _command_receiver) = mailbox();
+        let (response_sender, response_receiver) = mailbox();
         drop(response_sender);
         let mut actor = create_actor(command_sender, response_receiver, RESPONSE_TIMEOUT);
 
@@ -658,15 +693,15 @@ mod tests {
 
     /// Starts an actor whose worker numbers the rendered values from 1 on.
     fn start_counting_actor() -> MuntActor {
-        let (command_sender, command_receiver) = mpsc::sync_channel(2);
-        let (response_sender, response_receiver) = mpsc::sync_channel(2);
+        let (command_sender, command_receiver) = mailbox();
+        let (response_sender, response_receiver) = mailbox();
         let join_handle = thread::spawn(move || {
             let mut value = 0;
             while let Ok(MuntCommand::Render {
                 mut midi,
                 mut audio,
                 frames,
-            }) = command_receiver.recv()
+            }) = command_receiver.receive()
             {
                 midi.clear();
                 audio.clear();
@@ -872,6 +907,96 @@ mod tests {
             let (allocations, ()) = count_allocations(|| render(&mut restored.stream));
             assert_eq!(allocations, 0, "{native_rate} Hz: renders after a restore");
         }
+    }
+
+    /// MIDI messages that start notes, switch the reverb mode and stop the notes.
+    fn test_messages() -> [Vec<u8>; 5] {
+        [
+            note_ons(60, 3),
+            data_set(DEVICE_ID, REVERB_ADDRESS, &[3, 5, 7]),
+            Vec::new(),
+            data_set(DEVICE_ID, REVERB_ADDRESS, &[1, 6, 7]),
+            note_offs(60, 3),
+        ]
+    }
+
+    #[test]
+    fn worker_renders_make_no_allocation() {
+        let mut context = test_context();
+        let mut stream = OutputStream::new(context.sample_rate());
+        request_kernel(&mut stream);
+        let mut midi = Vec::with_capacity(MAX_MIDI_BUFFER_SIZE);
+        let mut audio = Vec::with_capacity(MAX_AUDIO_BUFFER_SIZE);
+        let messages = test_messages();
+        let mut peak = 0.0f32;
+        let (allocations, ()) = count_allocations(|| {
+            for message in &messages {
+                for frames in [800, 1, 2_000, 799] {
+                    midi.extend_from_slice(message);
+                    render_midi(&mut context, &mut stream, &mut midi, &mut audio, frames);
+                    peak = audio.iter().fold(peak, |peak, level| peak.max(level.abs()));
+                }
+            }
+        });
+        assert_eq!(allocations, 0);
+        assert!(peak > 0.01, "peak level {peak}");
+    }
+
+    #[test]
+    fn exchanges_make_no_allocation() {
+        let (command_sender, command_receiver) = mailbox();
+        let (response_sender, response_receiver) = mailbox();
+        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let mut context = test_context();
+            let mut stream = OutputStream::new(context.sample_rate());
+            request_kernel(&mut stream);
+            ready_sender.send(()).unwrap();
+            count_allocations(|| {
+                while let Ok(MuntCommand::Render {
+                    midi,
+                    audio,
+                    frames,
+                }) = command_receiver.receive()
+                {
+                    if !answer_render(
+                        &mut context,
+                        &mut stream,
+                        &response_sender,
+                        midi,
+                        audio,
+                        frames,
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .0
+        });
+        ready_receiver.recv().unwrap();
+        let mut actor = create_actor(command_sender, response_receiver, RESPONSE_TIMEOUT);
+        let messages = test_messages();
+        let mut output = vec![0.0; 2_000 * CHANNELS];
+        let mut peak = 0.0f32;
+        let (allocations, ()) = count_allocations(|| {
+            for message in &messages {
+                for frames in [800, 1, 2_000, 799] {
+                    let output = &mut output[..frames * CHANNELS];
+                    output.fill(0.0);
+                    actor.exchange(1.0, output, |buffer| {
+                        buffer[..message.len()].copy_from_slice(message);
+                        message.len()
+                    });
+                    peak = output
+                        .iter()
+                        .fold(peak, |peak, level| peak.max(level.abs()));
+                }
+            }
+        });
+        drop(actor);
+        assert_eq!(allocations, 0, "machine thread");
+        assert_eq!(worker.join().unwrap(), 0, "render thread");
+        assert!(peak > 0.01, "peak level {peak}");
     }
 }
 
