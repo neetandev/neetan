@@ -18,11 +18,11 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, SyncSender},
     thread::{self, JoinHandle},
     time::Duration,
 };
 
+use common::mailbox::{MailboxReceiver, MailboxSender, ReceiveTimeoutError, mailbox};
 use save_state::{ResourceBinding, StateValidationError};
 use step_synthesis::{
     Clock, OUTPUT_SAMPLE_RATE, Rate, SampleSource, StereoMixer, StereoMixerState,
@@ -41,6 +41,8 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MIDI_BUFFER_SIZE: usize = 32768;
 const MAX_AUDIO_BUFFER_SIZE: usize = 8192;
 const CHANNELS: usize = 2;
+/// Most messages that wait in the command and in the response mailbox.
+const MAILBOX_CAPACITY: usize = 2;
 
 /// Complete mutable state owned by the SC-55 render actor.
 #[derive(Clone)]
@@ -98,8 +100,8 @@ enum Sc55Response {
 
 /// Machine-side handle for the SC-55 render actor.
 pub struct Sc55Actor {
-    command_sender: SyncSender<Sc55Command>,
-    response_receiver: Receiver<Sc55Response>,
+    command_sender: MailboxSender<Sc55Command>,
+    response_receiver: MailboxReceiver<Sc55Response>,
     join_handle: Option<JoinHandle<()>>,
     midi_buffer: Option<Vec<u8>>,
     /// Transfer buffer for the audio of one render.
@@ -115,9 +117,9 @@ pub struct Sc55Actor {
 impl Sc55Actor {
     /// Starts the SC-55 actor and loads its ROM resources.
     pub fn start(rom_directory: &Path) -> Result<Self, Sc55Error> {
-        let (command_sender, command_receiver) = mpsc::sync_channel(2);
-        let (response_sender, response_receiver) = mpsc::sync_channel(2);
-        let (initialization_sender, initialization_receiver) = mpsc::sync_channel(1);
+        let (command_sender, command_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (response_sender, response_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (initialization_sender, initialization_receiver) = mailbox(1);
         let rom_directory = rom_directory.to_owned();
 
         let join_handle = thread::Builder::new()
@@ -133,7 +135,7 @@ impl Sc55Actor {
             })
             .map_err(Sc55Error::ThreadSpawn)?;
 
-        match initialization_receiver.recv() {
+        match initialization_receiver.receive() {
             Ok(Ok(resource_bindings)) => Ok(Self {
                 command_sender,
                 response_receiver,
@@ -336,10 +338,10 @@ impl Sc55Actor {
 
     fn receive(&self) -> Result<Sc55Response, Sc55Error> {
         self.response_receiver
-            .recv_timeout(self.response_timeout)
+            .receive_timeout(self.response_timeout)
             .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => Sc55Error::WorkerTimeout,
-                mpsc::RecvTimeoutError::Disconnected => Sc55Error::WorkerDisconnected,
+                ReceiveTimeoutError::Timeout => Sc55Error::WorkerTimeout,
+                ReceiveTimeoutError::Disconnected => Sc55Error::WorkerDisconnected,
             })
     }
 }
@@ -355,9 +357,9 @@ impl Drop for Sc55Actor {
 
 fn initialize_and_render(
     rom_directory: PathBuf,
-    command_receiver: Receiver<Sc55Command>,
-    response_sender: SyncSender<Sc55Response>,
-    initialization_sender: SyncSender<Result<Vec<ResourceBinding>, Sc55Error>>,
+    command_receiver: MailboxReceiver<Sc55Command>,
+    response_sender: MailboxSender<Sc55Response>,
+    initialization_sender: MailboxSender<Result<Vec<ResourceBinding>, Sc55Error>>,
 ) {
     let context = match Sc55Context::new(&rom_directory) {
         Ok(context) => context,
@@ -381,32 +383,29 @@ fn initialize_and_render(
 fn render_actor_main(
     mut context: Sc55Context,
     native_rate: u32,
-    command_receiver: Receiver<Sc55Command>,
-    response_sender: SyncSender<Sc55Response>,
+    command_receiver: MailboxReceiver<Sc55Command>,
+    response_sender: MailboxSender<Sc55Response>,
 ) {
     let mut output_stream = OutputStream::new(native_rate);
     context.reserve_render(most_native_frames(native_rate));
     let mut prepared: Option<(Sc55State, StereoMixerState)> = None;
     let initial_context_state = context.capture_state();
 
-    while let Ok(command) = command_receiver.recv() {
+    while let Ok(command) = command_receiver.receive() {
         match command {
             Sc55Command::Render {
-                mut midi,
-                mut audio,
+                midi,
+                audio,
                 frames,
             } => {
-                for byte in midi.iter().copied() {
-                    context.post_midi(byte);
-                }
-                midi.clear();
-                audio.clear();
-                audio.resize(frames * CHANNELS, 0.0);
-                output_stream.render(&mut audio, |buffer| context.render(buffer));
-                if response_sender
-                    .send(Sc55Response::Rendered { midi, audio })
-                    .is_err()
-                {
+                if !answer_render(
+                    &mut context,
+                    &mut output_stream,
+                    &response_sender,
+                    midi,
+                    audio,
+                    frames,
+                ) {
                     break;
                 }
             }
@@ -473,6 +472,28 @@ fn render_actor_main(
             Sc55Command::Shutdown => break,
         }
     }
+}
+
+/// Plays the MIDI bytes of `midi`, renders `frames` output frames into `audio` and sends both
+/// buffers back with `midi` emptied. Returns false when the machine side is gone.
+fn answer_render(
+    context: &mut Sc55Context,
+    output_stream: &mut OutputStream,
+    response_sender: &MailboxSender<Sc55Response>,
+    mut midi: Vec<u8>,
+    mut audio: Vec<f32>,
+    frames: usize,
+) -> bool {
+    for byte in midi.iter().copied() {
+        context.post_midi(byte);
+    }
+    midi.clear();
+    audio.clear();
+    audio.resize(frames * CHANNELS, 0.0);
+    output_stream.render(&mut audio, |buffer| context.render(buffer));
+    response_sender
+        .send(Sc55Response::Rendered { midi, audio })
+        .is_ok()
 }
 
 /// Creates the queue of a new actor.
@@ -609,18 +630,19 @@ mod tests {
     };
 
     use super::*;
+    use crate::context::tests::create_noise_context;
 
     fn create_actor(
-        command_sender: SyncSender<Sc55Command>,
-        response_receiver: Receiver<Sc55Response>,
+        command_sender: MailboxSender<Sc55Command>,
+        response_receiver: MailboxReceiver<Sc55Response>,
         response_timeout: Duration,
     ) -> Sc55Actor {
         Sc55Actor {
             command_sender,
             response_receiver,
             join_handle: None,
-            midi_buffer: Some(Vec::new()),
-            audio_buffer: Some(Vec::new()),
+            midi_buffer: Some(Vec::with_capacity(MAX_MIDI_BUFFER_SIZE)),
+            audio_buffer: Some(Vec::with_capacity(MAX_AUDIO_BUFFER_SIZE)),
             pending_audio: silent_queue(),
             render_pending: false,
             prepared_frontend: None,
@@ -631,8 +653,8 @@ mod tests {
 
     #[test]
     fn capture_reports_worker_timeout() {
-        let (command_sender, _command_receiver) = mpsc::sync_channel(4);
-        let (_response_sender, response_receiver) = mpsc::sync_channel(4);
+        let (command_sender, _command_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (_response_sender, response_receiver) = mailbox(MAILBOX_CAPACITY);
         let mut actor = create_actor(command_sender, response_receiver, Duration::from_millis(1));
 
         assert!(matches!(
@@ -643,8 +665,8 @@ mod tests {
 
     #[test]
     fn capture_reports_worker_disconnect() {
-        let (command_sender, _command_receiver) = mpsc::sync_channel(4);
-        let (response_sender, response_receiver) = mpsc::sync_channel(4);
+        let (command_sender, _command_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (response_sender, response_receiver) = mailbox(MAILBOX_CAPACITY);
         drop(response_sender);
         let mut actor = create_actor(command_sender, response_receiver, RESPONSE_TIMEOUT);
 
@@ -656,15 +678,15 @@ mod tests {
 
     /// Starts an actor whose worker numbers the rendered values from 1 on.
     fn start_counting_actor() -> Sc55Actor {
-        let (command_sender, command_receiver) = mpsc::sync_channel(2);
-        let (response_sender, response_receiver) = mpsc::sync_channel(2);
+        let (command_sender, command_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (response_sender, response_receiver) = mailbox(MAILBOX_CAPACITY);
         let join_handle = thread::spawn(move || {
             let mut value = 0;
             while let Ok(Sc55Command::Render {
                 mut midi,
                 mut audio,
                 frames,
-            }) = command_receiver.recv()
+            }) = command_receiver.receive()
             {
                 midi.clear();
                 audio.clear();
@@ -867,6 +889,65 @@ mod tests {
             let (allocations, ()) = count_allocations(|| render(&mut restored.stream));
             assert_eq!(allocations, 0, "{native_rate} Hz: renders after a restore");
         }
+    }
+
+    #[test]
+    fn exchanges_make_no_allocation() {
+        let (command_sender, command_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (response_sender, response_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (ready_sender, ready_receiver) = mailbox(1);
+        let worker = thread::spawn(move || {
+            let mut context = create_noise_context();
+            let native_rate = context.sample_rate();
+            context.reserve_render(most_native_frames(native_rate));
+            let mut stream = OutputStream::new(native_rate);
+            request_kernel(&mut stream);
+            ready_sender.send(()).unwrap();
+            count_allocations(|| {
+                while let Ok(Sc55Command::Render {
+                    midi,
+                    audio,
+                    frames,
+                }) = command_receiver.receive()
+                {
+                    if !answer_render(
+                        &mut context,
+                        &mut stream,
+                        &response_sender,
+                        midi,
+                        audio,
+                        frames,
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .0
+        });
+        ready_receiver.receive().unwrap();
+        let mut actor = create_actor(command_sender, response_receiver, RESPONSE_TIMEOUT);
+        let messages: [&[u8]; 3] = [&[0x90, 60, 100, 0x91, 64, 100], &[], &[0x80, 60, 64]];
+        let mut output = vec![0.0; 2_000 * CHANNELS];
+        let mut peak = 0.0f32;
+        let (allocations, ()) = count_allocations(|| {
+            for message in messages {
+                for frames in [800, 1, 2_000, 799] {
+                    let output = &mut output[..frames * CHANNELS];
+                    output.fill(0.0);
+                    actor.exchange(1.0, output, |buffer| {
+                        buffer[..message.len()].copy_from_slice(message);
+                        message.len()
+                    });
+                    peak = output
+                        .iter()
+                        .fold(peak, |peak, level| peak.max(level.abs()));
+                }
+            }
+        });
+        drop(actor);
+        assert_eq!(allocations, 0, "machine thread");
+        assert_eq!(worker.join().unwrap(), 0, "render thread");
+        assert!(peak > 0.01, "peak level {peak}");
     }
 }
 

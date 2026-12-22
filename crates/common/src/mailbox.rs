@@ -5,18 +5,22 @@ use std::{
     time::Duration,
 };
 
-/// Most messages that wait in a mailbox.
-const MAILBOX_CAPACITY: usize = 2;
-
 /// Waiting messages in their order of arrival.
 struct Slots<Message> {
-    messages: [Option<Message>; MAILBOX_CAPACITY],
+    messages: Box<[Option<Message>]>,
     /// Position of the oldest message in `messages`.
     first: usize,
     /// Number of waiting messages.
     length: usize,
     /// One side of the mailbox is dropped.
     closed: bool,
+}
+
+impl<Message> Slots<Message> {
+    /// Most messages that wait in the mailbox.
+    fn capacity(&self) -> usize {
+        self.messages.len()
+    }
 }
 
 /// The state that both sides of a mailbox share.
@@ -40,29 +44,32 @@ impl<Message> Shared<Message> {
 }
 
 /// Sending side of a mailbox.
-pub(crate) struct MailboxSender<Message>(Arc<Shared<Message>>);
+pub struct MailboxSender<Message>(Arc<Shared<Message>>);
 
 /// Receiving side of a mailbox.
-pub(crate) struct MailboxReceiver<Message>(Arc<Shared<Message>>);
+pub struct MailboxReceiver<Message>(Arc<Shared<Message>>);
 
 /// The other side of the mailbox is dropped.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Disconnected;
+pub struct Disconnected;
 
 /// Failure of a receive with a time limit.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ReceiveTimeoutError {
+pub enum ReceiveTimeoutError {
     /// No message arrived in time.
     Timeout,
     /// The sending side is dropped and no message waits.
     Disconnected,
 }
 
-/// Creates an empty mailbox and returns its two sides.
-pub(crate) fn mailbox<Message>() -> (MailboxSender<Message>, MailboxReceiver<Message>) {
+/// Creates an empty mailbox for at most `capacity` waiting messages and returns its two sides.
+///
+/// Panics when `capacity` is zero.
+pub fn mailbox<Message>(capacity: usize) -> (MailboxSender<Message>, MailboxReceiver<Message>) {
+    assert!(capacity > 0, "a mailbox holds at least one message");
     let shared = Arc::new(Shared {
         slots: Mutex::new(Slots {
-            messages: [const { None }; MAILBOX_CAPACITY],
+            messages: (0..capacity).map(|_| None).collect(),
             first: 0,
             length: 0,
             closed: false,
@@ -74,18 +81,18 @@ pub(crate) fn mailbox<Message>() -> (MailboxSender<Message>, MailboxReceiver<Mes
 
 impl<Message> MailboxSender<Message> {
     /// Adds `message` to the mailbox and waits for a free slot when the mailbox is full.
-    pub(crate) fn send(&self, message: Message) -> Result<(), Disconnected> {
+    pub fn send(&self, message: Message) -> Result<(), Disconnected> {
         let shared = &*self.0;
         let mut slots = shared
             .changed
             .wait_while(shared.lock(), |slots| {
-                !slots.closed && slots.length == MAILBOX_CAPACITY
+                !slots.closed && slots.length == slots.capacity()
             })
             .unwrap_or_else(PoisonError::into_inner);
         if slots.closed {
             return Err(Disconnected);
         }
-        let position = (slots.first + slots.length) % MAILBOX_CAPACITY;
+        let position = (slots.first + slots.length) % slots.capacity();
         slots.messages[position] = Some(message);
         slots.length += 1;
         drop(slots);
@@ -96,7 +103,7 @@ impl<Message> MailboxSender<Message> {
 
 impl<Message> MailboxReceiver<Message> {
     /// Waits for the oldest message and takes it.
-    pub(crate) fn receive(&self) -> Result<Message, Disconnected> {
+    pub fn receive(&self) -> Result<Message, Disconnected> {
         let shared = &*self.0;
         let slots = shared
             .changed
@@ -106,10 +113,7 @@ impl<Message> MailboxReceiver<Message> {
     }
 
     /// Waits at most `timeout` for the oldest message and takes it.
-    pub(crate) fn receive_timeout(
-        &self,
-        timeout: Duration,
-    ) -> Result<Message, ReceiveTimeoutError> {
+    pub fn receive_timeout(&self, timeout: Duration) -> Result<Message, ReceiveTimeoutError> {
         let shared = &*self.0;
         let (slots, _) = shared
             .changed
@@ -136,7 +140,7 @@ fn take_oldest<Message>(
     }
     let first = slots.first;
     let message = slots.messages[first].take();
-    slots.first = (first + 1) % MAILBOX_CAPACITY;
+    slots.first = (first + 1) % slots.capacity();
     slots.length -= 1;
     drop(slots);
     shared.changed.notify_all();
@@ -165,7 +169,7 @@ mod tests {
 
     #[test]
     fn messages_arrive_in_order() {
-        let (sender, receiver) = mailbox();
+        let (sender, receiver) = mailbox(2);
         sender.send(1).unwrap();
         sender.send(2).unwrap();
         assert_eq!(receiver.receive(), Ok(1));
@@ -175,8 +179,35 @@ mod tests {
     }
 
     #[test]
+    fn capacity_bounds_the_waiting_messages() {
+        let (sender, receiver) = mailbox(3);
+        let producer = thread::spawn(move || {
+            for value in 0..4 {
+                sender.send(value).unwrap();
+            }
+        });
+        while !producer.is_finished() && receiver.0.lock().length < 3 {
+            thread::yield_now();
+        }
+        assert_eq!(receiver.0.lock().length, 3);
+        assert!(!producer.is_finished());
+        assert_eq!(receiver.receive(), Ok(0));
+        producer.join().unwrap();
+        assert_eq!(receiver.receive(), Ok(1));
+        assert_eq!(receiver.receive(), Ok(2));
+        assert_eq!(receiver.receive(), Ok(3));
+        assert_eq!(receiver.receive(), Err(Disconnected));
+    }
+
+    #[test]
+    #[should_panic(expected = "a mailbox holds at least one message")]
+    fn zero_capacity_is_rejected() {
+        let _ = mailbox::<u32>(0);
+    }
+
+    #[test]
     fn receive_times_out_without_message() {
-        let (_sender, receiver) = mailbox::<u32>();
+        let (_sender, receiver) = mailbox::<u32>(1);
         assert_eq!(
             receiver.receive_timeout(Duration::from_millis(1)),
             Err(ReceiveTimeoutError::Timeout)
@@ -185,7 +216,7 @@ mod tests {
 
     #[test]
     fn dropped_sender_disconnects_after_the_waiting_messages() {
-        let (sender, receiver) = mailbox();
+        let (sender, receiver) = mailbox(2);
         sender.send(7).unwrap();
         drop(sender);
         assert_eq!(receiver.receive_timeout(Duration::from_secs(5)), Ok(7));
@@ -198,14 +229,14 @@ mod tests {
 
     #[test]
     fn dropped_receiver_disconnects_the_sender() {
-        let (sender, receiver) = mailbox();
+        let (sender, receiver) = mailbox(2);
         drop(receiver);
         assert_eq!(sender.send(1), Err(Disconnected));
     }
 
     #[test]
     fn full_mailbox_waits_for_the_receiver() {
-        let (sender, receiver) = mailbox();
+        let (sender, receiver) = mailbox(2);
         let consumer = thread::spawn(move || {
             (0..100)
                 .map(|_| receiver.receive().unwrap())
@@ -219,8 +250,8 @@ mod tests {
 
     #[test]
     fn round_trips_make_no_allocation() {
-        let (request_sender, request_receiver) = mailbox::<Vec<u8>>();
-        let (response_sender, response_receiver) = mailbox();
+        let (request_sender, request_receiver) = mailbox::<Vec<u8>>(2);
+        let (response_sender, response_receiver) = mailbox(2);
         let echo = thread::spawn(move || {
             count_allocations(|| {
                 while let Ok(buffer) = request_receiver.receive() {

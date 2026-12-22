@@ -18,11 +18,11 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{self, SyncSender},
     thread::{self, JoinHandle},
     time::Duration,
 };
 
+use common::mailbox::{MailboxReceiver, MailboxSender, ReceiveTimeoutError, mailbox};
 use save_state::{ResourceBinding, StateValidationError};
 use step_synthesis::{
     Clock, OUTPUT_SAMPLE_RATE, Rate, SampleSource, StereoMixer, StereoMixerState,
@@ -30,7 +30,6 @@ use step_synthesis::{
 
 use crate::{
     context::{MuntContext, MuntContextError},
-    mailbox::{MailboxReceiver, MailboxSender, ReceiveTimeoutError, mailbox},
     state::MuntState,
 };
 
@@ -45,6 +44,8 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MIDI_BUFFER_SIZE: usize = 32768;
 const MAX_AUDIO_BUFFER_SIZE: usize = 8192;
 const CHANNELS: usize = 2;
+/// Most messages that wait in the command and in the response mailbox.
+const MAILBOX_CAPACITY: usize = 2;
 
 /// Complete mutable state owned by the MT-32 render actor.
 #[derive(Clone)]
@@ -119,9 +120,9 @@ pub struct MuntActor {
 impl MuntActor {
     /// Starts the MT-32 actor and loads its ROM resources.
     pub fn start(rom_directory: &Path) -> Result<Self, MuntError> {
-        let (command_sender, command_receiver) = mailbox();
-        let (response_sender, response_receiver) = mailbox();
-        let (initialization_sender, initialization_receiver) = mpsc::sync_channel(1);
+        let (command_sender, command_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (response_sender, response_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (initialization_sender, initialization_receiver) = mailbox(1);
         let rom_directory = rom_directory.to_owned();
 
         let join_handle = thread::Builder::new()
@@ -137,7 +138,7 @@ impl MuntActor {
             })
             .map_err(MuntError::ThreadSpawn)?;
 
-        match initialization_receiver.recv() {
+        match initialization_receiver.receive() {
             Ok(Ok(resource_bindings)) => Ok(Self {
                 command_sender,
                 response_receiver,
@@ -361,7 +362,7 @@ fn initialize_and_render(
     rom_directory: PathBuf,
     command_receiver: MailboxReceiver<MuntCommand>,
     response_sender: MailboxSender<MuntResponse>,
-    initialization_sender: SyncSender<Result<Vec<ResourceBinding>, MuntError>>,
+    initialization_sender: MailboxSender<Result<Vec<ResourceBinding>, MuntError>>,
 ) {
     let context = match MuntContext::new(&rom_directory) {
         Ok(context) => context,
@@ -668,8 +669,8 @@ mod tests {
 
     #[test]
     fn capture_reports_worker_timeout() {
-        let (command_sender, _command_receiver) = mailbox();
-        let (_response_sender, response_receiver) = mailbox();
+        let (command_sender, _command_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (_response_sender, response_receiver) = mailbox(MAILBOX_CAPACITY);
         let mut actor = create_actor(command_sender, response_receiver, Duration::from_millis(1));
 
         assert!(matches!(
@@ -680,8 +681,8 @@ mod tests {
 
     #[test]
     fn capture_reports_worker_disconnect() {
-        let (command_sender, _command_receiver) = mailbox();
-        let (response_sender, response_receiver) = mailbox();
+        let (command_sender, _command_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (response_sender, response_receiver) = mailbox(MAILBOX_CAPACITY);
         drop(response_sender);
         let mut actor = create_actor(command_sender, response_receiver, RESPONSE_TIMEOUT);
 
@@ -693,8 +694,8 @@ mod tests {
 
     /// Starts an actor whose worker numbers the rendered values from 1 on.
     fn start_counting_actor() -> MuntActor {
-        let (command_sender, command_receiver) = mailbox();
-        let (response_sender, response_receiver) = mailbox();
+        let (command_sender, command_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (response_sender, response_receiver) = mailbox(MAILBOX_CAPACITY);
         let join_handle = thread::spawn(move || {
             let mut value = 0;
             while let Ok(MuntCommand::Render {
@@ -944,9 +945,9 @@ mod tests {
 
     #[test]
     fn exchanges_make_no_allocation() {
-        let (command_sender, command_receiver) = mailbox();
-        let (response_sender, response_receiver) = mailbox();
-        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let (command_sender, command_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (response_sender, response_receiver) = mailbox(MAILBOX_CAPACITY);
+        let (ready_sender, ready_receiver) = mailbox(1);
         let worker = thread::spawn(move || {
             let mut context = test_context();
             let mut stream = OutputStream::new(context.sample_rate());
@@ -973,7 +974,7 @@ mod tests {
             })
             .0
         });
-        ready_receiver.recv().unwrap();
+        ready_receiver.receive().unwrap();
         let mut actor = create_actor(command_sender, response_receiver, RESPONSE_TIMEOUT);
         let messages = test_messages();
         let mut output = vec![0.0; 2_000 * CHANNELS];

@@ -14,3 +14,6 @@ std = ["save_state/std"]
 [dependencies]
 save_state.workspace = true
 stack_vec.workspace = true
+
+[dev-dependencies]
+test_support.workspace = true

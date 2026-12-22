@@ -68,7 +68,6 @@ mod context;
 mod enumerations;
 mod la32_float_wave_generator;
 mod la32_ramp;
-mod mailbox;
 mod memory_region;
 mod midi_event_queue;
 mod midi_stream_parser;

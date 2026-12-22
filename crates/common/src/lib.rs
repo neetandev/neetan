@@ -15,6 +15,14 @@ extern crate alloc;
 use alloc::string::ToString;
 use alloc::{boxed::Box, format, string::String};
 
+#[cfg(test)]
+use test_support::allocation::CountingAllocator;
+
+/// The global allocator of the test binary. It counts the allocations of each thread.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
 mod automation;
 pub mod display;
 mod dos;
@@ -25,6 +33,8 @@ pub mod inspect;
 mod jis;
 #[cfg(feature = "std")]
 pub mod log;
+#[cfg(any(test, feature = "std"))]
+pub mod mailbox;
 mod scheduler;
 #[cfg(any(test, feature = "std"))]
 pub mod temporary;
