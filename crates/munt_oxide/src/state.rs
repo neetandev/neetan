@@ -328,7 +328,13 @@ impl Default for PartState {
 /// Authoritative MT-32 partial-pool allocation state.
 pub(crate) struct PartialManagerState {
     pub(crate) num_reserved_partials_for_part: [u8; MAX_PARTS],
+    /// Ring of the indices of the free polys with one slot for each poly. A freed poly
+    /// enters at the front and the last one is assigned next.
     pub(crate) free_polys: Vec<usize>,
+    /// Position of the front of the free poly ring.
+    pub(crate) first_free_poly: u32,
+    /// Number of polys in the free poly ring.
+    pub(crate) free_poly_count: u32,
     /// Holds indices of inactive partials in the partial table.
     pub(crate) inactive_partials: Vec<i32>,
     pub(crate) inactive_partial_count: u32,
@@ -715,6 +721,19 @@ impl MuntState {
         {
             return Err("MT-32 partial pool size is invalid".to_owned());
         }
+        let manager = &self.partial_manager;
+        if manager.free_polys.len() != self.polys.len()
+            || manager.first_free_poly as usize >= manager.free_polys.len()
+            || manager.free_poly_count as usize > manager.free_polys.len()
+            || manager
+                .free_polys
+                .iter()
+                .any(|&index| index >= self.polys.len())
+            || manager.inactive_partials.len() != self.partials.len()
+            || manager.inactive_partial_count as usize > manager.inactive_partials.len()
+        {
+            return Err("MT-32 partial manager is invalid".to_owned());
+        }
         if self.active_reverb_model >= self.reverb_models.len() {
             return Err("MT-32 active reverb index is invalid".to_owned());
         }
@@ -802,8 +821,47 @@ impl MuntState {
                 return Err("MT-32 poly reference is invalid".to_owned());
             }
         }
+        self.validate_poly_ownership()?;
         for model in &self.reverb_models {
             validate_reverb_model(model)?;
+        }
+        Ok(())
+    }
+
+    /// Checks that every poly is exactly once either in the free poly ring or in the active
+    /// poly list of the part it belongs to.
+    fn validate_poly_ownership(&self) -> Result<(), String> {
+        let manager = &self.partial_manager;
+        let poly_count = self.polys.len();
+        let mut owned = vec![false; poly_count];
+        for position in 0..manager.free_poly_count as usize {
+            let index =
+                manager.free_polys[(manager.first_free_poly as usize + position) % poly_count];
+            if owned[index] || self.polys[index].part_index.is_some() {
+                return Err("MT-32 free poly ring is invalid".to_owned());
+            }
+            owned[index] = true;
+        }
+        for (part_index, part) in self.parts.iter().enumerate() {
+            let mut last = None;
+            let mut poly_index = part.active_polys_first;
+            while let Some(index) = poly_index {
+                if index >= poly_count
+                    || owned[index]
+                    || self.polys[index].part_index != Some(part_index)
+                {
+                    return Err("MT-32 active poly list is invalid".to_owned());
+                }
+                owned[index] = true;
+                last = Some(index);
+                poly_index = self.polys[index].next_index;
+            }
+            if part.active_polys_last != last {
+                return Err("MT-32 active poly list is invalid".to_owned());
+            }
+        }
+        if owned.contains(&false) {
+            return Err("MT-32 poly is neither free nor active".to_owned());
         }
         Ok(())
     }
@@ -817,6 +875,9 @@ fn validate_reverb_ring(ring: &ReverbRingBuffer) -> Result<(), String> {
 }
 
 fn validate_reverb_model(model: &BReverbModelState) -> Result<(), String> {
+    if !model.is_open() {
+        return Err("MT-32 reverb model is closed".to_owned());
+    }
     match model {
         BReverbModelState::Standard {
             allpasses,
@@ -965,6 +1026,8 @@ crate::impl_state_codec!(PartState {
 crate::impl_state_codec!(PartialManagerState {
     num_reserved_partials_for_part,
     free_polys,
+    first_free_poly,
+    free_poly_count,
     inactive_partials,
     inactive_partial_count,
 });

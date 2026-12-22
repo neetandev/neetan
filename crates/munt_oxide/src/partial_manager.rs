@@ -31,10 +31,9 @@ pub(crate) fn init(state: &mut MuntState) {
 
     state.partial_manager.inactive_partial_count = partial_count as u32;
     state.partial_manager.inactive_partials = vec![0i32; partial_count];
-    // Initialize the free poly stack: all polys start as free.
-    // C++ stores pointers in freePolys[]; we store indices.
-    // The order matches C++: freePolys[0] = &polys[0], freePolys[1] = &polys[1], ...
     state.partial_manager.free_polys = (0..partial_count).collect();
+    state.partial_manager.first_free_poly = 0;
+    state.partial_manager.free_poly_count = partial_count as u32;
     for (i, inactive_partial) in state
         .partial_manager
         .inactive_partials
@@ -354,14 +353,27 @@ fn free_partials_new_gen(state: &mut MuntState, needed: u32, part_num: i32) -> b
 }
 
 pub(crate) fn assign_poly_to_part(state: &mut MuntState, part_index: usize) -> Option<usize> {
-    let poly_index = state.partial_manager.free_polys.pop()?;
+    let manager = &mut state.partial_manager;
+    if manager.free_poly_count == 0 {
+        return None;
+    }
+    manager.free_poly_count -= 1;
+    let last =
+        (manager.first_free_poly + manager.free_poly_count) as usize % manager.free_polys.len();
+    let poly_index = manager.free_polys[last];
     state.polys[poly_index].part_index = Some(part_index);
     Some(poly_index)
 }
 
 pub(crate) fn poly_freed(state: &mut MuntState, poly_index: usize) {
-    // C++ pushes to the front (--firstFreePolyIndex; freePolys[firstFreePolyIndex] = poly).
-    state.partial_manager.free_polys.insert(0, poly_index);
+    let manager = &mut state.partial_manager;
+    let capacity = manager.free_polys.len();
+    if manager.free_poly_count as usize == capacity {
+        return;
+    }
+    manager.first_free_poly = ((manager.first_free_poly as usize + capacity - 1) % capacity) as u32;
+    manager.free_polys[manager.first_free_poly as usize] = poly_index;
+    manager.free_poly_count += 1;
     state.polys[poly_index].part_index = None;
 }
 
