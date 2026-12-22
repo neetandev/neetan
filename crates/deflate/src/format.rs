@@ -24,6 +24,18 @@ pub(crate) const END_OF_BLOCK_SYMBOL: usize = 256;
 /// First symbol of the literal/length alphabet that starts a match.
 pub(crate) const FIRST_LENGTH_SYMBOL: usize = 257;
 
+/// Length of the shortest match.
+pub(crate) const MINIMUM_MATCH_LENGTH: usize = 3;
+
+/// Length of the longest match.
+pub(crate) const MAXIMUM_MATCH_LENGTH: usize = 258;
+
+/// Largest distance of a match.
+pub(crate) const MAXIMUM_DISTANCE: usize = 32768;
+
+/// Largest number of data bytes of a stored block.
+pub(crate) const MAXIMUM_STORED_LENGTH: usize = 65535;
+
 /// Block type of a stored block.
 pub(crate) const BLOCK_TYPE_STORED: u32 = 0;
 
@@ -61,6 +73,38 @@ pub(crate) const DISTANCE_EXTRA_BITS: [u8; 30] = [
     13,
 ];
 
+/// Index of the length symbol for each match length. The first three entries are unused.
+const LENGTH_INDEX: [u8; MAXIMUM_MATCH_LENGTH + 1] = {
+    let mut indices = [0; MAXIMUM_MATCH_LENGTH + 1];
+    let mut index = 0;
+    while index < LENGTH_BASE.len() {
+        let mut length = LENGTH_BASE[index] as usize;
+        while length <= MAXIMUM_MATCH_LENGTH {
+            indices[length] = index as u8;
+            length += 1;
+        }
+        index += 1;
+    }
+    indices
+};
+
+/// Returns the index of a match length into the tables of the length symbols.
+#[inline(always)]
+pub(crate) fn length_index(length: usize) -> usize {
+    usize::from(LENGTH_INDEX[length])
+}
+
+/// Returns the distance symbol of a distance from 1 to 32768.
+#[inline(always)]
+pub(crate) fn distance_symbol(distance: usize) -> usize {
+    let value = distance as u32 - 1;
+    if value < 4 {
+        return value as usize;
+    }
+    let high_bit = value.ilog2();
+    (2 * high_bit + (value >> (high_bit - 1) & 1)) as usize
+}
+
 /// Code lengths of the fixed literal/length code.
 pub(crate) const FIXED_LITERAL_LENGTH_CODE_LENGTHS: [u8; LITERAL_LENGTH_SYMBOL_COUNT] = {
     let mut lengths = [8; LITERAL_LENGTH_SYMBOL_COUNT];
@@ -97,6 +141,24 @@ mod tests {
             assert_eq!(end, DISTANCE_BASE[index + 1], "symbol {index}");
         }
         assert_eq!(u32::from(DISTANCE_BASE[29]) + (1 << 13), 32769);
+    }
+
+    #[test]
+    fn every_length_and_distance_is_in_the_range_of_its_symbol() {
+        for length in MINIMUM_MATCH_LENGTH..=MAXIMUM_MATCH_LENGTH {
+            let index = length_index(length);
+            let extra = length - usize::from(LENGTH_BASE[index]);
+            assert!(extra < 1 << LENGTH_EXTRA_BITS[index], "length {length}");
+        }
+        assert_eq!(length_index(MAXIMUM_MATCH_LENGTH), 28);
+        for distance in 1..=MAXIMUM_DISTANCE {
+            let symbol = distance_symbol(distance);
+            let extra = distance - usize::from(DISTANCE_BASE[symbol]);
+            assert!(
+                extra < 1 << DISTANCE_EXTRA_BITS[symbol],
+                "distance {distance}"
+            );
+        }
     }
 
     #[test]
