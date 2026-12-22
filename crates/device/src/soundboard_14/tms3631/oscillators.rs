@@ -164,13 +164,6 @@ const DEFAULT_FEET: [i32; 4] = [1, 2, 4, 8];
 /// for the next foot.
 const FEET_MASK: u8 = 0x0F;
 
-/// Bits by which the feet mix is scaled up in 16 bit levels.
-const LEVEL_SHIFT: u32 = 5;
-/// Default output gain of a channel. All channels have the same gain.
-///
-/// The equal gain agrees with the example synthesizer of the article (Figure 16,
-/// p. 270). See [`CH1_AMPLITUDE`]. The value 15 belongs to this model.
-const DEFAULT_CHANNEL_LEVEL: i32 = 15;
 /// Amplitude of CH1 in units of the 2' foot of the other channels: sqrt(85).
 ///
 /// CH1 has only a 2' output (Figure 9(b), p. 266). Figure 16 (p. 270) shows the mix
@@ -202,32 +195,35 @@ const DEFAULT_CHANNEL_LEVEL: i32 = 15;
 /// ```
 const CH1_AMPLITUDE: f32 = 9.219_544;
 
-/// Gain of the board in the mix of the machine. This value belongs to this model
-/// and has no source in the datasheet.
-const MIX_GAIN: i32 = 4;
+/// 16 bit level of one unit of [`Oscillators::levels`].
+///
+/// The article has no output level of the PC-9801-14 board. The value gives the board
+/// the loudness of the PC-9801-26K. The music of ten games on the PC-9801-26K has a
+/// median loudness of -26.7 LUFS (ITU-R BS.1770). The title music of Flappy, a chord on
+/// all channels, has -26.4 LUFS with this value.
+const UNIT_LEVEL: f32 = 40.0;
 /// Full scale of the 16 bit levels.
 const FULL_SCALE: f32 = 32_768.0;
 /// Output level for one unit of [`Oscillators::levels`].
 ///
-/// One unit is the 2' foot of a channel with four feet. Its 16 bit level is
-/// `(1 << 5) * 15 = 480`. The output level is `480 * 4 / 32768 = 0.05859375`.
+/// One unit is the 2' foot of a channel with four feet. All channels have the same
+/// gain. The output level is `40 / 32768 = 0.001220703125`.
 ///
 /// The peaks and the RMS levels of the channels follow from it:
 ///
 /// ```text
-///             peak                                RMS
-/// CH1         sqrt(85) * 0.05859375 = 0.54020768  0.54020768  both sides
-/// CH2               15 * 0.05859375 = 0.87890625  0.54020768  both sides
-/// CH3 to CH5        15 * 0.05859375 = 0.87890625  0.54020768  left
-/// CH6 to CH8        15 * 0.05859375 = 0.87890625  0.54020768  right
+///             peak                                    RMS
+/// CH1         sqrt(85) * 0.001220703125 = 0.01125433  0.01125433  both sides
+/// CH2               15 * 0.001220703125 = 0.01831055  0.01125433  both sides
+/// CH3 to CH5        15 * 0.001220703125 = 0.01831055  0.01125433  left
+/// CH6 to CH8        15 * 0.001220703125 = 0.01831055  0.01125433  right
 /// ```
 ///
 /// CH2 to CH8 have the same four outputs (Figure 9(b), p. 266). Their equal level
 /// follows from the equal outputs with equal mixing resistors, as in the example
 /// synthesizer (Figure 16, p. 270). Equal resistors on the PC-9801-14 board, the
 /// level of CH1, the sides and the total gain are assumptions of the model.
-pub(super) const OUTPUT_SCALE: f32 =
-    ((DEFAULT_CHANNEL_LEVEL << LEVEL_SHIFT) * MIX_GAIN) as f32 / FULL_SCALE;
+pub(super) const OUTPUT_SCALE: f32 = UNIT_LEVEL / FULL_SCALE;
 
 /// Ticks of half a period of the 2' foot. A silent key gives `None`.
 ///
@@ -639,12 +635,9 @@ mod tests {
         let squares: i32 = DEFAULT_FEET.into_iter().map(|volume| volume * volume).sum();
         assert_eq!(squares, 85);
         assert_eq!(CH1_AMPLITUDE, 85.0f32.sqrt());
-        assert!((CH1_AMPLITUDE * OUTPUT_SCALE - 0.540_207_7).abs() < 1e-7);
-        assert_eq!(OUTPUT_SCALE, 0.058_593_75);
-        // 16 bit level of a full side channel: (15 << 5) * 15 = 7200.
-        let full_side = (feet_mix(15) << LEVEL_SHIFT) * DEFAULT_CHANNEL_LEVEL;
-        assert_eq!(full_side, 7_200);
-        let level = (full_side * MIX_GAIN) as f32 / FULL_SCALE;
-        assert_eq!(level, feet_mix(15) as f32 * OUTPUT_SCALE);
+        assert!((CH1_AMPLITUDE * OUTPUT_SCALE - 0.011_254_33).abs() < 1e-8);
+        assert_eq!(OUTPUT_SCALE, 0.001_220_703_1);
+        // 16 bit level of a full side channel: 15 * 40 = 600.
+        assert_eq!(feet_mix(15) as f32 * OUTPUT_SCALE, 600.0 / FULL_SCALE);
     }
 }

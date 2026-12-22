@@ -169,7 +169,7 @@ fn soundboard_14_pulse_comes_47_frames_after_its_writes() {
     /// Lowest key.
     const LOWEST_KEY: u8 = 0x01;
     /// Peak of a side channel.
-    const PEAK: f64 = 0.878_906_25;
+    const PEAK: f64 = 0.018_310_546_875;
     /// Half cycles of the chip clock in a second.
     const TICK_HERTZ: f64 = 2.0 * 1_996_800.0;
     /// Half cycles of the chip clock in half a period of the 2' foot: 478 * 2^3.
