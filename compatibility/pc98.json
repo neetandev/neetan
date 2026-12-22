@@ -30,10 +30,6 @@
       "title": "Albatros",
       "title-original": "アルバトロス",
       "genre": "Sports",
-      "notes": {
-        "en": "Rare title that supports PC-9801-14",
-        "ja": "PC-9801-14に対応する数少ないタイトルです"
-      },
       "machine": "PC9801F",
       "status": "working",
       "version": "2026.12.3",
@@ -41,7 +37,10 @@
         "rom-bios": "working",
         "hle-bios": "working",
         "hle-os": "n/a"
-      }
+      },
+      "features": [
+        "pc-9801-14"
+      ]
     },
     {
       "title": "Appareden: Fukuryuu no Shou",
@@ -320,6 +319,27 @@
         "hle-bios": "working",
         "hle-os": "working"
       }
+    },
+    {
+      "title": "Flappy",
+      "title-original": "フラッピー",
+      "developer": "dB-Soft",
+      "genre": "Puzzle",
+      "notes": {
+        "en": "Part of the PC-9801 Game Pack (Vol. 1). Needs N88-BASIC of an original ROM",
+        "ja": "PC-9801 Game Pack (Vol. 1)に収録されています。実機ROMのN88-BASICが必要です"
+      },
+      "machine": "PC9801F",
+      "status": "working",
+      "version": "2026.12.10",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "broken",
+        "hle-os": "n/a"
+      },
+      "features": [
+        "pc-9801-14"
+      ]
     },
     {
       "title": "Flappy Plus",
