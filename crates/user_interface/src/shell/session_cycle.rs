@@ -146,11 +146,11 @@ impl Shell {
     }
 
     /// Applies the display aspect mode and the native target of `session`
-    /// to the graphics engine, records the window state, applies the
-    /// minimum size of a session window, the window mode, the window size
-    /// and the aspect ratio lock of the game, resumes the audio and keeps
-    /// the session. Fails when the graphics engine cannot rebuild its
-    /// native target.
+    /// to the graphics engine, records the fullscreen state and the
+    /// placement of the manager window, applies the minimum size of a
+    /// session window, the window mode, the window size and the aspect ratio
+    /// lock of the game, resumes the audio and keeps the session. Fails when
+    /// the graphics engine cannot rebuild its native target.
     fn begin_session(&mut self, session: Session) -> Result<()> {
         let host = &mut self.host;
         host.graphics_engine
@@ -158,7 +158,8 @@ impl Shell {
         host.graphics_engine
             .set_large_native_target(session.large_native_target())
             .context("Failed to resize the native target")?;
-        self.window_before_session = Some(host.window_state());
+        self.fullscreen_before_session = host.fullscreen;
+        host.lend_window_to_game();
         host.apply_session_minimum_size();
         let fullscreen = session.window_mode() == WindowMode::Fullscreen;
         if fullscreen != host.fullscreen {
@@ -211,10 +212,10 @@ impl Shell {
 
     /// Prepares the window for the manager after a session: releases the
     /// mouse capture, clears the aspect ratio lock, sets the minimum size of
-    /// the manager window, restores the window size and fullscreen state of
-    /// the time before the session, waits until the window system applied
-    /// it, stops the audio, resets the GUI host and restores the window
-    /// title.
+    /// the manager window, restores the fullscreen state of the time before
+    /// the session and the size of the manager window, waits until the window
+    /// system applied them, stops the audio, resets the GUI host and restores
+    /// the window title.
     pub(super) fn restore_manager_window(&mut self) {
         let host = &mut self.host;
         if let Err(error) = host.window.set_relative_mouse_mode(false) {
@@ -224,10 +225,12 @@ impl Shell {
             warn!("Failed to clear the window aspect ratio lock: {error}");
         }
         host.apply_manager_minimum_size();
-        if let Some(state) = self.window_before_session.take() {
-            host.restore_window_state(state);
+        if host.fullscreen != self.fullscreen_before_session {
+            host.set_fullscreen(self.fullscreen_before_session);
         }
-        if !host.window.sync() {
+        let fullscreen_applied = host.window.sync();
+        host.apply_pending_manager_size();
+        if !fullscreen_applied || !host.window.sync() {
             warn!("The window system did not apply the window state of the manager in time");
         }
         host.audio_engine.stop();

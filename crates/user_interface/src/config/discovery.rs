@@ -19,6 +19,9 @@ mod translocation;
 /// File name of the settings file.
 pub const SETTINGS_FILE_NAME: &str = "neetan.conf";
 
+/// File name of the state file.
+pub const STATE_FILE_NAME: &str = "state.conf";
+
 /// Folders that the settings discovery searches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Locations {
@@ -182,6 +185,28 @@ impl SettingsLocation {
         self.file
             .clone()
             .unwrap_or_else(|| self.root.join(SETTINGS_FILE_NAME))
+    }
+
+    /// The state file of a portable installation: `state.conf` in a root
+    /// that holds its own settings file. The settings file of the SDL pref
+    /// path and a launch without a settings file have none. A settings file
+    /// with the name of the state file in any case has none either, because
+    /// a file system can ignore the case of a name.
+    #[must_use]
+    pub fn state_file(&self) -> Option<PathBuf> {
+        match self.source {
+            SettingsSource::CommandLine
+            | SettingsSource::CurrentDirectory
+            | SettingsSource::ExecutableFolder => {
+                let is_settings_file = self
+                    .file
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(STATE_FILE_NAME));
+                (!is_settings_file).then(|| self.root.join(STATE_FILE_NAME))
+            }
+            SettingsSource::PrefPath | SettingsSource::NotFound => None,
+        }
     }
 }
 
@@ -623,6 +648,44 @@ mod tests {
                 current.join("missing.conf").display()
             )
         );
+    }
+
+    /// Verifies that only a root with its own settings file has a state file.
+    #[test]
+    fn only_a_portable_root_has_a_state_file() {
+        let test = TestLocations::new("discovery_state_test");
+        let locations = &test.locations;
+        let current = test.current();
+        let executable = locations
+            .executable_directory
+            .as_deref()
+            .expect("locations have an executable folder");
+        let state_file = |explicit: Option<&str>| {
+            discover_settings(explicit.map(Path::new), locations)
+                .expect("discovery succeeds")
+                .state_file()
+        };
+        assert_eq!(state_file(None), None);
+        for (folder, expected) in [
+            (test.pref(), None),
+            (executable, Some(executable.join(STATE_FILE_NAME))),
+            (current, Some(current.join(STATE_FILE_NAME))),
+        ] {
+            std::fs::write(folder.join(SETTINGS_FILE_NAME), "").expect("file is written");
+            assert_eq!(state_file(None), expected);
+        }
+
+        let custom = current.join("custom");
+        std::fs::create_dir_all(&custom).expect("folder is created");
+        for name in ["other.conf", STATE_FILE_NAME, "State.CONF"] {
+            std::fs::write(custom.join(name), "").expect("file is written");
+        }
+        assert_eq!(
+            state_file(Some("custom/other.conf")),
+            Some(custom.join(STATE_FILE_NAME))
+        );
+        assert_eq!(state_file(Some("custom/state.conf")), None);
+        assert_eq!(state_file(Some("custom/State.CONF")), None);
     }
 
     /// Verifies that the language files of the first folder come first, sorted by tag, and that a later folder adds only new tags.

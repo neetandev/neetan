@@ -1,5 +1,6 @@
 target/
 .idea/
+state.conf
 utils/bios_at/vga_8x8.bin
 utils/bios_at/vga_8x14.bin
 utils/bios_at/vga_8x16.bin

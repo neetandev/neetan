@@ -13,6 +13,7 @@ the SDL pref path uses the current directory as the root:
 ```
 <root>/
   neetan.conf              ; host settings: config-folder, roms-folder, backend, audio-volume, ...
+  state.conf               ; written by the game manager: last game and window placement
   config/
     pc98.conf              ; PC-98 system defaults
     pc98/

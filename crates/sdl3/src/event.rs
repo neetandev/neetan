@@ -166,6 +166,8 @@ pub enum WindowEvent {
     Minimized,
     /// The window was restored from the minimized or maximized state.
     Restored,
+    /// The window left fullscreen mode.
+    LeftFullscreen,
     /// The window is fully covered by other windows.
     Occluded,
     /// A window event not handled by this wrapper.
@@ -298,6 +300,10 @@ fn convert_event(raw: &events::SDL_Event) -> Event {
 
         events::SDL_EVENT_WINDOW_RESTORED => Event::Window {
             win_event: WindowEvent::Restored,
+        },
+
+        events::SDL_EVENT_WINDOW_LEAVE_FULLSCREEN => Event::Window {
+            win_event: WindowEvent::LeftFullscreen,
         },
 
         events::SDL_EVENT_WINDOW_OCCLUDED => Event::Window {

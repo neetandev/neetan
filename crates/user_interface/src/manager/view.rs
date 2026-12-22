@@ -10,8 +10,7 @@ use super::{
 
 /// The view of the library: the selection and the scroll offset of the
 /// system list and of the game table, the selected system and game, the
-/// sort and the filter text. It is runtime state and is never written to
-/// disk.
+/// sort and the filter text. It is runtime state.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ManagerView {
     /// The selection and the scroll offset of the system list.

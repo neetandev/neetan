@@ -23,7 +23,7 @@ use sdl3::{
     Sdl,
     event::{DisplayEvent, Event, EventPump, WindowEvent},
     keyboard::{self, Scancode},
-    video::VideoSubsystem,
+    video::{DisplayArea, VideoSubsystem, Window},
 };
 use sdl3_backend::DisplayAspectMode;
 
@@ -41,12 +41,13 @@ use crate::{
     gui_host::{GuiHost, keys::shift_after, theme_kind},
     host::{
         Host, HostParts, MANAGER_WINDOW_SIZE, MINIMUM_WINDOW_SIZE, SESSION_MINIMUM_WINDOW_SIZE,
-        WindowSize, WindowState, fit_window_size, graphics_display_aspect_mode,
-        initial_window_size, logical_to_screen, manager_minimum_size,
-        screen_units_per_logical_unit, wants_large_native_target,
+        WindowSize, fit_window_size, graphics_display_aspect_mode, initial_window_size,
+        manager_window_size, reachable_display, saved_to_screen, screen_units_per_logical_unit,
+        wants_large_native_target,
     },
     manager::{Manager, ShellEffect},
     session::Session,
+    state::{ApplicationState, WindowPlacement},
 };
 
 /// The interval of the CPU usage in the window title.
@@ -61,6 +62,9 @@ pub(crate) struct ShellOptions {
     audio_volume: f32,
     /// The size of the new window.
     window_size: WindowSize,
+    /// The saved placement of the manager window. A set value replaces the
+    /// centered position and the size of a new manager window.
+    placement: WindowPlacement,
     /// Whether the window starts in fullscreen mode.
     fullscreen: bool,
     /// The display aspect mode of the graphics engine.
@@ -85,6 +89,7 @@ impl ShellOptions {
             backend: config.backend,
             audio_volume: config.audio_volume,
             window_size: WindowSize::Screen(initial_window_size(config.aspect_mode)),
+            placement: WindowPlacement::default(),
             fullscreen: config.window_mode == WindowMode::Fullscreen,
             display_aspect_mode: graphics_display_aspect_mode(config.aspect_mode),
             large_native_target: wants_large_native_target(config),
@@ -99,8 +104,8 @@ impl ShellOptions {
     /// window mode, the GUI font, the GUI theme and the GUI language of the
     /// settings file and the command line of `host`, and the language
     /// folders of `host`. A missing or invalid value keeps the built-in
-    /// default.
-    pub(crate) fn for_manager(host: &HostLayers) -> Self {
+    /// default. The window takes the saved `placement`.
+    pub(crate) fn for_manager(host: &HostLayers, placement: WindowPlacement) -> Self {
         let window_mode = host_setting(host, WINDOW_MODE_KEY, str::parse, DEFAULT_WINDOW_MODE);
         Self {
             backend: host_setting(host, BACKEND_KEY, str::parse, DEFAULT_BACKEND),
@@ -111,6 +116,7 @@ impl ShellOptions {
                 DEFAULT_AUDIO_VOLUME,
             ),
             window_size: WindowSize::Logical(MANAGER_WINDOW_SIZE),
+            placement,
             fullscreen: window_mode == WindowMode::Fullscreen,
             display_aspect_mode: DisplayAspectMode::Aspect4By3,
             large_native_target: false,
@@ -161,8 +167,8 @@ pub(crate) struct Shell {
     stale_frames: u32,
     /// The window, the engines, the gamepad and the GUI host.
     host: Host,
-    /// The window state before the session started.
-    window_before_session: Option<WindowState>,
+    /// Whether the window was in fullscreen mode before the session started.
+    fullscreen_before_session: bool,
     /// The SDL3 video subsystem. Kept alive while the window exists.
     _video_subsystem: VideoSubsystem,
     /// The SDL3 context.
@@ -180,8 +186,8 @@ pub(crate) struct Shell {
 impl Shell {
     /// Initializes SDL3 and creates the hidden window, the graphics engine,
     /// the paused audio engine and the GUI host. The window fits the
-    /// display. The manager and each session set the minimum size of the
-    /// window.
+    /// display. A manager window takes its saved placement. The manager and
+    /// each session set the minimum size of the window.
     pub(crate) fn new(options: ShellOptions) -> Result<Self> {
         let SdlSubsystems {
             context: sdl_context,
@@ -199,21 +205,6 @@ impl Shell {
         };
         let (width, height) = fit_window_size(requested, usable, minimum);
         let mut window = build_window(&video_subsystem, width, height, options.fullscreen)?;
-        if let WindowSize::Logical(size) = options.window_size {
-            let factor =
-                screen_units_per_logical_unit(window.display_scale(), window.pixel_density());
-            let usable = window.display_usable_size().or(usable);
-            let minimum = manager_minimum_size(factor, usable);
-            let (width, height) = fit_window_size(logical_to_screen(size, factor), usable, minimum);
-            if window.size() != (width, height) {
-                if let Err(error) = window.set_size(width, height) {
-                    warn!("Failed to set the window size {width} x {height}: {error}");
-                }
-                if let Err(error) = window.center() {
-                    warn!("Failed to center the window: {error}");
-                }
-            }
-        }
 
         let (graphics_engine, backend) = select_graphics_backend(
             options.display_aspect_mode,
@@ -221,6 +212,11 @@ impl Shell {
             options.large_native_target,
             &mut window,
         )?;
+
+        // The start of an engine can create the window again, which resets its position.
+        if matches!(options.window_size, WindowSize::Logical(_)) {
+            place_manager_window(&video_subsystem, &window, options.placement);
+        }
 
         let audio_engine = AudioEngine::new(audio_subsystem, options.audio_volume)
             .context("Failed to initialize audio")?;
@@ -232,6 +228,8 @@ impl Shell {
             audio_engine,
             gamepad_subsystem,
             fullscreen: options.fullscreen,
+            placement: options.placement,
+            reports_position: video_subsystem.supports_window_position(),
             gui_font_paths: options.gui_font_paths,
             gui_theme: theme_kind(options.gui_theme),
             gui_language: options.gui_language,
@@ -245,7 +243,7 @@ impl Shell {
             frame_pending: true,
             window_visible: true,
             stale_frames: 0,
-            window_before_session: None,
+            fullscreen_before_session: options.fullscreen,
             host,
             _video_subsystem: video_subsystem,
             sdl_context,
@@ -267,6 +265,23 @@ impl Shell {
         self.host.apply_manager_minimum_size();
         self.manager = Some(manager);
         Ok(())
+    }
+
+    /// Writes the last started game and the placement of the manager window
+    /// into the state file of a portable installation.
+    pub(crate) fn save_state(&mut self) {
+        self.host.record_placement();
+        let Some(manager) = self.manager.as_ref() else {
+            return;
+        };
+        let Some(path) = manager.host().location().state_file() else {
+            return;
+        };
+        ApplicationState {
+            last_game: manager.last_game().cloned(),
+            placement: self.host.placement,
+        }
+        .save(&path);
     }
 
     /// Shows the window and runs the manager and the sessions until the
@@ -383,8 +398,13 @@ impl Shell {
     /// Handles the window, focus and gamepad connection events and passes
     /// every other event to the session, or without a session to the
     /// manager.
+    /// A window event without a session applies a pending size of the manager
+    /// window.
     fn handle_event(&mut self, event: &Event) {
         let host = &mut self.host;
+        if matches!(event, Event::Window { .. }) && self.session.is_none() {
+            host.apply_pending_manager_size();
+        }
         match event {
             Event::Quit => {
                 self.should_quit = true;
@@ -492,6 +512,56 @@ impl Shell {
     }
 }
 
+/// Applies the saved `placement` to the manager window `window`. Without a
+/// position on a display the window stays in the center.
+fn place_manager_window(
+    video_subsystem: &VideoSubsystem,
+    window: &Window,
+    placement: WindowPlacement,
+) {
+    let has_positions = video_subsystem.supports_window_position();
+    let display = placement
+        .position
+        .filter(|_| has_positions)
+        .and_then(|position| restore_position(video_subsystem, window, position, placement.size));
+    let usable = display
+        .map(|area| (area.width, area.height))
+        .or_else(|| window.display_usable_size())
+        .or_else(|| video_subsystem.primary_display_usable_size());
+    let factor = screen_units_per_logical_unit(window.display_scale(), window.pixel_density());
+    let keeps_place = display.is_some() || !has_positions;
+    let (width, height) = manager_window_size(placement.size, factor, usable, keeps_place);
+    if window.size() == (width, height) {
+        return;
+    }
+    if let Err(error) = window.set_size(width, height) {
+        warn!("Failed to set the window size {width} x {height}: {error}");
+    }
+    if !keeps_place && let Err(error) = window.center() {
+        warn!("Failed to center the window: {error}");
+    }
+}
+
+/// Sets the saved `position` on `window` when a display shows it. `size` is
+/// the saved size in logical units. Returns the area of that display, or
+/// `None` when the window keeps its position.
+fn restore_position(
+    video_subsystem: &VideoSubsystem,
+    window: &Window,
+    position: (i32, i32),
+    size: Option<(u32, u32)>,
+) -> Option<DisplayArea> {
+    let factor = screen_units_per_logical_unit(window.display_scale(), window.pixel_density());
+    let (width, _) = saved_to_screen(size.unwrap_or(MANAGER_WINDOW_SIZE), factor);
+    let area = reachable_display(position, width, &video_subsystem.usable_display_areas())?;
+    let (x, y) = position;
+    if let Err(error) = window.set_position(x, y) {
+        warn!("Failed to restore the window position {x}, {y}: {error}");
+        return None;
+    }
+    Some(area)
+}
+
 /// Renders the frame of `session`, and the GUI scene over it while an
 /// overlay of the session is open. A panic while reading the frame ends the
 /// session.
@@ -534,6 +604,7 @@ mod tests {
             test_support::first_model_config,
         },
         host::{MANAGER_WINDOW_SIZE, WindowSize},
+        state::WindowPlacement,
     };
 
     /// Returns the host layers of a root folder with a settings file that
@@ -576,6 +647,7 @@ mod tests {
             },
         );
         assert_eq!(options.window_size, WindowSize::Screen((1280, 800)));
+        assert_eq!(options.placement, WindowPlacement::default());
         assert!(options.fullscreen);
         assert_eq!(options.backend, Backend::Legacy);
         assert_eq!(options.audio_volume, 0.5);
@@ -593,7 +665,12 @@ mod tests {
             "settings",
             "window-mode = fullscreen\nbackend = legacy\naudio-volume = 0.25\ngui-font = fonts/ui.ttf\ngui-theme = light\ngui-language = pt-BR\n",
         );
-        let options = ShellOptions::for_manager(&host);
+        let placement = WindowPlacement {
+            position: Some((-20, 40)),
+            size: Some((1300, 820)),
+        };
+        let options = ShellOptions::for_manager(&host, placement);
+        assert_eq!(options.placement, placement);
         assert!(options.fullscreen);
         assert_eq!(options.backend, Backend::Legacy);
         assert_eq!(options.audio_volume, 0.25);
@@ -618,11 +695,14 @@ mod tests {
             "invalid",
             "backend = vulkan\naudio-volume = 7\ngui-theme = sepia\ngui-language = pt_BR\n",
         );
-        let options = ShellOptions::for_manager(&host);
+        let options = ShellOptions::for_manager(&host, WindowPlacement::default());
         assert_eq!(options.gui_theme, GuiTheme::Dark);
         assert_eq!(options.gui_language, GuiLanguage::Auto);
         let (unset, _) = host_layers("unset", "");
-        assert_eq!(ShellOptions::for_manager(&unset).gui_theme, GuiTheme::Dark);
+        assert_eq!(
+            ShellOptions::for_manager(&unset, WindowPlacement::default()).gui_theme,
+            GuiTheme::Dark
+        );
         assert!(!options.fullscreen);
         assert_eq!(options.backend, Backend::Modern);
         assert_eq!(options.audio_volume, 1.0);
