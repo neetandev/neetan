@@ -18,6 +18,7 @@ use crate::{
     input::KeyOverrides,
     manager::Manager,
     shell::{Shell, ShellOptions},
+    state::ApplicationState,
 };
 
 pub mod catalog;
@@ -41,6 +42,7 @@ mod media_dialog;
 pub mod rom_folders;
 mod session;
 mod shell;
+mod state;
 pub mod texts;
 
 /// The global allocator of the test binary. It counts the allocations of each thread.
@@ -79,10 +81,23 @@ pub fn run(
 }
 
 /// Opens the window with the game manager of `start` and runs it and the
-/// games it starts until the user quits.
+/// games it starts until the user quits. A portable installation keeps the
+/// last started game and the placement of the window in its state file.
 pub fn run_manager(start: ManagerStart) -> Result<()> {
-    let manager = Manager::new(start)?;
-    let mut shell = Shell::new(ShellOptions::for_manager(manager.host()))?;
+    let mut manager = Manager::new(start)?;
+    let state = manager
+        .host()
+        .location()
+        .state_file()
+        .map(|path| ApplicationState::load(&path))
+        .unwrap_or_default();
+    if let Some(game) = state.last_game {
+        manager.restore_last_game(game);
+    }
+    let options = ShellOptions::for_manager(manager.host(), state.placement);
+    let mut shell = Shell::new(options)?;
     shell.open_manager(manager)?;
-    shell.run()
+    let result = shell.run();
+    shell.save_state();
+    result
 }

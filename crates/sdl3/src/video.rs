@@ -1,8 +1,28 @@
-use std::{ffi::CString, marker::PhantomData};
+use std::{
+    ffi::{CStr, CString, c_void},
+    marker::PhantomData,
+};
 
 use sdl3_sys::{init, keyboard as keyboard_ffi, mouse as mouse_ffi, rect::SDL_Rect, video as ffi};
 
 use crate::{Error, render::Renderer, surface::Surface};
+
+/// The name of the Wayland video driver of SDL.
+const WAYLAND_DRIVER: &CStr = c"wayland";
+
+/// The usable area of a display in screen coordinates: the display without
+/// the task bars and docks of the desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayArea {
+    /// The left edge.
+    pub x: i32,
+    /// The top edge.
+    pub y: i32,
+    /// The width.
+    pub width: u32,
+    /// The height.
+    pub height: u32,
+}
 
 /// Manages the SDL3 video subsystem. Calls `SDL_QuitSubSystem(VIDEO)` on drop.
 pub struct VideoSubsystem {
@@ -30,6 +50,37 @@ impl VideoSubsystem {
         display_usable_size(display)
     }
 
+    /// Returns the usable area of every display that SDL knows.
+    pub fn usable_display_areas(&self) -> Vec<DisplayArea> {
+        let mut count = 0;
+        // Safety: The video subsystem is initialized and `count` is a valid pointer.
+        let displays = unsafe { ffi::SDL_GetDisplays(&raw mut count) };
+        if displays.is_null() {
+            return Vec::new();
+        }
+        let count = usize::try_from(count).unwrap_or(0);
+        // Safety: SDL returned an array of `count` display ids.
+        let areas = unsafe { std::slice::from_raw_parts(displays, count) }
+            .iter()
+            .filter_map(|display| display_usable_area(*display))
+            .collect();
+        // Safety: The array is one allocation of SDL that the caller frees with SDL_free.
+        unsafe { sdl3_sys::stdinc::SDL_free(displays.cast::<c_void>()) };
+        areas
+    }
+
+    /// Whether the window system reports and accepts window positions.
+    /// Wayland does neither.
+    pub fn supports_window_position(&self) -> bool {
+        // Safety: The video subsystem is initialized.
+        let driver = unsafe { ffi::SDL_GetCurrentVideoDriver() };
+        if driver.is_null() {
+            return false;
+        }
+        // Safety: SDL returned a valid C string that lives as long as the driver.
+        unsafe { CStr::from_ptr(driver) != WAYLAND_DRIVER }
+    }
+
     /// Creates a [`WindowBuilder`] with the given title and dimensions.
     pub fn window(&self, title: &str, width: u32, height: u32) -> WindowBuilder {
         WindowBuilder {
@@ -52,6 +103,11 @@ impl Drop for VideoSubsystem {
 /// Returns the usable size of `display` in screen coordinates, or `None`
 /// when SDL does not know it.
 fn display_usable_size(display: ffi::SDL_DisplayID) -> Option<(u32, u32)> {
+    display_usable_area(display).map(|area| (area.width, area.height))
+}
+
+/// Returns the usable area of `display`, or `None` when SDL does not know it.
+fn display_usable_area(display: ffi::SDL_DisplayID) -> Option<DisplayArea> {
     if display.0 == 0 {
         return None;
     }
@@ -66,7 +122,12 @@ fn display_usable_size(display: ffi::SDL_DisplayID) -> Option<(u32, u32)> {
     if !ok || bounds.w <= 0 || bounds.h <= 0 {
         return None;
     }
-    Some((bounds.w as u32, bounds.h as u32))
+    Some(DisplayArea {
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.w as u32,
+        height: bounds.h as u32,
+    })
 }
 
 /// Builder for creating an SDL3 window.
@@ -283,6 +344,39 @@ impl Window {
             return Err(crate::get_error());
         }
         Ok(())
+    }
+
+    /// Returns the position of the client area in screen coordinates.
+    pub fn position(&self) -> (i32, i32) {
+        let mut x: i32 = 0;
+        let mut y: i32 = 0;
+        // Safety: Window pointer is valid; x and y are valid pointers.
+        unsafe {
+            ffi::SDL_GetWindowPosition(self.ptr, &raw mut x, &raw mut y);
+        }
+        (x, y)
+    }
+
+    /// Requests the position of the client area in screen coordinates. The
+    /// window system may deny the request or apply a different position.
+    pub fn set_position(&self, x: i32, y: i32) -> Result<(), Error> {
+        // Safety: Window pointer is valid.
+        let ok = unsafe { ffi::SDL_SetWindowPosition(self.ptr, x, y) };
+        if !ok {
+            return Err(crate::get_error());
+        }
+        Ok(())
+    }
+
+    /// Whether the window is neither in fullscreen mode nor maximized nor
+    /// minimized.
+    pub fn is_normal(&self) -> bool {
+        let special = ffi::SDL_WINDOW_FULLSCREEN.0
+            | ffi::SDL_WINDOW_MAXIMIZED.0
+            | ffi::SDL_WINDOW_MINIMIZED.0;
+        // Safety: Window pointer is valid.
+        let flags = unsafe { ffi::SDL_GetWindowFlags(self.ptr) };
+        flags.0 & special == 0
     }
 
     /// Requests the position that centers the window on its display.

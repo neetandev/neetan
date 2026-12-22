@@ -8,7 +8,7 @@ use common::{info, warn};
 use gui::ui::ThemeKind;
 use sdl3::{
     gamepad::{Gamepad, GamepadSubsystem},
-    video::Window,
+    video::{DisplayArea, Window},
 };
 use sdl3_backend::{DisplayAspectMode, GraphicsEngine, Scaling};
 
@@ -16,6 +16,7 @@ use crate::{
     config::{AspectMode, Backend, EmulatorConfig, GraphicboardType, GuiLanguage, ScalingMode},
     gui_host::GuiHost,
     language::catalog_of,
+    state::{WindowGeometry, WindowPlacement},
 };
 
 /// The width of a new window in screen coordinates.
@@ -44,6 +45,10 @@ pub(crate) const MANAGER_WINDOW_SIZE: (u32, u32) = (1280, 800);
 /// The part of the usable display area that a new window fills at most.
 const DISPLAY_FILL: f32 = 0.9;
 
+/// The part of the top edge of a restored window that must lie on a display,
+/// in screen coordinates. It leaves enough of the title bar to drag.
+const MINIMUM_REACHABLE_EDGE: i64 = 64;
+
 /// The window, the engines, the gamepad and the GUI host. They stay across
 /// sessions.
 ///
@@ -68,6 +73,14 @@ pub(crate) struct Host {
     pub(crate) backend: Backend,
     /// Whether the window is in fullscreen mode.
     pub(crate) fullscreen: bool,
+    /// The last recorded placement of the manager window.
+    pub(crate) placement: WindowPlacement,
+    /// Whether the window system reports window positions.
+    reports_position: bool,
+    /// Whether the normal state of the window waits for the size of the
+    /// manager. It does during a game, and after it until the window is
+    /// neither in fullscreen mode nor maximized nor minimized.
+    manager_size_pending: bool,
     /// The display scale factor of the window.
     pub(crate) scale_factor: f32,
     /// Whether the right Ctrl key is held.
@@ -123,13 +136,77 @@ pub(crate) fn manager_minimum_size(factor: f32, usable: Option<(u32, u32)>) -> (
     }
 }
 
-/// The size and the fullscreen state of the window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct WindowState {
-    /// The size of the window in screen coordinates.
-    pub(crate) size: (u32, u32),
-    /// Whether the window is in fullscreen mode.
-    pub(crate) fullscreen: bool,
+/// Returns the area of `areas` that shows the largest part of the top edge of
+/// a window at `position` with the width `width`. `None` when no area shows
+/// enough of the edge to drag the window.
+pub(crate) fn reachable_display(
+    position: (i32, i32),
+    width: u32,
+    areas: &[DisplayArea],
+) -> Option<DisplayArea> {
+    let (left, top) = (i64::from(position.0), i64::from(position.1));
+    let right = left + i64::from(width);
+    let visible_edge = |area: &DisplayArea| {
+        let area_left = i64::from(area.x);
+        let area_top = i64::from(area.y);
+        let last_top = area_top + i64::from(area.height) - MINIMUM_REACHABLE_EDGE;
+        if top < area_top || top > last_top {
+            return 0;
+        }
+        right.min(area_left + i64::from(area.width)) - left.max(area_left)
+    };
+    areas
+        .iter()
+        .copied()
+        .map(|area| (visible_edge(&area), area))
+        .filter(|(edge, _)| *edge >= MINIMUM_REACHABLE_EDGE)
+        .max_by_key(|(edge, _)| *edge)
+        .map(|(_, area)| area)
+}
+
+/// Returns `size` in screen coordinates in logical units with `factor`
+/// screen coordinates for each logical unit, rounded to the nearest unit.
+pub(crate) fn screen_to_logical(size: (u32, u32), factor: f32) -> (u32, u32) {
+    let convert = |value: u32| (value as f32 / factor).round() as u32;
+    (convert(size.0), convert(size.1))
+}
+
+/// Returns the saved size `saved` in logical units in screen coordinates
+/// with `factor` screen coordinates for each logical unit. It rounds to the
+/// nearest coordinate, which [`screen_to_logical`] turns back into `saved`
+/// at every factor of at least 1.
+pub(crate) fn saved_to_screen(saved: (u32, u32), factor: f32) -> (u32, u32) {
+    let convert = |value: u32| (value as f32 * factor).round() as u32;
+    (convert(saved.0), convert(saved.1))
+}
+
+/// Returns the size of the manager window in screen coordinates for the saved
+/// size `saved` in logical units, or for the size of a new window without
+/// one.
+///
+/// `factor` is the count of screen coordinates for each logical unit and
+/// `usable` the usable area of the display. A window that keeps its place in
+/// `keeps_place` keeps a saved size that fits the display. Every other window
+/// leaves room for its title bar and its borders.
+pub(crate) fn manager_window_size(
+    saved: Option<(u32, u32)>,
+    factor: f32,
+    usable: Option<(u32, u32)>,
+    keeps_place: bool,
+) -> (u32, u32) {
+    let minimum = manager_minimum_size(factor, usable);
+    let Some(saved) = saved else {
+        let requested = logical_to_screen(MANAGER_WINDOW_SIZE, factor);
+        return fit_window_size(requested, usable, minimum);
+    };
+    let (width, height) = saved_to_screen(saved, factor);
+    let (width, height) = (width.max(minimum.0), height.max(minimum.1));
+    let fits = usable.is_none_or(|usable| width <= usable.0 && height <= usable.1);
+    if keeps_place && fits {
+        (width, height)
+    } else {
+        fit_window_size((width, height), usable, minimum)
+    }
 }
 
 /// The parts of a new [`Host`].
@@ -146,6 +223,10 @@ pub(crate) struct HostParts {
     pub(crate) gamepad_subsystem: Option<GamepadSubsystem>,
     /// Whether the window starts in fullscreen mode.
     pub(crate) fullscreen: bool,
+    /// The saved placement of the manager window.
+    pub(crate) placement: WindowPlacement,
+    /// Whether the window system reports window positions.
+    pub(crate) reports_position: bool,
     /// The paths searched for the font file of the user interface in search order.
     pub(crate) gui_font_paths: Vec<PathBuf>,
     /// The theme of the user interface.
@@ -167,6 +248,8 @@ impl Host {
             audio_engine,
             gamepad_subsystem,
             fullscreen,
+            placement,
+            reports_position,
             gui_font_paths,
             gui_theme,
             gui_language,
@@ -189,6 +272,9 @@ impl Host {
             window,
             backend,
             fullscreen,
+            placement,
+            reports_position,
+            manager_size_pending: fullscreen,
             scale_factor,
             right_control_held: false,
             shift_held: false,
@@ -288,8 +374,12 @@ impl Host {
         }
     }
 
-    /// Switches the window into or out of fullscreen mode.
+    /// Switches the window into or out of fullscreen mode. Records the
+    /// placement of the window before it enters fullscreen mode.
     pub(crate) fn set_fullscreen(&mut self, fullscreen: bool) {
+        if fullscreen {
+            self.record_placement();
+        }
         if let Err(error) = self.window.set_fullscreen(fullscreen) {
             warn!("Failed to toggle fullscreen: {error}");
         } else {
@@ -297,25 +387,43 @@ impl Host {
         }
     }
 
-    /// The size and the fullscreen state of the window.
-    pub(crate) fn window_state(&self) -> WindowState {
-        WindowState {
-            size: self.window.size(),
-            fullscreen: self.fullscreen,
-        }
+    /// Records the placement of the manager window as
+    /// [`WindowPlacement::record`] describes.
+    pub(crate) fn record_placement(&mut self) {
+        let window = &self.window;
+        self.placement.record(WindowGeometry {
+            normal: window.is_normal(),
+            position: self.reports_position.then(|| window.position()),
+            size: screen_to_logical(window.size(), self.screen_units_per_logical_unit()),
+            manager_size: !self.manager_size_pending,
+        });
     }
 
-    /// Restores the fullscreen state of `state` and, in windowed mode, its
-    /// size.
-    pub(crate) fn restore_window_state(&mut self, state: WindowState) {
-        if state.fullscreen != self.fullscreen {
-            self.set_fullscreen(state.fullscreen);
-        }
-        if state.fullscreen || self.window.size() == state.size {
+    /// Records the placement of the manager window and gives the window to a
+    /// game, which sets its own size.
+    pub(crate) fn lend_window_to_game(&mut self) {
+        self.record_placement();
+        self.manager_size_pending = true;
+    }
+
+    /// Gives the window the recorded size of the manager after a game or a
+    /// start in fullscreen mode. SDL ignores the size of a window in
+    /// fullscreen mode and of a maximized window. Such a window takes the
+    /// size in a later call, when it is back in its normal state.
+    pub(crate) fn apply_pending_manager_size(&mut self) {
+        if !self.manager_size_pending || !self.window.is_normal() {
             return;
         }
-        let (width, height) = state.size;
-        if let Err(error) = self.window.set_size(width, height) {
+        self.manager_size_pending = false;
+        let (width, height) = manager_window_size(
+            self.placement.size,
+            self.screen_units_per_logical_unit(),
+            self.window.display_usable_size(),
+            true,
+        );
+        if self.window.size() != (width, height)
+            && let Err(error) = self.window.set_size(width, height)
+        {
             warn!("Failed to restore the window size {width} x {height}: {error}");
         }
     }
@@ -463,6 +571,82 @@ mod tests {
             manager_minimum_size(1.0, Some((1366, 768))),
             MINIMUM_WINDOW_SIZE
         );
+    }
+
+    /// Verifies that a position counts only while a display shows enough of the top edge of the window.
+    #[test]
+    fn a_reachable_window_has_its_top_edge_on_a_display() {
+        let left = DisplayArea {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let right = DisplayArea {
+            x: 0,
+            y: 30,
+            width: 2560,
+            height: 1400,
+        };
+        let areas = [left, right];
+        for (position, expected) in [
+            ((100, 100), Some(right)),
+            ((-1900, 0), Some(left)),
+            ((-200, 100), Some(right)),
+            ((-1100, 100), Some(left)),
+            ((2560 - 64, 100), Some(right)),
+            ((2560 - 63, 100), None),
+            ((-1920 - 1280 + 64, 100), Some(left)),
+            ((-1920 - 1280 + 63, 100), None),
+            ((100, 29), None),
+            ((100, 1430 - 64), Some(right)),
+            ((100, 1430 - 63), None),
+            ((i32::MAX, i32::MIN), None),
+        ] {
+            assert_eq!(
+                reachable_display(position, 1280, &areas),
+                expected,
+                "{position:?}"
+            );
+        }
+        assert_eq!(reachable_display((-1900, 0), 1280, &[right]), None);
+        assert_eq!(reachable_display((0, 0), 1280, &[]), None);
+    }
+
+    /// Verifies that a saved size returns unchanged while it fits and leaves room for the title bar otherwise.
+    #[test]
+    fn a_saved_size_returns_while_it_fits_the_display() {
+        let usable = Some((1920, 1040));
+        let size = |saved, keeps_place| manager_window_size(Some(saved), 1.0, usable, keeps_place);
+        assert_eq!(size((1900, 1010), true), (1900, 1010));
+        assert_eq!(size((1900, 1010), false), (1728, 918));
+        assert_eq!(size((1300, 820), false), (1300, 820));
+        assert_eq!(size((3000, 2000), true), (1404, 936));
+        assert_eq!(size((100, 900), true), (MINIMUM_WINDOW_SIZE.0, 900));
+        assert_eq!(
+            manager_window_size(Some((3000, 2000)), 1.0, None, true),
+            (3000, 2000)
+        );
+        for keeps_place in [false, true] {
+            assert_eq!(
+                manager_window_size(None, 1.0, usable, keeps_place),
+                MANAGER_WINDOW_SIZE
+            );
+        }
+    }
+
+    /// Verifies that a saved size follows the display scale and does not drift over repeated starts.
+    #[test]
+    fn a_saved_size_follows_the_display_scale_without_a_drift() {
+        assert_eq!(screen_to_logical((1920, 1200), 1.5), (1280, 800));
+        assert_eq!(saved_to_screen((1280, 800), 2.0), (2560, 1600));
+        for factor in [1.0, 1.1, 1.25, 1.35, 1.5, 1.75, 2.0, 2.25, 3.0] {
+            for width in 1000..3000 {
+                let saved = (width, width / 2);
+                let screen = saved_to_screen(saved, factor);
+                assert_eq!(screen_to_logical(screen, factor), saved, "{factor}");
+            }
+        }
     }
 
     /// Verifies that a game session keeps its 4:3 window of 1280 x 960 at the display scale 1.5, where the manager minimum is wider.

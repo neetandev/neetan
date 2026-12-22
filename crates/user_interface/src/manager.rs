@@ -56,6 +56,7 @@ use crate::{
     editor::{Editor, EditorEffect},
     input::KeyOverrides,
     rom_folders::{RomFolderStatus, check_all_folders},
+    state::LastGame,
     texts::LanguageCatalog,
 };
 
@@ -188,6 +189,8 @@ pub(crate) struct Manager {
     focus: Option<ManagerFocus>,
     /// The game that runs.
     running: Option<Launch>,
+    /// The last started game of this run or of the state file.
+    last_game: Option<LastGame>,
     /// The texts of the library.
     texts: LibraryTexts,
 }
@@ -215,6 +218,7 @@ impl Manager {
             overlay: ManagerOverlay::None,
             focus: Some(ManagerFocus::Start),
             running: None,
+            last_game: None,
             texts: LibraryTexts::default(),
         };
         manager.rescan();
@@ -225,6 +229,31 @@ impl Manager {
     /// The settings file and the command line flags.
     pub(crate) fn host(&self) -> &HostLayers {
         &self.host
+    }
+
+    /// The last started game.
+    pub(crate) fn last_game(&self) -> Option<&LastGame> {
+        self.last_game.as_ref()
+    }
+
+    /// Selects the system and the row of `game` and keeps it as the last
+    /// started game. A game that is gone selects the first row of its system.
+    /// A system that is not shown keeps the selection.
+    pub(crate) fn restore_last_game(&mut self, game: LastGame) {
+        let index = self
+            .systems
+            .iter()
+            .position(|entry| entry.system.name == game.system);
+        if let Some(index) = index {
+            self.select_system(index);
+            let rows = rows_at(&self.systems, self.entries_system);
+            self.view.selected = rows
+                .iter()
+                .find(|row| row.file_name == game.file_name)
+                .map(|row| row.identity.clone());
+            self.view.restore(&self.entries, rows);
+        }
+        self.last_game = Some(game);
     }
 
     /// Scans the catalog again, builds the shown systems with their games
@@ -357,10 +386,21 @@ impl Manager {
         build_configuration(&launch.request, &self.start.locations)
     }
 
-    /// Records that the game of `launch` runs and closes the open dialog,
-    /// because the state of the user interface forgets its layer at the end
-    /// of the session.
+    /// Records that the game of `launch` runs as the last started game and
+    /// closes the open dialog, because the state of the user interface
+    /// forgets its layer at the end of the session.
     pub(crate) fn game_started(&mut self, launch: Launch) {
+        let file_name = launch
+            .request
+            .game_files
+            .first()
+            .and_then(|path| path.file_name());
+        if let Some(file_name) = file_name {
+            self.last_game = Some(LastGame {
+                system: launch.system.name.to_owned(),
+                file_name: file_name.to_string_lossy().into_owned(),
+            });
+        }
         self.running = Some(launch);
         self.overlay = ManagerOverlay::None;
     }
@@ -756,6 +796,83 @@ mod tests {
         manager.refresh();
         assert_eq!(manager.view.table.list.selected, 1);
         assert!(manager.dialog().is_none());
+    }
+
+    /// Verifies that the last started game is selected again and that a game that is gone selects the first row of its system.
+    #[test]
+    fn the_last_started_game_is_selected_again() {
+        let test = TestRoot::new("last_game");
+        let system = compiled_systems()
+            .last()
+            .expect("one system is compiled")
+            .name;
+        for name in ["a", "b", "c"] {
+            test.game(&format!("{system}/{name}.conf"), "");
+        }
+        let last_game = |system: &str, file_name: &str| LastGame {
+            system: system.to_owned(),
+            file_name: file_name.to_owned(),
+        };
+
+        let mut manager = test.manager();
+        assert_eq!(manager.last_game(), None);
+        let game = last_game(system, "c.conf");
+        manager.restore_last_game(game.clone());
+        assert_eq!(manager.last_game(), Some(&game));
+        assert_eq!(manager.view.system, Some(system));
+        assert_eq!(manager.view.table.list.selected, 2);
+        let mut harness = GuiHarness::minimum();
+        settle(&mut harness, &mut manager);
+        assert_eq!(
+            manager.selected_row().map(|row| row.file_name.as_str()),
+            Some("c.conf")
+        );
+
+        let mut manager = test.manager();
+        let gone = last_game(system, "gone.conf");
+        manager.restore_last_game(gone.clone());
+        assert_eq!(manager.last_game(), Some(&gone));
+        assert_eq!(manager.view.system, Some(system));
+        assert_eq!(
+            manager.selected_row().map(|row| row.file_name.as_str()),
+            Some("a.conf")
+        );
+
+        let mut manager = test.manager();
+        let view = manager.view.clone();
+        let unknown = last_game("unknown", "a.conf");
+        manager.restore_last_game(unknown.clone());
+        assert_eq!(manager.last_game(), Some(&unknown));
+        assert_eq!(manager.view, view);
+    }
+
+    /// Verifies that only a started game becomes the last started game.
+    #[test]
+    fn only_a_started_game_becomes_the_last_started_game() {
+        let test = TestRoot::new("last_game_record");
+        games(&test, &["a", "b"]);
+        let mut manager = test.manager();
+        let mut harness = GuiHarness::minimum();
+        settle(&mut harness, &mut manager);
+        harness.input.navigation = Some(Navigation::End);
+        settle(&mut harness, &mut manager);
+        assert_eq!(manager.last_game(), None);
+
+        let rows = manager.rows().to_vec();
+        let failed = manager.launch(&rows[0]);
+        manager.launch_failed(&failed, &LaunchFailure::missing_image("/a.d88"));
+        assert_eq!(manager.last_game(), None);
+
+        manager.game_started(manager.launch(&rows[1]));
+        manager.game_ended(None, Ok(()));
+        select(&mut manager, first_system().name);
+        assert_eq!(
+            manager.last_game(),
+            Some(&LastGame {
+                system: first_system().name.to_owned(),
+                file_name: "b.conf".to_owned(),
+            })
+        );
     }
 
     /// Verifies that a return from a game keeps the view and scans neither the catalog nor the ROM folders.
