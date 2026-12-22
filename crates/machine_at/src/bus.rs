@@ -1541,9 +1541,21 @@ mod tests {
         TraceContext, TraceEvent, TraceInterrupt, TraceInterruptAction, TraceSink,
         temporary::TemporaryFile,
     };
-    use device::{beeper::Beeper, cdrom::CdImage, disk::HddImage, floppy::FloppyImage};
+    use device::{
+        beeper::Beeper,
+        cdrom::CdImage,
+        disk::HddImage,
+        floppy::FloppyImage,
+        opn_fm::{OpnChip, Ymf262},
+    };
     use step_synthesis::{Clock, Delay, LevelSource, Rate, StereoMixer};
-    use test_support::sound::{assert_close, rise_frame, sine_counts, sine_level_and_distortion};
+    use test_support::{
+        fm::{OPL_HOLD, OPL_MUTE, OPL_TONE, OPL_UNMUTE},
+        sound::{
+            assert_close, assert_common_delay, rise_frame, sine_counts, sine_level_and_distortion,
+            step_delay, stream_edge,
+        },
+    };
 
     use super::AtBus;
     use crate::{config::PIT_CLOCK_HZ, rom::LoadedRoms, scheduler::EventAt};
@@ -2449,5 +2461,153 @@ mod tests {
             .expect("restore of the bus state");
         assert!(!restored.chipset.a20_enabled());
         assert_eq!(restored.memory.apply_a20(0xFFFF_FFF0), 0xFFFF_FFF0);
+    }
+
+    /// Input clock of the YMF262 in Hz.
+    const OPL3_INPUT_CLOCK_HZ: u64 = 14_318_181;
+
+    /// Sample rate of the DSP in Hz.
+    const DSP_SAMPLE_RATE: u16 = 44_100;
+
+    /// Address of the DSP samples in RAM.
+    const DSP_SAMPLES_ADDRESS: u32 = 0x2_0000;
+
+    /// Number of DSP samples. They last 23 ms.
+    const DSP_SAMPLES: u16 = 1_000;
+
+    /// Writes that unmask the cascade of the DMA controllers, set the full volume of the voice,
+    /// switch the speaker of the DSP on, set its sample rate and program DMA channel 1 for the
+    /// samples.
+    const DSP_SETUP: [(u16, u8); 22] = [
+        (0xD4, 0x00),
+        (0x224, 0x30),
+        (0x225, 0xF8),
+        (0x224, 0x31),
+        (0x225, 0xF8),
+        (0x224, 0x32),
+        (0x225, 0xF8),
+        (0x224, 0x33),
+        (0x225, 0xF8),
+        (0x22C, 0xD1),
+        (0x22C, 0x41),
+        (0x22C, (DSP_SAMPLE_RATE >> 8) as u8),
+        (0x22C, DSP_SAMPLE_RATE as u8),
+        (0x0B, 0x49),
+        (0x0C, 0x00),
+        (0x02, DSP_SAMPLES_ADDRESS as u8),
+        (0x02, (DSP_SAMPLES_ADDRESS >> 8) as u8),
+        (0x83, (DSP_SAMPLES_ADDRESS >> 16) as u8),
+        (0x0C, 0x00),
+        (0x03, (DSP_SAMPLES - 1) as u8),
+        (0x03, ((DSP_SAMPLES - 1) >> 8) as u8),
+        (0x0A, 0x01),
+    ];
+
+    /// Writes of a single transfer of 8-bit unsigned mono samples.
+    const DSP_TRANSFER: [(u16, u8); 4] = [
+        (0x22C, 0xC0),
+        (0x22C, 0x00),
+        (0x22C, (DSP_SAMPLES - 1) as u8),
+        (0x22C, ((DSP_SAMPLES - 1) >> 8) as u8),
+    ];
+
+    /// Writes that load the longest count of the timer of the speaker. Its high part lasts 27 ms.
+    const SPEAKER_COUNT: [(u16, u8); 3] = [(0x43, 0xB6), (0x42, 0x00), (0x42, 0x00)];
+
+    /// Change of the sound at a cycle.
+    #[derive(Clone, Copy)]
+    enum SoundChange {
+        /// Writes to I/O ports.
+        Ports(&'static [(u16, u8)]),
+        /// Writes of OPL3 registers.
+        Opl3(&'static [(u8, u8)]),
+        /// PLAY AUDIO of the audio disc from sector 10 on.
+        Cd,
+    }
+
+    /// Applies the changes at their cycles and returns the left side of the sound up to `end`. The
+    /// host reads the sound every 5 ms.
+    fn play_changes(
+        bus: &mut AtBus<NoTrace>,
+        changes: &[(u64, SoundChange)],
+        end: u64,
+    ) -> Vec<f32> {
+        let block_cycles = 50_000_000 / 200;
+        let mut left = Vec::new();
+        for &(cycle, change) in changes.iter().chain(&[(end, SoundChange::Ports(&[]))]) {
+            while bus.current_cycle + block_cycles <= cycle {
+                play_cycles(bus, block_cycles, &mut left);
+            }
+            play_cycles(bus, cycle - bus.current_cycle, &mut left);
+            match change {
+                SoundChange::Ports(writes) => {
+                    for &(port, value) in writes {
+                        Bus::io_write_byte(bus, port, value);
+                    }
+                }
+                SoundChange::Opl3(writes) => {
+                    for &(register, value) in writes {
+                        Bus::io_write_byte(bus, 0x388, register);
+                        Bus::io_write_byte(bus, 0x389, value);
+                    }
+                }
+                SoundChange::Cd => run_packet(bus, [0x45, 0, 0, 0, 0, 10, 0, 0, 75, 0, 0, 0], 0),
+            }
+        }
+        left
+    }
+
+    #[test]
+    fn all_sources_have_the_common_delay() {
+        const CYCLES_PER_SECOND: u64 = 50_000_000;
+        let delay = Delay::default().frames();
+        let frame = |cycle: u64| cycle as f64 * 48_000.0 / CYCLES_PER_SECOND as f64;
+        let millisecond = CYCLES_PER_SECOND / 1_000;
+        let mut bus = plain_bus();
+        bus.insert_cdrom(audio_disc()).expect("insert succeeds");
+        clear_media_attention(&mut bus);
+        for index in 0..u32::from(DSP_SAMPLES) {
+            Bus::write_byte(&mut bus, DSP_SAMPLES_ADDRESS + index, 0xC0);
+        }
+        Bus::io_write_byte(&mut bus, 0x226, 0x01);
+        Bus::io_write_byte(&mut bus, 0x226, 0x00);
+        assert_eq!(Bus::io_read_byte(&mut bus, 0x22A), 0xAA);
+        let [speaker_start, fm_start, dsp_start, cd_start] = [
+            20 * millisecond + 7,
+            40 * millisecond + 5,
+            60 * millisecond + 11,
+            80 * millisecond + 3,
+        ];
+        let changes = [
+            (0, SoundChange::Ports(&DSP_SETUP)),
+            (0, SoundChange::Opl3(&OPL_TONE)),
+            (10 * millisecond, SoundChange::Opl3(&OPL_HOLD)),
+            (speaker_start - 1_000, SoundChange::Ports(&SPEAKER_COUNT)),
+            (speaker_start, SoundChange::Ports(&[(0x61, 0x03)])),
+            (30 * millisecond, SoundChange::Ports(&[(0x61, 0x00)])),
+            (fm_start, SoundChange::Opl3(&OPL_UNMUTE)),
+            (50 * millisecond, SoundChange::Opl3(&OPL_MUTE)),
+            (dsp_start, SoundChange::Ports(&DSP_TRANSFER)),
+            (cd_start, SoundChange::Cd),
+        ];
+        let left = play_changes(&mut bus, &changes, 120 * millisecond);
+        let fm_edge = stream_edge(
+            fm_start,
+            CYCLES_PER_SECOND,
+            u64::from(<Ymf262 as OpnChip>::FIRST_SAMPLE_CLOCKS),
+            u64::from(Ymf262::new().sample_clocks()),
+            OPL3_INPUT_CLOCK_HZ,
+        );
+        // The first DSP sample comes one period after the start. The edge of the CD lies half a
+        // sample period before its first sample.
+        let dsp_edge = frame(dsp_start) + 0.5 * 48_000.0 / f64::from(DSP_SAMPLE_RATE);
+        let cd_edge = frame(cd_start) - 0.5 * 48_000.0 / 44_100.0;
+        let delays = [
+            ("speaker", step_delay(&left, frame(speaker_start), delay)),
+            ("OPL3", step_delay(&left, fm_edge, delay)),
+            ("DSP", step_delay(&left, dsp_edge, delay)),
+            ("CD", step_delay(&left, cd_edge, delay)),
+        ];
+        assert_common_delay(&delays, delay);
     }
 }

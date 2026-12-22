@@ -19,3 +19,4 @@ step_synthesis.workspace = true
 
 [dev-dependencies]
 software_renderer = { workspace = true, features = ["std", "msx"] }
+test_support.workspace = true

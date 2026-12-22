@@ -1500,6 +1500,13 @@ impl<T: TraceSink> common::Bus for MainBusView<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use device::opn_fm::OpnChip;
+    use step_synthesis::{Delay, SampleSource};
+    use test_support::{
+        fm::{OPN_HOLD, OPN_MUTE, OPN_TONE, OPN_UNMUTE},
+        sound::{assert_common_delay, rise_frame, step_delay, stream_edge, time_shift},
+    };
+
     use super::*;
     use crate::config::Pc6000Model;
 
@@ -1946,8 +1953,6 @@ mod tests {
 
     #[test]
     fn psg_register_write_steps_at_its_exact_cycle() {
-        // The common delay of the mixer in frames.
-        const DELAY: f64 = 47.0;
         const CHANNEL_LEVEL: f64 = 1.0 / 3.0;
         for cycle in [1_001u64, 7_777, 12_345] {
             let mut bus = Pc6000Bus::new(Pc6000Model::Pc6001, 48_000);
@@ -1957,15 +1962,159 @@ mod tests {
             bus.set_current_cycle(40_000);
             let mut output = [0.0; 4_096];
             let count = bus.generate_audio_samples(1.0, &mut output);
-            let missing: f64 = output[..count]
-                .iter()
-                .step_by(2)
-                .map(|sample| 1.0 - f64::from(*sample) / CHANNEL_LEVEL)
-                .sum();
+            let left: Vec<f32> = output[..count].iter().step_by(2).copied().collect();
             let expected = cycle as f64 * 48_000.0 / f64::from(bus.clocks.main_clock_hz);
-            let error = missing - 0.5 - DELAY - expected;
+            let error = rise_frame(&left, CHANNEL_LEVEL, Delay::default().frames()) - expected;
             assert!(error.abs() < 1e-3, "{error} frames");
         }
+    }
+
+    /// Mode of the voice with frames of 80 samples.
+    const VOICE_MODE: u8 = 0x02;
+
+    /// Voiced parameter frame with the amplitude 0 and doubled filter steps. The frequencies of
+    /// the five filter stages start at 126, 64, 121, 111 and 96 and change by -10, -8, 0, 0 and 24
+    /// over the frame. The first impulse comes after [`VOICE_PITCH_PERIOD`] silent samples. From the
+    /// sample after it on, every stage selects feedback taps below the full scale. A tap of a
+    /// history of -1 then truncates to 0, and the voice plays its excitation unchanged: an impulse
+    /// of -1 at every [`VOICE_PITCH_PERIOD`] samples.
+    const VOICE_FRAME: [u8; 7] = [0x0D, 0xD8, 0xE0, 0x00, 0x00, 0x60, 0x00];
+
+    /// Samples between the impulses of the voice: the default pitch of 30 and one more.
+    const VOICE_PITCH_PERIOD: usize = 31;
+
+    /// Samples of the voice: one frame and its continuation of the same length.
+    const VOICE_SAMPLES: usize = 160;
+
+    /// Full scale of the voice samples.
+    const VOICE_FULL_SCALE: f32 = 8_192.0;
+
+    /// Change of the sound at a cycle.
+    #[derive(Clone, Copy)]
+    enum SoundChange {
+        /// Writes of PSG or FM registers.
+        Registers(&'static [(u8, u8)]),
+        /// Mode and command of the voice and one parameter frame.
+        Voice,
+    }
+
+    /// Applies the changes at their cycles and returns the left side of the sound up to `end`. The
+    /// host reads the sound every 5 ms.
+    fn play_changes(bus: &mut Pc6000Bus, changes: &[(u64, SoundChange)], end: u64) -> Vec<f32> {
+        let block_cycles = u64::from(bus.clocks.main_clock_hz) / 200;
+        let mut left = Vec::new();
+        let mut read = |bus: &mut Pc6000Bus, cycle: u64| {
+            bus.set_current_cycle(cycle);
+            let mut output = [0.0; 4_096];
+            let count = bus.generate_audio_samples(1.0, &mut output);
+            left.extend(output[..count].iter().step_by(2));
+        };
+        let mut next_read = block_cycles;
+        for &(cycle, change) in changes.iter().chain(&[(end, SoundChange::Registers(&[]))]) {
+            while next_read <= cycle {
+                read(bus, next_read);
+                next_read += block_cycles;
+            }
+            bus.set_current_cycle(cycle);
+            match change {
+                SoundChange::Registers(writes) => {
+                    for &(register, value) in writes {
+                        write_psg(bus, register, value);
+                    }
+                }
+                SoundChange::Voice => {
+                    bus.io_write(0xE2, VOICE_MODE);
+                    bus.io_write(0xE3, 0xFE);
+                    for byte in VOICE_FRAME {
+                        bus.io_write(0xE0, byte);
+                    }
+                }
+            }
+        }
+        read(bus, end);
+        left
+    }
+
+    /// Delay of the voice that starts at `cycle`. The reference holds the impulses of the voice
+    /// with the first sample at `cycle`.
+    fn voice_delay(bus: &Pc6000Bus, left: &[f32], cycle: u64) -> f64 {
+        let samples: Vec<f32> = (0..VOICE_SAMPLES)
+            .map(|sample| {
+                if sample > 0 && sample % VOICE_PITCH_PERIOD == 0 {
+                    -1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut mixer = StereoMixer::default();
+        mixer.prepare_rates(&[upd7752::SYNTHESIS_RATE]);
+        mixer.open_block(bus.cycle_clock.time(bus.current_cycle));
+        SampleSource::new(upd7752::SYNTHESIS_RATE, bus.cycle_clock.time(cycle)).write_mono(
+            &mut mixer,
+            [VOICE_MIX_LEVEL / VOICE_FULL_SCALE; 2],
+            &samples,
+        );
+        let mut output = vec![0.0; 2 * left.len()];
+        assert_eq!(mixer.read(1.0, &mut output), output.len());
+        let reference: Vec<f32> = output.iter().step_by(2).copied().collect();
+        let start = (cycle * 48_000 / u64::from(bus.clocks.main_clock_hz)) as usize;
+        Delay::default().frames() as f64 + time_shift(&left[start..], &reference[start..])
+    }
+
+    #[test]
+    fn all_sources_have_the_common_delay() {
+        let delay = Delay::default().frames();
+        let frame = |bus: &Pc6000Bus, cycle: u64| {
+            cycle as f64 * 48_000.0 / f64::from(bus.clocks.main_clock_hz)
+        };
+
+        let mut bus = Pc6000Bus::new(Pc6000Model::Pc6001Mk2, 48_000);
+        let millisecond = u64::from(bus.clocks.main_clock_hz) / 1_000;
+        let [psg_start, voice_start] = [20 * millisecond + 7, 40 * millisecond + 3];
+        let changes = [
+            (0, SoundChange::Registers(&[(0x07, 0x3F)])),
+            (psg_start, SoundChange::Registers(&[(0x08, 0x0F)])),
+            (30 * millisecond, SoundChange::Registers(&[(0x08, 0x00)])),
+            (voice_start, SoundChange::Voice),
+        ];
+        let left = play_changes(&mut bus, &changes, 100 * millisecond);
+        let mut delays = vec![
+            ("PSG", step_delay(&left, frame(&bus, psg_start), delay)),
+            ("voice", voice_delay(&bus, &left, voice_start)),
+        ];
+
+        let mut bus = Pc6000Bus::new(Pc6000Model::Pc6001Mk2Sr, 48_000);
+        let millisecond = u64::from(bus.clocks.main_clock_hz) / 1_000;
+        let [fm_start, ssg_start, voice_start] = [
+            40 * millisecond + 5,
+            60 * millisecond + 11,
+            80 * millisecond + 3,
+        ];
+        let changes = [
+            (0, SoundChange::Registers(&OPN_TONE)),
+            (0, SoundChange::Registers(&[(0x07, 0x3F)])),
+            (20 * millisecond, SoundChange::Registers(&OPN_HOLD)),
+            (fm_start, SoundChange::Registers(&OPN_UNMUTE)),
+            (50 * millisecond, SoundChange::Registers(&OPN_MUTE)),
+            (ssg_start, SoundChange::Registers(&[(0x08, 0x0F)])),
+            (70 * millisecond, SoundChange::Registers(&[(0x08, 0x00)])),
+            (voice_start, SoundChange::Voice),
+        ];
+        let left = play_changes(&mut bus, &changes, 140 * millisecond);
+        let fm_edge = stream_edge(
+            fm_start,
+            u64::from(bus.clocks.main_clock_hz),
+            u64::from(<Ym2203 as OpnChip>::FIRST_SAMPLE_CLOCKS),
+            u64::from(Ym2203::new().sample_clocks()),
+            u64::from(OPN_INPUT_CLOCK_HZ),
+        );
+        delays.extend([
+            ("FM", step_delay(&left, fm_edge, delay)),
+            ("SR SSG", step_delay(&left, frame(&bus, ssg_start), delay)),
+            ("SR voice", voice_delay(&bus, &left, voice_start)),
+        ]);
+        assert_common_delay(&delays, delay);
     }
 
     #[test]

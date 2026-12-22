@@ -2112,7 +2112,15 @@ impl<T: TraceSink> common::Bus for SubBusView<'_, T> {
 #[cfg(test)]
 mod tests {
     use common::{TraceAccess, TraceInterrupt, trace_clock, trace_source};
-    use test_support::sound::{assert_close, rise_frame};
+    use device::opn_fm::{OpnChip, Ym2608};
+    use step_synthesis::Delay;
+    use test_support::{
+        fm::{OPN_HOLD, OPN_MUTE, OPN_TONE, OPN_UNMUTE},
+        sound::{
+            SquareWave, assert_close, assert_common_delay, gate_error, rise_frame,
+            square_wave_delay, step_delay, stream_edge,
+        },
+    };
 
     use super::*;
     use crate::config::ClockSelect;
@@ -2982,5 +2990,127 @@ mod tests {
         assert!(outputs[0].iter().any(|sample| *sample > 0.1));
         assert_close(&outputs[1], &outputs[0], 1e-5);
         assert_close(&outputs[2], &outputs[0], 1e-5);
+    }
+
+    /// Input clock of the YM2608 in Hz.
+    const OPNA_INPUT_CLOCK_HZ: u64 = 7_987_200;
+
+    /// Level of the high part of the beeper tone. The low part has the negative level.
+    const BEEPER_LEVEL: f64 = 0.5;
+
+    /// Change of the sound at a cycle.
+    #[derive(Clone, Copy)]
+    enum SoundChange {
+        /// Writes of OPNA registers.
+        Opna(&'static [(u8, u8)]),
+        /// Start of one second of the CD with a constant level.
+        Cd,
+        /// Opens the gate of the beeper.
+        Beeper,
+    }
+
+    /// Applies the changes at their cycles and returns the left side of the sound up to `end`. The
+    /// host reads the sound every 5 ms.
+    fn play_changes(bus: &mut Pc8801Bus, changes: &[(u64, SoundChange)], end: u64) -> Vec<f32> {
+        let block_cycles = u64::from(bus.clocks.main_clock_hz) / 200;
+        let mut left = Vec::new();
+        let mut read = |bus: &mut Pc8801Bus, cycle: u64| {
+            bus.set_current_cycle(cycle);
+            let mut output = [0.0; 4_096];
+            let count = bus.generate_audio_samples(1.0, &mut output);
+            left.extend(output[..count].iter().step_by(2));
+        };
+        let mut next_read = block_cycles;
+        for &(cycle, change) in changes.iter().chain(&[(end, SoundChange::Opna(&[]))]) {
+            while next_read <= cycle {
+                read(bus, next_read);
+                next_read += block_cycles;
+            }
+            bus.set_current_cycle(cycle);
+            match change {
+                SoundChange::Opna(writes) => {
+                    for &(register, value) in writes {
+                        bus.io_write(0x44, register);
+                        bus.io_write(0x45, value);
+                    }
+                }
+                SoundChange::Cd => start_cd(bus),
+                SoundChange::Beeper => start_tone(bus),
+            }
+        }
+        read(bus, end);
+        left
+    }
+
+    #[test]
+    fn all_sources_have_the_common_delay() {
+        let delay = Delay::default().frames();
+        let main_clock_hz = u64::from(bus_8mhz().clocks.main_clock_hz);
+        let frame = |cycle: u64| cycle as f64 * 48_000.0 / main_clock_hz as f64;
+        let millisecond = main_clock_hz / 1_000;
+        let wave = |bus: &Pc8801Bus| {
+            let period = u64::from(bus.beeper.state().pit_reload);
+            SquareWave {
+                tick_hertz: main_clock_hz as f64,
+                period_ticks: period,
+                high_ticks: period.div_ceil(2),
+                level: BEEPER_LEVEL,
+            }
+        };
+        let period = wave(&bus_8mhz()).period_ticks;
+        // The beeper oscillates from cycle 0 on. Its gate opens in a high part or, for the
+        // comparison, in the low part before.
+        let rise = 1_200 * millisecond / period * period;
+        let beeper_gates = [rise + period / 4 + 7, rise - period / 4 + 3];
+        let [fm_start, ssg_start, cd_start] = [
+            20 * millisecond + 5,
+            40 * millisecond + 11,
+            60 * millisecond + 3,
+        ];
+        let play = |beeper_gate: u64| {
+            let changes = [
+                (0, SoundChange::Opna(&OPN_TONE)),
+                (0, SoundChange::Opna(&[(0x07, 0x3F)])),
+                (10 * millisecond, SoundChange::Opna(&OPN_HOLD)),
+                (fm_start, SoundChange::Opna(&OPN_UNMUTE)),
+                (30 * millisecond, SoundChange::Opna(&OPN_MUTE)),
+                (ssg_start, SoundChange::Opna(&[(0x08, 0x0F)])),
+                (50 * millisecond, SoundChange::Opna(&[(0x08, 0x00)])),
+                (cd_start, SoundChange::Cd),
+                (beeper_gate, SoundChange::Beeper),
+            ];
+            let mut bus = bus_8mhz();
+            let left = play_changes(&mut bus, &changes, 1_600 * millisecond);
+            (bus, left)
+        };
+        let (bus, left) = play(beeper_gates[0]);
+        let (_, early) = play(beeper_gates[1]);
+        let wave = wave(&bus);
+        let fm_edge = stream_edge(
+            fm_start,
+            main_clock_hz,
+            u64::from(<Ym2608 as OpnChip>::FIRST_SAMPLE_CLOCKS),
+            u64::from(Ym2608::new().sample_clocks()),
+            OPNA_INPUT_CLOCK_HZ,
+        );
+        // The edge of the CD lies half a sample period before its first sample.
+        let cd_edge = frame(cd_start) - 0.5 * 48_000.0 / 44_100.0;
+        let beeper_delay = square_wave_delay(
+            &left,
+            wave.tick_hertz,
+            wave.period_ticks,
+            wave.high_ticks,
+            delay,
+        );
+        let gate_delay =
+            delay as f64 + gate_error(&left, &early, wave, beeper_gates[1], beeper_gates[0]);
+        let delays = [
+            ("FM", step_delay(&left, fm_edge, delay)),
+            ("SSG", step_delay(&left, frame(ssg_start), delay)),
+            ("CD", step_delay(&left, cd_edge, delay)),
+            ("beeper", beeper_delay),
+            ("beeper gate", gate_delay),
+        ];
+        assert_common_delay(&delays, delay);
     }
 }

@@ -9,9 +9,10 @@
 //! - The assignment of the trigger bits to the drums and the relative loudness
 //!   were taken from NP21W. No measurement of a real board confirmed them.
 //!
-//! Each drum is a two-pole recursion with one step for each output frame. The
-//! sum of all drums is one sample stream. A drum starts with the first sample
-//! at or after its trigger. It starts up to one sample (20.8 us) late.
+//! Each drum is a two-pole recursion with one step for each output frame. Each
+//! drum has its own sample stream at the output rate. A trigger restarts the
+//! stream of its drum at the exact time of the trigger. A volume change applies
+//! to the samples at or after its time.
 
 use std::{f64::consts::TAU, mem};
 
@@ -102,7 +103,8 @@ pub(super) struct DrumsState {
     drums: [DrumState; DRUM_COUNT],
     /// Volume at the next sample.
     written_volume: u8,
-    source: SampleSource,
+    /// Sample stream of each drum. It starts at the last trigger of its drum.
+    sources: [SampleSource; DRUM_COUNT],
 }}
 
 /// Coefficients of the two-pole recursion that generates one drum.
@@ -176,10 +178,10 @@ impl Drums {
                 volume: FULL_VOLUME,
                 drums: [DrumState::default(); DRUM_COUNT],
                 written_volume: FULL_VOLUME,
-                source: SampleSource::new(
+                sources: [SampleSource::new(
                     Rate::from_hertz(OUTPUT_SAMPLE_RATE),
                     cycle_clock.time(0),
-                ),
+                ); DRUM_COUNT],
             },
             recursions: DRUM_VOICES.each_ref().map(DrumRecursion::new),
             cycle_clock,
@@ -206,7 +208,10 @@ impl Drums {
                 "AMD-98 drum state is invalid",
             ));
         }
-        save_state::ValidateState::validate_state(&state.source, &())
+        for source in &state.sources {
+            save_state::ValidateState::validate_state(source, &())?;
+        }
+        Ok(())
     }
 
     /// Restores a valid state.
@@ -245,11 +250,13 @@ impl Drums {
     pub(super) fn write(&mut self, mixer: &mut StereoMixer) {
         let mut events = mem::take(&mut self.state.events);
         for event in events.drain(..) {
-            self.write_samples(mixer, self.cycle_clock.time(event.cycle));
+            let time = self.cycle_clock.time(event.cycle);
+            self.write_samples(mixer, time);
             self.state.written_volume = event.volume;
             for (bit, recursion) in self.recursions.iter().enumerate() {
                 if event.triggers & (1 << bit) != 0 {
                     self.state.drums[bit] = recursion.trigger();
+                    self.state.sources[bit].restart(time);
                 }
             }
         }
@@ -257,35 +264,38 @@ impl Drums {
         self.write_samples(mixer, mixer.block_end());
     }
 
-    /// Writes the samples before `end`.
+    /// Writes the samples of all drums before `end`.
     fn write_samples(&mut self, mixer: &mut StereoMixer, end: OutputTime) {
         let state = &mut self.state;
         let gain = f32::from(state.written_volume) / f32::from(FULL_VOLUME);
-        let mut remaining = state.source.samples_before(end);
-        while remaining > 0 {
-            if state.drums.iter().all(|drum| drum.remaining_samples == 0) {
-                state.source.skip(remaining);
-                return;
-            }
-            let count = remaining.min(SAMPLES_PER_STEP);
-            let mut samples = [0.0; SAMPLES_PER_STEP];
-            for (drum, recursion) in state.drums.iter_mut().zip(&self.recursions) {
-                for sample in &mut samples[..count] {
-                    if drum.remaining_samples == 0 {
-                        break;
-                    }
-                    *sample += recursion.advance(drum);
+        let drums = state.drums.iter_mut().zip(&mut state.sources);
+        for ((drum, source), recursion) in drums.zip(&self.recursions) {
+            let mut remaining = source.samples_before(end);
+            while remaining > 0 {
+                if drum.remaining_samples == 0 {
+                    source.skip(remaining);
+                    break;
                 }
+                let count = remaining
+                    .min(SAMPLES_PER_STEP)
+                    .min(drum.remaining_samples as usize);
+                let mut samples = [0.0; SAMPLES_PER_STEP];
+                for sample in &mut samples[..count] {
+                    *sample = recursion.advance(drum);
+                }
+                source.write_mono(mixer, [gain; 2], &samples[..count]);
+                remaining -= count;
             }
-            state.source.write_mono(mixer, [gain; 2], &samples[..count]);
-            remaining -= count;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use test_support::{allocation::count_allocations, sound::assert_close};
+    use test_support::{
+        allocation::count_allocations,
+        sound::{DELAY_TOLERANCE, assert_close, time_shift},
+    };
 
     use super::*;
 
@@ -337,11 +347,18 @@ mod tests {
 
     /// Output of samples from a function of the output frame.
     fn play_samples(frames: u64, sample: impl Fn(u64) -> f64) -> Vec<f32> {
+        play_samples_from(FRAME_CLOCK.time(0), frames, sample)
+    }
+
+    /// Output of `frames` frames of samples at the output rate from `start` on. The function gets
+    /// the number of the sample.
+    fn play_samples_from(start: OutputTime, frames: u64, sample: impl Fn(u64) -> f64) -> Vec<f32> {
         let mut mixer = StereoMixer::default();
         mixer.open_block(FRAME_CLOCK.time(frames));
-        let samples: Vec<f32> = (0..frames).map(|frame| sample(frame) as f32).collect();
-        SampleSource::new(Rate::from_hertz(OUTPUT_SAMPLE_RATE), FRAME_CLOCK.time(0))
-            .write_mono(&mut mixer, [1.0; 2], &samples);
+        let mut source = SampleSource::new(Rate::from_hertz(OUTPUT_SAMPLE_RATE), start);
+        let count = source.samples_before(FRAME_CLOCK.time(frames)) as u64;
+        let samples: Vec<f32> = (0..count).map(|index| sample(index) as f32).collect();
+        source.write_mono(&mut mixer, [1.0; 2], &samples);
         let mut output = vec![0.0; 2 * frames as usize];
         mixer.read(1.0, &mut output);
         output.into_iter().step_by(2).collect()
@@ -358,19 +375,11 @@ mod tests {
     }
 
     #[test]
-    fn drums_start_with_the_first_sample_at_or_after_their_trigger() {
-        for (cycle, start) in [
-            (0, 0),
-            (50_000, 300),
-            (50_001, 301),
-            (50_166, 301),
-            (50_167, 302),
-        ] {
+    fn drums_start_at_the_time_of_their_trigger() {
+        for cycle in [0, 50_000, 50_001, 50_166, 50_167] {
             for drum in 0..DRUM_COUNT {
-                let expected = play_samples(3_000, |frame| {
-                    frame
-                        .checked_sub(start)
-                        .map_or(0.0, |samples| oscillation(drum, samples))
+                let expected = play_samples_from(CYCLE_CLOCK.time(cycle), 3_000, |sample| {
+                    oscillation(drum, sample)
                 });
                 let actions = [(cycle, Action::Trigger(1 << drum))];
                 for block_cycles in [500_000, 40_000, 7_919, 83] {
@@ -383,6 +392,43 @@ mod tests {
                     );
                     assert_close(&output, &expected, 2e-6);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn drums_have_the_common_delay_from_their_trigger() {
+        /// Clock with 1000 cycles in one output frame.
+        const FINE_CLOCK: Clock = Clock::new(Rate::from_hertz(48_000_000));
+        /// Number of output frames.
+        const FRAMES: u64 = 3_000;
+        for trigger_cycle in [300_001, 300_500, 300_999] {
+            let trigger_frame = trigger_cycle as f64 / 1_000.0;
+            for (drum, voice) in DRUM_VOICES.iter().enumerate() {
+                let mut drums = Drums::new(FINE_CLOCK);
+                let mut mixer = StereoMixer::default();
+                drums.trigger(1 << drum, trigger_cycle);
+                mixer.open_block(FRAME_CLOCK.time(FRAMES));
+                drums.write(&mut mixer);
+                let mut stereo = vec![0.0; 2 * FRAMES as usize];
+                assert_eq!(mixer.read(1.0, &mut stereo), stereo.len());
+                let output: Vec<f32> = stereo.into_iter().step_by(2).collect();
+                let reference: Vec<f32> = (0..output.len())
+                    .map(|frame| {
+                        let elapsed = frame as f64 - MIXER_DELAY as f64 - trigger_frame;
+                        let time = elapsed.max(0.0) / f64::from(OUTPUT_SAMPLE_RATE);
+                        let level = voice.amplitude
+                            * DRUM_SCALE
+                            * (-time / voice.time_constant_seconds).exp()
+                            * (TAU * voice.frequency_hz * time).sin();
+                        level as f32
+                    })
+                    .collect();
+                let error = time_shift(&output, &reference);
+                assert!(
+                    error.abs() < DELAY_TOLERANCE,
+                    "drum {drum} at frame {trigger_frame}: {error} frames"
+                );
             }
         }
     }
