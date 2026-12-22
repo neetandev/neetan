@@ -2728,16 +2728,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
                             true,
                         );
                     }
-                    Soundboard14Action::DeassertIrq { irq } => {
-                        update_pic_irq(
-                            &mut self.pic,
-                            &mut self.tracer,
-                            self.current_cycle,
-                            self.clocks.cpu_clock_hz,
-                            irq,
-                            false,
-                        );
-                    }
                 }
             }
         }
