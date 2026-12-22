@@ -3,8 +3,8 @@
 //! Supports CUE/BIN, CloneCD (CCD/IMG/SUB) and ISO disc images. CUE sheets and
 //! CCD control files describe the disc layout (tracks, indices, sector sizes)
 //! while the BIN/IMG file contains raw sector data. The optional SUB file
-//! that accompanies a CCD image carries 96 bytes of raw P-W interleaved
-//! subchannel data per sector.
+//! that accompanies a CCD image carries 96 bytes of subchannel data per sector:
+//! the channels P to W one after the other with 12 bytes each.
 //!
 //! Sector sizes:
 //! - 2048 bytes: cooked data (user data only, typical for MODE1/2048)
@@ -34,11 +34,14 @@ const FRAMES_PER_SECOND: u32 = 75;
 /// Number of seconds per minute.
 const SECONDS_PER_MINUTE: u32 = 60;
 
-/// Bytes of raw P-W interleaved subchannel data per sector.
+/// Bytes of subchannel data per sector: the eight channels P to W.
 const SUBCHANNEL_BYTES_PER_SECTOR: usize = 96;
 
-/// Bit mask selecting the Q channel within an interleaved subchannel byte.
-const SUBCHANNEL_Q_BIT: u8 = 0x40;
+/// Bytes of one subchannel per sector.
+const SUBCHANNEL_CHANNEL_BYTES: usize = 12;
+
+/// Offset of the Q channel within the subchannel data of a sector.
+const SUBCHANNEL_Q_OFFSET: usize = 12;
 
 /// Track type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,8 +86,8 @@ pub struct CdImage {
     tracks: Vec<Track>,
     data: Vec<u8>,
     total_sectors: u32,
-    /// Raw 96-byte/sector P-W interleaved subchannel data, when available.
-    /// Indexed by absolute LBA; layout matches a CloneCD .sub file.
+    /// Subchannel data in the layout of a CloneCD .sub file, when available.
+    /// Each absolute LBA has 96 bytes: the channels P to W with 12 bytes each.
     subchannel: Option<Vec<u8>>,
     identity: save_state::ResourceIdentity,
     source_path: Option<save_state::MediaSourcePath>,
@@ -506,11 +509,12 @@ impl CdImage {
     }
 
     /// Parses a CloneCD control file (.ccd) plus the raw image (.img) and the
-    /// optional interleaved subchannel data (.sub) into a `CdImage`.
+    /// optional subchannel data (.sub) into a `CdImage`.
     ///
     /// `ccd_content` is the textual contents of the .ccd control file, `img_data`
     /// is the .img file (contiguous raw 2352-byte sectors), and `sub_data` is
-    /// the optional .sub file (96 bytes per sector, P-W interleaved).
+    /// the optional .sub file (96 bytes per sector, the channels P to W with 12
+    /// bytes each).
     pub fn from_ccd(
         ccd_content: &str,
         img_data: Vec<u8>,
@@ -619,36 +623,24 @@ impl CdImage {
         Ok(image)
     }
 
-    /// Returns `true` if interleaved subchannel data is attached to this image.
+    /// Returns `true` if subchannel data is attached to this image.
     pub fn has_subchannel(&self) -> bool {
         self.subchannel.is_some()
     }
 
-    /// Deinterleaves the 12-byte Sub-Q at the given absolute LBA.
+    /// Returns the 12-byte Sub-Q as stored for the given absolute LBA.
     ///
     /// Returns `None` when no subchannel data is attached or the LBA is past
-    /// the end of the disc. The 12 bytes are returned in canonical Sub-Q
-    /// order (ADR/Control, TNO, POINT, M:S:F relative, zero, A-M:S:F
-    /// absolute, CRC-16). The interleaved layout stores bit 6 of each raw
-    /// byte as one Q-channel bit, MSB first.
-    pub fn read_subchannel_q(&self, lba: u32) -> Option<[u8; 12]> {
+    /// the end of the disc. A block with ADR 1 holds Control/ADR, the track
+    /// number, the index, the relative M:S:F, a zero byte, the absolute M:S:F
+    /// and the CRC-16. The CRC is not checked.
+    pub fn read_subchannel_q(&self, lba: u32) -> Option<[u8; SUBCHANNEL_CHANNEL_BYTES]> {
         let sub = self.subchannel.as_ref()?;
         if lba >= self.total_sectors {
             return None;
         }
-        let offset = lba as usize * SUBCHANNEL_BYTES_PER_SECTOR;
-        let sector = sub.get(offset..offset + SUBCHANNEL_BYTES_PER_SECTOR)?;
-        let mut q = [0u8; 12];
-        for (byte_index, q_byte) in q.iter_mut().enumerate() {
-            let mut value = 0u8;
-            for bit in 0..8 {
-                if sector[byte_index * 8 + bit] & SUBCHANNEL_Q_BIT != 0 {
-                    value |= 0x80 >> bit;
-                }
-            }
-            *q_byte = value;
-        }
-        Some(q)
+        let offset = lba as usize * SUBCHANNEL_BYTES_PER_SECTOR + SUBCHANNEL_Q_OFFSET;
+        sub.get(offset..)?.first_chunk().copied()
     }
 
     /// Returns the number of tracks.
@@ -1471,27 +1463,23 @@ FILE "test.bin" BINARY
         assert!(image.has_subchannel());
     }
 
-    fn interleave_subq(q: &[u8; 12]) -> [u8; 96] {
-        let mut out = [0u8; 96];
-        for (byte_index, byte) in q.iter().enumerate() {
-            for bit in 0..8 {
-                if byte & (0x80 >> bit) != 0 {
-                    out[byte_index * 8 + bit] |= SUBCHANNEL_Q_BIT;
-                }
-            }
-        }
-        out
+    /// Builds the subchannel block of a sector with the given Q channel and
+    /// ones in all other channels.
+    fn subchannel_block(sub_q: &[u8; 12]) -> [u8; 96] {
+        let mut block = [0xFFu8; 96];
+        block[12..24].copy_from_slice(sub_q);
+        block
     }
 
     #[test]
-    fn read_subchannel_q_deinterleaves() {
+    fn read_subchannel_q_returns_the_q_channel() {
         let ccd = "[TRACK 1]\nMODE=1\nINDEX 1=0\n";
         let img: Vec<u8> = (0..2).flat_map(|_| make_raw_data_sector(0x00)).collect();
         let expected_q = [
-            0x41u8, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0xAB, 0xCD,
+            0x41u8, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x28, 0x32,
         ];
         let mut sub = Vec::new();
-        sub.extend_from_slice(&interleave_subq(&expected_q));
+        sub.extend_from_slice(&subchannel_block(&expected_q));
         sub.extend_from_slice(&[0u8; 96]); // Second sector: all zeros.
         let image = CdImage::from_ccd(ccd, img, Some(sub)).unwrap();
         assert_eq!(image.read_subchannel_q(0).unwrap(), expected_q);
