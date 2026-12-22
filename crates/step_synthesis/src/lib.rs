@@ -57,8 +57,7 @@
 //!
 //! A sample source is a stream of samples at a uniform [`Rate`]. Examples are an FM chip, PCM and CD
 //! audio. A [`SampleSource`] writes the samples of one block directly into the mixer. A
-//! [`SampleStream`] keeps samples and rate changes between two blocks. [`StereoMixer::prepare_rates`]
-//! prepares the kernels for streams below 44100 Hz ahead of their first write.
+//! [`SampleStream`] keeps samples and rate changes between two blocks.
 //!
 //! Both logs are generic over a [`SampleFrame`], a mono or a stereo value. [`Delay`] lists the
 //! selectable delays and their limits.
@@ -73,7 +72,6 @@
 //! let pcm_rate = Rate::from_hertz(22_050);
 //!
 //! let mut mixer = StereoMixer::default();
-//! mixer.prepare_rates(&[pcm_rate]);
 //!
 //! // A mono beeper that changes its level at CPU cycles.
 //! let mut beeper = LevelLog::<f32>::new(cycle_clock);

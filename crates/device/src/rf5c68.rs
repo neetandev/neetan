@@ -561,12 +561,6 @@ mod tests {
         chip
     }
 
-    fn new_mixer() -> StereoMixer {
-        let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&[RF5C68_SAMPLE_RATE]);
-        mixer
-    }
-
     fn read_block(chip: &mut Rf5c68, mixer: &mut StereoMixer, end: u64) -> Vec<f32> {
         mixer.open_block(CYCLE_CLOCK.time(end));
         chip.write(mixer, 1.0);
@@ -581,7 +575,7 @@ mod tests {
         const END: u64 = 4_000_000;
         let mut random = Random(3);
         let mut chip = random_chip(&mut random);
-        let mut mixer = new_mixer();
+        let mut mixer = StereoMixer::default();
         let mut output = Vec::new();
         let (mut cycle, mut block_end) = (0, block_cycles);
         while cycle < END {
@@ -899,7 +893,7 @@ mod tests {
         }
         chip.enabled = true;
         chip.channel_on_off = 0xFE;
-        let output = read_block(&mut chip, &mut new_mixer(), 8_000_000);
+        let output = read_block(&mut chip, &mut StereoMixer::default(), 8_000_000);
         let left: Vec<f32> = output.iter().step_by(2).copied().collect();
         let amplitude = 100.0 * 15.0 * 255.0 / 32.0 / 32_768.0;
         let tone = measure_tone(&left, frequency, amplitude, DELAY);
@@ -922,7 +916,7 @@ mod tests {
     fn blocks_make_no_allocation() {
         const BLOCK_CYCLES: u64 = 160_000;
         let mut random = Random(5);
-        let mut mixer = new_mixer();
+        let mut mixer = crate::test_kernels::mixer_with_kernels(&[RF5C68_SAMPLE_RATE]);
         let mut chip = random_chip(&mut random);
         let mut output = vec![0.0; 4_096];
         let mut play = |chip: &mut Rf5c68, blocks: std::ops::Range<u64>| {
@@ -964,8 +958,8 @@ mod tests {
         }
         assert_eq!(restored.next_interrupt_cycle(), chip.next_interrupt_cycle());
         assert_eq!(
-            read_block(&mut restored, &mut new_mixer(), 2_000_000),
-            read_block(&mut chip, &mut new_mixer(), 2_000_000)
+            read_block(&mut restored, &mut StereoMixer::default(), 2_000_000),
+            read_block(&mut chip, &mut StereoMixer::default(), 2_000_000)
         );
     }
 

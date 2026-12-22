@@ -76,31 +76,6 @@ const RESET_BLOCK_BYTES: u32 = 0x8000;
 /// Largest number of parameter bytes of a DSP command.
 const MOST_COMMAND_PARAMETERS: usize = 3;
 
-/// Sample rates of common programs.
-pub const COMMON_DSP_RATES: [Rate; 21] = [
-    Rate::from_hertz(8_000),
-    Rate::from_hertz(11_000),
-    Rate::from_hertz(11_025),
-    Rate::from_hertz(12_000),
-    Rate::from_hertz(16_000),
-    Rate::from_hertz(22_000),
-    Rate::from_hertz(22_050),
-    Rate::from_hertz(24_000),
-    Rate::from_hertz(32_000),
-    Rate::from_hertz(44_000),
-    Rate::new(TIME_CONSTANT_CLOCK_HZ, 100),
-    Rate::new(TIME_CONSTANT_CLOCK_HZ, 91),
-    Rate::new(TIME_CONSTANT_CLOCK_HZ, 90),
-    Rate::new(TIME_CONSTANT_CLOCK_HZ, 63),
-    Rate::new(TIME_CONSTANT_CLOCK_HZ, 62),
-    Rate::new(TIME_CONSTANT_CLOCK_HZ, 50),
-    Rate::new(TIME_CONSTANT_CLOCK_HZ, 46),
-    Rate::new(TIME_CONSTANT_CLOCK_HZ, 45),
-    Rate::new(TIME_CONSTANT_CLOCK_HZ, 32),
-    Rate::new(TIME_CONSTANT_CLOCK_HZ, 31),
-    Rate::new(TIME_CONSTANT_CLOCK_HZ, 23),
-];
-
 const COPYRIGHT_STRING: &[u8] = b"COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.\0";
 
 /// PC/AT mixer register 0x80 value selecting IRQ 5 (bit 1).
@@ -1900,7 +1875,6 @@ mod tests {
             Rate::new(1_000_000, 125),
         ]) {
             let mut mixer = StereoMixer::default();
-            mixer.prepare_rates(&[rate]);
             let mut sb16 = make_playing_sb16();
             write_command(&mut sb16, command, 0);
             write_command(&mut sb16, &[0xC6, 0x00, 0xFF, 0xFF], 0);
@@ -2306,7 +2280,6 @@ mod tests {
     #[test]
     fn playing_makes_no_allocation() {
         let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&COMMON_DSP_RATES);
         let mut sb16 = make_playing_sb16();
         start_opl3_note(&mut sb16, 0);
         write_command(&mut sb16, &[0x41, 0xAC, 0x44, 0xB6, 0x30, 0xFF, 0x0F], 0);

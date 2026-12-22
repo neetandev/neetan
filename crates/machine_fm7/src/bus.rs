@@ -22,7 +22,7 @@ use device::{
     mb61vh010_alu::{AluMemory, Mb61vh010Alu},
     mouse_fm7::MouseFm7,
     psg::Ay38910,
-    soundboard_fm7::{FM_SAMPLE_RATES, Fm7Opn},
+    soundboard_fm7::Fm7Opn,
     video_fm7::{SubMemory, VideoState},
     wd17xx_fdc::{WD17XX_PLATFORM_FM7, Wd17xxFdc},
 };
@@ -392,10 +392,7 @@ impl<T: TraceSink> Fm7Bus<T> {
         };
         let cycle_clock = Clock::new(Rate::from_hertz(model.main_clock_hz()));
         let opn = model.has_opn().then(|| Fm7Opn::new(model.main_clock_hz()));
-        let mut mixer = StereoMixer::default();
-        if opn.is_some() {
-            mixer.prepare_rates(&FM_SAMPLE_RATES);
-        }
+        let mixer = StereoMixer::default();
         let mut bus = Self {
             model,
             clocks,

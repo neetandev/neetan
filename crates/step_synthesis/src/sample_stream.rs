@@ -440,7 +440,9 @@ mod tests {
     #[test]
     fn blocks_make_no_allocation() {
         let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&RATES);
+        for rate in RATES {
+            mixer.impulse_table(rate);
+        }
         let mut stream = new_stream();
         let mut output = [0.0; 4_096];
         let mut play = |stream: &mut SampleStream<f32>, blocks: core::ops::Range<u64>| {

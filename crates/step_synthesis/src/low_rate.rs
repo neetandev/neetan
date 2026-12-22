@@ -10,7 +10,7 @@
 //!
 //! The kernels have rates in steps of 100 Hz. The rate of a stream is rounded down to the rate of its
 //! kernel. The stop band therefore starts at or below the first image of the stream. The pass band edge is
-//! less than 50 Hz lower than the edge for the exact rate. There are 440 kernels for each delay.
+//! less than 50 Hz lower than the edge for the exact rate.
 //!
 //! # Kernel
 //!
@@ -56,6 +56,7 @@
 //! output frequency add up. This happens at rates such as 4000 or 24000 Hz, which divide the output rate.
 
 use std::{
+    fmt,
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -99,10 +100,30 @@ pub(crate) fn kernel_hertz(rate: Rate) -> u32 {
     (rate.whole_hertz() / RATE_STEP * RATE_STEP).max(RATE_STEP)
 }
 
-/// Finds or creates the impulse table of the kernel for `hertz`. A created table comes with its creation time.
+/// Finds or creates the impulse table of the kernel for `hertz`.
 ///
-/// The tables exist until the end of the process. The search takes a lock, and a creation allocates.
-pub(crate) fn low_rate_table(delay: Delay, hertz: u32) -> (&'static [f32], Option<Duration>) {
+/// The tables exist until the end of the process. The search takes a lock. A creation allocates and
+/// logs one information message.
+pub(crate) fn low_rate_table(delay: Delay, hertz: u32) -> &'static [f32] {
+    let (impulse, creation) = find_or_create(delay, hertz);
+    if let Some(creation) = creation {
+        common::info!("{creation}");
+    }
+    impulse
+}
+
+/// Creation of a low rate kernel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KernelCreation {
+    delay: Delay,
+    /// Rate of the kernel in Hz.
+    hertz: u32,
+    /// Time of the design and of the table.
+    creation_time: Duration,
+}
+
+/// Finds the impulse table of the kernel for `hertz` or creates it. A created table comes with its creation.
+fn find_or_create(delay: Delay, hertz: u32) -> (&'static [f32], Option<KernelCreation>) {
     let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
     let found = tables
         .iter()
@@ -122,7 +143,26 @@ pub(crate) fn low_rate_table(delay: Delay, hertz: u32) -> (&'static [f32], Optio
         hertz,
         impulse,
     });
-    (impulse, Some(start.elapsed()))
+    let creation = KernelCreation {
+        delay,
+        hertz,
+        creation_time: start.elapsed(),
+    };
+    (impulse, Some(creation))
+}
+
+impl fmt::Display for KernelCreation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let edge = pass_band_edge(self.delay.taps(), self.hertz);
+        write!(
+            formatter,
+            "created the low rate kernel for {} Hz with a pass band up to {edge:.0} Hz and a delay of \
+             {} frames in {} us",
+            self.hertz,
+            self.delay.frames(),
+            self.creation_time.as_micros()
+        )
+    }
 }
 
 /// Builds the impulse table of `kernel` for the rest of the process.
@@ -276,24 +316,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn prepared_kernel_needs_no_lock() {
+    fn second_request_of_a_selection_needs_no_lock() {
         const RATE: Rate = Rate::from_hertz(8_000);
         let mut selection = KernelSelection::new(Delay::_47);
-        selection.prepare(RATE);
+        let impulse_table = selection.impulse_table(RATE);
         let _other_thread = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(!selection.impulse_table(RATE).is_empty());
+        assert!(std::ptr::eq(selection.impulse_table(RATE), impulse_table));
     }
 
     #[test]
     fn table_is_created_once() {
         const UNIQUE_HERTZ: u32 = 7_100;
-        let (created, creation_time) = low_rate_table(Delay::_31, UNIQUE_HERTZ);
-        assert!(creation_time.is_some());
-        let (found, creation_time) = low_rate_table(Delay::_31, UNIQUE_HERTZ);
-        assert!(creation_time.is_none());
+        let (created, creation) = find_or_create(Delay::_31, UNIQUE_HERTZ);
+        assert!(creation.is_some());
+        let (found, creation) = find_or_create(Delay::_31, UNIQUE_HERTZ);
+        assert_eq!(creation, None);
         assert!(std::ptr::eq(created, found));
-        let (other_delay, creation_time) = low_rate_table(Delay::_15, UNIQUE_HERTZ);
-        assert!(creation_time.is_some());
+        let (other_delay, creation) = find_or_create(Delay::_15, UNIQUE_HERTZ);
+        assert!(creation.is_some());
         assert_eq!(other_delay.len(), 257 * TAPS_FOR_DELAY_15);
+    }
+
+    #[test]
+    fn message_names_the_created_kernel() {
+        let creation = KernelCreation {
+            delay: Delay::_47,
+            hertz: 22_200,
+            creation_time: Duration::from_micros(530),
+        };
+        assert_eq!(
+            creation.to_string(),
+            "created the low rate kernel for 22200 Hz with a pass band up to 9975 Hz and a delay of \
+             47 frames in 530 us"
+        );
     }
 }

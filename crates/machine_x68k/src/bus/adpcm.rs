@@ -120,7 +120,7 @@ impl<T: TraceSink> X68kBus<T> {
 #[cfg(test)]
 mod tests {
     use common::{Bus, CpuMode, M68000AccessSize, M68000FunctionCode};
-    use device::msm6258::{MSM6258_SAMPLE_RATES, Msm6258};
+    use device::msm6258::Msm6258;
     use step_synthesis::StereoMixer;
     use test_support::{encoded_state::overwrite_after, sound::assert_close};
 
@@ -627,7 +627,6 @@ mod tests {
 
         let mut voice = Msm6258::new(bus.cycle_clock);
         let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&MSM6258_SAMPLE_RATES);
         voice.set_output_enable(true, true, 0);
         voice.write_command(0x02, start);
         assert_eq!(voice.next_byte_cycle(), Some(start + BYTE_CYCLES));

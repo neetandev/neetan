@@ -1,7 +1,7 @@
 //! FM-7 / FM-77AV built-in OPN sound: a YM2203 (FM 3ch + SSG 3ch) driven
 //! through the [`OpnFm`] core.
 
-use step_synthesis::{Rate, StereoMixer};
+use step_synthesis::StereoMixer;
 use ymfm_oxide::Ym2203;
 
 use crate::opn_fm::{FmTimerAction, OpnFm, Ym2203RuntimeState};
@@ -9,17 +9,6 @@ use crate::opn_fm::{FmTimerAction, OpnFm, Ym2203RuntimeState};
 /// YM2203 input clock on the FM-7 / FM-77AV: the 4.9152 MHz sound master
 /// clock divided by 4.
 const YM2203_CLOCK_HZ: u32 = 1_228_800;
-
-/// Input clocks of one FM sample for each prescaler value of the YM2203.
-const FM_SAMPLE_CLOCKS: [u32; 3] = [72, 36, 24];
-
-/// FM sample rates of the board, one for each prescaler value. A mixer needs prepared kernels for
-/// the rates below its output rate.
-pub const FM_SAMPLE_RATES: [Rate; 3] = [
-    Rate::new(YM2203_CLOCK_HZ, FM_SAMPLE_CLOCKS[0]),
-    Rate::new(YM2203_CLOCK_HZ, FM_SAMPLE_CLOCKS[1]),
-    Rate::new(YM2203_CLOCK_HZ, FM_SAMPLE_CLOCKS[2]),
-];
 
 /// Prescaler select address setting the /3 FM ratio (SSG clock /2). The FM-7
 /// powers the chip up in this state, which pitch-matches the SSG part to the
@@ -133,9 +122,9 @@ mod tests {
     use crate::opn_fm::OpnChip;
 
     #[test]
-    fn sample_rates_match_the_prescaler_of_the_chip() {
+    fn prescaler_selects_the_sample_clocks() {
         let mut chip = Ym2203::create();
-        for (address, sample_clocks) in [0x2D, 0x2E, 0x2F].into_iter().zip(FM_SAMPLE_CLOCKS) {
+        for (address, sample_clocks) in [0x2D, 0x2E, 0x2F].into_iter().zip([72, 36, 24]) {
             OpnChip::write_address(&mut chip, address);
             assert_eq!(chip.sample_clocks(), sample_clocks);
         }

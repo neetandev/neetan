@@ -13,6 +13,9 @@ use test_support::allocation::CountingAllocator;
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+#[cfg(test)]
+mod test_kernels;
+
 /// Adds direct capture and restore accessors to a state-backed device.
 ///
 /// Use this only when the device's `state` field is its complete authoritative

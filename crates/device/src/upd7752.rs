@@ -713,8 +713,7 @@ mod tests {
 
     #[test]
     fn blocks_make_no_allocation() {
-        let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&[SYNTHESIS_RATE]);
+        let mut mixer = crate::test_kernels::mixer_with_kernels(&[SYNTHESIS_RATE]);
         let mut voice = waiting_voice();
         let mut output = [0.0; 480];
         let mut play_blocks = |voice: &mut Upd7752, blocks: Range<u64>| {
@@ -743,8 +742,7 @@ mod tests {
     fn fastest_register_program_makes_no_allocation() {
         /// Cycles of the fastest store instruction.
         const WRITE_CYCLES: usize = 11;
-        let mut mixer = StereoMixer::default();
-        mixer.prepare_rates(&[SYNTHESIS_RATE]);
+        let mut mixer = crate::test_kernels::mixer_with_kernels(&[SYNTHESIS_RATE]);
         let mut voice = Upd7752::new(CYCLE_CLOCK);
         let mut output = [0.0; 480];
         let mut most_events = 0;
