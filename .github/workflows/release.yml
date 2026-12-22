@@ -26,10 +26,11 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      # The linker embeds the icon resource into the executables.
+      # The linker embeds the icon resource into the executables. Cargo adds the target specific variable to the flags
+      # of `.cargo/config.toml`.
       - name: Build release
         env:
-          RUSTFLAGS: '-C link-arg=${{ github.workspace }}\assets\neetan.res'
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C link-arg=${{ github.workspace }}\assets\neetan.res'
         run: cargo build --release --features sdl3-build-from-source
 
       - name: Locate SDL3 shared library
