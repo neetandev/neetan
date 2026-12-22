@@ -354,8 +354,9 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "common",
- "resampler",
  "save_state",
+ "step_synthesis",
+ "test_support",
 ]
 
 [[package]]
@@ -372,8 +373,9 @@ name = "nuked_sc55_oxide"
 version = "0.1.0"
 dependencies = [
  "common",
- "resampler",
  "save_state",
+ "step_synthesis",
+ "test_support",
 ]
 
 [[package]]
@@ -387,13 +389,6 @@ name = "r7rs"
 version = "2026.12.9"
 dependencies = [
  "common",
-]
-
-[[package]]
-name = "resampler"
-version = "0.1.0"
-dependencies = [
- "save_state",
 ]
 
 [[package]]

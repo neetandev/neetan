@@ -401,6 +401,14 @@ impl Sc55Context {
         self.native_sample_rate
     }
 
+    /// Reserves room for renders of up to `frames` native frames.
+    pub(crate) fn reserve_render(&mut self, frames: usize) {
+        // A render leaves at most one waiting frame.
+        let values = (frames + 1) * 2;
+        let output = &mut self.state.render_output;
+        output.reserve(values.saturating_sub(output.len()));
+    }
+
     pub(crate) fn resource_bindings(&self) -> &[ResourceBinding] {
         &self.resource_bindings
     }
@@ -413,8 +421,13 @@ impl Sc55Context {
         state.attach_resources(&self.state);
     }
 
+    /// Replaces the state. The room for renders stays the same.
     pub(crate) fn restore_state(&mut self, mut state: Sc55State) {
         state.attach_resources(&self.state);
+        let capacity = self.state.render_output.capacity();
+        state
+            .render_output
+            .reserve(capacity.saturating_sub(state.render_output.len()));
         self.state = state;
     }
 }
@@ -456,6 +469,7 @@ impl std::fmt::Display for Sc55ContextError {
 #[cfg(test)]
 mod tests {
     use save_state::{StateDecode, StateDecoder, StateEncode};
+    use test_support::allocation::count_allocations;
 
     use super::*;
 
@@ -526,6 +540,32 @@ mod tests {
 
         let expected = render_frames(&mut context, 500);
         assert!(render_frames(&mut restored, 500) == expected);
+    }
+
+    #[test]
+    fn renders_make_no_allocation() {
+        const MOST_FRAMES: usize = 332;
+        let render = |context: &mut Sc55Context| {
+            let mut output = [0.0; MOST_FRAMES * 2];
+            for frames in [1, MOST_FRAMES, 7, 0, MOST_FRAMES, 331, MOST_FRAMES] {
+                context.render(&mut output[..frames * 2]);
+            }
+        };
+        let mut context = create_noise_context();
+        context.reserve_render(MOST_FRAMES);
+        let (allocations, ()) = count_allocations(|| render(&mut context));
+        assert_eq!(allocations, 0, "first renders");
+
+        let mut bytes = Vec::new();
+        context.capture_state().encode_state(&mut bytes);
+        let mut state = Sc55State::decode_state(&mut StateDecoder::new(&bytes, bytes.len()))
+            .expect("the state is decoded");
+        context.attach_resources(&mut state);
+        let mut restored = create_noise_context();
+        restored.reserve_render(MOST_FRAMES);
+        restored.restore_state(state);
+        let (allocations, ()) = count_allocations(|| render(&mut restored));
+        assert_eq!(allocations, 0, "renders after a restore");
     }
 
     #[test]

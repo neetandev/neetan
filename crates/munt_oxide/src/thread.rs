@@ -23,19 +23,22 @@ use std::{
     time::Duration,
 };
 
-use resampler::{Attenuation, Latency, ResamplerFir, ResamplerFirState};
-use save_state::ResourceBinding;
+use save_state::{ResourceBinding, StateValidationError};
+use step_synthesis::{
+    Clock, OUTPUT_SAMPLE_RATE, Rate, SampleSource, StereoMixer, StereoMixerState,
+};
 
 use crate::{
     context::{MuntContext, MuntContextError},
     state::MuntState,
 };
 
-const OUTPUT_RATE: u32 = 48_000;
+/// Clock of the output frames.
+const OUTPUT_CLOCK: Clock = Clock::new(Rate::from_hertz(OUTPUT_SAMPLE_RATE));
 /// Output frames in the queue and in the running render together. The module lags the
 /// machine by this time.
 const QUEUE_FRAMES: usize = 240;
-/// Most output frames that one pass of the resampler makes.
+/// Most output frames of one pass. A pass renders its native frames in one call.
 const PASS_FRAMES: usize = 240;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MIDI_BUFFER_SIZE: usize = 32768;
@@ -46,7 +49,8 @@ const CHANNELS: usize = 2;
 #[derive(Clone)]
 pub struct MuntWorkerState {
     context: MuntState,
-    resampler: ResamplerFirState,
+    /// Output stream with all frames read.
+    stream: StereoMixerState,
     native_rate: u32,
 }
 
@@ -60,7 +64,7 @@ pub struct MuntActorState {
 
 crate::impl_state_codec!(MuntWorkerState {
     context,
-    resampler,
+    stream,
     native_rate,
 });
 
@@ -384,7 +388,7 @@ fn render_actor_main(
     response_sender: SyncSender<MuntResponse>,
 ) {
     let mut output_stream = OutputStream::new(native_rate);
-    let mut prepared: Option<(MuntState, ResamplerFir)> = None;
+    let mut prepared: Option<(MuntState, StereoMixerState)> = None;
     let initial_context_state = context.capture_state();
 
     while let Ok(command) = command_receiver.recv() {
@@ -409,7 +413,7 @@ fn render_actor_main(
             MuntCommand::Capture => {
                 let state = MuntWorkerState {
                     context: context.capture_state(),
-                    resampler: output_stream.resampler.capture_state(),
+                    stream: output_stream.capture_state(),
                     native_rate,
                 };
                 if response_sender
@@ -426,15 +430,11 @@ fn render_actor_main(
                     Err("MT-32 native sample rate differs".to_owned())
                 } else if let Err(error) = state.context.validate_for_restore() {
                     Err(error)
+                } else if let Err(error) = output_stream.validate_state(&state.stream) {
+                    Err(error.to_string())
                 } else {
-                    let mut candidate_resampler = new_resampler(native_rate);
-                    match candidate_resampler.restore_state(state.resampler) {
-                        Ok(()) => {
-                            prepared = Some((state.context, candidate_resampler));
-                            Ok(())
-                        }
-                        Err(error) => Err(error.to_string()),
-                    }
+                    prepared = Some((state.context, state.stream));
+                    Ok(())
                 };
                 if response_sender
                     .send(MuntResponse::RestorePrepared(result))
@@ -444,9 +444,10 @@ fn render_actor_main(
                 }
             }
             MuntCommand::CommitRestore => {
-                if let Some((state, candidate_resampler)) = prepared.take() {
+                if let Some((state, stream)) = prepared.take()
+                    && output_stream.restore_state(stream).is_ok()
+                {
                     context.restore_state(state);
-                    output_stream.resampler = candidate_resampler;
                 }
                 if response_sender
                     .send(MuntResponse::RestoreCommitted)
@@ -463,7 +464,7 @@ fn render_actor_main(
             }
             MuntCommand::Reset => {
                 context.restore_state(initial_context_state.clone());
-                output_stream.resampler = new_resampler(native_rate);
+                output_stream = OutputStream::new(native_rate);
                 prepared = None;
                 if response_sender.send(MuntResponse::ResetComplete).is_err() {
                     break;
@@ -482,16 +483,26 @@ fn silent_queue() -> Vec<f32> {
 }
 
 /// Converter from the native stream to an exact number of output frames.
+///
+/// Native frame `n` has the time `n / native rate` since the start of the output. A mixer with the
+/// common delay converts the native frames to output frames.
 struct OutputStream {
-    resampler: ResamplerFir,
+    mixer: StereoMixer,
+    native_clock: Clock,
+    /// Native frames of one pass.
     native_buffer: Vec<f32>,
 }
 
 impl OutputStream {
+    /// Creates a stream at the start of the output and prepares the kernel for `native_rate`.
     fn new(native_rate: u32) -> Self {
+        let native_clock = Clock::new(Rate::from_hertz(native_rate));
+        let mut mixer = StereoMixer::default();
+        mixer.prepare_rates(&[native_clock.rate()]);
         Self {
-            resampler: new_resampler(native_rate),
-            native_buffer: Vec::new(),
+            mixer,
+            native_clock,
+            native_buffer: Vec::with_capacity(most_native_frames(native_rate) * CHANNELS),
         }
     }
 
@@ -499,27 +510,54 @@ impl OutputStream {
     /// these output frames need.
     fn render(&mut self, audio: &mut [f32], mut render_native: impl FnMut(&mut [f32], u32)) {
         for pass in audio.chunks_mut(PASS_FRAMES * CHANNELS) {
-            let native_frames = self.resampler.required_input_frames(pass.len() / CHANNELS);
+            let start = self.mixer.next_block_start();
+            let pass_frames = (pass.len() / CHANNELS) as u64;
+            let end = OUTPUT_CLOCK.time(start.frame().saturating_add(pass_frames));
+            let first_native_frame = self.native_clock.ticks_before(start);
+            let native_frames = self
+                .native_clock
+                .ticks_before(end)
+                .saturating_sub(first_native_frame) as usize;
             self.native_buffer.resize(native_frames * CHANNELS, 0.0);
             if native_frames > 0 {
                 render_native(&mut self.native_buffer, native_frames as u32);
             }
-            let result = self.resampler.resample(&self.native_buffer, pass);
-            debug_assert_eq!(result.ok(), Some((self.native_buffer.len(), pass.len())));
+            let mut source = SampleSource::new(
+                self.native_clock.rate(),
+                self.native_clock.time(first_native_frame),
+            );
+            self.mixer.open_block(end);
+            let native = self.native_buffer.as_chunks::<CHANNELS>().0;
+            source.write_stereo(&mut self.mixer, [1.0; 2], native);
+            self.mixer.read(1.0, pass);
         }
+    }
+
+    /// Captures the state between two passes.
+    fn capture_state(&self) -> StereoMixerState {
+        self.mixer.capture_state()
+    }
+
+    /// Checks if `state` belongs to a stream with the same delay and has all frames read.
+    fn validate_state(&self, state: &StereoMixerState) -> Result<(), StateValidationError> {
+        self.mixer.validate_state(state)?;
+        if state.unread_frames() > 0 {
+            return Err(StateValidationError::new("output stream has unread frames"));
+        }
+        Ok(())
+    }
+
+    /// Replaces the state after its validation.
+    fn restore_state(&mut self, state: StereoMixerState) -> Result<(), StateValidationError> {
+        self.validate_state(&state)?;
+        self.mixer.restore_state(state)
     }
 }
 
-fn new_resampler(native_rate: u32) -> ResamplerFir {
-    let mut resampler = ResamplerFir::new_from_hz(
-        CHANNELS,
-        native_rate,
-        OUTPUT_RATE,
-        Latency::default(),
-        Attenuation::default(),
-    );
-    resampler.prime();
-    resampler
+/// Most native frames of one pass at `native_rate`.
+fn most_native_frames(native_rate: u32) -> usize {
+    let native_clock = Clock::new(Rate::from_hertz(native_rate));
+    native_clock.ticks_until(OUTPUT_CLOCK.time(PASS_FRAMES as u64)) as usize
 }
 
 /// Errors returned by the MT-32 actor.
@@ -566,6 +604,14 @@ impl std::error::Error for MuntError {}
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::TAU;
+
+    use test_support::{
+        allocation::count_allocations,
+        encoded_state::overwrite_after,
+        sound::{ANALYSIS_FRAMES, measure_aliasing, measure_tone, rise_frame},
+    };
+
     use super::*;
 
     fn create_actor(
@@ -665,43 +711,157 @@ mod tests {
         }
     }
 
-    /// Renders a native tone in outputs of `sizes` and returns the native frame count.
-    fn render_tone(native_rate: u32, sizes: &[usize]) -> (Vec<f32>, u64) {
-        let mut stream = OutputStream::new(native_rate);
-        let mut native_count = 0;
-        let mut output = Vec::new();
-        for frames in sizes {
-            let mut audio = vec![0.0; frames * CHANNELS];
-            stream.render(&mut audio, |buffer, frames| {
-                assert_eq!(buffer.len(), frames as usize * CHANNELS);
-                for frame in buffer.as_chunks_mut::<CHANNELS>().0 {
-                    let time = native_count as f64 / f64::from(native_rate);
-                    frame.fill((time * 1_000.0 * std::f64::consts::TAU).sin() as f32);
-                    native_count += 1;
-                }
-            });
-            output.extend(audio);
+    /// Frequency of the test tone. The analyzed output holds a whole number of its periods.
+    const TONE_HERTZ: f64 = 48_000.0 / ANALYSIS_FRAMES as f64 * 341.0;
+    /// Native rates of the MT-32 and of the SC-55 models.
+    const NATIVE_RATES: [u32; 3] = [32_000, 64_000, 66_207];
+
+    /// Output stream of a native tone on the left and a constant level on the right channel.
+    struct ToneStream {
+        stream: OutputStream,
+        native_rate: u32,
+        /// Rendered native frames.
+        native_frames: u64,
+    }
+
+    impl ToneStream {
+        /// Creates a stream at the start of the output.
+        fn new(native_rate: u32) -> Self {
+            Self {
+                stream: OutputStream::new(native_rate),
+                native_rate,
+                native_frames: 0,
+            }
         }
-        (output, native_count)
+
+        /// Renders outputs of `sizes` and returns them in one piece.
+        fn render(&mut self, sizes: &[usize]) -> Vec<f32> {
+            let mut output = Vec::new();
+            for frames in sizes {
+                let mut audio = vec![0.0; frames * CHANNELS];
+                self.stream.render(&mut audio, |buffer, frames| {
+                    assert_eq!(buffer.len(), frames as usize * CHANNELS);
+                    for frame in buffer.as_chunks_mut::<CHANNELS>().0 {
+                        let time = self.native_frames as f64 / f64::from(self.native_rate);
+                        *frame = [(time * TONE_HERTZ * TAU).sin() as f32 * 0.5, 0.25];
+                        self.native_frames += 1;
+                    }
+                });
+                output.extend(audio);
+            }
+            output
+        }
+
+        /// Continues the stream from an encoded copy of its state.
+        fn restored(&self) -> Self {
+            let encoded = save_state::encode_runtime_state(&self.stream.capture_state());
+            let mut stream = OutputStream::new(self.native_rate);
+            stream
+                .restore_state(save_state::decode_runtime_state(&encoded, 1 << 20).unwrap())
+                .unwrap();
+            Self { stream, ..*self }
+        }
     }
 
     #[test]
     fn native_frames_follow_the_output_frames() {
-        let sizes: Vec<usize> = [240, 239, 0, 1, 7, 1_000]
+        let sizes: Vec<usize> = [240, 239, 0, 1, 7, 1_000, 241, 5_000]
             .into_iter()
             .cycle()
             .take(3_000)
             .collect();
         let frames: usize = sizes.iter().sum();
-        for native_rate in [32_000, 64_000, 66_207] {
-            let (output, native_count) = render_tone(native_rate, &sizes);
+        for native_rate in NATIVE_RATES {
+            let mut split = ToneStream::new(native_rate);
+            let output = split.render(&sizes);
             assert_eq!(output.len(), frames * CHANNELS);
-            let expected = frames as u64 * u64::from(native_rate) / u64::from(OUTPUT_RATE);
-            assert!(native_count.abs_diff(expected) <= 2, "{native_count}");
-            let (whole, _) = render_tone(native_rate, &[frames]);
-            for (sample, expected) in output.iter().zip(&whole) {
-                assert!((sample - expected).abs() < 1e-5, "{sample} {expected}");
+            let expected = (frames as u64 * u64::from(native_rate)).div_ceil(48_000);
+            assert_eq!(split.native_frames, expected);
+            assert_eq!(output, ToneStream::new(native_rate).render(&[frames]));
+        }
+    }
+
+    #[test]
+    fn tone_has_the_common_delay_and_full_level() {
+        const DELAY: usize = 47;
+        for native_rate in NATIVE_RATES {
+            let output = ToneStream::new(native_rate).render(&[240; 100]);
+            let (left, right): (Vec<f32>, Vec<f32>) = output
+                .as_chunks::<CHANNELS>()
+                .0
+                .iter()
+                .map(|[left, right]| (*left, *right))
+                .unzip();
+            let tone = measure_tone(&left, TONE_HERTZ, 0.5, DELAY);
+            assert!(tone.gain.abs() < 0.01, "{native_rate} Hz: {tone:?}");
+            assert!(
+                (tone.delay - DELAY as f64).abs() < 1e-3,
+                "{native_rate} Hz: {tone:?}"
+            );
+            assert!(measure_aliasing(&left, &[TONE_HERTZ]) < -85.0);
+            // The level of a native frame starts half of a native period before its time.
+            let rise = rise_frame(&right, 0.25, DELAY) + 24_000.0 / f64::from(native_rate);
+            assert!(rise.abs() < 0.01, "{native_rate} Hz: {rise}");
+        }
+    }
+
+    #[test]
+    fn encoded_state_continues_bit_identically() {
+        let sizes = [240, 7, 1_000, 239];
+        for native_rate in NATIVE_RATES {
+            let mut stream = ToneStream::new(native_rate);
+            stream.render(&sizes);
+            let mut restored = stream.restored();
+            let expected = stream.render(&sizes);
+            assert!(expected.iter().any(|level| level.abs() > 0.4));
+            assert_eq!(restored.render(&sizes), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_states_are_rejected() {
+        const END_FRAME: u64 = 12_345;
+        let mut mixer = StereoMixer::default();
+        mixer.open_block(OUTPUT_CLOCK.time(END_FRAME));
+        mixer.read(1.0, &mut [0.0; 2 * CHANNELS]);
+        let unread = mixer.capture_state();
+        // The unread frames follow the next frame and the block number.
+        let mut encoded = save_state::encode_runtime_state(&unread);
+        let pattern = [END_FRAME.to_le_bytes(), 1_u64.to_le_bytes()].concat();
+        overwrite_after(&mut encoded, &pattern, pattern.len(), &0_u64.to_le_bytes());
+        let short_history = save_state::decode_runtime_state(&encoded, 1 << 20).unwrap();
+
+        let mut target = ToneStream::new(32_000);
+        let mut untouched = ToneStream::new(32_000);
+        target.render(&[300]);
+        untouched.render(&[300]);
+        let valid = target.stream.capture_state();
+        for state in [unread, short_history] {
+            assert!(target.stream.validate_state(&state).is_err());
+            assert!(target.stream.restore_state(state).is_err());
+            assert_eq!(target.stream.capture_state(), valid);
+        }
+        assert_eq!(target.render(&[500]), untouched.render(&[500]));
+    }
+
+    #[test]
+    fn renders_make_no_allocation() {
+        let sizes = [1, 7, 239, 240, 241, 1_000, 0, 5_000];
+        let mut audio = vec![0.0; 5_000 * CHANNELS];
+        let mut render = |stream: &mut OutputStream| {
+            for frames in sizes {
+                stream.render(&mut audio[..frames * CHANNELS], |buffer, _| {
+                    buffer.fill(0.5)
+                });
             }
+        };
+        for native_rate in NATIVE_RATES {
+            let mut stream = ToneStream::new(native_rate);
+            let (allocations, ()) = count_allocations(|| render(&mut stream.stream));
+            assert_eq!(allocations, 0, "{native_rate} Hz: first renders");
+            let mut restored = stream.restored();
+            let (allocations, ()) = count_allocations(|| render(&mut restored.stream));
+            assert_eq!(allocations, 0, "{native_rate} Hz: renders after a restore");
         }
     }
 }
