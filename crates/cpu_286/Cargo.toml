@@ -8,9 +8,11 @@ license = "0BSD"
 rust-version.workspace = true
 
 [features]
-verification = ["zlib-rs"]
+verification = []
 
 [dependencies]
 common.workspace = true
 save_state.workspace = true
-zlib-rs = { workspace = true, optional = true }
+
+[dev-dependencies]
+deflate.workspace = true

@@ -70,9 +70,9 @@ name = "cpu"
 version = "0.1.0"
 dependencies = [
  "common",
+ "deflate",
  "save_state",
  "softfloat",
- "zlib-rs",
 ]
 
 [[package]]
@@ -80,8 +80,8 @@ name = "cpu_286"
 version = "0.1.0"
 dependencies = [
  "common",
+ "deflate",
  "save_state",
- "zlib-rs",
 ]
 
 [[package]]
@@ -89,8 +89,8 @@ name = "cpu_68k"
 version = "0.1.0"
 dependencies = [
  "common",
+ "deflate",
  "save_state",
- "zlib-rs",
 ]
 
 [[package]]
@@ -98,8 +98,8 @@ name = "cpu_808x"
 version = "0.1.0"
 dependencies = [
  "common",
+ "deflate",
  "save_state",
- "zlib-rs",
 ]
 
 [[package]]
@@ -107,8 +107,8 @@ name = "cpu_vx0"
 version = "0.1.0"
 dependencies = [
  "common",
+ "deflate",
  "save_state",
- "zlib-rs",
 ]
 
 [[package]]
@@ -116,12 +116,16 @@ name = "cpu_z80"
 version = "0.1.0"
 dependencies = [
  "common",
+ "deflate",
  "save_state",
- "zlib-rs",
 ]
 
 [[package]]
 name = "create_font"
+version = "0.1.0"
+
+[[package]]
+name = "deflate"
 version = "0.1.0"
 
 [[package]]
@@ -535,9 +539,3 @@ version = "0.1.0"
 dependencies = [
  "save_state",
 ]
-
-[[package]]
-name = "zlib-rs"
-version = "0.6.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
