@@ -1,7 +1,6 @@
 //! Primary SDL3 rendering backend built on the SDL3 GPU API.
 
 use common::{Context, OptionContext, error, info};
-use gui::Instance;
 use sdl3::{
     gpu::{
         ColorTargetDescriptor, GpuCopyPass, GpuGraphicsPipeline, RawWindow, SDL_FColor,
@@ -15,10 +14,9 @@ use sdl3::{
 use crate::{
     DisplayAspectMode, Error, GraphicsEngine, Overlay, PC98_NATIVE_HEIGHT, PC98_NATIVE_WIDTH,
     RenderInstructions, Result, Scaling,
-    access_lights::{AccessLights, LIGHT_COUNT, lit_lights, place_access_lights},
     device::{DeviceResources, create as create_device_resources},
-    fitted_destination, native_target_size,
-    overlay::{OverlayRenderer, light_instance},
+    native_target_size,
+    overlay::OverlayRenderer,
     pipeline,
     pipeline::{PresentUniforms, ScaleMode},
 };
@@ -39,14 +37,14 @@ struct FrameSource<'a> {
     crt: bool,
     composite: bool,
     composite_phase: u32,
-    access_lights: AccessLights,
 }
 
 /// Resources owned only between `on_resume` and `on_destroy_surface`.
 struct RenderState {
     pipeline: GpuGraphicsPipeline,
-    /// The overlay resources. `None` after a failure, and the overlay stays
-    /// off until the surface is created again. They drop before the device.
+    /// The overlay resources. `None` when their creation failed, and the
+    /// overlay stays off until the surface is created again. They drop before
+    /// the device.
     overlay: Option<OverlayRenderer>,
     resources: DeviceResources,
     swapchain_is_srgb: bool,
@@ -205,26 +203,6 @@ impl GraphicsEngine for ModernSdlGpuBackend {
             .as_ref()
             .map_or(0, |source| source.composite_phase);
 
-        let mut light_instances = [Instance::default(); LIGHT_COUNT];
-        let mut light_count = 0;
-        if let Some(source) = frame_source.as_ref()
-            && !source.access_lights.is_dark()
-        {
-            let aspect_ratio = f64::from(source.source_size[0]) / f64::from(source.source_size[1]);
-            let frame = fitted_destination(output_width, output_height, aspect_ratio);
-            let layout = place_access_lights(
-                output_width,
-                output_height,
-                frame,
-                source.access_lights.scale,
-            );
-            for light in lit_lights(source.access_lights, layout) {
-                light_instances[light_count] = light_instance(light, output_width, output_height);
-                light_count += 1;
-            }
-        }
-        let lights = &light_instances[..light_count];
-
         let overlay_draw = {
             let copy_pass = command_buffer.begin_copy_pass();
             if let Some(source) = frame_source.as_ref()
@@ -232,24 +210,18 @@ impl GraphicsEngine for ModernSdlGpuBackend {
             {
                 error!("Framebuffer upload failed: {error:#}");
             }
-            match &mut state.overlay {
-                Some(renderer) if overlay.is_some() || !lights.is_empty() => {
+            match (overlay, &mut state.overlay) {
+                (Some(overlay), Some(renderer)) => {
                     match renderer.upload(
                         &state.resources.device,
                         &copy_pass,
                         overlay,
-                        lights,
                         output_width,
                         output_height,
                     ) {
                         Ok(draw) => draw,
-                        Err(error) if overlay.is_none() => {
-                            error!("Access lights skipped: {error:#}");
-                            None
-                        }
                         Err(error) => {
-                            error!("Overlay disabled: {error:#}");
-                            state.overlay = None;
+                            error!("Overlay skipped: {error:#}");
                             None
                         }
                     }
@@ -356,7 +328,6 @@ impl ModernSdlGpuBackend {
             crt: instructions.crt,
             composite: instructions.composite,
             composite_phase: instructions.composite_phase,
-            access_lights: instructions.access_lights,
         })
     }
 }

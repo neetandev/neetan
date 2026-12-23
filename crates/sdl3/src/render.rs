@@ -1,9 +1,7 @@
 use std::{ffi::c_void, marker::PhantomData};
 
 use sdl3_sys::{
-    blendmode::{
-        SDL_BLENDMODE_BLEND, SDL_BLENDMODE_BLEND_PREMULTIPLIED, SDL_BLENDMODE_NONE, SDL_BlendMode,
-    },
+    blendmode::{SDL_BLENDMODE_BLEND_PREMULTIPLIED, SDL_BlendMode},
     pixels::SDL_PixelFormat,
     properties::SDL_GetNumberProperty,
     rect::{SDL_FRect, SDL_Rect},
@@ -38,10 +36,6 @@ impl ScaleMode {
 /// Blend mode used when a texture is drawn onto the rendering target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlendMode {
-    /// No blending: the texture replaces the target.
-    None,
-    /// Alpha blending of straight alpha color.
-    Blend,
     /// Alpha blending of premultiplied alpha color.
     BlendPremultiplied,
 }
@@ -50,8 +44,6 @@ impl BlendMode {
     /// Returns the matching SDL blend mode.
     fn to_ffi(self) -> SDL_BlendMode {
         match self {
-            Self::None => SDL_BLENDMODE_NONE,
-            Self::Blend => SDL_BLENDMODE_BLEND,
             Self::BlendPremultiplied => SDL_BLENDMODE_BLEND_PREMULTIPLIED,
         }
     }
@@ -212,37 +204,6 @@ impl Renderer {
         }
         // Safety: renderer pointer is valid.
         let ok = unsafe { ffi::SDL_RenderClear(self.ptr) };
-        if !ok {
-            return Err(crate::get_error());
-        }
-        Ok(())
-    }
-
-    /// Sets the blend mode of the fill and line drawing operations.
-    pub fn set_draw_blend_mode(&self, mode: BlendMode) -> Result<(), Error> {
-        // Safety: renderer pointer is valid.
-        let ok = unsafe { ffi::SDL_SetRenderDrawBlendMode(self.ptr, mode.to_ffi()) };
-        if !ok {
-            return Err(crate::get_error());
-        }
-        Ok(())
-    }
-
-    /// Sets the color of the fill and line drawing operations.
-    pub fn set_draw_color(&self, r: u8, g: u8, b: u8, a: u8) -> Result<(), Error> {
-        // Safety: renderer pointer is valid.
-        let ok = unsafe { ffi::SDL_SetRenderDrawColor(self.ptr, r, g, b, a) };
-        if !ok {
-            return Err(crate::get_error());
-        }
-        Ok(())
-    }
-
-    /// Fills a rectangle with the draw color and the draw blend mode.
-    pub fn fill_rect(&self, rect: Rect) -> Result<(), Error> {
-        let frect = rect.to_sdl_frect();
-        // Safety: renderer pointer is valid; the rect pointer is a local ref.
-        let ok = unsafe { ffi::SDL_RenderFillRect(self.ptr, &frect) };
         if !ok {
             return Err(crate::get_error());
         }

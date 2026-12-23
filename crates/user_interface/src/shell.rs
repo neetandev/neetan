@@ -562,17 +562,25 @@ fn restore_position(
     Some(area)
 }
 
-/// Renders the frame of `session`, and the GUI scene over it while an
-/// overlay of the session is open. A panic while reading the frame ends the
+/// Renders the frame of `session`. While an overlay of the session is open,
+/// the GUI scene draws over the frame. Otherwise the lit access lights draw
+/// over it or in its border. A panic while reading the frame ends the
 /// session.
 fn render_session_frame(session: &mut Session, host: &mut Host) {
-    let overlay_shown = session.overlay_open();
-    let result = match session.render_instructions(host.scale_factor) {
+    let result = match session.render_instructions() {
         Ok(instructions) => {
-            let overlay = if overlay_shown {
+            let overlay = if session.overlay_open() {
                 host.gui.as_ref().map(GuiHost::overlay)
             } else {
-                None
+                let aspect_ratio = session
+                    .display_aspect_mode()
+                    .display_aspect_ratio(instructions.width, instructions.height);
+                host.access_lights.draw(
+                    session.access_lights(Instant::now()),
+                    host.window.size_in_pixels(),
+                    aspect_ratio,
+                    host.scale_factor,
+                )
             };
             host.graphics_engine
                 .render_frame(&host.window, Some(&instructions), overlay)
