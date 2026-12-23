@@ -44,12 +44,12 @@ const HDD_HEADS: u8 = 8;
 const HDD_SECTORS_PER_TRACK: u8 = 17;
 
 #[derive(Clone, Copy)]
-struct TestFileSpec<'a> {
-    name: [u8; 11],
-    data: &'a [u8],
-    attributes: u8,
-    time: u16,
-    date: u16,
+pub struct TestFileSpec<'a> {
+    pub name: [u8; 11],
+    pub data: &'a [u8],
+    pub attributes: u8,
+    pub time: u16,
+    pub date: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -213,7 +213,10 @@ fn create_d88_floppy_image(
     device::floppy::FloppyImage::from_d88(disk)
 }
 
-fn build_test_floppy_image(name: &str, files: &[TestFileSpec<'_>]) -> device::floppy::FloppyImage {
+pub fn build_test_floppy_image(
+    name: &str,
+    files: &[TestFileSpec<'_>],
+) -> device::floppy::FloppyImage {
     let mut disk_data = vec![0u8; FLOPPY_TOTAL_SECTORS * FLOPPY_SECTOR_SIZE];
     write_standard_floppy_boot_sector(&mut disk_data[0..FLOPPY_SECTOR_SIZE]);
 

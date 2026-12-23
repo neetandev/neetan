@@ -475,6 +475,219 @@ fn child_with_output_redirected_to_nul_inherits_only_the_standard_handles() {
     assert_screen_lacks(&machine, "LEAKED", "the redirect handle must not leak");
 }
 
+/// Builds a file of a test floppy.
+fn test_file(name: [u8; 11], data: &[u8]) -> TestFileSpec<'_> {
+    TestFileSpec {
+        name,
+        data,
+        attributes: 0x20,
+        time: TEST_FILE_TIME,
+        date: TEST_FILE_DATE,
+    }
+}
+
+/// Runs `batch` from drive A. Drive B holds `program` as `RUNME.COM` and
+/// `input` as `INPUT.TXT`.
+fn run_batch_with_program_and_input(
+    batch: &[u8],
+    program: &[u8],
+    input: &[u8],
+) -> machine_98::Pc9801Ra {
+    let files = [
+        test_file(*b"RUNME   COM", program),
+        test_file(*b"INPUT   TXT", input),
+    ];
+    run_test_batch_with_two_floppy_images(
+        create_test_floppy_with_program(b"TEST    BAT", batch),
+        build_test_floppy_image("INPUT", &files),
+    )
+}
+
+#[test]
+fn external_command_reads_lines_of_the_redirected_input_file() {
+    #[rustfmt::skip]
+    let read_two_lines_com: &[u8] = &[
+        0xBA, 0x00, 0x02,             // MOV DX, 0200h
+        0xBF, 0x00, 0x02,             // MOV DI, 0200h
+        0xC6, 0x05, 0x40,             // MOV BYTE [DI], 40h
+        0xB4, 0x0A,                   // MOV AH, 0Ah
+        0xCD, 0x21,                   // INT 21h
+        0xB4, 0x0A,                   // MOV AH, 0Ah
+        0xCD, 0x21,                   // INT 21h
+        0x8A, 0x45, 0x01,             // MOV AL, [DI+1]
+        0xB4, 0x4C,                   // MOV AH, 4Ch
+        0xCD, 0x21,                   // INT 21h
+    ];
+    let machine = run_batch_with_program_and_input(
+        b"@ECHO OFF\r\nB:\\RUNME.COM <B:\\INPUT.TXT\r\nIF ERRORLEVEL 6 GOTO END\r\nIF ERRORLEVEL 5 ECHO FIVEBYTES\r\n:END\r\n",
+        read_two_lines_com,
+        b"FIRST LINE\r\nLINE2\r\n",
+    );
+    assert_screen_contains(
+        &machine,
+        "FIVEBYTES",
+        "the second read should return the second line without the line feed of the first line",
+    );
+}
+
+#[test]
+fn character_input_functions_read_the_redirected_input_file() {
+    const DIGIT_SUM: u8 = 250;
+    #[rustfmt::skip]
+    let sum_characters_com: &[u8] = &[
+        0x30, 0xDB,                   // XOR BL, BL
+        0xB4, 0x01,                   // MOV AH, 01h
+        0xCD, 0x21,                   // INT 21h
+        0x00, 0xC3,                   // ADD BL, AL
+        0xB4, 0x07,                   // MOV AH, 07h
+        0xCD, 0x21,                   // INT 21h
+        0x00, 0xC3,                   // ADD BL, AL
+        0xB4, 0x08,                   // MOV AH, 08h
+        0xCD, 0x21,                   // INT 21h
+        0x00, 0xC3,                   // ADD BL, AL
+        0xB4, 0x0B,                   // MOV AH, 0Bh
+        0xCD, 0x21,                   // INT 21h
+        0xFE, 0xC0,                   // INC AL
+        0x75, 0x26,                   // JNZ fail
+        0xB4, 0x06,                   // MOV AH, 06h
+        0xB2, 0xFF,                   // MOV DL, FFh
+        0xCD, 0x21,                   // INT 21h
+        0x74, 0x1E,                   // JZ fail
+        0x00, 0xC3,                   // ADD BL, AL
+        0xB8, 0x08, 0x0C,             // MOV AX, 0C08h
+        0xCD, 0x21,                   // INT 21h
+        0x00, 0xC3,                   // ADD BL, AL
+        0xB4, 0x0B,                   // MOV AH, 0Bh
+        0xCD, 0x21,                   // INT 21h
+        0x08, 0xC0,                   // OR AL, AL
+        0x75, 0x0D,                   // JNZ fail
+        0xB4, 0x06,                   // MOV AH, 06h
+        0xCD, 0x21,                   // INT 21h
+        0x75, 0x07,                   // JNZ fail
+        0x88, 0xD8,                   // MOV AL, BL
+        0xB4, 0x4C,                   // MOV AH, 4Ch
+        0xCD, 0x21,                   // INT 21h
+        0x90,                         // NOP
+        0xB8, 0x00, 0x4C,             // fail: MOV AX, 4C00h
+        0xCD, 0x21,                   // INT 21h
+    ];
+    let batch = format!(
+        "@ECHO OFF\r\nB:\\RUNME.COM <B:\\INPUT.TXT\r\nIF ERRORLEVEL {} GOTO END\r\nIF ERRORLEVEL {DIGIT_SUM} ECHO SUMOK\r\n:END\r\n",
+        DIGIT_SUM + 1
+    );
+    let machine = run_batch_with_program_and_input(batch.as_bytes(), sum_characters_com, b"01234");
+    assert_screen_contains(
+        &machine,
+        "SUMOK",
+        "every character input function should read the redirected file up to its end",
+    );
+}
+
+#[test]
+fn input_redirect_restores_stdin_for_the_next_external_command() {
+    #[rustfmt::skip]
+    let stdin_device_information_com: &[u8] = &[
+        0xB8, 0x00, 0x44,             // MOV AX, 4400h
+        0x31, 0xDB,                   // XOR BX, BX
+        0xCD, 0x21,                   // INT 21h
+        0x88, 0xD0,                   // MOV AL, DL
+        0xB4, 0x4C,                   // MOV AH, 4Ch
+        0xCD, 0x21,                   // INT 21h
+    ];
+    let machine = run_batch_with_program_and_input(
+        b"@ECHO OFF\r\nB:\\RUNME.COM <B:\\INPUT.TXT\r\nIF NOT ERRORLEVEL 128 ECHO DISKFILE\r\nB:\\RUNME.COM\r\nIF ERRORLEVEL 128 ECHO CONSOLE\r\n",
+        stdin_device_information_com,
+        b"INPUT",
+    );
+    assert_screen_contains(
+        &machine,
+        "DISKFILE",
+        "the standard input of the redirected command should be the file",
+    );
+    assert_screen_contains(
+        &machine,
+        "CONSOLE",
+        "the standard input of the next command should be the console",
+    );
+}
+
+#[test]
+fn blocking_input_functions_return_the_end_of_file_mark_behind_the_last_byte() {
+    #[rustfmt::skip]
+    let sum_past_the_end_com: &[u8] = &[
+        0x30, 0xDB,                   // XOR BL, BL
+        0xB4, 0x08,                   // MOV AH, 08h
+        0xCD, 0x21,                   // INT 21h
+        0x00, 0xC3,                   // ADD BL, AL
+        0xB4, 0x08,                   // MOV AH, 08h
+        0xCD, 0x21,                   // INT 21h
+        0x00, 0xC3,                   // ADD BL, AL
+        0xB4, 0x07,                   // MOV AH, 07h
+        0xCD, 0x21,                   // INT 21h
+        0x00, 0xC3,                   // ADD BL, AL
+        0x88, 0xD8,                   // MOV AL, BL
+        0xB4, 0x4C,                   // MOV AH, 4Ch
+        0xCD, 0x21,                   // INT 21h
+    ];
+    let batch = b"@ECHO OFF\r\nB:\\RUNME.COM <B:\\INPUT.TXT\r\nIF ERRORLEVEL 102 GOTO NUL\r\nIF ERRORLEVEL 101 ECHO FILEEND\r\n:NUL\r\nB:\\RUNME.COM <NUL\r\nIF ERRORLEVEL 79 GOTO END\r\nIF ERRORLEVEL 78 ECHO NULEND\r\n:END\r\n";
+    let machine = run_batch_with_program_and_input(batch, sum_past_the_end_com, b"1");
+    assert_screen_contains(&machine, "FILEEND", "a file should end with 1Ah");
+    assert_screen_contains(&machine, "NULEND", "the NUL device should give 1Ah");
+}
+
+#[test]
+fn piped_command_gets_only_its_own_input_file() {
+    #[rustfmt::skip]
+    let report_standard_input_com: &[u8] = &[
+        0xB8, 0x00, 0x44,             // MOV AX, 4400h
+        0x31, 0xDB,                   // XOR BX, BX
+        0xCD, 0x21,                   // INT 21h
+        0xF6, 0xC2, 0x80,             // TEST DL, 80h
+        0xBA, 0x1B, 0x01,             // MOV DX, 011Bh
+        0x74, 0x03,                   // JZ print
+        0xBA, 0x25, 0x01,             // MOV DX, 0125h
+        0xB4, 0x09,                   // print: MOV AH, 09h
+        0xCD, 0x21,                   // INT 21h
+        0xB8, 0x00, 0x4C,             // MOV AX, 4C00h
+        0xCD, 0x21,                   // INT 21h
+        b'F', b'I', b'L', b'E', b'S', b'T', b'D', b'I', b'N', b'$',
+        b'C', b'O', b'N', b'S', b'T', b'D', b'I', b'N', b'$',
+    ];
+    let files = [
+        test_file(*b"RUNME   COM", report_standard_input_com),
+        test_file(*b"INPUT   TXT", b"INPUT"),
+    ];
+    let mut machine = boot_hle_with_two_floppy_images(
+        build_test_floppy_image("EMPTY", &[]),
+        build_test_floppy_image("INPUT", &files),
+    );
+    submit_command(&mut machine, b"B:\r");
+    submit_command(&mut machine, b"CLS\r");
+
+    type_string_long(&mut machine, b"VER <INPUT.TXT\r");
+    machine.run_for(30_000_000);
+    type_string_long(&mut machine, b"RUNME | VER\r");
+    machine.run_for(30_000_000);
+    assert_screen_contains(
+        &machine,
+        "CONSTDIN",
+        "the input file of the previous line should not reach the piped command",
+    );
+    assert_screen_lacks(
+        &machine,
+        "FILESTDIN",
+        "no command of the first two lines has an input file",
+    );
+
+    type_string_long(&mut machine, b"RUNME <INPUT.TXT | VER\r");
+    machine.run_for(30_000_000);
+    assert_screen_contains(
+        &machine,
+        "FILESTDIN",
+        "the first command of a pipe should read its input file",
+    );
+}
+
 #[test]
 fn batch_if_can_run_external_program() {
     let first_floppy_image = create_test_floppy_with_program(

@@ -3,8 +3,8 @@
 use common::warn;
 
 use crate::{
-    CpuAccess, DiskIo, DosState, DriveIo, FarPointer, MemoryAccess, NeetanDos, SegmentRegister,
-    device_chain,
+    CpuAccess, DiskIo, DosState, DriveIo, ERROR_INVALID_DRIVE, FarPointer, MemoryAccess, NeetanDos,
+    STANDARD_INPUT_HANDLE, SegmentRegister, device_chain,
     device_request::{COMMAND_IOCTL_INPUT, COMMAND_IOCTL_OUTPUT},
     dos::{StdoutRoute, route_for_character_device},
     filesystem::{
@@ -50,7 +50,7 @@ fn read_dword(mem: &dyn MemoryAccess, addr: u32) -> u32 {
 }
 
 /// Character device that an open of a device name reaches.
-struct CharacterDeviceOpen {
+pub(crate) struct CharacterDeviceOpen {
     /// Name field of the SFT entry.
     sft_name: [u8; 11],
     /// Device driver header.
@@ -95,7 +95,7 @@ fn path_device_name(path: &[u8]) -> Option<[u8; 8]> {
 /// Returns the character device of the device chain whose name matches the
 /// last component of `path`. `AUX` and `PRN` fall back to the NUL device
 /// when the chain holds no such device.
-fn path_character_device(
+pub(crate) fn path_character_device(
     memory: &dyn MemoryAccess,
     path: &[u8],
     nul: FarPointer,
@@ -486,145 +486,9 @@ impl NeetanDos {
     ) {
         let path_addr = cpu.linear_address(SegmentRegister::DS, cpu.dx());
         let open_mode = cpu.ax() as u8;
-        let access_mode = open_mode & OPEN_ACCESS_MASK;
         let path = DosState::read_asciiz(memory, path_addr, 128);
-        let is_ems_probe = path_is_ems_device(&path)
-            && self.state.ems_enabled
-            && self
-                .state
-                .memory_manager
-                .as_ref()
-                .is_some_and(|mm| mm.is_ems_enabled());
-        let is_xms_probe = self.state.xms_enabled && path_is_xms_device(&path);
 
-        let result = (|| -> Result<u16, u16> {
-            if is_ems_probe {
-                let (handle, sft_index) = self.state.allocate_handle(memory)?;
-                self.write_sft_for_character_device(
-                    memory,
-                    sft_index,
-                    b"EMMXXXX0   ",
-                    FarPointer::new(
-                        self.state.dos_data_segment(),
-                        self.state.self_boot_layout().ems_device,
-                    ),
-                    tables::SFT_DEVINFO_DRIVER_CHAR
-                        | tables::SFT_DEVINFO_CHAR
-                        | tables::SFT_DEVINFO_EOF
-                        | tables::SFT_DEVINFO_IOCTL,
-                    open_mode as u16,
-                );
-                return Ok(handle);
-            }
-            if is_xms_probe {
-                let (handle, sft_index) = self.state.allocate_handle(memory)?;
-                self.write_sft_for_character_device(
-                    memory,
-                    sft_index,
-                    b"XMSXXXX0   ",
-                    FarPointer::new(
-                        self.state.dos_data_segment(),
-                        self.state.self_boot_layout().xms_device,
-                    ),
-                    tables::SFT_DEVINFO_DRIVER_CHAR
-                        | tables::SFT_DEVINFO_CHAR
-                        | tables::SFT_DEVINFO_EOF
-                        | tables::SFT_DEVINFO_IOCTL,
-                    open_mode as u16,
-                );
-                return Ok(handle);
-            }
-            if self.has_builtin_cdrom_device(&*disk)
-                && path_is_cdrom_device(&path, &self.state.mscdex.device_name)
-            {
-                let (handle, sft_index) = self.state.allocate_handle(memory)?;
-                self.write_sft_for_character_device(
-                    memory,
-                    sft_index,
-                    &cdrom_sft_name(&self.state.mscdex.device_name),
-                    FarPointer::new(
-                        self.state.dos_data_segment(),
-                        self.state.self_boot_layout().cdrom_device,
-                    ),
-                    tables::SFT_DEVINFO_DRIVER_CHAR
-                        | tables::SFT_DEVINFO_CHAR
-                        | tables::SFT_DEVINFO_EOF
-                        | tables::SFT_DEVINFO_IOCTL,
-                    open_mode as u16,
-                );
-                return Ok(handle);
-            }
-            let nul = FarPointer::new(
-                self.state.dos_data_segment(),
-                self.state.nul_device_offset(),
-            );
-            if let Some(device) = path_character_device(memory, &path, nul) {
-                let (handle, sft_index) = self.state.allocate_handle(memory)?;
-                self.write_sft_for_character_device(
-                    memory,
-                    sft_index,
-                    &device.sft_name,
-                    device.device,
-                    device.device_info,
-                    open_mode as u16,
-                );
-                return Ok(handle);
-            }
-
-            let read_path =
-                filesystem::resolve_read_file_path(&mut self.state, &path, memory, disk)?;
-            let drive_index = read_path.drive_index;
-
-            if drive_index == 25 {
-                if access_mode != 0x00 {
-                    return Err(0x0005); // Z: is read-only
-                }
-                let (_, _, fcb_name) =
-                    filesystem::resolve_file_path(&mut self.state, &path, memory, disk)?;
-                let ventry = self
-                    .state
-                    .virtual_drive
-                    .find_entry(&fcb_name)
-                    .ok_or(0x0002u16)?;
-                let (handle, sft_index) = self.state.allocate_handle(memory)?;
-                self.write_sft_for_virtual_file(memory, sft_index, ventry, open_mode as u16);
-                return Ok(handle);
-            }
-
-            let entry = find_read_entry(&self.state, &read_path, disk)?.ok_or(0x0002u16)?;
-            if entry.attribute & fat_dir::ATTR_DIRECTORY != 0 {
-                return Err(0x0005);
-            }
-            let (handle, sft_index) = self.state.allocate_handle(memory)?;
-            match &entry.source {
-                ReadDirEntrySource::Fat(entry) => {
-                    self.write_sft_for_file(
-                        memory,
-                        sft_index,
-                        entry,
-                        drive_index,
-                        open_mode as u16,
-                    );
-                    self.state.open_iso_files[sft_index as usize] = None;
-                }
-                ReadDirEntrySource::Iso(entry) => {
-                    if access_mode != 0x00 {
-                        return Err(0x0005);
-                    }
-                    self.write_sft_for_iso_file(
-                        memory,
-                        sft_index,
-                        entry,
-                        drive_index,
-                        open_mode as u16,
-                    );
-                    self.state.open_iso_files[sft_index as usize] = Some(entry.clone());
-                }
-            }
-            Ok(handle)
-        })();
-
-        match result {
+        match self.open_path(memory, disk, &path, open_mode) {
             Ok(handle) => {
                 cpu.set_ax(handle);
                 self.state.set_iret_carry(cpu, memory, false);
@@ -634,6 +498,144 @@ impl NeetanDos {
                 self.state.set_iret_carry(cpu, memory, true);
             }
         }
+    }
+
+    /// Opens the device or the file `path` with the mode of `INT 21h AH=3Dh`
+    /// and returns its handle in the current PSP.
+    pub(crate) fn open_path(
+        &mut self,
+        memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
+        path: &[u8],
+        open_mode: u8,
+    ) -> Result<u16, u16> {
+        let access_mode = open_mode & OPEN_ACCESS_MASK;
+        let is_ems_probe = path_is_ems_device(path)
+            && self.state.ems_enabled
+            && self
+                .state
+                .memory_manager
+                .as_ref()
+                .is_some_and(|mm| mm.is_ems_enabled());
+        let is_xms_probe = self.state.xms_enabled && path_is_xms_device(path);
+
+        if is_ems_probe {
+            let (handle, sft_index) = self.state.allocate_handle(memory)?;
+            self.write_sft_for_character_device(
+                memory,
+                sft_index,
+                b"EMMXXXX0   ",
+                FarPointer::new(
+                    self.state.dos_data_segment(),
+                    self.state.self_boot_layout().ems_device,
+                ),
+                tables::SFT_DEVINFO_DRIVER_CHAR
+                    | tables::SFT_DEVINFO_CHAR
+                    | tables::SFT_DEVINFO_EOF
+                    | tables::SFT_DEVINFO_IOCTL,
+                open_mode as u16,
+            );
+            return Ok(handle);
+        }
+        if is_xms_probe {
+            let (handle, sft_index) = self.state.allocate_handle(memory)?;
+            self.write_sft_for_character_device(
+                memory,
+                sft_index,
+                b"XMSXXXX0   ",
+                FarPointer::new(
+                    self.state.dos_data_segment(),
+                    self.state.self_boot_layout().xms_device,
+                ),
+                tables::SFT_DEVINFO_DRIVER_CHAR
+                    | tables::SFT_DEVINFO_CHAR
+                    | tables::SFT_DEVINFO_EOF
+                    | tables::SFT_DEVINFO_IOCTL,
+                open_mode as u16,
+            );
+            return Ok(handle);
+        }
+        if self.has_builtin_cdrom_device(&*disk)
+            && path_is_cdrom_device(path, &self.state.mscdex.device_name)
+        {
+            let (handle, sft_index) = self.state.allocate_handle(memory)?;
+            self.write_sft_for_character_device(
+                memory,
+                sft_index,
+                &cdrom_sft_name(&self.state.mscdex.device_name),
+                FarPointer::new(
+                    self.state.dos_data_segment(),
+                    self.state.self_boot_layout().cdrom_device,
+                ),
+                tables::SFT_DEVINFO_DRIVER_CHAR
+                    | tables::SFT_DEVINFO_CHAR
+                    | tables::SFT_DEVINFO_EOF
+                    | tables::SFT_DEVINFO_IOCTL,
+                open_mode as u16,
+            );
+            return Ok(handle);
+        }
+        let nul = FarPointer::new(
+            self.state.dos_data_segment(),
+            self.state.nul_device_offset(),
+        );
+        if let Some(device) = path_character_device(memory, path, nul) {
+            let (handle, sft_index) = self.state.allocate_handle(memory)?;
+            self.write_sft_for_character_device(
+                memory,
+                sft_index,
+                &device.sft_name,
+                device.device,
+                device.device_info,
+                open_mode as u16,
+            );
+            return Ok(handle);
+        }
+
+        let read_path = filesystem::resolve_read_file_path(&mut self.state, path, memory, disk)?;
+        let drive_index = read_path.drive_index;
+
+        if drive_index == 25 {
+            if access_mode != 0x00 {
+                return Err(0x0005); // Z: is read-only
+            }
+            let (_, _, fcb_name) =
+                filesystem::resolve_file_path(&mut self.state, path, memory, disk)?;
+            let ventry = self
+                .state
+                .virtual_drive
+                .find_entry(&fcb_name)
+                .ok_or(0x0002u16)?;
+            let (handle, sft_index) = self.state.allocate_handle(memory)?;
+            self.write_sft_for_virtual_file(memory, sft_index, ventry, open_mode as u16);
+            return Ok(handle);
+        }
+
+        let entry = find_read_entry(&self.state, &read_path, disk)?.ok_or(0x0002u16)?;
+        if entry.attribute & fat_dir::ATTR_DIRECTORY != 0 {
+            return Err(0x0005);
+        }
+        let (handle, sft_index) = self.state.allocate_handle(memory)?;
+        match &entry.source {
+            ReadDirEntrySource::Fat(entry) => {
+                self.write_sft_for_file(memory, sft_index, entry, drive_index, open_mode as u16);
+                self.state.open_iso_files[sft_index as usize] = None;
+            }
+            ReadDirEntrySource::Iso(entry) => {
+                if access_mode != 0x00 {
+                    return Err(0x0005);
+                }
+                self.write_sft_for_iso_file(
+                    memory,
+                    sft_index,
+                    entry,
+                    drive_index,
+                    open_mode as u16,
+                );
+                self.state.open_iso_files[sft_index as usize] = Some(entry.clone());
+            }
+        }
+        Ok(handle)
     }
 
     /// AH=3Eh: Close file handle.
@@ -679,10 +681,7 @@ impl NeetanDos {
             } else {
                 ref_count as u8
             };
-            self.state.free_handle(handle, memory);
-            if ref_count <= 1 {
-                self.state.open_iso_files[sft_index as usize] = None;
-            }
+            self.state.release_handle(handle, memory);
             Ok(close_code)
         })();
 
@@ -725,74 +724,14 @@ impl NeetanDos {
             return;
         }
 
-        let result = (|| -> Result<u16, u16> {
-            let sft_index = self.state.handle_to_sft_index(handle, memory)?;
-            let sft_addr = self
-                .state
-                .sft_entry_addr(sft_index, memory)
-                .ok_or(ERROR_INVALID_HANDLE)?;
-
-            let dev_info = memory.read_word(sft_addr + tables::SFT_ENT_DEV_INFO);
-            if dev_info & tables::SFT_DEVINFO_CHAR != 0 {
-                return Ok(0);
-            }
-
-            // File read
-            let drive_index = (dev_info & 0x003F) as u8;
-            let file_size = read_dword(memory, sft_addr + tables::SFT_ENT_FILE_SIZE);
-            let mut position = read_dword(memory, sft_addr + tables::SFT_ENT_FILE_POS);
-
-            if position >= file_size || count == 0 {
-                return Ok(0);
-            }
-
-            if drive_index == 25 {
-                let mut name = [0u8; 11];
-                memory.read_block(sft_addr + tables::SFT_ENT_NAME, &mut name);
-                let content = self
-                    .state
-                    .virtual_drive
-                    .file_content(&name)
-                    .ok_or(0x0005u16)?;
-                let bytes_to_read = count.min(file_size - position) as usize;
-                let start = position as usize;
-                let end = (start + bytes_to_read).min(content.len());
-                let actual = end.saturating_sub(start);
-                if actual > 0 {
-                    memory.write_block(buf_addr, &content[start..end]);
-                }
-                position += actual as u32;
-                write_dword(memory, sft_addr + tables::SFT_ENT_FILE_POS, position);
-                return Ok(actual as u16);
-            }
-
-            let bytes_to_read = count.min(file_size - position) as usize;
-            if let Some(entry) = self.state.open_iso_files[sft_index as usize].as_ref() {
-                let cdrom = self.state.drive_cdrom(drive_index, disk);
-                let read_data = iso9660::read_file_chunk(entry, position, bytes_to_read, &cdrom)?;
-                memory.write_block(buf_addr, &read_data);
-                position = position.saturating_add(read_data.len() as u32);
-                write_dword(memory, sft_addr + tables::SFT_ENT_FILE_POS, position);
-                return Ok(read_data.len() as u16);
-            }
-
-            let start_cluster = memory.read_word(sft_addr + tables::SFT_ENT_START_CLUSTER);
-            if start_cluster < 2 {
-                return Ok(0);
-            }
-            let vol = self.state.fat_volumes[drive_index as usize]
-                .as_ref()
-                .ok_or(0x000Fu16)?;
-            let mut cursor = FatFileCursor::with_position(start_cluster, file_size, position);
-            let read_data = cursor.read_chunk(vol, disk, bytes_to_read)?;
-            memory.write_block(buf_addr, &read_data);
-            position = cursor.position();
-
-            // Update SFT position
-            write_dword(memory, sft_addr + tables::SFT_ENT_FILE_POS, position);
-
-            Ok(read_data.len() as u16)
-        })();
+        let result = self
+            .state
+            .handle_to_sft_index(handle, memory)
+            .and_then(|sft_index| self.read_sft_file(memory, disk, sft_index, count))
+            .map(|data| {
+                memory.write_block(buf_addr, &data);
+                data.len() as u16
+            });
 
         match result {
             Ok(read_count) => {
@@ -804,6 +743,88 @@ impl NeetanDos {
                 self.state.set_iret_carry(cpu, memory, true);
             }
         }
+    }
+
+    /// Reads up to `count` bytes at the file position of the SFT entry
+    /// `sft_index` and advances the position. A character device and the end
+    /// of the file give no bytes.
+    pub(crate) fn read_sft_file(
+        &mut self,
+        memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
+        sft_index: u8,
+        count: u32,
+    ) -> Result<Vec<u8>, u16> {
+        let sft_addr = self
+            .state
+            .sft_entry_addr(sft_index, memory)
+            .ok_or(ERROR_INVALID_HANDLE)?;
+        let dev_info = memory.read_word(sft_addr + tables::SFT_ENT_DEV_INFO);
+        if dev_info & tables::SFT_DEVINFO_CHAR != 0 {
+            return Ok(Vec::new());
+        }
+
+        let drive_index = (dev_info & tables::SFT_DEVINFO_DRIVE_MASK) as u8;
+        let file_size = read_dword(memory, sft_addr + tables::SFT_ENT_FILE_SIZE);
+        let position = read_dword(memory, sft_addr + tables::SFT_ENT_FILE_POS);
+        if position >= file_size || count == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes_to_read = count.min(file_size - position) as usize;
+
+        let data = if drive_index == 25 {
+            let mut name = [0u8; 11];
+            memory.read_block(sft_addr + tables::SFT_ENT_NAME, &mut name);
+            let content = self
+                .state
+                .virtual_drive
+                .file_content(&name)
+                .ok_or(ERROR_ACCESS_DENIED)?;
+            let start = (position as usize).min(content.len());
+            let end = (start + bytes_to_read).min(content.len());
+            content[start..end].to_vec()
+        } else if let Some(entry) = self.state.open_iso_files[usize::from(sft_index)].as_ref() {
+            let cdrom = self.state.drive_cdrom(drive_index, disk);
+            iso9660::read_file_chunk(entry, position, bytes_to_read, &cdrom)?
+        } else {
+            let start_cluster = memory.read_word(sft_addr + tables::SFT_ENT_START_CLUSTER);
+            if start_cluster < 2 {
+                return Ok(Vec::new());
+            }
+            let volume = self.state.fat_volumes[usize::from(drive_index)]
+                .as_ref()
+                .ok_or(ERROR_INVALID_DRIVE)?;
+            let mut cursor = FatFileCursor::with_position(start_cluster, file_size, position);
+            cursor.read_chunk(volume, disk, bytes_to_read)?
+        };
+        let position = position.saturating_add(data.len() as u32);
+        write_dword(memory, sft_addr + tables::SFT_ENT_FILE_POS, position);
+        Ok(data)
+    }
+
+    /// Returns the SFT index of the file behind the standard input handle. The
+    /// NUL device counts as an empty file. Any other character device and a
+    /// closed handle return `None`.
+    pub(crate) fn standard_input_file(&self, memory: &dyn MemoryAccess) -> Option<u8> {
+        let sft_index = self
+            .state
+            .handle_to_sft_index(STANDARD_INPUT_HANDLE, memory)
+            .ok()?;
+        let sft_addr = self.state.sft_entry_addr(sft_index, memory)?;
+        let dev_info = memory.read_word(sft_addr + tables::SFT_ENT_DEV_INFO);
+        let is_nul = dev_info & tables::SFT_DEVINFO_NUL != 0;
+        (dev_info & tables::SFT_DEVINFO_CHAR == 0 || is_nul).then_some(sft_index)
+    }
+
+    /// Returns true when the file position of the SFT entry `sft_index` is in
+    /// front of the end of the file.
+    pub(crate) fn sft_file_has_data(&self, memory: &dyn MemoryAccess, sft_index: u8) -> bool {
+        self.state
+            .sft_entry_addr(sft_index, memory)
+            .is_some_and(|sft_addr| {
+                read_dword(memory, sft_addr + tables::SFT_ENT_FILE_POS)
+                    < read_dword(memory, sft_addr + tables::SFT_ENT_FILE_SIZE)
+            })
     }
 
     /// AH=40h: Write to file or device. A character device in cooked mode

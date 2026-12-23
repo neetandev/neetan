@@ -241,6 +241,15 @@ const DPB_NOT_ACCESSED: u8 = 0xFF;
 /// Value of a free JFN entry.
 const FREE_JFT_ENTRY: u8 = 0xFF;
 
+/// Handle of the standard input.
+pub(crate) const STANDARD_INPUT_HANDLE: u16 = 0;
+
+/// Handle of the standard output.
+pub(crate) const STANDARD_OUTPUT_HANDLE: u16 = 1;
+
+/// Open mode of `INT 21h AH=3Dh` for read access.
+const OPEN_MODE_READ: u8 = 0x00;
+
 /// DPB access flag of an accessed drive.
 const DPB_ACCESSED: u8 = 0x00;
 
@@ -1560,10 +1569,17 @@ impl NeetanDos {
         // Handle pending EXEC from shell dispatch.
         if let Some(exec) = shell.pending_exec.take() {
             let exec_result = self
-                .setup_shell_output_redirect(memory, &mut shell, exec.output_redirect.as_ref())
+                .setup_shell_input_redirect(memory, disk, &mut shell, exec.input_file.as_deref())
+                .and_then(|()| {
+                    self.setup_shell_output_redirect(
+                        memory,
+                        &mut shell,
+                        exec.output_redirect.as_ref(),
+                    )
+                })
                 .and_then(|()| self.exec_from_shell(cpu, memory, disk, &exec.path, &exec.tail));
             if let Err(error_code) = exec_result {
-                shell.restore_child_output_redirect(
+                shell.restore_child_redirects(
                     &mut self.state,
                     &mut IoAccess {
                         console: &mut self.console,
@@ -1606,13 +1622,45 @@ impl NeetanDos {
             return Ok(());
         }
 
-        let saved_stdout_sft = self.state.read_jft_entry(1, memory)?;
-        let (redirect_handle, redirect_sft) = self.open_nul_device_handle(memory)?;
-        self.state.write_jft_entry(1, redirect_sft, memory)?;
+        let (redirect_handle, _) = self.open_nul_device_handle(memory)?;
+        shell.child_output_redirect =
+            Some(self.redirect_shell_handle(memory, STANDARD_OUTPUT_HANDLE, redirect_handle)?);
+        Ok(())
+    }
+
+    /// Opens `input_file` as the standard input that the next child process
+    /// of the shell inherits.
+    fn setup_shell_input_redirect(
+        &mut self,
+        memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
+        shell: &mut shell::Shell,
+        input_file: Option<&[u8]>,
+    ) -> Result<(), u16> {
+        let Some(input_file) = input_file else {
+            return Ok(());
+        };
+        let redirect_handle = self.open_path(memory, disk, input_file, OPEN_MODE_READ)?;
+        shell.child_input_redirect =
+            Some(self.redirect_shell_handle(memory, STANDARD_INPUT_HANDLE, redirect_handle)?);
+        Ok(())
+    }
+
+    /// Transfers the SFT entry of `redirect_handle` to `standard_handle` and
+    /// frees the JFN entry of `redirect_handle`.
+    fn redirect_shell_handle(
+        &mut self,
+        memory: &mut dyn MemoryAccess,
+        standard_handle: u16,
+        redirect_handle: u16,
+    ) -> Result<shell::ChildHandleRedirect, u16> {
+        let saved_sft = self.state.read_jft_entry(standard_handle, memory)?;
+        let redirect_sft = self.state.read_jft_entry(redirect_handle, memory)?;
+        self.state
+            .write_jft_entry(standard_handle, redirect_sft, memory)?;
         self.state
             .write_jft_entry(redirect_handle, FREE_JFT_ENTRY, memory)?;
-        shell.child_output_redirect = Some(shell::ChildOutputRedirect { saved_stdout_sft });
-        Ok(())
+        Ok(shell::ChildHandleRedirect { saved_sft })
     }
 
     /// Points the standard handles 0, 1 and 2 of the current PSP to one SFT
@@ -3215,6 +3263,19 @@ impl DosState {
             if ref_count > 0 {
                 mem.write_word(sft_addr + tables::SFT_ENT_REF_COUNT, ref_count - 1);
             }
+        }
+    }
+
+    /// Frees a handle and forgets the CD-ROM file of an SFT entry that no
+    /// handle references any more.
+    pub(crate) fn release_handle(&mut self, handle: u16, memory: &mut dyn MemoryAccess) {
+        let sft_index = self.handle_to_sft_index(handle, memory);
+        self.free_handle(handle, memory);
+        if let Ok(sft_index) = sft_index
+            && let Some(sft_addr) = self.sft_entry_addr(sft_index, memory)
+            && memory.read_word(sft_addr + tables::SFT_ENT_REF_COUNT) == 0
+        {
+            self.open_iso_files[usize::from(sft_index)] = None;
         }
     }
 

@@ -104,15 +104,15 @@ impl NeetanDos {
             0x00 => {
                 self.terminate_process(cpu, memory, 0, 0);
             }
-            0x01 => self.int21h_01h_keyboard_input_with_echo(cpu, memory),
+            0x01 => self.int21h_01h_keyboard_input_with_echo(cpu, memory, disk),
             0x02 => self.int21h_02h_display_character(cpu, memory),
-            0x06 => self.int21h_06h_direct_console_io(cpu, memory),
-            0x07 => self.int21h_07h_direct_char_input(cpu, memory),
-            0x08 => self.int21h_08h_char_input_no_echo(cpu, memory),
+            0x06 => self.int21h_06h_direct_console_io(cpu, memory, disk),
+            0x07 => self.int21h_07h_direct_char_input(cpu, memory, disk),
+            0x08 => self.int21h_08h_char_input_no_echo(cpu, memory, disk),
             0x09 => self.int21h_09h_display_string(cpu, memory),
-            0x0A => self.int21h_0ah_buffered_input(cpu, memory),
+            0x0A => self.int21h_0ah_buffered_input(cpu, memory, disk),
             0x0B => self.int21h_0bh_check_keyboard_status(cpu, memory),
-            0x0C => self.int21h_0ch_flush_and_invoke(cpu, memory),
+            0x0C => self.int21h_0ch_flush_and_invoke(cpu, memory, disk),
             0x0D => self.int21h_0dh_disk_reset(cpu, disk),
             0x0E => self.int21h_0eh_select_drive(cpu, memory),
             0x19 => self.int21h_19h_get_current_drive(cpu),
@@ -403,6 +403,38 @@ impl NeetanDos {
         !self.state.pending_key_bytes.is_empty() || self.keyboard().status_is_current()
     }
 
+    /// Reads one byte of the standard input: the next byte of a redirected
+    /// file or a key byte. The end of the file and a read error give the end
+    /// of file mark. Returns `None` while no key waits.
+    fn read_standard_input_byte(
+        &mut self,
+        memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
+    ) -> Option<u8> {
+        let Some(sft_index) = self.standard_input_file(memory) else {
+            return self.read_input_byte(memory);
+        };
+        let byte = self
+            .read_sft_file(memory, disk, sft_index, 1)
+            .ok()
+            .and_then(|data| data.first().copied());
+        Some(byte.unwrap_or(tables::END_OF_FILE_MARK))
+    }
+
+    /// Returns true if the standard input has a byte ready.
+    fn standard_input_available(&mut self, memory: &dyn MemoryAccess) -> bool {
+        match self.standard_input_file(memory) {
+            Some(sft_index) => self.sft_file_has_data(memory, sft_index),
+            None => self.input_byte_available(memory),
+        }
+    }
+
+    /// Returns true when the status of the standard input needs no call of
+    /// the console driver.
+    fn standard_input_is_current(&mut self, memory: &dyn MemoryAccess) -> bool {
+        self.standard_input_file(memory).is_some() || self.input_status_is_current()
+    }
+
     /// Looks up the escape sequence for a hardware scan code in the function key map.
     /// Returns the sequence bytes (up to the first NUL), or None if not a mapped key.
     fn lookup_fnkey_sequence(&self, scan: u8) -> Option<Vec<u8>> {
@@ -439,22 +471,24 @@ impl NeetanDos {
         Some(seq)
     }
 
-    /// AH=01h: Keyboard input with echo (blocking).
-    /// Waits for a key, echoes it, returns AL = character.
+    /// AH=01h: Standard input with echo (blocking).
+    /// Waits for a character, echoes it, returns AL = character.
     fn int21h_01h_keyboard_input_with_echo(
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
     ) {
-        self.int21h_01h_keyboard_input_with_echo_inner(cpu, memory);
+        self.int21h_01h_keyboard_input_with_echo_inner(cpu, memory, disk);
     }
 
     fn int21h_01h_keyboard_input_with_echo_inner(
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
     ) -> bool {
-        match self.read_input_byte(memory) {
+        match self.read_standard_input_byte(memory, disk) {
             Some(ch) => {
                 self.echo_kernel_byte(memory, ch);
                 cpu.set_ax((cpu.ax() & 0xFF00) | ch as u16);
@@ -474,22 +508,30 @@ impl NeetanDos {
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
     ) {
-        self.int21h_06h_direct_console_io_inner(cpu, memory);
+        self.int21h_06h_direct_console_io_inner(cpu, memory, disk);
     }
 
     fn int21h_06h_direct_console_io_inner(
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
     ) -> bool {
         let dl = (cpu.dx() & 0xFF) as u8;
         if dl == 0xFF {
-            if !self.input_byte_available(memory) && !self.input_status_is_current() {
+            let available = self.standard_input_available(memory);
+            if !available && !self.standard_input_is_current(memory) {
                 self.wait_for_console_input(cpu, memory);
                 return false;
             }
-            match self.read_input_byte(memory) {
+            let input = if available {
+                self.read_standard_input_byte(memory, disk)
+            } else {
+                None
+            };
+            match input {
                 Some(ch) => {
                     cpu.set_ax((cpu.ax() & 0xFF00) | ch as u16);
                     set_iret_zf(cpu, memory, false);
@@ -526,21 +568,23 @@ impl NeetanDos {
     }
 
     /// AH=07h: Direct character input without echo (blocking, no Ctrl+C check).
-    /// Waits for a key, returns AL = character.
+    /// Waits for a character of the standard input, returns AL = character.
     fn int21h_07h_direct_char_input(
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
     ) {
-        self.int21h_07h_direct_char_input_inner(cpu, memory);
+        self.int21h_07h_direct_char_input_inner(cpu, memory, disk);
     }
 
     fn int21h_07h_direct_char_input_inner(
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
     ) -> bool {
-        match self.read_input_byte(memory) {
+        match self.read_standard_input_byte(memory, disk) {
             Some(ch) => {
                 cpu.set_ax((cpu.ax() & 0xFF00) | ch as u16);
                 true
@@ -553,21 +597,23 @@ impl NeetanDos {
     }
 
     /// AH=08h: Character input without echo (blocking, with Ctrl+C check).
-    /// Waits for a key, returns AL = character.
+    /// Waits for a character of the standard input, returns AL = character.
     fn int21h_08h_char_input_no_echo(
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
     ) {
-        self.int21h_08h_char_input_no_echo_inner(cpu, memory);
+        self.int21h_08h_char_input_no_echo_inner(cpu, memory, disk);
     }
 
     fn int21h_08h_char_input_no_echo_inner(
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
     ) -> bool {
-        match self.read_input_byte(memory) {
+        match self.read_standard_input_byte(memory, disk) {
             Some(ch) => {
                 cpu.set_ax((cpu.ax() & 0xFF00) | ch as u16);
                 true
@@ -579,20 +625,22 @@ impl NeetanDos {
         }
     }
 
-    /// AH=0Ah: Buffered keyboard input (blocking, with echo).
+    /// AH=0Ah: Buffered standard input (blocking, with echo).
     /// DS:DX -> buffer: byte[0]=max chars, byte[1]=actual count, byte[2+]=data.
     fn int21h_0ah_buffered_input(
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
     ) {
-        self.int21h_0ah_buffered_input_inner(cpu, memory);
+        self.int21h_0ah_buffered_input_inner(cpu, memory, disk);
     }
 
     fn int21h_0ah_buffered_input_inner(
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
     ) -> bool {
         if self.state.buffered_input.is_none() {
             let buffer_addr = cpu.linear_address(SegmentRegister::DS, cpu.dx());
@@ -607,7 +655,7 @@ impl NeetanDos {
             });
         }
 
-        let ch = match self.read_input_byte(memory) {
+        let ch = match self.read_standard_input_byte(memory, disk) {
             Some(ch) => ch,
             None => {
                 self.wait_for_console_input(cpu, memory);
@@ -633,6 +681,8 @@ impl NeetanDos {
                 self.state.buffered_input = None;
                 return true;
             }
+            // The line feed behind the previous line of a redirected file.
+            LineKey::LineFeed if pos == 0 && self.standard_input_file(memory).is_some() => {}
             LineKey::LineFeed => self.echo_new_line(memory),
             LineKey::Backspace => {
                 if pos > 0 {
@@ -664,15 +714,15 @@ impl NeetanDos {
         false
     }
 
-    /// AH=0Bh: Check keyboard status (non-blocking).
-    /// Returns AL = FFh if key available, 00h if not.
+    /// AH=0Bh: Check standard input status (non-blocking).
+    /// Returns AL = FFh if a character is available, 00h if not.
     fn int21h_0bh_check_keyboard_status(
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
     ) {
-        let available = self.input_byte_available(memory);
-        if !available && !self.input_status_is_current() {
+        let available = self.standard_input_available(memory);
+        if !available && !self.standard_input_is_current(memory) {
             self.wait_for_console_input(cpu, memory);
             return;
         }
@@ -686,12 +736,15 @@ impl NeetanDos {
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
     ) {
         let input_function = match self.state.flush_input_function {
             Some(input_function) => input_function,
             None => {
-                self.keyboard().flush(memory);
-                self.state.pending_key_bytes.clear();
+                if self.standard_input_file(memory).is_none() {
+                    self.keyboard().flush(memory);
+                    self.state.pending_key_bytes.clear();
+                }
                 let input_function = (cpu.ax() & 0xFF) as u8;
                 self.state.flush_input_function = Some(input_function);
                 input_function
@@ -699,11 +752,11 @@ impl NeetanDos {
         };
 
         let completed = match input_function {
-            0x01 => self.int21h_01h_keyboard_input_with_echo_inner(cpu, memory),
-            0x06 => self.int21h_06h_direct_console_io_inner(cpu, memory),
-            0x07 => self.int21h_07h_direct_char_input_inner(cpu, memory),
-            0x08 => self.int21h_08h_char_input_no_echo_inner(cpu, memory),
-            0x0A => self.int21h_0ah_buffered_input_inner(cpu, memory),
+            0x01 => self.int21h_01h_keyboard_input_with_echo_inner(cpu, memory, disk),
+            0x06 => self.int21h_06h_direct_console_io_inner(cpu, memory, disk),
+            0x07 => self.int21h_07h_direct_char_input_inner(cpu, memory, disk),
+            0x08 => self.int21h_08h_char_input_no_echo_inner(cpu, memory, disk),
+            0x0A => self.int21h_0ah_buffered_input_inner(cpu, memory, disk),
             _ => true,
         };
 
@@ -2150,7 +2203,7 @@ mod tests {
         cpu.set_ax(0x0600);
         cpu.set_dx(u16::from(b'Z'));
 
-        dos.int21h_06h_direct_console_io(&mut cpu, &mut memory);
+        dos.int21h_06h_direct_console_io(&mut cpu, &mut memory, &mut crate::test_support::NoDrives);
 
         let events = stdout_events(&dos);
         assert_eq!(events.len(), 1);

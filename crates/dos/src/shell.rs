@@ -8,9 +8,12 @@ use std::collections::VecDeque;
 use history::History;
 
 use crate::{
-    DiskIo, DosState, DriveIo, IoAccess, MemoryAccess,
+    DiskIo, DosState, DriveIo, FarPointer, IoAccess, MemoryAccess, STANDARD_INPUT_HANDLE,
+    STANDARD_OUTPUT_HANDLE,
     commands::{self, Command, RunningCommand, StepResult},
-    drive_map, environment, filesystem,
+    drive_map, environment,
+    file_io::path_character_device,
+    filesystem,
     filesystem::{fat, fat_dir, fat_file},
     platform::{DosMachine, DosPlatform},
     process, tables,
@@ -128,12 +131,15 @@ pub(crate) struct PendingExec {
     pub tail: Vec<u8>,
     /// Redirection of the standard output of the program.
     pub output_redirect: Option<RedirectSpec>,
+    /// File that the program gets as its standard input.
+    pub input_file: Option<Vec<u8>>,
 }
 
 state_struct_codec!(PendingExec {
     path,
     tail,
     output_redirect,
+    input_file,
 });
 
 const SCAN_INSERT: u8 = 0x38;
@@ -284,8 +290,10 @@ pub(crate) struct Shell {
     pub(crate) owner_psp: u16,
     /// External program pending EXEC (set by dispatch, consumed by int21h_ffh_shell_step).
     pub(crate) pending_exec: Option<PendingExec>,
+    /// Parent shell stdin redirect installed for a running child process.
+    pub(crate) child_input_redirect: Option<ChildHandleRedirect>,
     /// Parent shell stdout redirect installed for a running child process.
-    pub(crate) child_output_redirect: Option<ChildOutputRedirect>,
+    pub(crate) child_output_redirect: Option<ChildHandleRedirect>,
     /// Child shell termination requested by EXIT or /C completion.
     pub(crate) pending_terminate: Option<u8>,
     /// The startup tail named the NUL device as the console. The standard
@@ -319,6 +327,7 @@ impl Clone for Shell {
             allow_exit: self.allow_exit,
             owner_psp: self.owner_psp,
             pending_exec: self.pending_exec.clone(),
+            child_input_redirect: self.child_input_redirect.clone(),
             child_output_redirect: self.child_output_redirect.clone(),
             pending_terminate: self.pending_terminate,
             console_nul: self.console_nul,
@@ -345,6 +354,7 @@ state_struct_codec_with_resources!(Shell {
         allow_exit,
         owner_psp,
         pending_exec,
+        child_input_redirect,
         child_output_redirect,
         pending_terminate,
         console_nul,
@@ -358,16 +368,16 @@ state_struct_codec_with_resources!(Shell {
 });
 
 #[derive(Clone)]
-/// Standard output of the shell while a child process runs with its output
+/// Standard handle of the shell while a child process runs with this handle
 /// redirected. Like COMMAND.COM, the shell writes the SFT index of the
-/// redirect target into JFN entry 1 and frees the JFN entry of the open
-/// call. The child inherits only its standard handles.
-pub(crate) struct ChildOutputRedirect {
-    /// SFT index of JFN entry 1 before the redirect.
-    pub saved_stdout_sft: u8,
+/// redirect target into the JFN entry of the standard handle and frees the
+/// JFN entry of the open call. The child inherits only its standard handles.
+pub(crate) struct ChildHandleRedirect {
+    /// SFT index of the JFN entry before the redirect.
+    pub saved_sft: u8,
 }
 
-state_struct_codec!(ChildOutputRedirect { saved_stdout_sft });
+state_struct_codec!(ChildHandleRedirect { saved_sft });
 
 impl Shell {
     fn build_commands() -> Vec<Box<dyn Command>> {
@@ -441,6 +451,7 @@ impl Shell {
             allow_exit: false,
             owner_psp: command_com_psp,
             pending_exec: None,
+            child_input_redirect: None,
             child_output_redirect: None,
             pending_terminate: None,
             console_nul: false,
@@ -473,6 +484,7 @@ impl Shell {
             allow_exit: false,
             owner_psp: command_com_psp,
             pending_exec: None,
+            child_input_redirect: None,
             child_output_redirect: None,
             pending_terminate: None,
             console_nul: false,
@@ -492,6 +504,7 @@ impl Shell {
                 path,
                 tail,
                 output_redirect: None,
+                input_file: None,
             }),
             ..Self::new(command_com_psp)
         }
@@ -521,6 +534,7 @@ impl Shell {
             allow_exit: true,
             owner_psp: command_com_psp,
             pending_exec: None,
+            child_input_redirect: None,
             child_output_redirect: None,
             pending_terminate,
             console_nul: false,
@@ -736,7 +750,7 @@ impl Shell {
                 // PSP and IRET frame. We detect completion by checking if
                 // current_psp has returned to COMMAND.COM's PSP.
                 if state.current_psp == self.owner_psp {
-                    self.restore_child_output_redirect(state, io);
+                    self.restore_child_redirects(state, io);
                     self.last_exit_code = state.last_return_code;
                     if self.terminate_after_command {
                         self.pending_terminate = Some(state.last_return_code);
@@ -792,16 +806,19 @@ impl Shell {
         }
     }
 
-    pub(crate) fn restore_child_output_redirect(
-        &mut self,
-        state: &mut DosState,
-        io: &mut IoAccess,
-    ) {
-        let Some(redirect) = self.child_output_redirect.take() else {
-            return;
-        };
-        state.free_handle(1, io.memory);
-        let _ = state.write_jft_entry(1, redirect.saved_stdout_sft, io.memory);
+    /// Closes the redirect targets of the finished child process and gives
+    /// the shell its own standard handles back.
+    pub(crate) fn restore_child_redirects(&mut self, state: &mut DosState, io: &mut IoAccess) {
+        for (handle, redirect) in [
+            (STANDARD_INPUT_HANDLE, self.child_input_redirect.take()),
+            (STANDARD_OUTPUT_HANDLE, self.child_output_redirect.take()),
+        ] {
+            let Some(redirect) = redirect else {
+                continue;
+            };
+            state.release_handle(handle, io.memory);
+            let _ = state.write_jft_entry(handle, redirect.saved_sft, io.memory);
+        }
     }
 
     fn dispatch_command(
@@ -847,7 +864,18 @@ impl Shell {
             let parsed = parse_redirections(&first);
             self.current_redirect = None;
             self.redirect_buffer = Some(Vec::new());
-            return self.dispatch_parsed(state, io, disk, &parsed.command, LineSource::Prompt);
+            if !self.set_up_input_file(state, io, disk, parsed.input_file.as_deref()) {
+                self.pending_commands.clear();
+                return ShellPhase::ShowPrompt;
+            }
+            return self.dispatch_parsed(
+                state,
+                io,
+                disk,
+                &parsed.command,
+                parsed.input_file,
+                LineSource::Prompt,
+            );
         }
 
         self.dispatch_single(state, io, disk, trimmed, LineSource::Prompt)
@@ -870,29 +898,51 @@ impl Shell {
         }
 
         // Set up input redirection
-        if let Some(ref filename) = parsed.input_file {
-            match read_file_data(state, io, disk, filename) {
-                Ok(data) => {
-                    self.pipe_input = Some(data);
-                }
-                Err(msg) => {
-                    io.print(msg);
-                    self.current_redirect = None;
-                    self.redirect_buffer = None;
-                    return ShellPhase::ShowPrompt;
-                }
-            }
+        if !self.set_up_input_file(state, io, disk, parsed.input_file.as_deref()) {
+            return ShellPhase::ShowPrompt;
         }
 
-        self.dispatch_parsed(state, io, disk, &parsed.command, source)
+        self.dispatch_parsed(state, io, disk, &parsed.command, parsed.input_file, source)
     }
 
-    pub(crate) fn dispatch_parsed(
+    /// Reads the input file of a command line for the commands of the shell.
+    /// A device has no content to read. Prints the error and drops the output
+    /// redirect when the file is not readable.
+    fn set_up_input_file(
+        &mut self,
+        state: &mut DosState,
+        io: &mut IoAccess,
+        disk: &mut dyn DriveIo,
+        input_file: Option<&[u8]>,
+    ) -> bool {
+        self.pipe_input = None;
+        let Some(input_file) = input_file else {
+            return true;
+        };
+        if names_character_device(state, io.memory, input_file) {
+            return true;
+        }
+        match read_file_data(state, io, disk, input_file) {
+            Ok(data) => {
+                self.pipe_input = Some(data);
+                true
+            }
+            Err(message) => {
+                io.print(message);
+                self.current_redirect = None;
+                self.redirect_buffer = None;
+                false
+            }
+        }
+    }
+
+    fn dispatch_parsed(
         &mut self,
         state: &mut DosState,
         io: &mut IoAccess,
         disk: &mut dyn DriveIo,
         command: &[u8],
+        input_file: Option<Vec<u8>>,
         source: LineSource,
     ) -> ShellPhase {
         let trimmed = command.trim_ascii();
@@ -1000,10 +1050,12 @@ impl Shell {
             Some(FoundCommandFile::External(path)) => {
                 let output_redirect = self.current_redirect.take();
                 self.redirect_buffer = None;
+                self.pipe_input = None;
                 self.pending_exec = Some(PendingExec {
                     path,
                     tail: trimmed[cmd_name.len()..].to_vec(),
                     output_redirect,
+                    input_file,
                 });
                 return ShellPhase::WaitingForChild;
             }
@@ -1047,23 +1099,28 @@ impl Shell {
         }
 
         // Set up input: pipe data from previous command, or input file redirect
-        if let Some(data) = pipe_data {
-            self.pipe_input = Some(data);
-        } else if let Some(ref filename) = pending.parsed.input_file {
-            match read_file_data(state, io, disk, filename) {
-                Ok(data) => {
-                    self.pipe_input = Some(data);
-                }
-                Err(msg) => {
-                    io.print(msg);
-                    self.current_redirect = None;
-                    self.redirect_buffer = None;
+        let input_file = match pipe_data {
+            Some(data) => {
+                self.pipe_input = Some(data);
+                None
+            }
+            None => {
+                let input_file = pending.parsed.input_file;
+                if !self.set_up_input_file(state, io, disk, input_file.as_deref()) {
                     return ShellPhase::ShowPrompt;
                 }
+                input_file
             }
-        }
+        };
 
-        self.dispatch_parsed(state, io, disk, &pending.parsed.command, LineSource::Prompt)
+        self.dispatch_parsed(
+            state,
+            io,
+            disk,
+            &pending.parsed.command,
+            input_file,
+            LineSource::Prompt,
+        )
     }
 
     fn find_command(&self, name: &[u8]) -> Option<&dyn Command> {
@@ -1843,6 +1900,12 @@ fn append_to_existing_file(
     updated.start_cluster = writer.start_cluster();
     updated.file_size = writer.position();
     let _ = fat_dir::update_entry(vol, &updated, disk);
+}
+
+/// Returns true if `path` names a character device of the device chain.
+fn names_character_device(state: &DosState, memory: &dyn MemoryAccess, path: &[u8]) -> bool {
+    let nul = FarPointer::new(state.dos_data_segment(), state.nul_device_offset());
+    path_character_device(memory, path, nul).is_some()
 }
 
 fn read_file_data(
