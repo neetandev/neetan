@@ -10,7 +10,7 @@ use std::{path::PathBuf, time::Instant};
 use common::{info, warn};
 use gamepad::GamepadNavigation;
 use gui::{
-    Fonts, Scene,
+    FontId, Fonts, Scene,
     truetype::FontError,
     ui::{
         ActionButton, EditCommand, EditModifiers, Input, Navigation, NavigationSource, Shortcut,
@@ -514,6 +514,11 @@ impl GuiHost {
         self.text_input = false;
         self.text_area = None;
         self.input.composition.clear();
+    }
+
+    /// The fonts and the font family of the theme, for text outside a pass.
+    pub(crate) fn text_fonts(&mut self) -> (&mut Fonts, FontId) {
+        (&mut self.fonts, self.theme.font)
     }
 
     /// The scene of the last pass as the overlay of a frame.

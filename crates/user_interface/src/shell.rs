@@ -580,6 +580,7 @@ fn render_session_frame(session: &mut Session, host: &mut Host) {
                     host.window.size_in_pixels(),
                     aspect_ratio,
                     host.scale_factor,
+                    host.gui.as_mut().map(GuiHost::text_fonts),
                 )
             };
             host.graphics_engine

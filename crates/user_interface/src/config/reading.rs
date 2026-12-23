@@ -104,6 +104,22 @@ impl Layer {
 /// reads the setting. A setting that no compiled system reads checks against
 /// the first compiled system.
 pub fn check_value(setting: &Setting, value: &str) -> Result<(), ValueError> {
+    checked_config(setting, value).map(|_| ())
+}
+
+/// Returns the value that the settings table writes for the accepted value
+/// `value` of the single key `setting`, for example `X68000` for the machine
+/// `x68000`. A value that leaves the key unset returns `None`.
+pub(crate) fn canonical_value(
+    setting: &Setting,
+    value: &str,
+) -> Result<Option<String>, ValueError> {
+    let config = checked_config(setting, value)?;
+    Ok((setting.format)(&config).into_iter().next())
+}
+
+/// Returns the scratch configuration of [`check_value`] after `value` of `setting` applied.
+fn checked_config(setting: &Setting, value: &str) -> Result<EmulatorConfig, ValueError> {
     let system = compiled_systems()
         .find(|system| setting.families.intersects(system.family))
         .or_else(|| compiled_systems().next())
@@ -111,7 +127,9 @@ pub fn check_value(setting: &Setting, value: &str) -> Result<(), ValueError> {
     let model = MachineSelection::of_system(system).ok_or(ValueError::NotCompiled {
         system: system.name,
     })?;
-    (setting.apply)(&mut EmulatorConfig::for_model(model), value)
+    let mut config = EmulatorConfig::for_model(model);
+    (setting.apply)(&mut config, value)?;
+    Ok(config)
 }
 
 /// The lines of one configuration file that a layer reads, with the findings about the file.

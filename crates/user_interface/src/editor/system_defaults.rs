@@ -155,6 +155,30 @@ mod tests {
         );
     }
 
+    /// Verifies that the system defaults editor shows the access lights `on` as `small` and that
+    /// a save without a change of the field keeps its line.
+    #[test]
+    fn the_defaults_editor_shows_the_choice_of_an_accepted_value() {
+        let root = EditorRoot::new("editor_defaults_access_lights");
+        let system = root.system();
+        let path = root.write(
+            &format!("config/{}.conf", system.name),
+            "access-lights = on\n",
+        );
+        let mut editor = Editor::system_defaults(&root.host(), system).expect("the editor opens");
+        let lights = index_of(&editor, "access-lights");
+        assert_eq!(editor.fields[lights].chosen(), Some("small"));
+        assert_eq!(editor.fields[lights].invalid_value(), None);
+        assert!(!editor.is_dirty());
+        let crt = index_of(&editor, "crt");
+        editor.fields[crt].select(Some(1));
+        assert_eq!(editor.save(false), Ok(path.clone()));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file reads"),
+            "access-lights = on\ncrt = off\n"
+        );
+    }
+
     /// Verifies that the inherited values of the system defaults editor come from the settings file and the built-in defaults, never from the file itself.
     #[test]
     fn the_defaults_editor_inherits_from_the_settings_file() {

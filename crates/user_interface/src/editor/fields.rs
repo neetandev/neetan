@@ -20,6 +20,7 @@ use crate::{
     config::{
         ConfigDocument, check_value,
         metadata::{META_PREFIX, YEAR_KEY, parse_year},
+        reading::canonical_value,
     },
     texts::{ENGLISH_TAG, editor, in_catalog},
 };
@@ -145,9 +146,10 @@ pub(crate) fn is_single_image(setting: &Setting) -> bool {
 }
 
 /// Returns the dropdown value of the file value `value` of `setting` among
-/// `choices`. A value that the launch accepts picks its choice, an exact
-/// match before a match that ignores the case. A value that the launch
-/// rejects, and a value of another family, is invalid with the reason.
+/// `choices`. A value that the launch accepts picks the choice of its
+/// canonical form, an exact match before a match that ignores the case. A
+/// value that the launch rejects, and a value of another family, is invalid
+/// with the reason.
 fn choice_value(setting: &Setting, choices: &[Cow<'static, str>], value: &str) -> ChoiceValue {
     let invalid = |reason: InvalidReason| ChoiceValue {
         selected: None,
@@ -156,16 +158,18 @@ fn choice_value(setting: &Setting, choices: &[Cow<'static, str>], value: &str) -
             reason,
         }),
     };
-    if let Err(error) = check_value(setting, value) {
-        return invalid(InvalidReason::Rejected(error));
-    }
+    let canonical = match canonical_value(setting, value) {
+        Ok(canonical) => canonical,
+        Err(error) => return invalid(InvalidReason::Rejected(error)),
+    };
+    let canonical = canonical.as_deref().unwrap_or(value);
     let selected = choices
         .iter()
-        .position(|choice| *choice == value)
+        .position(|choice| *choice == canonical)
         .or_else(|| {
             choices
                 .iter()
-                .position(|choice| choice.eq_ignore_ascii_case(value))
+                .position(|choice| choice.eq_ignore_ascii_case(canonical))
         });
     match selected {
         Some(index) => ChoiceValue {
@@ -553,6 +557,52 @@ mod tests {
             let model: MachineSelection = value.parse().expect("a model");
             assert_eq!(model.target(), target);
         }
+    }
+
+    /// Verifies that a value with another accepted spelling picks its choice without a note and
+    /// that an unchanged field keeps the line of the file.
+    #[test]
+    fn an_accepted_spelling_picks_its_choice_and_keeps_its_line() {
+        let text = "; display\naccess-lights = on\n";
+        let (mut field, document) = setting_field("access-lights", text);
+        assert_eq!(field.choices, ["off", "small", "large"]);
+        assert_eq!(field.chosen(), Some("small"));
+        assert_eq!(field.invalid_value(), None);
+        assert!(field.is_set() && !field.changed());
+        assert_eq!(written(&field, document.clone()), text);
+        field.select(Some(2));
+        assert_eq!(
+            written(&field, document),
+            "; display\naccess-lights = large\n"
+        );
+    }
+
+    #[cfg(all(feature = "pc88", feature = "fm7"))]
+    /// Verifies that a boot mode of another family is invalid with the value of the file and
+    /// that another spelling of a boot mode of the family picks its choice.
+    #[test]
+    fn a_value_of_another_family_keeps_its_reason() {
+        let field = |value: &str| {
+            Field::read(
+                EditorSection::Machine,
+                FieldSource::Setting(find_setting("boot-mode").expect("table key")),
+                Families::PC88,
+                &ConfigDocument::parse(&format!("boot-mode = {value}\n")),
+                false,
+            )
+        };
+        let foreign = field("basic");
+        assert_eq!(foreign.chosen(), None);
+        assert_eq!(
+            foreign.invalid_value(),
+            Some(&InvalidValue {
+                value: "basic".to_owned(),
+                reason: InvalidReason::OtherSystem,
+            })
+        );
+        let spelled = field("n80v2");
+        assert_eq!(spelled.chosen(), Some("n80sr"));
+        assert_eq!(spelled.invalid_value(), None);
     }
 
     /// Verifies that an added `machine` line follows the metadata lines, or comes before the first key line of a file without them, and that an existing line keeps its place.

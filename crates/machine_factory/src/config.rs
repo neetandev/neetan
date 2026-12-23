@@ -272,8 +272,8 @@ pub struct EmulatorConfig {
     pub cdrom_compat: bool,
     pub aspect_mode: AspectMode,
     pub crt: bool,
-    /// Whether the window shows the access lights of the drives.
-    pub access_lights: bool,
+    /// The access lights of the drives in the window.
+    pub access_lights: AccessLightsMode,
     pub scaling: ScalingMode,
     /// Treatment of the gap rasters between the picture lines of a 200-line picture.
     pub line_doubling: LineDoubling,
@@ -375,7 +375,7 @@ impl EmulatorConfig {
             cdrom_compat: false,
             aspect_mode: AspectMode::Aspect4By3,
             crt: true,
-            access_lights: true,
+            access_lights: AccessLightsMode::Small,
             scaling: ScalingMode::Pixelart,
             line_doubling: LineDoubling::Auto,
             line_count: LineCount::Lines20,
@@ -793,6 +793,43 @@ impl FromStr for ScalingMode {
             "pixelart" => Ok(Self::Pixelart),
             _ => Err(format!(
                 "unknown scaling '{s}', expected nearest, bilinear or pixelart"
+            )),
+        }
+    }
+}
+
+/// Access lights of the drives in the window.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum AccessLightsMode {
+    /// No lights.
+    Off,
+    /// Small lights without text.
+    Small,
+    /// Larger lights with the name of the drive type.
+    Large,
+}
+
+impl fmt::Display for AccessLightsMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::Small => f.write_str("small"),
+            Self::Large => f.write_str("large"),
+        }
+    }
+}
+
+impl FromStr for AccessLightsMode {
+    type Err = String;
+
+    /// Parses `off`, `small` or `large`. `on` selects the small lights.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "small" | "on" => Ok(Self::Small),
+            "large" => Ok(Self::Large),
+            _ => Err(format!(
+                "unknown access lights '{s}', expected off, small or large"
             )),
         }
     }
