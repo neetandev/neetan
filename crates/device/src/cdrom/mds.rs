@@ -68,6 +68,9 @@ const SUBCHANNEL_RAW: u8 = 0x08;
 /// The bits of the mode of a track that tell the content of its sectors.
 const MODE_MASK: u8 = 0x07;
 
+/// The largest number of bytes that the search for the end of a file name reads.
+const MAX_FILE_NAME_SIZE: usize = 1 << 12;
+
 /// The character at the start of a file name that means the name of the MDS file.
 const WILDCARD: char = '*';
 
@@ -317,6 +320,7 @@ fn read_data_file_name(content: &[u8], block: &[u8; TRACK_BLOCK_SIZE]) -> Result
     let name_offset = read_u32(content, footer)? as usize;
     let is_utf16 = read_u32(content, footer.saturating_add(4))? != 0;
     let bytes = content.get(name_offset..).unwrap_or_default();
+    let bytes = &bytes[..bytes.len().min(MAX_FILE_NAME_SIZE)];
     let name = if is_utf16 {
         let units: Vec<u16> = bytes
             .as_chunks()
@@ -344,8 +348,9 @@ fn read_data_file_name(content: &[u8], block: &[u8; TRACK_BLOCK_SIZE]) -> Result
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use common::temporary::TemporaryFolder;
+    use test_support::allocation::count_allocated_bytes;
 
     use super::{
         super::{
@@ -455,6 +460,11 @@ mod tests {
     /// Returns the MDS file of a CD with the data file `*.mdf`.
     fn cd_file(tracks: &[TestTrack]) -> Vec<u8> {
         mds_file(0, tracks, b"*.mdf\0", false)
+    }
+
+    /// Returns the MDS file of [`TRACKS`].
+    pub(in super::super) fn valid_file() -> Vec<u8> {
+        cd_file(&TRACKS)
     }
 
     /// Returns the data file of [`TRACKS`].
@@ -769,5 +779,16 @@ mod tests {
         };
         let message = error_message(&cd_file(&[track; 100]));
         assert!(message.contains("more than 99 tracks"), "{message}");
+    }
+
+    #[test]
+    fn the_name_of_the_data_file_has_a_limited_length() {
+        for is_utf16 in [false, true] {
+            let content = mds_file(0, &TRACKS, &[b'a'; 4 << 20], is_utf16);
+            let (allocated, mds) = count_allocated_bytes(|| parse_mds(&content));
+            let length = mds.unwrap().data_file_name.len();
+            assert!(length <= 2 * MAX_FILE_NAME_SIZE, "{length} bytes");
+            assert!(allocated < 2 << 20, "{allocated} bytes");
+        }
     }
 }

@@ -3,9 +3,14 @@
 use super::{
     CdError, FRAMES_PER_SECOND, SECONDS_PER_MINUTE,
     sheet::{
-        DataFile, DiscSheet, FileFormat, IndexPosition, SectorLayout, SheetTrack, session_defect,
+        DataFile, DiscSheet, FileFormat, IndexPosition, MAX_TRACK_NUMBER, SectorLayout, SheetTrack,
+        session_defect,
     },
 };
+
+/// The largest number of FILE directives of a sheet. A track has its pregap in one file and its
+/// sectors from INDEX 01 on in the next one.
+const MAX_DATA_FILES: usize = 2 * MAX_TRACK_NUMBER as usize;
 
 /// A track of a CUE sheet whose directives are not complete.
 struct CueTrack {
@@ -144,7 +149,14 @@ pub(super) fn parse_cue_sheet(content: &str) -> Result<DiscSheet, CdError> {
         };
 
         match directive.to_uppercase().as_str() {
-            "FILE" => files.push(parse_file(line, &tokens)?),
+            "FILE" => {
+                files.push(parse_file(line, &tokens)?);
+                if files.len() > MAX_DATA_FILES {
+                    return Err(CdError::ParseError(format!(
+                        "the CUE sheet has more than {MAX_DATA_FILES} FILE directives"
+                    )));
+                }
+            }
             "TRACK" => {
                 if files.is_empty() {
                     return Err(CdError::ParseError("TRACK before FILE directive".into()));
@@ -161,6 +173,11 @@ pub(super) fn parse_cue_sheet(content: &str) -> Result<DiscSheet, CdError> {
                     pregap_sectors: 0,
                     postgap_sectors: 0,
                 });
+                if tracks.len() > usize::from(MAX_TRACK_NUMBER) {
+                    return Err(CdError::ParseError(format!(
+                        "the CUE sheet has more than {MAX_TRACK_NUMBER} tracks"
+                    )));
+                }
             }
             "INDEX" => {
                 let track = current_track(&mut tracks, "INDEX")?;
@@ -420,5 +437,20 @@ FILE b.bin BINARY
             let message = error_message(&sheet);
             assert!(message.contains(expected), "{message}");
         }
+    }
+
+    #[test]
+    fn the_numbers_of_files_and_tracks_have_a_limit() {
+        let track = "TRACK 07 AUDIO\nINDEX 01 00:00:00\n";
+        let files = "FILE \"disc.bin\" BINARY\n".repeat(198);
+        assert!(parse_cue_sheet(&format!("{files}{track}")).is_ok());
+        let message = error_message(&format!("{files}{files}{track}"));
+        assert!(
+            message.contains("more than 198 FILE directives"),
+            "{message}"
+        );
+        let tracks = track.repeat(100);
+        let message = error_message(&format!("FILE \"disc.bin\" BINARY\n{tracks}"));
+        assert!(message.contains("more than 99 tracks"), "{message}");
     }
 }

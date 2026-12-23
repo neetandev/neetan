@@ -18,3 +18,4 @@ stack_vec.workspace = true
 cpu.workspace = true
 cpu_808x.workspace = true
 machine_98.workspace = true
+test_support.workspace = true

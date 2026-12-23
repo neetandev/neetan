@@ -362,7 +362,8 @@ pub(crate) fn find_entry(
 
 /// Searches a directory for the next entry matching the pattern (with wildcards)
 /// and attribute mask, starting at `start_index`.
-/// Returns the entry and the next index to resume from.
+/// Returns the entry and the next index to resume from. The search ends in
+/// front of the entry 65535, whose next index does not fit into 16 bits.
 pub(crate) fn find_matching(
     vol: &FatVolume,
     dir_cluster: u16,
@@ -373,11 +374,14 @@ pub(crate) fn find_matching(
 ) -> Result<Option<(DirEntry, u16)>, u16> {
     let mut current_index = 0u16;
     let result = for_each_entry(vol, dir_cluster, disk, |entry| {
-        if current_index < start_index {
-            current_index += 1;
+        let index = current_index;
+        let Some(next_index) = index.checked_add(1) else {
+            return IterAction::End;
+        };
+        current_index = next_index;
+        if index < start_index {
             return IterAction::Continue;
         }
-        current_index += 1;
 
         // Skip volume labels unless specifically requested
         if entry.attribute & ATTR_VOLUME_ID != 0 && attr_mask & ATTR_VOLUME_ID == 0 {
@@ -510,9 +514,14 @@ pub(crate) fn delete_entry(
     vol.write_sector_abs(entry.dir_sector, &sector_data, disk)
 }
 
+/// The reaction to an entry of a directory.
 enum IterAction {
+    /// Goes on with the next entry.
     Continue,
+    /// Ends the walk with this entry.
     Return(DirEntry),
+    /// Ends the walk without an entry.
+    End,
 }
 
 /// Iterates over all valid entries in a directory, calling the callback for each.
@@ -546,6 +555,7 @@ fn for_each_entry(
                 match callback(entry) {
                     IterAction::Continue => {}
                     IterAction::Return(e) => return Ok(Some(e)),
+                    IterAction::End => return Ok(None),
                 }
             }
         }
@@ -678,11 +688,12 @@ pub(crate) fn create_subdirectory(
 mod tests {
     use super::*;
     use crate::{
-        drive_map::pc98,
+        drive_map::{BpbSource, DriveGeometry, pc98},
+        filesystem::fat_bpb::Bpb,
         test_support::{
             FLOPPY_2HD_DEVICE_ID, FLOPPY_2HD_ROOT_SECTOR, MockDisk, directory_entry_bytes,
             formatted_2hd_floppy, human68k_2hd_boot_sector, pc98_2hd_boot_sector,
-            set_2hd_fat_entries, store_directory_entry,
+            set_2hd_fat_entries, set_fat12_entry, store_directory_entry,
         },
     };
 
@@ -728,6 +739,45 @@ mod tests {
         data[..11].copy_from_slice(&name);
         data[11] = attribute;
         data
+    }
+
+    #[test]
+    fn a_search_ends_at_the_last_index() {
+        const DEVICE_ID: u8 = 0x80;
+        const LAST_CLUSTER: u16 = 34;
+        let bpb = Bpb {
+            bytes_per_sector: 1024,
+            sectors_per_cluster: 64,
+            reserved_sectors: 1,
+            num_fats: 1,
+            root_entry_count: 32,
+            total_sectors_16: 3 + (LAST_CLUSTER - 1) * 64,
+            media_descriptor: 0xF8,
+            sectors_per_fat: 1,
+            total_sectors_32: 0,
+        };
+        let mut disk = MockDisk::new(DEVICE_ID, 1024, 8, 2, bpb.total_sectors());
+        let mut fat = vec![0; 1024];
+        for cluster in 2..LAST_CLUSTER {
+            set_fat12_entry(&mut fat, cluster, cluster + 1);
+        }
+        set_fat12_entry(&mut fat, LAST_CLUSTER, 0x0FFF);
+        disk.write_sector(1, &fat);
+        let sector = raw_entry(*b"A          ", ATTR_ARCHIVE).repeat(32);
+        for data_sector in bpb.first_data_sector()..bpb.total_sectors() {
+            disk.write_sector(data_sector, &sector);
+        }
+        let geometry = DriveGeometry::new(BpbSource::Default, bpb);
+        let volume = FatVolume::mount(DEVICE_ID, 0, &geometry, &mut disk).unwrap();
+        let mut next_index = |pattern: &[u8; 11], start_index| {
+            find_matching(&volume, 2, pattern, 0, start_index, &mut disk)
+                .unwrap()
+                .map(|(_, next_index)| next_index)
+        };
+        assert_eq!(next_index(b"???????????", 0), Some(1));
+        assert_eq!(next_index(b"???????????", 65_534), Some(65_535));
+        assert_eq!(next_index(b"???????????", 65_535), None);
+        assert_eq!(next_index(b"B          ", 0), None);
     }
 
     #[test]

@@ -685,11 +685,13 @@ impl Pc88Cdrom {
         };
 
         let image = self.image.as_ref().unwrap();
-        let mut buffer = vec![0u8; blocks as usize * DATA_SECTOR_SIZE];
+        let readable_sectors = image.readable_sectors(lba, blocks);
+        let mut buffer = Vec::with_capacity(readable_sectors as usize * DATA_SECTOR_SIZE);
         for index in 0..blocks {
-            let offset = index as usize * DATA_SECTOR_SIZE;
-            let target = &mut buffer[offset..offset + DATA_SECTOR_SIZE];
-            if image.read_sector(lba + index, target).is_none() {
+            let offset = buffer.len();
+            buffer.resize(offset + DATA_SECTOR_SIZE, 0);
+            let sector = lba.saturating_add(index);
+            if image.read_sector(sector, &mut buffer[offset..]).is_none() {
                 self.complete_check(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD_IN_CDB, 0x00);
                 return;
             }
@@ -1022,6 +1024,7 @@ fn bcd_to_dec(value: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use step_synthesis::{Rate, StereoMixerState};
+    use test_support::allocation::count_allocated_bytes;
 
     use super::*;
 
@@ -1676,5 +1679,21 @@ mod tests {
             );
             assert_eq!(audio_position(&mut cdrom).0, 0x00);
         }
+    }
+
+    /// Verifies that the size of a transfer follows the sectors that the image holds.
+    #[test]
+    fn reads_of_missing_sectors_allocate_little_memory() {
+        let cue = "FILE \"disc.bin\" BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n\
+            TRACK 02 MODE1/2048\nINDEX 01 99:00:00\n";
+        let mut cdrom = Drive::new(CYCLE_HERTZ);
+        cdrom.insert(CdImage::from_cue(cue, vec![0x11; 3 * 2048]).unwrap(), 0);
+        cdrom.write_control(CONTROL_DRIVE_ENABLE);
+        let command = [CMD_READ_10, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0];
+        let (allocated, (data, status)) =
+            count_allocated_bytes(|| run_data_command(&mut cdrom, &command));
+        assert!(data.is_empty());
+        assert_eq!(status, SCSI_CHECK_CONDITION);
+        assert!(allocated < 1 << 16, "{allocated} bytes");
     }
 }

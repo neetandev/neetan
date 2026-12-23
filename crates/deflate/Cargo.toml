@@ -8,3 +8,6 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+test_support.workspace = true

@@ -33,7 +33,7 @@ use std::{
     ffi::OsStr,
     fmt,
     fs::File,
-    io::{Read, Seek},
+    io::{self, Read, Seek},
     num::NonZero,
     path::{Path, PathBuf},
     thread::available_parallelism,
@@ -589,6 +589,12 @@ impl CdImage {
         lba
     }
 
+    /// Returns how many of `count` sectors from `lba` on lie in front of the first sector that
+    /// [`Self::read_sector_raw`] cannot read.
+    pub(crate) fn readable_sectors(&self, lba: u32, count: u32) -> u32 {
+        count.min(self.first_unreadable_sector(lba) - lba)
+    }
+
     /// Reads 2048 bytes of user data from the sector at the given LBA.
     ///
     /// For raw (2352-byte) sectors, extracts the 2048-byte user data portion
@@ -691,9 +697,122 @@ pub fn load_cd_image(path: &Path) -> Result<(CdImage, String), String> {
     }
 }
 
+/// The largest number of bytes of a CUE, CCD or MDS file.
+const MAXIMUM_CONTROL_FILE_SIZE: u64 = 8 << 20;
+
+/// The largest number of bytes of a file with the sectors, the samples or the subchannel data of a
+/// CD: the longest disc with subchannel data, and room for headers and tags.
+const MAXIMUM_DATA_FILE_SIZE: u64 = 1200 << 20;
+
+/// The largest number of bytes of a file with the sectors of a DVD: the capacity of a disc with two
+/// layers.
+const MAXIMUM_DVD_FILE_SIZE: u64 = 8_543_666_176;
+
+/// A file of an image with its length.
+struct ImageFile {
+    path: PathBuf,
+    length: u64,
+}
+
+impl ImageFile {
+    /// Finds the file at `path`. Fails for a folder, a device and a pipe.
+    fn at(path: &Path) -> io::Result<Self> {
+        let metadata = std::fs::metadata(path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("it is not a regular file"));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            length: metadata.len(),
+        })
+    }
+
+    /// Finds a file. When it does not exist, finds the file of the same folder whose name differs
+    /// only in the case. The first of several such files in name order wins. Returns `None` when no
+    /// such file exists and when the folder cannot be listed.
+    fn in_any_case(path: &Path) -> Result<Option<Self>, String> {
+        match Self::at(path) {
+            Ok(file) => return Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(read_failed(path, &error)),
+        }
+
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let folder = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let lowercase =
+            |name: &str| -> String { name.chars().flat_map(char::to_lowercase).collect() };
+        let Some(wanted_name) = path.file_name().and_then(OsStr::to_str).map(lowercase) else {
+            return Ok(None);
+        };
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return Ok(None);
+        };
+        let names = entries
+            .map_while(Result::ok)
+            .map(|entry| entry.file_name())
+            .filter(|name| {
+                name.to_str()
+                    .is_some_and(|name| lowercase(name) == wanted_name)
+            });
+        // A broken link with the exact name also wins over the other names.
+        let Some(name) = names.min_by_key(|name| (path.file_name() != Some(name), name.clone()))
+        else {
+            return Ok(None);
+        };
+        let found_path = parent.join(name);
+        Self::at(&found_path)
+            .map(Some)
+            .map_err(|error| read_failed(&found_path, &error))
+    }
+
+    /// Finds a file that an image needs. Fails when it does not exist, also in another case.
+    fn required(path: &Path) -> Result<Self, String> {
+        Self::in_any_case(path)?
+            .ok_or_else(|| format!("Failed to read {}: the file does not exist", path.display()))
+    }
+
+    /// Reads the content of the file. Fails for a file with more than `maximum_length` bytes.
+    fn read(&self, maximum_length: u64) -> Result<Vec<u8>, String> {
+        if self.length > maximum_length {
+            return Err(format!(
+                "Failed to read {}: the file has {} bytes. The limit is {maximum_length} bytes",
+                self.path.display(),
+                self.length
+            ));
+        }
+        let read_content = || {
+            let mut content = Vec::new();
+            let capacity = usize::try_from(self.length).map_err(io::Error::other)?;
+            content.try_reserve_exact(capacity)?;
+            File::open(&self.path)?
+                .take(self.length)
+                .read_to_end(&mut content)?;
+            Ok(content)
+        };
+        read_content().map_err(|error: io::Error| read_failed(&self.path, &error))
+    }
+}
+
+/// Describes a file that cannot be read.
+fn read_failed(path: &Path, error: &io::Error) -> String {
+    format!("Failed to read {}: {error}", path.display())
+}
+
+/// Reads the entire content of the file at `path`. Fails for a file with more than `maximum_length`
+/// bytes.
+fn read_file(path: &Path, maximum_length: u64) -> Result<Vec<u8>, String> {
+    ImageFile::at(path)
+        .map_err(|error| read_failed(path, &error))?
+        .read(maximum_length)
+}
+
 /// Reads the text of a CUE or CCD file without its byte order mark.
-fn read_control_file(path: &Path) -> Result<String, String> {
-    let mut content = std::fs::read_to_string(path)
+fn read_control_text(path: &Path) -> Result<String, String> {
+    let mut content = String::from_utf8(read_file(path, MAXIMUM_CONTROL_FILE_SIZE)?)
         .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
     if content.starts_with(BYTE_ORDER_MARK) {
         content.drain(..BYTE_ORDER_MARK.len_utf8());
@@ -701,52 +820,18 @@ fn read_control_file(path: &Path) -> Result<String, String> {
     Ok(content)
 }
 
-/// Reads a file. When it does not exist, reads the file of the same folder whose name differs only in
-/// the case. The first of several such files in name order wins. Returns the path of the file with
-/// its data. Returns `None` when no such file exists and when the folder cannot be listed.
-fn read_file_in_any_case(path: &Path) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
-    let describe = |path: &Path, error| format!("Failed to read {}: {error}", path.display());
-    match std::fs::read(path) {
-        Ok(data) => return Ok(Some((path.to_path_buf(), data))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(describe(path, error)),
+/// Checks the total length of the data files of a sheet. All files together can exceed the longest
+/// of them by the length of one CD.
+fn check_total_length(lengths: impl Iterator<Item = u64> + Clone) -> Result<(), String> {
+    let longest = lengths.clone().max().unwrap_or(0);
+    let total = lengths.fold(0, u64::saturating_add);
+    let limit = longest.saturating_add(sound_file::MAXIMUM_SAMPLE_BYTES);
+    if total > limit {
+        return Err(format!(
+            "the data files have {total} bytes together. The limit is {limit} bytes"
+        ));
     }
-
-    let parent = path.parent().unwrap_or(Path::new(""));
-    let folder = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    let lowercase = |name: &str| -> String { name.chars().flat_map(char::to_lowercase).collect() };
-    let Some(wanted_name) = path.file_name().and_then(OsStr::to_str).map(lowercase) else {
-        return Ok(None);
-    };
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Ok(None);
-    };
-    let names = entries
-        .map_while(Result::ok)
-        .map(|entry| entry.file_name())
-        .filter(|name| {
-            name.to_str()
-                .is_some_and(|name| lowercase(name) == wanted_name)
-        });
-    // A broken link with the exact name also wins over the other names.
-    let Some(name) = names.min_by_key(|name| (path.file_name() != Some(name), name.clone())) else {
-        return Ok(None);
-    };
-    let found_path = parent.join(name);
-    match std::fs::read(&found_path) {
-        Ok(data) => Ok(Some((found_path, data))),
-        Err(error) => Err(describe(&found_path, error)),
-    }
-}
-
-/// Reads a file that an image needs. Fails when it does not exist, also in another case.
-fn read_required_file(path: &Path) -> Result<(PathBuf, Vec<u8>), String> {
-    read_file_in_any_case(path)?
-        .ok_or_else(|| format!("Failed to read {}: the file does not exist", path.display()))
+    Ok(())
 }
 
 /// Joins the contents of the data files. Each file is freed after its copy.
@@ -763,18 +848,23 @@ fn join_files(files: Vec<Vec<u8>>) -> Vec<u8> {
 
 /// Loads a CUE sheet with its data files and describes the disc.
 fn load_cd_image_cue(path: &Path) -> Result<(CdImage, String), String> {
-    let cue_content = read_control_file(path)?;
+    let cue_content = read_control_text(path)?;
     let file_names = extract_data_filenames(&cue_content)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     let base_path = path.parent().unwrap_or(Path::new("."));
-    let mut files = Vec::with_capacity(file_names.len());
+    let data_files = file_names
+        .iter()
+        .map(|file_name| ImageFile::required(&base_path.join(file_name)))
+        .collect::<Result<Vec<_>, _>>()?;
+    check_total_length(data_files.iter().map(|file| file.length))
+        .map_err(|error| format!("Failed to load {}: {error}", path.display()))?;
+    let contents = data_files
+        .iter()
+        .map(|file| file.read(MAXIMUM_DATA_FILE_SIZE))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut source_files = vec![path.to_path_buf()];
-    for file_name in &file_names {
-        let (file_path, content) = read_required_file(&base_path.join(file_name))?;
-        files.push(content);
-        source_files.push(file_path);
-    }
-    let mut image = CdImage::from_cue_files(&cue_content, files)
+    source_files.extend(data_files.into_iter().map(|file| file.path));
+    let mut image = CdImage::from_cue_files(&cue_content, contents)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     image.assign_source_identity(path);
     image.source_files = source_files;
@@ -789,18 +879,20 @@ fn load_cd_image_cue(path: &Path) -> Result<(CdImage, String), String> {
 
 /// Loads a CloneCD control file with its IMG and optional SUB file and describes the disc.
 fn load_cd_image_ccd(path: &Path) -> Result<(CdImage, String), String> {
-    let ccd_content = read_control_file(path)?;
-    let (img_path, img_data) = read_required_file(&path.with_extension("img"))?;
-    let mut source_files = vec![path.to_path_buf(), img_path.clone()];
-    let sub_data = read_file_in_any_case(&path.with_extension("sub"))?.map(|(sub_path, data)| {
-        source_files.push(sub_path);
-        data
-    });
+    let ccd_content = read_control_text(path)?;
+    let img_file = ImageFile::required(&path.with_extension("img"))?;
+    let img_data = img_file.read(MAXIMUM_DATA_FILE_SIZE)?;
+    let sub_file = ImageFile::in_any_case(&path.with_extension("sub"))?;
+    let sub_data = sub_file
+        .as_ref()
+        .map(|file| file.read(MAXIMUM_DATA_FILE_SIZE))
+        .transpose()?;
     let mut image = CdImage::from_ccd(&ccd_content, img_data, sub_data)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     image.assign_source_identity(path);
-    image.source_files = source_files;
-    let description = describe_disc(&img_path, &image, "CCD");
+    let description = describe_disc(&img_file.path, &image, "CCD");
+    image.source_files = vec![path.to_path_buf(), img_file.path];
+    image.source_files.extend(sub_file.map(|file| file.path));
     Ok((image, description))
 }
 
@@ -819,21 +911,20 @@ fn describe_disc(data_path: &Path, image: &CdImage, format: &str) -> String {
 /// Loads a control file of Alcohol 120% with its data file and describes the disc.
 fn load_cd_image_mds(path: &Path) -> Result<(CdImage, String), String> {
     let parse_failed = |error| format!("Failed to parse {}: {error}", path.display());
-    let content = std::fs::read(path)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let content = read_file(path, MAXIMUM_CONTROL_FILE_SIZE)?;
     let mds = mds::parse_mds(&content).map_err(parse_failed)?;
-    let (data_path, data) = read_required_file(&mds.data_file_path(path))?;
-    let mut image = CdImage::from_mds(&content, data).map_err(parse_failed)?;
+    let data_file = ImageFile::required(&mds.data_file_path(path))?;
+    let mut image = CdImage::from_mds(&content, data_file.read(MAXIMUM_DVD_FILE_SIZE)?)
+        .map_err(parse_failed)?;
     image.assign_source_identity(path);
-    let description = describe_disc(&data_path, &image, "MDS");
-    image.source_files = vec![path.to_path_buf(), data_path];
+    let description = describe_disc(&data_file.path, &image, "MDS");
+    image.source_files = vec![path.to_path_buf(), data_file.path];
     Ok((image, description))
 }
 
 /// Loads an image of Nero and describes the disc.
 fn load_cd_image_nrg(path: &Path) -> Result<(CdImage, String), String> {
-    let data = std::fs::read(path)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let data = read_file(path, MAXIMUM_DATA_FILE_SIZE)?;
     let mut image = CdImage::from_nrg(data)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     image.assign_source_identity(path);
@@ -844,8 +935,9 @@ fn load_cd_image_nrg(path: &Path) -> Result<(CdImage, String), String> {
 
 /// Loads a CHD file and describes the disc.
 fn load_cd_image_chd(path: &Path) -> Result<(CdImage, String), String> {
-    let file =
-        File::open(path).map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let file = ImageFile::at(path)
+        .and_then(|file| File::open(file.path))
+        .map_err(|error| read_failed(path, &error))?;
     let mut image = CdImage::from_chd(file)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     image.assign_source_identity(path);
@@ -856,8 +948,7 @@ fn load_cd_image_chd(path: &Path) -> Result<(CdImage, String), String> {
 
 /// Loads an ISO image file and describes the disc.
 fn load_cd_image_iso(path: &Path) -> Result<(CdImage, String), String> {
-    let data = std::fs::read(path)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let data = read_file(path, MAXIMUM_DVD_FILE_SIZE)?;
     let mut image = CdImage::from_iso(data)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     image.assign_source_identity(path);
@@ -880,6 +971,7 @@ mod tests {
         cd_sector::{SYNC_PATTERN, edc},
         temporary::TemporaryFolder,
     };
+    use test_support::allocation::count_allocated_bytes;
 
     use super::*;
 
@@ -1510,7 +1602,11 @@ FILE "track02.bin" BINARY
         let path = folder.write_file("disc.ccd", b"");
         let upper = folder.write_file("disc.SUB", b"upper");
         let mixed = folder.write_file("disc.Sub", b"mixed");
-        let read = || read_file_in_any_case(&path.with_extension("sub")).unwrap();
+        let read = || {
+            let file = ImageFile::in_any_case(&path.with_extension("sub")).unwrap()?;
+            let content = file.read(MAXIMUM_DATA_FILE_SIZE).unwrap();
+            Some((file.path, content))
+        };
         assert_eq!(read(), Some((upper, b"upper".to_vec())));
         let exact = folder.write_file("disc.sub", b"exact");
         assert_eq!(read(), Some((exact.clone(), b"exact".to_vec())));
@@ -1519,7 +1615,7 @@ FILE "track02.bin" BINARY
         std::fs::remove_file(mixed).unwrap();
         assert_eq!(read(), None);
         std::os::unix::fs::symlink("missing", &exact).unwrap();
-        assert!(read_file_in_any_case(&path.with_extension("sub")).is_err());
+        assert!(ImageFile::in_any_case(&path.with_extension("sub")).is_err());
     }
 
     /// Verifies the search for the data files of a CUE sheet with a missing file, a file name in
@@ -1583,7 +1679,10 @@ FILE "track02.bin" BINARY
         folder.write_file("DISC.BIN", b"other");
         let link = folder.path().join("disc.bin");
         std::os::unix::fs::symlink("missing", &link).unwrap();
-        assert!(read_required_file(&link).unwrap_err().contains("disc.bin"));
+        let error = ImageFile::required(&link)
+            .map(|file| file.path)
+            .unwrap_err();
+        assert!(error.contains("disc.bin"), "{error}");
     }
 
     /// Verifies that `load_cd_image` rejects an unknown or a missing extension and lists the
@@ -1614,6 +1713,118 @@ FILE "track02.bin" BINARY
             let path = folder.write_file(name, content.as_bytes());
             let (image, _) = load_cd_image(&path).unwrap();
             assert_raw_sectors(&image, &[1, 2, 3]);
+        }
+    }
+
+    /// Returns the number of allocated bytes and the error of the load of an image.
+    fn failed_load(path: &Path) -> (usize, String) {
+        let (allocated, result) = count_allocated_bytes(|| load_cd_image(path));
+        (allocated, result.unwrap_err())
+    }
+
+    /// Verifies that the size of the data files of a CUE sheet is checked before their content is
+    /// read.
+    #[test]
+    fn a_repeated_data_file_does_not_multiply_the_memory() {
+        let folder = TemporaryFolder::new("repeated-data-file");
+        let sheet = |file_name: &str, count: usize| -> String {
+            (1..=count)
+                .map(|number| {
+                    format!(
+                        "FILE \"{file_name}\" BINARY\nTRACK {number} AUDIO\nINDEX 01 00:00:00\n"
+                    )
+                })
+                .collect()
+        };
+        folder.write_file("small.bin", &numbered_sectors(1..3));
+        let path = folder.write_file("small.cue", sheet("small.bin", 2).as_bytes());
+        let (image, _) = load_cd_image(&path).unwrap();
+        assert_raw_sectors(&image, &[1, 2, 1, 2]);
+
+        let data_file = File::create(folder.path().join("big.bin")).unwrap();
+        data_file.set_len(600 << 20).unwrap();
+        let path = folder.write_file("big.cue", sheet("big.bin", 3).as_bytes());
+        let (allocated, error) = failed_load(&path);
+        assert!(
+            error.contains("the data files have 1887436800 bytes together"),
+            "{error}"
+        );
+        assert!(allocated < 1 << 16, "{allocated} bytes");
+    }
+
+    #[test]
+    fn control_files_have_a_size_limit() {
+        let folder = TemporaryFolder::new("control-file-size");
+        for name in ["disc.cue", "disc.ccd", "disc.mds"] {
+            let path = folder.path().join(name);
+            let file = File::create(&path).unwrap();
+            file.set_len(MAXIMUM_CONTROL_FILE_SIZE + 1).unwrap();
+            let (allocated, error) = failed_load(&path);
+            assert!(
+                error.contains("the file has 8388609 bytes. The limit is"),
+                "{error}"
+            );
+            assert!(allocated < 1 << 16, "{allocated} bytes");
+        }
+    }
+
+    #[test]
+    fn only_regular_files_are_read() {
+        let folder = TemporaryFolder::new("regular-files");
+        for extension in CDROM_EXTENSIONS {
+            let path = folder.path().join("disc").with_extension(extension);
+            std::fs::create_dir(&path).unwrap();
+            let (_, error) = failed_load(&path);
+            assert!(error.ends_with("it is not a regular file"), "{error}");
+        }
+    }
+
+    /// Verifies that a sheet cannot name a device with endless data.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_as_a_data_file_is_an_error() {
+        let sheet = b"FILE \"/dev/zero\" BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n";
+        let folder = TemporaryFolder::new("device-as-data-file");
+        let (_, error) = failed_load(&folder.write_file("disc.cue", sheet));
+        assert!(
+            error.ends_with("/dev/zero: it is not a regular file"),
+            "{error}"
+        );
+    }
+
+    /// Verifies that the declared length of a sparse file is checked before its content is read.
+    #[test]
+    fn data_files_have_a_size_limit() {
+        let folder = TemporaryFolder::new("data-file-size");
+        let sheet = |name: &str, format: &str| {
+            format!("FILE \"{name}\" {format}\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n")
+        };
+        let ccd = "[TRACK 1]\nMODE=0\nINDEX 1=0\n";
+        folder.write_file("raw.cue", sheet("raw.bin", "BINARY").as_bytes());
+        folder.write_file("wave.cue", sheet("wave.wav", "WAVE").as_bytes());
+        folder.write_file("image.ccd", ccd.as_bytes());
+        folder.write_file("subchannel.ccd", ccd.as_bytes());
+        folder.write_file("subchannel.img", &numbered_sectors(1..3));
+        folder.write_file("alcohol.mds", &mds::tests::valid_file());
+        for (name, data_name, limit) in [
+            ("raw.cue", "raw.bin", MAXIMUM_DATA_FILE_SIZE),
+            ("wave.cue", "wave.wav", MAXIMUM_DATA_FILE_SIZE),
+            ("image.ccd", "image.img", MAXIMUM_DATA_FILE_SIZE),
+            ("subchannel.ccd", "subchannel.sub", MAXIMUM_DATA_FILE_SIZE),
+            ("alcohol.mds", "alcohol.mdf", MAXIMUM_DVD_FILE_SIZE),
+            ("nero.nrg", "nero.nrg", MAXIMUM_DATA_FILE_SIZE),
+            ("dvd.iso", "dvd.iso", MAXIMUM_DVD_FILE_SIZE),
+        ] {
+            let data_path = folder.path().join(data_name);
+            let file = File::create(&data_path).unwrap();
+            file.set_len(limit + 1).unwrap();
+            let (allocated, error) = failed_load(&folder.path().join(name));
+            let expected = format!(
+                "{data_name}: the file has {} bytes. The limit is {limit} bytes",
+                limit + 1
+            );
+            assert!(error.ends_with(&expected), "{error}");
+            assert!(allocated < 1 << 16, "{name}: {allocated} bytes");
         }
     }
 }

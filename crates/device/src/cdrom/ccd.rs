@@ -92,12 +92,11 @@ impl<'a> Section<'a> {
             .filter(|number| (1..=MAX_TRACK_NUMBER).contains(number) && adr == ADR_POSITION)
     }
 
-    /// Returns the PLBA of an `[Entry N]` section that holds the position of the given track.
-    fn track_start(&self, track_number: u8) -> Option<u32> {
-        if self.track_number() != Some(track_number) {
-            return None;
-        }
-        u32::try_from(self.number("PLBA").ok()??).ok()
+    /// Returns the number and the PLBA of the track whose position an `[Entry N]` section holds.
+    fn track_start(&self) -> Option<(u8, u32)> {
+        let number = self.track_number()?;
+        let start = u32::try_from(self.number("PLBA").ok()??).ok()?;
+        Some((number, start))
     }
 }
 
@@ -153,6 +152,11 @@ pub(super) fn parse_ccd_sheet(
     let mut tracks = named("TRACK")
         .map(parse_track_section)
         .collect::<Result<Vec<_>, _>>()?;
+    if tracks.len() > usize::from(MAX_TRACK_NUMBER) {
+        return Err(CdError::ParseError(format!(
+            "the CCD file has more than {MAX_TRACK_NUMBER} [TRACK] sections"
+        )));
+    }
     let entries: Vec<&Section> = named("Entry").collect();
     let session_count = count_sessions(&sections);
     let image_sectors =
@@ -164,7 +168,6 @@ pub(super) fn parse_ccd_sheet(
             check_session_count(disc.number("Sessions")?.unwrap_or(1))?;
         }
         let (entry_tracks, entry_lead_out) = read_entry_tracks(&entries, image, subchannel)?;
-        check_lead_out(entry_lead_out, 0, image_sectors)?;
         tracks = entry_tracks;
         lead_out = Some(entry_lead_out);
     } else {
@@ -272,6 +275,10 @@ fn check_lead_out(lead_out: u32, last_start: u32, image_sectors: u32) -> Result<
 /// Gives the tracks of the `[TRACK N]` sections the starts of the table of contents and removes
 /// each INDEX 00 that does not lie before the start of its track.
 fn apply_entry_starts(tracks: &mut [SheetTrack], entries: &[&Section], disc_sectors: u64) {
+    let track_starts: Vec<(u8, u32)> = entries
+        .iter()
+        .filter_map(|entry| entry.track_start())
+        .collect();
     let mut previous_start = None;
     for index in 0..tracks.len() {
         let end = tracks.get(index + 1).map_or(disc_sectors, |next| {
@@ -281,9 +288,10 @@ fn apply_entry_starts(tracks: &mut [SheetTrack], entries: &[&Section], disc_sect
             u64::from(first_index)
         });
         let track = &mut tracks[index];
-        let start = entries
+        let start = track_starts
             .iter()
-            .filter_map(|entry| entry.track_start(track.number))
+            .filter(|&&(number, _)| number == track.number)
+            .map(|&(_, start)| start)
             .find(|&start| {
                 previous_start.is_none_or(|previous| start > previous) && u64::from(start) < end
             })
@@ -425,6 +433,12 @@ fn read_entry_tracks(
     let first_number = first_number.unwrap_or(i64::from(first.number));
     let last_number = last_number.unwrap_or(i64::from(last.number));
     check_entry_tracks(&entry_tracks, first_number, last_number, lead_out)?;
+    let image_sectors = image.len() / usize::from(SECTOR_SIZE_RAW);
+    check_lead_out(
+        lead_out,
+        0,
+        u32::try_from(image_sectors).unwrap_or(u32::MAX),
+    )?;
 
     let mut previous_start = 0;
     let mut tracks = Vec::with_capacity(entry_tracks.len());
@@ -1209,6 +1223,30 @@ mod tests {
         assert!(
             message.contains("track 2 ends beyond the largest disc"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn the_number_of_track_sections_has_a_limit() {
+        let sheet = "[TRACK 1]\nMODE=0\nINDEX 1=0\n[Entry 0]\nPoint=1\nPLBA=0\n".repeat(100);
+        let message = error_message(&sheet, vec![0; 2352]);
+        assert!(
+            message.contains("more than 99 [TRACK] sections"),
+            "{message}"
+        );
+    }
+
+    /// Verifies that the search for a pregap in the Q channel begins after the check of the
+    /// lead-out.
+    #[test]
+    fn a_huge_lead_out_ends_the_load_before_the_pregap_search() {
+        let sheet = entry_sheet(&[(0x00, 0), (0x00, 4_294_967_294)], 4_294_967_295);
+        let error = CdImage::from_ccd(&sheet, vec![0; 2352], Some(vec![0; 96])).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the lead-out at LBA 4294967295 lies beyond the end"),
+            "{error}"
         );
     }
 }

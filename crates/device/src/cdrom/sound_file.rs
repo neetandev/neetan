@@ -78,10 +78,19 @@ struct SampleBudget {
 }
 
 impl SampleBudget {
-    /// Counts decoded samples. Returns whether all samples up to now fit on a disc.
-    fn add(&self, length: usize) -> bool {
-        let length = length as u64;
-        self.decoded_length.fetch_add(length, Ordering::Relaxed) + length <= self.maximum_length
+    /// Counts decoded samples. Fails when all samples up to now do not fit on a disc.
+    fn add(&self, length: usize) -> Result<(), String> {
+        self.decoded_length
+            .fetch_add(length as u64, Ordering::Relaxed);
+        if self.is_exceeded() {
+            return Err("has samples beyond the end of the longest disc".to_string());
+        }
+        Ok(())
+    }
+
+    /// Returns whether the counted samples do not fit on a disc.
+    fn is_exceeded(&self) -> bool {
+        self.decoded_length.load(Ordering::Relaxed) > self.maximum_length
     }
 }
 
@@ -92,25 +101,21 @@ struct SoundFile<'a> {
     index: usize,
     /// The content of the file, and its samples after the decoding.
     data: &'a mut Vec<u8>,
-    /// Number of bytes of the decoded samples.
-    decoded_length: u64,
     /// The sign of missing samples, or the problem that ended the decoding.
     result: Result<Option<String>, String>,
 }
 
 impl SoundFile<'_> {
-    /// Replaces the content of the file with its samples. The samples of files that do not fit on a
-    /// disc are only counted, which bounds the used memory.
+    /// Replaces the content of the file with its samples. Ends as soon as the samples of all files
+    /// do not fit on a disc.
     fn decode(&mut self, budget: &SampleBudget) -> Result<Option<String>, String> {
         let mut content = mem::take(self.data);
         let defect = if is_wave_file(&content) {
             let samples = find_samples(&content)?;
-            self.decoded_length = samples.range.len() as u64;
-            if budget.add(samples.range.len()) {
-                content.truncate(samples.range.end);
-                content.drain(..samples.range.start);
-                *self.data = content;
-            }
+            budget.add(samples.range.len())?;
+            content.truncate(samples.range.end);
+            content.drain(..samples.range.start);
+            *self.data = content;
             samples.defect
         } else {
             let stream = skip_id3_tag(&content);
@@ -120,7 +125,6 @@ impl SoundFile<'_> {
             self.decode_flac(stream, budget)?
         };
         let sector_size = usize::from(SECTOR_SIZE_RAW);
-        self.decoded_length = self.decoded_length.next_multiple_of(sector_size as u64);
         self.data
             .resize(self.data.len().next_multiple_of(sector_size), 0);
         self.data.shrink_to_fit();
@@ -164,12 +168,10 @@ impl SoundFile<'_> {
                     .check()?;
                     let mut channels = frame.channels();
                     if let (Some(left), Some(right)) = (channels.next(), channels.next()) {
-                        self.append(left, right, budget);
+                        budget.add(left.len() * SAMPLE_PAIR_SIZE)?;
+                        self.append(left, right);
                     }
-                    if self.decoded_length > budget.maximum_length {
-                        return Err(too_long(budget));
-                    }
-                    if self.decoded_length == declared_length {
+                    if self.data.len() as u64 == declared_length {
                         if starts_with_frame(remaining) {
                             defect = Some("has frames behind its declared end".to_string());
                         }
@@ -182,15 +184,9 @@ impl SoundFile<'_> {
     }
 
     /// Appends the samples of both channels.
-    fn append(&mut self, left: &[i32], right: &[i32], budget: &SampleBudget) {
-        let length = left.len() * SAMPLE_PAIR_SIZE;
-        self.decoded_length += length as u64;
-        if !budget.add(length) {
-            *self.data = Vec::new();
-            return;
-        }
+    fn append(&mut self, left: &[i32], right: &[i32]) {
         let start = self.data.len();
-        self.data.resize(start + length, 0);
+        self.data.resize(start + left.len() * SAMPLE_PAIR_SIZE, 0);
         let pairs = self.data[start..].as_chunks_mut::<SAMPLE_PAIR_SIZE>().0;
         for ((pair, &left), &right) in pairs.iter_mut().zip(left).zip(right) {
             let [low_left, high_left] = (left as i16).to_le_bytes();
@@ -198,12 +194,6 @@ impl SoundFile<'_> {
             *pair = [low_left, high_left, low_right, high_right];
         }
     }
-}
-
-/// Describes a file whose samples do not fit on a disc.
-fn too_long(budget: &SampleBudget) -> String {
-    let sectors = budget.maximum_length / u64::from(SECTOR_SIZE_RAW);
-    format!("ends beyond the longest disc of {sectors} sectors")
 }
 
 /// Returns whether data begins with the sync code of a FLAC frame.
@@ -232,8 +222,9 @@ fn skip_id3_tag(content: &[u8]) -> &[u8] {
 }
 
 /// Replaces the contents of the sound files of a sheet with their samples. `maximum_length` limits
-/// the samples of all files in bytes. Returns the first sign of missing samples. The error of the
-/// first file in the order of the sheet counts, for any number of threads.
+/// the samples of all files in bytes, and the decoding ends when they exceed it. Returns the first
+/// sign of missing samples. The error of the first failed file in the order of the sheet counts. An
+/// error about too many samples can take its place.
 pub(super) fn decode_sound_files(
     files: &[DataFile],
     contents: &mut [Vec<u8>],
@@ -249,7 +240,6 @@ pub(super) fn decode_sound_files(
             name: &file.name,
             index,
             data,
-            decoded_length: 0,
             result: Ok(None),
         })
         .collect();
@@ -270,7 +260,7 @@ pub(super) fn decode_sound_files(
                 return;
             };
             // The result of a file behind a failed one has no effect.
-            if file.index > first_failure.load(Ordering::Relaxed) {
+            if budget.is_exceeded() || file.index > first_failure.load(Ordering::Relaxed) {
                 continue;
             }
             file.result = file.decode(&budget);
@@ -292,17 +282,18 @@ pub(super) fn decode_sound_files(
         decode_files();
     });
 
-    let mut decoded_length = 0;
+    if budget.is_exceeded() {
+        let sectors = maximum_length / u64::from(SECTOR_SIZE_RAW);
+        return Err(CdError::ParseError(format!(
+            "the samples of the sound files do not fit on the longest disc of {sectors} sectors"
+        )));
+    }
     let mut first_defect = None;
     for file in sound_files {
         let failure = |problem| CdError::SoundFile {
             name: file.name.to_string(),
             problem,
         };
-        decoded_length += file.decoded_length;
-        if decoded_length > maximum_length {
-            return Err(failure(too_long(&budget)));
-        }
         if let Some(defect) = file.result.map_err(failure)? {
             first_defect.get_or_insert_with(|| format!("the sound file {} {defect}", file.name));
         }
@@ -313,6 +304,7 @@ pub(super) fn decode_sound_files(
 #[cfg(test)]
 pub(super) mod tests {
     use flac::{EncodeEvent, EncoderConfig, FlacEncoder};
+    use test_support::allocation::count_allocated_bytes;
 
     use super::{
         super::{
@@ -709,15 +701,15 @@ FILE \"4.wav\" Wave
         for maximum_threads in [1, 2, 8] {
             let contents = decode(&[&silence, &wave, &silence], 30, maximum_threads).unwrap();
             assert!(contents.iter().all(|samples| *samples == [0; 10 * 2352]));
-            for (maximum_sectors, name) in [(29, "3.snd"), (19, "2.snd"), (9, "1.snd")] {
+            for maximum_sectors in [29, 19, 9] {
                 let result = decode(
                     &[&silence, &wave, &silence],
                     maximum_sectors,
                     maximum_threads,
                 );
                 let expected = format!(
-                    "the sound file {name} ends beyond the longest disc of {maximum_sectors} \
-                     sectors"
+                    "parse error: the samples of the sound files do not fit on the longest \
+                     disc of {maximum_sectors} sectors"
                 );
                 assert_eq!(result, Err(expected));
             }
@@ -746,5 +738,18 @@ FILE \"4.wav\" Wave
                 assert!(error.contains("6.snd cannot be decoded"), "{error}");
             }
         }
+    }
+
+    /// Verifies that the decoding ends with the sample that does not fit on the disc.
+    #[test]
+    fn a_full_disc_ends_the_decoding_of_all_files() {
+        let silence = flac_file(&vec![0; 1000 * 2352]);
+        assert!(silence.len() < 1 << 14);
+        let files = data_files(50);
+        let mut contents = vec![silence; 50];
+        let (allocated, result) =
+            count_allocated_bytes(|| decode_sound_files(&files, &mut contents, 1500 * 2352, 1));
+        assert!(result.is_err());
+        assert!(allocated < 16 << 20, "{allocated} bytes");
     }
 }
