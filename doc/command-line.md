@@ -72,7 +72,7 @@ single family are listed on the page of that family:
 | `--audio-volume <FLOAT>`    | All                                     | Audio volume 0.0-1.0                                                            | `1.0`                        |
 | `--aspect-mode <MODE>`      | All                                     | Display aspect mode: `4:3` or `1:1`                                             | `4:3`                        |
 | `--crt [on\|off]`           | All                                     | Enable the CRT effect. The legacy backend has no CRT effect                     | `on`                         |
-| `--access-lights [on\|off]` | All                                     | Show the access lights of the floppy disk, hard disk and CD-ROM drives          | `on`                         |
+| `--access-lights <SIZE>`    | All                                     | Access lights of the drives: `off`, `small`, `large`                            | `small`                      |
 | `--scaling <MODE>`          | All                                     | Scaling method: `nearest`, `bilinear`, `pixelart`                               | `pixelart`                   |
 | `--line-doubling <MODE>`    | PC-98, PC-88VA                          | Gap lines of 200-line pictures: `auto`, `on`, `off`                             | `auto`                       |
 | `--line-count <COUNT>`      | PC-88VA                                 | Text lines after power-on: `20`, `25`                                           | `20`                         |

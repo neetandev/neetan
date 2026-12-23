@@ -3,8 +3,9 @@ use std::{fmt, iter::Peekable, path::PathBuf};
 use common::{StringError, bail};
 use device::{cdrom::ChdCodecs, floppy::FddType};
 pub use machine_factory::config::{
-    AspectMode, Backend, BootMode, EmulatorConfig, ForceGdcClock, GraphicboardType, GuiLanguage,
-    GuiTheme, MachineSelection, MidiDevice, ScalingMode, SoundboardType, Target, WindowMode,
+    AccessLightsMode, AspectMode, Backend, BootMode, EmulatorConfig, ForceGdcClock,
+    GraphicboardType, GuiLanguage, GuiTheme, MachineSelection, MidiDevice, ScalingMode,
+    SoundboardType, Target, WindowMode,
 };
 use machine_factory::config::{
     settings::{
@@ -1002,13 +1003,32 @@ mod tests {
         let (config, _) = parse_run_config(&["--crt", "off", "--adpcm-ram=off"]);
         assert!(!config.crt);
         assert!(!config.adpcm_ram);
-        assert!(parse_run_config(&[]).0.access_lights);
-        assert!(
-            !parse_run_config(&["--access-lights", "off"])
-                .0
-                .access_lights
+    }
+
+    /// Verifies that the access lights flag takes its values and `on` in both forms and that
+    /// the bare flag is an error.
+    #[test]
+    fn the_access_lights_flag_needs_a_value() {
+        let mode = |arguments: &[&str]| parse_run_config(arguments).0.access_lights;
+        assert_eq!(mode(&[]), AccessLightsMode::Small);
+        for (value, expected) in [
+            ("off", AccessLightsMode::Off),
+            ("small", AccessLightsMode::Small),
+            ("large", AccessLightsMode::Large),
+            ("on", AccessLightsMode::Small),
+        ] {
+            assert_eq!(mode(&["--access-lights", value]), expected, "{value}");
+            let inline = format!("--access-lights={value}");
+            assert_eq!(mode(&[&inline]), expected, "{inline}");
+        }
+        assert_eq!(
+            parse_error(&["--access-lights"]),
+            "missing value for --access-lights"
         );
-        assert!(parse_run_config(&["--access-lights=on"]).0.access_lights);
+        assert_eq!(
+            parse_error(&["--access-lights=maybe"]),
+            "--access-lights: unknown value 'maybe', expected off, small or large"
+        );
     }
 
     /// Verifies that unknown flags and invalid flag values end with an error.

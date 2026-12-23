@@ -1049,6 +1049,22 @@ const WINDOW_MODE_CHOICES: &[Choice] = &[
     },
 ];
 
+/// Access lights of the drives.
+const ACCESS_LIGHTS_CHOICES: &[Choice] = &[
+    Choice {
+        value: "off",
+        families: Families::ALL,
+    },
+    Choice {
+        value: "small",
+        families: Families::ALL,
+    },
+    Choice {
+        value: "large",
+        families: Families::ALL,
+    },
+];
+
 /// Scaling methods.
 const SCALING_CHOICES: &[Choice] = &[
     Choice {
@@ -1757,7 +1773,7 @@ pub static SETTINGS: &[Setting] = &[
     Setting {
         key: "access-lights",
         scope: Scope::System,
-        kind: ValueKind::OnOff,
+        kind: ValueKind::Choice(ACCESS_LIGHTS_CHOICES),
         families: Families::ALL,
         model_limits: &[],
         section: Some(Section::Display),
@@ -1768,10 +1784,10 @@ pub static SETTINGS: &[Setting] = &[
         frontend_only: true,
         clear: None,
         apply: |config, value| {
-            config.access_lights = parse_on_off(value)?;
+            config.access_lights = parse_choice(value, ACCESS_LIGHTS_CHOICES)?;
             Ok(())
         },
-        format: |config| format_on_off(config.access_lights),
+        format: |config| format_value(config.access_lights),
     },
     Setting {
         key: "scaling",
@@ -2320,7 +2336,7 @@ mod tests {
     use common::{HleDosVersion, LineCount, LineDoubling};
 
     use super::{
-        super::{SoundboardType, first_system_config, systems::compiled_systems},
+        super::{AccessLightsMode, SoundboardType, first_system_config, systems::compiled_systems},
         *,
     };
 
@@ -2515,23 +2531,49 @@ mod tests {
         }
     }
 
-    /// Verifies that the access lights are a frontend display setting that defaults to on.
+    /// Verifies that the access lights are a frontend display setting that defaults to small and
+    /// takes its three values.
     #[test]
-    fn the_access_lights_default_to_on_and_take_on_and_off() {
+    fn the_access_lights_default_to_small_and_take_three_values() {
         let setting = find_setting("access-lights").expect("access-lights is a table key");
-        assert_eq!(setting.kind, ValueKind::OnOff);
+        assert_eq!(setting.kind, ValueKind::Choice(ACCESS_LIGHTS_CHOICES));
         assert_eq!(setting.section, Some(Section::Display));
         assert_eq!(setting.families, Families::ALL);
         assert!(setting.frontend_only);
+        let values: Vec<&str> = setting
+            .choices_for_families(Families::compiled())
+            .map(|choice| choice.value)
+            .collect();
+        assert_eq!(values, ["off", "small", "large"]);
         let mut config = first_system_config();
-        assert!(config.access_lights);
-        assert_eq!((setting.format)(&config), ["on"]);
-        (setting.apply)(&mut config, "off").expect("off applies");
-        assert!(!config.access_lights);
-        assert_eq!((setting.format)(&config), ["off"]);
+        assert_eq!(config.access_lights, AccessLightsMode::Small);
+        assert_eq!((setting.format)(&config), ["small"]);
+        for (value, mode) in [
+            ("off", AccessLightsMode::Off),
+            ("small", AccessLightsMode::Small),
+            ("large", AccessLightsMode::Large),
+        ] {
+            (setting.apply)(&mut config, value).expect("the value applies");
+            assert_eq!(config.access_lights, mode);
+            assert_eq!((setting.format)(&config), [value]);
+        }
+    }
+
+    /// Verifies that `on` selects the small access lights, formats as `small` and stays out of
+    /// the message about an unknown value.
+    #[test]
+    fn the_access_lights_take_on_as_small() {
+        let setting = find_setting("access-lights").expect("access-lights is a table key");
+        let mut config = first_system_config();
+        config.access_lights = AccessLightsMode::Off;
         (setting.apply)(&mut config, "on").expect("on applies");
-        assert!(config.access_lights);
-        assert!((setting.apply)(&mut config, "maybe").is_err());
+        assert_eq!(config.access_lights, AccessLightsMode::Small);
+        assert_eq!((setting.format)(&config), ["small"]);
+        let error = (setting.apply)(&mut config, "maybe").expect_err("maybe is no value");
+        assert_eq!(
+            error.to_string(),
+            "unknown value 'maybe', expected off, small or large"
+        );
     }
 
     /// Verifies that the FM-7 mouse is a machine setting that defaults to off.

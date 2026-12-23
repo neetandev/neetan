@@ -8,6 +8,7 @@ use common::DriveActivity;
 
 pub(crate) use self::scene::AccessLightsScene;
 use super::Session;
+use crate::config::AccessLightsMode;
 
 /// The number of lights.
 const LIGHT_COUNT: usize = 3;
@@ -18,7 +19,18 @@ const HOLD: Duration = Duration::from_millis(250);
 /// The time a light fades out after the hold.
 const FADE: Duration = Duration::from_millis(150);
 
-/// The intensity of the light of each drive type, from 0 (dark) to 1 (fully lit).
+/// The size of the lights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LightSize {
+    /// Small lights without text.
+    #[default]
+    Small,
+    /// Larger lights with the name of the drive type.
+    Large,
+}
+
+/// The intensity of the light of each drive type, from 0 (dark) to 1 (fully lit), and the size
+/// of the lights.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct AccessLights {
     /// The intensity of the floppy disk light.
@@ -27,6 +39,8 @@ pub(crate) struct AccessLights {
     hard_disk: f32,
     /// The intensity of the CD-ROM light.
     cdrom: f32,
+    /// The size of the lights.
+    size: LightSize,
 }
 
 impl AccessLights {
@@ -94,12 +108,13 @@ impl DriveLights {
         }
     }
 
-    /// The intensities of the lights at `now`.
+    /// The intensities of the lights at `now` with the default size.
     fn lights(&self, now: Instant) -> AccessLights {
         AccessLights {
             floppy: self.floppy.intensity(now),
             hard_disk: self.hard_disk.intensity(now),
             cdrom: self.cdrom.intensity(now),
+            size: LightSize::default(),
         }
     }
 }
@@ -115,10 +130,18 @@ impl Session {
     /// The access lights at `now`. They are dark with the setting off and while
     /// an overlay is open.
     pub(crate) fn access_lights(&self, now: Instant) -> AccessLights {
-        if !self.config.access_lights || self.overlay.is_some() {
+        let size = match self.config.access_lights {
+            AccessLightsMode::Off => return AccessLights::default(),
+            AccessLightsMode::Small => LightSize::Small,
+            AccessLightsMode::Large => LightSize::Large,
+        };
+        if self.overlay.is_some() {
             return AccessLights::default();
         }
-        self.drive_lights.lights(now)
+        AccessLights {
+            size,
+            ..self.drive_lights.lights(now)
+        }
     }
 }
 
@@ -128,8 +151,9 @@ mod tests {
 
     use common::DriveActivity;
 
-    use super::{AccessLatch, AccessLights, DriveLights, FADE, HOLD};
+    use super::{AccessLatch, AccessLights, DriveLights, FADE, HOLD, LightSize};
     use crate::{
+        config::AccessLightsMode,
         help_overlay::HelpOverlay,
         hotkeys::HotkeyList,
         session::{
@@ -260,13 +284,41 @@ mod tests {
         );
         assert_eq!(session.access_lights(now).floppy, 1.0);
 
-        session.config.access_lights = false;
+        session.config.access_lights = AccessLightsMode::Off;
         assert!(session.access_lights(now).is_dark());
 
-        session.config.access_lights = true;
+        session.config.access_lights = AccessLightsMode::Small;
         session.overlay = Some(SessionOverlay::Help(Box::new(HelpOverlay::new(
             HotkeyList::new(),
         ))));
         assert!(session.access_lights(now).is_dark());
+    }
+
+    #[test]
+    fn the_setting_selects_the_size_of_the_lights() {
+        let log = CallLog::default();
+        let mut session = session_with(fake_machine(&log));
+        let now = Instant::now();
+        session.drive_lights.record(
+            DriveActivity {
+                hard_disk: true,
+                ..DriveActivity::default()
+            },
+            now,
+        );
+        for (mode, size) in [
+            (AccessLightsMode::Small, LightSize::Small),
+            (AccessLightsMode::Large, LightSize::Large),
+        ] {
+            session.config.access_lights = mode;
+            assert_eq!(
+                session.access_lights(now),
+                AccessLights {
+                    hard_disk: 1.0,
+                    size,
+                    ..AccessLights::default()
+                }
+            );
+        }
     }
 }

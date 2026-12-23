@@ -350,6 +350,24 @@ mod tests {
         );
     }
 
+    /// Verifies that the inherited access lights `on` of each layer show as `small`.
+    #[test]
+    fn the_inherited_access_lights_show_their_choice() {
+        let root = EditorRoot::new("inherited_access_lights");
+        root.write("neetan.conf", "access-lights = on\n");
+        let label = || {
+            let base = BaseLayers::read(&root.host(), root.target());
+            let lights = inherited(&base, "access-lights", base.model().0);
+            english_inherited_label(Some(&lights))
+        };
+        assert_eq!(label().as_deref(), Some("Settings default: small"));
+        root.write(
+            &format!("config/{}.conf", root.system().name),
+            "access-lights = on\n",
+        );
+        assert_eq!(label().as_deref(), Some("System default: small"));
+    }
+
     /// Verifies that the model of the system defaults is the inherited model, also when it is the built-in default, and that a path of the settings file lies below the root.
     #[test]
     fn the_model_and_the_paths_come_from_the_layers() {
