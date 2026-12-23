@@ -66,6 +66,20 @@
       ]
     },
     {
+      "title": "Lemmings 2: The Tribes",
+      "title-original": "レミングス2",
+      "developer": "DMA Design",
+      "publisher": "Fujitsu",
+      "genre": "Puzzle",
+      "machine": "FMTowns",
+      "status": "working",
+      "version": "2026.12.11",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      }
+    },
+    {
       "title": "Panzer Division",
       "title-original": "機甲師団",
       "developer": "Artdink",
