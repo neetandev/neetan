@@ -373,7 +373,7 @@ const fn decodes_e_plane_area_while_the_plane_is_disabled(machine_model: Machine
 /// See `undoc98/io_mem.txt` lines 449-496.
 ///
 /// Port 053Dh bit fields (write-only):
-/// - bit 7: Sound BIOS enable
+/// - bit 7: Enable of a sound BIOS ROM on the main board
 /// - bit 6: SASI HD-BIOS enable (D7000-D7FFF)
 /// - bit 5: SCSI HD-BIOS enable
 /// - bit 4: IDE HD-BIOS enable
@@ -781,12 +781,10 @@ impl Pc9801Memory {
         self.state.shadow_ram.is_some() && (self.state.shadow_control & 0x02) != 0
     }
 
-    /// Returns true when the sound BIOS ROM is enabled (bit 7 of shadow control set).
-    pub(crate) fn sound_bios_enabled(&self) -> bool {
-        (self.state.shadow_control & 0x80) != 0
-    }
-
     /// Loads the PC-9801-26K sound ROM (mapped at CC000-CFFFF, 16 KB).
+    ///
+    /// The ROM sits on a C-Bus board and decodes its own address. Port 053Dh
+    /// bit 7 enables only a sound BIOS ROM on the main board.
     ///
     /// If `data` is `Some`, the full ROM is loaded. If `None`, a minimal
     /// stub is installed at offset 0x2E00 that provides a no-op INT D2h
@@ -853,9 +851,8 @@ impl Pc9801Memory {
         let ems_mapped = in_page_frame
             && (self.ems_page_frame_linear_address(address).is_some()
                 || self.state.ems_page_frame.is_some());
-        let sound_rom_mapped = self.sound_rom.is_some()
-            && (SOUND_ROM_START..=SOUND_ROM_END).contains(&address)
-            && (self.state.shadow_ram.is_none() || self.sound_bios_enabled());
+        let sound_rom_mapped =
+            self.sound_rom.is_some() && (SOUND_ROM_START..=SOUND_ROM_END).contains(&address);
         ems_mapped || self.umb_region_enabled() || sound_rom_mapped
     }
 
@@ -934,7 +931,6 @@ impl Pc9801Memory {
                 }
                 if let Some(ref rom) = self.sound_rom
                     && (SOUND_ROM_START..=SOUND_ROM_END).contains(&address)
-                    && (self.state.shadow_ram.is_none() || self.sound_bios_enabled())
                 {
                     rom[(address - SOUND_ROM_START) as usize]
                 } else {
@@ -1378,13 +1374,14 @@ mod tests {
     }
 
     #[test]
-    fn sound_rom_respects_enable_bit_on_386() {
+    fn the_sound_rom_of_a_c_bus_board_ignores_the_memory_enable_register() {
         let mut memory = Pc9801Memory::new(MachineModel::PC9801RA, 0x100000);
         memory.load_sound_rom(None);
-        // On 386, shadow_control bit 7 clear => sound ROM hidden.
-        assert_eq!(memory.read_byte(0xCC000), 0xFF);
-        // Set bit 7 => sound ROM visible.
-        memory.set_shadow_control(0x80);
-        assert_ne!(memory.read_byte(0xCC000 + 0x2E00), 0xFF);
+        for shadow_control in [0x00, 0x46, 0x80] {
+            memory.set_shadow_control(shadow_control);
+            assert_eq!(memory.read_byte(0xCEE00), 0x01, "{shadow_control:#04X}");
+            assert_eq!(memory.read_byte(0xCEE04), 0xD2, "{shadow_control:#04X}");
+            assert!(memory.maps_expansion_area(0xCC000), "{shadow_control:#04X}");
+        }
     }
 }
