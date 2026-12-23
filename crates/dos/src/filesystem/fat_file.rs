@@ -39,10 +39,6 @@ impl FatFileCursor {
         }
     }
 
-    pub(crate) fn position(&self) -> u32 {
-        self.position
-    }
-
     pub(crate) fn remaining(&self) -> u32 {
         self.file_size.saturating_sub(self.position)
     }

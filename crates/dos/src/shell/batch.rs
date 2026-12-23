@@ -297,11 +297,11 @@ impl BatchState {
                     return BatchStepResult::Continue;
                 }
                 StepResult::Done(code) => {
-                    shell.restore_child_output_redirect(state, io);
+                    shell.restore_child_redirects(state, io);
                     return self.finish_running_command(Some(code), shell, state, io, disk);
                 }
                 StepResult::DonePreserve => {
-                    shell.restore_child_output_redirect(state, io);
+                    shell.restore_child_redirects(state, io);
                     return self.finish_running_command(None, shell, state, io, disk);
                 }
             }
