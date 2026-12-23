@@ -70,7 +70,11 @@
       "genre": "Adventure",
       "machine": "FM77AV",
       "status": "working",
-      "version": "2026.12.3"
+      "version": "2026.12.11",
+      "notes": {
+        "en": "Mouse control needs the emulator setting \"Mouse\" (fm7-mouse) set to on.",
+        "ja": "マウスで操作するには、エミュレーターの設定「マウス」(fm7-mouse)をonにしてください"
+      }
     },
     {
       "title": "Silpheed",
