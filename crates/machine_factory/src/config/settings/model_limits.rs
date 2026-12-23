@@ -88,6 +88,8 @@ pub(super) const TOWNS_CPU_MODE_MODELS: &[&str] = &["FMTownsIICX", "FMTownsIIMX"
 pub(super) const X68K_CPU_MODE_MODELS: &[&str] = &["X68000XVI"];
 /// X68000 models with a CD-ROM capable SCSI interface.
 pub(super) const X68K_CDROM_MODELS: &[&str] = &["X68000SUPER", "X68000XVI"];
+/// FM-7 models with a mouse on joystick port 1.
+pub(super) const FM7_MOUSE_MODELS: &[&str] = &["FM77AV"];
 /// X1 models with the turbo monitor and keyboard switches.
 pub(super) const X1_TURBO_MODELS: &[&str] = &["X1TURBO"];
 
@@ -96,7 +98,7 @@ mod tests {
     use super::{super::MODEL_CHOICES, *};
 
     /// The model lists of the limits with the family of their models.
-    const MODEL_LISTS: [(&[&str], Families); 10] = [
+    const MODEL_LISTS: [(&[&str], Families); 11] = [
         (PC98_CPU_MODE_MODELS, Families::PC98),
         (PC98_VX_AND_LATER_MODELS, Families::PC98),
         (PC98_REAL_BIOS_MODELS, Families::PC98),
@@ -106,6 +108,7 @@ mod tests {
         (TOWNS_CPU_MODE_MODELS, Families::TOWNS),
         (X68K_CPU_MODE_MODELS, Families::X68K),
         (X68K_CDROM_MODELS, Families::X68K),
+        (FM7_MOUSE_MODELS, Families::FM7),
         (X1_TURBO_MODELS, Families::X1),
     ];
 

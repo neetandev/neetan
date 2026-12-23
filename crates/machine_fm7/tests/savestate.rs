@@ -5,7 +5,7 @@ mod harness;
 use common::{
     AutomatedMachine, Machine, RunRequest, RunTarget, StopReason, tracing::ApplicationTraceSink,
 };
-use machine_fm7::{BootMode, Fm7Bus, Fm7Machine, Fm7Model};
+use machine_fm7::{BootMode, Fm7Bus, Fm7Machine, Fm7Model, JoystickPortDevice};
 
 #[test]
 fn fm7_dual_cpu_handshake_replays_exactly() {
@@ -90,6 +90,7 @@ fn frame_boundary_state_restores_and_replays_exactly() {
         let mut bus = Fm7Bus::new_with_trace_sink(
             model,
             BootMode::Basic,
+            JoystickPortDevice::Joystick,
             48_000,
             ApplicationTraceSink::default(),
         );

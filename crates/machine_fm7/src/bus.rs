@@ -31,7 +31,8 @@ use step_synthesis::{Clock, Rate, StereoMixer, StereoMixerState};
 
 use crate::{
     config::{
-        BEEPER_FREQUENCY_HZ, BEEPER_TICK_CLOCK_HZ, BootMode, ClockConfig, Fm7Model, PSG_CLOCK_HZ,
+        BEEPER_FREQUENCY_HZ, BEEPER_TICK_CLOCK_HZ, BootMode, ClockConfig, Fm7Model,
+        JoystickPortDevice, PSG_CLOCK_HZ,
     },
     interrupt::MainInterrupts,
     memory::Fm7Memory,
@@ -203,7 +204,6 @@ pub(crate) struct Fm7BusState {
     opn_address_latch: u8,
     opn_port_b: u8,
     mouse: device::mouse_fm7::MouseFm7,
-    mouse_selected: bool,
     opn_mouse_enabled: bool,
     beeper: device::beeper::BeeperState,
     beeper_continuous_gate: bool,
@@ -231,6 +231,8 @@ pub struct Fm7Bus<T: TraceSink = NoTrace> {
     model: Fm7Model,
     clocks: ClockConfig,
     boot_mode: BootMode,
+    /// Device in joystick port 1 of the FM-77AV.
+    joystick_port_device: JoystickPortDevice,
     memory: Fm7Memory,
     interrupts: MainInterrupts,
     keyboard: Fm7Keyboard,
@@ -291,9 +293,6 @@ pub struct Fm7Bus<T: TraceSink = NoTrace> {
     opn_port_b: u8,
     /// Joystick-port mouse read through the SSG parallel ports.
     mouse: MouseFm7,
-    /// Whether the mouse (instead of the joystick) currently owns the shared
-    /// port, decided by whichever device the host used last.
-    mouse_selected: bool,
     /// Whether the mouse interrupt path is enabled (`0xFD17` bit 2).
     opn_mouse_enabled: bool,
     /// Fixed 1200 Hz buzzer gated through `0xFD03` and the sub CPU beep request.
@@ -340,9 +339,15 @@ pub struct Fm7Bus<T: TraceSink = NoTrace> {
 }
 
 impl Fm7Bus<NoTrace> {
-    /// Creates an untraced bus for `model`, booting according to `boot_mode`.
-    pub fn new(model: Fm7Model, boot_mode: BootMode, sample_rate: u32) -> Self {
-        Self::new_with_trace_sink(model, boot_mode, sample_rate, NoTrace)
+    /// Creates an untraced bus for `model`, booting according to `boot_mode`,
+    /// with `joystick_port_device` in joystick port 1.
+    pub fn new(
+        model: Fm7Model,
+        boot_mode: BootMode,
+        joystick_port_device: JoystickPortDevice,
+        sample_rate: u32,
+    ) -> Self {
+        Self::new_with_trace_sink(model, boot_mode, joystick_port_device, sample_rate, NoTrace)
     }
 }
 
@@ -382,10 +387,12 @@ impl AluMemory for AluVramView<'_> {
 }
 
 impl<T: TraceSink> Fm7Bus<T> {
-    /// Creates a traced bus for `model`, booting according to `boot_mode`.
+    /// Creates a traced bus for `model`, booting according to `boot_mode`,
+    /// with `joystick_port_device` in joystick port 1.
     pub fn new_with_trace_sink(
         model: Fm7Model,
         boot_mode: BootMode,
+        joystick_port_device: JoystickPortDevice,
         sample_rate: u32,
         tracer: T,
     ) -> Self {
@@ -400,6 +407,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             model,
             clocks,
             boot_mode,
+            joystick_port_device,
             memory: Fm7Memory::empty(model, boot_mode),
             interrupts: MainInterrupts::new(),
             keyboard: Fm7Keyboard::new(),
@@ -435,7 +443,6 @@ impl<T: TraceSink> Fm7Bus<T> {
             opn_address_latch: 0,
             opn_port_b: 0,
             mouse: MouseFm7::new(),
-            mouse_selected: true,
             opn_mouse_enabled: false,
             beeper: Beeper::new(
                 BeeperKind::Fixed {
@@ -487,6 +494,14 @@ impl<T: TraceSink> Fm7Bus<T> {
     /// The configured boot mode.
     pub fn boot_mode(&self) -> BootMode {
         self.boot_mode
+    }
+
+    /// Whether a mouse is connected. Only the FM-77AV can read one.
+    pub(crate) fn has_mouse(&self) -> bool {
+        match self.joystick_port_device {
+            JoystickPortDevice::Joystick => false,
+            JoystickPortDevice::Mouse => self.model.has_opn(),
+        }
     }
 
     /// The clock configuration.
@@ -558,7 +573,6 @@ impl<T: TraceSink> Fm7Bus<T> {
             opn_address_latch: self.opn_address_latch,
             opn_port_b: self.opn_port_b,
             mouse: self.mouse.clone(),
-            mouse_selected: self.mouse_selected,
             opn_mouse_enabled: self.opn_mouse_enabled,
             beeper: self.beeper.capture_state(),
             beeper_continuous_gate: self.beeper_continuous_gate,
@@ -655,7 +669,6 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.opn_address_latch = state.opn_address_latch;
         self.opn_port_b = state.opn_port_b;
         self.mouse = state.mouse;
-        self.mouse_selected = state.mouse_selected;
         self.opn_mouse_enabled = state.opn_mouse_enabled;
         self.beeper_continuous_gate = state.beeper_continuous_gate;
         self.beeper_one_shot_active = state.beeper_one_shot_active;
@@ -2122,6 +2135,7 @@ mod tests {
         let mut bus = Fm7Bus::new_with_trace_sink(
             Fm7Model::Fm7,
             BootMode::Basic,
+            JoystickPortDevice::Joystick,
             48_000,
             AccessTrace::default(),
         );
@@ -2176,10 +2190,20 @@ mod tests {
     #[test]
     fn audio_frames_follow_the_elapsed_time_of_uneven_steps() {
         assert_frames_follow_the_elapsed_time(|| {
-            Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000)
+            Fm7Bus::new(
+                Fm7Model::Fm7,
+                BootMode::Basic,
+                JoystickPortDevice::Joystick,
+                48_000,
+            )
         });
         assert_frames_follow_the_elapsed_time(|| {
-            Fm7Bus::new(Fm7Model::Fm77Av, BootMode::Basic, 48_000)
+            Fm7Bus::new(
+                Fm7Model::Fm77Av,
+                BootMode::Basic,
+                JoystickPortDevice::Joystick,
+                48_000,
+            )
         });
     }
 
@@ -2198,7 +2222,12 @@ mod tests {
         const START_CYCLE: u64 = 12_345;
         const STOP_CYCLE: u64 = 123_457;
         const END_CYCLE: u64 = 150_001;
-        let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+        let mut bus = Fm7Bus::new(
+            Fm7Model::Fm7,
+            BootMode::Basic,
+            JoystickPortDevice::Joystick,
+            48_000,
+        );
         let mut beeper = Beeper::new(bus.beeper.kind(), bus.cycle_clock, BEEPER_TICK_CLOCK_HZ);
         bus.set_current_cycle(START_CYCLE);
         start_tone(&mut bus);
@@ -2234,7 +2263,12 @@ mod tests {
             }
             frames
         };
-        let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+        let mut bus = Fm7Bus::new(
+            Fm7Model::Fm7,
+            BootMode::Basic,
+            JoystickPortDevice::Joystick,
+            48_000,
+        );
         start_tone(&mut bus);
         bus.set_current_cycle(50_000);
         bus.generate_audio_samples(1.0, &mut [0.0; 20]);
@@ -2242,7 +2276,12 @@ mod tests {
         stop_tone(&mut bus);
         start_tone(&mut bus);
         let state = bus.capture_runtime_state().expect("the state is captured");
-        let mut restored = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+        let mut restored = Fm7Bus::new(
+            Fm7Model::Fm7,
+            BootMode::Basic,
+            JoystickPortDevice::Joystick,
+            48_000,
+        );
         restored
             .restore_runtime_state(state)
             .expect("the state is restored");
@@ -2257,7 +2296,12 @@ mod tests {
     fn opn_audio_frames_follow_the_elapsed_time() {
         const SAMPLE_RATE: u64 = 48_000;
         const STEPS: u64 = 12_000;
-        let mut bus = Fm7Bus::new(Fm7Model::Fm77Av, BootMode::Basic, SAMPLE_RATE as u32);
+        let mut bus = Fm7Bus::new(
+            Fm7Model::Fm77Av,
+            BootMode::Basic,
+            JoystickPortDevice::Joystick,
+            SAMPLE_RATE as u32,
+        );
         let cpu_clock_hz = u64::from(bus.clocks.main_clock_hz);
         let step_cycles = cpu_clock_hz / 200 - 1;
         let mut output = [0.0f32; 1_024];
@@ -2282,7 +2326,12 @@ mod tests {
     fn psg_register_write_steps_at_its_exact_cycle() {
         const CHANNEL_LEVEL: f64 = 1.0 / 3.0;
         for cycle in [1_001u64, 7_777, 12_345] {
-            let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+            let mut bus = Fm7Bus::new(
+                Fm7Model::Fm7,
+                BootMode::Basic,
+                JoystickPortDevice::Joystick,
+                48_000,
+            );
             bus.set_current_cycle(cycle);
             write_psg(&mut bus, 7, 0x3F);
             write_psg(&mut bus, 8, 0x0F);
@@ -2372,7 +2421,12 @@ mod tests {
                 (30 * millisecond, SoundChange::Registers(&[(0x08, 0x00)])),
                 (beeper_gate, SoundChange::Beeper),
             ];
-            let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+            let mut bus = Fm7Bus::new(
+                Fm7Model::Fm7,
+                BootMode::Basic,
+                JoystickPortDevice::Joystick,
+                48_000,
+            );
             play_changes(&mut bus, &changes, 500 * millisecond)
         };
         let left = play(beeper_gates[0]);
@@ -2395,7 +2449,12 @@ mod tests {
             ),
         ];
 
-        let mut bus = Fm7Bus::new(Fm7Model::Fm77Av, BootMode::Basic, 48_000);
+        let mut bus = Fm7Bus::new(
+            Fm7Model::Fm77Av,
+            BootMode::Basic,
+            JoystickPortDevice::Joystick,
+            48_000,
+        );
         let [fm_start, ssg_start] = [40 * millisecond + 5, 60 * millisecond + 11];
         let changes = [
             (0, SoundChange::Registers(&OPN_TONE)),
@@ -2436,7 +2495,12 @@ mod tests {
             }
             frames
         };
-        let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+        let mut bus = Fm7Bus::new(
+            Fm7Model::Fm7,
+            BootMode::Basic,
+            JoystickPortDevice::Joystick,
+            48_000,
+        );
         for (register, value) in [
             (0, 0x35),
             (6, 3),
@@ -2453,7 +2517,12 @@ mod tests {
         bus.set_current_cycle(100_000);
         write_psg(&mut bus, 0, 0x41);
         let state = bus.capture_runtime_state().expect("the state is captured");
-        let mut restored = Fm7Bus::new(Fm7Model::Fm7, BootMode::Basic, 48_000);
+        let mut restored = Fm7Bus::new(
+            Fm7Model::Fm7,
+            BootMode::Basic,
+            JoystickPortDevice::Joystick,
+            48_000,
+        );
         restored
             .restore_runtime_state(state)
             .expect("the state is restored");

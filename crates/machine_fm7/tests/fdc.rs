@@ -9,7 +9,7 @@ use harness::{
     build_bus_with_synthetic_roms, build_machine_with_synthetic_roms, park_main_cpu, park_sub_cpu,
     run_bus_cycles, synthetic_roms,
 };
-use machine_fm7::{BootMode, Fm7Bus, Fm7Model};
+use machine_fm7::{BootMode, Fm7Bus, Fm7Model, JoystickPortDevice};
 
 /// FDC register ports on the main CPU I/O page.
 const FDC_STATUS_COMMAND: u16 = 0xFD18;
@@ -218,7 +218,12 @@ fn drive_select_reads_back_and_gates_the_motor_on_fitted_drives() {
 fn unfitted_drive_never_reports_the_motor() {
     // The FM-77AV fits only two of the four drive selects, so an unfitted select
     // never reports the motor even after spin-up.
-    let mut bus = Fm7Bus::new(Fm7Model::Fm77Av, BootMode::Basic, 48_000);
+    let mut bus = Fm7Bus::new(
+        Fm7Model::Fm77Av,
+        BootMode::Basic,
+        JoystickPortDevice::Joystick,
+        48_000,
+    );
     bus.load_roms(&synthetic_roms(Fm7Model::Fm77Av));
     bus.insert_floppy(
         2,
@@ -326,6 +331,7 @@ fn fdc_ports_are_not_traced_as_unhandled() {
     let mut bus = Fm7Bus::new_with_trace_sink(
         Fm7Model::Fm7,
         BootMode::Dos,
+        JoystickPortDevice::Joystick,
         48_000,
         CountingTracer::default(),
     );

@@ -99,6 +99,7 @@ pub fn build_fm7() -> Box<dyn AutomatedMachine> {
     let mut bus = machine_fm7::Fm7Bus::new_with_trace_sink(
         model,
         machine_fm7::BootMode::Basic,
+        machine_fm7::JoystickPortDevice::Joystick,
         48000,
         trace_sink(),
     );

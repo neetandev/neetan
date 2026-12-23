@@ -32,15 +32,21 @@ firmware and require a real ROM set (see [ROM set](#rom-set)).
 
 ## Platform options
 
-| Option               | Description                                          | Default |
-| -------------------- | ---------------------------------------------------- | ------- |
-| `--fm7-roms <PATH>`  | Directory with the FM-7 / FM-77AV ROM set (required) | -       |
-| `--boot-mode <MODE>` | Boot mode: `basic`, `dos`                            | `basic` |
-| `--cassette <PATH>`  | Cassette tape image (`.t77`)                         | -       |
+| Option                  | Description                                          | Default |
+| ----------------------- | ---------------------------------------------------- | ------- |
+| `--fm7-roms <PATH>`     | Directory with the FM-7 / FM-77AV ROM set (required) | -       |
+| `--boot-mode <MODE>`    | Boot mode: `basic`, `dos`                            | `basic` |
+| `--fm7-mouse [on\|off]` | FM-77AV mouse in joystick port 1                     | `off`   |
+| `--cassette <PATH>`     | Cassette tape image (`.t77`)                         | -       |
 
 `--boot-mode` selects the boot path. `basic` boots the BASIC-mode boot ROM;
 `dos` boots the DOS-mode boot ROM for DOS-style IPL media. On the FM-77AV the
 same modes choose the initiator's boot path instead of a physical ROM.
+
+`--fm7-mouse` selects the device in joystick port 1 of the FM-77AV. `off` connects
+the joystick and `on` connects the mouse. Use `on` only for games with mouse
+support. To use the mouse, capture the pointer with `Right Ctrl + M` (see
+[Controls](controls.md)). The FM-7 has no mouse port and ignores the setting.
 
 Floppy images are supplied with the shared `--fdd1` / `--fdd2` options.
 

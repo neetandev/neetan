@@ -4,7 +4,7 @@ mod harness;
 
 use common::{Bus, TraceAccess, TraceContext, TraceSink};
 use harness::synthetic_roms;
-use machine_fm7::{BootMode, Fm7Bus, Fm7Model, MainBusView};
+use machine_fm7::{BootMode, Fm7Bus, Fm7Model, JoystickPortDevice, MainBusView};
 
 #[derive(Default)]
 struct CountingTracer {
@@ -45,6 +45,7 @@ fn base_ports_report_their_idle_state() {
     let mut bus = Fm7Bus::new_with_trace_sink(
         Fm7Model::Fm7,
         BootMode::Basic,
+        JoystickPortDevice::Joystick,
         48_000,
         CountingTracer::default(),
     );
@@ -71,6 +72,7 @@ fn unhandled_fd_ports_trace_and_return_open_bus() {
     let mut bus = Fm7Bus::new_with_trace_sink(
         Fm7Model::Fm7,
         BootMode::Basic,
+        JoystickPortDevice::Joystick,
         48_000,
         CountingTracer::default(),
     );

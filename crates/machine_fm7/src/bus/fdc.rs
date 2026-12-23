@@ -378,7 +378,7 @@ mod tests {
     use device::floppy::d88::{D88Disk, D88MediaType, D88Sector};
 
     use super::*;
-    use crate::{BootMode, Fm7Model};
+    use crate::{BootMode, Fm7Model, JoystickPortDevice};
 
     /// Machine cycle of the disk swap.
     const SWAP_CYCLE: u64 = 1_000;
@@ -397,7 +397,12 @@ mod tests {
     /// Mounts a disk at power-on, selects drive 0 and swaps the disk in place
     /// at [`SWAP_CYCLE`]. Returns the bus and the arrival cycle.
     fn swap_disk() -> (Fm7Bus, u64) {
-        let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Dos, 48_000);
+        let mut bus = Fm7Bus::new(
+            Fm7Model::Fm7,
+            BootMode::Dos,
+            JoystickPortDevice::Joystick,
+            48_000,
+        );
         bus.insert_floppy_backed(0, filled_image(0x55), common::MediaBacking::Ram);
         bus.fdc_write(PORT_FDC_DRIVE_MOTOR, 0);
         bus.set_current_cycle(SWAP_CYCLE);
@@ -518,7 +523,12 @@ mod tests {
 
     #[test]
     fn guest_sector_read_records_floppy_activity_until_taken() {
-        let mut bus = Fm7Bus::new(Fm7Model::Fm7, BootMode::Dos, 48_000);
+        let mut bus = Fm7Bus::new(
+            Fm7Model::Fm7,
+            BootMode::Dos,
+            JoystickPortDevice::Joystick,
+            48_000,
+        );
         bus.insert_floppy_backed(0, single_sector_image(), common::MediaBacking::Ram);
         bus.fdc_write(PORT_FDC_SECTOR, 1);
         bus.fdc_write(PORT_FDC_STATUS_COMMAND, 0x80);

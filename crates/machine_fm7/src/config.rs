@@ -190,6 +190,16 @@ impl std::str::FromStr for BootMode {
     }
 }
 
+/// Device in joystick port 1.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum JoystickPortDevice {
+    /// Joystick with two triggers.
+    #[default]
+    Joystick,
+    /// Mouse with two buttons.
+    Mouse,
+}
+
 /// Immutable clock configuration for an FM-7 machine variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockConfig {
