@@ -194,7 +194,7 @@ impl<T: TraceSink> Fm7Bus<T> {
     /// gate on its lower bits. A strobe edge arms the sequence timeout.
     fn on_opn_port_b_write(&mut self, value: u8) {
         self.opn_port_b = value;
-        if self.mouse.update_strobe(value & PORT_B_MOUSE_STROBE != 0) {
+        if self.has_mouse() && self.mouse.update_strobe(value & PORT_B_MOUSE_STROBE != 0) {
             let delay = self.micros_to_main_cycles(MOUSE_TIMEOUT_MICROS);
             self.scheduler
                 .schedule(EventFm7::MouseTimeout, self.current_cycle() + delay);
@@ -208,10 +208,16 @@ impl<T: TraceSink> Fm7Bus<T> {
 
     /// Reads the OPN data port. The read command returns the addressed register
     /// (SSG port A carrying the joystick), the status command the chip status,
-    /// and the joystick command the pad state directly.
+    /// and the joystick command the device in the selected joystick port. A mouse
+    /// answers on joystick port 1 and leaves the pad lines idle.
     pub(crate) fn read_opn_data(&mut self) -> u8 {
         let cycle = self.current_cycle();
-        let port_a = self.joystick_port_a;
+        let has_mouse = self.has_mouse();
+        let port_a = if has_mouse {
+            JOYSTICK_IDLE
+        } else {
+            self.joystick_port_a
+        };
         let command = self.opn_command;
         let value = match self.opn.as_mut() {
             Some(opn) => {
@@ -220,9 +226,7 @@ impl<T: TraceSink> Fm7Bus<T> {
                     OPN_COMMAND_READ => opn.read_data(cycle),
                     OPN_COMMAND_READ_STATUS => opn.read_status(cycle),
                     OPN_COMMAND_READ_JOYSTICK => {
-                        if self.mouse_selected
-                            && self.opn_port_b & PORT_B_COM_MASK == PORT_B_COM_MOUSE
-                        {
+                        if has_mouse && self.opn_port_b & PORT_B_COM_MASK == PORT_B_COM_MOUSE {
                             self.mouse.read(self.opn_port_b)
                         } else {
                             port_a
@@ -352,30 +356,18 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.beeper.set_buzzer_enabled(enabled, cycle);
     }
 
-    /// Updates the joystick pad state exposed through PSG port A. Any engaged
-    /// control hands the shared port back to the joystick.
+    /// Updates the joystick pad state exposed through PSG port A.
     pub fn set_joystick(&mut self, state: JoystickState) {
-        if state.up || state.down || state.left || state.right || state.trigger1 || state.trigger2 {
-            self.mouse_selected = false;
-        }
         self.joystick_port_a = joystick_to_port(state);
     }
 
-    /// Feeds a relative mouse movement reported by the host. Real motion selects
-    /// the mouse as the device on the shared joystick port.
+    /// Feeds a relative mouse movement reported by the host.
     pub fn push_mouse_delta(&mut self, delta_x: i16, delta_y: i16) {
-        if delta_x != 0 || delta_y != 0 {
-            self.mouse_selected = true;
-        }
         self.mouse.push_delta(delta_x, delta_y);
     }
 
-    /// Sets the mouse button state (the FM-7 mouse has no middle button). A
-    /// press selects the mouse as the device on the shared joystick port.
+    /// Sets the mouse button state (the FM-7 mouse has no middle button).
     pub fn set_mouse_buttons(&mut self, left: bool, right: bool) {
-        if left || right {
-            self.mouse_selected = true;
-        }
         self.mouse.set_buttons(left, right);
     }
 }

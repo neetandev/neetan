@@ -26,9 +26,10 @@ use self::{
         CARTRIDGE_FILES, CASSETTE_FILES, CDROM_FILES, FLOPPY_FILES, FileTypes, HARD_DISK_FILES,
     },
     model_limits::{
-        ChoiceFact, FactData, LimitReason, MSX_FDD_MODELS, ModelLimit, PC60_FDD_MODELS,
-        PC98_CDROM_MODELS, PC98_CPU_MODE_MODELS, PC98_REAL_BIOS_MODELS, PC98_VX_AND_LATER_MODELS,
-        TOWNS_CPU_MODE_MODELS, X1_TURBO_MODELS, X68K_CDROM_MODELS, X68K_CPU_MODE_MODELS,
+        ChoiceFact, FM7_MOUSE_MODELS, FactData, LimitReason, MSX_FDD_MODELS, ModelLimit,
+        PC60_FDD_MODELS, PC98_CDROM_MODELS, PC98_CPU_MODE_MODELS, PC98_REAL_BIOS_MODELS,
+        PC98_VX_AND_LATER_MODELS, TOWNS_CPU_MODE_MODELS, X1_TURBO_MODELS, X68K_CDROM_MODELS,
+        X68K_CPU_MODE_MODELS,
     },
     value_error::ValueError,
 };
@@ -1437,6 +1438,29 @@ pub static SETTINGS: &[Setting] = &[
         format: |config| format_towns_pad(config.towns_pad),
     },
     Setting {
+        key: "fm7-mouse",
+        scope: Scope::System,
+        kind: ValueKind::OnOff,
+        families: Families::FM7,
+        model_limits: &[ModelLimit {
+            family: Families::FM7,
+            models: FM7_MOUSE_MODELS,
+            reason: LimitReason::Phrase("no-mouse"),
+        }],
+        section: Some(Section::Machine),
+        explicit: None,
+        file_types: &[],
+        unset_values: &[],
+        fact: ChoiceFact::None,
+        frontend_only: false,
+        clear: None,
+        apply: |config, value| {
+            config.fm7_mouse = parse_on_off(value)?;
+            Ok(())
+        },
+        format: |config| format_on_off(config.fm7_mouse),
+    },
+    Setting {
         key: "fdd1",
         scope: Scope::Game,
         kind: ValueKind::PathList,
@@ -2509,6 +2533,35 @@ mod tests {
         (setting.apply)(&mut config, "on").expect("on applies");
         assert!(config.access_lights);
         assert!((setting.apply)(&mut config, "maybe").is_err());
+    }
+
+    /// Verifies that the FM-7 mouse is a machine setting that defaults to off.
+    #[test]
+    fn the_fm7_mouse_defaults_to_off_and_takes_on_and_off() {
+        let setting = find_setting("fm7-mouse").expect("fm7-mouse is a table key");
+        assert_eq!(setting.kind, ValueKind::OnOff);
+        assert_eq!(setting.scope, Scope::System);
+        assert_eq!(setting.section, Some(Section::Machine));
+        assert_eq!(setting.families, Families::FM7);
+        assert!(!setting.frontend_only);
+        let mut config = first_system_config();
+        assert!(!config.fm7_mouse);
+        assert_eq!((setting.format)(&config), ["off"]);
+        (setting.apply)(&mut config, "on").expect("on applies");
+        assert!(config.fm7_mouse);
+        assert_eq!((setting.format)(&config), ["on"]);
+        (setting.apply)(&mut config, "off").expect("off applies");
+        assert!(!config.fm7_mouse);
+        assert!((setting.apply)(&mut config, "joystick").is_err());
+    }
+
+    #[cfg(feature = "fm7")]
+    /// Verifies that only the FM-77AV reads the FM-7 mouse setting.
+    #[test]
+    fn only_the_fm77av_reads_the_fm7_mouse() {
+        let setting = find_setting("fm7-mouse").expect("fm7-mouse is a table key");
+        assert!(setting.is_read_by(Target::Fm7, "FM77AV"));
+        assert!(!setting.is_read_by(Target::Fm7, "FM7"));
     }
 
     /// Verifies that keys outside the table are not found.

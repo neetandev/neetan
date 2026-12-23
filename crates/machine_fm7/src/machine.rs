@@ -88,6 +88,7 @@ impl common::AutomationDriver for Fm7Machine<common::tracing::ApplicationTraceSi
 impl common::AutomatedMachine for Fm7Machine<common::tracing::ApplicationTraceSink> {
     fn automation_descriptor(&self) -> common::AutomationDescriptor {
         let (numerator, denominator) = self.bus.automation_timebase();
+        let has_mouse = self.bus.has_mouse();
         common::AutomationDescriptor {
             target: "fm7",
             model: self.bus.model_id(),
@@ -98,8 +99,8 @@ impl common::AutomatedMachine for Fm7Machine<common::tracing::ApplicationTraceSi
             audio_sample_rate: self.bus.audio_sample_rate(),
             input: common::InputCapabilities {
                 keyboard: true,
-                mouse_buttons: 2,
-                joystick_ports: 1,
+                mouse_buttons: if has_mouse { 2 } else { 0 },
+                joystick_ports: if has_mouse { 0 } else { 1 },
             },
         }
     }
@@ -469,7 +470,7 @@ impl<T: TraceSink> common::Machine for Fm7Machine<T> {
         common::StartupCapabilities {
             cassette: true,
             floppy_drives: self.bus.model().drive_count(),
-            mouse: true,
+            mouse: self.bus.has_mouse(),
             ..common::StartupCapabilities::default()
         }
     }
@@ -692,7 +693,7 @@ mod tests {
     use super::Fm7Machine;
     use crate::{
         bus::Fm7Bus,
-        config::{BootMode, Fm7Model},
+        config::{BootMode, Fm7Model, JoystickPortDevice},
         rom::LoadedRoms,
     };
 
@@ -775,6 +776,7 @@ mod tests {
         let mut bus = Fm7Bus::new_with_trace_sink(
             model,
             BootMode::Basic,
+            JoystickPortDevice::Joystick,
             48_000,
             YieldOnScheduled::default(),
         );
@@ -807,6 +809,7 @@ mod tests {
         let mut bus = Fm7Bus::new_with_trace_sink(
             model,
             BootMode::Basic,
+            JoystickPortDevice::Joystick,
             48_000,
             YieldOnMainFetch::default(),
         );
@@ -831,7 +834,12 @@ mod tests {
     fn move_floppy_hands_the_disk_to_the_empty_drive() {
         let mut machine: Box<dyn common::Machine> = super::build_untraced_machine(
             crate::Fm7Model::Fm7,
-            crate::bus::Fm7Bus::new(crate::Fm7Model::Fm7, crate::BootMode::Dos, 48_000),
+            crate::bus::Fm7Bus::new(
+                crate::Fm7Model::Fm7,
+                crate::BootMode::Dos,
+                crate::JoystickPortDevice::Joystick,
+                48_000,
+            ),
         );
         let bytes = device::floppy::blank_floppy_image_bytes(
             device::floppy::FddType::D2,
@@ -860,10 +868,38 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_follow_the_device_in_the_joystick_port() {
+        for (model, device, has_mouse) in [
+            (Fm7Model::Fm7, JoystickPortDevice::Joystick, false),
+            (Fm7Model::Fm7, JoystickPortDevice::Mouse, false),
+            (Fm7Model::Fm77Av, JoystickPortDevice::Joystick, false),
+            (Fm7Model::Fm77Av, JoystickPortDevice::Mouse, true),
+        ] {
+            let bus = Fm7Bus::new_with_trace_sink(
+                model,
+                BootMode::Basic,
+                device,
+                48_000,
+                common::tracing::ApplicationTraceSink::default(),
+            );
+            let machine = super::build_automated_machine(model, bus);
+            let input = machine.automation_descriptor().input;
+            assert_eq!(machine.startup_capabilities().mouse, has_mouse);
+            assert_eq!(input.mouse_buttons, if has_mouse { 2 } else { 0 });
+            assert_eq!(input.joystick_ports, if has_mouse { 0 } else { 1 });
+        }
+    }
+
+    #[test]
     fn host_space_row_translates_to_the_three_space_bars() {
         let machine: Box<dyn common::Machine> = super::build_untraced_machine(
             crate::Fm7Model::Fm77Av,
-            crate::bus::Fm7Bus::new(crate::Fm7Model::Fm77Av, crate::BootMode::Basic, 48_000),
+            crate::bus::Fm7Bus::new(
+                crate::Fm7Model::Fm77Av,
+                crate::BootMode::Basic,
+                crate::JoystickPortDevice::Joystick,
+                48_000,
+            ),
         );
         for (key, expected) in [
             (HostKey::International5, 0x57),

@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use machine_fm7::{BootMode, Fm7Bus, Fm7Machine, Fm7Model, LoadedRoms};
+use machine_fm7::{BootMode, Fm7Bus, Fm7Machine, Fm7Model, JoystickPortDevice, LoadedRoms};
 
 /// Builds a machine with synthetic ROMs after letting `configure` patch them.
 pub fn build_machine_with_synthetic_roms(
@@ -16,7 +16,12 @@ pub fn build_machine_with_synthetic_roms(
 
 /// Builds a machine from an existing ROM set.
 pub fn build_machine_with_roms(boot_mode: BootMode, roms: &LoadedRoms) -> Fm7Machine {
-    let mut bus = Fm7Bus::new(Fm7Model::Fm7, boot_mode, 48_000);
+    let mut bus = Fm7Bus::new(
+        Fm7Model::Fm7,
+        boot_mode,
+        JoystickPortDevice::Joystick,
+        48_000,
+    );
     bus.load_roms(roms);
     let main_cpu = cpu::M6809::new(bus.cpu_clock_hz());
     let sub_cpu = cpu::M6809::new(Fm7Model::Fm7.sub_clock_hz());
@@ -30,7 +35,12 @@ pub fn build_bus_with_synthetic_roms(
 ) -> Fm7Bus {
     let mut roms = synthetic_roms(Fm7Model::Fm7);
     configure(&mut roms);
-    let mut bus = Fm7Bus::new(Fm7Model::Fm7, boot_mode, 48_000);
+    let mut bus = Fm7Bus::new(
+        Fm7Model::Fm7,
+        boot_mode,
+        JoystickPortDevice::Joystick,
+        48_000,
+    );
     bus.load_roms(&roms);
     bus
 }
@@ -43,14 +53,31 @@ pub fn build_av_bus_with_synthetic_roms(
 ) -> Fm7Bus {
     let mut roms = synthetic_roms(Fm7Model::Fm77Av);
     configure(&mut roms);
-    let mut bus = Fm7Bus::new(Fm7Model::Fm77Av, boot_mode, 48_000);
+    let mut bus = Fm7Bus::new(
+        Fm7Model::Fm77Av,
+        boot_mode,
+        JoystickPortDevice::Joystick,
+        48_000,
+    );
     bus.load_roms(&roms);
+    bus
+}
+
+/// Builds a bus for `model` with synthetic ROMs and the mouse device.
+pub fn build_bus_with_mouse(model: Fm7Model, boot_mode: BootMode) -> Fm7Bus {
+    let mut bus = Fm7Bus::new(model, boot_mode, JoystickPortDevice::Mouse, 48_000);
+    bus.load_roms(&synthetic_roms(model));
     bus
 }
 
 /// Builds an FM-77AV machine from an existing ROM set.
 pub fn build_av_machine_with_roms(boot_mode: BootMode, roms: &LoadedRoms) -> Fm7Machine {
-    let mut bus = Fm7Bus::new(Fm7Model::Fm77Av, boot_mode, 48_000);
+    let mut bus = Fm7Bus::new(
+        Fm7Model::Fm77Av,
+        boot_mode,
+        JoystickPortDevice::Joystick,
+        48_000,
+    );
     bus.load_roms(roms);
     let main_cpu = cpu::M6809::new(bus.cpu_clock_hz());
     let sub_cpu = cpu::M6809::new(Fm7Model::Fm77Av.sub_clock_hz());

@@ -14,7 +14,7 @@ mod rom;
 mod scheduler;
 
 pub use bus::{Fm7Bus, MainBusView, SubBusView};
-pub use config::{BootMode, ClockConfig, Fm7Model};
+pub use config::{BootMode, ClockConfig, Fm7Model, JoystickPortDevice};
 pub use machine::{Fm7Machine, build_automated_machine, build_untraced_machine};
 pub use rom::{LoadedRoms, load_rom_set, load_rom_set_from_index, scan_rom_directory};
 pub use rom_loader::RomError;

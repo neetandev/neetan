@@ -488,6 +488,22 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "fm7")]
+    /// Verifies the machine section of the FM-7 and that only the FM-77AV reads `fm7-mouse`.
+    #[test]
+    fn the_fm7_form_limits_the_mouse_to_the_fm77av() {
+        assert_eq!(
+            keys(Target::Fm7, EditorSection::Machine),
+            ["machine", "boot-mode", "fm7-mouse"]
+        );
+        let mouse = machine_factory::config::settings::find_setting("fm7-mouse").expect("key");
+        assert_eq!(
+            ignored_note(mouse, model("FM7")).as_deref(),
+            Some("FM7 has no mouse port. FM77AV only.")
+        );
+        assert_eq!(ignored_note(mouse, model("FM77AV")), None);
+    }
+
     #[cfg(feature = "pc60")]
     /// Verifies the media of the PC-6000 and the floppy drives that only the PC-6601 models have.
     #[test]

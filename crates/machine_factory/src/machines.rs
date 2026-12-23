@@ -28,7 +28,7 @@ use machine_98::Pc9801Bus;
 #[cfg(feature = "at")]
 use machine_at::{AtBootDevice, AtBus};
 #[cfg(feature = "fm7")]
-use machine_fm7::{Fm7Bus, Fm7Model};
+use machine_fm7::{Fm7Bus, Fm7Model, JoystickPortDevice};
 #[cfg(feature = "msx")]
 use machine_msx::{MsxBus, MsxModel};
 #[cfg(feature = "towns")]
@@ -1098,7 +1098,9 @@ fn initialize_fm7_machine(
         config,
         sample_rate,
         NoTrace,
-        |model, boot_mode, sample_rate, _| Fm7Bus::new(model, boot_mode, sample_rate),
+        |model, boot_mode, joystick_port_device, sample_rate, _| {
+            Fm7Bus::new(model, boot_mode, joystick_port_device, sample_rate)
+        },
         machine_fm7::build_untraced_machine,
     )
 }
@@ -1114,7 +1116,7 @@ fn initialize_fm7_machine_with<T, R, BuildBus, BuildMachine>(
 ) -> Result<R, InitError>
 where
     T: TraceSink + 'static,
-    BuildBus: FnOnce(Fm7Model, machine_fm7::BootMode, u32, T) -> Fm7Bus<T>,
+    BuildBus: FnOnce(Fm7Model, machine_fm7::BootMode, JoystickPortDevice, u32, T) -> Fm7Bus<T>,
     BuildMachine: FnOnce(Fm7Model, Fm7Bus<T>) -> R,
 {
     let model = config.fm7_model;
@@ -1142,7 +1144,13 @@ where
         .map_err(StringError)?
         .unwrap_or(machine_fm7::BootMode::Basic);
 
-    let mut bus = build_bus(model, boot_mode, sample_rate, tracer);
+    let joystick_port_device = if config.fm7_mouse {
+        JoystickPortDevice::Mouse
+    } else {
+        JoystickPortDevice::Joystick
+    };
+
+    let mut bus = build_bus(model, boot_mode, joystick_port_device, sample_rate, tracer);
     bus.load_roms(&roms);
 
     info!("FM-7 configured: model {model}, boot mode {boot_mode}");

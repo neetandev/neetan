@@ -337,6 +337,8 @@ pub struct EmulatorConfig {
     #[cfg(feature = "fm7")]
     pub fm7_model: Fm7Model,
     pub fm7_roms: Option<PathBuf>,
+    /// Whether joystick port 1 of the FM-77AV holds the mouse.
+    pub fm7_mouse: bool,
     #[cfg(feature = "towns")]
     pub towns_model: TownsModel,
     pub towns_roms: Option<PathBuf>,
@@ -424,6 +426,7 @@ impl EmulatorConfig {
             #[cfg(feature = "fm7")]
             fm7_model: Fm7Model::Fm7,
             fm7_roms: None,
+            fm7_mouse: false,
             #[cfg(feature = "towns")]
             towns_model: TownsModel::FmTownsIIMx,
             towns_roms: None,
