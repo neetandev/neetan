@@ -21,12 +21,8 @@
       "year": 1987,
       "genre": "Strategy",
       "machine": "FM77AV",
-      "status": "issues",
-      "version": "2026.12.11",
-      "notes": {
-        "en": "The option screen of a planet battle ignores the space key until a joystick input arrives. Press an arrow key, Z, X or a gamepad button once.",
-        "ja": "惑星戦のオプション画面は、ジョイスティックの入力があるまでスペースキーに反応しません。矢印キー、Z、X、またはゲームパッドのボタンを一度押してください"
-      }
+      "status": "working",
+      "version": "2026.12.11"
     },
     {
       "title": "Laydock",
