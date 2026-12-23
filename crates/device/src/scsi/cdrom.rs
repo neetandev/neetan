@@ -170,11 +170,12 @@ pub(crate) fn read_capacity_payload(cdrom: &CdImage) -> [u8; 8] {
 /// Reads `count` cooked 2048-byte data sectors starting at `lba`. Returns
 /// `None` if any sector is unreadable or out of range.
 pub(crate) fn read_data_sectors(cdrom: &CdImage, lba: u32, count: u32) -> Option<Vec<u8>> {
-    let total_bytes = count as usize * CDROM_SECTOR_SIZE;
-    let mut data = vec![0u8; total_bytes];
+    let readable_sectors = cdrom.readable_sectors(lba, count);
+    let mut data = Vec::with_capacity(readable_sectors as usize * CDROM_SECTOR_SIZE);
     for index in 0..count {
-        let offset = index as usize * CDROM_SECTOR_SIZE;
-        cdrom.read_sector(lba + index, &mut data[offset..offset + CDROM_SECTOR_SIZE])?;
+        let offset = data.len();
+        data.resize(offset + CDROM_SECTOR_SIZE, 0);
+        cdrom.read_sector(lba.checked_add(index)?, &mut data[offset..])?;
     }
     Some(data)
 }

@@ -206,6 +206,9 @@ pub(crate) fn find_record(
     })
 }
 
+/// Returns the first entry from `start_index` on that matches the pattern and
+/// the attribute mask, and the index behind it. The search ends in front of
+/// the entry 65535, whose next index does not fit into 16 bits.
 pub(crate) fn find_matching(
     volume: &IsoVolume,
     directory: &IsoDirectory,
@@ -219,11 +222,14 @@ pub(crate) fn find_matching(
     }
     let mut current_index = 0u16;
     let result = for_each_entry(volume, directory, cdrom, |entry, _| {
-        if current_index < start_index {
-            current_index += 1;
+        let index = current_index;
+        let Some(next_index) = index.checked_add(1) else {
+            return IterAction::End;
+        };
+        current_index = next_index;
+        if index < start_index {
             return IterAction::Continue;
         }
-        current_index += 1;
 
         if entry.attribute & fat_dir::ATTR_HIDDEN != 0 && attr_mask & fat_dir::ATTR_HIDDEN == 0 {
             return IterAction::Continue;
@@ -289,9 +295,16 @@ pub(crate) fn read_file_chunk(
     }
 
     let bytes_to_read = (max_bytes as u32).min(entry.file_size - position) as usize;
-    let start_lba = entry.start_lba + position / ISO_SECTOR_SIZE as u32;
+    let start_lba = entry
+        .start_lba
+        .saturating_add(position / ISO_SECTOR_SIZE as u32);
     let end_position = position as usize + bytes_to_read;
-    let end_lba = entry.start_lba + end_position.div_ceil(ISO_SECTOR_SIZE) as u32;
+    let end_lba = entry
+        .start_lba
+        .saturating_add(end_position.div_ceil(ISO_SECTOR_SIZE) as u32);
+    if end_lba > cdrom.total_sectors() {
+        return Err(0x001F);
+    }
     let mut result = Vec::with_capacity((end_lba - start_lba) as usize * ISO_SECTOR_SIZE);
 
     for lba in start_lba..end_lba {
@@ -311,9 +324,14 @@ pub(crate) fn read_all(entry: &IsoDirEntry, cdrom: &dyn CdromIo) -> Result<Vec<u
     read_file_chunk(entry, 0, entry.file_size as usize, cdrom)
 }
 
+/// The reaction to an entry of a directory.
 enum IterAction {
+    /// Goes on with the next entry.
     Continue,
+    /// Ends the walk with this entry.
     Return(IsoDirEntry),
+    /// Ends the walk without an entry.
+    End,
 }
 
 /// Calls `callback` for every entry of `directory` except `.` and `..` with
@@ -333,7 +351,10 @@ fn for_each_entry(
     for sector_index in 0..sector_count {
         let mut sector = [0u8; ISO_SECTOR_SIZE];
         let count = cdrom
-            .read_sector_cooked(directory.start_lba + sector_index, &mut sector)
+            .read_sector_cooked(
+                directory.start_lba.saturating_add(sector_index),
+                &mut sector,
+            )
             .ok_or(0x001Fu16)?;
         let limit = count.min(ISO_SECTOR_SIZE);
         let mut offset = 0usize;
@@ -355,6 +376,7 @@ fn for_each_entry(
                 match callback(entry, record) {
                     IterAction::Continue => {}
                     IterAction::Return(entry) => return Ok(Some((entry, record.to_vec()))),
+                    IterAction::End => return Ok(None),
                 }
             }
 
@@ -462,6 +484,8 @@ fn is_self_or_parent(entry: &IsoDirEntry) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use test_support::allocation::count_allocated_bytes;
+
     use super::*;
     use crate::test_support::ImageCdrom;
 
@@ -594,5 +618,56 @@ mod tests {
             VolumeFormat::of_primary_descriptor(&[0; ISO_SECTOR_SIZE]),
             None
         );
+    }
+
+    /// Verifies that a file of a directory record cannot be larger than the disc.
+    #[test]
+    fn a_file_beyond_the_end_of_the_disc_allocates_no_memory() {
+        let cdrom = ImageCdrom(volume_image(VolumeFormat::Iso9660));
+        for (start_lba, file_size) in [(21, u32::MAX), (u32::MAX, 5), (22, 1)] {
+            let entry = IsoDirEntry {
+                name: *b"BIG     BIN",
+                attribute: 0,
+                time: 0,
+                date: 0,
+                start_lba,
+                file_size,
+                directory: None,
+            };
+            let (allocated, result) = count_allocated_bytes(|| read_all(&entry, &cdrom));
+            assert_eq!(result, Err(0x001F));
+            assert_eq!(allocated, 0);
+        }
+    }
+
+    /// Verifies that a search ends in a directory with more entries than an
+    /// index can count.
+    #[test]
+    fn a_search_ends_at_the_last_index() {
+        const ENTRY_COUNT: usize = 65_600;
+        const ENTRIES_PER_SECTOR: usize = 60;
+        let format = VolumeFormat::Iso9660;
+        let mut image = volume_image(format);
+        let sector_count = ENTRY_COUNT.div_ceil(ENTRIES_PER_SECTOR);
+        let mut sector = [0; ISO_SECTOR_SIZE];
+        for index in 0..ENTRIES_PER_SECTOR {
+            write_record(&mut sector, index * 34, format, b"A", 21, 5, 0);
+        }
+        image.extend(sector.repeat(sector_count));
+        let cdrom = ImageCdrom(image);
+        let volume = IsoVolume::mount(&cdrom).expect("volume mounts");
+        let directory = IsoDirectory {
+            start_lba: 22,
+            data_length: (sector_count * ISO_SECTOR_SIZE) as u32,
+        };
+        let next_index = |pattern: &[u8; 11], start_index| {
+            find_matching(&volume, &directory, pattern, 0, start_index, &cdrom)
+                .expect("search runs")
+                .map(|(_, next_index)| next_index)
+        };
+        assert_eq!(next_index(b"???????????", 0), Some(1));
+        assert_eq!(next_index(b"???????????", 65_534), Some(65_535));
+        assert_eq!(next_index(b"???????????", 65_535), None);
+        assert_eq!(next_index(b"B          ", 0), None);
     }
 }

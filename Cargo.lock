@@ -139,6 +139,9 @@ version = "0.1.0"
 [[package]]
 name = "deflate"
 version = "0.1.0"
+dependencies = [
+ "test_support",
+]
 
 [[package]]
 name = "device"
@@ -167,6 +170,7 @@ dependencies = [
  "machine_98",
  "save_state",
  "stack_vec",
+ "test_support",
 ]
 
 [[package]]

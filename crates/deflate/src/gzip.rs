@@ -32,6 +32,10 @@ const FIXED_HEADER_SIZE: usize = 10;
 /// Largest ratio of decompressed to compressed size that Deflate reaches.
 const MAXIMUM_EXPANSION: usize = 1032;
 
+/// Ratio of decompressed to compressed size up to which the length field of the file gives the
+/// first size of the output buffer.
+const FIRST_EXPANSION: usize = 64;
+
 /// Smallest size of the output buffer after it grew.
 const MINIMUM_SIZE: usize = 4096;
 
@@ -124,12 +128,13 @@ impl From<DecodeError> for GzipError {
 ///
 /// The result joins the data of all members. Data after the last member is an error.
 pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>, GzipError> {
+    read_header(input)?;
     // The length field at the end of the file belongs to the last member. It is a good first
     // size for a file with one member. The buffer doubles when it is too small.
     let size = input
         .last_chunk::<4>()
         .map_or(0, |field| u32::from_le_bytes(*field) as usize)
-        .min(input.len().saturating_mul(MAXIMUM_EXPANSION));
+        .min(input.len().saturating_mul(FIRST_EXPANSION));
     let mut output = vec![0; size];
     let mut decoder = Decoder::new();
     let mut produced = 0;
@@ -235,6 +240,8 @@ fn read_u16(input: &[u8], position: usize) -> Result<u16, GzipError> {
 #[cfg(test)]
 mod tests {
     use core::error::Error;
+
+    use test_support::allocation::count_allocated_bytes;
 
     use super::*;
 
@@ -446,5 +453,21 @@ mod tests {
             "the gzip header flags 0x20 hold reserved bits"
         );
         assert!(error.source().is_none());
+    }
+
+    /// Verifies that the length field causes no allocation in front of a wrong header, and that a
+    /// valid header limits it by the size of the file.
+    #[test]
+    fn a_huge_length_field_allocates_little_memory() {
+        let mut file = member_with_trailer(PLAIN_HEADER, crc32(DATA), u32::MAX);
+        file.splice(PLAIN_HEADER.len().., vec![0xFF; 1 << 16]);
+        let (allocated, result) = count_allocated_bytes(|| decompress_gzip(&file));
+        assert!(matches!(result, Err(GzipError::Deflate(_))));
+        assert!(allocated <= 65 << 16, "{allocated} bytes");
+
+        file[0] = 0;
+        let (allocated, result) = count_allocated_bytes(|| decompress_gzip(&file));
+        assert_eq!(result, Err(GzipError::InvalidMagic));
+        assert_eq!(allocated, 0);
     }
 }

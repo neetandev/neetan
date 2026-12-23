@@ -24,6 +24,10 @@ const PLACES_HEADER_SIZE: usize = 22;
 /// Number of bytes of the place of a track in front of its offsets.
 const PLACE_OFFSETS_START: usize = 18;
 
+/// The largest number of entries in a chunk with positions: 99 tracks with the indices 0 to 99, the
+/// lead-in and the lead-out.
+const MAX_INDEX_ENTRIES: usize = MAX_TRACK_NUMBER as usize * 100 + 2;
+
 /// The track number of the lead-out in a chunk with positions.
 const LEAD_OUT_TRACK: u8 = 0xAA;
 
@@ -183,10 +187,20 @@ fn read_chunks(content: &[u8]) -> Result<ChunkList<'_>, CdError> {
         })?;
         match identifier {
             b"END!" => break,
-            b"CUEX" | b"CUES" => chunks.positions.push(PositionChunk {
-                entries: data.as_chunks().0,
-                has_times: identifier == b"CUES",
-            }),
+            b"CUEX" | b"CUES" => {
+                let entries = data.as_chunks().0;
+                if entries.len() > MAX_INDEX_ENTRIES {
+                    return Err(parse_error(format!(
+                        "the chunk {name} of the NRG file has {} entries. The limit is \
+                         {MAX_INDEX_ENTRIES} entries",
+                        entries.len()
+                    )));
+                }
+                chunks.positions.push(PositionChunk {
+                    entries,
+                    has_times: identifier == b"CUES",
+                });
+            }
             b"DAOX" => chunks.places.push(read_places(data, size_of::<u64>())?),
             b"DAOI" => chunks.places.push(read_places(data, size_of::<u32>())?),
             b"ETN2" | b"ETNF" => {
@@ -847,5 +861,23 @@ mod tests {
                 CdImage::from_nrg(file).unwrap_err();
             }
         }
+    }
+
+    #[test]
+    fn the_number_of_index_entries_has_a_limit() {
+        let chunks = session_chunks(Form::New, &TRACKS, 0);
+        let (positions, places) = chunks[8..].split_at(8 * 8);
+        let load = |entry_count: usize| {
+            let mut entries = positions.to_vec();
+            entries.resize(entry_count * 8, 0);
+            let chunks = [chunk(b"CUEX", &entries), places.to_vec()].concat();
+            CdImage::from_nrg(nrg_file(Form::New, &disc_data(), &chunks))
+        };
+        assert_eq!(load(9902).unwrap().track_count(), 3);
+        let error = load(9903).unwrap_err().to_string();
+        assert!(
+            error.contains("the chunk CUEX of the NRG file has 9903 entries"),
+            "{error}"
+        );
     }
 }

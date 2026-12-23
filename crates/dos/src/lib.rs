@@ -132,6 +132,12 @@ pub use crate::{
     trap::{DosEntry, DosTrapCode},
 };
 
+/// The global allocator of the test binary. It counts the allocations of each thread.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: ::test_support::allocation::CountingAllocator =
+    ::test_support::allocation::CountingAllocator;
+
 /// Size of one interrupt vector table entry in bytes.
 const IVT_ENTRY_SIZE: u32 = 4;
 

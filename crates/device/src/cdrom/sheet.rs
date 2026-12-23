@@ -159,6 +159,7 @@ pub(super) fn place_tracks(sheet: &DiscSheet, file_lengths: &[u64]) -> Result<Pl
     check_track_numbers(&sheet.tracks)?;
     check_missing_gaps(&sheet.tracks)?;
     let stretches = measure_stretches(sheet, file_lengths)?;
+    let maximum_sectors = maximum_disc_sectors(file_lengths);
 
     let mut tracks = Vec::with_capacity(sheet.tracks.len());
     let mut next_lba = 0u32;
@@ -210,9 +211,19 @@ pub(super) fn place_tracks(sheet: &DiscSheet, file_lengths: &[u64]) -> Result<Pl
         let sector_count = stored_sectors.saturating_sub(skipped_sectors);
 
         let pregap_lba = next_lba;
-        let start_lba = advance_lba(pregap_lba, pregap_sectors, sheet_track.number)?;
-        let stored_end = advance_lba(start_lba, sector_count, sheet_track.number)?;
-        next_lba = advance_lba(stored_end, sheet_track.postgap_sectors, sheet_track.number)?;
+        let advance_lba = |lba: u32, sectors: u32| {
+            lba.checked_add(sectors)
+                .filter(|&end| end <= maximum_sectors)
+                .ok_or_else(|| {
+                    CdError::ParseError(format!(
+                        "track {} ends beyond the largest disc of {maximum_sectors} sectors",
+                        sheet_track.number
+                    ))
+                })
+        };
+        let start_lba = advance_lba(pregap_lba, pregap_sectors)?;
+        let stored_end = advance_lba(start_lba, sector_count)?;
+        next_lba = advance_lba(stored_end, sheet_track.postgap_sectors)?;
 
         tracks.push(Track {
             number: sheet_track.number,
@@ -334,15 +345,12 @@ fn check_missing_gaps(tracks: &[SheetTrack]) -> Result<(), CdError> {
     Ok(())
 }
 
-/// Adds a number of sectors of a track to an LBA.
-fn advance_lba(lba: u32, sectors: u32, track_number: u8) -> Result<u32, CdError> {
-    lba.checked_add(sectors)
-        .filter(|&end| end <= MAX_DISC_SECTORS)
-        .ok_or_else(|| {
-            CdError::ParseError(format!(
-                "track {track_number} ends beyond the largest disc of {MAX_DISC_SECTORS} sectors"
-            ))
-        })
+/// Returns the largest number of sectors of a disc with data files of the given byte lengths. The
+/// sectors without data have the length of one CD at most.
+fn maximum_disc_sectors(file_lengths: &[u64]) -> u32 {
+    let stored_sectors = file_lengths.iter().sum::<u64>() / u64::from(SECTOR_SIZE_COOKED);
+    let sectors = stored_sectors + u64::from(MAX_LEAD_OUT);
+    sectors.min(MAX_DISC_SECTORS.into()) as u32
 }
 
 /// Splits the data files into the stretches of the tracks. A track whose INDEX 00 lies in the
@@ -469,9 +477,12 @@ fn check_split_pregap(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        CdImage,
-        tests::{assert_layout, assert_raw_sectors, numbered_sectors},
+    use super::{
+        super::{
+            CdImage,
+            tests::{assert_layout, assert_raw_sectors, numbered_sectors},
+        },
+        *,
     };
 
     #[test]
@@ -967,5 +978,39 @@ FILE \"3.bin\" BINARY
             let expected = format!("the gaps without data up to track 2 have {total} sectors");
             assert!(message.contains(&expected), "{message}");
         }
+    }
+
+    /// Verifies that only the size of the data files extends a disc beyond the length of a CD.
+    #[test]
+    fn the_length_of_a_disc_follows_its_data_files() {
+        let sheet = |sector| DiscSheet {
+            files: vec![DataFile::raw("disc.bin")],
+            tracks: vec![SheetTrack {
+                number: 1,
+                sector_layout: SectorLayout::Cooked,
+                index00: Some(IndexPosition {
+                    file_index: 0,
+                    sector: 0,
+                }),
+                index01: IndexPosition {
+                    file_index: 0,
+                    sector,
+                },
+                pregap_sectors: 0,
+                postgap_sectors: 0,
+            }],
+            declared_length: None,
+            defect: None,
+        };
+        let place = |sector, length| place_tracks(&sheet(sector), &[length]);
+        assert_eq!(place(450_000, 2047).unwrap().total_sectors, 450_000);
+        assert_eq!(place(450_001, 2048).unwrap().total_sectors, 450_001);
+        let error = place(450_001, 2047).unwrap_err().to_string();
+        assert!(
+            error.contains("track 1 ends beyond the largest disc of 450000 sectors"),
+            "{error}"
+        );
+        // A disc of 8 GiB.
+        assert_eq!(place(0, 8 << 30).unwrap().total_sectors, 4 << 20);
     }
 }

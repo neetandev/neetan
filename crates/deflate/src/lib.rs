@@ -37,3 +37,10 @@ pub use crc32::crc32;
 pub use decoder::{DecodeError, DecodedLengths, Decoder};
 pub use encoder::{EncodeError, Encoder, maximum_encoded_length};
 pub use gzip::{GzipError, decompress_gzip};
+#[cfg(test)]
+use test_support::allocation::CountingAllocator;
+
+/// The global allocator of the test binary. It counts the allocations of each thread.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;

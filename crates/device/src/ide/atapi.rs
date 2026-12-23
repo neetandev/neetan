@@ -941,9 +941,10 @@ impl AtapiState {
         if sector_transfer_size == 0 {
             return self.cmd_complete_no_data();
         }
-        let total_bytes = count as usize * sector_transfer_size;
+        let readable_sectors = cdrom.readable_sectors(start_lba, count);
         self.data_buffer.clear();
-        self.data_buffer.resize(total_bytes, 0);
+        self.data_buffer
+            .reserve_exact(readable_sectors as usize * sector_transfer_size);
 
         for index in 0..count {
             if index > 0 {
@@ -965,15 +966,12 @@ impl AtapiState {
                     Some(_) => {}
                 }
             }
-            let mut position = index as usize * sector_transfer_size;
             for range in ranges.iter().cloned() {
-                let length = range.len();
-                self.data_buffer[position..position + length].copy_from_slice(&frame[range]);
-                position += length;
+                self.data_buffer.extend_from_slice(&frame[range]);
             }
         }
 
-        self.cmd_complete_with_data(total_bytes)
+        self.cmd_complete_with_data(self.data_buffer.len())
     }
 
     fn cmd_unsupported(&mut self) -> (bool, bool) {
@@ -1341,6 +1339,7 @@ pub(super) fn route_read_data_word(
 #[cfg(test)]
 mod tests {
     use step_synthesis::{Clock, Rate};
+    use test_support::allocation::count_allocated_bytes;
 
     use super::*;
     use crate::{
@@ -2780,5 +2779,32 @@ FILE \"2.bin\" BINARY
         assert_eq!(word(51), 0x0278);
         assert_eq!(word(53), 0x0003);
         assert_eq!(word(80), 0x003E);
+    }
+
+    /// Verifies that the size of a transfer follows the sectors that the image holds.
+    #[test]
+    fn reads_of_missing_sectors_allocate_little_memory() {
+        let cue = "FILE \"disc.bin\" BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n\
+            TRACK 02 MODE1/2048\nINDEX 01 99:00:00\n";
+        let cdrom = CdImage::from_cue(cue, vec![0x11; 3 * 2048]).unwrap();
+        assert_eq!(cdrom.total_sectors(), 445_500);
+        let mut state = AtapiState::new();
+        state.media_loaded = true;
+        for packet in [
+            [0x28, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0],
+            [0xBE, 0, 0, 0, 0, 0, 0x06, 0, 0, 0x10, 0, 0],
+        ] {
+            state.packet = packet;
+            let (allocated, (has_data, is_error)) = count_allocated_bytes(|| {
+                if packet[0] == 0x28 {
+                    state.cmd_read_10(Some(&cdrom))
+                } else {
+                    state.cmd_read_cd(Some(&cdrom))
+                }
+            });
+            assert!(!has_data && is_error);
+            assert_eq!(state.asc, ASC_LOGICAL_BLOCK_OUT_OF_RANGE);
+            assert!(allocated < 1 << 16, "{allocated} bytes");
+        }
     }
 }
