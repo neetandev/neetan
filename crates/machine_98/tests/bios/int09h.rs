@@ -1,4 +1,5 @@
 use common::Bus;
+use device::i8251_keyboard::I8251Keyboard;
 use machine_98::Pc9801F;
 
 use super::{
@@ -31,6 +32,11 @@ fn int18h_key_code_read_polls_pending_scancode_when_interrupts_disabled() {
     }
 
     machine.bus.push_keyboard_scancode(N_KEY_MAKE);
+    let transmission_cycles =
+        I8251Keyboard::scancode_transmission_cycles(machine.bus.cpu_clock_hz());
+    machine
+        .bus
+        .set_current_cycle(machine.bus.current_cycle() + transmission_cycles);
     start_cpu(&mut machine.cpu, 0x0100, 0x4000);
 
     machine.run_for(100_000);
@@ -63,7 +69,7 @@ fn int18h_key_code_read_polls_pending_scancode_when_interrupts_disabled() {
         "IRQ 1 should not have been acknowledged while IF was clear"
     );
     assert!(
-        !state.keyboard.rx_ready && state.keyboard.rx_fifo.is_empty(),
+        !state.keyboard.rx_ready && state.keyboard.send_queue.is_empty(),
         "the pending controller scan code should have been drained by INT 18h polling"
     );
 }

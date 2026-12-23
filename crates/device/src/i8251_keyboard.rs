@@ -69,8 +69,15 @@ const DEFAULT_MODE: u8 = 0x5E;
 
 /// Default data register value on reset (no key pressed).
 const DEFAULT_DATA: u8 = 0xFF;
-/// Maximum number of buffered keyboard scan codes.
-const RX_FIFO_CAPACITY: usize = 16;
+/// Maximum number of scan codes the keyboard holds until it can send them.
+const SEND_QUEUE_CAPACITY: usize = 16;
+
+/// Bit rate of the serial line from the keyboard.
+/// Ref: undoc98 `io_kb.txt`
+const SERIAL_BITS_PER_SECOND: u64 = 19_200;
+
+/// Bits of one serial frame: a start bit, eight data bits, an odd parity bit and a stop bit.
+const SERIAL_FRAME_BITS: u64 = 11;
 
 /// Bit of a scan code that marks a break code.
 const BREAK_CODE_BIT: u8 = 0x80;
@@ -93,8 +100,8 @@ pub struct I8251KeyboardState {
     pub data: u8,
     /// Data available from keyboard (drives `STATUS_RXRDY` bit).
     pub rx_ready: bool,
-    /// Buffered scan codes from keyboard (oldest first).
-    pub rx_fifo: VecDeque<u8>,
+    /// Scan codes the keyboard still has to send (oldest first).
+    pub send_queue: VecDeque<u8>,
     /// Next write to port 0x43 is a mode word (true after reset).
     pub expect_mode: bool,
     /// Keys the keyboard holds down, one bit for each key code.
@@ -138,38 +145,20 @@ impl I8251Keyboard {
                 status: 0x00,
                 data: DEFAULT_DATA,
                 rx_ready: false,
-                rx_fifo: VecDeque::new(),
+                send_queue: VecDeque::new(),
                 expect_mode: true,
                 held_keys: [0; HELD_KEYS_BYTES],
             },
         }
     }
 
-    /// Reads the data register (port 0x41).
+    /// Reads the data register (port 0x41) and clears RxRDY.
     ///
-    /// Returns the oldest buffered scan code and updates RxRDY.
-    ///
-    /// Returned tuple:
-    /// - `u8`: scan code data (or last data value when no data is buffered),
-    /// - `bool`: whether IRQ 1 should be cleared,
-    /// - `bool`: whether IRQ 1 should be re-raised (more buffered data remains).
-    pub fn read_data(&mut self) -> (u8, bool, bool) {
-        let Some(code) = self.rx_fifo.pop_front() else {
-            self.rx_ready = false;
-            self.status &= !STATUS_RXRDY;
-            return (self.data, false, false);
-        };
-
-        self.data = code;
-        if self.rx_fifo.is_empty() {
-            self.rx_ready = false;
-            self.status &= !STATUS_RXRDY;
-            (code, true, false)
-        } else {
-            self.rx_ready = true;
-            self.status |= STATUS_RXRDY;
-            (code, false, true)
-        }
+    /// Returns the last received scan code.
+    pub fn read_data(&mut self) -> u8 {
+        self.rx_ready = false;
+        self.status &= !STATUS_RXRDY;
+        self.data
     }
 
     /// Reads the status register (port 0x43).
@@ -200,7 +189,8 @@ impl I8251Keyboard {
     ///
     /// After reset, the first write is a mode word. Subsequent writes
     /// are command words until an internal reset (`CMD_IR`) occurs.
-    /// Returns whether a keyboard reset queued the make codes of held keys.
+    /// Returns whether the write reset the keyboard, which discards the scan code
+    /// on the serial line and queues the make codes of the held keys.
     pub fn write_command(&mut self, value: u8) -> bool {
         if self.expect_mode {
             self.mode = value;
@@ -225,24 +215,22 @@ impl I8251Keyboard {
             self.command = 0x00;
             self.status = 0x00;
             self.rx_ready = false;
-            self.rx_fifo.clear();
-            return self.send_held_keys();
+            self.send_queue.clear();
+            self.queue_held_keys();
+            return true;
         }
 
         false
     }
 
     /// Queues the make code of every held key, the way the keyboard reports
-    /// its keys after a reset. Returns whether a make code was queued.
-    fn send_held_keys(&mut self) -> bool {
-        let mut queued = false;
+    /// its keys after a reset.
+    fn queue_held_keys(&mut self) {
         for code in 0..BREAK_CODE_BIT {
             if self.is_key_held(code) {
                 self.queue_scancode(code);
-                queued = true;
             }
         }
-        queued
     }
 
     /// Returns whether the key with the make code `code` is held.
@@ -250,7 +238,7 @@ impl I8251Keyboard {
         self.held_keys[usize::from(code >> 3)] & (1 << (code & 0x07)) != 0
     }
 
-    /// Pushes a scan code from the keyboard and records whether its key is held.
+    /// Queues a scan code in the keyboard and records whether its key is held.
     pub fn push_scancode(&mut self, code: u8) {
         let key_code = code & !BREAK_CODE_BIT;
         let byte = &mut self.held_keys[usize::from(key_code >> 3)];
@@ -263,16 +251,36 @@ impl I8251Keyboard {
         self.queue_scancode(code);
     }
 
-    /// Appends a scan code to the receive FIFO and sets RxRDY.
+    /// Appends a scan code to the send queue.
     fn queue_scancode(&mut self, code: u8) {
-        if self.rx_fifo.len() >= RX_FIFO_CAPACITY {
-            common::warn!("Keyboard RX FIFO overflow, dropping scan code {code:#04X}");
+        if self.send_queue.len() >= SEND_QUEUE_CAPACITY {
+            common::warn!("Keyboard send queue overflow, dropping scan code {code:#04X}");
             return;
         }
-        self.rx_fifo.push_back(code);
+        self.send_queue.push_back(code);
+    }
+
+    /// Returns whether the keyboard has a scan code to send and the receive
+    /// register is free.
+    pub fn can_send_scancode(&self) -> bool {
+        !self.rx_ready && !self.send_queue.is_empty()
+    }
+
+    /// Returns the CPU cycles that one scan code takes on the serial line.
+    pub fn scancode_transmission_cycles(cpu_clock_hz: u32) -> u64 {
+        (u64::from(cpu_clock_hz) * SERIAL_FRAME_BITS).div_ceil(SERIAL_BITS_PER_SECOND)
+    }
+
+    /// Ends the transmission of the oldest queued scan code: loads it into the
+    /// receive register and sets RxRDY. Returns whether a scan code arrived.
+    pub fn receive_scancode(&mut self) -> bool {
+        let Some(code) = self.send_queue.pop_front() else {
+            return false;
+        };
         self.data = code;
         self.rx_ready = true;
         self.status |= STATUS_RXRDY;
+        true
     }
 
     /// Returns whether RxRDY is set (data available from keyboard).

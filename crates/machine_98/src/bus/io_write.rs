@@ -148,7 +148,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // Keyboard µPD8251A control register (port 0x43 write).
             0x43 => {
                 if self.keyboard.write_command(value) {
-                    self.raise_pic_irq(1);
+                    self.scheduler.cancel(Event98::KeyboardReceive);
+                    self.clear_pic_irq(1);
+                    self.start_keyboard_transmission();
                 }
             }
 

@@ -7,7 +7,7 @@ use super::{
     iret_stack_base,
     port_writes::BiosPort,
 };
-use crate::TraceSink;
+use crate::{TraceSink, scheduler::Event98};
 
 /// Key code of the STOP key.
 const STOP_KEY_CODE: u8 = 0x60;
@@ -52,20 +52,26 @@ impl<T: TraceSink> Pc9801Bus<T> {
             return None;
         }
 
-        let (raw_code, clear_irq, retrigger_irq) = self.keyboard.read_data();
-        if clear_irq {
-            self.clear_pic_irq(1);
-        }
-        if retrigger_irq {
-            self.raise_pic_irq(1);
-        }
-        Some(raw_code)
+        Some(self.read_keyboard_data())
     }
 
     fn poll_keyboard_scan_codes(&mut self) {
         while let Some(raw_code) = self.read_pending_keyboard_scan_code() {
             self.buffer_keyboard_scan_code(raw_code);
         }
+    }
+
+    /// Receives the scan codes of the keys pressed since power-on. The self test
+    /// of the BIOS lasts longer than their transmission, and boot sectors read
+    /// the held keys from the key status area.
+    pub(super) fn receive_power_on_scan_codes(&mut self) {
+        self.poll_keyboard_scan_codes();
+        self.scheduler.cancel(Event98::KeyboardReceive);
+        while self.keyboard.receive_scancode() {
+            let raw_code = self.keyboard.read_data();
+            self.buffer_keyboard_scan_code(raw_code);
+        }
+        self.update_next_event_cycle();
     }
 
     fn buffer_keyboard_scan_code(&mut self, raw_code: u8) -> (u8, bool) {

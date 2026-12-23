@@ -1027,10 +1027,37 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    /// Injects one keyboard scan code and raises IRQ1.
+    /// Queues one scan code in the keyboard. IRQ1 rises when the keyboard
+    /// interface has received the code.
     pub fn push_keyboard_scancode(&mut self, code: u8) {
         self.keyboard.push_scancode(code);
-        self.raise_pic_irq(1);
+        self.start_keyboard_transmission();
+    }
+
+    /// Starts to send the next queued scan code when the serial line is idle
+    /// and the receive register is free.
+    fn start_keyboard_transmission(&mut self) {
+        if !self.keyboard.can_send_scancode()
+            || self.scheduler.is_scheduled(Event98::KeyboardReceive)
+        {
+            return;
+        }
+        let transmission_cycles =
+            I8251Keyboard::scancode_transmission_cycles(self.clocks.cpu_clock_hz);
+        self.scheduler.schedule(
+            Event98::KeyboardReceive,
+            self.current_cycle + transmission_cycles,
+        );
+        self.update_next_event_cycle();
+    }
+
+    /// Reads the received scan code, clears IRQ1 and lets the keyboard send
+    /// its next scan code.
+    fn read_keyboard_data(&mut self) -> u8 {
+        let data = self.keyboard.read_data();
+        self.clear_pic_irq(1);
+        self.start_keyboard_transmission();
+        data
     }
 
     /// Injects one serial byte and raises IRQ4.
@@ -2990,6 +3017,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 Event98::GdcMasterDrawingComplete => {
                     self.gdc_master.on_drawing_complete();
                 }
+                Event98::KeyboardReceive => {
+                    if self.keyboard.receive_scancode() {
+                        self.raise_pic_irq(1);
+                    }
+                }
                 Event98::MouseTimer => {
                     if self.mouse_timer_irq_enabled() {
                         self.raise_pic_irq(MOUSE_TIMER_IRQ_LINE);
@@ -4199,6 +4231,7 @@ mod tests {
         beeper::{Beeper, ReloadBoundary},
         cdrom::CdImage,
         disk::{HddFormat, HddGeometry, HddImage, HddSizeType},
+        i8251_keyboard::I8251Keyboard,
     };
     use step_synthesis::{Clock, Delay, LevelSource, Rate, StereoMixer};
     use test_support::sound::{sine_counts, sine_level_and_distortion};
@@ -4370,6 +4403,8 @@ mod tests {
 
         bus.push_keyboard_scancode(0x1C);
         bus.push_keyboard_scancode(0x9C);
+        let transmission_cycles = I8251Keyboard::scancode_transmission_cycles(bus.cpu_clock_hz());
+        Bus::set_current_cycle(&mut bus, transmission_cycles);
         bus.push_serial_byte(0x41);
         bus.push_serial_byte(0x42);
         bus.clear_pic_irq(1);

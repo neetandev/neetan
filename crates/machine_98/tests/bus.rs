@@ -1,4 +1,5 @@
 use common::{Bus, CpuMode, MachineModel, NoTrace};
+use device::i8251_keyboard::I8251Keyboard;
 use machine_98::Pc9801Bus;
 
 #[test]
@@ -962,6 +963,38 @@ fn port_31_synthesizes_dip_switch_2_from_sdip_on_pc9821() {
     assert_eq!(bus.io_read_byte(0x851E), 0x42);
 }
 
+/// Advances the bus by the time one scan code takes on the keyboard line.
+fn run_scancode_transmission(bus: &mut Pc9801Bus) {
+    let transmission_cycles = I8251Keyboard::scancode_transmission_cycles(bus.cpu_clock_hz());
+    bus.set_current_cycle(bus.current_cycle() + transmission_cycles);
+}
+
+#[test]
+fn keyboard_scancodes_arrive_one_serial_frame_apart() {
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::High, 48000);
+    init_pic(&mut bus);
+    bus.io_write_byte(0x02, 0xFD);
+    let transmission_cycles = I8251Keyboard::scancode_transmission_cycles(bus.cpu_clock_hz());
+
+    bus.push_keyboard_scancode(0x34);
+    bus.push_keyboard_scancode(0xB4);
+    assert!(!bus.has_irq());
+    bus.set_current_cycle(transmission_cycles - 1);
+    assert!(!bus.has_irq());
+    bus.set_current_cycle(transmission_cycles);
+    assert_eq!(bus.acknowledge_irq(), 0x09);
+
+    // The keyboard holds the second code back until the first one is read.
+    bus.set_current_cycle(4 * transmission_cycles);
+    assert_eq!(bus.io_read_byte(0x41), 0x34);
+    bus.io_write_byte(0x00, 0x20);
+    assert!(!bus.has_irq());
+
+    run_scancode_transmission(&mut bus);
+    assert_eq!(bus.acknowledge_irq(), 0x09);
+    assert_eq!(bus.io_read_byte(0x41), 0xB4);
+}
+
 #[test]
 fn keyboard_reset_sends_held_key_with_irq1() {
     let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::High, 48000);
@@ -974,6 +1007,7 @@ fn keyboard_reset_sends_held_key_with_irq1() {
     }
 
     bus.push_keyboard_scancode(0x34);
+    run_scancode_transmission(&mut bus);
     assert_eq!(bus.acknowledge_irq(), 0x09);
     assert_eq!(bus.io_read_byte(0x41), 0x34);
     bus.io_write_byte(0x00, 0x20);
@@ -983,6 +1017,7 @@ fn keyboard_reset_sends_held_key_with_irq1() {
     bus.io_write_byte(0x43, 0x3A);
     assert!(!bus.has_irq());
     bus.io_write_byte(0x43, 0x32);
+    run_scancode_transmission(&mut bus);
     assert!(bus.has_irq());
     assert_eq!(bus.acknowledge_irq(), 0x09);
     assert_eq!(bus.io_read_byte(0x41), 0x34);
