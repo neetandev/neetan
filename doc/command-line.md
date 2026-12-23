@@ -132,6 +132,7 @@ without a `machine` key selects its machine.
 | `create-fdd <PATH> [OPTIONS]`     | Create an empty floppy disk image                         |
 | `create-hdd <PATH> --type <TYPE>` | Create an empty hard disk image                           |
 | `convert-hdd <INPUT> <OUTPUT>`    | Convert a hard disk image between SASI and IDE formats    |
+| `convert-cd <INPUT> <OUTPUT>`     | Convert a CD-ROM image to a CHD file                      |
 | `copy <SOURCE> <DEST>`            | Copy files between the host and FAT-formatted disk images |
 
 [Disk image tools](disk-images.md#disk-image-tools) documents each command.

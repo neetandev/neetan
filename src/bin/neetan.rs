@@ -88,6 +88,17 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        user_interface::config::Action::ConvertCd {
+            input,
+            output,
+            codecs,
+        } => {
+            let result = user_interface::convert_cd::convert_cd_image(&input, &output, codecs);
+            if let Err(error) = result {
+                error!("{error:#}");
+                std::process::exit(1);
+            }
+        }
         user_interface::config::Action::Copy { source, dest } => {
             if let Err(error) = user_interface::copy::copy(source, dest) {
                 error!("{error:#}");

@@ -107,6 +107,45 @@ is IDE. The command picks the smallest target geometry that holds the data. Ever
 SASI image fits into `ide40`. An IDE image larger than `sasi40` (about 40 MB) cannot
 be converted to SASI.
 
+### convert-cd
+
+`convert-cd <INPUT> <OUTPUT> [--zstd]` converts a CD-ROM image to a CHD file. The input
+is a `.cue`, `.ccd` or `.iso` file, and the command reads the data files that belong to
+it. The path of the output must end in `.chd`. An existing output is replaced.
+
+```bash
+neetan convert-cd disc.ccd disc.chd
+neetan convert-cd disc.cue disc.chd --zstd
+```
+
+| Option   | Codecs              | Description                                                                       |
+| -------- | ------------------- | --------------------------------------------------------------------------------- |
+| (none)   | LZMA, Deflate, FLAC | The smallest file. Every program with support for CHD version 5 reads it          |
+| `--zstd` | Zstandard, FLAC     | A larger file with a faster conversion and a faster start. Old programs reject it |
+
+Use the default for an archive and for files that other programs read. Use `--zstd` when
+the loading time of a game matters more than the size of the file.
+
+Use the CCD file as the input when an image has a CCD and a CUE file. The CCD file gives
+the subchannel data of the SUB file to the CHD file. Many of these CUE sheets also declare
+a `PREGAP` that the data file already holds. Their audio tracks then start 2 seconds early.
+
+The command verifies every conversion. It writes a temporary file in the folder of the
+output, reads this file from the disk again, and compares the tracks, all sectors and the
+subchannel data with the source image. The file gets the name of the output only when both
+discs are equal. After an error the command deletes the temporary file, keeps an existing
+output and ends with the exit code 1. A killed command can leave a file behind whose name
+starts with a dot and ends in `.tmp`. Delete this file.
+
+Wait for the message that the verification succeeded before you delete the source files.
+A warning before this message names sectors of the data files that belong to no track.
+Another warning names an ISO file that is shorter than its volume, for example after an
+incomplete download.
+On Windows the prompt can come back while the command still works.
+
+The command also refuses an output that is a file of the source image, directly or through
+a link.
+
 ### copy
 
 `copy <SOURCE> <DEST>` copies files and directories between the host filesystem and

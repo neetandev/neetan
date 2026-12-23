@@ -1,7 +1,7 @@
 //! The atomic replacement of a file.
 
 use std::{
-    fs::{Metadata, Permissions},
+    fs::{File, Metadata, Permissions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
@@ -11,10 +11,77 @@ use common::warn;
 
 /// The extension of the temporary file of a write.
 const TEMPORARY_EXTENSION: &str = "tmp";
+/// The most characters of the file name of the target in the name of its temporary file.
+const TEMPORARY_NAME_CHARACTERS: usize = 40;
 /// The most symbolic links that a write follows to its real target.
 const MAXIMUM_LINK_DEPTH: usize = 40;
 /// Counter that keeps the temporary files of concurrent writes apart.
 static TEMPORARY_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// A new file in the folder of a target that takes the place of the target when its content is
+/// complete.
+///
+/// The drop of the value removes the file unless [`Self::place`] succeeded.
+#[derive(Debug)]
+pub(crate) struct Replacement {
+    /// The path of the new file.
+    temporary: PathBuf,
+    /// The path that the file gets in the end.
+    target: PathBuf,
+    is_placed: bool,
+}
+
+impl Replacement {
+    /// Creates an empty file with an unused name for the replacement of the file at `path`. A
+    /// symbolic link at `path` is followed to its real target.
+    pub(crate) fn create(path: &Path) -> io::Result<(Self, File)> {
+        let target = link_target(path)?;
+        loop {
+            let temporary = temporary_path(&target)?;
+            match File::create_new(&temporary) {
+                Ok(file) => {
+                    let replacement = Self {
+                        temporary,
+                        target,
+                        is_placed: false,
+                    };
+                    return Ok((replacement, file));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Returns the path of the new file.
+    pub(crate) fn temporary_path(&self) -> &Path {
+        &self.temporary
+    }
+
+    /// Gives the file the name of the target. Windows needs all handles of the file closed.
+    pub(crate) fn place(mut self) -> io::Result<()> {
+        std::fs::rename(&self.temporary, &self.target)?;
+        self.is_placed = true;
+        if let Err(error) = sync_folder(&self.target) {
+            warn!(
+                "Failed to flush the folder of {}: {error}",
+                self.target.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Replacement {
+    /// Removes the file if it did not get the name of the target.
+    fn drop(&mut self) {
+        if !self.is_placed
+            && let Err(error) = std::fs::remove_file(&self.temporary)
+        {
+            warn!("Failed to remove {}: {error}", self.temporary.display());
+        }
+    }
+}
 
 /// Replaces the file at `path` with `bytes` in one step.
 ///
@@ -36,24 +103,12 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<Metadata
     {
         std::fs::create_dir_all(folder)?;
     }
-    let temporary = temporary_path(&target)?;
     let permissions = std::fs::metadata(&target)
         .ok()
         .map(|metadata| metadata.permissions());
-    let result = write_synced(&temporary, bytes, permissions).and_then(|metadata| {
-        std::fs::rename(&temporary, &target)?;
-        Ok(metadata)
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    let metadata = result?;
-    if let Err(error) = sync_folder(&target) {
-        warn!(
-            "Failed to flush the folder of {}: {error}",
-            target.display()
-        );
-    }
+    let (replacement, file) = Replacement::create(&target)?;
+    let metadata = write_synced(file, bytes, permissions)?;
+    replacement.place()?;
     Ok(metadata)
 }
 
@@ -85,8 +140,8 @@ fn sync_folder(path: &Path) -> io::Result<()> {
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
     {
-        Some(folder) => std::fs::File::open(folder)?.sync_all(),
-        None => std::fs::File::open(".")?.sync_all(),
+        Some(folder) => File::open(folder)?.sync_all(),
+        None => File::open(".")?.sync_all(),
     }
 }
 
@@ -96,7 +151,8 @@ fn sync_folder(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Returns a temporary path in the folder of `path`.
+/// Returns a temporary path in the folder of `path`. The name holds the first characters of the file
+/// name of `path`. The limit keeps it valid next to a long file name.
 fn temporary_path(path: &Path) -> io::Result<PathBuf> {
     let Some(file_name) = path.file_name() else {
         return Err(io::Error::new(
@@ -105,7 +161,12 @@ fn temporary_path(path: &Path) -> io::Result<PathBuf> {
         ));
     };
     let mut temporary_name = std::ffi::OsString::from(".");
-    temporary_name.push(file_name);
+    let first_characters: String = file_name
+        .to_string_lossy()
+        .chars()
+        .take(TEMPORARY_NAME_CHARACTERS)
+        .collect();
+    temporary_name.push(first_characters);
     temporary_name.push(format!(
         ".{}.{}.{TEMPORARY_EXTENSION}",
         std::process::id(),
@@ -114,15 +175,14 @@ fn temporary_path(path: &Path) -> io::Result<PathBuf> {
     Ok(path.with_file_name(temporary_name))
 }
 
-/// Writes `bytes` into a new file at `path`, gives it `permissions` when
-/// there are some and flushes it to the disk. Returns the metadata of the
-/// open file after the flush.
+/// Writes `bytes` into a new file, gives it `permissions` when there are some
+/// and flushes it to the disk. Returns the metadata of the open file after the
+/// flush and closes the file.
 fn write_synced(
-    path: &Path,
+    mut file: File,
     bytes: &[u8],
     permissions: Option<Permissions>,
 ) -> io::Result<Metadata> {
-    let mut file = std::fs::File::create(path)?;
     file.write_all(bytes)?;
     if let Some(permissions) = permissions {
         file.set_permissions(permissions)?;
@@ -202,6 +262,23 @@ mod tests {
             .map(|entry| entry.expect("entry reads").file_name())
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("game.conf")]);
+    }
+
+    /// Verifies that the drop of a replacement removes its file and keeps the target, and that a
+    /// long name of the target gives a valid temporary name.
+    #[test]
+    fn a_dropped_replacement_leaves_only_the_target() {
+        let temporary = TemporaryFolder::new("atomic_file_test_drop");
+        let path = temporary.write_file("\u{3042}".repeat(83) + ".chd", b"old");
+        let (replacement, mut file) = Replacement::create(&path).expect("file is created");
+        file.write_all(b"new").expect("file writes");
+        drop(file);
+        assert!(replacement.temporary_path().exists());
+        assert_eq!(replacement.temporary_path().parent(), path.parent());
+        drop(replacement);
+        assert_eq!(std::fs::read(&path).expect("file reads"), b"old");
+        let entries = std::fs::read_dir(temporary.path()).expect("folder reads");
+        assert_eq!(entries.count(), 1);
     }
 
     /// Verifies that the temporary names of two writes differ.

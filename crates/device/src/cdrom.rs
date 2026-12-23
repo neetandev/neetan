@@ -27,11 +27,12 @@
 //!   as zero, belong to the track before them and shift all later tracks and the lead-out.
 
 use std::{
+    ffi::OsStr,
     fmt,
     fs::File,
     io::{Read, Seek},
     num::NonZero,
-    path::Path,
+    path::{Path, PathBuf},
     thread::available_parallelism,
 };
 
@@ -39,6 +40,7 @@ use chd::{ChdError, ChdImage};
 use common::cd_sector::FRAME_SIZE;
 
 mod ccd;
+mod chd_export;
 mod chd_image;
 mod cue;
 mod iso;
@@ -46,8 +48,9 @@ mod sector_frame;
 mod sheet;
 pub(crate) mod subchannel;
 
+pub use chd_export::{ChdCodecs, ChdExport};
 pub(crate) use sector_frame::mode1_header;
-use sheet::{DiscSheet, SectorLayout};
+use sheet::{DiscSheet, Placement, SectorLayout};
 use subchannel::{SUBCHANNEL_BYTES_PER_SECTOR, SubQ, read_sub_q};
 
 /// CD-ROM sector sizes.
@@ -129,6 +132,11 @@ impl Track {
         }
     }
 
+    /// Returns the number of stored sectors of the track and its pregap.
+    fn stored_sectors(&self) -> u32 {
+        self.start_lba + self.sector_count - self.stored_start().0
+    }
+
     /// Returns the byte offset of the sector at `lba`, or `None` in a gap that is not stored.
     /// `lba` belongs to the track, its pregap or its postgap.
     fn stored_offset(&self, lba: u32) -> Option<usize> {
@@ -152,6 +160,13 @@ pub struct CdImage {
     subchannel: Option<Vec<u8>>,
     identity: save_state::ResourceIdentity,
     source_path: Option<save_state::MediaSourcePath>,
+    /// The control file and all data files that the image was loaded from.
+    source_files: Vec<PathBuf>,
+    /// The first sign of damage in the source files, or a property of the disc that the image does
+    /// not hold.
+    source_defect: Option<String>,
+    /// Descriptions of the data of the source files that belongs to no track.
+    unused_data: Vec<String>,
 }
 
 /// Errors that can occur when parsing or reading CD-ROM images.
@@ -161,7 +176,7 @@ pub enum CdError {
     ParseError(String),
     /// Unsupported format or feature.
     UnsupportedFormat(String),
-    /// The cause of a failed read of a CHD file.
+    /// The cause of a failed read or write of a CHD file.
     Chd(String),
     /// The size of the SUB file does not match the number of sectors of the disc.
     SubchannelSizeMismatch {
@@ -187,6 +202,8 @@ impl fmt::Display for CdError {
         }
     }
 }
+
+impl std::error::Error for CdError {}
 
 impl From<ChdError> for CdError {
     fn from(error: ChdError) -> Self {
@@ -220,6 +237,24 @@ impl CdImage {
         self.source_path.as_ref()
     }
 
+    /// Returns the paths of the control file and of all data files, when file-backed.
+    pub fn source_files(&self) -> &[PathBuf] {
+        &self.source_files
+    }
+
+    /// Returns a description of each part of the data files that belongs to no track.
+    pub fn unused_data(&self) -> &[String] {
+        &self.unused_data
+    }
+
+    /// Returns the number of sectors of the volume that the volume descriptor in sector 16 declares,
+    /// or `None` without a primary volume descriptor.
+    pub fn volume_sectors(&self) -> Option<u32> {
+        let mut descriptor = [0; SECTOR_SIZE_COOKED as usize];
+        self.read_sector(iso::VOLUME_DESCRIPTOR_SECTOR as u32, &mut descriptor)?;
+        iso::volume_sectors(&descriptor)
+    }
+
     fn identity_structure(&self) -> Vec<u8> {
         let mut layout = Vec::with_capacity(self.tracks.len() * 30 + 13);
         layout.extend_from_slice(&self.total_sectors.to_le_bytes());
@@ -232,7 +267,7 @@ impl CdImage {
                 TrackType::Audio => 1,
             });
             layout.push(match track.sector_layout {
-                SectorLayout::Cooked => 0,
+                SectorLayout::Cooked | SectorLayout::CookedMode2 => 0,
                 SectorLayout::RawMode1 => 1,
                 SectorLayout::RawMode2 => 2,
                 SectorLayout::Audio => 3,
@@ -295,17 +330,22 @@ impl CdImage {
     /// `ccd_content` is the textual contents of the .ccd control file, `img_data`
     /// is the .img file (contiguous raw 2352-byte sectors), and `sub_data` is
     /// the optional .sub file (96 bytes per sector, the channels P to W with 12
-    /// bytes each).
+    /// bytes each). An IMG file can lack the end of the disc. The SUB file then covers
+    /// the disc or the sectors of the IMG file.
     pub fn from_ccd(
         ccd_content: &str,
         img_data: Vec<u8>,
         sub_data: Option<Vec<u8>>,
     ) -> Result<Self, CdError> {
         let sheet = ccd::parse_ccd_sheet(ccd_content, &img_data, sub_data.as_deref())?;
+        let image_sectors = (img_data.len() / usize::from(SECTOR_SIZE_RAW)) as u64;
         let mut image = Self::build_from_sheet(&sheet, vec![img_data])?;
         if let Some(sub) = sub_data {
-            let expected = u64::from(image.total_sectors) * SUBCHANNEL_BYTES_PER_SECTOR as u64;
-            if sub.len() as u64 != expected {
+            let subchannel_size = |sectors: u64| sectors * SUBCHANNEL_BYTES_PER_SECTOR as u64;
+            let expected = subchannel_size(image.total_sectors.into());
+            let covers_image = image_sectors < u64::from(image.total_sectors)
+                && sub.len() as u64 == subchannel_size(image_sectors);
+            if sub.len() as u64 != expected && !covers_image {
                 return Err(CdError::SubchannelSizeMismatch {
                     expected,
                     actual: sub.len() as u64,
@@ -337,16 +377,16 @@ impl CdImage {
     ) -> Result<Self, CdError> {
         let chd = ChdImage::open(&mut file)?;
         let (sheet, data_length) = chd_image::chd_sheet(&chd)?;
-        let (tracks, total_sectors) = sheet::place_tracks(&sheet, &[data_length])?;
+        let placement = sheet::place_tracks(&sheet, &[data_length])?;
         let (data, subchannel) = chd_image::decode_disc(
             file,
             &chd,
-            &tracks,
+            &placement.tracks,
             data_length,
-            total_sectors,
+            placement.total_sectors,
             maximum_threads,
         )?;
-        Ok(Self::from_parts(tracks, data, total_sectors, subchannel))
+        Ok(Self::from_parts(placement, data, subchannel))
     }
 
     /// Builds the tracks of a parsed sheet and takes over the data of its files.
@@ -359,31 +399,32 @@ impl CdImage {
             )));
         }
 
-        let file_lengths: Vec<u64> = bin_files.iter().map(|file| file.len() as u64).collect();
-        let (tracks, total_sectors) = sheet::place_tracks(sheet, &file_lengths)?;
+        let mut file_lengths: Vec<u64> = bin_files.iter().map(|file| file.len() as u64).collect();
+        if let (Some(length), Some(declared)) = (file_lengths.last_mut(), sheet.declared_length) {
+            *length = declared.max(*length);
+        }
+        let placement = sheet::place_tracks(sheet, &file_lengths)?;
         let data = if bin_files.len() == 1 {
             bin_files.into_iter().next().unwrap_or_default()
         } else {
             bin_files.concat()
         };
 
-        Ok(Self::from_parts(tracks, data, total_sectors, None))
+        Ok(Self::from_parts(placement, data, None))
     }
 
     /// Creates an image with an anonymous identity.
-    fn from_parts(
-        tracks: Vec<Track>,
-        data: Vec<u8>,
-        total_sectors: u32,
-        subchannel: Option<Vec<u8>>,
-    ) -> Self {
+    fn from_parts(placement: Placement, data: Vec<u8>, subchannel: Option<Vec<u8>>) -> Self {
         let mut image = CdImage {
-            tracks,
+            tracks: placement.tracks,
             data,
-            total_sectors,
+            total_sectors: placement.total_sectors,
             subchannel,
             identity: save_state::ResourceIdentity::new([0; 32], 0),
             source_path: None,
+            source_files: Vec::new(),
+            source_defect: placement.defect,
+            unused_data: placement.unused_data,
         };
         image.assign_anonymous_identity();
         image
@@ -486,7 +527,7 @@ impl CdImage {
         }
 
         let data_offset = match track.sector_layout {
-            SectorLayout::Cooked => 0,
+            SectorLayout::Cooked | SectorLayout::CookedMode2 => 0,
             SectorLayout::RawMode1 => RAW_MODE1_DATA_OFFSET,
             SectorLayout::RawMode2 => RAW_MODE2_DATA_OFFSET,
             SectorLayout::Audio => return None,
@@ -526,7 +567,7 @@ impl CdImage {
             .get(byte_offset..byte_offset + usize::from(track.sector_size))?;
 
         match track.sector_layout {
-            SectorLayout::Cooked => {
+            SectorLayout::Cooked | SectorLayout::CookedMode2 => {
                 let user_data = stored.first_chunk::<{ sector_frame::USER_DATA_SIZE }>()?;
                 sector_frame::build_mode1_frame(lba, user_data, frame);
             }
@@ -578,6 +619,54 @@ fn read_control_file(path: &Path) -> Result<String, String> {
     Ok(content)
 }
 
+/// Reads a file. When it does not exist, reads the file of the same folder whose name differs only in
+/// the case. The first of several such files in name order wins. Returns the path of the file with
+/// its data. Returns `None` when no such file exists and when the folder cannot be listed.
+fn read_file_in_any_case(path: &Path) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
+    let describe = |path: &Path, error| format!("Failed to read {}: {error}", path.display());
+    match std::fs::read(path) {
+        Ok(data) => return Ok(Some((path.to_path_buf(), data))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(describe(path, error)),
+    }
+
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let folder = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let lowercase = |name: &str| -> String { name.chars().flat_map(char::to_lowercase).collect() };
+    let Some(wanted_name) = path.file_name().and_then(OsStr::to_str).map(lowercase) else {
+        return Ok(None);
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Ok(None);
+    };
+    let names = entries
+        .map_while(Result::ok)
+        .map(|entry| entry.file_name())
+        .filter(|name| {
+            name.to_str()
+                .is_some_and(|name| lowercase(name) == wanted_name)
+        });
+    // A broken link with the exact name also wins over the other names.
+    let Some(name) = names.min_by_key(|name| (path.file_name() != Some(name), name.clone())) else {
+        return Ok(None);
+    };
+    let found_path = parent.join(name);
+    match std::fs::read(&found_path) {
+        Ok(data) => Ok(Some((found_path, data))),
+        Err(error) => Err(describe(&found_path, error)),
+    }
+}
+
+/// Reads a file that an image needs. Fails when it does not exist, also in another case.
+fn read_required_file(path: &Path) -> Result<(PathBuf, Vec<u8>), String> {
+    read_file_in_any_case(path)?
+        .ok_or_else(|| format!("Failed to read {}: the file does not exist", path.display()))
+}
+
 /// Loads a CUE sheet with its BIN files and describes the disc.
 fn load_cd_image_cue(path: &Path) -> Result<(CdImage, String), String> {
     let cue_content = read_control_file(path)?;
@@ -585,15 +674,16 @@ fn load_cd_image_cue(path: &Path) -> Result<(CdImage, String), String> {
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     let base_path = path.parent().unwrap_or(Path::new("."));
     let mut bin_files = Vec::with_capacity(bin_filenames.len());
+    let mut source_files = vec![path.to_path_buf()];
     for bin_filename in &bin_filenames {
-        let bin_path = base_path.join(bin_filename);
-        let bin_data = std::fs::read(&bin_path)
-            .map_err(|error| format!("Failed to read {}: {error}", bin_path.display()))?;
+        let (bin_path, bin_data) = read_required_file(&base_path.join(bin_filename))?;
         bin_files.push(bin_data);
+        source_files.push(bin_path);
     }
     let mut image = CdImage::from_cue_files(&cue_content, bin_files)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     image.assign_source_identity(path);
+    image.source_files = source_files;
     let description = format!(
         "{} ({} tracks, {} sectors)",
         bin_filenames[0],
@@ -606,21 +696,17 @@ fn load_cd_image_cue(path: &Path) -> Result<(CdImage, String), String> {
 /// Loads a CloneCD control file with its IMG and optional SUB file and describes the disc.
 fn load_cd_image_ccd(path: &Path) -> Result<(CdImage, String), String> {
     let ccd_content = read_control_file(path)?;
-    let img_path = path.with_extension("img");
-    let img_data = std::fs::read(&img_path)
-        .map_err(|error| format!("Failed to read {}: {error}", img_path.display()))?;
-    let sub_path = path.with_extension("sub");
-    let sub_data = match std::fs::read(&sub_path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(format!("Failed to read {}: {error}", sub_path.display()));
-        }
-    };
+    let (img_path, img_data) = read_required_file(&path.with_extension("img"))?;
+    let mut source_files = vec![path.to_path_buf(), img_path.clone()];
+    let sub_data = read_file_in_any_case(&path.with_extension("sub"))?.map(|(sub_path, data)| {
+        source_files.push(sub_path);
+        data
+    });
     let has_sub = sub_data.is_some();
     let mut image = CdImage::from_ccd(&ccd_content, img_data, sub_data)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     image.assign_source_identity(path);
+    image.source_files = source_files;
     let img_name = img_path
         .file_name()
         .and_then(|name| name.to_str())
@@ -642,6 +728,7 @@ fn load_cd_image_chd(path: &Path) -> Result<(CdImage, String), String> {
     let mut image = CdImage::from_chd(file)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     image.assign_source_identity(path);
+    image.source_files = vec![path.to_path_buf()];
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -667,6 +754,7 @@ fn load_cd_image_iso(path: &Path) -> Result<(CdImage, String), String> {
     let mut image = CdImage::from_iso(data)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     image.assign_source_identity(path);
+    image.source_files = vec![path.to_path_buf()];
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -681,7 +769,10 @@ fn load_cd_image_iso(path: &Path) -> Result<(CdImage, String), String> {
 
 #[cfg(test)]
 mod tests {
-    use common::cd_sector::{SYNC_PATTERN, edc};
+    use common::{
+        cd_sector::{SYNC_PATTERN, edc},
+        temporary::TemporaryFolder,
+    };
 
     use super::*;
 
@@ -1225,6 +1316,167 @@ FILE "track02.bin" BINARY
             image.source_path(),
             Some(&save_state::MediaSourcePath::from_path(&path))
         );
+    }
+
+    /// Verifies the search for the files beside a CCD file, the list of the source files, and that a
+    /// SUB file that cannot be read is an error.
+    #[test]
+    fn load_cd_image_finds_the_files_beside_a_ccd_file() {
+        let load = |folder: &TemporaryFolder| load_cd_image(&folder.path().join("disc.ccd"));
+        let new_folder = |img_name: &str| {
+            let folder = TemporaryFolder::new("ccd-companions");
+            folder.write_file("disc.ccd", b"[TRACK 1]\nMODE=0\nINDEX 1=0\n");
+            folder.write_file(img_name, &numbered_sectors(1..3));
+            folder.write_file("other.sub", &[0; 7]);
+            folder
+        };
+
+        for (img_name, sub_name) in [
+            ("disc.img", None),
+            ("disc.IMG", None),
+            ("disc.Img", Some("disc.sub")),
+            ("disc.img", Some("disc.SUB")),
+            ("DISC.img", Some("Disc.SUB")),
+        ] {
+            let folder = new_folder(img_name);
+            if let Some(name) = sub_name {
+                folder.write_file(name, &[0x5A; 2 * 96]);
+            }
+            let (image, _) = load(&folder).unwrap();
+            assert_eq!(image.has_subchannel(), sub_name.is_some());
+            let names = ["disc.ccd", img_name].into_iter().chain(sub_name);
+            let expected: Vec<PathBuf> = names.map(|name| folder.path().join(name)).collect();
+            assert_eq!(image.source_files(), expected);
+        }
+
+        let folder = new_folder("disc.bin");
+        let error = load(&folder).unwrap_err();
+        assert!(
+            error.contains("disc.img: the file does not exist"),
+            "{error}"
+        );
+        for name in ["disc.sub", "disc.SUB"] {
+            let folder = new_folder("disc.img");
+            std::fs::create_dir(folder.path().join(name)).unwrap();
+            let error = load(&folder).unwrap_err();
+            assert!(error.contains("Failed to read") && error.contains(name));
+        }
+    }
+
+    /// Verifies that a folder without read permission gives the files with the exact names, and that
+    /// a missing file has the error of its name.
+    #[cfg(unix)]
+    #[test]
+    fn load_cd_image_works_in_a_folder_that_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = TemporaryFolder::new("unreadable-folder");
+        let set_mode = |mode| {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(folder.path(), permissions).unwrap();
+        };
+        let ccd = folder.write_file("disc.ccd", b"[TRACK 1]\nMODE=0\nINDEX 1=0\n");
+        folder.write_file("disc.img", &numbered_sectors(1..3));
+        let other_ccd = folder.write_file("other.ccd", b"[TRACK 1]\nMODE=0\nINDEX 1=0\n");
+        set_mode(0o311);
+        // The user root can list every folder.
+        let is_listable = std::fs::read_dir(folder.path()).is_ok();
+        let results = [&ccd, &other_ccd].map(|path| load_cd_image(path));
+        set_mode(0o755);
+        if is_listable {
+            return;
+        }
+        let [image, missing] = results;
+        assert!(!image.unwrap().0.has_subchannel());
+        let error = missing.unwrap_err();
+        assert!(
+            error.ends_with("other.img: the file does not exist"),
+            "{error}"
+        );
+    }
+
+    /// Verifies that the exact extension wins and that a broken link is an error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_companion_file_with_the_exact_extension_wins() {
+        let folder = TemporaryFolder::new("ccd-companion-order");
+        let path = folder.write_file("disc.ccd", b"");
+        let upper = folder.write_file("disc.SUB", b"upper");
+        let mixed = folder.write_file("disc.Sub", b"mixed");
+        let read = || read_file_in_any_case(&path.with_extension("sub")).unwrap();
+        assert_eq!(read(), Some((upper, b"upper".to_vec())));
+        let exact = folder.write_file("disc.sub", b"exact");
+        assert_eq!(read(), Some((exact.clone(), b"exact".to_vec())));
+        std::fs::remove_file(&exact).unwrap();
+        std::fs::remove_file(folder.path().join("disc.SUB")).unwrap();
+        std::fs::remove_file(mixed).unwrap();
+        assert_eq!(read(), None);
+        std::os::unix::fs::symlink("missing", &exact).unwrap();
+        assert!(read_file_in_any_case(&path.with_extension("sub")).is_err());
+    }
+
+    /// Verifies the search for the data files of a CUE sheet with a missing file, a file name in
+    /// another case, and an exact match beside other cases. Linux file systems tell the case apart.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn load_cd_image_finds_the_files_of_a_cue_sheet_in_any_case() {
+        for (sheet_name, file_names, expected) in [
+            ("disc.BIN", vec!["disc.bin"], "disc.bin"),
+            ("DISC 1.bin", vec!["Disc 1.Bin", "disc.bin"], "Disc 1.Bin"),
+            (
+                "\u{c4}\u{3a3}.bin",
+                vec!["\u{e4}\u{3c3}.BIN"],
+                "\u{e4}\u{3c3}.BIN",
+            ),
+            (
+                "data/disc.bin",
+                vec!["data/DISC.bin", "Disc.bin"],
+                "data/DISC.bin",
+            ),
+            (
+                "disc.bin",
+                vec!["DISC.BIN", "disc.bin", "Disc.bin"],
+                "disc.bin",
+            ),
+            (
+                "disc.bin",
+                vec!["disc.BIN", "Disc.bin", "DISC.BIN"],
+                "DISC.BIN",
+            ),
+        ] {
+            let folder = TemporaryFolder::new("cue-names");
+            std::fs::create_dir(folder.path().join("data")).unwrap();
+            let sheet =
+                format!("FILE \"{sheet_name}\" BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n");
+            let sheet_path = folder.write_file("disc.cue", sheet.as_bytes());
+            for name in &file_names {
+                let sector_count = if *name == expected { 3 } else { 1 };
+                folder.write_file(name, &vec![0x5A; sector_count * 2352]);
+            }
+            let (image, _) = load_cd_image(&sheet_path).unwrap();
+            assert_eq!(image.total_sectors(), 3, "{sheet_name}");
+            assert_eq!(
+                image.source_files(),
+                [sheet_path, folder.path().join(expected)]
+            );
+        }
+
+        for missing_name in ["Disc.bin", "folder/Disc.bin"] {
+            let folder = TemporaryFolder::new("cue-missing");
+            let sheet =
+                format!("FILE \"{missing_name}\" BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n");
+            let sheet_path = folder.write_file("disc.cue", sheet.as_bytes());
+            folder.write_file("disc.img", &[0x5A; 2352]);
+            let error = load_cd_image(&sheet_path).unwrap_err();
+            let expected = format!("{missing_name}: the file does not exist");
+            assert!(error.ends_with(&expected), "{error}");
+        }
+
+        let folder = TemporaryFolder::new("cue-broken-link");
+        folder.write_file("DISC.BIN", b"other");
+        let link = folder.path().join("disc.bin");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        assert!(read_required_file(&link).unwrap_err().contains("disc.bin"));
     }
 
     /// Verifies that `load_cd_image` rejects an unknown or a missing extension and lists the
