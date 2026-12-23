@@ -5,7 +5,7 @@
 //! - Main emulator UI
 //! - Copy command
 //! - Create FDD / HDD command
-//! - Convert HDD command
+//! - Convert HDD / CD command
 
 #![deny(unsafe_code)]
 
@@ -24,6 +24,7 @@ use crate::{
 pub mod catalog;
 pub mod config;
 pub mod convert;
+pub mod convert_cd;
 pub mod copy;
 pub mod create;
 mod editor;

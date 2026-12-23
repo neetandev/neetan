@@ -40,6 +40,22 @@ pub(super) fn deinterleave(
     subchannel
 }
 
+/// Returns the raw subcode of a sector from its subchannel data in the layout of a SUB file. This is
+/// the inverse of [`deinterleave`].
+pub(super) fn interleave(
+    subchannel: &[u8; SUBCHANNEL_BYTES_PER_SECTOR],
+) -> [u8; SUBCHANNEL_BYTES_PER_SECTOR] {
+    let mut raw_subcode = [0; SUBCHANNEL_BYTES_PER_SECTOR];
+    for (index, byte) in raw_subcode.iter_mut().enumerate() {
+        for channel in 0..8 {
+            let stored = subchannel[channel * SUBCHANNEL_CHANNEL_BYTES + index / 8];
+            let bit = stored >> (7 - index % 8) & 1;
+            *byte |= bit << (7 - channel);
+        }
+    }
+    raw_subcode
+}
+
 /// Returns the CRC bytes that follow the first ten bytes of a Sub-Q block. The
 /// CRC-16 starts at zero and is stored inverted with the high byte first.
 pub(crate) fn sub_q_crc(data: &[u8]) -> [u8; 2] {
@@ -61,6 +77,14 @@ pub(crate) fn sub_q_crc(data: &[u8]) -> [u8; 2] {
 /// ADR carries the catalog number or the ISRC.
 pub(crate) fn sub_q_holds_position(sub_q: &SubQ) -> bool {
     sub_q[0] & 0x0F == SUB_Q_ADR_POSITION && sub_q[10..12] == sub_q_crc(&sub_q[..10])
+}
+
+/// Returns `true` if the Q channel of at least one sector holds a position.
+pub(super) fn holds_any_position(subchannel: &[u8]) -> bool {
+    let sectors = (subchannel.len() / SUBCHANNEL_BYTES_PER_SECTOR) as u32;
+    (0..sectors)
+        .filter_map(|lba| read_sub_q(subchannel, lba))
+        .any(|sub_q| sub_q_holds_position(&sub_q))
 }
 
 #[cfg(test)]
@@ -93,6 +117,7 @@ mod tests {
             let mut expected = [0; 96];
             expected[position] = value;
             assert_eq!(deinterleave(&raw_subcode), expected);
+            assert_eq!(interleave(&expected), raw_subcode);
         }
     }
 

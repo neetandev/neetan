@@ -21,8 +21,8 @@ use chd::{ChdError, ChdImage, FRAME_SIZE, Hunk, HunkDecoder, SUBCODE_SIZE, Subco
 
 use super::{
     CdError, Track,
-    sheet::{DiscSheet, IndexPosition, SectorLayout, SheetTrack},
-    subchannel::{SUBCHANNEL_BYTES_PER_SECTOR, deinterleave, read_sub_q, sub_q_holds_position},
+    sheet::{DiscSheet, IndexPosition, SectorLayout, SheetTrack, session_defect},
+    subchannel::{SUBCHANNEL_BYTES_PER_SECTOR, deinterleave, holds_any_position},
 };
 
 /// Largest number of bytes that one read takes from the file. A larger hunk is read alone.
@@ -45,7 +45,8 @@ fn sector_layout(track: &chd::Track) -> Result<SectorLayout, CdError> {
         )))
     };
     match track.track_type {
-        chd::TrackType::Mode1 | chd::TrackType::Mode2Form1 => Ok(SectorLayout::Cooked),
+        chd::TrackType::Mode1 => Ok(SectorLayout::Cooked),
+        chd::TrackType::Mode2Form1 => Ok(SectorLayout::CookedMode2),
         chd::TrackType::Mode1Raw => Ok(SectorLayout::RawMode1),
         chd::TrackType::Mode2Raw => Ok(SectorLayout::RawMode2),
         chd::TrackType::Audio => Ok(SectorLayout::Audio),
@@ -85,9 +86,15 @@ pub(super) fn chd_sheet(image: &ChdImage) -> Result<(DiscSheet, u64), CdError> {
         next_sector += track.frames;
         data_length += u64::from(track.frames) * u64::from(sector_layout.sector_size());
     }
+    let session_count = image
+        .tracks()
+        .last()
+        .map_or(1, |track| track.session.into());
     let sheet = DiscSheet {
         file_names: Vec::new(),
         tracks,
+        declared_length: None,
+        defect: session_defect(session_count),
     };
     Ok((sheet, data_length))
 }
@@ -115,7 +122,10 @@ impl Piece<'_> {
         for (sector, frame) in self.data.chunks_exact_mut(sector_size).zip(frames) {
             let stored = &frame[..sector_size];
             match self.sector_layout {
-                SectorLayout::Cooked | SectorLayout::RawMode1 | SectorLayout::RawMode2 => {
+                SectorLayout::Cooked
+                | SectorLayout::CookedMode2
+                | SectorLayout::RawMode1
+                | SectorLayout::RawMode2 => {
                     sector.copy_from_slice(stored);
                 }
                 SectorLayout::Audio => {
@@ -349,8 +359,7 @@ pub(super) fn decode_disc(
         return Err(error);
     }
 
-    let holds_position = (0..subchannel_sectors)
-        .any(|lba| read_sub_q(&subchannel, lba).is_some_and(|sub_q| sub_q_holds_position(&sub_q)));
+    let holds_position = holds_any_position(&subchannel);
     Ok((data, holds_position.then_some(subchannel)))
 }
 
@@ -358,13 +367,17 @@ pub(super) fn decode_disc(
 mod tests {
     use std::{
         io::{self, Cursor},
+        num::NonZero,
         path::Path,
     };
 
     use common::temporary::TemporaryFolder;
 
     use super::{
-        super::{CdImage, TrackType, load_cd_image, subchannel::sub_q_crc, tests::assert_layout},
+        super::{
+            CdImage, ChdCodecs, ChdExport, TrackType, load_cd_image, subchannel::sub_q_crc,
+            tests::assert_layout,
+        },
         *,
     };
     use crate::scsi::cdrom::sub_channel_position_payload;
@@ -569,6 +582,24 @@ mod tests {
             let hunk = (chd.tracks()[track].first_frame + sector) / chd.frames_per_hunk();
             assert_eq!(chd.hunk(hunk).unwrap().source(), source / 2);
         }
+    }
+
+    /// Verifies that an export has the SHA-1 of the frames and the SHA-1 of the file from `chdman`.
+    #[test]
+    fn an_export_has_the_checksums_of_the_file_from_chdman() {
+        let disc = CdImage::from_cue(DISC_SHEET, disc_data()).unwrap();
+        let mut file = Cursor::new(Vec::new());
+        ChdExport::new(&disc)
+            .unwrap()
+            .write(
+                &mut file,
+                ChdCodecs::Small,
+                NonZero::<usize>::MIN,
+                |_, _| {},
+            )
+            .unwrap();
+        let checksums = 64..104;
+        assert_eq!(file.get_ref()[checksums.clone()], DISC[checksums]);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use super::{
     CdError, FRAMES_PER_SECOND, SECONDS_PER_MINUTE,
-    sheet::{DiscSheet, IndexPosition, SectorLayout, SheetTrack},
+    sheet::{DiscSheet, IndexPosition, SectorLayout, SheetTrack, session_defect},
 };
 
 /// A track of a CUE sheet whose directives are not complete.
@@ -43,7 +43,8 @@ fn parse_mode(mode: &str, track_number: u8) -> Result<SectorLayout, CdError> {
     match mode.to_uppercase().as_str() {
         "MODE1/2352" => Ok(SectorLayout::RawMode1),
         "MODE2/2352" => Ok(SectorLayout::RawMode2),
-        "MODE1/2048" | "MODE2/2048" => Ok(SectorLayout::Cooked),
+        "MODE1/2048" => Ok(SectorLayout::Cooked),
+        "MODE2/2048" => Ok(SectorLayout::CookedMode2),
         "AUDIO" => Ok(SectorLayout::Audio),
         _ => Err(CdError::UnsupportedFormat(format!(
             "track {track_number} has the unsupported mode {mode}"
@@ -89,10 +90,22 @@ fn parse_file(line: &str, tokens: &[&str]) -> Result<String, CdError> {
     Ok(name.to_string())
 }
 
+/// Returns the number of the session that the remark `REM SESSION` starts.
+fn parse_session(tokens: &[&str]) -> Option<u32> {
+    let [_, keyword, number, ..] = tokens else {
+        return None;
+    };
+    if !keyword.eq_ignore_ascii_case("SESSION") {
+        return None;
+    }
+    number.parse().ok()
+}
+
 /// Parses the text of a CUE sheet.
 pub(super) fn parse_cue_sheet(content: &str) -> Result<DiscSheet, CdError> {
     let mut tracks: Vec<CueTrack> = Vec::new();
     let mut file_names = Vec::new();
+    let mut session_count = 1;
 
     for line in content.lines() {
         let line = line.trim();
@@ -150,6 +163,7 @@ pub(super) fn parse_cue_sheet(content: &str) -> Result<DiscSheet, CdError> {
                 let directive = format!("POSTGAP of track {}", track.number);
                 track.postgap_sectors = parse_time(argument(&tokens, 1)?, &directive)?;
             }
+            "REM" => session_count = session_count.max(parse_session(&tokens).unwrap_or(1)),
             _ => {}
         }
     }
@@ -173,7 +187,12 @@ pub(super) fn parse_cue_sheet(content: &str) -> Result<DiscSheet, CdError> {
             })
         })
         .collect::<Result<_, CdError>>()?;
-    Ok(DiscSheet { file_names, tracks })
+    Ok(DiscSheet {
+        file_names,
+        tracks,
+        declared_length: None,
+        defect: session_defect(session_count),
+    })
 }
 
 #[cfg(test)]

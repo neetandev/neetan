@@ -9,7 +9,7 @@ use super::{
 };
 
 /// The sector that holds the first volume descriptor.
-const VOLUME_DESCRIPTOR_SECTOR: usize = 16;
+pub(super) const VOLUME_DESCRIPTOR_SECTOR: usize = 16;
 
 /// The standard identifier of an ISO 9660 volume descriptor.
 const ISO9660_IDENTIFIER: &[u8; 5] = b"CD001";
@@ -25,6 +25,19 @@ const HIGH_SIERRA_IDENTIFIER_OFFSET: usize = 9;
 
 /// The version byte that follows the identifier of a volume descriptor.
 const VOLUME_DESCRIPTOR_VERSION: u8 = 1;
+
+/// The type byte of a primary volume descriptor.
+const PRIMARY_DESCRIPTOR_TYPE: u8 = 1;
+
+/// Number of bytes in front of the type byte of a High Sierra volume descriptor. The type byte, the
+/// size of the volume and the size of a block have the distances of ISO 9660 from there.
+const HIGH_SIERRA_FIELD_SHIFT: usize = 8;
+
+/// Offset of the number of logical blocks of the volume, in little endian order.
+const VOLUME_SIZE_OFFSET: usize = 80;
+
+/// Offset of the size of a logical block in bytes, in little endian order.
+const BLOCK_SIZE_OFFSET: usize = 128;
 
 /// Returns the raw layout of a sector that starts with the sync pattern and holds mode 1 or 2.
 fn raw_sector_layout(sector: &[u8]) -> Option<SectorLayout> {
@@ -50,6 +63,30 @@ fn holds_volume_descriptor(user_data: &[u8]) -> bool {
         user_data.get(offset..version_offset) == Some(identifier.as_slice())
             && user_data.get(version_offset) == Some(&VOLUME_DESCRIPTOR_VERSION)
     })
+}
+
+/// Returns the number of sectors of the volume that a primary volume descriptor of ISO 9660 or High
+/// Sierra describes. Returns `None` for other data.
+pub(super) fn volume_sectors(user_data: &[u8]) -> Option<u32> {
+    if !holds_volume_descriptor(user_data) {
+        return None;
+    }
+    let identifier_end = ISO9660_IDENTIFIER_OFFSET + ISO9660_IDENTIFIER.len();
+    let is_iso9660 =
+        user_data.get(ISO9660_IDENTIFIER_OFFSET..identifier_end) == Some(ISO9660_IDENTIFIER);
+    let descriptor = if is_iso9660 {
+        user_data
+    } else {
+        user_data.get(HIGH_SIERRA_FIELD_SHIFT..)?
+    };
+    if descriptor.first() != Some(&PRIMARY_DESCRIPTOR_TYPE) {
+        return None;
+    }
+    let block_count = descriptor.get(VOLUME_SIZE_OFFSET..)?.first_chunk()?;
+    let block_size = descriptor.get(BLOCK_SIZE_OFFSET..)?.first_chunk()?;
+    let volume_size =
+        u64::from(u32::from_le_bytes(*block_count)) * u64::from(u16::from_le_bytes(*block_size));
+    u32::try_from(volume_size.div_ceil(u64::from(SECTOR_SIZE_COOKED))).ok()
 }
 
 /// Detects the sector layout of an ISO image from its volume descriptor or its length.
@@ -110,6 +147,8 @@ pub(super) fn iso_sheet(layout: SectorLayout) -> DiscSheet {
             pregap_sectors: 0,
             postgap_sectors: 0,
         }],
+        declared_length: None,
+        defect: None,
     }
 }
 
@@ -362,6 +401,51 @@ mod tests {
             assert_eq!(iso_track.file_offset, cue_track.file_offset, "{mode}");
             assert_eq!(iso_track.sector_layout, cue_track.sector_layout, "{mode}");
         }
+    }
+
+    /// Verifies the size of the volume for both descriptors, all block sizes and all layouts.
+    #[test]
+    fn volume_sectors_reads_the_primary_descriptor() {
+        let descriptor = |shift: usize, block_count: u32, block_size: u16| {
+            let (identifier, offset) = if shift == 0 {
+                (ISO9660_IDENTIFIER, ISO9660_IDENTIFIER_OFFSET)
+            } else {
+                (HIGH_SIERRA_IDENTIFIER, HIGH_SIERRA_IDENTIFIER_OFFSET)
+            };
+            let mut data = vec![0; COOKED];
+            data[shift] = PRIMARY_DESCRIPTOR_TYPE;
+            data[offset..offset + 5].copy_from_slice(identifier);
+            data[offset + 5] = VOLUME_DESCRIPTOR_VERSION;
+            data[shift + 80..shift + 84].copy_from_slice(&block_count.to_le_bytes());
+            data[shift + 128..shift + 130].copy_from_slice(&block_size.to_le_bytes());
+            data
+        };
+        for shift in [0, 8] {
+            assert_eq!(
+                volume_sectors(&descriptor(shift, 330_000, 2048)),
+                Some(330_000)
+            );
+            assert_eq!(volume_sectors(&descriptor(shift, 41, 512)), Some(11));
+            assert_eq!(volume_sectors(&descriptor(shift, u32::MAX, u16::MAX)), None);
+            let mut other_type = descriptor(shift, 20, 2048);
+            other_type[shift] = 0;
+            assert_eq!(volume_sectors(&other_type), None);
+        }
+        assert_eq!(volume_sectors(&[0; COOKED]), None);
+        assert_eq!(volume_sectors(&[]), None);
+
+        for (mut data, start) in [
+            (vec![0; 20 * COOKED], 16 * COOKED),
+            (make_raw_mode1_iso(20), 16 * RAW + RAW_MODE1_DATA_OFFSET),
+            (make_raw_mode2_iso(20), 16 * RAW + RAW_MODE2_DATA_OFFSET),
+        ] {
+            data[start..start + COOKED].copy_from_slice(&descriptor(0, 21, 2048));
+            let image = CdImage::from_iso(data).unwrap();
+            assert_eq!(image.total_sectors(), 20);
+            assert_eq!(image.volume_sectors(), Some(21));
+        }
+        let image = CdImage::from_iso(vec![0; 4 * COOKED]).unwrap();
+        assert_eq!(image.volume_sectors(), None);
     }
 
     /// Verifies that an empty image fails.

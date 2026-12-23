@@ -4,10 +4,15 @@
 //! start of the track. The `[TRACK N]` sections hold the mode and the indices of each track. A
 //! track without a usable entry starts at its INDEX 1. An entry is usable when its PLBA lies
 //! between the start of the track before and the first index of the next track. An INDEX 0
-//! before the start of the track begins its pregap, any other INDEX 0 has no effect.
+//! before the start of the track begins its pregap, any other INDEX 0 has no effect. An entry of
+//! the lead-out with an impossible position has no effect.
 //!
 //! A file without `[TRACK N]` sections takes its tracks from the entries alone. The mode comes
-//! from the sector header at the start of the track, and the pregap from the Q channel.
+//! from the sector header at the start of the track, and the pregap from the Q channel. The entry
+//! of the lead-out must be present.
+//!
+//! The lead-out of a disc with one session gives the end of the last track. An IMG file with fewer
+//! sectors lacks the end of the disc. An IMG file with more sectors extends the last track.
 //!
 //! All positions are LBAs. The sectors from LBA 0 to the start of the first track are its
 //! pregap.
@@ -16,7 +21,7 @@ use common::{cd_sector::MODE_OFFSET, to_bcd};
 
 use super::{
     CdError, SECTOR_SIZE_RAW,
-    sheet::{DiscSheet, IndexPosition, MAX_TRACK_NUMBER, SectorLayout, SheetTrack},
+    sheet::{DiscSheet, IndexPosition, MAX_TRACK_NUMBER, SectorLayout, SheetTrack, session_defect},
     subchannel::{read_sub_q, sub_q_holds_position},
 };
 
@@ -28,6 +33,9 @@ const POINT_LAST_TRACK: i64 = 0xA1;
 
 /// Point of the entry that holds the LBA of the lead-out.
 const POINT_LEAD_OUT: i64 = 0xA2;
+
+/// The highest possible LBA of the lead-out: 100 minutes, the range of an MSF time.
+const MAX_LEAD_OUT: u32 = 100 * 60 * 75;
 
 /// ADR value of an entry that holds a position.
 const ADR_POSITION: i64 = 1;
@@ -75,11 +83,18 @@ impl<'a> Section<'a> {
             .map_err(|_| CdError::ParseError(format!("the PLBA {lba} of {owner} is not on a disc")))
     }
 
-    /// Returns the PLBA of an `[Entry N]` section that holds the position of the given track.
-    fn track_start(&self, track_number: u8) -> Option<u32> {
+    /// Returns the number of the track whose position an `[Entry N]` section holds.
+    fn track_number(&self) -> Option<u8> {
         let point = self.number("Point").ok()??;
         let adr = self.number("ADR").ok()?.unwrap_or(ADR_POSITION);
-        if point != i64::from(track_number) || adr != ADR_POSITION {
+        u8::try_from(point)
+            .ok()
+            .filter(|number| (1..=MAX_TRACK_NUMBER).contains(number) && adr == ADR_POSITION)
+    }
+
+    /// Returns the PLBA of an `[Entry N]` section that holds the position of the given track.
+    fn track_start(&self, track_number: u8) -> Option<u32> {
+        if self.track_number() != Some(track_number) {
             return None;
         }
         u32::try_from(self.number("PLBA").ok()??).ok()
@@ -139,14 +154,31 @@ pub(super) fn parse_ccd_sheet(
         .map(parse_track_section)
         .collect::<Result<Vec<_>, _>>()?;
     let entries: Vec<&Section> = named("Entry").collect();
+    let session_count = count_sessions(&sections);
+    let image_sectors =
+        u32::try_from(image.len() / usize::from(SECTOR_SIZE_RAW)).unwrap_or(u32::MAX);
+    let mut defect = session_defect(session_count);
+    let mut lead_out = None;
     if tracks.is_empty() {
         for disc in named("Disc") {
             check_session_count(disc.number("Sessions")?.unwrap_or(1))?;
         }
-        tracks = read_entry_tracks(&entries, image, subchannel)?;
+        let (entry_tracks, entry_lead_out) = read_entry_tracks(&entries, image, subchannel)?;
+        check_lead_out(entry_lead_out, 0, image_sectors)?;
+        tracks = entry_tracks;
+        lead_out = Some(entry_lead_out);
     } else {
-        let image_sectors = image.len() / usize::from(SECTOR_SIZE_RAW);
-        apply_entry_starts(&mut tracks, &entries, image_sectors as u64);
+        // The IMG file of a disc with several sessions lacks the sectors between them.
+        if session_count == 1 {
+            let last_start = tracks.last().map_or(0, |track| track.index01.sector);
+            match find_lead_out(&entries, last_start, image_sectors) {
+                Ok(found) => lead_out = found,
+                Err(error) => defect = Some(error.to_string()),
+            }
+        }
+        defect = defect.or_else(|| find_missing_track(&tracks, &entries));
+        let disc_sectors = image_sectors.max(lead_out.unwrap_or(0));
+        apply_entry_starts(&mut tracks, &entries, disc_sectors.into());
     }
     if let Some(first) = tracks.first_mut() {
         first.index00 = Some(image_position(0));
@@ -154,15 +186,95 @@ pub(super) fn parse_ccd_sheet(
     Ok(DiscSheet {
         file_names: vec!["image.img".to_string()],
         tracks,
+        declared_length: lead_out.map(|sectors| u64::from(sectors) * u64::from(SECTOR_SIZE_RAW)),
+        defect,
     })
+}
+
+/// Returns the highest number of sessions that a section names. Damaged values have no effect.
+fn count_sessions(sections: &[Section]) -> u32 {
+    let session_numbers = sections.iter().filter_map(|section| {
+        let number = if section.name.eq_ignore_ascii_case("Disc") {
+            section.number("Sessions").ok()??
+        } else if section.name.eq_ignore_ascii_case("Entry") {
+            section.number("Session").ok()??
+        } else if section.name.eq_ignore_ascii_case("Session") {
+            parse_number(section.argument?)?
+        } else {
+            return None;
+        };
+        u32::try_from(number).ok()
+    });
+    session_numbers.max().unwrap_or(1).max(1)
+}
+
+/// Returns the LBA of the lead-out, or `None` for a file without an entry of the lead-out. Fails for
+/// a damaged entry. `last_start` is the start of the last track.
+fn find_lead_out(
+    entries: &[&Section],
+    last_start: u32,
+    image_sectors: u32,
+) -> Result<Option<u32>, CdError> {
+    let is_lead_out = |entry: &&&Section| {
+        let adr = entry.number("ADR").ok().flatten().unwrap_or(ADR_POSITION);
+        matches!(entry.number("Point"), Ok(Some(POINT_LEAD_OUT))) && adr == ADR_POSITION
+    };
+    let Some(entry) = entries.iter().rfind(is_lead_out) else {
+        return Ok(None);
+    };
+    let lead_out = entry.entry_lba("the lead-out")?;
+    check_lead_out(lead_out, last_start, image_sectors)?;
+    Ok(Some(lead_out))
+}
+
+/// Describes the first track that only the `[TRACK N]` sections or only the `[Entry N]` sections
+/// hold. A file without entries of tracks has no such track.
+fn find_missing_track(tracks: &[SheetTrack], entries: &[&Section]) -> Option<String> {
+    let entry_numbers: Vec<u8> = entries
+        .iter()
+        .filter_map(|entry| entry.track_number())
+        .collect();
+    if entry_numbers.is_empty() {
+        return None;
+    }
+    let without_section = entry_numbers
+        .iter()
+        .find(|&&number| tracks.iter().all(|track| track.number != number));
+    if let Some(number) = without_section {
+        return Some(format!(
+            "the CCD file has an entry of track {number}, but no section [TRACK {number}]"
+        ));
+    }
+    let without_entry = tracks
+        .iter()
+        .find(|track| !entry_numbers.contains(&track.number))?;
+    Some(format!(
+        "the CCD file has the section [TRACK {number}], but no entry of track {number}",
+        number = without_entry.number
+    ))
+}
+
+/// Checks that a lead-out lies behind the start of the last track and on a disc.
+fn check_lead_out(lead_out: u32, last_start: u32, image_sectors: u32) -> Result<(), CdError> {
+    if lead_out <= last_start {
+        return Err(CdError::ParseError(format!(
+            "the last track at LBA {last_start} begins after the lead-out at LBA {lead_out}"
+        )));
+    }
+    if lead_out > image_sectors.max(MAX_LEAD_OUT) {
+        return Err(CdError::ParseError(format!(
+            "the lead-out at LBA {lead_out} lies beyond the end of the largest disc"
+        )));
+    }
+    Ok(())
 }
 
 /// Gives the tracks of the `[TRACK N]` sections the starts of the table of contents and removes
 /// each INDEX 00 that does not lie before the start of its track.
-fn apply_entry_starts(tracks: &mut [SheetTrack], entries: &[&Section], image_sectors: u64) {
+fn apply_entry_starts(tracks: &mut [SheetTrack], entries: &[&Section], disc_sectors: u64) {
     let mut previous_start = None;
     for index in 0..tracks.len() {
-        let end = tracks.get(index + 1).map_or(image_sectors, |next| {
+        let end = tracks.get(index + 1).map_or(disc_sectors, |next| {
             let first_index = next.index00.map_or(next.index01.sector, |index00| {
                 index00.sector.min(next.index01.sector)
             });
@@ -265,12 +377,12 @@ struct EntryTrack {
     start: u32,
 }
 
-/// Reads the tracks of a disc from the `[Entry N]` sections.
+/// Reads the tracks of a disc and the LBA of its lead-out from the `[Entry N]` sections.
 fn read_entry_tracks(
     entries: &[&Section],
     image: &[u8],
     subchannel: Option<&[u8]>,
-) -> Result<Vec<SheetTrack>, CdError> {
+) -> Result<(Vec<SheetTrack>, u32), CdError> {
     let mut entry_tracks: Vec<EntryTrack> = Vec::new();
     let mut first_number = None;
     let mut last_number = None;
@@ -314,15 +426,6 @@ fn read_entry_tracks(
     let last_number = last_number.unwrap_or(i64::from(last.number));
     check_entry_tracks(&entry_tracks, first_number, last_number, lead_out)?;
 
-    let expected_length = u64::from(lead_out) * u64::from(SECTOR_SIZE_RAW);
-    if image.len() as u64 != expected_length {
-        return Err(CdError::ParseError(format!(
-            "the lead-out at LBA {lead_out} needs an IMG file of {expected_length} bytes, but it \
-             has {} bytes",
-            image.len()
-        )));
-    }
-
     let mut previous_start = 0;
     let mut tracks = Vec::with_capacity(entry_tracks.len());
     for track in &entry_tracks {
@@ -339,7 +442,7 @@ fn read_entry_tracks(
         });
         previous_start = track.start;
     }
-    Ok(tracks)
+    Ok((tracks, lead_out))
 }
 
 /// Checks that the sorted tracks are complete and that their starts ascend up to the lead-out.
@@ -431,7 +534,7 @@ fn find_pregap_start(subchannel: &[u8], track: &EntryTrack, previous_start: u32)
 mod tests {
     use super::{
         super::{
-            CdImage, TrackType,
+            CdImage, ChdExport, TrackType,
             subchannel::{SUBCHANNEL_BYTES_PER_SECTOR, sub_q_crc},
             tests::{
                 assert_layout, assert_raw_sectors, make_raw_data_sector, make_raw_mode2_sector,
@@ -827,11 +930,7 @@ mod tests {
             ),
             (
                 sheet.replace("PLBA=6", "PLBA=4294967295"),
-                "the lead-out at LBA 4294967295 needs an IMG file of",
-            ),
-            (
-                sheet.replace("PLBA=6", "PLBA=7"),
-                "the lead-out at LBA 7 needs an IMG file of 16464 bytes, but it has 14112 bytes",
+                "the lead-out at LBA 4294967295 lies beyond the end of the largest disc",
             ),
         ] {
             let message = error_message(&sheet, vec![0; 6 * 2352]);
@@ -890,6 +989,172 @@ mod tests {
             ),
         ] {
             assert_starts(&sheet_with_both_sections(tracks), expected);
+        }
+    }
+
+    /// Returns two control files of a disc with the tracks at LBA 0 and 4: one without and one with
+    /// `[TRACK]` sections.
+    fn sheets_with_lead_out(lead_out: i64) -> [String; 2] {
+        let sheet = entry_sheet(&[(0, 0), (0, 4)], lead_out);
+        let track_sections = "[TRACK 1]\nMODE=0\nINDEX 1=0\n[TRACK 2]\nMODE=0\nINDEX 1=4\n";
+        [sheet.clone(), sheet + track_sections]
+    }
+
+    /// Returns the message of a refused export.
+    fn refusal(image: &CdImage) -> String {
+        ChdExport::new(image).unwrap_err().to_string()
+    }
+
+    /// Verifies that the missing end of an IMG file belongs to the last track, cannot be read, and
+    /// keeps the image from an export.
+    #[test]
+    fn a_short_img_file_keeps_the_length_of_the_disc() {
+        for sheet in sheets_with_lead_out(10) {
+            for (image_sectors, missing_lba) in [(9, 9), (5, 5), (4, 4), (2, 2)] {
+                let data = numbered_sectors(0..image_sectors);
+                let subchannel = subchannel_file("1111222222");
+                for subchannel_sectors in [None, Some(10), Some(image_sectors.into())] {
+                    let subchannel =
+                        subchannel_sectors.map(|count: usize| subchannel[..count * 96].to_vec());
+                    let image = CdImage::from_ccd(&sheet, data.clone(), subchannel).unwrap();
+                    assert_layout(&image, &[(1, 0, 0, 4, false), (2, 4, 4, 6, false)]);
+                    assert_eq!(image.first_unreadable_sector(0), missing_lba);
+                    let mut frame = [0; 2352];
+                    assert_eq!(image.read_sector_raw(missing_lba, &mut frame), None);
+                    let track = if missing_lba < 4 { 1 } else { 2 };
+                    assert_eq!(
+                        refusal(&image),
+                        format!(
+                            "the data file lacks the sector at LBA {missing_lba} of track {track}"
+                        )
+                    );
+                }
+                let subchannel = Some(subchannel[..96].to_vec());
+                assert!(CdImage::from_ccd(&sheet, data, subchannel).is_err());
+            }
+            let mut data = numbered_sectors(0..10);
+            data.pop();
+            let image = CdImage::from_ccd(&sheet, data, None).unwrap();
+            assert_eq!(image.total_sectors(), 10);
+            assert!(refusal(&image).contains("LBA 9 of track 2"));
+        }
+    }
+
+    #[test]
+    fn an_img_file_can_have_sectors_behind_the_lead_out() {
+        for sheet in sheets_with_lead_out(6) {
+            for image_sectors in [6, 8] {
+                let data = numbered_sectors(0..image_sectors);
+                let image = CdImage::from_ccd(&sheet, data, None).unwrap();
+                assert_eq!(image.total_sectors(), image_sectors.into());
+                assert!(ChdExport::new(&image).is_ok());
+            }
+        }
+    }
+
+    /// Verifies that `[TRACK]` sections with a damaged lead-out take the length of the IMG file and
+    /// have no export, and that a missing lead-out is no damage.
+    #[test]
+    fn a_damaged_lead_out_of_track_sections_has_no_effect_on_the_tracks() {
+        let [_, sheet] = sheets_with_lead_out(6);
+        for (position, message) in [
+            ("PLBA=4", "begins after the lead-out"),
+            ("PLBA=0", "begins after the lead-out"),
+            ("PLBA=450001", "beyond the end of the largest disc"),
+            ("PLBA=-1", "is not on a disc"),
+            ("PLBA=x", "invalid value x"),
+            ("PLBA", "misses PLBA"),
+        ] {
+            let image = CdImage::from_ccd(
+                &sheet.replace("PLBA=6", position),
+                numbered_sectors(0..6),
+                None,
+            )
+            .unwrap();
+            assert_layout(&image, &[(1, 0, 0, 4, false), (2, 4, 4, 2, false)]);
+            assert_eq!(image.first_unreadable_sector(0), 6);
+            assert!(refusal(&image).contains(message), "{}", refusal(&image));
+        }
+        for sheet in [
+            sheet.replace("Point=0xa2", "Point=0xb2"),
+            sheet.replace("Point=0xa2\nADR=0x01", "Point=0xa2\nADR=0x05"),
+        ] {
+            let image = CdImage::from_ccd(&sheet, numbered_sectors(0..5), None).unwrap();
+            assert_eq!(image.total_sectors(), 5);
+            assert!(ChdExport::new(&image).is_ok());
+        }
+    }
+
+    /// Verifies that the entries of an open CD-R, the points 0xB0 and 0xC0 with ADR 5, have no effect
+    /// on the tracks, the lead-out and the number of sessions.
+    #[test]
+    fn the_entries_of_an_open_disc_have_no_effect() {
+        let open_entries = [(0xB0, 100), (0xC0, -11_635)]
+            .map(|(point, lba)| entry(9, point, 0, 97, lba).replace("ADR=0x01", "ADR=0x05"));
+        for sheet in sheets_with_lead_out(6) {
+            for sheet in [
+                sheet.clone() + &open_entries.concat(),
+                open_entries.concat() + &sheet,
+            ] {
+                let image = CdImage::from_ccd(&sheet, numbered_sectors(0..6), None).unwrap();
+                assert_layout(&image, &[(1, 0, 0, 4, false), (2, 4, 4, 2, false)]);
+                assert!(ChdExport::new(&image).is_ok());
+            }
+        }
+    }
+
+    /// Verifies that a track without its section or without its entry keeps the image from an
+    /// export, and that a file without entries of tracks has an export.
+    #[test]
+    fn sections_and_entries_of_different_tracks_have_no_export() {
+        let [_, sheet] = sheets_with_lead_out(6);
+        let last_section = "[TRACK 2]\nMODE=0\nINDEX 1=4\n";
+        let entries = [entry(3, 1, 0, 0, 0), entry(4, 2, 0, 0, 4)];
+        assert!(sheet.ends_with(last_section));
+        for entry in &entries {
+            assert!(sheet.contains(entry.as_str()));
+        }
+        for (sheet, message) in [
+            (sheet.clone(), None),
+            (
+                sheet.replace(last_section, ""),
+                Some("the CCD file has an entry of track 2, but no section [TRACK 2]"),
+            ),
+            (
+                sheet.replace(&entries[1], ""),
+                Some("the CCD file has the section [TRACK 2], but no entry of track 2"),
+            ),
+            (
+                sheet.replace(&entries[0], ""),
+                Some("the CCD file has the section [TRACK 1], but no entry of track 1"),
+            ),
+            (
+                sheet.replace(&entries[0], "").replace(&entries[1], ""),
+                None,
+            ),
+        ] {
+            let image = CdImage::from_ccd(&sheet, numbered_sectors(0..6), None).unwrap();
+            assert_eq!(image.total_sectors(), 6);
+            let refusal = ChdExport::new(&image).err().map(|error| error.to_string());
+            assert_eq!(refusal.as_deref(), message);
+        }
+    }
+
+    /// Verifies that `[TRACK]` sections of a disc with several sessions take the length of the IMG
+    /// file and have no export.
+    #[test]
+    fn several_sessions_with_track_sections_have_no_export() {
+        let [_, sheet] = sheets_with_lead_out(6);
+        let second_lead_out = entry(9, 0xA2, 0, 0, 11_406).replace("Session=1", "Session=2");
+        for sheet in [
+            sheet.replace("Sessions=1", "Sessions=2"),
+            sheet.clone() + &second_lead_out,
+            sheet.clone() + "[Session 2]\nPreGapMode=1\n",
+        ] {
+            let image = CdImage::from_ccd(&sheet, numbered_sectors(0..5), None).unwrap();
+            assert_layout(&image, &[(1, 0, 0, 4, false), (2, 4, 4, 1, false)]);
+            assert_eq!(image.first_unreadable_sector(0), 5);
+            assert!(refusal(&image).contains("the disc has 2 sessions"));
         }
     }
 

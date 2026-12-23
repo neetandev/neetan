@@ -1,7 +1,7 @@
 use std::{fmt, iter::Peekable, path::PathBuf};
 
 use common::{StringError, bail};
-use device::floppy::FddType;
+use device::{cdrom::ChdCodecs, floppy::FddType};
 pub use machine_factory::config::{
     AspectMode, Backend, BootMode, EmulatorConfig, ForceGdcClock, GraphicboardType, GuiLanguage,
     GuiTheme, MachineSelection, MidiDevice, ScalingMode, SoundboardType, Target, WindowMode,
@@ -37,7 +37,7 @@ use crate::{
     texts::{command_line, english, setting_help},
 };
 
-mod atomic_file;
+pub(crate) mod atomic_file;
 pub(crate) mod diagnostic;
 mod discovery;
 pub mod document;
@@ -264,6 +264,7 @@ Commands:
   create-fdd <PATH>             Create an empty floppy disk image
   create-hdd <PATH>             Create an empty hard disk image (HDI, raw SCSI, X68000 HDF or PC/AT flat .hdd)
   convert-hdd <INPUT> <OUTPUT>  Convert HDD image between SASI and IDE
+  convert-cd <INPUT> <OUTPUT>   Convert a CD-ROM image (CUE, CCD or ISO) to a CHD file
   copy <SOURCE> <DEST>          Copy files between host and FAT disk images
 
 Options:
@@ -451,6 +452,32 @@ IDE geometries:
     );
 }
 
+/// Prints the help text of `convert-cd`.
+fn print_convert_cd_help() {
+    println!(
+        "\
+Convert a CD-ROM image to a CHD file
+
+Usage: neetan convert-cd <INPUT> <OUTPUT> [OPTIONS]
+
+Arguments:
+  <INPUT>   Source CD-ROM image (.cue, .ccd or .iso)
+  <OUTPUT>  Destination path (must have .chd extension)
+
+Options:
+      --zstd  Compress with Zstandard. The conversion and the start of a game
+              are faster, but the file is larger and old programs cannot read it
+  -h, --help  Print help
+
+The CHD file holds the tracks, their gaps and the subchannel data of a SUB file.
+Use the .ccd file as the input when an image has a .ccd and a .cue file.
+
+The command reads the finished file again and compares it with the source image.
+The output appears only after this verification succeeded. An existing output is
+replaced. The source files are only read."
+    );
+}
+
 fn print_version() {
     println!("neetan {}", crate::CARGO_PKG_VERSION);
 }
@@ -473,6 +500,12 @@ pub enum Action {
     ConvertHdd {
         input: PathBuf,
         output: PathBuf,
+    },
+    /// Converts a CD-ROM image to a CHD file.
+    ConvertCd {
+        input: PathBuf,
+        output: PathBuf,
+        codecs: ChdCodecs,
     },
     Copy {
         source: CopyArg,
@@ -674,6 +707,41 @@ fn parse_convert_hdd_args(args: &mut impl Iterator<Item = String>) -> crate::Res
     Ok(Action::ConvertHdd { input, output })
 }
 
+/// Parses the arguments of `convert-cd`.
+fn parse_convert_cd_args(args: &mut impl Iterator<Item = String>) -> crate::Result<Action> {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut codecs = ChdCodecs::Small;
+
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_convert_cd_help();
+                std::process::exit(0);
+            }
+            "--zstd" => codecs = ChdCodecs::Fast,
+            other if !other.starts_with('-') => {
+                if input.is_none() {
+                    input = Some(PathBuf::from(other));
+                } else if output.is_none() {
+                    output = Some(PathBuf::from(other));
+                } else {
+                    bail!("unexpected argument: {other}");
+                }
+            }
+            other => bail!("unknown argument: {other}"),
+        }
+    }
+
+    let input = input.ok_or_else(|| StringError("missing required argument: <INPUT>".into()))?;
+    let output = output.ok_or_else(|| StringError("missing required argument: <OUTPUT>".into()))?;
+    Ok(Action::ConvertCd {
+        input,
+        output,
+        codecs,
+    })
+}
+
 /// Parses the command line of the process into an action.
 ///
 /// The process folders of the settings discovery are read only for a run.
@@ -716,6 +784,7 @@ fn parse_command_line(args: impl IntoIterator<Item = String>) -> crate::Result<C
             "create-fdd" => Some(parse_create_fdd_args(&mut args)),
             "create-hdd" => Some(parse_create_hdd_args(&mut args)),
             "convert-hdd" => Some(parse_convert_hdd_args(&mut args)),
+            "convert-cd" => Some(parse_convert_cd_args(&mut args)),
             "copy" => Some(parse_copy_args(&mut args)),
             _ => None,
         };
@@ -966,6 +1035,45 @@ mod tests {
             "--config-folder: the value is empty, a folder is needed"
         );
         assert!(parse_error(&["--fdd1", "missing.d88"]).starts_with("fdd1 image not found: "));
+    }
+
+    /// Returns the action or the error message of a `convert-cd` command line.
+    fn parse_convert_cd(args: &[&str]) -> Result<(PathBuf, PathBuf, ChdCodecs), String> {
+        let command_line = ["convert-cd"].iter().chain(args).map(|arg| arg.to_string());
+        match parse_command_line(command_line) {
+            Ok(CommandLine::Command(Action::ConvertCd {
+                input,
+                output,
+                codecs,
+            })) => Ok((input, output, codecs)),
+            Ok(_) => panic!("another action"),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Verifies the arguments of `convert-cd` and the messages for wrong ones.
+    #[test]
+    fn convert_cd_arguments() {
+        let expected = |codecs| Ok((PathBuf::from("a.cue"), PathBuf::from("b.chd"), codecs));
+        assert_eq!(
+            parse_convert_cd(&["a.cue", "b.chd"]),
+            expected(ChdCodecs::Small)
+        );
+        for args in [
+            ["--zstd", "a.cue", "b.chd"],
+            ["a.cue", "--zstd", "b.chd"],
+            ["a.cue", "b.chd", "--zstd"],
+        ] {
+            assert_eq!(parse_convert_cd(&args), expected(ChdCodecs::Fast));
+        }
+        for (args, message) in [
+            (&[][..], "missing required argument: <INPUT>"),
+            (&["a.cue"], "missing required argument: <OUTPUT>"),
+            (&["a.cue", "b.chd", "c.chd"], "unexpected argument: c.chd"),
+            (&["a.cue", "b.chd", "--fast"], "unknown argument: --fast"),
+        ] {
+            assert_eq!(parse_convert_cd(args), Err(message.to_string()));
+        }
     }
 
     /// Verifies that every key parses on the default machine, whatever families read it.

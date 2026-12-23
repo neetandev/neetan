@@ -19,8 +19,10 @@ pub(super) const MAX_TRACK_NUMBER: u8 = 99;
 /// Layout of the stored sectors of a track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SectorLayout {
-    /// User data of 2048 bytes.
+    /// User data of 2048 bytes of a Mode 1 sector.
     Cooked,
+    /// User data of 2048 bytes of a Mode 2 Form 1 sector.
+    CookedMode2,
     /// Mode 1 frame of 2352 bytes.
     RawMode1,
     /// Mode 2 frame of 2352 bytes.
@@ -33,7 +35,7 @@ impl SectorLayout {
     /// Returns the number of stored bytes per sector.
     pub(super) const fn sector_size(self) -> u16 {
         match self {
-            SectorLayout::Cooked => SECTOR_SIZE_COOKED,
+            SectorLayout::Cooked | SectorLayout::CookedMode2 => SECTOR_SIZE_COOKED,
             SectorLayout::RawMode1 | SectorLayout::RawMode2 | SectorLayout::Audio => {
                 SECTOR_SIZE_RAW
             }
@@ -43,9 +45,10 @@ impl SectorLayout {
     /// Returns the type of a track with these sectors.
     pub(super) const fn track_type(self) -> TrackType {
         match self {
-            SectorLayout::Cooked | SectorLayout::RawMode1 | SectorLayout::RawMode2 => {
-                TrackType::Data
-            }
+            SectorLayout::Cooked
+            | SectorLayout::CookedMode2
+            | SectorLayout::RawMode1
+            | SectorLayout::RawMode2 => TrackType::Data,
             SectorLayout::Audio => TrackType::Audio,
         }
     }
@@ -80,6 +83,32 @@ pub(super) struct SheetTrack {
 pub(super) struct DiscSheet {
     pub(super) file_names: Vec<String>,
     pub(super) tracks: Vec<SheetTrack>,
+    /// Length of the last data file in bytes that the control file declares. A shorter file lacks
+    /// data at its end.
+    pub(super) declared_length: Option<u64>,
+    /// A fact of the control file that keeps an exact copy of the disc from a CHD file.
+    pub(super) defect: Option<String>,
+}
+
+/// The tracks of a sheet with their places on the disc.
+#[derive(Debug, Clone)]
+pub(super) struct Placement {
+    pub(super) tracks: Vec<Track>,
+    /// Number of sectors of the disc.
+    pub(super) total_sectors: u32,
+    /// The first sign of damage in the data files, or the defect of the sheet.
+    pub(super) defect: Option<String>,
+    /// Descriptions of the data that belongs to no track.
+    pub(super) unused_data: Vec<String>,
+}
+
+/// Returns the defect of a disc with more than one session.
+pub(super) fn session_defect(session_count: u32) -> Option<String> {
+    (session_count > 1).then(|| {
+        format!(
+            "the disc has {session_count} sessions, and the division into sessions would be lost"
+        )
+    })
 }
 
 /// The sectors of one track in one data file.
@@ -93,18 +122,15 @@ struct Stretch {
     sector_count: u32,
 }
 
-/// Places the tracks of a sheet on the disc and returns them with the number of sectors of the
-/// disc. `file_lengths` holds the byte length of each data file.
-pub(super) fn place_tracks(
-    sheet: &DiscSheet,
-    file_lengths: &[u64],
-) -> Result<(Vec<Track>, u32), CdError> {
+/// Places the tracks of a sheet on the disc. `file_lengths` holds the byte length of each data file.
+pub(super) fn place_tracks(sheet: &DiscSheet, file_lengths: &[u64]) -> Result<Placement, CdError> {
     check_track_numbers(&sheet.tracks)?;
     check_missing_gaps(&sheet.tracks)?;
     let stretches = measure_stretches(sheet, file_lengths)?;
 
     let mut tracks = Vec::with_capacity(sheet.tracks.len());
     let mut next_lba = 0u32;
+    let mut defect = sheet.defect.clone();
     for (track_index, sheet_track) in sheet.tracks.iter().enumerate() {
         let mut track_stretches = stretches
             .iter()
@@ -123,6 +149,24 @@ pub(super) fn place_tracks(
         } else {
             first.sector_count.saturating_add(index01.sector)
         };
+        if stored_sectors <= stored_pregap_sectors {
+            defect.get_or_insert_with(|| {
+                format!(
+                    "the data file lacks the data of track {}",
+                    sheet_track.number
+                )
+            });
+        }
+
+        if first.file_index != index01.file_index && first.sector_count == 0 {
+            defect.get_or_insert_with(|| {
+                format!(
+                    "the data file {} lacks the pregap of track {}",
+                    first.file_index + 1,
+                    sheet_track.number
+                )
+            });
+        }
 
         // The directive PREGAP has no effect on the first track.
         let has_missing_pregap = track_index > 0 && sheet_track.pregap_sectors > 0;
@@ -152,7 +196,53 @@ pub(super) fn place_tracks(
             sector_layout: sheet_track.sector_layout,
         });
     }
-    Ok((tracks, next_lba))
+    let (incomplete_sector, unused_data) = inspect_files(sheet, file_lengths, &stretches);
+    Ok(Placement {
+        tracks,
+        total_sectors: next_lba,
+        defect: defect.or(incomplete_sector),
+        unused_data,
+    })
+}
+
+/// Describes the first data file that ends inside a sector, and the data that belongs to no track.
+fn inspect_files(
+    sheet: &DiscSheet,
+    file_lengths: &[u64],
+    stretches: &[Stretch],
+) -> (Option<String>, Vec<String>) {
+    let mut incomplete_sector = None;
+    let mut unused_data = Vec::new();
+    for (file_index, &length) in file_lengths.iter().enumerate() {
+        let file_number = file_index + 1;
+        let mut file_stretches = stretches
+            .iter()
+            .filter(|stretch| stretch.file_index == file_index);
+        let Some(first) = file_stretches.next() else {
+            if length > 0 {
+                unused_data.push(format!(
+                    "The data file {file_number} with {length} bytes belongs to no track"
+                ));
+            }
+            continue;
+        };
+        if first.byte_offset > 0 {
+            unused_data.push(format!(
+                "Track {} begins at sector {} of the data file {file_number}. The {} bytes in \
+                 front of it belong to no track",
+                sheet.tracks[first.track_index].number, first.first_sector, first.byte_offset
+            ));
+        }
+        let last = file_stretches.next_back().unwrap_or(first);
+        let sector_layout = sheet.tracks[last.track_index].sector_layout;
+        let rest = length.saturating_sub(last.byte_offset) % u64::from(sector_layout.sector_size());
+        if rest > 0 && incomplete_sector.is_none() {
+            incomplete_sector = Some(format!(
+                "the data file {file_number} ends with an incomplete sector of {rest} bytes"
+            ));
+        }
+    }
+    (incomplete_sector, unused_data)
 }
 
 /// Checks that the track numbers ascend and lie in the range of a disc.
