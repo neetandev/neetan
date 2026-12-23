@@ -2,7 +2,9 @@
 
 use super::{
     CdError, FRAMES_PER_SECOND, SECONDS_PER_MINUTE,
-    sheet::{DiscSheet, IndexPosition, SectorLayout, SheetTrack, session_defect},
+    sheet::{
+        DataFile, DiscSheet, FileFormat, IndexPosition, SectorLayout, SheetTrack, session_defect,
+    },
 };
 
 /// A track of a CUE sheet whose directives are not complete.
@@ -72,22 +74,30 @@ fn current_track<'a>(
         .ok_or_else(|| CdError::ParseError(format!("{directive} before TRACK")))
 }
 
-/// Parses a FILE directive and returns the file name.
-fn parse_file(line: &str, tokens: &[&str]) -> Result<String, CdError> {
+/// Parses a FILE directive.
+fn parse_file(line: &str, tokens: &[&str]) -> Result<DataFile, CdError> {
     let name_token = argument(tokens, 1)?;
     argument(tokens, 2)?;
     let file_type = tokens[tokens.len() - 1].to_uppercase();
-    if file_type != "BINARY" {
-        return Err(CdError::UnsupportedFormat(format!(
-            "FILE directive with the type {file_type}. Only BINARY is supported"
-        )));
-    }
+    let format = match file_type.as_str() {
+        "BINARY" => FileFormat::Raw,
+        "WAVE" | "FLAC" => FileFormat::Sound,
+        _ => {
+            return Err(CdError::UnsupportedFormat(format!(
+                "FILE directive with the type {file_type}. The supported types are BINARY, WAVE \
+                 and FLAC"
+            )));
+        }
+    };
     let arguments = line[tokens[0].len()..].trim();
     let name = match arguments.strip_prefix('"') {
         Some(quoted) => quoted.split('"').next().unwrap_or(""),
         None => name_token,
     };
-    Ok(name.to_string())
+    Ok(DataFile {
+        name: name.to_string(),
+        format,
+    })
 }
 
 /// Returns the number of the session that the remark `REM SESSION` starts.
@@ -101,10 +111,29 @@ fn parse_session(tokens: &[&str]) -> Option<u32> {
     number.parse().ok()
 }
 
+/// Checks that the sound files hold only audio tracks.
+fn check_sound_files(files: &[DataFile], tracks: &[SheetTrack]) -> Result<(), CdError> {
+    let data_tracks = tracks
+        .iter()
+        .filter(|track| track.sector_layout != SectorLayout::Audio);
+    for track in data_tracks {
+        for position in track.index00.iter().chain([&track.index01]) {
+            let file = &files[position.file_index];
+            if file.format == FileFormat::Sound {
+                return Err(CdError::ParseError(format!(
+                    "the data track {} lies in the sound file {}",
+                    track.number, file.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parses the text of a CUE sheet.
 pub(super) fn parse_cue_sheet(content: &str) -> Result<DiscSheet, CdError> {
     let mut tracks: Vec<CueTrack> = Vec::new();
-    let mut file_names = Vec::new();
+    let mut files = Vec::new();
     let mut session_count = 1;
 
     for line in content.lines() {
@@ -115,9 +144,9 @@ pub(super) fn parse_cue_sheet(content: &str) -> Result<DiscSheet, CdError> {
         };
 
         match directive.to_uppercase().as_str() {
-            "FILE" => file_names.push(parse_file(line, &tokens)?),
+            "FILE" => files.push(parse_file(line, &tokens)?),
             "TRACK" => {
-                if file_names.is_empty() {
+                if files.is_empty() {
                     return Err(CdError::ParseError("TRACK before FILE directive".into()));
                 }
                 let number_token = argument(&tokens, 1)?;
@@ -144,7 +173,7 @@ pub(super) fn parse_cue_sheet(content: &str) -> Result<DiscSheet, CdError> {
                 })?;
                 let directive = format!("INDEX {index_number:02} of track {}", track.number);
                 let position = IndexPosition {
-                    file_index: file_names.len() - 1,
+                    file_index: files.len() - 1,
                     sector: parse_time(argument(&tokens, 2)?, &directive)?,
                 };
                 match index_number {
@@ -186,9 +215,10 @@ pub(super) fn parse_cue_sheet(content: &str) -> Result<DiscSheet, CdError> {
                 postgap_sectors: track.postgap_sectors,
             })
         })
-        .collect::<Result<_, CdError>>()?;
+        .collect::<Result<Vec<_>, CdError>>()?;
+    check_sound_files(&files, &tracks)?;
     Ok(DiscSheet {
-        file_names,
+        files,
         tracks,
         declared_length: None,
         defect: session_defect(session_count),
@@ -225,7 +255,7 @@ mod tests {
 
     #[test]
     fn cue_unsupported_file_type() {
-        let cue = r#"FILE "test.wav" WAVE
+        let cue = r#"FILE "test.mp3" MP3
   TRACK 01 AUDIO
     INDEX 01 00:00:00
 "#;
@@ -319,7 +349,10 @@ FILE b.bin BINARY
 ",
         )
         .unwrap();
-        assert_eq!(sheet.file_names, ["a b.bin", "b.bin"]);
+        assert_eq!(
+            sheet.files,
+            [DataFile::raw("a b.bin"), DataFile::raw("b.bin")]
+        );
         let [first, second] = sheet.tracks.as_slice() else {
             panic!("two tracks");
         };
@@ -345,8 +378,8 @@ FILE b.bin BINARY
             ("POSTGAP 00:00:00".into(), "POSTGAP before TRACK"),
             ("FILE \"a.bin\"".into(), "FILE directive missing arguments"),
             (
-                "FILE \"a.wav\" WAVE".into(),
-                "FILE directive with the type WAVE",
+                "FILE \"a.mp3\" mp3".into(),
+                "FILE directive with the type MP3. The supported types are BINARY, WAVE and FLAC",
             ),
             (
                 format!("{track}TRACK 08"),

@@ -25,7 +25,7 @@ CD-ROM discs apply to the PC-9821, PC-8801, PC/AT, FM Towns, and X68000 SUPER/XV
 
 | Format  | Extensions | Description                                                                                          |
 | ------- | ---------- | ---------------------------------------------------------------------------------------------------- |
-| CUE/BIN | `.cue`     | CUE sheet referencing a raw BIN image                                                                |
+| CUE     | `.cue`     | CUE sheet with its BIN, FLAC and WAVE files                                                          |
 | CloneCD | `.ccd`     | CloneCD control file with sibling `.img` (raw 2352-byte sectors) and optional `.sub` subchannel data |
 | CHD     | `.chd`     | Compressed CD-ROM image in one file, as `chdman createcd` writes it. Must be version 5               |
 | ISO     | `.iso`     | Single data track of 2048-byte or raw 2352-byte sectors                                              |
@@ -143,7 +143,7 @@ Another warning names an ISO file that is shorter than its volume, for example a
 incomplete download.
 On Windows the prompt can come back while the command still works.
 
-The command also refuses an output that is a file of the source image, directly or through
+The command refuses an output that is a file of the source image, directly or through
 a link.
 
 ### copy

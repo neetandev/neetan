@@ -146,6 +146,7 @@ version = "0.1.0"
 dependencies = [
  "chd",
  "common",
+ "flac",
  "munt_oxide",
  "nuked_sc55_oxide",
  "save_state",

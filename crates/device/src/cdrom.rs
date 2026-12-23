@@ -1,8 +1,9 @@
 //! CD-ROM disc image abstraction.
 //!
-//! Supports CUE/BIN, CloneCD (CCD/IMG/SUB), CHD and ISO disc images. CUE sheets and
+//! Supports CUE, CloneCD (CCD/IMG/SUB), CHD and ISO disc images. CUE sheets and
 //! CCD control files describe the disc layout (tracks, indices, sector sizes)
-//! while the BIN/IMG file contains raw sector data. The optional SUB file
+//! while the BIN/IMG file contains raw sector data. A CUE sheet can also name WAVE and
+//! FLAC files with the samples of audio tracks. The optional SUB file
 //! that accompanies a CCD image carries 96 bytes of subchannel data per sector:
 //! the channels P to W one after the other with 12 bytes each. A CHD file holds
 //! the layout, the compressed sectors and the subchannel data of the disc.
@@ -46,7 +47,9 @@ mod cue;
 mod iso;
 mod sector_frame;
 mod sheet;
+mod sound_file;
 pub(crate) mod subchannel;
+mod wave_file;
 
 pub use chd_export::{ChdCodecs, ChdExport};
 pub(crate) use sector_frame::mode1_header;
@@ -88,19 +91,19 @@ pub struct Track {
     pub number: u8,
     /// Track type (data or audio).
     pub track_type: TrackType,
-    /// Sector size in the BIN file (2048 or 2352).
+    /// Sector size in the data file (2048 or 2352).
     pub sector_size: u16,
     /// LBA of INDEX 01 (track start).
     pub start_lba: u32,
     /// LBA of the pregap start, or same as start_lba for a track without a pregap.
     pub pregap_lba: u32,
-    /// Whether the track has a pregap whose sectors are stored in the BIN file.
+    /// Whether the track has a pregap whose sectors are stored in the data file.
     pub has_stored_pregap: bool,
     /// Number of sectors in this track (excluding pregap and postgap).
     pub sector_count: u32,
-    /// Number of sectors that follow the track without data in the BIN file.
+    /// Number of sectors that follow the track without data in the data file.
     pub postgap_sectors: u32,
-    /// Byte offset of the sector at start_lba in the data of all BIN files.
+    /// Byte offset of the sector at start_lba in the data of all data files.
     pub file_offset: u64,
     sector_layout: SectorLayout,
 }
@@ -116,7 +119,7 @@ impl Track {
         self.start_lba + self.sector_count + self.postgap_sectors
     }
 
-    /// Returns whether the BIN file holds the sector at `lba`. `lba` belongs to the track, its
+    /// Returns whether the data file holds the sector at `lba`. `lba` belongs to the track, its
     /// pregap or its postgap.
     pub fn is_stored(&self, lba: u32) -> bool {
         self.stored_offset(lba).is_some()
@@ -178,6 +181,13 @@ pub enum CdError {
     UnsupportedFormat(String),
     /// The cause of a failed read or write of a CHD file.
     Chd(String),
+    /// A sound file that is damaged or that a CD cannot hold.
+    SoundFile {
+        /// The name of the file in the CUE sheet.
+        name: String,
+        /// The problem of the file.
+        problem: String,
+    },
     /// The size of the SUB file does not match the number of sectors of the disc.
     SubchannelSizeMismatch {
         /// Expected size in bytes.
@@ -193,6 +203,7 @@ impl fmt::Display for CdError {
             CdError::ParseError(msg) => write!(f, "parse error: {msg}"),
             CdError::UnsupportedFormat(msg) => write!(f, "unsupported format: {msg}"),
             CdError::Chd(msg) => f.write_str(msg),
+            CdError::SoundFile { name, problem } => write!(f, "the sound file {name} {problem}"),
             CdError::SubchannelSizeMismatch { expected, actual } => {
                 write!(
                     f,
@@ -211,19 +222,18 @@ impl From<ChdError> for CdError {
     }
 }
 
-/// Extracts the BIN filename from a CUE sheet's FILE directive.
-///
-/// Parses the first `FILE "name" BINARY` line and returns the filename.
-pub fn extract_bin_filename(cue_content: &str) -> Result<String, CdError> {
-    extract_bin_filenames(cue_content)?
+/// Extracts the name of the first data file from the `FILE` directives of a CUE sheet.
+pub fn extract_data_filename(cue_content: &str) -> Result<String, CdError> {
+    extract_data_filenames(cue_content)?
         .into_iter()
         .next()
         .ok_or_else(|| CdError::ParseError("no FILE directive found in CUE sheet".into()))
 }
 
-/// Extracts all BIN filenames from a CUE sheet's `FILE` directives in order.
-pub fn extract_bin_filenames(cue_content: &str) -> Result<Vec<String>, CdError> {
-    Ok(cue::parse_cue_sheet(cue_content)?.file_names)
+/// Extracts the names of all data files from the `FILE` directives of a CUE sheet in order.
+pub fn extract_data_filenames(cue_content: &str) -> Result<Vec<String>, CdError> {
+    let files = cue::parse_cue_sheet(cue_content)?.files;
+    Ok(files.into_iter().map(|file| file.name).collect())
 }
 
 impl CdImage {
@@ -311,17 +321,41 @@ impl CdImage {
         self.source_path = Some(source_path);
     }
 
-    /// Parses a CUE sheet and loads the associated BIN data into a `CdImage`.
-    ///
-    /// The `cue_content` is the text of the CUE file. The `bin_data` is the
-    /// entire contents of the BIN file referenced by the CUE's FILE directive.
-    pub fn from_cue(cue_content: &str, bin_data: Vec<u8>) -> Result<Self, CdError> {
-        Self::from_cue_files(cue_content, vec![bin_data])
+    /// Parses a CUE sheet with one data file into a `CdImage`. `file` is the entire content of the
+    /// data file.
+    pub fn from_cue(cue_content: &str, file: Vec<u8>) -> Result<Self, CdError> {
+        Self::from_cue_files(cue_content, vec![file])
     }
 
-    /// Parses a CUE sheet and loads the associated BIN files into a `CdImage`.
-    pub fn from_cue_files(cue_content: &str, bin_files: Vec<Vec<u8>>) -> Result<Self, CdError> {
-        Self::build_from_sheet(&cue::parse_cue_sheet(cue_content)?, bin_files)
+    /// Parses a CUE sheet into a `CdImage`. `files` holds the entire contents of the data files in
+    /// the order of the sheet. Several threads decode the sound files.
+    pub fn from_cue_files(cue_content: &str, files: Vec<Vec<u8>>) -> Result<Self, CdError> {
+        let maximum_threads = available_parallelism().map_or(1, NonZero::get);
+        Self::from_cue_with_threads(cue_content, files, maximum_threads)
+    }
+
+    /// Parses a CUE sheet and decodes its sound files with at most the given number of threads.
+    fn from_cue_with_threads(
+        cue_content: &str,
+        mut files: Vec<Vec<u8>>,
+        maximum_threads: usize,
+    ) -> Result<Self, CdError> {
+        let mut sheet = cue::parse_cue_sheet(cue_content)?;
+        if sheet.files.len() != files.len() {
+            return Err(CdError::ParseError(format!(
+                "sheet references {} files, but {} were provided",
+                sheet.files.len(),
+                files.len()
+            )));
+        }
+        let sound_defect = sound_file::decode_sound_files(
+            &sheet.files,
+            &mut files,
+            sound_file::MAXIMUM_SAMPLE_BYTES,
+            maximum_threads,
+        )?;
+        sheet.defect = sheet.defect.or(sound_defect);
+        Self::build_from_sheet(&sheet, files)
     }
 
     /// Parses a CloneCD control file (.ccd) plus the raw image (.img) and the
@@ -389,28 +423,14 @@ impl CdImage {
         Ok(Self::from_parts(placement, data, subchannel))
     }
 
-    /// Builds the tracks of a parsed sheet and takes over the data of its files.
-    fn build_from_sheet(sheet: &DiscSheet, bin_files: Vec<Vec<u8>>) -> Result<Self, CdError> {
-        if sheet.file_names.len() != bin_files.len() {
-            return Err(CdError::ParseError(format!(
-                "sheet references {} files, but {} were provided",
-                sheet.file_names.len(),
-                bin_files.len()
-            )));
-        }
-
-        let mut file_lengths: Vec<u64> = bin_files.iter().map(|file| file.len() as u64).collect();
+    /// Builds the tracks of a parsed sheet and takes over the sectors of its files.
+    fn build_from_sheet(sheet: &DiscSheet, files: Vec<Vec<u8>>) -> Result<Self, CdError> {
+        let mut file_lengths: Vec<u64> = files.iter().map(|file| file.len() as u64).collect();
         if let (Some(length), Some(declared)) = (file_lengths.last_mut(), sheet.declared_length) {
             *length = declared.max(*length);
         }
         let placement = sheet::place_tracks(sheet, &file_lengths)?;
-        let data = if bin_files.len() == 1 {
-            bin_files.into_iter().next().unwrap_or_default()
-        } else {
-            bin_files.concat()
-        };
-
-        Ok(Self::from_parts(placement, data, None))
+        Ok(Self::from_parts(placement, join_files(files), None))
     }
 
     /// Creates an image with an anonymous identity.
@@ -667,26 +687,38 @@ fn read_required_file(path: &Path) -> Result<(PathBuf, Vec<u8>), String> {
         .ok_or_else(|| format!("Failed to read {}: the file does not exist", path.display()))
 }
 
-/// Loads a CUE sheet with its BIN files and describes the disc.
+/// Joins the contents of the data files. Each file is freed after its copy.
+fn join_files(files: Vec<Vec<u8>>) -> Vec<u8> {
+    let length = files.iter().map(Vec::len).sum::<usize>();
+    let mut files = files.into_iter();
+    let mut data = files.next().unwrap_or_default();
+    data.reserve_exact(length - data.len());
+    for file in files {
+        data.extend_from_slice(&file);
+    }
+    data
+}
+
+/// Loads a CUE sheet with its data files and describes the disc.
 fn load_cd_image_cue(path: &Path) -> Result<(CdImage, String), String> {
     let cue_content = read_control_file(path)?;
-    let bin_filenames = extract_bin_filenames(&cue_content)
+    let file_names = extract_data_filenames(&cue_content)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     let base_path = path.parent().unwrap_or(Path::new("."));
-    let mut bin_files = Vec::with_capacity(bin_filenames.len());
+    let mut files = Vec::with_capacity(file_names.len());
     let mut source_files = vec![path.to_path_buf()];
-    for bin_filename in &bin_filenames {
-        let (bin_path, bin_data) = read_required_file(&base_path.join(bin_filename))?;
-        bin_files.push(bin_data);
-        source_files.push(bin_path);
+    for file_name in &file_names {
+        let (file_path, content) = read_required_file(&base_path.join(file_name))?;
+        files.push(content);
+        source_files.push(file_path);
     }
-    let mut image = CdImage::from_cue_files(&cue_content, bin_files)
+    let mut image = CdImage::from_cue_files(&cue_content, files)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     image.assign_source_identity(path);
     image.source_files = source_files;
     let description = format!(
         "{} ({} tracks, {} sectors)",
-        bin_filenames[0],
+        file_names[0],
         image.track_count(),
         image.total_sectors()
     );

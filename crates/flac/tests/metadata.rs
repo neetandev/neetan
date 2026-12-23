@@ -334,3 +334,64 @@ fn permits_multiple_cuesheets() {
     let bytes = stream_with_metadata(vec![(5, cuesheet(false)), (5, cuesheet(true))]);
     assert!(decode(&bytes).is_ok());
 }
+
+/// Skip the content of all blocks behind STREAMINFO, and keep the checks of their order and length.
+#[test]
+fn skips_the_content_of_metadata_blocks() {
+    let decode_samples = |bytes: &[u8], chunk_size: usize| -> Result<u64, Error> {
+        let mut decoder = FlacDecoder::without_metadata();
+        let mut offset = 0;
+        let mut end = 0;
+        let mut blocks = 0;
+        loop {
+            let step = decoder.decode(&bytes[offset..end], end == bytes.len())?;
+            offset += step.consumed;
+            match step.event {
+                DecodeEvent::NeedInput => end = end.saturating_add(chunk_size).min(bytes.len()),
+                DecodeEvent::Metadata(Metadata::StreamInfo(_)) => blocks += 1,
+                DecodeEvent::Metadata(other) => panic!("unexpected event {other:?}"),
+                DecodeEvent::Frame(_) => {}
+                DecodeEvent::End(integrity) => {
+                    assert_eq!(blocks, 1);
+                    return Ok(integrity.samples);
+                }
+            }
+        }
+    };
+
+    let mut shift_jis = comments(&["TITLE=abcd"]);
+    let length = shift_jis.len();
+    shift_jis[length - 4..].copy_from_slice(&[0x83, 0x5E, 0x83, 0x43]);
+    let mut short_cuesheet = cuesheet(true);
+    short_cuesheet[136 + 1] = 1;
+    let blocks = vec![
+        (1, vec![1, 2, 3]),
+        (4, shift_jis),
+        (4, comments(&["text"])),
+        (5, short_cuesheet),
+        (3, vec![0; 5]),
+        (6, Vec::new()),
+        (127, vec![0xFF; 300]),
+    ];
+    for block in &blocks {
+        let bytes = stream_with_metadata(vec![block.clone()]);
+        assert_eq!(decode(&bytes).unwrap_err(), Error::Metadata);
+        assert_eq!(decode_samples(&bytes, usize::MAX), Ok(16));
+    }
+    let bytes = stream_with_metadata(blocks);
+    for chunk_size in [1, 7, bytes.len()] {
+        assert_eq!(decode_samples(&bytes, chunk_size), Ok(16));
+        for length in [46, 47, 200, 500] {
+            assert_eq!(
+                decode_samples(&bytes[..length], chunk_size),
+                Err(Error::Truncated)
+            );
+        }
+    }
+
+    let mut out_of_order = bytes.clone();
+    out_of_order[4] = 1;
+    assert_eq!(decode_samples(&out_of_order, 9), Err(Error::Metadata));
+    let repeated = stream_with_metadata(vec![(0, bytes[8..42].to_vec())]);
+    assert_eq!(decode_samples(&repeated, 9), Err(Error::Metadata));
+}
