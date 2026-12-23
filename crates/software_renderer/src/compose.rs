@@ -690,65 +690,55 @@ struct TextRowState {
 }
 
 /// Iterator over packed GDC scroll areas. Low 16 bits are the start address;
-/// high 16 bits are the line count in display scanlines before zoom.
+/// high 16 bits are the line count in display scanlines before zoom. The
+/// first area follows the last one.
 struct ScrollLineIter {
     scrolls: [u32; 4],
-    index: usize,
+    next_index: usize,
     start_address: u32,
     line_count: u32,
     scanline_in_area: u32,
-    fallback_scanline: u32,
 }
 
 impl ScrollLineIter {
     fn new(scrolls: [u32; 4]) -> Self {
         let mut iter = Self {
             scrolls,
-            index: 0,
+            next_index: 0,
             start_address: 0,
             line_count: 0,
             scanline_in_area: 0,
-            fallback_scanline: 0,
         };
-        iter.advance_to_next_area();
+        iter.enter_next_area();
         iter
     }
 
     fn next(&mut self) -> (u32, u32) {
-        if self.line_count == 0 {
-            // If the GDC snapshot has no active scroll area, keep advancing a
-            // synthetic scanline so row math still behaves deterministically.
-            let scanline = self.fallback_scanline;
-            self.fallback_scanline = self.fallback_scanline.wrapping_add(1);
-            return (0, scanline);
-        }
-
         let result = (self.start_address, self.scanline_in_area);
-        self.scanline_in_area = self.scanline_in_area.wrapping_add(1);
+        self.scanline_in_area += 1;
         if self.scanline_in_area >= self.line_count {
-            self.index += 1;
-            self.scanline_in_area = 0;
-            self.advance_to_next_area();
+            self.enter_next_area();
         }
         result
     }
 
-    fn advance_to_next_area(&mut self) {
-        while self.index < self.scrolls.len() {
-            let scroll = self.scrolls[self.index];
-            let line_count = (scroll >> 16) & 0xFFFF;
+    /// Enters the next area with lines. Without such an area the whole screen
+    /// is one area at address 0.
+    fn enter_next_area(&mut self) {
+        self.scanline_in_area = 0;
+        for _ in 0..self.scrolls.len() {
+            let scroll = self.scrolls[self.next_index];
+            self.next_index = (self.next_index + 1) % self.scrolls.len();
+            let line_count = scroll >> 16;
             if line_count != 0 {
                 self.start_address = scroll & 0xFFFF;
                 self.line_count = line_count;
                 return;
             }
-            self.index += 1;
         }
 
         self.start_address = 0;
-        self.line_count = 0;
-        self.scanline_in_area = 0;
-        self.fallback_scanline = 0;
+        self.line_count = u32::MAX;
     }
 }
 
@@ -1415,6 +1405,41 @@ mod tests {
         let mut iter = super::GraphicsByteBaseIter::new(scrolls, 160, 2, 2);
         let bases: Vec<u32> = (0..5).map(|_| iter.next()).collect();
         assert_eq!(bases, vec![0, 0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn scroll_areas_repeat_from_the_first_area_after_the_last() {
+        let scrolls = [2 << 16 | 5, 1 << 16 | 6, 1 << 16 | 7, 1 << 16 | 8];
+        let mut iter = super::ScrollLineIter::new(scrolls);
+        let lines: Vec<(u32, u32)> = (0..8).map(|_| iter.next()).collect();
+        assert_eq!(
+            lines,
+            vec![
+                (5, 0),
+                (5, 1),
+                (6, 0),
+                (7, 0),
+                (8, 0),
+                (5, 0),
+                (5, 1),
+                (6, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn graphics_scroll_partitions_skip_empty_areas_and_repeat() {
+        let scrolls = [2 << 16, 0, 3 << 16 | 1, 0];
+        let mut iter = super::GraphicsByteBaseIter::new(scrolls, 160, 2, 1);
+        let bases: Vec<u32> = (0..8).map(|_| iter.next()).collect();
+        assert_eq!(bases, vec![0, 0, 2, 2, 162, 0, 0, 2]);
+    }
+
+    #[test]
+    fn empty_scroll_areas_show_one_area_at_address_zero() {
+        let mut iter = super::ScrollLineIter::new([0; 4]);
+        let lines: Vec<(u32, u32)> = (0..3).map(|_| iter.next()).collect();
+        assert_eq!(lines, vec![(0, 0), (0, 1), (0, 2)]);
     }
 
     #[test]
