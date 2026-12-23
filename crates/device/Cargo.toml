@@ -14,6 +14,7 @@ sc55 = ["dep:nuked_sc55_oxide"]
 [dependencies]
 chd.workspace = true
 common = { workspace = true, features = ["std"] }
+flac.workspace = true
 munt_oxide = { workspace = true, optional = true }
 nuked_sc55_oxide = { workspace = true, optional = true }
 save_state.workspace = true

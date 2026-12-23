@@ -122,6 +122,7 @@ enum Stage {
     Magic,
     MetadataHeader,
     MetadataBody,
+    SkippedMetadata,
     FrameStart,
     Header,
     SubHeader,
@@ -338,6 +339,7 @@ struct Header {
 #[derive(Debug)]
 pub struct FlacDecoder {
     limits: DecoderLimits,
+    skips_metadata: bool,
     stage: Stage,
     bits: Bits,
     header_bytes: [u8; 16],
@@ -377,10 +379,20 @@ impl FlacDecoder {
         Self::with_limits(DecoderLimits::default())
     }
 
+    /// Create a decoder that parses only the STREAMINFO block. The content of all other metadata
+    /// blocks is skipped without a check and without an event.
+    pub fn without_metadata() -> Self {
+        Self {
+            skips_metadata: true,
+            ..Self::new()
+        }
+    }
+
     /// Create a decoder with explicit per-block resource limits.
     pub fn with_limits(limits: DecoderLimits) -> Self {
         Self {
             limits,
+            skips_metadata: false,
             stage: Stage::Magic,
             bits: Bits {
                 limit: limits.max_frame_bytes,
@@ -519,6 +531,14 @@ impl FlacDecoder {
                     self.metadata_length =
                         usize::try_from(metadata::read_big_endian(&self.header_bytes[1..4]))
                             .map_err(|_| Error::ResourceLimit)?;
+                    if self.skips_metadata && self.metadata_kind != 0 {
+                        if self.information.is_none() {
+                            return Err(Error::Metadata);
+                        }
+
+                        self.stage = Stage::SkippedMetadata;
+                        continue;
+                    }
                     if self.metadata_length as u64 > u64::from(self.limits.max_metadata_bytes) {
                         return Err(Error::ResourceLimit);
                     }
@@ -538,6 +558,21 @@ impl FlacDecoder {
                         .try_reserve(self.metadata_length)
                         .map_err(|_| Error::Allocation)?;
                     self.stage = Stage::MetadataBody;
+                }
+
+                Stage::SkippedMetadata => {
+                    let count = self.metadata_length.min(input.len() - *offset);
+                    self.metadata_length -= count;
+                    *offset += count;
+                    if self.metadata_length != 0 {
+                        return if end_of_input {
+                            Err(Error::Truncated)
+                        } else {
+                            Ok(Event::NeedInput)
+                        };
+                    }
+
+                    self.stage = self.stage_after_metadata();
                 }
 
                 Stage::MetadataBody => {
@@ -588,11 +623,7 @@ impl FlacDecoder {
                         self.seen |= 1 << self.metadata_kind;
                     }
 
-                    self.stage = if self.metadata_last {
-                        Stage::FrameStart
-                    } else {
-                        Stage::MetadataHeader
-                    };
+                    self.stage = self.stage_after_metadata();
                     return Ok(Event::Metadata);
                 }
 
@@ -955,6 +986,15 @@ impl FlacDecoder {
         self.channel = 0;
 
         Ok(())
+    }
+
+    /// Return the stage behind a complete metadata block.
+    fn stage_after_metadata(&self) -> Stage {
+        if self.metadata_last {
+            Stage::FrameStart
+        } else {
+            Stage::MetadataHeader
+        }
     }
 
     /// Select the sample parser and initialize fixed coefficients.

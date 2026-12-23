@@ -274,6 +274,17 @@ mod tests {
         data(5 * 2048 + 6 * 2352, seed)
     }
 
+    /// Returns a WAVE file with the samples of a CD.
+    fn wave_file(samples: &[u8]) -> Vec<u8> {
+        let mut file = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
+        file.extend(44_100u32.to_le_bytes());
+        file.extend((4 * 44_100u32).to_le_bytes());
+        file.extend(b"\x04\0\x10\0data");
+        file.extend((samples.len() as u32).to_le_bytes());
+        file.extend(samples);
+        file
+    }
+
     /// Returns the sorted names of the files in a folder.
     fn file_names(folder: &TemporaryFolder) -> Vec<String> {
         let entries = std::fs::read_dir(folder.path()).unwrap();
@@ -294,6 +305,9 @@ mod tests {
         let folder = TemporaryFolder::new("convert_cd_formats");
         folder.write_file("disc.bin", &sheet_data(1));
         folder.write_file("disc.img", &data(9 * 2352, 2));
+        folder.write_file("track.wav", &wave_file(&data(2 * 2352 + 40, 5)));
+        let sound_sheet = SHEET.to_string()
+            + "FILE \"track.wav\" WAVE\n  TRACK 03 AUDIO\n    INDEX 01 00:00:00\n";
         // The Q channel of each sector holds a position of track 1 with a valid CRC.
         let mut subchannel = data(96, 3);
         subchannel[12..24].copy_from_slice(&[
@@ -302,6 +316,7 @@ mod tests {
         folder.write_file("disc.sub", &subchannel.repeat(9));
         let inputs = [
             folder.write_file("disc.CUE", SHEET.as_bytes()),
+            folder.write_file("sound.cue", sound_sheet.as_bytes()),
             folder.write_file("disc.ccd", b"[TRACK 1]\nMODE=0\nINDEX 1=0\n"),
             folder.write_file("disc.iso", &data(7 * 2048, 4)),
         ];
@@ -357,10 +372,16 @@ mod tests {
     fn the_output_is_no_source_file() {
         let folder = TemporaryFolder::new("convert_cd_overwrite");
         let data_file = folder.write_file("s.chd", &sheet_data(1));
-        let sheet = SHEET.replace("disc.bin", "s.chd");
+        let sound_file = folder.write_file("track.chd", &wave_file(&data(2352, 5)));
+        let sheet = SHEET.replace("disc.bin", "s.chd")
+            + "FILE \"track.chd\" WAVE\n  TRACK 03 AUDIO\n    INDEX 01 00:00:00\n";
         let input = folder.write_file("s.cue", sheet.as_bytes());
         std::fs::create_dir(folder.path().join("other")).unwrap();
-        let mut outputs = vec![data_file.clone(), folder.path().join("other/../s.chd")];
+        let mut outputs = vec![
+            data_file.clone(),
+            sound_file,
+            folder.path().join("other/../s.chd"),
+        ];
         #[cfg(unix)]
         for (name, target) in [("data.chd", &data_file), ("sheet.chd", &input)] {
             let link = folder.path().join(name);

@@ -91,7 +91,7 @@ pub(super) fn chd_sheet(image: &ChdImage) -> Result<(DiscSheet, u64), CdError> {
         .last()
         .map_or(1, |track| track.session.into());
     let sheet = DiscSheet {
-        file_names: Vec::new(),
+        files: Vec::new(),
         tracks,
         declared_length: None,
         defect: session_defect(session_count),

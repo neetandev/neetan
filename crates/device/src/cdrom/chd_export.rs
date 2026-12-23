@@ -388,7 +388,12 @@ mod tests {
     use std::io::Cursor;
 
     use super::{
-        super::{TrackType, subchannel::sub_q_crc},
+        super::{
+            TrackType,
+            sound_file::tests::flac_file,
+            subchannel::sub_q_crc,
+            wave_file::tests::{wave_file, wave_file_with_length},
+        },
         *,
     };
 
@@ -533,6 +538,58 @@ mod tests {
             sectors(15..18, 2352),
         ];
         assert_round_trip(&cue_disc(sheet, vec![data.concat()]));
+    }
+
+    /// Verifies the descriptions of the samples that belong to no track.
+    #[test]
+    fn unused_samples_are_counted_in_sectors() {
+        let sheet = "FILE \"1.wav\" WAVE
+  TRACK 01 AUDIO
+    INDEX 01 00:00:02
+FILE \"2.wav\" WAVE
+";
+        let file = wave_file(&sectors(0..3, 2352)[..5000]);
+        let disc = cue_disc(sheet, vec![file.clone(), file]);
+        let expected = [
+            "Track 1 begins at sector 2 of the sound file 1.wav. The 2 sectors in front of it \
+             belong to no track",
+            "The 3 sectors of the sound file 2.wav belong to no track",
+        ];
+        assert_eq!(disc.unused_data(), expected);
+        assert_round_trip(&disc);
+    }
+
+    /// Verifies a disc with a data file and sound files with an incomplete last sector, and the
+    /// refusal of a truncated WAVE file.
+    #[test]
+    fn a_disc_with_sound_files_round_trips() {
+        let sheet = "FILE \"1.iso\" BINARY
+  TRACK 01 MODE1/2048
+    INDEX 01 00:00:00
+FILE \"2.flac\" FLAC
+  TRACK 02 AUDIO
+    PREGAP 00:00:02
+    INDEX 01 00:00:00
+FILE \"3.wav\" WAVE
+  TRACK 03 AUDIO
+    INDEX 00 00:00:00
+    INDEX 01 00:00:01
+";
+        let data = sectors(0..5, 2048);
+        let flac = flac_file(&sectors(5..9, 2352)[..9000]);
+        let wave = sectors(9..13, 2352);
+        let disc = cue_disc(
+            sheet,
+            vec![data.clone(), flac.clone(), wave_file(&wave[..9000])],
+        );
+        assert_round_trip(&disc);
+        let truncated = wave_file_with_length(&wave, 10_000);
+        let disc = cue_disc(sheet, vec![data, flac, truncated]);
+        let error = ChdExport::new(&disc).unwrap_err().to_string();
+        assert!(
+            error.contains("the sound file 3.wav declares 10000 bytes"),
+            "{error}"
+        );
     }
 
     /// Verifies a pregap that is split between two files, and bytes that belong to no track: the

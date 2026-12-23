@@ -5,7 +5,7 @@ use common::cd_sector::{MODE_OFFSET, SYNC_PATTERN};
 
 use super::{
     CdError, RAW_MODE1_DATA_OFFSET, RAW_MODE2_DATA_OFFSET, SECTOR_SIZE_COOKED, SECTOR_SIZE_RAW,
-    sheet::{DiscSheet, IndexPosition, SectorLayout, SheetTrack},
+    sheet::{DataFile, DiscSheet, IndexPosition, SectorLayout, SheetTrack},
 };
 
 /// The sector that holds the first volume descriptor.
@@ -135,7 +135,7 @@ pub(super) fn detect_iso_layout(data: &[u8]) -> Result<SectorLayout, CdError> {
 /// Builds the sheet of the single data track of an ISO image.
 pub(super) fn iso_sheet(layout: SectorLayout) -> DiscSheet {
     DiscSheet {
-        file_names: vec!["image.iso".to_string()],
+        files: vec![DataFile::raw("image.iso")],
         tracks: vec![SheetTrack {
             number: 1,
             sector_layout: layout,

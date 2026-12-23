@@ -21,7 +21,10 @@ use common::{cd_sector::MODE_OFFSET, to_bcd};
 
 use super::{
     CdError, SECTOR_SIZE_RAW,
-    sheet::{DiscSheet, IndexPosition, MAX_TRACK_NUMBER, SectorLayout, SheetTrack, session_defect},
+    sheet::{
+        DataFile, DiscSheet, IndexPosition, MAX_TRACK_NUMBER, SectorLayout, SheetTrack,
+        session_defect,
+    },
     subchannel::{read_sub_q, sub_q_holds_position},
 };
 
@@ -184,7 +187,7 @@ pub(super) fn parse_ccd_sheet(
         first.index00 = Some(image_position(0));
     }
     Ok(DiscSheet {
-        file_names: vec!["image.img".to_string()],
+        files: vec![DataFile::raw("image.img")],
         tracks,
         declared_length: lead_out.map(|sectors| u64::from(sectors) * u64::from(SECTOR_SIZE_RAW)),
         defect,

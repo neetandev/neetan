@@ -78,15 +78,41 @@ pub(super) struct SheetTrack {
     pub(super) postgap_sectors: u32,
 }
 
+/// The meaning of the content of a data file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileFormat {
+    /// The stored sectors of the tracks.
+    Raw,
+    /// The samples of audio tracks in a WAVE or FLAC file.
+    Sound,
+}
+
+/// A data file of a sheet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DataFile {
+    pub(super) name: String,
+    pub(super) format: FileFormat,
+}
+
+impl DataFile {
+    /// Creates a file with stored sectors.
+    pub(super) fn raw(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            format: FileFormat::Raw,
+        }
+    }
+}
+
 /// The content of a control file.
 #[derive(Debug, Clone)]
 pub(super) struct DiscSheet {
-    pub(super) file_names: Vec<String>,
+    pub(super) files: Vec<DataFile>,
     pub(super) tracks: Vec<SheetTrack>,
     /// Length of the last data file in bytes that the control file declares. A shorter file lacks
     /// data at its end.
     pub(super) declared_length: Option<u64>,
-    /// A fact of the control file that keeps an exact copy of the disc from a CHD file.
+    /// A fact of the source files that keeps an exact copy of the disc from a CHD file.
     pub(super) defect: Option<String>,
 }
 
@@ -215,23 +241,44 @@ fn inspect_files(
     let mut unused_data = Vec::new();
     for (file_index, &length) in file_lengths.iter().enumerate() {
         let file_number = file_index + 1;
+        let sound_file = sheet
+            .files
+            .get(file_index)
+            .filter(|file| file.format == FileFormat::Sound);
+        let sector_size = u64::from(SECTOR_SIZE_RAW);
         let mut file_stretches = stretches
             .iter()
             .filter(|stretch| stretch.file_index == file_index);
         let Some(first) = file_stretches.next() else {
             if length > 0 {
-                unused_data.push(format!(
-                    "The data file {file_number} with {length} bytes belongs to no track"
-                ));
+                unused_data.push(if let Some(file) = sound_file {
+                    format!(
+                        "The {} sectors of the sound file {} belong to no track",
+                        length / sector_size,
+                        file.name
+                    )
+                } else {
+                    format!("The data file {file_number} with {length} bytes belongs to no track")
+                });
             }
             continue;
         };
         if first.byte_offset > 0 {
-            unused_data.push(format!(
-                "Track {} begins at sector {} of the data file {file_number}. The {} bytes in \
-                 front of it belong to no track",
-                sheet.tracks[first.track_index].number, first.first_sector, first.byte_offset
-            ));
+            let number = sheet.tracks[first.track_index].number;
+            let sector = first.first_sector;
+            unused_data.push(if let Some(file) = sound_file {
+                format!(
+                    "Track {number} begins at sector {sector} of the sound file {}. The {sector} \
+                     sectors in front of it belong to no track",
+                    file.name
+                )
+            } else {
+                format!(
+                    "Track {number} begins at sector {sector} of the data file {file_number}. The \
+                     {} bytes in front of it belong to no track",
+                    first.byte_offset
+                )
+            });
         }
         let last = file_stretches.next_back().unwrap_or(first);
         let sector_layout = sheet.tracks[last.track_index].sector_layout;
