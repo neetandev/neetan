@@ -849,8 +849,8 @@ fn insert_floppy_impl<T: TraceSink>(
     Ok(description)
 }
 
-/// Loads a CD-ROM disc image (`.cue`, `.ccd`, `.chd` or `.iso`) and inserts it into the bus,
-/// returning a short description.
+/// Loads a CD-ROM disc image (`.cue`, `.ccd`, `.mds`, `.nrg`, `.chd` or `.iso`) and inserts it into
+/// the bus, returning a short description.
 fn insert_cdrom_impl<T: TraceSink>(
     bus: &mut TownsBus<T>,
     path: &std::path::Path,

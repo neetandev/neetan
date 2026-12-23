@@ -159,6 +159,16 @@ fn check_tracks(image: &CdImage) -> Result<(), CdError> {
             )));
         }
     }
+    if let Some(first) = image.tracks.first()
+        && first.pregap_sectors() > 0
+        && !first.has_stored_pregap
+    {
+        return Err(CdError::Chd(format!(
+            "track {} begins at LBA {}, and a CHD file cannot hold the gap in front of it without \
+             its data",
+            first.number, first.start_lba
+        )));
+    }
     let missing_lba = image.first_unreadable_sector(0);
     if missing_lba < image.total_sectors {
         let track = image.track_with_pregap_for_lba(missing_lba);

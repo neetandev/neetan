@@ -4,10 +4,16 @@
 //! index is the sum of the sectors before it, each with the sector size of its track. The last
 //! track of a file gets the rest of the file.
 
-use super::{CdError, SECTOR_SIZE_COOKED, SECTOR_SIZE_RAW, Track, TrackType};
+use super::{
+    CdError, FRAMES_PER_SECOND, SECONDS_PER_MINUTE, SECTOR_SIZE_COOKED, SECTOR_SIZE_RAW, Track,
+    TrackType,
+};
 
 /// The largest number of sectors of a disc.
 const MAX_DISC_SECTORS: u32 = i32::MAX as u32;
+
+/// The highest possible LBA of the lead-out: 100 minutes, the range of an MSF time.
+pub(super) const MAX_LEAD_OUT: u32 = 100 * SECONDS_PER_MINUTE * FRAMES_PER_SECOND;
 
 /// The largest number of sectors in all gaps of a sheet that the data files lack: 100 minutes,
 /// the range of an MSF time.
@@ -194,8 +200,7 @@ pub(super) fn place_tracks(sheet: &DiscSheet, file_lengths: &[u64]) -> Result<Pl
             });
         }
 
-        // The directive PREGAP has no effect on the first track.
-        let has_missing_pregap = track_index > 0 && sheet_track.pregap_sectors > 0;
+        let has_missing_pregap = sheet_track.pregap_sectors > 0;
         let (pregap_sectors, skipped_sectors) = if has_missing_pregap {
             (sheet_track.pregap_sectors, 0)
         } else {
@@ -320,7 +325,7 @@ fn check_missing_gaps(tracks: &[SheetTrack]) -> Result<(), CdError> {
         total_sectors += u64::from(track.pregap_sectors) + u64::from(track.postgap_sectors);
         if total_sectors > MAX_MISSING_GAP_SECTORS {
             return Err(CdError::ParseError(format!(
-                "PREGAP and POSTGAP up to track {} add {total_sectors} sectors. The limit is \
+                "the gaps without data up to track {} have {total_sectors} sectors. The limit is \
                  {MAX_MISSING_GAP_SECTORS} sectors",
                 track.number
             )));
@@ -959,7 +964,7 @@ FILE \"3.bin\" BINARY
         assert_eq!(image.total_sectors(), 450_002);
         for (postgap, total) in [("00:00:02", "450001"), ("954437:00:00", "4295416499")] {
             let message = error_message(&sheet(postgap), vec![numbered_sectors(1..3)]);
-            let expected = format!("PREGAP and POSTGAP up to track 2 add {total} sectors");
+            let expected = format!("the gaps without data up to track 2 have {total} sectors");
             assert!(message.contains(&expected), "{message}");
         }
     }

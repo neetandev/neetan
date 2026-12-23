@@ -264,7 +264,7 @@ Commands:
   create-fdd <PATH>             Create an empty floppy disk image
   create-hdd <PATH>             Create an empty hard disk image (HDI, raw SCSI, X68000 HDF or PC/AT flat .hdd)
   convert-hdd <INPUT> <OUTPUT>  Convert HDD image between SASI and IDE
-  convert-cd <INPUT> <OUTPUT>   Convert a CD-ROM image (CUE, CCD or ISO) to a CHD file
+  convert-cd <INPUT> <OUTPUT>   Convert a CD-ROM image (CUE, CCD, MDS, NRG or ISO) to a CHD file
   copy <SOURCE> <DEST>          Copy files between host and FAT disk images
 
 Options:
@@ -461,7 +461,7 @@ Convert a CD-ROM image to a CHD file
 Usage: neetan convert-cd <INPUT> <OUTPUT> [OPTIONS]
 
 Arguments:
-  <INPUT>   Source CD-ROM image (.cue, .ccd or .iso)
+  <INPUT>   Source CD-ROM image (.cue, .ccd, .mds, .nrg or .iso)
   <OUTPUT>  Destination path (must have .chd extension)
 
 Options:
@@ -469,7 +469,7 @@ Options:
               are faster, but the file is larger and old programs cannot read it
   -h, --help  Print help
 
-The CHD file holds the tracks, their gaps and the subchannel data of a SUB file.
+The CHD file holds the tracks, their gaps and the subchannel data.
 Use the .ccd file as the input when an image has a .ccd and a .cue file.
 
 The command reads the finished file again and compares it with the source image.
