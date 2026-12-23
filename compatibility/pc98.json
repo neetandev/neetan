@@ -979,7 +979,8 @@
       "version": "2026.12.11",
       "environments": {
         "rom-bios": "working",
-        "hle-bios": "working"
+        "hle-bios": "working",
+        "hle-os": "working"
       },
       "features": [
         "mt32",
