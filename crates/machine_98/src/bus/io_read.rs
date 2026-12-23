@@ -138,16 +138,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             0x0055 if self.machine_model.has_fdd320_ppi() => self.fdd320_ppi.read_port_c(),
 
             // Keyboard µPD8251A data register (port 0x41 read).
-            0x41 => {
-                let (data, clear_irq, retrigger_irq) = self.keyboard.read_data();
-                if clear_irq {
-                    self.clear_pic_irq(1);
-                }
-                if retrigger_irq {
-                    self.raise_pic_irq(1);
-                }
-                data
-            }
+            0x41 => self.read_keyboard_data(),
             // Keyboard µPD8251A status register (port 0x43 read).
             0x43 => self.keyboard.read_status(),
 

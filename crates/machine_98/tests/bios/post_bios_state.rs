@@ -263,7 +263,11 @@ fn post_bios_state_vm() {
     check!(f, state.keyboard.status, 0x00, "KB status");
     check!(f, state.keyboard.data, 0xFF, "KB data");
     check_false!(f, state.keyboard.rx_ready, "KB rx not ready");
-    check_true!(f, state.keyboard.rx_fifo.is_empty(), "KB FIFO empty");
+    check_true!(
+        f,
+        state.keyboard.send_queue.is_empty(),
+        "KB send queue empty"
+    );
     check_false!(f, state.keyboard.expect_mode, "KB not expecting mode");
 
     // === Serial ===
@@ -602,7 +606,11 @@ fn post_bios_state_f() {
     check!(f, state.keyboard.command, 0x16, "KB command");
     check!(f, state.keyboard.data, 0xFF, "KB data");
     check_false!(f, state.keyboard.rx_ready, "KB rx not ready");
-    check_true!(f, state.keyboard.rx_fifo.is_empty(), "KB FIFO empty");
+    check_true!(
+        f,
+        state.keyboard.send_queue.is_empty(),
+        "KB send queue empty"
+    );
     check_false!(f, state.keyboard.expect_mode, "KB not expecting mode");
 
     // === Serial ===

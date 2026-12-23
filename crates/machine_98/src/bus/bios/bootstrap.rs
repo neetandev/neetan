@@ -171,6 +171,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
         // commonly load program data to segment 0060:0000 (linear 0x0600),
         // which would overwrite return addresses on the stack.
 
+        self.receive_power_on_scan_codes();
+
         // Initialize SASI drives before boot attempt (equivalent of INT 1Bh AH=03).
         for hdd in 0..2usize {
             if self.sasi.drive_geometry(hdd).is_some() {

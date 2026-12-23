@@ -460,7 +460,7 @@ mod tests {
         PAGE_ACCESSED, PAGE_DIRTY, hle_page_translate_read, hle_page_translate_write,
         hle_read_dword, hle_write_dword,
     };
-    use crate::{Pc9801Bus, memory::Pc9801Memory};
+    use crate::{Pc9801Bus, memory::Pc9801Memory, scheduler::Event98};
 
     #[derive(Default)]
     pub(super) struct TestCpu {
@@ -1461,6 +1461,21 @@ mod tests {
         }
         bus.hle_bootstrap(&mut TestCpu::default());
         bus
+    }
+
+    #[test]
+    fn hle_bootstrap_registers_the_keys_held_since_power_on() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::Low, 48_000);
+        bus.initialize_post_boot_state();
+        bus.push_keyboard_scancode(0x70);
+        bus.push_keyboard_scancode(0x61);
+        bus.hle_bootstrap(&mut TestCpu::default());
+
+        assert_eq!(bus.memory.state.ram[0x0536], 0x02, "COPY key status");
+        assert_eq!(bus.memory.state.ram[0x0538], 0x01, "SHIFT key status");
+        assert_eq!(bus.memory.state.ram[0x053A], 0x01, "shift state");
+        assert!(!bus.scheduler.is_scheduled(Event98::KeyboardReceive));
+        assert!(!bus.keyboard.has_rx_ready());
     }
 
     #[test]

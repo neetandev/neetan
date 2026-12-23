@@ -505,7 +505,7 @@ fn buffer_sense_after_chained_int09h_prehandler_vm() {
         "AH=01h should not consume the buffered key"
     );
     assert!(
-        !state.keyboard.rx_ready && state.keyboard.rx_fifo.is_empty(),
+        !state.keyboard.rx_ready && state.keyboard.send_queue.is_empty(),
         "the chained INT 09h path should not leave the controller byte pending"
     );
 }
