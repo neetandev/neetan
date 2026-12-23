@@ -6,8 +6,8 @@ All three are single-Z80 machines running at the fixed Japanese NTSC clock.
 | Machine | `--machine` | Model         | CPU / Clock   | Main RAM | VRAM    | Video   | Sound                   | Drives |
 | ------- | ----------- | ------------- | ------------- | -------- | ------- | ------- | ----------------------- | ------ |
 | MSX     | `MSX`       | Sony HB-201   | Z80 ~3.58 MHz | 64 KiB   | 16 KiB  | TMS9118 | YM2149 + Y8950          | None   |
-| MSX2    | `MSX2`      | Sony HB-F1XD  | Z80 ~3.58 MHz | 512 KiB  | 128 KiB | V9938   | YM2149 + Y8950          | 1      |
-| MSX2+   | `MSX2PLUS`  | Sony HB-F1XDJ | Z80 ~3.58 MHz | 512 KiB  | 128 KiB | V9958   | YM2149 + YM2413 + Y8950 | 1      |
+| MSX2    | `MSX2`      | Sony HB-F1XD  | Z80 ~3.58 MHz | 512 KiB  | 128 KiB | V9938   | YM2149 + Y8950          | 2      |
+| MSX2+   | `MSX2PLUS`  | Sony HB-F1XDJ | Z80 ~3.58 MHz | 512 KiB  | 128 KiB | V9958   | YM2149 + YM2413 + Y8950 | 2      |
 
 The HB-201 provides the first-generation MSX memory and slot layout, 64 KiB of
 linear RAM, TMS9118 video, a Japanese keyboard, the YM2149 PSG, and the Sony
@@ -15,7 +15,7 @@ Personal Data Bank ROM.
 
 The HB-F1XD adds the V9938 with 128 KiB of VRAM, 512 KiB of memory-mapper RAM,
 expanded slots, the S1985 system controller, an RP5C01 real-time clock, a numeric
-keypad, and a Sony WD2793-class 3.5-inch floppy drive.
+keypad, and a Sony WD2793-class disk system with two 3.5-inch floppy drives.
 
 The HB-F1XDJ adds the V9958 and its horizontal scroll and YJK/YAE video modes,
 built-in MSX-MUSIC through the YM2413, a 256 KiB Kanji ROM, and Sony's banked
@@ -35,10 +35,13 @@ To use the mouse, capture the pointer with `Right Ctrl + M` (see
 | `--cartridge <PATH>` | One cartridge ROM image                    | -       |
 | `--cassette <PATH>`  | Cassette image (`.cas`)                    | -       |
 
-MSX2 and MSX2+ floppy images use the shared `--fdd1` option with raw `.dsk`
-images. The emulated Sony machines have one built-in drive. Supplying
-several `--fdd1` values registers all disks for runtime swapping. The MSX has
-no disk controller.
+The emulated MSX2 and MSX2+ machines have two floppy drives. Floppy images are
+supplied with the shared `--fdd1` / `--fdd2` options as raw `.dsk` images.
+Supplying several values for one drive registers all disks for runtime swapping.
+The MSX has no disk controller.
+
+Hold Ctrl at boot to start the disk ROM with one logical drive, which leaves more
+memory free. See [Hard reset](controls.md#hard-reset) for a key held at boot.
 
 Cassette images use the fMSX `.cas` block format. BASIC cassette programs are
 normally loaded with `CLOAD` and started with `RUN`. Binary programs may specify

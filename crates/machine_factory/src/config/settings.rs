@@ -101,12 +101,6 @@ impl Families {
         Self(self.0 | other.0)
     }
 
-    /// Returns this set without the families of `other`.
-    #[must_use]
-    pub const fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-
     /// Returns whether every family of `other` is in this set.
     #[must_use]
     pub const fn includes(self, other: Self) -> bool {
@@ -676,9 +670,7 @@ fn format_towns_pad(pad: TownsPadType) -> Vec<String> {
 }
 
 /// Families with a floppy drive on at least one model.
-const FDD1_FAMILIES: Families = Families::ALL;
-/// Families with a second floppy drive on at least one model.
-const FDD2_FAMILIES: Families = Families::ALL.without(Families::MSX);
+const FDD_FAMILIES: Families = Families::ALL;
 /// Families with a hard disk interface.
 const HDD_FAMILIES: Families = Families::PC98
     .with(Families::TOWNS)
@@ -1464,7 +1456,7 @@ pub static SETTINGS: &[Setting] = &[
         key: "fdd1",
         scope: Scope::Game,
         kind: ValueKind::PathList,
-        families: FDD1_FAMILIES,
+        families: FDD_FAMILIES,
         model_limits: &[
             ModelLimit {
                 family: Families::PC60,
@@ -1494,12 +1486,19 @@ pub static SETTINGS: &[Setting] = &[
         key: "fdd2",
         scope: Scope::Game,
         kind: ValueKind::PathList,
-        families: FDD2_FAMILIES,
-        model_limits: &[ModelLimit {
-            family: Families::PC60,
-            models: PC60_FDD_MODELS,
-            reason: LimitReason::Phrase("no-floppy"),
-        }],
+        families: FDD_FAMILIES,
+        model_limits: &[
+            ModelLimit {
+                family: Families::PC60,
+                models: PC60_FDD_MODELS,
+                reason: LimitReason::Phrase("no-floppy"),
+            },
+            ModelLimit {
+                family: Families::MSX,
+                models: MSX_FDD_MODELS,
+                reason: LimitReason::Phrase("no-floppy"),
+            },
+        ],
         section: Some(Section::Media),
         explicit: None,
         file_types: FLOPPY_FILES,
@@ -2562,6 +2561,23 @@ mod tests {
         let setting = find_setting("fm7-mouse").expect("fm7-mouse is a table key");
         assert!(setting.is_read_by(Target::Fm7, "FM77AV"));
         assert!(!setting.is_read_by(Target::Fm7, "FM7"));
+    }
+
+    #[cfg(feature = "msx")]
+    /// Verifies that the MSX2 and the MSX2+ read both floppy keys and that the MSX has no floppy drive.
+    #[test]
+    fn the_msx_models_with_a_disk_system_read_both_floppy_keys() {
+        for key in ["fdd1", "fdd2"] {
+            let setting = find_setting(key).expect("a floppy key is a table key");
+            assert!(setting.is_read_by(Target::Msx, "MSX2"), "{key}");
+            assert!(setting.is_read_by(Target::Msx, "MSX2PLUS"), "{key}");
+            assert!(!setting.is_read_by(Target::Msx, "MSX"), "{key}");
+            let limit = setting
+                .limit_for(Target::Msx)
+                .expect("the MSX limits the floppy keys");
+            assert_eq!(limit.models, ["MSX2", "MSX2PLUS"], "{key}");
+            assert_eq!(limit.reason, LimitReason::Phrase("no-floppy"), "{key}");
+        }
     }
 
     /// Verifies that keys outside the table are not found.

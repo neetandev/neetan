@@ -604,11 +604,13 @@ mod tests {
     /// Verifies that only the MSX models with a floppy drive have blank floppy disks.
     #[test]
     fn only_the_msx_models_with_a_drive_have_blank_floppy_disks() {
-        let setting = find_setting("fdd1").expect("fdd1 is a table key");
-        let types = setting.file_types_for(Target::Msx).expect("floppy files");
-        assert!(has_blank_images(types, Target::Msx, "fdd1"));
-        assert!(blank_images_for(types, Target::Msx, "fdd1", "MSX").is_none());
-        assert!(blank_images_for(types, Target::Msx, "fdd1", "MSX2").is_some());
+        for key in FLOPPY_KEYS {
+            let setting = find_setting(key).expect("a floppy key is a table key");
+            let types = setting.file_types_for(Target::Msx).expect("floppy files");
+            assert!(has_blank_images(types, Target::Msx, key));
+            assert!(blank_images_for(types, Target::Msx, key, "MSX").is_none());
+            assert!(blank_images_for(types, Target::Msx, key, "MSX2").is_some());
+        }
     }
 
     #[cfg(feature = "towns")]

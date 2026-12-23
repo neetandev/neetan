@@ -126,7 +126,7 @@ impl MsxModel {
     pub const fn drive_count(self) -> u8 {
         match self.disk_controller() {
             MsxDiskController::None => 0,
-            MsxDiskController::SonyWd2793 => 1,
+            MsxDiskController::SonyWd2793 => 2,
         }
     }
 
@@ -774,7 +774,7 @@ mod tests {
                     fixed_bits: 0x80,
                 }),
                 disk_controller: MsxDiskController::SonyWd2793,
-                drive_count: 1,
+                drive_count: 2,
                 has_rtc: true,
                 kanji_rom_size: None,
                 has_s1985: true,
@@ -795,7 +795,7 @@ mod tests {
                     fixed_bits: 0x80,
                 }),
                 disk_controller: MsxDiskController::SonyWd2793,
-                drive_count: 1,
+                drive_count: 2,
                 has_rtc: true,
                 kanji_rom_size: Some(256 << 10),
                 has_s1985: true,

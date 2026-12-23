@@ -44,42 +44,42 @@ single family are listed on the page of that family:
 - [Sharp X1](machine-x1.md#platform-options)
 - [IBM PC/AT (DOS/V)](machine-at.md#platform-options)
 
-| Option                      | System                                                            | Description                                                                     | Default                      |
-| --------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------- |
-| `-c, --config <PATH>`       | All                                                               | Load a game file (repeatable)                                                   | -                            |
-| `--settings <PATH>`         | All                                                               | Load this settings file. Its folder is the root                                 | discovered                   |
-| `--config-folder <PATH>`    | All                                                               | Folder of the system defaults and the game files                                | `config`                     |
-| `--roms-folder <PATH>`      | All                                                               | Folder of the ROM folders of every system                                       | `roms`                       |
-| `--gui-font <PATH>`         | All                                                               | Font file of the user interface                                                 | `font/SarasaUiJ-Regular.ttf` |
-| `--gui-theme <THEME>`       | All                                                               | Colors of the user interface: `dark` or `light`                                 | `dark`                       |
-| `--gui-language <LANGUAGE>` | All                                                               | Language of the user interface: `auto` or a language tag such as `ja`           | `auto`                       |
-| `--machine <TYPE>`          | All                                                               | Machine type (see [Machine types](#machine-types)). Starts the game directly    | per system                   |
-| `--cpu-mode <MODE>`         | PC-98, PC-88, FM Towns, X68000, PC/AT                             | CPU speed mode: `low` or `high`                                                 | `high`                       |
-| `--boot-mode <MODE>`        | PC-88, FM-7                                                       | Boot mode. PC-88: `v1s`, `v1h`, `v2`, `n`, `n80`, `n80sr`. FM-7: `basic`, `dos` | `v2` / `basic`               |
-| `--monitor <MODE>`          | PC-88, X1                                                         | Monitor timing: `auto`, `15k`, `24k`                                            | `auto`                       |
-| `--boot-device <DEVICE>`    | PC-98, FM Towns, PC/AT                                            | Boot device: `auto`, `fdd1`, `fdd2`, `hdd1`, `hdd2`, `dos`                      | `auto`                       |
-| `--bios [on\|off]`          | PC-98, FM Towns, PC/AT                                            | Boot the real BIOS of the ROM set instead of the HLE BIOS                       | HLE BIOS                     |
-| `--fdd1 <PATH>`             | All                                                               | Floppy disk image for drive 1 (repeatable)                                      | -                            |
-| `--fdd2 <PATH>`             | PC-98, PC-88, PC-88VA, PC-6000, FM Towns, X68000, X1, FM-7, PC/AT | Floppy disk image for drive 2 (repeatable)                                      | -                            |
-| `--hdd1 <PATH>`             | PC-98, FM Towns, X68000, PC/AT                                    | Hard disk image for hard disk drive 1                                           | -                            |
-| `--hdd2 <PATH>`             | PC-98, FM Towns, X68000, PC/AT                                    | Hard disk image for hard disk drive 2                                           | -                            |
-| `--cdrom <PATH>`            | PC-9821, PC-88, PC/AT, FM Towns, X68000                           | CD-ROM image `.cue`, `.ccd`, `.mds`, `.nrg`, `.chd` or `.iso` (repeatable)      | -                            |
-| `--cartridge <PATH>`        | PC-6000, MSX                                                      | Cartridge ROM image                                                             | -                            |
-| `--cassette <PATH>`         | PC-6000, MSX, X1, FM-7                                            | Cassette tape image                                                             | -                            |
-| `--midi <DEVICE>`           | PC-98, PC/AT, FM Towns, X68000                                    | MIDI device: `none`, `mt32`, `sc55`                                             | `none`                       |
-| `--mt32-roms <PATH>`        | PC-98, PC/AT, FM Towns, X68000                                    | Folder of the MT-32 ROM set (requires the `mt32` feature)                       | `roms/mt32`                  |
-| `--sc55-roms <PATH>`        | PC-98, PC/AT, FM Towns, X68000                                    | Folder of the SC-55 ROM set (requires the `sc55` feature)                       | `roms/sc55`                  |
-| `--audio-volume <FLOAT>`    | All                                                               | Audio volume 0.0-1.0                                                            | `1.0`                        |
-| `--aspect-mode <MODE>`      | All                                                               | Display aspect mode: `4:3` or `1:1`                                             | `4:3`                        |
-| `--crt [on\|off]`           | All                                                               | Enable the CRT effect. The legacy backend has no CRT effect                     | `on`                         |
-| `--access-lights [on\|off]` | All                                                               | Show the access lights of the floppy disk, hard disk and CD-ROM drives          | `on`                         |
-| `--scaling <MODE>`          | All                                                               | Scaling method: `nearest`, `bilinear`, `pixelart`                               | `pixelart`                   |
-| `--line-doubling <MODE>`    | PC-98, PC-88VA                                                    | Gap lines of 200-line pictures: `auto`, `on`, `off`                             | `auto`                       |
-| `--line-count <COUNT>`      | PC-88VA                                                           | Text lines after power-on: `20`, `25`                                           | `20`                         |
-| `--backend <BACKEND>`       | All                                                               | Rendering backend: `modern` or `legacy`                                         | `modern`                     |
-| `--window-mode <MODE>`      | All                                                               | Window mode: `windowed` or `fullscreen`                                         | `windowed`                   |
-| `-h, --help`                | All                                                               | Print help                                                                      | -                            |
-| `-V, --version`             | All                                                               | Print version                                                                   | -                            |
+| Option                      | System                                  | Description                                                                     | Default                      |
+| --------------------------- | --------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------- |
+| `-c, --config <PATH>`       | All                                     | Load a game file (repeatable)                                                   | -                            |
+| `--settings <PATH>`         | All                                     | Load this settings file. Its folder is the root                                 | discovered                   |
+| `--config-folder <PATH>`    | All                                     | Folder of the system defaults and the game files                                | `config`                     |
+| `--roms-folder <PATH>`      | All                                     | Folder of the ROM folders of every system                                       | `roms`                       |
+| `--gui-font <PATH>`         | All                                     | Font file of the user interface                                                 | `font/SarasaUiJ-Regular.ttf` |
+| `--gui-theme <THEME>`       | All                                     | Colors of the user interface: `dark` or `light`                                 | `dark`                       |
+| `--gui-language <LANGUAGE>` | All                                     | Language of the user interface: `auto` or a language tag such as `ja`           | `auto`                       |
+| `--machine <TYPE>`          | All                                     | Machine type (see [Machine types](#machine-types)). Starts the game directly    | per system                   |
+| `--cpu-mode <MODE>`         | PC-98, PC-88, FM Towns, X68000, PC/AT   | CPU speed mode: `low` or `high`                                                 | `high`                       |
+| `--boot-mode <MODE>`        | PC-88, FM-7                             | Boot mode. PC-88: `v1s`, `v1h`, `v2`, `n`, `n80`, `n80sr`. FM-7: `basic`, `dos` | `v2` / `basic`               |
+| `--monitor <MODE>`          | PC-88, X1                               | Monitor timing: `auto`, `15k`, `24k`                                            | `auto`                       |
+| `--boot-device <DEVICE>`    | PC-98, FM Towns, PC/AT                  | Boot device: `auto`, `fdd1`, `fdd2`, `hdd1`, `hdd2`, `dos`                      | `auto`                       |
+| `--bios [on\|off]`          | PC-98, FM Towns, PC/AT                  | Boot the real BIOS of the ROM set instead of the HLE BIOS                       | HLE BIOS                     |
+| `--fdd1 <PATH>`             | All                                     | Floppy disk image for drive 1 (repeatable)                                      | -                            |
+| `--fdd2 <PATH>`             | All                                     | Floppy disk image for drive 2 (repeatable)                                      | -                            |
+| `--hdd1 <PATH>`             | PC-98, FM Towns, X68000, PC/AT          | Hard disk image for hard disk drive 1                                           | -                            |
+| `--hdd2 <PATH>`             | PC-98, FM Towns, X68000, PC/AT          | Hard disk image for hard disk drive 2                                           | -                            |
+| `--cdrom <PATH>`            | PC-9821, PC-88, PC/AT, FM Towns, X68000 | CD-ROM image `.cue`, `.ccd`, `.mds`, `.nrg`, `.chd` or `.iso` (repeatable)      | -                            |
+| `--cartridge <PATH>`        | PC-6000, MSX                            | Cartridge ROM image                                                             | -                            |
+| `--cassette <PATH>`         | PC-6000, MSX, X1, FM-7                  | Cassette tape image                                                             | -                            |
+| `--midi <DEVICE>`           | PC-98, PC/AT, FM Towns, X68000          | MIDI device: `none`, `mt32`, `sc55`                                             | `none`                       |
+| `--mt32-roms <PATH>`        | PC-98, PC/AT, FM Towns, X68000          | Folder of the MT-32 ROM set (requires the `mt32` feature)                       | `roms/mt32`                  |
+| `--sc55-roms <PATH>`        | PC-98, PC/AT, FM Towns, X68000          | Folder of the SC-55 ROM set (requires the `sc55` feature)                       | `roms/sc55`                  |
+| `--audio-volume <FLOAT>`    | All                                     | Audio volume 0.0-1.0                                                            | `1.0`                        |
+| `--aspect-mode <MODE>`      | All                                     | Display aspect mode: `4:3` or `1:1`                                             | `4:3`                        |
+| `--crt [on\|off]`           | All                                     | Enable the CRT effect. The legacy backend has no CRT effect                     | `on`                         |
+| `--access-lights [on\|off]` | All                                     | Show the access lights of the floppy disk, hard disk and CD-ROM drives          | `on`                         |
+| `--scaling <MODE>`          | All                                     | Scaling method: `nearest`, `bilinear`, `pixelart`                               | `pixelart`                   |
+| `--line-doubling <MODE>`    | PC-98, PC-88VA                          | Gap lines of 200-line pictures: `auto`, `on`, `off`                             | `auto`                       |
+| `--line-count <COUNT>`      | PC-88VA                                 | Text lines after power-on: `20`, `25`                                           | `20`                         |
+| `--backend <BACKEND>`       | All                                     | Rendering backend: `modern` or `legacy`                                         | `modern`                     |
+| `--window-mode <MODE>`      | All                                     | Window mode: `windowed` or `fullscreen`                                         | `windowed`                   |
+| `-h, --help`                | All                                     | Print help                                                                      | -                            |
+| `-V, --version`             | All                                     | Print version                                                                   | -                            |
 
 The family pages describe the accepted media formats and the boot devices of each
 family. [Disk images](disk-images.md) lists the image formats.

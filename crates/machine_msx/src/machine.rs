@@ -782,7 +782,46 @@ mod tests {
     }
 
     #[test]
-    fn move_floppy_keeps_the_disk_of_the_single_drive() {
+    fn floppy_drives_follow_the_model() {
+        let bytes = device::floppy::blank_floppy_image_bytes(
+            device::floppy::FddType::Dd2Fmt720,
+            device::floppy::FloppyContainer::Raw,
+        );
+        let image = common::MediaImage {
+            name: "disk.dsk",
+            bytes: &bytes,
+        };
+        for (model, drive_count) in [
+            (MsxModel::Msx, 0),
+            (MsxModel::Msx2, 2),
+            (MsxModel::Msx2Plus, 2),
+        ] {
+            let mut machine = build_untraced_machine(MsxBus::new(model, 48_000));
+            assert_eq!(
+                machine.startup_capabilities().floppy_drives,
+                drive_count,
+                "{model}"
+            );
+            for drive in 0..3 {
+                let present = drive < usize::from(drive_count);
+                assert_eq!(
+                    machine
+                        .insert_floppy(drive, image, common::MediaBacking::Ram)
+                        .is_ok(),
+                    present,
+                    "drive {drive} of {model}"
+                );
+                assert_eq!(
+                    machine.floppy_inserted(drive),
+                    present,
+                    "drive {drive} of {model}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn move_floppy_hands_the_disk_to_the_empty_drive() {
         let mut machine = build_untraced_machine(MsxBus::new(MsxModel::Msx2, 48_000));
         let bytes = device::floppy::blank_floppy_image_bytes(
             device::floppy::FddType::Dd2Fmt720,
@@ -792,10 +831,21 @@ mod tests {
             name: "disk.dsk",
             bytes: &bytes,
         };
+        let description = machine
+            .insert_floppy(1, image, common::MediaBacking::Ram)
+            .expect("insert");
+        assert_eq!(machine.move_floppy(1, 0), Ok(description));
+        assert_eq!(machine.floppy_image_bytes(0).as_ref(), Some(&bytes));
+        assert_eq!(machine.floppy_image_bytes(1), None);
+
+        assert!(machine.move_floppy(1, 0).is_err());
+        assert!(machine.move_floppy(0, 0).is_err());
+        assert!(machine.move_floppy(0, 2).is_err());
         machine
-            .insert_floppy(0, image, common::MediaBacking::Ram)
+            .insert_floppy(1, image, common::MediaBacking::Ram)
             .expect("insert");
         assert!(machine.move_floppy(0, 1).is_err());
         assert_eq!(machine.floppy_image_bytes(0).as_ref(), Some(&bytes));
+        assert_eq!(machine.floppy_image_bytes(1).as_ref(), Some(&bytes));
     }
 }
