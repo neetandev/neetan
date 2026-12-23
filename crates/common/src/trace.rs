@@ -418,6 +418,7 @@ pub mod trace_id {
             RTC_SECOND => "fm7.rtc.second",
             MOUSE_TIMEOUT => "fm7.mouse.timeout",
             FLOPPY_ARRIVAL => "fm7.floppy.arrival",
+            KEYBOARD_ENCODER_RECEIVE_READY => "fm7.keyboard.encoder_receive_ready",
         ]);
         scheduled_catalog!(msx, MSX, [
             VIDEO_SCANLINE => "msx.video.scanline",
@@ -1449,7 +1450,7 @@ mod tests {
             ("pc88va", trace_id::scheduled::PC88VA, 12),
             ("pc98", trace_id::scheduled::PC98, 28),
             ("at", trace_id::scheduled::AT, 19),
-            ("fm7", trace_id::scheduled::FM7, 19),
+            ("fm7", trace_id::scheduled::FM7, 20),
             ("msx", trace_id::scheduled::MSX, 6),
             ("towns", trace_id::scheduled::TOWNS, 13),
             ("x1", trace_id::scheduled::X1, 23),
