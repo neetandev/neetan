@@ -136,6 +136,9 @@ const KEYBOARD_LATCH_PERIOD_MICROS: u64 = 20_000;
 /// Delay before the FM-77AV encoder re-raises ACK after accepting a byte, in
 /// microseconds.
 const ENCODER_ACK_DELAY_MICROS: u64 = 5;
+/// Delay before the next response byte of the FM-77AV encoder arrives after a
+/// read of the data register, in microseconds.
+const ENCODER_RECEIVE_READY_DELAY_MICROS: u64 = 100;
 /// Period of the FM-77AV encoder RTC one-second tick, in microseconds.
 const RTC_SECOND_PERIOD_MICROS: u64 = 1_000_000;
 /// Microseconds per millisecond, converting repeat timings to the delay helper.
@@ -1020,6 +1023,7 @@ impl<T: TraceSink> Fm7Bus<T> {
                 EventFm7::OpnTimerB => self.on_opn_timer(1),
                 EventFm7::AluBusyClear => self.clear_alu_busy(),
                 EventFm7::EncoderAck => self.encoder.acknowledge(),
+                EventFm7::EncoderReceiveReady => self.encoder.deliver_response(),
                 EventFm7::KeyboardRepeat => self.on_keyboard_repeat(),
                 EventFm7::RtcSecond => {
                     self.encoder.advance_one_second();
@@ -1534,6 +1538,13 @@ impl<T: TraceSink> Fm7Bus<T> {
             .schedule(EventFm7::EncoderAck, self.current_cycle + delay);
     }
 
+    /// Schedules the arrival of the next FM-77AV encoder response byte.
+    fn schedule_encoder_receive_ready(&mut self) {
+        let delay = self.micros_to_main_cycles(ENCODER_RECEIVE_READY_DELAY_MICROS);
+        self.scheduler
+            .schedule(EventFm7::EncoderReceiveReady, self.current_cycle + delay);
+    }
+
     /// Schedules the next FM-77AV RTC one-second tick.
     fn schedule_rtc_second(&mut self) {
         let period = self.micros_to_main_cycles(RTC_SECOND_PERIOD_MICROS);
@@ -1550,9 +1561,13 @@ impl<T: TraceSink> Fm7Bus<T> {
     }
 
     /// Reads the FM-77AV keyboard-encoder data register (`0xD431`), draining one
-    /// response byte.
+    /// response byte and scheduling the arrival of the next one.
     pub(crate) fn encoder_read_data(&mut self) -> u8 {
-        self.encoder.read_data()
+        let value = self.encoder.read_data();
+        if self.encoder.has_pending_response() {
+            self.schedule_encoder_receive_ready();
+        }
+        value
     }
 
     /// Reads the FM-77AV keyboard-encoder status register (`0xD432`).
@@ -1566,6 +1581,7 @@ impl<T: TraceSink> Fm7Bus<T> {
     pub(crate) fn encoder_write_data(&mut self, value: u8) {
         let action = self.encoder.write_data(value);
         if action.schedule_ack {
+            self.scheduler.cancel(EventFm7::EncoderReceiveReady);
             self.schedule_encoder_ack();
         }
         if action.reanchor_rtc {

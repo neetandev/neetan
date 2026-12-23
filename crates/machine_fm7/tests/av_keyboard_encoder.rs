@@ -73,6 +73,10 @@ const RELEASE: u8 = 0x80;
 
 /// Main-clock cycles that comfortably exceed the encoder ACK handshake delay.
 const ACK_SETTLE_CYCLES: u64 = 512;
+/// Main-clock cycles that end well inside the arrival delay of a response byte.
+const RECEIVE_READY_EARLY_CYCLES: u64 = 32;
+/// Main-clock cycles that comfortably exceed the arrival delay of a response byte.
+const RECEIVE_READY_SETTLE_CYCLES: u64 = 512;
 /// Poll step used when counting latched keycodes; shorter than a latch period.
 const POLL_STEP_CYCLES: u64 = 8_000;
 
@@ -178,6 +182,56 @@ fn rtc_set_and_get_round_trip() {
 
     send_command(&mut bus, &[CMD_RTC, RTC_GET]);
     assert_eq!(read_responses(&mut bus, packed.len()), packed.to_vec());
+}
+
+#[test]
+fn rxrdy_rises_between_the_bytes_of_a_response() {
+    let mut bus = build_av_bus();
+    let packed = [0x23, 0x06, 0x15, 0x41, 0x34, 0x53, 0x00];
+    let mut command = vec![CMD_RTC, RTC_SET];
+    command.extend_from_slice(&packed);
+    send_command(&mut bus, &command);
+    send_command(&mut bus, &[CMD_RTC, RTC_GET]);
+
+    for (index, &expected) in packed.iter().enumerate() {
+        let waiting = sub_read(&mut bus, ENCODER_STATUS);
+        assert_eq!(waiting & STATUS_RXRDY, 0, "byte {index} waits");
+        assert_eq!(sub_read(&mut bus, ENCODER_DATA), expected);
+        let taken = sub_read(&mut bus, ENCODER_STATUS);
+        assert_ne!(taken & STATUS_RXRDY, 0, "RXRDY rises after byte {index}");
+        run_bus_cycles(&mut bus, RECEIVE_READY_EARLY_CYCLES);
+        let early = sub_read(&mut bus, ENCODER_STATUS);
+        assert_ne!(early & STATUS_RXRDY, 0, "byte {index} is followed by a gap");
+        run_bus_cycles(&mut bus, RECEIVE_READY_SETTLE_CYCLES);
+    }
+    let drained = sub_read(&mut bus, ENCODER_STATUS);
+    assert_ne!(drained & STATUS_RXRDY, 0, "RXRDY stays up once drained");
+}
+
+#[test]
+fn command_during_a_response_keeps_the_queued_bytes_in_order() {
+    let mut bus = build_av_bus();
+    let packed = [0x23, 0x06, 0x15, 0x41, 0x34, 0x53, 0x00];
+    let mut command = vec![CMD_RTC, RTC_SET];
+    command.extend_from_slice(&packed);
+    send_command(&mut bus, &command);
+    send_command(&mut bus, &[CMD_RTC, RTC_GET]);
+
+    assert_eq!(sub_read(&mut bus, ENCODER_DATA), packed[0]);
+    sub_write(&mut bus, ENCODER_DATA, CMD_GET_MODE);
+    let queued = sub_read(&mut bus, ENCODER_STATUS);
+    assert_eq!(queued & STATUS_RXRDY, 0, "the new response waits");
+    run_bus_cycles(&mut bus, RECEIVE_READY_SETTLE_CYCLES);
+    let settled = sub_read(&mut bus, ENCODER_STATUS);
+    assert_eq!(
+        settled & STATUS_RXRDY,
+        0,
+        "RXRDY stays low with data queued"
+    );
+
+    let mut expected = packed[1..].to_vec();
+    expected.push(MODE_STANDARD);
+    assert_eq!(read_responses(&mut bus, expected.len()), expected);
 }
 
 #[test]

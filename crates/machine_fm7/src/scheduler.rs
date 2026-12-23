@@ -48,6 +48,8 @@ pub(crate) enum EventFm7 {
     MouseTimeout,
     /// Arrival of the floppy disks inserted while the machine runs.
     FloppyArrival,
+    /// Arrival of the next keyboard encoder response byte (AV).
+    EncoderReceiveReady,
 }
 
 #[cfg(test)]
@@ -92,12 +94,13 @@ impl EventFm7 {
             Self::RtcSecond => fm7::RTC_SECOND,
             Self::MouseTimeout => fm7::MOUSE_TIMEOUT,
             Self::FloppyArrival => fm7::FLOPPY_ARRIVAL,
+            Self::EncoderReceiveReady => fm7::KEYBOARD_ENCODER_RECEIVE_READY,
         }
     }
 }
 
 /// Number of distinct FM-7 scheduler event kinds.
-const EVENT_COUNT: usize = 19;
+const EVENT_COUNT: usize = 20;
 
 impl EventFm7 {
     /// Event kinds indexed by their discriminant.
@@ -121,6 +124,7 @@ impl EventFm7 {
         EventFm7::RtcSecond,
         EventFm7::MouseTimeout,
         EventFm7::FloppyArrival,
+        EventFm7::EncoderReceiveReady,
     ];
 
     /// The event's slot index in the scheduler's flat array.

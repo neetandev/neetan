@@ -13,12 +13,14 @@
 //! The handshake is polled rather than interrupt driven. Each command byte the
 //! host writes lowers the ACK bit; the bus re-raises it a short delay later
 //! (modelled with a machine scheduler acknowledgement event). Response
-//! bytes are queued and drained one at a time while the RXRDY bit reports data is
-//! waiting.
+//! bytes are queued and arrive in the data register one at a time. The RXRDY bit
+//! reports a waiting byte. A read of the data register raises RXRDY, and the bus
+//! lowers it again a short delay later when the next queued byte arrives.
 //!
 //! This module owns only the encoder state and protocol logic; scheduling the ACK
-//! delay, the one-second RTC tick, and the auto-repeat timer stays on the bus,
-//! which acts on the [`EncoderAction`] returned from [`KeyboardEncoder::write_data`].
+//! delay, the arrival of a response byte, the one-second RTC tick, and the
+//! auto-repeat timer stays on the bus, which acts on the [`EncoderAction`]
+//! returned from [`KeyboardEncoder::write_data`].
 
 /// Depth of the command and response byte FIFOs. The longest command (an RTC set)
 /// is nine bytes, so sixteen entries leaves ample headroom; the oldest entry is
@@ -330,14 +332,25 @@ impl KeyboardEncoder {
         status
     }
 
-    /// Reads the data register (`0xD431`), draining one response byte. The last
-    /// byte is held when the queue empties, matching the hardware latch.
+    /// Reads the data register (`0xD431`), draining one response byte and raising
+    /// RXRDY. The last byte is held when the queue empties, matching the hardware
+    /// latch.
     pub fn read_data(&mut self) -> u8 {
         if let Some(byte) = self.response_fifo.pop() {
             self.data_register = byte;
         }
-        self.receive_ready = !self.response_fifo.is_empty();
+        self.receive_ready = false;
         self.data_register
+    }
+
+    /// Whether a queued response byte waits for RXRDY to go low.
+    pub fn has_pending_response(&self) -> bool {
+        !self.response_fifo.is_empty() && !self.receive_ready
+    }
+
+    /// Lowers RXRDY for the next queued response byte.
+    pub fn deliver_response(&mut self) {
+        self.receive_ready = !self.response_fifo.is_empty();
     }
 
     /// Accepts a command byte written to the data register (`0xD431`) and returns
