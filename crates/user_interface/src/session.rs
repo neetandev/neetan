@@ -19,7 +19,7 @@ use common::{Error, FlushError, JoystickState, Machine, StringError, error, info
 use save_state::MachineStateBlob;
 use sdl3_backend::DisplayAspectMode;
 
-pub(crate) use self::panic_guard::catch_panic;
+pub(crate) use self::{access_lights::AccessLightsScene, panic_guard::catch_panic};
 use self::{access_lights::DriveLights, overlay::SessionOverlay};
 use crate::{
     Result,

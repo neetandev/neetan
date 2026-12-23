@@ -3,8 +3,7 @@
 //! Kept as a fallback for hosts where the SDL3 GPU API is unavailable or
 //! the [`SdlGpuBackend`](crate::ModernSdlGpuBackend) fails to initialize. Functionally
 //! a simple streaming-texture blit with letterboxing. The overlay is drawn by
-//! the CPU rasterizer of the `gui` crate into a second streaming texture. The
-//! access lights are blended rectangle fills.
+//! the CPU rasterizer of the `gui` crate into a second streaming texture.
 
 use common::{Context, OptionContext, bail, error, info, warn};
 use gui::Rasterizer;
@@ -16,10 +15,6 @@ use sdl3::{
 
 use crate::{
     DisplayAspectMode, GraphicsEngine, Overlay, PixelRect, RenderInstructions, Result, Scaling,
-    access_lights::{
-        AccessLights, LightLayout, OUTLINE_COLOR, OUTLINE_OPACITY, lit_lights, opacity_byte,
-        place_access_lights,
-    },
     fitted_destination, native_target_size,
 };
 
@@ -214,20 +209,6 @@ impl GraphicsEngine for LegacySdlBackend {
                 .renderer
                 .render_texture(&state.texture, Some(src), Some(pixel_rect(frame)))
                 .context("SDL_RenderTexture failed")?;
-
-            if !instructions.access_lights.is_dark() {
-                let layout = place_access_lights(
-                    output_width,
-                    output_height,
-                    frame,
-                    instructions.access_lights.scale,
-                );
-                if let Err(error) =
-                    draw_access_lights(&state.renderer, instructions.access_lights, layout)
-                {
-                    error!("Access lights failed: {error:#}");
-                }
-            }
         }
 
         match overlay {
@@ -391,81 +372,4 @@ fn pixel_rect(rect: PixelRect) -> Rect {
         w: rect.width as i32,
         h: rect.height as i32,
     }
-}
-
-/// Draws the lit access lights of `lights` in `layout` with blended fills:
-/// the color and the dark outline as four strips around it.
-fn draw_access_lights(
-    renderer: &Renderer,
-    lights: AccessLights,
-    layout: LightLayout,
-) -> Result<()> {
-    renderer
-        .set_draw_blend_mode(BlendMode::Blend)
-        .context("SDL_SetRenderDrawBlendMode failed")?;
-    for light in lit_lights(lights, layout) {
-        let rect = light.rect;
-        let [red, green, blue] = light.color;
-        fill_blended(
-            renderer,
-            [red, green, blue, opacity_byte(1.0, light.intensity)],
-            rect,
-        )?;
-        if light.outline_width == 0 {
-            continue;
-        }
-        let outer = light.outlined_rect();
-        let [red, green, blue] = OUTLINE_COLOR;
-        let color = [
-            red,
-            green,
-            blue,
-            opacity_byte(OUTLINE_OPACITY, light.intensity),
-        ];
-        let strips = [
-            PixelRect {
-                height: rect.y - outer.y,
-                ..outer
-            },
-            PixelRect {
-                y: rect.y + rect.height,
-                height: outer.y + outer.height - (rect.y + rect.height),
-                ..outer
-            },
-            PixelRect {
-                y: rect.y,
-                width: rect.x - outer.x,
-                height: rect.height,
-                ..outer
-            },
-            PixelRect {
-                x: rect.x + rect.width,
-                y: rect.y,
-                width: outer.x + outer.width - (rect.x + rect.width),
-                height: rect.height,
-            },
-        ];
-        for strip in strips
-            .into_iter()
-            .filter(|strip| strip.width > 0 && strip.height > 0)
-        {
-            fill_blended(renderer, color, strip)?;
-        }
-    }
-    renderer
-        .set_draw_blend_mode(BlendMode::None)
-        .context("SDL_SetRenderDrawBlendMode failed")?;
-    Ok(())
-}
-
-/// Fills `rect` with the straight RGBA `color` in the draw blend mode.
-fn fill_blended(renderer: &Renderer, color: [u8; 4], rect: PixelRect) -> Result<()> {
-    let [red, green, blue, alpha] = color;
-    renderer
-        .set_draw_color(red, green, blue, alpha)
-        .context("SDL_SetRenderDrawColor failed")?;
-    renderer
-        .fill_rect(pixel_rect(rect))
-        .context("SDL_RenderFillRect failed")?;
-    Ok(())
 }

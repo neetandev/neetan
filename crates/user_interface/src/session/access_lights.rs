@@ -1,17 +1,45 @@
 //! The access lights of a session: one host time latch for each drive type.
 
+mod scene;
+
 use std::time::{Duration, Instant};
 
 use common::DriveActivity;
-use sdl3_backend::AccessLights;
 
+pub(crate) use self::scene::AccessLightsScene;
 use super::Session;
+
+/// The number of lights.
+const LIGHT_COUNT: usize = 3;
 
 /// The time a light stays fully lit after the last access.
 const HOLD: Duration = Duration::from_millis(250);
 
 /// The time a light fades out after the hold.
 const FADE: Duration = Duration::from_millis(150);
+
+/// The intensity of the light of each drive type, from 0 (dark) to 1 (fully lit).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct AccessLights {
+    /// The intensity of the floppy disk light.
+    floppy: f32,
+    /// The intensity of the hard disk light.
+    hard_disk: f32,
+    /// The intensity of the CD-ROM light.
+    cdrom: f32,
+}
+
+impl AccessLights {
+    /// Whether no light shines.
+    fn is_dark(self) -> bool {
+        !self.intensities().iter().any(|intensity| *intensity > 0.0)
+    }
+
+    /// The intensities in slot order: floppy disk, hard disk, CD-ROM.
+    fn intensities(self) -> [f32; LIGHT_COUNT] {
+        [self.floppy, self.hard_disk, self.cdrom]
+    }
+}
 
 /// The host time of the last access of one drive type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,7 +100,6 @@ impl DriveLights {
             floppy: self.floppy.intensity(now),
             hard_disk: self.hard_disk.intensity(now),
             cdrom: self.cdrom.intensity(now),
-            ..AccessLights::DARK
         }
     }
 }
@@ -85,19 +112,13 @@ impl Session {
         self.drive_lights.record(activity, now);
     }
 
-    /// The access lights at `now` in the size of `display_scale` physical
-    /// pixels per logical unit. They are dark with the setting off and while
+    /// The access lights at `now`. They are dark with the setting off and while
     /// an overlay is open.
-    pub(super) fn access_lights(&self, now: Instant, display_scale: f32) -> AccessLights {
-        let lights = if !self.config.access_lights || self.overlay.is_some() {
-            AccessLights::DARK
-        } else {
-            self.drive_lights.lights(now)
-        };
-        AccessLights {
-            scale: display_scale,
-            ..lights
+    pub(crate) fn access_lights(&self, now: Instant) -> AccessLights {
+        if !self.config.access_lights || self.overlay.is_some() {
+            return AccessLights::default();
         }
+        self.drive_lights.lights(now)
     }
 }
 
@@ -106,9 +127,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use common::DriveActivity;
-    use sdl3_backend::AccessLights;
 
-    use super::{AccessLatch, DriveLights, FADE, HOLD};
+    use super::{AccessLatch, AccessLights, DriveLights, FADE, HOLD};
     use crate::{
         help_overlay::HelpOverlay,
         hotkeys::HotkeyList,
@@ -174,7 +194,7 @@ mod tests {
             lights.lights(start),
             AccessLights {
                 hard_disk: 1.0,
-                ..AccessLights::DARK
+                ..AccessLights::default()
             }
         );
         lights.record(
@@ -194,6 +214,16 @@ mod tests {
     }
 
     #[test]
+    fn lights_without_an_intensity_are_dark() {
+        assert!(AccessLights::default().is_dark());
+        let faint = AccessLights {
+            cdrom: 0.1,
+            ..AccessLights::default()
+        };
+        assert!(!faint.is_dark());
+    }
+
+    #[test]
     fn a_poll_takes_the_activity_of_the_machine() {
         let log = CallLog::default();
         let mut session = session_with(FakeMachine {
@@ -206,14 +236,14 @@ mod tests {
         let start = Instant::now();
         session.poll_drive_activity(start);
         assert_eq!(
-            session.access_lights(start, 1.0),
+            session.access_lights(start),
             AccessLights {
                 cdrom: 1.0,
-                ..AccessLights::DARK
+                ..AccessLights::default()
             }
         );
         session.poll_drive_activity(at(start, 500));
-        assert!(session.access_lights(at(start, 500), 1.0).is_dark());
+        assert!(session.access_lights(at(start, 500)).is_dark());
     }
 
     #[test]
@@ -228,16 +258,15 @@ mod tests {
             },
             now,
         );
-        assert_eq!(session.access_lights(now, 1.0).floppy, 1.0);
-        assert_eq!(session.access_lights(now, 2.0).scale, 2.0);
+        assert_eq!(session.access_lights(now).floppy, 1.0);
 
         session.config.access_lights = false;
-        assert!(session.access_lights(now, 1.0).is_dark());
+        assert!(session.access_lights(now).is_dark());
 
         session.config.access_lights = true;
         session.overlay = Some(SessionOverlay::Help(Box::new(HelpOverlay::new(
             HotkeyList::new(),
         ))));
-        assert!(session.access_lights(now, 1.0).is_dark());
+        assert!(session.access_lights(now).is_dark());
     }
 }

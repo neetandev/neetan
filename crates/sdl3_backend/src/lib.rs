@@ -1,7 +1,6 @@
 //! SDL3 rendering backends: GPU API primary, 2D renderer fallback.
 #![deny(missing_docs)]
 
-mod access_lights;
 mod device;
 mod gpu;
 mod legacy;
@@ -9,7 +8,6 @@ mod overlay;
 mod pipeline;
 mod ui_pipeline;
 
-pub use access_lights::AccessLights;
 pub use common::Error;
 pub use gpu::ModernSdlGpuBackend;
 use gui::{Scene, SlugData};
@@ -49,8 +47,6 @@ pub struct RenderInstructions<'a> {
     /// complementary artifact-color pair, mimicking the random boot-time phase of
     /// a real MC6847. Only meaningful when `composite` is set.
     pub composite_phase: u32,
-    /// The access lights of the drives drawn over the frame or in its border.
-    pub access_lights: AccessLights,
 }
 
 /// The user interface drawn over the emulator frame.
@@ -178,24 +174,20 @@ pub fn compute_color_target_extent(
 
 /// A rectangle in output pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PixelRect {
+pub struct PixelRect {
     /// The left edge.
-    pub(crate) x: u32,
+    pub x: u32,
     /// The top edge.
-    pub(crate) y: u32,
+    pub y: u32,
     /// The width.
-    pub(crate) width: u32,
+    pub width: u32,
     /// The height.
-    pub(crate) height: u32,
+    pub height: u32,
 }
 
 /// Returns the letterboxed destination of the emulator frame with `aspect_ratio` in an output of
 /// `output_width` x `output_height` pixels.
-pub(crate) fn fitted_destination(
-    output_width: u32,
-    output_height: u32,
-    aspect_ratio: f64,
-) -> PixelRect {
+pub fn fitted_destination(output_width: u32, output_height: u32, aspect_ratio: f64) -> PixelRect {
     let (width, height) = compute_color_target_extent(output_width, output_height, aspect_ratio);
     let width = width.min(output_width);
     let height = height.min(output_height);
