@@ -955,11 +955,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             | MachineModel::PC9821AP => {}
         }
 
-        // Sound ROM: install stub if no full ROM was loaded.
-        if !self.memory.has_sound_rom() {
-            self.memory.load_sound_rom(None);
-        }
-
         // Beeper: muted at boot (port C bit 3 = 1 means buzzer off). The tone of a
         // PIT-driven beeper (VM and later) follows PIT ch1.
         self.beeper

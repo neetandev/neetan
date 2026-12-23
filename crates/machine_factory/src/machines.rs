@@ -491,8 +491,8 @@ where
         }
     }
 
-    // The PC-9801-26K sound BIOS ROM (CC000-CFFFF) is loaded only in real-BIOS
-    // mode when a 26K board is present; otherwise the built-in stub is kept.
+    // In real-BIOS mode the PC-9801-26K sound BIOS ROM (CC000-CFFFF) replaces the
+    // built-in stub of the board.
     let has_26k_board = matches!(
         config.soundboard,
         config::SoundboardType::Sb26k

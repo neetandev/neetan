@@ -339,6 +339,7 @@ fn make_sound_bios_stack_test() -> Vec<u8> {
 #[test]
 fn sound_bios_stub_returns_from_int_d2h_with_a_balanced_stack() {
     let mut machine = create_vm();
+    machine.bus.install_soundboard_26k(false);
     boot_to_halt!(machine);
 
     let header = u32::from(SOUND_BIOS_SEGMENT) << 4;

@@ -382,3 +382,36 @@ fn pc9801_14_has_the_common_delay() {
     let first_high_frame = first_high_tick as f64 * 48_000.0 / TICK_HERTZ;
     assert_common_delay(&[("-14", wave_delay - first_high_frame)], delay);
 }
+
+/// First bytes of the vector header in the sound BIOS ROM: one entry for INT D2h.
+const SOUND_BIOS_HEADER: [u8; 6] = [0x01, 0x00, 0x00, 0x00, 0xD2, 0x00];
+
+fn sound_bios_header(bus: &mut Pc9801Bus<NoTrace>) -> [u8; 6] {
+    std::array::from_fn(|index| bus.read_byte(0xCEE00 + index as u32))
+}
+
+#[test]
+fn a_machine_maps_the_sound_bios_only_with_a_board_that_holds_one() {
+    let new_bus = || Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
+
+    let mut bus = new_bus();
+    assert_eq!(sound_bios_header(&mut bus), [0xFF; 6], "no board");
+    bus.install_sound_blaster_16();
+    assert_eq!(sound_bios_header(&mut bus), [0xFF; 6], "Sound Blaster 16");
+    bus.install_soundboard_amd98();
+    assert_eq!(sound_bios_header(&mut bus), [0xFF; 6], "AMD-98");
+
+    let mut bus = new_bus();
+    bus.install_soundboard_14();
+    assert_eq!(sound_bios_header(&mut bus), SOUND_BIOS_HEADER, "PC-9801-14");
+    let mut bus = new_bus();
+    bus.install_soundboard_26k(false);
+    assert_eq!(
+        sound_bios_header(&mut bus),
+        SOUND_BIOS_HEADER,
+        "PC-9801-26K"
+    );
+    let mut bus = new_bus();
+    bus.install_soundboard_86(None, true);
+    assert_eq!(sound_bios_header(&mut bus), SOUND_BIOS_HEADER, "PC-9801-86");
+}
