@@ -522,6 +522,27 @@ pub(crate) mod tests {
         assert_eq!(ignored_note(fdd1, model("PC6601SR")), None);
     }
 
+    #[cfg(feature = "msx")]
+    /// Verifies the media of the MSX and the floppy drives that only the MSX2 and the MSX2+ have.
+    #[test]
+    fn the_msx_form_limits_its_floppy_drives() {
+        let target = Target::Msx;
+        assert_eq!(
+            keys(target, EditorSection::Media),
+            ["fdd1", "fdd2", "cartridge", "cassette"]
+        );
+        for key in ["fdd1", "fdd2"] {
+            let drive = machine_factory::config::settings::find_setting(key).expect("key");
+            assert_eq!(
+                ignored_note(drive, model("MSX")).as_deref(),
+                Some("MSX has no floppy drive. MSX2 and MSX2PLUS only."),
+                "{key}"
+            );
+            assert_eq!(ignored_note(drive, model("MSX2")), None, "{key}");
+            assert_eq!(ignored_note(drive, model("MSX2PLUS")), None, "{key}");
+        }
+    }
+
     /// Verifies that every model limit disables its key on the other models of the family with a note, and enables it on its own models.
     #[test]
     fn model_limits_disable_the_other_models_with_a_note() {
