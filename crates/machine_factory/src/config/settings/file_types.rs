@@ -182,8 +182,11 @@ mod tests {
         assert!(cdrom.matches(Path::new("DISC.ISO")));
         assert!(cdrom.matches(Path::new("disc.cue")));
         assert!(cdrom.matches(Path::new("disc.ccd")));
+        assert!(cdrom.matches(Path::new("disc.mds")));
+        assert!(cdrom.matches(Path::new("disc.nrg")));
         assert!(cdrom.matches(Path::new("disc.chd")));
         assert!(!cdrom.matches(Path::new("disc.img")));
+        assert!(!cdrom.matches(Path::new("disc.mdf")));
         assert!(!cdrom.matches(Path::new("disc.bin")));
         let extensions: Vec<&str> = HARD_DISK_FILES
             .iter()

@@ -22,8 +22,8 @@ use common::{cd_sector::MODE_OFFSET, to_bcd};
 use super::{
     CdError, SECTOR_SIZE_RAW,
     sheet::{
-        DataFile, DiscSheet, IndexPosition, MAX_TRACK_NUMBER, SectorLayout, SheetTrack,
-        session_defect,
+        DataFile, DiscSheet, IndexPosition, MAX_LEAD_OUT, MAX_TRACK_NUMBER, SectorLayout,
+        SheetTrack, session_defect,
     },
     subchannel::{read_sub_q, sub_q_holds_position},
 };
@@ -36,9 +36,6 @@ const POINT_LAST_TRACK: i64 = 0xA1;
 
 /// Point of the entry that holds the LBA of the lead-out.
 const POINT_LEAD_OUT: i64 = 0xA2;
-
-/// The highest possible LBA of the lead-out: 100 minutes, the range of an MSF time.
-const MAX_LEAD_OUT: u32 = 100 * 60 * 75;
 
 /// ADR value of an entry that holds a position.
 const ADR_POSITION: i64 = 1;

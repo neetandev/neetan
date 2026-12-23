@@ -1,12 +1,14 @@
 //! CD-ROM disc image abstraction.
 //!
-//! Supports CUE, CloneCD (CCD/IMG/SUB), CHD and ISO disc images. CUE sheets and
-//! CCD control files describe the disc layout (tracks, indices, sector sizes)
-//! while the BIN/IMG file contains raw sector data. A CUE sheet can also name WAVE and
-//! FLAC files with the samples of audio tracks. The optional SUB file
-//! that accompanies a CCD image carries 96 bytes of subchannel data per sector:
-//! the channels P to W one after the other with 12 bytes each. A CHD file holds
-//! the layout, the compressed sectors and the subchannel data of the disc.
+//! Supports CUE, CloneCD (CCD/IMG/SUB), Alcohol 120% (MDS/MDF), Nero (NRG), CHD and
+//! ISO disc images. CUE sheets and CCD control files describe the disc layout (tracks,
+//! indices, sector sizes) while the BIN/IMG file contains raw sector data. A CUE sheet
+//! can also name WAVE and FLAC files with the samples of audio tracks. The optional SUB
+//! file that accompanies a CCD image carries 96 bytes of subchannel data per sector:
+//! the channels P to W one after the other with 12 bytes each. An MDS file describes the
+//! layout of its MDF file, and an NRG file holds the layout and the sectors. Both store the
+//! subchannel data as raw subcode behind each sector. A CHD file holds the layout, the
+//! compressed sectors and the subchannel data of the disc.
 //!
 //! Sector sizes:
 //! - 2048 bytes: cooked data (user data only, typical for MODE1/2048)
@@ -44,7 +46,10 @@ mod ccd;
 mod chd_export;
 mod chd_image;
 mod cue;
+mod extent;
 mod iso;
+mod mds;
+mod nrg;
 mod sector_frame;
 mod sheet;
 mod sound_file;
@@ -52,6 +57,7 @@ pub(crate) mod subchannel;
 mod wave_file;
 
 pub use chd_export::{ChdCodecs, ChdExport};
+use extent::DiscLayout;
 pub(crate) use sector_frame::mode1_header;
 use sheet::{DiscSheet, Placement, SectorLayout};
 use subchannel::{SUBCHANNEL_BYTES_PER_SECTOR, SubQ, read_sub_q};
@@ -103,7 +109,7 @@ pub struct Track {
     pub sector_count: u32,
     /// Number of sectors that follow the track without data in the data file.
     pub postgap_sectors: u32,
-    /// Byte offset of the sector at start_lba in the data of all data files.
+    /// Byte offset of the sector at start_lba in the sector data of all data files.
     pub file_offset: u64,
     sector_layout: SectorLayout,
 }
@@ -152,6 +158,18 @@ impl Track {
     }
 }
 
+/// The sectors that were not readable on the disc when the image was made. The image holds fill
+/// bytes for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadableSectors {
+    /// Number of the sectors.
+    pub count: u32,
+    /// The lowest LBA of the sectors.
+    pub first_lba: u32,
+    /// The highest LBA of the sectors.
+    pub last_lba: u32,
+}
+
 /// A loaded CD-ROM disc image.
 #[derive(Debug, Clone)]
 pub struct CdImage {
@@ -170,6 +188,8 @@ pub struct CdImage {
     source_defect: Option<String>,
     /// Descriptions of the data of the source files that belongs to no track.
     unused_data: Vec<String>,
+    /// The sectors that the control file names as unreadable.
+    unreadable_sectors: Option<UnreadableSectors>,
 }
 
 /// Errors that can occur when parsing or reading CD-ROM images.
@@ -255,6 +275,11 @@ impl CdImage {
     /// Returns a description of each part of the data files that belongs to no track.
     pub fn unused_data(&self) -> &[String] {
         &self.unused_data
+    }
+
+    /// Returns the sectors that the control file names as unreadable on the disc.
+    pub const fn unreadable_sectors(&self) -> Option<UnreadableSectors> {
+        self.unreadable_sectors
     }
 
     /// Returns the number of sectors of the volume that the volume descriptor in sector 16 declares,
@@ -391,6 +416,40 @@ impl CdImage {
         Ok(image)
     }
 
+    /// Parses a control file of Alcohol 120% (.mds) into a `CdImage`. `data` is the entire content
+    /// of its data file (.mdf), which can lack the end of the disc.
+    pub fn from_mds(mds_content: &[u8], data: Vec<u8>) -> Result<Self, CdError> {
+        let mds = mds::parse_mds(mds_content)?;
+        let layout = DiscLayout::new(&mds.extents, mds.session_count, data.len() as u64)?;
+        let mut image = Self::from_layout(layout, data)?;
+        if let [first_lba, .., last_lba] | [first_lba @ last_lba] = *mds.unreadable_sectors
+            && last_lba < image.total_sectors
+        {
+            image.unreadable_sectors = Some(UnreadableSectors {
+                count: mds.unreadable_sectors.len() as u32,
+                first_lba,
+                last_lba,
+            });
+        }
+        Ok(image)
+    }
+
+    /// Parses the entire content of an image of Nero (.nrg) into a `CdImage`.
+    pub fn from_nrg(data: Vec<u8>) -> Result<Self, CdError> {
+        let layout = nrg::parse_nrg(&data)?;
+        Self::from_layout(layout, data)
+    }
+
+    /// Takes the sectors and the subchannel data of a disc from the content of its data file.
+    fn from_layout(layout: DiscLayout, mut data: Vec<u8>) -> Result<Self, CdError> {
+        let subchannel = layout.extract(&mut data);
+        let mut image = Self::build_from_sheet(&layout.sheet, vec![data])?;
+        image.subchannel = subchannel;
+        image.unused_data = layout.unused_data;
+        image.assign_anonymous_identity();
+        Ok(image)
+    }
+
     /// Builds a one-track data disc from the sectors of an ISO image.
     pub fn from_iso(data: Vec<u8>) -> Result<Self, CdError> {
         let layout = iso::detect_iso_layout(&data)?;
@@ -445,6 +504,7 @@ impl CdImage {
             source_files: Vec::new(),
             source_defect: placement.defect,
             unused_data: placement.unused_data,
+            unreadable_sectors: None,
         };
         image.assign_anonymous_identity();
         image
@@ -600,10 +660,10 @@ impl CdImage {
 }
 
 /// The file extensions of the CD-ROM disc images in lowercase without the dot.
-pub const CDROM_EXTENSIONS: &[&str] = &["cue", "ccd", "chd", "iso"];
+pub const CDROM_EXTENSIONS: &[&str] = &["cue", "ccd", "mds", "nrg", "chd", "iso"];
 
-/// Loads a CD-ROM disc image (`.cue`, `.ccd`, `.chd` or `.iso`) with its companion data
-/// files, returning the image and a short description of the loaded disc.
+/// Loads a CD-ROM disc image (`.cue`, `.ccd`, `.mds`, `.nrg`, `.chd` or `.iso`) with its companion
+/// data files, returning the image and a short description of the loaded disc.
 pub fn load_cd_image(path: &Path) -> Result<(CdImage, String), String> {
     let extension = path
         .extension()
@@ -613,6 +673,8 @@ pub fn load_cd_image(path: &Path) -> Result<(CdImage, String), String> {
     match extension.as_deref() {
         Some("cue") => load_cd_image_cue(path),
         Some("ccd") => load_cd_image_ccd(path),
+        Some("mds") => load_cd_image_mds(path),
+        Some("nrg") => load_cd_image_nrg(path),
         Some("chd") => load_cd_image_chd(path),
         Some("iso") => load_cd_image_iso(path),
         _ => {
@@ -734,22 +796,49 @@ fn load_cd_image_ccd(path: &Path) -> Result<(CdImage, String), String> {
         source_files.push(sub_path);
         data
     });
-    let has_sub = sub_data.is_some();
     let mut image = CdImage::from_ccd(&ccd_content, img_data, sub_data)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     image.assign_source_identity(path);
     image.source_files = source_files;
-    let img_name = img_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("image.img");
-    let description = format!(
-        "{} ({} tracks, {} sectors, {})",
-        img_name,
+    let description = describe_disc(&img_path, &image, "CCD");
+    Ok((image, description))
+}
+
+/// Describes a loaded disc with the name of its data file and the name of its format.
+fn describe_disc(data_path: &Path, image: &CdImage, format: &str) -> String {
+    let file_name = data_path.file_name().unwrap_or_default();
+    format!(
+        "{} ({} tracks, {} sectors, {format}{})",
+        file_name.display(),
         image.track_count(),
         image.total_sectors(),
-        if has_sub { "CCD+SUB" } else { "CCD" }
-    );
+        if image.has_subchannel() { "+SUB" } else { "" }
+    )
+}
+
+/// Loads a control file of Alcohol 120% with its data file and describes the disc.
+fn load_cd_image_mds(path: &Path) -> Result<(CdImage, String), String> {
+    let parse_failed = |error| format!("Failed to parse {}: {error}", path.display());
+    let content = std::fs::read(path)
+        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let mds = mds::parse_mds(&content).map_err(parse_failed)?;
+    let (data_path, data) = read_required_file(&mds.data_file_path(path))?;
+    let mut image = CdImage::from_mds(&content, data).map_err(parse_failed)?;
+    image.assign_source_identity(path);
+    let description = describe_disc(&data_path, &image, "MDS");
+    image.source_files = vec![path.to_path_buf(), data_path];
+    Ok((image, description))
+}
+
+/// Loads an image of Nero and describes the disc.
+fn load_cd_image_nrg(path: &Path) -> Result<(CdImage, String), String> {
+    let data = std::fs::read(path)
+        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let mut image = CdImage::from_nrg(data)
+        .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
+    image.assign_source_identity(path);
+    image.source_files = vec![path.to_path_buf()];
+    let description = describe_disc(path, &image, "NRG");
     Ok((image, description))
 }
 
@@ -761,21 +850,7 @@ fn load_cd_image_chd(path: &Path) -> Result<(CdImage, String), String> {
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;
     image.assign_source_identity(path);
     image.source_files = vec![path.to_path_buf()];
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("image.chd");
-    let description = format!(
-        "{} ({} tracks, {} sectors, {})",
-        file_name,
-        image.track_count(),
-        image.total_sectors(),
-        if image.has_subchannel() {
-            "CHD+SUB"
-        } else {
-            "CHD"
-        }
-    );
+    let description = describe_disc(path, &image, "CHD");
     Ok((image, description))
 }
 
@@ -1517,11 +1592,11 @@ FILE "track02.bin" BINARY
     fn load_cd_image_rejects_unknown_extension() {
         let error = load_cd_image(Path::new("disc.bin")).unwrap_err();
         assert!(error.contains("Unsupported CD-ROM image"), "{error}");
-        assert!(error.contains(".cue .ccd .chd .iso"), "{error}");
+        assert!(error.contains(".cue .ccd .mds .nrg .chd .iso"), "{error}");
 
         let error = load_cd_image(Path::new("disc")).unwrap_err();
         assert!(error.contains("Unsupported CD-ROM image"), "{error}");
-        assert!(error.contains(".cue .ccd .chd .iso"), "{error}");
+        assert!(error.contains(".cue .ccd .mds .nrg .chd .iso"), "{error}");
     }
 
     /// Verifies that a CUE and a CCD file with a byte order mark load.

@@ -9,12 +9,12 @@ use std::{
 };
 
 use common::{Context, StringError, bail, info, warn};
-use device::cdrom::{CdError, CdImage, ChdCodecs, ChdExport, load_cd_image};
+use device::cdrom::{CdError, CdImage, ChdCodecs, ChdExport, UnreadableSectors, load_cd_image};
 
 use crate::config::atomic_file::Replacement;
 
 /// The extensions of the images that the conversion reads, in lowercase without the dot.
-const INPUT_EXTENSIONS: [&str; 3] = ["cue", CCD_EXTENSION, ISO_EXTENSION];
+const INPUT_EXTENSIONS: [&str; 5] = ["cue", CCD_EXTENSION, "mds", "nrg", ISO_EXTENSION];
 
 /// The extension of a CloneCD control file in lowercase without the dot.
 const CCD_EXTENSION: &str = "ccd";
@@ -90,6 +90,9 @@ pub fn convert_cd_image(input: &Path, output: &Path, codecs: ChdCodecs) -> crate
     for unused_data in image.unused_data() {
         warn!("{unused_data}. The CHD file does not hold them");
     }
+    if let Some(sectors) = image.unreadable_sectors() {
+        warn!("{}", describe_unreadable_sectors(sectors));
+    }
     if extension_of(input) == ISO_EXTENSION
         && let Some(missing_sectors) = describe_missing_sectors(&image)
     {
@@ -118,6 +121,20 @@ pub fn convert_cd_image(input: &Path, output: &Path, codecs: ChdCodecs) -> crate
         file_size as f64 * 100.0 / disc_size as f64,
     );
     Ok(())
+}
+
+/// Describes the sectors that were not readable on the disc.
+fn describe_unreadable_sectors(sectors: UnreadableSectors) -> String {
+    let UnreadableSectors {
+        count,
+        first_lba,
+        last_lba,
+    } = sectors;
+    format!(
+        "The MDS file names {count} sectors that were not readable on the disc. The first one is at \
+         LBA {first_lba} and the last one at LBA {last_lba}. The CHD file holds the same fill bytes \
+         for them as the image"
+    )
 }
 
 /// Describes the sectors that an image lacks at the end of its volume.
@@ -188,7 +205,7 @@ fn check_paths(input: &Path, output: &Path) -> crate::Result<()> {
         bail!("{} is already a CHD file", input.display());
     }
     if !INPUT_EXTENSIONS.contains(&input_extension.as_str()) {
-        bail!("input path must have a .cue, .ccd or .iso extension");
+        bail!("input path must have a .cue, .ccd, .mds, .nrg or .iso extension");
     }
     if extension_of(output) != OUTPUT_EXTENSION {
         bail!("output path must have a .chd extension");
@@ -285,6 +302,48 @@ mod tests {
         file
     }
 
+    /// Returns an MDS file with one data track of 2048-byte sectors in the file `mds.mdf`.
+    fn mds_file(sector_count: u32) -> Vec<u8> {
+        let mut file = vec![0; 0xD8];
+        let fields: [(usize, &[u8]); 14] = [
+            (0x00, b"MEDIA DESCRIPTOR\x01\x05\x10"),
+            (0x14, &[1]),
+            (0x50, &[0x58]),
+            (0x5C, &sector_count.to_le_bytes()),
+            (0x60, &[1, 0, 1]),
+            (0x6C, &[0x70]),
+            (0x70, &[0x02]),
+            (0x74, &[1]),
+            (0x7C, &sector_count.to_le_bytes()),
+            (0x80, &2048u16.to_le_bytes()),
+            (0xA0, &[1]),
+            (0xA4, &[0xC0]),
+            (0xC0, &[0xD0]),
+            (0xD0, b"*.mdf"),
+        ];
+        for (offset, bytes) in fields {
+            file[offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
+        file
+    }
+
+    /// Returns an NRG file with one audio track.
+    fn nrg_file(samples: &[u8]) -> Vec<u8> {
+        let length = samples.len() as u32;
+        let mut file = samples.to_vec();
+        file.extend(b"CUEX\0\0\0\x10\x01\x01\x01\0\0\0\0\0\x01\xAA\x01\0");
+        file.extend((length / 2352).to_be_bytes());
+        file.extend(b"DAOX\0\0\0\x40");
+        file.extend([0; 22 + 12]);
+        file.extend(b"\x09\x30\x07\0\0\x01");
+        for offset in [0, 0, u64::from(length)] {
+            file.extend(offset.to_be_bytes());
+        }
+        file.extend(b"END!\0\0\0\0NER5\0\0\0\0");
+        file.extend(length.to_be_bytes());
+        file
+    }
+
     /// Returns the sorted names of the files in a folder.
     fn file_names(folder: &TemporaryFolder) -> Vec<String> {
         let entries = std::fs::read_dir(folder.path()).unwrap();
@@ -306,6 +365,7 @@ mod tests {
         folder.write_file("disc.bin", &sheet_data(1));
         folder.write_file("disc.img", &data(9 * 2352, 2));
         folder.write_file("track.wav", &wave_file(&data(2 * 2352 + 40, 5)));
+        folder.write_file("mds.mdf", &data(6 * 2048, 6));
         let sound_sheet = SHEET.to_string()
             + "FILE \"track.wav\" WAVE\n  TRACK 03 AUDIO\n    INDEX 01 00:00:00\n";
         // The Q channel of each sector holds a position of track 1 with a valid CRC.
@@ -318,6 +378,8 @@ mod tests {
             folder.write_file("disc.CUE", SHEET.as_bytes()),
             folder.write_file("sound.cue", sound_sheet.as_bytes()),
             folder.write_file("disc.ccd", b"[TRACK 1]\nMODE=0\nINDEX 1=0\n"),
+            folder.write_file("mds.mds", &mds_file(6)),
+            folder.write_file("disc.nrg", &nrg_file(&data(4 * 2352, 7))),
             folder.write_file("disc.iso", &data(7 * 2048, 4)),
         ];
         let sources = file_names(&folder);
@@ -351,7 +413,11 @@ mod tests {
             (&invalid, output.clone(), "no tracks found"),
             (&path("missing.cue"), output.clone(), "Failed to read"),
             (&output, path("new.chd"), "is already a CHD file"),
-            (&path("disc.bin"), output.clone(), ".cue, .ccd or .iso"),
+            (
+                &path("disc.bin"),
+                output.clone(),
+                ".cue, .ccd, .mds, .nrg or .iso",
+            ),
             (&iso, path("out.iso"), "must have a .chd extension"),
             (&iso, path("out"), "must have a .chd extension"),
             (&iso, path("folder.chd"), "is a folder"),
@@ -427,6 +493,34 @@ mod tests {
             let output = folder.path().join("disc.chd");
             convert_cd_image(&input, &output, ChdCodecs::Small).unwrap();
         }
+    }
+
+    /// Verifies the warning about unreadable sectors, and that the conversion succeeds.
+    #[test]
+    fn unreadable_sectors_give_a_warning() {
+        let folder = TemporaryFolder::new("convert_cd_unreadable");
+        let mut control_file = mds_file(6);
+        control_file.resize(0xE0, 0);
+        control_file[0x54] = 0xE0;
+        for field in [1, 0xE8, 2, 3, 1, 2, 4, 5u32] {
+            control_file.extend(field.to_le_bytes());
+        }
+        let input = folder.write_file("mds.mds", &control_file);
+        folder.write_file("mds.mdf", &data(6 * 2048, 6));
+        let (image, _) = load_cd_image(&input).unwrap();
+        assert_eq!(
+            image
+                .unreadable_sectors()
+                .map(describe_unreadable_sectors)
+                .as_deref(),
+            Some(
+                "The MDS file names 2 sectors that were not readable on the disc. The first one is \
+                 at LBA 4 and the last one at LBA 5. The CHD file holds the same fill bytes for \
+                 them as the image"
+            )
+        );
+        let output = folder.path().join("disc.chd");
+        convert_cd_image(&input, &output, ChdCodecs::Small).unwrap();
     }
 
     /// Verifies the refusal of an IMG file that is shorter than the disc.

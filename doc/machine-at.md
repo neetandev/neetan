@@ -80,7 +80,7 @@ Hard disks are raw flat images with an MBR partition table. For example, create 
 ```
 
 The available sizes are `at40`, `at100`, `at250`, and `at504`. CUE, CloneCD,
-CHD and ISO images are exposed as an ATAPI device on the secondary IDE channel. The
+MDS, NRG, CHD and ISO images are exposed as an ATAPI device on the secondary IDE channel. The
 guest uses a real ATAPI driver plus the real MSCDEX shipped with DOS/V.
 
 ## MIDI sound modules

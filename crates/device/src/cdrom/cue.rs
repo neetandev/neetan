@@ -200,6 +200,8 @@ pub(super) fn parse_cue_sheet(content: &str) -> Result<DiscSheet, CdError> {
     if tracks.is_empty() {
         return Err(CdError::ParseError("no tracks found in CUE sheet".into()));
     }
+    // PREGAP describes the lead-in on the first track, which lies outside of the LBA range.
+    tracks[0].pregap_sectors = 0;
     let tracks = tracks
         .into_iter()
         .map(|track| {

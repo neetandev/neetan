@@ -23,12 +23,14 @@ source file for all formats.
 
 CD-ROM discs apply to the PC-9821, PC-8801, PC/AT, FM Towns, and X68000 SUPER/XVI targets.
 
-| Format  | Extensions | Description                                                                                          |
-| ------- | ---------- | ---------------------------------------------------------------------------------------------------- |
-| CUE     | `.cue`     | CUE sheet with its BIN, FLAC and WAVE files                                                          |
-| CloneCD | `.ccd`     | CloneCD control file with sibling `.img` (raw 2352-byte sectors) and optional `.sub` subchannel data |
-| CHD     | `.chd`     | Compressed CD-ROM image in one file, as `chdman createcd` writes it. Must be version 5               |
-| ISO     | `.iso`     | Single data track of 2048-byte or raw 2352-byte sectors                                              |
+| Format       | Extensions | Description                                                                                          |
+| ------------ | ---------- | ---------------------------------------------------------------------------------------------------- |
+| CUE          | `.cue`     | CUE sheet with its BIN, FLAC and WAVE files                                                          |
+| CloneCD      | `.ccd`     | CloneCD control file with sibling `.img` (raw 2352-byte sectors) and optional `.sub` subchannel data |
+| Alcohol 120% | `.mds`     | Control file with its `.mdf` data file and optional subchannel data                                  |
+| Nero         | `.nrg`     | CD-ROM image in one file with optional subchannel data                                               |
+| CHD          | `.chd`     | Compressed CD-ROM image in one file, as `chdman createcd` writes it. Must be version 5               |
+| ISO          | `.iso`     | Single data track of 2048-byte or raw 2352-byte sectors                                              |
 
 ## Cartridge and cassette images
 
@@ -110,8 +112,8 @@ be converted to SASI.
 ### convert-cd
 
 `convert-cd <INPUT> <OUTPUT> [--zstd]` converts a CD-ROM image to a CHD file. The input
-is a `.cue`, `.ccd` or `.iso` file, and the command reads the data files that belong to
-it. The path of the output must end in `.chd`. An existing output is replaced.
+is a `.cue`, `.ccd`, `.mds`, `.nrg` or `.iso` file, and the command reads the data files
+that belong to it. The path of the output must end in `.chd`. An existing output is replaced.
 
 ```bash
 neetan convert-cd disc.ccd disc.chd

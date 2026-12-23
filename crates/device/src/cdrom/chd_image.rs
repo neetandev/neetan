@@ -73,7 +73,9 @@ pub(super) fn chd_sheet(image: &ChdImage) -> Result<(DiscSheet, u64), CdError> {
             let index01 = position(next_sector + pregap.frames);
             (Some(position(next_sector)), index01, 0)
         } else {
-            (None, position(next_sector), pregap.frames)
+            // The pregap of the first track lies outside of the LBA range.
+            let missing_sectors = if tracks.is_empty() { 0 } else { pregap.frames };
+            (None, position(next_sector), missing_sectors)
         };
         tracks.push(SheetTrack {
             number: track.number,
