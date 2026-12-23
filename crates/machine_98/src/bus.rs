@@ -775,6 +775,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.memory.load_sound_rom(data);
     }
 
+    /// Maps the sound BIOS stub of a board unless a full sound ROM is loaded.
+    fn install_sound_bios_stub(&mut self) {
+        if !self.memory.has_sound_rom() {
+            self.memory.load_sound_rom(None);
+        }
+    }
+
     /// Inserts a floppy disk image into the specified drive (0-3).
     pub fn insert_floppy(&mut self, drive: usize, image: FloppyImage, path: Option<PathBuf>) {
         self.insert_floppy_backed(drive, image, path.into());
@@ -1415,20 +1422,23 @@ impl<T: TraceSink> Pc9801Bus<T> {
     ///
     /// When `alternate_timers` is `true`, the board uses `FmTimer2A`/`FmTimer2B`
     /// event kinds instead of `FmTimerA`/`FmTimerB` (for dual-board configurations
-    /// where the 86 board uses the primary timer events). Memory switch 4
-    /// declares the sound BIOS ROM of the board at CC000h.
+    /// where the 86 board uses the primary timer events). The board maps its
+    /// sound BIOS ROM at CC000h and memory switch 4 declares it.
     pub fn install_soundboard_26k(&mut self, alternate_timers: bool) {
         self.soundboard_26k = Some(Soundboard26k::new(
             self.clocks.cpu_clock_hz,
             alternate_timers,
         ));
         self.resolve_dual_soundboard_irq_conflict();
+        self.install_sound_bios_stub();
         self.declare_expansion_roms_in_memory_switch();
     }
 
-    /// Installs the PC-9801-14 Music Generator board (TMS3631).
+    /// Installs the PC-9801-14 Music Generator board (TMS3631). The board maps
+    /// its music BIOS ROM at CC000h.
     pub fn install_soundboard_14(&mut self) {
         self.soundboard_14 = Some(Soundboard14::new(self.clocks.cpu_clock_hz));
+        self.install_sound_bios_stub();
     }
 
     /// Installs the PC-9801-86 sound board (YM2608 OPNA + PCM86).
@@ -1436,8 +1446,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// `rhythm_rom` is the optional 8 KB `ym2608.rom` ADPCM-A rhythm ROM.
     /// `adpcm_ram` enables the 256 KiB ADPCM-B sample RAM upgrade.
     /// When installed, the 86 board replaces the 26K for FM/SSG ports
-    /// and adds extended register and PCM86 ports. Memory switch 4 declares
-    /// the sound BIOS ROM of the board at CC000h.
+    /// and adds extended register and PCM86 ports. The board maps its sound
+    /// BIOS ROM at CC000h and memory switch 4 declares it.
     pub fn install_soundboard_86(&mut self, rhythm_rom: Option<&[u8]>, adpcm_ram: bool) {
         self.soundboard_86 = Some(Soundboard86::new(
             self.clocks.cpu_clock_hz,
@@ -1446,6 +1456,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.clocks.pit_clock_hz,
         ));
         self.resolve_dual_soundboard_irq_conflict();
+        self.install_sound_bios_stub();
         self.declare_expansion_roms_in_memory_switch();
     }
 
