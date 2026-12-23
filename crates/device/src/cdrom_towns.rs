@@ -102,7 +102,9 @@ const TRANSFER_DMA: u8 = 0x10;
 const TRANSFER_CPU: u8 = 0x08;
 
 // Timing constants in nanoseconds.
-const DELAYED_STATUS_IRQ_NS: u64 = 50_000;
+/// Time from a command to its status interrupt. An interrupt handler that sends
+/// the next command returns before the status arrives.
+const DELAYED_STATUS_IRQ_NS: u64 = 1_000_000;
 const NOTIFICATION_NS: u64 = 1_000_000;
 const CDDASTOP_NS: u64 = 1_000_000;
 const SEEK_NS: u64 = 100_000_000;
@@ -1613,6 +1615,30 @@ mod tests {
         cdc.io_read(PORT_COMMAND_STATUS, next);
         cdc.io_read(PORT_COMMAND_STATUS, next);
         assert_eq!(cdc.io_read(PORT_COMMAND_STATUS, next), 0x16);
+    }
+
+    #[test]
+    fn seek_status_interrupt_leaves_time_for_the_handler_of_a_slow_cpu() {
+        const SLOW_CPU_HZ: u32 = 16_000_000;
+        const HANDLER_CYCLES: u64 = 8_000;
+        let mut cdc = TownsCdController::new(SLOW_CPU_HZ);
+        cdc.insert(build_disc(200), 0);
+        cdc.disc_changed = false;
+        for _ in 0..8 {
+            cdc.io_write(PORT_PARAMETER_DATA, 0, 0, false);
+        }
+        cdc.io_write(
+            PORT_COMMAND_STATUS,
+            CDCMD_SEEK | CMDFLAG_STATUS_REQUEST | CMDFLAG_IRQ,
+            0,
+            false,
+        );
+
+        run_polls(&mut cdc, HANDLER_CYCLES);
+        assert!(!cdc.irq_line());
+
+        run_polls(&mut cdc, u64::from(SLOW_CPU_HZ) / 1_000);
+        assert!(cdc.irq_line());
     }
 
     #[test]
