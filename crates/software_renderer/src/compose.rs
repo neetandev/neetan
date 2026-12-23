@@ -367,7 +367,6 @@ fn compose_digital(
 
     let lines_per_row = gdc.lines_per_row.max(1);
     let zoom = gdc.zoom_display + 1;
-    let graphics_y_divisor = lines_per_row * zoom;
     let graphics_pitch = inputs.gdc_graphics_pitch;
     let text_pitch = inputs.gdc_text_pitch;
 
@@ -414,7 +413,8 @@ fn compose_digital(
     let mut graphics_byte_iter = GraphicsByteBaseIter::new(
         inputs.gdc_graphics_scroll,
         graphics_pitch,
-        graphics_y_divisor,
+        lines_per_row,
+        zoom,
     );
 
     for y in 0..max_y {
@@ -690,7 +690,7 @@ struct TextRowState {
 }
 
 /// Iterator over packed GDC scroll areas. Low 16 bits are the start address;
-/// high 16 bits are the line count in scanlines.
+/// high 16 bits are the line count in display scanlines before zoom.
 struct ScrollLineIter {
     scrolls: [u32; 4],
     index: usize,
@@ -757,35 +757,36 @@ impl ScrollLineIter {
 struct GraphicsByteBaseIter {
     scroll_iter: ScrollLineIter,
     pitch: u32,
-    repeat: u32,
-    repeat_remaining: u32,
+    lines_per_row: u32,
+    zoom: u32,
+    zoom_remaining: u32,
     current_byte_base: u32,
 }
 
 impl GraphicsByteBaseIter {
-    fn new(scrolls: [u32; 4], pitch: u32, repeat: u32) -> Self {
+    fn new(scrolls: [u32; 4], pitch: u32, lines_per_row: u32, zoom: u32) -> Self {
         Self {
             scroll_iter: ScrollLineIter::new(scrolls),
             pitch,
-            repeat: repeat.max(1),
-            repeat_remaining: 0,
+            lines_per_row: lines_per_row.max(1),
+            zoom: zoom.max(1),
+            zoom_remaining: 0,
             current_byte_base: 0,
         }
     }
 
     /// Returns the byte base for the current raster.
     fn next(&mut self) -> u32 {
-        if self.repeat_remaining == 0 {
+        if self.zoom_remaining == 0 {
             let (start_address, scanline) = self.scroll_iter.next();
-            // `repeat` folds together GDC lines-per-row and zoom so each VRAM
-            // scanline can be reused for multiple output scanlines.
+            let source_scanline = scanline / self.lines_per_row;
             self.current_byte_base = start_address
                 .wrapping_mul(2)
-                .wrapping_add(scanline.wrapping_mul(self.pitch));
-            self.repeat_remaining = self.repeat;
+                .wrapping_add(source_scanline.wrapping_mul(self.pitch));
+            self.zoom_remaining = self.zoom;
         }
 
-        self.repeat_remaining = self.repeat_remaining.wrapping_sub(1);
+        self.zoom_remaining = self.zoom_remaining.wrapping_sub(1);
         self.current_byte_base
     }
 }
@@ -1302,7 +1303,7 @@ mod tests {
             if setup.monochrome {
                 video_mode |= VIDEO_MODE_MONOCHROME;
             }
-            let graphics_rows = 400 / (setup.lines_per_row * (setup.zoom_display + 1));
+            let graphics_rows = 400 / (setup.zoom_display + 1);
             RenderInputs {
                 text_vram: &self.text_vram,
                 gdc_text_pitch: 80,
@@ -1398,6 +1399,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn graphics_scroll_partition_length_counts_output_lines() {
+        let scrolls = [(4u32) << 16, (2u32) << 16 | 1, 0, 0];
+        let mut iter = super::GraphicsByteBaseIter::new(scrolls, 160, 2, 1);
+        let bases: Vec<u32> = (0..5).map(|_| iter.next()).collect();
+        assert_eq!(bases, vec![0, 0, 160, 160, 2]);
+    }
+
+    #[test]
+    fn graphics_scroll_partition_length_counts_lines_before_zoom() {
+        let scrolls = [(2u32) << 16, (1u32) << 16 | 1, 0, 0];
+        let mut iter = super::GraphicsByteBaseIter::new(scrolls, 160, 2, 2);
+        let bases: Vec<u32> = (0..5).map(|_| iter.next()).collect();
+        assert_eq!(bases, vec![0, 0, 0, 0, 2]);
     }
 
     #[test]

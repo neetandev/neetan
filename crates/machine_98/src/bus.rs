@@ -4670,7 +4670,7 @@ mod tests {
         bus.display_control.state.mode2 |= 0x01;
         bus.gdc_slave.state.display_enabled = true;
         bus.gdc_slave.state.pitch = 40;
-        bus.gdc_slave.state.scroll[0].line_count = 200;
+        bus.gdc_slave.state.scroll[0].line_count = 400;
         bus.gdc_slave.state.lines_per_row = 2;
         bus.palette.state.analog[2] = [0x00, 0x0F, 0x00];
         bus.memory.state.graphics_vram[0x8000] = 0x80;
