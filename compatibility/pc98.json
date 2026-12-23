@@ -669,8 +669,8 @@
       "year": 1988,
       "genre": "RPG",
       "notes": {
-        "en": "Drive 2 needs a user disk. Hold COPY during a reset with a blank disk in drive 2 to make one.",
-        "ja": "ドライブ2にユーザーディスクが必要です。ドライブ2にブランクディスクを入れ、COPYキーを押しながらリセットすると作成できます。"
+        "en": "Drive 2 needs a user disk of the same type as the game disk (2HD or 2DD). The game freezes at its start without one. Hold COPY during a reset with a blank disk in drive 2 to make one.",
+        "ja": "ドライブ2にゲームディスクと同じ種類（2HDまたは2DD）のユーザーディスクが必要です。入っていないとゲーム開始時にフリーズします。ドライブ2にブランクディスクを入れ、COPYキーを押しながらリセットすると作成できます。"
       },
       "machine": "PC9801VM",
       "status": "working",
