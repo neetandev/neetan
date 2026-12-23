@@ -968,6 +968,25 @@
       }
     },
     {
+      "title": "V.G. - Variable Geo",
+      "title-original": "V.G. - ヴァリアブル・ジオ",
+      "developer": "Giga",
+      "publisher": "Giga",
+      "year": 1993,
+      "genre": "Fighting",
+      "machine": "PC9801RA",
+      "status": "working",
+      "version": "2026.12.11",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working"
+      },
+      "features": [
+        "mt32",
+        "sc55"
+      ]
+    },
+    {
       "title": "Virgin Angel",
       "title-original": "Virgin Angel",
       "developer": "Crystal Soft",
