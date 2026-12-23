@@ -89,6 +89,7 @@ const ENVIRONMENTS = ["rom-bios", "hle-bios", "hle-os"];
 const FEATURE_LABELS = {
   mt32: "MT-32",
   sc55: "SC-55",
+  sc88: "SC-88",
 };
 
 /**
