@@ -350,15 +350,11 @@ impl Intel286 {
         checked
     }
 
-    /// Checks a word read at the latched address without a bus cycle (LIMIT_CHECK). A
-    /// violation raises the limit fault: the next clock discards its word and starts the fault
+    /// Checks a word transfer at the latched address without a bus cycle (LIMIT_CHECK for a
+    /// read, LIMIT_CHECK_WR for a write). A violation raises the limit fault: the next clock discards its word and starts the fault
     /// dispatch. The timing is fitted to the ESC operands at offset FFFF in D8.
-    pub(super) fn check_word_limit(&mut self) {
-        if self
-            .checked_transfer_address(2, Access::Read)
-            .violation
-            .is_some()
-        {
+    pub(super) fn check_word_limit(&mut self, access: Access) {
+        if self.checked_transfer_address(2, access).violation.is_some() {
             self.check_event = Some(CheckEvent::LimitFault);
         }
     }
@@ -600,10 +596,10 @@ mod tests {
         let mut cpu = core_with_word_instruction();
         cpu.registers.caches[DescriptorBank::Ss.index()].limit = 0xFFFF;
         cpu.load_address(AddressBase::Stack, 0xFFFE);
-        cpu.check_word_limit();
+        cpu.check_word_limit(Access::Read);
         assert_eq!(cpu.check_event, None);
         cpu.load_address(AddressBase::Stack, 0xFFFF);
-        cpu.check_word_limit();
+        cpu.check_word_limit(Access::Read);
         assert_eq!(cpu.check_event, Some(CheckEvent::LimitFault));
         assert!(cpu.execution_request.is_none());
     }

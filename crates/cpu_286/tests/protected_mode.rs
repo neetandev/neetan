@@ -1156,6 +1156,83 @@ fn escape_instructions_run_at_level_3_with_iopl_0() {
     }
 }
 
+/// Access rights of a present read only data segment of DPL 0.
+const READ_ONLY_DATA_RIGHTS: u8 = 0x91;
+/// Offset of the memory operand of the ESC tests.
+const ESCAPE_OPERAND_OFFSET: u16 = 0x2000;
+
+/// Returns an ESC instruction with a direct memory operand and a HLT behind it.
+fn escape_memory_program(opcode: u8, extension: u8) -> [u8; 5] {
+    let [low, high] = ESCAPE_OPERAND_OFFSET.to_le_bytes();
+    [opcode, 0x06 | (extension << 3), low, high, HALT]
+}
+
+#[test]
+fn escape_memory_forms_complete_without_an_extension() {
+    for protected in [false, true] {
+        for opcode in 0xD8..=0xDF {
+            for extension in 0..8 {
+                let code = escape_memory_program(opcode, extension);
+                let mut machine = if protected {
+                    Machine::protected(&code)
+                } else {
+                    Machine::real(&code)
+                };
+                machine.run();
+                assert_eq!(machine.cpu.stop_reason(), None, "{code:02X?}");
+                assert!(machine.bus.halted, "{code:02X?}, trace {}", machine.tail());
+                let writes = machine.bus.io_writes();
+                assert_eq!(writes[0].address, 0x00F8, "{code:02X?}");
+                assert_eq!(writes[0].value, u16::from_le_bytes([code[0], code[1]]));
+            }
+        }
+    }
+}
+
+/// FLD m32 reads its operand and FSTP m32 writes it.
+#[test]
+fn escape_memory_forms_check_the_first_word_of_the_operand() {
+    const LOAD: u8 = 0;
+    const STORE: u8 = 3;
+    let last = ESCAPE_OPERAND_OFFSET + 1;
+    for (extension, rights, limit, faults) in [
+        (LOAD, DATA_RIGHTS, last, false),
+        (LOAD, DATA_RIGHTS, last - 1, true),
+        (LOAD, READ_ONLY_DATA_RIGHTS, last, false),
+        (
+            LOAD,
+            EXPAND_DOWN_DATA_RIGHTS,
+            ESCAPE_OPERAND_OFFSET - 1,
+            false,
+        ),
+        (LOAD, EXPAND_DOWN_DATA_RIGHTS, ESCAPE_OPERAND_OFFSET, true),
+        (STORE, DATA_RIGHTS, last, false),
+        (STORE, DATA_RIGHTS, last - 1, true),
+        (STORE, READ_ONLY_DATA_RIGHTS, last, true),
+        (
+            STORE,
+            EXPAND_DOWN_DATA_RIGHTS,
+            ESCAPE_OPERAND_OFFSET - 1,
+            false,
+        ),
+        (STORE, EXPAND_DOWN_DATA_RIGHTS, ESCAPE_OPERAND_OFFSET, true),
+    ] {
+        let case = format!("/{extension}, rights {rights:02X}, limit {limit:04X}");
+        let mut machine = Machine::protected(&escape_memory_program(0xD9, extension));
+        machine.state.caches[ES_CACHE] = cache(DATA_BASE, 0xFFFF, DATA_RIGHTS);
+        machine.state.caches[DS_CACHE] = cache(DATA_BASE, limit, rights);
+        if faults {
+            let fault = machine.run_to_fault(GENERAL_PROTECTION, Some(0));
+            assert_eq!(fault.ip, PROGRAM_OFFSET, "{case}");
+            assert!(machine.io_writes_before_delivery().is_empty(), "{case}");
+        } else {
+            machine.run();
+            assert_eq!(machine.cpu.stop_reason(), None, "{case}");
+            assert!(machine.bus.halted, "{case}, trace {}", machine.tail());
+        }
+    }
+}
+
 #[test]
 fn output_at_iopl_runs() {
     let mut machine = Machine::ring3(&[0xE6, 0x40, HALT]);

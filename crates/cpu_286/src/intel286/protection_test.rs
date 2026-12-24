@@ -288,11 +288,12 @@ impl Intel286 {
                 let values = flag_if(value & MONITOR_PROCESSOR_EXTENSION == 0, INPUT_C6)
                     | flag_if(value & EMULATE_PROCESSOR_EXTENSION == 0, INPUT_C7)
                     | flag_if(value & TASK_SWITCHED == 0, INPUT_C8);
-                if self.protected_mode() {
-                    (known, values)
-                } else {
-                    (known | INPUT_C15, values)
-                }
+                let bank = DescriptorBank::of_segment(self.operand_segment());
+                let access_rights = self.cache(bank).access_rights;
+                (
+                    known | INPUT_C15,
+                    values | flag_if(expand_down_data_segment(access_rights), INPUT_C15),
+                )
             }
             TestInputs::Selector => {
                 let requested = requested_privilege(value);
@@ -435,6 +436,12 @@ const ACCESS_RIGHTS_INPUTS: u16 = INPUT_C6 | INPUT_C7 | INPUT_C8 | INPUT_C9 | IN
 fn access_rights_values(value: u16) -> u16 {
     let low_bits = !(value >> ACCESS_RIGHTS_SHIFT) & LOW_ACCESS_RIGHTS_BITS;
     (low_bits << 6) | flag_if(value & PRESENT_BIT != 0, INPUT_C11)
+}
+
+/// Returns true when an access rights byte describes an expand down data segment.
+fn expand_down_data_segment(access_rights: u8) -> bool {
+    access_rights & (ACCESS_SEGMENT | ACCESS_EXECUTABLE | ACCESS_EXPAND_DOWN)
+        == ACCESS_SEGMENT | ACCESS_EXPAND_DOWN
 }
 
 /// Returns true when a data segment register with an access rights byte stays valid at a
@@ -604,8 +611,10 @@ mod tests {
 
     /// Entry of the processor extension not available exception (7).
     const EXTENSION_FAULT_ENTRY: u16 = 0x2D5;
-    /// Continuation of a passed ESC test of the memory forms with C15 clear.
+    /// Continuation of a passed ESC test of the memory forms, which loads the segment limit.
     const ESCAPE_MEMORY_ENTRY: u16 = 0x289;
+    /// Continuation of a passed ESC test of the memory forms for an expand down segment.
+    const ESCAPE_EXPAND_DOWN_ENTRY: u16 = 0x28A;
 
     /// Runs a machine status test in real mode and returns the redirect target.
     fn machine_status_redirect(test: u8, machine_status: u16) -> Option<u16> {
@@ -651,16 +660,31 @@ mod tests {
     }
 
     #[test]
-    fn escape_memory_test_in_protected_mode_stops_on_input_c15() {
-        let mut cpu = Intel286::new();
-        cpu.registers.machine_status = 1;
-        cpu.protection_test(
-            TestOperand::Transfer(0xFFF1),
-            TestNumber::Fixed(0x28),
-            TestInputs::MachineStatus,
-            TestEffect::None,
-        );
-        assert!(cpu.stop_reason().is_some());
+    fn escape_memory_test_skips_the_limit_of_an_expand_down_segment() {
+        for (access_rights, target) in [
+            (0x91, ESCAPE_MEMORY_ENTRY),
+            (0x93, ESCAPE_MEMORY_ENTRY),
+            (0x95, ESCAPE_EXPAND_DOWN_ENTRY),
+            (0x97, ESCAPE_EXPAND_DOWN_ENTRY),
+            (0x9B, ESCAPE_MEMORY_ENTRY),
+            (0x9F, ESCAPE_MEMORY_ENTRY),
+        ] {
+            let mut cpu = Intel286::new();
+            cpu.registers.machine_status = 1;
+            cpu.registers.caches[DescriptorBank::Ds.index()].access_rights = access_rights;
+            cpu.protection_test(
+                TestOperand::Transfer(0xFFF1),
+                TestNumber::Fixed(0x28),
+                TestInputs::MachineStatus,
+                TestEffect::None,
+            );
+            assert_eq!(cpu.stop_reason(), None);
+            assert_eq!(
+                cpu.sequencer.redirect.map(|redirect| redirect.target),
+                Some(target),
+                "access rights {access_rights:02X}"
+            );
+        }
     }
 
     #[test]

@@ -585,6 +585,9 @@ CONFIDENCE = {
     ("BC", 0x0D, "bus"): Assumed("no bus action"),
     ("BC", 0x0A, "bus"): Verified(ESCAPE_FILES),
     ("BC", 0x05, "bus"): Verified(ESCAPE_FILES),
+    ("BC", 0x06, "bus"): Assumed(
+        "LIMIT_CHECK_WR: LIMIT_CHECK for a write. The ESC forms that store to memory take 2A4 and "
+        "2A5 in the place of 295 and 296, and [PRM] gives them the faults of a write"),
     ("AJ", 0x1B, "single pass"): Assumed(
         "task switch words 484, 485: they shift CS bits 1 and 0 into X2 bits 15 and 14, one bit "
         "above the DPL field that test 27 reads at 487; the signed form is open"),
@@ -1145,9 +1148,11 @@ PROTECTION_INPUTS = (
              "descriptor load routines")),
     ("C6, C7, C8", "MachineStatus", "MP, EM and TS of the test value, complemented",
      Assumed("[PRM] p.8-10 and p.10-5: ESC faults on EM or TS, WAIT on MP and TS")),
-    ("C15", "MachineStatus", "0 in real mode",
+    ("C15", "MachineStatus", "the segment of the memory operand is an expand down data segment",
      Assumed("together with the redirect delay of 4 words; the columns 100 and 101 differ only in "
-             "C15, and the passed test of 272, 276 and 27A reaches 289 in their fourth word")),
+             "C15. The passed test of 272, 276 and 27A reaches 289 in their fourth word with C15 "
+             "clear. 289 loads the segment limit into X8 as the last offset of the operand, and "
+             "C15 set skips it and keeps the FFFF of an expand down segment, [PRM] p.7-7")),
     ("C6-C10", "AccessRights", "AR bits 0 to 4 (A, R/W, C/ED, E, S) of the test value high byte, "
      "complemented",
      Assumed("[PRM] descriptor rules; the LLDT and LTR columns of 15 and 17 match the types 2 and "
@@ -1211,7 +1216,6 @@ PROTECTION_INPUTS = (
      "and C8, descriptor table C7, interrupt table C6",
      Assumed("[PRM] #GP(0), #SS(0) and #GP(selector) of the violations")),
     ("C9-C14", "MachineStatus", "unknown", None),
-    ("C15", "MachineStatus, protected mode", "unknown", None),
     ("C12", "AccessRights", "unknown", None),
     ("C13", "AccessRights, class 0 and 1", "unknown", None),
     ("C13-C15", "AccessRights, classes other than 0, 1, 3 and 7", "unknown", None),
@@ -1384,7 +1388,8 @@ BUS_CONTROLS = {
     0x02: ("self.stall_until_read_in_last_transfer()", None, "BUS_SYNC"),
     0x03: (None, None, "ALU_ITERATE"),
     0x04: (None, "self.select_word_mode();", "WORD_MODE"),
-    0x05: (None, "self.check_word_limit();", "LIMIT_CHECK"),
+    0x05: (None, "self.check_word_limit(Access::Read);", "LIMIT_CHECK"),
+    0x06: (None, "self.check_word_limit(Access::Write);", "LIMIT_CHECK_WR"),
     0x07: (None, "self.release_lock();", "LOCK_RELEASE"),
     0x08: ("self.stall_until_read_data()", "self.consume_read();", "{08}"),
     0x09: ("self.stall_until_read_data()", "self.consume_read();", "READ_ACK"),

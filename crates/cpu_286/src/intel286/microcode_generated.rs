@@ -69,6 +69,7 @@
 //! - BC 1D (bus): {0B} followed by M_RD in one word, 4AC of the descriptor load
 //! - BC 17 (bus): M_RD_PROBE: a memory read whose limit violation runs no cycle and raises the event of event ROM row 6 (entry 3E5), the descriptor reads 3DA and 3DC of LAR, LSL, VERR and VERW. 3DA and 3DC are the only BC 17 words, and only the event ROM reaches 3E5, whose path restarts the fetch at IP_NEXT and ends in CLEAR_ZF at 3E9; [PRM] p.8-60 'Selector operands cannot cause protection exceptions'. The entry clock follows the timing of a failed LIMIT_CHECK, fitted to D8: the next clock discards its word and the entry word runs in the clock after
 //! - BC 0D (bus): no bus action
+//! - BC 06 (bus): LIMIT_CHECK_WR: LIMIT_CHECK for a write. The ESC forms that store to memory take 2A4 and 2A5 in the place of 295 and 296, and [PRM] gives them the faults of a write
 //! - AJ 1B (single pass): task switch words 484, 485: they shift CS bits 1 and 0 into X2 bits 15 and 14, one bit above the DPL field that test 27 reads at 487; the signed form is open
 //! - AJ 1D (alu): DIV_LAST: unsigned trial in D4, signed trial untested
 //! - AJ 1F (alu): DIV_STEP: unsigned trial in D4, signed trial untested
@@ -3598,7 +3599,7 @@ pub(super) static DECODE_PLA_TERMS: [PlaTerm; 101] = [
 /// Inputs:
 /// - C0-C5 (every source): test number, bit i on Ci; assumed, the reverse of the upstream bit order; it gives the redirects of the ESC, WAIT and descriptor load routines.
 /// - C6, C7, C8 (MachineStatus): MP, EM and TS of the test value, complemented; assumed, [PRM] p.8-10 and p.10-5: ESC faults on EM or TS, WAIT on MP and TS.
-/// - C15 (MachineStatus): 0 in real mode; assumed, together with the redirect delay of 4 words; the columns 100 and 101 differ only in C15, and the passed test of 272, 276 and 27A reaches 289 in their fourth word.
+/// - C15 (MachineStatus): the segment of the memory operand is an expand down data segment; assumed, together with the redirect delay of 4 words; the columns 100 and 101 differ only in C15. The passed test of 272, 276 and 27A reaches 289 in their fourth word with C15 clear. 289 loads the segment limit into X8 as the last offset of the operand, and C15 set skips it and keeps the FFFF of an expand down segment, [PRM] p.7-7.
 /// - C6-C10 (AccessRights): AR bits 0 to 4 (A, R/W, C/ED, E, S) of the test value high byte, complemented; assumed, [PRM] descriptor rules; the LLDT and LTR columns of 15 and 17 match the types 2 and 1.
 /// - C11 (AccessRights): AR bit 7 (P); assumed, [PRM] not present faults.
 /// - C14 (AccessRights, class 0 and 1): RPL of the selector latch equals CPL; assumed, [PRM] MOV SS.
@@ -3627,7 +3628,6 @@ pub(super) static DECODE_PLA_TERMS: [PlaTerm; 101] = [
 /// - RPL latch (effects RaiseRpl, RplFromCpl and RplFromDpl): the RPL that the effect writes into X1; assumed, the stack selector test 03 at 502 compares the RPL of the TSS stack selector with the new CPL that test 25 at 4F3 writes.
 /// - C6-C9, C11 (FaultClass): class of the last address unit fault: segment C11, stack C6 and C8, descriptor table C7, interrupt table C6; assumed, [PRM] #GP(0), #SS(0) and #GP(selector) of the violations.
 /// - C9-C14 (MachineStatus): unknown; open point.
-/// - C15 (MachineStatus, protected mode): unknown; open point.
 /// - C12 (AccessRights): unknown; open point.
 /// - C13 (AccessRights, class 0 and 1): unknown; open point.
 /// - C13-C15 (AccessRights, classes other than 0, 1, 3 and 7): unknown; open point.
@@ -10457,7 +10457,7 @@ impl Intel286 {
             }
             // 295: MD 1F MS 1F RS 1F CT 00 AJ 3C BC 05  LIMIT_CHECK
             0x295 => {
-                self.check_word_limit();
+                self.check_word_limit(Access::Read);
             }
             // 296: MD 34 MS 10 RS 2D CT 0E AJ 12 BC 0C  {12}; ADDR_RS ADDR_ABS; R=00F8; INHIBIT
             0x296 => {
@@ -10608,8 +10608,12 @@ impl Intel286 {
             }
             // 2A3: MD 1F MS 1F RS 1F CT 00 AJ 3C BC 00
             0x2A3 => {}
-            // 2A4: MD 1F MS 1F RS 32 CT 00 AJ 5A BC 06  JMP 297
-            0x2A4 => self.unknown_field_values(0x2A4, &[(Field::BusControl, 0x06)]),
+            // 2A4: MD 1F MS 1F RS 32 CT 00 AJ 5A BC 06  JMP 297; LIMIT_CHECK_WR
+            0x2A4 => {
+                self.assumed_field_value(Field::BusControl, 0x06);
+                self.jump(0x297);
+                self.check_word_limit(Access::Write);
+            }
             // 2A5: MD 34 MS 10 RS 2D CT 0E AJ 12 BC 0C  {12}; ADDR_RS ADDR_ABS; R=00F8; INHIBIT
             0x2A5 => {
                 if self.stall_while_forwarded_second_half() {
@@ -11627,7 +11631,7 @@ impl Intel286 {
                 let m_bus = self.read_m_bus(MBusSource::Register(Register::Sp));
                 self.write_m_bus(MBusDestination::Register(Register::X3), m_bus);
                 self.end_recovery();
-                self.check_word_limit();
+                self.check_word_limit(Access::Read);
             }
             // 312: MD 04 MS 2A RS 1F CT 1F AJ 36 BC 00  STACK_REC_EN; RNI; SP <- SIGMA
             0x312 => {

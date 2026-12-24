@@ -39,10 +39,9 @@ page is the number of its footer "Page N of 65", which equals the PDF page count
   first divergence. The header of the file describes the groups.
 - Processor extension paths: no trace shows the exception 7. The mechanism that keeps the opcode
   of a failed ESC test from port 00F8 (DB E0-FF at 281, D9 /7, DD /7 and DF E0-FF at 2CC) is
-  unknown. The condition latches 3 and 5 of the store forms and the BUSY# loops are untested.
-  The PM ESC memory test stops the core on C15: the columns 100 and 101 differ only in C15, and
-  its source in protected mode is unknown. PEREQ, PEACK and the exception 9 (2DC) are not
-  modeled.
+  unknown. No trace shows the condition latches 3 and 5 of the store forms, the write check
+  LIMIT_CHECK_WR at 2A4 (`assumed`) and the BUSY# loops. C15 of the ESC memory test 28 as an expand
+  down operand segment is `assumed`. PEREQ, PEACK and the exception 9 (2DC) are not modeled.
 - Redirect delay: the delays of 3 and 4 words of the protection test words are `assumed`. Whether
   a stalled clock counts toward the delay is open.
 - Probe violation event: the event 3E5 after a violating M_RD_PROBE, its entry clock, the drop
