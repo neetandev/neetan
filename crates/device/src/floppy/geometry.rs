@@ -91,8 +91,10 @@ impl FddType {
 enum MediaSelector {
     /// Every media type.
     Any,
-    /// One media type.
-    Only(D88MediaType),
+    /// The 40 cylinder double density media types 1D and 2D.
+    DoubleDensity40Cylinders,
+    /// The 80 cylinder double density media types 1DD and 2DD.
+    DoubleDensity80Cylinders,
 }
 
 impl MediaSelector {
@@ -100,7 +102,12 @@ impl MediaSelector {
     fn matches(self, media_type: D88MediaType) -> bool {
         match self {
             MediaSelector::Any => true,
-            MediaSelector::Only(selected) => selected == media_type,
+            MediaSelector::DoubleDensity40Cylinders => {
+                matches!(media_type, D88MediaType::Disk1D | D88MediaType::Disk2D)
+            }
+            MediaSelector::DoubleDensity80Cylinders => {
+                matches!(media_type, D88MediaType::Disk1DD | D88MediaType::Disk2DD)
+            }
         }
     }
 }
@@ -154,7 +161,7 @@ const NOMINAL_2HQ_18X512: NominalFormat = NominalFormat {
 const NOMINAL_2DD_8X512: NominalFormat = NominalFormat {
     sector_size: 512,
     sectors_per_track: 8,
-    media: MediaSelector::Only(D88MediaType::Disk2DD),
+    media: MediaSelector::DoubleDensity80Cylinders,
     cylinders: 80,
 };
 
@@ -162,7 +169,7 @@ const NOMINAL_2DD_8X512: NominalFormat = NominalFormat {
 const NOMINAL_2DD_9X512: NominalFormat = NominalFormat {
     sector_size: 512,
     sectors_per_track: 9,
-    media: MediaSelector::Only(D88MediaType::Disk2DD),
+    media: MediaSelector::DoubleDensity80Cylinders,
     cylinders: 80,
 };
 
@@ -170,7 +177,7 @@ const NOMINAL_2DD_9X512: NominalFormat = NominalFormat {
 const NOMINAL_2D_8X512: NominalFormat = NominalFormat {
     sector_size: 512,
     sectors_per_track: 8,
-    media: MediaSelector::Only(D88MediaType::Disk2D),
+    media: MediaSelector::DoubleDensity40Cylinders,
     cylinders: 40,
 };
 
@@ -178,7 +185,7 @@ const NOMINAL_2D_8X512: NominalFormat = NominalFormat {
 const NOMINAL_2D_9X512: NominalFormat = NominalFormat {
     sector_size: 512,
     sectors_per_track: 9,
-    media: MediaSelector::Only(D88MediaType::Disk2D),
+    media: MediaSelector::DoubleDensity40Cylinders,
     cylinders: 40,
 };
 
@@ -186,7 +193,7 @@ const NOMINAL_2D_9X512: NominalFormat = NominalFormat {
 const NOMINAL_2DD_16X256: NominalFormat = NominalFormat {
     sector_size: 256,
     sectors_per_track: 16,
-    media: MediaSelector::Only(D88MediaType::Disk2DD),
+    media: MediaSelector::DoubleDensity80Cylinders,
     cylinders: 80,
 };
 
@@ -194,7 +201,7 @@ const NOMINAL_2DD_16X256: NominalFormat = NominalFormat {
 const NOMINAL_2D_16X256: NominalFormat = NominalFormat {
     sector_size: 256,
     sectors_per_track: 16,
-    media: MediaSelector::Only(D88MediaType::Disk2D),
+    media: MediaSelector::DoubleDensity40Cylinders,
     cylinders: 40,
 };
 
@@ -333,7 +340,9 @@ impl FloppyImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::floppy::{D88Disk, MsxDskGeometry, dim, fdi, hdm, ibm_xdf};
+    use crate::floppy::{
+        D88Disk, MsxDskGeometry, dim, fdi, hdm, ibm_xdf, test_support::build_single_sided_d88,
+    };
 
     /// Verifies the geometry and the media type of every floppy type.
     #[test]
@@ -527,6 +536,34 @@ mod tests {
         let d77_2d = FloppyImage::from_d77_bytes(&d77_disk.to_bytes()).unwrap();
         assert_eq!(d77_2d.format, FloppyFormat::D77);
         assert_eq!(d77_2d.physical_geometry(), Some(geometry(40, 2, 16, 256)));
+    }
+
+    /// Verifies that the 1D and 1DD disks have one head and their nominal cylinder count.
+    #[test]
+    fn physical_geometry_of_single_sided_d88_disks() {
+        for (media_byte, stored_cylinders, cylinders) in [(0x30, 41, 40), (0x40, 70, 80)] {
+            for slots_per_cylinder in [1, 2] {
+                let bytes =
+                    build_single_sided_d88(media_byte, stored_cylinders, slots_per_cylinder);
+                let image = FloppyImage::from_d88_bytes(&bytes).unwrap();
+                assert_eq!(
+                    image.physical_geometry(),
+                    Some(geometry(cylinders, 1, 16, 256))
+                );
+            }
+        }
+        for (media_type, cylinders) in [(D88MediaType::Disk1D, 40), (D88MediaType::Disk1DD, 80)] {
+            for sectors_per_track in [8, 9] {
+                let image = build_d88_image(
+                    media_type,
+                    build_uniform_tracks(35, 1, sectors_per_track, 2),
+                );
+                assert_eq!(
+                    image.physical_geometry(),
+                    Some(geometry(cylinders, 1, sectors_per_track, 512))
+                );
+            }
+        }
     }
 
     /// Verifies that a container format outside the nominal formats takes the cylinders of its track table.

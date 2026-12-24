@@ -160,8 +160,8 @@ impl<T: TraceSink> AtBus<T> {
         use device::floppy::d88::D88MediaType;
 
         match image.media_type {
-            D88MediaType::Disk2D => FLOPPY_TYPE_360K,
-            D88MediaType::Disk2DD => FLOPPY_TYPE_720K,
+            D88MediaType::Disk1D | D88MediaType::Disk2D => FLOPPY_TYPE_360K,
+            D88MediaType::Disk1DD | D88MediaType::Disk2DD => FLOPPY_TYPE_720K,
             D88MediaType::Disk2HD => {
                 if image.sector_count(0) == 15 {
                     FLOPPY_TYPE_1200K

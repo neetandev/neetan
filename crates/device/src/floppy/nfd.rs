@@ -150,7 +150,10 @@ fn media_type_from_pda(pda: u8, size_code: u8) -> Result<D88MediaType, NfdError>
 /// in `NfdExtra`, so canonical images do not depend on this mapping.
 fn pda_from_media_type(media_type: D88MediaType) -> u8 {
     match media_type {
-        D88MediaType::Disk2D | D88MediaType::Disk2DD => 0x10,
+        D88MediaType::Disk1D
+        | D88MediaType::Disk1DD
+        | D88MediaType::Disk2D
+        | D88MediaType::Disk2DD => 0x10,
         D88MediaType::Disk2HD => 0x90,
     }
 }

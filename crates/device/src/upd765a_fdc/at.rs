@@ -321,8 +321,8 @@ impl AtFloppyController {
         };
         match mounted.image().media_type {
             D88MediaType::Disk2HD => self.rate == FdcDataRate::Rate500Kbps,
-            D88MediaType::Disk2DD => self.rate == FdcDataRate::Rate250Kbps,
-            D88MediaType::Disk2D => matches!(
+            D88MediaType::Disk1DD | D88MediaType::Disk2DD => self.rate == FdcDataRate::Rate250Kbps,
+            D88MediaType::Disk1D | D88MediaType::Disk2D => matches!(
                 self.rate,
                 FdcDataRate::Rate250Kbps | FdcDataRate::Rate300Kbps
             ),
@@ -628,7 +628,7 @@ mod tests {
     use common::temporary::TemporaryFile;
 
     use super::*;
-    use crate::floppy::test_support::build_mode_track;
+    use crate::floppy::test_support::{build_mode_track, build_single_sided_d88};
 
     /// Machine cycle of the power-on.
     const POWER_ON_CYCLE: u64 = 0;
@@ -858,6 +858,29 @@ mod tests {
         assert!(fdc.take_drive_access());
         fdc.format_track(0, 0, &[(0, 0, 1, 2)], 2, 0xF6, true);
         assert!(fdc.take_drive_access());
+    }
+
+    #[test]
+    fn data_rate_of_single_sided_media_follows_their_density() {
+        for (media_byte, accepted) in [
+            (
+                0x30,
+                &[FdcDataRate::Rate250Kbps, FdcDataRate::Rate300Kbps][..],
+            ),
+            (0x40, &[FdcDataRate::Rate250Kbps][..]),
+        ] {
+            let image =
+                FloppyImage::from_d88_bytes(&build_single_sided_d88(media_byte, 40, 1)).unwrap();
+            let mut fdc = AtFloppyController::new();
+            fdc.insert_drive(0, image, None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
+            for select_bits in 0..4 {
+                fdc.write_ccr(select_bits);
+                assert_eq!(
+                    fdc.data_rate_matches(0),
+                    accepted.contains(&fdc.data_rate())
+                );
+            }
+        }
     }
 
     #[test]

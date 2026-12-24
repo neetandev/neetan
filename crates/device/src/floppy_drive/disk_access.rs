@@ -33,7 +33,10 @@ pub fn index_position(position: u64, pulses: u64) -> u64 {
 pub fn recorded_density(image: &FloppyImage) -> MediaDensity {
     match image.media_type {
         D88MediaType::Disk2HD => MediaDensity::High,
-        D88MediaType::Disk2DD | D88MediaType::Disk2D => MediaDensity::Double,
+        D88MediaType::Disk1D
+        | D88MediaType::Disk1DD
+        | D88MediaType::Disk2D
+        | D88MediaType::Disk2DD => MediaDensity::Double,
     }
 }
 

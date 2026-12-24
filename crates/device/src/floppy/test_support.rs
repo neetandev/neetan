@@ -133,3 +133,43 @@ pub(crate) fn build_mixed_track() -> FloppyImage {
     let mfm = (2..=8).map(|record| (true, record, 3, record));
     build_mode_track(&fm.chain(mfm).collect::<Vec<_>>())
 }
+
+/// Sectors on each track of [`build_single_sided_d88`].
+pub(crate) const SINGLE_SIDED_SECTORS_PER_TRACK: usize = 16;
+
+/// Bytes of a track of [`build_single_sided_d88`]: 16 sector headers of 16
+/// bytes with 256 bytes of data each.
+pub(crate) const SINGLE_SIDED_TRACK_BYTES: usize = SINGLE_SIDED_SECTORS_PER_TRACK * (16 + 256);
+
+/// Offset of the first track in a D88 image.
+pub(crate) const D88_FIRST_TRACK_OFFSET: usize = 0x2B0;
+
+/// Builds the bytes of a D88 image with the media byte and side 0 of
+/// `cylinders` cylinders. The track of a cylinder is in the table slot
+/// `cylinder * slots_per_cylinder`. Every data byte holds the cylinder number.
+pub(crate) fn build_single_sided_d88(
+    media_byte: u8,
+    cylinders: u8,
+    slots_per_cylinder: usize,
+) -> Vec<u8> {
+    let mut image = vec![0u8; D88_FIRST_TRACK_OFFSET];
+    image[0x1B] = media_byte;
+    for cylinder in 0..cylinders {
+        let pointer = 0x20 + usize::from(cylinder) * slots_per_cylinder * 4;
+        let track_offset = image.len() as u32;
+        image[pointer..pointer + 4].copy_from_slice(&track_offset.to_le_bytes());
+        for record in 1..=SINGLE_SIDED_SECTORS_PER_TRACK as u8 {
+            let mut header = [0u8; 16];
+            header[0] = cylinder;
+            header[2] = record;
+            header[3] = 1;
+            header[4] = SINGLE_SIDED_SECTORS_PER_TRACK as u8;
+            header[0x0F] = 1;
+            image.extend_from_slice(&header);
+            image.extend_from_slice(&[cylinder; 256]);
+        }
+    }
+    let disk_size = image.len() as u32;
+    image[0x1C..0x20].copy_from_slice(&disk_size.to_le_bytes());
+    image
+}
