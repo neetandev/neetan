@@ -610,6 +610,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
             | MachineModel::PC9821AP => 0x03,
         };
 
+        // F144_SUP (0x05AE): drives with 1.44 MB access in bits 0-3.
+        self.memory.state.ram[0x05AE] = match self.machine_model.has_1440k_floppy_drives() {
+            false => 0x00,
+            true => 0x03,
+        };
+
         // Keyboard shift table pointer -> ROM shift table at FD80:0B28.
         let keyboard_rom_offset = match self.machine_model {
             MachineModel::PC9801F => KEYBOARD_ROM_OFFSET_F,

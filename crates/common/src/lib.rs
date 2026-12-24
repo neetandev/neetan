@@ -840,6 +840,16 @@ impl MachineModel {
         }
     }
 
+    /// Returns whether the built-in floppy drives of this machine take 1.44 MB disks.
+    pub const fn has_1440k_floppy_drives(self) -> bool {
+        match self {
+            Self::PC9801F | Self::PC9801VM | Self::PC9801VX | Self::PC9801RS | Self::PC9801RA => {
+                false
+            }
+            Self::PC9821AS | Self::PC9821AP => true,
+        }
+    }
+
     /// Returns whether this machine uses dual-bank BIOS ROM.
     pub const fn is_dual_bank_bios(self) -> bool {
         match self {

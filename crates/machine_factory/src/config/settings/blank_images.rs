@@ -107,22 +107,20 @@ const fn hard_disk(size: HddSizeType, extensions: &'static [&'static str]) -> Bl
     }
 }
 
-/// The PC-98 models with a SASI hard disk interface.
+/// The PC-9801 models, with a SASI hard disk interface.
 const PC9801_MODELS: &[&str] = &["PC9801F", "PC9801VM", "PC9801VX", "PC9801RS", "PC9801RA"];
-/// The PC-98 models with an IDE hard disk interface.
+/// The PC-9821 models, with an IDE hard disk interface and 1.44 MB floppy disk drives.
 const PC9821_MODELS: &[&str] = &["PC9821AS", "PC9821AP"];
-/// Every PC-98 model.
-const PC98_MODELS: &[&str] = &[
-    "PC9801F", "PC9801VM", "PC9801VX", "PC9801RS", "PC9801RA", "PC9821AS", "PC9821AP",
-];
 /// The PC-88 models.
 const PC88_MODELS: &[&str] = &["PC8801MC"];
 /// The PC-88VA models.
 const PC88VA_MODELS: &[&str] = &["PC88VA2"];
 /// The FM Towns models.
 const TOWNS_MODELS: &[&str] = &["FMTowns", "FMTownsIICX", "FMTownsIIMX"];
-/// The X1 models.
-const X1_MODELS: &[&str] = &["X1", "X1TURBO"];
+/// The X1 models with 2D floppy disk drives.
+const X1_MODELS: &[&str] = &["X1"];
+/// The X1 models with 2D and 2DD floppy disk drives.
+const X1_TURBO_MODELS: &[&str] = &["X1TURBO"];
 /// The FM-7 models.
 const FM7_MODELS: &[&str] = &["FM7", "FM77AV"];
 /// Every X68000 model.
@@ -136,18 +134,48 @@ const AT_MODELS: &[&str] = &["AT486DX50", "AT486DX66"];
 
 /// The 2HD 1.2 MB D88 floppy disk.
 const HD2_D88_IMAGES: &[BlankImage] = &[d88_floppy(FddType::Hd2)];
-/// The floppy disks of the PC-98: 2HD 1.2 MB as a D88 and as an FDI.
-const PC98_FLOPPY_IMAGES: &[BlankImage] = &[d88_floppy(FddType::Hd2), fdi_floppy(FddType::Hd2)];
+/// The floppy disks of the PC-9801: 2HD 1.2 MB and 2DD 640 KB, each as a D88 and as an FDI, then
+/// the other 2DD, 2HD and 2HC layouts.
+const PC9801_FLOPPY_IMAGES: &[BlankImage] = &[
+    d88_floppy(FddType::Hd2),
+    fdi_floppy(FddType::Hd2),
+    d88_floppy(FddType::Dd2),
+    fdi_floppy(FddType::Dd2),
+    d88_floppy(FddType::Dd2Fmt512),
+    d88_floppy(FddType::Dd2Fmt720),
+    d88_floppy(FddType::Hd2Fmt256),
+    d88_floppy(FddType::Hc2),
+];
+/// The floppy disks of the PC-9821: the disks of the PC-9801 and 2HD 1.44 MB.
+const PC9821_FLOPPY_IMAGES: &[BlankImage] = &[
+    d88_floppy(FddType::Hd2),
+    fdi_floppy(FddType::Hd2),
+    d88_floppy(FddType::Dd2),
+    fdi_floppy(FddType::Dd2),
+    d88_floppy(FddType::Dd2Fmt512),
+    d88_floppy(FddType::Dd2Fmt720),
+    d88_floppy(FddType::Hd2Fmt256),
+    d88_floppy(FddType::Hc2),
+    d88_floppy(FddType::Hd2Fmt144),
+];
 /// The 2D 320 KB D88 floppy disk.
 const D2_D88_IMAGES: &[BlankImage] = &[d88_floppy(FddType::D2)];
-/// The floppy disks of the PC-88: 2D and 2HD.
-const PC88_FLOPPY_IMAGES: &[BlankImage] = &[d88_floppy(FddType::D2), d88_floppy(FddType::Hd2)];
-/// The floppy disks of the PC-88VA: 2HD, 2DD and 2D.
+/// The floppy disks of the PC-88: 2D, 2HD 1.2 MB, 2DD and 2HD 1 MB.
+const PC88_FLOPPY_IMAGES: &[BlankImage] = &[
+    d88_floppy(FddType::D2),
+    d88_floppy(FddType::Hd2),
+    d88_floppy(FddType::Dd2),
+    d88_floppy(FddType::Hd2Fmt256),
+];
+/// The floppy disks of the PC-88VA: 2HD 1.2 MB, 2DD, 2D and 2HD 1 MB.
 const PC88VA_FLOPPY_IMAGES: &[BlankImage] = &[
     d88_floppy(FddType::Hd2),
     d88_floppy(FddType::Dd2),
     d88_floppy(FddType::D2),
+    d88_floppy(FddType::Hd2Fmt256),
 ];
+/// The floppy disks of the X1 turbo: 2D and 2DD.
+const X1_TURBO_FLOPPY_IMAGES: &[BlankImage] = &[d88_floppy(FddType::D2), d88_floppy(FddType::Dd2)];
 /// The floppy disks of the MSX: 2DD 720 KB as a raw DSK and as a D88.
 const MSX_FLOPPY_IMAGES: &[BlankImage] = &[
     BlankImage {
@@ -288,13 +316,15 @@ const fn hard_disk_images(
 
 /// The blank images of every drive kind, family and model.
 pub const BLANK_IMAGES: &[BlankImages] = &[
-    floppy_images(Families::PC98, PC98_MODELS, PC98_FLOPPY_IMAGES),
+    floppy_images(Families::PC98, PC9801_MODELS, PC9801_FLOPPY_IMAGES),
+    floppy_images(Families::PC98, PC9821_MODELS, PC9821_FLOPPY_IMAGES),
     floppy_images(Families::PC88, PC88_MODELS, PC88_FLOPPY_IMAGES),
     floppy_images(Families::PC88VA, PC88VA_MODELS, PC88VA_FLOPPY_IMAGES),
     floppy_images(Families::PC60, PC60_FDD_MODELS, D2_D88_IMAGES),
     floppy_images(Families::MSX, MSX_FDD_MODELS, MSX_FLOPPY_IMAGES),
     floppy_images(Families::TOWNS, TOWNS_MODELS, HD2_D88_IMAGES),
     floppy_images(Families::X1, X1_MODELS, D2_D88_IMAGES),
+    floppy_images(Families::X1, X1_TURBO_MODELS, X1_TURBO_FLOPPY_IMAGES),
     floppy_images(Families::FM7, FM7_MODELS, D2_D88_IMAGES),
     floppy_images(Families::X68K, X68K_MODELS, X68K_FLOPPY_IMAGES),
     floppy_images(Families::AT, AT_MODELS, AT_FLOPPY_IMAGES),
@@ -557,6 +587,93 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Checks that both floppy drives of every model in `models` offer the formats and extensions
+    /// of `expected` in their order, with the first one as the default.
+    fn check_floppy_images(target: Target, models: &[&str], expected: &[(FddType, &str)]) {
+        for model in models {
+            for key in FLOPPY_KEYS {
+                let entry =
+                    blank_images_for_id(FLOPPY_ID, target, key, model).expect("floppy images");
+                let images: Vec<(BlankFormat, &[&str])> = entry
+                    .images
+                    .iter()
+                    .map(|image| (image.format, image.extensions))
+                    .collect();
+                let expected: Vec<(BlankFormat, &[&str])> = expected
+                    .iter()
+                    .map(|(format, extension)| {
+                        (
+                            BlankFormat::Floppy(*format),
+                            std::slice::from_ref(extension),
+                        )
+                    })
+                    .collect();
+                assert_eq!(images, expected, "{model} {key}");
+                assert_eq!(entry.default, 0, "{model} {key}");
+                assert_eq!(entry.separator_after, None, "{model} {key}");
+            }
+        }
+    }
+
+    /// Verifies the blank floppy disks of the PC-98. Only the PC-9821 models offer 2HD 1.44 MB.
+    #[test]
+    fn the_pc98_floppy_disks_have_1440k_only_on_the_pc9821() {
+        let pc9801 = [
+            (FddType::Hd2, "d88"),
+            (FddType::Hd2, "fdi"),
+            (FddType::Dd2, "d88"),
+            (FddType::Dd2, "fdi"),
+            (FddType::Dd2Fmt512, "d88"),
+            (FddType::Dd2Fmt720, "d88"),
+            (FddType::Hd2Fmt256, "d88"),
+            (FddType::Hc2, "d88"),
+        ];
+        let mut pc9821 = pc9801.to_vec();
+        pc9821.push((FddType::Hd2Fmt144, "d88"));
+        check_floppy_images(
+            Target::Pc98,
+            &["PC9801F", "PC9801VM", "PC9801VX", "PC9801RS", "PC9801RA"],
+            &pc9801,
+        );
+        check_floppy_images(Target::Pc98, &["PC9821AS", "PC9821AP"], &pc9821);
+    }
+
+    /// Verifies the blank floppy disks of the PC-88 and the PC-88VA.
+    #[test]
+    fn the_pc88_and_pc88va_floppy_disks_cover_both_2hd_layouts() {
+        check_floppy_images(
+            Target::Pc88,
+            &["PC8801MC"],
+            &[
+                (FddType::D2, "d88"),
+                (FddType::Hd2, "d88"),
+                (FddType::Dd2, "d88"),
+                (FddType::Hd2Fmt256, "d88"),
+            ],
+        );
+        check_floppy_images(
+            Target::Pc88Va,
+            &["PC88VA2"],
+            &[
+                (FddType::Hd2, "d88"),
+                (FddType::Dd2, "d88"),
+                (FddType::D2, "d88"),
+                (FddType::Hd2Fmt256, "d88"),
+            ],
+        );
+    }
+
+    /// Verifies the blank floppy disks of the X1 models. Only the X1 turbo offers 2DD.
+    #[test]
+    fn the_x1_floppy_disks_have_2dd_only_on_the_turbo() {
+        check_floppy_images(Target::X1, &["X1"], &[(FddType::D2, "d88")]);
+        check_floppy_images(
+            Target::X1,
+            &["X1TURBO"],
+            &[(FddType::D2, "d88"), (FddType::Dd2, "d88")],
+        );
     }
 
     #[cfg(feature = "pc98")]

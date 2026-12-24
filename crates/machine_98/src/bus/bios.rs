@@ -457,8 +457,8 @@ mod tests {
     };
 
     use super::{
-        PAGE_ACCESSED, PAGE_DIRTY, hle_page_translate_read, hle_page_translate_write,
-        hle_read_dword, hle_write_dword,
+        PAGE_ACCESSED, PAGE_DIRTY, disk::SLAVE_PIC_MASK_FDC_640K, hle_page_translate_read,
+        hle_page_translate_write, hle_read_dword, hle_write_dword,
     };
     use crate::{Pc9801Bus, memory::Pc9801Memory, scheduler::Event98};
 
@@ -825,7 +825,7 @@ mod tests {
 
         let mut cpu = TestCpu::default();
         cpu.set_ax(0x4690);
-        cpu.set_bx(0);
+        cpu.set_bx(1024);
         cpu.set_cx(0x0300);
         cpu.set_dx(0x0001);
         cpu.set_bp(0);
@@ -1201,6 +1201,297 @@ mod tests {
     }
 
     #[test]
+    fn int1bh_fdd_sense_reports_the_drives_with_1440k_access() {
+        for (machine_model, sense, work_area) in [
+            (MachineModel::PC9801VM, 0x09, 0x00),
+            (MachineModel::PC9801VX, 0x09, 0x00),
+            (MachineModel::PC9801RS, 0x09, 0x00),
+            (MachineModel::PC9801RA, 0x09, 0x00),
+            (MachineModel::PC9821AS, 0x0D, 0x03),
+            (MachineModel::PC9821AP, 0x0D, 0x03),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+            bus.initialize_post_boot_state();
+            let floppy = test_floppy_from_tracks(test_track(0, 1..=18, 2), Vec::new());
+            bus.insert_floppy(0, floppy, None);
+            for device in [0x30, 0x90] {
+                for (command, expected) in [(0x04, 0x01), (0x84, 0x09), (0xC4, sense)] {
+                    assert_eq!(
+                        int1bh_floppy_call(&mut bus, (command, device), (0, 0, 0, 0), 0),
+                        expected,
+                        "{machine_model:?} {command:02X}h {device:02X}h"
+                    );
+                }
+            }
+            bus.eject_floppy(0);
+            int1bh_floppy_call(&mut bus, (0x04, 0x90), (0, 0, 0, 0), 0);
+            for device in [0x90, 0x10, 0x91] {
+                let not_ready = 0x60 | sense & 0x0C;
+                for (command, expected) in [(0x04, 0x60), (0x84, 0x68), (0xC4, not_ready)] {
+                    assert_eq!(
+                        int1bh_floppy_call(&mut bus, (command, device), (0, 0, 0, 0), 0),
+                        expected,
+                        "{machine_model:?} {command:02X}h {device:02X}h without a disk"
+                    );
+                }
+            }
+            for command in [0x04, 0x84, 0xC4] {
+                assert_eq!(
+                    int1bh_floppy_call(&mut bus, (command, 0x92), (0, 0, 0, 0), 0),
+                    0x60,
+                    "{machine_model:?} {command:02X}h without a drive"
+                );
+            }
+            assert_eq!(
+                bus.memory.state.ram[0x05AE], work_area,
+                "{machine_model:?} work area"
+            );
+        }
+    }
+
+    /// Formats track 0 of a blank disk with the INT 1Bh call AH, AL. The buffer
+    /// holds the IDs of `prepared` sectors and 77h behind them. Returns the
+    /// result, the C/H/R/N of each recorded sector and whether all are in MFM.
+    fn format_first_track(
+        bus: &mut Pc9801Bus<NoTrace>,
+        media_type: D88MediaType,
+        (ah, al): (u8, u8),
+        (prepared, size_code): (u8, u8),
+        bytes: u16,
+    ) -> (u8, Vec<[u8; 4]>, bool) {
+        bus.insert_floppy(
+            0,
+            test_floppy_of_media(media_type, Vec::new(), Vec::new()),
+            None,
+        );
+        for offset in 0..256 {
+            bus.write_byte(0x0002_0000 + offset, 0x77);
+        }
+        for index in 0..prepared {
+            for (offset, byte) in [0, 0, index + 1, size_code].into_iter().enumerate() {
+                let address = 0x0002_0000 + u32::from(index) * 4 + offset as u32;
+                bus.write_byte(address, byte);
+            }
+        }
+        let result = int1bh_floppy_call(bus, (ah, al), (0, 0, 0xE5, size_code), bytes);
+        let floppy = bus.floppy.drive(0).expect("the disk is inserted");
+        let sectors: Vec<_> = (0..floppy.sector_count(0))
+            .map(|index| floppy.sector_at_index(0, index).expect("the sector exists"))
+            .collect();
+        let identifiers = sectors
+            .iter()
+            .map(|sector| {
+                [
+                    sector.cylinder,
+                    sector.head,
+                    sector.record,
+                    sector.size_code,
+                ]
+            })
+            .collect();
+        let mfm = sectors
+            .iter()
+            .all(|sector| sector.mfm_flag != D88_SINGLE_DENSITY_FLAG);
+        (result, identifiers, mfm)
+    }
+
+    #[test]
+    fn int1bh_fdd_format_takes_the_sector_count_from_the_format_table() {
+        let models = [MachineModel::PC9801F, MachineModel::PC9821AP];
+        for (media_type, command, device, size_code, sectors) in [
+            (D88MediaType::Disk2HD, 0x5D, 0x90, 1, 26),
+            (D88MediaType::Disk2HD, 0x5D, 0x90, 2, 15),
+            (D88MediaType::Disk2HD, 0x5D, 0x90, 3, 8),
+            (D88MediaType::Disk2HD, 0x1D, 0x90, 0, 26),
+            (D88MediaType::Disk2HD, 0x1D, 0x90, 1, 15),
+            (D88MediaType::Disk2HD, 0x1D, 0x90, 2, 8),
+            (D88MediaType::Disk2HD, 0x5D, 0xF0, 1, 26),
+            (D88MediaType::Disk2HD, 0x5D, 0xF0, 3, 8),
+            (D88MediaType::Disk2HD, 0x5D, 0x30, 2, 18),
+            (D88MediaType::Disk2DD, 0x5D, 0x10, 1, 16),
+            (D88MediaType::Disk2DD, 0x5D, 0x10, 2, 9),
+            (D88MediaType::Disk2DD, 0x5D, 0x70, 1, 16),
+            (D88MediaType::Disk2DD, 0x5D, 0x70, 2, 9),
+            (D88MediaType::Disk2DD, 0x1D, 0x70, 0, 16),
+            (D88MediaType::Disk2D, 0x1D, 0x50, 1, 16),
+            (D88MediaType::Disk2D, 0x1D, 0x50, 2, 9),
+        ] {
+            for machine_model in models {
+                if machine_model == MachineModel::PC9801F && !matches!(device, 0x50 | 0x70 | 0x90) {
+                    continue;
+                }
+                let expected: Vec<_> = (1..=sectors).map(|r| [0, 0, r, size_code]).collect();
+                let mfm = command & 0x40 != 0 || device == 0x50;
+                for bytes in [
+                    u16::from(sectors) * 4,
+                    u16::from(sectors) << (7 + size_code),
+                ] {
+                    let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+                    bus.initialize_post_boot_state();
+                    bus.pic.state.chips[1].imr &= !SLAVE_PIC_MASK_FDC_640K;
+                    assert_eq!(
+                        format_first_track(
+                            &mut bus,
+                            media_type,
+                            (command, device),
+                            (sectors, size_code),
+                            bytes
+                        ),
+                        (0x00, expected.clone(), mfm),
+                        "{machine_model:?} {command:02X}h {device:02X}h, N={size_code}, BX={bytes}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_format_takes_the_sector_count_from_the_table_of_the_pointer() {
+        for (machine_model, device, media_type, pointer, sectors) in [
+            (
+                MachineModel::PC9821AP,
+                0x10,
+                D88MediaType::Disk2DD,
+                0x05CC,
+                8,
+            ),
+            (
+                MachineModel::PC9821AP,
+                0x90,
+                D88MediaType::Disk2HD,
+                0x05F8,
+                8,
+            ),
+            (
+                MachineModel::PC9801F,
+                0x70,
+                D88MediaType::Disk2DD,
+                0x05CC,
+                9,
+            ),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+            bus.initialize_post_boot_state();
+            write_bus_dword(&mut bus, pointer, 0x3000_0000);
+            write_bus_word(&mut bus, 0x0003_0000, 0x0010);
+            bus.write_byte(0x0003_0010 + 2 * 8 + 2, 8);
+            let (result, identifiers, _) =
+                format_first_track(&mut bus, media_type, (0x5D, device), (9, 2), 36);
+            assert_eq!(
+                (result, identifiers.len()),
+                (0x00, sectors),
+                "{machine_model:?} {device:02X}h"
+            );
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_format_records_zeros_for_the_id_bytes_after_the_terminal_count() {
+        const FILL: [u8; 4] = [0x77; 4];
+        for (bytes, last) in [
+            (30, vec![[0, 0, 0, 0], [0, 0, 0, 0]]),
+            (32, vec![[0, 0, 8, 2], [0, 0, 0, 0]]),
+            (36, vec![[0, 0, 8, 2], FILL]),
+            (0, vec![[0, 0, 8, 2], FILL]),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::Low, 48_000);
+            bus.initialize_post_boot_state();
+            let (status, identifiers, _) =
+                format_first_track(&mut bus, D88MediaType::Disk2DD, (0x5D, 0x10), (8, 2), bytes);
+            assert_eq!(status, 0x00, "BX={bytes}");
+            assert_eq!(identifiers.len(), 9, "BX={bytes}");
+            assert_eq!(identifiers[7..], last, "BX={bytes}");
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_sense_of_the_pc9801f_reports_no_dual_mode_drive() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::Low, 48_000);
+        bus.initialize_post_boot_state();
+        for command in [0x04, 0x84, 0xC4] {
+            let floppy = test_floppy_from_tracks(test_track(0, 1..=8, 3), Vec::new());
+            bus.insert_floppy(0, floppy, None);
+            int1bh_floppy_call(&mut bus, (0x04, 0x90), (0, 0, 0, 0), 0);
+            let present = int1bh_floppy_call(&mut bus, (command, 0x90), (0, 0, 0, 0), 0);
+            bus.eject_floppy(0);
+            int1bh_floppy_call(&mut bus, (0x04, 0x90), (0, 0, 0, 0), 0);
+            let empty = int1bh_floppy_call(&mut bus, (command, 0x90), (0, 0, 0, 0), 0);
+            assert_eq!((present, empty), (0x01, 0x60), "{command:02X}h");
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_calls_accept_every_size_code() {
+        for machine_model in [MachineModel::PC9801F, MachineModel::PC9821AP] {
+            for (command, invalid_size_code_result) in [
+                (0x51, 0xC0),
+                (0x52, 0x00),
+                (0x55, 0xC0),
+                (0x56, 0xC0),
+                (0x5D, 0x00),
+            ] {
+                let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+                bus.initialize_post_boot_state();
+                for size_code in 0..=0xFF {
+                    let floppy = test_floppy_from_tracks(test_track(0, 1..=8, 3), Vec::new());
+                    bus.insert_floppy(0, floppy, None);
+                    let sector = (0, 0, 1, size_code);
+                    let result = int1bh_floppy_call(&mut bus, (command, 0x90), sector, 1024);
+                    if size_code == 57 {
+                        assert_eq!(
+                            result, invalid_size_code_result,
+                            "{machine_model:?} {command:02X}h"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_calls_reject_a_buffer_across_a_64_kb_boundary() {
+        const FORMAT: u8 = 0x5D;
+        for command in [0x51, 0x52, 0x55, 0x56, FORMAT] {
+            let length = if command == FORMAT { 36 } else { 512 };
+            // A BX of zero transfers 64 KB. The other calls end at the last
+            // sector of the track.
+            let result_64k = if command == FORMAT { 0x00 } else { 0x30 };
+            for (segment, offset, bytes, result) in [
+                (0x2100, 0xFFF0, length, 0x00),
+                (0x1FFF, 0x0000, length, 0x20),
+                (0x1000, 0u16.wrapping_sub(length), length, 0x00),
+                (0x1000, 1u16.wrapping_sub(length), length, 0x20),
+                (0x1F00, 0x1000 - length, length, 0x00),
+                (0x1F00, 0x1001 - length, length, 0x20),
+                (0x2000, 0x0000, 0, result_64k),
+                (0x2001, 0x0000, 0, 0x20),
+                (0x1FFF, 0x0010, 0, result_64k),
+            ] {
+                let mut bus =
+                    Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::Low, 48_000);
+                bus.initialize_post_boot_state();
+                let track = test_track(0, 1..=9, 2);
+                let floppy = test_floppy_of_media(D88MediaType::Disk2DD, track, Vec::new());
+                bus.insert_floppy(0, floppy, None);
+                let mut cpu = TestCpu::default();
+                cpu.set_ax(u16::from(command) << 8 | 0x10);
+                cpu.set_bx(bytes);
+                cpu.set_cx(0x0200);
+                cpu.set_dx(0x0001);
+                cpu.set_bp(offset);
+                cpu.set_es(segment);
+                cpu.set_segment_base_for_test(SegmentRegister::ES, u32::from(segment) << 4);
+                bus.hle_int1bh(&mut cpu);
+                assert_eq!(
+                    cpu.ah(),
+                    result,
+                    "{command:02X}h {segment:04X}:{offset:04X}, BX={bytes}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn int1bh_fdd_transfer_of_a_1440k_disk_ends_at_sector_18() {
         for machine_model in [MachineModel::PC9801RA, MachineModel::PC9821AS] {
             for device in [0x30, 0xB0] {
@@ -1255,7 +1546,7 @@ mod tests {
                 floppy,
                 command,
                 first: (0, 1),
-                bytes: 0,
+                bytes: 128,
                 result,
                 transferred,
             };
@@ -1385,7 +1676,7 @@ mod tests {
                 floppy,
                 command: (modifiers, 0x90),
                 first: (0, record),
-                bytes: 0,
+                bytes: 128,
                 result,
                 transferred,
             };
@@ -1985,7 +2276,7 @@ mod tests {
 
         let mut cpu = TestCpu::default();
         cpu.set_ax(0x4690);
-        cpu.set_bx(0);
+        cpu.set_bx(1024);
         cpu.set_cx(0x0300);
         cpu.set_dx(0x0001);
         cpu.set_bp(0);

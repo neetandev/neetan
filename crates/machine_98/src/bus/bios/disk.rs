@@ -42,6 +42,10 @@ const FDD_RESULT_CONTROL_MARK: u8 = 0x10;
 /// track.
 const FDD_RESULT_END_OF_CYLINDER: u8 = 0x30;
 
+/// INT 1Bh floppy result of a buffer that crosses a 64 KB boundary of the
+/// address space.
+const FDD_RESULT_DMA_BOUNDARY: u8 = 0x20;
+
 /// INT 1Bh floppy result of a call that the BIOS rejects before any disk
 /// access.
 const FDD_RESULT_EQUIPMENT_CHECK: u8 = 0x40;
@@ -67,6 +71,12 @@ const FORMAT_TABLE_SIZE_CODE_STRIDE: u16 = 8;
 /// Offset of the FM entry in the format table entries of a size code.
 const FORMAT_TABLE_FM_ENTRY: u16 = 4;
 
+/// Offset of the last sector of a read or write in a format table entry.
+const FORMAT_TABLE_END_OF_TRACK: u16 = 0;
+
+/// Offset of the sector count of a format in a format table entry.
+const FORMAT_TABLE_FORMAT_SECTORS: u16 = 2;
+
 /// Registers of an INT 1Bh floppy call.
 pub(in crate::bus) struct FddCall {
     /// Command and its MT, MF, retry and seek bits in AH.
@@ -83,8 +93,6 @@ pub(in crate::bus) struct FddCall {
     pub(in crate::bus) record: u8,
     /// Size code in CH.
     pub(in crate::bus) size_code: u8,
-    /// Offset of the buffer in BP.
-    pub(in crate::bus) buffer_offset: u16,
     /// Linear address of the buffer ES:BP.
     pub(in crate::bus) buffer_address: u32,
 }
@@ -193,7 +201,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             head: cpu.dh(),
             record: cpu.dl(),
             size_code: cpu.ch(),
-            buffer_offset: cpu.bp(),
             buffer_address: self.hle_linear_address(cpu, SegmentRegister::ES, u32::from(cpu.bp())),
         };
         match function {
@@ -225,18 +232,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             0x04 => {
                 // Sense: return drive status.
+                let capabilities = self.fdd_sense_capabilities(cpu.ax(), drive);
                 if !self.floppy.has_drive(drive) {
-                    0x60
+                    0x60 | capabilities
                 } else {
-                    let mut result = 0x00u8;
+                    let mut result = 0x01 | capabilities;
                     if self.floppy.is_write_protected(drive) {
                         result |= 0x10;
-                    }
-                    // Bit 0 = disk present.
-                    result |= 0x01;
-                    // Report dual-mode drive (1MB/640KB) for extended sense.
-                    if (cpu.ax() & 0x8F40) == 0x8400 {
-                        result |= 0x08;
                     }
                     result
                 }
@@ -257,19 +259,38 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 cpu.set_ch(call.size_code);
                 result
             }
-            0x01 => {
-                // Verify: no-op.
-                if !self.floppy.has_drive(drive) {
-                    return 0x60;
-                }
-                0x00
-            }
+            0x01 => self.int1bh_fdd_verify(&call, drive),
             0x0D => self.int1bh_fdd_format(&call, drive),
             0x0E => {
                 // Set density.
                 0x00
             }
             _ => FDD_RESULT_EQUIPMENT_CHECK,
+        }
+    }
+
+    /// Returns the drive capability bits of the INT 1Bh sense (04h) with `ax`.
+    /// The bits are independent of the disk. 84h and C4h report a drive for
+    /// 1 MB and 640 KB disks in bit 3. C4h reports a drive with 1.44 MB access
+    /// in bit 2. The PC-9801F has separate drives for 1 MB and 640 KB.
+    pub(in crate::bus) fn fdd_sense_capabilities(&self, ax: u16, drive: usize) -> u8 {
+        let dual_mode_drives = match self.machine_model {
+            MachineModel::PC9801F => false,
+            MachineModel::PC9801VM
+            | MachineModel::PC9801VX
+            | MachineModel::PC9801RS
+            | MachineModel::PC9801RA
+            | MachineModel::PC9821AS
+            | MachineModel::PC9821AP => true,
+        };
+        let equipped = self.floppy.fdc_1mb().state.drive_equipped & (1 << drive) != 0;
+        if !dual_mode_drives || !equipped || (ax & 0x8F40) != 0x8400 {
+            return 0x00;
+        }
+        if ax & 0x4000 != 0 && self.machine_model.has_1440k_floppy_drives() {
+            0x0C
+        } else {
+            0x08
         }
     }
 
@@ -282,15 +303,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if self.floppy.is_write_protected(drive) {
             return 0x70;
         }
-        let sector_size = 128usize << call.size_code;
-        let size = match call.transfer_bytes {
-            0 => sector_size,
-            transfer_bytes => usize::from(transfer_bytes),
+        let sector_size = Self::fdd_sector_size(call);
+        let Some(size) = Self::fdd_dma_length(call) else {
+            return FDD_RESULT_DMA_BOUNDARY;
         };
-        let buffer_offset = call.buffer_offset;
-        if Self::fdd_buffer_segment_wraps(buffer_offset, size) {
-            return 0x20;
-        }
         let buffer_address = call.buffer_address;
         let mut position = self.fdd_first_sector(call, drive);
 
@@ -338,15 +354,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if !self.floppy.has_drive(drive) {
             return 0x60;
         }
-        let sector_size = 128usize << call.size_code;
-        let size = match call.transfer_bytes {
-            0 => sector_size,
-            transfer_bytes => usize::from(transfer_bytes),
+        let sector_size = Self::fdd_sector_size(call);
+        let Some(size) = Self::fdd_dma_length(call) else {
+            return FDD_RESULT_DMA_BOUNDARY;
         };
-        let buffer_offset = call.buffer_offset;
-        if Self::fdd_buffer_segment_wraps(buffer_offset, size) {
-            return 0x20;
-        }
         let buffer_address = call.buffer_address;
         let mut position = self.fdd_first_sector(call, drive);
 
@@ -379,7 +390,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Runs the INT 1Bh format (0Dh). The buffer holds the C/H/R/N of each
-    /// sector.
+    /// sector. The format table gives the number of sectors. The terminal count
+    /// ends the transfer after BX bytes. The FDC records 00h for the ID bytes
+    /// after the terminal count.
     pub(in crate::bus) fn int1bh_fdd_format(&mut self, call: &FddCall, drive: usize) -> u8 {
         if !self.floppy.has_drive(drive) {
             return 0x60;
@@ -387,21 +400,32 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if self.floppy.is_write_protected(drive) {
             return 0x70;
         }
+        let Some(transfer_bytes) = Self::fdd_dma_length(call) else {
+            return FDD_RESULT_DMA_BOUNDARY;
+        };
         if call.command & 0x10 != 0 {
             self.fdd_seek_cylinder[drive] = call.cylinder;
         }
         let physical_head = (call.head ^ (call.device >> 2)) & 1;
         let track_index =
             usize::from(self.fdd_seek_cylinder[drive]) * 2 + usize::from(physical_head);
-        let sector_count = u32::from(call.transfer_bytes / 4);
+        let sector_count =
+            u32::from(self.fdd_format_table_byte(call, drive, FORMAT_TABLE_FORMAT_SECTORS));
+        let mut identifier_byte = |index: u32| {
+            if index < transfer_bytes as u32 {
+                self.read_mem_byte(call.buffer_address + index)
+            } else {
+                0x00
+            }
+        };
         let identifiers: Vec<(u8, u8, u8, u8)> = (0..sector_count)
-            .map(|index| {
-                let base = call.buffer_address + index * 4;
+            .map(|sector| {
+                let base = sector * 4;
                 (
-                    self.read_mem_byte(base),
-                    self.read_mem_byte(base + 1),
-                    self.read_mem_byte(base + 2),
-                    self.read_mem_byte(base + 3),
+                    identifier_byte(base),
+                    identifier_byte(base + 1),
+                    identifier_byte(base + 2),
+                    identifier_byte(base + 3),
                 )
             })
             .collect();
@@ -473,23 +497,23 @@ impl<T: TraceSink> Pc9801Bus<T> {
             head: call.head,
             record: call.record,
             size_code: call.size_code,
-            end_of_track: self.fdd_end_of_track(call, drive),
+            end_of_track: self.fdd_format_table_byte(call, drive, FORMAT_TABLE_END_OF_TRACK),
             multi_track: call.command & 0x80 != 0,
         }
     }
 
-    /// Returns the record number of the last sector of a track. The BIOS takes
-    /// it from the format table of the device type in AL, the drive, the size
-    /// code in CH and the recording mode. Far pointers in the work area locate
-    /// the tables of 1 MB and 640 KB. The work area of the PC-9801F holds no
-    /// pointers. The 1.44 MB table has no pointer on any model. The 320 KB
-    /// drive has the sector counts of the 640 KB table.
-    fn fdd_end_of_track(&mut self, call: &FddCall, drive: usize) -> u8 {
+    /// Returns the byte at `field` of a format table entry. The device type in
+    /// AL, the drive, the size code in CH and the recording mode select the
+    /// entry. Far pointers in the work area locate the tables of 1 MB and
+    /// 640 KB. The work area of the PC-9801F holds no pointers. The 1.44 MB
+    /// table has no pointer on any model. The 320 KB drive has the sector
+    /// counts of the 640 KB table.
+    fn fdd_format_table_byte(&mut self, call: &FddCall, drive: usize, field: u16) -> u8 {
         let mode_entry = match Self::fdd_command_encoding(call) {
             TrackEncoding::Mfm => 0,
             TrackEncoding::Fm => FORMAT_TABLE_FM_ENTRY,
         };
-        let entry = u16::from(call.size_code) * FORMAT_TABLE_SIZE_CODE_STRIDE + mode_entry;
+        let entry = u16::from(call.size_code) * FORMAT_TABLE_SIZE_CODE_STRIDE + mode_entry + field;
         let constant_entry = |table: &[u8; 32]| table.get(usize::from(entry)).copied().unwrap_or(0);
         let (pointer, constant_table) = match call.device & 0xF0 {
             0x30 | 0xB0 => return constant_entry(&FORMAT_TABLE_1440K),
@@ -541,16 +565,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         let ah = call.command;
         let head = (call.head ^ (call.device >> 2)) & 1;
-        let field_length = 128usize << call.size_code.min(MAX_SIZE_CODE);
-        let buffer_offset = call.buffer_offset;
+        let field_length = Self::fdd_sector_size(call);
         let buffer_address = call.buffer_address;
-        let size = match call.transfer_bytes {
-            0 => field_length,
-            transfer_bytes => usize::from(transfer_bytes),
+        let Some(size) = Self::fdd_dma_length(call) else {
+            return FDD_RESULT_DMA_BOUNDARY;
         };
-        if Self::fdd_buffer_segment_wraps(buffer_offset, size) {
-            return 0x00;
-        }
         if ah & 0x10 != 0 {
             self.fdd_seek_cylinder[drive] = call.cylinder;
         }
@@ -759,13 +778,20 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    fn fdd_buffer_segment_wraps(buffer_offset: u16, size: usize) -> bool {
-        if size == 0 {
-            return false;
-        }
-        let start = u32::from(buffer_offset);
-        let end = start.wrapping_add(size as u32 - 1);
-        (start & 0xFFFF) > (end & 0xFFFF)
+    /// Returns the number of bytes in a sector of the size code in CH. The FDC
+    /// counts the bytes of the size code 7 for each larger size code.
+    fn fdd_sector_size(call: &FddCall) -> usize {
+        128 << call.size_code.min(MAX_SIZE_CODE)
+    }
+
+    /// Returns the number of bytes of the DMA transfer of a call. A BX of zero
+    /// transfers 64 KB. Returns `None` for a buffer that crosses a 64 KB
+    /// boundary of the address space. The DMA controller cannot cross it.
+    fn fdd_dma_length(call: &FddCall) -> Option<usize> {
+        let last_byte = call.transfer_bytes.wrapping_sub(1);
+        (call.buffer_address as u16)
+            .checked_add(last_byte)
+            .map(|_| usize::from(last_byte) + 1)
     }
 
     fn int1bh_hdd(&mut self, cpu: &mut impl Cpu, function: u8) {
