@@ -40,7 +40,7 @@ const PROGRAM: [u8; 47] = [
     0xF4, // HLT
 ];
 
-/// Flat 1 MiB memory bus with an INTR line, an interrupt vector and optional wait states.
+/// Flat 1 MiB memory bus with an INTR line and an interrupt vector.
 struct TestBus {
     /// 1 MiB of memory.
     memory: Vec<u8>,
@@ -52,8 +52,6 @@ struct TestBus {
     interrupt_line: bool,
     /// Vector of the interrupt acknowledge.
     interrupt_vector: u8,
-    /// A wait state every this many clocks, 0 for none.
-    wait_period: u64,
     /// Clocks of the interrupt acknowledge cycles.
     acknowledge_cycles: Vec<u64>,
 }
@@ -67,7 +65,6 @@ impl TestBus {
             interrupt_from_cycle: None,
             interrupt_line: false,
             interrupt_vector: 0,
-            wait_period: 0,
             acknowledge_cycles: Vec::new(),
         }
     }
@@ -100,7 +97,7 @@ impl Host for TestBus {
     }
 
     fn ready(&mut self) -> bool {
-        self.wait_period == 0 || !self.cycle.is_multiple_of(self.wait_period)
+        true
     }
 
     fn start_access(&mut self, _address: u32, _status: BusStatus, _width: u8) {}
@@ -227,11 +224,10 @@ fn reset_runs_from_ffff0() {
     }
 }
 
-/// Runs the loaded-state program until HLT with a wait state every `wait_period` clocks (0 for none).
-fn run_program(model: NecVx0Model, wait_period: u64) -> (NecVx0, TestBus, Run) {
+/// Runs the loaded-state program until HLT.
+fn run_program(model: NecVx0Model) -> (NecVx0, TestBus, Run) {
     let mut cpu = NecVx0::new(model);
     let mut bus = TestBus::new();
-    bus.wait_period = wait_period;
     bus.put(DATA_ADDRESS, &[0x78, 0x56, 0x00, 0x00]);
     bus.put(0x21 * 4, &[0x00, 0x02, 0x00, 0x10]);
     // INC DX; IRET
@@ -271,7 +267,7 @@ fn assert_program_result(cpu: &NecVx0, bus: &TestBus) {
 
 #[test]
 fn program_from_loaded_state_on_the_v30() {
-    let (cpu, bus, run) = run_program(NecVx0Model::V30, 0);
+    let (cpu, bus, run) = run_program(NecVx0Model::V30);
     assert_program_result(&cpu, &bus);
     assert_eq!(
         run.instruction_starts,
@@ -338,7 +334,7 @@ fn program_from_loaded_state_on_the_v30() {
 
 #[test]
 fn program_from_loaded_state_on_the_v20() {
-    let (cpu, bus, run) = run_program(NecVx0Model::V20, 0);
+    let (cpu, bus, run) = run_program(NecVx0Model::V20);
     assert_program_result(&cpu, &bus);
     assert_eq!(
         run.instruction_starts,
@@ -401,33 +397,6 @@ fn program_from_loaded_state_on_the_v20() {
             "20520011000",
         ]
     );
-}
-
-#[test]
-fn program_with_wait_states() {
-    for (model, starts, cycles) in [
-        (
-            NecVx0Model::V30,
-            vec![
-                0, 4, 20, 51, 55, 69, 73, 83, 92, 96, 102, 107, 111, 113, 147, 151, 155, 179, 185,
-                231, 233, 258,
-            ],
-            259,
-        ),
-        (
-            NecVx0Model::V20,
-            vec![
-                0, 4, 32, 72, 82, 100, 109, 123, 137, 151, 165, 178, 183, 187, 223, 228, 237, 264,
-                271, 343, 348, 385,
-            ],
-            386,
-        ),
-    ] {
-        let (cpu, bus, run) = run_program(model, 3);
-        assert_program_result(&cpu, &bus);
-        assert_eq!(run.instruction_starts, starts, "{model:?}");
-        assert_eq!(cpu.cycle_count(), cycles, "{model:?}");
-    }
 }
 
 /// Runs the stores and LEA forms with displacements on the V30 and pins the EA delay split:

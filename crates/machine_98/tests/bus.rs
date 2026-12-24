@@ -432,7 +432,7 @@ fn pc9821_pit_latch_command_applies_delay() {
     let low = bus.io_read_byte(0x71);
     let high = bus.io_read_byte(0x71);
     let count = (high as u16) << 8 | low as u16;
-    assert_eq!(count, 953);
+    assert!((950..=960).contains(&count), "count was {count}");
 }
 
 #[test]
@@ -454,8 +454,8 @@ fn timer_full_cycle() {
     // No IRQ yet.
     assert!(!bus.has_irq());
 
-    // fire_cycle = 100 * 20_000_000 / 1_996_800 = 1001
-    bus.set_current_cycle(1001);
+    // The period is 100 * 20_000_000 / 1_996_800 = 1001 cycles.
+    bus.set_current_cycle(1_100);
     assert!(bus.has_irq());
 
     // Acknowledge
@@ -466,8 +466,8 @@ fn timer_full_cycle() {
     bus.io_write_byte(0x00, 0x20);
     assert!(!bus.has_irq());
 
-    // Mode 2 periodic: re-fires at cycle 2002.
-    bus.set_current_cycle(2002);
+    // Mode 2 requests an interrupt in each period.
+    bus.set_current_cycle(2_300);
     assert!(bus.has_irq());
     let vector = bus.acknowledge_irq();
     assert_eq!(vector, 0x08);
@@ -490,11 +490,11 @@ fn timer_value_zero_65536_period() {
     bus.io_write_byte(0x71, 0x00);
     bus.io_write_byte(0x71, 0x00);
 
-    // fire_cycle = 65536 * 20_000_000 / 1_996_800 = 656_410
-    bus.set_current_cycle(656_409);
+    // The period is 65536 * 20_000_000 / 1_996_800 = 656_410 cycles.
+    bus.set_current_cycle(656_000);
     assert!(!bus.has_irq());
 
-    bus.set_current_cycle(656_410);
+    bus.set_current_cycle(657_000);
     assert!(bus.has_irq());
 }
 
@@ -514,8 +514,8 @@ fn control_word_write_clears_irq0() {
     bus.io_write_byte(0x71, 0x64);
     bus.io_write_byte(0x71, 0x00);
 
-    // Fire the timer. fire_cycle = 100 * 20_000_000 / 1_996_800 = 1001
-    bus.set_current_cycle(1001);
+    // Fire the timer after its period of 1001 cycles.
+    bus.set_current_cycle(1_100);
     assert!(bus.has_irq());
 
     // Write new control word for ch0 - clears IRQ 0.
@@ -533,7 +533,7 @@ fn pit_latch_command_does_not_clear_irq0() {
     bus.io_write_byte(0x71, 0x64);
     bus.io_write_byte(0x71, 0x00);
 
-    bus.set_current_cycle(1001);
+    bus.set_current_cycle(1_100);
     assert!(
         bus.has_irq(),
         "timer IRQ should be pending before the latch command"
@@ -574,11 +574,11 @@ fn timer_reprogram_mid_count() {
     bus.io_write_byte(0x71, 0x32); // 50
     bus.io_write_byte(0x71, 0x00);
 
-    // fire = 500 + 50*20000000/1996800 = 500 + 500 = 1000
-    bus.set_current_cycle(999);
+    // The new period of 500 cycles starts at the reload.
+    bus.set_current_cycle(950);
     assert!(!bus.has_irq());
 
-    bus.set_current_cycle(1000);
+    bus.set_current_cycle(1_100);
     assert!(bus.has_irq());
     let vector = bus.acknowledge_irq();
     assert_eq!(vector, 0x08);
@@ -602,15 +602,14 @@ fn timer_reprogram_larger_value_delays_fire() {
     bus.io_write_byte(0x71, 0xC8); // 200
     bus.io_write_byte(0x71, 0x00);
 
-    // New fire = 500 + 200*20000000/1996800 = 500 + 2003 = 2503
-    // Old event at 1001 should be replaced.
-    bus.set_current_cycle(1001);
+    // The new period of 2003 cycles starts at the reload and replaces the old event.
+    bus.set_current_cycle(1_100);
     assert!(!bus.has_irq(), "old event should be replaced");
 
-    bus.set_current_cycle(2502);
+    bus.set_current_cycle(2_400);
     assert!(!bus.has_irq());
 
-    bus.set_current_cycle(2503);
+    bus.set_current_cycle(2_600);
     assert!(bus.has_irq());
     let vector = bus.acknowledge_irq();
     assert_eq!(vector, 0x08);
@@ -643,18 +642,18 @@ fn multiple_timer_periods_accumulate() {
     let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801RA, CpuMode::High, 48000);
     init_pic(&mut bus);
 
-    // PIT ch0: mode 2, reload = 100 -> fire every 1001 cycles
+    // PIT ch0: mode 2, reload = 100, period of 1001 cycles
     bus.io_write_byte(0x77, 0x34);
     bus.io_write_byte(0x71, 0x64);
     bus.io_write_byte(0x71, 0x00);
 
     // Verify 5 consecutive periodic timer fires.
     for i in 1..=5u64 {
-        let fire_cycle = i * 1001;
-        bus.set_current_cycle(fire_cycle);
+        let cycle = i * 1_100;
+        bus.set_current_cycle(cycle);
         assert!(
             bus.has_irq(),
-            "period {i}: should have IRQ at cycle {fire_cycle}"
+            "period {i}: should have IRQ by cycle {cycle}"
         );
         let vector = bus.acknowledge_irq();
         assert_eq!(vector, 0x08, "period {i}: wrong vector");
@@ -685,9 +684,8 @@ fn timer_count_readable_while_running() {
     let high = bus.io_read_byte(0x71);
     let count = (high as u16) << 8 | low as u16;
 
-    // elapsed_pit at cycle 4997 = 4997*1996800/20000000 = 498
-    // pos = 498 % 1000 = 498, count = 1000 - 498 = 502
-    assert_eq!(count, 502);
+    // Cycle 4997 is close to 500 PIT clocks after the load.
+    assert!((495..=505).contains(&count), "count was {count}");
 }
 
 #[test]

@@ -292,25 +292,28 @@ fn halt_keeps_both_lanes_of_a_split_write_on_the_v30() {
 }
 
 #[test]
-fn interrupted_repeat_fetches_its_prefix_before_the_acknowledge() {
-    for model in MODELS {
+fn interrupted_repeat_fetches_its_prefix_after_the_acknowledge_on_the_v20() {
+    for (model, acknowledges) in [(NecVx0Model::V20, 2), (NecVx0Model::V30, 0)] {
         // REPNE MOVSB; HLT
         let (mut cpu, mut host) = setup(model, FLAGS | IF, &[0xF2, 0xA4, 0xF4]);
         cpu.set_register(Register::Cx, 3);
         cpu.set_register(Register::Si, 0x10);
         cpu.set_register(Register::Di, 0x20);
-        let mut fetched = false;
+        let mut acknowledges_at_fetch = None;
         assert!(run_until(&mut cpu, &mut host, 100, |_, host, pins| {
-            if pins.ale && pins.status == BusStatus::MemoryRead {
+            if pins.ale && pins.status == BusStatus::MemoryRead && host.acknowledges == 0 {
                 host.interrupt = true;
             }
-            fetched |= pins.ale
+            if pins.ale
                 && pins.status == BusStatus::InstructionFetch
                 && pins.address as usize == PROGRAM
-                && host.interrupt;
-            pins.status == BusStatus::InterruptAcknowledge
+                && (host.interrupt || host.acknowledges != 0)
+            {
+                acknowledges_at_fetch.get_or_insert(host.acknowledges);
+            }
+            acknowledges_at_fetch.is_some() && host.acknowledges == 2
         }));
-        assert!(fetched, "{model:?}");
+        assert_eq!(acknowledges_at_fetch, Some(acknowledges), "{model:?}");
     }
 }
 

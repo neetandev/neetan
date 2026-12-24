@@ -1,6 +1,6 @@
 //! Restart of the instruction stream at a new address from outside the core.
 
-use super::{CS, FlushWait, IP, NecVx0};
+use super::{CS, EVENT_EXPIRY_CLOCKS, FlushWait, IP, NecVx0};
 use crate::TState;
 
 impl NecVx0 {
@@ -19,6 +19,7 @@ impl NecVx0 {
             self.abort_instruction();
         }
         self.registers[CS] = segment;
+        self.cs_clock = self.clocks.wrapping_sub(EVENT_EXPIRY_CLOCKS);
         self.registers[IP] = offset;
         self.boundary_interrupt = None;
         self.flush_wait = FlushWait::None;
@@ -66,7 +67,7 @@ impl NecVx0 {
         self.alu_flag_mask = initial.alu_flag_mask;
         self.alu_old_tmp_b = initial.alu_old_tmp_b;
         self.absolute_negative = initial.absolute_negative;
-        self.result_negative = initial.result_negative;
+        self.positive_or_nonzero = initial.positive_or_nonzero;
         self.waiting_queue_bytes = initial.waiting_queue_bytes;
         self.k = initial.k;
         self.request_delay = initial.request_delay;
@@ -80,6 +81,7 @@ impl NecVx0 {
         self.displacement_bytes = initial.displacement_bytes;
         self.displacement_read = initial.displacement_read;
         self.ea_delay = initial.ea_delay;
+        self.ea_reserved_clocks = initial.ea_reserved_clocks;
         self.displacement_stalled = initial.displacement_stalled;
         self.displacement = initial.displacement;
         self.effective_address = initial.effective_address;

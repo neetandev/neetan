@@ -52,26 +52,32 @@ impl NecVx0 {
         ((self.alu_flags & SF) != 0) != ((self.alu_flags & OF) != 0)
     }
 
-    /// Records whether the signed multiply or divide result is negative.
+    /// Records whether the signs of a signed multiply or divide are equal.
     pub(super) fn capture_arithmetic_sign(&mut self) {
         let sign = if self.word_size { 0x8000 } else { 0x80 };
-        self.result_negative = self.absolute_negative != ((self.registers[TB] & sign) != 0);
+        self.positive_or_nonzero = self.absolute_negative == ((self.registers[TB] & sign) != 0);
     }
 
-    /// Starts a BCD string operation: clears CF and sets the zero accumulator.
+    /// Starts a BCD string operation: clears CF and clears the nonzero condition.
     pub(super) fn begin_decimal_string(&mut self) {
         self.registers[FLAGS] &= !CF;
-        self.result_negative = true;
+        self.positive_or_nonzero = false;
     }
 
-    /// Accumulates the zero condition of a BCD string operation.
+    /// Accumulates the nonzero condition of a BCD string operation from the ZF flag.
     pub(super) fn accumulate_decimal_zero(&mut self) {
-        self.result_negative = self.result_negative && self.alu_zero();
+        self.positive_or_nonzero |= (self.registers[FLAGS] & ZF) == 0;
     }
 
-    /// Returns true when the recorded result sign is not negative.
+    /// Returns the recorded JPOS/NZ4S condition.
     pub(super) fn nonnegative_result(&self) -> bool {
-        !self.result_negative
+        self.positive_or_nonzero
+    }
+
+    /// Shifts `value` right by one bit. A byte shift treats both halves of the word
+    /// independently.
+    const fn shift_right(value: u32, wide: bool) -> u32 {
+        (value >> 1) & if wide { 0x7FFF } else { 0x7F7F }
     }
 
     /// Sets up one step of a multiplication. A repeated step first shifts B:A.
@@ -87,9 +93,8 @@ impl NecVx0 {
             } else {
                 u32::from(self.alu_old_tmp_b) & mask
             };
-            let shift_mask: u32 = if self.word_size { 0x7FFF } else { 0x7F7F };
             let incoming_mask: u32 = if self.word_size { 0x8000 } else { 0x8080 };
-            self.registers[TA] = (((u32::from(self.registers[TA]) >> 1) & shift_mask)
+            self.registers[TA] = (Self::shift_right(u32::from(self.registers[TA]), self.word_size)
                 | if (high & 1) != 0 { incoming_mask } else { 0 })
                 as u16;
             self.registers[TB] = (high >> 1) as u16;
@@ -97,7 +102,8 @@ impl NecVx0 {
         self.setup_alu::<ALU_REPEAT, WRITE_FLAGS>(Alu::Mul, temporary);
     }
 
-    /// Sets up one step of a division. A repeated step first shifts the partial remainder.
+    /// Sets up one step of a division. A repeated step first shifts the partial remainder. The
+    /// first repeated step after PASS shifts a zero into the quotient.
     #[inline(never)]
     pub(super) fn setup_div<const ALU_REPEAT: bool, const WRITE_FLAGS: bool>(
         &mut self,
@@ -106,10 +112,12 @@ impl NecVx0 {
         let mask: u32 = if self.word_size { 0xFFFF } else { 0xFF };
         let sign: u32 = if self.word_size { 0x8000 } else { 0x80 };
         self.division_negative = self.alu_carry();
+        let mut quotient_bit = !self.division_negative;
 
         if ALU_REPEAT {
             if self.alu_operation == Alu::Pass {
                 self.registers[TB] = self.alu_old_tmp_b;
+                quotient_bit = false;
             }
 
             let partial = (u32::from(self.registers[TB]) & mask) as i32
@@ -132,9 +140,8 @@ impl NecVx0 {
                 & mask) as u16;
         }
 
-        self.registers[TA] = (((u32::from(self.registers[TA]) << 1)
-            | u32::from(!self.division_negative))
-            & mask) as u16;
+        self.registers[TA] =
+            (((u32::from(self.registers[TA]) << 1) | u32::from(quotient_bit)) & mask) as u16;
         self.setup_alu::<ALU_REPEAT, WRITE_FLAGS>(Alu::Div, temporary);
     }
 
@@ -285,7 +292,7 @@ impl NecVx0 {
             }
             Alu::Shr => {
                 carry = (operand & 1) != 0;
-                result = (operand & mask) >> 1;
+                result = Self::shift_right(operand, wide);
                 overflow = (operand & sign) != 0;
             }
             Alu::Sar => {
@@ -391,7 +398,10 @@ mod tests {
     use super::*;
     use crate::{
         NecVx0Model, Register,
-        necvx0::test_support::{MODELS, run_to_halt, setup},
+        necvx0::{
+            TC,
+            test_support::{MODELS, run_to_halt, setup},
+        },
     };
 
     /// Creates a native CPU with the given operand width and TMPA/TMPB values.
@@ -496,5 +506,45 @@ mod tests {
         assert_eq!(cpu.registers[TA], 0x4000);
         assert_eq!(cpu.next_micro_address, 0);
         assert!(cpu.alu_repeat_delay);
+    }
+
+    #[test]
+    fn byte_shift_right_shifts_both_halves() {
+        let mut cpu = cpu_with(false, 0x8381, 0);
+        cpu.setup_alu::<false, false>(Alu::Shr, TA);
+        assert_eq!(cpu.evaluate_alu(), 0x4140);
+        assert!(cpu.alu_carry());
+        cpu.word_size = true;
+        assert_eq!(cpu.evaluate_alu(), 0x41C0);
+    }
+
+    #[test]
+    fn first_division_step_after_pass_shifts_in_a_zero() {
+        let mut cpu = cpu_with(true, 0x0001, 0x0000);
+        cpu.registers[TC] = 0x0010;
+        cpu.registers[LC] = 4;
+        cpu.setup_alu::<false, false>(Alu::Pass, TB);
+        cpu.evaluate_alu();
+        cpu.setup_div::<true, false>(TC);
+        assert_eq!(cpu.registers[TA], 0x0002);
+        cpu.alu_flags = 0;
+        cpu.setup_div::<true, false>(TC);
+        assert_eq!(cpu.registers[TA], 0x0005);
+    }
+
+    #[test]
+    fn decimal_string_condition_follows_the_zero_flag() {
+        let mut cpu = cpu_with(false, 0, 0);
+        cpu.begin_decimal_string();
+        cpu.registers[FLAGS] |= ZF;
+        cpu.accumulate_decimal_zero();
+        assert!(!cpu.nonnegative_result());
+        cpu.registers[FLAGS] &= !ZF;
+        cpu.accumulate_decimal_zero();
+        cpu.registers[FLAGS] |= ZF;
+        cpu.accumulate_decimal_zero();
+        assert!(cpu.nonnegative_result());
+        cpu.clear_instruction_state();
+        assert!(!cpu.nonnegative_result());
     }
 }

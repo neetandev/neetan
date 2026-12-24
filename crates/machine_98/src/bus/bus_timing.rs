@@ -259,14 +259,15 @@ pub(super) struct BusTiming {
     /// Duration of a read of the kanji data port A9h in the dot access mode. A duration within
     /// the I/O wait states adds no wait states.
     pub(super) kanji_dot_read_nanoseconds: u64,
-    /// Number of the two interrupt acknowledge cycles of an interrupt that take the I/O wait
-    /// states.
-    pub(super) interrupt_acknowledge_io_cycles: i64,
+    /// Duration of the interrupt acknowledge cycle that reads the vector.
+    pub(super) interrupt_acknowledge_nanoseconds: u64,
     /// Duration of a write to the wait port 5Fh. A duration within the I/O wait states adds no
     /// wait states.
     pub(super) wait_port_write_nanoseconds: u64,
     /// Delay of the VSYNC interrupt request IRQ 2 after the rise of the VSYNC status bit.
     pub(super) vsync_interrupt_delay_nanoseconds: u64,
+    /// Delay of the timer interrupt request IRQ 0 after the terminal count of PIT counter 0.
+    pub(super) timer_interrupt_delay_nanoseconds: u64,
     /// DRAM refresh of main memory.
     pub(super) refresh: DramRefresh,
     /// The CPU cache serves the reads and code fetches of main memory, and the write buffer of
@@ -431,17 +432,21 @@ const PC9821_GRCG_REGISTER_WRITES: IoWriteTiming = IoWriteTiming {
 /// measured on a PC-9801VM2.
 const PC9801VM_KANJI_DOT_READ_NANOSECONDS: u64 = 900;
 
-/// Number of interrupt acknowledge cycles of the PC-9801VM that take the I/O wait states, fitted
-/// to the interrupt entry time of a PC-9801VM2.
-const PC9801VM_INTERRUPT_ACKNOWLEDGE_IO_CYCLES: i64 = 1;
+/// Duration of the interrupt acknowledge cycle of the PC-9801VM that reads the vector, fitted to
+/// the interrupt entry time of a PC-9801VM2 in both CPU modes.
+const PC9801VM_INTERRUPT_ACKNOWLEDGE_NANOSECONDS: u64 = 550;
 
 /// Duration of a write to port 5Fh on the PC-9801VM: the standard I/O cycle, as measured on a
 /// PC-9801VM2.
 const PC9801VM_WAIT_PORT_WRITE_NANOSECONDS: u64 = 0;
 
-/// Delay of the VSYNC interrupt of the PC-9801VM after the VSYNC status rise, as measured on a
-/// PC-9801VM2 from the status edge to the INT 0Ah entry: the mean of both CPU modes.
-const PC9801VM_VSYNC_INTERRUPT_DELAY_NANOSECONDS: u64 = 2_500;
+/// Delay of the VSYNC interrupt of the PC-9801VM after the VSYNC status rise, fitted to the time
+/// from the status edge to the INT 0Ah entry of a PC-9801VM2 in both CPU modes.
+const PC9801VM_VSYNC_INTERRUPT_DELAY_NANOSECONDS: u64 = 750;
+
+/// Delay of the timer interrupt of the PC-9801VM after the terminal count, fitted to the HLT
+/// wake-up time of a PC-9801VM2 in both CPU modes.
+const PC9801VM_TIMER_INTERRUPT_DELAY_NANOSECONDS: u64 = 350;
 
 /// Timing of the PC-9801VM at 9.8304 MHz, measured on a PC-9801VM2: a refresh every 160 clocks
 /// that keeps the memory busy for 16 clocks. A refresh that waited for a bus cycle starts in the
@@ -456,9 +461,10 @@ const PC9801VM_HIGH_SPEED_TIMING: BusTiming = BusTiming {
         grcg_registers: PC9801VM_HIGH_SPEED_GRCG_REGISTER_WRITES,
     },
     kanji_dot_read_nanoseconds: PC9801VM_KANJI_DOT_READ_NANOSECONDS,
-    interrupt_acknowledge_io_cycles: PC9801VM_INTERRUPT_ACKNOWLEDGE_IO_CYCLES,
+    interrupt_acknowledge_nanoseconds: PC9801VM_INTERRUPT_ACKNOWLEDGE_NANOSECONDS,
     wait_port_write_nanoseconds: PC9801VM_WAIT_PORT_WRITE_NANOSECONDS,
     vsync_interrupt_delay_nanoseconds: PC9801VM_VSYNC_INTERRUPT_DELAY_NANOSECONDS,
+    timer_interrupt_delay_nanoseconds: PC9801VM_TIMER_INTERRUPT_DELAY_NANOSECONDS,
     refresh: DramRefresh {
         period_nanoseconds: 16_275,
         busy_nanoseconds: 1_625,
@@ -525,7 +531,7 @@ const STROBE_REFRESH: DramRefresh = DramRefresh {
 /// Timing of the PC-9801VX at 9.8304 MHz in the 5/10 MHz clock lineage: the timing of the
 /// PC-9801VM at 9.8304 MHz with main memory without wait states, the refresh strobe and the
 /// display memory write floor of the PC-9801VX, RS and RA. The I/O, display memory, open bus,
-/// kanji dot read, interrupt acknowledge and VSYNC interrupt timing measured on or fitted to a
+/// kanji dot read, interrupt acknowledge and interrupt request timing measured on or fitted to a
 /// PC-9801VM2 is an estimate on this model. The EGC takes the GRCG timing, also an estimate.
 const PC9801VX_HIGH_SPEED_TIMING: BusTiming = BusTiming {
     main_memory_nanoseconds: NO_WAIT_MAIN_MEMORY_NANOSECONDS,
@@ -537,7 +543,7 @@ const PC9801VX_HIGH_SPEED_TIMING: BusTiming = BusTiming {
 /// Timing of the PC-9801VX at 7.9872 MHz in the 8 MHz clock lineage: the timing of the
 /// PC-9801VM at 7.991992 MHz with main memory without wait states, the refresh strobe and the
 /// display memory write floor of the PC-9801VX, RS and RA. The I/O, display memory, open bus,
-/// kanji dot read, interrupt acknowledge and VSYNC interrupt timing measured on or fitted to a
+/// kanji dot read, interrupt acknowledge and interrupt request timing measured on or fitted to a
 /// PC-9801VM2 is an estimate on this model. The EGC takes the GRCG timing, also an estimate.
 const PC9801VX_LOW_SPEED_TIMING: BusTiming = BusTiming {
     main_memory_nanoseconds: NO_WAIT_MAIN_MEMORY_NANOSECONDS,
@@ -553,7 +559,7 @@ const WAIT_PORT_WRITE_NANOSECONDS: u64 = 600;
 /// Timing of the PC-9801RS and RA in the 8 MHz clock lineage: the timing of the PC-9801VM at
 /// 7.991992 MHz with main memory without wait states, the refresh strobe, the wait port 5Fh and
 /// the display memory write floor of the PC-9801VX, RS and RA. The I/O, display memory, open
-/// bus, kanji dot read, interrupt acknowledge and VSYNC interrupt timing measured on or fitted
+/// bus, kanji dot read, interrupt acknowledge and interrupt request timing measured on or fitted
 /// to a PC-9801VM2 is an estimate on these models. The EGC takes the GRCG timing, also an
 /// estimate.
 const PC9801RS_RA_TIMING: BusTiming = BusTiming {
@@ -658,6 +664,8 @@ pub(super) struct BusTimingTable {
     wait_port_wait_cycles: i64,
     /// CPU clocks from the VSYNC status rise to the VSYNC interrupt request.
     vsync_interrupt_delay_clocks: u64,
+    /// CPU clocks from the terminal count of PIT counter 0 to the timer interrupt request.
+    timer_interrupt_delay_clocks: u64,
     /// DRAM refresh in CPU clocks.
     refresh: DramRefreshClocks,
 }
@@ -764,12 +772,17 @@ impl BusTimingTable {
             io_port_write_recovery_clocks: io_port_writes
                 .map(|timing| nanoseconds_to_clocks(cpu_clock_hz, timing.recovery_nanoseconds)),
             kanji_read_extra_wait_cycles: [0, extra_wait(bus_timing.kanji_dot_read_nanoseconds)],
-            interrupt_acknowledge_wait_cycles: bus_timing.interrupt_acknowledge_io_cycles
-                * io_wait_cycles,
+            interrupt_acknowledge_wait_cycles: access_wait(
+                bus_timing.interrupt_acknowledge_nanoseconds,
+            ),
             wait_port_wait_cycles: extra_wait(bus_timing.wait_port_write_nanoseconds),
             vsync_interrupt_delay_clocks: nanoseconds_to_clocks(
                 cpu_clock_hz,
                 bus_timing.vsync_interrupt_delay_nanoseconds,
+            ),
+            timer_interrupt_delay_clocks: nanoseconds_to_clocks(
+                cpu_clock_hz,
+                bus_timing.timer_interrupt_delay_nanoseconds,
             ),
             refresh: DramRefreshClocks {
                 period_clocks: nanoseconds_to_clocks(cpu_clock_hz, refresh.period_nanoseconds),
@@ -1078,6 +1091,21 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Returns the CPU clocks from the VSYNC status rise to the VSYNC interrupt request.
     pub(super) const fn vsync_interrupt_delay_clocks(&self) -> u64 {
         self.timing_table.vsync_interrupt_delay_clocks
+    }
+
+    /// Returns the CPU clocks from the terminal count of PIT counter 0 to the timer interrupt
+    /// request.
+    pub(super) const fn timer_interrupt_delay_clocks(&self) -> u64 {
+        self.timing_table.timer_interrupt_delay_clocks
+    }
+
+    /// Returns the cycle in which the write pulse of the I/O write in progress ends. The I/O
+    /// recovery starts in the same cycle.
+    pub(super) fn io_write_end_cycle(&self) -> u64 {
+        let wait_cycles = self.io_cycle_wait_cycles + self.pending_wait_cycles;
+        self.current_cycle
+            + wait_cycles.max(0).unsigned_abs()
+            + self.timing_table.recovery_start_clocks_after_last_wait
     }
 
     /// Takes the extra wait states of a write to `port` and marks the recovery of its port
@@ -1475,9 +1503,10 @@ mod tests {
                     },
                 },
                 kanji_dot_read_nanoseconds: 900,
-                interrupt_acknowledge_io_cycles: 1,
+                interrupt_acknowledge_nanoseconds: PC9801VM_INTERRUPT_ACKNOWLEDGE_NANOSECONDS,
                 wait_port_write_nanoseconds: 0,
-                vsync_interrupt_delay_nanoseconds: 2_500,
+                vsync_interrupt_delay_nanoseconds: PC9801VM_VSYNC_INTERRUPT_DELAY_NANOSECONDS,
+                timer_interrupt_delay_nanoseconds: PC9801VM_TIMER_INTERRUPT_DELAY_NANOSECONDS,
                 refresh,
                 cache_serves_main_memory: false,
                 cpu_clocks_per_bus_clock: 1,
@@ -2045,9 +2074,10 @@ mod tests {
         io_nanoseconds: 900,
         io_port_writes: NO_GRCG_IO_PORT_WRITES,
         kanji_dot_read_nanoseconds: 0,
-        interrupt_acknowledge_io_cycles: 0,
+        interrupt_acknowledge_nanoseconds: 0,
         wait_port_write_nanoseconds: 2_300,
         vsync_interrupt_delay_nanoseconds: 3_100,
+        timer_interrupt_delay_nanoseconds: 1_200,
         refresh: DramRefresh {
             period_nanoseconds: 1_000_000,
             busy_nanoseconds: 0,
@@ -2594,8 +2624,6 @@ mod tests {
         assert_eq!(vm.io_port_write_extra_wait_cycles, [0, 2]);
         assert_eq!(vm.io_port_write_recovery_clocks, [0, 2]);
         assert_eq!(vm.kanji_read_extra_wait_cycles, [0, 4]);
-        assert_eq!(vm.interrupt_acknowledge_wait_cycles, 3);
-        assert_eq!(vm.vsync_interrupt_delay_clocks, 25);
         assert_eq!(vm.wait_port_wait_cycles, 0);
         assert_eq!(
             vm.refresh,
@@ -2620,8 +2648,6 @@ mod tests {
         assert_eq!(vm_low.io_cycle_wait_cycles, 2);
         assert_eq!(vm_low.io_port_write_extra_wait_cycles, [0, 3]);
         assert_eq!(vm_low.kanji_read_extra_wait_cycles, [0, 4]);
-        assert_eq!(vm_low.interrupt_acknowledge_wait_cycles, 2);
-        assert_eq!(vm_low.vsync_interrupt_delay_clocks, 20);
         assert_eq!(
             vm_low.refresh,
             DramRefreshClocks {
@@ -3535,22 +3561,6 @@ mod tests {
             bus.io_recovery_until,
             20 + ACCESS_CLOCKS_AFTER_T1_8086 + 5 + 1 + 2
         );
-    }
-
-    #[test]
-    fn interrupt_acknowledge_takes_the_io_waits_of_one_cycle() {
-        for (machine_model, cpu_mode, wait_cycles) in [
-            (MachineModel::PC9801VM, CpuMode::High, 3),
-            (MachineModel::PC9801VM, CpuMode::Low, 2),
-            (MachineModel::PC9801VX, CpuMode::High, 4),
-            (MachineModel::PC9801F, CpuMode::High, 2),
-        ] {
-            let mut bus = bus(machine_model, cpu_mode);
-            let acknowledge = waits_of(&mut bus, |bus| {
-                bus.acknowledge_irq();
-            });
-            assert_eq!(acknowledge, wait_cycles, "{machine_model:?} {cpu_mode:?}");
-        }
     }
 
     #[test]

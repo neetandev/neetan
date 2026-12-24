@@ -31,9 +31,16 @@ fn group_clocks(group: &[u8], instructions: usize) -> usize {
     starts[2 * MEASURED_REPETITIONS * instructions] - starts[MEASURED_REPETITIONS * instructions]
 }
 
+/// Asserts the clocks of instruction groups, given as name, bytes, instructions and clocks.
+fn assert_group_clocks(groups: &[(&str, &[u8], usize, usize)]) {
+    for &(name, group, instructions, clocks) in groups {
+        assert_eq!(group_clocks(group, instructions), clocks, "{name}");
+    }
+}
+
 #[test]
 fn memory_operand_groups_take_the_clocks_of_the_pc9801vm2() {
-    let groups: [(&str, &[u8], usize, usize); 7] = [
+    assert_group_clocks(&[
         ("MOV AX,[SI]", &[0x8B, 0x04], 1, 1200),
         ("ADD AX,[SI]", &[0x03, 0x04], 1, 1200),
         ("MOV [SI],AX", &[0x89, 0x04], 1, 1200),
@@ -51,8 +58,58 @@ fn memory_operand_groups_take_the_clocks_of_the_pc9801vm2() {
             4,
             3600,
         ),
-    ];
-    for (name, group, instructions, clocks) in groups {
-        assert_eq!(group_clocks(group, instructions), clocks, "{name}");
-    }
+    ]);
+}
+
+#[test]
+fn memory_operand_groups_with_jumps_and_nops_take_the_clocks_of_the_pc9801vm2() {
+    assert_group_clocks(&[
+        (
+            "MOV [DI],AX; MOV AX,[SI]",
+            &[0x89, 0x05, 0x8B, 0x04],
+            2,
+            2300,
+        ),
+        (
+            "AAM; 6 x NOP; ADD [SI],AX",
+            &[0xD4, 0x0A, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x01, 0x04],
+            8,
+            5300,
+        ),
+        (
+            "AAM; 3 x NOP; ADD [SI],AX; NOP",
+            &[0xD4, 0x0A, 0x90, 0x90, 0x90, 0x01, 0x04, 0x90],
+            6,
+            4700,
+        ),
+        (
+            "3 x NOP; ADD [SI+0],AX",
+            &[0x90, 0x90, 0x90, 0x01, 0x44, 0x00],
+            4,
+            3300,
+        ),
+        (
+            "2 x (MOV AX,[SI+0]; 4 x NOP)",
+            &[
+                0x8B, 0x44, 0x00, 0x90, 0x90, 0x90, 0x90, 0x8B, 0x44, 0x00, 0x90, 0x90, 0x90, 0x90,
+            ],
+            10,
+            5400,
+        ),
+        (
+            "2 x MOV AX,[SI+0000h]; 5 x NOP",
+            &[
+                0x8B, 0x84, 0x00, 0x00, 0x8B, 0x84, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90,
+            ],
+            7,
+            4600,
+        ),
+        ("JMP $+2; ADD [SI],AX", &[0xEB, 0x00, 0x01, 0x04], 2, 3400),
+        (
+            "JMP $+2; 5 x NOP; MOV AX,[SI+0]",
+            &[0xEB, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x8B, 0x44, 0x00],
+            7,
+            4400,
+        ),
+    ]);
 }

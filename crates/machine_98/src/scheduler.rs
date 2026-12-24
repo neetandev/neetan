@@ -9,7 +9,7 @@ use device::{
 use stack_vec::StackVec;
 
 /// Number of distinct PC-98 event kinds.
-const EVENT98_KIND_COUNT: usize = 29;
+const EVENT98_KIND_COUNT: usize = 30;
 
 /// Kinds of scheduled PC-98 events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -74,6 +74,8 @@ pub enum Event98 {
     Amd98Timer,
     /// The keyboard interface receives a scan code.
     KeyboardReceive,
+    /// The timer interrupt request follows the terminal count of PIT counter 0.
+    PitTimer0Interrupt,
 }
 
 #[cfg(test)]
@@ -139,6 +141,7 @@ impl Event98 {
         Self::GdcVsyncInterrupt,
         Self::Amd98Timer,
         Self::KeyboardReceive,
+        Self::PitTimer0Interrupt,
     ];
 
     const fn from_index(index: usize) -> Self {
@@ -177,6 +180,7 @@ impl Event98 {
             Self::GdcVsyncInterrupt => pc98::GDC_VSYNC_INTERRUPT,
             Self::Amd98Timer => pc98::AMD98_TIMER,
             Self::KeyboardReceive => pc98::KEYBOARD_RECEIVE,
+            Self::PitTimer0Interrupt => pc98::PIT_TIMER0_INTERRUPT,
         }
     }
 }

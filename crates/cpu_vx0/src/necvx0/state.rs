@@ -82,6 +82,7 @@ save_state::runtime_state! {
         halt_fetch_clocks: u8,
         /// Clocks from the wake up by INTR to the next prefetch, zero without such a wake up.
         halt_refill_delay: u8,
+        halt_nmi_wait: bool,
         /// A segment transfer holds off interrupts until the next instruction starts.
         segment_shadow: bool,
         /// The current sequence is an interrupt entry.
@@ -200,6 +201,8 @@ save_state::runtime_state! {
         displacement_read: u8,
         /// Remaining clocks of the effective address setup.
         ea_delay: u8,
+        /// Last clocks of the effective address setup that reserve the bus.
+        ea_reserved_clocks: u8,
         /// The loader waited for a displacement byte.
         displacement_stalled: bool,
         /// The effective address setup already requested the operand write.
@@ -220,6 +223,8 @@ save_state::runtime_state! {
         suspend_delay: u32,
         /// The bus cycle ran a wait state in this clock.
         wait_clock: bool,
+        /// The last bus cycle ran a wait state.
+        bus_cycle_waited: bool,
         /// The end of the fetch on the bus starts the refill of the queue.
         refill_after_fetch: bool,
         /// The microcode waited for a write before this word.
@@ -263,7 +268,7 @@ save_state::runtime_state! {
         /// The operand of the absolute value was negative.
         absolute_negative: bool,
         /// Recorded result sign of a signed multiply or divide, or the BCD string zero accumulator.
-        result_negative: bool,
+        positive_or_nonzero: bool,
         /// Storage of the prefetch queue.
         prefetch_queue: [u8; PREFETCH_QUEUE_STORAGE],
         /// Queue status QS1:QS0 of the current clock.
@@ -293,6 +298,7 @@ save_state::runtime_state! {
         /// Clock of the last OPR write.
         opr_clock: u64,
         /// Clock of the last CS write.
+        previous_cs: u16,
         cs_clock: u64,
         /// Clock of the last IP read.
         pc_read_clock: u64,
@@ -484,6 +490,7 @@ impl NecVx0 {
             halt_phase,
             halt_fetch_clocks,
             halt_refill_delay,
+            halt_nmi_wait,
             segment_shadow,
             interrupt_entry,
             instruction_native,
@@ -542,6 +549,7 @@ impl NecVx0 {
             displacement_bytes,
             displacement_read,
             ea_delay,
+            ea_reserved_clocks,
             displacement_stalled,
             ea_write_prepared,
             displacement,
@@ -552,6 +560,7 @@ impl NecVx0 {
             bus_generation,
             suspend_delay,
             wait_clock,
+            bus_cycle_waited,
             refill_after_fetch,
             write_waited,
             write_lookahead,
@@ -573,7 +582,7 @@ impl NecVx0 {
             alu_flag_mask,
             alu_old_tmp_b,
             absolute_negative,
-            result_negative,
+            positive_or_nonzero,
             prefetch_queue,
             queue_status,
             queue_byte,
@@ -588,6 +597,7 @@ impl NecVx0 {
             bus_idle_clocks,
             index_write_clock,
             opr_clock,
+            previous_cs,
             cs_clock,
             pc_read_clock,
             cs_transfer_pending,
@@ -638,6 +648,7 @@ impl NecVx0 {
             halt_phase: *halt_phase,
             halt_fetch_clocks: *halt_fetch_clocks,
             halt_refill_delay: *halt_refill_delay,
+            halt_nmi_wait: *halt_nmi_wait,
             segment_shadow: *segment_shadow,
             interrupt_entry: *interrupt_entry,
             instruction_native: *instruction_native,
@@ -696,6 +707,7 @@ impl NecVx0 {
             displacement_bytes: *displacement_bytes,
             displacement_read: *displacement_read,
             ea_delay: *ea_delay,
+            ea_reserved_clocks: *ea_reserved_clocks,
             displacement_stalled: *displacement_stalled,
             ea_write_prepared: *ea_write_prepared,
             displacement: *displacement,
@@ -706,6 +718,7 @@ impl NecVx0 {
             bus_generation: *bus_generation,
             suspend_delay: *suspend_delay,
             wait_clock: *wait_clock,
+            bus_cycle_waited: *bus_cycle_waited,
             refill_after_fetch: *refill_after_fetch,
             write_waited: *write_waited,
             write_lookahead: *write_lookahead,
@@ -727,7 +740,7 @@ impl NecVx0 {
             alu_flag_mask: *alu_flag_mask,
             alu_old_tmp_b: *alu_old_tmp_b,
             absolute_negative: *absolute_negative,
-            result_negative: *result_negative,
+            positive_or_nonzero: *positive_or_nonzero,
             prefetch_queue: *prefetch_queue,
             queue_status: *queue_status,
             queue_byte: *queue_byte,
@@ -742,6 +755,7 @@ impl NecVx0 {
             bus_idle_clocks: *bus_idle_clocks,
             index_write_clock: *index_write_clock,
             opr_clock: *opr_clock,
+            previous_cs: *previous_cs,
             cs_clock: *cs_clock,
             pc_read_clock: *pc_read_clock,
             cs_transfer_pending: *cs_transfer_pending,
@@ -811,6 +825,7 @@ impl save_state::RestoreTarget for NecVx0 {
             halt_phase,
             halt_fetch_clocks,
             halt_refill_delay,
+            halt_nmi_wait,
             segment_shadow,
             interrupt_entry,
             instruction_native,
@@ -869,6 +884,7 @@ impl save_state::RestoreTarget for NecVx0 {
             displacement_bytes,
             displacement_read,
             ea_delay,
+            ea_reserved_clocks,
             displacement_stalled,
             ea_write_prepared,
             displacement,
@@ -879,6 +895,7 @@ impl save_state::RestoreTarget for NecVx0 {
             bus_generation,
             suspend_delay,
             wait_clock,
+            bus_cycle_waited,
             refill_after_fetch,
             write_waited,
             write_lookahead,
@@ -900,7 +917,7 @@ impl save_state::RestoreTarget for NecVx0 {
             alu_flag_mask,
             alu_old_tmp_b,
             absolute_negative,
-            result_negative,
+            positive_or_nonzero,
             prefetch_queue,
             queue_status,
             queue_byte,
@@ -915,6 +932,7 @@ impl save_state::RestoreTarget for NecVx0 {
             bus_idle_clocks,
             index_write_clock,
             opr_clock,
+            previous_cs,
             cs_clock,
             pc_read_clock,
             cs_transfer_pending,
@@ -965,6 +983,7 @@ impl save_state::RestoreTarget for NecVx0 {
             halt_phase,
             halt_fetch_clocks,
             halt_refill_delay,
+            halt_nmi_wait,
             segment_shadow,
             interrupt_entry,
             instruction_native,
@@ -1023,6 +1042,7 @@ impl save_state::RestoreTarget for NecVx0 {
             displacement_bytes,
             displacement_read,
             ea_delay,
+            ea_reserved_clocks,
             displacement_stalled,
             ea_write_prepared,
             displacement,
@@ -1033,6 +1053,7 @@ impl save_state::RestoreTarget for NecVx0 {
             bus_generation,
             suspend_delay,
             wait_clock,
+            bus_cycle_waited,
             refill_after_fetch,
             write_waited,
             write_lookahead,
@@ -1054,7 +1075,7 @@ impl save_state::RestoreTarget for NecVx0 {
             alu_flag_mask,
             alu_old_tmp_b,
             absolute_negative,
-            result_negative,
+            positive_or_nonzero,
             prefetch_queue,
             queue_status,
             queue_byte,
@@ -1069,6 +1090,7 @@ impl save_state::RestoreTarget for NecVx0 {
             bus_idle_clocks,
             index_write_clock,
             opr_clock,
+            previous_cs,
             cs_clock,
             pc_read_clock,
             cs_transfer_pending,
