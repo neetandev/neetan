@@ -988,15 +988,16 @@ impl<T: TraceSink> Pc9801Bus<T> {
             return;
         }
 
-        self.pit.channels[channel].last_load_cycle = self.current_cycle;
+        let load_cycle = self.io_write_end_cycle();
+        self.pit.channels[channel].last_load_cycle = load_cycle;
         if channel == 0 {
-            self.clear_pic_irq(0);
+            self.clear_timer_interrupt();
             self.pit.channels[0].flag |= PIT_FLAG_I;
             let cpu_cycles = self
                 .pit
                 .timer0_period_cycles(self.clocks.cpu_clock_hz, self.clocks.pit_clock_hz);
             self.scheduler
-                .schedule(Event98::PitTimer0, self.current_cycle + cpu_cycles);
+                .schedule(Event98::PitTimer0, load_cycle + cpu_cycles);
             self.update_next_event_cycle();
         }
     }
@@ -1020,13 +1021,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
             return;
         }
         let is_mode_set = value & 0x30 != 0;
-        let control_cycle = if !is_mode_set && self.machine_model.is_pc9821() {
-            let delay = self.pc9821_pit_latch_delay_cycles();
-            self.pending_wait_cycles += delay as i64;
-            self.current_cycle + delay
-        } else {
-            self.current_cycle
-        };
+        if !is_mode_set && self.machine_model.is_pc9821() {
+            self.pending_wait_cycles += self.pc9821_pit_latch_delay_cycles() as i64;
+        }
+        let control_cycle = self.io_write_end_cycle();
         self.pit.write_control(
             channel,
             value,
@@ -1038,7 +1036,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.beeper.write_control_word(value, self.current_cycle);
         }
         if channel == 0 && is_mode_set {
-            self.clear_pic_irq(0);
+            self.clear_timer_interrupt();
             self.pit.channels[0].flag |= PIT_FLAG_I;
         }
     }

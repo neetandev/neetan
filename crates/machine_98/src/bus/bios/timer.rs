@@ -142,7 +142,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.pit.write_counter(0, divider as u8);
         self.pit.write_counter(0, (divider >> 8) as u8);
         self.pit.state.channels[0].last_load_cycle = self.current_cycle;
-        self.clear_pic_irq(0);
+        self.clear_timer_interrupt();
         self.pit.state.channels[0].flag |= PIT_FLAG_I;
         let cpu_cycles = self
             .pit
@@ -164,7 +164,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.pit.write_counter(0, divider as u8);
         self.pit.write_counter(0, (divider >> 8) as u8);
         self.pit.state.channels[0].last_load_cycle = self.current_cycle;
-        self.clear_pic_irq(0);
+        self.clear_timer_interrupt();
         self.pit.state.channels[0].flag |= PIT_FLAG_I;
         let cpu_cycles = self
             .pit

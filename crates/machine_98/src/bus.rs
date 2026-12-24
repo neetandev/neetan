@@ -1146,6 +1146,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.set_pic_irq(irq, true);
     }
 
+    /// Clears the timer interrupt request IRQ 0 and drops a request that is on its way.
+    pub(crate) fn clear_timer_interrupt(&mut self) {
+        self.scheduler.cancel(Event98::PitTimer0Interrupt);
+        self.clear_pic_irq(0);
+    }
+
     /// Clears a PIC IRQ line and traces the transition.
     pub(crate) fn clear_pic_irq(&mut self, irq: u8) {
         self.set_pic_irq(irq, false);
@@ -2993,9 +2999,17 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     self.scheduler
                         .schedule(Event98::PitTimer0, self.current_cycle + cpu_cycles);
                     if raise_irq {
-                        self.raise_pic_irq(0);
+                        let interrupt_cycle =
+                            event.fire_cycle + self.timer_interrupt_delay_clocks();
+                        if interrupt_cycle <= self.current_cycle {
+                            self.raise_pic_irq(0);
+                        } else {
+                            self.scheduler
+                                .schedule(Event98::PitTimer0Interrupt, interrupt_cycle);
+                        }
                     }
                 }
+                Event98::PitTimer0Interrupt => self.raise_pic_irq(0),
                 Event98::GdcVsync => {
                     // GA-1280A and GDC/PEGC share one framebuffer; only the
                     // side that drives the monitor may compose into it.
