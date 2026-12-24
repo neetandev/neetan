@@ -313,7 +313,13 @@ impl FloppyImage {
 
     fn lossless_reemit_error(&self) -> Option<&'static str> {
         match self.format {
-            FloppyFormat::D88 | FloppyFormat::D77 => None,
+            FloppyFormat::D88 | FloppyFormat::D77 => {
+                if self.disk.is_representable() {
+                    None
+                } else {
+                    Some("D88 cannot represent the current track layout")
+                }
+            }
             FloppyFormat::Hdm => {
                 if hdm::is_representable(&self.disk) {
                     None
@@ -1121,7 +1127,10 @@ mod tests {
     use common::temporary::TemporaryFile;
 
     use super::{
-        test_support::{NFD_R1_SECTOR_BYTES, build_nfd_r1},
+        test_support::{
+            D88_FIRST_TRACK_OFFSET, NFD_R1_SECTOR_BYTES, SINGLE_SIDED_TRACK_BYTES, build_nfd_r1,
+            build_single_sided_d88,
+        },
         *,
     };
     use crate::floppy_drive::FD1155D;
@@ -1282,6 +1291,115 @@ mod tests {
             Some(&save_state::MediaSourcePath::from_path(&path))
         );
         drop(remounted);
+    }
+
+    #[test]
+    fn mounted_single_sided_d88_writes_reach_the_track_of_the_cylinder() {
+        for (media_byte, cylinders) in [(0x30, 40), (0x40, 80)] {
+            for slots_per_cylinder in [1, 2] {
+                let original = build_single_sided_d88(media_byte, cylinders, slots_per_cylinder);
+                let file = TemporaryFile::new("floppy_test", "image.d88", &original);
+                let image = FloppyImage::from_d88_bytes(&original).unwrap();
+                let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+
+                let ids: Vec<(u8, u8, u8, u8)> = (1..=16).map(|record| (7, 0, record, 1)).collect();
+                mounted.format_track(14, &ids, 1, 0xE5, true, &[]);
+                assert!(!mounted.is_dirty());
+                assert!(mounted.write_sector_data(66, 33, 0, 1, 1, &[0xA5; 256], false));
+                assert!(!mounted.is_dirty());
+                mounted.flush().expect("flush succeeds");
+
+                let mut expected = original;
+                let track_start =
+                    |cylinder: usize| D88_FIRST_TRACK_OFFSET + cylinder * SINGLE_SIDED_TRACK_BYTES;
+                for sector in 0..16 {
+                    let data = track_start(7) + sector * (16 + 256) + 16;
+                    expected[data..data + 256].fill(0xE5);
+                }
+                let data = track_start(33) + 16;
+                expected[data..data + 256].fill(0xA5);
+                assert_eq!(std::fs::read(file.path()).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_single_sided_d88_format_keeps_physical_cylinders_with_other_ids() {
+        for (media_byte, stored_cylinders, formats) in [
+            (0x40, 0, (0..40).map(|id| (id * 2, id)).collect::<Vec<_>>()),
+            (0x40, 70, (0..40).map(|id| (id * 2, id)).collect()),
+            (0x30, 1, vec![(1, 0)]),
+        ] {
+            let original = build_single_sided_d88(media_byte, stored_cylinders, 1);
+            let file = TemporaryFile::new("floppy_test", "image.d88", &original);
+            let image = FloppyImage::from_d88_bytes(&original).unwrap();
+            let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+
+            let mut expected = vec![None; 164];
+            for cylinder in 0..stored_cylinders {
+                expected[usize::from(cylinder) * 2] = Some((cylinder, cylinder));
+            }
+            for (cylinder, id) in formats {
+                let track_index = usize::from(cylinder) * 2;
+                let fill = 0x80 | id;
+                let ids: Vec<(u8, u8, u8, u8)> =
+                    (1..=16).map(|record| (id, 0, record, 1)).collect();
+                mounted.format_track(track_index, &ids, 1, fill, true, &[]);
+                assert!(!mounted.is_dirty());
+                expected[track_index] = Some((id, fill));
+
+                let bytes = std::fs::read(file.path()).unwrap();
+                let loaded = FloppyImage::from_d88_bytes(&bytes).unwrap();
+                for image in [mounted.image(), &loaded] {
+                    for (track_index, expected) in expected.iter().enumerate() {
+                        let track = image
+                            .sector_at_index(track_index, 15)
+                            .map(|sector| (sector.cylinder, sector.data.clone()));
+                        assert_eq!(
+                            track,
+                            expected.map(|(id, fill)| (id, vec![fill; 256])),
+                            "media {media_byte:#04X} cylinder {cylinder} track {track_index}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_single_sided_d88_format_of_side_1_keeps_all_tracks_in_the_file() {
+        let original = build_single_sided_d88(0x40, 80, 1);
+        let file = TemporaryFile::new("floppy_test", "image.d88", &original);
+        let image = FloppyImage::from_d88_bytes(&original).unwrap();
+        let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+
+        mounted.format_track(1, &[(0, 1, 1, 1)], 1, 0xE5, true, &[]);
+        assert!(!mounted.is_dirty());
+        assert!(mounted.write_sector_data(158, 79, 0, 16, 1, &[0xA5; 256], false));
+        mounted.flush().expect("flush succeeds");
+
+        let reparsed = FloppyImage::from_d88_bytes(&std::fs::read(file.path()).unwrap()).unwrap();
+        assert_eq!(reparsed.media_type, D88MediaType::Disk2DD);
+        assert_eq!(reparsed.sector_at_index(1, 0).unwrap().data, [0xE5; 256]);
+        for cylinder in 0..79 {
+            let sector = reparsed.find_sector(cylinder, 0, 16, 1).unwrap();
+            assert_eq!(sector.data, [cylinder; 256]);
+        }
+        let sector = reparsed.find_sector(79, 0, 16, 1).unwrap();
+        assert_eq!(sector.data, [0xA5; 256]);
+    }
+
+    #[test]
+    fn mounted_d88_format_past_the_track_table_keeps_the_file() {
+        let original = build_single_sided_d88(0x40, 80, 1);
+        let file = TemporaryFile::new("floppy_test", "image.d88", &original);
+        let image = FloppyImage::from_d88_bytes(&original).unwrap();
+        let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+
+        mounted.format_track(164 * 2, &[(164, 0, 1, 1)], 1, 0xE5, true, &[]);
+        assert!(mounted.is_dirty());
+        assert!(mounted.flush().is_err());
+        assert_eq!(std::fs::read(file.path()).unwrap(), original);
     }
 
     #[test]

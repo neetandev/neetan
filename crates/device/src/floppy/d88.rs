@@ -10,7 +10,7 @@
 //! readable ID address mark. The real BIOS returns E0h for Missing Address
 //! Mark in ST1, so the dump recorded the result of an ID search that failed.
 
-use std::fmt;
+use std::{cmp::Ordering, fmt};
 
 /// D88 header size: 32 bytes name/flags + 164 track pointers × 4 bytes.
 const HEADER_SIZE: usize = 0x2B0;
@@ -33,6 +33,128 @@ pub enum D88MediaType {
     Disk2DD,
     /// 2HD: 1.2 MB (PC-98) / 1.44 MB, 77 or 80 tracks, double-sided.
     Disk2HD,
+    /// 1D: 160 KB, 40 tracks, single-sided.
+    Disk1D,
+    /// 1DD: 320 KB, 80 tracks, single-sided.
+    Disk1DD,
+}
+
+impl D88MediaType {
+    /// Decodes the high nibble of the media byte in the image header.
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0x00 => Some(Self::Disk2D),
+            0x01 => Some(Self::Disk2DD),
+            0x02 => Some(Self::Disk2HD),
+            0x03 => Some(Self::Disk1D),
+            0x04 => Some(Self::Disk1DD),
+            _ => None,
+        }
+    }
+
+    /// Returns the media byte of the image header.
+    const fn media_byte(self) -> u8 {
+        match self {
+            Self::Disk2D => 0x00,
+            Self::Disk2DD => 0x10,
+            Self::Disk2HD => 0x20,
+            Self::Disk1D => 0x30,
+            Self::Disk1DD => 0x40,
+        }
+    }
+
+    /// Returns whether the media type describes a disk with one side.
+    pub const fn is_single_sided(self) -> bool {
+        match self {
+            Self::Disk1D | Self::Disk1DD => true,
+            Self::Disk2D | Self::Disk2DD | Self::Disk2HD => false,
+        }
+    }
+
+    /// Returns the double-sided media type with the same recording density and
+    /// cylinder count.
+    const fn double_sided(self) -> Self {
+        match self {
+            Self::Disk1D | Self::Disk2D => Self::Disk2D,
+            Self::Disk1DD | Self::Disk2DD => Self::Disk2DD,
+            Self::Disk2HD => Self::Disk2HD,
+        }
+    }
+}
+
+/// The order of the tracks in the track table of a D88 image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackOrder {
+    /// Slot `cylinder * 2 + head` holds a track.
+    CylinderAndHead,
+    /// Slot `cylinder` holds the track of side 0. The table has no side 1.
+    Cylinder,
+}
+
+impl TrackOrder {
+    /// Returns the track index (cylinder * 2 + head) of a slot of the track
+    /// table.
+    const fn track_index(self, slot: usize) -> usize {
+        match self {
+            Self::CylinderAndHead => slot,
+            Self::Cylinder => slot * 2,
+        }
+    }
+
+    /// Detects the order of the track table of a disk with a single-sided
+    /// media type.
+    ///
+    /// The first matching rule gives the order:
+    ///
+    /// 1. An odd slot whose sectors all have the head ID 0 gives `Cylinder`.
+    /// 2. Odd slots whose sectors all have the head ID 1 and the cylinder ID
+    ///    slot / 2 give `CylinderAndHead`.
+    /// 3. The cylinder IDs vote. A track votes for each order that gives its
+    ///    slot the cylinder of one of its sectors.
+    /// 4. A tie gives `CylinderAndHead` for a table that uses only even slots
+    ///    and a slot above slot 0. Any other tie gives `Cylinder`.
+    fn detect(slots: &[Option<&D88Track>]) -> Self {
+        let used_slots = || {
+            slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, track)| track.map(|track| (slot, &track.sectors)))
+        };
+        let odd_slots = || used_slots().filter(|(slot, _)| slot % 2 == 1);
+        let uses_odd_slot = odd_slots().next().is_some();
+        if odd_slots().any(|(_, sectors)| sectors.iter().all(|sector| sector.head == 0)) {
+            return Self::Cylinder;
+        }
+        let holds_side_1 = |(slot, sectors): (usize, &Vec<D88Sector>)| {
+            sectors
+                .iter()
+                .all(|sector| sector.head == 1 && usize::from(sector.cylinder) == slot / 2)
+        };
+        if uses_odd_slot && odd_slots().all(holds_side_1) {
+            return Self::CylinderAndHead;
+        }
+
+        let votes = |cylinder_of_slot: fn(usize) -> usize| {
+            used_slots()
+                .filter(|(slot, sectors)| {
+                    sectors
+                        .iter()
+                        .any(|sector| usize::from(sector.cylinder) == cylinder_of_slot(*slot))
+                })
+                .count()
+        };
+        match votes(|slot| slot).cmp(&votes(|slot| slot / 2)) {
+            Ordering::Greater => Self::Cylinder,
+            Ordering::Less => Self::CylinderAndHead,
+            Ordering::Equal => {
+                if !uses_odd_slot && used_slots().any(|(slot, _)| slot > 0) {
+                    Self::CylinderAndHead
+                } else {
+                    Self::Cylinder
+                }
+            }
+        }
+    }
 }
 
 /// Error type for D88 parsing.
@@ -222,33 +344,48 @@ pub struct D88Disk {
     pub media_type: D88MediaType,
     /// Parsed tracks indexed by track number (cylinder*2 + head).
     tracks: Vec<Option<D88Track>>,
+    /// Order of the track table in the image file.
+    track_order: TrackOrder,
 }
 
 impl D88Disk {
     /// Constructs a D88Disk from pre-built sector vectors.
     ///
     /// Each entry in `track_sectors` corresponds to a track index
-    /// (cylinder × 2 + head). `None` means the track is empty.
+    /// (cylinder * 2 + head). `None` means the track is empty. A disk with a
+    /// single-sided media type and no track on side 1 serializes with one table
+    /// slot for each cylinder.
     pub fn from_tracks(
         name: String,
         write_protected: bool,
         media_type: D88MediaType,
         track_sectors: Vec<Option<Vec<D88Sector>>>,
     ) -> Self {
-        let tracks = track_sectors
+        let tracks: Vec<Option<D88Track>> = track_sectors
             .into_iter()
             .map(|opt| opt.map(|sectors| D88Track { sectors }))
             .collect();
+        let uses_side_1 = tracks.iter().skip(1).step_by(2).any(Option::is_some);
+        let track_order = if media_type.is_single_sided() && !uses_side_1 {
+            TrackOrder::Cylinder
+        } else {
+            TrackOrder::CylinderAndHead
+        };
 
         D88Disk {
             name,
             write_protected,
             media_type,
             tracks,
+            track_order,
         }
     }
 
     /// Parses a D88 disk image from raw bytes.
+    ///
+    /// The track table of an image with a single-sided media type holds one
+    /// slot for each cylinder or one slot for each cylinder and head. The
+    /// parser detects the order and indexes the tracks by cylinder * 2 + head.
     ///
     /// The size fields of the sector headers give the layout of a track. Some
     /// dumps give a sector without a readable data field the size zero and
@@ -269,12 +406,8 @@ impl D88Disk {
 
         let write_protected = data[0x1A] & 0x10 != 0;
 
-        let media_type = match data[0x1B] >> 4 {
-            0x00 => D88MediaType::Disk2D,
-            0x01 => D88MediaType::Disk2DD,
-            0x02 => D88MediaType::Disk2HD,
-            _ => return Err(D88Error::UnknownMediaType(data[0x1B])),
-        };
+        let media_type = D88MediaType::from_code(data[0x1B] >> 4)
+            .ok_or(D88Error::UnknownMediaType(data[0x1B]))?;
 
         let disk_size = u32::from_le_bytes([data[0x1C], data[0x1D], data[0x1E], data[0x1F]]);
         if disk_size as usize != data.len() {
@@ -293,7 +426,7 @@ impl D88Disk {
         }
 
         // Parse each track's sectors.
-        let mut tracks: Vec<Option<D88Track>> = vec![None; TRACK_MAX];
+        let mut slots: Vec<Option<D88Track>> = vec![None; TRACK_MAX];
 
         for (track_idx, &offset) in track_offsets.iter().enumerate() {
             if offset == 0 {
@@ -324,8 +457,18 @@ impl D88Disk {
             };
 
             if !sectors.is_empty() {
-                tracks[track_idx] = Some(D88Track { sectors });
+                slots[track_idx] = Some(D88Track { sectors });
             }
+        }
+
+        let track_order = if media_type.is_single_sided() {
+            TrackOrder::detect(&slots.iter().map(Option::as_ref).collect::<Vec<_>>())
+        } else {
+            TrackOrder::CylinderAndHead
+        };
+        let mut tracks: Vec<Option<D88Track>> = vec![None; track_order.track_index(TRACK_MAX)];
+        for (slot, track) in slots.into_iter().enumerate() {
+            tracks[track_order.track_index(slot)] = track;
         }
 
         Ok(D88Disk {
@@ -333,6 +476,7 @@ impl D88Disk {
             write_protected,
             media_type,
             tracks,
+            track_order,
         })
     }
 
@@ -638,6 +782,10 @@ impl D88Disk {
     /// Each entry in `chrn` is a `(cylinder, head, record, size_code)` tuple
     /// describing one sector. The data area of each sector is filled with
     /// `fill_byte`. `mfm` names the recording mode of the track.
+    ///
+    /// A format of side 1 turns a single-sided disk into the double-sided media
+    /// type of the same density. Its track table then has one slot for each
+    /// cylinder and head.
     pub fn format_track(
         &mut self,
         track_index: usize,
@@ -669,13 +817,57 @@ impl D88Disk {
             })
             .collect();
         self.tracks[track_index] = Some(D88Track { sectors });
+        if track_index % 2 == 1 {
+            self.media_type = self.media_type.double_sided();
+            self.track_order = TrackOrder::CylinderAndHead;
+        }
     }
 
-    /// Serializes the disk image back to the D88 binary format.
+    /// Returns the tracks with sectors in the slots of a track table with the
+    /// given order.
+    fn table_slots(&self, track_order: TrackOrder) -> Vec<Option<&D88Track>> {
+        (0..TRACK_MAX)
+            .map(|slot| {
+                self.tracks
+                    .get(track_order.track_index(slot))
+                    .and_then(Option::as_ref)
+                    .filter(|track| !track.sectors.is_empty())
+            })
+            .collect()
+    }
+
+    /// Returns the media type and the track order of the serialized image. A
+    /// single-sided disk whose own track table parses with another order takes
+    /// the double-sided media type, which has a fixed order.
+    fn serialized_layout(&self) -> (D88MediaType, TrackOrder) {
+        if self.media_type.is_single_sided()
+            && TrackOrder::detect(&self.table_slots(self.track_order)) != self.track_order
+        {
+            (self.media_type.double_sided(), TrackOrder::CylinderAndHead)
+        } else {
+            (self.media_type, self.track_order)
+        }
+    }
+
+    /// Returns whether the track table of the serialized image has a slot for
+    /// every track with sectors.
+    pub(crate) fn is_representable(&self) -> bool {
+        let (_, track_order) = self.serialized_layout();
+        self.tracks
+            .iter()
+            .skip(track_order.track_index(TRACK_MAX))
+            .flatten()
+            .all(|track| track.sectors.is_empty())
+    }
+
+    /// Serializes the disk image back to the D88 binary format. A parse of the
+    /// image gives every track the same track index. The image leaves out the
+    /// tracks past the end of the track table.
     pub fn to_bytes(&self) -> Vec<u8> {
+        let (media_type, track_order) = self.serialized_layout();
         let mut track_blobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(TRACK_MAX);
-        for track_opt in &self.tracks {
-            match track_opt {
+        for track in self.table_slots(track_order) {
+            match track {
                 Some(track) => {
                     let mut blob = Vec::new();
                     for sector in &track.sectors {
@@ -699,9 +891,6 @@ impl D88Disk {
                 None => track_blobs.push(None),
             }
         }
-        while track_blobs.len() < TRACK_MAX {
-            track_blobs.push(None);
-        }
 
         let mut offset = HEADER_SIZE as u32;
         let mut track_offsets = [0u32; TRACK_MAX];
@@ -723,11 +912,7 @@ impl D88Disk {
             image[0x1A] = 0x10;
         }
 
-        image[0x1B] = match self.media_type {
-            D88MediaType::Disk2D => 0x00,
-            D88MediaType::Disk2DD => 0x10,
-            D88MediaType::Disk2HD => 0x20,
-        };
+        image[0x1B] = media_type.media_byte();
 
         image[0x1C..0x20].copy_from_slice(&disk_size.to_le_bytes());
 
@@ -787,7 +972,7 @@ impl D88Disk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::floppy::test_support::build_mode_track;
+    use crate::floppy::test_support::{build_mode_track, build_single_sided_d88};
 
     /// Builds a minimal D88 image with one track (track 0) containing
     /// the given sectors.
@@ -1399,5 +1584,186 @@ mod tests {
         assert_eq!(single.slots_in_mode(0, true), [0, 1]);
         assert!(single.slots_in_mode(0, false).is_empty());
         assert!(single.slots_in_mode(1, true).is_empty());
+    }
+
+    /// Media byte, media type and cylinder count of the single-sided disks.
+    const SINGLE_SIDED_MEDIA: [(u8, D88MediaType, u8); 2] = [
+        (0x30, D88MediaType::Disk1D, 40),
+        (0x40, D88MediaType::Disk1DD, 80),
+    ];
+
+    /// Returns the C/H/R/N of the 16 sectors of a formatted track.
+    fn track_ids(cylinder: u8, head: u8) -> Vec<(u8, u8, u8, u8)> {
+        (1..=16).map(|record| (cylinder, head, record, 1)).collect()
+    }
+
+    /// Checks that the disk holds side 0 of each cylinder at its even track
+    /// index and nothing on side 1.
+    fn assert_single_sided_tracks(disk: &D88Disk, cylinders: u8) {
+        assert_eq!(disk.track_slot_count(), usize::from(cylinders) * 2 - 1);
+        for cylinder in 0..cylinders {
+            let track_index = usize::from(cylinder) * 2;
+            assert_eq!(disk.sector_count(track_index), 16);
+            assert_eq!(disk.sector_count(track_index + 1), 0);
+            let sector = disk.sector_at_index(track_index, 15).unwrap();
+            assert_eq!((sector.cylinder, sector.head), (cylinder, 0));
+            assert_eq!(sector.data, [cylinder; 256]);
+        }
+    }
+
+    #[test]
+    fn single_sided_images_keep_their_track_order() {
+        for (media_byte, media_type, cylinders) in SINGLE_SIDED_MEDIA {
+            for slots_per_cylinder in [1, 2] {
+                let image = build_single_sided_d88(media_byte, cylinders, slots_per_cylinder);
+                let disk = D88Disk::from_bytes(&image).unwrap();
+
+                assert_eq!(disk.media_type, media_type);
+                assert_single_sided_tracks(&disk, cylinders);
+                assert_eq!(disk.to_bytes(), image);
+            }
+        }
+    }
+
+    #[test]
+    fn cylinder_ids_give_the_track_order_of_a_sparse_table() {
+        for slots_per_cylinder in [1, 2] {
+            let mut image = build_single_sided_d88(0x40, 40, slots_per_cylinder);
+            for cylinder in (1..40).step_by(2) {
+                let pointer = 0x20 + cylinder * slots_per_cylinder * 4;
+                image[pointer..pointer + 4].fill(0);
+            }
+            let disk = D88Disk::from_bytes(&image).unwrap();
+            for cylinder in (0..40u8).step_by(2) {
+                let sector = disk.sector_at_index(usize::from(cylinder) * 2, 0).unwrap();
+                assert_eq!(sector.cylinder, cylinder);
+            }
+        }
+    }
+
+    #[test]
+    fn slot_usage_gives_the_track_order_without_matching_cylinder_ids() {
+        for slots_per_cylinder in [1, 2] {
+            let mut image = build_single_sided_d88(0x30, 4, slots_per_cylinder);
+            for header in (HEADER_SIZE..image.len()).step_by(SECTOR_HEADER_SIZE + 256) {
+                image[header] = 0xF0;
+            }
+            let disk = D88Disk::from_bytes(&image).unwrap();
+            assert_eq!(disk.sector_at_index(6, 0).unwrap().data[0], 3);
+            assert_eq!(disk.to_bytes(), image);
+        }
+    }
+
+    #[test]
+    fn single_sided_disk_from_tracks_uses_one_slot_for_each_cylinder() {
+        for (media_byte, media_type, cylinders) in SINGLE_SIDED_MEDIA {
+            let image = build_single_sided_d88(media_byte, cylinders, 1);
+            let parsed = D88Disk::from_bytes(&image).unwrap();
+            let tracks = parsed
+                .tracks
+                .iter()
+                .map(|track| track.as_ref().map(|track| track.sectors.clone()))
+                .collect();
+            let disk = D88Disk::from_tracks(String::new(), false, media_type, tracks);
+            assert_eq!(disk.to_bytes(), image);
+        }
+    }
+
+    #[test]
+    fn format_of_side_0_keeps_a_disk_single_sided() {
+        for (media_byte, media_type, cylinders) in SINGLE_SIDED_MEDIA {
+            for slots_per_cylinder in [1, 2] {
+                let image = build_single_sided_d88(media_byte, cylinders, slots_per_cylinder);
+                let mut disk = D88Disk::from_bytes(&image).unwrap();
+                disk.format_track(10, &track_ids(5, 0), 1, 5, true);
+                assert_eq!(disk.media_type, media_type);
+                assert_eq!(disk.to_bytes(), image);
+            }
+        }
+    }
+
+    #[test]
+    fn format_of_side_1_gives_a_double_sided_disk_with_all_tracks() {
+        for (media_byte, expected, cylinders) in [
+            (0x30, D88MediaType::Disk2D, 40),
+            (0x40, D88MediaType::Disk2DD, 80),
+        ] {
+            for slots_per_cylinder in [1, 2] {
+                let image = build_single_sided_d88(media_byte, cylinders, slots_per_cylinder);
+                let mut disk = D88Disk::from_bytes(&image).unwrap();
+                disk.format_track(11, &track_ids(5, 1), 1, 0xE5, true);
+
+                let reparsed = D88Disk::from_bytes(&disk.to_bytes()).unwrap();
+                assert_eq!(reparsed.media_type, expected);
+                for cylinder in 0..cylinders {
+                    let sector = reparsed.find_sector(cylinder, 0, 16, 1).unwrap();
+                    assert_eq!(sector.data, [cylinder; 256]);
+                }
+                let sector = reparsed.sector_at_index(11, 0).unwrap();
+                assert_eq!((sector.cylinder, sector.head), (5, 1));
+                assert_eq!(sector.data, [0xE5; 256]);
+                assert_eq!(reparsed.sector_count(9), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn track_past_the_end_of_the_table_has_no_representation() {
+        for (slots_per_cylinder, last_cylinder) in [(1, 163), (2, 81)] {
+            let image = build_single_sided_d88(0x40, 80, slots_per_cylinder);
+            let mut disk = D88Disk::from_bytes(&image).unwrap();
+            disk.format_track(last_cylinder * 2, &track_ids(0, 0), 1, 0xE5, true);
+            assert!(disk.is_representable());
+            let expected = disk.to_bytes();
+
+            disk.format_track(last_cylinder * 2 + 2, &track_ids(0, 0), 1, 0xE5, true);
+            assert!(!disk.is_representable());
+            assert_eq!(disk.to_bytes(), expected);
+        }
+    }
+
+    #[test]
+    fn head_ids_of_the_odd_slots_give_the_track_order() {
+        let odd_slot_cylinder = |head: u8, cylinder: u8| {
+            let mut image = build_single_sided_d88(0x40, 4, 1);
+            for slot in [1, 3] {
+                for sector in 0..16 {
+                    let header = HEADER_SIZE + (slot * 16 + sector) * (SECTOR_HEADER_SIZE + 256);
+                    image[header] = (slot / 2) as u8 + cylinder;
+                    image[header + 1] = head;
+                }
+            }
+            let disk = D88Disk::from_bytes(&image).unwrap();
+            assert_eq!(disk.to_bytes(), image);
+            disk.track_order
+        };
+        assert_eq!(odd_slot_cylinder(0, 0), TrackOrder::Cylinder);
+        assert_eq!(odd_slot_cylinder(1, 0), TrackOrder::CylinderAndHead);
+        assert_eq!(odd_slot_cylinder(1, 0x80), TrackOrder::Cylinder);
+    }
+
+    #[test]
+    fn ambiguous_single_sided_table_past_the_double_sided_table_has_no_representation() {
+        let mut disk = D88Disk::from_bytes(&build_single_sided_d88(0x40, 0, 1)).unwrap();
+        for cylinder in (2..=80).step_by(2) {
+            disk.format_track(cylinder * 2, &track_ids(cylinder as u8 / 2, 0), 1, 0, true);
+        }
+        assert!(disk.is_representable());
+        assert_eq!(disk.to_bytes()[0x1B], 0x10);
+        disk.format_track(82 * 2, &track_ids(41, 0), 1, 0, true);
+        assert!(!disk.is_representable());
+        disk.format_track(83 * 2, &track_ids(83, 0), 1, 0, true);
+        assert!(disk.is_representable());
+        assert_eq!(disk.to_bytes()[0x1B], 0x40);
+    }
+
+    #[test]
+    fn track_without_sectors_serializes_as_an_empty_slot() {
+        let image = build_single_sided_d88(0x40, 80, 1);
+        let mut disk = D88Disk::from_bytes(&image).unwrap();
+        disk.format_track(10, &[], 1, 0xE5, true);
+        let reparsed = D88Disk::from_bytes(&disk.to_bytes()).unwrap();
+        assert_eq!(reparsed.sector_count(10), 0);
+        assert_eq!(reparsed.sector_at_index(12, 0).unwrap().cylinder, 6);
     }
 }

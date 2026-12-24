@@ -858,11 +858,17 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             return true;
         };
         match self.pc88_drive_media_type(drive) {
-            D88MediaType::Disk2D => image.media_type == D88MediaType::Disk2D,
-            D88MediaType::Disk2DD => {
-                image.media_type == D88MediaType::Disk2D
-                    || image.media_type == D88MediaType::Disk2DD
-            }
+            D88MediaType::Disk1D | D88MediaType::Disk2D => matches!(
+                image.media_type,
+                D88MediaType::Disk1D | D88MediaType::Disk2D
+            ),
+            D88MediaType::Disk1DD | D88MediaType::Disk2DD => matches!(
+                image.media_type,
+                D88MediaType::Disk1D
+                    | D88MediaType::Disk1DD
+                    | D88MediaType::Disk2D
+                    | D88MediaType::Disk2DD
+            ),
             D88MediaType::Disk2HD => image.media_type == D88MediaType::Disk2HD,
         }
     }
@@ -1555,6 +1561,40 @@ mod tests {
         let result_bytes: Vec<u8> = (0..7).map(|_| bus.sub_io_read(0xFB).0).collect();
         assert_eq!(result_bytes[1], 0x00);
         assert_eq!(result_bytes[2], 0x00);
+    }
+
+    #[test]
+    fn drive_mode_accepts_the_media_of_its_density() {
+        for (drive_mode, accepted) in [
+            (0x00, vec![D88MediaType::Disk1D, D88MediaType::Disk2D]),
+            (
+                0x04,
+                vec![
+                    D88MediaType::Disk1D,
+                    D88MediaType::Disk1DD,
+                    D88MediaType::Disk2D,
+                    D88MediaType::Disk2DD,
+                ],
+            ),
+            (0x01, vec![D88MediaType::Disk2HD]),
+        ] {
+            for media_type in [
+                D88MediaType::Disk1D,
+                D88MediaType::Disk1DD,
+                D88MediaType::Disk2D,
+                D88MediaType::Disk2DD,
+                D88MediaType::Disk2HD,
+            ] {
+                let mut bus = test_bus();
+                bus.insert_floppy(0, single_sector_image_with_media(media_type), None);
+                bus.sub_io_write(0xF4, drive_mode);
+                assert_eq!(
+                    bus.pc88_density_matches(0),
+                    accepted.contains(&media_type),
+                    "mode {drive_mode:#04X} {media_type:?}"
+                );
+            }
+        }
     }
 
     #[test]

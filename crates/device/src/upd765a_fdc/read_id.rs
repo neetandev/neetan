@@ -11,7 +11,7 @@ use crate::{
 
 /// Bits of one revolution of 2HD media: 500 kbit/s at 360 rpm.
 const HIGH_DENSITY_BITS_PER_REVOLUTION: u32 = 500_000 / 6;
-/// Bits of one revolution of 2D and 2DD media: 250 kbit/s at 300 rpm.
+/// Bits of one revolution of 1D, 1DD, 2D and 2DD media: 250 kbit/s at 300 rpm.
 const DOUBLE_DENSITY_BITS_PER_REVOLUTION: u32 = 250_000 / 5;
 
 impl Upd765aFdc {
@@ -55,7 +55,10 @@ impl Upd765aFdc {
             .collect();
         let bits_per_revolution = match image.media_type {
             D88MediaType::Disk2HD => HIGH_DENSITY_BITS_PER_REVOLUTION,
-            D88MediaType::Disk2D | D88MediaType::Disk2DD => DOUBLE_DENSITY_BITS_PER_REVOLUTION,
+            D88MediaType::Disk1D
+            | D88MediaType::Disk1DD
+            | D88MediaType::Disk2D
+            | D88MediaType::Disk2DD => DOUBLE_DENSITY_BITS_PER_REVOLUTION,
         };
         let cells_per_revolution =
             bits_per_revolution / TrackLayout::cell_encoding(&recorded).bits_per_byte();
