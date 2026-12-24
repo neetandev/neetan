@@ -49,6 +49,18 @@ impl FddType {
                 sectors_per_track: 8,
                 sector_size: 1024,
             },
+            FddType::Hc2 => FloppyGeometry {
+                cylinders: 80,
+                heads: 2,
+                sectors_per_track: 15,
+                sector_size: 512,
+            },
+            FddType::Hd2Fmt256 => FloppyGeometry {
+                cylinders: 77,
+                heads: 2,
+                sectors_per_track: 26,
+                sector_size: 256,
+            },
             FddType::Hd2Fmt144 => FloppyGeometry {
                 cylinders: 80,
                 heads: 2,
@@ -60,6 +72,12 @@ impl FddType {
                 heads: 2,
                 sectors_per_track: 16,
                 sector_size: 256,
+            },
+            FddType::Dd2Fmt512 => FloppyGeometry {
+                cylinders: 80,
+                heads: 2,
+                sectors_per_track: 8,
+                sector_size: 512,
             },
             FddType::Dd2Fmt720 => FloppyGeometry {
                 cylinders: 80,
@@ -73,15 +91,37 @@ impl FddType {
                 sectors_per_track: 16,
                 sector_size: 256,
             },
+            FddType::D2Fmt360 => FloppyGeometry {
+                cylinders: 40,
+                heads: 2,
+                sectors_per_track: 9,
+                sector_size: 512,
+            },
+            FddType::Dd1 => FloppyGeometry {
+                cylinders: 80,
+                heads: 1,
+                sectors_per_track: 16,
+                sector_size: 256,
+            },
+            FddType::D1 => FloppyGeometry {
+                cylinders: 40,
+                heads: 1,
+                sectors_per_track: 16,
+                sector_size: 256,
+            },
         }
     }
 
     /// Returns the D88 media type of a blank disk of the type.
     pub const fn media_type(self) -> D88MediaType {
         match self {
-            FddType::Hd2 | FddType::Hd2Fmt144 => D88MediaType::Disk2HD,
-            FddType::Dd2 | FddType::Dd2Fmt720 => D88MediaType::Disk2DD,
-            FddType::D2 => D88MediaType::Disk2D,
+            FddType::Hd2 | FddType::Hc2 | FddType::Hd2Fmt256 | FddType::Hd2Fmt144 => {
+                D88MediaType::Disk2HD
+            }
+            FddType::Dd2 | FddType::Dd2Fmt512 | FddType::Dd2Fmt720 => D88MediaType::Disk2DD,
+            FddType::D2 | FddType::D2Fmt360 => D88MediaType::Disk2D,
+            FddType::Dd1 => D88MediaType::Disk1DD,
+            FddType::D1 => D88MediaType::Disk1D,
         }
     }
 }
@@ -347,25 +387,78 @@ mod tests {
     /// Verifies the geometry and the media type of every floppy type.
     #[test]
     fn fdd_type_geometry_and_media_type() {
-        for (fdd_type, cylinders, sectors_per_track, sector_size, size_code, media_type) in [
-            (FddType::Hd2, 77, 8, 1024, 3, D88MediaType::Disk2HD),
-            (FddType::Hd2Fmt144, 80, 18, 512, 2, D88MediaType::Disk2HD),
-            (FddType::Dd2, 80, 16, 256, 1, D88MediaType::Disk2DD),
-            (FddType::Dd2Fmt720, 80, 9, 512, 2, D88MediaType::Disk2DD),
-            (FddType::D2, 40, 16, 256, 1, D88MediaType::Disk2D),
-        ] {
-            let geometry = fdd_type.geometry();
-            assert_eq!(
-                geometry,
-                FloppyGeometry {
-                    cylinders,
-                    heads: 2,
-                    sectors_per_track,
-                    sector_size,
-                },
-                "{fdd_type:?}"
-            );
-            assert_eq!(geometry.size_code(), size_code, "{fdd_type:?}");
+        let cases = [
+            (
+                FddType::Hd2,
+                geometry(77, 2, 8, 1024),
+                3,
+                D88MediaType::Disk2HD,
+            ),
+            (
+                FddType::Hc2,
+                geometry(80, 2, 15, 512),
+                2,
+                D88MediaType::Disk2HD,
+            ),
+            (
+                FddType::Hd2Fmt256,
+                geometry(77, 2, 26, 256),
+                1,
+                D88MediaType::Disk2HD,
+            ),
+            (
+                FddType::Hd2Fmt144,
+                geometry(80, 2, 18, 512),
+                2,
+                D88MediaType::Disk2HD,
+            ),
+            (
+                FddType::Dd2,
+                geometry(80, 2, 16, 256),
+                1,
+                D88MediaType::Disk2DD,
+            ),
+            (
+                FddType::Dd2Fmt512,
+                geometry(80, 2, 8, 512),
+                2,
+                D88MediaType::Disk2DD,
+            ),
+            (
+                FddType::Dd2Fmt720,
+                geometry(80, 2, 9, 512),
+                2,
+                D88MediaType::Disk2DD,
+            ),
+            (
+                FddType::D2,
+                geometry(40, 2, 16, 256),
+                1,
+                D88MediaType::Disk2D,
+            ),
+            (
+                FddType::D2Fmt360,
+                geometry(40, 2, 9, 512),
+                2,
+                D88MediaType::Disk2D,
+            ),
+            (
+                FddType::Dd1,
+                geometry(80, 1, 16, 256),
+                1,
+                D88MediaType::Disk1DD,
+            ),
+            (
+                FddType::D1,
+                geometry(40, 1, 16, 256),
+                1,
+                D88MediaType::Disk1D,
+            ),
+        ];
+        assert_eq!(cases.map(|(fdd_type, ..)| fdd_type), FddType::ALL);
+        for (fdd_type, expected, size_code, media_type) in cases {
+            assert_eq!(fdd_type.geometry(), expected, "{fdd_type:?}");
+            assert_eq!(expected.size_code(), size_code, "{fdd_type:?}");
             assert_eq!(fdd_type.media_type(), media_type, "{fdd_type:?}");
         }
     }
@@ -492,7 +585,8 @@ mod tests {
         assert_eq!(dim_2hs.physical_geometry(), Some(geometry(80, 2, 9, 1024)));
 
         let fdd_type = FddType::Hd2Fmt144;
-        let mut fdi_bytes = fdi::header(fdi::media_code(fdd_type), &fdd_type.geometry());
+        let media_code = fdi::media_code(fdd_type).unwrap();
+        let mut fdi_bytes = fdi::header(media_code, &fdd_type.geometry());
         fdi_bytes.resize(fdi_bytes.len() + 80 * 2 * 18 * 512, 0);
         let fdi_1440 = FloppyImage::from_fdi_bytes(&fdi_bytes).unwrap();
         assert_eq!(fdi_1440.physical_geometry(), Some(geometry(80, 2, 18, 512)));

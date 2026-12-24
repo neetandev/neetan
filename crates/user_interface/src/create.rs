@@ -5,7 +5,7 @@ use std::{io::Write, path::Path};
 use common::{Context, bail, info};
 use device::{
     disk::HddSizeType,
-    floppy::{FddType, FloppyContainer, blank_floppy_image_bytes},
+    floppy::{FddType, FloppyContainer, blank_floppy_image_bytes, fdi},
 };
 use machine_factory::config::settings::blank_images::{
     AT_HDD_EXTENSIONS, BlankFormat, D88_EXTENSIONS, FDI_EXTENSIONS, HDF_EXTENSIONS, HDI_EXTENSIONS,
@@ -15,10 +15,25 @@ use machine_factory::config::settings::blank_images::{
 /// Returns the raw extensions of a floppy disk of `fdd_type` in lowercase without the dot.
 fn raw_floppy_extensions(fdd_type: FddType) -> &'static [&'static str] {
     match fdd_type {
-        FddType::Hd2 => &["xdf", "2hd"],
-        FddType::Hd2Fmt144 => &["img", "ima"],
+        FddType::Hd2 => &["xdf", "2hd", "img", "ima"],
+        FddType::Hc2 | FddType::Hd2Fmt144 | FddType::D2Fmt360 => &["img", "ima"],
         FddType::Dd2Fmt720 => &["dsk", "img", "ima"],
-        FddType::Dd2 | FddType::D2 => &[],
+        FddType::Hd2Fmt256
+        | FddType::Dd2
+        | FddType::Dd2Fmt512
+        | FddType::D2
+        | FddType::Dd1
+        | FddType::D1 => &[],
+    }
+}
+
+/// Returns the FDI extensions of a floppy disk of `fdd_type` in lowercase without the dot. A
+/// one-sided type has none.
+fn fdi_extensions(fdd_type: FddType) -> &'static [&'static str] {
+    if fdi::media_code(fdd_type).is_some() {
+        FDI_EXTENSIONS
+    } else {
+        &[]
     }
 }
 
@@ -33,7 +48,7 @@ fn floppy_container(fdd_type: FddType, extension: &str) -> Option<FloppyContaine
     };
     if matches(D88_EXTENSIONS) {
         Some(FloppyContainer::D88)
-    } else if matches(FDI_EXTENSIONS) {
+    } else if matches(fdi_extensions(fdd_type)) {
         Some(FloppyContainer::Fdi)
     } else if matches(raw_floppy_extensions(fdd_type)) {
         Some(FloppyContainer::Raw)
@@ -46,7 +61,7 @@ fn floppy_container(fdd_type: FddType, extension: &str) -> Option<FloppyContaine
 fn accepted_floppy_extensions(fdd_type: FddType) -> Vec<&'static str> {
     D88_EXTENSIONS
         .iter()
-        .chain(FDI_EXTENSIONS)
+        .chain(fdi_extensions(fdd_type))
         .chain(raw_floppy_extensions(fdd_type))
         .copied()
         .collect()
@@ -115,17 +130,17 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> crate::Result<()> {
 }
 
 /// Creates a blank floppy disk image of `fdd_type` at `path`. A `.d88` path writes the D88
-/// container. A `.fdi` path writes the Anex86 FDI header and the sectors. A raw extension of the
-/// type writes the headerless sectors.
+/// container. A `.fdi` path of a two-sided type writes the Anex86 FDI header and the sectors. A
+/// raw extension of the type writes the headerless sectors.
 pub fn create_fdd_image(path: &Path, fdd_type: FddType) -> crate::Result<()> {
-    let Some(container) = floppy_container(fdd_type, extension_of(path)) else {
+    let Some(bytes) = floppy_container(fdd_type, extension_of(path))
+        .and_then(|container| blank_floppy_image_bytes(fdd_type, container))
+    else {
         bail!(
             "output path of this floppy type must have a {} extension",
             extension_list(&accepted_floppy_extensions(fdd_type))
         );
     };
-
-    let bytes = blank_floppy_image_bytes(fdd_type, container);
 
     write_new_file(path, &bytes)?;
     info!(
@@ -196,7 +211,9 @@ mod tests {
     fn extensions_follow_the_type() {
         assert!(accepts_extension(BlankFormat::Floppy(FddType::D2), "d88"));
         assert!(!accepts_extension(BlankFormat::Floppy(FddType::D2), "xdf"));
-        assert!(!accepts_extension(BlankFormat::Floppy(FddType::Hd2), "img"));
+        assert!(accepts_extension(BlankFormat::Floppy(FddType::Hd2), "img"));
+        assert!(!accepts_extension(BlankFormat::Floppy(FddType::Hd2), "dsk"));
+        assert!(!accepts_extension(BlankFormat::Floppy(FddType::D1), "fdi"));
         assert!(accepts_extension(BlankFormat::Floppy(FddType::D2), "FDI"));
         assert!(accepts_extension(
             BlankFormat::Floppy(FddType::Hd2Fmt144),
@@ -221,14 +238,39 @@ mod tests {
         assert_eq!(extension_list(&["d88"]), ".d88");
         assert_eq!(extension_list(&["d88", "xdf", "2hd"]), ".d88, .xdf or .2hd");
         assert_eq!(
-            accepted_floppy_extensions(FddType::Hd2),
-            ["d88", "fdi", "xdf", "2hd"]
-        );
-        assert_eq!(accepted_floppy_extensions(FddType::D2), ["d88", "fdi"]);
-        assert_eq!(
             floppy_container(FddType::Dd2Fmt720, "IMA"),
             Some(FloppyContainer::Raw)
         );
         assert_eq!(floppy_container(FddType::Dd2, "img"), None);
+    }
+
+    /// Verifies the extensions of every floppy type and that each one selects a container with a
+    /// blank image.
+    #[test]
+    fn every_floppy_type_has_its_extensions() {
+        let cases: [(FddType, &[&str]); 11] = [
+            (FddType::Hd2, &["d88", "fdi", "xdf", "2hd", "img", "ima"]),
+            (FddType::Hc2, &["d88", "fdi", "img", "ima"]),
+            (FddType::Hd2Fmt256, &["d88", "fdi"]),
+            (FddType::Hd2Fmt144, &["d88", "fdi", "img", "ima"]),
+            (FddType::Dd2, &["d88", "fdi"]),
+            (FddType::Dd2Fmt512, &["d88", "fdi"]),
+            (FddType::Dd2Fmt720, &["d88", "fdi", "dsk", "img", "ima"]),
+            (FddType::D2, &["d88", "fdi"]),
+            (FddType::D2Fmt360, &["d88", "fdi", "img", "ima"]),
+            (FddType::Dd1, &["d88"]),
+            (FddType::D1, &["d88"]),
+        ];
+        assert_eq!(cases.map(|(fdd_type, _)| fdd_type), FddType::ALL);
+        for (fdd_type, extensions) in cases {
+            assert_eq!(accepted_floppy_extensions(fdd_type), extensions);
+            for extension in extensions {
+                let container = floppy_container(fdd_type, extension).expect("container");
+                assert!(
+                    blank_floppy_image_bytes(fdd_type, container).is_some(),
+                    "{fdd_type:?} {extension}"
+                );
+            }
+        }
     }
 }

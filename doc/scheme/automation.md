@@ -196,9 +196,10 @@ See the joystick-control table in the API index for the `control` vocabulary.
     [disk image tooling](../disk-images.md#create-hdd), such as `sasi20`,
     `ide40` or `at100`. Dashes are optional. `sasi-20` names the same size.
   - For `floppy` it is a type from the `create-fdd` table of the
-    [disk image tooling](../disk-images.md#create-fdd): `|2hd|`, `|2hd144|`,
-    `|2dd|`, `|2dd720|` or `|2d|`. These names start with a digit. Scheme
-    reads `2hd` as a number, and the vertical bars make it a symbol.
+    [disk image tooling](../disk-images.md#create-fdd): `|2hd|`, `|2hc|`,
+    `|2hd256|`, `|2hd144|`, `|2dd|`, `|2dd512|`, `|2dd720|`, `|2d|`, `|2d360|`,
+    `|1dd|` or `|1d|`. These names start with a digit. Scheme reads `2hd` as a
+    number, and the vertical bars make it a symbol.
 
   The format must be one of the blank images that the drive of the model
   takes in the game editor. A format of another model raises
@@ -230,12 +231,12 @@ See the joystick-control table in the API index for the `control` vocabulary.
     `table` raises `neetan/argument`. A geometry outside the table below and
     the other machine families raise `neetan/unsupported`.
 
-  | Family   | Floppy geometries                                              |
-  | -------- | -------------------------------------------------------------- |
-  | PC-98    | 2HD 1.2 MB (`\|2hd\|`), 2DD 640 KB (8 sectors of 512 bytes)    |
-  | FM Towns | 2HD 1.2 MB (`\|2hd\|`), 2HC 1.2 MB, 2HD 1.44 MB (`\|2hd144\|`) |
-  | PC/AT    | 2HD 1.44 MB (`\|2hd144\|`), 2DD 720 KB (`\|2dd720\|`)          |
-  | MSX      | 2DD 720 KB (`\|2dd720\|`)                                      |
+  | Family   | Floppy geometries                                                          |
+  | -------- | -------------------------------------------------------------------------- |
+  | PC-98    | 2HD 1.2 MB (`\|2hd\|`), 2DD 640 KB (`\|2dd512\|`)                          |
+  | FM Towns | 2HD 1.2 MB (`\|2hd\|`), 2HC 1.2 MB (`\|2hc\|`), 2HD 1.44 MB (`\|2hd144\|`) |
+  | PC/AT    | 2HD 1.44 MB (`\|2hd144\|`), 2DD 720 KB (`\|2dd720\|`)                      |
+  | MSX      | 2DD 720 KB (`\|2dd720\|`)                                                  |
 
 See the media-type and slot-count table in the API index.
 

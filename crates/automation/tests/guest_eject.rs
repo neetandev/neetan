@@ -118,7 +118,7 @@ fn x68k_guest_eject_empties_the_mount_record() {
 
     folder.write_file(
         "disk.d88",
-        &blank_floppy_image_bytes(FddType::Hd2, FloppyContainer::D88),
+        &blank_floppy_image_bytes(FddType::Hd2, FloppyContainer::D88).expect("blank image"),
     );
     session
         .media_insert(MediaKind::Floppy, 1, "disk.d88".to_owned())

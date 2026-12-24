@@ -1035,14 +1035,26 @@ pub fn load_floppy_image(path: &Path, data: &[u8]) -> Result<FloppyImage, Floppy
 pub enum FddType {
     /// 2HD 1.2 MB: 77 cylinders, 2 heads, 8 sectors of 1024 bytes.
     Hd2,
+    /// 2HC 1.2 MB: 80 cylinders, 2 heads, 15 sectors of 512 bytes.
+    Hc2,
+    /// 2HD 1 MB: 77 cylinders, 2 heads, 26 sectors of 256 bytes.
+    Hd2Fmt256,
     /// 2HD 1.44 MB: 80 cylinders, 2 heads, 18 sectors of 512 bytes.
     Hd2Fmt144,
     /// 2DD 640 KB: 80 cylinders, 2 heads, 16 sectors of 256 bytes.
     Dd2,
+    /// 2DD 640 KB: 80 cylinders, 2 heads, 8 sectors of 512 bytes.
+    Dd2Fmt512,
     /// 2DD 720 KB: 80 cylinders, 2 heads, 9 sectors of 512 bytes.
     Dd2Fmt720,
     /// 2D 320 KB: 40 cylinders, 2 heads, 16 sectors of 256 bytes.
     D2,
+    /// 2D 360 KB: 40 cylinders, 2 heads, 9 sectors of 512 bytes.
+    D2Fmt360,
+    /// 1DD 320 KB: 80 cylinders, 1 head, 16 sectors of 256 bytes.
+    Dd1,
+    /// 1D 160 KB: 40 cylinders, 1 head, 16 sectors of 256 bytes.
+    D1,
 }
 
 impl std::str::FromStr for FddType {
@@ -1051,26 +1063,54 @@ impl std::str::FromStr for FddType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
             "2hd" => Ok(Self::Hd2),
+            "2hc" => Ok(Self::Hc2),
+            "2hd256" => Ok(Self::Hd2Fmt256),
             "2hd144" => Ok(Self::Hd2Fmt144),
             "2dd" => Ok(Self::Dd2),
+            "2dd512" => Ok(Self::Dd2Fmt512),
             "2dd720" => Ok(Self::Dd2Fmt720),
             "2d" => Ok(Self::D2),
+            "2d360" => Ok(Self::D2Fmt360),
+            "1dd" => Ok(Self::Dd1),
+            "1d" => Ok(Self::D1),
             _ => Err(format!(
-                "unknown floppy type '{s}', expected 2hd, 2hd144, 2dd, 2dd720 or 2d"
+                "unknown floppy type '{s}', expected 2hd, 2hc, 2hd256, 2hd144, 2dd, 2dd512, \
+                 2dd720, 2d, 2d360, 1dd or 1d"
             )),
         }
     }
 }
 
 impl FddType {
+    /// Every floppy type.
+    pub const ALL: [Self; 11] = [
+        Self::Hd2,
+        Self::Hc2,
+        Self::Hd2Fmt256,
+        Self::Hd2Fmt144,
+        Self::Dd2,
+        Self::Dd2Fmt512,
+        Self::Dd2Fmt720,
+        Self::D2,
+        Self::D2Fmt360,
+        Self::Dd1,
+        Self::D1,
+    ];
+
     /// Returns the token of the type, the text that `from_str` parses.
     pub const fn as_token(self) -> &'static str {
         match self {
             Self::Hd2 => "2hd",
+            Self::Hc2 => "2hc",
+            Self::Hd2Fmt256 => "2hd256",
             Self::Hd2Fmt144 => "2hd144",
             Self::Dd2 => "2dd",
+            Self::Dd2Fmt512 => "2dd512",
             Self::Dd2Fmt720 => "2dd720",
             Self::D2 => "2d",
+            Self::D2Fmt360 => "2d360",
+            Self::Dd1 => "1dd",
+            Self::D1 => "1d",
         }
     }
 }
@@ -1135,23 +1175,35 @@ mod tests {
     };
     use crate::floppy_drive::FD1155D;
 
-    /// Verifies that every floppy type token parses, ignoring the case, and that an unknown token fails.
+    /// Verifies that every floppy type token parses, ignoring the case, and that the error of an
+    /// unknown token names every token.
     #[test]
     fn fdd_type_parses_every_token() {
-        assert_eq!("2d".parse::<FddType>(), Ok(FddType::D2));
-        assert_eq!("2hd".parse::<FddType>(), Ok(FddType::Hd2));
-        assert_eq!("2HD144".parse::<FddType>(), Ok(FddType::Hd2Fmt144));
-        assert_eq!("2dd".parse::<FddType>(), Ok(FddType::Dd2));
-        assert_eq!("2dd720".parse::<FddType>(), Ok(FddType::Dd2Fmt720));
-        assert!("2xx".parse::<FddType>().is_err());
-        for fdd_type in [
-            FddType::Hd2,
-            FddType::Hd2Fmt144,
-            FddType::Dd2,
-            FddType::Dd2Fmt720,
-            FddType::D2,
-        ] {
-            assert_eq!(fdd_type.as_token().parse::<FddType>(), Ok(fdd_type));
+        let tokens = [
+            ("2hd", FddType::Hd2),
+            ("2hc", FddType::Hc2),
+            ("2hd256", FddType::Hd2Fmt256),
+            ("2hd144", FddType::Hd2Fmt144),
+            ("2dd", FddType::Dd2),
+            ("2dd512", FddType::Dd2Fmt512),
+            ("2dd720", FddType::Dd2Fmt720),
+            ("2d", FddType::D2),
+            ("2d360", FddType::D2Fmt360),
+            ("1dd", FddType::Dd1),
+            ("1d", FddType::D1),
+        ];
+        assert_eq!(tokens.map(|(_, fdd_type)| fdd_type), FddType::ALL);
+        let error = "2xx".parse::<FddType>().unwrap_err();
+        let (_, expected) = error.split_once("expected ").unwrap();
+        let named: Vec<&str> = expected
+            .split(", ")
+            .flat_map(|part| part.split(" or "))
+            .collect();
+        assert_eq!(named, tokens.map(|(token, _)| token));
+        for (token, fdd_type) in tokens {
+            assert_eq!(fdd_type.as_token(), token);
+            assert_eq!(token.parse::<FddType>(), Ok(fdd_type));
+            assert_eq!(token.to_ascii_uppercase().parse::<FddType>(), Ok(fdd_type));
         }
     }
 

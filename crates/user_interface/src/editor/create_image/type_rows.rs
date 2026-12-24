@@ -12,9 +12,12 @@ use crate::texts::create_image;
 /// Returns the technical name of the format of `format`, for example `2HD` or `SCSI`.
 pub(crate) fn format_name(format: BlankFormat) -> &'static str {
     match format {
-        BlankFormat::Floppy(FddType::Hd2 | FddType::Hd2Fmt144) => "2HD",
-        BlankFormat::Floppy(FddType::Dd2 | FddType::Dd2Fmt720) => "2DD",
-        BlankFormat::Floppy(FddType::D2) => "2D",
+        BlankFormat::Floppy(FddType::Hd2 | FddType::Hd2Fmt256 | FddType::Hd2Fmt144) => "2HD",
+        BlankFormat::Floppy(FddType::Hc2) => "2HC",
+        BlankFormat::Floppy(FddType::Dd2 | FddType::Dd2Fmt512 | FddType::Dd2Fmt720) => "2DD",
+        BlankFormat::Floppy(FddType::D2 | FddType::D2Fmt360) => "2D",
+        BlankFormat::Floppy(FddType::Dd1) => "1DD",
+        BlankFormat::Floppy(FddType::D1) => "1D",
         BlankFormat::HardDisk(
             HddSizeType::Mb5
             | HddSizeType::Mb10
@@ -50,14 +53,19 @@ pub(crate) fn format_name(format: BlankFormat) -> &'static str {
     }
 }
 
-/// Returns the capacity of an image of `format`, for example `1.2 MB`.
+/// Returns the capacity of an image of `format`, for example `1.2 MB`. The capacity of a 2DD
+/// 640 KB floppy disk includes the sector layout.
 pub(crate) fn capacity(format: BlankFormat) -> &'static str {
     match format {
-        BlankFormat::Floppy(FddType::Hd2) => "1.2 MB",
+        BlankFormat::Floppy(FddType::Hd2 | FddType::Hc2) => "1.2 MB",
+        BlankFormat::Floppy(FddType::Hd2Fmt256) => "1 MB",
         BlankFormat::Floppy(FddType::Hd2Fmt144) => "1.44 MB",
-        BlankFormat::Floppy(FddType::Dd2) => "640 KB",
+        BlankFormat::Floppy(FddType::Dd2) => "640 KB (16x256)",
+        BlankFormat::Floppy(FddType::Dd2Fmt512) => "640 KB (8x512)",
         BlankFormat::Floppy(FddType::Dd2Fmt720) => "720 KB",
-        BlankFormat::Floppy(FddType::D2) => "320 KB",
+        BlankFormat::Floppy(FddType::D2 | FddType::Dd1) => "320 KB",
+        BlankFormat::Floppy(FddType::D2Fmt360) => "360 KB",
+        BlankFormat::Floppy(FddType::D1) => "160 KB",
         BlankFormat::HardDisk(HddSizeType::Mb5) => "5 MB",
         BlankFormat::HardDisk(HddSizeType::Mb10 | HddSizeType::X68kSasiMb10) => "10 MB",
         BlankFormat::HardDisk(HddSizeType::Mb15) => "15 MB",
@@ -149,6 +157,28 @@ mod tests {
             english_row(BlankFormat::HardDisk(HddSizeType::X68kSasiMb20), &["hdf"]),
             "SASI 20 MB (.hdf)"
         );
+    }
+
+    /// Verifies the English row text of every floppy type.
+    #[test]
+    fn the_rows_of_the_floppy_types_differ() {
+        let rows = [
+            (FddType::Hd2, "2HD 1.2 MB (.d88)"),
+            (FddType::Hc2, "2HC 1.2 MB (.d88)"),
+            (FddType::Hd2Fmt256, "2HD 1 MB (.d88)"),
+            (FddType::Hd2Fmt144, "2HD 1.44 MB (.d88)"),
+            (FddType::Dd2, "2DD 640 KB (16x256) (.d88)"),
+            (FddType::Dd2Fmt512, "2DD 640 KB (8x512) (.d88)"),
+            (FddType::Dd2Fmt720, "2DD 720 KB (.d88)"),
+            (FddType::D2, "2D 320 KB (.d88)"),
+            (FddType::D2Fmt360, "2D 360 KB (.d88)"),
+            (FddType::Dd1, "1DD 320 KB (.d88)"),
+            (FddType::D1, "1D 160 KB (.d88)"),
+        ];
+        assert_eq!(rows.map(|(fdd_type, _)| fdd_type), FddType::ALL);
+        for (fdd_type, text) in rows {
+            assert_eq!(english_row(BlankFormat::Floppy(fdd_type), &["d88"]), text);
+        }
     }
 
     /// Verifies that every image of every entry of the table has a name and a capacity.

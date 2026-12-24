@@ -702,7 +702,7 @@ fn media_format_writes_the_fat12_layout_of_every_floppy() {
             session
                 .media_image_bytes(MediaKind::Floppy, 0)
                 .expect("blank floppy"),
-            blank_floppy_image_bytes(fdd_type, container),
+            blank_floppy_image_bytes(fdd_type, container).expect("blank image"),
             "{tag}: blank floppy"
         );
         session
@@ -715,7 +715,7 @@ fn media_format_writes_the_fat12_layout_of_every_floppy() {
         let name = format!("disk.{}", format.to_ascii_lowercase());
         let mut expected = load_floppy_image(
             Path::new(&name),
-            &blank_floppy_image_bytes(fdd_type, container),
+            &blank_floppy_image_bytes(fdd_type, container).expect("blank image"),
         )
         .expect("parse blank floppy");
         format_floppy_image(&mut expected, layout).expect("format blank floppy");
