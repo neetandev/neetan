@@ -1,7 +1,7 @@
 //! Tests for the `neetan create-fdd` subcommand geometries.
 
 use common::temporary::TemporaryFolder;
-use device::floppy::{FddType, FloppyFormat, d88::D88MediaType, load_floppy_image};
+use device::floppy::{FLOPPY_EXTENSIONS, FddType, d88::D88MediaType, load_floppy_image};
 use user_interface::create::create_fdd_image;
 
 #[test]
@@ -44,21 +44,6 @@ fn creates_raw_xdf_floppy_for_both_extensions() {
             assert_eq!(disk.sector_count(track), 8);
         }
     }
-}
-
-#[test]
-fn rejects_raw_xdf_output_for_other_types() {
-    let folder = TemporaryFolder::new("create_xdf_bad");
-    let path = folder.path().join("image.xdf");
-    for fdd_type in [
-        FddType::Hd2Fmt144,
-        FddType::Dd2,
-        FddType::Dd2Fmt720,
-        FddType::D2,
-    ] {
-        assert!(create_fdd_image(&path, fdd_type).is_err());
-    }
-    assert!(!path.exists());
 }
 
 /// Verifies that the raw 1.44 MB and 720 KB images load back by their size with their media type
@@ -145,44 +130,91 @@ fn a_second_create_on_the_same_path_fails_and_keeps_the_first_file() {
     assert_eq!(std::fs::read(&path).expect("read kept image"), first);
 }
 
-/// Verifies that an FDI image of every type loads back with the geometry and the media type of
-/// the type.
-#[test]
-fn creates_fdi_floppies_of_every_type() {
-    for fdd_type in [
+/// Every floppy type with its extensions and the text that lists them in an error.
+const TYPES: [(FddType, &[&str], &str); 11] = [
+    (
         FddType::Hd2,
+        &["d88", "fdi", "xdf", "2hd", "img", "ima"],
+        ".d88, .fdi, .xdf, .2hd, .img or .ima",
+    ),
+    (
+        FddType::Hc2,
+        &["d88", "fdi", "img", "ima"],
+        ".d88, .fdi, .img or .ima",
+    ),
+    (FddType::Hd2Fmt256, &["d88", "fdi"], ".d88 or .fdi"),
+    (
         FddType::Hd2Fmt144,
-        FddType::Dd2,
+        &["d88", "fdi", "img", "ima"],
+        ".d88, .fdi, .img or .ima",
+    ),
+    (FddType::Dd2, &["d88", "fdi"], ".d88 or .fdi"),
+    (FddType::Dd2Fmt512, &["d88", "fdi"], ".d88 or .fdi"),
+    (
         FddType::Dd2Fmt720,
-        FddType::D2,
-    ] {
-        let folder = TemporaryFolder::new("create_fdi");
-        let path = folder.path().join("image.fdi");
-        create_fdd_image(&path, fdd_type).expect("create FDI image");
+        &["d88", "fdi", "dsk", "img", "ima"],
+        ".d88, .fdi, .dsk, .img or .ima",
+    ),
+    (FddType::D2, &["d88", "fdi"], ".d88 or .fdi"),
+    (
+        FddType::D2Fmt360,
+        &["d88", "fdi", "img", "ima"],
+        ".d88, .fdi, .img or .ima",
+    ),
+    (FddType::Dd1, &["d88"], "a .d88 extension"),
+    (FddType::D1, &["d88"], "a .d88 extension"),
+];
 
-        let data = std::fs::read(&path).expect("read created image");
-        let disk = load_floppy_image(&path, &data).expect("parse created image");
-        assert_eq!(disk.format, FloppyFormat::Fdi, "{fdd_type:?}");
-        assert_eq!(disk.media_type, fdd_type.media_type(), "{fdd_type:?}");
-        assert_eq!(
-            disk.physical_geometry(),
-            Some(fdd_type.geometry()),
-            "{fdd_type:?}"
-        );
+/// Verifies that an image of every type in each of its containers loads back with the format of
+/// the extension and with the geometry and the media type of the type.
+#[test]
+fn creates_every_type_in_every_container() {
+    assert_eq!(TYPES.map(|(fdd_type, ..)| fdd_type), FddType::ALL);
+    for (fdd_type, extensions, _) in TYPES {
+        for &extension in extensions {
+            let folder = TemporaryFolder::new("create_every_fdd");
+            let path = folder.path().join(format!("image.{extension}"));
+            create_fdd_image(&path, fdd_type).expect("create image");
+
+            let data = std::fs::read(&path).expect("read created image");
+            let disk = load_floppy_image(&path, &data).expect("parse created image");
+            let format = match extension {
+                "d88" => "D88",
+                "fdi" => "FDI",
+                "xdf" | "2hd" => "XDF",
+                "img" | "ima" => "IMG",
+                "dsk" => "MSX DSK",
+                other => panic!("unknown extension {other}"),
+            };
+            assert_eq!(disk.format_name(), format, "{fdd_type:?} {extension}");
+            assert_eq!(
+                disk.media_type,
+                fdd_type.media_type(),
+                "{fdd_type:?} {extension}"
+            );
+            assert_eq!(
+                disk.physical_geometry(),
+                Some(fdd_type.geometry()),
+                "{fdd_type:?} {extension}"
+            );
+        }
     }
 }
 
-/// Verifies that the error of a wrong extension names every accepted extension.
+/// Verifies that every other floppy extension and a hard disk extension fail for every type, that
+/// the error lists the extensions of the type and that no file is written.
 #[test]
-fn rejects_a_wrong_extension_with_every_accepted_extension() {
-    let folder = TemporaryFolder::new("create_fdd_bad_extension");
-    let path = folder.path().join("image.hdi");
-    let error = create_fdd_image(&path, FddType::Hd2).expect_err("hdi is no floppy extension");
-    assert!(
-        error.to_string().contains(".d88, .fdi, .xdf or .2hd"),
-        "{error}"
-    );
-    let error = create_fdd_image(&path, FddType::D2).expect_err("hdi is no floppy extension");
-    assert!(error.to_string().contains(".d88 or .fdi"), "{error}");
-    assert!(!path.exists());
+fn rejects_the_extensions_of_other_types() {
+    let folder = TemporaryFolder::new("create_fdd_other_extension");
+    for (fdd_type, extensions, listed) in TYPES {
+        for extension in FLOPPY_EXTENSIONS.iter().copied().chain(["hdi"]) {
+            if extensions.contains(&extension) {
+                continue;
+            }
+            let path = folder.path().join(format!("image.{extension}"));
+            let error = create_fdd_image(&path, fdd_type).expect_err("wrong extension");
+            assert!(error.to_string().contains(listed), "{fdd_type:?}: {error}");
+            assert!(!path.exists(), "{fdd_type:?} {extension}");
+        }
+    }
 }

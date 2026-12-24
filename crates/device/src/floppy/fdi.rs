@@ -21,7 +21,7 @@ pub const FDI_GEOMETRY_FIELDS_SIZE: usize = 32;
 /// Header size of the FDI images.
 pub const FDI_STANDARD_HEADER_SIZE: usize = 4096;
 
-/// Media code of a 2HD 1.2 MB disk (360 rpm).
+/// Media code of a 2HD 1 MB or 1.2 MB disk (360 rpm).
 pub const MEDIA_CODE_2HD: u32 = 0x90;
 
 /// Media code of a 2HD 1.44 MB disk (300 rpm).
@@ -33,7 +33,7 @@ pub const MEDIA_CODE_2DD_640: u32 = 0x10;
 /// Media code of a 2DD 720 KB disk.
 pub const MEDIA_CODE_2DD_720: u32 = 0x70;
 
-/// Media code of a 2D 320 KB disk.
+/// Media code of a 2D 320 KB or 360 KB disk.
 pub const MEDIA_CODE_2D: u32 = 0x50;
 
 /// Alternate media code of a 2HD 1.44 MB disk.
@@ -171,14 +171,16 @@ impl fmt::Display for FdiError {
 
 impl std::error::Error for FdiError {}
 
-/// Returns the media code that neetan writes for a blank disk of `fdd_type`.
-pub const fn media_code(fdd_type: FddType) -> u32 {
+/// Returns the media code that neetan writes for a blank disk of `fdd_type`, or `None` for a
+/// one-sided type. Every FDI image has two heads.
+pub const fn media_code(fdd_type: FddType) -> Option<u32> {
     match fdd_type {
-        FddType::Hd2 => MEDIA_CODE_2HD,
-        FddType::Hd2Fmt144 => MEDIA_CODE_2HD_1440,
-        FddType::Dd2 => MEDIA_CODE_2DD_640,
-        FddType::Dd2Fmt720 => MEDIA_CODE_2DD_720,
-        FddType::D2 => MEDIA_CODE_2D,
+        FddType::Hd2 | FddType::Hc2 | FddType::Hd2Fmt256 => Some(MEDIA_CODE_2HD),
+        FddType::Hd2Fmt144 => Some(MEDIA_CODE_2HD_1440),
+        FddType::Dd2 | FddType::Dd2Fmt512 => Some(MEDIA_CODE_2DD_640),
+        FddType::Dd2Fmt720 => Some(MEDIA_CODE_2DD_720),
+        FddType::D2 | FddType::D2Fmt360 => Some(MEDIA_CODE_2D),
+        FddType::Dd1 | FddType::D1 => None,
     }
 }
 
@@ -457,15 +459,6 @@ pub(crate) fn is_representable(disk: &D88Disk, header: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    /// Every blank floppy type.
-    const FDD_TYPES: [FddType; 5] = [
-        FddType::Hd2,
-        FddType::Hd2Fmt144,
-        FddType::Dd2,
-        FddType::Dd2Fmt720,
-        FddType::D2,
-    ];
-
     /// Builds an image of `media_code` and `geometry` with a 4096-byte header
     /// and a byte pattern in the sector data.
     fn build_image(media_code: u32, geometry: &FloppyGeometry) -> Vec<u8> {
@@ -592,9 +585,12 @@ mod tests {
     /// Verifies that every image serializes back to its exact bytes, including non-zero header padding.
     #[test]
     fn round_trips_every_image() {
-        for fdd_type in FDD_TYPES {
+        for fdd_type in FddType::ALL {
+            let Some(media_code) = media_code(fdd_type) else {
+                continue;
+            };
             let geometry = fdd_type.geometry();
-            let mut image = build_image(media_code(fdd_type), &geometry);
+            let mut image = build_image(media_code, &geometry);
             let (disk, header) = from_bytes(&image).unwrap();
             assert_eq!(to_bytes(&disk, &header), image, "{fdd_type:?}");
 
@@ -736,12 +732,39 @@ mod tests {
         assert!(!is_representable(&disk, &header));
     }
 
-    /// Verifies that the header of each blank floppy type parses back to its geometry and media type.
+    /// Verifies the media code of every floppy type and that the one-sided types have none.
     #[test]
-    fn blank_header_of_every_type_parses_back() {
-        for fdd_type in FDD_TYPES {
+    fn media_code_of_every_type() {
+        let codes = [
+            (FddType::Hd2, Some(0x90)),
+            (FddType::Hc2, Some(0x90)),
+            (FddType::Hd2Fmt256, Some(0x90)),
+            (FddType::Hd2Fmt144, Some(0x30)),
+            (FddType::Dd2, Some(0x10)),
+            (FddType::Dd2Fmt512, Some(0x10)),
+            (FddType::Dd2Fmt720, Some(0x70)),
+            (FddType::D2, Some(0x50)),
+            (FddType::D2Fmt360, Some(0x50)),
+            (FddType::Dd1, None),
+            (FddType::D1, None),
+        ];
+        assert_eq!(codes.map(|(fdd_type, _)| fdd_type), FddType::ALL);
+        for (fdd_type, code) in codes {
+            assert_eq!(media_code(fdd_type), code, "{fdd_type:?}");
+            assert_eq!(code.is_some(), passes_checks(&fdd_type.geometry()));
+        }
+    }
+
+    /// Verifies that the header of each two-sided floppy type parses back to its geometry and
+    /// media type.
+    #[test]
+    fn blank_header_of_every_two_sided_type_parses_back() {
+        for fdd_type in FddType::ALL {
+            let Some(media_code) = media_code(fdd_type) else {
+                continue;
+            };
             let geometry = fdd_type.geometry();
-            let mut image = header(media_code(fdd_type), &geometry);
+            let mut image = header(media_code, &geometry);
             assert_eq!(image.len(), FDI_STANDARD_HEADER_SIZE);
             assert_eq!(
                 u64::from(read_field(&image, DATA_SIZE_OFFSET)),

@@ -660,7 +660,8 @@ mod tests {
         let bytes = device::floppy::blank_floppy_image_bytes(
             device::floppy::FddType::Hd2Fmt144,
             device::floppy::FloppyContainer::Raw,
-        );
+        )
+        .expect("blank image");
         let image = common::MediaImage {
             name: "disk.img",
             bytes: &bytes,

@@ -298,17 +298,19 @@ Run 'neetan <COMMAND> --help' for more information on a command.",
     );
 }
 
-fn print_create_fdd_help() {
-    println!(
-        "\
+/// The help text of the `create-fdd` command.
+const CREATE_FDD_HELP: &str = "\
 Create an empty floppy disk image.
 
 Usage: neetan create-fdd <PATH> [OPTIONS]
 
 Arguments:
-  <PATH>  Output file path (.d88 for D88 and .fdi for FDI on every type; .xdf or
-          .2hd raw for 2hd; .img or .ima raw for 2hd144; .dsk, .img or .ima raw
-          for 2dd720)
+  <PATH>  Output file path. The extension selects the image format:
+          .d88         D88 image of every type
+          .fdi         FDI image of every type with 2 heads
+          .xdf, .2hd   raw image of 2hd
+          .img, .ima   raw image of 2hd, 2hc, 2hd144, 2dd720 and 2d360
+          .dsk         raw image of 2dd720
 
 Options:
       --type <TYPE>  Floppy type [default: 2hd]
@@ -316,11 +318,19 @@ Options:
 
 Floppy types:
   2hd     1232 KB  (77 cyl, 2 heads, 8 spt, 1024 B/sector)
+  2hc     1200 KB  (80 cyl, 2 heads, 15 spt, 512 B/sector)
+  2hd256  1001 KB  (77 cyl, 2 heads, 26 spt, 256 B/sector)
   2hd144  1440 KB  (80 cyl, 2 heads, 18 spt, 512 B/sector)
   2dd      640 KB  (80 cyl, 2 heads, 16 spt, 256 B/sector)
+  2dd512   640 KB  (80 cyl, 2 heads, 8 spt, 512 B/sector)
   2dd720   720 KB  (80 cyl, 2 heads, 9 spt, 512 B/sector)
-  2d       320 KB  (40 cyl, 2 heads, 16 spt, 256 B/sector)"
-    );
+  2d       320 KB  (40 cyl, 2 heads, 16 spt, 256 B/sector)
+  2d360    360 KB  (40 cyl, 2 heads, 9 spt, 512 B/sector)
+  1dd      320 KB  (80 cyl, 1 head, 16 spt, 256 B/sector)
+  1d       160 KB  (40 cyl, 1 head, 16 spt, 256 B/sector)";
+
+fn print_create_fdd_help() {
+    println!("{CREATE_FDD_HELP}");
 }
 
 fn print_create_hdd_help() {
@@ -1530,6 +1540,55 @@ mod tests {
             parse_error(&["--line-doubling", "double"]),
             "--line-doubling: unknown value 'double', expected auto, on or off"
         );
+    }
+
+    /// Verifies that `create-fdd` parses the token of every floppy type and defaults to 2HD.
+    #[test]
+    fn create_fdd_parses_every_type() {
+        let parse = |arguments: &[&str]| {
+            let mut arguments = arguments.iter().map(|argument| (*argument).to_owned());
+            match parse_create_fdd_args(&mut arguments).expect("parse arguments") {
+                Action::CreateFdd { path, fdd_type } => (path, fdd_type),
+                _ => panic!("another action"),
+            }
+        };
+        let path = PathBuf::from("image.d88");
+        assert_eq!(parse(&["image.d88"]), (path.clone(), FddType::Hd2));
+        for fdd_type in FddType::ALL {
+            assert_eq!(
+                parse(&["image.d88", "--type", fdd_type.as_token()]),
+                (path.clone(), fdd_type)
+            );
+        }
+    }
+
+    /// Verifies that the `create-fdd` help lists every floppy type with its capacity and layout.
+    #[test]
+    fn create_fdd_help_lists_every_type() {
+        let (_, types) = CREATE_FDD_HELP
+            .split_once("Floppy types:\n")
+            .expect("type list");
+        let lines: Vec<String> = types
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        let expected = FddType::ALL.map(|fdd_type| {
+            let geometry = fdd_type.geometry();
+            let sectors = u32::from(geometry.cylinders)
+                * u32::from(geometry.heads)
+                * u32::from(geometry.sectors_per_track);
+            format!(
+                "{} {} KB ({} cyl, {} head{}, {} spt, {} B/sector)",
+                fdd_type.as_token(),
+                sectors * u32::from(geometry.sector_size) / 1024,
+                geometry.cylinders,
+                geometry.heads,
+                if geometry.heads == 1 { "" } else { "s" },
+                geometry.sectors_per_track,
+                geometry.sector_size,
+            )
+        });
+        assert_eq!(lines, expected);
     }
 
     #[test]

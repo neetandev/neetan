@@ -211,7 +211,7 @@ mod tests {
 
     /// Builds a blank image of `fdd_type` in `container` and parses it as `name`.
     fn blank_image(fdd_type: FddType, container: FloppyContainer, name: &str) -> FloppyImage {
-        let bytes = blank_floppy_image_bytes(fdd_type, container);
+        let bytes = blank_floppy_image_bytes(fdd_type, container).expect("blank image");
         load_floppy_image(Path::new(name), &bytes).expect("parse blank image")
     }
 

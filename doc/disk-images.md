@@ -72,15 +72,25 @@ command line offers the same and more.
 
 ### create-fdd
 
-`create-fdd <PATH> [OPTIONS]` creates an empty floppy disk image. Every type takes a
-`.d88` path for a D88 image and a `.fdi` path for an Anex86 FDI image. A raw extension
-produces a headerless image: `.xdf` or `.2hd` for `2hd` (X68000), `.img` or `.ima` for
-`2hd144` (PC/AT), and `.dsk`, `.img` or `.ima` for `2dd720` (MSX and PC/AT). The image
-is unformatted. Format it in the emulated system before `copy` writes to it.
+`create-fdd <PATH> [--type <TYPE>]` creates an empty floppy disk image. The default type
+is `2hd`. The extension of the path selects the format. A `.d88` path creates a D88 image
+of every type. A `.fdi` path creates an FDI image of every type except `1d` and `1dd`. A
+raw extension creates a headerless image. Format the disk in the emulated system before
+`copy` writes to it.
 
-| Option          | Description                                                                             | Default |
-| --------------- | --------------------------------------------------------------------------------------- | ------- |
-| `--type <TYPE>` | `2hd` (1232 KB), `2hd144` (1440 KB), `2dd` (640 KB), `2dd720` (720 KB) or `2d` (320 KB) | `2hd`   |
+| Type     | Size    | Systems                                           | Raw extensions                 |
+| -------- | ------- | ------------------------------------------------- | ------------------------------ |
+| `2hd`    | 1232 KB | PC-98, PC-88, PC-88VA, FM Towns, X68000, PC/AT    | `.xdf`, `.2hd`, `.img`, `.ima` |
+| `2hc`    | 1200 KB | PC/AT, PC-98, FM Towns, X68000                    | `.img`, `.ima`                 |
+| `2hd256` | 1001 KB | PC-88, PC-88VA, PC-98, X1 turbo (BASIC)           | -                              |
+| `2hd144` | 1440 KB | PC/AT, PC-9821                                    | `.img`, `.ima`                 |
+| `2dd`    | 640 KB  | PC-98, PC-88, PC-88VA, X1 turbo (BASIC and games) | -                              |
+| `2dd512` | 640 KB  | PC-98, FM Towns, X68000 (DOS)                     | -                              |
+| `2dd720` | 720 KB  | MSX, PC/AT, PC-98, FM Towns, X68000               | `.dsk`, `.img`, `.ima`         |
+| `2d`     | 320 KB  | PC-88, PC-88VA, X1, FM-7, PC-6601, PC-6601SR      | -                              |
+| `2d360`  | 360 KB  | PC/AT                                             | `.img`, `.ima`                 |
+| `1dd`    | 320 KB  | PC-6601SR                                         | -                              |
+| `1d`     | 160 KB  | PC-6601, PC-6601SR                                | -                              |
 
 ### create-hdd
 

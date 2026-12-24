@@ -336,7 +336,10 @@ impl AutomationSession {
                     .parse()
                     .map_err(|message: String| OpError::Argument(message))?;
                 let container = floppy_container_of(extension);
-                (extension, blank_floppy_image_bytes(fdd_type, container))
+                let bytes = blank_floppy_image_bytes(fdd_type, container).ok_or_else(|| {
+                    OpError::Argument(format!("floppy type {type_token} has no {extension} image"))
+                })?;
+                (extension, bytes)
             }
             MediaKind::Cdrom | MediaKind::Cartridge | MediaKind::Cassette | MediaKind::Printer => {
                 unreachable!()

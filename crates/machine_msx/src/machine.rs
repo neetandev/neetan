@@ -786,7 +786,8 @@ mod tests {
         let bytes = device::floppy::blank_floppy_image_bytes(
             device::floppy::FddType::Dd2Fmt720,
             device::floppy::FloppyContainer::Raw,
-        );
+        )
+        .expect("blank image");
         let image = common::MediaImage {
             name: "disk.dsk",
             bytes: &bytes,
@@ -826,7 +827,8 @@ mod tests {
         let bytes = device::floppy::blank_floppy_image_bytes(
             device::floppy::FddType::Dd2Fmt720,
             device::floppy::FloppyContainer::Raw,
-        );
+        )
+        .expect("blank image");
         let image = common::MediaImage {
             name: "disk.dsk",
             bytes: &bytes,
