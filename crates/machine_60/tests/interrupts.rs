@@ -178,7 +178,7 @@ fn sr_hardware_revision_distinguishes_models() {
     let mut pc6601sr = build_machine(Pc6000Model::Pc6601Sr);
 
     assert_eq!(mk2sr.bus.io_read(0xB2).0, 0x01);
-    assert_eq!(pc6601sr.bus.io_read(0xB2).0, 0x03);
+    assert_eq!(pc6601sr.bus.io_read(0xB2).0, 0x02);
 }
 
 #[test]

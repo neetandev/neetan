@@ -1,11 +1,13 @@
 //! Built-in (non-intelligent) uPD765A FDC, driven by the main CPU.
 //!
-//! The PC-6601 wires a uPD765A straight to the main Z80. The CPU can move bytes
-//! through the data register (port 0xDD), while the ROM also uses the controller
-//! in DMA mode and waits for the command to retire. This layer resolves sectors
-//! against the mounted image, paces bytes at the data rate via
-//! [`Event60::FdcDrqByte`], and finalizes commands. The FDC interrupt line is
-//! polled through port 0xB2 rather than delivered to the vectored controller.
+//! The PC-6601 and the PC-6601SR wire a uPD765A straight to the main Z80. In
+//! non-DMA mode the CPU transfers each byte through the data register (port
+//! 0xDD). In DMA mode the FDC transfers its bytes to and from the
+//! [`super::sector_buffer::SectorBuffer`]. The CPU fills the buffer before a
+//! command that writes and reads it after a command that reads. This layer
+//! resolves sectors against the mounted image, paces bytes at the data rate via
+//! [`Event60::FdcDrqByte`], and finalizes commands. The CPU polls the FDC
+//! interrupt line at port 0xB2.
 
 use common::{
     TraceContext, TraceDeviceEvent, TraceEvent, TraceEventKey, TraceField, TraceSink, TraceValue,
@@ -14,8 +16,8 @@ use common::{
 use device::{
     floppy::d88::SectorDefect,
     upd765a_fdc::{
-        FdcAction, FdcCommand, FdcPhase, ST0_NOT_READY, ST1_MISSING_ADDRESS_MARK, ST1_NOT_WRITABLE,
-        ST2_CONTROL_MARK, SectorCommand, SectorOutcome, sector_outcome,
+        FdcAction, FdcCommand, ST0_NOT_READY, ST1_END_OF_CYLINDER, ST1_MISSING_ADDRESS_MARK,
+        ST1_NOT_WRITABLE, ST2_CONTROL_MARK, SectorCommand, SectorOutcome, sector_outcome,
     },
 };
 
@@ -26,6 +28,9 @@ use crate::scheduler::Event60;
 /// interrupt, modelling the head-settle latency the disk BIOS expects before it
 /// issues Sense Interrupt Status.
 const SEEK_INTERRUPT_DELAY_CYCLES: u64 = 2000;
+
+/// Number of ID bytes that FORMAT TRACK takes for each sector: C, H, R and N.
+const FORMAT_ID_SIZE: usize = 4;
 
 /// Outcome of loading the sector named by the current command.
 enum ReadLoad {
@@ -51,62 +56,39 @@ pub(crate) struct FdcReadState {
     track_st1: u8,
     /// ST2 bits accumulated across a READ TRACK.
     track_st2: u8,
-    /// Sector bytes currently being transferred by the built-in DMA path.
-    dma_data: Vec<u8>,
-    /// Next byte index to transfer at the FDC data rate.
-    dma_transfer_index: usize,
-    /// Completed DMA pages exposed through ports 0xD0..0xDE.
-    dma_pages: Vec<Vec<u8>>,
-    /// Next byte exposed from each completed DMA page.
-    dma_read_indices: Vec<usize>,
 }}
 
-impl FdcReadState {
-    pub(crate) fn validate_runtime_state(&self) -> Result<(), save_state::StateValidationError> {
-        if self.dma_transfer_index > self.dma_data.len()
-            || self.dma_pages.len() != self.dma_read_indices.len()
-            || self
-                .dma_pages
-                .iter()
-                .zip(&self.dma_read_indices)
-                .any(|(page, index)| *index > page.len())
-        {
-            return Err(save_state::StateValidationError::new(
-                "PC-6000 FDC read progress is invalid",
-            ));
-        }
-        Ok(())
-    }
-}
-
 impl<T: TraceSink> Pc6000Bus<T> {
-    /// Reads a built-in FDC port (0xB2 status, 0xD0 DMA, 0xD4 motor,
-    /// 0xDC MSR, 0xDD data).
+    /// Returns the FDC interrupt request line: set during the result phase,
+    /// after a seek or a recalibrate, and while a non-DMA data byte is due.
+    pub(super) fn fdc_interrupt_line(&self) -> bool {
+        self.fdc.state.interrupt_pending || (self.fdc.state.nd && self.fdc.pio_byte_ready())
+    }
+
+    /// Reads a built-in FDC port (0xB2 interrupt line, 0xD0-0xD3 sector buffer,
+    /// 0xD4 motor, 0xDC MSR, 0xDD data).
     /// Only the internal interface is implemented; the external intelligent unit
     /// reports absent so the BIOS falls back to the built-in drive.
     pub(super) fn fdc_read(&mut self, port: u16) -> u8 {
         match port & 0xFF {
-            // FDC interrupt-request line: set during the result phase, after a
-            // seek/recalibrate, or while a non-DMA data byte is due.
-            0xB2 => u8::from(
-                self.fdc.state.interrupt_pending
-                    || (self.fdc.state.nd && self.fdc.pio_byte_ready()),
-            ),
+            0xB2 => u8::from(self.fdc_interrupt_line()),
             _ if self.fdc_external_selected => OPEN_BUS,
+            0xD0..=0xD3 => self.sector_buffer.read(port),
             // Motor status line (active low); the reference returns zero.
             0xD4 => 0x00,
             0xDC => self.fdc.read_status(),
             0xDD => self.read_fdc_data(),
-            0xD0..=0xDE => self.read_fdc_dma_data(port),
             _ => OPEN_BUS,
         }
     }
 
-    /// Writes a built-in FDC port (0xB1 interface select, 0xD6 motor, 0xDD data).
+    /// Writes a built-in FDC port (0xB1 interface select, 0xD0-0xD3 sector
+    /// buffer, 0xD6 motor, 0xDA block count, 0xDD data).
     pub(super) fn fdc_write(&mut self, port: u16, value: u8) {
         match port & 0xFF {
             0xB1 => self.fdc_external_selected = value & 0x04 != 0,
             _ if self.fdc_external_selected => {}
+            0xD0..=0xD3 => self.sector_buffer.write(port, value),
             // Motor control (active low): the built-in drive forces ready while
             // driven so empty-drive reads fail on a missing address mark.
             0xD6 => {
@@ -117,13 +99,18 @@ impl<T: TraceSink> Pc6000Bus<T> {
                     self.fdc.state.control &= !FDC_FORCED_READY;
                 }
             }
+            0xDA => self.sector_buffer.write_block_count(value),
             0xDD => self.write_fdc_data(value),
             _ => {}
         }
     }
 
     /// Reads an FDC data byte (port 0xDD), then advances the PIO read sequence.
+    /// The data register gives the CPU no byte while a DMA transfer runs.
     fn read_fdc_data(&mut self) -> u8 {
+        if self.fdc.execution_active() {
+            return OPEN_BUS;
+        }
         let value = self.fdc.read_data();
         if !(self.fdc.pio_active() && self.fdc.state.exec_reading) {
             return value;
@@ -138,13 +125,17 @@ impl<T: TraceSink> Pc6000Bus<T> {
     }
 
     /// Writes an FDC data byte (port 0xDD): a command/parameter byte, or a PIO
-    /// data byte during a write/format/SCAN execution phase.
+    /// data byte during a write/format/SCAN execution phase. The data register
+    /// takes no byte of the CPU while a DMA transfer runs.
     fn write_fdc_data(&mut self, value: u8) {
+        if self.fdc.execution_active() {
+            return;
+        }
         let was_pio_write = self.fdc.pio_active() && !self.fdc.state.exec_reading;
         let action = self.fdc.write_data(value);
         if was_pio_write {
             if self.fdc.pio_sector_done() {
-                self.advance_pio_write();
+                self.finish_write_sector();
             } else {
                 self.schedule_drq_byte();
             }
@@ -165,37 +156,32 @@ impl<T: TraceSink> Pc6000Bus<T> {
                     self.current_cycle + SEEK_INTERRUPT_DELAY_CYCLES,
                 );
             }
-            FdcAction::StartReadData => self.start_pio_read(),
-            FdcAction::StartWriteData => self.start_pio_write(),
+            FdcAction::StartReadData => self.start_read(),
+            FdcAction::StartWriteData => self.start_write(),
             FdcAction::StartReadId => self.handle_read_id(),
-            FdcAction::StartFormatTrack => self.start_pio_format(),
-            FdcAction::StartScan => self.start_pio_scan(),
+            FdcAction::StartFormatTrack => self.start_format(),
+            FdcAction::StartScan => self.start_scan(),
         }
     }
 
-    /// Releases the next PIO byte slot at a data-rate DRQ tick.
+    /// Goes on with the next sector when the current one is done. Then releases
+    /// the next PIO byte slot or transfers the next DMA byte.
     pub(super) fn on_fdc_drq_byte(&mut self) {
-        if self.dma_read_active() {
-            if self.fdc_read.dma_transfer_index >= self.fdc_read.dma_data.len() {
-                self.advance_read();
-                if !self.dma_read_active() {
-                    return;
-                }
-            }
-            self.transfer_dma_read_byte();
-            return;
-        }
-
-        if self.fdc.pio_active() && self.fdc.pio_sector_done() {
+        let transfer_active = self.fdc.pio_active() || self.fdc.execution_active();
+        if transfer_active && self.fdc.execution_sector_done() {
             if self.fdc.state.active_command == FdcCommand::WriteData {
-                self.advance_pio_write_sector();
+                self.advance_write_sector();
             } else if self.fdc.state.active_command == FdcCommand::Scan {
-                self.advance_pio_scan();
+                self.advance_scan();
             } else if self.fdc.state.exec_reading {
                 self.advance_read();
             }
         }
-        self.fdc.pio_release_byte();
+        if self.fdc.execution_active() {
+            self.transfer_buffer_byte();
+        } else {
+            self.fdc.pio_release_byte();
+        }
     }
 
     fn schedule_drq_byte(&mut self) {
@@ -205,30 +191,69 @@ impl<T: TraceSink> Pc6000Bus<T> {
         );
     }
 
-    fn dma_read_active(&self) -> bool {
-        self.fdc.state.phase == FdcPhase::Execution
-            && self.fdc.state.active_command == FdcCommand::ReadData
-            && !self.fdc.state.nd
+    /// Starts the buffer transfer of a command. A DMA transfer without a block
+    /// has its terminal count from the start.
+    fn begin_buffer_transfer(&mut self) {
+        self.sector_buffer.begin_transfer();
+        if !self.fdc.state.nd && self.sector_buffer.transfer_complete() {
+            self.fdc.signal_terminal_count();
+        }
     }
 
-    fn transfer_dma_read_byte(&mut self) {
-        if self.fdc_read.dma_transfer_index >= self.fdc_read.dma_data.len() {
+    /// Ends a read or write command after its current sector at the terminal
+    /// count or at EOT, with the given status bits. In DMA mode EOT without a
+    /// terminal count is the error End of Cylinder, and C keeps its value.
+    /// Returns `false` when more sectors follow.
+    fn end_after_sector(&mut self, st1: u8, st2: u8) -> bool {
+        let at_last_sector = self.fdc.at_last_sector();
+        if self.fdc.state.tc || (at_last_sector && self.fdc.state.nd) {
+            self.fdc.advance_sector();
+            self.fdc.complete_success_with_status(st1, st2);
+            return true;
+        }
+        if at_last_sector {
+            if self.fdc.state.mt {
+                self.fdc.state.h ^= 1;
+                self.fdc.state.r = 1;
+            }
+            self.fdc.complete_error(0, st1 | ST1_END_OF_CYLINDER, st2);
+        }
+        at_last_sector
+    }
+
+    /// Transfers one byte between the FDC and the sector buffer. The terminal
+    /// count of the buffer ends the transfer. The FDC then reads the rest of the
+    /// sector without a transfer or fills it with zeros. A SCAN ends at once.
+    fn transfer_buffer_byte(&mut self) {
+        if self.fdc.execution_sector_done() {
             return;
         }
+        let transfer_ended = self.fdc.state.tc;
+        if self.fdc.state.exec_reading {
+            let value = self.fdc.read_data();
+            if !transfer_ended {
+                self.sector_buffer.store_next(value);
+            }
+        } else {
+            let value = if transfer_ended {
+                0
+            } else {
+                self.sector_buffer.fetch_next()
+            };
+            self.fdc.write_data(value);
+        }
+        if !transfer_ended && self.sector_buffer.transfer_complete() {
+            self.fdc.signal_terminal_count();
+        }
 
-        self.fdc.note_sector_transfer();
-        self.fdc_read.dma_transfer_index += 1;
-
-        if self.fdc_read.dma_transfer_index < self.fdc_read.dma_data.len() {
+        let scan_ended = self.fdc.state.active_command == FdcCommand::Scan && self.fdc.state.tc;
+        if !self.fdc.execution_sector_done() && !scan_ended {
             self.schedule_drq_byte();
-            return;
+        } else if self.fdc.state.exec_reading {
+            self.finish_read_sector();
+        } else {
+            self.finish_write_sector();
         }
-
-        self.fdc_read
-            .dma_read_indices
-            .push(self.fdc_read.dma_data.len());
-        self.fdc_read.dma_pages.push(self.fdc_read.dma_data.clone());
-        self.finish_read_sector();
     }
 
     /// Completes a data command issued to a drive with no disk. While the motor
@@ -295,11 +320,9 @@ impl<T: TraceSink> Pc6000Bus<T> {
         );
     }
 
-    fn start_pio_read(&mut self) {
-        self.fdc_read.dma_data.clear();
-        self.fdc_read.dma_transfer_index = 0;
-        self.fdc_read.dma_pages.clear();
-        self.fdc_read.dma_read_indices.clear();
+    /// Starts a READ DATA, a READ DELETED DATA or a READ TRACK.
+    fn start_read(&mut self) {
+        self.begin_buffer_transfer();
         let drive = self.fdc.current_drive();
         self.trace_fdc_read(drive);
         if !self.floppy.has_drive(drive) {
@@ -317,7 +340,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
-    /// Loads the sector named by the current FDC C/H/R/N into the PIO FIFO,
+    /// Loads the sector named by the current FDC C/H/R/N into the FIFO,
     /// skipping deleted-mark mismatches when the SK flag is set.
     fn load_current_read_sector(&mut self, drive: usize) -> ReadLoad {
         loop {
@@ -330,10 +353,10 @@ impl<T: TraceSink> Pc6000Bus<T> {
 
             // SK set skips a deleted-mark mismatch instead of flagging it.
             if end.skipped {
-                if self.fdc.advance_sector() {
-                    self.fdc.complete_success();
+                if self.end_after_sector(0, 0) {
                     return ReadLoad::Done;
                 }
+                self.fdc.advance_sector();
                 continue;
             }
 
@@ -350,38 +373,19 @@ impl<T: TraceSink> Pc6000Bus<T> {
         if self.fdc.state.nd {
             self.fdc.begin_pio_read(data);
         } else {
-            self.fdc_read.dma_data.clear();
-            self.fdc_read.dma_data.extend_from_slice(data);
-            self.fdc_read.dma_transfer_index = 0;
+            self.fdc.begin_execution_read(data);
         }
         if data.is_empty() {
             self.schedule_drq_byte();
         }
     }
 
-    /// Reads a built-in DMA data latch. The PC-6601 ROM disk routines transfer
-    /// completed pages with INDR from ports 0xD0 upward, so bytes are exposed
-    /// from the end of each page toward the beginning.
-    fn read_fdc_dma_data(&mut self, port: u16) -> u8 {
-        let page = (port & 0x0F) as usize;
-        let Some(read_index) = self.fdc_read.dma_read_indices.get_mut(page) else {
-            return OPEN_BUS;
-        };
-        if *read_index == 0 {
-            return OPEN_BUS;
-        }
-        let Some(data) = self.fdc_read.dma_pages.get(page) else {
-            return OPEN_BUS;
-        };
-        *read_index -= 1;
-        data[*read_index]
-    }
-
-    /// Ends the read command when the current sector is its last one, applying
-    /// any deleted-mark / CRC status. Returns `false` when more sectors follow.
+    /// Ends the read command when the current sector is its last one or the
+    /// terminal count is active, applying any deleted-mark / CRC status.
+    /// Returns `false` when more sectors follow.
     fn end_read_at_final_sector(&mut self) -> bool {
         if self.fdc.is_read_track() {
-            if self.fdc_read.phys_remaining > 1 {
+            if self.fdc_read.phys_remaining > 1 && !self.fdc.state.tc {
                 return false;
             }
             self.complete_read_track();
@@ -397,12 +401,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             }
             return true;
         }
-        if !self.fdc.at_last_sector() {
-            return false;
-        }
-        self.fdc.advance_sector();
-        self.fdc.complete_success_with_status(end.st1, end.st2);
-        true
+        self.end_after_sector(end.st1, end.st2)
     }
 
     /// Completes a drained read sector. The next DRQ tick goes on with the next
@@ -422,12 +421,12 @@ impl<T: TraceSink> Pc6000Bus<T> {
         if self.fdc.is_read_track() {
             self.advance_read_track();
         } else {
-            self.advance_pio_read();
+            self.advance_read_sector();
         }
     }
 
     /// Advances C/H/R and loads the next READ DATA sector.
-    fn advance_pio_read(&mut self) {
+    fn advance_read_sector(&mut self) {
         self.fdc.advance_sector();
         let drive = self.fdc.current_drive();
         match self.load_current_read_sector(drive) {
@@ -461,11 +460,16 @@ impl<T: TraceSink> Pc6000Bus<T> {
 
     /// Begins a READ TRACK (READ DIAGNOSTIC): transfers every sector on the track
     /// that the recording mode of the command finds, in physical order and
-    /// regardless of the requested C/H/R.
+    /// regardless of the requested C/H/R. In DMA mode the command reads as many
+    /// sectors as EOT names and goes around the track again when it has fewer.
     fn start_read_track(&mut self, drive: usize) {
         let available = self.read_track_slots(drive).len();
-        let count = (self.fdc.state.eot as usize).min(available);
-        if count == 0 {
+        let count = if self.fdc.state.nd {
+            usize::from(self.fdc.state.eot).min(available)
+        } else {
+            usize::from(self.fdc.state.eot.wrapping_sub(1)) + 1
+        };
+        if count == 0 || available == 0 {
             self.fdc.complete_error(0, ST1_MISSING_ADDRESS_MARK, 0);
             return;
         }
@@ -518,25 +522,35 @@ impl<T: TraceSink> Pc6000Bus<T> {
     /// Advances READ TRACK to the next physical sector on a DRQ tick.
     fn advance_read_track(&mut self) {
         self.fdc_read.phys_remaining -= 1;
-        self.fdc_read.phys_index += 1;
         let drive = self.fdc.current_drive();
+        let available = self.read_track_slots(drive).len().max(1);
+        self.fdc_read.phys_index = (self.fdc_read.phys_index + 1) % available;
         if !self.load_read_track_sector(drive) {
             self.complete_read_track();
         }
     }
 
-    /// Finalizes a READ TRACK, reporting any CRC / missing-mark errors seen.
+    /// Finalizes a READ TRACK, reporting any CRC / missing-mark errors seen. In
+    /// DMA mode the terminal count ends it normally, and the last sector without
+    /// a terminal count is the error End of Cylinder.
     fn complete_read_track(&mut self) {
         let st1 = self.fdc_read.track_st1;
         let st2 = self.fdc_read.track_st2;
-        if st1 != 0 || st2 & !ST2_CONTROL_MARK != 0 {
+        if self.fdc.state.tc {
+            self.fdc.advance_sector();
+            self.fdc.complete_success_with_status(st1, st2);
+        } else if !self.fdc.state.nd {
+            self.fdc.complete_error(0, st1 | ST1_END_OF_CYLINDER, st2);
+        } else if st1 != 0 || st2 & !ST2_CONTROL_MARK != 0 {
             self.fdc.complete_error(0, st1, st2);
         } else {
             self.fdc.complete_success_with_status(st1, st2);
         }
     }
 
-    fn start_pio_write(&mut self) {
+    /// Starts a WRITE DATA or a WRITE DELETED DATA.
+    fn start_write(&mut self) {
+        self.begin_buffer_transfer();
         let drive = self.fdc.current_drive();
         if !self.floppy.has_drive(drive) {
             self.complete_no_disk();
@@ -562,13 +576,22 @@ impl<T: TraceSink> Pc6000Bus<T> {
             .is_some();
         if found {
             let sector_size = self.fdc_sector_size();
-            self.fdc.begin_pio_write(sector_size);
+            self.begin_write_transfer(sector_size);
         }
         found
     }
 
+    /// Arms the FIFO to take `length` bytes in the transfer mode of the FDC.
+    fn begin_write_transfer(&mut self, length: usize) {
+        if self.fdc.state.nd {
+            self.fdc.begin_pio_write(length);
+        } else {
+            self.fdc.begin_execution_write(length);
+        }
+    }
+
     /// Goes on with the write sector after a finished one.
-    fn advance_pio_write_sector(&mut self) {
+    fn advance_write_sector(&mut self) {
         self.fdc.advance_sector();
         let drive = self.fdc.current_drive();
         if !self.begin_current_write_sector(drive) {
@@ -576,9 +599,10 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
-    /// Starts a SCAN. The CPU writes the compare bytes to the data register in
-    /// both transfer modes.
-    fn start_pio_scan(&mut self) {
+    /// Starts a SCAN. The compare bytes come from the CPU in non-DMA mode and
+    /// from the sector buffer in DMA mode.
+    fn start_scan(&mut self) {
+        self.begin_buffer_transfer();
         let drive = self.fdc.current_drive();
         if !self.floppy.has_drive(drive) {
             self.complete_no_disk();
@@ -602,57 +626,58 @@ impl<T: TraceSink> Pc6000Bus<T> {
             return false;
         }
         self.floppy.record_drive_access();
-        self.fdc.begin_pio_scan_sector(&data);
+        if self.fdc.state.nd {
+            self.fdc.begin_pio_scan_sector(&data);
+        } else {
+            self.fdc.begin_scan_sector(&data);
+        }
         true
     }
 
     /// Goes on with the next SCAN sector on a DRQ tick. The next tick ends a
     /// sector without data.
-    fn advance_pio_scan(&mut self) {
-        if self.fdc.scan_ends_at_sector() {
+    fn advance_scan(&mut self) {
+        if self.fdc.state.tc || self.fdc.scan_ends_at_sector() {
             self.fdc.complete_scan();
             return;
         }
         self.fdc.advance_scan_sector();
         let drive = self.fdc.current_drive();
-        if self.begin_current_scan_sector(drive) && self.fdc.pio_sector_done() {
+        if self.begin_current_scan_sector(drive) && self.fdc.execution_sector_done() {
             self.schedule_drq_byte();
         }
     }
 
-    /// Handles a full write sector: persist it, then finish at EOT. A fully
-    /// compared SCAN sector can end its command. The next DRQ tick goes on with
-    /// the next sector.
-    fn advance_pio_write(&mut self) {
+    /// Handles a full write sector: persist it, then finish at the terminal
+    /// count or at EOT. A compared SCAN sector can end its command. The next DRQ
+    /// tick goes on with the next sector.
+    fn finish_write_sector(&mut self) {
         if self.fdc.state.active_command == FdcCommand::Scan {
-            if self.fdc.scan_ends_at_sector() {
+            if self.fdc.state.tc || self.fdc.scan_ends_at_sector() {
                 self.fdc.complete_scan();
             } else {
                 self.schedule_drq_byte();
             }
             return;
         }
-        self.flush_pio_write_sector();
+        self.flush_write_sector();
         if self.fdc.state.active_command == FdcCommand::FormatTrack {
             return;
         }
-        if self.fdc.at_last_sector() {
-            self.fdc.advance_sector();
-            self.fdc.complete_success();
-            return;
+        if !self.end_after_sector(0, 0) {
+            self.schedule_drq_byte();
         }
-        self.schedule_drq_byte();
     }
 
-    /// Persists the accumulated PIO write bytes to the target sector.
-    fn flush_pio_write_sector(&mut self) {
+    /// Persists the accumulated write bytes to the target sector.
+    fn flush_write_sector(&mut self) {
         if self.fdc.state.active_command == FdcCommand::FormatTrack {
-            self.flush_pio_format();
+            self.flush_format();
             return;
         }
         let drive = self.fdc.current_drive();
         let found = self.fdc.command_sector_slot(self.floppy.drive(drive));
-        let data = self.fdc.take_pio_write_buf().to_vec();
+        let data = self.fdc.execution_write_buf().to_vec();
         let deleted_mark = self.fdc.is_write_deleted();
         if let Some((track_index, slot)) = found {
             self.floppy
@@ -660,7 +685,10 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
-    fn start_pio_format(&mut self) {
+    /// Starts a FORMAT TRACK. It takes the four ID bytes (C, H, R, N) of each
+    /// sector.
+    fn start_format(&mut self) {
+        self.begin_buffer_transfer();
         let drive = self.fdc.current_drive();
         if !self.floppy.has_drive(drive) {
             self.complete_no_disk();
@@ -670,22 +698,21 @@ impl<T: TraceSink> Pc6000Bus<T> {
             self.fdc.complete_error(0, ST1_NOT_WRITABLE, 0);
             return;
         }
-        // FORMAT TRACK streams four ID bytes (C, H, R, N) per sector via PIO.
         let sector_count = self.fdc.state.eot as usize;
-        self.fdc.begin_pio_write(sector_count * 4);
+        self.begin_write_transfer(sector_count * FORMAT_ID_SIZE);
         self.schedule_drq_byte();
     }
 
-    /// Builds the track from the streamed ID bytes and formats it.
-    fn flush_pio_format(&mut self) {
+    /// Builds the track from the transferred ID bytes and formats it.
+    fn flush_format(&mut self) {
         let drive = self.fdc.current_drive();
         let track_index = self.fdc.current_track_index();
         let data_n = self.fdc.state.n;
         let fill_byte = self.fdc.state.dtl;
         let mfm = self.fdc.state.mf;
-        let ids = self.fdc.take_pio_write_buf().to_vec();
-        let mut chrn: Vec<(u8, u8, u8, u8)> = Vec::with_capacity(ids.len() / 4);
-        for entry in ids.as_chunks::<4>().0 {
+        let ids = self.fdc.execution_write_buf().to_vec();
+        let mut chrn: Vec<(u8, u8, u8, u8)> = Vec::with_capacity(ids.len() / FORMAT_ID_SIZE);
+        for entry in ids.as_chunks::<FORMAT_ID_SIZE>().0 {
             chrn.push((entry[0], entry[1], entry[2], entry[3]));
         }
         self.floppy
@@ -727,7 +754,7 @@ mod tests {
                 D88_STATUS_DELETED,
             },
         },
-        upd765a_fdc::FdcPhase,
+        upd765a_fdc::{FdcPhase, ST1_END_OF_CYLINDER},
     };
 
     use super::{OPEN_BUS, Pc6000Bus};
@@ -830,9 +857,36 @@ mod tests {
     fn read_dma_sector(bus: &mut Pc6000Bus, port: u16) -> [u8; SECTOR_SIZE] {
         let mut data = [0; SECTOR_SIZE];
         for address in (0..SECTOR_SIZE).rev() {
-            data[address] = bus.fdc_read(port);
+            data[address] = bus.fdc_read(((address as u16) << 8) | port);
         }
         data
+    }
+
+    /// Writes a pattern that starts at `first_value` to a buffer page.
+    fn fill_page(bus: &mut Pc6000Bus, port: u16, first_value: u8) {
+        for address in 0..SECTOR_SIZE {
+            bus.fdc_write(
+                ((address as u16) << 8) | port,
+                first_value.wrapping_add(address as u8),
+            );
+        }
+    }
+
+    /// Writes a data command for drive 0, head 0 with 256-byte sectors.
+    fn issue_command(bus: &mut Pc6000Bus, command: u8, cylinder: u8, record: u8, eot: u8) {
+        for byte in [
+            command,
+            0x00,
+            cylinder,
+            0x00,
+            record,
+            SIZE_CODE_256,
+            eot,
+            0x14,
+            0xFF,
+        ] {
+            bus.fdc_write(0xDD, byte);
+        }
     }
 
     fn assert_sector_pattern(data: &[u8], first_value: u8) {
@@ -899,10 +953,10 @@ mod tests {
     fn dma_mode_read_can_finish_after_partial_cpu_reads() {
         let mut bus = bus_with_disk(image_with_sectors("DMA", vec![sector(1, 1, 0x10)]));
         specify_dma_mode(&mut bus);
+        bus.fdc_write(0xDA, 0x0E);
         issue_read(&mut bus, 1);
 
-        assert_eq!(bus.fdc_read(0xDD), 0xFF);
-        assert_eq!(bus.fdc_read(0xD0), OPEN_BUS);
+        assert_eq!(bus.fdc_read(0xDD), OPEN_BUS);
 
         pump_until_result_phase(&mut bus, 1);
 
@@ -912,7 +966,6 @@ mod tests {
 
         let data = read_dma_sector(&mut bus, 0xD0);
         assert_sector_pattern(&data, 0x10);
-        assert_eq!(bus.fdc_read(0xD0), OPEN_BUS);
     }
 
     #[test]
@@ -922,6 +975,7 @@ mod tests {
             vec![sector(1, 2, 0x00), sector(2, 2, 0x80)],
         ));
         specify_dma_mode(&mut bus);
+        bus.fdc_write(0xDA, 0x0D);
         issue_read(&mut bus, 2);
 
         pump_until_result_phase(&mut bus, 2);
@@ -934,9 +988,390 @@ mod tests {
         let second_sector = read_dma_sector(&mut bus, 0xD1);
         assert_sector_pattern(&first_sector, 0x00);
         assert_sector_pattern(&second_sector, 0x80);
-        assert_eq!(bus.fdc_read(0xD0), OPEN_BUS);
-        assert_eq!(bus.fdc_read(0xD1), OPEN_BUS);
-        assert_eq!(bus.fdc_read(0xD2), OPEN_BUS);
+        assert_eq!(read_dma_sector(&mut bus, 0xD2), [0; SECTOR_SIZE]);
+    }
+
+    /// The CPU fills the pages before WRITE DATA. The block count ends the
+    /// command after two sectors, and the other sectors keep their data.
+    #[test]
+    fn dma_mode_write_takes_the_pages_and_ends_at_the_block_count() {
+        for command in [0x45, 0x49] {
+            let sectors = (1..=4).map(|record| sector(record, 4, record)).collect();
+            let mut bus = bus_with_disk(image_with_sectors("WRITE", sectors));
+            specify_dma_mode(&mut bus);
+            fill_page(&mut bus, 0xD0, 0xA0);
+            fill_page(&mut bus, 0xD1, 0xC0);
+            bus.fdc_write(0xDA, 0x0D);
+            issue_command(&mut bus, command, 0, 2, 16);
+            bus.fdc_write(0xDD, 0x5A);
+            pump_until_result_phase(&mut bus, 2);
+
+            assert!(bus.fdc_interrupt_line());
+            assert_eq!(read_result(&mut bus), [0, 0, 0, 0, 0, 4, SIZE_CODE_256]);
+            for (slot, first_value) in [1, 0xA0, 0xC0, 4].into_iter().enumerate() {
+                let sector = bus.floppy.sector_at_index(0, 0, slot).unwrap();
+                assert_sector_pattern(&sector.data, first_value);
+                assert_eq!(
+                    sector.has_deleted_mark(),
+                    command == 0x49 && matches!(slot, 1 | 2)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dma_mode_read_ends_at_the_block_count() {
+        let mut bus = dma_bus_with_16_sectors();
+        fill_page(&mut bus, 0xD1, 0x77);
+        bus.fdc_write(0xDA, 0x0E);
+        issue_command(&mut bus, 0x46, 0, 5, 16);
+        pump_until_result_phase(&mut bus, 1);
+
+        assert_eq!(read_result(&mut bus), [0, 0, 0, 0, 0, 6, SIZE_CODE_256]);
+        assert_sector_pattern(&read_dma_sector(&mut bus, 0xD0), 5);
+        assert_sector_pattern(&read_dma_sector(&mut bus, 0xD1), 0x77);
+    }
+
+    /// The terminal count comes in the middle of a 512-byte sector. A write
+    /// fills the rest with zeros, and a read leaves the next page as it is.
+    #[test]
+    fn terminal_count_inside_a_sector_ends_the_transfer() {
+        let mut long_sector = sector(1, 1, 0x11);
+        long_sector.size_code = 2;
+        long_sector.data = vec![0x11; 2 * SECTOR_SIZE];
+        let mut bus = bus_with_disk(image_with_sectors("LONG", vec![long_sector]));
+        specify_dma_mode(&mut bus);
+        bus.fdc_write(0xDA, 0x0E);
+        for (command, expected_page_1) in [(0x45, 0x80), (0x46, 0x33)] {
+            fill_page(&mut bus, 0xD0, 0x40);
+            fill_page(&mut bus, 0xD1, expected_page_1);
+            for byte in [command, 0, 0, 0, 1, 2, 1, 0x14, 0xFF] {
+                bus.fdc_write(0xDD, byte);
+            }
+            pump_until_result_phase(&mut bus, 2);
+            assert_eq!(read_result(&mut bus)[..3], [0, 0, 0]);
+            assert_sector_pattern(&read_dma_sector(&mut bus, 0xD0), 0x40);
+            assert_sector_pattern(&read_dma_sector(&mut bus, 0xD1), expected_page_1);
+        }
+        let data = &bus.floppy.sector_at_index(0, 0, 0).unwrap().data;
+        assert_sector_pattern(&data[..SECTOR_SIZE], 0x40);
+        assert_eq!(data[SECTOR_SIZE..], [0; SECTOR_SIZE]);
+    }
+
+    /// Builds a bus in DMA mode with sectors 1 to 16 of cylinder 0. The data of
+    /// each sector starts with its record number.
+    fn dma_bus_with_16_sectors() -> Pc6000Bus {
+        let sectors = (1..=16).map(|record| sector(record, 16, record)).collect();
+        let mut bus = bus_with_disk(image_with_sectors("SIXTEEN", sectors));
+        specify_dma_mode(&mut bus);
+        bus
+    }
+
+    /// The ROM verifies a copy of the file allocation table with a block count
+    /// of zero. The command checks one sector and leaves the pages as they are.
+    #[test]
+    fn zero_blocks_verify_one_sector() {
+        for (bad_record, bad_status, expected) in [
+            (None, 0, [0, 0, 0, 0, 0, 16]),
+            (Some(16), D88_STATUS_DATA_CRC_ERROR, [0, 0, 0, 0, 0, 16]),
+            (
+                Some(15),
+                D88_STATUS_DATA_CRC_ERROR,
+                [0x40, 0x20, 0x20, 0, 0, 15],
+            ),
+        ] {
+            let mut sectors: Vec<D88Sector> =
+                (1..=16).map(|record| sector(record, 16, record)).collect();
+            for sector in &mut sectors {
+                if Some(sector.record) == bad_record {
+                    sector.status = bad_status;
+                }
+            }
+            let mut bus = bus_with_disk(image_with_sectors("VERIFY", sectors));
+            specify_dma_mode(&mut bus);
+            fill_page(&mut bus, 0xD0, 0x55);
+            fill_page(&mut bus, 0xD1, 0x66);
+            bus.fdc_write(0xDA, 0x0F);
+            issue_command(&mut bus, 0x46, 0, 15, 16);
+            pump_until_result_phase(&mut bus, 1);
+            assert_eq!(read_result(&mut bus)[..6], expected, "{bad_record:?}");
+            assert_sector_pattern(&read_dma_sector(&mut bus, 0xD0), 0x55);
+            assert_sector_pattern(&read_dma_sector(&mut bus, 0xD1), 0x66);
+        }
+    }
+
+    #[test]
+    fn zero_blocks_verify_passes_with_the_next_sector_missing() {
+        let sectors = (1..=15).map(|record| sector(record, 15, record)).collect();
+        let mut bus = bus_with_disk(image_with_sectors("VERIFY", sectors));
+        specify_dma_mode(&mut bus);
+        bus.fdc_write(0xDA, 0x0F);
+        issue_command(&mut bus, 0x46, 0, 15, 16);
+        pump_until_result_phase(&mut bus, 1);
+        assert_eq!(read_result(&mut bus)[..6], [0, 0, 0, 0, 0, 16]);
+
+        issue_command(&mut bus, 0x46, 0, 16, 16);
+        assert_eq!(read_result(&mut bus)[..2], [0x40, 0x04]);
+    }
+
+    /// The terminal count is active before the first byte. WRITE DATA records
+    /// zeros in one sector, and FORMAT TRACK records zeros in the sector IDs.
+    #[test]
+    fn zero_blocks_write_and_format_record_zeros() {
+        let mut bus = dma_bus_with_16_sectors();
+        fill_page(&mut bus, 0xD0, 0x55);
+        bus.fdc_write(0xDA, 0x0F);
+        issue_command(&mut bus, 0x45, 0, 2, 16);
+        pump_until_result_phase(&mut bus, 1);
+        assert_eq!(read_result(&mut bus)[..6], [0, 0, 0, 0, 0, 3]);
+        let written = bus.floppy.sector_at_index(0, 0, 1).unwrap();
+        assert_eq!(written.data, [0; SECTOR_SIZE]);
+        let next = bus.floppy.sector_at_index(0, 0, 2).unwrap();
+        assert_sector_pattern(&next.data, 3);
+
+        for byte in [0x4D, 0x00, SIZE_CODE_256, 2, 0x33, 0xE5] {
+            bus.fdc_write(0xDD, byte);
+        }
+        pump_until_result_phase(&mut bus, 1);
+        assert_eq!(read_result(&mut bus)[..3], [0, 0, 0]);
+        assert_eq!(bus.floppy.sector_count(0, 0), 2);
+        let formatted = bus.floppy.sector_at_index(0, 0, 0).unwrap();
+        assert_eq!(
+            (formatted.cylinder, formatted.head, formatted.record),
+            (0, 0, 0)
+        );
+    }
+
+    /// A transfer of 15 blocks wraps in the four pages. Blocks 13 to 15 stay in
+    /// pages 0 to 2, and block 12 stays in page 3.
+    #[test]
+    fn fifteen_blocks_wrap_in_the_pages() {
+        let mut bus = dma_bus_with_16_sectors();
+        bus.fdc_write(0xDA, 0x00);
+        issue_command(&mut bus, 0x46, 0, 1, 16);
+        pump_until_result_phase(&mut bus, 15);
+        assert_eq!(read_result(&mut bus)[..6], [0, 0, 0, 0, 0, 16]);
+        for (port, record) in (0xD0..).zip([13, 14, 15, 12]) {
+            assert_sector_pattern(&read_dma_sector(&mut bus, port), record);
+        }
+    }
+
+    /// Four blocks from sector 15 reach EOT after two sectors. Two blocks bring
+    /// the terminal count with the last byte of the sector at EOT.
+    #[test]
+    fn end_of_track_without_a_terminal_count_is_an_error() {
+        for command in [0x46, 0x45] {
+            for (block_count_latch, expected) in [
+                (0x0B, [0x40, ST1_END_OF_CYLINDER, 0, 0, 0, 16]),
+                (0x0D, [0, 0, 0, 1, 0, 1]),
+            ] {
+                let mut bus = dma_bus_with_16_sectors();
+                for (page, first_value) in (0xD0..).zip([0x20, 0x30, 0x40, 0x50]) {
+                    fill_page(&mut bus, page, first_value);
+                }
+                bus.fdc_write(0xDA, block_count_latch);
+                issue_command(&mut bus, command, 0, 15, 16);
+                pump_until_result_phase(&mut bus, 2);
+                assert_eq!(read_result(&mut bus)[..6], expected, "{command:#04X}");
+
+                let first_values = if command == 0x46 {
+                    [15, 16]
+                } else {
+                    [0x20, 0x30]
+                };
+                for (slot, first_value) in (14..).zip(first_values) {
+                    let sector = bus.floppy.sector_at_index(0, 0, slot).unwrap();
+                    assert_sector_pattern(&sector.data, first_value);
+                }
+                for (port, first_value) in (0xD0..).zip(first_values) {
+                    assert_sector_pattern(&read_dma_sector(&mut bus, port), first_value);
+                }
+                assert_sector_pattern(&read_dma_sector(&mut bus, 0xD2), 0x40);
+            }
+        }
+    }
+
+    /// READ TRACK of a track with two sectors. The terminal count ends it
+    /// normally. Without one it reads EOT sectors, around the track again.
+    #[test]
+    fn read_track_ends_at_the_terminal_count_or_after_eot_sectors() {
+        for (block_count_latch, pages, expected) in [
+            (0x0F, vec![], [0, 0, 0, 0, 0, 2]),
+            (0x0E, vec![0x10], [0, 0, 0, 0, 0, 2]),
+            (0x0D, vec![0x10, 0x20], [0, 0, 0, 0, 0, 3]),
+            (
+                0x0B,
+                vec![0x10, 0x20, 0x10],
+                [0x40, ST1_END_OF_CYLINDER, 0, 0, 0, 1],
+            ),
+        ] {
+            let mut bus = bus_with_disk(image_with_sectors(
+                "TRACK",
+                vec![sector(1, 2, 0x10), sector(2, 2, 0x20)],
+            ));
+            specify_dma_mode(&mut bus);
+            bus.fdc_write(0xDA, block_count_latch);
+            issue_command(&mut bus, 0x42, 0, 1, 3);
+            pump_until_result_phase(&mut bus, pages.len().max(1));
+            assert_eq!(
+                read_result(&mut bus)[..6],
+                expected,
+                "{block_count_latch:#04X}"
+            );
+            for (port, &first_value) in (0xD0..).zip(&pages) {
+                assert_sector_pattern(&read_dma_sector(&mut bus, port), first_value);
+            }
+            let unused_page = 0xD0 + pages.len() as u16;
+            assert_eq!(read_dma_sector(&mut bus, unused_page), [0; SECTOR_SIZE]);
+        }
+    }
+
+    /// The terminal count ends SCAN EQUAL with the verdict of the current
+    /// sector. A SCAN that reaches EOT without a hit ends normally.
+    #[test]
+    fn scan_ends_at_the_terminal_count() {
+        for (block_count_latch, size_code, end_of_track, first_value, expected) in [
+            (0x0F, SIZE_CODE_256, 3, 1, [0, 0, 0x04, 0, 0, 1]),
+            (0x0E, SIZE_CODE_256, 3, 1, [0, 0, 0x08, 0, 0, 1]),
+            (0x0E, SIZE_CODE_256, 3, 9, [0, 0, 0x04, 0, 0, 2]),
+            (0x0D, SIZE_CODE_256, 3, 9, [0, 0, 0x04, 0, 0, 3]),
+            (0x0B, SIZE_CODE_256, 3, 9, [0, 0, 0x04, 1, 0, 1]),
+            (0x0E, 2, 3, 1, [0, 0, 0x04, 0, 0, 1]),
+        ] {
+            let sectors = (1..=3)
+                .map(|record| {
+                    let mut sector = sector(record, 3, record);
+                    sector.size_code = size_code;
+                    sector.data = sector.data.repeat(usize::from(size_code));
+                    sector
+                })
+                .collect();
+            let mut bus = bus_with_disk(image_with_sectors("SCAN", sectors));
+            specify_dma_mode(&mut bus);
+            for page in 0xD0..=0xD3 {
+                fill_page(&mut bus, page, first_value);
+            }
+            bus.fdc_write(0xDA, block_count_latch);
+            for byte in [0x51, 0, 0, 0, 1, size_code, end_of_track, 0x1B, 1] {
+                bus.fdc_write(0xDD, byte);
+            }
+            pump_until_result_phase(&mut bus, 3);
+            assert_eq!(
+                read_result(&mut bus)[..6],
+                expected,
+                "{block_count_latch:#04X} {size_code} {first_value}"
+            );
+        }
+    }
+
+    /// The CPU puts the ID bytes of 16 sectors into page 0 before FORMAT TRACK.
+    #[test]
+    fn dma_mode_format_takes_the_sector_ids_from_the_first_page() {
+        let mut bus = bus_with_disk(image_with_sectors("FORMAT", vec![sector(1, 1, 0)]));
+        specify_dma_mode(&mut bus);
+        for byte in [0x0F, 0x00, 0x03] {
+            bus.fdc_write(0xDD, byte);
+        }
+        pump_next_event(&mut bus);
+        let identifiers = (1..=16u8).flat_map(|record| [3, 0, record, SIZE_CODE_256]);
+        for (address, value) in (0u16..).zip(identifiers) {
+            bus.fdc_write((address << 8) | 0xD0, value);
+        }
+        bus.fdc_write(0xDA, 0x0E);
+        for byte in [0x4D, 0x00, SIZE_CODE_256, 16, 0x33, 0xE5] {
+            bus.fdc_write(0xDD, byte);
+        }
+        pump_until_result_phase(&mut bus, 1);
+
+        assert_eq!(read_result(&mut bus)[..3], [0, 0, 0]);
+        assert_eq!(bus.floppy.sector_count(0, 6), 16);
+        for slot in 0..16 {
+            let sector = bus.floppy.sector_at_index(0, 6, slot).unwrap();
+            assert_eq!(
+                (sector.cylinder, sector.head, sector.size_code),
+                (3, 0, SIZE_CODE_256)
+            );
+            assert_eq!(usize::from(sector.record), slot + 1);
+            assert_eq!(sector.data, [0xE5; SECTOR_SIZE]);
+        }
+    }
+
+    /// The PC-6601SR steps its 80-cylinder drive twice for each cylinder of a
+    /// 40-cylinder disk. The sector ID names the cylinder of the disk.
+    #[test]
+    fn doubled_seek_reads_a_40_cylinder_disk() {
+        for media_type in [D88MediaType::Disk2D, D88MediaType::Disk1D] {
+            let tracks = (0..80)
+                .map(|track| {
+                    (track % 2 == 0).then(|| {
+                        let mut sector = sector(1, 1, track);
+                        sector.cylinder = track / 2;
+                        vec![sector]
+                    })
+                })
+                .collect();
+            let disk = D88Disk::from_tracks(String::from("40"), false, media_type, tracks);
+            let image = FloppyImage::from_d88(D88Disk::from_bytes(&disk.to_bytes()).unwrap());
+            let mut bus = Pc6000Bus::new(Pc6000Model::Pc6601Sr, 48_000);
+            bus.scheduler.cancel(Event60::Vrtc);
+            bus.scheduler.cancel(Event60::KeyScan);
+            bus.scheduler.cancel(Event60::Scanline);
+            bus.insert_floppy(0, image, None);
+            bus.fdc_write(0xD6, 0x00);
+            specify_dma_mode(&mut bus);
+            bus.fdc_write(0xDA, 0x0E);
+            for cylinder in [0, 1, 18, 39] {
+                for byte in [0x0F, 0x00, cylinder * 2] {
+                    bus.fdc_write(0xDD, byte);
+                }
+                while !bus.fdc_interrupt_line() {
+                    pump_next_event(&mut bus);
+                }
+                bus.fdc_write(0xDD, 0x08);
+                assert_eq!(
+                    [bus.fdc_read(0xDD), bus.fdc_read(0xDD)],
+                    [0x20, cylinder * 2]
+                );
+                issue_command(&mut bus, 0x46, cylinder, 1, 16);
+                pump_until_result_phase(&mut bus, 1);
+                assert_eq!(read_result(&mut bus)[..3], [0, 0, 0]);
+                assert_sector_pattern(&read_dma_sector(&mut bus, 0xD0), cylinder * 2);
+            }
+        }
+    }
+
+    #[test]
+    fn state_restore_goes_on_with_a_dma_transfer() {
+        let mut bus = bus_with_disk(image_with_sectors("STATE", vec![sector(1, 1, 0x10)]));
+        specify_dma_mode(&mut bus);
+        bus.fdc_write(0xDA, 0x0E);
+        issue_read(&mut bus, 16);
+        for _ in 0..100 {
+            pump_next_event(&mut bus);
+        }
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        pump_until_result_phase(&mut bus, 1);
+        read_result(&mut bus);
+        fill_page(&mut bus, 0xD0, 0x99);
+
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        pump_until_result_phase(&mut bus, 1);
+        assert_eq!(read_result(&mut bus)[..3], [0, 0, 0]);
+        assert_sector_pattern(&read_dma_sector(&mut bus, 0xD0), 0x10);
+    }
+
+    #[test]
+    fn external_interface_select_hides_the_sector_buffer() {
+        let mut bus = Pc6000Bus::new(Pc6000Model::Pc6601Sr, 48_000);
+        bus.fdc_write(0x12D0, 0x55);
+        bus.fdc_write(0xB1, 0xF7);
+        bus.fdc_write(0x12D0, 0xAA);
+        assert_eq!(bus.fdc_read(0x12D0), OPEN_BUS);
+        bus.fdc_write(0xB1, 0xF3);
+        assert_eq!(bus.fdc_read(0x12D0), 0x55);
     }
 
     #[test]
@@ -952,6 +1387,7 @@ mod tests {
             )));
             if dma_mode {
                 specify_dma_mode(&mut bus);
+                bus.fdc_write(0xDA, 0x0D);
             } else {
                 specify_non_dma_mode(&mut bus);
             }
@@ -980,7 +1416,9 @@ mod tests {
 
     /// A track lists the first data value of each sector, and `None` is an empty
     /// data field with the given D88 status. READ DATA and READ TRACK treat an
-    /// empty sector like one with data in both transfer modes.
+    /// empty sector like one with data in both transfer modes. The block count
+    /// of the DMA mode is past EOT, and a sector at EOT ends with End of
+    /// Cylinder.
     #[test]
     fn read_processes_a_sector_with_an_empty_data_field() {
         const FIRST: Option<u8> = Some(0);
@@ -1081,9 +1519,13 @@ mod tests {
                 if bus.fdc.state.phase != FdcPhase::Result {
                     pump_until_result_phase(&mut bus, expected_data.len());
                 }
+                let expected_result = if dma_mode && expected_result[0] == 0 {
+                    [0x40, ST1_END_OF_CYLINDER, 0, 0, 0, end_of_track]
+                } else {
+                    expected_result
+                };
                 assert_eq!(read_result(&mut bus)[..6], expected_result);
                 if dma_mode {
-                    assert_eq!(bus.fdc_read.dma_pages.len(), expected_data.len());
                     for (port, &first_value) in (0xD0..).zip(&expected_data) {
                         assert_sector_pattern(&read_dma_sector(&mut bus, port), first_value);
                     }
@@ -1254,6 +1696,13 @@ mod tests {
                 } else {
                     specify_non_dma_mode(&mut bus);
                 }
+                if dma_mode {
+                    for (page, &value) in (0xD0..).zip(&host) {
+                        for address in 0..SECTOR_SIZE as u16 {
+                            bus.fdc_write((address << 8) | page, value);
+                        }
+                    }
+                }
                 for byte in [
                     command,
                     0,
@@ -1267,15 +1716,17 @@ mod tests {
                 ] {
                     bus.fdc_write(0xDD, byte);
                 }
-                for &value in &host {
-                    for _ in 0..SECTOR_SIZE {
-                        while !bus.fdc.pio_byte_ready() {
-                            pump_next_event(&mut bus);
+                if !dma_mode {
+                    for &value in &host {
+                        for _ in 0..SECTOR_SIZE {
+                            while !bus.fdc.pio_byte_ready() {
+                                pump_next_event(&mut bus);
+                            }
+                            bus.fdc_write(0xDD, value);
                         }
-                        bus.fdc_write(0xDD, value);
                     }
                 }
-                while bus.fdc.pio_active() {
+                while bus.fdc.state.phase != FdcPhase::Result {
                     pump_next_event(&mut bus);
                     assert!(!bus.fdc.pio_byte_ready());
                 }
@@ -1308,6 +1759,7 @@ mod tests {
         assert!(bus.take_drive_activity().is_idle());
 
         specify_dma_mode(&mut bus);
+        bus.fdc_write(0xDA, 0x0E);
         issue_read(&mut bus, 1);
         pump_until_result_phase(&mut bus, 1);
         assert_eq!(read_result(&mut bus)[0] & 0xC0, 0x00, "normal termination");
@@ -1333,6 +1785,7 @@ mod tests {
             vec![sector(1, 2, 0x00), sector(2, 2, 0x80)],
         ));
         specify_dma_mode(&mut bus);
+        bus.fdc_write(0xDA, 0x0D);
         // 0x42 = READ TRACK with the MFM flag set.
         bus.fdc_write(0xDD, 0x42);
         for byte in [0x00, 0x00, 0x00, 0x01, SIZE_CODE_256, 0x02, 0x1B, 0xFF] {

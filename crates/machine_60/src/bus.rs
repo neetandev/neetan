@@ -5,6 +5,7 @@ mod floppy;
 mod io_read;
 mod io_write;
 mod ppi_link;
+mod sector_buffer;
 
 use common::{
     JoystickState, NoTrace, TraceAccessKind, TraceAccessWidth, TraceAddressSpace, TraceContext,
@@ -21,6 +22,7 @@ use device::{
 };
 use fdc::FdcReadState;
 use ppi_link::{PpiEffect, PpiLink};
+use sector_buffer::SectorBuffer;
 use software_renderer::{
     PC60_MK2_HEIGHT, PC60_MK2_WIDTH, Pc60RenderModel, RenderInputs60, RenderInputsSr, render_pc60,
     render_sr,
@@ -82,6 +84,7 @@ pub(crate) struct Pc6000BusState {
     fdc_motor_on: bool,
     fdc_external_selected: bool,
     fdc_read: crate::bus::fdc::FdcReadState,
+    sector_buffer: crate::bus::sector_buffer::SectorBuffer,
     memory_wait_cycles: i64,
     bus_request_active: bool,
     scanline: u16,
@@ -216,6 +219,8 @@ pub struct Pc6000Bus<T: TraceSink = NoTrace> {
     fdc_drq_byte_cycles: u64,
     /// Read-path state for deleted-mark / CRC / READ TRACK handling.
     fdc_read: FdcReadState,
+    /// Buffer RAM of the DMA transfers of the built-in FDC.
+    sector_buffer: SectorBuffer,
     /// Memory/I/O wait cycles accrued since the CPU last drained them.
     memory_wait_cycles: i64,
     /// Whether the video circuit currently holds the bus (CPU stalled).
@@ -294,6 +299,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             fdc_drq_byte_cycles: (u64::from(model.main_clock_hz()) / FDC_DATA_RATE_BYTES_PER_SEC)
                 .max(1),
             fdc_read: FdcReadState::default(),
+            sector_buffer: SectorBuffer::new(),
             memory_wait_cycles: 0,
             busreq_active: false,
             scanline: 0,
@@ -505,6 +511,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             fdc_motor_on: self.fdc_motor_on,
             fdc_external_selected: self.fdc_external_selected,
             fdc_read: self.fdc_read.clone(),
+            sector_buffer: self.sector_buffer.clone(),
             memory_wait_cycles: self.memory_wait_cycles,
             bus_request_active: self.busreq_active,
             scanline: self.scanline,
@@ -547,7 +554,6 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.mixer.validate_state(&state.mixer)?;
         self.voice.validate_state(&state.voice)?;
         state.fdc.validate_runtime_state()?;
-        state.fdc_read.validate_runtime_state()?;
         state.interrupt.validate_runtime_state()?;
         match (&mut self.sound, state.sound_ay, state.sound_opn) {
             (SoundChip::Ay(sound), Some(state), None) => sound.restore_state(state)?,
@@ -573,6 +579,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.fdc_motor_on = state.fdc_motor_on;
         self.fdc_external_selected = state.fdc_external_selected;
         self.fdc_read = state.fdc_read;
+        self.sector_buffer = state.sector_buffer;
         self.memory_wait_cycles = state.memory_wait_cycles;
         self.busreq_active = state.bus_request_active;
         self.scanline = state.scanline;
