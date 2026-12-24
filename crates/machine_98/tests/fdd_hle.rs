@@ -594,36 +594,37 @@ fn fdd_hle_write_protected_returns_0x70() {
 }
 
 #[test]
-fn fdd_hle_segment_wraps_returns_error() {
+fn fdd_hle_read_across_a_64_kb_boundary_returns_0x20() {
     let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::High, 48000);
     bus.insert_floppy(0, make_test_2dd_floppy(), None);
 
-    // BP = 0xFFF0, length = 512 -> wraps the 64KB segment.
+    // BP = 0xFFF0, length = 512 -> crosses the 64 KB boundary at 30000h.
     let frame = Fdd640kTestFrame::new(&mut bus, 0x0670, 0x0200, 0x0200, 0x0001, 0xFFF0, 0x2000);
     bus.execute_fdd640k_hle(frame.ss_base, frame.sp);
 
     assert_eq!(
         frame.result_ah(&mut bus),
         0x20,
-        "non-diagnostic wrap = 0x20"
+        "read across a 64 KB boundary"
     );
     assert!(frame.result_cf(&mut bus));
 }
 
 #[test]
-fn fdd_hle_diagnostic_read_segment_wraps_returns_zero() {
+fn fdd_hle_diagnostic_read_across_a_64_kb_boundary_returns_0x20() {
     let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::High, 48000);
     bus.insert_floppy(0, make_test_2dd_floppy(), None);
 
-    // AH=0x02 (diagnostic read), wrapping buffer.
+    // AH=0x02 (diagnostic read), buffer across a 64 KB boundary.
     let frame = Fdd640kTestFrame::new(&mut bus, 0x0270, 0x0200, 0x0200, 0x0001, 0xFFF0, 0x2000);
     bus.execute_fdd640k_hle(frame.ss_base, frame.sp);
 
     assert_eq!(
         frame.result_ah(&mut bus),
-        0x00,
-        "diagnostic read returns 0x00 on wrap"
+        0x20,
+        "diagnostic read across a 64 KB boundary"
     );
+    assert!(frame.result_cf(&mut bus));
 }
 
 #[test]

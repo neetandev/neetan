@@ -726,6 +726,31 @@ fn media_format_writes_the_fat12_layout_of_every_floppy() {
     }
 }
 
+/// Checks that `media-create!` mounts the first image of a floppy type of the
+/// PC-98 list, a D88 for each type.
+#[test]
+fn media_create_mounts_the_pc98_floppy_types_as_d88() {
+    for (model, fdd_type) in [
+        (MachineModel::PC9801VM, FddType::Dd2),
+        (MachineModel::PC9801VM, FddType::Hc2),
+        (MachineModel::PC9821AP, FddType::Hd2Fmt144),
+    ] {
+        let tag = format!("{model:?} {}", fdd_type.as_token());
+        let mut session = open_session(MachineSelection::Pc98(model), BootDevice::Auto);
+        let mount = session
+            .media_create(MediaKind::Floppy, 0, BlankFormat::Floppy(fdd_type))
+            .unwrap_or_else(|error| panic!("{tag}: create floppy: {error:?}"));
+        assert_eq!(mount.format, "D88", "{tag}");
+        assert_eq!(
+            session
+                .media_image_bytes(MediaKind::Floppy, 0)
+                .expect("blank floppy"),
+            blank_floppy_image_bytes(fdd_type, FloppyContainer::D88).expect("blank image"),
+            "{tag}"
+        );
+    }
+}
+
 /// Checks that a floppy type the model does not list is an argument error,
 /// and that a partition table on a floppy is an argument error.
 #[test]

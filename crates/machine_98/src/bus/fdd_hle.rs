@@ -39,7 +39,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             head: (dx >> 8) as u8,
             record: dx as u8,
             size_code: (cx >> 8) as u8,
-            buffer_offset: bp,
             buffer_address: (u32::from(es) << 4) + u32::from(bp),
         };
         self.trace_call(
@@ -129,8 +128,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     fn execute_fdd640k_sense(&mut self, ax: u16, drive: usize) -> u8 {
+        let capabilities = self.fdd_sense_capabilities(ax, drive);
         if !self.floppy.has_drive(drive) {
-            return 0x60;
+            return 0x60 | capabilities;
         }
 
         let device_type = (ax as u8) & 0xF0;
@@ -153,10 +153,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if self.floppy.is_write_protected(drive) {
             result |= 0x10;
         }
-        if (ax & 0x8F40) == 0x8400 {
-            result |= 0x08;
-        }
-        result
+        result | capabilities
     }
 
     fn execute_fdd640k_set_operation_mode(&mut self, function_code: u8, device_select: u8) -> u8 {
@@ -349,5 +346,20 @@ mod tests {
             (ah, dx, flags & 1)
         });
         assert_eq!(results, [(0x00, 1, 0), (0xA0, 2, 1), (0x00, 3, 0)]);
+    }
+
+    #[test]
+    fn sense_of_the_pc9801f_reports_no_dual_mode_drive() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::Low, 48_000);
+        for (ax, result) in [
+            (0x0490, 0x60),
+            (0x8490, 0x60),
+            (0xC490, 0x60),
+            (0x8470, 0x60),
+            (0x8492, 0x60),
+        ] {
+            let drive = usize::from(ax & 0x03);
+            assert_eq!(bus.execute_fdd640k_sense(ax, drive), result, "AX={ax:04X}h");
+        }
     }
 }
