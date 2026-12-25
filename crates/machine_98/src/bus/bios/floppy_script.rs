@@ -36,11 +36,20 @@ const FRAME_INTERFACE: u32 = 3;
 /// Frame offset of the AX register of the caller.
 const FRAME_AX: u32 = 4;
 
+/// Frame offset of the BX register of the caller.
+const FRAME_BX: u32 = 6;
+
 /// Frame offset of the CX register of the caller.
 const FRAME_CX: u32 = 8;
 
 /// Frame offset of the DX register of the caller.
 const FRAME_DX: u32 = 10;
+
+/// Frame offset of the BP register of the caller.
+const FRAME_BP: u32 = 12;
+
+/// Frame offset of the ES register of the caller.
+const FRAME_ES: u32 = 14;
 
 /// Frame offset of the FLAGS image of the interrupted code.
 const FRAME_FLAGS: u32 = 26;
@@ -83,7 +92,8 @@ enum FloppyOperation {
     ReadInputRegister = 9,
 }
 
-/// Operation codes that write a port of the floppy interfaces.
+/// Operation codes that write a port of the floppy interfaces or of the DMA
+/// controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum FloppyPort {
@@ -95,6 +105,24 @@ pub(super) enum FloppyPort {
     InterfaceMode = 0x12,
     /// Port 04BEh, the access mode of the drives with 1.44 MB access.
     AccessMode = 0x13,
+    /// Port 19h, which selects the low byte of the next DMA address or count.
+    DmaBytePointer = 0x14,
+    /// Port 17h, the mode of a DMA channel.
+    DmaMode = 0x15,
+    /// Port 15h, the mask of a DMA channel.
+    DmaMask = 0x16,
+    /// Port 09h, the address of DMA channel 2.
+    DmaAddress2 = 0x17,
+    /// Port 23h, the address bits 16 to 19 of DMA channel 2.
+    DmaBank2 = 0x18,
+    /// Port 0Bh, the byte count of DMA channel 2.
+    DmaCount2 = 0x19,
+    /// Port 0Dh, the address of DMA channel 3.
+    DmaAddress3 = 0x1A,
+    /// Port 25h, the address bits 16 to 19 of DMA channel 3.
+    DmaBank3 = 0x1B,
+    /// Port 0Fh, the byte count of DMA channel 3.
+    DmaCount3 = 0x1C,
 }
 
 /// Script of one step of a floppy call.
@@ -119,9 +147,16 @@ impl FloppyScript {
         self.words.push(u16::from_le_bytes([value, operation]));
     }
 
-    /// Writes a port of the floppy interfaces.
+    /// Writes a port of the floppy interfaces or of the DMA controller.
     pub(super) fn write_port(&mut self, port: FloppyPort, value: u8) {
         self.push(port as u8, value);
+    }
+
+    /// Writes the low byte and then the high byte of a word to a port.
+    pub(super) fn write_port_word(&mut self, port: FloppyPort, value: u16) {
+        for byte in value.to_le_bytes() {
+            self.write_port(port, byte);
+        }
     }
 
     /// Waits `units` times 400h `LOOP` instructions.
@@ -137,6 +172,11 @@ impl FloppyScript {
     /// Writes an FDC command with its parameters.
     pub(super) fn command(&mut self, command: u8, parameters: &[u8]) {
         self.push(FloppyOperation::WriteCommand as u8, command);
+        self.parameters(parameters);
+    }
+
+    /// Writes further parameters of an FDC command.
+    pub(super) fn parameters(&mut self, parameters: &[u8]) {
         for &parameter in parameters {
             self.push(FloppyOperation::WriteParameter as u8, parameter);
         }
@@ -202,10 +242,20 @@ pub(super) struct FloppyCallFrame {
     pub(super) command: u8,
     /// Device type and unit number in AL.
     pub(super) device: u8,
+    /// Transfer size in BX.
+    pub(super) transfer_bytes: u16,
     /// Cylinder number in CL.
     pub(super) cylinder: u8,
+    /// Size code in CH.
+    pub(super) size_code: u8,
+    /// Record number in DL.
+    pub(super) record: u8,
     /// Head number in DH.
     pub(super) head: u8,
+    /// Buffer offset in BP.
+    pub(super) buffer_offset: u16,
+    /// Buffer segment in ES.
+    pub(super) buffer_segment: u16,
 }
 
 impl<T: TraceSink> Pc9801Bus<T> {
@@ -215,8 +265,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let progress = self.read_mem_byte(address + FRAME_PROGRESS);
         let interface = self.read_mem_byte(address + FRAME_INTERFACE);
         let [device, command] = self.read_mem_word(address + FRAME_AX).to_le_bytes();
-        let [cylinder, _] = self.read_mem_word(address + FRAME_CX).to_le_bytes();
-        let [_, head] = self.read_mem_word(address + FRAME_DX).to_le_bytes();
+        let [cylinder, size_code] = self.read_mem_word(address + FRAME_CX).to_le_bytes();
+        let [record, head] = self.read_mem_word(address + FRAME_DX).to_le_bytes();
         FloppyCallFrame {
             address,
             step: step & !(STEP_REINITIALIZES | STEP_ON_CYLINDER),
@@ -229,12 +279,18 @@ impl<T: TraceSink> Pc9801Bus<T> {
             timed_out: interface & INTERFACE_TIMED_OUT != 0,
             command,
             device,
+            transfer_bytes: self.read_mem_word(address + FRAME_BX),
             cylinder,
+            size_code,
+            record,
             head,
+            buffer_offset: self.read_mem_word(address + FRAME_BP),
+            buffer_segment: self.read_mem_word(address + FRAME_ES),
         }
     }
 
-    /// Writes the state and the AX register of a floppy call to its frame.
+    /// Writes the state and the AX, CX and DX registers of a floppy call to its
+    /// frame.
     pub(super) fn store_floppy_frame(&mut self, frame: &FloppyCallFrame) {
         let reinitializes = if frame.reinitializes {
             STEP_REINITIALIZES
@@ -257,10 +313,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
         );
         self.write_mem_byte(address + FRAME_INPUT, frame.input);
         self.write_mem_byte(address + FRAME_INTERFACE, frame.status_port);
-        self.write_mem_word(
-            address + FRAME_AX,
-            u16::from_le_bytes([frame.device, frame.command]),
-        );
+        for (offset, bytes) in [
+            (FRAME_AX, [frame.device, frame.command]),
+            (FRAME_CX, [frame.cylinder, frame.size_code]),
+            (FRAME_DX, [frame.record, frame.head]),
+        ] {
+            self.write_mem_word(address + offset, u16::from_le_bytes(bytes));
+        }
     }
 
     /// Sets the carry flag that the caller of a floppy call receives.
@@ -304,7 +363,10 @@ pub(super) mod tests {
     const TEST_FRAME: u32 = 0x0007_0000;
 
     /// Ports of the operations that write a port, in the order of the ROM.
-    const PORTS: [u16; 4] = [0x0094, 0x00CC, 0x00BE, 0x04BE];
+    const PORTS: [u16; 13] = [
+        0x0094, 0x00CC, 0x00BE, 0x04BE, 0x0019, 0x0017, 0x0015, 0x0009, 0x0023, 0x000B, 0x000D,
+        0x0025, 0x000F,
+    ];
 
     /// Advances the bus and serves the interrupts that are due. The FDC
     /// interrupts run their HLE handler.
@@ -421,8 +483,11 @@ pub(super) mod tests {
         }
         for (offset, value) in [
             (FRAME_AX, cpu.ax()),
+            (FRAME_BX, cpu.bx()),
             (FRAME_CX, cpu.cx()),
             (FRAME_DX, cpu.dx()),
+            (FRAME_BP, cpu.bp()),
+            (FRAME_ES, cpu.es()),
         ] {
             bus.write_mem_word(address + offset, value);
         }
@@ -435,6 +500,8 @@ pub(super) mod tests {
             }
         }
         cpu.set_ax(bus.read_mem_word(address + FRAME_AX));
+        cpu.set_cx(bus.read_mem_word(address + FRAME_CX));
+        cpu.set_dx(bus.read_mem_word(address + FRAME_DX));
     }
 
     #[test]
@@ -460,12 +527,25 @@ pub(super) mod tests {
     fn the_frame_keeps_the_state_of_a_call_and_the_registers_of_the_caller() {
         let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801RA, CpuMode::Low, 48_000);
         let address = 0x0002_0010;
-        for (offset, value) in [(FRAME_AX, 0x1791), (FRAME_CX, 0x030A), (FRAME_DX, 0x0102)] {
+        for (offset, value) in [
+            (FRAME_AX, 0x1791),
+            (FRAME_BX, 0x2000),
+            (FRAME_CX, 0x030A),
+            (FRAME_DX, 0x0102),
+            (FRAME_BP, 0x1234),
+            (FRAME_ES, 0x5678),
+        ] {
             bus.write_mem_word(address + offset, value);
         }
         let mut frame = bus.load_floppy_frame(address);
         assert_eq!((frame.command, frame.device), (0x17, 0x91));
         assert_eq!((frame.cylinder, frame.head), (0x0A, 0x01));
+        assert_eq!((frame.size_code, frame.record), (0x03, 0x02));
+        assert_eq!(frame.transfer_bytes, 0x2000);
+        assert_eq!(
+            (frame.buffer_segment, frame.buffer_offset),
+            (0x5678, 0x1234)
+        );
 
         frame.step = 5;
         frame.reinitializes = true;
@@ -473,12 +553,13 @@ pub(super) mod tests {
         frame.counter = 15;
         frame.input = 0x27;
         frame.status_port = 0xC8;
+        frame.cylinder = 0x0B;
         bus.store_floppy_frame(&frame);
         bus.set_floppy_frame_carry(&frame, true);
         let loaded = bus.load_floppy_frame(address);
 
         assert_eq!(format!("{loaded:?}"), format!("{frame:?}"));
-        assert_eq!(bus.read_mem_word(address + FRAME_CX), 0x030A);
+        assert_eq!(bus.read_mem_word(address + FRAME_CX), 0x030B);
         assert_eq!(bus.read_mem_word(address + FRAME_FLAGS) & 1, 1);
     }
 }

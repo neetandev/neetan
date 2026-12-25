@@ -4,11 +4,12 @@ use common::{
     Bus, CpuMode, Machine, MachineModel, TraceCallInterface, TraceCallPhase, TraceContext,
     TraceEvent, TraceSink, TraceValue,
 };
+use device::floppy::FloppyImage;
 use machine_98::Pc9801Bus;
 
 use super::{
-    TEST_CALLBACK, TEST_CODE, create_machine_pc9821as, create_machine_ra, create_machine_vm,
-    start_cpu,
+    TEST_CALLBACK, TEST_CODE, build_2dd_d88, build_2hd_d88, create_machine_pc9821as,
+    create_machine_ra, create_machine_vm, start_cpu,
     v86_monitor::{
         Register, TrappedAccess, load_register, make_v86_call_code, run_under_v86_monitor_trapping,
     },
@@ -44,6 +45,22 @@ const TICK_MILLISECONDS: f64 = 10.0;
 
 /// Registers that the caller sets before the call: BX, BP, SI, DI, ES and DS.
 const CALLER_REGISTERS: [u16; 6] = [0x5678, 0x9ABC, 0x1357, 0x2468, 0x4444, 0x5555];
+
+/// Linear address of the buffer of the reads.
+const BUFFER: u32 = 0x3_0000;
+
+/// Bytes of a track with 8 sectors of 1024 bytes.
+const TRACK_BYTES: u32 = 0x2000;
+
+/// Registers of a read of a whole track in the order of `CALLER_REGISTERS`,
+/// with the buffer 3000:0000.
+const READ_REGISTERS: [u16; 6] = [TRACK_BYTES as u16, 0x0000, 0x1357, 0x2468, 0x3000, 0x5555];
+
+/// Work area address of the interrupt flags of both interfaces.
+const INTERRUPT_FLAGS: u32 = 0x055E;
+
+/// Milliseconds of one revolution of the disk.
+const REVOLUTION_MILLISECONDS: f64 = 1000.0 / 6.0;
 
 /// Interrupt handler that ends a slave interrupt and does nothing else.
 #[rustfmt::skip]
@@ -103,12 +120,13 @@ const SEEK_IN_THE_THIRD_TICK: &[u8] = &[
 ];
 
 /// Code that runs INT 1Bh with a clear interrupt flag and stores the registers
-/// and the flags at `RESULT`. The timer interrupt runs with 100 Hz.
+/// and the flags at `RESULT`. The timer interrupt runs with 100 Hz. `others`
+/// holds the registers of `CALLER_REGISTERS`.
 #[rustfmt::skip]
-fn make_call_code(clock_hz: u32, ax: u16, cx: u16, dx: u16) -> Vec<u8> {
+fn make_call_code(clock_hz: u32, (ax, cx, dx): (u16, u16, u16), others: [u16; 6]) -> Vec<u8> {
     let count = (f64::from(clock_hz) * TICK_MILLISECONDS / 1000.0) as u16;
     let [count_low, count_high] = count.to_le_bytes();
-    let [bx, bp, si, di, es, ds] = CALLER_REGISTERS;
+    let [bx, bp, si, di, es, ds] = others;
     let mut code = vec![
         0xFA,                           // CLI
         0xB0, 0x36,                     // MOV AL, 0x36
@@ -189,12 +207,31 @@ fn write_vector(bus: &mut impl Bus, vector_address: u32, handler: u32) {
 macro_rules! start_call {
     ($machine:expr, $registers:expr, $timer:expr) => {{
         boot_to_halt!($machine);
+        start_call_after_boot!($machine, $registers, CALLER_REGISTERS, $timer);
+    }};
+}
+
+/// Boots a machine from `$disk`.
+macro_rules! boot_from {
+    ($machine:expr, $disk:expr) => {{
+        $machine.bus.insert_floppy(0, $disk, None);
+        let mut cycles = 0;
+        while !common::Cpu::halted(&$machine.cpu) {
+            assert!(cycles < 500_000_000, "the machine did not boot");
+            cycles += $machine.run_for(1_000_000);
+        }
+    }};
+}
+
+/// Starts INT 1Bh in guest code of a booted machine. `$others` holds the
+/// registers of `CALLER_REGISTERS`.
+macro_rules! start_call_after_boot {
+    ($machine:expr, $registers:expr, $others:expr, $timer:expr) => {{
         for address in RESULT..NESTED_RESULT + 2 {
             $machine.bus.write_byte(address, 0);
         }
         let clock_hz = $machine.inspection_state().clocks.pit_clock_hz;
-        let (ax, cx, dx) = $registers;
-        let code = make_call_code(clock_hz, ax, cx, dx);
+        let code = make_call_code(clock_hz, $registers, $others);
         write_vm_test_code(&mut $machine.bus, TEST_CODE, &code);
         write_bytes(&mut $machine.bus, TEST_CALLBACK, $timer);
         write_vector(&mut $machine.bus, TIMER_VECTOR, TEST_CALLBACK);
@@ -214,6 +251,19 @@ macro_rules! finish_call {
             cycles += $machine.run_for(1_000);
         }
         cycles as f64 * 1000.0 / clock_hz
+    }};
+}
+
+/// Runs a started read until its first sector is in the buffer.
+macro_rules! run_into_read {
+    ($machine:expr) => {{
+        let mut cycles = 0;
+        while $machine.bus.read_byte(BUFFER + 0x1FF) == 0 {
+            assert!(cycles < 100_000_000, "the read did not start");
+            cycles += $machine.run_for(100);
+        }
+        $machine.run_for(1_000);
+        assert_eq!($machine.bus.read_byte(RETURNED), 0x00);
     }};
 }
 
@@ -290,24 +340,27 @@ fn an_initialization_finds_the_drives_and_takes_the_time_of_their_recalibration(
 
 #[test]
 fn a_call_without_an_fdc_interrupt_times_out() {
-    let mut machine = create_machine_ra();
-    start_call!(machine, (0x3090, 0x000A, 0x0000), COUNT_TICK);
-    write_bytes(
-        &mut machine.bus,
-        LOST_INTERRUPT_HANDLER,
-        END_SLAVE_INTERRUPT,
-    );
-    write_vector(&mut machine.bus, FDC_VECTOR, LOST_INTERRUPT_HANDLER);
-    let milliseconds = finish_call!(machine, 20_000);
+    for registers in [(0x3090, 0x000A, 0x0000), (0x6690, 0x0300, 0x0001)] {
+        let mut machine = create_machine_ra();
+        boot_from!(machine, bootable_disk(0x90, 0x00));
+        start_call_after_boot!(machine, registers, READ_REGISTERS, COUNT_TICK);
+        write_bytes(
+            &mut machine.bus,
+            LOST_INTERRUPT_HANDLER,
+            END_SLAVE_INTERRUPT,
+        );
+        write_vector(&mut machine.bus, FDC_VECTOR, LOST_INTERRUPT_HANDLER);
+        let milliseconds = finish_call!(machine, 20_000);
 
-    let returned = read_returned(&mut machine.bus);
-    assert_eq!((returned.ax, returned.carry), (0x9090, true));
-    assert!(
-        milliseconds > 1000.0,
-        "the call gave up after {milliseconds} ms"
-    );
-    let handler = read_word(&mut machine.bus, FDC_VECTOR + 2);
-    assert_eq!(handler, 0xFD80, "the initialization restores the vector");
+        let returned = read_returned(&mut machine.bus);
+        assert_eq!((returned.ax, returned.carry), (0x9090, true));
+        assert!(
+            milliseconds > 1000.0,
+            "the call gave up after {milliseconds} ms"
+        );
+        let handler = read_word(&mut machine.bus, FDC_VECTOR + 2);
+        assert_eq!(handler, 0xFD80, "the initialization restores the vector");
+    }
 }
 
 #[test]
@@ -364,6 +417,255 @@ fn a_state_in_the_middle_of_a_call_resumes_and_finishes() {
         state.payload() == expected_state.payload(),
         "the restored machine diverged from the original"
     );
+}
+
+/// Builds the sectors of a track that starts with a boot sector of CLI and HLT.
+/// The other bytes of each sector hold its record number and `mark`.
+fn boot_track(sectors: u8, sector_bytes: usize, mark: u8) -> Vec<(u8, Vec<u8>)> {
+    (1..=sectors)
+        .map(|record| {
+            let mut data = vec![record | mark; sector_bytes];
+            if record == 1 {
+                data[..2].copy_from_slice(&[0xFA, 0xF4]);
+            }
+            (record, data)
+        })
+        .collect()
+}
+
+/// Builds a disk for the device type 90h or 70h whose track 0 is
+/// `boot_track`.
+fn bootable_disk(device: u16, mark: u8) -> FloppyImage {
+    let is_1mb = device & 0xF0 == 0x90;
+    let track = if is_1mb {
+        boot_track(8, 1024, mark)
+    } else {
+        boot_track(8, 512, mark)
+    };
+    let sectors: Vec<(u8, &[u8])> = track
+        .iter()
+        .map(|(record, data)| (*record, data.as_slice()))
+        .collect();
+    let tracks = [(0, 0, sectors.as_slice())];
+    let bytes = if is_1mb {
+        build_2hd_d88(&tracks, false)
+    } else {
+        build_2dd_d88(&tracks, false)
+    };
+    FloppyImage::from_d88_bytes(&bytes).expect("the disk parses")
+}
+
+/// Returns whether the buffer holds track 0 of `bootable_disk(0x90, 0x00)`.
+fn buffer_holds_the_track(bus: &mut impl Bus) -> bool {
+    boot_track(8, 1024, 0x00)
+        .into_iter()
+        .flat_map(|(_, data)| data)
+        .zip(BUFFER..)
+        .all(|(byte, address)| bus.read_byte(address) == byte)
+}
+
+#[test]
+fn a_read_of_a_track_takes_the_time_of_the_disk_and_timer_interrupts_arrive_vm() {
+    let mut machine = create_machine_vm();
+    boot_from!(machine, bootable_disk(0x90, 0x00));
+    let registers = (0x5690, 0x0300, 0x0001);
+    start_call_after_boot!(machine, registers, READ_REGISTERS, COUNT_TICK);
+    let milliseconds = finish_call!(machine, 1000);
+    let revolutions = milliseconds / REVOLUTION_MILLISECONDS;
+    assert!(
+        (0.9..2.2).contains(&revolutions),
+        "the read took {revolutions} revolutions"
+    );
+    assert_eq!(
+        read_returned(&mut machine.bus),
+        Returned {
+            ax: 0x0090,
+            carry: false,
+            interrupts: false,
+            cx: 0x0300,
+            dx: 0x0001,
+            others: READ_REGISTERS,
+        }
+    );
+    assert!(buffer_holds_the_track(&mut machine.bus));
+    assert_eq!(machine.bus.read_byte(BUFFER + TRACK_BYTES), 0x00);
+    let ticks = f64::from(read_word(&mut machine.bus, TICKS));
+    assert!(
+        (ticks - milliseconds / TICK_MILLISECONDS).abs() <= 1.0,
+        "{ticks} timer interrupts in {milliseconds} ms"
+    );
+}
+
+#[test]
+fn a_state_in_the_middle_of_a_read_resumes_and_finishes_with_the_data() {
+    let mut machine = create_machine_vm();
+    boot_from!(machine, bootable_disk(0x90, 0x00));
+    let registers = (0x5690, 0x0300, 0x0001);
+    start_call_after_boot!(machine, registers, READ_REGISTERS, COUNT_TICK);
+    run_into_read!(machine);
+    let snapshot = machine.capture_state().expect("the capture succeeds");
+
+    let expected_time = finish_call!(machine, 1000);
+    let expected = read_returned(&mut machine.bus);
+    assert_eq!((expected.ax, expected.carry), (0x0090, false));
+    for address in BUFFER..BUFFER + TRACK_BYTES {
+        machine.bus.write_byte(address, 0xEE);
+    }
+
+    machine
+        .restore_state(&snapshot)
+        .expect("a state in the middle of a read restores");
+    assert_eq!(machine.bus.read_byte(RETURNED), 0x00);
+    assert_eq!(finish_call!(machine, 1000), expected_time);
+    assert_eq!(read_returned(&mut machine.bus), expected);
+    assert!(buffer_holds_the_track(&mut machine.bus));
+}
+
+/// Reads track 0 and ejects or swaps the disk in the middle of the read. The
+/// call ends with Not Ready and leaves no interrupt flag. A read of the new disk
+/// succeeds.
+macro_rules! check_disk_change_during_a_read {
+    ($machine:expr, $device:expr, $size_code:expr, $swaps:expr) => {{
+        let name = format!("{:02X}h, swap {}", $device, $swaps);
+        boot_from!($machine, bootable_disk($device, 0x00));
+        let registers = (0x5600 | $device, $size_code << 8, 0x0001);
+        let mut others = READ_REGISTERS;
+        others[0] = 8 * (128 << $size_code);
+        start_call_after_boot!($machine, registers, others, COUNT_TICK);
+        run_into_read!($machine);
+        if $swaps {
+            $machine
+                .bus
+                .insert_floppy(0, bootable_disk($device, 0x80), None);
+        } else {
+            $machine.bus.eject_floppy(0);
+        }
+        let _milliseconds = finish_call!($machine, 5000);
+        let returned = read_returned(&mut $machine.bus);
+        assert_eq!(
+            (returned.ax, returned.carry),
+            (0x6000 | $device, true),
+            "{name}"
+        );
+        assert_eq!(read_word(&mut $machine.bus, INTERRUPT_FLAGS), 0, "{name}");
+
+        if !$swaps {
+            $machine
+                .bus
+                .insert_floppy(0, bootable_disk($device, 0x80), None);
+        }
+        while !$machine.bus.floppy_present(0) {
+            $machine.run_for(100_000);
+        }
+        start_call_after_boot!($machine, registers, others, COUNT_TICK);
+        let _milliseconds = finish_call!($machine, 5000);
+        let returned = read_returned(&mut $machine.bus);
+        assert_eq!((returned.ax, returned.carry), ($device, false), "{name}");
+        assert_eq!($machine.bus.read_byte(BUFFER + 2), 0x81, "{name}");
+        assert_eq!(read_word(&mut $machine.bus, INTERRUPT_FLAGS), 0, "{name}");
+    }};
+}
+
+/// Swaps the disk while a read of the 640 KB interface searches its first ID.
+macro_rules! check_swap_before_the_first_id {
+    ($machine:expr, $status_port:expr, $busy:expr, $request:expr) => {{
+        boot_from!($machine, bootable_disk(0x70, 0x00));
+        let mut others = READ_REGISTERS;
+        others[0] = 0x0400;
+        start_call_after_boot!($machine, (0x5670, 0x0200, 0x0002), others, COUNT_TICK);
+        let mut busy_polls = 0;
+        let mut cycles = 0;
+        while busy_polls < 20 {
+            assert!(cycles < 100_000_000, "the FDC did not start the read");
+            cycles += $machine.run_for(100);
+            let status = $machine.bus.io_read_byte($status_port);
+            let searches = status & ($busy | $request) == $busy;
+            busy_polls = if searches { busy_polls + 1 } else { 0 };
+        }
+        assert_eq!(
+            $machine.bus.read_byte(BUFFER),
+            0x00,
+            "the search still runs"
+        );
+        $machine
+            .bus
+            .insert_floppy(0, bootable_disk(0x70, 0x80), None);
+        let _milliseconds = finish_call!($machine, 5000);
+        let returned = read_returned(&mut $machine.bus);
+        assert_eq!((returned.ax, returned.carry), (0x0070, false));
+        assert_eq!($machine.bus.read_byte(BUFFER), 0x82);
+        assert_eq!($machine.bus.read_byte(BUFFER + 0x3FF), 0x83);
+        assert_eq!(read_word(&mut $machine.bus, INTERRUPT_FLAGS), 0);
+    }};
+}
+
+#[test]
+fn a_disk_change_during_a_read_ends_the_call_with_not_ready() {
+    for swaps in [false, true] {
+        for (device, size_code) in [(0x0090u16, 3u16), (0x0070, 2)] {
+            let mut machine = create_machine_vm();
+            check_disk_change_during_a_read!(machine, device, size_code, swaps);
+            let mut machine = create_machine_ra();
+            check_disk_change_during_a_read!(machine, device, size_code, swaps);
+        }
+    }
+}
+
+/// The 640 KB interface holds the ready signal of the drive active. A search
+/// for the first ID waits for the next disk and reads it.
+#[test]
+fn a_disk_swap_before_the_first_id_of_a_640k_read_reads_the_new_disk() {
+    const FDC_STATUS_PORT: u16 = 0xC8;
+    const FDC_BUSY: u8 = 0x10;
+    const FDC_REQUEST: u8 = 0x80;
+    let mut machine = create_machine_vm();
+    check_swap_before_the_first_id!(machine, FDC_STATUS_PORT, FDC_BUSY, FDC_REQUEST);
+    let mut machine = create_machine_ra();
+    check_swap_before_the_first_id!(machine, FDC_STATUS_PORT, FDC_BUSY, FDC_REQUEST);
+}
+
+/// The buffer 3456:1234 crosses a 64 KB boundary. The call programs the DMA
+/// controller and ends before the FDC command. A verify reaches port CCh only
+/// after a passed boundary check.
+#[test]
+fn a_v86_monitor_observes_the_dma_setup_of_a_read_and_a_verify() {
+    const PORTS: [u16; 11] = [
+        0x09, 0x0B, 0x0D, 0x0F, 0x15, 0x17, 0x19, 0x23, 0x25, 0x94, 0xCC,
+    ];
+    for (function, mode) in [(0x4690, 0x46), (0x4190, 0x42)] {
+        let mut machine = create_machine_ra();
+        boot_from!(machine, bootable_disk(0x90, 0x00));
+        let vector = super::read_ivt_vector(&machine.inspection_state().memory.ram, 0x1B);
+        let setup: Vec<u8> = [
+            load_register(Register::Bx, 0x3456),
+            [0x8E, 0xC3, 0x90], // MOV ES, BX and NOP
+            [0xBD, 0x34, 0x12], // MOV BP, 0x1234
+            load_register(Register::Bx, 0xB000),
+            load_register(Register::Cx, 0x0300),
+            load_register(Register::Dx, 0x0001),
+            load_register(Register::Ax, function),
+        ]
+        .concat();
+        let code = make_v86_call_code(&setup, vector);
+        let accesses = run_under_v86_monitor_trapping(&mut machine, 0xFF, &code, &PORTS);
+
+        let write = |port, value| TrappedAccess::Out { port, value };
+        assert_eq!(
+            accesses,
+            [
+                write(0x19, mode),
+                write(0x17, mode),
+                write(0x09, 0x94),
+                write(0x09, 0x57),
+                write(0x23, 0x03),
+                write(0x0B, 0xFF),
+                write(0x0B, 0xAF),
+                write(0x15, 0x02),
+                write(0x15, 0x06),
+            ],
+            "{function:04X}h"
+        );
+    }
 }
 
 #[test]

@@ -20,20 +20,18 @@ use super::{
     },
     DISK_BIOS_VECTOR, FLAGS_CARRY,
     disk::{
-        BIOS_FLAG_ATTENTION_INTERRUPT, FDD_RESULT_EQUIPMENT_CHECK, FDD_RESULT_MISSING_ADDRESS_MARK,
-        SLAVE_PIC_MASK_FDC_1MB, SLAVE_PIC_MASK_FDC_640K,
+        BIOS_FLAG_ATTENTION_INTERRUPT, FDD_RESULT_EQUIPMENT_CHECK, SLAVE_PIC_MASK_FDC_1MB,
+        SLAVE_PIC_MASK_FDC_640K,
     },
     floppy_interrupt::{
-        FLAGS_1MB, FLAGS_640K, RESULTS_1MB, RESULTS_1MB_STRIDE, SEEK_RESULTS_640K,
-        SEEK_RESULTS_640K_STRIDE, ST0_READY_REPORT, ST0_SEEK_END,
+        DATA_RESULTS_640K, FLAGS_1MB, FLAGS_640K, RESULTS_1MB, RESULTS_1MB_STRIDE,
+        SEEK_RESULTS_640K, SEEK_RESULTS_640K_STRIDE, ST0_READY_REPORT, ST0_SEEK_END,
     },
     floppy_script::{FloppyCallFrame, FloppyPort, FloppyScript, SCRIPT_BYTES},
+    floppy_transfer::{FDD_RESULT_NOT_READY, floppy_result},
     iret_stack_base,
 };
 use crate::TraceSink;
-
-/// INT 1Bh floppy result of a drive that is not ready.
-const FDD_RESULT_NOT_READY: u8 = 0x60;
 
 /// INT 1Bh floppy result of a call whose FDC did not answer in time.
 const FDD_RESULT_TIME_OUT: u8 = 0x90;
@@ -48,7 +46,7 @@ const FDD_RESULT_FIRST_RETRIED: u8 = 0x40;
 const COMMAND_WITHOUT_RETRIES: u8 = 0x20;
 
 /// AH bit that seeks before the function runs.
-const COMMAND_SEEKS: u8 = 0x10;
+pub(in crate::bus) const COMMAND_SEEKS: u8 = 0x10;
 
 /// AH bit that selects the second variant of a function.
 const COMMAND_VARIANT: u8 = 0x80;
@@ -56,14 +54,26 @@ const COMMAND_VARIANT: u8 = 0x80;
 /// Function code of the seek.
 const FUNCTION_SEEK: u8 = 0x00;
 
+/// Function code of the verify.
+pub(super) const FUNCTION_VERIFY: u8 = 0x01;
+
+/// Function code of the diagnostic read.
+pub(super) const FUNCTION_READ_DIAGNOSTIC: u8 = 0x02;
+
 /// Function code of the initialization.
 const FUNCTION_INITIALIZE: u8 = 0x03;
 
 /// Function code of the sense.
 const FUNCTION_SENSE: u8 = 0x04;
 
+/// Function code of the read.
+pub(super) const FUNCTION_READ_DATA: u8 = 0x06;
+
 /// Function code of the recalibration.
 const FUNCTION_RECALIBRATE: u8 = 0x07;
+
+/// Function code of the read ID.
+const FUNCTION_READ_ID: u8 = 0x0A;
 
 /// Function code of the operation mode.
 const FUNCTION_SET_MODE: u8 = 0x0E;
@@ -118,13 +128,7 @@ const RESULTS_1MB_CYLINDER: usize = 7;
 const RESULTS_640K_CYLINDER: usize = 1;
 
 /// ST0 interrupt code bits.
-const ST0_INTERRUPT_CODE: u8 = 0xC0;
-
-/// ST0 bit of a missing track 0 signal.
-const ST0_EQUIPMENT_CHECK: u8 = 0x10;
-
-/// ST0 bit of a drive that is not ready.
-const ST0_NOT_READY: u8 = 0x08;
+pub(super) const ST0_INTERRUPT_CODE: u8 = 0xC0;
 
 /// ST0 bits of a report that a drive lost its ready signal.
 const ST0_NOT_READY_REPORT: u8 = 0xC8;
@@ -133,7 +137,7 @@ const ST0_NOT_READY_REPORT: u8 = 0xC8;
 const ST3_READY: u8 = 0x20;
 
 /// Poll rounds of the wait for the interrupt of a command.
-const COMMAND_WAIT_ROUNDS: u8 = 0x28;
+pub(super) const COMMAND_WAIT_ROUNDS: u8 = 0x28;
 
 /// Poll rounds of the initialization of the PC-9801VM generation.
 const INITIALIZE_WAIT_ROUNDS_VM: u8 = 0x10;
@@ -271,7 +275,7 @@ const TIMING_DOUBLE_DENSITY_EXTERNAL: SpecifyTiming = [0xDF, 0x1E];
 
 /// Interface that serves a floppy call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FloppyInterface {
+pub(super) enum FloppyInterface {
     /// The FDC at port 90h.
     High,
     /// The FDC at port C8h.
@@ -352,6 +356,14 @@ impl FloppyInterface {
         }
     }
 
+    /// Returns the work area address of the results of a data command.
+    pub(super) const fn data_results(self, unit: usize) -> usize {
+        match self {
+            Self::High => RESULTS_1MB + unit * RESULTS_1MB_STRIDE,
+            Self::Double => DATA_RESULTS_640K,
+        }
+    }
+
     /// Returns the work area address of the seek results of a unit.
     const fn seek_results(self, unit: usize) -> usize {
         match self {
@@ -403,7 +415,7 @@ impl FloppyInterface {
 /// Steps of a floppy call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-enum FloppyStep {
+pub(super) enum FloppyStep {
     /// Starts an attempt and the motor.
     BeginAttempt,
     /// Checks the ready signal of a starting drive.
@@ -428,6 +440,16 @@ enum FloppyStep {
     ReadyEnd,
     /// Starts the function of the call.
     Function,
+    /// Programs the DMA channel of a transfer.
+    ProgramDma,
+    /// Opens the DMA channel and starts the command of a transfer.
+    StartTransfer,
+    /// Writes the other parameters of the command of a transfer.
+    ContinueTransfer,
+    /// Takes the result of a transfer.
+    EndTransfer,
+    /// Takes the result of a read ID.
+    EndReadId,
     /// Runs the second command of a recalibration.
     RecalibrateSecond,
     /// Waits after a recalibration.
@@ -452,7 +474,7 @@ enum FloppyStep {
 
 impl FloppyStep {
     /// All steps in the order of their codes.
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 27] = [
         Self::BeginAttempt,
         Self::AwaitMotor,
         Self::SelectDensity,
@@ -465,6 +487,11 @@ impl FloppyStep {
         Self::Ready,
         Self::ReadyEnd,
         Self::Function,
+        Self::ProgramDma,
+        Self::StartTransfer,
+        Self::ContinueTransfer,
+        Self::EndTransfer,
+        Self::EndReadId,
         Self::RecalibrateSecond,
         Self::RecalibrateSettle,
         Self::RecalibrateEnd,
@@ -497,22 +524,22 @@ impl FloppyStep {
 }
 
 /// Floppy call during one step.
-struct FloppyCall {
+pub(super) struct FloppyCall {
     /// State and registers in the frame.
-    frame: FloppyCallFrame,
+    pub(super) frame: FloppyCallFrame,
     /// Interface of the device type.
-    interface: FloppyInterface,
+    pub(super) interface: FloppyInterface,
     /// Unit number of the drive.
-    unit: usize,
+    pub(super) unit: usize,
     /// Script for the ROM stub.
-    script: FloppyScript,
+    pub(super) script: FloppyScript,
     /// Result of a call that ends with the step.
     result: Option<u8>,
 }
 
 impl FloppyCall {
     /// Selects the next step.
-    fn next(&mut self, step: FloppyStep) {
+    pub(super) fn next(&mut self, step: FloppyStep) {
         self.frame.step = step as u8;
     }
 
@@ -554,17 +581,17 @@ impl FloppyCall {
     }
 
     /// Returns the flag of the unit in the work area bytes of the interface.
-    fn unit_flag(&self) -> u8 {
+    pub(super) fn unit_flag(&self) -> u8 {
         self.interface.unit_flag(self.unit)
     }
 
     /// Returns the head and unit parameter of the FDC commands.
-    fn head_and_unit(&self) -> u8 {
+    pub(super) fn head_and_unit(&self) -> u8 {
         (self.frame.head << 2 ^ self.frame.device) & 0x07
     }
 
     /// Writes a value to the control port of the interface.
-    fn write_control(&mut self, value: u8) {
+    pub(super) fn write_control(&mut self, value: u8) {
         self.script.write_port(self.interface.control_port(), value);
     }
 }
@@ -574,12 +601,20 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// disk in drive 0 selects the FDC of the PC-9801F that answers. A call for
     /// its other FDC completes at once.
     pub(super) fn floppy_call_runs_in_steps(&self, device: u8, function: u8) -> bool {
-        if !matches!(
+        matches!(
             function,
-            FUNCTION_SEEK | FUNCTION_INITIALIZE | FUNCTION_RECALIBRATE
-        ) {
-            return false;
-        }
+            FUNCTION_SEEK
+                | FUNCTION_VERIFY
+                | FUNCTION_READ_DIAGNOSTIC
+                | FUNCTION_INITIALIZE
+                | FUNCTION_READ_DATA
+                | FUNCTION_RECALIBRATE
+                | FUNCTION_READ_ID
+        ) && self.floppy_call_reaches_fdc(device)
+    }
+
+    /// Returns whether the FDC of a device type answers on its ports.
+    pub(super) fn floppy_call_reaches_fdc(&self, device: u8) -> bool {
         if self.machine_model.has_dual_mode_floppy_drives() {
             return true;
         }
@@ -706,6 +741,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
             }
             FloppyStep::Function => self.start_floppy_function(call),
+            FloppyStep::ProgramDma => self.program_floppy_dma(call),
+            FloppyStep::StartTransfer => self.start_floppy_transfer(call),
+            FloppyStep::ContinueTransfer => self.continue_floppy_transfer(call),
+            FloppyStep::EndTransfer => self.end_floppy_transfer(call),
+            FloppyStep::EndReadId => self.end_floppy_read_id(call),
             FloppyStep::RecalibrateSecond => {
                 self.start_floppy_recalibration(call, FloppyStep::RecalibrateSettle);
             }
@@ -927,6 +967,54 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
+    /// Serves a pending recalibration and the seek of a call at once. The next
+    /// call in steps finds the head on the cylinder of the call. A call for an FDC
+    /// without ports only stores the cylinder.
+    pub(in crate::bus) fn position_floppy_at_once(
+        &mut self,
+        command: u8,
+        device: u8,
+        cylinder: u8,
+    ) {
+        let unit = usize::from(device & 0x03);
+        let seeks = command & COMMAND_SEEKS != 0;
+        if !self.floppy_call_reaches_fdc(device) {
+            if seeks {
+                self.fdd_seek_cylinder[unit] = cylinder;
+            }
+            return;
+        }
+        let flag = FloppyInterface::of_device(device).unit_flag(unit);
+        let pending = &mut self.memory.state.ram[PENDING_RECALIBRATIONS];
+        if *pending & flag != 0 {
+            *pending &= !flag;
+            self.place_floppy_head(device, 0);
+            self.fdd_seek_cylinder[unit] = 0;
+        }
+        if seeks {
+            let target = self.floppy_target_cylinder(device, cylinder);
+            self.place_floppy_head(device, target);
+            self.fdd_seek_cylinder[unit] = cylinder;
+        }
+    }
+
+    /// Places the head of a drive on a cylinder and stores the cylinder in the
+    /// FDC and in the work area.
+    fn place_floppy_head(&mut self, device: u8, cylinder: u8) {
+        let unit = usize::from(device & 0x03);
+        let interface = FloppyInterface::of_device(device);
+        self.floppy_drives[unit].place_head(cylinder);
+        self.floppy
+            .interface_fdc_mut(interface.number())
+            .state
+            .drive_cylinder[unit] = cylinder;
+        let ram = &mut self.memory.state.ram;
+        ram[interface.current_cylinder(unit)] = cylinder;
+        if interface == FloppyInterface::Double {
+            ram[interface.seek_results(unit)] = ST0_SEEK_END | unit as u8;
+        }
+    }
+
     /// Returns whether port BEh selects another density than a device type.
     fn floppy_density_changes(&self, device: u8) -> bool {
         let is_high_density = self.floppy.fdc_media() & INTERFACE_MODE_HIGH_DENSITY != 0;
@@ -966,12 +1054,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Clears the interrupt flag of the unit of a call.
-    fn clear_floppy_interrupt_flag(&mut self, call: &FloppyCall) {
+    pub(super) fn clear_floppy_interrupt_flag(&mut self, call: &FloppyCall) {
         self.memory.state.ram[call.interface.interrupt_flags()] &= !call.unit_flag();
     }
 
-    /// Starts a seek command and the wait for its interrupt.
-    fn start_floppy_positioning(
+    /// Starts a command and the wait for its interrupt.
+    pub(super) fn start_floppy_command(
         &mut self,
         call: &mut FloppyCall,
         command: u8,
@@ -988,7 +1076,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Starts one of the two commands of a recalibration.
     fn start_floppy_recalibration(&mut self, call: &mut FloppyCall, next: FloppyStep) {
         let unit = call.unit as u8;
-        self.start_floppy_positioning(call, CMD_RECALIBRATE, &[unit], next);
+        self.start_floppy_command(call, CMD_RECALIBRATE, &[unit], next);
     }
 
     /// Keeps the result of a recalibration in the input byte and waits.
@@ -1002,15 +1090,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     fn take_floppy_seek_result(&mut self, call: &FloppyCall) -> u8 {
         let status = self.memory.state.ram[call.interface.seek_results(call.unit)];
         self.clear_floppy_interrupt_flag(call);
-        if status & ST0_INTERRUPT_CODE == 0 {
-            0x00
-        } else if status & ST0_EQUIPMENT_CHECK != 0 {
-            FDD_RESULT_EQUIPMENT_CHECK
-        } else if status & ST0_NOT_READY != 0 {
-            FDD_RESULT_NOT_READY
-        } else {
-            FDD_RESULT_MISSING_ADDRESS_MARK
-        }
+        floppy_result(status, 0x00, 0x00)
     }
 
     /// Stores cylinder 0 as the current cylinder of a 1 MB unit. The interrupt
@@ -1021,18 +1101,18 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    /// Returns the drive cylinder of the call. A 640 KB disk with 40 cylinders
-    /// uses every second cylinder of the dual mode drives.
-    fn floppy_target_cylinder(&self, call: &FloppyCall) -> u8 {
-        let device = call.frame.device;
+    /// Returns the drive cylinder of a disk cylinder. A 640 KB disk with 40
+    /// cylinders uses every second cylinder of the dual mode drives.
+    fn floppy_target_cylinder(&self, device: u8, cylinder: u8) -> u8 {
+        let unit = device & 0x03;
         let has_40_cylinders = bios_media_density(device) == MediaDensity::Double
             && self
                 .fdd_mode_address(device)
-                .is_some_and(|address| self.memory.state.ram[address] & 0x10 << call.unit == 0);
+                .is_some_and(|address| self.memory.state.ram[address] & 0x10 << unit == 0);
         if has_40_cylinders {
-            call.frame.cylinder << 1
+            cylinder << 1
         } else {
-            call.frame.cylinder
+            cylinder
         }
     }
 
@@ -1043,7 +1123,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             call.next(FloppyStep::Ready);
             return;
         }
-        let target = self.floppy_target_cylinder(call);
+        let target = self.floppy_target_cylinder(call.frame.device, call.frame.cylinder);
         let ram = &self.memory.state.ram;
         let cylinder_is_known = match call.interface {
             FloppyInterface::High => true,
@@ -1056,7 +1136,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             return;
         }
         let parameters = [call.head_and_unit(), target];
-        self.start_floppy_positioning(call, CMD_SEEK, &parameters, FloppyStep::SeekEnd);
+        self.start_floppy_command(call, CMD_SEEK, &parameters, FloppyStep::SeekEnd);
     }
 
     /// Takes the result of the seek of a call.
@@ -1103,6 +1183,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
     fn start_floppy_function(&mut self, call: &mut FloppyCall) {
         match call.function() {
             FUNCTION_SEEK => call.next(FloppyStep::Complete),
+            FUNCTION_VERIFY | FUNCTION_READ_DIAGNOSTIC | FUNCTION_READ_DATA => {
+                call.next(FloppyStep::ProgramDma);
+            }
+            FUNCTION_READ_ID => self.start_floppy_read_id(call),
             FUNCTION_RECALIBRATE => {
                 self.start_floppy_recalibration(call, FloppyStep::RecalibrateSecond);
             }
@@ -1330,7 +1414,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Ends an attempt with a result. An error starts the next attempt, or ends
     /// the call without retries.
-    fn finish_floppy_attempt(&mut self, call: &mut FloppyCall, result: u8) {
+    pub(super) fn finish_floppy_attempt(&mut self, call: &mut FloppyCall, result: u8) {
         if self.floppy_motor_is_controlled(call.interface) {
             let ram = &mut self.memory.state.ram;
             ram[call.interface.motor_counter()] = ram[MOTOR_COUNTER_RELOAD];
@@ -1577,7 +1661,7 @@ mod tests {
         for (machine_model, double_density_rate, high_density_rate) in
             [(PC9801VM, 14, 11), (PC9801RA, 13, 12)]
         {
-            for instant in [0x5690, 0x4490, 0x4A90] {
+            for (instant, pending) in [(0x5590, 0x0E), (0x4490, 0x0F), (0x4D90, 0x0E)] {
                 let mut bus = bus_with_disk(machine_model, D88MediaType::Disk2HD);
                 assert_eq!(call(&mut bus, 0x1010, 2), 0x00);
                 assert_eq!(bus.floppy.fdc_1mb().state.srt, double_density_rate);
@@ -1585,7 +1669,8 @@ mod tests {
                 call(&mut bus, instant, 0);
                 let name = format!("{machine_model:?} {instant:04X}h");
                 assert_eq!(bus.floppy.fdc_1mb().state.srt, high_density_rate, "{name}");
-                assert_eq!(bus.memory.state.ram[PENDING_RECALIBRATIONS], 0x0F, "{name}");
+                let units = bus.memory.state.ram[PENDING_RECALIBRATIONS];
+                assert_eq!(units, pending, "{name}");
                 assert_eq!(call(&mut bus, 0x1090, 40), 0x00, "{name}");
                 assert_eq!(carriage(&bus, 0), 40, "{name}");
                 assert_eq!(bus.memory.state.ram[PENDING_RECALIBRATIONS], 0x0E, "{name}");
@@ -1593,6 +1678,24 @@ mod tests {
                 call(&mut bus, instant & 0xFF7F, 0);
                 assert_eq!(call(&mut bus, 0x1010, 30), 0x00, "{name}");
                 assert_eq!(carriage(&bus, 0), 30, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_instant_function_with_a_seek_places_the_head_for_the_next_step_call() {
+        for (media_type, device, address) in [
+            (D88MediaType::Disk2HD, 0x90, 0x056B),
+            (D88MediaType::Disk2DD, 0x70, 0x05D9),
+        ] {
+            for command in [0x5500, 0x5D00] {
+                let mut bus = bus_with_disk(MachineModel::PC9801RA, media_type);
+                let name = format!("{command:04X}h {device:02X}h");
+                call(&mut bus, command | device, 33);
+                assert_eq!(carriage(&bus, 0), 33, "{name}");
+                assert_eq!(bus.memory.state.ram[address], 33, "{name}");
+                assert_eq!(call(&mut bus, 0x1000 | device, 34), 0x00, "{name}");
+                assert_eq!(carriage(&bus, 0), 34, "{name}");
             }
         }
     }

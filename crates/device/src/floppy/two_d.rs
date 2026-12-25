@@ -127,8 +127,12 @@ pub fn to_bytes(disk: &D88Disk) -> Vec<u8> {
     out
 }
 
-/// Returns whether `disk` can be represented without data loss as 2D.
+/// Returns whether `disk` can be represented without data loss as 2D. The
+/// format holds only disks with 40 cylinders.
 pub(crate) fn is_representable(disk: &D88Disk) -> bool {
+    if disk.media_type != D88MediaType::Disk2D {
+        return false;
+    }
     for cylinder in 0..CYLINDERS {
         for head in 0..HEADS {
             for record in 1..=SECTORS_PER_TRACK {

@@ -71,6 +71,24 @@ impl D88MediaType {
         }
     }
 
+    /// Returns whether the media type describes a disk with 40 cylinders.
+    pub const fn has_40_cylinders(self) -> bool {
+        match self {
+            Self::Disk1D | Self::Disk2D => true,
+            Self::Disk1DD | Self::Disk2DD | Self::Disk2HD => false,
+        }
+    }
+
+    /// Returns the media type with 80 cylinders and the same sides and
+    /// recording density.
+    const fn with_80_cylinders(self) -> Self {
+        match self {
+            Self::Disk1D | Self::Disk1DD => Self::Disk1DD,
+            Self::Disk2D | Self::Disk2DD => Self::Disk2DD,
+            Self::Disk2HD => Self::Disk2HD,
+        }
+    }
+
     /// Returns the double-sided media type with the same recording density and
     /// cylinder count.
     const fn double_sided(self) -> Self {
@@ -288,6 +306,13 @@ impl D88Sector {
         self.mfm_flag & D88_SINGLE_DENSITY_FLAG == 0
     }
 
+    /// Returns whether a read in MFM or FM finds the sector. Image formats do
+    /// not keep the recording mode of 128-byte sectors reliably. Such a sector
+    /// marked as MFM fits both modes.
+    pub fn readable_in_mode(&self, mfm: bool) -> bool {
+        self.recorded_in_mfm() == mfm || !mfm && self.size_code == 0
+    }
+
     /// Returns whether the data field carries a deleted data address mark.
     pub fn has_deleted_mark(&self) -> bool {
         self.deleted != 0
@@ -333,6 +358,21 @@ struct D88Track {
     sectors: Vec<D88Sector>,
 }
 
+/// Most track slots of a disk whose tracks have the pitch of two cylinders of
+/// an 80-cylinder drive: 42 cylinders with 2 heads.
+const WIDE_PITCH_TRACK_SLOTS: usize = 84;
+
+/// Returns whether the tracks of a disk have the pitch of two cylinders of an
+/// 80-cylinder drive. The media type names a disk with 40 cylinders. A disk of
+/// that type with more tracks than such a disk holds has the narrow pitch.
+fn has_wide_pitch(media_type: D88MediaType, tracks: &[Option<D88Track>]) -> bool {
+    media_type.has_40_cylinders()
+        && tracks
+            .iter()
+            .rposition(Option::is_some)
+            .is_none_or(|index| index < WIDE_PITCH_TRACK_SLOTS)
+}
+
 /// A parsed D88 disk image.
 #[derive(Debug, Clone)]
 pub struct D88Disk {
@@ -346,6 +386,8 @@ pub struct D88Disk {
     tracks: Vec<Option<D88Track>>,
     /// Order of the track table in the image file.
     track_order: TrackOrder,
+    /// Whether each track covers two cylinders of an 80-cylinder drive.
+    wide_pitch: bool,
 }
 
 impl D88Disk {
@@ -376,6 +418,7 @@ impl D88Disk {
             name,
             write_protected,
             media_type,
+            wide_pitch: has_wide_pitch(media_type, &tracks),
             tracks,
             track_order,
         }
@@ -475,6 +518,7 @@ impl D88Disk {
             name,
             write_protected,
             media_type,
+            wide_pitch: has_wide_pitch(media_type, &tracks),
             tracks,
             track_order,
         })
@@ -926,6 +970,43 @@ impl D88Disk {
         }
 
         image
+    }
+
+    /// Returns the index of the track under a head of an 80-cylinder drive. The
+    /// image numbers its tracks by the cylinders of the disk.
+    pub fn track_index_under_head(&self, drive_cylinder: u8, head: u8) -> usize {
+        let cylinder = if self.wide_pitch {
+            drive_cylinder / 2
+        } else {
+            drive_cylinder
+        };
+        usize::from(cylinder) * 2 + usize::from(head)
+    }
+
+    /// Returns the index of the track that a format under a head of an
+    /// 80-cylinder drive replaces. On an odd cylinder of a wide pitch disk it
+    /// first gives the disk the narrow pitch. The two drive cylinders of each
+    /// track then have a track of their own.
+    pub fn prepare_format_under_head(&mut self, drive_cylinder: u8, head: u8) -> usize {
+        if self.wide_pitch && drive_cylinder % 2 == 1 {
+            self.narrow_pitch();
+        }
+        self.track_index_under_head(drive_cylinder, head)
+    }
+
+    /// Turns a wide pitch disk into a disk with 80 cylinders. The tracks of
+    /// each cylinder go to the first of its two drive cylinders.
+    fn narrow_pitch(&mut self) {
+        self.tracks.truncate(self.track_slot_count());
+        let wide_tracks = std::mem::take(&mut self.tracks);
+        self.tracks.resize_with(wide_tracks.len() * 2, || None);
+        for (track_index, track) in wide_tracks.into_iter().enumerate() {
+            let (cylinder, head) = (track_index / 2, track_index % 2);
+            let drive_cylinder = cylinder * 2;
+            self.tracks[drive_cylinder * 2 + head] = track;
+        }
+        self.media_type = self.media_type.with_80_cylinders();
+        self.wide_pitch = false;
     }
 
     /// Returns the total number of track slots (cylinder * 2 + head).
@@ -1573,6 +1654,88 @@ mod tests {
         disk.format_track(0, &[(0, 0, 1, 0)], 0, 0xE5, true);
         let sector = disk.sector_at_index(0, 0).unwrap();
         assert!(sector.source_offset.is_none());
+    }
+
+    /// Formats the track under a head with IDs of the drive cylinder.
+    fn format_under_head(disk: &mut D88Disk, drive_cylinder: u8, head: u8) {
+        let track_index = disk.prepare_format_under_head(drive_cylinder, head);
+        disk.format_track(track_index, &track_ids(drive_cylinder, head), 1, 0xE5, true);
+    }
+
+    /// Returns the cylinder and head ID of the first sector under a head.
+    fn id_under_head(disk: &D88Disk, drive_cylinder: u8, head: u8) -> Option<(u8, u8)> {
+        let track_index = disk.track_index_under_head(drive_cylinder, head);
+        disk.sector_at_index(track_index, 0)
+            .map(|sector| (sector.cylinder, sector.head))
+    }
+
+    #[test]
+    fn a_format_of_even_cylinders_keeps_the_wide_pitch() {
+        for media_type in [D88MediaType::Disk1D, D88MediaType::Disk2D] {
+            let mut disk = D88Disk::from_tracks(String::new(), false, media_type, Vec::new());
+            for cylinder in 0..42 {
+                format_under_head(&mut disk, cylinder * 2, 0);
+            }
+            assert_eq!(disk.media_type, media_type);
+            for cylinder in 0..42 {
+                let expected = Some((cylinder * 2, 0));
+                assert_eq!(id_under_head(&disk, cylinder * 2, 0), expected);
+                assert_eq!(id_under_head(&disk, cylinder * 2 + 1, 0), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_format_of_an_odd_cylinder_gives_a_wide_pitch_disk_80_cylinders() {
+        use D88MediaType::{Disk1D, Disk1DD, Disk2D, Disk2DD};
+        for (media_type, heads, converted) in [(Disk1D, 1, Disk1DD), (Disk2D, 2, Disk2DD)] {
+            let tracks = (0..80u8)
+                .map(|track| {
+                    let mut sector = sector_with(0, 0);
+                    (sector.cylinder, sector.head) = (track / 2, track % 2);
+                    sector.data.fill(track);
+                    (track % 2 < heads).then(|| vec![sector])
+                })
+                .collect();
+            let mut disk = D88Disk::from_tracks(String::new(), false, media_type, tracks);
+            format_under_head(&mut disk, 21, 0);
+            let reloaded = D88Disk::from_bytes(&disk.to_bytes()).unwrap();
+            assert_eq!(disk.to_bytes()[0x1B], converted.media_byte());
+            for disk in [&disk, &reloaded] {
+                assert_eq!(disk.media_type, converted);
+                for cylinder in 0..40 {
+                    for head in 0..heads {
+                        let track_index = disk.track_index_under_head(cylinder * 2, head);
+                        let sector = disk.sector_at_index(track_index, 0).unwrap();
+                        assert_eq!((sector.cylinder, sector.head), (cylinder, head));
+                        assert_eq!(sector.data, [cylinder * 2 + head; 128]);
+                        let odd = (cylinder == 10 && head == 0).then_some((21, 0));
+                        assert_eq!(id_under_head(disk, cylinder * 2 + 1, head), odd);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_format_of_80_cylinders_keeps_every_track_through_the_image_file() {
+        for media_type in [D88MediaType::Disk1D, D88MediaType::Disk2D] {
+            for heads in [1, 2] {
+                let mut disk = D88Disk::from_tracks(String::new(), false, media_type, Vec::new());
+                for cylinder in 0..80 {
+                    for head in 0..heads {
+                        format_under_head(&mut disk, cylinder, head);
+                        disk = D88Disk::from_bytes(&disk.to_bytes()).unwrap();
+                    }
+                }
+                for cylinder in 0..80 {
+                    for head in 0..heads {
+                        let expected = Some((cylinder, head));
+                        assert_eq!(id_under_head(&disk, cylinder, head), expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

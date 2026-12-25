@@ -605,6 +605,15 @@ floppy_port_table:
     dw 0x00CC                       ; 11h: control register, 640 KB interface
     dw 0x00BE                       ; 12h: interface mode of the dual mode drives
     dw 0x04BE                       ; 13h: access mode of the 1.44 MB drives
+    dw 0x0019                       ; 14h: DMA byte pointer reset
+    dw 0x0017                       ; 15h: DMA mode
+    dw 0x0015                       ; 16h: DMA channel mask
+    dw 0x0009                       ; 17h: DMA address, channel 2
+    dw 0x0023                       ; 18h: DMA bank, channel 2
+    dw 0x000B                       ; 19h: DMA count, channel 2
+    dw 0x000D                       ; 1Ah: DMA address, channel 3
+    dw 0x0025                       ; 1Bh: DMA bank, channel 3
+    dw 0x000F                       ; 1Ch: DMA count, channel 3
 [cpu 186]
 
 ; --- HLE-dispatched interrupt handler stubs ---

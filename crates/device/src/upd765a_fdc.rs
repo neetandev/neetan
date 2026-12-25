@@ -2131,6 +2131,26 @@ impl FloppyController {
         }
     }
 
+    /// Formats the track under a head of an 80-cylinder drive. The arguments
+    /// after `head` and the access record are those of
+    /// [`FloppyController::format_track`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_track_under_head(
+        &mut self,
+        drive: usize,
+        drive_cylinder: u8,
+        head: u8,
+        chrn: &[(u8, u8, u8, u8)],
+        data_n: u8,
+        fill_byte: u8,
+        mfm: bool,
+    ) {
+        if let Some(mounted) = self.reachable_mut(drive) {
+            mounted.format_track_under_head(drive_cylinder, head, chrn, data_n, fill_byte, mfm);
+            self.access.record();
+        }
+    }
+
     /// Returns the number of sectors on a track for the specified drive.
     pub fn sector_count(&self, drive: usize, track_index: usize) -> usize {
         self.reachable(drive)

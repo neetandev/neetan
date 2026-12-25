@@ -1835,6 +1835,9 @@ fn int1bh_fdd_read_id_sequence_advances_record_ra() {
     );
     let state = machine.inspection_state();
 
+    // The head finds the first ID at any angle of the disk.
+    let first_record = read_ram_u16(&state.memory.ram, RESULT as usize + 4);
+    assert!((1..=8).contains(&first_record));
     for call in 0..4usize {
         let result = RESULT as usize + call * 6;
         let ax = read_ram_u16(&state.memory.ram, result);
@@ -1842,7 +1845,8 @@ fn int1bh_fdd_read_id_sequence_advances_record_ra() {
         let dx = read_ram_u16(&state.memory.ram, result + 4);
         assert_eq!((ax >> 8) as u8, 0x00, "read ID call {call} AH");
         assert_eq!(cx, 0x0300, "read ID call {call} CX");
-        assert_eq!(dx, (call as u16) + 1, "read ID call {call} DX");
+        let expected = (first_record - 1 + call as u16) % 8 + 1;
+        assert_eq!(dx, expected, "read ID call {call} DX");
     }
 }
 

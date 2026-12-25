@@ -1,4 +1,7 @@
-use crate::{Pc9801Bus, TraceSink, bus::bios::FddCall};
+use crate::{
+    Pc9801Bus, TraceSink,
+    bus::bios::{COMMAND_SEEKS, FddCall},
+};
 
 impl<T: TraceSink> Pc9801Bus<T> {
     /// Returns `true` if a 640KB FDD HLE trap is pending.
@@ -55,9 +58,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         } else {
             match function {
                 0x00 => {
-                    if function_code & 0x10 != 0 {
-                        self.fdd_seek_cylinder[drive] = cx as u8;
-                    }
+                    self.position_floppy_at_once(function_code, device_select, cx as u8);
                     0x00
                 }
                 0x01 => self.int1bh_fdd_verify(&call, drive),
@@ -67,7 +68,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 0x05 => self.int1bh_fdd_write(&call, drive),
                 0x06 => self.int1bh_fdd_read(&call, drive),
                 0x07 => {
-                    self.fdd_seek_cylinder[drive] = 0;
+                    self.position_floppy_at_once(COMMAND_SEEKS, device_select, 0);
                     0x00
                 }
                 0x0A => {

@@ -10,23 +10,28 @@
 //! A data command runs as a chain of [`SequencerStep`]s. It checks ready and
 //! write protect, loads the head when it is unloaded on the drive, then
 //! searches the ID fields that pass under the head on the cylinder where the
-//! carriage comes to rest. It offers the data field byte by byte at the cells of
-//! the track and decides at each sector end between the next sector, the end
-//! at a terminal count and End of Cylinder at EOT. The result phase and the
-//! interrupt follow the completion latency. A step due at a spindle position
-//! keeps that position. When the spindle speed changes, the step takes the
-//! new time at which the spindle reaches it. Without a disk, or with a
-//! stopped spindle, no index pulse comes and the command waits until a disk
-//! arrives, the motor starts or a reset ends it.
+//! carriage comes to rest. The pitch of the disk selects the image track of
+//! that cylinder for every command. The command offers the data field byte by
+//! byte at the cells of the track and decides at each sector end between the
+//! next sector, the end at a terminal count and End of Cylinder at EOT. The
+//! result phase and the interrupt follow the completion latency. A step due at
+//! a spindle position keeps that position. When the spindle speed changes, the
+//! step takes the new time at which the spindle reaches it. Without a disk, or
+//! with a stopped spindle, no index pulse comes and the command waits until a
+//! disk arrives, the motor starts or a reset ends it. A drive that loses its
+//! ready signal ends the command with Not Ready. A disk that leaves the drive
+//! under the forced ready signal ends a data field with Data Error.
 //!
 //! The search sees only the ID fields in the recording mode of the command. The
-//! fields in the other mode pass the head and take their time. The search
-//! compares C, H, R and N of each ID with the command and takes the first match
-//! that passes the head, so of two equal IDs the nearer one answers. The data
-//! field holds 128 bytes shifted left by the N of the command. Its bytes follow
-//! the data rate from the first cell of the field, also past the end of the
-//! revolution when the field is longer than the track. Bytes past the recorded
-//! data read as the CRC of the field and then as gap bytes.
+//! fields in the other mode pass the head and take their time. A sector of 128
+//! bytes marked as MFM fits both modes, as image formats do not keep the mode
+//! of such sectors reliably. The search compares C, H, R and N of each ID with
+//! the command and takes the first match that passes the head, so of two equal
+//! IDs the nearer one answers. The data field holds 128 bytes shifted left by
+//! the N of the command. Its bytes follow the data rate from the first cell of
+//! the field, also past the end of the revolution when the field is longer than
+//! the track. Bytes past the recorded data read as the CRC of the field and
+//! then as gap bytes.
 //!
 //! Each sector of the image carries its data address mark and the defect its
 //! D88 status records. A data address mark of the other type than the
@@ -572,10 +577,12 @@ pub enum SequencerAction {
         deleted_mark: bool,
     },
     /// FORMAT TRACK reached the index: the IDs in the controller FIFO replace
-    /// the sectors of this track.
+    /// the sectors of the track under the head.
     FormatTrack {
-        /// Track to format.
-        track_index: usize,
+        /// Drive cylinder on which the carriage rests.
+        cylinder: u8,
+        /// Selected head.
+        head: u8,
     },
     /// The controller raises its interrupt.
     Interrupt,
@@ -839,10 +846,12 @@ impl FdcSequencer {
             }
             SequencerStep::FormatIdByte => self.offer_format_byte(fdc, medium),
             SequencerStep::FormatEnd => {
-                let track_index = Self::physical_track_index(fdc, medium);
                 let at = self.state.wait.time_nanoseconds;
                 self.schedule_completion(fdc, at, false, 0, 0, 0);
-                SequencerAction::FormatTrack { track_index }
+                SequencerAction::FormatTrack {
+                    cylinder: medium.drive.resting_cylinder(),
+                    head: fdc.selected_head(),
+                }
             }
             SequencerStep::SearchEnd => {
                 let at = self.state.wait.time_nanoseconds;
@@ -874,14 +883,23 @@ impl FdcSequencer {
     /// start or stop, or a disk insertion. A step due at a spindle position
     /// takes the time at which the spindle now reaches it, and waits for the
     /// rotation when the spindle stops before it. A command that waits for a
-    /// disk starts its search.
+    /// disk starts its search. A command whose drive lost the ready signal ends
+    /// with Not Ready. The interrupt code of abnormal termination in this
+    /// status is an assumption.
     pub fn follow_spindle(
         &mut self,
         now: u64,
         fdc: &mut Upd765aFdc,
         medium: &mut SequencerMedium<'_>,
     ) {
-        if fdc.state.phase != FdcPhase::Execution || (self.fixed_delay() && !self.state.wait.held) {
+        if fdc.state.phase != FdcPhase::Execution {
+            return;
+        }
+        if self.lost_ready_signal(fdc) {
+            self.schedule_completion(fdc, now, true, ST0_NOT_READY, 0, 0);
+            return;
+        }
+        if self.fixed_delay() && !self.state.wait.held {
             return;
         }
         let drive = fdc.current_drive();
@@ -898,6 +916,14 @@ impl FdcSequencer {
         } else {
             self.state.wait.follow(active.drive.spindle());
         }
+    }
+
+    /// Returns whether the drive of a running data command is no longer ready.
+    fn lost_ready_signal(&self, fdc: &Upd765aFdc) -> bool {
+        !matches!(
+            self.state.step,
+            SequencerStep::Idle | SequencerStep::Complete | SequencerStep::Interrupt
+        ) && !Self::ready_input(fdc, fdc.current_drive())
     }
 
     /// Starts SEEK or RECALIBRATE on a drive whose last command byte arrived
@@ -1237,12 +1263,16 @@ impl FdcSequencer {
         self.state.step = SequencerStep::HeadLoad;
     }
 
-    /// Returns the track under the selected head of the drive, on the
+    /// Returns the image track under the selected head of the drive, on the
     /// cylinder where its carriage comes to rest. The head reads no ID before
     /// it rests there.
-    fn physical_track_index(fdc: &Upd765aFdc, medium: &ActiveMedium<'_>) -> usize {
-        let cylinder = usize::from(medium.drive.resting_cylinder());
-        cylinder * 2 + usize::from(fdc.selected_head())
+    fn track_index_under_head(fdc: &Upd765aFdc, medium: &ActiveMedium<'_>) -> usize {
+        let cylinder = medium.drive.resting_cylinder();
+        let head = fdc.selected_head();
+        medium.image.map_or_else(
+            || usize::from(cylinder) * 2 + usize::from(head),
+            |image| image.track_index_under_head(cylinder, head),
+        )
     }
 
     /// Returns the disk when its density fits the data rate of the controller
@@ -1388,7 +1418,7 @@ impl FdcSequencer {
             self.await_disk();
             return;
         }
-        let physical_track = Self::physical_track_index(fdc, medium);
+        let physical_track = Self::track_index_under_head(fdc, medium);
         let read_id = fdc.state.active_command == FdcCommand::ReadId;
         if read_id && self.fixed_delay() {
             self.read_id_in_sequence(now, fdc, medium, physical_track);
@@ -1446,7 +1476,7 @@ impl FdcSequencer {
         let found = track.and_then(|track| {
             let from = start_position.max(readable_position);
             track.find_id(medium.drive.spindle(), from, deadline, |passing| {
-                if passing.sector.recorded_in_mfm() != fdc.state.mf {
+                if !passing.sector.readable_in_mode(fdc.state.mf) {
                     return false;
                 }
                 if passing.id_address_mark < POSITION_UNITS_PER_REVOLUTION
@@ -1530,7 +1560,7 @@ impl FdcSequencer {
                         .map(|sector| (slot, sector))
                 })
                 .find(|(_, sector)| {
-                    sector.recorded_in_mfm() == fdc.state.mf && identifier_readable(sector)
+                    sector.readable_in_mode(fdc.state.mf) && identifier_readable(sector)
                 })
         });
         let Some((slot, sector)) = found else {
@@ -1575,10 +1605,12 @@ impl FdcSequencer {
         let defect = sector.map_or(SectorDefect::None, D88Sector::defect);
         let command = fdc.state.active_command;
         if command == FdcCommand::ReadId {
-            if let Some(sector) = sector {
-                let (cylinder, head, record, size_code) = sector_identifier(sector);
-                fdc.provide_read_id(cylinder, head, record, size_code);
-            }
+            let Some(sector) = sector else {
+                self.await_disk();
+                return;
+            };
+            let (cylinder, head, record, size_code) = sector_identifier(sector);
+            fdc.provide_read_id(cylinder, head, record, size_code);
             self.complete_read_id(fdc, now, defect);
             return;
         }
@@ -1740,7 +1772,7 @@ impl FdcSequencer {
     /// Ends the data field after its CRC. The controller checks the CRC of a
     /// read also after a terminal count. A Data Error or a Control Mark ends
     /// READ DATA and SCAN with R at the sector. A Data Error replaces the
-    /// verdict of SCAN.
+    /// verdict of SCAN. A disk that left the drive gives a Data Error.
     fn end_sector(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) -> SequencerAction {
         let now = self.state.wait.time_nanoseconds;
         if !fdc.state.tc && !self.bytes_serviced(fdc) {
@@ -1756,8 +1788,11 @@ impl FdcSequencer {
                 deleted_mark: fdc.is_write_deleted(),
             };
         }
-        let sector = self.found_sector(medium);
-        let crc_error = sector.is_some_and(|sector| sector.defect() == SectorDefect::DataCrcError);
+        let Some(sector) = self.found_sector(medium) else {
+            self.schedule_completion(fdc, now, true, 0, ST1_DATA_ERROR, ST2_DATA_ERROR);
+            return SequencerAction::None;
+        };
+        let crc_error = sector.defect() == SectorDefect::DataCrcError;
         if Self::reads_diagnostic(fdc) {
             if crc_error {
                 self.state.accumulated_st1 |= ST1_DATA_ERROR;
@@ -1768,7 +1803,7 @@ impl FdcSequencer {
         }
         if crc_error {
             self.schedule_completion(fdc, now, true, 0, ST1_DATA_ERROR, ST2_DATA_ERROR);
-        } else if sector.is_some_and(|sector| Self::control_mark(fdc, sector)) {
+        } else if Self::control_mark(fdc, sector) {
             let verdict = if fdc.state.active_command == FdcCommand::Scan {
                 fdc.end_scan_at_sector(true)
             } else {
@@ -2159,7 +2194,7 @@ mod tests {
         bytes_read: Vec<u8>,
         byte_times: Vec<u64>,
         stored: Vec<StoredSector>,
-        formatted: Vec<(usize, Vec<u8>, u64)>,
+        formatted: Vec<((u8, u8), Vec<u8>, u64)>,
         interrupt: u64,
     }
 
@@ -2206,8 +2241,8 @@ mod tests {
                         at: now,
                     });
                 }
-                SequencerAction::FormatTrack { track_index } => {
-                    formatted.push((track_index, fdc.execution_write_buf().to_vec(), now));
+                SequencerAction::FormatTrack { cylinder, head } => {
+                    formatted.push(((cylinder, head), fdc.execution_write_buf().to_vec(), now));
                 }
                 SequencerAction::Interrupt => {
                     return DmaRun {
@@ -2334,8 +2369,8 @@ mod tests {
         assert!(run.byte_times[31].abs_diff(revolution + cell_time(last_id_byte_cell)) <= 1);
 
         assert_eq!(run.formatted.len(), 1);
-        let (track_index, written, at) = &run.formatted[0];
-        assert_eq!(*track_index, 0);
+        let (position, written, at) = &run.formatted[0];
+        assert_eq!(*position, (0, 0));
         assert_eq!(written, &identifiers);
         assert_eq!(*at, 2 * revolution);
         assert_eq!(
@@ -3298,6 +3333,147 @@ mod tests {
         let interrupt = run_to_interrupt(&mut sequencer, &mut fdc, &mut loaded);
         assert!(interrupt > 200_000_000);
         assert_eq!(result_bytes(&mut fdc)[0] & 0xC0, 0x00);
+    }
+
+    /// Starts a multi sector READ DATA on drive 0 and runs it until some bytes
+    /// of the second sector passed.
+    fn start_read_and_pass_a_sector(
+        control: u8,
+        medium: &mut SequencerMedium<'_>,
+    ) -> (Upd765aFdc, FdcSequencer, u64) {
+        let command = [0x46, 0, 0, 0, 1, 3, 8, 0x35, 0xFF];
+        let mut fdc = controller_with_command(SPECIFY_DMA, &command);
+        fdc.state.control = control;
+        let mut sequencer = FdcSequencer::new(TIMING);
+        sequencer.start(0, MediaDensity::High);
+        let mut bytes = 0;
+        let mut now = 0;
+        while bytes < SECTOR_BYTES + 100 {
+            now = sequencer.next_due().expect("the read continues");
+            if sequencer.advance(now, &mut fdc, medium) == SequencerAction::TransferByte {
+                fdc.read_data();
+                bytes += 1;
+            }
+        }
+        (fdc, sequencer, now)
+    }
+
+    #[test]
+    fn a_lost_ready_signal_ends_a_read_with_not_ready() {
+        let image = patterned_disk();
+        let mut drives = drives();
+        let mut loaded = medium(Some(&image), &mut drives);
+        let (mut fdc, mut sequencer, now) = start_read_and_pass_a_sector(0x00, &mut loaded);
+        fdc.state.drive_has_disk = 0;
+        let mut empty = medium(None, &mut drives);
+        sequencer.follow_spindle(now, &mut fdc, &mut empty);
+        let interrupt = run_to_interrupt(&mut sequencer, &mut fdc, &mut empty);
+        assert_eq!(interrupt, now + LATENCIES.read_completion_nanoseconds);
+        assert_eq!(result_bytes(&mut fdc)[..3], [0x48, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn a_disk_that_leaves_under_the_forced_ready_signal_ends_a_read_with_data_error() {
+        let image = patterned_disk();
+        let mut drives = drives();
+        let mut loaded = medium(Some(&image), &mut drives);
+        let (mut fdc, mut sequencer, now) =
+            start_read_and_pass_a_sector(CTRL_FORCED_READY, &mut loaded);
+        fdc.state.drive_has_disk = 0;
+        let mut empty = medium(None, &mut drives);
+        sequencer.follow_spindle(now, &mut fdc, &mut empty);
+        while let Some(now) = sequencer.next_due() {
+            if sequencer.advance(now, &mut fdc, &mut empty) == SequencerAction::TransferByte {
+                fdc.read_data();
+            }
+        }
+        assert_eq!(
+            result_bytes(&mut fdc)[..3],
+            [0x40, ST1_DATA_ERROR, ST2_DATA_ERROR]
+        );
+    }
+
+    #[test]
+    fn sectors_of_128_bytes_marked_as_mfm_answer_commands_in_both_modes() {
+        let image = build_mode_track(&[(true, 1, 0, 0x31), (true, 2, 1, 0x32)]);
+        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
+            for mode in [0x00, 0x40] {
+                let read = [mode | 0x06, 0, 0, 0, 1, 0, 1, 0x1B, 0x80];
+                let run = run_command(&image, timing, &read, Some(128));
+                assert_eq!(run.bytes_read, [0x31; 128]);
+                let run = run_command(&image, timing, &[mode | 0x0A, 0], None);
+                let mut fdc = run.fdc;
+                assert_eq!(result_bytes(&mut fdc), [0, 0, 0, 0, 0, 1, 0]);
+            }
+            let read = [0x06, 0, 0, 0, 2, 1, 2, 0x1B, 0xFF];
+            let run = run_command(&image, timing, &read, Some(256));
+            assert!(run.bytes_read.is_empty(), "only 128 bytes fit both modes");
+        }
+    }
+
+    #[test]
+    fn read_id_finds_the_track_of_a_40_cylinder_disk_on_two_drive_cylinders() {
+        let tracks: Vec<Vec<ModeSector>> = (0..80).map(|track| vec![(true, track, 1, 0)]).collect();
+        let tracks: Vec<&[ModeSector]> = tracks.iter().map(Vec::as_slice).collect();
+        let mut bytes = build_mode_tracks(&tracks).to_bytes();
+        for (media_byte, cylinder, record) in [(0x00, 24, 24), (0x00, 25, 24), (0x10, 24, 48)] {
+            // The media byte of the header.
+            bytes[0x1B] = media_byte;
+            let image = FloppyImage::from_d88_bytes(&bytes).unwrap();
+            let mut drives = drives();
+            drives[0].place_head(cylinder);
+            let mut medium = medium(Some(&image), &mut drives);
+            medium.density = MediaDensity::Double;
+            let fdc = controller_with_command(SPECIFY_DMA, &[0x4A, 0x00]);
+            let run = run_dma(fdc, TIMING, &mut medium, 0, None, |_| 0);
+            let mut fdc = run.fdc;
+            assert_eq!(
+                result_bytes(&mut fdc)[5],
+                record,
+                "{media_byte:02X}h {cylinder}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_track_stores_on_the_track_that_a_read_finds() {
+        for (media_type, cylinder, formatted) in [
+            (D88MediaType::Disk2D, 20, 20),
+            (D88MediaType::Disk2D, 21, 42),
+            (D88MediaType::Disk2DD, 20, 40),
+        ] {
+            let disk = D88Disk::from_tracks(String::new(), false, media_type, Vec::new());
+            let mut image = FloppyImage::from_d88(disk);
+            let mut drives = drives();
+            drives[0].place_head(cylinder);
+            let mut fdc = controller_with_command(SPECIFY_DMA, &[0x4D, 0, 1, 9, 0x54, 0xE5]);
+            let mut sequencer = FdcSequencer::new(TIMING);
+            sequencer.start(0, MediaDensity::Double);
+            let mut position = None;
+            let mut medium = medium(Some(&image), &mut drives);
+            medium.density = MediaDensity::Double;
+            while let Some(now) = sequencer.next_due() {
+                match sequencer.advance(now, &mut fdc, &mut medium) {
+                    SequencerAction::TransferByte => {
+                        fdc.write_data(0x01);
+                    }
+                    SequencerAction::FormatTrack { cylinder, head } => {
+                        position = Some((cylinder, head));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(position, Some((cylinder, 0)), "{media_type:?} {cylinder}");
+            let track_index = image.prepare_format_under_head(cylinder, 0);
+            assert_eq!(track_index, formatted, "{media_type:?} {cylinder}");
+            image.format_track(track_index, &[(10, 0, 1, 1)], 1, 0xE5, true);
+
+            let mut medium = self::medium(Some(&image), &mut drives);
+            medium.density = MediaDensity::Double;
+            let fdc = controller_with_command(SPECIFY_DMA, &[0x4A, 0x00]);
+            let mut fdc = run_dma(fdc, TIMING, &mut medium, 0, None, |_| 0).fdc;
+            assert_eq!(result_bytes(&mut fdc)[3..], [10, 0, 1, 1], "{media_type:?}");
+        }
     }
 
     #[test]
