@@ -44,8 +44,9 @@ pub(super) const METADATA_CONFIG_TABLE: usize = 8;
 pub(super) const METADATA_CONTROL_BREAK_HELPER: usize = 10;
 /// Stub ROM metadata word: pause hold loop offset.
 pub(super) const METADATA_PAUSE_WAIT_LOOP: usize = 12;
-/// Stub ROM metadata word: INT 1Eh diskette parameter table offset.
-pub(super) const METADATA_DISKETTE_PARAMETER_TABLE: usize = 14;
+/// Stub ROM metadata word: offset of the INT 13h diskette parameter tables, one
+/// for each CMOS drive type from 1 on.
+pub(super) const METADATA_DISKETTE_PARAMETER_TABLES: usize = 14;
 /// Stub ROM metadata word: INT 41h hard disk parameter table offset.
 pub(super) const METADATA_HARD_DISK_PARAMETER_TABLE_DRIVE_0: usize = 16;
 /// Stub ROM metadata word: INT 46h hard disk parameter table offset.
@@ -1092,6 +1093,80 @@ mod tests {
         cpu.ah()
     }
 
+    /// Points INT 1Eh at a diskette parameter table with the given FDC size
+    /// code, last sector number and the format fill byte E5h.
+    fn install_diskette_parameter_table(
+        bus: &mut AtBus<NoTrace>,
+        sector_size_code: u8,
+        last_sector: u8,
+    ) {
+        write_bus_word(bus, 0x78, 0x7000);
+        write_bus_word(bus, 0x7A, 0x0000);
+        bus.write_byte(0x7003, sector_size_code);
+        bus.write_byte(0x7004, last_sector);
+        bus.write_byte(0x7008, 0xE5);
+    }
+
+    /// Formats cylinder 1 of a disk of `size` bytes, then writes, verifies and
+    /// reads its last sector.
+    fn check_floppy_track(size: usize, sector_size_code: u8, last_sector: u8) {
+        let mut bus = test_bus();
+        let image = device::floppy::FloppyImage::from_img_bytes(&vec![0u8; size])
+            .expect("valid floppy image");
+        bus.insert_floppy(0, image, None).expect("insert succeeds");
+        bus.fdc.clear_disk_change_on_step(0);
+        install_diskette_parameter_table(&mut bus, sector_size_code, last_sector);
+        let sector_bytes = 128u32 << sector_size_code;
+
+        for index in 0..last_sector {
+            let identifier = [1, 0, index + 1, sector_size_code];
+            for (offset, byte) in identifier.into_iter().enumerate() {
+                bus.write_byte(0x8000 + u32::from(index) * 4 + offset as u32, byte);
+            }
+        }
+        // AL differs from the sector count of the table.
+        assert_eq!(run_int13h(&mut bus, 0x0510, 0x0100, 0x0000), 0x00);
+        let track = bus.fdc.drive(0).expect("a disk is mounted");
+        assert_eq!(track.sector_count(2), usize::from(last_sector));
+
+        let all_sectors = 0x0400 | u16::from(last_sector);
+        assert_eq!(run_int13h(&mut bus, all_sectors, 0x0101, 0x0000), 0x00);
+        let last = 0x0100 | u16::from(last_sector);
+        assert_eq!(run_int13h(&mut bus, 0x0201, last, 0x0000), 0x00);
+        for offset in 0..sector_bytes {
+            assert_eq!(bus.read_byte(0x8000 + offset), 0xE5, "fill byte {offset}");
+        }
+
+        for offset in 0..sector_bytes {
+            bus.write_byte(0x8000 + offset, (offset >> 3) as u8 ^ 0x5A);
+        }
+        assert_eq!(run_int13h(&mut bus, 0x0301, last, 0x0000), 0x00);
+        for offset in 0..sector_bytes {
+            bus.write_byte(0x8000 + offset, 0);
+        }
+        assert_eq!(run_int13h(&mut bus, 0x0201, last, 0x0000), 0x00);
+        for offset in 0..sector_bytes {
+            assert_eq!(
+                bus.read_byte(0x8000 + offset),
+                (offset >> 3) as u8 ^ 0x5A,
+                "written byte {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn int13h_floppy_follows_a_table_of_1024_byte_sectors() {
+        check_floppy_track(1_261_568, 3, 8);
+    }
+
+    #[test]
+    fn int13h_floppy_follows_the_tables_of_512_byte_sectors() {
+        check_floppy_track(368_640, 2, 9);
+        check_floppy_track(737_280, 2, 9);
+        check_floppy_track(1_228_800, 2, 15);
+        check_floppy_track(1_474_560, 2, 18);
+    }
+
     #[test]
     fn int13h_floppy_transfers_report_floppy_activity() {
         let mut bus = test_bus();
@@ -1100,6 +1175,7 @@ mod tests {
         bus.insert_floppy(0, image, None).expect("insert succeeds");
         bus.fdc.clear_disk_change_on_step(0);
         assert!(bus.take_drive_activity().is_idle());
+        install_diskette_parameter_table(&mut bus, 2, 18);
 
         assert_eq!(run_int13h(&mut bus, 0x0201, 0x0001, 0x0000), 0x00);
         assert_eq!(

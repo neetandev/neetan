@@ -707,6 +707,13 @@ fn floppy_cases() -> Vec<(
         ),
         (
             at_selection(),
+            FddType::Hd2,
+            FloppyContainer::Raw,
+            "IMG",
+            FloppyLayout::At,
+        ),
+        (
+            at_selection(),
             FddType::Dd2Fmt720,
             FloppyContainer::Raw,
             "IMG",

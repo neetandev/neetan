@@ -240,11 +240,13 @@ const X68K_FLOPPY_IMAGES: &[BlankImage] = &[
     d88_floppy(FddType::Dd2Fmt720),
     d88_floppy(FddType::Hc2),
 ];
-/// The floppy disks of the PC/AT: 2HD 1.44 MB, 2DD 720 KB, 2HC and 2D 360 KB as raw IMG files.
+/// The floppy disks of the PC/AT: 2HD 1.44 MB, 2DD 720 KB, 2HC, 2HD 1.2 MB and 2D 360 KB as raw
+/// IMG files.
 const AT_FLOPPY_IMAGES: &[BlankImage] = &[
     img_floppy(FddType::Hd2Fmt144),
     img_floppy(FddType::Dd2Fmt720),
     img_floppy(FddType::Hc2),
+    img_floppy(FddType::Hd2),
     img_floppy(FddType::D2Fmt360),
 ];
 
@@ -782,6 +784,7 @@ mod tests {
                 (FddType::Hd2Fmt144, "img"),
                 (FddType::Dd2Fmt720, "img"),
                 (FddType::Hc2, "img"),
+                (FddType::Hd2, "img"),
                 (FddType::D2Fmt360, "img"),
             ],
         );

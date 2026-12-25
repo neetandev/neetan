@@ -121,7 +121,7 @@ impl<T: TraceSink> AtBus<T> {
         for (offset, value) in FDC_RESULT_BYTES.iter().enumerate() {
             self.write_mem_byte(0x442 + offset as u32, *value);
         }
-        let _ = self.establish_media(drive);
+        self.establish_media(drive);
 
         self.enter_boot_sector(cpu, BOOT_DRIVE_FLOPPY);
         true

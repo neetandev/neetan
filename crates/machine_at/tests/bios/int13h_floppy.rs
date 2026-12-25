@@ -49,10 +49,20 @@ const BDA_FLOPPY_MEDIA_STATE_0: u32 = 0x490;
 /// BIOS data area: drive 0 current track.
 const BDA_FLOPPY_TRACK_0: u32 = 0x494;
 
-/// The 11 diskette parameter table bytes the stub ROM publishes.
-const DISKETTE_PARAMETER_TABLE: [u8; 11] = [
+/// The diskette parameter table of the 360 KB and 720 KB drive types.
+const PARAMETER_TABLE_DOUBLE_DENSITY: [u8; 11] = [
+    0xDF, 0x02, 0x25, 0x02, 0x09, 0x2A, 0xFF, 0x50, 0xF6, 0x0F, 0x08,
+];
+/// The diskette parameter table of the 1.2 MB drive type.
+const PARAMETER_TABLE_1200K: [u8; 11] = [
+    0xDF, 0x02, 0x25, 0x02, 0x0F, 0x1B, 0xFF, 0x54, 0xF6, 0x0F, 0x08,
+];
+/// The diskette parameter table of the 1.44 MB drive type.
+const PARAMETER_TABLE_1440K: [u8; 11] = [
     0xAF, 0x02, 0x25, 0x02, 0x12, 0x1B, 0xFF, 0x6C, 0xF6, 0x0F, 0x08,
 ];
+/// Address of a diskette parameter table in guest RAM.
+const GUEST_PARAMETER_TABLE: u32 = 0x7000;
 
 /// One INT 13h call of a script: the register file loaded before the INT
 /// instruction.
@@ -684,7 +694,7 @@ fn last_status_returns_without_clearing() {
 
 /// Boots a pattern floppy of `size` and checks the AH=08h register file for
 /// its CMOS drive type.
-fn drive_parameters_case(size: usize, drive_type: u8, max_cylinder: u8, sectors_per_track: u8) {
+fn drive_parameters_case(size: usize, drive_type: u8, max_cylinder: u8, parameter_table: [u8; 11]) {
     let mut machine = create_machine_dx50();
     machine
         .bus
@@ -703,21 +713,26 @@ fn drive_parameters_case(size: usize, drive_type: u8, max_cylinder: u8, sectors_
     assert_eq!(read_ram_u16(&machine, RESULT + 2) & FLAGS_CARRY, 0, "carry");
     assert_eq!(
         read_ram_u16(&machine, RESULT + 4),
-        (u16::from(max_cylinder) << 8) | u16::from(sectors_per_track),
+        (u16::from(max_cylinder) << 8) | u16::from(parameter_table[4]),
         "CX"
     );
     assert_eq!(read_ram_u16(&machine, RESULT + 6), 0x0101, "DX");
-    assert_eq!(read_ram_u16(&machine, RESULT + 8), 0xF000, "ES");
     assert_eq!(
         read_ram_u16(&machine, RESULT + 0x0C),
         u16::from(drive_type),
         "BX"
     );
 
-    let table = 0xF_0000 + u32::from(read_ram_u16(&machine, RESULT + 0x0A));
-    for (offset, &expected) in DISKETTE_PARAMETER_TABLE.iter().enumerate() {
+    assert_returned_parameter_table(&machine, parameter_table);
+}
+
+/// Asserts the diskette parameter table at the ES:DI of a full register file.
+fn assert_returned_parameter_table(machine: &AtMachine<NoTrace>, parameter_table: [u8; 11]) {
+    assert_eq!(read_ram_u16(machine, RESULT + 8), 0xF000, "ES");
+    let table = 0xF_0000 + u32::from(read_ram_u16(machine, RESULT + 0x0A));
+    for (offset, expected) in parameter_table.into_iter().enumerate() {
         assert_eq!(
-            read_ram_u8(&machine, table + offset as u32),
+            read_ram_u8(machine, table + offset as u32),
             expected,
             "DPT byte {offset}"
         );
@@ -754,22 +769,22 @@ fn int13h_call_full(call: Int13hCall) -> Vec<u8> {
 
 #[test]
 fn drive_parameters_360k() {
-    drive_parameters_case(FLOPPY_360K_SIZE, 0x01, 39, 9);
+    drive_parameters_case(FLOPPY_360K_SIZE, 0x01, 39, PARAMETER_TABLE_DOUBLE_DENSITY);
 }
 
 #[test]
 fn drive_parameters_720k() {
-    drive_parameters_case(FLOPPY_720K_SIZE, 0x03, 79, 9);
+    drive_parameters_case(FLOPPY_720K_SIZE, 0x03, 79, PARAMETER_TABLE_DOUBLE_DENSITY);
 }
 
 #[test]
 fn drive_parameters_1200k() {
-    drive_parameters_case(FLOPPY_1200K_SIZE, 0x02, 79, 15);
+    drive_parameters_case(FLOPPY_1200K_SIZE, 0x02, 79, PARAMETER_TABLE_1200K);
 }
 
 #[test]
 fn drive_parameters_1440k() {
-    drive_parameters_case(FLOPPY_1440K_SIZE, 0x04, 79, 18);
+    drive_parameters_case(FLOPPY_1440K_SIZE, 0x04, 79, PARAMETER_TABLE_1440K);
 }
 
 #[test]
@@ -1000,6 +1015,129 @@ fn set_media_type_for_format() {
 }
 
 #[test]
+fn set_media_type_returns_the_parameter_table_of_the_type() {
+    for (size, cylinder_and_sectors, parameter_table) in [
+        (FLOPPY_360K_SIZE, 0x2709, PARAMETER_TABLE_DOUBLE_DENSITY),
+        (FLOPPY_720K_SIZE, 0x4F09, PARAMETER_TABLE_DOUBLE_DENSITY),
+        (FLOPPY_1200K_SIZE, 0x4F0F, PARAMETER_TABLE_1200K),
+        (FLOPPY_1440K_SIZE, 0x4F12, PARAMETER_TABLE_1440K),
+    ] {
+        let mut machine = create_machine_dx50();
+        machine
+            .bus
+            .insert_floppy(0, make_pattern_floppy(size), None)
+            .expect("insert pattern floppy");
+        let code = int13h_call_full(Int13hCall {
+            ax: 0x1800,
+            cx: cylinder_and_sectors,
+            dx: 0x0000,
+            es: 0,
+            bx: 0,
+        });
+        boot_and_run(&mut machine, &code, &[], INT13H_BUDGET);
+        assert_returned_parameter_table(&machine, parameter_table);
+    }
+}
+
+/// The types of a drive with a change line set the media state and report a
+/// pending media change once. The type of a 360 KB drive leaves it pending.
+#[test]
+fn set_dasd_type_reports_a_media_change() {
+    let mut machine = create_machine_dx50();
+    machine
+        .bus
+        .insert_floppy(0, make_pattern_floppy(FLOPPY_1440K_SIZE), None)
+        .expect("insert pattern floppy");
+    boot_to_halt!(machine);
+    insert_arrived_floppy(&mut machine, 0, make_pattern_floppy(FLOPPY_1440K_SIZE));
+    let calls = [0x1701, 0x1703, 0x1703].map(|ax| Int13hCall {
+        ax,
+        cx: 0,
+        dx: 0x0000,
+        es: 0,
+        bx: 0,
+    });
+    inject_and_run(&mut machine, &int13h_script(&calls), &[], INT13H_BUDGET);
+
+    assert_slot(&machine, 0, 0x0001, false, "360K type");
+    assert_slot(&machine, 1, 0x0603, true, "1.2M type with a change");
+    assert_slot(&machine, 2, 0x0003, false, "1.2M type");
+    assert_eq!(
+        read_ram_u8(&machine, BDA_FLOPPY_MEDIA_STATE_0),
+        0x15,
+        "40:90"
+    );
+}
+
+/// Boots `image`, points INT 1Eh at `parameter_table` in guest RAM and runs
+/// `calls`.
+fn run_with_parameter_table(
+    image: FloppyImage,
+    parameter_table: [u8; 11],
+    calls: &[Int13hCall],
+) -> AtMachine<NoTrace> {
+    let mut machine = create_machine_dx50();
+    machine
+        .bus
+        .insert_floppy(0, image, None)
+        .expect("insert pattern floppy");
+    boot_to_halt!(machine);
+    write_bytes(&mut machine, GUEST_PARAMETER_TABLE, &parameter_table);
+    write_bytes(&mut machine, 0x78, &GUEST_PARAMETER_TABLE.to_le_bytes());
+    inject_and_run(&mut machine, &int13h_script(calls), &[], INT13H_BUDGET);
+    machine
+}
+
+#[test]
+fn transfer_goes_on_with_head_1_after_the_last_sector_of_the_table() {
+    let read = |dx| Int13hCall {
+        ax: 0x0204,
+        cx: 0x0211,
+        dx,
+        es: (DATA_BUFFER >> 4) as u16,
+        bx: 0,
+    };
+    let floppy = || make_pattern_floppy(FLOPPY_1440K_SIZE);
+
+    let machine = run_with_parameter_table(floppy(), PARAMETER_TABLE_1440K, &[read(0x0000)]);
+    assert_slot(&machine, 0, 0x0002, false, "AL counts the first head");
+    for index in 0..4u16 {
+        let address = DATA_BUFFER + u32::from(index) * 512;
+        assert_pattern_unit(&machine, address, 88 + index, "both heads");
+    }
+    let results = [0x04, 0x00, 0x00, 0x02, 0x01, 0x03, 0x02];
+    for (offset, expected) in results.into_iter().enumerate() {
+        let address = BDA_FLOPPY_ST0 + offset as u32;
+        assert_eq!(read_ram_u8(&machine, address), expected, "result {offset}");
+    }
+
+    let machine = run_with_parameter_table(floppy(), PARAMETER_TABLE_1440K, &[read(0x0100)]);
+    assert_slot(&machine, 0, 0x0402, true, "end of the cylinder");
+    assert_eq!(read_ram_u8(&machine, BDA_FLOPPY_ST1), 0x80, "40:43");
+}
+
+#[test]
+fn parameter_table_of_1024_byte_sectors_reads_1232k_media() {
+    let mut parameter_table = PARAMETER_TABLE_1440K;
+    parameter_table[3] = 3;
+    parameter_table[4] = 8;
+    let call = Int13hCall {
+        ax: 0x0201,
+        cx: 0x0002,
+        dx: 0x0000,
+        es: (DATA_BUFFER >> 4) as u16,
+        bx: 0,
+    };
+    let floppy = make_pattern_floppy(FLOPPY_1232K_SIZE);
+    let machine = run_with_parameter_table(floppy, parameter_table, &[call, call]);
+
+    assert_slot(&machine, 0, 0x0600, true, "changed media");
+    assert_slot(&machine, 1, 0x0001, false, "read CHS 0/0/2");
+    assert_pattern_unit(&machine, DATA_BUFFER, 2, "first half of sector 2");
+    assert_pattern_unit(&machine, DATA_BUFFER + 512, 3, "second half of sector 2");
+}
+
+#[test]
 fn int40h_aliases_floppy_services() {
     let mut machine = create_machine_dx66();
     machine
@@ -1045,8 +1183,8 @@ fn mode_1232k_reads_fail_per_sector() {
     boot_and_run(&mut machine, &script, &[], INT13H_BUDGET);
 
     // The insert latch reports the change first; the retry establishes the
-    // media by the drive type (1.44M class) and then cannot address the
-    // 1024-byte sectors, exactly like the real controller.
+    // media by the drive type (1.44M class). The default parameter table names
+    // 512-byte sectors, and the track has none of them.
     assert_slot(&machine, 0, 0x0600, true, "changed media");
     assert_slot(&machine, 1, 0x0400, true, "3-mode media is not addressable");
     assert_eq!(
