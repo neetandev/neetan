@@ -34,7 +34,7 @@ mod models;
 
 use std::collections::BTreeMap;
 
-pub use models::{FD1155D, FD1155D_300_RPM};
+pub use models::{FD1155D, FD1155D_DUAL_SPEED};
 
 /// Spindle position units per revolution (32 fraction bits).
 pub const POSITION_UNITS_PER_REVOLUTION: u64 = 1 << 32;
@@ -73,8 +73,12 @@ pub const fn insert_delay_cycles(clock_hz: u64, revolutions_per_minute: u64) -> 
 /// Electrical and mechanical constants of a drive model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriveModel {
-    /// Revolution time at full speed in nanoseconds.
-    pub revolution_nanoseconds: u64,
+    /// Revolution time at full speed for high density (2HD) media in
+    /// nanoseconds.
+    pub high_density_revolution_nanoseconds: u64,
+    /// Revolution time at full speed for double density (2DD and 2D) media in
+    /// nanoseconds.
+    pub double_density_revolution_nanoseconds: u64,
     /// Time from standstill to full speed in nanoseconds.
     pub spin_up_nanoseconds: u64,
     /// Time from full speed to standstill after the motor stops, in
@@ -98,6 +102,17 @@ pub struct DriveModel {
     pub head_load_settle_nanoseconds: u64,
     /// Innermost cylinder the carriage reaches.
     pub last_cylinder: u8,
+}
+
+impl DriveModel {
+    /// Returns the revolution time at full speed for a media density in
+    /// nanoseconds.
+    pub const fn revolution_nanoseconds(&self, density: MediaDensity) -> u64 {
+        match density {
+            MediaDensity::High => self.high_density_revolution_nanoseconds,
+            MediaDensity::Double => self.double_density_revolution_nanoseconds,
+        }
+    }
 }
 
 save_state::runtime_state! {
@@ -160,7 +175,8 @@ pub enum StepDirection {
     Outward,
 }
 
-/// Recording density of a medium, which selects the bit rate of the drive.
+/// Recording density of a medium, which selects the bit rate and the spindle
+/// speed of the drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaDensity {
     /// High density (2HD) media.
@@ -508,6 +524,20 @@ impl Spindle {
         }
     }
 
+    /// Returns the revolution time at full speed in nanoseconds.
+    pub fn revolution_nanoseconds(&self) -> u64 {
+        self.revolution_nanoseconds
+    }
+
+    /// Changes the revolution time at full speed at `now`. The spindle keeps
+    /// its position and its fraction of the full speed.
+    pub fn set_revolution_nanoseconds(&mut self, revolution_nanoseconds: u64, now: u64) {
+        if self.revolution_nanoseconds != revolution_nanoseconds {
+            self.rebase(now, self.state.motor_on);
+            self.revolution_nanoseconds = revolution_nanoseconds;
+        }
+    }
+
     /// Returns whether the motor is powered.
     pub fn motor_on(&self) -> bool {
         self.state.motor_on
@@ -665,13 +695,13 @@ pub struct FloppyDrive {
 }
 
 impl FloppyDrive {
-    /// Creates a drive whose spindle turns at full speed from drive time zero
-    /// and whose head stands on cylinder 0.
+    /// Creates a drive whose spindle turns at the full speed of double density
+    /// from drive time zero and whose head stands on cylinder 0.
     pub fn spinning(model: DriveModel) -> Self {
         Self::with_spindle(
             model,
             Spindle::at_speed(
-                model.revolution_nanoseconds,
+                model.double_density_revolution_nanoseconds,
                 model.spin_up_nanoseconds,
                 model.coast_down_nanoseconds,
             ),
@@ -679,11 +709,12 @@ impl FloppyDrive {
     }
 
     /// Creates a drive with a spindle at standstill and its head on cylinder 0.
+    /// The spindle is set to the speed of double density.
     pub fn stopped(model: DriveModel) -> Self {
         Self::with_spindle(
             model,
             Spindle::stopped(
-                model.revolution_nanoseconds,
+                model.double_density_revolution_nanoseconds,
                 model.spin_up_nanoseconds,
                 model.coast_down_nanoseconds,
             ),
@@ -779,6 +810,12 @@ impl FloppyDrive {
     /// Returns the spindle motor.
     pub fn spindle(&self) -> &Spindle {
         &self.spindle
+    }
+
+    /// Turns the spindle at the speed of a media density from `now` on.
+    pub fn set_media_density(&mut self, density: MediaDensity, now: u64) {
+        self.spindle
+            .set_revolution_nanoseconds(self.model.revolution_nanoseconds(density), now);
     }
 
     /// Powers the spindle motor at `now`.
@@ -1018,30 +1055,32 @@ mod tests {
 
     #[test]
     fn spindle_at_speed_counts_one_index_pulse_per_revolution() {
-        let spindle = Spindle::at_speed(FD1155D.revolution_nanoseconds, 0, 0);
+        let spindle = Spindle::at_speed(FD1155D.high_density_revolution_nanoseconds, 0, 0);
         assert_eq!(spindle.position_at(0), 0);
         assert_eq!(
-            spindle.position_at(FD1155D.revolution_nanoseconds) / POSITION_UNITS_PER_REVOLUTION,
+            spindle.position_at(FD1155D.high_density_revolution_nanoseconds)
+                / POSITION_UNITS_PER_REVOLUTION,
             1
         );
         assert_eq!(
-            spindle.position_at(FD1155D.revolution_nanoseconds - 1) / POSITION_UNITS_PER_REVOLUTION,
+            spindle.position_at(FD1155D.high_density_revolution_nanoseconds - 1)
+                / POSITION_UNITS_PER_REVOLUTION,
             0
         );
         assert_eq!(
             spindle.time_at_position(3 * POSITION_UNITS_PER_REVOLUTION),
-            Some(3 * FD1155D.revolution_nanoseconds)
+            Some(3 * FD1155D.high_density_revolution_nanoseconds)
         );
     }
 
     #[test]
     fn spindle_at_speed_ignores_the_spin_up_time() {
         let spindle = Spindle::at_speed(
-            FD1155D.revolution_nanoseconds,
+            FD1155D.high_density_revolution_nanoseconds,
             FD1155D.spin_up_nanoseconds,
             FD1155D.coast_down_nanoseconds,
         );
-        let half_revolution = FD1155D.revolution_nanoseconds / 2;
+        let half_revolution = FD1155D.high_density_revolution_nanoseconds / 2;
         assert_eq!(
             spindle.position_at(half_revolution),
             POSITION_UNITS_PER_REVOLUTION / 2
@@ -1051,7 +1090,7 @@ mod tests {
     #[test]
     fn spindle_spin_up_is_slow_first_then_at_speed() {
         let mut spindle = Spindle::stopped(
-            FD1155D.revolution_nanoseconds,
+            FD1155D.high_density_revolution_nanoseconds,
             FD1155D.spin_up_nanoseconds,
             FD1155D.coast_down_nanoseconds,
         );
@@ -1076,7 +1115,7 @@ mod tests {
     #[test]
     fn spindle_time_at_position_inverts_position_at() {
         let mut spindle = Spindle::stopped(
-            FD1155D.revolution_nanoseconds,
+            FD1155D.high_density_revolution_nanoseconds,
             FD1155D.spin_up_nanoseconds,
             FD1155D.coast_down_nanoseconds,
         );
@@ -1161,11 +1200,11 @@ mod tests {
     #[test]
     fn spindle_coasts_down_to_standstill_after_the_motor_stops() {
         let mut spindle = Spindle::at_speed(
-            FD1155D.revolution_nanoseconds,
+            FD1155D.high_density_revolution_nanoseconds,
             FD1155D.spin_up_nanoseconds,
             FD1155D.coast_down_nanoseconds,
         );
-        let stop = 10 * FD1155D.revolution_nanoseconds;
+        let stop = 10 * FD1155D.high_density_revolution_nanoseconds;
         spindle.stop_motor(stop);
         let at_stop = spindle.position_at(stop);
         let coast_end = stop + FD1155D.coast_down_nanoseconds;
@@ -1174,7 +1213,7 @@ mod tests {
             spindle.position_at(stop + FD1155D.coast_down_nanoseconds / 2) - at_stop;
         let half_coast_at_full_speed = u128::from(FD1155D.coast_down_nanoseconds / 2)
             * u128::from(POSITION_UNITS_PER_REVOLUTION)
-            / u128::from(FD1155D.revolution_nanoseconds);
+            / u128::from(FD1155D.high_density_revolution_nanoseconds);
         assert!(u128::from(full_speed_travel) < half_coast_at_full_speed);
         assert!(u128::from(coast_travel).abs_diff(half_coast_at_full_speed) <= 64);
         assert_eq!(
@@ -1191,7 +1230,7 @@ mod tests {
     #[test]
     fn spindle_restarted_during_the_coast_down_ramps_up_from_its_speed() {
         let mut spindle = Spindle::at_speed(
-            FD1155D.revolution_nanoseconds,
+            FD1155D.high_density_revolution_nanoseconds,
             FD1155D.spin_up_nanoseconds,
             FD1155D.coast_down_nanoseconds,
         );
@@ -1200,7 +1239,7 @@ mod tests {
         spindle.start_motor(restart);
         assert_eq!(spindle.state().reference_speed, FULL_SPEED / 2);
         let ramp_end = restart + FD1155D.spin_up_nanoseconds / 2;
-        let after = spindle.position_at(ramp_end + FD1155D.revolution_nanoseconds)
+        let after = spindle.position_at(ramp_end + FD1155D.high_density_revolution_nanoseconds)
             - spindle.position_at(ramp_end);
         assert!(after.abs_diff(POSITION_UNITS_PER_REVOLUTION) <= 64);
     }
@@ -1278,7 +1317,7 @@ mod tests {
 
     #[test]
     fn high_density_track_holds_10416_byte_cells() {
-        let spindle = Spindle::at_speed(FD1155D.revolution_nanoseconds, 0, 0);
+        let spindle = Spindle::at_speed(FD1155D.high_density_revolution_nanoseconds, 0, 0);
         assert_eq!(
             spindle.cells_per_revolution(HIGH_DENSITY_MFM_BYTES_PER_SECOND),
             10_416
@@ -1286,6 +1325,48 @@ mod tests {
         let cell = spindle.cell_position(1, HIGH_DENSITY_MFM_BYTES_PER_SECOND);
         let time = spindle.time_at_position(cell).unwrap();
         assert!(time.abs_diff(16_000) <= 1);
+    }
+
+    #[test]
+    fn the_revolution_time_follows_the_media_density() {
+        let cases = [
+            (FD1155D, MediaDensity::High, 166_666_000),
+            (FD1155D, MediaDensity::Double, 166_666_000),
+            (FD1155D_DUAL_SPEED, MediaDensity::High, 166_666_000),
+            (FD1155D_DUAL_SPEED, MediaDensity::Double, 200_000_000),
+        ];
+        for (model, density, expected) in cases {
+            let mut drive = FloppyDrive::spinning(model);
+            drive.set_media_density(density, 0);
+            assert_eq!(drive.spindle().revolution_nanoseconds(), expected);
+            assert_eq!(
+                drive.spindle().position_at(expected),
+                POSITION_UNITS_PER_REVOLUTION
+            );
+        }
+    }
+
+    #[test]
+    fn the_position_is_continuous_across_a_speed_change() {
+        let spin_up = FD1155D_DUAL_SPEED.spin_up_nanoseconds;
+        for change in [spin_up / 2, spin_up + 123_456_789] {
+            let mut drive = FloppyDrive::stopped(FD1155D_DUAL_SPEED);
+            drive.start_motor(0);
+            let before = drive.spindle().position_at(change);
+            drive.set_media_density(MediaDensity::High, change);
+            assert_eq!(drive.spindle().position_at(change), before);
+
+            let at_speed = change + spin_up;
+            let revolution = FD1155D_DUAL_SPEED.high_density_revolution_nanoseconds;
+            let travelled = drive.spindle().position_at(at_speed + revolution)
+                - drive.spindle().position_at(at_speed);
+            assert!(travelled.abs_diff(POSITION_UNITS_PER_REVOLUTION) <= 1);
+
+            let back = at_speed + revolution;
+            let before = drive.spindle().position_at(back);
+            drive.set_media_density(MediaDensity::Double, back);
+            assert_eq!(drive.spindle().position_at(back), before);
+        }
     }
 
     #[test]

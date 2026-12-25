@@ -21,8 +21,8 @@ use super::{
 use crate::{
     floppy::d88::{D88Sector, SectorDefect},
     floppy_drive::{
-        FloppyDrive, FloppyDriveState, MAX_STATE_TIME_OR_POSITION, POSITION_UNITS_PER_REVOLUTION,
-        Spindle, StepDirection, TrackEncoding,
+        FloppyDrive, FloppyDriveState, MAX_STATE_TIME_OR_POSITION, MediaDensity,
+        POSITION_UNITS_PER_REVOLUTION, Spindle, StepDirection, TrackEncoding,
         disk_access::{
             DiskTrack, DriveWait, HeadLoad, PassingId, clock_cycles_to_nanoseconds, index_position,
             nanoseconds_to_clock_cycle, recorded_density,
@@ -214,21 +214,26 @@ impl RotationalEngine {
 
     /// Validates a runtime state at drive time `now`. `transfers_bytes` tells
     /// whether the controller transfers single bytes from `selected_drive`.
+    /// The spindles turn at the speed of `density`.
     pub(super) fn validate_state(
         &self,
         state: &RotationalState,
         selected_drive: usize,
         now: u64,
         transfers_bytes: bool,
+        density: MediaDensity,
     ) -> Result<(), save_state::StateValidationError> {
         for (drive, drive_state) in self.drives.iter().zip(&state.drives) {
             drive.validate_state(drive_state)?;
         }
         let access = &state.access;
         let head = &access.head;
-        let mut spindle = self.drives[selected_drive].spindle().clone();
-        spindle.restore_state(state.drives[selected_drive].spindle.clone());
-        let position = spindle.position_at(now.min(MAX_STATE_TIME_OR_POSITION));
+        let mut drive = self.drives[selected_drive].clone();
+        drive.set_media_density(density, 0);
+        drive.restore_state(state.drives[selected_drive].clone());
+        let position = drive
+            .spindle()
+            .position_at(now.min(MAX_STATE_TIME_OR_POSITION));
         let needs_field = access.step.needs_field() || transfers_bytes;
         if !access.wait.within_state_limits()
             || access.search_end > index_position(position, READ_ADDRESS_INDEX_PULSES)
@@ -250,9 +255,11 @@ impl RotationalEngine {
         Ok(())
     }
 
-    /// Restores a validated runtime state.
-    pub(super) fn restore_state(&mut self, state: RotationalState) {
+    /// Restores a validated runtime state with the spindles at the speed of
+    /// `density`.
+    pub(super) fn restore_state(&mut self, state: RotationalState, density: MediaDensity) {
         for (drive, drive_state) in self.drives.iter_mut().zip(state.drives) {
+            drive.set_media_density(density, 0);
             drive.restore_state(drive_state);
         }
         self.access = state.access;
@@ -336,6 +343,15 @@ impl RotationalEngine {
         }
         self.access.wait.follow(self.drives[drive].spindle());
     }
+
+    /// Turns the drives at the speed of `density` from `now` on. The wait of
+    /// `drive` follows its spindle.
+    fn change_speed(&mut self, density: MediaDensity, drive: usize, now: u64) {
+        for floppy_drive in &mut self.drives {
+            floppy_drive.set_media_density(density, now);
+        }
+        self.access.wait.follow(self.drives[drive].spindle());
+    }
 }
 
 impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
@@ -396,9 +412,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Returns whether the index hole of the selected drive is open.
     pub(super) fn index_sensor(&self, now: u64) -> bool {
-        let drive = self.selected_drive();
         let angle = u128::from(self.spindle_position(now) % POSITION_UNITS_PER_REVOLUTION);
-        angle * u128::from(drive.model().revolution_nanoseconds)
+        angle * u128::from(self.spindle().revolution_nanoseconds())
             < INDEX_HOLE_NS * u128::from(POSITION_UNITS_PER_REVOLUTION)
     }
 
@@ -417,6 +432,18 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         let drive = self.drive_select;
         if let Some(engine) = &mut self.rotational {
             engine.switch_motor(on, drive, time);
+            self.follow_index_pulses(now);
+        }
+    }
+
+    /// Turns the physical drives at the speed of the selected media density
+    /// from cycle `now` on.
+    pub(super) fn follow_media_density(&mut self, now: u64) {
+        let time = self.drive_time(now);
+        let drive = self.drive_select;
+        let density = self.media_density;
+        if let Some(engine) = &mut self.rotational {
+            engine.change_speed(density, drive, time);
             self.follow_index_pulses(now);
         }
     }
@@ -927,7 +954,7 @@ mod tests {
                 D88_STATUS_NO_ID_ADDRESS_MARK, D88Disk, D88MediaType,
             },
         },
-        floppy_drive::{FD1155D, FD1155D_300_RPM, MediaDensity},
+        floppy_drive::{FD1155D, FD1155D_DUAL_SPEED},
     };
 
     /// Controller that transfers single bytes.
@@ -942,6 +969,11 @@ mod tests {
     /// Cycle of an index pulse at 300 rpm after the spin-up. The spin-up of
     /// 500 ms turns the disk by 1.25 revolutions.
     const INDEX_PULSE: u64 = 650_000;
+    /// Machine cycles of one revolution at 360 rpm.
+    const HIGH_DENSITY_REVOLUTION: u64 = 166_666;
+    /// Cycle of an index pulse at 360 rpm after the spin-up. The spin-up of
+    /// 500 ms turns the disk as far as 250 ms at full speed.
+    const HIGH_DENSITY_INDEX_PULSE: u64 = 250_000 + 2 * HIGH_DENSITY_REVOLUTION;
     /// Machine cycles of one byte at 250 kbit/s.
     const BYTE: u64 = 32;
     /// Cell after the ID field of the first record: gap 4a, sync, index mark
@@ -980,7 +1012,7 @@ mod tests {
 
     /// Builds a controller with a running motor and a 2D disk in drive 0.
     fn controller(cylinders: Vec<Vec<D88Sector>>) -> ByteFdc {
-        let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD1155D_300_RPM));
+        let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD1155D_DUAL_SPEED));
         let mut fdc = Wd17xxFdc::new(CLOCK_HZ, timing);
         fdc.insert(0, disk(D88MediaType::Disk2D, cylinders), 0, 0);
         fdc.set_motor(true, 0);
@@ -1124,15 +1156,20 @@ mod tests {
 
     #[test]
     fn a_wrong_recording_mode_or_density_hides_the_id_fields() {
-        let selections: [fn(&mut ByteFdc); 2] = [
-            |fdc| fdc.set_double_density(false, 0),
-            |fdc| fdc.set_media_density(MediaDensity::High, 0),
+        let selections = [
+            (false, MediaDensity::Double, INDEX_PULSE + 6 * REVOLUTION),
+            (
+                true,
+                MediaDensity::High,
+                HIGH_DENSITY_INDEX_PULSE + 6 * HIGH_DENSITY_REVOLUTION,
+            ),
         ];
-        for select in selections {
+        for (double_density, media_density, search_end) in selections {
             let mut fdc = controller_with_sector();
-            select(&mut fdc);
+            fdc.set_double_density(double_density, 0);
+            fdc.set_media_density(media_density, 0);
             fdc.write_command(0xC0, INDEX_PULSE + 1);
-            assert_eq!(run_to_end(&mut fdc), INDEX_PULSE + 6 * REVOLUTION);
+            assert_eq!(run_to_end(&mut fdc), search_end);
             assert_eq!(fdc.status, STATUS_RECORD_NOT_FOUND);
         }
     }
@@ -1323,7 +1360,10 @@ mod tests {
         fdc.write_data_register(12);
         assert_eq!(step(&mut fdc, 0x10), (12, 4));
         fdc.write_data_register(200);
-        assert_eq!(step(&mut fdc, 0x10), (200, FD1155D_300_RPM.last_cylinder));
+        assert_eq!(
+            step(&mut fdc, 0x10),
+            (200, FD1155D_DUAL_SPEED.last_cylinder)
+        );
 
         assert_eq!(step(&mut fdc, 0x00), (0, 0));
         fdc.write_track_register(7, INDEX_PULSE);
@@ -1380,10 +1420,9 @@ mod tests {
     #[test]
     fn a_high_density_block_transfer_follows_the_disk() {
         /// Machine cycles of one revolution at 360 rpm.
-        const REVOLUTION: u64 = 166_666;
-        /// Cycle of the second index pulse. The spin-up of 500 ms turns the
-        /// disk as far as 250 ms at full speed.
-        const INDEX_PULSE: u64 = 250_000 + 2 * REVOLUTION;
+        const REVOLUTION: u64 = HIGH_DENSITY_REVOLUTION;
+        /// Cycle of the second index pulse.
+        const INDEX_PULSE: u64 = HIGH_DENSITY_INDEX_PULSE;
         /// Machine cycles of one byte at 500 kbit/s.
         const BYTE: u64 = 16;
 
@@ -1480,12 +1519,98 @@ mod tests {
             [INDEX_PULSE + 3 * REVOLUTION]
         );
 
-        let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD1155D_300_RPM));
+        let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD1155D_DUAL_SPEED));
         let mut resting = ByteFdc::new(CLOCK_HZ, timing);
         let mounted = disk(D88MediaType::Disk2D, vec![vec![sector(0, 1, 256)]]);
         resting.insert(0, mounted, 0, 0);
         resting.set_irq_enable(true);
         resting.write_command(0xD4, INDEX_PULSE);
         assert_eq!(resting.next_task_cycle(), None);
+    }
+
+    /// Builds the controller of [`controller`] with a 2HD disk and the high
+    /// density selected from cycle 0 on.
+    fn high_density_controller() -> ByteFdc {
+        let mut fdc = controller(Vec::new());
+        fdc.take(0);
+        let cylinders = vec![vec![sector(0, 1, 256)]];
+        fdc.insert(0, disk(D88MediaType::Disk2HD, cylinders), 0, 0);
+        fdc.set_media_density(MediaDensity::High, 0);
+        fdc
+    }
+
+    #[test]
+    fn write_track_takes_the_bytes_of_one_revolution_at_each_density() {
+        let mut double_density = controller_with_sector();
+        let mut high_density = high_density_controller();
+        let cases = [
+            (&mut double_density, 6_250, REVOLUTION),
+            (&mut high_density, 10_416, HIGH_DENSITY_REVOLUTION),
+        ];
+        for (fdc, track_bytes, revolution) in cases {
+            fdc.write_command(0xF0, INDEX_PULSE);
+            let request = run_to_transfer(fdc);
+            assert_eq!(fdc.field_length(), Some(track_bytes));
+            fdc.write_data_pio(0x4E, request);
+            let index_pulse = fdc.next_drq_cycle().expect("the track starts");
+            assert_eq!(run_to_end(fdc), index_pulse + revolution);
+        }
+    }
+
+    #[test]
+    fn a_density_change_reschedules_the_running_command() {
+        let mut fdc = controller_with_sector();
+        fdc.write_sector_register(9, 0);
+        fdc.write_command(0x80, INDEX_PULSE);
+        let change = INDEX_PULSE + REVOLUTION / 2;
+        run_until(&mut fdc, change);
+        fdc.set_media_density(MediaDensity::High, change);
+        let expected = change + HIGH_DENSITY_REVOLUTION * 9 / 2;
+        assert!(run_to_end(&mut fdc).abs_diff(expected) <= 2);
+        assert_eq!(fdc.status, STATUS_RECORD_NOT_FOUND);
+
+        let mut fdc = controller_with_sector();
+        fdc.write_sector_register(1, 0);
+        fdc.write_command(0x80, INDEX_PULSE);
+        let change = run_to_transfer(&mut fdc) + 10 * BYTE;
+        fdc.set_media_density(MediaDensity::High, change);
+        run_to_end(&mut fdc);
+        assert_eq!(fdc.status, STATUS_LOST_DATA);
+    }
+
+    #[test]
+    fn the_index_condition_follows_a_density_change() {
+        let mut fdc = controller_with_sector();
+        fdc.set_irq_enable(true);
+        fdc.write_command(0xD4, INDEX_PULSE);
+        let change = INDEX_PULSE + REVOLUTION / 2;
+        fdc.set_media_density(MediaDensity::High, change);
+        let pulse = change + HIGH_DENSITY_REVOLUTION / 2;
+        let cycles = interrupt_cycles(&mut fdc, pulse + HIGH_DENSITY_REVOLUTION + 2);
+        assert_eq!(cycles.len(), 2);
+        assert!(cycles[0].abs_diff(pulse) <= 1);
+        assert!(cycles[1].abs_diff(pulse + HIGH_DENSITY_REVOLUTION) <= 1);
+    }
+
+    #[test]
+    fn a_restored_state_keeps_the_speed_and_the_position_of_high_density() {
+        let mut fdc = high_density_controller();
+        fdc.write_sector_register(1, 0);
+        fdc.write_command(0x80, INDEX_PULSE);
+        let captured = INDEX_PULSE + 1_000;
+        run_until(&mut fdc, captured);
+        let state = fdc.capture_state().expect("capture of the state");
+        let later = captured + REVOLUTION;
+        let positions = [captured, later].map(|cycle| fdc.spindle_position(cycle));
+        let end = run_to_end(&mut fdc);
+
+        fdc.set_media_density(MediaDensity::Double, end);
+        fdc.restore_state(state, captured)
+            .expect("the state is valid");
+        assert_eq!(
+            [captured, later].map(|cycle| fdc.spindle_position(cycle)),
+            positions
+        );
+        assert_eq!(run_to_end(&mut fdc), end);
     }
 }

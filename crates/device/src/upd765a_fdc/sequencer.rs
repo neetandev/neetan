@@ -2318,7 +2318,7 @@ mod tests {
             |index| identifiers[index],
         );
 
-        let revolution = DRIVE.revolution_nanoseconds;
+        let revolution = DRIVE.high_density_revolution_nanoseconds;
         assert_eq!(run.byte_times.len(), 8 * FORMAT_ID_BYTES);
         let first_id_field_cell = FIRST_ID_MARK_CELL + 4;
         assert!(
@@ -2526,7 +2526,8 @@ mod tests {
             assert_eq!(result[..3], [0x40, ST1_NO_DATA, expected_st2]);
             assert_eq!(
                 run.interrupt,
-                2 * DRIVE.revolution_nanoseconds + LATENCIES.read_completion_nanoseconds
+                2 * DRIVE.high_density_revolution_nanoseconds
+                    + LATENCIES.read_completion_nanoseconds
             );
         }
     }
@@ -3700,7 +3701,7 @@ mod tests {
                 0x40,
                 ST1_MISSING_ADDRESS_MARK,
                 0x00,
-                Some(2 * DRIVE.revolution_nanoseconds),
+                Some(2 * DRIVE.high_density_revolution_nanoseconds),
             ),
             (
                 D88_STATUS_NO_DATA_ADDRESS_MARK,
@@ -4118,7 +4119,7 @@ mod tests {
         assert!(run.bytes_read.is_empty());
         assert_time(
             run.interrupt,
-            2 * DRIVE.revolution_nanoseconds + LATENCIES.read_completion_nanoseconds,
+            2 * DRIVE.high_density_revolution_nanoseconds + LATENCIES.read_completion_nanoseconds,
             "No Data",
         );
         let mut fdc = run.fdc;
@@ -4147,7 +4148,7 @@ mod tests {
             (FIELD_BYTES as u64 - 1) * CELL_NANOSECONDS,
             "last byte",
         );
-        assert!(last - first > DRIVE.revolution_nanoseconds);
+        assert!(last - first > DRIVE.high_density_revolution_nanoseconds);
         assert_time(
             run.interrupt,
             last + u64::from(CRC_BYTES) * CELL_NANOSECONDS + LATENCIES.read_completion_nanoseconds,
@@ -4228,7 +4229,7 @@ mod tests {
     #[test]
     fn read_diagnostic_reads_the_track_from_the_index() {
         let image = patterned_disk();
-        let revolution = DRIVE.revolution_nanoseconds;
+        let revolution = DRIVE.high_density_revolution_nanoseconds;
         let run = run_command_at(
             &image,
             TIMING,
@@ -4358,7 +4359,7 @@ mod tests {
         assert!(run.bytes_read.is_empty());
         assert_time(
             run.interrupt,
-            2 * DRIVE.revolution_nanoseconds + LATENCIES.read_completion_nanoseconds,
+            2 * DRIVE.high_density_revolution_nanoseconds + LATENCIES.read_completion_nanoseconds,
             "Missing Address Mark",
         );
         let mut fdc = run.fdc;
@@ -4380,7 +4381,7 @@ mod tests {
         assert_eq!(run.bytes_read.len(), 3 * SECTOR_BYTES);
         assert_time(
             run.interrupt,
-            DRIVE.revolution_nanoseconds
+            DRIVE.high_density_revolution_nanoseconds
                 + cell_time(
                     id_mark_cell(3)
                         + ID_MARK_TO_ID_END_CELLS
@@ -4425,8 +4426,8 @@ mod tests {
                     assert_eq!(result_bytes(&mut fdc), [0, 0, 0, 0, 0, record, size_code]);
                 }
                 if timing == TIMING {
-                    assert!(start > DRIVE.revolution_nanoseconds);
-                    assert!(start < 3 * DRIVE.revolution_nanoseconds);
+                    assert!(start > DRIVE.high_density_revolution_nanoseconds);
+                    assert!(start < 3 * DRIVE.high_density_revolution_nanoseconds);
                 }
             }
         }

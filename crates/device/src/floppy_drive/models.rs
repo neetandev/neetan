@@ -22,7 +22,8 @@ use super::DriveModel;
 ///   load and reads an ID 12.9 ms after it.
 /// - Last cylinder 83: an assumption.
 pub const FD1155D: DriveModel = DriveModel {
-    revolution_nanoseconds: 166_666_000,
+    high_density_revolution_nanoseconds: 166_666_000,
+    double_density_revolution_nanoseconds: 166_666_000,
     spin_up_nanoseconds: 500_000_000,
     coast_down_nanoseconds: 1_000_000_000,
     high_density_bits_per_second: 500_000,
@@ -35,12 +36,11 @@ pub const FD1155D: DriveModel = DriveModel {
     last_cylinder: 83,
 };
 
-/// [`FD1155D`] mechanism that turns the disk at 300 rpm for 250 kbit/s in
-/// double density MFM. One revolution holds 6250 bytes. High density turns at
-/// 300 rpm too, and a track formatted for 360 rpm leaves a longer gap ahead of
-/// the index pulse.
-pub const FD1155D_300_RPM: DriveModel = DriveModel {
-    revolution_nanoseconds: 200_000_000,
+/// [`FD1155D`] mechanism with two spindle speeds. High density turns the disk
+/// at 360 rpm for 500 kbit/s in MFM. Double density turns it at 300 rpm for
+/// 250 kbit/s in MFM, and one revolution then holds 6250 bytes.
+pub const FD1155D_DUAL_SPEED: DriveModel = DriveModel {
+    double_density_revolution_nanoseconds: 200_000_000,
     double_density_bits_per_second: 250_000,
     ..FD1155D
 };
