@@ -3,13 +3,13 @@
 //! Each FDC interface owns a [`FdcSequencer`]. The adapter converts CPU cycles
 //! to drive time and schedules one event at the earliest due item of both
 //! sequencers. It moves each data byte between the data register and memory
-//! through DMA channel 2, signals the terminal count of the DMA wrap, stores
-//! written sectors and raises the interrupt of the interface. It passes SEEK,
-//! RECALIBRATE and the reset bit of the control port to the sequencer. Before
-//! each command byte it passes the track 0 signals of the drive carriages to
-//! the controller. When the controller turns idle it delivers the Seek End
-//! statuses that waited. A motor start or stop and a disk insertion let the
-//! sequencers follow the new spindle speed or disk.
+//! through the DMA channel of the interface, signals the terminal count of the
+//! DMA wrap, stores written sectors and raises the interrupt of the interface.
+//! It passes SEEK, RECALIBRATE and the reset bit of the control port to the
+//! sequencer. Before each command byte it passes the track 0 signals of the
+//! drive carriages to the controller. When the controller turns idle it
+//! delivers the Seek End statuses that waited. A motor start or stop and a disk
+//! insertion let the sequencers follow the new spindle speed or disk.
 //!
 //! The four drives share one motor signal. In the 640 KB interface mode MTON
 //! controls it. In the 1 MB interface mode the [`MotorWiring`] of the model
@@ -451,7 +451,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 self.floppy
                     .write_sector_at(drive, track_index, slot, &data, deleted_mark);
             }
-            SequencerAction::FormatTrack { track_index } => {
+            SequencerAction::FormatTrack { cylinder, head } => {
                 let fdc = self.floppy.interface_fdc_mut(interface);
                 let data_size_code = fdc.state.n;
                 let fill_byte = fdc.state.dtl;
@@ -463,9 +463,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     .iter()
                     .map(|&[cylinder, head, record, size_code]| (cylinder, head, record, size_code))
                     .collect();
-                self.floppy.format_track(
+                self.floppy.format_track_under_head(
                     drive,
-                    track_index,
+                    cylinder,
+                    head,
                     &identifiers,
                     data_size_code,
                     fill_byte,

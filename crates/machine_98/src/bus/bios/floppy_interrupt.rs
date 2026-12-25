@@ -18,7 +18,7 @@ pub(super) const RESULTS_1MB: usize = 0x0564;
 pub(super) const RESULTS_1MB_STRIDE: usize = 8;
 
 /// Work area address of the data command results of the 640 KB interface.
-const DATA_RESULTS_640K: usize = 0x05D0;
+pub(super) const DATA_RESULTS_640K: usize = 0x05D0;
 
 /// Work area address of the seek results of the 640 KB interface.
 pub(super) const SEEK_RESULTS_640K: usize = 0x05D8;

@@ -921,6 +921,26 @@ impl MountedFloppy {
         }
     }
 
+    /// Formats the track under a head of an 80-cylinder drive. See
+    /// [`D88Disk::prepare_format_under_head`] for the track and
+    /// [`MountedFloppy::format_track`] for the write-back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_track_under_head(
+        &mut self,
+        drive_cylinder: u8,
+        head: u8,
+        chrn: &[(u8, u8, u8, u8)],
+        data_n: u8,
+        fill_byte: u8,
+        mfm: bool,
+    ) {
+        if self.read_only {
+            return;
+        }
+        let track_index = self.image.prepare_format_under_head(drive_cylinder, head);
+        self.format_track(track_index, chrn, data_n, fill_byte, mfm, &[]);
+    }
+
     /// Re-emits the entire image if dirty and reparses it so per-sector
     /// source offsets match the rewritten file. The dirty flag remains set
     /// only when a write-through or re-emit step reported an error.
@@ -1372,6 +1392,43 @@ mod tests {
             Some(&save_state::MediaSourcePath::from_path(&path))
         );
         drop(remounted);
+    }
+
+    #[test]
+    fn format_of_an_odd_cylinder_leaves_a_raw_40_cylinder_file_as_it_is() {
+        let mut fdi = blank_floppy_image_bytes(FddType::D2, FloppyContainer::Fdi).unwrap();
+        fdi[4096..].fill(0x5A);
+        let geometry = FddType::D2.geometry();
+        let fdi_size_code = geometry.size_code();
+        let fdi_sectors = geometry.sectors_per_track;
+        for (name, bytes, sectors, size_code) in [
+            ("image.2d", vec![0x5A; 327_680], 16, 1),
+            ("image.img", vec![0x5A; 368_640], 9, 2),
+            ("image.dsk", vec![0x5A; 163_840], 16, 1),
+            ("image.fdi", fdi, fdi_sectors, fdi_size_code),
+        ] {
+            let file = TemporaryFile::new("floppy_test", name, &bytes);
+            let image = load_floppy_image(file.path(), &bytes).unwrap();
+            let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+            let ids: Vec<_> = (1..=sectors).map(|r| (1, 0, r, size_code)).collect();
+            mounted.format_track_under_head(1, 0, &ids, size_code, 0xE5, true);
+            assert!(mounted.is_dirty(), "{name}");
+            assert!(mounted.flush().is_err(), "{name}");
+            assert_eq!(std::fs::read(file.path()).unwrap(), bytes, "{name}");
+            for (drive_cylinder, fill) in [(1, 0xE5), (2, 0x5A)] {
+                let track_index = mounted.image().track_index_under_head(drive_cylinder, 0);
+                let sector = mounted.image().sector_at_index(track_index, 0).unwrap();
+                assert_eq!((sector.cylinder, sector.data[0]), (1, fill), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn format_of_a_read_only_disk_keeps_its_pitch() {
+        let disk = D88Disk::from_tracks(String::new(), false, D88MediaType::Disk2D, Vec::new());
+        let mut mounted = MountedFloppy::new_read_only(FloppyImage::from_d88(disk));
+        mounted.format_track_under_head(1, 0, &[(1, 0, 1, 1)], 1, 0xE5, true);
+        assert_eq!(mounted.image().media_type, D88MediaType::Disk2D);
     }
 
     #[test]
