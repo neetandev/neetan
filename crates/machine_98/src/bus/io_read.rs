@@ -308,6 +308,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // Dual-mode FDC interface control. Bits 0-1 reflect effective mode
             // after hardware density detection override.
             0xBE => (self.floppy.effective_fdc_media() & 3) | FDC_MEDIA_READ_FIXED_BITS,
+            // Access mode of the drives with 1.44 MB access.
+            0x04BE if self.three_mode_port.is_some() => {
+                let interface_is_1mb = self.floppy.port_exc_is_1mb();
+                self.three_mode_port
+                    .as_ref()
+                    .map_or(0xFF, |port| port.read(interface_is_1mb))
+            }
 
             // PC-9801-14 PPI port A / dual-board 26K alternate status.
             0x0088 => {

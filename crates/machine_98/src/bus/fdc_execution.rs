@@ -23,7 +23,7 @@ use common::{
 use device::{
     floppy_drive::{
         FD1155D, MediaDensity,
-        disk_access::{clock_cycles_to_nanoseconds, nanoseconds_to_clock_cycle},
+        disk_access::{AccessMode, clock_cycles_to_nanoseconds, nanoseconds_to_clock_cycle},
     },
     upd765a_fdc::{
         FdcCommand, FdcPhase, FloppyController, SeekTarget,
@@ -57,6 +57,15 @@ const DMA_ADDRESS_MASK_20BIT: u32 = 0xF_FFFF;
 
 /// Port BEh bit of the 2HD mode of the dual mode drives.
 const FDC_MEDIA_HIGH_DENSITY: u8 = 0x02;
+
+/// Port BEh bit of the 1 MB interface mode.
+const FDC_MEDIA_1MB_INTERFACE: u8 = 0x01;
+
+/// Work area address of the BIOS flags.
+pub(super) const BIOS_FLAG: usize = 0x0500;
+
+/// BIOS flag of the 1 MB interface mode.
+const BIOS_FLAG_1MB_INTERFACE: u8 = 0x02;
 
 /// FDD timing profile of a machine model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +130,22 @@ impl MotorWiring {
     }
 }
 
+/// Returns the media density of a BIOS device type.
+pub(super) const fn bios_media_density(device_type: u8) -> MediaDensity {
+    match device_type & 0xF0 {
+        0x10 | 0x50 | 0x70 => MediaDensity::Double,
+        _ => MediaDensity::High,
+    }
+}
+
+/// Returns the access mode of a BIOS device type.
+const fn bios_access_mode(device_type: u8) -> AccessMode {
+    match device_type & 0xF0 {
+        0x30 | 0xB0 => AccessMode::HighCapacity,
+        _ => AccessMode::Standard,
+    }
+}
+
 impl<T: TraceSink> Pc9801Bus<T> {
     /// Starts the execution phase of a data command of an interface.
     pub(super) fn start_fdc_execution(&mut self, interface: u8) {
@@ -145,11 +170,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
                 let density = self.fdc_density();
                 let drive = self.floppy.interface_fdc_mut(interface).current_drive();
+                let access_mode = self.floppy_access_mode(drive);
                 let (fdc, image) = self.floppy.interface_fdc_with_image_mut(interface, drive);
                 let mut medium = SequencerMedium {
                     image,
                     drives: &mut self.floppy_drives,
                     density,
+                    access_mode,
                 };
                 let action = self.fdc_sequencers[index].advance(now, fdc, &mut medium);
                 self.perform_fdc_sequencer_action(interface, drive, action);
@@ -286,11 +313,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let density = self.fdc_density();
         for interface in 0..2u8 {
             let drive = self.floppy.interface_fdc_mut(interface).current_drive();
+            let access_mode = self.floppy_access_mode(drive);
             let (fdc, image) = self.floppy.interface_fdc_with_image_mut(interface, drive);
             let mut medium = SequencerMedium {
                 image,
                 drives: &mut self.floppy_drives,
                 density,
+                access_mode,
             };
             self.fdc_sequencers[usize::from(interface)].follow_spindle(now, fdc, &mut medium);
         }
@@ -304,6 +333,59 @@ impl<T: TraceSink> Pc9801Bus<T> {
         } else {
             MediaDensity::Double
         }
+    }
+
+    /// Returns the access mode of a drive with 1.44 MB access, or `None` on the
+    /// models without such drives.
+    pub(super) fn floppy_access_mode(&self, drive: usize) -> Option<AccessMode> {
+        let interface_is_1mb = self.floppy.port_exc_is_1mb();
+        self.three_mode_port
+            .as_ref()
+            .map(|port| port.access_mode(drive, interface_is_1mb))
+    }
+
+    /// Selects the 1 MB interface mode and the 1 MB access mode of all drives
+    /// on the models with 1.44 MB drives.
+    pub(super) fn initialize_three_mode_interface(&mut self) {
+        if let Some(port) = self.three_mode_port.as_mut() {
+            port.reset();
+            self.floppy
+                .set_fdc_media(FDC_MEDIA_1MB_INTERFACE | FDC_MEDIA_HIGH_DENSITY);
+        }
+    }
+
+    /// Selects the 1 MB or the 640 KB interface mode with the access mode of
+    /// the same name on the models with 1.44 MB drives. A BIOS flag reports the
+    /// 1 MB interface mode.
+    pub(super) fn select_floppy_interface_mode(&mut self, is_1mb: bool) {
+        if self.three_mode_port.is_none() {
+            return;
+        }
+        let modes = FDC_MEDIA_1MB_INTERFACE | FDC_MEDIA_HIGH_DENSITY;
+        let other_bits = self.floppy.fdc_media() & !modes;
+        self.floppy
+            .set_fdc_media(other_bits | if is_1mb { modes } else { 0 });
+        if is_1mb {
+            self.memory.state.ram[BIOS_FLAG] |= BIOS_FLAG_1MB_INTERFACE;
+        } else {
+            self.memory.state.ram[BIOS_FLAG] &= !BIOS_FLAG_1MB_INTERFACE;
+        }
+        self.update_floppy_motor();
+    }
+
+    /// Selects the access mode of a BIOS device type for a drive on the models
+    /// with 1.44 MB drives. The interface mode stays.
+    pub(super) fn select_bios_access_mode(&mut self, device_type: u8, drive: usize) {
+        let Some(port) = self.three_mode_port.as_mut() else {
+            return;
+        };
+        port.set_access_mode(drive, bios_access_mode(device_type));
+        let other_bits = self.floppy.fdc_media() & !FDC_MEDIA_HIGH_DENSITY;
+        let density_bit = match bios_media_density(device_type) {
+            MediaDensity::High => FDC_MEDIA_HIGH_DENSITY,
+            MediaDensity::Double => 0,
+        };
+        self.floppy.set_fdc_media(other_bits | density_bit);
     }
 
     /// Performs the action of a sequencer step of an interface.
@@ -487,7 +569,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
 #[cfg(test)]
 mod tests {
     use common::{Bus, CpuMode, DriveActivity, MachineModel};
-    use device::floppy::FloppyImage;
+    use device::{
+        floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage},
+        floppy_drive::disk_access::AccessMode,
+    };
 
     use super::{FloppyTiming, MotorWiring};
     use crate::{NoTrace, Pc9801Bus};
@@ -649,6 +734,122 @@ mod tests {
         ] {
             assert_eq!(MotorWiring::of_model(model), MotorWiring::EnabledByEmton);
         }
+    }
+
+    /// Models with 1.44 MB floppy drives.
+    const THREE_MODE_MODELS: [MachineModel; 2] = [MachineModel::PC9821AS, MachineModel::PC9821AP];
+
+    /// Access mode values of ports BEh and 04BEh for drive 0: 640 KB, 1 MB and
+    /// 1.44 MB in the 1 MB interface mode.
+    const ACCESS_MODES: [(u8, u8); 3] = [(0x01, 0x10), (0x03, 0x10), (0x03, 0x11)];
+
+    /// Builds a disk whose track 0 holds `count` sectors of a size code.
+    fn uniform_disk(media_type: D88MediaType, count: u8, size_code: u8) -> FloppyImage {
+        let sectors = (1..=count)
+            .map(|record| D88Sector {
+                cylinder: 0,
+                head: 0,
+                record,
+                size_code,
+                sector_count: u16::from(count),
+                mfm_flag: 0x00,
+                deleted: 0x00,
+                status: 0x00,
+                reserved: [0; 5],
+                data: vec![0xE5; 128 << size_code],
+                source_offset: None,
+            })
+            .collect();
+        FloppyImage::from_d88(D88Disk::from_tracks(
+            String::new(),
+            false,
+            media_type,
+            vec![Some(sectors)],
+        ))
+    }
+
+    /// Cycles after which a disk swap and a READ ID are complete.
+    const SETTLE_CYCLES: u64 = 200_000_000;
+
+    /// Runs READ ID on drive 0 head 0 of the 1MB interface and returns whether
+    /// it finds an ID.
+    fn finds_an_id(bus: &mut Pc9801Bus<NoTrace>) -> bool {
+        issue_read_id(bus);
+        let result = (0..1000).find_map(|_| {
+            bus.set_current_cycle(bus.current_cycle() + 1000);
+            (bus.io_read_byte(0x90) & 0xC0 == 0xC0)
+                .then(|| (0..7).map(|_| bus.io_read_byte(0x92)).collect::<Vec<u8>>())
+        });
+        result.expect("READ ID ends")[0] & 0xC0 == 0
+    }
+
+    #[test]
+    fn three_mode_drive_reads_each_disk_in_its_access_mode_after_a_swap() {
+        for model in THREE_MODE_MODELS {
+            let mut bus = Pc9801Bus::<NoTrace>::new(model, CpuMode::High, 48000);
+            for (name, media_type, count, size_code, readable_mode) in [
+                ("2DD 8 sectors", D88MediaType::Disk2DD, 8, 2, 0),
+                ("2HD 8 sectors", D88MediaType::Disk2HD, 8, 3, 1),
+                ("2DD 9 sectors", D88MediaType::Disk2DD, 9, 2, 0),
+                ("2HD 18 sectors", D88MediaType::Disk2HD, 18, 2, 2),
+                ("2HD 15 sectors", D88MediaType::Disk2HD, 15, 2, 1),
+                ("2DD 16 sectors", D88MediaType::Disk2DD, 16, 1, 0),
+                ("2HD 26 sectors", D88MediaType::Disk2HD, 26, 1, 1),
+            ] {
+                bus.insert_floppy(0, uniform_disk(media_type, count, size_code), None);
+                bus.set_current_cycle(bus.current_cycle() + SETTLE_CYCLES);
+                for (index, (media, access_mode)) in ACCESS_MODES.into_iter().enumerate() {
+                    bus.io_write_byte(0xBE, media);
+                    bus.io_write_byte(0x04BE, access_mode);
+                    assert_eq!(bus.io_read_byte(0xBE), 0xF8 | media, "{model:?} {name}");
+                    assert_eq!(bus.io_read_byte(0x04BE), 0xEE | access_mode);
+                    assert_eq!(
+                        finds_an_id(&mut bus),
+                        index == readable_mode,
+                        "{model:?} {name}, mode {index}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn access_mode_port_exists_on_the_models_with_1440k_drives() {
+        for (model, value) in [
+            (MachineModel::PC9801F, 0xFF),
+            (MachineModel::PC9801VM, 0xFF),
+            (MachineModel::PC9801VX, 0xFF),
+            (MachineModel::PC9801RS, 0xFF),
+            (MachineModel::PC9801RA, 0xFF),
+            (MachineModel::PC9821AS, 0xFE),
+            (MachineModel::PC9821AP, 0xFE),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(model, CpuMode::High, 48000);
+            bus.io_write_byte(0x04BE, 0x10);
+            assert_eq!(bus.io_read_byte(0x04BE), value, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn state_restores_the_access_mode_and_rejects_invalid_ports() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::High, 48000);
+        let capture = |bus: &mut Pc9801Bus<NoTrace>| {
+            bus.capture_runtime_state()
+                .expect("capture of the bus state")
+        };
+        bus.io_write_byte(0x04BE, 0x31);
+        let state = capture(&mut bus);
+        bus.io_write_byte(0x04BE, 0x30);
+        bus.io_write_byte(0x04BE, 0x00);
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        assert_eq!(bus.io_read_byte(0x04BE), 0xFF);
+        assert_eq!(bus.floppy_access_mode(0), Some(AccessMode::Standard));
+        assert_eq!(bus.floppy_access_mode(1), Some(AccessMode::HighCapacity));
+
+        let mut without_port = capture(&mut bus);
+        without_port.three_mode_port = None;
+        assert!(bus.restore_runtime_state(without_port).is_err());
     }
 
     #[test]

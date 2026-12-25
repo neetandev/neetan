@@ -35,7 +35,21 @@ const IPL_CALL_HEADER_SLOT: usize = 8;
 const IPL_CALL_FLAGS: u16 = 0x0202;
 
 impl<T: TraceSink> Pc9801Bus<T> {
+    /// Boots the disk in a floppy drive and returns whether it boots. The
+    /// models with 1.44 MB drives return to the 1 MB interface after a disk
+    /// that does not boot.
     fn try_boot_fdd(&mut self, cpu: &mut impl Cpu, drive: usize) -> bool {
+        let boots = self.try_boot_floppy_disk(cpu, drive);
+        if !boots && self.machine_model.has_1440k_floppy_drives() {
+            self.select_floppy_interface(true);
+            self.select_bios_access_mode(0x90, drive);
+        }
+        boots
+    }
+
+    /// Selects the interface of the disk in a floppy drive and starts its boot
+    /// sector. Returns whether the disk boots.
+    fn try_boot_floppy_disk(&mut self, cpu: &mut impl Cpu, drive: usize) -> bool {
         if !self.floppy.has_drive(drive) {
             return false;
         }
@@ -79,6 +93,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         } else {
             0x90
         };
+        self.select_bios_access_mode(device_type, drive);
         self.try_boot_from_data(cpu, &boot_data, device_type | drive as u8)
     }
 
@@ -104,11 +119,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Selects the 1 MB or the 640 KB interface of the floppy drives for the
-    /// disk in a drive. The equipment word lists the drives of the selected
-    /// interface, and the slave PIC takes only the interrupt of its FDC. The
-    /// state stays when the disk does not boot. The PC-9801F keeps its
+    /// disk in a drive. Port BEh of the models with 1.44 MB drives takes the
+    /// mode. The equipment word lists the drives of the selected interface, and
+    /// the slave PIC takes only the interrupt of its FDC. The PC-9801F keeps its
     /// interrupt mask.
     fn select_floppy_interface(&mut self, is_2hd: bool) {
+        self.select_floppy_interface_mode(is_2hd);
         let equipped = self.floppy.fdc_1mb().state.drive_equipped & 0x0F;
         let (unmasked, masked) = if is_2hd {
             self.memory.state.ram[0x055C] |= equipped;
@@ -134,6 +150,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
+    /// Starts the boot sector of a device and returns whether it holds data.
     fn try_boot_from_data(
         &mut self,
         cpu: &mut impl Cpu,

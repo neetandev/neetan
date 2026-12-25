@@ -1317,7 +1317,12 @@ mod tests {
             (D88MediaType::Disk2D, 0x1D, 0x50, 2, 9),
         ] {
             for machine_model in models {
-                if machine_model == MachineModel::PC9801F && !matches!(device, 0x50 | 0x70 | 0x90) {
+                let supported = if machine_model == MachineModel::PC9801F {
+                    matches!(device, 0x50 | 0x70 | 0x90)
+                } else {
+                    device != 0x50
+                };
+                if !supported {
                     continue;
                 }
                 let expected: Vec<_> = (1..=sectors).map(|r| [0, 0, r, size_code]).collect();
@@ -1329,6 +1334,7 @@ mod tests {
                     let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
                     bus.initialize_post_boot_state();
                     bus.pic.state.chips[1].imr &= !SLAVE_PIC_MASK_FDC_640K;
+                    bus.select_floppy_interface_mode(!matches!(device, 0x70 | 0xF0));
                     assert_eq!(
                         format_first_track(
                             &mut bus,
@@ -1516,6 +1522,39 @@ mod tests {
                         bytes: sectors * 512,
                         result,
                         transferred,
+                    };
+                    check_transfer_case(machine_model, &case);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int1bh_transfers_each_layout_of_a_three_mode_drive_with_its_device_type() {
+        for machine_model in [MachineModel::PC9821AS, MachineModel::PC9821AP] {
+            for (name, media_type, sectors, size_code, devices) in [
+                ("2DD 8x512", D88MediaType::Disk2DD, 8, 2, &[0x10][..]),
+                ("2DD 9x512", D88MediaType::Disk2DD, 9, 2, &[0x10][..]),
+                ("2DD 16x256", D88MediaType::Disk2DD, 16, 1, &[0x10][..]),
+                ("2HD 8x1024", D88MediaType::Disk2HD, 8, 3, &[0x90]),
+                ("2HD 15x512", D88MediaType::Disk2HD, 15, 2, &[0x90]),
+                ("2HD 26x256", D88MediaType::Disk2HD, 26, 1, &[0x90]),
+                ("2HD 18x512", D88MediaType::Disk2HD, 18, 2, &[0x30, 0xB0]),
+            ] {
+                for device in [0x10, 0x30, 0x90, 0xB0] {
+                    let readable = devices.contains(&device);
+                    let case = TransferCase {
+                        name,
+                        floppy: test_floppy_of_media(
+                            media_type,
+                            test_track(0, 1..=sectors, size_code),
+                            test_track(1, 1..=sectors, size_code),
+                        ),
+                        command: (0x50, device),
+                        first: (0, sectors),
+                        bytes: 128 << size_code,
+                        result: if readable { 0x00 } else { 0xE0 },
+                        transferred: usize::from(readable),
                     };
                     check_transfer_case(machine_model, &case);
                 }
@@ -1789,6 +1828,296 @@ mod tests {
         let result = int1bh_floppy_call(&mut bus, (0x76, device), (0, 0, 1, 2), 18 * 512);
         assert_eq!(result, 0x00);
         assert_eq!(bus.read_byte(0x0002_0000 + 17 * 512), 18);
+    }
+
+    #[test]
+    fn hle_bootstrap_selects_the_modes_of_the_boot_disk_in_a_three_mode_drive() {
+        let high = |sectors, size_code| {
+            test_floppy_from_tracks(test_track(0, 1..=sectors, size_code), Vec::new())
+        };
+        let double =
+            || test_floppy_of_media(D88MediaType::Disk2DD, test_track(0, 1..=8, 2), Vec::new());
+        for (name, floppy, device, media, access_mode, interface_flag) in [
+            ("2HD", high(8, 3), 0x90, 0xFB, 0xFE, 0x02),
+            ("1.44 MB", high(18, 2), 0x30, 0xFB, 0xFF, 0x02),
+            ("2DD", double(), 0x70, 0xF8, 0xEE, 0x00),
+        ] {
+            for machine_model in [MachineModel::PC9821AS, MachineModel::PC9821AP] {
+                let mut bus = test_boot(machine_model, [floppy.clone()], None);
+                assert_eq!(bus.memory.state.ram[0x0584], device, "{name}");
+                assert_eq!(bus.io_read_byte(0xBE), media, "{name}");
+                assert_eq!(bus.io_read_byte(0x04BE), access_mode, "{name}");
+                assert_eq!(
+                    bus.memory.state.ram[0x0500] & 0x02,
+                    interface_flag,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_floppy_disk_leaves_the_1mb_interface_of_a_three_mode_drive() {
+        let empty = |media_type, sectors| {
+            let mut track = test_track(0, 1..=sectors, 2);
+            for sector in &mut track {
+                sector.data.fill(0);
+            }
+            test_floppy_of_media(media_type, track, Vec::new())
+        };
+        let geometry = HddGeometry {
+            cylinders: 153,
+            heads: 4,
+            sectors_per_track: 17,
+            sector_size: 512,
+        };
+        let hard_disk = || {
+            let data = vec![0xF4; geometry.total_bytes() as usize];
+            HddImage::from_raw(geometry, HddFormat::Hdi, data)
+        };
+        for machine_model in [MachineModel::PC9821AS, MachineModel::PC9821AP] {
+            for floppy in [
+                empty(D88MediaType::Disk2DD, 8),
+                empty(D88MediaType::Disk2HD, 18),
+                test_floppy_of_media(D88MediaType::Disk2DD, Vec::new(), Vec::new()),
+            ] {
+                // The HLE DOS boots without another device.
+                for hard_disk in [Some(hard_disk()), None] {
+                    let boots_dos = hard_disk.is_none();
+                    let mut bus = test_boot(machine_model, [floppy.clone()], hard_disk);
+                    assert_eq!(bus.dos.is_some(), boots_dos);
+                    let boot_device = if boots_dos { 0x90 } else { 0x80 };
+                    assert_eq!(bus.memory.state.ram[0x0584], boot_device);
+                    assert_eq!(bus.io_read_byte(0xBE), 0xFB);
+                    assert_eq!(bus.io_read_byte(0x04BE), 0xFE);
+                    assert_eq!(bus.memory.state.ram[0x0500] & 0x02, 0x02);
+                    assert_eq!(bus.ram_read_u16(0x055C) & 0xF00F, 0x0003);
+                    let mask = bus.pic.state.chips[1].imr;
+                    assert_eq!(mask & 0x08, 0x00, "the 1 MB interrupt is unmasked");
+                    assert_eq!(mask & 0x04, 0x04, "the 640 KB interrupt is masked");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_call_for_the_other_interface_of_a_three_mode_drive_changes_nothing() {
+        for machine_model in [MachineModel::PC9821AS, MachineModel::PC9821AP] {
+            for (is_1mb, accepted, media, devices) in [
+                (true, 0x30, 0xFB, [0x70, 0xF0, 0x50].as_slice()),
+                (false, 0x70, 0xF8, &[0x10, 0x30, 0x90, 0xB0, 0x50]),
+                (false, 0xF0, 0xFA, &[0x10, 0x30, 0x90, 0xB0, 0x50]),
+            ] {
+                let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+                bus.pic.state.chips[1].imr = 0x00;
+                let floppy = test_floppy_from_tracks(test_track(0, 1..=18, 2), Vec::new());
+                bus.insert_floppy(0, floppy, None);
+                bus.select_floppy_interface_mode(is_1mb);
+                let accepted_result =
+                    int1bh_floppy_call(&mut bus, (0x04, accepted), (0, 0, 0, 0), 0);
+                assert!(accepted_result < 0x20, "{accepted:02X}h");
+                assert_eq!(bus.io_read_byte(0xBE), media);
+                let access_modes = |bus: &Pc9801Bus<NoTrace>| {
+                    let port = bus.three_mode_port.as_ref().expect("the port exists");
+                    port.state.clone()
+                };
+                let port_state = access_modes(&bus);
+                let floppy_state = bus.floppy.capture_state().expect("the state is complete");
+                let work_area = bus.memory.state.ram[0x0400..0x0600].to_vec();
+                for &device in devices {
+                    for command in 0x00..=0xFF {
+                        let name = format!("{machine_model:?} {command:02X}h {device:02X}h");
+                        let result =
+                            int1bh_floppy_call(&mut bus, (command, device), (0, 0, 1, 2), 512);
+                        assert_eq!(result, 0x40, "{name}");
+                        let flags = bus.read_byte(super::iret_stack_base(&TestCpu::default()) + 4);
+                        assert_eq!(flags & 0x01, 0x01, "{name}, carry");
+                        assert_eq!(bus.io_read_byte(0xBE), media, "{name}");
+                        assert_eq!(access_modes(&bus), port_state, "{name}");
+                        assert_eq!(
+                            bus.floppy.capture_state().expect("the state is complete"),
+                            floppy_state,
+                            "{name}"
+                        );
+                        assert_eq!(
+                            bus.memory.state.ram[0x0400..0x0600],
+                            work_area,
+                            "{name}, work area"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_call_selects_the_access_mode_of_its_device_type() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::Low, 48_000);
+        bus.insert_floppy(
+            0,
+            test_floppy_from_tracks(test_track(0, 1..=18, 2), Vec::new()),
+            None,
+        );
+        for (device, media, access_mode, result) in [
+            (0x10, 0xF9, 0xFE, 0xE0),
+            (0x30, 0xFB, 0xFF, 0x00),
+            (0x90, 0xFB, 0xFE, 0xE0),
+            (0xB0, 0xFB, 0xFF, 0x00),
+        ] {
+            let read = int1bh_floppy_call(&mut bus, (0x56, device), (0, 0, 1, 2), 512);
+            assert_eq!(read, result, "{device:02X}h");
+            assert_eq!(bus.io_read_byte(0xBE), media, "{device:02X}h");
+            assert_eq!(bus.io_read_byte(0x04BE), access_mode, "{device:02X}h");
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_sense_reports_the_capabilities_for_the_active_interface() {
+        for machine_model in [MachineModel::PC9821AS, MachineModel::PC9821AP] {
+            for (is_1mb, device, results) in [
+                (true, 0x90, [0x01, 0x09, 0x0D]),
+                (true, 0xF0, [0x40, 0x40, 0x40]),
+                (false, 0x90, [0x40, 0x40, 0x40]),
+                (false, 0xF0, [0x01, 0x09, 0x09]),
+                (false, 0x70, [0x07, 0x0F, 0x0F]),
+            ] {
+                let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+                bus.pic.state.chips[1].imr = 0x00;
+                bus.select_floppy_interface_mode(is_1mb);
+                let floppy = test_floppy_from_tracks(test_track(0, 1..=8, 3), Vec::new());
+                bus.insert_floppy(0, floppy, None);
+                for (command, expected) in [0x04, 0x84, 0xC4].into_iter().zip(results) {
+                    assert_eq!(
+                        int1bh_floppy_call(&mut bus, (command, device), (0, 0, 0, 0), 0),
+                        expected,
+                        "{machine_model:?} 1 MB {is_1mb} {command:02X}h {device:02X}h"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_mode_functions_store_the_modes_of_the_units() {
+        for (machine_model, command, device, addresses) in [
+            (MachineModel::PC9801RS, 0x0E, 0x12, [0xF2, 0xFF]),
+            (MachineModel::PC9801RS, 0x8E, 0x12, [0x2F, 0xFF]),
+            (MachineModel::PC9801RS, 0x0E, 0x92, [0xF2, 0xFF]),
+            (MachineModel::PC9801RS, 0x8E, 0xF1, [0xFF, 0x1F]),
+            (MachineModel::PC9801RS, 0x0E, 0x32, [0xFF, 0xFF]),
+            (MachineModel::PC9821AP, 0x0E, 0x32, [0xF2, 0xFF]),
+            (MachineModel::PC9821AP, 0x8E, 0xB2, [0x2F, 0xFF]),
+            (MachineModel::PC9821AP, 0x0E, 0x71, [0xFF, 0xF1]),
+            (MachineModel::PC9821AP, 0x8E, 0xF1, [0xFF, 0x1F]),
+            (MachineModel::PC9801F, 0x0E, 0x71, [0xFF, 0xFF]),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+            bus.pic.state.chips[1].imr = 0x00;
+            bus.memory.state.ram[0x0493] = 0xFF;
+            bus.memory.state.ram[0x05CA] = 0xFF;
+            bus.select_floppy_interface_mode(device & 0x40 == 0);
+            let result = int1bh_floppy_call(&mut bus, (command, device), (0, 0, 0, 0), 0);
+            assert_eq!(result, 0x00);
+            assert_eq!(
+                [0x0493, 0x05CA].map(|address| bus.memory.state.ram[address]),
+                addresses,
+                "{machine_model:?} {command:02X}h {device:02X}h"
+            );
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_initialize_functions_set_the_modes_and_the_attention_flag() {
+        use MachineModel::{PC9801F, PC9801RS, PC9821AP};
+        for (machine_model, is_1mb, command, device, modes, attention, result) in [
+            (PC9801RS, true, 0x03, 0x90, [0xFF, 0x00], 0x00, 0x00),
+            (PC9801RS, true, 0x03, 0x10, [0xFF, 0x00], 0x00, 0x00),
+            (PC9801RS, true, 0x03, 0x30, [0x00, 0x00], 0x00, 0x00),
+            (PC9801RS, true, 0x83, 0x90, [0x00, 0x00], 0x00, 0x00),
+            (PC9801RS, true, 0x83, 0xF0, [0x00, 0x00], 0x00, 0x00),
+            (PC9801RS, false, 0x03, 0x70, [0x00, 0xFF], 0x00, 0x00),
+            (PC9801RS, false, 0x83, 0x70, [0x00, 0x00], 0x04, 0x00),
+            (PC9801RS, false, 0x83, 0xF0, [0x00, 0x00], 0x04, 0x00),
+            (PC9821AP, true, 0x03, 0x90, [0xFF, 0x00], 0x00, 0x00),
+            (PC9821AP, true, 0x03, 0xB0, [0xFF, 0x00], 0x00, 0x00),
+            (PC9821AP, true, 0x83, 0xF0, [0x00, 0x00], 0x00, 0x40),
+            (PC9821AP, false, 0x03, 0xF0, [0x00, 0xFF], 0x00, 0x00),
+            (PC9821AP, false, 0x83, 0x70, [0x00, 0x00], 0x04, 0x00),
+            (PC9801F, false, 0x03, 0x70, [0x00, 0x00], 0x00, 0x00),
+            (PC9801F, false, 0x83, 0x70, [0x00, 0x00], 0x00, 0x00),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+            bus.pic.state.chips[1].imr = 0x00;
+            bus.memory.state.ram[0x0493] = 0x00;
+            bus.memory.state.ram[0x05CA] = 0x00;
+            bus.select_floppy_interface_mode(is_1mb);
+            if !is_1mb {
+                let track = test_track(0, 1..=8, 2);
+                let floppy = test_floppy_of_media(D88MediaType::Disk2DD, track, Vec::new());
+                bus.insert_floppy(0, floppy, None);
+            }
+            let name = format!("{machine_model:?} 1 MB {is_1mb} {command:02X}h {device:02X}h");
+            let call_result = int1bh_floppy_call(&mut bus, (command, device), (0, 0, 0, 0), 0);
+            assert_eq!(call_result, result, "{name}");
+            let stored = [0x0493, 0x05CA].map(|address| bus.memory.state.ram[address]);
+            assert_eq!(stored, modes, "{name}");
+            assert_eq!(bus.memory.state.ram[0x0500] & 0x04, attention, "{name}");
+
+            let initialize = int1bh_floppy_call(&mut bus, (0x03, device), (0, 0, 0, 0), 0);
+            assert_eq!(initialize, result, "{name}");
+            let kept = bus.memory.state.ram[0x0500] & 0x04;
+            assert_eq!(kept, attention, "{name}, 03h keeps the flag");
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_sense_reports_the_modes_of_a_640k_drive() {
+        for (machine_model, modes, device, results) in [
+            (MachineModel::PC9801RS, 0xFF, 0x10, [0x05, 0x0D, 0x0D]),
+            (MachineModel::PC9821AP, 0xFF, 0x10, [0x05, 0x0D, 0x0D]),
+            (MachineModel::PC9801RS, 0xEF, 0x10, [0x01, 0x09, 0x09]),
+            (MachineModel::PC9821AP, 0xEF, 0x10, [0x01, 0x09, 0x0D]),
+            (MachineModel::PC9801RS, 0xFE, 0x10, [0x04, 0x0C, 0x0C]),
+            (MachineModel::PC9801VM, 0xFF, 0x70, [0x07, 0x0F, 0x0F]),
+            (MachineModel::PC9801VX, 0xFF, 0x70, [0x07, 0x0F, 0x0F]),
+            (MachineModel::PC9801RS, 0xFF, 0x70, [0x07, 0x0F, 0x0F]),
+            (MachineModel::PC9801RA, 0xFF, 0x70, [0x07, 0x0F, 0x0F]),
+            (MachineModel::PC9801RS, 0xFF, 0xF0, [0x01, 0x09, 0x09]),
+            (MachineModel::PC9801RS, 0x00, 0xF0, [0x01, 0x09, 0x09]),
+            (MachineModel::PC9801F, 0xFF, 0x70, [0x01, 0x01, 0x01]),
+            (MachineModel::PC9801RS, 0x00, 0x90, [0x01, 0x09, 0x09]),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+            bus.pic.state.chips[1].imr = 0x00;
+            bus.memory.state.ram[0x0493] = modes;
+            bus.memory.state.ram[0x05CA] = modes;
+            let floppy =
+                test_floppy_of_media(D88MediaType::Disk2DD, test_track(0, 1..=8, 2), Vec::new());
+            bus.insert_floppy(0, floppy, None);
+            for (command, expected) in [0x04, 0x84, 0xC4].into_iter().zip(results) {
+                assert_eq!(
+                    int1bh_floppy_call(&mut bus, (command, device), (0, 0, 0, 0), 0),
+                    expected,
+                    "{machine_model:?} {command:02X}h {device:02X}h {modes:02X}h"
+                );
+            }
+        }
+
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801RS, CpuMode::Low, 48_000);
+        bus.pic.state.chips[1].imr = 0x00;
+        bus.memory.state.ram[0x0500] |= 0x04;
+        bus.insert_floppy(
+            0,
+            test_floppy_of_media(D88MediaType::Disk2DD, test_track(0, 1..=8, 2), Vec::new()),
+            None,
+        );
+        let sense = int1bh_floppy_call(&mut bus, (0x04, 0x70), (0, 0, 0, 0), 0);
+        assert_eq!(sense, 0x05, "the attention interrupts are enabled");
+
+        let floppy = test_floppy_from_tracks(test_track(0, 1..=8, 3), Vec::new());
+        bus.insert_floppy(0, floppy, None);
+        let sense = int1bh_floppy_call(&mut bus, (0x84, 0xF0), (0, 0, 0, 0), 0);
+        assert_eq!(sense, 0x01, "a 2HD disk selects the 1 MB interface");
     }
 
     #[test]

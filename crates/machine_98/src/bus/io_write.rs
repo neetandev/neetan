@@ -414,6 +414,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 self.floppy.set_fdc_media(value);
                 self.update_floppy_motor();
             }
+            // Access mode of the drives with 1.44 MB access.
+            0x04BE if self.three_mode_port.is_some() => {
+                if let Some(port) = self.three_mode_port.as_mut() {
+                    port.write(value);
+                }
+            }
 
             // A20 gate enable + restore V30 native mode (no reset).
             0xF2 => {

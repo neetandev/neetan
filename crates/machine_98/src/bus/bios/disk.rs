@@ -6,14 +6,20 @@ use device::{
         FloppyImage,
         d88::{D88Sector, SectorDefect},
     },
-    floppy_drive::{MediaDensity, TrackEncoding, disk_access::recorded_density},
+    floppy_drive::{
+        TrackEncoding,
+        disk_access::{recorded_access_mode, recorded_density},
+    },
     upd765a_fdc::{
         CMD_READ_DATA, CMD_READ_DIAGNOSTIC,
         sequencer::{MAX_SIZE_CODE, data_field_read_bytes},
     },
 };
 
-use super::super::Pc9801Bus;
+use super::super::{
+    Pc9801Bus,
+    fdc_execution::{BIOS_FLAG, bios_media_density},
+};
 use crate::{
     TraceSink,
     memory::{FORMAT_TABLE_2DD, FORMAT_TABLE_2HD, FORMAT_TABLE_1440K},
@@ -64,6 +70,24 @@ const F2DD_POINTER: usize = 0x05CC;
 
 /// Work area address of the far pointer to the 1 MB format tables.
 const F2HD_POINTER: usize = 0x05F8;
+
+/// Work area address of the 640 KB drive modes in the 1 MB interface mode.
+const F2HD_MODE: usize = 0x0493;
+
+/// Work area address of the 640 KB drive modes in the 640 KB interface mode.
+const F2DD_MODE: usize = 0x05CA;
+
+/// BIOS flag of the attention interrupts in the 640 KB interface mode.
+const BIOS_FLAG_ATTENTION_INTERRUPT: u8 = 0x04;
+
+/// INT 1Bh sense bit of a drive in the mode for two sides.
+const SENSE_TWO_SIDES: u8 = 0x01;
+
+/// INT 1Bh sense bit of device type 70h without attention interrupts.
+const SENSE_NO_ATTENTION: u8 = 0x02;
+
+/// INT 1Bh sense bit of a 640 KB drive in the mode for 80 cylinders.
+const SENSE_80_CYLINDERS: u8 = 0x04;
 
 /// Bytes of the format table entries of one size code.
 const FORMAT_TABLE_SIZE_CODE_STRIDE: u16 = 8;
@@ -154,10 +178,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// without the FDC. The FDC interrupt handler of the real BIOS takes every
     /// pending drive status of the interface after each command. The HLE path
     /// takes them before the command, so the ready line polling of the FDC
-    /// reports the next disk swap. A masked interrupt of the 640 KB FDC
-    /// rejects every call for it.
+    /// reports the next disk swap.
     fn int1bh_fdd(&mut self, cpu: &mut impl Cpu, function: u8) {
-        if cpu.al() & 0xF0 == 0x70 && self.fdc_640k_calls_rejected() {
+        if self.fdd_call_rejected(cpu.al()) {
             self.write_result_ah_cf(cpu, FDD_RESULT_EQUIPMENT_CHECK);
             return;
         }
@@ -166,8 +189,28 @@ impl<T: TraceSink> Pc9801Bus<T> {
         } else {
             self.drain_fdc_640k_statuses();
         }
+        self.select_bios_access_mode(cpu.al(), usize::from(cpu.al() & 0x03));
         let result_ah = self.int1bh_fdd_dispatch(cpu, function);
         self.write_result_ah_cf(cpu, result_ah);
+    }
+
+    /// Returns whether the BIOS rejects every call for a device type. A masked
+    /// interrupt of the 640 KB FDC rejects device type 70h. The models with
+    /// 1.44 MB drives accept only the device types of the active interface.
+    fn fdd_call_rejected(&self, device: u8) -> bool {
+        let device_type = device & 0xF0;
+        if device_type == 0x70 && self.fdc_640k_calls_rejected() {
+            return true;
+        }
+        if !self.machine_model.has_1440k_floppy_drives() {
+            return false;
+        }
+        let interface_is_1mb = self.floppy.port_exc_is_1mb();
+        match device_type {
+            0x10 | 0x30 | 0x90 | 0xB0 => !interface_is_1mb,
+            0x70 | 0xF0 => interface_is_1mb,
+            _ => true,
+        }
     }
 
     /// Returns whether the BIOS rejects the calls for the 640 KB FDC. The
@@ -227,6 +270,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     disk_equip = (disk_equip & 0x0FFF) | (equip << 12);
                 }
                 self.ram_write_u16(0x055C, disk_equip);
+                self.initialize_fdd_modes(ah, da);
 
                 0x00
             }
@@ -236,7 +280,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 if !self.floppy.has_drive(drive) {
                     0x60 | capabilities
                 } else {
-                    let mut result = 0x01 | capabilities;
+                    let mut result = self.fdd_sense_mode(cpu.al(), drive) | capabilities;
                     if self.floppy.is_write_protected(drive) {
                         result |= 0x10;
                     }
@@ -262,19 +306,17 @@ impl<T: TraceSink> Pc9801Bus<T> {
             0x01 => self.int1bh_fdd_verify(&call, drive),
             0x0D => self.int1bh_fdd_format(&call, drive),
             0x0E => {
-                // Set density.
+                self.set_fdd_operation_mode(ah, cpu.al());
                 0x00
             }
             _ => FDD_RESULT_EQUIPMENT_CHECK,
         }
     }
 
-    /// Returns the drive capability bits of the INT 1Bh sense (04h) with `ax`.
-    /// The bits are independent of the disk. 84h and C4h report a drive for
-    /// 1 MB and 640 KB disks in bit 3. C4h reports a drive with 1.44 MB access
-    /// in bit 2. The PC-9801F has separate drives for 1 MB and 640 KB.
-    pub(in crate::bus) fn fdd_sense_capabilities(&self, ax: u16, drive: usize) -> u8 {
-        let dual_mode_drives = match self.machine_model {
+    /// Returns whether the drives of the 1 MB interface take 640 KB disks. The
+    /// PC-9801F has separate drives for 1 MB and 640 KB.
+    fn has_dual_mode_floppy_drives(&self) -> bool {
+        match self.machine_model {
             MachineModel::PC9801F => false,
             MachineModel::PC9801VM
             | MachineModel::PC9801VX
@@ -282,12 +324,105 @@ impl<T: TraceSink> Pc9801Bus<T> {
             | MachineModel::PC9801RA
             | MachineModel::PC9821AS
             | MachineModel::PC9821AP => true,
+        }
+    }
+
+    /// Returns the work area address of the 640 KB drive modes of the interface
+    /// that a device type uses. The PC-9801F has no such modes. Device types
+    /// 30h and B0h need 1.44 MB drives.
+    fn fdd_mode_address(&self, device: u8) -> Option<usize> {
+        if !self.has_dual_mode_floppy_drives() {
+            return None;
+        }
+        match device & 0xF0 {
+            0x10 | 0x90 => Some(F2HD_MODE),
+            0x30 | 0xB0 if self.machine_model.has_1440k_floppy_drives() => Some(F2HD_MODE),
+            0x70 | 0xF0 => Some(F2DD_MODE),
+            _ => None,
+        }
+    }
+
+    /// Updates the drive modes for the INT 1Bh functions 03h and 83h. 03h
+    /// selects two sides and 80 cylinders for all units of the interface. 83h
+    /// enables the attention interrupts of the active 640 KB interface.
+    fn initialize_fdd_modes(&mut self, ah: u8, device: u8) {
+        let Some(address) = self.fdd_mode_address(device) else {
+            return;
         };
+        if ah & 0x80 == 0 {
+            self.memory.state.ram[address] = 0xFF;
+        } else if address == F2DD_MODE && self.fdc_640k_active() {
+            self.memory.state.ram[BIOS_FLAG] |= BIOS_FLAG_ATTENTION_INTERRUPT;
+        }
+    }
+
+    /// Returns whether the 640 KB interface is active and its FDC interrupt is
+    /// unmasked.
+    fn fdc_640k_active(&self) -> bool {
+        !self.floppy.port_exc_is_1mb() && !self.fdc_640k_calls_rejected()
+    }
+
+    /// Stores the drive modes of the INT 1Bh functions 0Eh and 8Eh. The low
+    /// nibble of `al` holds one bit per unit. 0Eh sets the modes for two sides
+    /// and 8Eh sets the modes for 80 cylinders.
+    fn set_fdd_operation_mode(&mut self, ah: u8, al: u8) {
+        let Some(address) = self.fdd_mode_address(al) else {
+            return;
+        };
+        let mode = &mut self.memory.state.ram[address];
+        *mode = if ah & 0x80 != 0 {
+            *mode & 0x0F | al << 4
+        } else {
+            *mode & 0xF0 | al & 0x0F
+        };
+    }
+
+    /// Returns the mode bits of the INT 1Bh sense of a drive with a disk. Bit 0
+    /// reports two sides. The 640 KB device types of the dual mode drives take
+    /// it from the work area, together with the mode for 80 cylinders in bit 2.
+    /// Device type 70h reports disabled attention interrupts in bit 1.
+    fn fdd_sense_mode(&self, device: u8, drive: usize) -> u8 {
+        let mode_address = match (device & 0xF0, self.fdd_mode_address(device)) {
+            (0x10 | 0x70, Some(address)) => address,
+            _ => return SENSE_TWO_SIDES,
+        };
+        let ram = &self.memory.state.ram;
+        let attention_enabled = ram[BIOS_FLAG] & BIOS_FLAG_ATTENTION_INTERRUPT != 0;
+        let attention = if mode_address == F2DD_MODE && !attention_enabled {
+            SENSE_NO_ATTENTION
+        } else {
+            0
+        };
+        let mode = ram[mode_address] >> drive;
+        let sides = if mode & 0x01 != 0 { SENSE_TWO_SIDES } else { 0 };
+        let cylinders = if mode & 0x10 != 0 {
+            SENSE_80_CYLINDERS
+        } else {
+            0
+        };
+        sides | cylinders | attention
+    }
+
+    /// Returns the drive capability bits of the INT 1Bh sense (04h) with `ax`.
+    /// The bits are independent of the disk. 84h and C4h report a drive for
+    /// 1 MB and 640 KB disks in bit 3. C4h reports a drive with 1.44 MB access
+    /// in bit 2 for the device types of the 1 MB interface. The device types of
+    /// the 640 KB interface have capability bits while it is active.
+    pub(in crate::bus) fn fdd_sense_capabilities(&self, ax: u16, drive: usize) -> u8 {
         let equipped = self.floppy.fdc_1mb().state.drive_equipped & (1 << drive) != 0;
-        if !dual_mode_drives || !equipped || (ax & 0x8F40) != 0x8400 {
+        let device_uses_1mb_interface = matches!(ax & 0xF0, 0x10 | 0x30 | 0x90 | 0xB0);
+        let device_uses_640k_interface = matches!(ax & 0xF0, 0x70 | 0xF0);
+        if !self.has_dual_mode_floppy_drives()
+            || !equipped
+            || ax & 0x8F00 != 0x8400
+            || !(device_uses_1mb_interface || device_uses_640k_interface && self.fdc_640k_active())
+        {
             return 0x00;
         }
-        if ax & 0x4000 != 0 && self.machine_model.has_1440k_floppy_drives() {
+        if ax & 0x4000 != 0
+            && device_uses_1mb_interface
+            && self.machine_model.has_1440k_floppy_drives()
+        {
             0x0C
         } else {
             0x08
@@ -646,15 +781,15 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Returns the disk in a drive when it was recorded with the density of the
-    /// device type in AL.
-    fn fdd_image(&self, call: &FddCall, drive: usize) -> Option<&FloppyImage> {
-        let density = match call.device & 0xF0 {
-            0x10 | 0x50 | 0x70 => MediaDensity::Double,
-            _ => MediaDensity::High,
-        };
-        self.floppy
-            .drive(drive)
-            .filter(|image| recorded_density(image) == density)
+    /// device type in AL. A drive with 1.44 MB access also needs the access mode
+    /// of the track.
+    fn fdd_image(&self, call: &FddCall, drive: usize, track_index: usize) -> Option<&FloppyImage> {
+        self.floppy.drive(drive).filter(|image| {
+            recorded_density(image) == bios_media_density(call.device)
+                && self
+                    .floppy_access_mode(drive)
+                    .is_none_or(|mode| mode == recorded_access_mode(image, track_index))
+        })
     }
 
     /// Returns whether a sector has the recording mode of the call. Image
@@ -670,7 +805,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Returns the slots of the sectors on a track whose ID field the call can
     /// read: the density, the recording mode and the ID address mark fit.
     fn fdd_readable_slots(&self, call: &FddCall, drive: usize, track_index: usize) -> Vec<usize> {
-        let Some(image) = self.fdd_image(call, drive) else {
+        let Some(image) = self.fdd_image(call, drive, track_index) else {
             return Vec::new();
         };
         (0..image.sector_count(track_index))
@@ -695,7 +830,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         drive: usize,
         position: &FddSectorPosition,
     ) -> Option<(usize, usize)> {
-        let image = self.fdd_image(call, drive)?;
+        let image = self.fdd_image(call, drive, position.track_index)?;
         let (track_index, _) = image.find_readable_sector_slot_near_track_index(
             position.track_index,
             position.cylinder,

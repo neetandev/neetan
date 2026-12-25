@@ -14,6 +14,7 @@ mod hdd;
 mod init;
 mod io_read;
 mod io_write;
+mod three_mode_port;
 
 use std::path::PathBuf;
 
@@ -67,6 +68,7 @@ use software_renderer::{
 };
 use stack_vec::StackVec;
 use step_synthesis::{Clock, StereoMixer, StereoMixerState};
+use three_mode_port::ThreeModePort;
 
 use crate::{
     NoTrace, TraceSink,
@@ -357,6 +359,7 @@ pub(crate) struct Pc9801BusState {
     gdc_master: device::upd7220_gdc::GdcState,
     gdc_slave: device::upd7220_gdc::GdcState,
     floppy: device::upd765a_fdc::FloppyControllerState,
+    three_mode_port: Option<three_mode_port::ThreeModePortState>,
     floppy_drives: [device::floppy_drive::FloppyDriveState; 4],
     fdc_sequencers: [device::upd765a_fdc::sequencer::FdcSequencerState; 2],
     fdd640k_hle: device::fdd640k_hle::Fdd640kHleState,
@@ -463,6 +466,8 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
     gdc_slave: Gdc,
     /// PC-98 floppy controller (both FDC interfaces + drive storage).
     floppy: FloppyController,
+    /// Port 04BEh of the models with 1.44 MB floppy drives.
+    three_mode_port: Option<ThreeModePort>,
     /// The four floppy disk drives with their spindles.
     floppy_drives: [FloppyDrive; 4],
     /// Execution phase sequencers of the 1MB and the 640KB FDC interface.
@@ -2236,6 +2241,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             gdc_master: self.gdc_master.capture_state(),
             gdc_slave: self.gdc_slave.capture_state(),
             floppy: self.floppy.capture_state()?,
+            three_mode_port: self.three_mode_port.as_ref().map(|port| port.state.clone()),
             floppy_drives: std::array::from_fn(|drive| self.floppy_drives[drive].capture_state()),
             fdc_sequencers: std::array::from_fn(|interface| {
                 self.fdc_sequencers[interface].capture_state()
@@ -2376,6 +2382,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             || state.memory.address_mask != self.memory.state.address_mask
             || state.memory.pegc_vram.is_some() != self.memory.state.pegc_vram.is_some()
             || state.memory.shadow_ram.is_some() != self.memory.state.shadow_ram.is_some()
+            || state.three_mode_port.is_some() != self.three_mode_port.is_some()
             || state.soundboard_14.is_some() != self.soundboard_14.is_some()
             || state.soundboard_26k.is_some() != self.soundboard_26k.is_some()
             || state.soundboard_86.is_some() != self.soundboard_86.is_some()
@@ -2406,6 +2413,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         self.mixer.validate_state(&state.mixer)?;
         self.validate_bus_timing_state(&state)?;
+        if let Some(port_state) = &state.three_mode_port {
+            port_state.validate()?;
+        }
         for sequencer_state in &state.fdc_sequencers {
             FdcSequencer::validate_state(sequencer_state)?;
         }
@@ -2521,6 +2531,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.rtc.state = state.rtc;
             self.mouse_ppi.state = state.mouse_ppi;
             self.mouse_timer_setting = state.mouse_timer_setting;
+            if let (Some(port), Some(port_state)) =
+                (self.three_mode_port.as_mut(), state.three_mode_port)
+            {
+                port.state = port_state;
+            }
             self.sdip.state = state.sdip;
             self.bios.restore_state(state.bios);
             self.bios_interval_timer_active = state.bios_interval_timer_active;
