@@ -648,17 +648,45 @@ fn x68k_blank_hdd_mounts_and_saves_as_hdf() {
 
 /// Floppy cases: the model, the floppy type, the container the model takes,
 /// the format of the mount, and the FAT12 layout of the family.
-fn floppy_cases() -> [(
+fn floppy_cases() -> Vec<(
     MachineSelection,
     FddType,
     FloppyContainer,
     &'static str,
     FloppyLayout,
-); 4] {
-    [
+)> {
+    vec![
         (
             MachineSelection::Pc98(MachineModel::PC9801VM),
             FddType::Hd2,
+            FloppyContainer::D88,
+            "D88",
+            FloppyLayout::Pc98,
+        ),
+        (
+            MachineSelection::Pc98(MachineModel::PC9801VM),
+            FddType::Dd2Fmt512,
+            FloppyContainer::D88,
+            "D88",
+            FloppyLayout::Pc98,
+        ),
+        (
+            MachineSelection::Pc98(MachineModel::PC9801VM),
+            FddType::Dd2Fmt720,
+            FloppyContainer::D88,
+            "D88",
+            FloppyLayout::Pc98,
+        ),
+        (
+            MachineSelection::Pc98(MachineModel::PC9801VM),
+            FddType::Hc2,
+            FloppyContainer::D88,
+            "D88",
+            FloppyLayout::Pc98,
+        ),
+        (
+            MachineSelection::Pc98(MachineModel::PC9821AP),
+            FddType::Hd2Fmt144,
             FloppyContainer::D88,
             "D88",
             FloppyLayout::Pc98,
@@ -672,7 +700,21 @@ fn floppy_cases() -> [(
         ),
         (
             at_selection(),
+            FddType::Hc2,
+            FloppyContainer::Raw,
+            "IMG",
+            FloppyLayout::At,
+        ),
+        (
+            at_selection(),
             FddType::Dd2Fmt720,
+            FloppyContainer::Raw,
+            "IMG",
+            FloppyLayout::At,
+        ),
+        (
+            at_selection(),
+            FddType::D2Fmt360,
             FloppyContainer::Raw,
             "IMG",
             FloppyLayout::At,
@@ -680,6 +722,34 @@ fn floppy_cases() -> [(
         (
             "fmtowns".parse().expect("FM Towns model"),
             FddType::Hd2,
+            FloppyContainer::D88,
+            "D88",
+            FloppyLayout::Towns,
+        ),
+        (
+            "fmtowns".parse().expect("FM Towns model"),
+            FddType::Dd2Fmt512,
+            FloppyContainer::D88,
+            "D88",
+            FloppyLayout::Towns,
+        ),
+        (
+            "fmtowns".parse().expect("FM Towns model"),
+            FddType::Dd2Fmt720,
+            FloppyContainer::D88,
+            "D88",
+            FloppyLayout::Towns,
+        ),
+        (
+            "fmtowns".parse().expect("FM Towns model"),
+            FddType::Hc2,
+            FloppyContainer::D88,
+            "D88",
+            FloppyLayout::Towns,
+        ),
+        (
+            "fmtownsiimx".parse().expect("FM Towns model"),
+            FddType::Hd2Fmt144,
             FloppyContainer::D88,
             "D88",
             FloppyLayout::Towns,
