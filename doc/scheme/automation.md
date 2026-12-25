@@ -208,14 +208,14 @@ See the joystick-control table in the API index for the `control` vocabulary.
   for a hard disk and as `blank:<type>.<extension>` for a floppy. It reports
   `format` as the image format: `HDI` for SASI and IDE, `H0` for SCSI,
   `HDF` for the X68000 sizes and `HDD` for the PC/AT sizes. A floppy takes the
-  container of the first blank floppy image of the model:
+  container of the first blank floppy image of its type on the model:
 
-  | Family                                             | Floppy format |
-  | -------------------------------------------------- | ------------- |
-  | PC-98, PC-88, PC-88VA, PC-6000, FM Towns, X1, FM-7 | `D88`         |
-  | MSX                                                | `DSK`         |
-  | X68000                                             | `XDF`         |
-  | PC/AT                                              | `IMG`         |
+  | Family                                             | Floppy format                                  |
+  | -------------------------------------------------- | ---------------------------------------------- |
+  | PC-98, PC-88, PC-88VA, PC-6000, FM Towns, X1, FM-7 | `D88`                                          |
+  | MSX                                                | `DSK`                                          |
+  | X68000                                             | `XDF` for `\|2hd\|`, `D88` for the other types |
+  | PC/AT                                              | `IMG`                                          |
 
 - `(media-format! machine type slot)` / `(media-format! machine type slot table)`
   -> `#t`. Formats the floppy or hard disk in `slot` in place. The guest sees

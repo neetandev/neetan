@@ -32,7 +32,7 @@ use crate::{
         FormatDataField, MountedFloppy,
         d88::{D88Sector, SectorDefect},
     },
-    floppy_drive::MediaDensity,
+    floppy_drive::{MediaDensity, disk_access::recorded_density},
     floppy_presence::{FloppyPresence, PresenceEdges},
 };
 
@@ -1553,6 +1553,16 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.complete_error(STATUS_RECORD_NOT_FOUND, now);
             return Wd17xxOutcome::default();
         }
+        if PLATFORM == WD17XX_PLATFORM_FM_TOWNS
+            && matches!(
+                self.command_type,
+                CommandType::ReadSector | CommandType::WriteSector | CommandType::ReadAddress
+            )
+            && !self.media_density_matches()
+        {
+            self.complete_error(STATUS_RECORD_NOT_FOUND, now);
+            return Wd17xxOutcome::default();
+        }
 
         match self.command_type {
             CommandType::Restore => {
@@ -1812,6 +1822,13 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 let medium_is_double_density = sector.mfm_flag & 0x40 == 0;
                 medium_is_double_density == self.double_density
             })
+    }
+
+    /// Returns whether the disk in the selected drive has the selected media
+    /// density.
+    fn media_density_matches(&self) -> bool {
+        self.reachable(self.drive_select)
+            .is_some_and(|mounted| recorded_density(mounted.image()) == self.media_density)
     }
 
     fn start_read_sector(&mut self, now: u64) -> Wd17xxOutcome {
@@ -2585,7 +2602,7 @@ mod tests {
         assert!(sector.data[2..].iter().all(|byte| *byte == 0));
     }
 
-    /// Builds a controller with the two-sector disk in drive 0.
+    /// Builds a controller with the two-sector 2HD disk in drive 0.
     fn towns_fdc_with_disk() -> Wd17xxFdc<WD17XX_PLATFORM_FM_TOWNS> {
         let mut fdc = Wd17xxFdc::new(CPU_CLOCK_HZ, TIMING);
         fdc.insert(
@@ -2594,6 +2611,7 @@ mod tests {
             POWER_ON_CYCLE,
             DELAY_CYCLES,
         );
+        fdc.set_media_density(MediaDensity::High, POWER_ON_CYCLE);
         fdc
     }
 
@@ -2601,6 +2619,31 @@ mod tests {
     fn run_command(fdc: &mut Wd17xxFdc<WD17XX_PLATFORM_FM_TOWNS>, command: u8) -> Wd17xxOutcome {
         fdc.write_command(command, 0);
         fdc.run_task(0)
+    }
+
+    #[test]
+    fn a_towns_disk_is_readable_only_at_its_density() {
+        for media_type in [D88MediaType::Disk2HD, D88MediaType::Disk2DD] {
+            let mut image = two_sector_image();
+            image.media_type = media_type;
+            let recorded = recorded_density(&image);
+            let mut fdc: Wd17xxFdc<WD17XX_PLATFORM_FM_TOWNS> = Wd17xxFdc::new(CPU_CLOCK_HZ, TIMING);
+            let mounted = MountedFloppy::new(image, None);
+            fdc.insert(0, mounted, POWER_ON_CYCLE, DELAY_CYCLES);
+            fdc.write_sector_register(1, 0);
+            for density in [MediaDensity::High, MediaDensity::Double] {
+                fdc.set_media_density(density, 0);
+                for command in [0x80, 0xA0, 0xC0] {
+                    let outcome = run_command(&mut fdc, command);
+                    let transfers = outcome.dma_read.is_some() || outcome.dma_write_len.is_some();
+                    assert_eq!(transfers, density == recorded, "{command:02X}");
+                    if density != recorded {
+                        assert_eq!(fdc.status, STATUS_RECORD_NOT_FOUND);
+                    }
+                    fdc.write_command(0xD0, 0);
+                }
+            }
+        }
     }
 
     #[test]
