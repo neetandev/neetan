@@ -36,23 +36,33 @@ const IPL_CALL_FLAGS: u16 = 0x0202;
 
 impl<T: TraceSink> Pc9801Bus<T> {
     /// Boots the disk in a floppy drive and returns whether it boots. The
-    /// models with 1.44 MB drives return to the 1 MB interface after a disk
+    /// models with dual mode drives return to the 1 MB interface after a disk
     /// that does not boot.
     fn try_boot_fdd(&mut self, cpu: &mut impl Cpu, drive: usize) -> bool {
+        if !self.floppy.has_drive(drive) {
+            return false;
+        }
         let boots = self.try_boot_floppy_disk(cpu, drive);
-        if !boots && self.machine_model.has_1440k_floppy_drives() {
-            self.select_floppy_interface(true);
-            self.select_bios_access_mode(0x90, drive);
+        if !boots {
+            self.select_default_floppy_interface();
         }
         boots
+    }
+
+    /// Selects the 1 MB interface and the 1 MB access mode of dual mode drives.
+    fn select_default_floppy_interface(&mut self) {
+        if !self.machine_model.has_dual_mode_floppy_drives() {
+            return;
+        }
+        self.select_floppy_interface(true);
+        for drive in 0..2 {
+            self.select_bios_access_mode(0x90, drive);
+        }
     }
 
     /// Selects the interface of the disk in a floppy drive and starts its boot
     /// sector. Returns whether the disk boots.
     fn try_boot_floppy_disk(&mut self, cpu: &mut impl Cpu, drive: usize) -> bool {
-        if !self.floppy.has_drive(drive) {
-            return false;
-        }
         let is_2hd = self
             .floppy
             .drive(drive)
@@ -119,7 +129,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Selects the 1 MB or the 640 KB interface of the floppy drives for the
-    /// disk in a drive. Port BEh of the models with 1.44 MB drives takes the
+    /// disk in a drive. Port BEh of the models with dual mode drives takes the
     /// mode. The equipment word lists the drives of the selected interface, and
     /// the slave PIC takes only the interrupt of its FDC. The PC-9801F keeps its
     /// interrupt mask.
@@ -268,6 +278,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
 
         // Boot device selection.
+        self.select_default_floppy_interface();
         match self.boot_device {
             BootDevice::Auto => {
                 // FDD 0-1 -> CD-ROM (IDE only) -> SASI HDD 0-1 -> IDE HDD 0-1.

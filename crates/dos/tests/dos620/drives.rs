@@ -112,8 +112,8 @@ fn fdd_autoexec_takes_drive_a_when_hdd_is_also_present() {
 
     let drive_b_daua = harness::read_byte(&machine.bus, IOSYS_BASE + 0x006C + 1);
     assert_eq!(
-        drive_b_daua, 0x00,
-        "Drive B: should be reserved when only one floppy is present, got {:#04X}",
+        drive_b_daua, 0x91,
+        "Drive B: should be the second FDD (0x91), got {:#04X}",
         drive_b_daua
     );
 

@@ -209,9 +209,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
             gdc_master: Gdc::new_master(clocks.cpu_clock_hz),
             gdc_slave: Gdc::new_slave(clocks.cpu_clock_hz),
             floppy: FloppyController::with_interface_control(
-                match machine_model.has_1440k_floppy_drives() {
-                    true => InterfaceControl::Software,
-                    false => InterfaceControl::MediumInDrive0,
+                match machine_model.has_dual_mode_floppy_drives() {
+                    true => InterfaceControl::DualModeDrives,
+                    false => InterfaceControl::SeparateDrives,
                 },
             ),
             three_mode_port: machine_model
@@ -994,7 +994,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.clear_pic_irq(MOUSE_TIMER_IRQ_LINE);
         self.update_mouse_timer(false);
 
-        self.initialize_three_mode_interface();
+        self.initialize_floppy_interface_mode();
         // FDC 1MB + 640K: post-Recalibrate state.
         self.floppy
             .initialize_boot_state(self.system_ppi.is_8mhz_lineage());
