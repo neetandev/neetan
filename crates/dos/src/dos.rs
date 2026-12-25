@@ -3,17 +3,20 @@
 use common::warn;
 
 use crate::{
-    BufferedInputState, CpuAccess, DriveIo, MemoryAccess, NeetanDos, SegmentRegister,
-    console_line::LineKey,
+    BufferedInputState, CpuAccess, DosState, DriveIo, FarPointer, MemoryAccess, NeetanDos,
+    STANDARD_OUTPUT_HANDLE, SegmentRegister,
+    console_line::{BACKSPACE, CARRIAGE_RETURN, LineKey, TAB},
     country, extended_error,
     filesystem::{self, fat_bpb::Bpb},
+    guest_call::GuestStep,
+    guest_character::GuestCharacterStep,
     layout, memory, process, set_iret_zf, tables,
     trace::{DosStdoutEvent, DosVectorEvent, route, source, suppression},
     version_gate,
 };
 
-/// Tab.
-const TAB: u8 = 0x09;
+/// Distance between two tab stops.
+const TAB_WIDTH: u8 = 8;
 
 /// Key code of SHIFT+HOME in the keyboard buffer.
 const SHIFT_HOME_KEY_CODE: u8 = 0xAE;
@@ -117,7 +120,8 @@ impl NeetanDos {
             0x0E => self.int21h_0eh_select_drive(cpu, memory),
             0x19 => self.int21h_19h_get_current_drive(cpu),
             0x1A => self.int21h_1ah_set_dta(cpu),
-            0x1C => self.int21h_1ch_get_alloc_info(cpu, memory, disk),
+            0x1B => self.int21h_1bh_get_default_allocation(cpu, memory, disk),
+            0x1C => self.int21h_1ch_get_allocation(cpu, memory, disk),
             0x1F => self.int21h_1fh_get_dpb_default(cpu, memory, disk),
             0x25 => self.int21h_25h_set_interrupt_vector(cpu, memory),
             0x29 => self.int21h_29h_parse_filename(cpu, memory),
@@ -225,7 +229,6 @@ impl NeetanDos {
             // Functions of MS-DOS 6.20 without an HLE handler.
             0x03..=0x05
             | 0x0F..=0x17
-            | 0x1B
             | 0x21..=0x24
             | 0x26..=0x28
             | 0x46
@@ -271,34 +274,41 @@ impl NeetanDos {
         cpu.set_ax((cpu.ax() & 0xFF00) | dl as u16);
     }
 
-    fn stdout_is_nul(&self, memory: &dyn MemoryAccess) -> bool {
-        let Ok(sft_index) = self.state.handle_to_sft_index(1, memory) else {
-            return false;
-        };
-        let Some(sft_addr) = self.state.sft_entry_addr(sft_index, memory) else {
-            return false;
-        };
-        let dev_info = memory.read_word(sft_addr + tables::SFT_ENT_DEV_INFO);
-        dev_info & tables::SFT_DEVINFO_NUL != 0
-    }
-
-    /// Writes one byte through the active console output path.
+    /// Writes one byte through the active output path of handle 1. A guest
+    /// driver gets one write request for each byte.
     pub(crate) fn write_stdout_byte(&mut self, memory: &mut dyn MemoryAccess, byte: u8) {
-        if self.stdout_route(memory).reaches_console() {
-            self.console_output().write_byte(memory, byte);
+        match self.stdout_route(memory) {
+            StdoutRoute::Console => self.console_output().write_byte(memory, byte),
+            StdoutRoute::Driver(device) => {
+                self.state.guest_requests.steps.push(GuestStep::Character(
+                    GuestCharacterStep::DeviceOutput { device, byte },
+                ));
+            }
+            StdoutRoute::Nul | StdoutRoute::Redirected | StdoutRoute::Suppressed => {}
         }
     }
 
     /// Writes one byte of a DOS kernel output function through the active
-    /// console output path. The text VRAM console gets a tab as spaces up to
-    /// the next tab stop.
+    /// output path. The text VRAM console and a guest driver get a tab as
+    /// spaces up to the next tab stop.
     pub(crate) fn write_stdout_kernel_byte(&mut self, memory: &mut dyn MemoryAccess, byte: u8) {
-        if byte == TAB && self.console_device.is_text_vram() {
-            for _ in 0..self.console.kernel_tab_spaces(memory) {
-                self.write_stdout_byte(memory, b' ');
-            }
+        let tab_spaces = if byte != TAB {
+            None
+        } else if let StdoutRoute::Driver(_) = self.stdout_route(memory) {
+            Some(TAB_WIDTH - self.state.output_column % TAB_WIDTH)
+        } else if self.console_device.is_text_vram() {
+            Some(self.console.kernel_tab_spaces(memory))
         } else {
-            self.write_stdout_byte(memory, byte);
+            None
+        };
+        self.state.output_column = column_behind(self.state.output_column, byte);
+        match tab_spaces {
+            Some(count) => {
+                for _ in 0..count {
+                    self.write_stdout_byte(memory, b' ');
+                }
+            }
+            None => self.write_stdout_byte(memory, byte),
         }
     }
 
@@ -306,10 +316,11 @@ impl NeetanDos {
         self.console.dos_trace.stdout_enabled.get()
     }
 
-    /// Decides where handle-1 console output routes. The console write path and
-    /// the trace both consume this single decision.
+    /// Decides where the output of the character functions to handle 1 goes.
     pub(crate) fn stdout_route(&self, memory: &dyn MemoryAccess) -> StdoutRoute {
-        route_for_character_device(memory, self.stdout_is_nul(memory))
+        self.state
+            .character_device_route(memory, STANDARD_OUTPUT_HANDLE)
+            .unwrap_or_else(|| console_route(memory))
     }
 
     /// Records a stdout routing event when the trace log is armed for it.
@@ -892,13 +903,18 @@ impl NeetanDos {
         self.get_dpb_for_drive(cpu, memory, drive_index);
     }
 
+    /// Returns the DPB of `drive_index` in DS:BX with AL=00h. AL=FFh reports an
+    /// invalid drive and a PC-98 floppy drive without a readable volume.
     fn get_dpb_for_drive(
         &self,
         cpu: &mut dyn CpuAccess,
         memory: &dyn MemoryAccess,
         drive_index: u8,
     ) {
-        if drive_index >= 26 {
+        if drive_index >= 26
+            || (self.state.is_pc98_floppy(drive_index)
+                && self.state.floppy_is_unmounted(drive_index))
+        {
             cpu.set_ax((cpu.ax() & 0xFF00) | 0xFF);
             return;
         }
@@ -1793,8 +1809,10 @@ fn int29_handler_vector(memory: &dyn MemoryAccess) -> (u16, u16) {
 pub(crate) enum StdoutRoute {
     /// Output reaches the text console.
     Console,
-    /// The handle points at the NUL device.
+    /// The handle points at a device without output, for example NUL.
     Nul,
+    /// The handle points at the guest driver with this header.
+    Driver(FarPointer),
     /// The handle was redirected to a file.
     Redirected,
     /// The guest hooked INT 29h with an IRET, so output is dropped.
@@ -1807,6 +1825,7 @@ impl StdoutRoute {
         match self {
             Self::Console => route::CONSOLE,
             Self::Nul => route::NUL,
+            Self::Driver(_) => route::DRIVER,
             Self::Redirected => route::REDIRECTED,
             Self::Suppressed => route::SUPPRESSED,
         }
@@ -1816,24 +1835,53 @@ impl StdoutRoute {
     pub(crate) fn suppression_reason(self) -> Option<&'static str> {
         match self {
             Self::Suppressed => Some(suppression::INT29_IRET_HOOK),
-            Self::Console | Self::Nul | Self::Redirected => None,
+            Self::Console | Self::Nul | Self::Driver(_) | Self::Redirected => None,
         }
-    }
-
-    /// Whether bytes should reach the console parser.
-    pub(crate) fn reaches_console(self) -> bool {
-        matches!(self, Self::Console)
     }
 }
 
-/// Decides where character-device output routes, given the device's NUL flag.
-pub(crate) fn route_for_character_device(memory: &dyn MemoryAccess, is_nul: bool) -> StdoutRoute {
-    if is_nul {
-        StdoutRoute::Nul
-    } else if int29_handler_is_iret(memory) {
+/// Decides where the output to the console goes.
+fn console_route(memory: &dyn MemoryAccess) -> StdoutRoute {
+    if int29_handler_is_iret(memory) {
         StdoutRoute::Suppressed
     } else {
         StdoutRoute::Console
+    }
+}
+
+/// Returns the output column behind a byte at `column`.
+const fn column_behind(column: u8, byte: u8) -> u8 {
+    match byte {
+        BACKSPACE => column.saturating_sub(1),
+        TAB => (column / TAB_WIDTH).wrapping_add(1).wrapping_mul(TAB_WIDTH),
+        CARRIAGE_RETURN => 0,
+        0x00..0x20 | 0x7F => column,
+        _ => column.wrapping_add(1),
+    }
+}
+
+impl DosState {
+    /// Decides where the output to a handle goes. Returns `None` for a closed
+    /// handle and for a file.
+    pub(crate) fn character_device_route(
+        &self,
+        memory: &dyn MemoryAccess,
+        handle: u16,
+    ) -> Option<StdoutRoute> {
+        let sft_index = self.handle_to_sft_index(handle, memory).ok()?;
+        let sft_addr = self.sft_entry_addr(sft_index, memory)?;
+        let device_info = memory.read_word(sft_addr + tables::SFT_ENT_DEV_INFO);
+        if device_info & tables::SFT_DEVINFO_CHAR == 0 {
+            return None;
+        }
+        if device_info & tables::SFT_DEVINFO_STDOUT != 0 {
+            return Some(console_route(memory));
+        }
+        let device = FarPointer::read(memory, sft_addr + tables::SFT_ENT_DEV_PTR);
+        if device.segment == self.dos_data_segment() {
+            return Some(StdoutRoute::Nul);
+        }
+        Some(StdoutRoute::Driver(device))
     }
 }
 
@@ -1892,7 +1940,7 @@ fn read_dword(memory: &dyn MemoryAccess, address: u32) -> u32 {
 mod tests {
     use common::HleDosVersion;
 
-    use super::int29_handler_is_iret;
+    use super::{FarPointer, GuestCharacterStep, GuestStep, int29_handler_is_iret};
     use crate::{
         CpuAccess, DosPlatform, MemoryAccess, NeetanDos,
         memory::{self, memory_manager::MemoryManager},
@@ -2085,8 +2133,9 @@ mod tests {
 
     #[test]
     fn int21h_40h_records_exact_bytes_and_console_route() {
-        let (mut dos, mut memory) =
-            dos_with_stdout_handle(crate::tables::SFT_DEVINFO_CHAR_DEVICE_COMMON);
+        let (mut dos, mut memory) = dos_with_stdout_handle(
+            crate::tables::SFT_DEVINFO_CHAR_DEVICE_COMMON | crate::tables::SFT_DEVINFO_STDOUT,
+        );
 
         write_via_ah40(&mut dos, &mut memory, b"HELLO");
 
@@ -2107,8 +2156,9 @@ mod tests {
 
     #[test]
     fn int21h_40h_cooked_write_records_the_bytes_before_the_end_of_file_mark() {
-        let (mut dos, mut memory) =
-            dos_with_stdout_handle(crate::tables::SFT_DEVINFO_CHAR_DEVICE_COMMON);
+        let (mut dos, mut memory) = dos_with_stdout_handle(
+            crate::tables::SFT_DEVINFO_CHAR_DEVICE_COMMON | crate::tables::SFT_DEVINFO_STDOUT,
+        );
 
         write_via_ah40(&mut dos, &mut memory, b"AB\x1AC");
 
@@ -2122,6 +2172,72 @@ mod tests {
     fn shift_home_selects_the_rs_of_the_editing_key_map() {
         let dos = NeetanDos::new(DosPlatform::pc98(HleDosVersion::Dos620));
         assert_eq!(dos.lookup_fnkey_sequence(0xAE), Some(vec![0x1E]));
+    }
+
+    #[test]
+    fn character_functions_and_writes_use_the_device_of_handle_1() {
+        let common = crate::tables::SFT_DEVINFO_CHAR_DEVICE_COMMON;
+        let driver = FarPointer::new(0x5000, 0x0010);
+        for (device_info, device, expected) in [
+            (
+                common | crate::tables::SFT_DEVINFO_STDOUT,
+                driver,
+                route::CONSOLE,
+            ),
+            (common, driver, route::DRIVER),
+            (common, FarPointer::new(0, 0x0010), route::NUL),
+        ] {
+            let (mut dos, mut memory) = dos_with_stdout_handle(device_info);
+            let segment = match device.segment {
+                0 => dos.state.dos_data_segment(),
+                segment => segment,
+            };
+            let sft_addr = dos.state.sft_entry_addr(1, &memory).unwrap();
+            crate::tables::write_far_ptr(
+                &mut memory,
+                sft_addr + crate::tables::SFT_ENT_DEV_PTR,
+                segment,
+                device.offset,
+            );
+            let mut cpu = MockCpu {
+                ds: TEST_PSP,
+                ..Default::default()
+            };
+            memory.write_block((u32::from(TEST_PSP) << 4) + 0x0300, b"AB$");
+            cpu.set_dx(u16::from(b'Z'));
+            dos.int21h_02h_display_character(&mut cpu, &mut memory);
+            dos.int21h_06h_direct_console_io(
+                &mut cpu,
+                &mut memory,
+                &mut crate::test_support::NoDrives,
+            );
+            cpu.set_dx(0x0300);
+            dos.int21h_09h_display_string(&mut cpu, &mut memory);
+            let routes: Vec<_> = stdout_events(&dos)
+                .iter()
+                .map(|event| event.route)
+                .collect();
+            assert_eq!(routes, [expected; 3]);
+
+            let output = |byte| {
+                GuestStep::Character(GuestCharacterStep::DeviceOutput {
+                    device: driver,
+                    byte,
+                })
+            };
+            let steps = std::mem::take(&mut dos.state.guest_requests.steps);
+            if expected == route::DRIVER {
+                assert_eq!(steps, (*b"ZZAB").map(output));
+            } else {
+                assert!(steps.is_empty());
+            }
+
+            write_via_ah40(&mut dos, &mut memory, b"HELLO");
+            assert_eq!(
+                dos.state.guest_requests.redispatch,
+                expected == route::DRIVER
+            );
+        }
     }
 
     #[test]
@@ -2140,8 +2256,9 @@ mod tests {
 
     #[test]
     fn int21h_40h_iret_hook_reports_suppressed_route() {
-        let (mut dos, mut memory) =
-            dos_with_stdout_handle(crate::tables::SFT_DEVINFO_CHAR_DEVICE_COMMON);
+        let (mut dos, mut memory) = dos_with_stdout_handle(
+            crate::tables::SFT_DEVINFO_CHAR_DEVICE_COMMON | crate::tables::SFT_DEVINFO_STDOUT,
+        );
         memory.write_word(0x29 * 4, 0x0123);
         memory.write_word(0x29 * 4 + 2, 0x3000);
         memory.write_byte(0x30123, 0xCF);
@@ -2175,8 +2292,9 @@ mod tests {
 
     #[test]
     fn int21h_02h_reports_no_handle() {
-        let (mut dos, mut memory) =
-            dos_with_stdout_handle(crate::tables::SFT_DEVINFO_CHAR_DEVICE_COMMON);
+        let (mut dos, mut memory) = dos_with_stdout_handle(
+            crate::tables::SFT_DEVINFO_CHAR_DEVICE_COMMON | crate::tables::SFT_DEVINFO_STDOUT,
+        );
         let mut cpu = MockCpu::default();
         cpu.set_ax(0x0200);
         cpu.set_dx(u16::from(b'A'));
@@ -2194,8 +2312,9 @@ mod tests {
 
     #[test]
     fn int21h_06h_iret_hook_suppresses_output_like_ah02() {
-        let (mut dos, mut memory) =
-            dos_with_stdout_handle(crate::tables::SFT_DEVINFO_CHAR_DEVICE_COMMON);
+        let (mut dos, mut memory) = dos_with_stdout_handle(
+            crate::tables::SFT_DEVINFO_CHAR_DEVICE_COMMON | crate::tables::SFT_DEVINFO_STDOUT,
+        );
         memory.write_word(0x29 * 4, 0x0123);
         memory.write_word(0x29 * 4 + 2, 0x3000);
         memory.write_byte(0x30123, 0xCF);

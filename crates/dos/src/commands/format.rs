@@ -8,9 +8,15 @@ use device::{
 use crate::{
     DiskIo, DosState, DriveIo, IoAccess,
     commands::{Command, RunningCommand, StepResult, is_help_request},
-    drive_map::{DriveDevice, PartitionScheme},
+    drive_map::{BpbSource, DriveDevice, PartitionScheme, pc98},
     filesystem::{self, fat_bpb::Bpb},
 };
+
+/// Message for a disk without a layout that FORMAT writes.
+const MESSAGE_UNUSABLE_DISK: &[u8] = b"Invalid media or Track 0 bad - disk unusable\r\n";
+
+/// Message for a floppy drive without a disk that it can read.
+const MESSAGE_UNREADABLE_FLOPPY: &[u8] = b"Drive not ready or disk unreadable\r\n";
 
 pub(crate) struct Format;
 
@@ -117,7 +123,7 @@ pub(crate) fn hard_disk_format_sector_size(disk: &dyn DiskIo, device_id: u8) -> 
     }
 }
 
-/// Converts the default BPB of a floppy drive to the format parameters.
+/// Converts the BPB of a floppy layout to the format parameters.
 fn floppy_bpb_params(bpb: &Bpb) -> disk_format::BpbParams {
     disk_format::BpbParams {
         bytes_per_sector: bpb.bytes_per_sector,
@@ -238,7 +244,15 @@ impl RunningFormat {
         }
     }
 
-    fn step_confirm(&mut self, format_state: FormatState, io: &mut IoAccess) -> StepResult {
+    /// Waits for the answer. The disk in the drive at that time gets the
+    /// format of its layout.
+    fn step_confirm(
+        &mut self,
+        format_state: FormatState,
+        state: &mut DosState,
+        io: &mut IoAccess,
+        drive: &mut dyn DriveIo,
+    ) -> StepResult {
         if !io.key_available() {
             self.phase = FormatPhase::Confirm(format_state);
             return StepResult::Continue;
@@ -248,6 +262,14 @@ impl RunningFormat {
 
         match key.to_ascii_uppercase() {
             b'Y' => {
+                let format_state = match init_format(state, drive, &self.args) {
+                    Ok(format_state) => format_state,
+                    Err(message) => {
+                        io.print(message);
+                        return StepResult::Done(1);
+                    }
+                };
+                state.disk_left(format_state.drive_index);
                 if format_state.is_hdd {
                     self.phase = FormatPhase::WritePartitionTable(format_state);
                 } else if format_state.quick {
@@ -547,7 +569,7 @@ impl RunningFormat {
         io.print(msg.as_bytes());
 
         // Invalidate cached volume so next access re-mounts from fresh disk
-        state.fat_volumes[format_state.drive_index as usize] = None;
+        state.disk_left(format_state.drive_index);
 
         StepResult::Done(0)
     }
@@ -563,7 +585,7 @@ impl RunningCommand for RunningFormat {
         let phase = std::mem::replace(&mut self.phase, FormatPhase::Init);
         match phase {
             FormatPhase::Init => self.step_init(state, io, drive),
-            FormatPhase::Confirm(fs) => self.step_confirm(fs, io),
+            FormatPhase::Confirm(fs) => self.step_confirm(fs, state, io, drive),
             FormatPhase::FormatTrack(fs) => self.step_format_track(fs, io, drive),
             FormatPhase::WritePartitionTable(fs) => self.step_write_partition_table(fs, io, drive),
             FormatPhase::WriteBootSector(fs) => self.step_write_boot_sector(fs, io, drive),
@@ -677,6 +699,7 @@ fn init_format(
     let (drive_opt, _, _) = filesystem::split_path(drive_token);
     let drive_index = drive_opt.ok_or(&b"Invalid drive specification\r\n"[..])?;
 
+    state.select_floppy_device(drive_index, disk);
     let entry = state
         .drive_map
         .entry(drive_index)
@@ -690,12 +713,25 @@ fn init_format(
         _ => return Err(b"Invalid drive specification\r\n"),
     };
 
-    let (cylinders, heads, sectors_per_track) = disk
-        .drive_geometry(device_id)
-        .ok_or(&b"Invalid drive specification\r\n"[..])?;
-    let sector_size = disk
-        .sector_size(device_id)
-        .ok_or(&b"Invalid drive specification\r\n"[..])?;
+    let missing_disk = if is_hdd {
+        &b"Invalid drive specification\r\n"[..]
+    } else {
+        MESSAGE_UNREADABLE_FLOPPY
+    };
+    let disk_geometry = disk.drive_geometry(device_id).ok_or(missing_disk)?;
+    let sector_size = disk.sector_size(device_id).ok_or(missing_disk)?;
+    let (disk_cylinders, heads, sectors_per_track) = disk_geometry;
+    let (cylinders, floppy_bpb) = match geometry.bpb_source {
+        BpbSource::Pc98Floppy => {
+            let layout = pc98::floppy_format_layout(sector_size, disk_geometry)
+                .ok_or(MESSAGE_UNUSABLE_DISK)?;
+            (layout.cylinders, layout.bpb)
+        }
+        BpbSource::BootRecord
+        | BpbSource::Default
+        | BpbSource::Driver
+        | BpbSource::FmTownsFloppy => (disk_cylinders, geometry.default_bpb),
+    };
 
     let total_sectors = cylinders as u32 * heads as u32 * sectors_per_track as u32;
     let total_tracks = cylinders as u32 * heads as u32;
@@ -705,7 +741,7 @@ fn init_format(
     } else {
         match hard_disk_nec_layout(total_sectors, heads, sectors_per_track, sector_size) {
             Some(Ok(layout)) => layout.partition_start(),
-            Some(Err(_)) => return Err(b"Invalid media or Track 0 bad - disk unusable\r\n"),
+            Some(Err(_)) => return Err(MESSAGE_UNUSABLE_DISK),
             None => u32::from(sectors_per_track),
         }
     };
@@ -713,7 +749,7 @@ fn init_format(
     Ok(FormatState {
         drive_index,
         device_id,
-        floppy_bpb: geometry.default_bpb,
+        floppy_bpb,
         heads,
         sectors_per_track,
         sector_size,

@@ -157,6 +157,25 @@ pub(crate) fn write_interrupt_trap_stub(
     memory.write_block(address, &stub);
 }
 
+/// Length of a far return entry.
+pub(crate) const FAR_RETURN_ENTRY_LENGTH: u16 = 7;
+
+/// Writes the entry of an interrupt that ends with a far return: `STI`,
+/// `PUSHF`, `PUSH CS`, `CALL` interrupt trap stub, `RETF`. The trap stub lies
+/// `distance` bytes in front of `address`, and its `IRET` loads the result
+/// flags. The flags of the caller stay on the stack.
+pub(crate) fn write_far_return_entry(
+    memory: &mut dyn crate::MemoryAccess,
+    address: u32,
+    distance: u16,
+) {
+    let call_end = FAR_RETURN_ENTRY_LENGTH - 1;
+    let [low, high] = distance.wrapping_add(call_end).wrapping_neg().to_le_bytes();
+    let entry = [0xFB, 0x9C, 0x0E, 0xE8, low, high, 0xCB];
+    debug_assert_eq!(entry.len(), usize::from(FAR_RETURN_ENTRY_LENGTH));
+    memory.write_block(address, &entry);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

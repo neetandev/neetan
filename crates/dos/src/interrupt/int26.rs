@@ -6,7 +6,7 @@ impl NeetanDos {
     /// INT 26h: Absolute disk write.
     /// AL = drive number (0=A), CX = sector count, DX = start sector, DS:BX = buffer.
     /// The sectors are logical sectors of the volume. The write flushes the
-    /// cached FAT first and drops the mounted volume afterwards.
+    /// cached FAT first and mounts the volume again afterwards.
     pub(crate) fn int26h(
         &mut self,
         cpu: &mut dyn CpuAccess,
@@ -18,12 +18,12 @@ impl NeetanDos {
         let start_sector = cpu.dx() as u32;
         let buf_addr = cpu.linear_address(SegmentRegister::DS, cpu.bx());
 
-        let span =
+        let sectors =
             match self
                 .state
-                .logical_sector_span(drive_index, start_sector, sector_count, disk)
+                .physical_sectors(drive_index, start_sector, sector_count, disk)
             {
-                Ok(span) => span,
+                Ok(sectors) => sectors,
                 Err(error) => {
                     cpu.set_ax(error);
                     set_int26_carry(cpu, memory, true);
@@ -36,12 +36,22 @@ impl NeetanDos {
             let _ = volume.flush_fat(disk);
         }
 
-        let sector_size = disk.sector_size(span.device_id).unwrap_or(512) as usize;
-        let mut data = vec![0u8; span.sector_count as usize * sector_size];
-        memory.read_block(buf_addr, &mut data);
-
-        let result = disk.write_sectors(span.device_id, span.first_lba, &data);
+        let sector_size = disk.sector_size(sectors.device_id).unwrap_or(512) as usize;
+        let mut result = Ok(());
+        let mut run_address = buf_addr;
+        for run in &sectors.runs {
+            let mut data = vec![0u8; run.sector_count as usize * sector_size];
+            memory.read_block(run_address, &mut data);
+            run_address = run_address.wrapping_add(data.len() as u32);
+            result = disk.write_sectors(sectors.device_id, run.first_lba, &data);
+            if result.is_err() {
+                break;
+            }
+        }
         self.state.fat_volumes[slot] = None;
+        let _ = self
+            .state
+            .mount_volume(drive_index, sectors.device_id, disk);
         match result {
             Ok(()) => set_int26_carry(cpu, memory, false),
             Err(err) => {

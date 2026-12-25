@@ -2182,12 +2182,6 @@ impl FloppyController {
         Some(128u16 << size_code)
     }
 
-    /// Returns the total number of track slots in the floppy image for a drive.
-    /// Each slot represents one side of one cylinder (track_index = cylinder * 2 + head).
-    pub fn track_slot_count(&self, drive: usize) -> Option<usize> {
-        Some(self.reachable(drive)?.image().track_slot_count())
-    }
-
     /// Sets all FDC state to match the PC-98 post-ITF boot state of the 8 MHz clock lineage
     /// when `is_8mhz_lineage` is set and of the 5/10 MHz lineage otherwise.
     pub fn initialize_boot_state(&mut self, is_8mhz_lineage: bool) {

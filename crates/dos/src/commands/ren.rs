@@ -129,6 +129,7 @@ fn rename_files(
                 if new_name != entry.name {
                     match filesystem::rename_entry_by_components(
                         state,
+                        io.memory,
                         drive,
                         (drive_index, dir_cluster, entry.name),
                         (drive_index, dir_cluster, new_name),

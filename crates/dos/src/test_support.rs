@@ -502,6 +502,102 @@ impl crate::DiskIo for MockDisk {
     }
 }
 
+/// Floppy whose sector writes fail from one write on.
+pub(crate) struct FailingDisk {
+    /// Contents of the disk.
+    pub(crate) disk: MockDisk,
+    /// Number of writes before the first failure.
+    pub(crate) successful_writes: usize,
+    /// Number of writes that fail then.
+    pub(crate) failing_writes: usize,
+}
+
+impl crate::DiskIo for FailingDisk {
+    fn read_sectors(&mut self, device_id: u8, lba: u32, count: u32) -> Result<Vec<u8>, u8> {
+        self.disk.read_sectors(device_id, lba, count)
+    }
+
+    fn write_sectors(&mut self, device_id: u8, lba: u32, data: &[u8]) -> Result<(), u8> {
+        if self.successful_writes > 0 {
+            self.successful_writes -= 1;
+        } else if self.failing_writes > 0 {
+            self.failing_writes -= 1;
+            return Err(0x02);
+        }
+        self.disk.write_sectors(device_id, lba, data)
+    }
+
+    fn sector_size(&self, device_id: u8) -> Option<u16> {
+        self.disk.sector_size(device_id)
+    }
+
+    fn total_sectors(&self, device_id: u8) -> Option<u32> {
+        self.disk.total_sectors(device_id)
+    }
+
+    fn drive_geometry(&self, device_id: u8) -> Option<(u16, u8, u8)> {
+        self.disk.drive_geometry(device_id)
+    }
+}
+
+impl crate::CdromIo for FailingDisk {
+    fn cdrom_present(&self) -> bool {
+        crate::CdromIo::cdrom_present(&NoDrives)
+    }
+
+    fn cdrom_media_loaded(&self) -> bool {
+        crate::CdromIo::cdrom_media_loaded(&NoDrives)
+    }
+
+    fn read_sector_cooked(&self, lba: u32, buf: &mut [u8]) -> Option<usize> {
+        crate::CdromIo::read_sector_cooked(&NoDrives, lba, buf)
+    }
+
+    fn read_sector_raw(&self, lba: u32, buf: &mut [u8]) -> Option<usize> {
+        crate::CdromIo::read_sector_raw(&NoDrives, lba, buf)
+    }
+
+    fn track_count(&self) -> u8 {
+        crate::CdromIo::track_count(&NoDrives)
+    }
+
+    fn track_info(&self, track_number: u8) -> Option<crate::CdromTrackInfo> {
+        crate::CdromIo::track_info(&NoDrives, track_number)
+    }
+
+    fn leadout_lba(&self) -> u32 {
+        crate::CdromIo::leadout_lba(&NoDrives)
+    }
+
+    fn total_sectors(&self) -> u32 {
+        crate::CdromIo::total_sectors(&NoDrives)
+    }
+
+    fn audio_play(&mut self, start_lba: u32, sector_count: u32) {
+        crate::CdromIo::audio_play(&mut NoDrives, start_lba, sector_count);
+    }
+
+    fn audio_stop(&mut self) {
+        crate::CdromIo::audio_stop(&mut NoDrives);
+    }
+
+    fn audio_resume(&mut self) {
+        crate::CdromIo::audio_resume(&mut NoDrives);
+    }
+
+    fn audio_state(&self) -> crate::CdAudioStatus {
+        crate::CdromIo::audio_state(&NoDrives)
+    }
+
+    fn audio_channel_info(&self) -> crate::AudioChannelInfo {
+        crate::CdromIo::audio_channel_info(&NoDrives)
+    }
+
+    fn set_audio_channel_info(&mut self, info: &crate::AudioChannelInfo) {
+        crate::CdromIo::set_audio_channel_info(&mut NoDrives, info);
+    }
+}
+
 /// Device id of the first PC-98 2HD floppy drive.
 pub(crate) const FLOPPY_2HD_DEVICE_ID: u8 = 0x90;
 

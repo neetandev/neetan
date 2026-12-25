@@ -295,7 +295,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                             floppy: &mut self.floppy,
                             sasi: &mut self.sasi,
                             ide: &mut self.ide,
-                            cdrom_drive: self.machine_model.has_ide(),
+                            machine_model: self.machine_model,
                             current_cycle: self.current_cycle,
                         };
                         let mut cursor_access = DosCursorAccess(&mut self.gdc_master.state);
@@ -1896,6 +1896,85 @@ mod tests {
                     assert_eq!(mask & 0x08, 0x00, "the 1 MB interrupt is unmasked");
                     assert_eq!(mask & 0x04, 0x04, "the 640 KB interrupt is masked");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn hle_dos_gives_both_floppy_drives_a_letter_with_every_disk_at_power_on() {
+        // DA/UA table of the IO.SYS work area at 0060:006Ch.
+        const DEVICE_TABLE: usize = 0x066C;
+        let blank = |media_type, sectors, size_code| {
+            let mut track = test_track(0, 1..=sectors, size_code);
+            for sector in &mut track {
+                sector.data.fill(0);
+            }
+            test_floppy_of_media(media_type, track, Vec::new())
+        };
+        let high = blank(D88MediaType::Disk2HD, 8, 3);
+        let double = blank(D88MediaType::Disk2DD, 9, 2);
+
+        for (name, first, second, separate_drives, dual_mode, three_mode) in [
+            (
+                "empty",
+                None,
+                None,
+                [0x90, 0x91],
+                [0x90, 0x91],
+                [0x90, 0x91],
+            ),
+            (
+                "2HD in drive 1",
+                Some(&high),
+                None,
+                [0x90, 0x91],
+                [0x90, 0x91],
+                [0x90, 0x91],
+            ),
+            (
+                "2DD in drive 1",
+                Some(&double),
+                None,
+                [0x70, 0x71],
+                [0x70, 0x71],
+                [0x90, 0x91],
+            ),
+            (
+                "2DD in drive 2",
+                None,
+                Some(&double),
+                [0x70, 0x71],
+                [0x70, 0x71],
+                [0x90, 0x91],
+            ),
+            (
+                "2HD in drive 1 and 2DD in drive 2",
+                Some(&high),
+                Some(&double),
+                [0x90, 0x71],
+                [0x70, 0x71],
+                [0x90, 0x91],
+            ),
+        ] {
+            for (machine_model, devices) in [
+                (MachineModel::PC9801F, separate_drives),
+                (MachineModel::PC9801VM, dual_mode),
+                (MachineModel::PC9801RA, dual_mode),
+                (MachineModel::PC9821AP, three_mode),
+            ] {
+                let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48000);
+                bus.initialize_post_boot_state();
+                for (drive, floppy) in [first, second].into_iter().enumerate() {
+                    if let Some(floppy) = floppy {
+                        bus.insert_floppy(drive, floppy.clone(), None);
+                    }
+                }
+                bus.hle_bootstrap(&mut TestCpu::default());
+                assert_eq!(
+                    bus.memory.state.ram[DEVICE_TABLE..DEVICE_TABLE + 3],
+                    [devices[0], devices[1], 0x00],
+                    "{machine_model:?}: {name}"
+                );
             }
         }
     }

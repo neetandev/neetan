@@ -2,7 +2,10 @@
 
 use common::is_shift_jis_lead_byte;
 
-use crate::{DiskIo, DosState, DriveIo, MemoryAccess, dos, process::COMMAND_COM_STUB, tables};
+use crate::{
+    DiskIo, DosState, DriveIo, MemoryAccess, disk_identity::DiskReference, dos,
+    process::COMMAND_COM_STUB, tables,
+};
 
 pub mod fat;
 pub mod fat_api;
@@ -15,33 +18,16 @@ pub(crate) mod mbr_partition;
 pub mod towns_partition;
 pub(crate) mod virtual_drive;
 
-#[derive(Debug, Clone, Copy)]
-/// FAT file identity retained by an open DOS handle.
-pub(crate) struct FatHandleMetadata {
-    pub drive_index: u8,
-    pub name: [u8; 11],
-    pub attribute: u8,
-    pub time: u16,
-    pub date: u16,
-    pub start_cluster: u16,
-    pub file_size: u32,
+/// Open FAT file of a DOS handle with the values of its SFT entry.
+#[derive(Debug, Clone)]
+pub(crate) struct FatHandle {
+    /// Disk that holds the file.
+    pub disk: DiskReference,
+    /// Directory entry with the changes that the handle made.
+    pub entry: fat_dir::DirEntry,
+    /// File position.
     pub position: u32,
-    pub dir_sector: u32,
-    pub dir_offset: u16,
 }
-
-state_struct_codec!(FatHandleMetadata {
-    drive_index,
-    name,
-    attribute,
-    time,
-    date,
-    start_cluster,
-    file_size,
-    position,
-    dir_sector,
-    dir_offset,
-});
 
 #[derive(Debug, Clone, Copy)]
 /// Deferred FAT write data owned by an open DOS handle.
@@ -346,6 +332,9 @@ pub(crate) fn split_path(path: &[u8]) -> (Option<u8>, Vec<&[u8]>, bool) {
     (drive_index, components, is_absolute)
 }
 
+/// Length of the path of a CDS entry.
+const CDS_PATH_LENGTH: usize = 67;
+
 /// Error code of a path whose drive does not exist.
 const ERROR_PATH_NOT_FOUND: u16 = 0x0003;
 
@@ -633,7 +622,7 @@ pub(crate) fn change_directory(
     }
 
     let remaining = &path_bytes[path_start..];
-    let mut new_path = Vec::with_capacity(67);
+    let mut new_path = Vec::with_capacity(CDS_PATH_LENGTH);
     new_path.push(b'A' + drive_index);
     new_path.push(b':');
 
@@ -663,7 +652,7 @@ pub(crate) fn change_directory(
         &normalized
     };
 
-    if final_path.len() > 67 {
+    if final_path.len() > CDS_PATH_LENGTH {
         return Err(0x0003);
     }
 
@@ -674,14 +663,7 @@ pub(crate) fn change_directory(
         resolve_read_dir_path(state, final_path, memory, device)?;
     }
 
-    for i in 0..67u32 {
-        if (i as usize) < final_path.len() {
-            memory.write_byte(cds_addr + tables::CDS_OFF_PATH + i, final_path[i as usize]);
-        } else {
-            memory.write_byte(cds_addr + tables::CDS_OFF_PATH + i, 0x00);
-        }
-    }
-
+    write_cds_path(state, memory, drive_index, final_path);
     Ok(())
 }
 
@@ -692,7 +674,15 @@ pub(crate) fn create_directory(
     path: &[u8],
 ) -> Result<(), u16> {
     let (drive_index, parent_cluster, fcb_name) = resolve_file_path(state, path, memory, disk)?;
-    create_directory_in_parent(state, disk, drive_index, parent_cluster, fcb_name, None)
+    create_directory_in_parent(
+        state,
+        memory,
+        disk,
+        drive_index,
+        parent_cluster,
+        fcb_name,
+        None,
+    )
 }
 
 pub(crate) fn remove_directory(
@@ -752,9 +742,7 @@ pub(crate) fn create_or_truncate_file(
         .ok_or(0x000Fu16)?;
 
     if let Some(existing) = fat_dir::find_entry(volume, dir_cluster, &fcb_name, disk)? {
-        if existing.start_cluster >= 2 {
-            volume.free_chain(existing.start_cluster);
-        }
+        let old_chain = existing.start_cluster;
         let mut updated = existing;
         updated.file_size = 0;
         updated.start_cluster = 0;
@@ -762,6 +750,7 @@ pub(crate) fn create_or_truncate_file(
         updated.time = time;
         updated.date = date;
         fat_dir::update_entry(volume, &updated, disk)?;
+        volume.free_chain(old_chain);
         volume.flush_fat(disk)?;
         return Ok(updated);
     }
@@ -813,10 +802,8 @@ pub(crate) fn delete_file_by_components(
         return Err(0x0005);
     }
 
-    if entry.start_cluster >= 2 {
-        volume.free_chain(entry.start_cluster);
-    }
     fat_dir::delete_entry(volume, &entry, disk)?;
+    volume.free_chain(entry.start_cluster);
     volume.flush_fat(disk)?;
     Ok(())
 }
@@ -833,14 +820,17 @@ pub(crate) fn rename_entry(
 
     rename_entry_by_components(
         state,
+        memory,
         disk,
         (drive_old, dir_old, fcb_old),
         (drive_new, dir_new, fcb_new),
     )
 }
 
+/// Renames an entry. The name of a character device fails with an access error.
 pub(crate) fn rename_entry_by_components(
     state: &mut DosState,
+    memory: &dyn MemoryAccess,
     disk: &mut dyn DiskIo,
     old_entry: (u8, u16, [u8; 11]),
     new_entry: (u8, u16, [u8; 11]),
@@ -851,7 +841,7 @@ pub(crate) fn rename_entry_by_components(
     if drive_old != drive_new {
         return Err(0x0011);
     }
-    if drive_old == 25 {
+    if drive_old == 25 || state.device_of_name(memory, &fcb_new).is_some() {
         return Err(0x0005);
     }
 
@@ -917,48 +907,58 @@ pub(crate) fn set_attributes(
     Ok(updated.attribute)
 }
 
+/// Writes `data` at the position of an open file on the mounted disk and
+/// writes the FAT. Returns the number of written bytes: 0 for data that does
+/// not fit on the disk, as measured on MS-DOS 6.20. After another error the
+/// directory entry of `handle` covers every written byte and the position
+/// stays.
 pub(crate) fn write_fat_handle(
     state: &mut DosState,
     disk: &mut dyn DiskIo,
-    mut metadata: FatHandleMetadata,
+    handle: &mut FatHandle,
     data: &[u8],
-) -> Result<(u16, FatHandleMetadata), u16> {
-    let volume = state.fat_volumes[metadata.drive_index as usize]
+) -> Result<u16, u16> {
+    let volume = state.fat_volumes[usize::from(handle.disk.drive_index)]
         .as_mut()
         .ok_or(0x000Fu16)?;
-    let mut writer = fat_file::FatFileWriter::new(metadata.start_cluster, metadata.position);
-    writer.write_chunk(volume, disk, data)?;
-    metadata.start_cluster = writer.start_cluster();
-    metadata.position = writer.position();
-    metadata.file_size = metadata.file_size.max(metadata.position);
+    let mut writer = fat_file::FatFileWriter::new(handle.entry.start_cluster, handle.position);
+    let result = writer.write_chunk(volume, disk, data);
+    if result == Err(fat_file::ERROR_DISK_FULL) {
+        return Ok(0);
+    }
     volume.flush_fat(disk)?;
-    Ok((data.len() as u16, metadata))
+
+    handle.entry.start_cluster = writer.start_cluster();
+    if writer.position() > handle.position {
+        handle.entry.file_size = handle.entry.file_size.max(writer.position());
+    }
+    result?;
+    handle.position = writer.position();
+    Ok(data.len() as u16)
 }
 
-pub(crate) fn flush_fat_handle(
-    state: &mut DosState,
+/// Appends data to a file and writes its directory entry and the FAT. The
+/// part that reached the disk stays in the file.
+pub(crate) fn append_to_file(
+    volume: &mut fat::FatVolume,
+    entry: &fat_dir::DirEntry,
+    data: &[u8],
     disk: &mut dyn DiskIo,
-    metadata: &FatHandleMetadata,
 ) -> Result<(), u16> {
-    let volume = state.fat_volumes[metadata.drive_index as usize]
-        .as_mut()
-        .ok_or(0x000Fu16)?;
-    let entry = fat_dir::DirEntry {
-        name: metadata.name,
-        attribute: metadata.attribute,
-        reserved: [0; fat_dir::RESERVED_LENGTH],
-        time: metadata.time,
-        date: metadata.date,
-        start_cluster: metadata.start_cluster,
-        file_size: metadata.file_size,
-        dir_sector: metadata.dir_sector,
-        dir_offset: metadata.dir_offset,
-    };
-    fat_dir::update_entry(volume, &entry, disk)?;
+    let mut writer = fat_file::FatFileWriter::new(entry.start_cluster, entry.file_size);
+    let write_result = writer.write_chunk(volume, disk, data);
     volume.flush_fat(disk)?;
-    Ok(())
+    let updated = fat_dir::DirEntry {
+        start_cluster: writer.start_cluster(),
+        file_size: writer.position(),
+        ..entry.clone()
+    };
+    fat_dir::update_entry(volume, &updated, disk)?;
+    write_result
 }
 
+/// Writes data to a file without a directory entry. A failed write frees the
+/// clusters of the file.
 pub(crate) fn write_pending_file_chunk(
     state: &mut DosState,
     disk: &mut dyn DiskIo,
@@ -970,13 +970,47 @@ pub(crate) fn write_pending_file_chunk(
         .ok_or(0x000Fu16)?;
     let mut writer =
         fat_file::FatFileWriter::new(pending_file.start_cluster, pending_file.position);
-    writer.write_chunk(volume, disk, data)?;
+    let result = writer.write_chunk(volume, disk, data);
     pending_file.start_cluster = writer.start_cluster();
+    if let Err(error) = result {
+        discard_pending_file(volume, disk, &pending_file);
+        return Err(error);
+    }
     pending_file.position = writer.position();
     pending_file.file_size = pending_file.file_size.max(pending_file.position);
     Ok((pending_file, writer.current_cluster()))
 }
 
+/// Frees the clusters of a file without a directory entry and writes the FAT.
+fn discard_pending_file(
+    volume: &mut fat::FatVolume,
+    disk: &mut dyn DiskIo,
+    pending_file: &PendingFatFile,
+) {
+    volume.free_chain(pending_file.start_cluster);
+    let _ = volume.flush_fat(disk);
+}
+
+/// Ends a copy without its file. The clusters of the file become free while
+/// the drive still holds one of `disks`.
+pub(crate) fn abort_pending_file(
+    state: &mut DosState,
+    disk: &mut dyn DiskIo,
+    disks: &[DiskReference],
+    pending_file: &PendingFatFile,
+) {
+    let drive_index = pending_file.drive_index;
+    if !disks.contains(&state.disks.reference(drive_index)) {
+        return;
+    }
+    if let Some(volume) = state.fat_volumes[usize::from(drive_index)].as_mut() {
+        discard_pending_file(volume, disk, pending_file);
+    }
+}
+
+/// Stores the directory entry of a written file and writes the FAT. An error
+/// frees the clusters of the file. An existing file then keeps its entry and
+/// its data.
 pub(crate) fn finish_pending_file(
     state: &mut DosState,
     disk: &mut dyn DiskIo,
@@ -985,36 +1019,33 @@ pub(crate) fn finish_pending_file(
     let volume = state.fat_volumes[pending_file.drive_index as usize]
         .as_mut()
         .ok_or(0x000Fu16)?;
-
-    if let Some(existing) =
-        fat_dir::find_entry(volume, pending_file.dir_cluster, &pending_file.name, disk)?
-    {
-        if existing.attribute & fat_dir::ATTR_DIRECTORY != 0 {
-            if pending_file.start_cluster >= 2 {
-                volume.free_chain(pending_file.start_cluster);
-                let _ = volume.flush_fat(disk);
-            }
-            return Err(0x0005);
+    match store_pending_entry(volume, disk, &pending_file) {
+        Ok(old_chain) => {
+            volume.free_chain(old_chain);
+            volume.flush_fat(disk)
         }
-        if existing.start_cluster >= 2 {
-            volume.free_chain(existing.start_cluster);
+        Err(error) => {
+            discard_pending_file(volume, disk, &pending_file);
+            Err(error)
         }
-        let result = fat_file::update_file_entry_in_place(
-            volume,
-            existing,
-            fat_file::FileCreateOptions {
-                attributes: pending_file.attribute,
-                time: pending_file.time,
-                date: pending_file.date,
-            },
-            pending_file.start_cluster,
-            pending_file.file_size,
-            disk,
-        );
-        volume.flush_fat(disk)?;
-        return result;
     }
+}
 
+/// Writes the FAT and stores the directory entry of a pending file. Returns
+/// the start cluster of the file that it replaces, or 0.
+fn store_pending_entry(
+    volume: &mut fat::FatVolume,
+    disk: &mut dyn DiskIo,
+    pending_file: &PendingFatFile,
+) -> Result<u16, u16> {
+    volume.flush_fat(disk)?;
+    let existing = fat_dir::find_entry(volume, pending_file.dir_cluster, &pending_file.name, disk)?;
+    if existing
+        .as_ref()
+        .is_some_and(|existing| existing.attribute & fat_dir::ATTR_DIRECTORY != 0)
+    {
+        return Err(0x0005);
+    }
     let new_entry = fat_dir::DirEntry {
         name: pending_file.name,
         attribute: pending_file.attribute,
@@ -1026,13 +1057,19 @@ pub(crate) fn finish_pending_file(
         dir_sector: 0,
         dir_offset: 0,
     };
-    fat_dir::create_entry(volume, pending_file.dir_cluster, &new_entry, disk)?;
-    volume.flush_fat(disk)?;
-    Ok(())
+    fat_file::store_file_entry(
+        volume,
+        pending_file.dir_cluster,
+        existing.as_ref(),
+        new_entry,
+        disk,
+    )?;
+    Ok(existing.map_or(0, |existing| existing.start_cluster))
 }
 
 pub(crate) fn ensure_directory(
     state: &mut DosState,
+    memory: &dyn MemoryAccess,
     disk: &mut dyn DiskIo,
     drive_index: u8,
     parent_cluster: u16,
@@ -1057,6 +1094,7 @@ pub(crate) fn ensure_directory(
     let (time, date) = timestamp.unwrap_or_else(|| state.dos_timestamp_now());
     create_directory_in_parent(
         state,
+        memory,
         disk,
         drive_index,
         parent_cluster,
@@ -1157,15 +1195,18 @@ pub(crate) fn create_dos_mock_files(
     Ok(())
 }
 
+/// Creates a directory. The name of a character device fails with an access
+/// error.
 fn create_directory_in_parent(
     state: &mut DosState,
+    memory: &dyn MemoryAccess,
     disk: &mut dyn DiskIo,
     drive_index: u8,
     parent_cluster: u16,
     fcb_name: [u8; 11],
     timestamp: Option<(u16, u16)>,
 ) -> Result<(), u16> {
-    if drive_index == 25 {
+    if drive_index == 25 || state.device_of_name(memory, &fcb_name).is_some() {
         return Err(0x0005);
     }
 
@@ -1210,6 +1251,8 @@ fn directory_is_empty(
     }
 }
 
+/// Returns the start cluster of the current directory of a drive, or 0 for
+/// the root directory. A disk without the directory gives the root.
 fn current_dir_cluster(
     state: &DosState,
     drive_index: u8,
@@ -1225,14 +1268,44 @@ fn current_dir_cluster(
     let mut dir_cluster = 0u16;
     for component in &components {
         let fcb = fat_dir::name_to_fcb(component);
-        if let Some(entry) = fat_dir::find_entry(volume, dir_cluster, &fcb, disk)?
-            && entry.attribute & fat_dir::ATTR_DIRECTORY != 0
-        {
-            dir_cluster = entry.start_cluster;
+        match fat_dir::find_entry(volume, dir_cluster, &fcb, disk)? {
+            Some(entry) if entry.attribute & fat_dir::ATTR_DIRECTORY != 0 => {
+                dir_cluster = entry.start_cluster;
+            }
+            Some(_) | None => return Ok(0),
         }
     }
 
     Ok(dir_cluster)
+}
+
+/// Sets the current directory of a drive to the root when the mounted disk
+/// does not hold it. An unreadable directory keeps the path. A CDS entry
+/// without the drive letter is not set up yet.
+pub(crate) fn reset_missing_directory(
+    state: &DosState,
+    drive_index: u8,
+    memory: &mut dyn MemoryAccess,
+    disk: &mut dyn DiskIo,
+) {
+    let root = [b'A' + drive_index, b':', b'\\'];
+    let path = read_cds_path(state, memory, drive_index);
+    if path.starts_with(&root)
+        && path.len() > root.len()
+        && current_dir_cluster(state, drive_index, memory, disk) == Ok(0)
+    {
+        write_cds_path(state, memory, drive_index, &root);
+    }
+}
+
+/// Writes the current directory path of a drive with its drive letter.
+fn write_cds_path(state: &DosState, memory: &mut dyn MemoryAccess, drive_index: u8, path: &[u8]) {
+    let mut field = [0u8; CDS_PATH_LENGTH];
+    field[..path.len()].copy_from_slice(path);
+    memory.write_block(
+        state.cds_entry_addr(drive_index, memory) + tables::CDS_OFF_PATH,
+        &field,
+    );
 }
 
 fn current_read_directory(
@@ -1268,7 +1341,7 @@ fn current_read_directory(
 fn read_cds_path(state: &DosState, mem: &dyn MemoryAccess, drive_index: u8) -> Vec<u8> {
     let cds_addr = state.cds_entry_addr(drive_index, mem);
     let mut path = Vec::new();
-    for i in 0..67u32 {
+    for i in 0..CDS_PATH_LENGTH as u32 {
         let byte = mem.read_byte(cds_addr + tables::CDS_OFF_PATH + i);
         if byte == 0 {
             break;
@@ -1297,12 +1370,14 @@ fn rollback_created_files(
 mod tests {
     use super::*;
     use crate::{
-        DosPlatform, NeetanDos,
+        DosPlatform, ERROR_GENERAL_FAILURE, IoAccess, NeetanDos,
+        commands::{Command, StepResult, copy::Copy, xcopy::Xcopy},
         drive_map::pc98,
         filesystem::fat::FatVolume,
         test_support::{
-            FLOPPY_2HD_DEVICE_ID, FLOPPY_2HD_ROOT_SECTOR, MockDisk, directory_entry_bytes,
-            formatted_2hd_floppy, human68k_2hd_boot_sector, pc98_2hd_boot_sector,
+            FLOPPY_2HD_DATA_CLUSTER_COUNT, FLOPPY_2HD_DEVICE_ID, FLOPPY_2HD_ROOT_SECTOR,
+            FailingDisk, MockDisk, MockMemory, directory_entry_bytes, formatted_2hd_floppy,
+            human68k_2hd_boot_sector, pc98_2hd_boot_sector, set_2hd_fat_entries,
             store_2hd_single_cluster, store_directory_entry,
         },
     };
@@ -1335,6 +1410,7 @@ mod tests {
         let mut dos = dos_with_volume(&mut disk);
         rename_entry_by_components(
             &mut dos.state,
+            &memory(),
             &mut disk,
             (DRIVE_INDEX, 0, *b"LONGNAMEX  "),
             (DRIVE_INDEX, 0, *b"NEW     X  "),
@@ -1443,5 +1519,256 @@ mod tests {
         assert_eq!(volume(&dos).read_fat_entry(pending_cluster), 0);
         assert_ne!(volume(&dos).read_fat_entry(10), 0);
         assert_eq!(disk.sector(FLOPPY_2HD_ROOT_SECTOR)[..32], directory);
+    }
+
+    /// Name of the file on the disk of the failure tests.
+    const STORED_NAME: [u8; 11] = *b"STORED  DAT";
+
+    /// First cluster of the source directory. The source file lies behind it.
+    const SOURCE_CLUSTER: u16 = FLOPPY_2HD_DATA_CLUSTER_COUNT - 10;
+
+    /// Mounts a disk with a file of three clusters and `free_clusters` free
+    /// clusters. The directory `SOURCE` holds a file of 5000 bytes with the
+    /// same name.
+    fn dos_with_stored_file(free_clusters: u16) -> (NeetanDos, MockDisk) {
+        let mut disk = formatted_2hd_floppy(&pc98_2hd_boot_sector());
+        let entry = directory_entry_bytes(&STORED_NAME, fat_dir::ATTR_ARCHIVE, &[], 2, 3000);
+        store_directory_entry(&mut disk, FLOPPY_2HD_ROOT_SECTOR, 0, &entry);
+        for (cluster, next) in [(2, 3), (3, 4), (4, 0x0FFF)] {
+            set_2hd_fat_entries(&mut disk, [cluster], next);
+        }
+        let used_clusters = 5 + free_clusters..FLOPPY_2HD_DATA_CLUSTER_COUNT + 2;
+        set_2hd_fat_entries(&mut disk, used_clusters, 0x0FFF);
+
+        let directory = directory_entry_bytes(
+            b"SOURCE     ",
+            fat_dir::ATTR_DIRECTORY,
+            &[],
+            SOURCE_CLUSTER,
+            0,
+        );
+        store_directory_entry(&mut disk, FLOPPY_2HD_ROOT_SECTOR, 1, &directory);
+        let source_file = SOURCE_CLUSTER + 1;
+        let source =
+            directory_entry_bytes(&STORED_NAME, fat_dir::ATTR_ARCHIVE, &[], source_file, 5000);
+        store_2hd_single_cluster(&mut disk, SOURCE_CLUSTER, &source);
+        for cluster in source_file..source_file + 4 {
+            set_2hd_fat_entries(&mut disk, [cluster], cluster + 1);
+        }
+        let mut dos = dos_with_volume(&mut disk);
+        dos.state.drive_map.set(
+            DRIVE_INDEX,
+            pc98::drive_entry(FLOPPY_2HD_DEVICE_ID).unwrap(),
+        );
+        (dos, disk)
+    }
+
+    /// Returns the open handle of the stored file at its end.
+    fn stored_file_handle(dos: &NeetanDos, disk: &mut dyn DiskIo) -> FatHandle {
+        let entry = fat_dir::find_entry(volume(dos), 0, &STORED_NAME, disk)
+            .unwrap()
+            .unwrap();
+        FatHandle {
+            disk: dos.state.disks.reference(DRIVE_INDEX),
+            position: entry.file_size,
+            entry,
+        }
+    }
+
+    /// Runs a command to its end.
+    fn run_command(
+        dos: &mut NeetanDos,
+        disk: &mut FailingDisk,
+        command: &dyn Command,
+        arguments: &[u8],
+    ) -> Result<(), u16> {
+        let mut memory = memory();
+        let mut io = IoAccess {
+            console: &mut dos.console,
+            console_device: &mut dos.console_device,
+            memory: &mut memory,
+            redirect_output: Some(Vec::new()),
+            redirect_input: None,
+            console_nul: false,
+        };
+        let mut running = command.start(arguments);
+        for _ in 0..100 {
+            match running.step(&mut dos.state, &mut io, disk) {
+                StepResult::Continue => {}
+                StepResult::Done(0) | StepResult::DonePreserve => return Ok(()),
+                StepResult::Done(_) => return Err(ERROR_GENERAL_FAILURE),
+            }
+        }
+        panic!("the command did not end");
+    }
+
+    /// Returns a memory without a device chain.
+    fn memory() -> MockMemory {
+        MockMemory::with_extended_memory(0x10_0000, 0)
+    }
+
+    #[test]
+    fn failed_writes_leave_the_cached_fat_equal_to_the_disk() {
+        type Operation = fn(&mut NeetanDos, &mut FailingDisk) -> Result<(), u16>;
+        const DATA: &[u8] = &[0x5A; 5000];
+        let operations: [(&str, Operation); 9] = [
+            ("write to an open file", |dos, disk| {
+                let mut handle = stored_file_handle(dos, disk);
+                write_fat_handle(&mut dos.state, disk, &mut handle, DATA)?;
+                dos.state
+                    .write_open_file_entry(handle.disk, &handle.entry, disk)
+            }),
+            ("append to a file", |dos, disk| {
+                let handle = stored_file_handle(dos, disk);
+                let volume = dos.state.fat_volumes[0].as_mut().unwrap();
+                append_to_file(volume, &handle.entry, DATA, disk)
+            }),
+            ("replace a file", |dos, disk| {
+                let options = fat_file::FileCreateOptions {
+                    attributes: 0,
+                    time: 0,
+                    date: 0,
+                };
+                let volume = dos.state.fat_volumes[0].as_mut().unwrap();
+                fat_file::create_or_replace_file(volume, 0, &STORED_NAME, DATA, options, disk)?;
+                volume.flush_fat(disk)
+            }),
+            ("copy over a file", |dos, disk| {
+                let file = PendingFatFile {
+                    drive_index: DRIVE_INDEX,
+                    dir_cluster: 0,
+                    name: STORED_NAME,
+                    attribute: 0,
+                    time: 0,
+                    date: 0,
+                    start_cluster: 0,
+                    file_size: 0,
+                    position: 0,
+                };
+                let (file, _) = write_pending_file_chunk(&mut dos.state, disk, file, DATA)?;
+                finish_pending_file(&mut dos.state, disk, file)
+            }),
+            ("COPY over a file", |dos, disk| {
+                run_command(dos, disk, &Copy, b"A:\\SOURCE\\STORED.DAT A:\\ /Y")
+            }),
+            ("XCOPY over a file", |dos, disk| {
+                run_command(dos, disk, &Xcopy, b"A:\\SOURCE\\*.* A:\\ /Y")
+            }),
+            ("delete a file", |dos, disk| {
+                delete_file_by_components(&mut dos.state, disk, DRIVE_INDEX, 0, STORED_NAME)
+            }),
+            ("create a directory", |dos, disk| {
+                let name = *b"SUB        ";
+                create_directory_in_parent(
+                    &mut dos.state,
+                    &memory(),
+                    disk,
+                    DRIVE_INDEX,
+                    0,
+                    name,
+                    None,
+                )
+            }),
+            ("grow a directory", |dos, disk| {
+                let name = *b"SUB        ";
+                create_directory_in_parent(
+                    &mut dos.state,
+                    &memory(),
+                    disk,
+                    DRIVE_INDEX,
+                    0,
+                    name,
+                    None,
+                )?;
+                let volume = dos.state.fat_volumes[0].as_mut().unwrap();
+                let directory = fat_dir::find_entry(volume, 0, &name, disk)?.unwrap();
+                for index in 0..32u8 {
+                    let mut name = *b"FILE    TXT";
+                    name[4..6].copy_from_slice(&[b'A' + index / 16, b'A' + index % 16]);
+                    let options = fat_file::FileCreateOptions {
+                        attributes: 0,
+                        time: 0,
+                        date: 0,
+                    };
+                    let parent = directory.start_cluster;
+                    fat_file::create_or_replace_file(volume, parent, &name, &[], options, disk)?;
+                }
+                volume.flush_fat(disk)
+            }),
+        ];
+        for (name, operation) in operations {
+            for free_clusters in [0, 1, 2, 20] {
+                for successful_writes in 0..45 {
+                    for failing_writes in [0, 1, usize::MAX] {
+                        let case = format!(
+                            "{name}: {free_clusters} free clusters, {failing_writes} failures \
+                             after {successful_writes} writes"
+                        );
+                        let (mut dos, disk) = dos_with_stored_file(free_clusters);
+                        let mut disk = FailingDisk {
+                            disk,
+                            successful_writes,
+                            failing_writes,
+                        };
+                        let result = operation(&mut dos, &mut disk);
+                        if failing_writes == 0 && free_clusters == 20 {
+                            assert_eq!(result, Ok(()), "{case}");
+                        }
+
+                        let geometry = pc98::floppy_2hd_geometry();
+                        let on_disk =
+                            FatVolume::mount(FLOPPY_2HD_DEVICE_ID, 0, &geometry, &mut disk)
+                                .unwrap();
+                        assert!(
+                            volume(&dos).fingerprint() == on_disk.fingerprint(),
+                            "{case}"
+                        );
+                        let stored =
+                            fat_dir::find_entry(&on_disk, 0, &STORED_NAME, &mut disk).unwrap();
+                        if let Some(stored) = stored {
+                            assert!(
+                                fat_file::read_all(&on_disk, &stored, &mut disk).is_ok(),
+                                "{case}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn write_reports_the_part_that_reached_the_disk() {
+        // Free clusters, successful writes, failing writes, result, size and
+        // number of free clusters behind the write of 5000 bytes at 3000.
+        for (free_clusters, successful_writes, failing_writes, result, size, free) in [
+            (20, 0, 0, Ok(5000), 8000, 15),
+            (5, 0, 0, Ok(5000), 8000, 0),
+            (4, 0, 0, Ok(0), 3000, 4),
+            (0, 0, 0, Ok(0), 3000, 0),
+            (20, 0, 1, Err(0x001F), 3000, 20),
+            (20, 1, 1, Err(0x001F), 3072, 20),
+            (20, 2, 1, Err(0x001F), 3072, 20),
+            (20, 3, 1, Err(0x001F), 4096, 19),
+            (20, 0, usize::MAX, Err(0x001F), 3000, 20),
+        ] {
+            let case = format!("{free_clusters} free, {failing_writes} after {successful_writes}");
+            let (mut dos, disk) = dos_with_stored_file(free_clusters);
+            let mut disk = FailingDisk {
+                disk,
+                successful_writes,
+                failing_writes,
+            };
+            let mut handle = stored_file_handle(&dos, &mut disk);
+            assert_eq!(
+                write_fat_handle(&mut dos.state, &mut disk, &mut handle, &[0x5A; 5000]),
+                result,
+                "{case}"
+            );
+            assert_eq!(handle.entry.file_size, size, "{case}");
+            let position = if result.is_ok() { size } else { 3000 };
+            assert_eq!(handle.position, position, "{case}");
+            assert_eq!(volume(&dos).free_cluster_count(), free, "{case}");
+        }
     }
 }

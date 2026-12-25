@@ -52,6 +52,20 @@ SYSTEM_DISK_COLUMN equ 22       ; Text column of the system disk message
     iret
 %endmacro
 
+; Variant of the absolute disk interrupts. MS-DOS ends INT 25h and INT 26h with
+; a far return: the flags of the caller stay on the stack, the CPU flags hold
+; the result and interrupts are enabled. The trap runs in an IRET frame of its
+; own, and its IRET loads the result flags.
+%macro hle_stub_far_return 1    ; %1 = vector number
+    sti
+    pushf
+    push cs
+    call %%trap
+    retf
+%%trap:
+    hle_stub %1
+%endmacro
+
 ; Variant that jumps to a tail (%2) after the HLE trap. The tail finishes the
 ; handler with guest I/O instructions and IRETs. The HLE handler has restored
 ; AX/DX. SS:SP holds the frame that the tail expects, and the IRET frame follows it.
@@ -453,8 +467,8 @@ int_21h_handler:    hle_stub 0x21            ; DOS: Function Dispatch
 int_22h_handler:    hle_stub 0x22            ; DOS: Terminate Address
 int_23h_handler:    hle_stub 0x23            ; DOS: Ctrl-Break Handler
 int_24h_handler:    hle_stub 0x24            ; DOS: Critical Error Handler
-int_25h_handler:    hle_stub 0x25            ; DOS: Absolute Disk Read
-int_26h_handler:    hle_stub 0x26            ; DOS: Absolute Disk Write
+int_25h_handler:    hle_stub_far_return 0x25 ; DOS: Absolute Disk Read
+int_26h_handler:    hle_stub_far_return 0x26 ; DOS: Absolute Disk Write
 int_27h_handler:    hle_stub 0x27            ; DOS: Terminate and Stay Resident
 int_28h_handler:    hle_stub 0x28            ; DOS: Idle
 int_29h_handler:    hle_stub 0x29            ; DOS: Fast Console Output

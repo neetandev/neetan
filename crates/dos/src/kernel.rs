@@ -192,9 +192,16 @@ const CPM_HANDLER_TAIL: [u8; 3] = [0xCD, 0x21, 0xCB];
 /// Offset of the first interrupt trap stub in the kernel stubs.
 const TRAP_STUBS_OFFSET: u16 = 0x30;
 
+/// Vectors of the absolute disk read and write. Their entries end with a far
+/// return.
+const FAR_RETURN_VECTORS: [u8; 2] = [0x25, 0x26];
+
+/// Offset of the first far return entry in the kernel stubs.
+const FAR_RETURN_ENTRIES_OFFSET: u16 = trap_stub_offset(KERNEL_INTERRUPT_VECTORS.len());
+
 /// Size of the kernel stubs.
 pub(crate) const KERNEL_STUBS_SIZE: u16 =
-    TRAP_STUBS_OFFSET + KERNEL_INTERRUPT_VECTORS.len() as u16 * trap::INTERRUPT_TRAP_STUB_LENGTH;
+    FAR_RETURN_ENTRIES_OFFSET + FAR_RETURN_VECTORS.len() as u16 * trap::FAR_RETURN_ENTRY_LENGTH;
 
 save_state::runtime_state! {
     /// A device of the chain with its INIT answer.
@@ -381,8 +388,8 @@ impl NeetanDos {
             .expect("the data area of the kernel entry has kernel stubs")
     }
 
-    /// Writes the NUL device routine, the `IRET` stub, the CP/M call handler
-    /// and the interrupt trap stubs.
+    /// Writes the NUL device routine, the `IRET` stub, the CP/M call handler,
+    /// the interrupt trap stubs and the far return entries.
     fn write_kernel_stubs(&self, memory: &mut dyn MemoryAccess) {
         let base = self.kernel_stubs_offset();
         let address = |offset: u16| self.state.dos_data_address(base + offset);
@@ -396,6 +403,11 @@ impl NeetanDos {
         );
         for (index, vector) in KERNEL_INTERRUPT_VECTORS.iter().enumerate() {
             trap::write_interrupt_trap_stub(memory, address(trap_stub_offset(index)), *vector);
+        }
+        for vector in FAR_RETURN_VECTORS {
+            let index = kernel_vector_index(vector);
+            let distance = interrupt_entry_offset(vector) - trap_stub_offset(index);
+            trap::write_far_return_entry(memory, address(interrupt_entry_offset(vector)), distance);
         }
     }
 
@@ -500,7 +512,9 @@ impl NeetanDos {
             memory,
             disk,
         );
-        self.state.fat_volumes.fill(None);
+        for drive_index in 0..drive_map::DRIVE_LETTER_COUNT as u8 {
+            self.state.disk_left(drive_index);
+        }
         self.state.mount_drive_volumes(disk);
 
         let system_data = self.state.system_data_area(&*disk);
@@ -635,8 +649,8 @@ impl NeetanDos {
         for vector in KERNEL_IRET_VECTORS {
             self.install_vector(memory, vector, stubs + IRET_STUB_OFFSET);
         }
-        for (index, vector) in KERNEL_INTERRUPT_VECTORS.iter().enumerate() {
-            self.install_vector(memory, *vector, stubs + trap_stub_offset(index));
+        for vector in KERNEL_INTERRUPT_VECTORS {
+            self.install_vector(memory, vector, stubs + interrupt_entry_offset(vector));
         }
         self.install_vector(
             memory,
@@ -754,6 +768,25 @@ const fn trap_stub_offset(index: usize) -> u16 {
     TRAP_STUBS_OFFSET + index as u16 * trap::INTERRUPT_TRAP_STUB_LENGTH
 }
 
+/// Returns the index of `vector` in `KERNEL_INTERRUPT_VECTORS`.
+fn kernel_vector_index(vector: u8) -> usize {
+    KERNEL_INTERRUPT_VECTORS
+        .iter()
+        .position(|&kernel_vector| kernel_vector == vector)
+        .expect("a kernel vector")
+}
+
+/// Returns the offset of the entry of a kernel vector in the kernel stubs.
+fn interrupt_entry_offset(vector: u8) -> u16 {
+    match FAR_RETURN_VECTORS
+        .iter()
+        .position(|&far_return_vector| far_return_vector == vector)
+    {
+        Some(index) => FAR_RETURN_ENTRIES_OFFSET + index as u16 * trap::FAR_RETURN_ENTRY_LENGTH,
+        None => trap_stub_offset(kernel_vector_index(vector)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,10 +805,10 @@ mod tests {
                     <= TRAP_STUBS_OFFSET
             );
         }
-        assert_eq!(
-            trap_stub_offset(KERNEL_INTERRUPT_VECTORS.len()),
-            KERNEL_STUBS_SIZE
-        );
+        let mut entries = KERNEL_INTERRUPT_VECTORS.map(interrupt_entry_offset);
+        entries.sort_unstable();
+        assert!(entries.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(entries.iter().all(|&entry| entry < KERNEL_STUBS_SIZE));
     }
 
     #[test]

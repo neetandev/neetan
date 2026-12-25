@@ -1012,6 +1012,9 @@ fn save_editor_to_path(
     if drive_index == 25 {
         return Err(String::from("Access denied"));
     }
+    if state.device_of_name(io.memory, &fcb_name).is_some() {
+        return Err(String::from("Reserved device name"));
+    }
 
     state
         .ensure_volume_mounted(drive_index, drive)

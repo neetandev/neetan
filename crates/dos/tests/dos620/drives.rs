@@ -455,6 +455,52 @@ fn int25h_reads_logical_sectors_of_the_hdd_volume() {
     assert_eq!(harness::read_word(&machine.bus, buffer + 0x11), 192);
 }
 
+/// Carry flag and interrupt flag of the CPU flags.
+const CARRY_AND_INTERRUPT_FLAGS: u16 = 0x0201;
+
+/// The program sets the carry flag and clears the interrupt flag in front of
+/// the call. It then removes the flags that the call leaves on the stack.
+#[test]
+fn absolute_disk_calls_leave_the_flags_of_the_program_on_the_stack() {
+    let mut machine = harness::boot_hle_with_floppy();
+    for (interrupt, drive, is_error) in [
+        (0x25u8, 0x00u8, false),
+        (0x25, 0x18, true),
+        (0x26, 0x00, false),
+        (0x26, 0x18, true),
+    ] {
+        let case = format!("INT {interrupt:02X}h on drive {drive:02X}h");
+        #[rustfmt::skip]
+        let code = vec![
+            0x0E, 0x1F,                             // PUSH CS; POP DS
+            0xB0, drive,                            // MOV AL, drive
+            0xB9, 0x01, 0x00,                       // MOV CX, 1
+            0xBA, 0x08, 0x00,                       // MOV DX, 8
+            0xBB, 0x00, 0x08,                       // MOV BX, 0800h
+            0x89, 0x26, 0x00, 0x04,                 // MOV [0400h], SP
+            0xF9,                                   // STC
+            0xFA,                                   // CLI
+            0xCD, interrupt,                        // INT interrupt
+            0x89, 0x26, 0x02, 0x04,                 // MOV [0402h], SP
+            0x9C,                                   // PUSHF
+            0x8F, 0x06, 0x04, 0x04,                 // POP [0404h]
+            0x8F, 0x06, 0x06, 0x04,                 // POP [0406h]
+            0x89, 0x26, 0x08, 0x04,                 // MOV [0408h], SP
+        ];
+        let code = [code.as_slice(), &[0xFA, 0xF4]].concat(); // CLI; HLT
+        harness::inject_and_run(&mut machine, &code);
+
+        let result = harness::INJECT_CODE_BASE + 0x0400;
+        let [before, behind, flags, stacked, end] =
+            [0, 2, 4, 6, 8].map(|offset| harness::read_word(&machine.bus, result + offset));
+        assert_eq!(before.wrapping_sub(behind), 2, "{case}");
+        assert_eq!(end, before, "{case}");
+        let expected = 0x0200 | u16::from(is_error);
+        assert_eq!(flags & CARRY_AND_INTERRUPT_FLAGS, expected, "{case}");
+        assert_eq!(stacked & CARRY_AND_INTERRUPT_FLAGS, 0x0001, "{case}");
+    }
+}
+
 #[test]
 fn ioctl_4408h_reports_fixed_media_and_rejects_unassigned_drives() {
     let mut machine = harness::boot_hle_with_sasi_hdd_mismatched_sectors();

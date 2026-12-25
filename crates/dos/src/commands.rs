@@ -33,7 +33,10 @@ pub mod type_cmd;
 pub mod ver;
 pub mod xcopy;
 
-use crate::{DosState, DriveIo, IoAccess};
+use crate::{
+    DosState, DriveIo, IoAccess,
+    disk_identity::{DiskReference, ERROR_INVALID_DISK_CHANGE},
+};
 
 pub(crate) enum StepResult {
     /// Command completed with the given exit code.
@@ -274,6 +277,30 @@ pub(crate) fn prepare_restore(
         copy.prepare_restore()?;
     }
     Ok(())
+}
+
+/// Checks that the drives still hold the disks that a command works on and
+/// prints the error of the first drive that does not.
+pub(crate) fn holds_retained_disks(
+    state: &mut DosState,
+    io: &mut IoAccess,
+    drive: &mut dyn DriveIo,
+    disks: &[DiskReference],
+) -> bool {
+    for &disk in disks {
+        match state.ensure_disk_present(disk, drive) {
+            Ok(()) => {}
+            Err(ERROR_INVALID_DISK_CHANGE) => {
+                io.println(b"Invalid disk change");
+                return false;
+            }
+            Err(_) => {
+                io.println(b"Drive not ready");
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(crate) fn is_help_request(args: &[u8]) -> bool {

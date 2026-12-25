@@ -10,12 +10,15 @@ use std::{
 };
 
 use crate::{
-    DiskIo, DosState, DriveIo, IoAccess,
-    commands::{Command, RunningCommand, StepResult, is_help_request},
+    DiskIo, DosState, DriveIo, IoAccess, MemoryAccess,
+    commands::{Command, RunningCommand, StepResult, holds_retained_disks, is_help_request},
     copy_common::{dos_leaf_basename, validate_dos_basename, validate_dos_components},
+    disk_identity::DiskReference,
+    drive_map::VIRTUAL_DRIVE_INDEX,
     filesystem::{
         self, PendingFatFile, ReadDirEntry, ReadDirEntrySource, ReadDirectory, fat_dir,
-        fat_file::FatFileCursor, iso9660,
+        fat_file::{ERROR_DISK_FULL, FatFileCursor},
+        iso9660,
     },
 };
 
@@ -215,6 +218,8 @@ state_struct_codec!(FileDest {
 #[derive(Clone)]
 /// Authoritative COPY command phase and work queue.
 struct CopyState {
+    /// Disks of the sources and the destination.
+    disks: Vec<DiskReference>,
     work_stack: Vec<WorkItem>,
     // Used for the wildcard/concat path (no recursion involved).
     wildcard: Option<WildcardSpec>,
@@ -225,6 +230,7 @@ struct CopyState {
 }
 
 state_struct_codec!(CopyState {
+    disks,
     work_stack,
     wildcard,
     concat_remaining,
@@ -407,7 +413,61 @@ fn hash_file(file: &mut fs::File) -> std::io::Result<[u8; 32]> {
 struct ActiveTransfer {
     display_name: Vec<u8>,
     src: TransferSrc,
-    dst: PendingFatFile,
+    dst: TransferDst,
+}
+
+/// Destination of the current file transfer.
+#[derive(Clone, Copy)]
+enum TransferDst {
+    /// A new file on a FAT volume.
+    File(PendingFatFile),
+    /// The console device.
+    Console,
+    /// A character device that discards the data.
+    Discard,
+}
+
+impl TransferDst {
+    /// Returns the destination for `file`. The name of a character device
+    /// selects the device.
+    fn new(state: &DosState, memory: &dyn MemoryAccess, file: PendingFatFile) -> Self {
+        match state.device_of_name(memory, &file.name) {
+            Some(device) if device.is_console() => Self::Console,
+            Some(_) => Self::Discard,
+            None => Self::File(file),
+        }
+    }
+
+    /// Returns the file of the destination.
+    fn file(&self) -> Option<PendingFatFile> {
+        match self {
+            Self::File(file) => Some(*file),
+            Self::Console | Self::Discard => None,
+        }
+    }
+}
+
+impl save_state::StateEncode for TransferDst {
+    fn encode_state(&self, output: &mut Vec<u8>) {
+        match self {
+            Self::File(file) => encode_tagged(0, file, output),
+            Self::Console => save_state::StateEncode::encode_state(&1u8, output),
+            Self::Discard => save_state::StateEncode::encode_state(&2u8, output),
+        }
+    }
+}
+
+impl save_state::StateDecode for TransferDst {
+    fn decode_state(
+        decoder: &mut save_state::StateDecoder<'_>,
+    ) -> Result<Self, save_state::StateDecodeError> {
+        match <u8 as save_state::StateDecode>::decode_state(decoder)? {
+            0 => Ok(Self::File(save_state::StateDecode::decode_state(decoder)?)),
+            1 => Ok(Self::Console),
+            2 => Ok(Self::Discard),
+            _ => Err(save_state::StateDecodeError::InvalidTag),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -643,13 +703,72 @@ impl RunningCommand for RunningCopy {
         drive: &mut dyn DriveIo,
     ) -> StepResult {
         let phase = std::mem::replace(&mut self.phase, CopyPhase::Init);
+        if phase
+            .disks()
+            .is_none_or(|disks| holds_retained_disks(state, io, drive, disks))
+        {
+            return self.step_phase(phase, state, io, drive);
+        }
+        if let Some((disks, file)) = phase.pending_file() {
+            filesystem::abort_pending_file(state, drive, disks, &file);
+        }
+        StepResult::Done(1)
+    }
+}
+
+impl CopyPhase {
+    /// Returns the disks that the next step uses.
+    fn disks(&self) -> Option<&[DiskReference]> {
+        match self {
+            Self::NextItem(cs)
+            | Self::EnumerateDosStep(cs, _)
+            | Self::ReadChunk(cs, _)
+            | Self::WriteChunk(cs, _, _)
+            | Self::VerifyChunk(cs, _, _, _)
+            | Self::FinishFile(cs, _)
+            | Self::ConcatNextSource(cs, _)
+            | Self::ConcatRead(cs, _)
+            | Self::ConcatWrite(cs, _, _) => Some(&cs.disks),
+            Self::Init | Self::ConfirmOverwrite(_, _) | Self::Summary(_) => None,
+        }
+    }
+
+    /// Returns the destination file without a directory entry and the disks of
+    /// the command.
+    fn pending_file(&self) -> Option<(&[DiskReference], PendingFatFile)> {
+        match self {
+            Self::ReadChunk(cs, transfer)
+            | Self::WriteChunk(cs, transfer, _)
+            | Self::VerifyChunk(cs, transfer, _, _)
+            | Self::FinishFile(cs, transfer)
+            | Self::ConcatNextSource(cs, transfer)
+            | Self::ConcatRead(cs, transfer)
+            | Self::ConcatWrite(cs, transfer, _) => Some((&cs.disks, transfer.dst.file()?)),
+            Self::Init
+            | Self::NextItem(_)
+            | Self::EnumerateDosStep(_, _)
+            | Self::ConfirmOverwrite(_, _)
+            | Self::Summary(_) => None,
+        }
+    }
+}
+
+impl RunningCopy {
+    /// Runs one step of a phase.
+    fn step_phase(
+        &mut self,
+        phase: CopyPhase,
+        state: &mut DosState,
+        io: &mut IoAccess,
+        drive: &mut dyn DriveIo,
+    ) -> StepResult {
         match phase {
             CopyPhase::Init => self.step_init(state, io, drive),
             CopyPhase::NextItem(cs) => self.step_next_item(cs, state, io, drive),
             CopyPhase::EnumerateDosStep(cs, es) => {
                 self.step_enumerate_dos(cs, es, state, io, drive)
             }
-            CopyPhase::ConfirmOverwrite(cs, fj) => self.step_confirm_overwrite(cs, fj, io),
+            CopyPhase::ConfirmOverwrite(cs, fj) => self.step_confirm_overwrite(cs, fj, state, io),
             CopyPhase::ReadChunk(cs, at) => self.step_read_chunk(cs, at, state, io, drive),
             CopyPhase::WriteChunk(cs, at, data) => {
                 self.step_write_chunk(cs, at, data, state, io, drive)
@@ -709,11 +828,13 @@ impl RunningCopy {
             return StepResult::Done(0);
         }
         match init_copy(state, io, drive, &self.args, self.confirm_overwrite) {
-            Ok(InitOutcome::Plan(cs)) => {
+            Ok(InitOutcome::Plan(mut cs)) => {
+                cs.disks = retained_disks(state, &cs, None);
                 self.phase = CopyPhase::NextItem(cs);
                 StepResult::Continue
             }
-            Ok(InitOutcome::Concat { cs, transfer }) => {
+            Ok(InitOutcome::Concat { mut cs, transfer }) => {
+                cs.disks = retained_disks(state, &cs, Some(&transfer));
                 self.phase = CopyPhase::ConcatRead(cs, transfer);
                 StepResult::Continue
             }
@@ -815,13 +936,14 @@ impl RunningCopy {
                             return StepResult::Continue;
                         }
                     };
-                    let child_dst = match make_dest_subdir(state, drive, &es.dst, &entry.name) {
-                        Ok(handle) => handle,
-                        Err(msg) => {
-                            io.print(msg);
-                            return StepResult::Done(1);
-                        }
-                    };
+                    let child_dst =
+                        match make_dest_subdir(state, io.memory, drive, &es.dst, &entry.name) {
+                            Ok(handle) => handle,
+                            Err(msg) => {
+                                io.print(msg);
+                                return StepResult::Done(1);
+                            }
+                        };
                     cs.work_stack.push(WorkItem::EnumerateDos(EnumerateDos {
                         src_drive: es.src_drive,
                         src_directory: subdir_dir,
@@ -882,7 +1004,7 @@ impl RunningCopy {
             };
             let fcb = fat_dir::name_to_fcb(&dos_name);
             if metadata.is_dir() {
-                let child_dst = match make_dest_subdir(state, drive, &eh.dst, &fcb) {
+                let child_dst = match make_dest_subdir(state, io.memory, drive, &eh.dst, &fcb) {
                     Ok(handle) => handle,
                     Err(msg) => {
                         io.print(msg);
@@ -925,6 +1047,9 @@ impl RunningCopy {
         io: &mut IoAccess,
         drive: &mut dyn DriveIo,
     ) -> StepResult {
+        if state.device_of_name(io.memory, &job.dst.fcb_name).is_some() {
+            return self.start_transfer(cs, job, state, io);
+        }
         let exists = match destination_exists(state, drive, &job.dst) {
             Ok(exists) => exists,
             Err(msg) => {
@@ -937,16 +1062,22 @@ impl RunningCopy {
             self.phase = CopyPhase::ConfirmOverwrite(cs, job);
             return StepResult::Continue;
         }
-        self.start_transfer(cs, job, io)
+        self.start_transfer(cs, job, state, io)
     }
 
-    fn start_transfer(&mut self, cs: CopyState, job: FileJob, io: &mut IoAccess) -> StepResult {
+    fn start_transfer(
+        &mut self,
+        cs: CopyState,
+        job: FileJob,
+        state: &DosState,
+        io: &mut IoAccess,
+    ) -> StepResult {
         for &byte in &job.display_name {
             io.output_byte(byte);
         }
         io.println(b"");
 
-        let transfer = match build_transfer(job) {
+        let transfer = match build_transfer(state, io.memory, job) {
             Ok(t) => t,
             Err(msg) => {
                 io.print(msg);
@@ -966,6 +1097,7 @@ impl RunningCopy {
         &mut self,
         mut cs: CopyState,
         job: FileJob,
+        state: &DosState,
         io: &mut IoAccess,
     ) -> StepResult {
         if !io.key_available() {
@@ -977,10 +1109,10 @@ impl RunningCopy {
         io.output_byte(b'\n');
 
         match key.to_ascii_uppercase() {
-            b'Y' => self.start_transfer(cs, job, io),
+            b'Y' => self.start_transfer(cs, job, state, io),
             b'A' => {
                 cs.overwrite_all = true;
-                self.start_transfer(cs, job, io)
+                self.start_transfer(cs, job, state, io)
             }
             _ => {
                 self.phase = CopyPhase::NextItem(cs);
@@ -997,8 +1129,7 @@ impl RunningCopy {
         io: &mut IoAccess,
         drive: &mut dyn DriveIo,
     ) -> StepResult {
-        let cluster_size = dst_cluster_size(state, &transfer.dst);
-        let chunk_size = cluster_size.unwrap_or(HOST_CHUNK_BYTES);
+        let chunk_size = dst_chunk_size(state, &transfer.dst);
 
         match read_source(state, drive, &mut transfer.src, chunk_size) {
             Ok(Some(data)) => {
@@ -1015,7 +1146,7 @@ impl RunningCopy {
             }
             Err(()) => {
                 io.println(b"Read error");
-                StepResult::Done(1)
+                abort_transfer(&cs, &transfer, state, drive)
             }
         }
     }
@@ -1023,39 +1154,22 @@ impl RunningCopy {
     fn step_write_chunk(
         &mut self,
         cs: CopyState,
-        transfer: ActiveTransfer,
+        mut transfer: ActiveTransfer,
         data: Vec<u8>,
         state: &mut DosState,
         io: &mut IoAccess,
         disk: &mut dyn DiskIo,
     ) -> StepResult {
-        let ActiveTransfer {
-            display_name,
-            src,
-            dst,
-        } = transfer;
-        match filesystem::write_pending_file_chunk(state, disk, dst, &data) {
-            Ok((updated, new_cluster)) => {
-                let rebuilt = ActiveTransfer {
-                    display_name,
-                    src,
-                    dst: updated,
-                };
-                if cs.verify {
-                    self.phase = CopyPhase::VerifyChunk(cs, rebuilt, new_cluster, data);
-                } else {
-                    self.phase = CopyPhase::ReadChunk(cs, rebuilt);
-                }
+        match write_destination(&mut transfer.dst, &data, state, io, disk) {
+            Ok(Some(new_cluster)) if cs.verify => {
+                self.phase = CopyPhase::VerifyChunk(cs, transfer, new_cluster, data);
                 StepResult::Continue
             }
-            Err(0x001F) => {
-                io.println(b"Insufficient disk space");
-                StepResult::Done(1)
+            Ok(_) => {
+                self.phase = CopyPhase::ReadChunk(cs, transfer);
+                StepResult::Continue
             }
-            Err(_) => {
-                io.println(b"Write error");
-                StepResult::Done(1)
-            }
+            Err(result) => result,
         }
     }
 
@@ -1070,21 +1184,14 @@ impl RunningCopy {
         io: &mut IoAccess,
         disk: &mut dyn DiskIo,
     ) -> StepResult {
-        let vol = match state.fat_volumes[transfer.dst.drive_index as usize].as_ref() {
-            Some(v) => v,
-            None => return StepResult::Done(1),
-        };
-        let readback = match vol.read_cluster(written_cluster, disk) {
-            Ok(d) => d,
-            Err(_) => {
-                io.println(b"Verify error");
-                return StepResult::Done(1);
-            }
-        };
-        let compare_len = original_data.len();
-        if readback[..compare_len] != original_data[..compare_len] {
+        let readback = transfer
+            .dst
+            .file()
+            .and_then(|file| state.fat_volumes[usize::from(file.drive_index)].as_ref())
+            .and_then(|volume| volume.read_cluster(written_cluster, disk).ok());
+        if readback.is_none_or(|readback| !readback.starts_with(&original_data)) {
             io.println(b"Verify error");
-            return StepResult::Done(1);
+            return abort_transfer(&cs, &transfer, state, disk);
         }
         self.phase = CopyPhase::ReadChunk(cs, transfer);
         StepResult::Continue
@@ -1098,7 +1205,9 @@ impl RunningCopy {
         io: &mut IoAccess,
         disk: &mut dyn DiskIo,
     ) -> StepResult {
-        if filesystem::finish_pending_file(state, disk, transfer.dst).is_err() {
+        if let Some(file) = transfer.dst.file()
+            && filesystem::finish_pending_file(state, disk, file).is_err()
+        {
             io.println(b"Unable to create destination");
             return StepResult::Done(1);
         }
@@ -1184,7 +1293,7 @@ impl RunningCopy {
         io: &mut IoAccess,
         drive: &mut dyn DriveIo,
     ) -> StepResult {
-        let cluster_size = dst_cluster_size(state, &transfer.dst).unwrap_or(HOST_CHUNK_BYTES);
+        let cluster_size = dst_chunk_size(state, &transfer.dst);
         match read_source(state, drive, &mut transfer.src, cluster_size) {
             Ok(Some(data)) => {
                 if data.is_empty() {
@@ -1200,7 +1309,7 @@ impl RunningCopy {
             }
             Err(()) => {
                 io.println(b"Read error");
-                StepResult::Done(1)
+                abort_transfer(&cs, &transfer, state, drive)
             }
         }
     }
@@ -1208,37 +1317,114 @@ impl RunningCopy {
     fn step_concat_write(
         &mut self,
         cs: CopyState,
-        transfer: ActiveTransfer,
+        mut transfer: ActiveTransfer,
         data: Vec<u8>,
         state: &mut DosState,
         io: &mut IoAccess,
         disk: &mut dyn DiskIo,
     ) -> StepResult {
-        let ActiveTransfer {
-            display_name,
-            src,
-            dst,
-        } = transfer;
-        match filesystem::write_pending_file_chunk(state, disk, dst, &data) {
-            Ok((updated, _)) => {
-                let rebuilt = ActiveTransfer {
-                    display_name,
-                    src,
-                    dst: updated,
-                };
-                self.phase = CopyPhase::ConcatRead(cs, rebuilt);
+        match write_destination(&mut transfer.dst, &data, state, io, disk) {
+            Ok(_) => {
+                self.phase = CopyPhase::ConcatRead(cs, transfer);
                 StepResult::Continue
             }
-            Err(0x001F) => {
-                io.println(b"Insufficient disk space");
-                StepResult::Done(1)
+            Err(result) => result,
+        }
+    }
+}
+
+/// Writes data to the destination of a transfer. Returns the last cluster of a
+/// file. An error prints its message, frees the clusters of the file and
+/// returns the result of the command.
+fn write_destination(
+    dst: &mut TransferDst,
+    data: &[u8],
+    state: &mut DosState,
+    io: &mut IoAccess,
+    disk: &mut dyn DiskIo,
+) -> Result<Option<u16>, StepResult> {
+    let file = match dst {
+        TransferDst::File(file) => file,
+        TransferDst::Console => {
+            for &byte in data {
+                io.write_console(byte);
             }
-            Err(_) => {
-                io.println(b"Write error");
-                StepResult::Done(1)
+            return Ok(None);
+        }
+        TransferDst::Discard => return Ok(None),
+    };
+    match filesystem::write_pending_file_chunk(state, disk, *file, data) {
+        Ok((updated, cluster)) => {
+            *file = updated;
+            Ok(Some(cluster))
+        }
+        Err(ERROR_DISK_FULL) => {
+            io.println(b"Insufficient disk space");
+            Err(StepResult::Done(1))
+        }
+        Err(_) => {
+            io.println(b"Write error");
+            Err(StepResult::Done(1))
+        }
+    }
+}
+
+/// Ends the command inside a transfer and frees the clusters of its file.
+fn abort_transfer(
+    cs: &CopyState,
+    transfer: &ActiveTransfer,
+    state: &mut DosState,
+    disk: &mut dyn DiskIo,
+) -> StepResult {
+    if let Some(file) = transfer.dst.file() {
+        filesystem::abort_pending_file(state, disk, &cs.disks, &file);
+    }
+    StepResult::Done(1)
+}
+
+/// Returns the disks that a planned COPY reads and writes.
+fn retained_disks(
+    state: &DosState,
+    cs: &CopyState,
+    transfer: Option<&ActiveTransfer>,
+) -> Vec<DiskReference> {
+    let mut drives = Vec::new();
+    if let Some(wildcard) = &cs.wildcard {
+        drives.push(wildcard.spec.drive);
+        match wildcard.dst {
+            ResolvedDosDestination::Dir { drive, .. }
+            | ResolvedDosDestination::File { drive, .. } => drives.push(drive),
+        }
+    }
+    for spec in cs.concat_remaining.iter().flatten() {
+        drives.push(spec.drive);
+    }
+    for item in &cs.work_stack {
+        match item {
+            WorkItem::EnumerateDos(tree) => drives.extend([tree.src_drive, tree.dst.drive]),
+            WorkItem::EnumerateHost(tree) => drives.push(tree.dst.drive),
+            WorkItem::File(job) => {
+                match &job.src {
+                    FileSource::Dos { drive, .. } => drives.push(*drive),
+                    FileSource::Host { .. } => {}
+                }
+                drives.push(job.dst.drive);
             }
         }
     }
+    if let Some(transfer) = transfer {
+        match &transfer.src {
+            TransferSrc::Dos { drive, .. } => drives.push(*drive),
+            TransferSrc::Host { .. } => {}
+        }
+        drives.extend(transfer.dst.file().map(|file| file.drive_index));
+    }
+    drives.sort_unstable();
+    drives.dedup();
+    drives
+        .into_iter()
+        .map(|drive_index| state.disks.reference(drive_index))
+        .collect()
 }
 
 // Helpers
@@ -1250,10 +1436,14 @@ fn destination_file_attributes(entry: &ReadDirEntry) -> u8 {
     }
 }
 
-fn dst_cluster_size(state: &DosState, dst: &PendingFatFile) -> Option<usize> {
-    state.fat_volumes[dst.drive_index as usize]
-        .as_ref()
-        .map(|v| v.bpb.cluster_size() as usize)
+/// Returns the number of bytes that one step copies: a cluster of the
+/// destination file.
+fn dst_chunk_size(state: &DosState, dst: &TransferDst) -> usize {
+    dst.file()
+        .and_then(|file| state.fat_volumes[usize::from(file.drive_index)].as_ref())
+        .map_or(HOST_CHUNK_BYTES, |volume| {
+            volume.bpb.cluster_size() as usize
+        })
 }
 
 fn read_source(
@@ -1315,7 +1505,11 @@ fn transfer_is_empty(transfer: &ActiveTransfer) -> bool {
     }
 }
 
-fn build_transfer(job: FileJob) -> Result<ActiveTransfer, &'static [u8]> {
+fn build_transfer(
+    state: &DosState,
+    memory: &dyn MemoryAccess,
+    job: FileJob,
+) -> Result<ActiveTransfer, &'static [u8]> {
     let src = match job.src {
         FileSource::Dos { drive, entry } => {
             let cursor = match &entry.source {
@@ -1348,7 +1542,7 @@ fn build_transfer(job: FileJob) -> Result<ActiveTransfer, &'static [u8]> {
     Ok(ActiveTransfer {
         display_name: job.display_name,
         src,
-        dst,
+        dst: TransferDst::new(state, memory, dst),
     })
 }
 
@@ -1398,6 +1592,17 @@ fn resolve_dos_destination(
     drive: &mut dyn DriveIo,
     dos_path: &[u8],
 ) -> Result<ResolvedDosDestination, &'static [u8]> {
+    let device = state
+        .device_of_path(io.memory, drive, dos_path)
+        .map_err(|_| &b"Invalid destination\r\n"[..])?;
+    if let Some(device) = device {
+        return Ok(ResolvedDosDestination::File {
+            drive: VIRTUAL_DRIVE_INDEX,
+            dir_cluster: 0,
+            fcb_name: device.sft_name,
+        });
+    }
+
     if let Ok((drive_index, dir_cluster)) =
         filesystem::resolve_dir_path(state, dos_path, io.memory, drive)
     {
@@ -1421,6 +1626,7 @@ fn resolve_dos_destination(
 
 fn ensure_dos_directory(
     state: &mut DosState,
+    memory: &dyn MemoryAccess,
     disk: &mut dyn DiskIo,
     drive_index: u8,
     parent_cluster: u16,
@@ -1429,6 +1635,7 @@ fn ensure_dos_directory(
     let timestamp = state.dos_timestamp_now();
     filesystem::ensure_directory(
         state,
+        memory,
         disk,
         drive_index,
         parent_cluster,
@@ -1476,11 +1683,19 @@ fn build_file_job_dos_to_dest(entry: &ReadDirEntry, src_drive: u8, dst: &DirHand
 
 fn make_dest_subdir(
     state: &mut DosState,
+    memory: &dyn MemoryAccess,
     disk: &mut dyn DiskIo,
     parent: &DirHandle,
     name_fcb: &[u8; 11],
 ) -> Result<DirHandle, &'static [u8]> {
-    let cluster = ensure_dos_directory(state, disk, parent.drive, parent.dir_cluster, *name_fcb)?;
+    let cluster = ensure_dos_directory(
+        state,
+        memory,
+        disk,
+        parent.drive,
+        parent.dir_cluster,
+        *name_fcb,
+    )?;
     Ok(DirHandle {
         drive: parent.drive,
         dir_cluster: cluster,
@@ -1570,6 +1785,7 @@ fn init_copy(
     }
 
     let mut cs = CopyState {
+        disks: Vec::new(),
         work_stack: Vec::new(),
         wildcard: None,
         concat_remaining: None,
@@ -1781,7 +1997,7 @@ fn resolve_destination_directory_for_tree(
         } => {
             let dir_cluster = if let Some(leaf) = src_leaf {
                 let fcb_name = fat_dir::name_to_fcb(leaf);
-                ensure_dos_directory(state, drive, drive_index, dir_cluster, fcb_name)?
+                ensure_dos_directory(state, io.memory, drive, drive_index, dir_cluster, fcb_name)?
             } else {
                 dir_cluster
             };
@@ -1796,7 +2012,7 @@ fn resolve_destination_directory_for_tree(
             fcb_name,
         } => {
             let dir_cluster =
-                ensure_dos_directory(state, drive, drive_index, dir_cluster, fcb_name)?;
+                ensure_dos_directory(state, io.memory, drive, drive_index, dir_cluster, fcb_name)?;
             Ok(DirHandle {
                 drive: drive_index,
                 dir_cluster,
@@ -1830,7 +2046,14 @@ fn resolve_destination_directory_for_host_tree(
                 fcb_name,
             } => (drive_index, dir_cluster, fcb_name),
         };
-    let dir_cluster = ensure_dos_directory(state, drive, drive_index, parent_cluster, fcb_name)?;
+    let dir_cluster = ensure_dos_directory(
+        state,
+        io.memory,
+        drive,
+        drive_index,
+        parent_cluster,
+        fcb_name,
+    )?;
     Ok(DirHandle {
         drive: drive_index,
         dir_cluster,
@@ -1997,10 +2220,11 @@ fn init_concat(
     let transfer = ActiveTransfer {
         display_name,
         src,
-        dst: pending,
+        dst: TransferDst::new(state, io.memory, pending),
     };
 
     let cs = CopyState {
+        disks: Vec::new(),
         work_stack: Vec::new(),
         wildcard: None,
         concat_remaining: Some(sources),

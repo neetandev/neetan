@@ -4,7 +4,8 @@ use blake3::Hasher;
 
 use crate::{
     DosState, DriveIo, IoAccess,
-    commands::{Command, RunningCommand, StepResult, is_help_request},
+    commands::{Command, RunningCommand, StepResult, holds_retained_disks, is_help_request},
+    disk_identity::DiskReference,
     dos,
     filesystem::{
         self, ReadDirEntrySource, ReadDirectory, fat_dir, fat_file::FatFileCursor, iso9660,
@@ -31,11 +32,13 @@ const ISO_CHUNK_SIZE: usize = 2048;
 #[derive(Clone)]
 /// Authoritative B3SUM enumeration and hashing state.
 struct B3sumState {
+    disks: Vec<DiskReference>,
     arguments: Vec<ArgumentState>,
     current_argument: usize,
 }
 
 state_struct_codec!(B3sumState {
+    disks,
     arguments,
     current_argument,
 });
@@ -405,6 +408,14 @@ impl RunningCommand for RunningB3sum {
         drive: &mut dyn DriveIo,
     ) -> StepResult {
         let phase = std::mem::replace(&mut self.phase, B3sumPhase::Init);
+        match &phase {
+            B3sumPhase::Init => {}
+            B3sumPhase::FindNext(b3sum_state) | B3sumPhase::Hashing(b3sum_state, _) => {
+                if !holds_retained_disks(state, io, drive, &b3sum_state.disks) {
+                    return StepResult::Done(1);
+                }
+            }
+        }
         match phase {
             B3sumPhase::Init => self.step_init(state, io, drive),
             B3sumPhase::FindNext(b3sum_state) => self.step_find_next(b3sum_state, state, io, drive),
@@ -458,7 +469,12 @@ fn init_b3sum_state(
         return Err(b"Required parameter missing\r\n");
     }
 
+    let disks = arguments
+        .iter()
+        .map(|argument| state.disks.reference(argument.drive_index))
+        .collect();
     Ok(B3sumState {
+        disks,
         arguments,
         current_argument: 0,
     })

@@ -3,9 +3,18 @@
 use crate::{
     DiskIo, DosState, DriveIo, IoAccess,
     commands::{Command, RunningCommand, StepResult, is_help_request},
-    drive_map::{DriveDevice, DriveMap},
+    drive_map::DriveDevice,
     filesystem,
 };
+
+/// Message for a drive that is no floppy drive.
+const MESSAGE_INVALID_DRIVE: &[u8] = b"Invalid drive specification\r\n";
+
+/// Message for a floppy drive without a disk that it can read.
+const MESSAGE_UNREADABLE_FLOPPY: &[u8] = b"Drive not ready or disk unreadable\r\n";
+
+/// Message for two disks with different layouts.
+const MESSAGE_INCOMPATIBLE_DISKS: &[u8] = b"Drive types or diskette types not compatible\r\n";
 
 pub(crate) struct Diskcopy;
 
@@ -117,7 +126,7 @@ state_struct_codec!(RunningDiskcopy { args, phase });
 impl RunningDiskcopy {
     fn step_init(
         &mut self,
-        state: &DosState,
+        state: &mut DosState,
         io: &mut IoAccess,
         disk: &mut dyn DiskIo,
     ) -> StepResult {
@@ -149,10 +158,62 @@ impl RunningDiskcopy {
         }
     }
 
+    /// Starts to read the source disk with the layout of the disk that is in
+    /// the drive now.
+    fn begin_read(
+        &mut self,
+        mut diskcopy_state: DiskcopyState,
+        state: &mut DosState,
+        io: &mut IoAccess,
+        disk: &dyn DiskIo,
+    ) -> StepResult {
+        match floppy_disk(state, disk, diskcopy_state.src_drive_index) {
+            Ok(source) => {
+                diskcopy_state.set_source(&source);
+                io.println(b"");
+                io.println(b"Reading from source disk . . .");
+                self.phase = DiskcopyPhase::ReadTracks(diskcopy_state);
+                StepResult::Continue
+            }
+            Err(message) => {
+                io.print(message);
+                StepResult::Done(1)
+            }
+        }
+    }
+
+    /// Starts to write the destination disk. Its layout must match the layout
+    /// of the source disk.
+    fn begin_write(
+        &mut self,
+        mut diskcopy_state: DiskcopyState,
+        state: &mut DosState,
+        io: &mut IoAccess,
+        disk: &dyn DiskIo,
+    ) -> StepResult {
+        let message = match floppy_disk(state, disk, diskcopy_state.dst_drive_index) {
+            Ok(destination) if diskcopy_state.matches(&destination) => {
+                diskcopy_state.dst_device_id = destination.device_id;
+                diskcopy_state.current_track = 0;
+                state.disk_left(diskcopy_state.dst_drive_index);
+                io.println(b"");
+                io.println(b"Writing to destination disk . . .");
+                self.phase = DiskcopyPhase::WriteTracks(diskcopy_state);
+                return StepResult::Continue;
+            }
+            Ok(_) => MESSAGE_INCOMPATIBLE_DISKS,
+            Err(message) => message,
+        };
+        io.print(message);
+        StepResult::Done(1)
+    }
+
     fn step_prompt_insert_source(
         &mut self,
         diskcopy_state: DiskcopyState,
+        state: &mut DosState,
         io: &mut IoAccess,
+        disk: &dyn DiskIo,
     ) -> StepResult {
         if !io.key_available() {
             self.phase = DiskcopyPhase::PromptInsertSource(diskcopy_state);
@@ -160,15 +221,13 @@ impl RunningDiskcopy {
         }
         io.take_key_character();
         io.println(b"");
-        io.println(b"");
-        io.println(b"Reading from source disk . . .");
-        self.phase = DiskcopyPhase::ReadTracks(diskcopy_state);
-        StepResult::Continue
+        self.begin_read(diskcopy_state, state, io, disk)
     }
 
     fn step_read_tracks(
         &mut self,
         mut diskcopy_state: DiskcopyState,
+        state: &mut DosState,
         io: &mut IoAccess,
         drive: &mut dyn DriveIo,
     ) -> StepResult {
@@ -180,15 +239,10 @@ impl RunningDiskcopy {
                     drive_letter
                 );
                 io.print(msg.as_bytes());
-                diskcopy_state.current_track = 0;
                 self.phase = DiskcopyPhase::PromptInsertDest(diskcopy_state);
-            } else {
-                io.println(b"");
-                io.println(b"Writing to destination disk . . .");
-                diskcopy_state.current_track = 0;
-                self.phase = DiskcopyPhase::WriteTracks(diskcopy_state);
+                return StepResult::Continue;
             }
-            return StepResult::Continue;
+            return self.begin_write(diskcopy_state, state, io, drive);
         }
 
         let lba = diskcopy_state.current_track * diskcopy_state.sectors_per_track as u32;
@@ -213,7 +267,9 @@ impl RunningDiskcopy {
     fn step_prompt_insert_dest(
         &mut self,
         diskcopy_state: DiskcopyState,
+        state: &mut DosState,
         io: &mut IoAccess,
+        disk: &dyn DiskIo,
     ) -> StepResult {
         if !io.key_available() {
             self.phase = DiskcopyPhase::PromptInsertDest(diskcopy_state);
@@ -221,10 +277,7 @@ impl RunningDiskcopy {
         }
         io.take_key_character();
         io.println(b"");
-        io.println(b"");
-        io.println(b"Writing to destination disk . . .");
-        self.phase = DiskcopyPhase::WriteTracks(diskcopy_state);
-        StepResult::Continue
+        self.begin_write(diskcopy_state, state, io, disk)
     }
 
     fn step_write_tracks(
@@ -313,7 +366,7 @@ impl RunningDiskcopy {
         io.println(b"Copy complete.");
 
         // Invalidate destination volume cache
-        state.fat_volumes[diskcopy_state.dst_drive_index as usize] = None;
+        state.disk_left(diskcopy_state.dst_drive_index);
 
         io.print(b"\r\nCopy another diskette (Y/N)?");
         self.phase = DiskcopyPhase::PromptAnother(diskcopy_state);
@@ -322,8 +375,10 @@ impl RunningDiskcopy {
 
     fn step_prompt_another(
         &mut self,
-        mut diskcopy_state: DiskcopyState,
+        diskcopy_state: DiskcopyState,
+        state: &mut DosState,
         io: &mut IoAccess,
+        disk: &dyn DiskIo,
     ) -> StepResult {
         if !io.key_available() {
             self.phase = DiskcopyPhase::PromptAnother(diskcopy_state);
@@ -334,8 +389,6 @@ impl RunningDiskcopy {
 
         match key.to_ascii_uppercase() {
             b'Y' => {
-                diskcopy_state.current_track = 0;
-                diskcopy_state.disk_buffer.clear();
                 if diskcopy_state.same_drive {
                     let drive_letter = (b'A' + diskcopy_state.src_drive_index) as char;
                     let msg = format!(
@@ -344,12 +397,9 @@ impl RunningDiskcopy {
                     );
                     io.print(msg.as_bytes());
                     self.phase = DiskcopyPhase::PromptInsertSource(diskcopy_state);
-                } else {
-                    io.println(b"");
-                    io.println(b"Reading from source disk . . .");
-                    self.phase = DiskcopyPhase::ReadTracks(diskcopy_state);
+                    return StepResult::Continue;
                 }
-                StepResult::Continue
+                self.begin_read(diskcopy_state, state, io, disk)
             }
             _ => StepResult::Done(0),
         }
@@ -366,13 +416,17 @@ impl RunningCommand for RunningDiskcopy {
         let phase = std::mem::replace(&mut self.phase, DiskcopyPhase::Init);
         match phase {
             DiskcopyPhase::Init => self.step_init(state, io, drive),
-            DiskcopyPhase::PromptInsertSource(ds) => self.step_prompt_insert_source(ds, io),
-            DiskcopyPhase::ReadTracks(ds) => self.step_read_tracks(ds, io, drive),
-            DiskcopyPhase::PromptInsertDest(ds) => self.step_prompt_insert_dest(ds, io),
+            DiskcopyPhase::PromptInsertSource(ds) => {
+                self.step_prompt_insert_source(ds, state, io, drive)
+            }
+            DiskcopyPhase::ReadTracks(ds) => self.step_read_tracks(ds, state, io, drive),
+            DiskcopyPhase::PromptInsertDest(ds) => {
+                self.step_prompt_insert_dest(ds, state, io, drive)
+            }
             DiskcopyPhase::WriteTracks(ds) => self.step_write_tracks(ds, io, drive),
             DiskcopyPhase::VerifyTracks(ds) => self.step_verify_tracks(ds, io, drive),
             DiskcopyPhase::Summary(ds) => self.step_summary(ds, state, io),
-            DiskcopyPhase::PromptAnother(ds) => self.step_prompt_another(ds, io),
+            DiskcopyPhase::PromptAnother(ds) => self.step_prompt_another(ds, state, io, drive),
         }
     }
 }
@@ -388,8 +442,8 @@ fn print_help(io: &mut IoAccess) {
 }
 
 fn init_diskcopy(
-    state: &DosState,
-    disk: &mut dyn DiskIo,
+    state: &mut DosState,
+    disk: &dyn DiskIo,
     args: &[u8],
 ) -> Result<DiskcopyState, &'static [u8]> {
     let args = args.trim_ascii();
@@ -419,72 +473,98 @@ fn init_diskcopy(
 
     // Parse source drive
     let (src_drive_opt, _, _) = filesystem::split_path(drive_tokens[0]);
-    let src_drive_index = src_drive_opt.ok_or(&b"Invalid drive specification\r\n"[..])?;
-
-    let src_device_id = floppy_device_id(&state.drive_map, src_drive_index)?;
+    let src_drive_index = src_drive_opt.ok_or(MESSAGE_INVALID_DRIVE)?;
 
     // Parse destination drive (or same as source)
-    let (dst_drive_index, dst_device_id) = if drive_tokens.len() >= 2 {
-        let (dst_drive_opt, _, _) = filesystem::split_path(drive_tokens[1]);
-        let dst_drive_index = dst_drive_opt.ok_or(&b"Invalid drive specification\r\n"[..])?;
-        (
-            dst_drive_index,
-            floppy_device_id(&state.drive_map, dst_drive_index)?,
-        )
-    } else {
-        (src_drive_index, src_device_id)
+    let dst_drive_index = match drive_tokens.get(1) {
+        Some(token) => {
+            let (dst_drive_opt, _, _) = filesystem::split_path(token);
+            dst_drive_opt.ok_or(MESSAGE_INVALID_DRIVE)?
+        }
+        None => src_drive_index,
     };
 
     let same_drive = src_drive_index == dst_drive_index;
-
-    // Get source geometry
-    let (src_cylinders, src_heads, src_spt) = disk
-        .drive_geometry(src_device_id)
-        .ok_or(&b"Invalid drive specification\r\n"[..])?;
-    let src_sector_size = disk
-        .sector_size(src_device_id)
-        .ok_or(&b"Invalid drive specification\r\n"[..])?;
-
-    // Check destination geometry matches (unless same drive)
-    if !same_drive {
-        let (dst_cylinders, dst_heads, dst_spt) = disk
-            .drive_geometry(dst_device_id)
-            .ok_or(&b"Invalid drive specification\r\n"[..])?;
-        let dst_sector_size = disk
-            .sector_size(dst_device_id)
-            .ok_or(&b"Invalid drive specification\r\n"[..])?;
-
-        if src_cylinders != dst_cylinders
-            || src_heads != dst_heads
-            || src_spt != dst_spt
-            || src_sector_size != dst_sector_size
-        {
-            return Err(b"Drive types or diskette types not compatible\r\n");
-        }
-    }
-
-    let total_tracks = src_cylinders as u32 * src_heads as u32;
-    let total_disk_bytes = total_tracks as usize * src_spt as usize * src_sector_size as usize;
-
-    Ok(DiskcopyState {
+    let mut diskcopy_state = DiskcopyState {
         src_drive_index,
-        src_device_id,
+        src_device_id: floppy_device_id(state, src_drive_index)?,
         dst_drive_index,
-        dst_device_id,
-        sectors_per_track: src_spt,
-        sector_size: src_sector_size,
-        total_tracks,
+        dst_device_id: floppy_device_id(state, dst_drive_index)?,
+        sectors_per_track: 0,
+        sector_size: 0,
+        total_tracks: 0,
         current_track: 0,
         same_drive,
         verify,
-        disk_buffer: Vec::with_capacity(total_disk_bytes),
+        disk_buffer: Vec::new(),
+    };
+    if !same_drive {
+        diskcopy_state.set_source(&floppy_disk(state, disk, src_drive_index)?);
+        let destination = floppy_disk(state, disk, dst_drive_index)?;
+        if !diskcopy_state.matches(&destination) {
+            return Err(MESSAGE_INCOMPATIBLE_DISKS);
+        }
+    }
+    Ok(diskcopy_state)
+}
+
+/// Layout of the disk in a floppy drive.
+struct FloppyDisk {
+    /// `DiskIo` device id of the drive.
+    device_id: u8,
+    /// Sectors per track.
+    sectors_per_track: u8,
+    /// Bytes per sector.
+    sector_size: u16,
+    /// Number of tracks on both sides.
+    total_tracks: u32,
+}
+
+impl DiskcopyState {
+    /// Takes the layout of the source disk and drops the data read so far.
+    fn set_source(&mut self, source: &FloppyDisk) {
+        self.src_device_id = source.device_id;
+        self.sectors_per_track = source.sectors_per_track;
+        self.sector_size = source.sector_size;
+        self.total_tracks = source.total_tracks;
+        self.current_track = 0;
+        self.disk_buffer.clear();
+    }
+
+    /// Returns whether `disk` has the layout of the source disk.
+    fn matches(&self, disk: &FloppyDisk) -> bool {
+        self.sectors_per_track == disk.sectors_per_track
+            && self.sector_size == disk.sector_size
+            && self.total_tracks == disk.total_tracks
+    }
+}
+
+/// Returns the layout of the disk in a floppy drive.
+fn floppy_disk(
+    state: &mut DosState,
+    disk: &dyn DiskIo,
+    drive_index: u8,
+) -> Result<FloppyDisk, &'static [u8]> {
+    state.select_floppy_device(drive_index, disk);
+    let device_id = floppy_device_id(state, drive_index)?;
+    let (cylinders, heads, sectors_per_track) = disk
+        .drive_geometry(device_id)
+        .ok_or(MESSAGE_UNREADABLE_FLOPPY)?;
+    let sector_size = disk
+        .sector_size(device_id)
+        .ok_or(MESSAGE_UNREADABLE_FLOPPY)?;
+    Ok(FloppyDisk {
+        device_id,
+        sectors_per_track,
+        sector_size,
+        total_tracks: u32::from(cylinders) * u32::from(heads),
     })
 }
 
 /// Returns the `DiskIo` device id of a floppy drive.
-fn floppy_device_id(drive_map: &DriveMap, drive_index: u8) -> Result<u8, &'static [u8]> {
-    match drive_map.entry(drive_index).map(|entry| entry.device) {
+fn floppy_device_id(state: &DosState, drive_index: u8) -> Result<u8, &'static [u8]> {
+    match state.drive_map.entry(drive_index).map(|entry| entry.device) {
         Some(DriveDevice::Floppy { device_id }) => Ok(device_id),
-        _ => Err(b"Invalid drive specification\r\n"),
+        _ => Err(MESSAGE_INVALID_DRIVE),
     }
 }

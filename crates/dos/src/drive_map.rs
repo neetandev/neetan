@@ -295,9 +295,10 @@ save_state::runtime_state_enum! {
     pub enum BpbSource {
         /// The boot record of the volume holds the BPB.
         BootRecord = 0,
-        /// The boot record holds the BPB. Old media without one use the default
-        /// BPB when the size of the device and the FAT ID match it.
-        BootRecordOrDefault = 1,
+        /// The boot record of a PC-98 floppy holds the BPB. A disk without one
+        /// uses the BPB of the standard layout that its physical format and its
+        /// FAT ID name.
+        Pc98Floppy = 1,
         /// The volume uses the default BPB of the platform.
         Default = 2,
         /// The guest device driver of the drive reports the BPB.

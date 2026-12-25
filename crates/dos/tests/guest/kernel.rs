@@ -9,9 +9,10 @@ use crate::{
         AUX_HEADER, CLOCK_HEADER, CLOCK_RECORD, CON_HEADER, IOSYS_BLOCK_HEADER, IOSYS_SEGMENT,
         KERNEL_SEGMENT, LIST_OF_LISTS_OFFSET, MEMORY_TOP, RAMDISK_HEADER, SYSINIT_SEGMENT, TAG_AUX,
         TAG_CLOCK, TAG_CON, TAG_IOSYS_BLOCK, TAG_MENU_DRV, TAG_RAMDISK, TAG_TOWNS_CD,
-        booted_kernel, console_output, driver_address, exec_command_com, iso_image, kernel_machine,
-        linear, list_of_lists, parameter_block, ramdisk_image, request_log, run, run_dosinit,
-        start_dosinit, towns_platform, type_input, write_exec_arguments,
+        booted_kernel, clear_request_log, console_output, driver_address, exec_command_com,
+        iso_image, kernel_machine, linear, list_of_lists, parameter_block, ramdisk_image,
+        request_log, run, run_dosinit, start_dosinit, towns_platform, type_input,
+        write_exec_arguments,
     },
 };
 
@@ -473,6 +474,170 @@ fn open_finds_the_character_devices_of_the_chain() {
         far_pointer(&mut machine, entry + 7),
         (IOSYS_SEGMENT, AUX_HEADER)
     );
+}
+
+/// Carry flag and interrupt flag of the CPU flags.
+const CARRY_AND_INTERRUPT_FLAGS: u16 = 0x0201;
+
+/// The program sets the carry flag and clears the interrupt flag in front of
+/// the call. It then removes the flags that the call leaves on the stack.
+#[test]
+fn absolute_disk_calls_leave_the_flags_of_the_program_on_the_stack() {
+    let mut machine = machine();
+    for (interrupt, drive, is_error) in [
+        (0x25u8, 0x03u8, false),
+        (0x25, 0x15, true),
+        (0x26, 0x03, false),
+        (0x26, 0x15, true),
+    ] {
+        let case = format!("INT {interrupt:02X}h on drive {drive:02X}h");
+        #[rustfmt::skip]
+        let code = [
+            0x0E, 0x1F,                             // PUSH CS; POP DS
+            0xB0, drive,                            // MOV AL, drive
+            0xB9, 0x01, 0x00,                       // MOV CX, 1
+            0xBA, 0x08, 0x00,                       // MOV DX, 8
+            0xBB, 0x00, 0x08,                       // MOV BX, 0800h
+            0x89, 0x26, 0x00, 0x04,                 // MOV [0400h], SP
+            0xF9,                                   // STC
+            0xFA,                                   // CLI
+            0xCD, interrupt,                        // INT interrupt
+            0x89, 0x26, 0x02, 0x04,                 // MOV [0402h], SP
+            0x9C,                                   // PUSHF
+            0x8F, 0x06, 0x04, 0x04,                 // POP [0404h]
+            0x8F, 0x06, 0x06, 0x04,                 // POP [0406h]
+            0x89, 0x26, 0x08, 0x04,                 // MOV [0408h], SP
+            0xF4,                                   // HLT
+        ];
+        run(&mut machine, &code);
+
+        let result = linear(SYSINIT_SEGMENT, 0x0400);
+        let [before, behind, flags, stacked, end] =
+            [0, 2, 4, 6, 8].map(|offset| machine.read_word(result + offset));
+        assert_eq!(before.wrapping_sub(behind), 2, "{case}");
+        assert_eq!(end, before, "{case}");
+        let expected = 0x0200 | u16::from(is_error);
+        assert_eq!(flags & CARRY_AND_INTERRUPT_FLAGS, expected, "{case}");
+        assert_eq!(stacked & CARRY_AND_INTERRUPT_FLAGS, 0x0001, "{case}");
+    }
+}
+
+#[test]
+fn create_opens_the_character_devices_of_the_chain() {
+    let mut machine = machine();
+    machine.write_bytes(linear(SYSINIT_SEGMENT, 0x0300), b"device data");
+    for (name, header) in [
+        (&b"AUX\0"[..], Some((IOSYS_SEGMENT, AUX_HEADER))),
+        (b"D:\\CON.TXT\0", Some((IOSYS_SEGMENT, CON_HEADER))),
+        (b"d:\\dev\\aux\0", Some((IOSYS_SEGMENT, AUX_HEADER))),
+        (b"D:\\NODIR\\AUX\0", None),
+        (b"D:XDEV\\AUX\0", None),
+        (b"/DEV/AUX\0", Some((IOSYS_SEGMENT, AUX_HEADER))),
+    ] {
+        for function in [0x3Cu8, 0x3D] {
+            let case = format!("AH={function:02X}h {}", name.escape_ascii());
+            machine.write_bytes(linear(SYSINIT_SEGMENT, 0x0280), name);
+            // MOV DX,0280h; MOV AX,function*100h+2; XOR CX,CX; INT 21h; HLT
+            run(
+                &mut machine,
+                &[
+                    0xBA, 0x80, 0x02, 0xB8, 0x02, function, 0x31, 0xC9, 0xCD, 0x21, 0xF4,
+                ],
+            );
+            let Some(header) = header else {
+                assert_eq!(machine.cpu.flags() & 1, 1, "{case}");
+                assert_eq!(machine.cpu.ax(), 0x0003, "{case}");
+                continue;
+            };
+            assert_eq!(machine.cpu.flags() & 1, 0, "{case}");
+            let handle = machine.cpu.ax();
+            let psp = linear(FIRST_MCB + 1, 0);
+            let sft_index = machine.read_byte(psp + 0x18 + u32::from(handle));
+            let entry = dos(0x0098) + 6 + u32::from(sft_index) * 0x35;
+            assert_eq!(far_pointer(&mut machine, entry + 7), header, "{case}");
+
+            clear_request_log(&mut machine);
+            let [low, high] = handle.to_le_bytes();
+            // MOV BX,handle; MOV CX,11; MOV DX,0300h; MOV AH,40h; INT 21h; HLT
+            run(
+                &mut machine,
+                &[
+                    0xBB, low, high, 0xB9, 0x0B, 0x00, 0xBA, 0x00, 0x03, 0xB4, 0x40, 0xCD, 0x21,
+                    0xF4,
+                ],
+            );
+            assert_eq!(machine.cpu.flags() & 1, 0, "{case}");
+            assert_eq!(machine.cpu.ax(), 11, "{case}");
+            if header.1 == AUX_HEADER {
+                assert_eq!(request_log(&mut machine), [(TAG_AUX, 0x08)], "{case}");
+            }
+            // MOV BX,handle; MOV AH,3Eh; INT 21h; HLT
+            run(
+                &mut machine,
+                &[0xBB, low, high, 0xB4, 0x3E, 0xCD, 0x21, 0xF4],
+            );
+        }
+    }
+}
+
+/// The program closes handle 1 and opens a device, which gets handle 1.
+#[test]
+fn output_functions_send_the_same_data_to_the_device_of_handle_1() {
+    const WRITE: (u8, u8) = (TAG_AUX, 0x08);
+    let mut machine = machine();
+    machine.write_bytes(linear(SYSINIT_SEGMENT, 0x0300), b"Q\x1AZWa\tb$");
+    for (name, reaches_driver) in [(&b"AUX\0"[..], true), (b"NUL\0", false)] {
+        machine.write_bytes(linear(SYSINIT_SEGMENT, 0x0280), name);
+        #[rustfmt::skip]
+        let open = [
+            0xB4, 0x3E, 0xBB, 0x01, 0x00, 0xCD, 0x21, // MOV AH,3Eh; MOV BX,1; INT 21h
+            0xBA, 0x80, 0x02,                         // MOV DX,0280h
+            0xB8, 0x01, 0x3D, 0xCD, 0x21,             // MOV AX,3D01h; INT 21h
+            0x50,                                     // PUSH AX
+            0xB2, 0x0D, 0xB4, 0x02, 0xCD, 0x21,       // MOV DL,0Dh; MOV AH,02h; INT 21h
+            0x58,                                     // POP AX
+            0xF4,                                     // HLT
+        ];
+        run(&mut machine, &open);
+        assert_eq!(machine.cpu.ax(), 1);
+        clear_request_log(&mut machine);
+        let console = console_output(&mut machine);
+
+        // Function, raw mode, DX, number of driver requests, AX of AH=40h.
+        // The tab behind the `a` fills the columns 2 to 7.
+        for (function, is_raw, dx, requests, written) in [
+            (0x02u8, false, 0x0041u16, 1usize, None),
+            (0x06, false, 0x0009, 1, None),
+            (0x09, false, 0x0304, 8, None),
+            (0x40, false, 0x0300, 1, Some((1u16, 4u16))),
+            (0x40, false, 0x0301, 0, Some((0, 4))),
+            (0x40, true, 0x0300, 1, Some((4, 4))),
+        ] {
+            let case = format!("{} AH={function:02X}h DX={dx:04X}h", name.escape_ascii());
+            let [dx_low, dx_high] = dx.to_le_bytes();
+            #[rustfmt::skip]
+            let code = [
+                0xB8, 0x01, 0x44,                       // MOV AX,4401h
+                0xBB, 0x01, 0x00,                       // MOV BX,1
+                0xBA, 0x80 | (u8::from(is_raw) << 5), 0x00, // MOV DX,device information
+                0xCD, 0x21,                             // INT 21h
+                0xB9, 0x04, 0x00,                       // MOV CX,4
+                0xBA, dx_low, dx_high,                  // MOV DX,dx
+                0xB4, function, 0xCD, 0x21,             // MOV AH,function; INT 21h
+                0xF4,                                   // HLT
+            ];
+            run(&mut machine, &code);
+            if let Some((by_driver, by_nul)) = written {
+                let expected = if reaches_driver { by_driver } else { by_nul };
+                assert_eq!(machine.cpu.ax(), expected, "{case}");
+                assert_eq!(machine.cpu.flags() & 1, 0, "{case}");
+            }
+            let expected = if reaches_driver { requests } else { 0 };
+            assert_eq!(request_log(&mut machine), vec![WRITE; expected], "{case}");
+            assert_eq!(console_output(&mut machine), console, "{case}");
+            clear_request_log(&mut machine);
+        }
+    }
 }
 
 #[test]

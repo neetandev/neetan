@@ -2,12 +2,17 @@
 
 use crate::{
     DiskIo, DosState, DriveIo, IoAccess,
-    commands::{Command, RunningCommand, StepResult, is_help_request},
+    commands::{Command, RunningCommand, StepResult, holds_retained_disks, is_help_request},
+    disk_identity::DiskReference,
     filesystem::{
         self, PendingFatFile, ReadDirEntry, ReadDirEntrySource, ReadDirectory, fat_dir,
-        fat_file::FatFileCursor, iso9660,
+        fat_file::{ERROR_DISK_FULL, FatFileCursor},
+        iso9660,
     },
 };
+
+/// Error message for a destination file with the name of a character device.
+const RESERVED_DEVICE_MESSAGE: &[u8] = b"Cannot XCOPY to a reserved device\r\n";
 
 pub(crate) struct Xcopy;
 
@@ -27,6 +32,7 @@ impl Command for Xcopy {
 #[derive(Clone)]
 /// Authoritative XCOPY traversal and prompt state.
 struct XcopyState {
+    disks: Vec<DiskReference>,
     src_drive: u8,
     src_directory: ReadDirectory,
     src_pattern: [u8; 11],
@@ -41,6 +47,7 @@ struct XcopyState {
 }
 
 state_struct_codec!(XcopyState {
+    disks,
     src_drive,
     src_directory,
     src_pattern,
@@ -254,6 +261,11 @@ impl RunningXcopy {
 
                 xcopy_state.src_search_index = next_index;
 
+                if state.device_of_name(io.memory, &entry.name).is_some() {
+                    io.print(RESERVED_DEVICE_MESSAGE);
+                    return StepResult::Done(1);
+                }
+
                 if xcopy_state.prompt_each {
                     let display_name = fat_dir::fcb_to_display_name(&entry.name);
                     for &byte in &display_name {
@@ -320,7 +332,7 @@ impl RunningXcopy {
         let dst_cluster_size =
             match state.fat_volumes[file_state.dst_file.drive_index as usize].as_ref() {
                 Some(v) => v.bpb.cluster_size() as usize,
-                None => return StepResult::Done(1),
+                None => return abort_file(&xcopy_state, &file_state, state, drive),
             };
         let write_data = match &mut file_state.src_cursor {
             SourceFileCursor::Fat(src_cursor) => {
@@ -331,13 +343,13 @@ impl RunningXcopy {
 
                 let src_vol = match state.fat_volumes[file_state.src_drive as usize].as_ref() {
                     Some(v) => v,
-                    None => return StepResult::Done(1),
+                    None => return abort_file(&xcopy_state, &file_state, state, drive),
                 };
                 match src_cursor.read_chunk(src_vol, drive, dst_cluster_size) {
                     Ok(data) => data,
                     Err(_) => {
                         io.println(b"Read error");
-                        return StepResult::Done(1);
+                        return abort_file(&xcopy_state, &file_state, state, drive);
                     }
                 }
             }
@@ -355,7 +367,7 @@ impl RunningXcopy {
                     }
                     Err(_) => {
                         io.println(b"Read error");
-                        return StepResult::Done(1);
+                        return abort_file(&xcopy_state, &file_state, state, drive);
                     }
                 }
             }
@@ -382,7 +394,7 @@ impl RunningXcopy {
         let (dst_file, _) =
             match filesystem::write_pending_file_chunk(state, disk, file_state.dst_file, &data) {
                 Ok(result) => result,
-                Err(0x001F) => {
+                Err(ERROR_DISK_FULL) => {
                     io.println(b"Insufficient disk space");
                     return StepResult::Done(1);
                 }
@@ -420,6 +432,7 @@ impl RunningXcopy {
         &mut self,
         mut xcopy_state: XcopyState,
         state: &mut DosState,
+        io: &mut IoAccess,
         drive: &mut dyn DriveIo,
     ) -> StepResult {
         let all_pattern = [b'?'; 11];
@@ -457,6 +470,7 @@ impl RunningXcopy {
             };
             let dst_subdir_cluster = match filesystem::ensure_directory(
                 state,
+                io.memory,
                 drive,
                 xcopy_state.dst_drive,
                 xcopy_state.dst_dir_cluster,
@@ -504,6 +518,57 @@ impl RunningCommand for RunningXcopy {
         drive: &mut dyn DriveIo,
     ) -> StepResult {
         let phase = std::mem::replace(&mut self.phase, XcopyPhase::Init);
+        if phase
+            .disks()
+            .is_none_or(|disks| holds_retained_disks(state, io, drive, disks))
+        {
+            return self.step_phase(phase, state, io, drive);
+        }
+        if let Some((disks, file)) = phase.pending_file() {
+            filesystem::abort_pending_file(state, drive, disks, &file);
+        }
+        StepResult::Done(1)
+    }
+}
+
+impl XcopyPhase {
+    /// Returns the disks that the next step uses.
+    fn disks(&self) -> Option<&[DiskReference]> {
+        match self {
+            Self::FindNext(xs)
+            | Self::ReadChunk(xs, _)
+            | Self::WriteChunk(xs, _, _)
+            | Self::FinishFile(xs, _)
+            | Self::ScanSubdirs(xs) => Some(&xs.disks),
+            Self::Init | Self::PromptFile(_, _) | Self::Summary(_) => None,
+        }
+    }
+
+    /// Returns the destination file without a directory entry and the disks of
+    /// the command.
+    fn pending_file(&self) -> Option<(&[DiskReference], PendingFatFile)> {
+        match self {
+            Self::ReadChunk(xs, file)
+            | Self::WriteChunk(xs, file, _)
+            | Self::FinishFile(xs, file) => Some((&xs.disks, file.dst_file)),
+            Self::Init
+            | Self::FindNext(_)
+            | Self::PromptFile(_, _)
+            | Self::ScanSubdirs(_)
+            | Self::Summary(_) => None,
+        }
+    }
+}
+
+impl RunningXcopy {
+    /// Runs one step of a phase.
+    fn step_phase(
+        &mut self,
+        phase: XcopyPhase,
+        state: &mut DosState,
+        io: &mut IoAccess,
+        drive: &mut dyn DriveIo,
+    ) -> StepResult {
         match phase {
             XcopyPhase::Init => self.step_init(state, io, drive),
             XcopyPhase::FindNext(xs) => self.step_find_next(xs, state, io, drive),
@@ -513,7 +578,7 @@ impl RunningCommand for RunningXcopy {
                 self.step_write_chunk(xs, fs, data, state, io, drive)
             }
             XcopyPhase::FinishFile(xs, fs) => self.step_finish_file(xs, fs, state, io, drive),
-            XcopyPhase::ScanSubdirs(xs) => self.step_scan_subdirs(xs, state, drive),
+            XcopyPhase::ScanSubdirs(xs) => self.step_scan_subdirs(xs, state, io, drive),
             XcopyPhase::Summary(count) => {
                 let msg = format!("{} File(s) copied\r\n", count);
                 io.print(msg.as_bytes());
@@ -553,6 +618,7 @@ impl RunningXcopy {
         let taken = std::mem::replace(
             xcopy_state,
             XcopyState {
+                disks: Vec::new(),
                 src_drive: 0,
                 src_directory: ReadDirectory::Fat(0),
                 src_pattern: [0; 11],
@@ -573,6 +639,17 @@ impl RunningXcopy {
             self.phase = XcopyPhase::ReadChunk(taken, file_state);
         }
     }
+}
+
+/// Ends the command inside a file and frees the clusters of the new file.
+fn abort_file(
+    xcopy_state: &XcopyState,
+    file_state: &FileCopyState,
+    state: &mut DosState,
+    disk: &mut dyn DiskIo,
+) -> StepResult {
+    filesystem::abort_pending_file(state, disk, &xcopy_state.disks, &file_state.dst_file);
+    StepResult::Done(1)
 }
 
 fn destination_file_attributes(entry: &ReadDirEntry) -> u8 {
@@ -700,6 +777,9 @@ fn init_xcopy(
         }
     };
 
+    if let Ok(Some(_)) = state.device_of_path(io.memory, drive, dest) {
+        return Err(RESERVED_DEVICE_MESSAGE);
+    }
     let (dst_drive, dst_dir_cluster) =
         crate::filesystem::resolve_dir_path(state, dest, io.memory, drive)
             .map_err(|_| &b"Invalid destination\r\n"[..])?;
@@ -709,6 +789,9 @@ fn init_xcopy(
     }
 
     Ok(XcopyState {
+        disks: [src_drive, dst_drive]
+            .map(|drive_index| state.disks.reference(drive_index))
+            .to_vec(),
         src_drive,
         src_directory,
         src_pattern,

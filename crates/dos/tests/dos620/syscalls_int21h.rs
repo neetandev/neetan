@@ -784,6 +784,64 @@ fn get_allocation_info() {
 }
 
 #[test]
+fn allocation_calls_answer_for_floppies_and_hard_disks() {
+    // INT 21h/1Bh and 1Ch change DS. The results go to ES.
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0xB4, 0x0E,                         // MOV AH, 0Eh
+        0xB2, 0x00,                         // MOV DL, 00h (A:)
+        0xCD, 0x21,                         // INT 21h
+        0x1E,                               // PUSH DS
+        0xB4, 0x1B,                         // MOV AH, 1Bh
+        0xCD, 0x21,                         // INT 21h
+        0x26, 0xA3, 0x00, 0x01,             // MOV ES:[0x0100], AX
+        0x26, 0x89, 0x0E, 0x02, 0x01,       // MOV ES:[0x0102], CX
+        0x26, 0x89, 0x16, 0x04, 0x01,       // MOV ES:[0x0104], DX
+        0x8A, 0x07,                         // MOV AL, [BX]
+        0x26, 0xA2, 0x06, 0x01,             // MOV ES:[0x0106], AL
+        0x1F,                               // POP DS
+        0x1E,                               // PUSH DS
+        0xB4, 0x1C,                         // MOV AH, 1Ch
+        0xB2, 0x01,                         // MOV DL, 01h (A:)
+        0xCD, 0x21,                         // INT 21h
+        0x26, 0xA3, 0x08, 0x01,             // MOV ES:[0x0108], AX
+        0x26, 0x89, 0x0E, 0x0A, 0x01,       // MOV ES:[0x010A], CX
+        0x26, 0x89, 0x16, 0x0C, 0x01,       // MOV ES:[0x010C], DX
+        0x8A, 0x07,                         // MOV AL, [BX]
+        0x26, 0xA2, 0x0E, 0x01,             // MOV ES:[0x010E], AL
+        0x1F,                               // POP DS
+        0xB4, 0x36,                         // MOV AH, 36h
+        0xB2, 0x01,                         // MOV DL, 01h (A:)
+        0xCD, 0x21,                         // INT 21h
+        0xA3, 0x10, 0x01,                   // MOV [0x0110], AX
+        0x89, 0x0E, 0x12, 0x01,             // MOV [0x0112], CX
+        0x89, 0x16, 0x14, 0x01,             // MOV [0x0114], DX
+        0xC3,                               // RET
+    ];
+    for (name, mut machine, media_descriptor) in [
+        ("floppy", harness::boot_hle_with_floppy(), 0xFE),
+        ("hard disk", harness::boot_hle_with_sasi_hdd(512), 0xF8),
+    ] {
+        harness::inject_and_run_via_int28(&mut machine, code, harness::INJECT_BUDGET_DISK_IO);
+        let word = |offset| harness::result_word(&machine.bus, offset);
+        let (sectors_per_cluster, bytes_per_sector) = (word(0x10), word(0x12));
+        let clusters = word(0x14);
+        assert!(clusters > 0 && clusters != 0xFFFF, "{name}");
+        for (function, results) in [(0x1B, 0x00), (0x1C, 0x08)] {
+            let call = format!("{name}, AH={function:02X}h");
+            assert_eq!(word(results) & 0xFF, sectors_per_cluster, "{call}");
+            assert_eq!(word(results + 2), bytes_per_sector, "{call}");
+            assert_eq!(word(results + 4), clusters, "{call}");
+            assert_eq!(
+                harness::result_byte(&machine.bus, results + 6),
+                media_descriptor,
+                "{call}"
+            );
+        }
+    }
+}
+
+#[test]
 fn get_free_disk_space() {
     let mut machine = harness::boot_hle_with_floppy();
     #[rustfmt::skip]

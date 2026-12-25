@@ -2,7 +2,8 @@
 
 use crate::{
     DosState, DriveIo, IoAccess, MemoryAccess,
-    commands::{Command, RunningCommand, StepResult, is_help_request},
+    commands::{Command, RunningCommand, StepResult, holds_retained_disks, is_help_request},
+    disk_identity::DiskReference,
     filesystem::{self, ReadDirEntry, ReadDirectory, fat_dir, find_matching_read_entry},
     tables,
 };
@@ -72,6 +73,7 @@ impl Default for AttrFilter {
 /// Authoritative DIR traversal, sorting, and output state.
 struct DirState {
     drive_index: u8,
+    disk: DiskReference,
     directory: ReadDirectory,
     pattern: [u8; 11],
     wide: bool,
@@ -92,6 +94,7 @@ struct DirState {
 
 state_struct_codec!(DirState {
     drive_index,
+    disk,
     directory,
     pattern,
     wide,
@@ -490,6 +493,17 @@ impl RunningCommand for RunningDir {
         drive: &mut dyn DriveIo,
     ) -> StepResult {
         let phase = std::mem::replace(&mut self.phase, DirPhase::Init);
+        match &phase {
+            DirPhase::CollectEntries(ds)
+            | DirPhase::Header(ds)
+            | DirPhase::Footer(ds)
+            | DirPhase::NextSubdir(ds) => {
+                if !holds_retained_disks(state, io, drive, &[ds.disk]) {
+                    return StepResult::Done(1);
+                }
+            }
+            DirPhase::Init | DirPhase::Listing(_) | DirPhase::WaitKey(_) => {}
+        }
         match phase {
             DirPhase::Init => self.step_init(state, io, drive),
             DirPhase::CollectEntries(ds) => self.step_collect_entries(ds, state, drive),
@@ -664,6 +678,7 @@ fn init_dir(
             .map_err(|_| &b"File Not Found\r\n"[..])?;
         Ok(DirState {
             drive_index: read_path.drive_index,
+            disk: state.disks.reference(read_path.drive_index),
             directory: read_path.directory,
             pattern: read_path.name,
             wide,
@@ -685,6 +700,7 @@ fn init_dir(
         match crate::filesystem::resolve_read_dir_path(state, path, io.memory, drive) {
             Ok(read_path) => Ok(DirState {
                 drive_index: read_path.drive_index,
+                disk: state.disks.reference(read_path.drive_index),
                 directory: read_path.directory,
                 pattern: [b'?'; 11],
                 wide,
@@ -708,6 +724,7 @@ fn init_dir(
                         .map_err(|_| &b"File Not Found\r\n"[..])?;
                 Ok(DirState {
                     drive_index: read_path.drive_index,
+                    disk: state.disks.reference(read_path.drive_index),
                     directory: read_path.directory,
                     pattern: read_path.name,
                     wide,

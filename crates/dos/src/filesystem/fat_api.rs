@@ -65,7 +65,7 @@ fn map_err(code: u16) -> FatError {
     match code {
         0x0002 | 0x0003 => FatError::NotFound,
         0x0005 => FatError::AlreadyExists,
-        0x0008 => FatError::DiskFull,
+        0x0008 | fat_file::ERROR_DISK_FULL => FatError::DiskFull,
         0x000F => FatError::Io,
         0x0012 => FatError::IsADirectory,
         0x001F => FatError::Io,

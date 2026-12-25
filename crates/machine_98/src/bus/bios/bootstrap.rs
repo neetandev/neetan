@@ -341,6 +341,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
 
         // No bootable device found (or Dos selected): activate NEETAN DOS HLE.
+        let floppy_equipment =
+            self.memory.state.ram[0x055C] & 0x0F | self.memory.state.ram[0x055D] & 0xF0;
+        if self.machine_model == MachineModel::PC9801F && floppy_equipment == 0 {
+            self.select_floppy_interface(true);
+        }
         let mut neetan_dos = dos::NeetanDos::new(dos::DosPlatform::pc98(self.dos_version));
         neetan_dos.set_host_date_time_source(self.host_date_time_source.clone());
         neetan_dos.set_ems_enabled(self.ems_enabled);
@@ -368,7 +373,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 floppy: &mut self.floppy,
                 sasi: &mut self.sasi,
                 ide: &mut self.ide,
-                cdrom_drive: self.machine_model.has_ide(),
+                machine_model: self.machine_model,
                 current_cycle: self.current_cycle,
             };
             neetan_dos.boot(&mut mem_access, &mut disk_io);

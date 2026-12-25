@@ -213,7 +213,7 @@ impl NeetanDos {
             };
             self.state.drive_map.set(drive_index, entry);
             self.state.guest_cdroms.drop_image(drive_index);
-            self.state.fat_volumes[usize::from(drive_index)] = None;
+            self.state.disk_left(drive_index);
             self.state
                 .write_mscdex_current_directory(memory, drive_index);
             self.state.mscdex.installed_drives.push(MscdexDrive {

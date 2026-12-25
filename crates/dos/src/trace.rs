@@ -18,6 +18,8 @@ pub mod route {
     pub const CONSOLE: &str = "console";
     /// Output was routed to the NUL device.
     pub const NUL: &str = "nul";
+    /// Output was sent to a guest character device driver.
+    pub const DRIVER: &str = "driver";
     /// Output was redirected to a file handle.
     pub const REDIRECTED: &str = "redirected";
     /// Output was suppressed before reaching the console.
