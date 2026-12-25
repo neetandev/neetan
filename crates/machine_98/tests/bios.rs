@@ -320,6 +320,9 @@ mod rs232c_mask;
 #[path = "bios/disk_init_mask.rs"]
 mod disk_init_mask;
 
+#[path = "bios/int1bh_floppy_steps.rs"]
+mod int1bh_floppy_steps;
+
 #[path = "bios/v86_monitor.rs"]
 mod v86_monitor;
 

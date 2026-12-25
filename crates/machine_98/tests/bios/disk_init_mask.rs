@@ -9,7 +9,7 @@ use super::{
 /// Address of the master IMR that the real mode code stores.
 const RESULT_IMR: u32 = 0x0600;
 /// CPU cycle budget of one real mode run.
-const DISK_INIT_BUDGET: u64 = 2_000_000;
+const DISK_INIT_BUDGET: u64 = 100_000_000;
 /// Master PIC IMR before a disk initialization.
 const IMR_IR0_MASKED: u8 = 0xA5;
 /// Real mode address of the INT 1Bh entry of the SASI expansion ROM.

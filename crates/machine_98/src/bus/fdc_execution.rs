@@ -50,6 +50,9 @@ const FDC_CONTROL_MOTOR_ON: u8 = 0x08;
 /// the forced ready signal in bit 6.
 const FDC_CONTROL_FORCED_READY_CHANGE: u8 = 0x20;
 
+/// Control port bit 6: FRY, the forced ready signal.
+const FDC_CONTROL_FORCED_READY: u8 = 0x40;
+
 /// Port BEh bit 2: EMTON, which enables MTON in the 1 MB interface mode.
 const FDC_MEDIA_ENABLE_MOTOR_ON: u8 = 0x04;
 
@@ -143,7 +146,7 @@ pub(super) const fn bios_media_density(device_type: u8) -> MediaDensity {
 }
 
 /// Returns the access mode of a BIOS device type.
-const fn bios_access_mode(device_type: u8) -> AccessMode {
+pub(super) const fn bios_access_mode(device_type: u8) -> AccessMode {
     match device_type & 0xF0 {
         0x30 | 0xB0 => AccessMode::HighCapacity,
         _ => AccessMode::Standard,
@@ -258,12 +261,22 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Writes the control port of an interface. The reset signal goes to the
-    /// sequencer, and MTON to the spindle motors.
+    /// sequencer, and MTON to the spindle motors. The 640 KB interface of the
+    /// dual mode drives keeps the forced ready signal in bit 6 when AIE in bit
+    /// 5 is clear.
     pub(super) fn write_fdc_control(&mut self, interface: u8, value: u8) {
         let now = self.fdc_now();
         let density = self.fdc_density();
         let index = usize::from(interface);
+        let keeps_forced_ready = interface == 1
+            && value & FDC_CONTROL_FORCED_READY_CHANGE == 0
+            && self.machine_model.has_dual_mode_floppy_drives();
         let fdc = self.floppy.interface_fdc_mut(interface);
+        let value = if keeps_forced_ready {
+            value & !FDC_CONTROL_FORCED_READY | fdc.state.control & FDC_CONTROL_FORCED_READY
+        } else {
+            value
+        };
         fdc.write_control(value);
         if fdc.reset_asserted_by_control() {
             self.fdc_sequencers[index].assert_reset(fdc);
@@ -348,6 +361,18 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .map(|port| port.access_mode(drive, interface_is_1mb))
     }
 
+    /// Stops both sequencers and places every head on cylinder 0.
+    pub(super) fn initialize_floppy_positions(&mut self) {
+        let timing =
+            FloppyTiming::of_model(self.machine_model).sequencer_timing(self.clocks.cpu_clock_hz);
+        self.fdc_sequencers = std::array::from_fn(|_| FdcSequencer::new(timing));
+        for drive in &mut self.floppy_drives {
+            drive.place_head(0);
+        }
+        self.fdd_seek_cylinder = [0; 4];
+        self.schedule_fdc_execution();
+    }
+
     /// Selects the 1 MB interface mode and the 1 MB access mode of dual mode
     /// drives.
     pub(super) fn initialize_floppy_interface_mode(&mut self) {
@@ -377,13 +402,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.memory.state.ram[BIOS_FLAG] &= !BIOS_FLAG_1MB_INTERFACE;
         }
         self.update_floppy_motor();
-    }
-
-    /// Clears the forced ready signal of the 640 KB interface. Its FDC then
-    /// reports each ready line change with an attention interrupt.
-    pub(super) fn enable_fdc_640k_attention_interrupts(&mut self) {
-        self.write_fdc_control(1, FDC_CONTROL_FORCED_READY_CHANGE | FDC_CONTROL_MOTOR_ON);
-        self.write_fdc_control(1, FDC_CONTROL_MOTOR_ON);
     }
 
     /// Selects the access mode of a BIOS device type for a dual mode drive. The
@@ -589,7 +607,7 @@ mod tests {
         floppy_drive::disk_access::AccessMode,
     };
 
-    use super::{FloppyTiming, MotorWiring};
+    use super::{FDC_CONTROL_FORCED_READY, FloppyTiming, MotorWiring};
     use crate::{NoTrace, Pc9801Bus};
 
     /// Bytes of an HDM image: 77 cylinders, 2 heads, 8 sectors of 1024 bytes.
@@ -1042,5 +1060,32 @@ mod tests {
         bus.eject_floppy(0);
 
         assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn the_640k_control_changes_the_forced_ready_signal_only_with_its_enable_bit() {
+        for (machine_model, interface, kept) in [
+            (MachineModel::PC9801F, 1, false),
+            (MachineModel::PC9801VM, 1, true),
+            (MachineModel::PC9801RA, 1, true),
+            (MachineModel::PC9801RA, 0, false),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+            for (value, forced_ready) in [
+                (0x68, true),
+                (0x08, kept),
+                (0x28, false),
+                (0x48, !kept),
+                (0x60, true),
+            ] {
+                bus.write_fdc_control(interface, value);
+                let control = bus.floppy.interface_fdc_mut(interface).state.control;
+                assert_eq!(
+                    control & FDC_CONTROL_FORCED_READY != 0,
+                    forced_ready,
+                    "{machine_model:?} interface {interface} value {value:02X}h"
+                );
+            }
+        }
     }
 }

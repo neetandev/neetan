@@ -960,14 +960,18 @@ impl FdcSequencer {
             return;
         }
         if self.fixed_delay() {
+            let equipped = fdc.state.drive_equipped & (1u8 << drive) != 0;
             let carriage = drives[drive].resting_cylinder();
             if recalibrate && carriage > UPD765A_RECALIBRATE_PULSE_LIMIT {
                 drives[drive].place_head(carriage - UPD765A_RECALIBRATE_PULSE_LIMIT);
-                slot.end_st0 = ST0_ABNORMAL_TERMINATION | ST0_SEEK_END | ST0_EQUIPMENT_CHECK;
             } else {
                 drives[drive].place_head(target_cylinder);
             }
-            fdc.set_track_zero_line(drive, drives[drive].at_track_zero(now));
+            let track_zero = equipped && drives[drive].at_track_zero(now);
+            fdc.set_track_zero_line(drive, track_zero);
+            if recalibrate && !track_zero {
+                slot.end_st0 = ST0_ABNORMAL_TERMINATION | ST0_SEEK_END | ST0_EQUIPMENT_CHECK;
+            }
             fdc.state.drive_cylinder[drive] = target_cylinder;
             slot.due_nanoseconds = now.saturating_add(latencies.seek_end_nanoseconds);
             self.state.seek_slots[drive] = slot;
@@ -2808,6 +2812,34 @@ mod tests {
             )
         );
         assert_eq!(drives[2].resting_cylinder(), 0);
+    }
+
+    #[test]
+    fn recalibrate_of_a_unit_without_a_drive_ends_with_equipment_check() {
+        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
+            let mut drives = drives();
+            let mut fdc = controller_with_step_rate(0x0B);
+            fdc.state.drive_equipped = 0x03;
+            fdc.write_control(CTRL_FORCED_READY);
+            let mut sequencer = FdcSequencer::new(timing);
+            write_seek(
+                &mut fdc,
+                &mut sequencer,
+                &mut drives,
+                0,
+                2,
+                None,
+                MediaDensity::High,
+            );
+            run_to_interrupt(&mut sequencer, &mut fdc, &mut medium(None, &mut drives));
+            assert_eq!(
+                sense_interrupt(&mut fdc),
+                (
+                    ST0_ABNORMAL_TERMINATION | ST0_SEEK_END | ST0_EQUIPMENT_CHECK | 2,
+                    0
+                )
+            );
+        }
     }
 
     #[test]

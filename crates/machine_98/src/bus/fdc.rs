@@ -5,7 +5,7 @@ use device::{
 
 use crate::{
     Pc9801Bus, TraceSink,
-    bus::{INTERRUPT_DELAY_CYCLES, pc98_drives},
+    bus::{FDC_640K_INPUT_REGISTER, FDC_INPUT_READY, INTERRUPT_DELAY_CYCLES, pc98_drives},
     scheduler::Event98,
 };
 
@@ -94,6 +94,16 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
+    /// Reads the external input register of the 640 KB interface. RDY gives the
+    /// ready signal of the selected drive in front of the forced ready signal.
+    /// A pulled up ready line is always active.
+    pub(super) fn read_fdc_640k_input_register(&self) -> u8 {
+        let fdc = self.floppy.fdc_640k();
+        let ready = self.machine_model.fdc_ready_pulled_up()
+            || fdc.ready_signal(usize::from(fdc.state.selected_drive));
+        FDC_640K_INPUT_REGISTER | if ready { FDC_INPUT_READY } else { 0 }
+    }
+
     /// Reads the data register of an FDC interface. Draining a result lets the
     /// ready polling report a pending ready line change, and delivers the
     /// Seek End statuses that waited for the controller to turn idle.
@@ -167,8 +177,9 @@ mod tests {
     /// Interrupt vector of IRQ 10, the 640KB FDC.
     const FDC_640K_VECTOR: u8 = 0x12;
 
-    /// FDC control value with the forced ready signal (FRY) clear.
-    const FDC_CONTROL_WITHOUT_FORCED_READY: u8 = 0x08;
+    /// FDC control value that clears the forced ready signal (FRY) with the
+    /// change bit (AIE) set.
+    const FDC_CONTROL_WITHOUT_FORCED_READY: u8 = 0x28;
 
     /// Size code (128 << N) of the sectors of the 2DD test disk.
     const DOUBLE_DENSITY_SIZE_CODE: u8 = 2;
@@ -468,7 +479,7 @@ mod tests {
                     Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
                 bus.insert_floppy(0, image.clone(), None);
                 bus.select_floppy_interface_mode(is_1mb);
-                bus.enable_fdc_640k_attention_interrupts();
+                bus.write_fdc_control(1, FDC_CONTROL_WITHOUT_FORCED_READY);
                 let control = bus.floppy.fdc_640k().state.control;
                 let state = bus
                     .capture_runtime_state()
@@ -481,6 +492,50 @@ mod tests {
                 assert_eq!(bus.io_read_byte(0xBE), media);
                 assert_eq!(bus.floppy.port_exc_is_1mb(), is_1mb);
                 assert_eq!(bus.floppy.fdc_640k().state.control, control);
+            }
+        }
+    }
+
+    #[test]
+    fn the_640k_input_register_gives_the_ready_signal_of_the_selected_drive() {
+        use MachineModel::{PC9801F, PC9801RA, PC9801VM, PC9821AS};
+        for (machine_model, empty_drive) in [
+            (PC9801F, 0x74),
+            (PC9801VM, 0x64),
+            (PC9801RA, 0x64),
+            (PC9821AS, 0x64),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+            let disk = D88Disk::from_tracks(String::new(), false, D88MediaType::Disk2DD, vec![]);
+            bus.insert_floppy(0, FloppyImage::from_d88(disk), None);
+            bus.select_floppy_interface_mode(false);
+            for control in [0x28, 0x68] {
+                bus.io_write_byte(0xCC, control);
+                for (drive, value) in [(0, 0x74), (1, empty_drive), (2, empty_drive)] {
+                    bus.io_write_byte(0xCA, 0x04);
+                    bus.io_write_byte(0xCA, drive);
+                    bus.io_read_byte(0xCA);
+                    assert_eq!(
+                        bus.io_read_byte(0xCC),
+                        value,
+                        "{machine_model:?} drive {drive} control {control:02X}h"
+                    );
+                }
+                for command in [&[0x07][..], &[0x0F, 0x00]] {
+                    for (drive, value) in [(1, empty_drive), (0, 0x74)] {
+                        bus.io_write_byte(0xCA, command[0]);
+                        bus.io_write_byte(0xCA, drive);
+                        for &parameter in &command[1..] {
+                            bus.io_write_byte(0xCA, parameter);
+                        }
+                        assert_eq!(
+                            bus.io_read_byte(0xCC),
+                            value,
+                            "{machine_model:?} drive {drive} command {:02X}h",
+                            command[0]
+                        );
+                    }
+                }
             }
         }
     }

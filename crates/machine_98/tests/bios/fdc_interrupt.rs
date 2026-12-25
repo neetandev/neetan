@@ -106,10 +106,10 @@ fn fdc_1mb_recalibrate_sets_intl_flag_f() {
     let (machine, _cycles) = boot_and_run_f(RECALIBRATE_1MB_CODE, &[], FDC_BUDGET);
     let state = machine.inspection_state();
 
-    assert_eq!(
+    assert_ne!(
         state.memory.ram[DISK_INTL] & 0x01,
         0,
-        "F BIOS leaves DISK_INTL bit 0 clear after direct 1MB FDC RECALIBRATE"
+        "DISK_INTL bit 0 should be set after 1MB FDC RECALIBRATE drive 0"
     );
 }
 
@@ -158,7 +158,7 @@ fn fdc_1mb_recalibrate_stores_result_f() {
     let (machine, _cycles) = boot_and_run_f(RECALIBRATE_1MB_CODE, &[], FDC_BUDGET);
     let state = machine.inspection_state();
 
-    assert_eq!(state.memory.ram[DISK_RESULT_1MB], 0x00, "ST0");
+    assert_eq!(state.memory.ram[DISK_RESULT_1MB], 0x20, "ST0");
     assert_eq!(
         state.memory.ram[DISK_RESULT_1MB + 1],
         0x00,
@@ -331,10 +331,10 @@ fn fdc_640k_recalibrate_sets_inth_flag_f() {
     let (machine, _cycles) = boot_and_run_f(RECALIBRATE_640K_CODE, &[], FDC_BUDGET);
     let state = machine.inspection_state();
 
-    assert_eq!(
+    assert_ne!(
         state.memory.ram[DISK_INTH] & 0x10,
         0,
-        "F BIOS leaves DISK_INTH bit 4 clear after direct 640KB FDC RECALIBRATE"
+        "DISK_INTH bit 4 should be set after 640KB FDC RECALIBRATE drive 0"
     );
 }
 
@@ -383,7 +383,7 @@ fn fdc_640k_recalibrate_stores_result_f() {
     let (machine, _cycles) = boot_and_run_f(RECALIBRATE_640K_CODE, &[], FDC_BUDGET);
     let state = machine.inspection_state();
 
-    assert_eq!(state.memory.ram[DISK_RESULT_640K], 0x00, "ST0");
+    assert_eq!(state.memory.ram[DISK_RESULT_640K], 0x20, "ST0");
 }
 
 #[test]

@@ -16,9 +16,12 @@ use device::{
     },
 };
 
-use super::super::{
-    Pc9801Bus,
-    fdc_execution::{BIOS_FLAG, bios_media_density},
+use super::{
+    super::{
+        Pc9801Bus,
+        fdc_execution::{BIOS_FLAG, bios_media_density},
+    },
+    FLAGS_CARRY,
 };
 use crate::{
     TraceSink,
@@ -36,7 +39,7 @@ const FDD_RESULT_DATA_CRC_ERROR: u8 = 0xB0;
 const FDD_RESULT_NO_DATA: u8 = 0xC0;
 
 /// INT 1Bh floppy result of a track without a readable ID address mark.
-const FDD_RESULT_MISSING_ADDRESS_MARK: u8 = 0xE0;
+pub(super) const FDD_RESULT_MISSING_ADDRESS_MARK: u8 = 0xE0;
 
 /// INT 1Bh floppy result of a sector without a data address mark.
 const FDD_RESULT_NO_DATA_ADDRESS_MARK: u8 = 0xF0;
@@ -54,7 +57,7 @@ const FDD_RESULT_DMA_BOUNDARY: u8 = 0x20;
 
 /// INT 1Bh floppy result of a call that the BIOS rejects before any disk
 /// access.
-const FDD_RESULT_EQUIPMENT_CHECK: u8 = 0x40;
+pub(super) const FDD_RESULT_EQUIPMENT_CHECK: u8 = 0x40;
 
 /// Attempts of an INT 1Bh floppy read ID with retries.
 const FDD_READ_ID_ATTEMPTS: usize = 8;
@@ -66,10 +69,10 @@ pub(super) const SLAVE_PIC_MASK_FDC_640K: u8 = 0x04;
 pub(super) const SLAVE_PIC_MASK_FDC_1MB: u8 = 0x08;
 
 /// Work area address of the far pointer to the 640 KB format tables.
-const F2DD_POINTER: usize = 0x05CC;
+pub(in crate::bus) const F2DD_POINTER: usize = 0x05CC;
 
 /// Work area address of the far pointer to the 1 MB format tables.
-const F2HD_POINTER: usize = 0x05F8;
+pub(in crate::bus) const F2HD_POINTER: usize = 0x05F8;
 
 /// Work area address of the 640 KB drive modes in the 1 MB interface mode.
 const F2HD_MODE: usize = 0x0493;
@@ -78,7 +81,7 @@ const F2HD_MODE: usize = 0x0493;
 const F2DD_MODE: usize = 0x05CA;
 
 /// BIOS flag of the attention interrupts in the 640 KB interface mode.
-const BIOS_FLAG_ATTENTION_INTERRUPT: u8 = 0x04;
+pub(super) const BIOS_FLAG_ATTENTION_INTERRUPT: u8 = 0x04;
 
 /// INT 1Bh sense bit of a drive in the mode for two sides.
 const SENSE_TWO_SIDES: u8 = 0x01;
@@ -160,7 +163,10 @@ impl FddSectorPosition {
 }
 
 impl<T: TraceSink> Pc9801Bus<T> {
+    /// Runs INT 1Bh. The carry flag of the CPU tells the ROM stub whether the
+    /// call continues in steps.
     pub(super) fn hle_int1bh(&mut self, cpu: &mut impl Cpu) {
+        cpu.set_flags(cpu.flags() & !FLAGS_CARRY);
         let function = cpu.ah() & 0x0F;
         let da = cpu.al();
         let devtype = da & 0xF0;
@@ -174,40 +180,42 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    /// Runs an INT 1Bh floppy command. The HLE commands access the disk image
-    /// without the FDC. The FDC interrupt handler of the real BIOS takes every
-    /// pending drive status of the interface after each command. The HLE path
-    /// takes them before the command, so the ready line polling of the FDC
-    /// reports the next disk swap.
+    /// Runs an INT 1Bh floppy command. Seek, recalibration and initialization
+    /// run in steps on the FDC. The other commands access the disk image
+    /// without the FDC. They first take every pending drive status of the
+    /// interface, as the interrupt of a command does, and the ready line
+    /// polling of the FDC can report the next disk swap.
     fn int1bh_fdd(&mut self, cpu: &mut impl Cpu, function: u8) {
         if self.fdd_call_rejected(cpu.al()) {
             self.write_result_ah_cf(cpu, FDD_RESULT_EQUIPMENT_CHECK);
             return;
         }
-        if matches!(cpu.al() & 0xF0, 0x90 | 0x30 | 0xB0 | 0x10) {
-            self.drain_fdc_1mb_statuses();
-        } else {
-            self.drain_fdc_640k_statuses();
+        if self.floppy_call_runs_in_steps(cpu.al(), function) {
+            Self::request_floppy_steps(cpu);
+            return;
         }
-        self.select_bios_access_mode(cpu.al(), usize::from(cpu.al() & 0x03));
+        self.take_floppy_statuses(cpu.al());
+        self.select_floppy_density_at_once(cpu.al());
         let result_ah = self.int1bh_fdd_dispatch(cpu, function);
         self.write_result_ah_cf(cpu, result_ah);
     }
 
     /// Returns whether the BIOS rejects every call for a device type. The BIOS
     /// of the models with dual mode drives accepts only the device types of the
-    /// active interface, and only while the interrupt of its FDC is unmasked.
+    /// active interface. A masked interrupt of the FDC rejects the call where
+    /// the BIOS of the model checks it.
     fn fdd_call_rejected(&self, device: u8) -> bool {
         if !self.machine_model.has_dual_mode_floppy_drives() {
             return false;
         }
         let interface_is_1mb = self.floppy.port_exc_is_1mb();
-        let (interface_is_active, interrupt_mask) = match device & 0xF0 {
-            0x10 | 0x30 | 0x90 | 0xB0 => (interface_is_1mb, SLAVE_PIC_MASK_FDC_1MB),
-            0x70 | 0xF0 => (!interface_is_1mb, SLAVE_PIC_MASK_FDC_640K),
+        let interface_is_active = match device & 0xF0 {
+            0x10 | 0x30 | 0x90 | 0xB0 => interface_is_1mb,
+            0x70 | 0xF0 => !interface_is_1mb,
             _ => return true,
         };
-        !interface_is_active || self.pic.state.chips[1].imr & interrupt_mask != 0
+        !interface_is_active
+            || self.floppy_interrupt_is_required(device) && self.floppy_interrupt_is_masked(device)
     }
 
     fn int1bh_fdd_dispatch(&mut self, cpu: &mut impl Cpu, function: u8) -> u8 {
@@ -229,6 +237,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
             size_code: cpu.ch(),
             buffer_address: self.hle_linear_address(cpu, SegmentRegister::ES, u32::from(cpu.bp())),
         };
+        // 00h, 03h and 07h serve only the FDC of the PC-9801F whose ports the
+        // disk in drive 0 does not select.
         match function {
             0x00 => {
                 if ah & 0x10 != 0 {
@@ -237,7 +247,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 0x00
             }
             0x03 => {
-                // Initialize FDD: update DISK_EQUIP.
                 let da = cpu.al();
                 let devtype = da & 0xF0;
                 let is_1mb = matches!(devtype, 0x90 | 0x30 | 0xB0 | 0x10);
@@ -253,7 +262,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     disk_equip = (disk_equip & 0x0FFF) | (equip << 12);
                 }
                 self.ram_write_u16(0x055C, disk_equip);
-                self.initialize_fdd_modes(ah, da);
 
                 0x00
             }
@@ -299,7 +307,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Returns the work area address of the 640 KB drive modes of the interface
     /// that a device type uses. The PC-9801F has no such modes. Device types
     /// 30h and B0h need 1.44 MB drives.
-    fn fdd_mode_address(&self, device: u8) -> Option<usize> {
+    pub(super) fn fdd_mode_address(&self, device: u8) -> Option<usize> {
         if !self.machine_model.has_dual_mode_floppy_drives() {
             return None;
         }
@@ -311,28 +319,15 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    /// Updates the drive modes for the INT 1Bh functions 03h and 83h. 03h
-    /// selects two sides and 80 cylinders for all units of the interface. 83h
-    /// enables the attention interrupts of the 640 KB interface.
-    fn initialize_fdd_modes(&mut self, ah: u8, device: u8) {
-        let Some(address) = self.fdd_mode_address(device) else {
-            return;
-        };
-        if ah & 0x80 == 0 {
-            self.memory.state.ram[address] = 0xFF;
-        } else if address == F2DD_MODE {
-            self.enable_fdc_640k_attention_interrupts();
-            self.memory.state.ram[BIOS_FLAG] |= BIOS_FLAG_ATTENTION_INTERRUPT;
-        }
-    }
-
     /// Stores the drive modes of the INT 1Bh functions 0Eh and 8Eh. The low
     /// nibble of `al` holds one bit per unit. 0Eh sets the modes for two sides
-    /// and 8Eh sets the modes for 80 cylinders.
+    /// and 8Eh sets the modes for 80 cylinders. The next call of each unit
+    /// starts with a recalibration.
     fn set_fdd_operation_mode(&mut self, ah: u8, al: u8) {
         let Some(address) = self.fdd_mode_address(al) else {
             return;
         };
+        self.request_floppy_recalibration(al);
         let mode = &mut self.memory.state.ram[address];
         *mode = if ah & 0x80 != 0 {
             *mode & 0x0F | al << 4

@@ -33,7 +33,10 @@ use crate::{
         BootDevice, DMA_ACCESS_CTRL_20BIT, HleDosVersion, KEYBOARD_ROM_OFFSET_F,
         KEYBOARD_ROM_OFFSET_VM, MOUSE_TIMER_DEFAULT_SETTING, MOUSE_TIMER_IRQ_LINE,
         RAM_WINDOW_AREA_START, RAM_WINDOW_IDENTITY,
-        bios::PORT_WRITE_CAPACITY,
+        bios::{
+            BIOS_CODE_OFFSET, BIOS_CODE_SEGMENT, F2DD_POINTER, F2HD_POINTER, MOTOR_COUNTER_START,
+            PORT_WRITE_CAPACITY,
+        },
         bus_timing::{BusTiming, BusTimingTable},
         fdc_execution::FloppyTiming,
         three_mode_port::ThreeModePort,
@@ -41,6 +44,12 @@ use crate::{
     memory::Pc9801Memory,
     scheduler::{Event98, Pc98Scheduler},
 };
+
+/// Bytes of an entry of the vector initialization table in the stub BIOS ROM.
+const STUB_BIOS_VECTOR_ENTRY_SIZE: usize = 4;
+
+/// Vector number that ends the vector initialization table.
+const STUB_BIOS_VECTOR_TABLE_END: u16 = 0xFFFF;
 
 /// Offset of memory switch 4 in text VRAM.
 const MEMORY_SWITCH_4_OFFSET: usize = 0x3FEE;
@@ -385,31 +394,52 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Each entry is a (vector_number, handler_offset) pair of 16-bit words, terminated
     /// by 0xFFFF. The handler offsets are relative to segment 0xFD80.
     pub(super) fn populate_ivt_from_stub_bios(&mut self) {
-        const BIOS_CODE_SEG: u16 = 0xFD80;
-        const BIOS_CODE_OFFSET: usize = 0x15800;
-        const METADATA_VECTOR_TABLE: usize = 0;
         const METADATA_DEFAULT_HANDLER: usize = 12;
         const VECTOR_COUNT: usize = 256;
 
-        let vector_table_seg_offset =
-            self.stub_bios_word(BIOS_CODE_OFFSET + METADATA_VECTOR_TABLE) as usize;
         let default_handler_offset =
             self.stub_bios_word(BIOS_CODE_OFFSET + METADATA_DEFAULT_HANDLER);
-
         for vector_number in 0..VECTOR_COUNT {
-            self.write_ivt_entry(vector_number, BIOS_CODE_SEG, default_handler_offset);
+            self.write_ivt_entry(vector_number, BIOS_CODE_SEGMENT, default_handler_offset);
         }
 
-        let mut rom_pos = BIOS_CODE_OFFSET + vector_table_seg_offset;
-        loop {
-            let vector_num = self.stub_bios_word(rom_pos);
-            if vector_num == 0xFFFF {
-                break;
-            }
-            let handler_offset = self.stub_bios_word(rom_pos + 2);
-            self.write_ivt_entry(vector_num as usize, BIOS_CODE_SEG, handler_offset);
-            rom_pos += 4;
+        let mut entry_offset = self.stub_bios_vector_table();
+        while let Some((vector_number, handler_offset)) = self.stub_bios_vector(entry_offset) {
+            self.write_ivt_entry(
+                usize::from(vector_number),
+                BIOS_CODE_SEGMENT,
+                handler_offset,
+            );
+            entry_offset += STUB_BIOS_VECTOR_ENTRY_SIZE;
         }
+    }
+
+    /// Points one vector to its handler in the stub BIOS ROM.
+    pub(super) fn install_stub_bios_vector(&mut self, wanted_vector: u16) {
+        let mut entry_offset = self.stub_bios_vector_table();
+        while let Some((vector_number, handler_offset)) = self.stub_bios_vector(entry_offset) {
+            if vector_number == wanted_vector {
+                self.write_ivt_entry(
+                    usize::from(vector_number),
+                    BIOS_CODE_SEGMENT,
+                    handler_offset,
+                );
+            }
+            entry_offset += STUB_BIOS_VECTOR_ENTRY_SIZE;
+        }
+    }
+
+    /// Returns the ROM offset of the vector initialization table.
+    fn stub_bios_vector_table(&self) -> usize {
+        BIOS_CODE_OFFSET + usize::from(self.stub_bios_word(BIOS_CODE_OFFSET))
+    }
+
+    /// Returns the vector number and the handler offset of the entry at
+    /// `rom_offset` of the vector initialization table, or `None` at its end.
+    fn stub_bios_vector(&self, rom_offset: usize) -> Option<(u16, u16)> {
+        let vector_number = self.stub_bios_word(rom_offset);
+        (vector_number != STUB_BIOS_VECTOR_TABLE_END)
+            .then(|| (vector_number, self.stub_bios_word(rom_offset + 2)))
     }
 
     /// Reads a little-endian word of the stub BIOS ROM at `rom_offset`.
@@ -425,6 +455,43 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let ivt_addr = vector_number * 4;
         self.memory.state.ram[ivt_addr..ivt_addr + 2].copy_from_slice(&offset.to_le_bytes());
         self.memory.state.ram[ivt_addr + 2..ivt_addr + 4].copy_from_slice(&segment.to_le_bytes());
+    }
+
+    /// Points the far pointer to the 640 KB format tables to the ROM.
+    pub(super) fn install_640k_format_pointer(&mut self) {
+        let table_offset = match self.machine_model {
+            MachineModel::PC9801F => None,
+            MachineModel::PC9801VM | MachineModel::PC9801VX => Some(0x1ADC),
+            MachineModel::PC9801RS
+            | MachineModel::PC9801RA
+            | MachineModel::PC9821AS
+            | MachineModel::PC9821AP => Some(0x1AD7),
+        };
+        self.write_format_pointer(F2DD_POINTER, table_offset);
+    }
+
+    /// Points the far pointer to the 1 MB format tables to the ROM.
+    pub(super) fn install_1mb_format_pointer(&mut self) {
+        let table_offset = match self.machine_model {
+            MachineModel::PC9801F => None,
+            MachineModel::PC9801VM | MachineModel::PC9801VX => Some(0x1AB4),
+            MachineModel::PC9801RS
+            | MachineModel::PC9801RA
+            | MachineModel::PC9821AS
+            | MachineModel::PC9821AP => Some(0x1AAF),
+        };
+        self.write_format_pointer(F2HD_POINTER, table_offset);
+    }
+
+    /// Writes a far pointer to format tables in the BIOS code segment. A model
+    /// without the tables gets a null pointer.
+    fn write_format_pointer(&mut self, address: usize, table_offset: Option<u16>) {
+        let (segment, offset) = match table_offset {
+            Some(offset) => (BIOS_CODE_SEGMENT, offset),
+            None => (0, 0),
+        };
+        self.memory.state.ram[address..address + 2].copy_from_slice(&offset.to_le_bytes());
+        self.memory.state.ram[address + 2..address + 4].copy_from_slice(&segment.to_le_bytes());
     }
 
     /// Populates BDA fields based on machine model and clock lineage.
@@ -548,47 +615,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
             | MachineModel::PC9821AP => 0xFF,
         };
 
-        // F2DD_POINTER (0x05CC) / F2HD_POINTER (0x05F8): far pointers to format
-        // tables in ROM. The offsets differ between BIOS generations.
-        match self.machine_model {
-            MachineModel::PC9801F => {
-                self.memory.state.ram[0x05CC..0x05D0].fill(0);
-                self.memory.state.ram[0x05F8..0x05FC].fill(0);
-            }
-            MachineModel::PC9801VM | MachineModel::PC9801VX => {
-                let (f2hd_off, f2dd_off): (u16, u16) = (0x1AB4, 0x1ADC);
-                self.memory.state.ram[0x05CC..0x05D0].copy_from_slice(&[
-                    f2dd_off as u8,
-                    (f2dd_off >> 8) as u8,
-                    0x80,
-                    0xFD,
-                ]);
-                self.memory.state.ram[0x05F8..0x05FC].copy_from_slice(&[
-                    f2hd_off as u8,
-                    (f2hd_off >> 8) as u8,
-                    0x80,
-                    0xFD,
-                ]);
-            }
-            MachineModel::PC9801RS
-            | MachineModel::PC9801RA
-            | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => {
-                let (f2hd_off, f2dd_off): (u16, u16) = (0x1AAF, 0x1AD7);
-                self.memory.state.ram[0x05CC..0x05D0].copy_from_slice(&[
-                    f2dd_off as u8,
-                    (f2dd_off >> 8) as u8,
-                    0x80,
-                    0xFD,
-                ]);
-                self.memory.state.ram[0x05F8..0x05FC].copy_from_slice(&[
-                    f2hd_off as u8,
-                    (f2hd_off >> 8) as u8,
-                    0x80,
-                    0xFD,
-                ]);
-            }
-        }
+        self.install_640k_format_pointer();
+        self.install_1mb_format_pointer();
+        self.memory.state.ram[0x05CB] = MOTOR_COUNTER_START;
 
         // CRT_RASTER (0x053B): raster count.
         self.memory.state.ram[0x053B] = 0x0F;
@@ -708,7 +737,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.pic.state.chips[0].write_icw = 0;
         self.pic.state.chips[1].icw = [0x11, 0x10, 0x07, 0x09];
         self.pic.state.chips[1].imr = match self.machine_model {
-            MachineModel::PC9801F => 0xFD,
+            MachineModel::PC9801F => 0xF1,
             MachineModel::PC9801VM
             | MachineModel::PC9801VX
             | MachineModel::PC9801RS
@@ -998,6 +1027,20 @@ impl<T: TraceSink> Pc9801Bus<T> {
         // FDC 1MB + 640K: post-Recalibrate state.
         self.floppy
             .initialize_boot_state(self.system_ppi.is_8mhz_lineage());
+        self.initialize_floppy_positions();
+        // SPECIFY timing of the 640 KB drives: SRT, HUT and HLT.
+        let (step_rate, head_unload, head_load) = match self.machine_model {
+            MachineModel::PC9801F => (14, 6, 12),
+            MachineModel::PC9801VM | MachineModel::PC9801VX => (13, 6, 15),
+            MachineModel::PC9801RS
+            | MachineModel::PC9801RA
+            | MachineModel::PC9821AS
+            | MachineModel::PC9821AP => (13, 15, 11),
+        };
+        let fdc = self.floppy.fdc_640k_mut();
+        fdc.state.srt = step_rate;
+        fdc.state.hut = head_unload;
+        fdc.state.hlt = head_load;
         self.update_floppy_motor();
 
         // Text VRAM: character area filled with space words (0x0020).

@@ -13,7 +13,7 @@ use crate::cpu_286_state::real_mode_state;
 
 const RESULT: u32 = 0x0600;
 const DATA_BUFFER: u32 = 0x3000;
-const INT1BH_BUDGET: u64 = 10_000_000;
+const INT1BH_BUDGET: u64 = 20_000_000;
 
 const DISK_EQUIP: usize = 0x055C;
 
@@ -655,7 +655,7 @@ fn int1bh_fdd_recalibrate_no_disk_f() {
     let code = make_int1bh_simple(0x07, DA_FDD_1MB_DRIVE0);
     let machine = boot_and_run_fdd_f(&code, None, INT1BH_BUDGET);
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0x00, "FDD recalibrate no disk");
+    assert_result_ah(&state.memory.ram, 0x60, "FDD recalibrate no disk");
 }
 
 #[test]
@@ -663,7 +663,7 @@ fn int1bh_fdd_recalibrate_no_disk_vm() {
     let code = make_int1bh_simple(0x07, DA_FDD_1MB_DRIVE0);
     let machine = boot_and_run_fdd_vm(&code, None, INT1BH_BUDGET);
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0x00, "FDD recalibrate no disk");
+    assert_result_ah(&state.memory.ram, 0x60, "FDD recalibrate no disk");
 }
 
 #[test]
@@ -671,7 +671,7 @@ fn int1bh_fdd_recalibrate_no_disk_vx() {
     let code = make_int1bh_simple(0x07, DA_FDD_1MB_DRIVE0);
     let machine = boot_and_run_fdd_vx(&code, None, INT1BH_BUDGET);
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0x00, "FDD recalibrate no disk");
+    assert_result_ah(&state.memory.ram, 0x60, "FDD recalibrate no disk");
 }
 
 #[test]
@@ -679,7 +679,7 @@ fn int1bh_fdd_recalibrate_no_disk_ra() {
     let code = make_int1bh_simple(0x07, DA_FDD_1MB_DRIVE0);
     let machine = boot_and_run_fdd_ra(&code, None, INT1BH_BUDGET);
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0x00, "FDD recalibrate no disk");
+    assert_result_ah(&state.memory.ram, 0x60, "FDD recalibrate no disk");
 }
 
 // ============================================================================

@@ -11,7 +11,9 @@ mod comed;
 mod crt;
 mod disk;
 mod extended_screen;
+mod floppy_call;
 mod floppy_interrupt;
+mod floppy_script;
 mod graphics;
 mod keyboard;
 mod pmode;
@@ -20,8 +22,8 @@ mod serial_rs232c;
 mod timer;
 
 use common::{Cpu, CpuAccess, SegmentRegister, inspect::capture_x86_snapshot, warn};
-use device::upd765a_fdc::Upd765aFdc;
-pub(super) use disk::FddCall;
+pub(super) use disk::{F2DD_POINTER, F2HD_POINTER, FddCall};
+pub(super) use floppy_call::MOTOR_COUNTER_START;
 pub(super) use graphics::{PRXDUPD_5MHZ_ALLOWED, PRXDUPD_ADDRESS};
 pub(super) use port_writes::PORT_WRITE_CAPACITY;
 
@@ -31,12 +33,25 @@ use super::{
 };
 use crate::{TraceSink, memory::Pc9801Memory};
 
+/// Segment of the BIOS code in the HLE ROM.
+pub(super) const BIOS_CODE_SEGMENT: u16 = 0xFD80;
+
+/// ROM offset of the BIOS code region and its metadata header.
+pub(super) const BIOS_CODE_OFFSET: usize = 0x15800;
+
 const PAGE_PRESENT: u32 = 0x01;
 const PAGE_ACCESSED: u32 = 0x20;
 const PAGE_DIRTY: u32 = 0x40;
 
-/// FLAGS carry bit. Set, it requests a change of an IR mask bit.
+/// FLAGS carry bit. Set, it requests a change of an IR mask bit, or the steps
+/// of an INT 1Bh floppy call.
 const FLAGS_CARRY: u16 = 0x0001;
+
+/// Interrupt vector of the disk BIOS.
+const DISK_BIOS_VECTOR: u8 = 0x1B;
+
+/// Trap code of the next step of a floppy call.
+const FLOPPY_STEP_VECTOR: u8 = 0xF4;
 
 /// FLAGS zero bit. Set together with the carry bit, it requests the IR mask.
 /// Clear with the carry bit set, it requests the IR unmask.
@@ -218,6 +233,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
         // values and adjust SP so the IRET frame sits at SS:SP+0.
         device::bios::restore_trap_registers(cpu, |address| self.read_mem_word(address));
 
+        if vector == FLOPPY_STEP_VECTOR {
+            self.hle_floppy_step(cpu);
+            return;
+        }
+
         let function = cpu.ah();
         let subfunction = cpu.al();
         self.trace_call(
@@ -242,7 +262,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             0x19 => self.hle_int19h(cpu),
             0x1A => self.hle_int1ah(cpu),
-            0x1B => self.hle_int1bh(cpu),
+            DISK_BIOS_VECTOR => {
+                self.hle_int1bh(cpu);
+                if Self::floppy_steps_are_requested(cpu) {
+                    return;
+                }
+            }
             0x1C => self.hle_int1ch(cpu),
             0x1F => self.hle_int1fh(cpu),
             vector
@@ -426,20 +451,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.memory.state.ram[addr] = bytes[0];
         self.memory.state.ram[addr + 1] = bytes[1];
     }
-
-    fn fdc_drain_results(fdc: &mut Upd765aFdc, dest: &mut [u8]) -> usize {
-        let mut count = 0;
-        while count < dest.len() {
-            let status = fdc.read_status();
-            if status & 0xD0 != 0xD0 {
-                // Not (RQM | DIO | CB) - no more result bytes.
-                break;
-            }
-            dest[count] = fdc.read_data();
-            count += 1;
-        }
-        count
-    }
 }
 
 #[cfg(test)]
@@ -459,6 +470,7 @@ mod tests {
     use super::{
         PAGE_ACCESSED, PAGE_DIRTY,
         disk::{SLAVE_PIC_MASK_FDC_1MB, SLAVE_PIC_MASK_FDC_640K},
+        floppy_script::tests::run_int1bh,
         hle_page_translate_read, hle_page_translate_write, hle_read_dword, hle_write_dword,
     };
     use crate::{BootDevice, Pc9801Bus, memory::Pc9801Memory, scheduler::Event98};
@@ -833,7 +845,7 @@ mod tests {
         cpu.set_es(0x2222);
         cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
 
-        bus.hle_int1bh(&mut cpu);
+        run_int1bh(&mut bus, &mut cpu);
 
         assert_eq!(cpu.ah(), 0x00);
         assert_eq!(bus.read_byte(0x0003_0000), 0xA5);
@@ -964,7 +976,7 @@ mod tests {
         cpu.set_bp(0);
         cpu.set_es(0x2000);
         cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
-        bus.hle_int1bh(&mut cpu);
+        run_int1bh(bus, &mut cpu);
         cpu.ah()
     }
 
@@ -1533,7 +1545,7 @@ mod tests {
                 cpu.set_bp(offset);
                 cpu.set_es(segment);
                 cpu.set_segment_base_for_test(SegmentRegister::ES, u32::from(segment) << 4);
-                bus.hle_int1bh(&mut cpu);
+                run_int1bh(&mut bus, &mut cpu);
                 assert_eq!(
                     cpu.ah(),
                     result,
@@ -1676,7 +1688,7 @@ mod tests {
     fn int1bh_read_id_record(bus: &mut Pc9801Bus<NoTrace>, ax: u16) -> (u8, u8) {
         let mut cpu = TestCpu::default();
         cpu.set_ax(ax);
-        bus.hle_int1bh(&mut cpu);
+        run_int1bh(bus, &mut cpu);
         (cpu.ah(), cpu.dl())
     }
 
@@ -1726,12 +1738,12 @@ mod tests {
         let mut cpu = TestCpu::default();
         cpu.set_ax(0x1A90);
         cpu.set_cx(0x0002);
-        bus.hle_int1bh(&mut cpu);
+        run_int1bh(&mut bus, &mut cpu);
         assert_eq!(cpu.ah(), 0xE0);
 
         let mut cpu = TestCpu::default();
         cpu.set_ax(0x4A90);
-        bus.hle_int1bh(&mut cpu);
+        run_int1bh(&mut bus, &mut cpu);
         assert_eq!(cpu.ah(), 0x00);
         assert_eq!(cpu.cl(), 2);
     }
@@ -2142,10 +2154,19 @@ mod tests {
         const DEVICES_OF_1MB: &[u8] = &[0x10, 0x30, 0x90, 0xB0];
         const DEVICES_OF_640K: &[u8] = &[0x70, 0xF0];
         for machine_model in DUAL_MODE_MODELS {
+            let devices_with_masked_interrupt = match machine_model {
+                MachineModel::PC9801F | MachineModel::PC9801VM | MachineModel::PC9801VX => {
+                    DEVICES_OF_1MB
+                }
+                MachineModel::PC9801RS
+                | MachineModel::PC9801RA
+                | MachineModel::PC9821AS
+                | MachineModel::PC9821AP => &[],
+            };
             for (is_1mb, mask, accepted) in [
                 (true, 0x00, DEVICES_OF_1MB),
                 (true, SLAVE_PIC_MASK_FDC_640K, DEVICES_OF_1MB),
-                (true, SLAVE_PIC_MASK_FDC_1MB, &[]),
+                (true, SLAVE_PIC_MASK_FDC_1MB, devices_with_masked_interrupt),
                 (false, 0x00, DEVICES_OF_640K),
                 (false, SLAVE_PIC_MASK_FDC_1MB, DEVICES_OF_640K),
                 (false, SLAVE_PIC_MASK_FDC_640K, &[]),
@@ -2263,12 +2284,20 @@ mod tests {
             (PC9821AP, false, 0x03, 0xF0, [0x00, 0xFF], 0x00, 0x00),
             (PC9821AP, false, 0x83, 0x70, [0x00, 0x00], 0x04, 0x00),
             (PC9801F, false, 0x03, 0x70, [0x00, 0x00], 0x00, 0x00),
-            (PC9801F, false, 0x83, 0x70, [0x00, 0x00], 0x00, 0x00),
+            (PC9801F, false, 0x83, 0x70, [0x00, 0x00], 0x04, 0x00),
         ] {
             let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
             bus.pic.state.chips[1].imr = 0x00;
             bus.memory.state.ram[0x0493] = 0x00;
             bus.memory.state.ram[0x05CA] = 0x00;
+            if !is_1mb {
+                let disk = test_floppy_of_media(
+                    D88MediaType::Disk2DD,
+                    test_track(0, 1..=9, 2),
+                    Vec::new(),
+                );
+                bus.insert_floppy(0, disk, None);
+            }
             bus.select_floppy_interface_mode(is_1mb);
             let name = format!("{machine_model:?} 1 MB {is_1mb} {command:02X}h {device:02X}h");
             let call_result = int1bh_floppy_call(&mut bus, (command, device), (0, 0, 0, 0), 0);
@@ -2435,8 +2464,8 @@ mod tests {
         let double =
             || test_floppy_of_media(D88MediaType::Disk2DD, test_track(0, 1..=9, 2), Vec::new());
         for (machine_model, floppy, mask, rejected) in [
-            (MachineModel::PC9801F, high(), 0xFD, false),
-            (MachineModel::PC9801F, double(), 0xFD, false),
+            (MachineModel::PC9801F, high(), 0xF1, false),
+            (MachineModel::PC9801F, double(), 0xF1, false),
             (MachineModel::PC9801VM, high(), 0xF7, true),
             (MachineModel::PC9801VM, double(), 0xFB, false),
             (MachineModel::PC9801RA, high(), 0xF7, true),
@@ -2684,7 +2713,7 @@ mod tests {
         cpu.set_bp(0);
         cpu.set_es(0x2000);
         cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
-        bus.hle_int1bh(&mut cpu);
+        run_int1bh(bus, &mut cpu);
         bus.read_byte(0x0002_0000)
     }
 
@@ -2717,7 +2746,7 @@ mod tests {
             cpu.set_dx(u16::from(record));
             cpu.set_es(0x2000);
             cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
-            bus.hle_int1bh(&mut cpu);
+            run_int1bh(&mut bus, &mut cpu);
             (cpu.ah(), bus.read_byte(0x0002_00FF))
         };
 
@@ -2750,15 +2779,16 @@ mod tests {
     }
 
     #[test]
-    fn int1bh_fdd_command_takes_the_post_boot_statuses_so_a_disk_swap_reports() {
+    fn int1bh_fdd_read_takes_the_pending_statuses_so_a_disk_swap_reports() {
         let mut bus = test_bus();
-        bus.initialize_post_boot_state();
         bus.insert_floppy(0, test_hdm_floppy(0xA5), None);
         bus.set_current_cycle(1000);
-        assert_eq!(
-            bus.floppy.fdc_1mb().state.drive_st0,
-            [0x20, 0x21, 0x22, 0x23]
-        );
+        assert_eq!(bus.floppy.fdc_1mb().state.drive_st0, [0; 4]);
+        bus.write_fdc_data(0, 0x07);
+        bus.write_fdc_data(0, 0x00);
+        let seek_end = bus.next_event_cycle().expect("the seek ends");
+        bus.set_current_cycle(seek_end + 1_000_000);
+        assert_eq!(bus.floppy.fdc_1mb().state.drive_st0[0], 0x20);
 
         let mut cpu = TestCpu::default();
         cpu.set_ax(0x4690);
@@ -2768,11 +2798,12 @@ mod tests {
         cpu.set_bp(0);
         cpu.set_es(0x2000);
         cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
-        bus.hle_int1bh(&mut cpu);
+        run_int1bh(&mut bus, &mut cpu);
 
         assert_eq!(cpu.ah(), 0x00);
         assert_eq!(bus.floppy.fdc_1mb().state.drive_st0, [0; 4]);
         assert_eq!(bus.memory.state.ram[0x0564], 0x20);
+        assert_eq!(bus.memory.state.ram[0x055E], 0x00);
 
         bus.eject_floppy(0);
         assert_eq!(bus.floppy.fdc_1mb().state.drive_st0[0], 0xC8);
@@ -2806,7 +2837,7 @@ mod tests {
         cpu.set_es(0x2222);
         cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
 
-        bus.hle_int1bh(&mut cpu);
+        run_int1bh(&mut bus, &mut cpu);
 
         assert_eq!(cpu.ah(), 0x00);
         assert_eq!(bus.read_byte(0x0003_0000), 0xA5);
@@ -2831,7 +2862,7 @@ mod tests {
         cpu.set_es(0x2222);
         cpu.set_segment_base_for_test(SegmentRegister::ES, 0x0002_0000);
 
-        bus.hle_int1bh(&mut cpu);
+        run_int1bh(&mut bus, &mut cpu);
 
         assert_eq!(cpu.ah(), 0x00);
         let sector = bus.ide.read_sector_raw(0, 1).unwrap();

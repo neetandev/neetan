@@ -8,17 +8,11 @@ use super::{
         BootDevice, Pc9801Bus,
         dos_adapter::{DosDiskIo, DosMemoryAccess},
     },
-    boot_sector_has_signature,
+    BIOS_CODE_OFFSET, BIOS_CODE_SEGMENT, boot_sector_has_signature,
     disk::{SLAVE_PIC_MASK_FDC_1MB, SLAVE_PIC_MASK_FDC_640K},
     iret_stack_base,
 };
 use crate::TraceSink;
-
-/// Segment of the BIOS code in the HLE ROM.
-const BIOS_CODE_SEGMENT: u16 = 0xFD80;
-
-/// ROM offset of the BIOS code region and its metadata header.
-const BIOS_CODE_OFFSET: usize = 0x15800;
 
 /// Sectors per track of a 1.44 MB disk.
 const SECTORS_PER_TRACK_1440K: usize = 18;
