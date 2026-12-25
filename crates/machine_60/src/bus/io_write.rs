@@ -3,7 +3,7 @@
 use common::TraceSink;
 
 use super::{Pc6000Bus, ppi_link::CONTROL_MODE_SET_FLAG};
-use crate::config::Pc6000Model;
+use crate::{config::Pc6000Model, interrupt::IrqSource};
 
 /// Register offset of the PPI control word.
 const PPI_CONTROL_OFFSET: u8 = 3;
@@ -119,12 +119,21 @@ impl<T: TraceSink> Pc6000Bus<T> {
                     memory.set_compat_write_bank(value);
                 }
             }
-            0xF3 => self.timer_irq_masked = value & 0x04 != 0,
+            0xF3 => self.set_interrupt_mask(value),
             0xF6 => self.set_timer_divider(value),
             0xF7 => self.interrupt.set_timer_vector(value),
             _ => return false,
         }
         true
+    }
+
+    /// Sets the interrupt mask register (port 0xF3). Bit 2 masks the timer
+    /// interrupt, and a masked timer request does not reach the CPU.
+    fn set_interrupt_mask(&mut self, value: u8) {
+        self.timer_irq_masked = value & 0x04 != 0;
+        if self.timer_irq_masked {
+            self.interrupt.clear(IrqSource::Timer);
+        }
     }
 
     fn io_write_mk2(&mut self, port: u16, value: u8) -> bool {
@@ -152,7 +161,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
                     memory.set_write_bank(value);
                 }
             }
-            0xF3 => self.timer_irq_masked = value & 0x04 != 0,
+            0xF3 => self.set_interrupt_mask(value),
             0xF6 => self.set_timer_divider(value),
             0xF7 => self.interrupt.set_timer_vector(value),
             _ => return false,

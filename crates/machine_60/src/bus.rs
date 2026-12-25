@@ -1578,6 +1578,24 @@ mod tests {
         ticks
     }
 
+    /// Verifies that the port 0xF3 mask holds back a timer request that waits for the CPU.
+    #[test]
+    fn timer_mask_holds_back_a_waiting_request() {
+        for model in [
+            Pc6000Model::Pc6001Mk2,
+            Pc6000Model::Pc6601,
+            Pc6000Model::Pc6001Mk2Sr,
+            Pc6000Model::Pc6601Sr,
+        ] {
+            let mut bus = bus_without_periodic_events(model);
+            bus.interrupt.raise(IrqSource::Timer);
+            bus.io_write(0xF3, 0xC3);
+            assert!(bus.has_irq(), "{model}");
+            bus.io_write(0xF3, 0xC7);
+            assert!(!bus.has_irq(), "{model}");
+        }
+    }
+
     #[test]
     fn timer_runs_at_the_base_rate_after_power_on() {
         for model in [
