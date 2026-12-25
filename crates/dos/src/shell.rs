@@ -8,13 +8,13 @@ use std::collections::VecDeque;
 use history::History;
 
 use crate::{
-    DiskIo, DosState, DriveIo, FarPointer, IoAccess, MemoryAccess, STANDARD_INPUT_HANDLE,
+    DosState, DriveIo, FarPointer, IoAccess, MemoryAccess, STANDARD_INPUT_HANDLE,
     STANDARD_OUTPUT_HANDLE,
     commands::{self, Command, RunningCommand, StepResult},
     drive_map, environment,
     file_io::path_character_device,
     filesystem,
-    filesystem::{fat, fat_dir, fat_file},
+    filesystem::{fat_dir, fat_file},
     platform::{DosMachine, DosPlatform},
     process, tables,
     version_gate::DosRelease,
@@ -816,7 +816,7 @@ impl Shell {
             let Some(redirect) = redirect else {
                 continue;
             };
-            state.release_handle(handle, io.memory);
+            state.free_handle(handle, io.memory);
             let _ = state.write_jft_entry(handle, redirect.saved_sft, io.memory);
         }
     }
@@ -1796,33 +1796,43 @@ fn parse_bat_params(args: &[u8]) -> [Vec<u8>; 10] {
     params
 }
 
+/// Writes the output of a command to its redirect target. A character device
+/// other than the console discards it.
 fn write_redirect_to_file(
     state: &mut DosState,
     io: &mut IoAccess,
-    disk: &mut dyn DiskIo,
+    disk: &mut dyn DriveIo,
     data: &[u8],
     spec: &RedirectSpec,
 ) {
     let filename = spec.filename();
-    if redirect_target_is_nul(filename) {
-        return;
-    }
     let is_append = matches!(spec, RedirectSpec::Append(_));
 
-    let (drive_index, dir_cluster, fcb_name) =
-        match crate::filesystem::resolve_file_path(state, filename, io.memory, disk) {
-            Ok(r) => r,
-            Err(_) => {
-                io.write_console(b'\r');
-                io.write_console(b'\n');
-                for &byte in b"File creation error" {
+    let target = match state.device_of_path(io.memory, disk, filename) {
+        Ok(Some(device)) => {
+            if device.is_console() {
+                for &byte in data {
                     io.write_console(byte);
                 }
-                io.write_console(b'\r');
-                io.write_console(b'\n');
-                return;
             }
-        };
+            return;
+        }
+        Ok(None) => crate::filesystem::resolve_file_path(state, filename, io.memory, disk),
+        Err(error) => Err(error),
+    };
+    let (drive_index, dir_cluster, fcb_name) = match target {
+        Ok(r) => r,
+        Err(_) => {
+            io.write_console(b'\r');
+            io.write_console(b'\n');
+            for &byte in b"File creation error" {
+                io.write_console(byte);
+            }
+            io.write_console(b'\r');
+            io.write_console(b'\n');
+            return;
+        }
+    };
 
     if drive_index == 25 {
         return; // Z: is read-only
@@ -1838,7 +1848,7 @@ fn write_redirect_to_file(
     if is_append {
         // Append mode: find existing file, walk to end of chain, append data
         if let Ok(Some(existing)) = fat_dir::find_entry(vol, dir_cluster, &fcb_name, disk) {
-            append_to_existing_file(vol, &existing, data, disk);
+            let _ = filesystem::append_to_file(vol, &existing, data, disk);
         } else {
             let _ = fat_file::create_or_replace_file(
                 vol,
@@ -1869,37 +1879,6 @@ fn write_redirect_to_file(
     }
 
     let _ = vol.flush_fat(disk);
-}
-
-pub(crate) fn redirect_target_is_nul(path: &[u8]) -> bool {
-    let mut component = path.trim_ascii();
-    if component.len() >= 2 && component[1] == b':' {
-        component = &component[2..];
-    }
-    if let Some(position) = component.iter().rposition(|&byte| byte == b'\\') {
-        component = &component[position + 1..];
-    }
-    if component.last() == Some(&b':') {
-        component = &component[..component.len() - 1];
-    }
-    component.eq_ignore_ascii_case(b"NUL")
-}
-
-fn append_to_existing_file(
-    vol: &mut fat::FatVolume,
-    entry: &fat_dir::DirEntry,
-    data: &[u8],
-    disk: &mut dyn DiskIo,
-) {
-    let mut writer = fat_file::FatFileWriter::new(entry.start_cluster, entry.file_size);
-    if writer.write_chunk(vol, disk, data).is_err() {
-        return;
-    }
-
-    let mut updated = entry.clone();
-    updated.start_cluster = writer.start_cluster();
-    updated.file_size = writer.position();
-    let _ = fat_dir::update_entry(vol, &updated, disk);
 }
 
 /// Returns true if `path` names a character device of the device chain.

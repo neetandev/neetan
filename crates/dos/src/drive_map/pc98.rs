@@ -53,6 +53,15 @@ pub const EXTENDED_DAUA_TABLE_LENGTH: usize = tables::IOSYS_EXT_DAUA_TABLE_SIZE 
 /// Bytes per drive in the extended DA/UA table (attribute and DA/UA).
 const EXTENDED_DAUA_ENTRY_SIZE: usize = 2;
 
+/// Number of sides of a floppy disk.
+const FLOPPY_HEADS: u8 = 2;
+
+/// Largest number of cylinders of a floppy disk.
+const FLOPPY_MAXIMUM_CYLINDERS: u32 = 84;
+
+/// Largest sector size of the floppy layouts.
+pub const FLOPPY_LARGEST_SECTOR_SIZE: u16 = 1024;
+
 /// BPB of a 1 MB 2HD floppy: 77 cylinders, 2 heads, 8 sectors of 1024 bytes.
 pub const FLOPPY_2HD_BPB: Bpb = Bpb {
     bytes_per_sector: 1024,
@@ -66,6 +75,35 @@ pub const FLOPPY_2HD_BPB: Bpb = Bpb {
     total_sectors_32: 0,
 };
 
+/// Cylinders, heads and sectors per track of a 1 MB 2HD floppy.
+pub(crate) const FLOPPY_2HD_GEOMETRY: (u16, u8, u8) = (77, FLOPPY_HEADS, 8);
+
+/// BPB of a 1.2 MB 2HD floppy: 80 cylinders, 2 heads, 15 sectors of 512 bytes.
+pub const FLOPPY_2HC_BPB: Bpb = Bpb {
+    bytes_per_sector: 512,
+    sectors_per_cluster: 1,
+    reserved_sectors: 1,
+    num_fats: 2,
+    root_entry_count: 224,
+    total_sectors_16: 2400,
+    media_descriptor: 0xF9,
+    sectors_per_fat: 7,
+    total_sectors_32: 0,
+};
+
+/// BPB of a 1.44 MB 2HD floppy: 80 cylinders, 2 heads, 18 sectors of 512 bytes.
+pub const FLOPPY_1440K_BPB: Bpb = Bpb {
+    bytes_per_sector: 512,
+    sectors_per_cluster: 1,
+    reserved_sectors: 1,
+    num_fats: 2,
+    root_entry_count: 224,
+    total_sectors_16: 2880,
+    media_descriptor: 0xF0,
+    sectors_per_fat: 9,
+    total_sectors_32: 0,
+};
+
 /// BPB of a 640 KB 2DD floppy: 80 cylinders, 2 heads, 8 sectors of 512 bytes.
 pub const FLOPPY_2DD_BPB: Bpb = Bpb {
     bytes_per_sector: 512,
@@ -74,10 +112,152 @@ pub const FLOPPY_2DD_BPB: Bpb = Bpb {
     num_fats: 2,
     root_entry_count: 112,
     total_sectors_16: 1280,
-    media_descriptor: 0xFE,
+    media_descriptor: 0xFB,
+    sectors_per_fat: 2,
+    total_sectors_32: 0,
+};
+
+/// BPB of a 720 KB 2DD floppy: 80 cylinders, 2 heads, 9 sectors of 512 bytes.
+pub const FLOPPY_720K_BPB: Bpb = Bpb {
+    bytes_per_sector: 512,
+    sectors_per_cluster: 2,
+    reserved_sectors: 1,
+    num_fats: 2,
+    root_entry_count: 112,
+    total_sectors_16: 1440,
+    media_descriptor: 0xF9,
     sectors_per_fat: 3,
     total_sectors_32: 0,
 };
+
+/// Standard layout of a DOS floppy disk with two sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloppyLayout {
+    /// Number of cylinders.
+    pub cylinders: u16,
+    /// Sectors per track of the volume.
+    pub sectors_per_track: u8,
+    /// BPB that FORMAT writes.
+    pub bpb: Bpb,
+}
+
+/// Standard layouts of the PC-98 DOS floppy disks.
+const FLOPPY_LAYOUTS: [FloppyLayout; 5] = [
+    FloppyLayout {
+        cylinders: 77,
+        sectors_per_track: 8,
+        bpb: FLOPPY_2HD_BPB,
+    },
+    FloppyLayout {
+        cylinders: 80,
+        sectors_per_track: 15,
+        bpb: FLOPPY_2HC_BPB,
+    },
+    FloppyLayout {
+        cylinders: 80,
+        sectors_per_track: 18,
+        bpb: FLOPPY_1440K_BPB,
+    },
+    FloppyLayout {
+        cylinders: 80,
+        sectors_per_track: 8,
+        bpb: FLOPPY_2DD_BPB,
+    },
+    FloppyLayout {
+        cylinders: 80,
+        sectors_per_track: 9,
+        bpb: FLOPPY_720K_BPB,
+    },
+];
+
+impl FloppyLayout {
+    /// Returns whether the tracks of the layout fit on the tracks of a disk
+    /// with `disk_sectors_per_track` sectors per track. A 640 KB volume uses
+    /// the first 8 sectors of a track with 9 sectors.
+    const fn fits_track(&self, disk_sectors_per_track: u8) -> bool {
+        self.sectors_per_track == disk_sectors_per_track
+            || (self.sectors_per_track == 8
+                && disk_sectors_per_track == 9
+                && self.bpb.bytes_per_sector == 512)
+    }
+}
+
+/// Returns the standard layout that FORMAT writes on a disk with this physical
+/// format: the sector size and the cylinders, heads and sectors per track.
+pub fn floppy_format_layout(sector_size: u16, geometry: (u16, u8, u8)) -> Option<FloppyLayout> {
+    let (cylinders, heads, sectors_per_track) = geometry;
+    FLOPPY_LAYOUTS.into_iter().find(|layout| {
+        layout.bpb.bytes_per_sector == sector_size
+            && layout.sectors_per_track == sectors_per_track
+            && heads == FLOPPY_HEADS
+            && cylinders >= layout.cylinders
+    })
+}
+
+/// Returns the BPB of the standard layout that the physical format of a disk
+/// and the first FAT entries in `fat_sector` name.
+pub(crate) fn floppy_media_bpb(
+    fat_sector: &[u8],
+    sector_size: u16,
+    geometry: (u16, u8, u8),
+) -> Option<Bpb> {
+    let (cylinders, heads, sectors_per_track) = geometry;
+    FLOPPY_LAYOUTS
+        .into_iter()
+        .find(|layout| {
+            layout.bpb.bytes_per_sector == sector_size
+                && layout.fits_track(sectors_per_track)
+                && heads == FLOPPY_HEADS
+                && cylinders >= layout.cylinders
+                && u32::from(cylinders) <= FLOPPY_MAXIMUM_CYLINDERS
+                && layout.bpb.has_valid_initial_fat_entries(fat_sector)
+        })
+        .map(|layout| layout.bpb)
+}
+
+/// Returns the sectors per track that a volume uses on a floppy disk. The size
+/// of the volume names them: a 640 KB volume uses 8 sectors of a track with 9
+/// sectors. Every other volume uses whole tracks. Returns `None` for a volume
+/// that is larger than any disk with this physical format.
+pub(crate) fn floppy_volume_sectors_per_track(
+    bpb: &Bpb,
+    sector_size: u16,
+    geometry: (u16, u8, u8),
+) -> Option<u8> {
+    let (_, heads, sectors_per_track) = geometry;
+    let largest_disk = FLOPPY_MAXIMUM_CYLINDERS * u32::from(heads) * u32::from(sectors_per_track);
+    let sector_ratio = u32::from(bpb.bytes_per_sector / sector_size.max(1));
+    if bpb.total_sectors().saturating_mul(sector_ratio) > largest_disk {
+        return None;
+    }
+    let short_track_layout = FLOPPY_LAYOUTS.iter().find(|layout| {
+        layout.sectors_per_track < sectors_per_track
+            && layout.fits_track(sectors_per_track)
+            && heads == FLOPPY_HEADS
+            && layout.bpb.bytes_per_sector == bpb.bytes_per_sector
+            && layout.bpb.bytes_per_sector == sector_size
+            && layout.bpb.total_sectors() == bpb.total_sectors()
+    });
+    Some(short_track_layout.map_or(sectors_per_track, |layout| layout.sectors_per_track))
+}
+
+/// Returns the device id under which a floppy drive reads its disk. The drives
+/// of the PC-9801F read a 1 MB disk in the 2HD class and a 640 KB disk in the
+/// 2DD class. A drive that reads its disk in the class of `device_id`, and a
+/// drive without a readable disk, keeps `device_id`.
+pub fn floppy_disk_device(device_id: u8, disk: &dyn DiskIo) -> u8 {
+    let other_class = match device_class(device_id) {
+        FLOPPY_2HD_CLASS => FLOPPY_2DD_CLASS,
+        FLOPPY_2DD_CLASS => FLOPPY_2HD_CLASS,
+        _ => return device_id,
+    };
+    let other_device_id = other_class | device_id & UNIT_MASK;
+    if disk.sector_size(device_id).is_none() && disk.sector_size(other_device_id).is_some() {
+        other_device_id
+    } else {
+        device_id
+    }
+}
 
 /// BPB of a hard disk partition before its volume mounts: a 4080 cluster
 /// FAT12 volume with 2 KB clusters.
@@ -98,15 +278,14 @@ pub const fn device_class(device_id: u8) -> u8 {
     device_id & DEVICE_CLASS_MASK
 }
 
-/// Returns the geometry of a 2HD floppy drive. Old 2HD media carry no BPB in
-/// the boot sector.
+/// Returns the geometry of a 2HD floppy drive.
 pub const fn floppy_2hd_geometry() -> DriveGeometry {
-    DriveGeometry::new(BpbSource::BootRecordOrDefault, FLOPPY_2HD_BPB)
+    DriveGeometry::new(BpbSource::Pc98Floppy, FLOPPY_2HD_BPB)
 }
 
 /// Returns the geometry of a 2DD floppy drive.
 pub const fn floppy_2dd_geometry() -> DriveGeometry {
-    DriveGeometry::new(BpbSource::BootRecord, FLOPPY_2DD_BPB)
+    DriveGeometry::new(BpbSource::Pc98Floppy, FLOPPY_2DD_BPB)
 }
 
 /// Returns the geometry of a hard disk partition.
@@ -172,10 +351,14 @@ pub fn hard_disk_devices(disk_equipment: u16) -> Vec<u8> {
 ///
 /// The floppy drives come first when a floppy holds `AUTOEXEC.BAT` in its
 /// root. Otherwise the hard disks come first when there are any. The second
-/// class starts at C: or behind the drives of the first class.
+/// class starts at C: or behind the drives of the first class. A floppy drive
+/// gets the device id that reads its disk.
 pub fn discover_drive_map(memory: &dyn MemoryAccess, disk: &mut dyn DiskIo) -> DriveMap {
     let disk_equipment = memory.read_word(tables::BDA_DISK_EQUIP);
-    let floppies = floppy_devices(disk_equipment);
+    let floppies: Vec<u8> = floppy_devices(disk_equipment)
+        .into_iter()
+        .map(|device_id| floppy_disk_device(device_id, disk))
+        .collect();
     let hard_disks = hard_disk_devices(disk_equipment);
     let floppy_has_autoexec = floppies
         .iter()
@@ -261,6 +444,25 @@ pub fn write_iosys_drive_tables(memory: &mut dyn MemoryAccess, map: &DriveMap) {
         tables::IOSYS_BASE + tables::IOSYS_OFF_EXT_DAUA_TABLE,
         &extended_daua_table(map),
     );
+}
+
+/// Mirrors the DA/UA of one drive into the DA/UA tables of the `IO.SYS` work
+/// area.
+pub fn write_iosys_drive_entry(memory: &mut dyn MemoryAccess, map: &DriveMap, drive_index: u8) {
+    let device_id = table_device_id(map, drive_index);
+    if usize::from(drive_index) < DAUA_TABLE_LENGTH {
+        memory.write_byte(
+            tables::IOSYS_BASE + tables::IOSYS_OFF_DAUA_TABLE + u32::from(drive_index),
+            device_id,
+        );
+    }
+    let extended_entry = usize::from(drive_index) * EXTENDED_DAUA_ENTRY_SIZE;
+    if extended_entry + 1 < EXTENDED_DAUA_TABLE_LENGTH {
+        memory.write_byte(
+            tables::IOSYS_BASE + tables::IOSYS_OFF_EXT_DAUA_TABLE + extended_entry as u32 + 1,
+            device_id,
+        );
+    }
 }
 
 /// Writes the DA/UA of the boot drive to the BIOS data area.
@@ -379,7 +581,7 @@ mod tests {
         assert_eq!(floppy_2dd.geometry.unwrap().bpb, FLOPPY_2DD_BPB);
         assert_eq!(
             floppy_2dd.geometry.unwrap().bpb_source,
-            BpbSource::BootRecord
+            BpbSource::Pc98Floppy
         );
 
         let hard_disk = drive_entry(0x81).unwrap();
@@ -393,12 +595,169 @@ mod tests {
 
     #[test]
     fn default_bpbs_describe_the_standard_media() {
-        assert_eq!(FLOPPY_2HD_BPB.total_sectors(), 77 * 2 * 8);
-        assert_eq!(FLOPPY_2DD_BPB.total_sectors(), 80 * 2 * 8);
+        for layout in FLOPPY_LAYOUTS {
+            assert_eq!(
+                layout.bpb.total_sectors(),
+                u32::from(layout.cylinders) * 2 * u32::from(layout.sectors_per_track)
+            );
+            assert!(layout.bpb.bytes_per_sector <= FLOPPY_LARGEST_SECTOR_SIZE);
+        }
         let hard_disk = crate::layout::DpbGeometry::from_bpb(&HARD_DISK_BPB);
         assert_eq!(hard_disk.first_root_sector, 17);
         assert_eq!(hard_disk.first_data_sector, 49);
         assert_eq!(hard_disk.max_cluster, 4080);
+    }
+
+    #[test]
+    fn physical_format_and_fat_id_name_the_floppy_layout() {
+        for (sector_size, geometry, fat_id, format_bpb, media_bpb) in [
+            (
+                1024,
+                (77, 2, 8),
+                0xFE,
+                Some(FLOPPY_2HD_BPB),
+                Some(FLOPPY_2HD_BPB),
+            ),
+            (1024, (77, 2, 8), 0xF9, Some(FLOPPY_2HD_BPB), None),
+            (
+                512,
+                (80, 2, 15),
+                0xF9,
+                Some(FLOPPY_2HC_BPB),
+                Some(FLOPPY_2HC_BPB),
+            ),
+            (
+                512,
+                (80, 2, 18),
+                0xF0,
+                Some(FLOPPY_1440K_BPB),
+                Some(FLOPPY_1440K_BPB),
+            ),
+            (
+                512,
+                (80, 2, 8),
+                0xFB,
+                Some(FLOPPY_2DD_BPB),
+                Some(FLOPPY_2DD_BPB),
+            ),
+            (
+                512,
+                (80, 2, 9),
+                0xF9,
+                Some(FLOPPY_720K_BPB),
+                Some(FLOPPY_720K_BPB),
+            ),
+            (
+                512,
+                (80, 2, 9),
+                0xFB,
+                Some(FLOPPY_720K_BPB),
+                Some(FLOPPY_2DD_BPB),
+            ),
+            (
+                512,
+                (82, 2, 9),
+                0xF9,
+                Some(FLOPPY_720K_BPB),
+                Some(FLOPPY_720K_BPB),
+            ),
+            (512, (85, 2, 9), 0xF9, Some(FLOPPY_720K_BPB), None),
+            (512, (40, 2, 9), 0xF9, None, None),
+            (512, (80, 1, 9), 0xF9, None, None),
+            (256, (77, 2, 26), 0xFE, None, None),
+        ] {
+            let name = format!("{sector_size} {geometry:?} {fat_id:02X}h");
+            assert_eq!(
+                floppy_format_layout(sector_size, geometry).map(|layout| layout.bpb),
+                format_bpb,
+                "{name}"
+            );
+            assert_eq!(
+                floppy_media_bpb(&[fat_id, 0xFF, 0xFF], sector_size, geometry),
+                media_bpb,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_size_names_the_sectors_per_track() {
+        let with_sectors = |total_sectors_16| Bpb {
+            total_sectors_16,
+            ..FLOPPY_720K_BPB
+        };
+        for (bpb, sector_size, geometry, expected) in [
+            (FLOPPY_2DD_BPB, 512, (80, 2, 9), Some(8)),
+            (FLOPPY_2DD_BPB, 512, (80, 2, 8), Some(8)),
+            (FLOPPY_720K_BPB, 512, (80, 2, 9), Some(9)),
+            (FLOPPY_2HC_BPB, 512, (80, 2, 15), Some(15)),
+            (FLOPPY_1440K_BPB, 512, (80, 2, 18), Some(18)),
+            (FLOPPY_2HD_BPB, 1024, (77, 2, 8), Some(8)),
+            (with_sectors(1600), 512, (80, 2, 9), None),
+            (with_sectors(1476), 512, (82, 2, 9), Some(9)),
+        ] {
+            assert_eq!(
+                floppy_volume_sectors_per_track(&bpb, sector_size, geometry),
+                expected,
+                "{} sectors on {geometry:?}",
+                bpb.total_sectors()
+            );
+        }
+    }
+
+    /// Drive that reads its disk under one device id.
+    struct SingleDeviceDisk(Option<u8>);
+
+    impl DiskIo for SingleDeviceDisk {
+        fn read_sectors(&mut self, _device_id: u8, _lba: u32, _count: u32) -> Result<Vec<u8>, u8> {
+            Err(0x10)
+        }
+
+        fn write_sectors(&mut self, _device_id: u8, _lba: u32, _data: &[u8]) -> Result<(), u8> {
+            Err(0x10)
+        }
+
+        fn sector_size(&self, device_id: u8) -> Option<u16> {
+            (self.0 == Some(device_id)).then_some(512)
+        }
+
+        fn total_sectors(&self, _device_id: u8) -> Option<u32> {
+            None
+        }
+
+        fn drive_geometry(&self, _device_id: u8) -> Option<(u16, u8, u8)> {
+            None
+        }
+    }
+
+    #[test]
+    fn floppy_device_follows_the_class_that_reads_the_disk() {
+        for (device_id, readable, expected) in [
+            (0x90, Some(0x70), 0x70),
+            (0x90, Some(0x90), 0x90),
+            (0x71, Some(0x91), 0x91),
+            (0x91, Some(0x70), 0x91),
+            (0x91, None, 0x91),
+            (0x80, None, 0x80),
+        ] {
+            assert_eq!(
+                floppy_disk_device(device_id, &SingleDeviceDisk(readable)),
+                expected,
+                "{device_id:02X}h with a disk in {readable:02X?}"
+            );
+        }
+    }
+
+    #[test]
+    fn iosys_table_entry_takes_the_device_of_its_drive() {
+        let map = drive_map_from_classes(&[0x90, 0x71], &[]);
+        let mut memory = MockMemory::with_extended_memory(0x0010_0000, 0);
+        write_iosys_drive_entry(&mut memory, &map, 1);
+        let table = tables::IOSYS_BASE + tables::IOSYS_OFF_DAUA_TABLE;
+        let extended_table = tables::IOSYS_BASE + tables::IOSYS_OFF_EXT_DAUA_TABLE;
+        assert_eq!(memory.read_word(table), 0x7100);
+        assert_eq!(memory.read_word(extended_table), 0x0000);
+        assert_eq!(memory.read_word(extended_table + 2), 0x7100);
     }
 
     #[test]

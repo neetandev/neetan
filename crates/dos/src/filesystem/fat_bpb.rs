@@ -99,6 +99,27 @@ impl Bpb {
         .with_valid_sizes()
     }
 
+    /// Returns the BIOS parameter block of a volume at the start of its device.
+    pub(crate) fn parameter_block(
+        &self,
+        sectors_per_track: u8,
+        heads: u8,
+    ) -> [u8; PARAMETER_BLOCK_LENGTH] {
+        let mut block = [0u8; PARAMETER_BLOCK_LENGTH];
+        block[0..2].copy_from_slice(&self.bytes_per_sector.to_le_bytes());
+        block[2] = self.sectors_per_cluster;
+        block[3..5].copy_from_slice(&self.reserved_sectors.to_le_bytes());
+        block[5] = self.num_fats;
+        block[6..8].copy_from_slice(&self.root_entry_count.to_le_bytes());
+        block[8..10].copy_from_slice(&self.total_sectors_16.to_le_bytes());
+        block[10] = self.media_descriptor;
+        block[11..13].copy_from_slice(&self.sectors_per_fat.to_le_bytes());
+        block[13] = sectors_per_track;
+        block[15] = heads;
+        block[21..25].copy_from_slice(&self.total_sectors_32.to_le_bytes());
+        block
+    }
+
     /// Parses the big-endian BPB of a Human68k 2.x boot sector: `0x60` at
     /// offset 0 and `Hudson soft` at offset 2. Returns `None` for any other
     /// sector and for sector and cluster sizes that are no powers of two.

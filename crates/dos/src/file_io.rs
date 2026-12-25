@@ -5,14 +5,17 @@ use common::warn;
 use crate::{
     CpuAccess, DiskIo, DosState, DriveIo, ERROR_INVALID_DRIVE, FarPointer, MemoryAccess, NeetanDos,
     STANDARD_INPUT_HANDLE, SegmentRegister, device_chain,
-    device_request::{COMMAND_IOCTL_INPUT, COMMAND_IOCTL_OUTPUT},
-    dos::{StdoutRoute, route_for_character_device},
+    device_request::{COMMAND_IOCTL_INPUT, COMMAND_IOCTL_OUTPUT, COMMAND_WRITE},
+    disk_identity::{DiskReference, OpenFatFile},
+    dos::StdoutRoute,
+    drive_map::{DRIVE_LETTER_COUNT, pc98},
     filesystem::{
-        self, FatHandleMetadata, ReadDirEntrySource, ReadDirectory, fat_dir,
-        fat_file::FatFileCursor, find_matching_read_entry, find_read_entry, iso9660, split_path,
+        self, FatHandle, ReadDirEntrySource, ReadDirectory, fat_dir, fat_file::FatFileCursor,
+        find_matching_read_entry, find_read_entry, iso9660, split_path,
         virtual_drive::VirtualEntry,
     },
     guest_character::DeviceTransfer,
+    guest_volume,
     layout::SystemFileTableFormat,
     tables,
 };
@@ -38,6 +41,20 @@ const SHARE_CHECK_AX: u16 = 0x0300;
 /// (`INT 2Fh AX=1106h`).
 const REDIRECTOR_CLOSE_CODE: u8 = 0x00;
 
+/// CX of the IOCTL `AL=0Dh` call that gets the parameters of a disk drive.
+const IOCTL_GET_DEVICE_PARAMETERS: u16 = 0x0860;
+/// Bit of the first byte of the device parameters that selects the BPB of the
+/// disk in the drive.
+const PARAMETERS_OF_CURRENT_DISK: u8 = 0x01;
+/// Device type that MS-DOS reports for the floppy drives of the PC-98.
+const DEVICE_TYPE_1MB_FLOPPY: u8 = 0x04;
+/// Device attribute of a drive that reports disk changes.
+const DEVICE_ATTRIBUTE_CHANGE_LINE: u16 = 0x0002;
+
+/// Offset of the disk id of a FAT drive in the reserved bytes of a search in
+/// the DTA.
+const FIND_DISK_ID_OFFSET: u32 = 0x11;
+
 /// Writes a 32-bit value to emulated memory.
 fn write_dword(mem: &mut dyn MemoryAccess, addr: u32, value: u32) {
     mem.write_word(addr, value as u16);
@@ -52,12 +69,25 @@ fn read_dword(mem: &dyn MemoryAccess, addr: u32) -> u32 {
 /// Character device that an open of a device name reaches.
 pub(crate) struct CharacterDeviceOpen {
     /// Name field of the SFT entry.
-    sft_name: [u8; 11],
+    pub(crate) sft_name: [u8; 11],
     /// Device driver header.
     device: FarPointer,
     /// Device information word of the SFT entry.
     device_info: u16,
 }
+
+impl CharacterDeviceOpen {
+    /// Returns true when writes to the device reach the console.
+    pub(crate) fn is_console(&self) -> bool {
+        self.device_info & tables::SFT_DEVINFO_STDOUT != 0
+    }
+}
+
+/// Name of the root directory that holds the devices without an entry on disk.
+const DEVICE_DIRECTORY: &[u8] = b"DEV";
+
+/// Open mode of a created file: read and write.
+const CREATE_MODE: u8 = 0x02;
 
 /// Attribute bits that the device information word of an SFT entry copies:
 /// standard input, standard output, NUL, CLOCK, fast console and IOCTL
@@ -122,6 +152,63 @@ pub(crate) fn path_character_device(
     None
 }
 
+/// Returns the directory part of `path` without its drive letter and its
+/// trailing separator, `None` for a name in the current or the root directory.
+fn path_directory(path: &[u8]) -> Option<&[u8]> {
+    let path = match path {
+        [_, b':', rest @ ..] => rest,
+        _ => path,
+    };
+    let end = path
+        .iter()
+        .rposition(|&byte| byte == b'\\' || byte == b'/')?;
+    Some(&path[..end]).filter(|directory| !directory.is_empty())
+}
+
+impl DosState {
+    /// Returns the character device whose name the file name `fcb_name` has.
+    pub(crate) fn device_of_name(
+        &self,
+        memory: &dyn MemoryAccess,
+        fcb_name: &[u8; 11],
+    ) -> Option<CharacterDeviceOpen> {
+        path_character_device(memory, fcb_name[..8].trim_ascii_end(), self.nul_device())
+    }
+
+    /// Returns the character device that `path` names. The directory of the
+    /// path must exist. The directory `\DEV` always exists.
+    pub(crate) fn device_of_path(
+        &mut self,
+        memory: &dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
+        path: &[u8],
+    ) -> Result<Option<CharacterDeviceOpen>, u16> {
+        let Some(device) = path_character_device(memory, path, self.nul_device()) else {
+            return Ok(None);
+        };
+        let has_real_directory = path_directory(path).is_some_and(|directory| {
+            !matches!(directory, [b'\\' | b'/', name @ ..]
+                if name.eq_ignore_ascii_case(DEVICE_DIRECTORY))
+        });
+        if has_real_directory {
+            filesystem::resolve_read_file_path(self, path, memory, disk)?;
+        }
+        Ok(Some(device))
+    }
+
+    /// Returns the address of the NUL device header.
+    fn nul_device(&self) -> FarPointer {
+        FarPointer::new(self.dos_data_segment(), self.nul_device_offset())
+    }
+}
+
+/// Returns the number of bytes in front of the first end of file mark.
+fn count_before_end_of_file_mark(memory: &dyn MemoryAccess, buffer: u32, count: u32) -> u32 {
+    (0..count)
+        .find(|index| memory.read_byte(buffer + index) == tables::END_OF_FILE_MARK)
+        .unwrap_or(count)
+}
+
 fn path_is_named_device(path: &[u8], device_name: &[u8; 8]) -> bool {
     path_device_name(path).is_some_and(|name| &name == device_name)
 }
@@ -148,61 +235,53 @@ fn cdrom_sft_name(device_name: &[u8]) -> [u8; 11] {
     name
 }
 
-fn read_fat_handle_metadata(
-    memory: &mut dyn MemoryAccess,
-    sft: &SystemFileTableFormat,
-    sft_addr: u32,
-    drive_index: u8,
-) -> FatHandleMetadata {
-    let (dir_sector, dir_index) = sft.read_directory_location(memory, sft_addr);
-    let mut name = [0u8; 11];
-    memory.read_block(sft_addr + tables::SFT_ENT_NAME, &mut name);
-
-    FatHandleMetadata {
-        drive_index,
-        name,
-        attribute: memory.read_byte(sft_addr + tables::SFT_ENT_FILE_ATTR),
-        time: memory.read_word(sft_addr + tables::SFT_ENT_FILE_TIME),
-        date: memory.read_word(sft_addr + tables::SFT_ENT_FILE_DATE),
-        start_cluster: memory.read_word(sft_addr + tables::SFT_ENT_START_CLUSTER),
-        file_size: read_dword(memory, sft_addr + tables::SFT_ENT_FILE_SIZE),
+/// Returns the open file of an SFT entry with the values of the entry.
+fn read_fat_handle(memory: &dyn MemoryAccess, sft_addr: u32, file: OpenFatFile) -> FatHandle {
+    FatHandle {
+        disk: file.disk,
+        entry: fat_dir::DirEntry {
+            attribute: memory.read_byte(sft_addr + tables::SFT_ENT_FILE_ATTR),
+            time: memory.read_word(sft_addr + tables::SFT_ENT_FILE_TIME),
+            date: memory.read_word(sft_addr + tables::SFT_ENT_FILE_DATE),
+            start_cluster: memory.read_word(sft_addr + tables::SFT_ENT_START_CLUSTER),
+            file_size: read_dword(memory, sft_addr + tables::SFT_ENT_FILE_SIZE),
+            ..file.entry
+        },
         position: read_dword(memory, sft_addr + tables::SFT_ENT_FILE_POS),
-        dir_sector,
-        dir_offset: dir_index as u16 * fat_dir::DIR_ENTRY_SIZE as u16,
     }
 }
 
-fn write_fat_handle_metadata(
+/// Stores the changes that a write made to an open file in its SFT entry and
+/// marks the file as written.
+fn write_fat_handle_changes(
     memory: &mut dyn MemoryAccess,
     sft: &SystemFileTableFormat,
     sft_addr: u32,
-    metadata: &FatHandleMetadata,
+    handle: &FatHandle,
 ) {
-    memory.write_byte(sft_addr + tables::SFT_ENT_FILE_ATTR, metadata.attribute);
     memory.write_word(
         sft_addr + tables::SFT_ENT_START_CLUSTER,
-        metadata.start_cluster,
+        handle.entry.start_cluster,
     );
-    memory.write_word(sft_addr + tables::SFT_ENT_FILE_TIME, metadata.time);
-    memory.write_word(sft_addr + tables::SFT_ENT_FILE_DATE, metadata.date);
+    memory.write_word(sft_addr + tables::SFT_ENT_FILE_TIME, handle.entry.time);
+    memory.write_word(sft_addr + tables::SFT_ENT_FILE_DATE, handle.entry.date);
     write_dword(
         memory,
         sft_addr + tables::SFT_ENT_FILE_SIZE,
-        metadata.file_size,
+        handle.entry.file_size,
     );
-    write_dword(
-        memory,
-        sft_addr + tables::SFT_ENT_FILE_POS,
-        metadata.position,
+    write_dword(memory, sft_addr + tables::SFT_ENT_FILE_POS, handle.position);
+    memory.write_word(sft_addr + sft.last_cluster, handle.entry.start_cluster);
+    mark_file_written(memory, sft_addr);
+}
+
+/// Clears the bit of the device information that marks an unwritten file.
+fn mark_file_written(memory: &mut dyn MemoryAccess, sft_addr: u32) {
+    let device_info = memory.read_word(sft_addr + tables::SFT_ENT_DEV_INFO);
+    memory.write_word(
+        sft_addr + tables::SFT_ENT_DEV_INFO,
+        device_info & !tables::SFT_DEVINFO_EOF,
     );
-    memory.write_word(sft_addr + sft.last_cluster, metadata.start_cluster);
-    sft.write_directory_location(
-        memory,
-        sft_addr,
-        metadata.dir_sector,
-        (metadata.dir_offset / fat_dir::DIR_ENTRY_SIZE as u16) as u8,
-    );
-    memory.write_block(sft_addr + tables::SFT_ENT_NAME, &metadata.name);
 }
 
 impl NeetanDos {
@@ -218,60 +297,92 @@ impl NeetanDos {
         }
     }
 
-    /// AH=1Ch: Get allocation information for specific drive.
-    pub(crate) fn int21h_1ch_get_alloc_info(
+    /// AH=1Bh: Get allocation information of the current drive.
+    pub(crate) fn int21h_1bh_get_default_allocation(
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
         disk: &mut dyn DiskIo,
     ) {
-        let dl = (cpu.dx() & 0xFF) as u8;
-        let drive_index = if dl == 0 {
-            self.state.current_drive
-        } else {
-            dl - 1
+        self.get_allocation(cpu, memory, disk, self.state.current_drive);
+    }
+
+    /// AH=1Ch: Get allocation information of the drive in DL (0=default,
+    /// 1=A, 2=B, ...).
+    pub(crate) fn int21h_1ch_get_allocation(
+        &mut self,
+        cpu: &mut dyn CpuAccess,
+        memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DiskIo,
+    ) {
+        let drive_index = match cpu.dx() as u8 {
+            0 => self.state.current_drive,
+            drive_number => drive_number - 1,
         };
+        self.get_allocation(cpu, memory, disk, drive_index);
+    }
+
+    /// Returns the sectors per cluster in AL, the bytes per sector in CX, the
+    /// number of clusters in DX and the address of the media descriptor in
+    /// the DPB in DS:BX. AL=FFh reports an invalid drive and a floppy drive
+    /// without a readable volume.
+    fn get_allocation(
+        &mut self,
+        cpu: &mut dyn CpuAccess,
+        memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DiskIo,
+        drive_index: u8,
+    ) {
         self.state.refresh_drive_geometry(drive_index, memory, disk);
+        let parameter_block = if self.state.floppy_is_unmounted(drive_index) {
+            None
+        } else {
+            self.find_drive_parameter_block(memory, drive_index)
+        };
+        let Some(parameter_block) = parameter_block else {
+            cpu.set_ax(cpu.ax() & 0xFF00 | 0x00FF);
+            return;
+        };
 
-        // Read DPB for the drive
-        let dpb_layout = &self.state.structures().drive_parameter_block;
-        let dpb_ptr_addr = self.state.list_of_lists_address() + tables::SYSVARS_OFF_DPB_PTR;
-        let mut dpb_off = memory.read_word(dpb_ptr_addr);
-        let mut dpb_seg = memory.read_word(dpb_ptr_addr + 2);
-        let mut found = false;
+        let address = parameter_block.linear();
+        let sectors_per_cluster =
+            u16::from(memory.read_byte(address + tables::DPB_OFF_CLUSTER_MASK)) + 1;
+        let highest_cluster = memory.read_word(address + tables::DPB_OFF_MAX_CLUSTER);
+        let media_descriptor = self
+            .state
+            .structures()
+            .drive_parameter_block
+            .media_descriptor;
+        cpu.set_ax(cpu.ax() & 0xFF00 | sectors_per_cluster);
+        cpu.set_cx(memory.read_word(address + tables::DPB_OFF_BYTES_PER_SECTOR));
+        cpu.set_dx(highest_cluster.saturating_sub(1));
+        cpu.set_ds(parameter_block.segment);
+        cpu.set_bx(parameter_block.offset.wrapping_add(media_descriptor as u16));
+    }
 
-        for _ in 0..26 {
-            if dpb_seg == 0xFFFF && dpb_off == 0xFFFF {
-                break;
+    /// Returns the address of the DPB of a drive from the DPB chain of the
+    /// list of lists.
+    fn find_drive_parameter_block(
+        &self,
+        memory: &dyn MemoryAccess,
+        drive_index: u8,
+    ) -> Option<FarPointer> {
+        let next = self.state.structures().drive_parameter_block.next;
+        let mut pointer = FarPointer::read(
+            memory,
+            self.state.list_of_lists_address() + tables::SYSVARS_OFF_DPB_PTR,
+        );
+        for _ in 0..DRIVE_LETTER_COUNT {
+            if pointer.offset == 0xFFFF {
+                return None;
             }
-            let dpb_addr = ((dpb_seg as u32) << 4) + dpb_off as u32;
-            let dpb_drive = memory.read_byte(dpb_addr + tables::DPB_OFF_DRIVE_NUM);
-            if dpb_drive == drive_index {
-                let spc = memory.read_byte(dpb_addr + tables::DPB_OFF_CLUSTER_MASK) as u16 + 1;
-                let bps = memory.read_word(dpb_addr + tables::DPB_OFF_BYTES_PER_SECTOR);
-                let max_cluster = memory.read_word(dpb_addr + tables::DPB_OFF_MAX_CLUSTER);
-                let media = memory.read_byte(dpb_addr + dpb_layout.media_descriptor);
-
-                cpu.set_ax((cpu.ax() & 0xFF00) | spc);
-                cpu.set_cx(bps);
-                cpu.set_dx(max_cluster);
-                cpu.set_bx(dpb_addr as u16); // DS:BX -> media byte (approximate)
-                // Write media byte at DS:BX for callers that read it
-                let ds_bx = cpu.linear_address(SegmentRegister::DS, cpu.bx());
-                memory.write_byte(ds_bx, media);
-                found = true;
-                break;
+            let address = pointer.linear();
+            if memory.read_byte(address + tables::DPB_OFF_DRIVE_NUM) == drive_index {
+                return Some(pointer);
             }
-            // Follow chain
-            let next_off = memory.read_word(dpb_addr + dpb_layout.next);
-            let next_seg = memory.read_word(dpb_addr + dpb_layout.next + 2);
-            dpb_off = next_off;
-            dpb_seg = next_seg;
+            pointer = FarPointer::read(memory, address + next);
         }
-
-        if !found {
-            cpu.set_ax(0x00FF); // invalid drive
-        }
+        None
     }
 
     /// AH=36h: Get free disk space.
@@ -446,13 +557,16 @@ impl NeetanDos {
         &mut self,
         cpu: &mut dyn CpuAccess,
         memory: &mut dyn MemoryAccess,
-        disk: &mut dyn DiskIo,
+        disk: &mut dyn DriveIo,
     ) {
         let path_addr = cpu.linear_address(SegmentRegister::DS, cpu.dx());
         let attr = cpu.cx() as u8;
         let path = DosState::read_asciiz(memory, path_addr, 128);
 
         let result = (|| -> Result<u16, u16> {
+            if let Some(handle) = self.open_character_device(memory, disk, &path, CREATE_MODE)? {
+                return Ok(handle);
+            }
             let created =
                 filesystem::create_or_truncate_file(&mut self.state, memory, disk, &path, attr)?;
             let drive_index = path
@@ -461,7 +575,7 @@ impl NeetanDos {
                 .map(|letter| letter.to_ascii_uppercase() - b'A')
                 .unwrap_or(self.state.current_drive);
             let (handle, sft_index) = self.state.allocate_handle(memory)?;
-            self.write_sft_for_file(memory, sft_index, &created, drive_index, 0x0002);
+            self.write_sft_for_file(memory, sft_index, &created, drive_index, CREATE_MODE.into());
             Ok(handle)
         })();
 
@@ -509,89 +623,11 @@ impl NeetanDos {
         path: &[u8],
         open_mode: u8,
     ) -> Result<u16, u16> {
+        if let Some(handle) = self.open_character_device(memory, disk, path, open_mode)? {
+            return Ok(handle);
+        }
+
         let access_mode = open_mode & OPEN_ACCESS_MASK;
-        let is_ems_probe = path_is_ems_device(path)
-            && self.state.ems_enabled
-            && self
-                .state
-                .memory_manager
-                .as_ref()
-                .is_some_and(|mm| mm.is_ems_enabled());
-        let is_xms_probe = self.state.xms_enabled && path_is_xms_device(path);
-
-        if is_ems_probe {
-            let (handle, sft_index) = self.state.allocate_handle(memory)?;
-            self.write_sft_for_character_device(
-                memory,
-                sft_index,
-                b"EMMXXXX0   ",
-                FarPointer::new(
-                    self.state.dos_data_segment(),
-                    self.state.self_boot_layout().ems_device,
-                ),
-                tables::SFT_DEVINFO_DRIVER_CHAR
-                    | tables::SFT_DEVINFO_CHAR
-                    | tables::SFT_DEVINFO_EOF
-                    | tables::SFT_DEVINFO_IOCTL,
-                open_mode as u16,
-            );
-            return Ok(handle);
-        }
-        if is_xms_probe {
-            let (handle, sft_index) = self.state.allocate_handle(memory)?;
-            self.write_sft_for_character_device(
-                memory,
-                sft_index,
-                b"XMSXXXX0   ",
-                FarPointer::new(
-                    self.state.dos_data_segment(),
-                    self.state.self_boot_layout().xms_device,
-                ),
-                tables::SFT_DEVINFO_DRIVER_CHAR
-                    | tables::SFT_DEVINFO_CHAR
-                    | tables::SFT_DEVINFO_EOF
-                    | tables::SFT_DEVINFO_IOCTL,
-                open_mode as u16,
-            );
-            return Ok(handle);
-        }
-        if self.has_builtin_cdrom_device(&*disk)
-            && path_is_cdrom_device(path, &self.state.mscdex.device_name)
-        {
-            let (handle, sft_index) = self.state.allocate_handle(memory)?;
-            self.write_sft_for_character_device(
-                memory,
-                sft_index,
-                &cdrom_sft_name(&self.state.mscdex.device_name),
-                FarPointer::new(
-                    self.state.dos_data_segment(),
-                    self.state.self_boot_layout().cdrom_device,
-                ),
-                tables::SFT_DEVINFO_DRIVER_CHAR
-                    | tables::SFT_DEVINFO_CHAR
-                    | tables::SFT_DEVINFO_EOF
-                    | tables::SFT_DEVINFO_IOCTL,
-                open_mode as u16,
-            );
-            return Ok(handle);
-        }
-        let nul = FarPointer::new(
-            self.state.dos_data_segment(),
-            self.state.nul_device_offset(),
-        );
-        if let Some(device) = path_character_device(memory, path, nul) {
-            let (handle, sft_index) = self.state.allocate_handle(memory)?;
-            self.write_sft_for_character_device(
-                memory,
-                sft_index,
-                &device.sft_name,
-                device.device,
-                device.device_info,
-                open_mode as u16,
-            );
-            return Ok(handle);
-        }
-
         let read_path = filesystem::resolve_read_file_path(&mut self.state, path, memory, disk)?;
         let drive_index = read_path.drive_index;
 
@@ -619,7 +655,6 @@ impl NeetanDos {
         match &entry.source {
             ReadDirEntrySource::Fat(entry) => {
                 self.write_sft_for_file(memory, sft_index, entry, drive_index, open_mode as u16);
-                self.state.open_iso_files[sft_index as usize] = None;
             }
             ReadDirEntrySource::Iso(entry) => {
                 if access_mode != 0x00 {
@@ -638,7 +673,100 @@ impl NeetanDos {
         Ok(handle)
     }
 
+    /// Opens the character device that `path` names and returns its handle.
+    /// Returns `None` for the path of a file.
+    fn open_character_device(
+        &mut self,
+        memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
+        path: &[u8],
+        open_mode: u8,
+    ) -> Result<Option<u16>, u16> {
+        let is_ems_probe = path_is_ems_device(path)
+            && self.state.ems_enabled
+            && self
+                .state
+                .memory_manager
+                .as_ref()
+                .is_some_and(|mm| mm.is_ems_enabled());
+        let is_xms_probe = self.state.xms_enabled && path_is_xms_device(path);
+
+        if is_ems_probe {
+            let (handle, sft_index) = self.state.allocate_handle(memory)?;
+            self.write_sft_for_character_device(
+                memory,
+                sft_index,
+                b"EMMXXXX0   ",
+                FarPointer::new(
+                    self.state.dos_data_segment(),
+                    self.state.self_boot_layout().ems_device,
+                ),
+                tables::SFT_DEVINFO_DRIVER_CHAR
+                    | tables::SFT_DEVINFO_CHAR
+                    | tables::SFT_DEVINFO_EOF
+                    | tables::SFT_DEVINFO_IOCTL,
+                open_mode as u16,
+            );
+            return Ok(Some(handle));
+        }
+        if is_xms_probe {
+            let (handle, sft_index) = self.state.allocate_handle(memory)?;
+            self.write_sft_for_character_device(
+                memory,
+                sft_index,
+                b"XMSXXXX0   ",
+                FarPointer::new(
+                    self.state.dos_data_segment(),
+                    self.state.self_boot_layout().xms_device,
+                ),
+                tables::SFT_DEVINFO_DRIVER_CHAR
+                    | tables::SFT_DEVINFO_CHAR
+                    | tables::SFT_DEVINFO_EOF
+                    | tables::SFT_DEVINFO_IOCTL,
+                open_mode as u16,
+            );
+            return Ok(Some(handle));
+        }
+        if self.has_builtin_cdrom_device(&*disk)
+            && path_is_cdrom_device(path, &self.state.mscdex.device_name)
+        {
+            let (handle, sft_index) = self.state.allocate_handle(memory)?;
+            self.write_sft_for_character_device(
+                memory,
+                sft_index,
+                &cdrom_sft_name(&self.state.mscdex.device_name),
+                FarPointer::new(
+                    self.state.dos_data_segment(),
+                    self.state.self_boot_layout().cdrom_device,
+                ),
+                tables::SFT_DEVINFO_DRIVER_CHAR
+                    | tables::SFT_DEVINFO_CHAR
+                    | tables::SFT_DEVINFO_EOF
+                    | tables::SFT_DEVINFO_IOCTL,
+                open_mode as u16,
+            );
+            return Ok(Some(handle));
+        }
+        if let Some(device) = self.state.device_of_path(memory, disk, path)? {
+            let (handle, sft_index) = self.state.allocate_handle(memory)?;
+            self.write_sft_for_character_device(
+                memory,
+                sft_index,
+                &device.sft_name,
+                device.device,
+                device.device_info,
+                open_mode as u16,
+            );
+            return Ok(Some(handle));
+        }
+        Ok(None)
+    }
+
     /// AH=3Eh: Close file handle.
+    ///
+    /// The close writes the directory entry of a file that the handle changed.
+    /// It frees the handle also when the write fails or the drive holds
+    /// another disk.
     ///
     /// On success AH keeps `3Eh` and AL holds the value the kernel close
     /// leaves: the low byte of the reference count before the close for a
@@ -662,27 +790,26 @@ impl NeetanDos {
 
             let dev_info = memory.read_word(sft_addr + tables::SFT_ENT_DEV_INFO);
             let is_device = dev_info & tables::SFT_DEVINFO_CHAR != 0;
+            let is_written = !is_device && dev_info & tables::SFT_DEVINFO_EOF == 0;
 
-            if !is_device {
-                let drive_index = (dev_info & 0x003F) as u8;
-                let metadata = read_fat_handle_metadata(
-                    memory,
-                    &self.state.structures().system_file_table,
-                    sft_addr,
-                    drive_index,
-                );
-                let _ = filesystem::flush_fat_handle(&mut self.state, disk, &metadata);
+            let entry_result = if is_written {
+                self.write_sft_file_entry(memory, disk, sft_index, sft_addr)
+            } else {
+                Ok(())
+            };
+            if self.state.guest_requests.redispatch {
+                return Err(guest_volume::ERROR_NOT_READY);
             }
 
             let close_code = if self.state.open_iso_files[sft_index as usize].is_some() {
                 REDIRECTOR_CLOSE_CODE
-            } else if !is_device && dev_info & tables::SFT_DEVINFO_EOF == 0 {
+            } else if is_written {
                 (dev_info & tables::SFT_DEVINFO_DRIVE_MASK) as u8
             } else {
                 ref_count as u8
             };
-            self.state.release_handle(handle, memory);
-            Ok(close_code)
+            self.state.free_handle(handle, memory);
+            entry_result.map(|()| close_code)
         })();
 
         match result {
@@ -695,6 +822,21 @@ impl NeetanDos {
                 self.state.set_iret_carry(cpu, memory, true);
             }
         }
+    }
+
+    /// Writes the directory entry of the open file behind an SFT entry to its
+    /// disk.
+    fn write_sft_file_entry(
+        &mut self,
+        memory: &dyn MemoryAccess,
+        disk: &mut dyn DiskIo,
+        sft_index: u8,
+        sft_addr: u32,
+    ) -> Result<(), u16> {
+        let file = self.state.file_for_write(sft_index, disk)?;
+        let handle = read_fat_handle(memory, sft_addr, file);
+        self.state
+            .write_open_file_entry(handle.disk, &handle.entry, disk)
     }
 
     /// AH=3Fh: Read from file or device.
@@ -791,6 +933,7 @@ impl NeetanDos {
             if start_cluster < 2 {
                 return Ok(Vec::new());
             }
+            self.state.ensure_file_present(sft_index, disk)?;
             let volume = self.state.fat_volumes[usize::from(drive_index)]
                 .as_ref()
                 .ok_or(ERROR_INVALID_DRIVE)?;
@@ -840,6 +983,12 @@ impl NeetanDos {
         let count = cpu.cx() as u32;
         let buf_addr = cpu.linear_address(SegmentRegister::DS, cpu.dx());
 
+        let route = self.state.character_device_route(memory, handle);
+        if let Some(StdoutRoute::Driver(device)) = route {
+            self.write_guest_device(cpu, memory, device);
+            return;
+        }
+
         let result = (|| -> Result<u16, u16> {
             let sft_index = self.state.handle_to_sft_index(handle, memory)?;
             let sft_addr = self
@@ -848,21 +997,18 @@ impl NeetanDos {
                 .ok_or(ERROR_INVALID_HANDLE)?;
 
             let dev_info = memory.read_word(sft_addr + tables::SFT_ENT_DEV_INFO);
-            if dev_info & tables::SFT_DEVINFO_CHAR != 0 {
-                let is_nul = dev_info & tables::SFT_DEVINFO_NUL != 0;
+            if let Some(route) = route {
+                let is_discarded = route == StdoutRoute::Nul;
                 let cooked = dev_info & tables::SFT_DEVINFO_RAW == 0;
-                let written = if cooked && !is_nul {
-                    (0..count)
-                        .position(|i| memory.read_byte(buf_addr + i) == tables::END_OF_FILE_MARK)
-                        .map_or(count, |position| position as u32)
+                let written = if cooked && !is_discarded {
+                    count_before_end_of_file_mark(memory, buf_addr, count)
                 } else {
                     count
                 };
                 if self.stdout_trace_enabled() {
-                    let route = route_for_character_device(memory, is_nul);
                     self.record_stdout_write(memory, handle, buf_addr, count, written, route);
                 }
-                if is_nul {
+                if is_discarded {
                     return Ok(count as u16);
                 }
                 for i in 0..written {
@@ -890,27 +1036,17 @@ impl NeetanDos {
             }
 
             // File write
-            let drive_index = (dev_info & 0x003F) as u8;
-            let mut metadata = read_fat_handle_metadata(
-                memory,
-                &self.state.structures().system_file_table,
-                sft_addr,
-                drive_index,
-            );
+            let file = self.state.file_for_write(sft_index, disk)?;
+            let mut file_handle = read_fat_handle(memory, sft_addr, file);
+            let old_allocation = (file_handle.entry.start_cluster, file_handle.entry.file_size);
 
             if count == 0 {
-                if metadata.position < metadata.file_size {
-                    metadata.file_size = metadata.position;
-                    write_fat_handle_metadata(
-                        memory,
-                        &self.state.structures().system_file_table,
-                        sft_addr,
-                        &metadata,
-                    );
-                }
-                memory.write_word(
-                    sft_addr + tables::SFT_ENT_DEV_INFO,
-                    dev_info & !tables::SFT_DEVINFO_EOF,
+                file_handle.entry.file_size = file_handle.entry.file_size.min(file_handle.position);
+                write_fat_handle_changes(
+                    memory,
+                    &self.state.structures().system_file_table,
+                    sft_addr,
+                    &file_handle,
                 );
                 return Ok(0);
             }
@@ -918,21 +1054,20 @@ impl NeetanDos {
             let (time, date) = self.state.dos_timestamp_now();
             let mut write_data = vec![0u8; count as usize];
             memory.read_block(buf_addr, &mut write_data);
-            metadata.time = time;
-            metadata.date = date;
-            let (written, metadata) =
-                filesystem::write_fat_handle(&mut self.state, disk, metadata, &write_data)?;
-            write_fat_handle_metadata(
-                memory,
-                &self.state.structures().system_file_table,
-                sft_addr,
-                &metadata,
-            );
-            memory.write_word(
-                sft_addr + tables::SFT_ENT_DEV_INFO,
-                dev_info & !tables::SFT_DEVINFO_EOF,
-            );
-            Ok(written)
+            file_handle.entry.time = time;
+            file_handle.entry.date = date;
+            let result =
+                filesystem::write_fat_handle(&mut self.state, disk, &mut file_handle, &write_data);
+            let new_allocation = (file_handle.entry.start_cluster, file_handle.entry.file_size);
+            if result.is_ok_and(|written| written > 0) || new_allocation != old_allocation {
+                write_fat_handle_changes(
+                    memory,
+                    &self.state.structures().system_file_table,
+                    sft_addr,
+                    &file_handle,
+                );
+            }
+            result
         })();
 
         match result {
@@ -945,6 +1080,45 @@ impl NeetanDos {
                 self.state.set_iret_carry(cpu, memory, true);
             }
         }
+    }
+
+    /// Sends the buffer of AH=40h to a guest driver. AX returns the count that
+    /// the driver took. A buffer without a byte in front of the end of file
+    /// mark sends no request.
+    fn write_guest_device(
+        &mut self,
+        cpu: &mut dyn CpuAccess,
+        memory: &mut dyn MemoryAccess,
+        device: FarPointer,
+    ) {
+        let handle = cpu.bx();
+        let count = u32::from(cpu.cx());
+        let buffer = cpu.linear_address(SegmentRegister::DS, cpu.dx());
+        let written = if self.state.handle_is_raw_device(handle, memory) {
+            count
+        } else {
+            count_before_end_of_file_mark(memory, buffer, count)
+        };
+        let transfer = if written == 0 {
+            Some(Ok(0))
+        } else {
+            self.state.guest_device_transfer(DeviceTransfer {
+                device,
+                command: COMMAND_WRITE,
+                buffer: FarPointer::new(cpu.ds(), cpu.dx()),
+                count: written as u16,
+            })
+        };
+        let Some(result) = transfer else {
+            return;
+        };
+        if self.stdout_trace_enabled() {
+            let route = StdoutRoute::Driver(device);
+            self.record_stdout_write(memory, handle, buffer, count, written, route);
+        }
+        let (Ok(value) | Err(value)) = result;
+        cpu.set_ax(value);
+        self.state.set_iret_carry(cpu, memory, result.is_err());
     }
 
     /// AH=41h: Delete file.
@@ -1169,10 +1343,74 @@ impl NeetanDos {
                     }
                 }
             }
+            0x0D if self.is_floppy_parameter_request(cpu) => {
+                match self.get_floppy_parameters(cpu, memory, drive) {
+                    Ok(()) => self.state.set_iret_carry(cpu, memory, false),
+                    Err(error) => {
+                        cpu.set_ax(error);
+                        self.state.set_iret_carry(cpu, memory, true);
+                    }
+                }
+            }
             _ => {
                 warn!("INT 21h AH=44h AL={al:#04X}: IOCTL subfunction is unimplemented");
             }
         }
+    }
+
+    /// Returns the drive index of an IOCTL drive number: 0 = current, 1 = A:.
+    fn ioctl_drive_index(&self, drive_number: u8) -> u8 {
+        drive_number
+            .checked_sub(1)
+            .unwrap_or(self.state.current_drive)
+    }
+
+    /// Returns whether an IOCTL `AL=0Dh` call gets the device parameters of a
+    /// PC-98 floppy drive.
+    fn is_floppy_parameter_request(&self, cpu: &dyn CpuAccess) -> bool {
+        cpu.cx() == IOCTL_GET_DEVICE_PARAMETERS
+            && self
+                .state
+                .is_pc98_floppy(self.ioctl_drive_index(cpu.bx() as u8))
+    }
+
+    /// IOCTL `AL=0Dh` with `CX=0860h`: writes the device parameters of a PC-98
+    /// floppy drive to DS:DX. Bit 0 of the first byte selects the BPB of the
+    /// disk in the drive. Without it the BPB describes a 1 MB disk. A drive
+    /// without a readable volume fails with an access error.
+    fn get_floppy_parameters(
+        &mut self,
+        cpu: &dyn CpuAccess,
+        memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DiskIo,
+    ) -> Result<(), u16> {
+        let drive_index = self.ioctl_drive_index(cpu.bx() as u8);
+        let address = cpu.linear_address(SegmentRegister::DS, cpu.dx());
+        let special_functions = memory.read_byte(address);
+        let (bpb, (cylinders, heads, sectors_per_track)) =
+            if special_functions & PARAMETERS_OF_CURRENT_DISK != 0 {
+                self.state
+                    .ensure_volume_mounted(drive_index, disk)
+                    .map_err(|_| ERROR_ACCESS_DENIED)?;
+                let volume = self.state.fat_volumes[usize::from(drive_index)]
+                    .as_ref()
+                    .ok_or(ERROR_ACCESS_DENIED)?;
+                let (cylinders, heads, disk_sectors) = disk
+                    .drive_geometry(volume.device_id)
+                    .ok_or(ERROR_ACCESS_DENIED)?;
+                let sectors_per_track = volume.sectors_per_track(disk_sectors);
+                (volume.bpb, (cylinders, heads, sectors_per_track))
+            } else {
+                (pc98::FLOPPY_2HD_BPB, pc98::FLOPPY_2HD_GEOMETRY)
+            };
+
+        let mut parameters = vec![DEVICE_TYPE_1MB_FLOPPY];
+        parameters.extend_from_slice(&DEVICE_ATTRIBUTE_CHANGE_LINE.to_le_bytes());
+        parameters.extend_from_slice(&cylinders.to_le_bytes());
+        parameters.push(0);
+        parameters.extend_from_slice(&bpb.parameter_block(sectors_per_track, heads));
+        memory.write_block(address + 1, &parameters);
+        Ok(())
     }
 
     /// IOCTL `AL=02h` (read) and `AL=03h` (write) of the control channel of
@@ -1306,6 +1544,11 @@ impl NeetanDos {
             memory.write_byte(dta_addr + 0x0C, attr_mask);
             memory.write_word(dta_addr + 0x0D, 0); // start index
             memory.write_word(dta_addr + 0x0F, dir_cluster);
+            write_dword(
+                memory,
+                dta_addr + FIND_DISK_ID_OFFSET,
+                self.state.disks.reference(drive_index).disk_id,
+            );
             self.state.read_find_directory = match read_directory {
                 Some(ReadDirectory::Iso(directory)) => Some(ReadDirectory::Iso(directory)),
                 Some(ReadDirectory::Fat(_)) | None => None,
@@ -1346,7 +1589,8 @@ impl NeetanDos {
         }
     }
 
-    /// Shared implementation for FINDFIRST/FINDNEXT.
+    /// Shared implementation for FINDFIRST/FINDNEXT. The search fails while
+    /// the drive holds another disk.
     fn do_find_next(
         &mut self,
         memory: &mut dyn MemoryAccess,
@@ -1383,6 +1627,12 @@ impl NeetanDos {
             }
             return Err(0x0012); // no more files
         }
+
+        let searched_disk = DiskReference {
+            drive_index,
+            disk_id: read_dword(memory, dta_addr + FIND_DISK_ID_OFFSET),
+        };
+        self.state.ensure_disk_present(searched_disk, disk)?;
 
         let directory = if self
             .state
@@ -1481,6 +1731,9 @@ impl NeetanDos {
                 0x01 => {
                     memory.write_word(sft_addr + tables::SFT_ENT_FILE_TIME, cpu.cx());
                     memory.write_word(sft_addr + tables::SFT_ENT_FILE_DATE, cpu.dx());
+                    if self.state.disks.open_file(sft_index).is_some() {
+                        mark_file_written(memory, sft_addr);
+                    }
                     Ok((cpu.cx(), cpu.dx()))
                 }
                 _ => Err(0x0001),
@@ -1570,7 +1823,7 @@ impl NeetanDos {
 
     /// Helper: populates an SFT entry for a newly opened/created file.
     fn write_sft_for_file(
-        &self,
+        &mut self,
         mem: &mut dyn MemoryAccess,
         sft_index: u8,
         entry: &fat_dir::DirEntry,
@@ -1615,6 +1868,9 @@ impl NeetanDos {
         );
         mem.write_block(sft_addr + tables::SFT_ENT_NAME, &entry.name);
         mem.write_word(sft_addr + tables::SFT_ENT_PSP_OWNER, self.state.current_psp);
+        self.state
+            .disks
+            .file_opened(sft_index, drive_index, entry.clone());
     }
 
     fn write_sft_for_character_device(

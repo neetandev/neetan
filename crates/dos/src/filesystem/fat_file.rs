@@ -105,6 +105,10 @@ impl FatFileCursor {
     }
 }
 
+/// DOS error code of a write without a free cluster.
+pub(crate) const ERROR_DISK_FULL: u16 = 0x0027;
+
+/// Writer that extends the cluster chain of a file.
 pub(crate) struct FatFileWriter {
     start_cluster: u16,
     position: u32,
@@ -138,6 +142,10 @@ impl FatFileWriter {
         }
     }
 
+    /// Writes `data` at the position. Data that does not fit on the disk fails
+    /// with `ERROR_DISK_FULL` and writes nothing. After another error the
+    /// position is behind the last written byte and the chain holds no cluster
+    /// without data of this call.
     pub(crate) fn write_chunk(
         &mut self,
         vol: &mut FatVolume,
@@ -148,23 +156,26 @@ impl FatFileWriter {
             return Ok(());
         }
 
+        if !self.has_room(vol, data.len() as u64) {
+            return Err(ERROR_DISK_FULL);
+        }
+
         let cluster_size = vol.bpb.cluster_size() as usize;
         let mut offset = 0usize;
         while offset < data.len() {
-            let cluster_index = self.position / cluster_size as u32;
             let offset_in_cluster = (self.position % cluster_size as u32) as usize;
-            let cluster = self.cluster_for_index(vol, disk, cluster_index)?;
             let bytes_to_write = (cluster_size - offset_in_cluster).min(data.len() - offset);
-
-            if offset_in_cluster == 0 && bytes_to_write == cluster_size {
-                vol.write_cluster(cluster, &data[offset..offset + bytes_to_write], disk)?;
-            } else {
-                let mut cluster_data = vol.read_cluster(cluster, disk)?;
-                cluster_data[offset_in_cluster..offset_in_cluster + bytes_to_write]
-                    .copy_from_slice(&data[offset..offset + bytes_to_write]);
-                vol.write_cluster(cluster, &cluster_data, disk)?;
+            let mut growth = None;
+            let result = self.write_in_cluster(
+                vol,
+                disk,
+                &data[offset..offset + bytes_to_write],
+                &mut growth,
+            );
+            if let Err(error) = result {
+                self.undo_growth(vol, growth);
+                return Err(error);
             }
-
             self.position += bytes_to_write as u32;
             offset += bytes_to_write;
         }
@@ -172,15 +183,70 @@ impl FatFileWriter {
         Ok(())
     }
 
+    /// Returns true when the chain and the free clusters hold `length` bytes
+    /// at the position.
+    fn has_room(&self, vol: &FatVolume, length: u64) -> bool {
+        let end = u64::from(self.position) + length;
+        let needed_clusters = end.div_ceil(u64::from(vol.bpb.cluster_size()));
+        let mut chain_length = 0;
+        let mut cluster = Some(self.start_cluster).filter(|&cluster| cluster >= 2);
+        while let Some(current) = cluster
+            && chain_length < needed_clusters
+        {
+            chain_length += 1;
+            cluster = vol.next_cluster(current);
+        }
+        vol.has_free_clusters(needed_clusters - chain_length)
+    }
+
+    /// Writes data at the position that fits into the cluster of the position.
+    fn write_in_cluster(
+        &mut self,
+        vol: &mut FatVolume,
+        disk: &mut dyn DiskIo,
+        data: &[u8],
+        growth: &mut Option<Growth>,
+    ) -> Result<(), u16> {
+        let cluster_size = vol.bpb.cluster_size();
+        let start = (self.position % cluster_size) as usize;
+        let cluster = self.cluster_for_index(vol, disk, self.position / cluster_size, growth)?;
+        if data.len() == cluster_size as usize {
+            return vol.write_cluster(cluster, data, disk);
+        }
+        let mut cluster_data = vol.read_cluster(cluster, disk)?;
+        cluster_data[start..start + data.len()].copy_from_slice(data);
+        vol.write_cluster(cluster, &cluster_data, disk)
+    }
+
+    /// Frees the clusters that a failed write added to the chain.
+    fn undo_growth(&mut self, vol: &mut FatVolume, growth: Option<Growth>) {
+        match growth {
+            Some(Growth::NewChain) => {
+                vol.free_chain(self.start_cluster);
+                self.start_cluster = 0;
+            }
+            Some(Growth::Behind(last_cluster)) => vol.cut_chain(last_cluster),
+            None => return,
+        }
+        self.cached_cluster_index = 0;
+        self.cached_cluster = 0;
+    }
+
+    /// Returns the cluster with the index `target_index` in the chain. A
+    /// shorter chain grows and `growth` records its old end.
     fn cluster_for_index(
         &mut self,
         vol: &mut FatVolume,
         disk: &mut dyn DiskIo,
         target_index: u32,
+        growth: &mut Option<Growth>,
     ) -> Result<u16, u16> {
+        let zeros = vec![0u8; vol.bpb.cluster_size() as usize];
         if self.start_cluster < 2 {
-            let first_cluster = vol.allocate_cluster(0).ok_or(0x001Fu16)?;
-            zero_cluster(vol, disk, first_cluster)?;
+            let first_cluster = vol
+                .append_cluster(0, &zeros, disk)?
+                .ok_or(ERROR_DISK_FULL)?;
+            *growth = Some(Growth::NewChain);
             self.start_cluster = first_cluster;
             self.cached_cluster_index = 0;
             self.cached_cluster = first_cluster;
@@ -200,8 +266,10 @@ impl FatFileWriter {
             if let Some(next_cluster) = vol.next_cluster(current_cluster) {
                 current_cluster = next_cluster;
             } else {
-                let new_cluster = vol.allocate_cluster(current_cluster).ok_or(0x001Fu16)?;
-                zero_cluster(vol, disk, new_cluster)?;
+                let new_cluster = vol
+                    .append_cluster(current_cluster, &zeros, disk)?
+                    .ok_or(ERROR_DISK_FULL)?;
+                growth.get_or_insert(Growth::Behind(current_cluster));
                 current_cluster = new_cluster;
             }
             current_index += 1;
@@ -213,9 +281,12 @@ impl FatFileWriter {
     }
 }
 
-fn zero_cluster(vol: &FatVolume, disk: &mut dyn DiskIo, cluster: u16) -> Result<(), u16> {
-    let zeros = vec![0u8; vol.bpb.cluster_size() as usize];
-    vol.write_cluster(cluster, &zeros, disk)
+/// Growth of a cluster chain by one write.
+enum Growth {
+    /// The write allocated the first cluster of the chain.
+    NewChain,
+    /// The write added clusters behind this cluster.
+    Behind(u16),
 }
 
 pub(crate) fn read_all(
@@ -273,8 +344,10 @@ pub(crate) struct FileCreateOptions {
 
 /// Writes a file into a directory. An existing file keeps its directory
 /// slot and its reserved entry bytes: its old chain is freed and its entry
-/// is updated in place. A failed write deletes the existing entry. A new
-/// file gets a new entry.
+/// is updated in place. The FAT reaches the disk in front of the entry. A
+/// failed write deletes the existing entry, frees the new chain and flushes
+/// the FAT. The old chain stays when the entry stays. A new file gets a new
+/// entry.
 pub(crate) fn create_or_replace_file(
     vol: &mut FatVolume,
     dir_cluster: u16,
@@ -283,6 +356,7 @@ pub(crate) fn create_or_replace_file(
     options: FileCreateOptions,
     disk: &mut dyn DiskIo,
 ) -> Result<(), u16> {
+    let old_volume = vol.clone();
     let existing = fat_dir::find_entry(vol, dir_cluster, fcb_name, disk)?;
     if let Some(existing) = &existing {
         if existing.attribute & fat_dir::ATTR_DIRECTORY != 0 {
@@ -294,76 +368,54 @@ pub(crate) fn create_or_replace_file(
     }
 
     let mut writer = FatFileWriter::new(0, 0);
-    if let Err(error) = writer.write_chunk(vol, disk, data) {
-        if writer.start_cluster() >= 2 {
-            vol.free_chain(writer.start_cluster());
-        }
-        if let Some(existing) = &existing {
-            let _ = fat_dir::delete_entry(vol, existing, disk);
-        }
-        return Err(error);
+    let mut result = writer.write_chunk(vol, disk, data);
+    if result.is_ok() {
+        vol.flush_fat(disk)?;
+        let new_entry = DirEntry {
+            name: *fcb_name,
+            attribute: options.attributes,
+            reserved: [0; fat_dir::RESERVED_LENGTH],
+            time: options.time,
+            date: options.date,
+            start_cluster: writer.start_cluster(),
+            file_size: writer.position(),
+            dir_sector: 0,
+            dir_offset: 0,
+        };
+        result = store_file_entry(vol, dir_cluster, existing.as_ref(), new_entry, disk);
     }
-
-    if let Some(existing) = existing {
-        return update_file_entry_in_place(
-            vol,
-            existing,
-            options,
-            writer.start_cluster(),
-            writer.position(),
-            disk,
-        );
-    }
-
-    let new_entry = DirEntry {
-        name: *fcb_name,
-        attribute: options.attributes,
-        reserved: [0; fat_dir::RESERVED_LENGTH],
-        time: options.time,
-        date: options.date,
-        start_cluster: writer.start_cluster(),
-        file_size: writer.position(),
-        dir_sector: 0,
-        dir_offset: 0,
-    };
-
-    if let Err(error) = fat_dir::create_entry(vol, dir_cluster, &new_entry, disk) {
-        if writer.start_cluster() >= 2 {
-            vol.free_chain(writer.start_cluster());
+    if result.is_err() {
+        vol.free_chain(writer.start_cluster());
+        if let Some(existing) = &existing
+            && fat_dir::delete_entry(vol, existing, disk).is_err()
+        {
+            vol.restore_fat(old_volume);
         }
-        return Err(error);
+        let _ = vol.flush_fat(disk);
     }
-
-    Ok(())
+    result
 }
 
-/// Updates an existing file entry in its slot with a new chain: the name
-/// and the reserved bytes stay. A failed update frees the new chain and
-/// deletes the entry.
-pub(crate) fn update_file_entry_in_place(
+/// Stores the entry of a written file. An existing entry keeps its slot, its
+/// name and its reserved bytes. Without one the directory gets a new entry.
+pub(crate) fn store_file_entry(
     vol: &mut FatVolume,
-    existing: DirEntry,
-    options: FileCreateOptions,
-    start_cluster: u16,
-    file_size: u32,
+    dir_cluster: u16,
+    existing: Option<&DirEntry>,
+    entry: DirEntry,
     disk: &mut dyn DiskIo,
 ) -> Result<(), u16> {
-    let updated = DirEntry {
-        attribute: options.attributes,
-        time: options.time,
-        date: options.date,
-        start_cluster,
-        file_size,
-        ..existing
+    let Some(existing) = existing else {
+        return fat_dir::create_entry(vol, dir_cluster, &entry, disk).map(|_| ());
     };
-    if let Err(error) = fat_dir::update_entry(vol, &updated, disk) {
-        if start_cluster >= 2 {
-            vol.free_chain(start_cluster);
-        }
-        let _ = fat_dir::delete_entry(vol, &updated, disk);
-        return Err(error);
-    }
-    Ok(())
+    let updated = DirEntry {
+        name: existing.name,
+        reserved: existing.reserved,
+        dir_sector: existing.dir_sector,
+        dir_offset: existing.dir_offset,
+        ..entry
+    };
+    fat_dir::update_entry(vol, &updated, disk)
 }
 
 #[cfg(test)]

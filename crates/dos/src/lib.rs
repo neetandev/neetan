@@ -77,6 +77,7 @@ mod country;
 mod critical_error;
 mod device_chain;
 mod device_request;
+mod disk_identity;
 mod dos;
 pub mod drive_map;
 mod environment;
@@ -233,7 +234,7 @@ const LOCAL_DRIVE_ATTRIBUTES_MAJOR_VERSION: u8 = 4;
 const ERROR_FILE_NOT_FOUND: u16 = 0x0002;
 
 /// DOS error code of a general failure.
-const ERROR_GENERAL_FAILURE: u16 = 0x001F;
+pub(crate) const ERROR_GENERAL_FAILURE: u16 = 0x001F;
 
 /// DPB access flag of a drive that DOS has not accessed yet.
 const DPB_NOT_ACCESSED: u8 = 0xFF;
@@ -250,6 +251,9 @@ pub(crate) const STANDARD_OUTPUT_HANDLE: u16 = 1;
 /// Open mode of `INT 21h AH=3Dh` for read access.
 const OPEN_MODE_READ: u8 = 0x00;
 
+/// Open mode for writing of `INT 21h AH=3Dh`.
+const OPEN_MODE_WRITE: u8 = 0x01;
+
 /// DPB access flag of an accessed drive.
 const DPB_ACCESSED: u8 = 0x00;
 
@@ -264,15 +268,13 @@ const END_OF_CHAIN: (u16, u16) = (0xFFFF, 0xFFFF);
 /// next to a `CONFIG.SYS` for other machines.
 const CONFIG_FILE_NAMES: [&[u8]; 2] = [b"CONFIG.98", b"CONFIG.SYS"];
 
-/// A run of physical sectors on a `DiskIo` device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PhysicalSectorSpan {
+/// Physical sectors on a `DiskIo` device that hold a range of logical sectors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PhysicalSectors {
     /// `DiskIo` device id.
     pub(crate) device_id: u8,
-    /// First physical sector.
-    pub(crate) first_lba: u32,
-    /// Number of physical sectors.
-    pub(crate) sector_count: u32,
+    /// Runs of physical sectors in the order of the logical sectors.
+    pub(crate) runs: Vec<filesystem::fat::SectorRun>,
 }
 
 /// State accessible to commands during step() execution.
@@ -316,8 +318,13 @@ pub(crate) struct DosState {
     pub(crate) drive_map: drive_map::DriveMap,
     /// Drives whose DPB in memory differs from the drive map (bit n = drive n).
     pub(crate) stale_parameter_blocks: u32,
+    /// Drives whose DA/UA in the `IO.SYS` tables differs from the drive map
+    /// (bit n = drive n).
+    pub(crate) stale_device_ids: u32,
     /// Mounted FAT volumes, indexed by drive number (0=A..25=Z). Lazy-mounted.
     pub(crate) fat_volumes: Vec<Option<filesystem::fat::FatVolume>>,
+    /// Identity of the disks in the drives and the open files on them.
+    pub(crate) disks: disk_identity::DiskIdentities,
     /// Virtual Z: drive.
     pub(crate) virtual_drive: filesystem::virtual_drive::VirtualDrive,
     /// Process stack for nested EXEC calls.
@@ -376,6 +383,8 @@ pub(crate) struct DosState {
     pub(crate) guest_clock: Option<GuestClock>,
     /// Result of the guest character device transfer of the current entry.
     pub(crate) device_transfer: Option<guest_character::DeviceTransferResult>,
+    /// Column behind the output of the DOS character functions.
+    pub(crate) output_column: u8,
     /// Guest work that the current handler run asked for. Empty between traps.
     pub(crate) guest_requests: GuestRequests,
     /// Carry that the running handler wrote into the IRET frame, `None` while
@@ -405,7 +414,9 @@ state_struct_codec_with_resources!(DosState {
         dbcs_table_addr,
         drive_map,
         stale_parameter_blocks,
+        stale_device_ids,
         fat_volumes,
+        disks,
         virtual_drive,
         process_stack,
         country_code,
@@ -431,6 +442,7 @@ state_struct_codec_with_resources!(DosState {
         console_line,
         guest_clock,
         device_transfer,
+        output_column,
     }
     resources {
         host_date_time_source: default_host_local_time_source(),
@@ -859,7 +871,9 @@ impl NeetanDos {
                 dbcs_table_addr: 0,
                 drive_map: drive_map::DriveMap::new(),
                 stale_parameter_blocks: 0,
+                stale_device_ids: 0,
                 fat_volumes: (0..26).map(|_| None).collect(),
+                disks: disk_identity::DiskIdentities::default(),
                 virtual_drive: filesystem::virtual_drive::VirtualDrive::new(),
                 process_stack: Vec::new(),
                 country_code,
@@ -886,6 +900,7 @@ impl NeetanDos {
                 console_line: ConsoleLine::default(),
                 guest_clock: None,
                 device_transfer: None,
+                output_column: 0,
                 guest_requests: GuestRequests::default(),
                 handler_carry: core::cell::Cell::new(None),
                 in_dos_call: false,
@@ -945,8 +960,10 @@ impl NeetanDos {
             || state.dta_address
                 != (u32::from(state.dta_segment) << 4).wrapping_add(u32::from(state.dta_offset))
             || state.fat_volumes.len() != 26
+            || !state.disks.is_valid()
             || !state.drive_map.is_valid()
             || state.stale_parameter_blocks >> drive_map::DRIVE_LETTER_COUNT != 0
+            || state.stale_device_ids >> drive_map::DRIVE_LETTER_COUNT != 0
             || state.open_iso_files.len() != layout::SFT_INDEX_COUNT
             || state.fn_key_map.len() != 386
             || state.pending_key_bytes.len() > 4096
@@ -1039,8 +1056,8 @@ impl NeetanDos {
             .map(|memory_manager| memory_manager.xms_query_a20())
     }
 
-    /// Drops the mounted FAT caches of every drive on the `DiskIo` device
-    /// `device_id`.
+    /// Drops the mounted volume of every drive on the `DiskIo` device
+    /// `device_id` after a disk left or entered it.
     pub fn invalidate_drive_caches(&mut self, device_id: u8) {
         let drives: Vec<u8> = self
             .state
@@ -1048,7 +1065,7 @@ impl NeetanDos {
             .drives_on_disk_device(device_id)
             .collect();
         for drive_index in drives {
-            self.state.fat_volumes[usize::from(drive_index)] = None;
+            self.state.disk_left(drive_index);
         }
     }
 
@@ -1109,6 +1126,7 @@ impl NeetanDos {
 
         self.write_drive_structures(memory, &system_data);
         self.state.stale_parameter_blocks = 0;
+        self.state.stale_device_ids = 0;
         drive_map::pc98::write_iosys_drive_tables(memory, &self.state.drive_map);
 
         // Boot to the first physical drive that has media, otherwise Z:.
@@ -1573,6 +1591,7 @@ impl NeetanDos {
                 .and_then(|()| {
                     self.setup_shell_output_redirect(
                         memory,
+                        disk,
                         &mut shell,
                         exec.output_redirect.as_ref(),
                     )
@@ -1609,20 +1628,24 @@ impl NeetanDos {
         self.shells.insert(shell_psp, shell);
     }
 
+    /// Opens the character device of `output_redirect` as the standard output
+    /// that the next child process of the shell inherits.
     fn setup_shell_output_redirect(
         &mut self,
         memory: &mut dyn MemoryAccess,
+        disk: &mut dyn DriveIo,
         shell: &mut shell::Shell,
         output_redirect: Option<&shell::RedirectSpec>,
     ) -> Result<(), u16> {
         let Some(output_redirect) = output_redirect else {
             return Ok(());
         };
-        if !shell::redirect_target_is_nul(output_redirect.filename()) {
+        let path = output_redirect.filename();
+        if self.state.device_of_path(memory, disk, path)?.is_none() {
             return Ok(());
         }
 
-        let (redirect_handle, _) = self.open_nul_device_handle(memory)?;
+        let redirect_handle = self.open_path(memory, disk, path, OPEN_MODE_WRITE)?;
         shell.child_output_redirect =
             Some(self.redirect_shell_handle(memory, STANDARD_OUTPUT_HANDLE, redirect_handle)?);
         Ok(())
@@ -1768,6 +1791,7 @@ impl NeetanDos {
         mem.write_word(parameter_block_addr + 10, tables::PSP_OFF_FCB2 as u16);
         mem.write_word(parameter_block_addr + 12, psp_segment);
 
+        self.state.output_column = 0;
         cpu.set_ds(psp_segment);
         cpu.set_dx(scratch_offset);
         cpu.set_es(psp_segment);
@@ -1901,6 +1925,7 @@ impl NeetanDos {
                 true
             }
         };
+        self.state.reset_missing_directories(memory, &mut drives);
         let (images, writes) = drives.into_parts();
         self.state.guest_volumes.images = images;
         self.state.guest_requests.sector_writes.extend(writes);
@@ -3053,8 +3078,8 @@ impl DosState {
 
     /// Returns the placement of the first disk buffer and the DPBs for the
     /// drives of the drive map. The buffer holds the largest sector of the
-    /// BPBs of the drive map and of the volume FORMAT writes on each hard
-    /// disk of `disk`.
+    /// BPBs of the drive map, of the floppy layouts of the PC-98 drives and of
+    /// the volume FORMAT writes on each hard disk of `disk`.
     pub(crate) fn system_data_area(&self, disk: &dyn DiskIo) -> system_data::SystemDataArea {
         let drives: Vec<&drive_map::DriveEntry> = self
             .drive_map
@@ -3064,7 +3089,16 @@ impl DosState {
         let largest_bpb_sector = drives
             .iter()
             .filter_map(|entry| entry.geometry)
-            .map(|geometry| geometry.bpb.bytes_per_sector);
+            .map(|geometry| match geometry.bpb_source {
+                drive_map::BpbSource::Pc98Floppy => geometry
+                    .bpb
+                    .bytes_per_sector
+                    .max(drive_map::pc98::FLOPPY_LARGEST_SECTOR_SIZE),
+                drive_map::BpbSource::BootRecord
+                | drive_map::BpbSource::Default
+                | drive_map::BpbSource::Driver
+                | drive_map::BpbSource::FmTownsFloppy => geometry.bpb.bytes_per_sector,
+            });
         let largest_format_sector =
             drives
                 .iter()
@@ -3249,8 +3283,9 @@ impl DosState {
         Ok((handle, sft_index))
     }
 
-    /// Frees a handle: sets JFT entry to 0xFF, decrements SFT ref_count.
-    pub(crate) fn free_handle(&self, handle: u16, mem: &mut dyn MemoryAccess) {
+    /// Frees a handle: sets the JFT entry to 0xFF, decrements the reference
+    /// count of the SFT entry and forgets the file of an entry without one.
+    pub(crate) fn free_handle(&mut self, handle: u16, mem: &mut dyn MemoryAccess) {
         let Ok(sft_index) = self.read_jft_entry(handle, mem) else {
             return;
         };
@@ -3263,20 +3298,41 @@ impl DosState {
             if ref_count > 0 {
                 mem.write_word(sft_addr + tables::SFT_ENT_REF_COUNT, ref_count - 1);
             }
+            if ref_count <= 1 {
+                self.open_iso_files[usize::from(sft_index)] = None;
+                self.disks.file_closed(sft_index);
+            }
         }
     }
 
-    /// Frees a handle and forgets the CD-ROM file of an SFT entry that no
-    /// handle references any more.
-    pub(crate) fn release_handle(&mut self, handle: u16, memory: &mut dyn MemoryAccess) {
-        let sft_index = self.handle_to_sft_index(handle, memory);
-        self.free_handle(handle, memory);
-        if let Ok(sft_index) = sft_index
-            && let Some(sft_addr) = self.sft_entry_addr(sft_index, memory)
-            && memory.read_word(sft_addr + tables::SFT_ENT_REF_COUNT) == 0
+    /// Sets the device of a PC-98 floppy drive to the one that reads its disk.
+    pub(crate) fn select_floppy_device(&mut self, drive_index: u8, disk: &dyn DiskIo) {
+        if self.is_pc98_floppy(drive_index)
+            && let Some(entry) = self.drive_map.entry_mut(drive_index)
+            && let drive_map::DriveDevice::Floppy { device_id } = &mut entry.device
         {
-            self.open_iso_files[usize::from(sft_index)] = None;
+            let selected = drive_map::pc98::floppy_disk_device(*device_id, disk);
+            if selected != *device_id {
+                *device_id = selected;
+                self.stale_device_ids |= 1 << drive_index;
+            }
         }
+    }
+
+    /// Returns whether a drive is a PC-98 floppy drive.
+    pub(crate) fn is_pc98_floppy(&self, drive_index: u8) -> bool {
+        self.drive_map
+            .entry(drive_index)
+            .and_then(|entry| entry.geometry)
+            .is_some_and(|geometry| geometry.bpb_source == drive_map::BpbSource::Pc98Floppy)
+    }
+
+    /// Returns whether a floppy drive holds no mounted volume.
+    pub(crate) fn floppy_is_unmounted(&self, drive_index: u8) -> bool {
+        self.drive_map
+            .entry(drive_index)
+            .is_some_and(|entry| matches!(entry.device, drive_map::DriveDevice::Floppy { .. }))
+            && self.fat_volumes[usize::from(drive_index)].is_none()
     }
 
     /// Ensures a FAT volume is mounted for the given drive. Lazy-mounts on
@@ -3287,6 +3343,9 @@ impl DosState {
         disk: &mut dyn DiskIo,
     ) -> Result<(), u16> {
         let slot = usize::from(drive_index);
+        if self.fat_volumes.get(slot).is_some_and(Option::is_none) {
+            self.select_floppy_device(drive_index, disk);
+        }
         let entry = *self
             .drive_map
             .entry(drive_index)
@@ -3311,25 +3370,45 @@ impl DosState {
         if self.media_failed & (1 << drive_index) != 0 {
             return Err(ERROR_GENERAL_FAILURE);
         }
-        let partition_scheme = entry.partition_scheme;
-        let mut geometry = entry.geometry.ok_or(ERROR_INVALID_DRIVE)?;
+        self.mount_volume(drive_index, device_id, disk)
+            .map_err(|code| {
+                if code != filesystem::fat::ERROR_UNKNOWN_MEDIA {
+                    return code;
+                }
+                if self.in_dos_call {
+                    self.guest_requests.unknown_media |= 1 << drive_index;
+                    self.guest_requests.redispatch = true;
+                }
+                ERROR_GENERAL_FAILURE
+            })
+    }
 
-        let partition_offset = partition_scheme.volume_start(device_id, disk)?;
+    /// Mounts the FAT volume of a drive from `device_id`. A medium that the
+    /// driver rule does not know fails with `ERROR_UNKNOWN_MEDIA`.
+    pub(crate) fn mount_volume(
+        &mut self,
+        drive_index: u8,
+        device_id: u8,
+        disk: &mut dyn DiskIo,
+    ) -> Result<(), u16> {
+        let entry = *self
+            .drive_map
+            .entry(drive_index)
+            .ok_or(ERROR_INVALID_DRIVE)?;
+        let mut geometry = entry.geometry.ok_or(ERROR_INVALID_DRIVE)?;
+        let partition_offset = entry.partition_scheme.volume_start(device_id, disk)?;
         let volume =
             filesystem::fat::FatVolume::mount(device_id, partition_offset, &geometry, disk)
-                .map_err(|code| {
-                    if code == filesystem::fat::ERROR_UNKNOWN_MEDIA && self.in_dos_call {
-                        self.guest_requests.unknown_media |= 1 << drive_index;
-                        self.guest_requests.redispatch = true;
-                    }
-                    ERROR_GENERAL_FAILURE
+                .map_err(|code| match code {
+                    filesystem::fat::ERROR_UNKNOWN_MEDIA => code,
+                    _ => ERROR_GENERAL_FAILURE,
                 })?;
         geometry.bpb = volume.bpb;
         if let Some(entry) = self.drive_map.entry_mut(drive_index) {
             entry.geometry = Some(geometry);
         }
         self.stale_parameter_blocks |= 1 << drive_index;
-        self.fat_volumes[slot] = Some(volume);
+        self.disk_mounted(drive_index, volume, disk);
         Ok(())
     }
 
@@ -3337,14 +3416,15 @@ impl DosState {
     ///
     /// Logical sectors count from the start of the volume in the sector size
     /// of its BPB. A drive without a mountable volume uses the volume start of
-    /// its partition scheme and the BPB of the drive map.
-    pub(crate) fn logical_sector_span(
+    /// its partition scheme and the BPB of the drive map. A PC-98 floppy
+    /// without one counts its physical sectors.
+    pub(crate) fn physical_sectors(
         &mut self,
         drive_index: u8,
         first_sector: u32,
         sector_count: u32,
         disk: &mut dyn DiskIo,
-    ) -> Result<PhysicalSectorSpan, u16> {
+    ) -> Result<PhysicalSectors, u16> {
         let mounted = self.ensure_volume_mounted(drive_index, disk);
         let entry = *self
             .drive_map
@@ -3366,23 +3446,27 @@ impl DosState {
         };
 
         if let Some(volume) = self.fat_volumes[usize::from(drive_index)].as_ref() {
-            return Ok(PhysicalSectorSpan {
+            return Ok(PhysicalSectors {
                 device_id,
-                first_lba: volume.logical_sector_lba(first_sector),
-                sector_count: sector_count * volume.sector_ratio(),
+                runs: volume.logical_sector_runs(first_sector, sector_count),
             });
         }
 
         let physical_sector_size = disk.sector_size(device_id).ok_or(ERROR_GENERAL_FAILURE)?;
         let volume_start = entry.partition_scheme.volume_start(device_id, disk)?;
-        let logical_sector_size = entry.geometry.map_or(physical_sector_size, |geometry| {
-            geometry.bpb.bytes_per_sector
-        });
+        let logical_sector_size = match entry.geometry {
+            Some(geometry) if geometry.bpb_source != drive_map::BpbSource::Pc98Floppy => {
+                geometry.bpb.bytes_per_sector
+            }
+            Some(_) | None => physical_sector_size,
+        };
         let sector_ratio = u32::from(logical_sector_size / physical_sector_size.max(1)).max(1);
-        Ok(PhysicalSectorSpan {
+        Ok(PhysicalSectors {
             device_id,
-            first_lba: volume_start + first_sector * sector_ratio,
-            sector_count: sector_count * sector_ratio,
+            runs: vec![filesystem::fat::SectorRun {
+                first_lba: volume_start + first_sector * sector_ratio,
+                sector_count: sector_count * sector_ratio,
+            }],
         })
     }
 
@@ -3471,13 +3555,19 @@ impl DosState {
     }
 
     /// Rewrites the DPBs of the drives whose volume mounted since the last
-    /// DPB write.
+    /// DPB write and the DA/UA of the drives whose device changed.
     pub(crate) fn write_stale_drive_parameter_blocks(&mut self, memory: &mut dyn MemoryAccess) {
         let mut stale = std::mem::take(&mut self.stale_parameter_blocks);
         while stale != 0 {
             let drive_index = stale.trailing_zeros() as u8;
             stale &= stale - 1;
             self.refresh_drive_parameter_block(memory, drive_index);
+        }
+        let mut stale = std::mem::take(&mut self.stale_device_ids);
+        while stale != 0 {
+            let drive_index = stale.trailing_zeros() as u8;
+            stale &= stale - 1;
+            drive_map::pc98::write_iosys_drive_entry(memory, &self.drive_map, drive_index);
         }
     }
 

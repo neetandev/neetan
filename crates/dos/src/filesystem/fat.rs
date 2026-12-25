@@ -2,7 +2,7 @@
 
 use crate::{
     DiskIo,
-    drive_map::{BpbSource, DriveGeometry, fm_towns},
+    drive_map::{BpbSource, DriveGeometry, fm_towns, pc98},
     filesystem::fat_bpb::{Bpb, is_human68k_boot_sector},
 };
 
@@ -12,7 +12,31 @@ const BOOT_RECORD_MINIMUM_LENGTH: u32 = 512;
 /// Number of the first data cluster.
 pub(crate) const FIRST_DATA_CLUSTER: u16 = 2;
 
-/// A mounted FAT12 or FAT16 volume.
+/// Tracks of a volume that leaves the last sectors of every disk track unused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShortTracks {
+    /// Physical sectors per track that the volume uses.
+    volume_sectors: u8,
+    /// Physical sectors per track of the disk.
+    disk_sectors: u8,
+}
+
+state_struct_codec!(ShortTracks {
+    volume_sectors,
+    disk_sectors,
+});
+
+/// Run of physical sectors on a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SectorRun {
+    /// First physical sector.
+    pub first_lba: u32,
+    /// Number of physical sectors.
+    pub sector_count: u32,
+}
+
+/// A mounted FAT12 or FAT16 volume. Its physical LBAs count the sectors that
+/// the volume uses.
 #[derive(Clone)]
 pub(crate) struct FatVolume {
     pub device_id: u8,
@@ -27,8 +51,12 @@ pub(crate) struct FatVolume {
     /// Ratio of BPB logical sector size to physical sector size.
     /// On PC-98 SASI HDDs this can be 4 (1024-byte BPB / 256-byte physical).
     sector_ratio: u32,
+    /// Tracks of a volume that is shorter than the tracks of its disk.
+    short_tracks: Option<ShortTracks>,
     /// The boot sector of the volume is a Human68k boot sector.
     human68k: bool,
+    /// Digest of the boot record at the mount.
+    boot_record_digest: [u8; 32],
 }
 
 state_struct_codec!(FatVolume {
@@ -42,8 +70,21 @@ state_struct_codec!(FatVolume {
     fat_cache,
     fat_dirty,
     sector_ratio,
+    short_tracks,
     human68k,
+    boot_record_digest,
 });
+
+/// Returns the BLAKE3 digest of a sequence of byte blocks.
+fn digest(blocks: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for block in blocks {
+        hasher.update(block);
+    }
+    let mut digest = [0u8; 32];
+    hasher.finalize(&mut digest);
+    digest
+}
 
 /// Mount error of a medium whose format the driver rule does not know.
 pub(crate) const ERROR_UNKNOWN_MEDIA: u16 = 0x001A;
@@ -61,6 +102,9 @@ impl FatVolume {
             || self.first_data_sector != self.bpb.first_data_sector()
             || self.data_cluster_count != self.bpb.data_cluster_count()
             || self.is_fat16 != self.bpb.is_fat16()
+            || self.short_tracks.is_some_and(|tracks| {
+                tracks.volume_sectors == 0 || tracks.volume_sectors >= tracks.disk_sectors
+            })
         {
             return Err(save_state::StateValidationError::new(
                 "HLE DOS FAT volume state is invalid",
@@ -86,26 +130,23 @@ impl FatVolume {
         let boot_record =
             Self::read_boot_record(device_id, partition_offset, physical_sector_size, disk);
         let human68k = boot_record.as_deref().is_some_and(is_human68k_boot_sector);
+        let mut short_tracks = None;
         let bpb = match geometry.bpb_source {
             BpbSource::BootRecord => Self::boot_record_bpb(
                 boot_record.as_deref().ok_or(0x001Fu16)?,
                 physical_sector_size,
             )
             .ok_or(0x001Fu16)?,
-            BpbSource::BootRecordOrDefault => {
-                match Self::boot_record_bpb(
-                    boot_record.as_deref().ok_or(0x001Fu16)?,
+            BpbSource::Pc98Floppy => {
+                let (bpb, tracks) = Self::pc98_floppy_volume(
+                    device_id,
+                    partition_offset,
                     physical_sector_size,
-                ) {
-                    Some(bpb) => bpb,
-                    None => Self::validated_default_bpb(
-                        device_id,
-                        partition_offset,
-                        physical_sector_size,
-                        &geometry.default_bpb,
-                        disk,
-                    )?,
-                }
+                    boot_record.as_deref().ok_or(0x001Fu16)?,
+                    disk,
+                )?;
+                short_tracks = tracks;
+                bpb
             }
             BpbSource::Default => {
                 if !geometry
@@ -137,13 +178,7 @@ impl FatVolume {
         let data_cluster_count = bpb.data_cluster_count();
         let is_fat16 = bpb.is_fat16();
 
-        let fat_start = partition_offset + bpb.reserved_sectors as u32 * sector_ratio;
-        let fat_sectors = bpb.sectors_per_fat as u32 * sector_ratio;
-        let fat_data = disk
-            .read_sectors(device_id, fat_start, fat_sectors)
-            .map_err(|_| 0x001Fu16)?;
-
-        Ok(Self {
+        let mut volume = Self {
             device_id,
             partition_offset,
             bpb,
@@ -151,11 +186,23 @@ impl FatVolume {
             first_data_sector,
             data_cluster_count,
             is_fat16,
-            fat_cache: fat_data,
+            fat_cache: Vec::new(),
             fat_dirty: false,
             sector_ratio,
+            short_tracks,
             human68k,
-        })
+            boot_record_digest: digest(&[boot_record.as_deref().unwrap_or_default()]),
+        };
+        let fat_start = volume.logical_sector_lba(u32::from(bpb.reserved_sectors));
+        let fat_sectors = u32::from(bpb.sectors_per_fat) * sector_ratio;
+        volume.fat_cache = volume.read_volume_sectors(fat_start, fat_sectors, disk)?;
+        Ok(volume)
+    }
+
+    /// Returns the digest of the boot record and the FAT. It tells the disks
+    /// of one drive apart.
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        digest(&[&self.boot_record_digest, &self.fat_cache])
     }
 
     /// Reads the physical sectors that hold the first 512 bytes of the
@@ -203,39 +250,119 @@ impl FatVolume {
             .ok_or(0x001F)
     }
 
-    /// Accepts the default BPB for a medium without a BPB in its boot record.
-    /// The physical sectors, the device size and the first FAT entries must
-    /// match the default BPB.
-    fn validated_default_bpb(
+    /// Returns the BPB and the short tracks of a PC-98 floppy. The BPB of the
+    /// boot record must describe a volume that fits on the disk. A disk
+    /// without such a BPB takes it from its physical format and its first FAT
+    /// entries, which must name a standard layout.
+    fn pc98_floppy_volume(
         device_id: u8,
         partition_offset: u32,
         physical_sector_size: u16,
-        default_bpb: &Bpb,
+        boot_record: &[u8],
         disk: &mut dyn DiskIo,
-    ) -> Result<Bpb, u16> {
-        if physical_sector_size != default_bpb.bytes_per_sector {
-            return Err(0x001F);
+    ) -> Result<(Bpb, Option<ShortTracks>), u16> {
+        let geometry = disk.drive_geometry(device_id).ok_or(0x001Fu16)?;
+        let (_, _, disk_sectors) = geometry;
+        let with_tracks = |bpb: Bpb| {
+            let volume_sectors =
+                pc98::floppy_volume_sectors_per_track(&bpb, physical_sector_size, geometry)?;
+            let short_tracks = (volume_sectors < disk_sectors).then_some(ShortTracks {
+                volume_sectors,
+                disk_sectors,
+            });
+            Some((bpb, short_tracks))
+        };
+        if let Some(volume) =
+            Self::boot_record_bpb(boot_record, physical_sector_size).and_then(with_tracks)
+        {
+            return Ok(volume);
         }
-
-        let (cylinders, heads, sectors_per_track) =
-            disk.drive_geometry(device_id).ok_or(0x001Fu16)?;
-        let device_sectors = cylinders as u32 * heads as u32 * sectors_per_track as u32;
-        if device_sectors != default_bpb.total_sectors() {
-            return Err(0x001F);
-        }
-
-        let fat_data = disk
-            .read_sectors(
-                device_id,
-                partition_offset + default_bpb.reserved_sectors as u32,
-                1,
-            )
+        let fat_sector = disk
+            .read_sectors(device_id, partition_offset + 1, 1)
             .map_err(|_| 0x001Fu16)?;
-        if !default_bpb.has_valid_initial_fat_entries(&fat_data) {
-            return Err(0x001F);
-        }
+        pc98::floppy_media_bpb(&fat_sector, physical_sector_size, geometry)
+            .and_then(with_tracks)
+            .ok_or(0x001F)
+    }
 
-        Ok(*default_bpb)
+    /// Returns the sectors per track that the volume uses on a disk with
+    /// `disk_sectors_per_track` sectors per track.
+    pub fn sectors_per_track(&self, disk_sectors_per_track: u8) -> u8 {
+        self.short_tracks
+            .map_or(disk_sectors_per_track, |tracks| tracks.volume_sectors)
+    }
+
+    /// Returns the runs of disk sectors that hold `sector_count` physical
+    /// sectors of the volume from `first_lba` on.
+    fn disk_runs(&self, first_lba: u32, sector_count: u32) -> Vec<SectorRun> {
+        let Some(tracks) = self.short_tracks else {
+            return vec![SectorRun {
+                first_lba,
+                sector_count,
+            }];
+        };
+        let volume_sectors = u32::from(tracks.volume_sectors);
+        let mut runs = Vec::new();
+        let mut lba = first_lba;
+        let mut remaining = sector_count;
+        while remaining > 0 {
+            let sector = lba % volume_sectors;
+            let run = remaining.min(volume_sectors - sector);
+            runs.push(SectorRun {
+                first_lba: lba / volume_sectors * u32::from(tracks.disk_sectors) + sector,
+                sector_count: run,
+            });
+            lba += run;
+            remaining -= run;
+        }
+        runs
+    }
+
+    /// Returns the runs of disk sectors that hold `sector_count` logical
+    /// sectors of the volume from `first_sector` on.
+    pub fn logical_sector_runs(&self, first_sector: u32, sector_count: u32) -> Vec<SectorRun> {
+        self.disk_runs(
+            self.logical_sector_lba(first_sector),
+            sector_count * self.sector_ratio,
+        )
+    }
+
+    /// Reads physical sectors of the volume.
+    fn read_volume_sectors(
+        &self,
+        first_lba: u32,
+        sector_count: u32,
+        disk: &mut dyn DiskIo,
+    ) -> Result<Vec<u8>, u16> {
+        let mut data = Vec::new();
+        for run in self.disk_runs(first_lba, sector_count) {
+            let sectors = disk
+                .read_sectors(self.device_id, run.first_lba, run.sector_count)
+                .map_err(|_| 0x001Fu16)?;
+            data.extend_from_slice(&sectors);
+        }
+        Ok(data)
+    }
+
+    /// Writes physical sectors of the volume.
+    fn write_volume_sectors(
+        &self,
+        first_lba: u32,
+        data: &[u8],
+        disk: &mut dyn DiskIo,
+    ) -> Result<(), u16> {
+        let physical_sector_size =
+            usize::from(self.bpb.bytes_per_sector) / self.sector_ratio as usize;
+        let sector_count = (data.len() / physical_sector_size) as u32;
+        let mut remaining = data;
+        for run in self.disk_runs(first_lba, sector_count) {
+            let (sectors, rest) =
+                remaining.split_at(run.sector_count as usize * physical_sector_size);
+            disk.write_sectors(self.device_id, run.first_lba, sectors)
+                .map_err(|_| 0x001Fu16)?;
+            remaining = rest;
+        }
+        Ok(())
     }
 
     /// Converts a logical sector of the volume to a physical LBA of the device.
@@ -337,6 +464,40 @@ impl FatVolume {
         None
     }
 
+    /// Allocates a cluster behind `after_cluster` and writes `data` to it. A
+    /// failed write frees the cluster. Returns `None` on a full disk.
+    pub fn append_cluster(
+        &mut self,
+        after_cluster: u16,
+        data: &[u8],
+        disk: &mut dyn DiskIo,
+    ) -> Result<Option<u16>, u16> {
+        let Some(cluster) = self.allocate_cluster(after_cluster) else {
+            return Ok(None);
+        };
+        if let Err(error) = self.write_cluster(cluster, data, disk) {
+            self.write_fat_entry(cluster, 0);
+            if after_cluster >= 2 {
+                self.end_chain(after_cluster);
+            }
+            return Err(error);
+        }
+        Ok(Some(cluster))
+    }
+
+    /// Marks a cluster as the last one of its chain.
+    fn end_chain(&mut self, cluster: u16) {
+        self.write_fat_entry(cluster, if self.is_fat16 { 0xFFFF } else { 0x0FFF });
+    }
+
+    /// Frees the clusters of a chain behind `last_cluster`.
+    pub fn cut_chain(&mut self, last_cluster: u16) {
+        if let Some(next) = self.next_cluster(last_cluster) {
+            self.free_chain(next);
+            self.end_chain(last_cluster);
+        }
+    }
+
     /// Frees an entire cluster chain starting at `start`.
     pub fn free_chain(&mut self, start: u16) {
         let mut cluster = start;
@@ -384,6 +545,14 @@ impl FatVolume {
         free_clusters
     }
 
+    /// Returns true when the volume has at least `count` free clusters.
+    pub fn has_free_clusters(&self, count: u64) -> bool {
+        let max_cluster = self.total_cluster_count().saturating_add(2);
+        let mut free_clusters =
+            (2..max_cluster).filter(|&cluster| self.read_fat_entry(cluster) == 0);
+        (0..count).all(|_| free_clusters.next().is_some())
+    }
+
     /// Returns true when `cluster` is a data cluster of the volume.
     pub fn is_data_cluster(&self, cluster: u16) -> bool {
         cluster >= FIRST_DATA_CLUSTER
@@ -413,8 +582,7 @@ impl FatVolume {
     pub fn read_cluster(&self, cluster: u16, disk: &mut dyn DiskIo) -> Result<Vec<u8>, u16> {
         let lba = self.cluster_to_lba(cluster);
         let count = self.bpb.sectors_per_cluster as u32 * self.sector_ratio;
-        disk.read_sectors(self.device_id, lba, count)
-            .map_err(|_| 0x001F)
+        self.read_volume_sectors(lba, count, disk)
     }
 
     /// Writes a full cluster to disk.
@@ -425,14 +593,12 @@ impl FatVolume {
         disk: &mut dyn DiskIo,
     ) -> Result<(), u16> {
         let lba = self.cluster_to_lba(cluster);
-        disk.write_sectors(self.device_id, lba, data)
-            .map_err(|_| 0x001F)
+        self.write_volume_sectors(lba, data, disk)
     }
 
     /// Reads one BPB logical sector at a physical LBA.
     pub fn read_sector_abs(&self, abs_lba: u32, disk: &mut dyn DiskIo) -> Result<Vec<u8>, u16> {
-        disk.read_sectors(self.device_id, abs_lba, self.sector_ratio)
-            .map_err(|_| 0x001F)
+        self.read_volume_sectors(abs_lba, self.sector_ratio, disk)
     }
 
     /// Writes one BPB logical sector at a physical LBA.
@@ -442,23 +608,43 @@ impl FatVolume {
         data: &[u8],
         disk: &mut dyn DiskIo,
     ) -> Result<(), u16> {
-        disk.write_sectors(self.device_id, abs_lba, data)
-            .map_err(|_| 0x001F)
+        self.write_volume_sectors(abs_lba, data, disk)
     }
 
-    /// Flushes the cached FAT to all FAT copies on disk.
+    /// Flushes the cached FAT to all FAT copies on disk. After a failed write
+    /// the cache takes the FAT that the disk holds.
     pub fn flush_fat(&mut self, disk: &mut dyn DiskIo) -> Result<(), u16> {
         if !self.fat_dirty {
             return Ok(());
         }
-        for fat_idx in 0..self.bpb.num_fats as u32 {
-            let fat_start = self.partition_offset
-                + self.bpb.reserved_sectors as u32 * self.sector_ratio
-                + fat_idx * self.bpb.sectors_per_fat as u32 * self.sector_ratio;
-            disk.write_sectors(self.device_id, fat_start, &self.fat_cache)
-                .map_err(|_| 0x001Fu16)?;
+        let result = self.write_fat_copies(disk);
+        if result.is_err() {
+            let sector_count = u32::from(self.bpb.sectors_per_fat) * self.sector_ratio;
+            self.fat_cache = self.read_volume_sectors(self.fat_lba(0), sector_count, disk)?;
         }
         self.fat_dirty = false;
+        result
+    }
+
+    /// Takes the cached FAT of an earlier copy of the volume. The next flush
+    /// writes it.
+    pub fn restore_fat(&mut self, earlier: FatVolume) {
+        self.fat_cache = earlier.fat_cache;
+        self.fat_dirty = true;
+    }
+
+    /// Returns the first physical sector of a FAT copy.
+    fn fat_lba(&self, copy: u32) -> u32 {
+        let logical_sector =
+            u32::from(self.bpb.reserved_sectors) + copy * u32::from(self.bpb.sectors_per_fat);
+        self.logical_sector_lba(logical_sector)
+    }
+
+    /// Writes the cached FAT to every FAT copy.
+    fn write_fat_copies(&self, disk: &mut dyn DiskIo) -> Result<(), u16> {
+        for copy in 0..u32::from(self.bpb.num_fats) {
+            self.write_volume_sectors(self.fat_lba(copy), &self.fat_cache, disk)?;
+        }
         Ok(())
     }
 }
@@ -486,8 +672,11 @@ mod tests {
             self.data.get(start..end).map(<[u8]>::to_vec).ok_or(0x10)
         }
 
-        fn write_sectors(&mut self, _device_id: u8, _lba: u32, _data: &[u8]) -> Result<(), u8> {
-            Err(0x10)
+        fn write_sectors(&mut self, _device_id: u8, lba: u32, data: &[u8]) -> Result<(), u8> {
+            let start = lba as usize * usize::from(self.sector_size);
+            let target = self.data.get_mut(start..start + data.len()).ok_or(0x10)?;
+            target.copy_from_slice(data);
+            Ok(())
         }
 
         fn sector_size(&self, _device_id: u8) -> Option<u16> {
@@ -610,11 +799,75 @@ mod tests {
     }
 
     #[test]
-    fn default_bpb_needs_a_matching_device_size() {
-        let geometry = pc98::floppy_2hd_geometry();
-        let mut disk = floppy_2hd_without_bpb(0xFE);
-        disk.geometry = (80, 2, 8);
-        assert!(FatVolume::mount(0x90, 0, &geometry, &mut disk).is_err());
+    fn short_tracks_leave_the_last_sector_of_a_disk_track_unused() {
+        let mut data = vec![0xE5u8; 80 * 2 * 9 * 512];
+        data[..512].fill(0);
+        data[0x200..0x203].copy_from_slice(&[0xFB, 0xFF, 0xFF]);
+        let mut disk = ImageDisk {
+            sector_size: 512,
+            geometry: (80, 2, 9),
+            data,
+        };
+        let mut volume =
+            FatVolume::mount(0x90, 0, &pc98::floppy_2hd_geometry(), &mut disk).unwrap();
+        assert_eq!(volume.bpb, pc98::FLOPPY_2DD_BPB);
+        assert_eq!(volume.sectors_per_track(9), 8);
+        assert!(volume.validate_state().is_ok());
+        assert_eq!(
+            volume.logical_sector_runs(6, 11),
+            [(6, 2), (9, 8), (18, 1)].map(|(first_lba, sector_count)| SectorRun {
+                first_lba,
+                sector_count,
+            })
+        );
+
+        // The clusters 2 to 5 hold the volume sectors 12 to 19.
+        for cluster in 2..6 {
+            volume
+                .write_cluster(cluster, &[cluster as u8; 1024], &mut disk)
+                .unwrap();
+            assert_eq!(
+                volume.read_cluster(cluster, &mut disk),
+                Ok(vec![cluster as u8; 1024])
+            );
+        }
+        volume.write_fat_entry(2, 0x0FFF);
+        volume.flush_fat(&mut disk).unwrap();
+        let sector_byte = |lba: usize| disk.data[lba * 512];
+        assert_eq!([13, 14, 15, 16, 17].map(sector_byte), [2, 2, 3, 3, 0xE5]);
+        assert_eq!([18, 19, 20, 21, 22].map(sector_byte), [4, 4, 5, 5, 0xE5]);
+        assert_eq!([1, 3].map(sector_byte), [0xFB, 0xFB], "both FAT copies");
+        assert_eq!(sector_byte(8), 0xE5, "unused sector of the first track");
+    }
+
+    #[test]
+    fn floppy_with_an_unusable_bpb_mounts_by_its_fat_id() {
+        for (total_sectors, cylinders, fat_id, expected) in [
+            (Some(2464u16), 77, 0xFE, true),
+            (Some(16592), 77, 0xFE, true),
+            (Some(2464), 77, 0xF9, false),
+            (None, 77, 0xFE, true),
+            (None, 78, 0xFE, true),
+            (None, 80, 0xFE, true),
+            (None, 76, 0xFE, false),
+            (None, 85, 0xFE, false),
+        ] {
+            let mut disk = floppy_2hd_without_bpb(fat_id);
+            disk.geometry = (cylinders, 2, 8);
+            if let Some(total_sectors) = total_sectors {
+                disk.data[..3].copy_from_slice(&[0xEB, 0x1C, 0x90]);
+                disk.data[0x0B..0x18].copy_from_slice(&[
+                    0x00, 0x04, 0x01, 0x01, 0x00, 0x02, 0xC0, 0x00, 0x00, 0x00, 0xFE, 0x02, 0x00,
+                ]);
+                disk.data[0x13..0x15].copy_from_slice(&total_sectors.to_le_bytes());
+            }
+            let volume = FatVolume::mount(0x90, 0, &pc98::floppy_2hd_geometry(), &mut disk);
+            assert_eq!(
+                volume.ok().map(|volume| volume.bpb),
+                expected.then_some(pc98::FLOPPY_2HD_BPB),
+                "{total_sectors:?} sectors, {cylinders} cylinders, FAT ID {fat_id:02X}h"
+            );
+        }
     }
 
     #[test]

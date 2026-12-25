@@ -123,8 +123,8 @@ fn write_disk_equipment(bus: &mut machine_98::Pc9801Bus, disk_equip_low: u8, dis
     bus.write_byte(0x055D, disk_equip_high);
 }
 
-fn wait_for_prompt<const CPU_MODEL: u8>(
-    machine: &mut machine_98::Pc98Machine<cpu::I386<CPU_MODEL>>,
+fn wait_for_prompt<C: machine_98::Pc98RuntimeCpu>(
+    machine: &mut machine_98::Pc98Machine<C>,
     max_cycles: u64,
     check_interval: u64,
     timeout_message: &str,
@@ -985,8 +985,9 @@ fn load_injected_i386_state<const CPU_MODEL: u8>(
     machine.cpu.load_state(&state);
 }
 
-fn type_string_long_generic<const CPU_MODEL: u8>(
-    machine: &mut machine_98::Pc98Machine<cpu::I386<CPU_MODEL>>,
+/// Types a long string in chunks that fit into the keyboard buffer.
+pub fn type_string_long_generic<C: machine_98::Pc98RuntimeCpu>(
+    machine: &mut machine_98::Pc98Machine<C>,
     text: &[u8],
 ) {
     let chunk_size = 12;
@@ -996,8 +997,9 @@ fn type_string_long_generic<const CPU_MODEL: u8>(
     }
 }
 
-fn run_until_prompt_generic<const CPU_MODEL: u8>(
-    machine: &mut machine_98::Pc98Machine<cpu::I386<CPU_MODEL>>,
+/// Runs the machine until the shell prompt reappears.
+pub fn run_until_prompt_generic<C: machine_98::Pc98RuntimeCpu>(
+    machine: &mut machine_98::Pc98Machine<C>,
 ) {
     wait_for_prompt(
         machine,
@@ -1556,6 +1558,35 @@ pub fn boot_hle_with_empty_sasi_hdd() -> machine_98::Pc9801Ra {
 /// Boots an HLE machine (PC-9821AP / IDE) with an empty HDD for format testing.
 pub fn boot_hle_with_empty_ide_hdd() -> machine_98::Pc9821Ap {
     boot_hle_with_ide_hdd_image(create_empty_hdd(512))
+}
+
+/// Boots a PC-9801F with empty floppy drives.
+pub fn boot_hle_f() -> machine_98::Pc9801F {
+    let mut machine = machine_98::Pc9801F::new(
+        machine_98::pc9801f_cpu(),
+        machine_98::Pc9801Bus::new(MachineModel::PC9801F, CpuMode::High, 48000),
+    );
+    initialize_hle_bus(&mut machine.bus, false);
+    wait_for_prompt(
+        &mut machine,
+        HLE_BOOT_MAX_CYCLES,
+        HLE_BOOT_CHECK_INTERVAL,
+        "HLE DOS did not show prompt within 500000000 cycles (PC-9801F)",
+    );
+    machine
+}
+
+/// Boots a PC-9821AP with two empty 1.44 MB floppy drives.
+pub fn boot_hle_ap() -> machine_98::Pc9821Ap {
+    let mut machine = create_hle_machine_ap();
+    write_disk_equipment(&mut machine.bus, 0x03, 0x00);
+    wait_for_prompt(
+        &mut machine,
+        HLE_BOOT_MAX_CYCLES,
+        HLE_BOOT_CHECK_INTERVAL,
+        "HLE DOS did not show prompt within 500000000 cycles (PC-9821AP)",
+    );
+    machine
 }
 
 /// Boots an HLE machine (PC-9821AP / IDE) with `hdd` as its only drive.

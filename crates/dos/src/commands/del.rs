@@ -2,7 +2,8 @@
 
 use crate::{
     DosState, DriveIo, IoAccess,
-    commands::{Command, RunningCommand, StepResult, is_help_request},
+    commands::{Command, RunningCommand, StepResult, holds_retained_disks, is_help_request},
+    disk_identity::DiskReference,
     filesystem::{self, fat_dir},
 };
 
@@ -29,6 +30,7 @@ impl Command for Del {
 /// Authoritative DEL enumeration and confirmation state.
 struct DelState {
     drive_index: u8,
+    disk: DiskReference,
     dir_cluster: u16,
     fcb_pattern: [u8; 11],
     start_index: u16,
@@ -38,6 +40,7 @@ struct DelState {
 
 state_struct_codec!(DelState {
     drive_index,
+    disk,
     dir_cluster,
     fcb_pattern,
     start_index,
@@ -136,6 +139,7 @@ impl RunningDel {
 
         let del_state = DelState {
             drive_index,
+            disk: state.disks.reference(drive_index),
             dir_cluster,
             fcb_pattern,
             start_index: 0,
@@ -183,6 +187,9 @@ impl RunningDel {
         io: &mut IoAccess,
         drive: &mut dyn DriveIo,
     ) -> StepResult {
+        if !holds_retained_disks(state, io, drive, &[del_state.disk]) {
+            return StepResult::Done(1);
+        }
         let vol = match state.fat_volumes[del_state.drive_index as usize].as_ref() {
             Some(v) => v,
             None => return StepResult::Done(1),
@@ -266,6 +273,9 @@ impl RunningDel {
         io.output_byte(b'\r');
         io.output_byte(b'\n');
 
+        if !holds_retained_disks(state, io, drive, &[del_state.disk]) {
+            return StepResult::Done(1);
+        }
         if (key == b'Y' || key == b'y')
             && filesystem::delete_file_by_components(
                 state,

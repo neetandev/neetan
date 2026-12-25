@@ -17,12 +17,12 @@ impl NeetanDos {
         let start_sector = cpu.dx() as u32;
         let buf_addr = cpu.linear_address(SegmentRegister::DS, cpu.bx());
 
-        let span =
+        let sectors =
             match self
                 .state
-                .logical_sector_span(drive_index, start_sector, sector_count, disk)
+                .physical_sectors(drive_index, start_sector, sector_count, disk)
             {
-                Ok(span) => span,
+                Ok(sectors) => sectors,
                 Err(error) => {
                     cpu.set_ax(error);
                     set_int25_carry(cpu, memory, true);
@@ -30,16 +30,19 @@ impl NeetanDos {
                 }
             };
 
-        match disk.read_sectors(span.device_id, span.first_lba, span.sector_count) {
-            Ok(data) => {
-                memory.write_block(buf_addr, &data);
-                set_int25_carry(cpu, memory, false);
-            }
-            Err(err) => {
-                cpu.set_ax(err as u16);
-                set_int25_carry(cpu, memory, true);
+        let mut data = Vec::new();
+        for run in &sectors.runs {
+            match disk.read_sectors(sectors.device_id, run.first_lba, run.sector_count) {
+                Ok(bytes) => data.extend_from_slice(&bytes),
+                Err(error) => {
+                    cpu.set_ax(u16::from(error));
+                    set_int25_carry(cpu, memory, true);
+                    return;
+                }
             }
         }
+        memory.write_block(buf_addr, &data);
+        set_int25_carry(cpu, memory, false);
     }
 }
 

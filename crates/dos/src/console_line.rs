@@ -15,16 +15,16 @@ use crate::{CpuAccess, MemoryAccess, NeetanDos, SegmentRegister, tables};
 const LINE_LIMIT: usize = 127;
 
 /// Carriage return.
-const CARRIAGE_RETURN: u8 = 0x0D;
+pub(crate) const CARRIAGE_RETURN: u8 = 0x0D;
 
 /// Line feed.
 const LINE_FEED: u8 = 0x0A;
 
 /// Backspace.
-const BACKSPACE: u8 = 0x08;
+pub(crate) const BACKSPACE: u8 = 0x08;
 
 /// Tab.
-const TAB: u8 = 0x09;
+pub(crate) const TAB: u8 = 0x09;
 
 /// Ctrl+F. The line editors drop it.
 const CONTROL_F: u8 = 0x06;

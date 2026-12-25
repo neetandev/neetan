@@ -10,7 +10,8 @@
 //!
 //! A transfer to any other guest character device (IOCTL input `03h` and
 //! output `0Ch`) passes the buffer of the caller to the driver. The handler
-//! that asked for it runs again and takes the result.
+//! that asked for it runs again and takes the result. A byte of the DOS
+//! character output goes to such a device through the data area.
 
 use std::collections::VecDeque;
 
@@ -362,6 +363,13 @@ pub(crate) enum GuestCharacterStep {
     ClockRead,
     /// Transfer request to a guest character device.
     DeviceTransfer(DeviceTransfer),
+    /// Write request (`08h`) of one byte to a guest character device.
+    DeviceOutput {
+        /// Header of the device driver.
+        device: FarPointer,
+        /// Byte of the output.
+        byte: u8,
+    },
 }
 
 /// Save state tag of `GuestCharacterStep::FastConsoleOutput`.
@@ -380,6 +388,8 @@ const CHARACTER_TAG_IDLE: u8 = 5;
 const CHARACTER_TAG_CLOCK_READ: u8 = 6;
 /// Save state tag of `GuestCharacterStep::DeviceTransfer`.
 const CHARACTER_TAG_DEVICE_TRANSFER: u8 = 7;
+/// Save state tag of `GuestCharacterStep::DeviceOutput`.
+const CHARACTER_TAG_DEVICE_OUTPUT: u8 = 8;
 
 impl save_state::StateEncode for GuestCharacterStep {
     fn encode_state(&self, output: &mut Vec<u8>) {
@@ -409,6 +419,11 @@ impl save_state::StateEncode for GuestCharacterStep {
                 save_state::StateEncode::encode_state(&CHARACTER_TAG_DEVICE_TRANSFER, output);
                 save_state::StateEncode::encode_state(transfer, output);
             }
+            Self::DeviceOutput { device, byte } => {
+                save_state::StateEncode::encode_state(&CHARACTER_TAG_DEVICE_OUTPUT, output);
+                save_state::StateEncode::encode_state(device, output);
+                save_state::StateEncode::encode_state(byte, output);
+            }
         }
     }
 }
@@ -432,6 +447,10 @@ impl save_state::StateDecode for GuestCharacterStep {
             CHARACTER_TAG_DEVICE_TRANSFER => Ok(Self::DeviceTransfer(
                 save_state::StateDecode::decode_state(decoder)?,
             )),
+            CHARACTER_TAG_DEVICE_OUTPUT => Ok(Self::DeviceOutput {
+                device: save_state::StateDecode::decode_state(decoder)?,
+                byte: save_state::StateDecode::decode_state(decoder)?,
+            }),
             _ => Err(save_state::StateDecodeError::InvalidTag),
         }
     }
@@ -568,6 +587,15 @@ impl NeetanDos {
                 data_segment: area.segment(),
             });
         }
+        if let GuestCharacterStep::DeviceOutput { device, byte } = step {
+            memory.write_byte(data.linear(), *byte);
+            write_request_header(memory, request, TRANSFER_REQUEST_LENGTH, 0, COMMAND_WRITE);
+            write_transfer_fields(memory, request, 0, data.segment, data.offset, 1, 0);
+            return Some(GuestCall::DeviceRequest {
+                device: *device,
+                data_segment: area.segment(),
+            });
+        }
         if let GuestCharacterStep::ClockRead = step {
             let clock = self.state.guest_clock?;
             write_request_header(memory, request, TRANSFER_REQUEST_LENGTH, 0, COMMAND_READ);
@@ -652,7 +680,9 @@ impl NeetanDos {
                     data_segment: area.segment(),
                 })
             }
-            GuestCharacterStep::ClockRead | GuestCharacterStep::DeviceTransfer(_) => None,
+            GuestCharacterStep::ClockRead
+            | GuestCharacterStep::DeviceTransfer(_)
+            | GuestCharacterStep::DeviceOutput { .. } => None,
         }
     }
 
@@ -670,7 +700,8 @@ impl NeetanDos {
             GuestCharacterStep::FastConsoleOutput(_)
             | GuestCharacterStep::ConsoleWrite(_)
             | GuestCharacterStep::ConsoleFlush
-            | GuestCharacterStep::Idle => Vec::new(),
+            | GuestCharacterStep::Idle
+            | GuestCharacterStep::DeviceOutput { .. } => Vec::new(),
             GuestCharacterStep::ConsoleStatus => {
                 let ConsoleDevice::GuestDriver(console) = &mut self.console_device else {
                     return Vec::new();
@@ -868,6 +899,10 @@ mod tests {
             GuestCharacterStep::Idle,
             GuestCharacterStep::ClockRead,
             GuestCharacterStep::DeviceTransfer(transfer()),
+            GuestCharacterStep::DeviceOutput {
+                device: FarPointer::new(0x0A42, 0x1234),
+                byte: 0x41,
+            },
         ] {
             let mut encoded = Vec::new();
             save_state::StateEncode::encode_state(&step, &mut encoded);

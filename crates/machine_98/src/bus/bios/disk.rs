@@ -313,25 +313,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    /// Returns whether the drives of the 1 MB interface take 640 KB disks. The
-    /// PC-9801F has separate drives for 1 MB and 640 KB.
-    fn has_dual_mode_floppy_drives(&self) -> bool {
-        match self.machine_model {
-            MachineModel::PC9801F => false,
-            MachineModel::PC9801VM
-            | MachineModel::PC9801VX
-            | MachineModel::PC9801RS
-            | MachineModel::PC9801RA
-            | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => true,
-        }
-    }
-
     /// Returns the work area address of the 640 KB drive modes of the interface
     /// that a device type uses. The PC-9801F has no such modes. Device types
     /// 30h and B0h need 1.44 MB drives.
     fn fdd_mode_address(&self, device: u8) -> Option<usize> {
-        if !self.has_dual_mode_floppy_drives() {
+        if !self.machine_model.has_dual_mode_floppy_drives() {
             return None;
         }
         match device & 0xF0 {
@@ -412,7 +398,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let equipped = self.floppy.fdc_1mb().state.drive_equipped & (1 << drive) != 0;
         let device_uses_1mb_interface = matches!(ax & 0xF0, 0x10 | 0x30 | 0x90 | 0xB0);
         let device_uses_640k_interface = matches!(ax & 0xF0, 0x70 | 0xF0);
-        if !self.has_dual_mode_floppy_drives()
+        if !self.machine_model.has_dual_mode_floppy_drives()
             || !equipped
             || ax & 0x8F00 != 0x8400
             || !(device_uses_1mb_interface || device_uses_640k_interface && self.fdc_640k_active())

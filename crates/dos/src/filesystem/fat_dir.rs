@@ -451,25 +451,54 @@ pub(crate) fn create_entry(
         last_cluster = next_cluster;
     }
 
-    let new_cluster = vol.allocate_cluster(last_cluster).ok_or(0x0005u16)?;
-    let cluster_size = vol.bpb.sectors_per_cluster as usize * vol.bpb.bytes_per_sector as usize;
-    let zero_data = vec![0u8; cluster_size];
-    if let Err(error) = vol.write_cluster(new_cluster, &zero_data, disk) {
-        vol.write_fat_entry(last_cluster, if vol.is_fat16 { 0xFFFF } else { 0x0FFF });
-        vol.write_fat_entry(new_cluster, 0);
-        return Err(error);
-    }
-
-    let abs_sector = vol.cluster_to_lba(new_cluster);
-    let mut sector_data = vec![0u8; sector_size];
-    let entry_bytes = entry.to_bytes();
-    sector_data[..DIR_ENTRY_SIZE].copy_from_slice(&entry_bytes);
-    vol.write_sector_abs(abs_sector, &sector_data, disk)?;
+    let mut cluster_data = vec![0u8; vol.bpb.cluster_size() as usize];
+    cluster_data[..DIR_ENTRY_SIZE].copy_from_slice(&entry.to_bytes());
+    let new_cluster = vol
+        .append_cluster(last_cluster, &cluster_data, disk)?
+        .ok_or(0x0005u16)?;
 
     let mut created = entry.clone();
-    created.dir_sector = abs_sector;
+    created.dir_sector = vol.cluster_to_lba(new_cluster);
     created.dir_offset = 0;
     Ok(created)
+}
+
+/// Returns the byte range of a directory entry in its sector.
+fn entry_range(entry: &DirEntry) -> std::ops::Range<usize> {
+    let offset = usize::from(entry.dir_offset);
+    offset..offset + DIR_ENTRY_SIZE
+}
+
+/// Changes the stored bytes of a directory entry on disk. An entry outside
+/// its sector fails with `0x001F`.
+fn change_stored_entry(
+    vol: &FatVolume,
+    entry: &DirEntry,
+    disk: &mut dyn DiskIo,
+    change: impl FnOnce(&mut [u8]),
+) -> Result<(), u16> {
+    let mut sector_data = vol.read_sector_abs(entry.dir_sector, disk)?;
+    let stored = sector_data.get_mut(entry_range(entry)).ok_or(0x001Fu16)?;
+    change(stored);
+    vol.write_sector_abs(entry.dir_sector, &sector_data, disk)
+}
+
+/// Returns true when the volume holds a directory entry at its stored
+/// location with the same name, time, date, start cluster and size.
+pub(crate) fn holds_entry(vol: &FatVolume, entry: &DirEntry, disk: &mut dyn DiskIo) -> bool {
+    let Ok(sector_data) = vol.read_sector_abs(entry.dir_sector, disk) else {
+        return false;
+    };
+    sector_data
+        .get(entry_range(entry))
+        .and_then(|data| parse_entry(data, entry.dir_sector, entry.dir_offset, vol.is_human68k()))
+        .is_some_and(|stored| {
+            stored.name == entry.name
+                && stored.time == entry.time
+                && stored.date == entry.date
+                && stored.start_cluster == entry.start_cluster
+                && stored.file_size == entry.file_size
+        })
 }
 
 /// Updates an existing directory entry on disk at its stored location.
@@ -480,13 +509,11 @@ pub(crate) fn update_entry(
     entry: &DirEntry,
     disk: &mut dyn DiskIo,
 ) -> Result<(), u16> {
-    let mut sector_data = vol.read_sector_abs(entry.dir_sector, disk)?;
-    let offset = entry.dir_offset as usize;
     let entry_bytes = entry.to_bytes();
-    sector_data[offset..offset + RESERVED_OFFSET].copy_from_slice(&entry_bytes[..RESERVED_OFFSET]);
-    sector_data[offset + TIME_OFFSET..offset + DIR_ENTRY_SIZE]
-        .copy_from_slice(&entry_bytes[TIME_OFFSET..]);
-    vol.write_sector_abs(entry.dir_sector, &sector_data, disk)
+    change_stored_entry(vol, entry, disk, |stored| {
+        stored[..RESERVED_OFFSET].copy_from_slice(&entry_bytes[..RESERVED_OFFSET]);
+        stored[TIME_OFFSET..].copy_from_slice(&entry_bytes[TIME_OFFSET..]);
+    })
 }
 
 /// Writes all 32 bytes of an existing directory entry at its stored
@@ -496,10 +523,9 @@ pub(crate) fn write_entry(
     entry: &DirEntry,
     disk: &mut dyn DiskIo,
 ) -> Result<(), u16> {
-    let mut sector_data = vol.read_sector_abs(entry.dir_sector, disk)?;
-    let offset = entry.dir_offset as usize;
-    sector_data[offset..offset + DIR_ENTRY_SIZE].copy_from_slice(&entry.to_bytes());
-    vol.write_sector_abs(entry.dir_sector, &sector_data, disk)
+    change_stored_entry(vol, entry, disk, |stored| {
+        stored.copy_from_slice(&entry.to_bytes());
+    })
 }
 
 /// Marks a directory entry as deleted (sets first byte to 0xE5).
@@ -508,10 +534,9 @@ pub(crate) fn delete_entry(
     entry: &DirEntry,
     disk: &mut dyn DiskIo,
 ) -> Result<(), u16> {
-    let mut sector_data = vol.read_sector_abs(entry.dir_sector, disk)?;
-    let offset = entry.dir_offset as usize;
-    sector_data[offset] = 0xE5;
-    vol.write_sector_abs(entry.dir_sector, &sector_data, disk)
+    change_stored_entry(vol, entry, disk, |stored| {
+        stored[0] = DELETED_ENTRY_MARKER;
+    })
 }
 
 /// The reaction to an entry of a directory.
@@ -618,13 +643,8 @@ pub(crate) fn create_subdirectory(
         return Err(0x0005);
     }
 
-    let new_cluster = vol.allocate_cluster(0).ok_or(0x0005u16)?;
-    let cluster_size = vol.bpb.sectors_per_cluster as usize * vol.bpb.bytes_per_sector as usize;
-    let zeros = vec![0u8; cluster_size];
-    vol.write_cluster(new_cluster, &zeros, disk).map_err(|_| {
-        vol.free_chain(new_cluster);
-        0x001Fu16
-    })?;
+    let zeros = vec![0u8; vol.bpb.cluster_size() as usize];
+    let new_cluster = vol.append_cluster(0, &zeros, disk)?.ok_or(0x0005u16)?;
 
     let dot_entry = DirEntry {
         name: *b".          ",
@@ -699,6 +719,29 @@ mod tests {
 
     /// FAT12 entry of a reserved cluster value: no data cluster and no end-of-chain marker.
     const RESERVED_FAT12_ENTRY: u16 = 0x0FF0;
+
+    #[test]
+    fn entry_outside_its_sector_fails_without_a_write() {
+        let mut disk = formatted_2hd_floppy(&pc98_2hd_boot_sector());
+        let stored = directory_entry_bytes(b"FILE    TXT", ATTR_ARCHIVE, &[], 0, 0);
+        store_directory_entry(&mut disk, FLOPPY_2HD_ROOT_SECTOR, 0, &stored);
+        let vol = mount(&mut disk);
+        let entry = find_entry(&vol, 0, b"FILE    TXT", &mut disk)
+            .unwrap()
+            .unwrap();
+        let image = disk.data.clone();
+        for dir_offset in [1008, 1024, u16::MAX] {
+            let entry = DirEntry {
+                dir_offset,
+                ..entry.clone()
+            };
+            assert!(!holds_entry(&vol, &entry, &mut disk), "{dir_offset}");
+            for change in [update_entry, write_entry, delete_entry] {
+                assert_eq!(change(&vol, &entry, &mut disk), Err(0x001F), "{dir_offset}");
+            }
+        }
+        assert!(disk.data == image);
+    }
 
     #[test]
     fn dir_sectors_rejects_a_self_looping_chain() {

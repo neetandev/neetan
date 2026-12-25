@@ -202,10 +202,14 @@ struct MediaChangeCode {
 
 /// Returns the code after DOSINIT of the floppy media change test: the free
 /// clusters of A: from `INT 21h AH=36h` before and after the `NOP` at
-/// `RESULT_OFFSET + 10` and `RESULT_OFFSET + 12`, then `HLT`.
+/// `RESULT_OFFSET + 10` and `RESULT_OFFSET + 12`, the clusters of A: from
+/// `INT 21h AH=1Ch` at `RESULT_OFFSET + 14`, the AX of the same call for the
+/// empty drive B: at `RESULT_OFFSET + 16`, then `HLT`.
 fn floppy_free_space_code() -> MediaChangeCode {
     let [first_low, first_high] = word(RESULT_OFFSET + 10);
     let [second_low, second_high] = word(RESULT_OFFSET + 12);
+    let [clusters_low, clusters_high] = word(RESULT_OFFSET + 14);
+    let [empty_low, empty_high] = word(RESULT_OFFSET + 16);
     let mut code = vec![
         0x0E, 0x1F, // PUSH CS; POP DS
         0xB4, 0x36, 0xB2, 0x01, 0xCD, 0x21, // MOV AH, 36h; MOV DL, 1; INT 21h
@@ -224,7 +228,30 @@ fn floppy_free_space_code() -> MediaChangeCode {
         0x1E,
         second_low,
         second_high, // MOV [RESULT+12], BX
-        0xF4,        // HLT
+    ]);
+    code.extend_from_slice(&[
+        0xB4,
+        0x1C,
+        0xB2,
+        0x01,
+        0xCD,
+        0x21, // MOV AH, 1Ch; MOV DL, 1; INT 21h
+        0x2E,
+        0x89,
+        0x16,
+        clusters_low,
+        clusters_high, // MOV CS:[RESULT+14], DX
+        0xB4,
+        0x1C,
+        0xB2,
+        0x02,
+        0xCD,
+        0x21, // MOV AH, 1Ch; MOV DL, 2; INT 21h
+        0x2E,
+        0xA3,
+        empty_low,
+        empty_high, // MOV CS:[RESULT+16], AX
+        0xF4,       // HLT
     ]);
     MediaChangeCode {
         code,
@@ -526,6 +553,14 @@ fn run_until_halt(machine: &mut TownsMachine<{ cpu::CPU_MODEL_486_DX }>, budget:
     assert!(machine.cpu.halted(), "the IPL did not reach its HLT");
 }
 
+/// Media descriptor that FORMAT writes on a 1.2 MB floppy disk with 1024-byte
+/// sectors.
+const FLOPPY_MEDIA: u8 = 0x01;
+
+/// Largest number of cycles a shell command takes to read or write a whole
+/// floppy disk.
+const FLOPPY_COMMAND_CYCLES: u64 = 4_000_000_000;
+
 /// Largest number of cycles a floppy disk inserted while the machine runs may
 /// take to arrive in its drive.
 const FLOPPY_ARRIVAL_MAX_CYCLES: u64 = 100_000_000;
@@ -697,6 +732,14 @@ fn inserting_a_floppy_drops_the_volume_of_the_old_disk() {
     assert_eq!(
         read_word(&mut machine, IPL_SEGMENT, RESULT_OFFSET + 12),
         FLOPPY_CLUSTERS - FLOPPY_USED_CLUSTERS
+    );
+    assert_eq!(
+        read_word(&mut machine, IPL_SEGMENT, RESULT_OFFSET + 14),
+        FLOPPY_CLUSTERS
+    );
+    assert_eq!(
+        read_word(&mut machine, IPL_SEGMENT, RESULT_OFFSET + 16) & 0xFF,
+        0xFF
     );
 }
 
@@ -1209,5 +1252,54 @@ fn save_state_of_a_running_shell_continues_identically_after_a_restore() {
     assert_eq!(
         machine.capture_state().unwrap().payload(),
         restored.capture_state().unwrap().payload()
+    );
+}
+
+#[test]
+fn shell_formats_and_copies_a_floppy_disk() {
+    let folder = write_shell_cd();
+    let mut machine = boot_to_shell(&folder);
+    let source = floppy_image(3);
+    for (drive, image) in [(0, &source), (1, &floppy_image(0))] {
+        insert_arrived_floppy(
+            &mut machine,
+            drive,
+            MediaImage {
+                name: "disk.hdm",
+                bytes: image,
+            },
+        );
+    }
+
+    type_input(&mut machine, b"DISKCOPY A: B:\r");
+    assert!(
+        run_until_output(&mut machine, b"Copy another", FLOPPY_COMMAND_CYCLES),
+        "{:?}",
+        String::from_utf8_lossy(&console_output(&mut machine))
+    );
+    assert!(machine.floppy_image_bytes(1).unwrap() == source);
+
+    type_input(&mut machine, b"N");
+    run_slices(&mut machine, COMMAND_CYCLES);
+    type_input(&mut machine, b"FORMAT B: /Q\r");
+    assert!(
+        run_until_output(&mut machine, b"(Y/N)?", COMMAND_CYCLES),
+        "{:?}",
+        String::from_utf8_lossy(&console_output(&mut machine))
+    );
+    run_slices(&mut machine, COMMAND_CYCLES);
+    type_input(&mut machine, b"Y");
+    assert!(
+        run_until_output(&mut machine, b"Format complete", FLOPPY_COMMAND_CYCLES),
+        "{:?}",
+        String::from_utf8_lossy(&console_output(&mut machine))
+    );
+    let formatted = machine.floppy_image_bytes(1).unwrap();
+    assert_eq!(formatted[0x0B..0x15], source[0x0B..0x15]);
+    assert_eq!(formatted[0x15], FLOPPY_MEDIA, "media descriptor");
+    assert_eq!(formatted[0x16..0x18], source[0x16..0x18]);
+    assert_eq!(
+        formatted[FLOPPY_SECTOR_SIZE..][..6],
+        [FLOPPY_MEDIA, 0xFF, 0xFF, 0, 0, 0]
     );
 }

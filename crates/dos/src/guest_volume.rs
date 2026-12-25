@@ -531,9 +531,7 @@ impl DosState {
     pub(crate) fn fail_guest_volume(&mut self, drive_index: u8) {
         self.guest_volumes.load_failed |= drive_bit(drive_index);
         self.guest_volumes.drop_image(drive_index);
-        if let Some(slot) = self.fat_volumes.get_mut(usize::from(drive_index)) {
-            *slot = None;
-        }
+        self.disk_left(drive_index);
     }
 }
 
@@ -742,7 +740,7 @@ impl NeetanDos {
                 let media_change = memory.read_byte(request + REQUEST_OFF_MEDIA_CHANGE);
                 if media_change == MEDIA_CHANGED || media_change == MEDIA_UNKNOWN {
                     self.state.guest_volumes.drop_image(drive_index);
-                    self.state.fat_volumes[usize::from(drive_index)] = None;
+                    self.state.disk_left(drive_index);
                     return Self::load_steps(drive_index);
                 }
                 self.state.guest_volumes.media_checked |= drive_bit(drive_index);

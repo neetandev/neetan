@@ -103,6 +103,9 @@ mod commands_file_ops;
 #[path = "dos620/commands_format.rs"]
 mod commands_format;
 
+#[path = "dos620/floppy_layouts.rs"]
+mod floppy_layouts;
+
 #[path = "dos620/commands_diskcopy.rs"]
 mod commands_diskcopy;
 

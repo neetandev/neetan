@@ -850,6 +850,20 @@ impl MachineModel {
         }
     }
 
+    /// Returns whether the built-in floppy drives of this machine take 1 MB and 640 KB disks.
+    /// The PC-9801F has separate drives for 1 MB and 640 KB.
+    pub const fn has_dual_mode_floppy_drives(self) -> bool {
+        match self {
+            Self::PC9801F => false,
+            Self::PC9801VM
+            | Self::PC9801VX
+            | Self::PC9801RS
+            | Self::PC9801RA
+            | Self::PC9821AS
+            | Self::PC9821AP => true,
+        }
+    }
+
     /// Returns whether this machine uses dual-bank BIOS ROM.
     pub const fn is_dual_bank_bios(self) -> bool {
         match self {

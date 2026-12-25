@@ -650,3 +650,46 @@ fn copy_rejects_cdrom_destination() {
         "COPY must not report success when the destination is a read-only CD-ROM"
     );
 }
+
+/// Commands that name a character device as their target leave the disk as it
+/// is.
+#[test]
+fn commands_with_a_device_target_create_no_file() {
+    let mut machine = boot_hle_with_floppy();
+    run_command(&mut machine, b"A:\r");
+    let original = machine.bus.floppy_disk(0).unwrap().to_bytes();
+    for (command, text) in [
+        ("ECHO HI >NUL.TXT", None),
+        ("ECHO HI >AUX", None),
+        ("ECHO SEEN >CON.TXT", Some("SEEN")),
+        ("ECHO HI >NODIR\\NUL", Some("File creation error")),
+        ("COPY TESTFILE.TXT NUL", Some("1 file(s) copied")),
+        ("COPY TESTFILE.TXT B:\\NUL.TXT", Some("1 file(s) copied")),
+        ("COPY *.TXT NUL", Some("1 file(s) copied")),
+        (
+            "COPY TESTFILE.TXT+COMMAND.COM NUL",
+            Some("1 file(s) copied"),
+        ),
+        ("COPY TESTFILE.TXT CON", Some("HELLO WORLD")),
+        ("REN TESTFILE.TXT NUL", Some("Duplicate file name")),
+        ("REN TESTFILE.TXT CON.TXT", Some("Duplicate file name")),
+        ("MD NUL", Some("Access denied")),
+        (
+            "XCOPY TESTFILE.TXT NUL",
+            Some("Cannot XCOPY to a reserved device"),
+        ),
+    ] {
+        run_command(&mut machine, b"CLS\r");
+        let line = [command.as_bytes(), b"\r"].concat();
+        run_command(&mut machine, &line);
+        if let Some(text) = text {
+            let row =
+                (1..25).find(|&row| text_vram_row_to_string(&machine.bus, row).contains(text));
+            assert!(row.is_some(), "{command}");
+        }
+        assert!(
+            machine.bus.floppy_disk(0).unwrap().to_bytes() == original,
+            "{command}"
+        );
+    }
+}
