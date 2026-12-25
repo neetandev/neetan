@@ -119,7 +119,7 @@ const PC88VA_MODELS: &[&str] = &["PC88VA2"];
 const TOWNS_MODELS: &[&str] = &["FMTowns", "FMTownsIICX", "FMTownsIIMX"];
 /// The X1 models with 2D floppy disk drives.
 const X1_MODELS: &[&str] = &["X1"];
-/// The X1 models with 2D and 2DD floppy disk drives.
+/// The X1 models with 2D, 2DD and 2HD floppy disk drives.
 const X1_TURBO_MODELS: &[&str] = &["X1TURBO"];
 /// The FM-7 models.
 const FM7_MODELS: &[&str] = &["FM7", "FM77AV"];
@@ -174,8 +174,12 @@ const PC88VA_FLOPPY_IMAGES: &[BlankImage] = &[
     d88_floppy(FddType::D2),
     d88_floppy(FddType::Hd2Fmt256),
 ];
-/// The floppy disks of the X1 turbo: 2D and 2DD.
-const X1_TURBO_FLOPPY_IMAGES: &[BlankImage] = &[d88_floppy(FddType::D2), d88_floppy(FddType::Dd2)];
+/// The floppy disks of the X1 turbo: 2D, 2DD and 2HD 1 MB.
+const X1_TURBO_FLOPPY_IMAGES: &[BlankImage] = &[
+    d88_floppy(FddType::D2),
+    d88_floppy(FddType::Dd2),
+    d88_floppy(FddType::Hd2Fmt256),
+];
 /// The floppy disks of the MSX: 2DD 720 KB as a raw DSK and as a D88.
 const MSX_FLOPPY_IMAGES: &[BlankImage] = &[
     BlankImage {
@@ -665,14 +669,19 @@ mod tests {
         );
     }
 
-    /// Verifies the blank floppy disks of the X1 models. Only the X1 turbo offers 2DD.
+    /// Verifies the blank floppy disks of the X1 models. Only the X1 turbo offers 2DD
+    /// and 2HD.
     #[test]
-    fn the_x1_floppy_disks_have_2dd_only_on_the_turbo() {
+    fn the_x1_floppy_disks_have_2dd_and_2hd_only_on_the_turbo() {
         check_floppy_images(Target::X1, &["X1"], &[(FddType::D2, "d88")]);
         check_floppy_images(
             Target::X1,
             &["X1TURBO"],
-            &[(FddType::D2, "d88"), (FddType::Dd2, "d88")],
+            &[
+                (FddType::D2, "d88"),
+                (FddType::Dd2, "d88"),
+                (FddType::Hd2Fmt256, "d88"),
+            ],
         );
     }
 

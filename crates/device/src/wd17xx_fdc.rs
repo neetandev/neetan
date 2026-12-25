@@ -476,6 +476,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 "WD17xx state invariant is invalid",
             ));
         }
+        let media_density = if state.high_speed {
+            MediaDensity::High
+        } else {
+            MediaDensity::Double
+        };
         if let (Some(engine), Some(rotational)) = (&self.rotational, &state.rotational) {
             let transfers_bytes = state.pio_read_index < state.pio_read_buffer.len()
                 || state.pio_write_accumulator.len() < state.pio_write_expected;
@@ -484,6 +489,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 state.drive_select,
                 self.drive_time(now),
                 transfers_bytes,
+                media_density,
             )?;
         }
         let command_type = match state.command_type {
@@ -533,11 +539,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.double_density = state.double_density;
         self.irq_enable = state.irq_enable;
         self.mode_b = state.mode_b;
-        self.media_density = if state.high_speed {
-            MediaDensity::High
-        } else {
-            MediaDensity::Double
-        };
+        self.media_density = media_density;
         self.select_bits = state.select_bits;
         self.track_pos = state.track_position;
         self.last_step_dir = state.last_step_direction;
@@ -555,7 +557,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.transfer_result_status = state.transfer_result_status;
         self.presence = state.presence;
         if let (Some(engine), Some(rotational)) = (&mut self.rotational, state.rotational) {
-            engine.restore_state(rotational);
+            engine.restore_state(rotational, media_density);
         }
         Ok(())
     }
@@ -1316,10 +1318,12 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
     }
 
-    /// Selects the media density at machine cycle `now`.
+    /// Selects the media density at machine cycle `now`. Physical drives turn
+    /// at the speed of the density.
     pub fn set_media_density(&mut self, media_density: MediaDensity, now: u64) {
         if self.media_density != media_density {
             self.media_density = media_density;
+            self.follow_media_density(now);
             self.continue_access(now);
         }
     }

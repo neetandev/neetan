@@ -9,7 +9,8 @@
 //!
 //! Registers live at `0x0FF8-0x0FFB`; `0x0FFC` is the drive/side/motor control
 //! latch. On the turbo, reads of `0x0FFC`/`0x0FFD` select FM / MFM recording and
-//! reads of `0x0FFE`/`0x0FFF` select 2HD / 2D and 2DD media.
+//! reads of `0x0FFE`/`0x0FFF` select 2HD / 2D and 2DD media with the spindle
+//! speed of all drives.
 //!
 //! The drives follow the physical model of a 5.25-inch drive. A command waits
 //! for the head and for the sectors on the turning disk.
@@ -26,7 +27,7 @@ use common::{
 };
 use device::{
     floppy::{self, FloppyImage, MountedFloppy},
-    floppy_drive::{self, FD1155D_300_RPM, MediaDensity},
+    floppy_drive::{self, FD1155D_DUAL_SPEED, MediaDensity},
     wd17xx_fdc::{RotationalTiming, Wd17xxTiming},
 };
 
@@ -50,13 +51,14 @@ const FDC_CONTROL_2HD: u16 = 0x0FFE;
 /// 2D and 2DD media select (read).
 const FDC_CONTROL_2D: u16 = 0x0FFF;
 
-/// Spindle speed of the 5.25-inch 2D drive in revolutions per minute. The
-/// 2D drive spins at 300 rpm.
+/// Spindle speed in revolutions per minute that sets the arrival delay of an
+/// inserted disk.
 const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
 
-/// Timing of the MB8877 with 5.25-inch drives at 300 rpm.
+/// Timing of the MB8877 with 5.25-inch drives. The disk turns at 360 rpm for
+/// 2HD and at 300 rpm for 2D and 2DD.
 pub(super) const FDC_TIMING: Wd17xxTiming =
-    Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD1155D_300_RPM));
+    Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD1155D_DUAL_SPEED));
 
 /// Control-latch bit fields at `0x0FFC`.
 const CONTROL_DRIVE_MASK: u8 = 0x03;
