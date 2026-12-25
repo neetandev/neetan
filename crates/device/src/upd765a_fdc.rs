@@ -1484,6 +1484,16 @@ const FDC_IRQ_640K: u8 = 10;
 /// Default port 0xBE value: PORT EXC = 1 (1MB), FDD EXC = 1 (500 kbps).
 const FDC_MEDIA_DEFAULT: u8 = 0x03;
 
+/// Source of the interface mode and the access mode in port 0xBE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterfaceControl {
+    /// A disk of another type than 2HD in drive 0 forces both modes to 640 KB.
+    /// Otherwise the written value applies.
+    MediumInDrive0,
+    /// The written value applies.
+    Software,
+}
+
 save_state::runtime_state! {
 /// Authoritative PC-98 floppy controller electronics state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1516,6 +1526,8 @@ pub struct FloppyController {
     drives: [Option<MountedFloppy>; 4],
     /// Dual-mode FDC interface control register (port 0xBE).
     fdc_media: u8,
+    /// Source of the modes in port 0xBE.
+    interface_control: InterfaceControl,
     /// Presence of the disks in the drives. A disk on its way stays out of
     /// reach of every guest-facing accessor.
     presence: FloppyPresence,
@@ -1530,14 +1542,22 @@ impl Default for FloppyController {
 }
 
 impl FloppyController {
-    /// Creates a new floppy controller with both FDCs in idle state.
+    /// Creates a new floppy controller with both FDCs in idle state. The disk
+    /// in drive 0 takes part in the interface control.
     pub fn new() -> Self {
+        Self::with_interface_control(InterfaceControl::MediumInDrive0)
+    }
+
+    /// Creates a new floppy controller with both FDCs in idle state and the
+    /// given source of the modes in port 0xBE.
+    pub fn with_interface_control(interface_control: InterfaceControl) -> Self {
         Self {
             fdc_1mb: Upd765aFdc::new(),
             fdc_640k: Upd765aFdc::new(),
             active_interface: 0,
             drives: [None, None, None, None],
             fdc_media: FDC_MEDIA_DEFAULT,
+            interface_control,
             presence: FloppyPresence::new(),
             access: DriveAccessFlag::new(),
         }
@@ -1882,20 +1902,22 @@ impl FloppyController {
         self.fdc_media = value;
     }
 
-    /// Returns the effective port 0xBE value with bits 0-1 adjusted for the
-    /// media type of the disk in drive 0. On real hardware, the floppy drive's
-    /// density detection mechanism overrides the software-set data rate when
-    /// the inserted disk doesn't match. A 2DD disk forces both PORT EXC (bit 0)
-    /// and FDD EXC (bit 1) low, routing accesses to the 640KB FDC at 250 kbps.
-    /// The drive senses the density of a disk on its way as well.
+    /// Returns the port 0xBE value with PORT EXC (bit 0) and FDD EXC (bit 1) in
+    /// effect. With [`InterfaceControl::MediumInDrive0`] a 2DD disk in drive 0
+    /// forces both bits low, also while it is on its way. This routes accesses
+    /// to the 640KB FDC at 250 kbps.
     pub fn effective_fdc_media(&self) -> u8 {
-        let mut value = self.fdc_media;
-        if let Some(image) = self.mounted_image(0)
-            && image.media_type != D88MediaType::Disk2HD
-        {
-            value &= !0x03;
+        let medium_forces_640k = match self.interface_control {
+            InterfaceControl::MediumInDrive0 => self
+                .mounted_image(0)
+                .is_some_and(|image| image.media_type != D88MediaType::Disk2HD),
+            InterfaceControl::Software => false,
+        };
+        if medium_forces_640k {
+            self.fdc_media & !0x03
+        } else {
+            self.fdc_media
         }
-        value
     }
 
     /// Returns whether PORT EXC is set (1MB interface active).
@@ -2264,6 +2286,25 @@ mod tests {
             vec![Some(vec![sector])],
         );
         FloppyImage::from_d88(disk)
+    }
+
+    #[test]
+    fn software_interface_control_keeps_the_written_modes_with_a_2dd_disk() {
+        for (interface_control, effective) in [
+            (InterfaceControl::MediumInDrive0, 0x00),
+            (InterfaceControl::Software, 0x03),
+        ] {
+            let mut floppy = FloppyController::with_interface_control(interface_control);
+            assert_eq!(floppy.effective_fdc_media(), 0x03);
+            floppy.insert_drive(0, single_sector_floppy_image(0x55), None, 0, 0);
+            assert_eq!(
+                floppy.effective_fdc_media(),
+                effective,
+                "{interface_control:?}"
+            );
+            floppy.set_fdc_media(0x01);
+            assert_eq!(floppy.port_exc_is_1mb(), effective != 0);
+        }
     }
 
     #[test]

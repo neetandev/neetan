@@ -13,6 +13,12 @@ use crate::floppy::{
     d88::{D88MediaType, D88Sector},
 };
 
+/// Sectors of a track of a 1.44 MB disk.
+const HIGH_CAPACITY_TRACK_SECTORS: usize = 18;
+
+/// Size code of the 512-byte sectors of a 1.44 MB disk.
+const HIGH_CAPACITY_SIZE_CODE: u8 = 2;
+
 /// Returns the drive time of a cycle count of a clock at `clock_hz`.
 pub const fn clock_cycles_to_nanoseconds(cycles: u64, clock_hz: u32) -> u64 {
     (cycles as u128 * NANOSECONDS_PER_SECOND / clock_hz as u128) as u64
@@ -38,6 +44,39 @@ pub fn recorded_density(image: &FloppyImage) -> MediaDensity {
         | D88MediaType::Disk2D
         | D88MediaType::Disk2DD => MediaDensity::Double,
     }
+}
+
+/// Access mode of a drive that takes 640 KB, 1 MB and 1.44 MB disks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessMode {
+    /// Mode of the 1 MB and 640 KB disks.
+    Standard,
+    /// Mode of the 1.44 MB disks.
+    HighCapacity,
+}
+
+/// Returns the access mode in which a drive recorded a track. A 2HD track
+/// holds 18 sectors of 512 bytes in the 1.44 MB mode only. A track with another
+/// layout has the mode of track 0.
+pub fn recorded_access_mode(image: &FloppyImage, track_index: usize) -> AccessMode {
+    let high_capacity = image.media_type == D88MediaType::Disk2HD
+        && (has_high_capacity_layout(image, track_index) || has_high_capacity_layout(image, 0));
+    if high_capacity {
+        AccessMode::HighCapacity
+    } else {
+        AccessMode::Standard
+    }
+}
+
+/// Returns whether a track holds at least 18 sectors, all of 512 bytes.
+fn has_high_capacity_layout(image: &FloppyImage, track_index: usize) -> bool {
+    let sector_count = image.sector_count(track_index);
+    sector_count >= HIGH_CAPACITY_TRACK_SECTORS
+        && (0..sector_count).all(|slot| {
+            image
+                .sector_at_index(track_index, slot)
+                .is_some_and(|sector| sector.size_code == HIGH_CAPACITY_SIZE_CODE)
+        })
 }
 
 /// Returns the recording mode, the size code and the data length of a sector.
@@ -288,5 +327,58 @@ impl<'a> DiskTrack<'a> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::floppy::D88Disk;
+
+    /// Builds the sectors of a track from their number and their size code.
+    fn track((count, size_code): (u8, u8)) -> Option<Vec<D88Sector>> {
+        let sectors = (1..=count)
+            .map(|record| D88Sector {
+                cylinder: 0,
+                head: 0,
+                record,
+                size_code,
+                sector_count: u16::from(count),
+                mfm_flag: 0x00,
+                deleted: 0x00,
+                status: 0x00,
+                reserved: [0; 5],
+                data: vec![0; 128 << size_code],
+                source_offset: None,
+            })
+            .collect();
+        Some(sectors)
+    }
+
+    #[test]
+    fn track_with_18_sectors_of_512_bytes_needs_the_1440k_mode() {
+        use AccessMode::{HighCapacity, Standard};
+        use D88MediaType::{Disk2DD, Disk2HD};
+        for (media_type, tracks, modes) in [
+            (Disk2HD, [(18, 2), (18, 2)], [HighCapacity, HighCapacity]),
+            (Disk2HD, [(18, 2), (1, 2)], [HighCapacity, HighCapacity]),
+            (Disk2HD, [(8, 3), (18, 2)], [Standard, HighCapacity]),
+            (Disk2HD, [(21, 2), (0, 0)], [HighCapacity, HighCapacity]),
+            (Disk2HD, [(15, 2), (15, 2)], [Standard, Standard]),
+            (Disk2HD, [(26, 1), (26, 1)], [Standard, Standard]),
+            (Disk2DD, [(18, 2), (9, 2)], [Standard, Standard]),
+        ] {
+            let image = FloppyImage::from_d88(D88Disk::from_tracks(
+                String::new(),
+                false,
+                media_type,
+                tracks.map(track).to_vec(),
+            ));
+            assert_eq!(
+                [0, 1].map(|index| recorded_access_mode(&image, index)),
+                modes,
+                "{media_type:?} {tracks:?}"
+            );
+        }
     }
 }

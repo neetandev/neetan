@@ -93,7 +93,10 @@ use crate::{
     floppy_drive::{
         CRC_BYTES, DriveModel, FloppyDrive, MAX_STATE_TIME_OR_POSITION, MediaDensity,
         POSITION_UNITS_PER_REVOLUTION, RecordedSector, StepDirection, TrackEncoding, TrackLayout,
-        disk_access::{DiskTrack, DriveWait, HeadLoad, index_position, recorded_density},
+        disk_access::{
+            AccessMode, DiskTrack, DriveWait, HeadLoad, index_position, recorded_access_mode,
+            recorded_density,
+        },
     },
 };
 
@@ -527,6 +530,9 @@ pub struct SequencerMedium<'a> {
     pub drives: &'a mut [FloppyDrive; DRIVE_COUNT],
     /// Media density of the data rate the controller runs at.
     pub density: MediaDensity,
+    /// Access mode of a drive with 1.44 MB access, or `None` for a drive that
+    /// reads every track of the data rate.
+    pub access_mode: Option<AccessMode>,
 }
 
 /// Drive and medium of the active data command.
@@ -534,6 +540,7 @@ struct ActiveMedium<'a> {
     image: Option<&'a FloppyImage>,
     drive: &'a mut FloppyDrive,
     density: MediaDensity,
+    access_mode: Option<AccessMode>,
     ready: bool,
 }
 
@@ -788,6 +795,7 @@ impl FdcSequencer {
                     image: medium.image,
                     drive: &mut medium.drives[drive],
                     density: medium.density,
+                    access_mode: medium.access_mode,
                     ready: Self::ready_input(fdc, drive),
                 };
                 self.advance_data(fdc, &mut active)
@@ -881,6 +889,7 @@ impl FdcSequencer {
             image: medium.image,
             drive: &mut medium.drives[drive],
             density: medium.density,
+            access_mode: medium.access_mode,
             ready: Self::ready_input(fdc, drive),
         };
         if self.state.wait.awaits_disk() {
@@ -1232,11 +1241,18 @@ impl FdcSequencer {
         cylinder * 2 + usize::from(fdc.selected_head())
     }
 
-    /// Returns the disk when its density fits the data rate of the controller.
-    fn readable_image<'a>(medium: &ActiveMedium<'a>) -> Option<&'a FloppyImage> {
-        medium
-            .image
-            .filter(|image| medium.density == recorded_density(image))
+    /// Returns the disk when its density fits the data rate of the controller
+    /// and the track fits the access mode of the drive.
+    fn readable_image<'a>(
+        medium: &ActiveMedium<'a>,
+        track_index: usize,
+    ) -> Option<&'a FloppyImage> {
+        medium.image.filter(|image| {
+            medium.density == recorded_density(image)
+                && medium
+                    .access_mode
+                    .is_none_or(|mode| mode == recorded_access_mode(image, track_index))
+        })
     }
 
     /// Returns the completion latency of the active command.
@@ -1414,7 +1430,7 @@ impl FdcSequencer {
         };
 
         let mut passed_identifiers = Vec::new();
-        let track = Self::readable_image(medium).and_then(|image| {
+        let track = Self::readable_image(medium, track_index).and_then(|image| {
             DiskTrack::new(
                 image,
                 track_index,
@@ -1498,7 +1514,7 @@ impl FdcSequencer {
         medium: &ActiveMedium<'_>,
         track_index: usize,
     ) {
-        let readable = Self::readable_image(medium);
+        let readable = Self::readable_image(medium, track_index);
         let count = readable.map_or(0, |image| image.sector_count(track_index));
         let first = usize::from(fdc.state.crcn);
         let found = readable.and_then(|image| {
@@ -2089,6 +2105,7 @@ mod tests {
             image,
             drives,
             density: MediaDensity::High,
+            access_mode: None,
         }
     }
 
