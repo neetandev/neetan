@@ -7,6 +7,7 @@
 //! - **NFD** (.nfd): T98Next format with per-sector metadata (R0 and R1 revisions).
 //! - **FDI** (.fdi): Anex86 PC-98 format with a geometry header and raw sectors.
 //! - **2D** (.2d): Headerless raw sector format for Sharp X1 2D floppies.
+//! - **1D** (.dsk, 163,840 bytes): Headerless raw sector format for PC-6601 1D floppies.
 //! - **DIM** (.dim): X68000 DIFC.X container with a per-track saved-flag table.
 //! - **XDF** (.xdf/.2hd): Headerless raw sector format for X68000 2HD floppies.
 //! - **IMG** (.img/.ima): Headerless raw sector format for IBM PC floppies.
@@ -24,6 +25,7 @@ pub mod ibm_xdf;
 pub mod img;
 pub mod msx_dsk;
 pub mod nfd;
+pub mod one_d;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod two_d;
@@ -61,6 +63,8 @@ pub enum FloppyFormat {
     NfdR1,
     /// Headerless raw 2D sector format (.2d).
     TwoD,
+    /// Headerless raw 1D sector format (.dsk, 163,840 bytes).
+    OneD,
     /// X68000 DIFC.X container (.dim).
     Dim,
     /// Headerless raw X68000 2HD sector format (.xdf/.2hd).
@@ -83,6 +87,7 @@ impl FloppyFormat {
             FloppyFormat::Hdm
             | FloppyFormat::Xdf
             | FloppyFormat::TwoD
+            | FloppyFormat::OneD
             | FloppyFormat::Img
             | FloppyFormat::MsxDsk(_)
             | FloppyFormat::Dim
@@ -202,6 +207,16 @@ impl FloppyImage {
         })
     }
 
+    /// Parses a raw 1D floppy image from raw bytes.
+    pub fn from_1d_bytes(data: &[u8]) -> Result<Self, FloppyError> {
+        let disk = one_d::from_bytes(data).map_err(FloppyError::OneD)?;
+        Ok(Self {
+            disk,
+            format: FloppyFormat::OneD,
+            extra: None,
+        })
+    }
+
     /// Parses a DIM floppy image from raw bytes, keeping the container header.
     pub fn from_dim_bytes(data: &[u8]) -> Result<Self, FloppyError> {
         let (disk, header) = dim::from_bytes(data).map_err(FloppyError::Dim)?;
@@ -285,6 +300,7 @@ impl FloppyImage {
             FloppyFormat::NfdR0 => "NFD R0",
             FloppyFormat::NfdR1 => "NFD R1",
             FloppyFormat::TwoD => "2D",
+            FloppyFormat::OneD => "1D",
             FloppyFormat::Dim => "DIM",
             FloppyFormat::Xdf => "XDF",
             FloppyFormat::Img => "IMG",
@@ -302,6 +318,7 @@ impl FloppyImage {
             FloppyFormat::NfdR0 => nfd::to_bytes_r0(&self.disk, self.nfd_extra()),
             FloppyFormat::NfdR1 => nfd::to_bytes_r1(&self.disk, self.nfd_extra()),
             FloppyFormat::TwoD => two_d::to_bytes(&self.disk),
+            FloppyFormat::OneD => one_d::to_bytes(&self.disk),
             FloppyFormat::Dim => dim::to_bytes(&self.disk, self.dim_header()),
             FloppyFormat::Xdf => xdf::to_bytes(&self.disk),
             FloppyFormat::Img => img::to_bytes(&self.disk),
@@ -334,6 +351,13 @@ impl FloppyImage {
                     None
                 } else {
                     Some("2D cannot represent the current track layout")
+                }
+            }
+            FloppyFormat::OneD => {
+                if one_d::is_representable(&self.disk) {
+                    None
+                } else {
+                    Some("1D cannot represent the current track layout")
                 }
             }
             FloppyFormat::Dim => {
@@ -992,6 +1016,7 @@ const fn floppy_format_tag(format: FloppyFormat) -> u8 {
         FloppyFormat::MsxDsk(MsxDskGeometry::Tracks40Sides2) => 11,
         FloppyFormat::MsxDsk(MsxDskGeometry::Tracks80Sides2) => 12,
         FloppyFormat::Fdi => 13,
+        FloppyFormat::OneD => 14,
     }
 }
 
@@ -1024,6 +1049,7 @@ pub fn load_floppy_image(path: &Path, data: &[u8]) -> Result<FloppyImage, Floppy
             FloppyImage::from_ibm_xdf_bytes(data)
         }
         Some("img") | Some("ima") => FloppyImage::from_img_bytes(data),
+        Some("dsk") if data.len() == one_d::ONE_D_FILE_SIZE => FloppyImage::from_1d_bytes(data),
         Some("dsk") => FloppyImage::from_msx_dsk_bytes(data),
         Some("d88") | Some("d98") | Some("88d") | Some("98d") => FloppyImage::from_d88_bytes(data),
         _ => FloppyImage::from_d88_bytes(data),
@@ -1126,6 +1152,8 @@ pub enum FloppyError {
     Nfd(nfd::NfdError),
     /// 2D format parsing error.
     TwoD(two_d::TwoDError),
+    /// 1D format parsing error.
+    OneD(one_d::OneDError),
     /// DIM format parsing error.
     Dim(dim::DimError),
     /// XDF format parsing error.
@@ -1149,6 +1177,7 @@ impl fmt::Display for FloppyError {
             FloppyError::Hdm(err) => write!(f, "{err}"),
             FloppyError::Nfd(err) => write!(f, "{err}"),
             FloppyError::TwoD(err) => write!(f, "{err}"),
+            FloppyError::OneD(err) => write!(f, "{err}"),
             FloppyError::Dim(err) => write!(f, "{err}"),
             FloppyError::Xdf(err) => write!(f, "{err}"),
             FloppyError::Img(err) => write!(f, "{err}"),
@@ -1684,6 +1713,55 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{extension}: {error}"));
             assert_eq!(image.format, format, "{extension}");
         }
+    }
+
+    /// Verifies that the size of a `.dsk` file selects the 1D or the MSX format.
+    #[test]
+    fn dsk_size_selects_the_format() {
+        for (size, expected) in [
+            (163_840, Some(FloppyFormat::OneD)),
+            (
+                368_640,
+                Some(FloppyFormat::MsxDsk(MsxDskGeometry::Tracks80Sides1)),
+            ),
+            (
+                737_280,
+                Some(FloppyFormat::MsxDsk(MsxDskGeometry::Tracks80Sides2)),
+            ),
+            (163_839, None),
+            (163_841, None),
+            (327_680, None),
+        ] {
+            let image = load_floppy_image(Path::new("disk.dsk"), &vec![0; size]);
+            assert_eq!(image.ok().map(|image| image.format), expected, "{size}");
+        }
+    }
+
+    /// Verifies that guest writes and a guest format of a 1D disk reach the raw file.
+    #[test]
+    fn mounted_1d_writes_reach_the_raw_file() {
+        let original: Vec<u8> = (0..one_d::ONE_D_FILE_SIZE)
+            .map(|index| (index / 256) as u8)
+            .collect();
+        let file = TemporaryFile::new("floppy_test", "image.dsk", &original);
+        let image = load_floppy_image(file.path(), &original).unwrap();
+        assert_eq!(image.physical_geometry(), Some(FddType::D1.geometry()));
+        let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+
+        let ids: Vec<(u8, u8, u8, u8)> = (1..=16).map(|record| (7, 0, record, 1)).collect();
+        mounted.format_track(14, &ids, 1, 0xE5, true, &[]);
+        assert!(mounted.write_sector_data(66, 33, 0, 2, 1, &[0xA5; 256], false));
+        mounted.flush().expect("flush succeeds");
+
+        let mut expected = original;
+        expected[7 * 4096..8 * 4096].fill(0xE5);
+        expected[33 * 4096 + 256..33 * 4096 + 512].fill(0xA5);
+        assert_eq!(std::fs::read(file.path()).unwrap(), expected);
+        assert_eq!(mounted.image().to_bytes(), expected);
+
+        mounted.format_track(15, &[(7, 1, 1, 1)], 1, 0xE5, true, &[]);
+        assert!(mounted.is_dirty());
+        assert_eq!(std::fs::read(file.path()).unwrap(), expected);
     }
 
     /// Builds the NFD R1 image of [`build_nfd_r1`] with `retry` retry copies

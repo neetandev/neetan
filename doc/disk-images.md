@@ -11,6 +11,7 @@
 | 2D      | `.2d`                          | Headerless raw sector image (Sharp X1, 2D only)     |
 | D77     | `.d77`                         | Fujitsu FM-7 disk image, byte-compatible with D88   |
 | MSX DSK | `.dsk`                         | Headerless raw MSX floppy image                     |
+| 1D DSK  | `.dsk`                         | Headerless raw sector image (PC-6601, 160 KB)       |
 | DIM     | `.dim`                         | X68000 DIFC.X container                             |
 | XDF     | `.xdf`, `.2hd`                 | Headerless raw sector image (X68000, 2HD only)      |
 | IMG     | `.img`, `.ima`                 | Headerless raw IBM PC floppy image                  |
