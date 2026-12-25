@@ -2,9 +2,11 @@
 //!
 //! A transfer first programs the DMA channel of the interface with the linear
 //! address of the buffer and the byte count. The FDC then runs the command with
-//! the end of track and the gap 3 of the format table. The interrupt handler
-//! stores ST0, ST1, ST2 and the C, H, R and N of the last sector in the work
-//! area. The last step turns the status bytes into the INT 1Bh result.
+//! the end of track and the gap 3 of the format table. A format takes its own
+//! sector count and gap 3 from the table and the ID of each sector from the
+//! buffer. The interrupt handler stores ST0, ST1, ST2 and the C, H, R and N of
+//! the last sector in the work area. The last step turns the status bytes into
+//! the INT 1Bh result.
 
 use device::upd765a_fdc::{
     CMD_READ_DATA, ST0_EQUIPMENT_CHECK, ST0_NOT_READY, ST0_SEEK_END, ST1_DATA_ERROR,
@@ -18,11 +20,13 @@ use super::{
         FDD_RESULT_CONTROL_MARK, FDD_RESULT_DATA_CRC_ERROR, FDD_RESULT_DMA_BOUNDARY,
         FDD_RESULT_END_OF_CYLINDER, FDD_RESULT_EQUIPMENT_CHECK, FDD_RESULT_ID_CRC_ERROR,
         FDD_RESULT_MISSING_ADDRESS_MARK, FDD_RESULT_NO_DATA, FDD_RESULT_NO_DATA_ADDRESS_MARK,
-        FORMAT_TABLE_END_OF_TRACK, FORMAT_TABLE_GAP3,
+        FORMAT_TABLE_END_OF_TRACK, FORMAT_TABLE_FORMAT_GAP3, FORMAT_TABLE_FORMAT_SECTORS,
+        FORMAT_TABLE_GAP3,
     },
     floppy_call::{
-        COMMAND_WAIT_ROUNDS, FUNCTION_READ_DATA, FUNCTION_READ_DIAGNOSTIC, FUNCTION_VERIFY,
-        FloppyCall, FloppyInterface, FloppyStep, ST0_INTERRUPT_CODE,
+        COMMAND_WAIT_ROUNDS, FUNCTION_FORMAT, FUNCTION_READ_DATA, FUNCTION_READ_DELETED_DATA,
+        FUNCTION_READ_DIAGNOSTIC, FUNCTION_VERIFY, FUNCTION_WRITE_DATA,
+        FUNCTION_WRITE_DELETED_DATA, FloppyCall, FloppyInterface, FloppyStep, ST0_INTERRUPT_CODE,
     },
     floppy_script::{FloppyCallFrame, FloppyPort},
 };
@@ -35,7 +39,7 @@ const FDD_RESULT_OVERRUN: u8 = 0x50;
 pub(super) const FDD_RESULT_NOT_READY: u8 = 0x60;
 
 /// INT 1Bh floppy result of a disk with write protection.
-const FDD_RESULT_WRITE_PROTECTED: u8 = 0x70;
+pub(super) const FDD_RESULT_WRITE_PROTECTED: u8 = 0x70;
 
 /// INT 1Bh floppy result of a sector search on a track that is marked as bad.
 const FDD_RESULT_BAD_CYLINDER: u8 = 0xD0;
@@ -60,6 +64,13 @@ const DMA_MODE_VERIFY: u8 = 0x40;
 /// DMA mode bits of a single transfer with rising addresses from the FDC to
 /// memory.
 const DMA_MODE_TO_MEMORY: u8 = 0x44;
+
+/// DMA mode bits of a single transfer with rising addresses from memory to
+/// the FDC.
+const DMA_MODE_FROM_MEMORY: u8 = 0x48;
+
+/// Delay units after a write or a format.
+const DELAY_WRITE: u16 = 0x01;
 
 /// DMA mask register bit that masks the channel.
 const DMA_MASK_CHANNEL: u8 = 0x04;
@@ -115,6 +126,8 @@ struct FloppyTransfer {
     command: u8,
     /// Mode bits of the DMA channel.
     dma_mode: u8,
+    /// Whether the command formats a track.
+    formats: bool,
 }
 
 impl FloppyTransfer {
@@ -125,11 +138,22 @@ impl FloppyTransfer {
             FUNCTION_VERIFY => Some(Self {
                 command: command & COMMAND_MODE_BITS | COMMAND_SKIPS_DELETED | CMD_READ_DATA,
                 dma_mode: DMA_MODE_VERIFY,
+                formats: false,
             }),
-            FUNCTION_READ_DIAGNOSTIC | FUNCTION_READ_DATA => Some(Self {
-                command: command & COMMAND_FDC_BITS,
-                dma_mode: DMA_MODE_TO_MEMORY,
-            }),
+            FUNCTION_READ_DIAGNOSTIC | FUNCTION_READ_DATA | FUNCTION_READ_DELETED_DATA => {
+                Some(Self {
+                    command: command & COMMAND_FDC_BITS,
+                    dma_mode: DMA_MODE_TO_MEMORY,
+                    formats: false,
+                })
+            }
+            function @ (FUNCTION_WRITE_DATA | FUNCTION_WRITE_DELETED_DATA | FUNCTION_FORMAT) => {
+                Some(Self {
+                    command: command & COMMAND_FDC_BITS,
+                    dma_mode: DMA_MODE_FROM_MEMORY,
+                    formats: function == FUNCTION_FORMAT,
+                })
+            }
             _ => None,
         }
     }
@@ -219,7 +243,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .is_none();
         if crosses_boundary {
             Self::stop_floppy_dma(call);
-            self.finish_floppy_attempt(call, FDD_RESULT_DMA_BOUNDARY);
+            if transfer.dma_mode == DMA_MODE_FROM_MEMORY && !transfer.formats {
+                Self::settle_floppy_write(call, FDD_RESULT_DMA_BOUNDARY);
+            } else {
+                self.finish_floppy_attempt(call, FDD_RESULT_DMA_BOUNDARY);
+            }
             return;
         }
         if transfer.dma_mode == DMA_MODE_VERIFY {
@@ -227,12 +255,19 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 .write_port(FloppyPort::Control640Kb, CONTROL_DMA_AND_MOTOR);
         }
         self.clear_floppy_interrupt_flag(call);
-        let parameters = [call.head_and_unit(), call.frame.cylinder, call.frame.head];
-        call.script.command(transfer.command, &parameters);
+        let head_and_unit = call.head_and_unit();
+        if transfer.formats {
+            let parameters = [head_and_unit, call.frame.size_code];
+            call.script.command(transfer.command, &parameters);
+        } else {
+            let parameters = [head_and_unit, call.frame.cylinder, call.frame.head];
+            call.script.command(transfer.command, &parameters);
+        }
         call.next(FloppyStep::ContinueTransfer);
     }
 
-    /// Writes the other bytes of the command and waits for its interrupt.
+    /// Writes the other bytes of the command and waits for its interrupt. The
+    /// record number of a format holds the fill byte.
     pub(super) fn continue_floppy_transfer(&mut self, call: &mut FloppyCall) {
         let FloppyCallFrame {
             command,
@@ -241,10 +276,20 @@ impl<T: TraceSink> Pc9801Bus<T> {
             size_code,
             ..
         } = call.frame;
-        let [end_of_track, gap3] = [FORMAT_TABLE_END_OF_TRACK, FORMAT_TABLE_GAP3]
-            .map(|field| self.fdd_format_table_byte(command, device, size_code, field));
-        call.script
-            .parameters(&[record, size_code, end_of_track, gap3, DATA_LENGTH]);
+        let formats = FloppyTransfer::of_command(command).is_some_and(|transfer| transfer.formats);
+        let fields = if formats {
+            [FORMAT_TABLE_FORMAT_SECTORS, FORMAT_TABLE_FORMAT_GAP3]
+        } else {
+            [FORMAT_TABLE_END_OF_TRACK, FORMAT_TABLE_GAP3]
+        };
+        let [sectors, gap3] =
+            fields.map(|field| self.fdd_format_table_byte(command, device, size_code, field));
+        if formats {
+            call.script.parameters(&[sectors, gap3, record]);
+        } else {
+            call.script
+                .parameters(&[record, size_code, sectors, gap3, DATA_LENGTH]);
+        }
         call.script
             .wait_interrupt(call.unit_flag(), COMMAND_WAIT_ROUNDS);
         call.next(FloppyStep::EndTransfer);
@@ -254,7 +299,21 @@ impl<T: TraceSink> Pc9801Bus<T> {
     pub(super) fn end_floppy_transfer(&mut self, call: &mut FloppyCall) {
         let result = self.take_floppy_result(call, call.interface.data_results(call.unit));
         Self::stop_floppy_dma(call);
-        self.finish_floppy_attempt(call, result);
+        let writes = FloppyTransfer::of_command(call.frame.command)
+            .is_some_and(|transfer| transfer.dma_mode == DMA_MODE_FROM_MEMORY);
+        if writes {
+            Self::settle_floppy_write(call, result);
+        } else {
+            self.finish_floppy_attempt(call, result);
+        }
+    }
+
+    /// Keeps the result of a write or a format in the input byte and waits
+    /// before the attempt ends.
+    fn settle_floppy_write(call: &mut FloppyCall, result: u8) {
+        call.frame.input = result;
+        call.script.delay(DELAY_WRITE);
+        call.next(FloppyStep::EndWrite);
     }
 
     /// Masks the DMA channel and turns off the DMA requests of the 640 KB
@@ -403,16 +462,23 @@ mod tests {
 
     #[test]
     fn transfers_give_the_fdc_command_and_the_dma_mode() {
-        for (command, fdc_command, dma_mode) in [
-            (0x01, 0x26, DMA_MODE_VERIFY),
-            (0xF1, 0xE6, DMA_MODE_VERIFY),
-            (0x76, 0x46, DMA_MODE_TO_MEMORY),
-            (0xD6, 0xC6, DMA_MODE_TO_MEMORY),
-            (0x52, 0x42, DMA_MODE_TO_MEMORY),
+        for (command, fdc_command, dma_mode, formats) in [
+            (0x01, 0x26, DMA_MODE_VERIFY, false),
+            (0xF1, 0xE6, DMA_MODE_VERIFY, false),
+            (0x76, 0x46, DMA_MODE_TO_MEMORY, false),
+            (0xD6, 0xC6, DMA_MODE_TO_MEMORY, false),
+            (0x52, 0x42, DMA_MODE_TO_MEMORY, false),
+            (0x5C, 0x4C, DMA_MODE_TO_MEMORY, false),
+            (0x75, 0x45, DMA_MODE_FROM_MEMORY, false),
+            (0xD5, 0xC5, DMA_MODE_FROM_MEMORY, false),
+            (0x59, 0x49, DMA_MODE_FROM_MEMORY, false),
+            (0x5D, 0x4D, DMA_MODE_FROM_MEMORY, true),
+            (0x3D, 0x0D, DMA_MODE_FROM_MEMORY, true),
         ] {
             let transfer = FloppyTransfer {
                 command: fdc_command,
                 dma_mode,
+                formats,
             };
             assert_eq!(FloppyTransfer::of_command(command), Some(transfer));
         }

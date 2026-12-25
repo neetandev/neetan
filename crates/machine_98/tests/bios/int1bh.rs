@@ -1878,13 +1878,13 @@ fn int1bh_fdd_read_id_after_recalibrate_reads_cylinder_zero_ra() {
 }
 
 // ============================================================================
-// §12.2 FDD Write - Sector Not Found (AH=0x55: MF+SEEK+Write)
+// §12.2 FDD Write - Sector Not Found (AH=0x75: MF+no-retry+SEEK+Write)
 // ============================================================================
 
 #[test]
 fn int1bh_fdd_write_sector_not_found_vx() {
     let code = make_int1bh_rw(
-        0x55,
+        0x75,
         DA_FDD_1MB_DRIVE0,
         1024,
         0,

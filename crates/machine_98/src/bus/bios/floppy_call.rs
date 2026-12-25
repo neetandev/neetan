@@ -10,7 +10,7 @@
 use common::{Cpu, MachineModel};
 use device::{
     floppy_drive::{MediaDensity, disk_access::AccessMode},
-    upd765a_fdc::{CMD_RECALIBRATE, CMD_SEEK, CMD_SENSE_DRIVE_STATUS, CMD_SPECIFY},
+    upd765a_fdc::{CMD_RECALIBRATE, CMD_SEEK, CMD_SENSE_DRIVE_STATUS, CMD_SPECIFY, ST3_READY},
 };
 
 use super::{
@@ -66,17 +66,38 @@ const FUNCTION_INITIALIZE: u8 = 0x03;
 /// Function code of the sense.
 const FUNCTION_SENSE: u8 = 0x04;
 
+/// Function code of the write.
+pub(super) const FUNCTION_WRITE_DATA: u8 = 0x05;
+
 /// Function code of the read.
 pub(super) const FUNCTION_READ_DATA: u8 = 0x06;
 
 /// Function code of the recalibration.
 const FUNCTION_RECALIBRATE: u8 = 0x07;
 
+/// Function code of the write with a deleted data address mark.
+pub(super) const FUNCTION_WRITE_DELETED_DATA: u8 = 0x09;
+
 /// Function code of the read ID.
 const FUNCTION_READ_ID: u8 = 0x0A;
 
+/// Function code of the read of sectors with a deleted data address mark.
+pub(super) const FUNCTION_READ_DELETED_DATA: u8 = 0x0C;
+
+/// Function code of the format.
+pub(super) const FUNCTION_FORMAT: u8 = 0x0D;
+
 /// Function code of the operation mode.
 const FUNCTION_SET_MODE: u8 = 0x0E;
+
+/// Function codes that end without an operation after the seek of the call.
+const FUNCTIONS_WITHOUT_OPERATION: [u8; 3] = [0x08, 0x0B, 0x0F];
+
+/// AH of the sense that reports the capabilities of a drive.
+const COMMAND_SENSE_CAPABILITIES: u8 = 0x84;
+
+/// Unit and head bits of AL.
+const DEVICE_HEAD_AND_UNIT: u8 = 0x07;
 
 /// Attempts of a call with retries.
 const ATTEMPTS: u8 = 8;
@@ -132,9 +153,6 @@ pub(super) const ST0_INTERRUPT_CODE: u8 = 0xC0;
 
 /// ST0 bits of a report that a drive lost its ready signal.
 const ST0_NOT_READY_REPORT: u8 = 0xC8;
-
-/// ST3 bit of a drive that is ready.
-const ST3_READY: u8 = 0x20;
 
 /// Poll rounds of the wait for the interrupt of a command.
 pub(super) const COMMAND_WAIT_ROUNDS: u8 = 0x28;
@@ -448,8 +466,12 @@ pub(super) enum FloppyStep {
     ContinueTransfer,
     /// Takes the result of a transfer.
     EndTransfer,
+    /// Ends the attempt of a write or a format after its delay.
+    EndWrite,
     /// Takes the result of a read ID.
     EndReadId,
+    /// Takes the drive status of a sense.
+    EndSense,
     /// Runs the second command of a recalibration.
     RecalibrateSecond,
     /// Waits after a recalibration.
@@ -474,7 +496,7 @@ pub(super) enum FloppyStep {
 
 impl FloppyStep {
     /// All steps in the order of their codes.
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 29] = [
         Self::BeginAttempt,
         Self::AwaitMotor,
         Self::SelectDensity,
@@ -491,7 +513,9 @@ impl FloppyStep {
         Self::StartTransfer,
         Self::ContinueTransfer,
         Self::EndTransfer,
+        Self::EndWrite,
         Self::EndReadId,
+        Self::EndSense,
         Self::RecalibrateSecond,
         Self::RecalibrateSettle,
         Self::RecalibrateEnd,
@@ -548,12 +572,14 @@ impl FloppyCall {
         self.frame.command & 0x0F
     }
 
-    /// Returns whether the function runs without a ready drive.
-    fn needs_no_ready_drive(&self) -> bool {
-        matches!(
-            self.function(),
-            FUNCTION_INITIALIZE | FUNCTION_SENSE | FUNCTION_SET_MODE
-        )
+    /// Returns whether the function runs without a ready drive. The PC-9801VM
+    /// generation also checks the ready signal before a sense.
+    fn needs_no_ready_drive(&self, generation: BiosGeneration) -> bool {
+        match self.function() {
+            FUNCTION_INITIALIZE | FUNCTION_SET_MODE => true,
+            FUNCTION_SENSE => generation == BiosGeneration::Rs,
+            _ => false,
+        }
     }
 
     /// Returns whether the input byte holds an active ready signal. The 1 MB
@@ -597,23 +623,8 @@ impl FloppyCall {
 }
 
 impl<T: TraceSink> Pc9801Bus<T> {
-    /// Returns whether an INT 1Bh floppy call runs in steps on the FDC. The
-    /// disk in drive 0 selects the FDC of the PC-9801F that answers. A call for
-    /// its other FDC completes at once.
-    pub(super) fn floppy_call_runs_in_steps(&self, device: u8, function: u8) -> bool {
-        matches!(
-            function,
-            FUNCTION_SEEK
-                | FUNCTION_VERIFY
-                | FUNCTION_READ_DIAGNOSTIC
-                | FUNCTION_INITIALIZE
-                | FUNCTION_READ_DATA
-                | FUNCTION_RECALIBRATE
-                | FUNCTION_READ_ID
-        ) && self.floppy_call_reaches_fdc(device)
-    }
-
-    /// Returns whether the FDC of a device type answers on its ports.
+    /// Returns whether the FDC of a device type answers on its ports. The disk
+    /// in drive 0 selects the FDC of the PC-9801F that answers.
     pub(super) fn floppy_call_reaches_fdc(&self, device: u8) -> bool {
         if self.machine_model.has_dual_mode_floppy_drives() {
             return true;
@@ -737,7 +748,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 if call.drive_is_ready() {
                     call.next(FloppyStep::Function);
                 } else {
-                    self.finish_floppy_attempt(call, FDD_RESULT_NOT_READY);
+                    let reports_capabilities =
+                        call.frame.command & !COMMAND_SEEKS == COMMAND_SENSE_CAPABILITIES;
+                    let capabilities = if reports_capabilities {
+                        self.fdd_sense_capabilities(call.frame.command, call.frame.device)
+                    } else {
+                        0x00
+                    };
+                    self.finish_floppy_attempt(call, FDD_RESULT_NOT_READY | capabilities);
                 }
             }
             FloppyStep::Function => self.start_floppy_function(call),
@@ -745,7 +763,18 @@ impl<T: TraceSink> Pc9801Bus<T> {
             FloppyStep::StartTransfer => self.start_floppy_transfer(call),
             FloppyStep::ContinueTransfer => self.continue_floppy_transfer(call),
             FloppyStep::EndTransfer => self.end_floppy_transfer(call),
+            FloppyStep::EndWrite => self.finish_floppy_attempt(call, call.frame.input),
             FloppyStep::EndReadId => self.end_floppy_read_id(call),
+            FloppyStep::EndSense => {
+                let FloppyCallFrame {
+                    command,
+                    device,
+                    input,
+                    ..
+                } = call.frame;
+                let result = self.fdd_sense_result(command, device, input);
+                self.finish_floppy_attempt(call, result);
+            }
             FloppyStep::RecalibrateSecond => {
                 self.start_floppy_recalibration(call, FloppyStep::RecalibrateSettle);
             }
@@ -873,7 +902,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 call.read_ready_signal();
                 return;
             }
-            if call.interface == FloppyInterface::High && !call.needs_no_ready_drive() {
+            let generation = BiosGeneration::of_model(self.machine_model);
+            if call.interface == FloppyInterface::High && !call.needs_no_ready_drive(generation) {
                 self.finish_floppy_attempt(call, FDD_RESULT_NOT_READY);
                 return;
             }
@@ -887,20 +917,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let units = FloppyInterface::of_device(device).all_unit_flags();
         self.memory.state.ram[PENDING_RECALIBRATIONS] |= units;
         self.fdd_seek_cylinder = [0; UNITS];
-    }
-
-    /// Takes every pending drive status of the FDC of a device type. The unit
-    /// of the call then has no pending interrupt flag.
-    pub(super) fn take_floppy_statuses(&mut self, device: u8) {
-        let interface = FloppyInterface::of_device(device);
-        match interface {
-            FloppyInterface::High => self.drain_fdc_1mb_statuses(),
-            FloppyInterface::Double => {
-                self.drain_fdc_640k_statuses();
-            }
-        }
-        let flag = interface.unit_flag(usize::from(device & 0x03));
-        self.memory.state.ram[interface.interrupt_flags()] &= !flag;
     }
 
     /// Selects the access mode and the density of the device type. A density
@@ -944,26 +960,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         if let Some(timing) = self.take_floppy_timing(device, density_changes) {
             call.script.command(CMD_SPECIFY, &timing);
-        }
-    }
-
-    /// Selects the access mode and the density of a device type at once. A
-    /// density change sets the timing of the drives and marks all units for a
-    /// recalibration.
-    pub(super) fn select_floppy_density_at_once(&mut self, device: u8) {
-        if !self.machine_model.has_dual_mode_floppy_drives() {
-            return;
-        }
-        let density_changes = self.floppy_density_changes(device);
-        self.select_bios_access_mode(device, usize::from(device & 0x03));
-        if density_changes {
-            self.request_floppy_recalibration(device);
-        }
-        if let Some([step_and_unload, load]) = self.take_floppy_timing(device, density_changes) {
-            let interface = FloppyInterface::of_device(device).number();
-            for value in [CMD_SPECIFY, step_and_unload, load] {
-                self.write_fdc_data(interface, value);
-            }
         }
     }
 
@@ -1169,7 +1165,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let attention_enabled =
             self.memory.state.ram[BIOS_FLAG] & BIOS_FLAG_ATTENTION_INTERRUPT != 0;
         if call.interface == FloppyInterface::High
-            || call.needs_no_ready_drive()
+            || call.needs_no_ready_drive(BiosGeneration::of_model(self.machine_model))
             || attention_enabled
         {
             call.next(FloppyStep::Function);
@@ -1183,8 +1179,26 @@ impl<T: TraceSink> Pc9801Bus<T> {
     fn start_floppy_function(&mut self, call: &mut FloppyCall) {
         match call.function() {
             FUNCTION_SEEK => call.next(FloppyStep::Complete),
-            FUNCTION_VERIFY | FUNCTION_READ_DIAGNOSTIC | FUNCTION_READ_DATA => {
-                call.next(FloppyStep::ProgramDma);
+            FUNCTION_VERIFY
+            | FUNCTION_READ_DIAGNOSTIC
+            | FUNCTION_WRITE_DATA
+            | FUNCTION_READ_DATA
+            | FUNCTION_WRITE_DELETED_DATA
+            | FUNCTION_READ_DELETED_DATA
+            | FUNCTION_FORMAT => call.next(FloppyStep::ProgramDma),
+            FUNCTION_SENSE => {
+                let head_and_unit = call.frame.device & DEVICE_HEAD_AND_UNIT;
+                call.script
+                    .command(CMD_SENSE_DRIVE_STATUS, &[head_and_unit]);
+                call.script.read_result();
+                call.next(FloppyStep::EndSense);
+            }
+            FUNCTION_SET_MODE => {
+                self.set_fdd_operation_mode(call.frame.command, call.frame.device);
+                call.next(FloppyStep::Complete);
+            }
+            function if FUNCTIONS_WITHOUT_OPERATION.contains(&function) => {
+                call.next(FloppyStep::Complete);
             }
             FUNCTION_READ_ID => self.start_floppy_read_id(call),
             FUNCTION_RECALIBRATE => {
@@ -1656,26 +1670,27 @@ mod tests {
     }
 
     #[test]
-    fn a_density_change_of_an_instant_function_recalibrates_before_the_next_step_call() {
+    fn a_density_change_recalibrates_the_drive_before_a_write_a_sense_and_a_format() {
         use MachineModel::{PC9801RA, PC9801VM};
         for (machine_model, double_density_rate, high_density_rate) in
             [(PC9801VM, 14, 11), (PC9801RA, 13, 12)]
         {
-            for (instant, pending) in [(0x5590, 0x0E), (0x4490, 0x0F), (0x4D90, 0x0E)] {
+            for command in [0x5590, 0x4490, 0x4D90] {
                 let mut bus = bus_with_disk(machine_model, D88MediaType::Disk2HD);
                 assert_eq!(call(&mut bus, 0x1010, 2), 0x00);
                 assert_eq!(bus.floppy.fdc_1mb().state.srt, double_density_rate);
 
-                call(&mut bus, instant, 0);
-                let name = format!("{machine_model:?} {instant:04X}h");
+                call(&mut bus, command, 0);
+                let name = format!("{machine_model:?} {command:04X}h");
                 assert_eq!(bus.floppy.fdc_1mb().state.srt, high_density_rate, "{name}");
                 let units = bus.memory.state.ram[PENDING_RECALIBRATIONS];
-                assert_eq!(units, pending, "{name}");
+                assert_eq!(units, 0x0E, "{name}");
+                assert_eq!(carriage(&bus, 0), 0, "{name}");
                 assert_eq!(call(&mut bus, 0x1090, 40), 0x00, "{name}");
                 assert_eq!(carriage(&bus, 0), 40, "{name}");
                 assert_eq!(bus.memory.state.ram[PENDING_RECALIBRATIONS], 0x0E, "{name}");
 
-                call(&mut bus, instant & 0xFF7F, 0);
+                call(&mut bus, command & 0xFF7F, 0);
                 assert_eq!(call(&mut bus, 0x1010, 30), 0x00, "{name}");
                 assert_eq!(carriage(&bus, 0), 30, "{name}");
             }
@@ -1683,7 +1698,7 @@ mod tests {
     }
 
     #[test]
-    fn an_instant_function_with_a_seek_places_the_head_for_the_next_step_call() {
+    fn a_write_and_a_format_with_a_seek_position_the_head() {
         for (media_type, device, address) in [
             (D88MediaType::Disk2HD, 0x90, 0x056B),
             (D88MediaType::Disk2DD, 0x70, 0x05D9),
