@@ -13,9 +13,10 @@ use device::{
         pc98_ide,
     },
     floppy::{
-        FloppyFormat, FloppyGeometry, FloppyImage,
+        FddType, FloppyContainer, FloppyFormat, FloppyGeometry, FloppyImage,
+        blank_floppy_image_bytes,
         d88::{D88Disk, D88MediaType, D88Sector},
-        fdi, load_floppy_image,
+        fdi, format as floppy_format, load_floppy_image,
     },
 };
 use user_interface::{config::CopyArg, copy::copy};
@@ -829,6 +830,72 @@ fn dosv_144mb_img_floppy_roundtrip() {
     copy(host(&src), image(&image_path, b"A:\\DOSV.TXT".to_vec())).unwrap();
     copy(image(&image_path, b"A:\\DOSV.TXT".to_vec()), host(&out)).unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), b"dosv floppy data");
+}
+
+/// Builds a 2DD D88 image with a 640 KB volume of 8 sectors a track on tracks
+/// that hold 9 sectors. The ninth sectors hold the byte `ninth_sector_fill`.
+fn build_640kb_volume_on_9_sector_tracks(ninth_sector_fill: u8) -> Vec<u8> {
+    let volume_geometry = FddType::Dd2Fmt512.geometry();
+    let sector_size = volume_geometry.sector_size;
+    let bpb = floppy_format::floppy_bpb_params(floppy_format::FloppyLayout::Pc98, &volume_geometry)
+        .unwrap();
+    let mut volume = floppy_format::floppy_boot_sector(&bpb, &volume_geometry);
+    let fat = fat_region(&bpb, sector_size);
+    volume.extend_from_slice(&fat);
+    volume.extend_from_slice(&fat);
+    volume.resize(80 * 2 * 8 * usize::from(sector_size), 0);
+
+    let blank = blank_floppy_image_bytes(FddType::Dd2Fmt720, FloppyContainer::D88).unwrap();
+    let mut image = FloppyImage::from_d88_bytes(&blank).unwrap();
+    let mut volume_sectors = volume.chunks_exact(usize::from(sector_size));
+    let ninth_sector = vec![ninth_sector_fill; usize::from(sector_size)];
+    for track_index in 0..160 {
+        let (cylinder, head) = ((track_index / 2) as u8, (track_index % 2) as u8);
+        for record in 1..=9 {
+            let data = if record == 9 {
+                &ninth_sector
+            } else {
+                volume_sectors.next().unwrap()
+            };
+            image
+                .write_sector_payload(track_index, cylinder, head, record, 2, data, false)
+                .unwrap();
+        }
+    }
+    image.to_bytes()
+}
+
+/// Verifies that files on a 640 KB volume use the first 8 sectors of the
+/// tracks with 9 sectors in both copy directions.
+#[test]
+fn volume_with_8_sectors_on_9_sector_tracks_roundtrip() {
+    let folder = TemporaryFolder::new("copy_short_tracks");
+    let dir = folder.path();
+    let image_path = dir.join("disk.d88");
+    std::fs::write(&image_path, build_640kb_volume_on_9_sector_tracks(0xE5)).unwrap();
+
+    let content: Vec<u8> = (0..30_000u32).map(|index| (index % 251) as u8).collect();
+    let source = dir.join("source.bin");
+    let output = dir.join("output.bin");
+    std::fs::write(&source, &content).unwrap();
+    copy(host(&source), image(&image_path, b"A:\\BIG.BIN".to_vec())).unwrap();
+    copy(image(&image_path, b"A:\\BIG.BIN".to_vec()), host(&output)).unwrap();
+    assert_eq!(std::fs::read(&output).unwrap(), content);
+
+    let written = FloppyImage::from_d88_bytes(&std::fs::read(&image_path).unwrap()).unwrap();
+    let mut volume = Vec::new();
+    for track_index in 0..160 {
+        let (cylinder, head) = ((track_index / 2) as u8, (track_index % 2) as u8);
+        for record in 1..=8 {
+            let sector = written.find_sector(cylinder, head, record, 2).unwrap();
+            volume.extend_from_slice(&sector.data);
+        }
+        let ninth_sector = written.find_sector(cylinder, head, 9, 2).unwrap();
+        assert_eq!(ninth_sector.data, [0xE5; 512], "track {track_index}");
+    }
+    let first_data_sector = 1 + 2 * 2 + 7;
+    let data = &volume[first_data_sector * 512..];
+    assert_eq!(data[..content.len()], content);
 }
 
 #[test]
