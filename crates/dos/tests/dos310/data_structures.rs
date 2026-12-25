@@ -427,8 +427,8 @@ fn current_directory_array_leaves_the_io_sys_work_area_alone() {
             read_word(&machine.bus, array + index * CDS_ENTRY_SIZE + CDS_FLAGS) == CDS_FLAG_PHYSICAL
         })
         .collect();
-    assert_eq!(physical_drives.len(), 2, "the floppy and the hard disk");
-    for index in physical_drives {
+    assert_eq!(physical_drives, [0, 2, 3], "the hard disk and two floppies");
+    for index in [0, 2] {
         let drive = b'A' + index as u8;
         let flags = change_into_deep_directory(&mut machine, drive);
         assert_eq!(flags & CARRY_FLAG, 0, "CD on {}: failed", char::from(drive));

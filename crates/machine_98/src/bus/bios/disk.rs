@@ -194,37 +194,20 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.write_result_ah_cf(cpu, result_ah);
     }
 
-    /// Returns whether the BIOS rejects every call for a device type. A masked
-    /// interrupt of the 640 KB FDC rejects device type 70h. The models with
-    /// 1.44 MB drives accept only the device types of the active interface.
+    /// Returns whether the BIOS rejects every call for a device type. The BIOS
+    /// of the models with dual mode drives accepts only the device types of the
+    /// active interface, and only while the interrupt of its FDC is unmasked.
     fn fdd_call_rejected(&self, device: u8) -> bool {
-        let device_type = device & 0xF0;
-        if device_type == 0x70 && self.fdc_640k_calls_rejected() {
-            return true;
-        }
-        if !self.machine_model.has_1440k_floppy_drives() {
+        if !self.machine_model.has_dual_mode_floppy_drives() {
             return false;
         }
         let interface_is_1mb = self.floppy.port_exc_is_1mb();
-        match device_type {
-            0x10 | 0x30 | 0x90 | 0xB0 => !interface_is_1mb,
-            0x70 | 0xF0 => interface_is_1mb,
-            _ => true,
-        }
-    }
-
-    /// Returns whether the BIOS rejects the calls for the 640 KB FDC. The
-    /// PC-9801F has no such check.
-    fn fdc_640k_calls_rejected(&self) -> bool {
-        match self.machine_model {
-            MachineModel::PC9801F => false,
-            MachineModel::PC9801VM
-            | MachineModel::PC9801VX
-            | MachineModel::PC9801RS
-            | MachineModel::PC9801RA
-            | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => self.pic.state.chips[1].imr & SLAVE_PIC_MASK_FDC_640K != 0,
-        }
+        let (interface_is_active, interrupt_mask) = match device & 0xF0 {
+            0x10 | 0x30 | 0x90 | 0xB0 => (interface_is_1mb, SLAVE_PIC_MASK_FDC_1MB),
+            0x70 | 0xF0 => (!interface_is_1mb, SLAVE_PIC_MASK_FDC_640K),
+            _ => return true,
+        };
+        !interface_is_active || self.pic.state.chips[1].imr & interrupt_mask != 0
     }
 
     fn int1bh_fdd_dispatch(&mut self, cpu: &mut impl Cpu, function: u8) -> u8 {
@@ -330,22 +313,17 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Updates the drive modes for the INT 1Bh functions 03h and 83h. 03h
     /// selects two sides and 80 cylinders for all units of the interface. 83h
-    /// enables the attention interrupts of the active 640 KB interface.
+    /// enables the attention interrupts of the 640 KB interface.
     fn initialize_fdd_modes(&mut self, ah: u8, device: u8) {
         let Some(address) = self.fdd_mode_address(device) else {
             return;
         };
         if ah & 0x80 == 0 {
             self.memory.state.ram[address] = 0xFF;
-        } else if address == F2DD_MODE && self.fdc_640k_active() {
+        } else if address == F2DD_MODE {
+            self.enable_fdc_640k_attention_interrupts();
             self.memory.state.ram[BIOS_FLAG] |= BIOS_FLAG_ATTENTION_INTERRUPT;
         }
-    }
-
-    /// Returns whether the 640 KB interface is active and its FDC interrupt is
-    /// unmasked.
-    fn fdc_640k_active(&self) -> bool {
-        !self.floppy.port_exc_is_1mb() && !self.fdc_640k_calls_rejected()
     }
 
     /// Stores the drive modes of the INT 1Bh functions 0Eh and 8Eh. The low
@@ -392,17 +370,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Returns the drive capability bits of the INT 1Bh sense (04h) with `ax`.
     /// The bits are independent of the disk. 84h and C4h report a drive for
     /// 1 MB and 640 KB disks in bit 3. C4h reports a drive with 1.44 MB access
-    /// in bit 2 for the device types of the 1 MB interface. The device types of
-    /// the 640 KB interface have capability bits while it is active.
+    /// in bit 2 for the device types of the 1 MB interface.
     pub(in crate::bus) fn fdd_sense_capabilities(&self, ax: u16, drive: usize) -> u8 {
         let equipped = self.floppy.fdc_1mb().state.drive_equipped & (1 << drive) != 0;
         let device_uses_1mb_interface = matches!(ax & 0xF0, 0x10 | 0x30 | 0x90 | 0xB0);
-        let device_uses_640k_interface = matches!(ax & 0xF0, 0x70 | 0xF0);
-        if !self.machine_model.has_dual_mode_floppy_drives()
-            || !equipped
-            || ax & 0x8F00 != 0x8400
-            || !(device_uses_1mb_interface || device_uses_640k_interface && self.fdc_640k_active())
-        {
+        if !self.machine_model.has_dual_mode_floppy_drives() || !equipped || ax & 0x8F00 != 0x8400 {
             return 0x00;
         }
         if ax & 0x4000 != 0

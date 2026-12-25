@@ -188,6 +188,7 @@ fn disk_information_lists_the_drives_and_the_partition_start() {
     );
     let mut expected = vec![0u8; DISK_INFO_BUFFER_SIZE];
     expected[0x00] = 1;
+    expected[0x0C] = 2;
     expected[0x0E] = 1;
     expected[0x10..0x14].copy_from_slice(&TEST_HDD_PARTITION_START.to_le_bytes());
     assert_eq!(buffer, expected);
@@ -203,6 +204,7 @@ fn disk_information_lists_the_second_hard_disk_unit() {
     let mut expected = vec![0u8; DISK_INFO_BUFFER_SIZE];
     expected[0x00] = 1;
     expected[0x01] = 1;
+    expected[0x0C] = 2;
     expected[0x0E] = 2;
     expected[0x10..0x14].copy_from_slice(&TEST_HDD_PARTITION_START.to_le_bytes());
     expected[0x20..0x24].copy_from_slice(&TEST_HDD_PARTITION_START.to_le_bytes());
@@ -213,7 +215,9 @@ fn disk_information_lists_the_second_hard_disk_unit() {
 fn disk_information_skips_a_hard_disk_without_an_active_partition() {
     let mut machine = harness::boot_hle_with_empty_sasi_hdd();
     let (_, buffer) = call_disk_information(&mut machine, 0x0000);
-    assert_eq!(buffer, vec![0u8; DISK_INFO_BUFFER_SIZE]);
+    let mut expected = vec![0u8; DISK_INFO_BUFFER_SIZE];
+    expected[0x0C] = 2;
+    assert_eq!(buffer, expected);
 }
 
 #[test]

@@ -305,8 +305,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // VRAM drawing page select.
             0xA6 => self.display_control.read_access_page(),
 
-            // Dual-mode FDC interface control. Bits 0-1 reflect effective mode
-            // after hardware density detection override.
+            // Dual-mode FDC interface control. Bits 0-1 give the modes in effect.
             0xBE => (self.floppy.effective_fdc_media() & 3) | FDC_MEDIA_READ_FIXED_BITS,
             // Access mode of the drives with 1.44 MB access.
             0x04BE if self.three_mode_port.is_some() => {

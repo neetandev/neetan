@@ -46,6 +46,10 @@ const FIXED_SEEK_DELAY_CYCLES: u64 = 5000;
 /// Control port bit 3: MTON, the spindle motor control.
 const FDC_CONTROL_MOTOR_ON: u8 = 0x08;
 
+/// Control port bit 5 of the 640 KB interface: AIE, which lets a write change
+/// the forced ready signal in bit 6.
+const FDC_CONTROL_FORCED_READY_CHANGE: u8 = 0x20;
+
 /// Port BEh bit 2: EMTON, which enables MTON in the 1 MB interface mode.
 const FDC_MEDIA_ENABLE_MOTOR_ON: u8 = 0x04;
 
@@ -344,21 +348,23 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .map(|port| port.access_mode(drive, interface_is_1mb))
     }
 
-    /// Selects the 1 MB interface mode and the 1 MB access mode of all drives
-    /// on the models with 1.44 MB drives.
-    pub(super) fn initialize_three_mode_interface(&mut self) {
+    /// Selects the 1 MB interface mode and the 1 MB access mode of dual mode
+    /// drives.
+    pub(super) fn initialize_floppy_interface_mode(&mut self) {
         if let Some(port) = self.three_mode_port.as_mut() {
             port.reset();
+        }
+        if self.machine_model.has_dual_mode_floppy_drives() {
             self.floppy
                 .set_fdc_media(FDC_MEDIA_1MB_INTERFACE | FDC_MEDIA_HIGH_DENSITY);
         }
     }
 
-    /// Selects the 1 MB or the 640 KB interface mode with the access mode of
-    /// the same name on the models with 1.44 MB drives. A BIOS flag reports the
-    /// 1 MB interface mode.
+    /// Selects the 1 MB or the 640 KB interface mode of dual mode drives with
+    /// the access mode of the same name. A BIOS flag reports the 1 MB interface
+    /// mode.
     pub(super) fn select_floppy_interface_mode(&mut self, is_1mb: bool) {
-        if self.three_mode_port.is_none() {
+        if !self.machine_model.has_dual_mode_floppy_drives() {
             return;
         }
         let modes = FDC_MEDIA_1MB_INTERFACE | FDC_MEDIA_HIGH_DENSITY;
@@ -373,13 +379,22 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.update_floppy_motor();
     }
 
-    /// Selects the access mode of a BIOS device type for a drive on the models
-    /// with 1.44 MB drives. The interface mode stays.
+    /// Clears the forced ready signal of the 640 KB interface. Its FDC then
+    /// reports each ready line change with an attention interrupt.
+    pub(super) fn enable_fdc_640k_attention_interrupts(&mut self) {
+        self.write_fdc_control(1, FDC_CONTROL_FORCED_READY_CHANGE | FDC_CONTROL_MOTOR_ON);
+        self.write_fdc_control(1, FDC_CONTROL_MOTOR_ON);
+    }
+
+    /// Selects the access mode of a BIOS device type for a dual mode drive. The
+    /// interface mode stays.
     pub(super) fn select_bios_access_mode(&mut self, device_type: u8, drive: usize) {
-        let Some(port) = self.three_mode_port.as_mut() else {
+        if !self.machine_model.has_dual_mode_floppy_drives() {
             return;
-        };
-        port.set_access_mode(drive, bios_access_mode(device_type));
+        }
+        if let Some(port) = self.three_mode_port.as_mut() {
+            port.set_access_mode(drive, bios_access_mode(device_type));
+        }
         let other_bits = self.floppy.fdc_media() & !FDC_MEDIA_HIGH_DENSITY;
         let density_bit = match bios_media_density(device_type) {
             MediaDensity::High => FDC_MEDIA_HIGH_DENSITY,

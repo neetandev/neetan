@@ -149,7 +149,7 @@ fn disk_information_lists_the_drives_and_the_partition_start() {
     assert_eq!(registers, [0x0000, BX_PRESET, 0x0080, INJECT_DATA_OFFSET]);
     let mut expected = vec![0u8; DISK_INFO_BUFFER_SIZE];
     expected[0x00] = 1;
-    expected[0x0C] = 1;
+    expected[0x0C] = 2;
     expected[0x0E] = 1;
     expected[0x10..0x14].copy_from_slice(&TEST_HDD_PARTITION_START.to_le_bytes());
     assert_eq!(buffer, expected);

@@ -167,8 +167,8 @@ mod tests {
     /// Interrupt vector of IRQ 10, the 640KB FDC.
     const FDC_640K_VECTOR: u8 = 0x12;
 
-    /// 640KB FDC control value with the forced ready signal (FRY) clear.
-    const FDC_640K_CONTROL_WITHOUT_FORCED_READY: u8 = 0x08;
+    /// FDC control value with the forced ready signal (FRY) clear.
+    const FDC_CONTROL_WITHOUT_FORCED_READY: u8 = 0x08;
 
     /// Size code (128 << N) of the sectors of the 2DD test disk.
     const DOUBLE_DENSITY_SIZE_CODE: u8 = 2;
@@ -233,15 +233,15 @@ mod tests {
         }
     }
 
-    /// Issues SENSE INTERRUPT STATUS to the 1MB FDC until no drive status is
-    /// left.
-    fn drain_fdc_interrupt_statuses(bus: &mut Pc9801Bus<NoTrace>) {
+    /// Issues SENSE INTERRUPT STATUS to the FDC with the data register at
+    /// `data_port` until no drive status is left.
+    fn drain_fdc_interrupt_statuses(bus: &mut Pc9801Bus<NoTrace>, data_port: u16) {
         loop {
-            bus.io_write_byte(0x92, 0x08);
-            if bus.io_read_byte(0x92) == 0x80 {
+            bus.io_write_byte(data_port, 0x08);
+            if bus.io_read_byte(data_port) == 0x80 {
                 return;
             }
-            bus.io_read_byte(0x92);
+            bus.io_read_byte(data_port);
         }
     }
 
@@ -271,7 +271,7 @@ mod tests {
         initialize_pics(&mut bus);
         bus.insert_floppy(0, disk(0x55), None);
         bus.set_current_cycle(SWAP_CYCLE);
-        drain_fdc_interrupt_statuses(&mut bus);
+        drain_fdc_interrupt_statuses(&mut bus, 0x92);
 
         bus.insert_floppy(0, disk(0xAA), None);
         let arrival = SWAP_CYCLE
@@ -331,57 +331,93 @@ mod tests {
         assert!(!bus.has_irq());
     }
 
-    #[test]
-    fn double_density_swap_reports_both_changes_on_the_640k_interface() {
-        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
+    /// Asserts that a swap of `old` for `new` in drive 0 reports the removal and
+    /// the arrival on the interface that port BEh selects.
+    fn assert_swap_on_the_selected_interface(
+        machine_model: MachineModel,
+        is_1mb: bool,
+        old: FloppyImage,
+        new: FloppyImage,
+    ) {
+        let name = format!(
+            "{machine_model:?} 1 MB {is_1mb}, {:?} to {:?}",
+            old.media_type, new.media_type
+        );
+        let (media, slave_mask, vector) = if is_1mb {
+            (0x03, 0xF7, FDC_1MB_VECTOR)
+        } else {
+            (0x00, 0xFB, FDC_640K_VECTOR)
+        };
+        let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::High, 48000);
         initialize_pics(&mut bus);
-        bus.io_write_byte(0x0A, 0xFB);
-        bus.insert_floppy(0, double_density_disk(0x55), None);
-        assert_eq!(bus.floppy.port_interface(), 1);
-        bus.io_write_byte(0xCC, FDC_640K_CONTROL_WITHOUT_FORCED_READY);
+        bus.io_write_byte(0x0A, slave_mask);
+        bus.io_write_byte(0xBE, media);
+        bus.insert_floppy(0, old, None);
+        assert_eq!(bus.floppy.port_exc_is_1mb(), is_1mb, "{name}");
+        let service = if is_1mb {
+            bus.io_write_byte(0x94, FDC_CONTROL_WITHOUT_FORCED_READY);
+            service_fdc_interrupt
+        } else {
+            bus.io_write_byte(0xCC, FDC_CONTROL_WITHOUT_FORCED_READY);
+            service_fdc_640k_interrupt
+        };
         bus.set_current_cycle(SWAP_CYCLE);
-        loop {
-            bus.io_write_byte(0xCA, 0x08);
-            if bus.io_read_byte(0xCA) == 0x80 {
-                break;
-            }
-            bus.io_read_byte(0xCA);
-        }
+        drain_fdc_interrupt_statuses(&mut bus, if is_1mb { 0x92 } else { 0xCA });
 
-        bus.insert_floppy(0, double_density_disk(0xAA), None);
+        bus.insert_floppy(0, new, None);
         let arrival = SWAP_CYCLE
             + device::floppy_drive::insert_delay_cycles(
                 u64::from(bus.clocks.cpu_clock_hz),
                 FLOPPY_REVOLUTIONS_PER_MINUTE,
             );
         bus.set_current_cycle(SWAP_CYCLE + 1000);
-        assert!(bus.has_irq(), "the old disk leaves the drive");
-        assert_eq!(bus.floppy.port_interface(), 1);
-        assert_eq!(
-            service_fdc_640k_interrupt(&mut bus),
-            (FDC_640K_VECTOR, ST0_NOT_READY_CHANGE)
-        );
+        assert!(bus.has_irq(), "{name}, the old disk leaves the drive");
+        assert_eq!(service(&mut bus), (vector, ST0_NOT_READY_CHANGE), "{name}");
 
         bus.set_current_cycle(arrival - 1);
-        assert!(!bus.has_irq(), "the new disk is on its way");
+        assert!(!bus.has_irq(), "{name}, the new disk is on its way");
         bus.set_current_cycle(arrival);
         bus.set_current_cycle(arrival + 1000);
-        assert!(bus.has_irq(), "the new disk arrives");
-        assert_eq!(
-            service_fdc_640k_interrupt(&mut bus),
-            (FDC_640K_VECTOR, ST0_READY_CHANGE)
-        );
+        assert!(bus.has_irq(), "{name}, the new disk arrives");
+        assert_eq!(service(&mut bus), (vector, ST0_READY_CHANGE), "{name}");
         bus.set_current_cycle(arrival + 2000);
-        assert!(!bus.has_irq());
+        assert!(!bus.has_irq(), "{name}");
+        let other = if is_1mb {
+            bus.floppy.fdc_640k()
+        } else {
+            bus.floppy.fdc_1mb()
+        };
         assert!(
-            bus.floppy
-                .fdc_1mb()
+            other
                 .state
                 .drive_st0
                 .iter()
                 .all(|&st0| st0 & ST0_READY_CHANGE != ST0_READY_CHANGE),
-            "the 1MB FDC holds no ready line change"
+            "{name}, the other FDC holds no ready line change"
         );
+    }
+
+    #[test]
+    fn swap_reports_both_changes_on_the_interface_of_port_beh() {
+        for machine_model in [
+            MachineModel::PC9801VM,
+            MachineModel::PC9801VX,
+            MachineModel::PC9801RS,
+            MachineModel::PC9801RA,
+            MachineModel::PC9821AS,
+            MachineModel::PC9821AP,
+        ] {
+            for is_1mb in [true, false] {
+                for (old, new) in [
+                    (double_density_disk(0x55), double_density_disk(0xAA)),
+                    (double_density_disk(0x55), disk(0xAA)),
+                    (disk(0x55), double_density_disk(0xAA)),
+                    (disk(0x55), disk(0xAA)),
+                ] {
+                    assert_swap_on_the_selected_interface(machine_model, is_1mb, old, new);
+                }
+            }
+        }
     }
 
     #[test]
@@ -403,7 +439,7 @@ mod tests {
         assert!(bus.take_reset_pending().is_some());
         bus.initialize_post_boot_state();
         initialize_pics(&mut bus);
-        drain_fdc_interrupt_statuses(&mut bus);
+        drain_fdc_interrupt_statuses(&mut bus, 0x92);
 
         assert_new_disk_arrives(&mut bus, arrival);
     }
@@ -422,5 +458,30 @@ mod tests {
             .expect("restore of the bus state");
         assert!(bus.scheduler.is_scheduled(Event98::FloppyArrival));
         assert_new_disk_arrives(&mut bus, arrival);
+    }
+
+    #[test]
+    fn state_restore_keeps_the_interface_of_port_beh_with_every_disk() {
+        for image in [disk(0x55), double_density_disk(0x55)] {
+            for (is_1mb, media) in [(true, 0xFB), (false, 0xF8)] {
+                let mut bus =
+                    Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
+                bus.insert_floppy(0, image.clone(), None);
+                bus.select_floppy_interface_mode(is_1mb);
+                bus.enable_fdc_640k_attention_interrupts();
+                let control = bus.floppy.fdc_640k().state.control;
+                let state = bus
+                    .capture_runtime_state()
+                    .expect("capture of the bus state");
+
+                bus.select_floppy_interface_mode(!is_1mb);
+                bus.io_write_byte(0xCC, 0x68);
+                bus.restore_runtime_state(state)
+                    .expect("restore of the bus state");
+                assert_eq!(bus.io_read_byte(0xBE), media);
+                assert_eq!(bus.floppy.port_exc_is_1mb(), is_1mb);
+                assert_eq!(bus.floppy.fdc_640k().state.control, control);
+            }
+        }
     }
 }
