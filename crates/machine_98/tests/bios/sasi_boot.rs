@@ -22,7 +22,7 @@ fn sasi_initialization_f() {
         state.memory.ram[BDA_BOOT_DEVICE], 0x80,
         "BOOT_DEVICE should be 0x80 for SASI-0"
     );
-    assert_eq!(state.memory.ram[BDA_F2HD_MODE], 0x00, "F2HD_MODE");
+    assert_eq!(state.memory.ram[BDA_F2HD_MODE], 0xFF, "F2HD_MODE");
     assert_eq!(state.memory.ram[0x1FC00], 0xFA, "Boot sector byte 0 (CLI)");
     assert_eq!(state.memory.ram[0x1FC01], 0xF4, "Boot sector byte 1 (HLT)");
 }

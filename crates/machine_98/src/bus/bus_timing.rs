@@ -3298,6 +3298,23 @@ mod tests {
     }
 
     #[test]
+    fn the_floppy_rom_of_the_pc9801f_keeps_the_main_memory_timing() {
+        let mut bus = bus(MachineModel::PC9801F, CpuMode::High);
+        let main_memory = bus.memory.page_class(0x00000);
+        for (address, is_mapped) in [
+            (0xD5FFF, false),
+            (0xD6000, true),
+            (0xD6FFF, true),
+            (0xD7000, false),
+        ] {
+            let class = bus.memory.page_class(address);
+            assert_eq!(class == main_memory, is_mapped, "{address:05X}");
+        }
+        assert_eq!(memory_wait_of_read(&mut bus, 0xD6000), 1);
+        assert_eq!(memory_wait_of_read(&mut bus, 0xD6FFF), 1);
+    }
+
+    #[test]
     fn mapped_expansion_area_keeps_the_main_memory_timing() {
         let mut bus = bus(MachineModel::PC9801VM, CpuMode::High);
         for address in [0xC0000, 0xC4000, 0xD0000, 0xD6000, 0xD8000, 0xD9FFF] {
@@ -3317,14 +3334,12 @@ mod tests {
             "after the window"
         );
 
-        bus.fdd640k_hle.install_rom();
         bus.ide.insert_drive(
             0,
             HddImage::from_raw(ONE_SECTOR_GEOMETRY, HddFormat::Hdi, vec![0; 512]),
             None,
         );
         bus.update_device_pages();
-        assert_eq!(memory_wait_of_read(&mut bus, 0xD6000), 1, "640 KB FDD ROM");
         assert_eq!(memory_wait_of_read(&mut bus, 0xD8000), 1, "IDE ROM");
         assert_eq!(memory_wait_of_read(&mut bus, 0xD9FFF), 1, "IDE ROM end");
         assert_eq!(

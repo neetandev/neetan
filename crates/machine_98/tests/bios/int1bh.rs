@@ -2775,7 +2775,8 @@ fn int1bh_sasi_format_ra() {
 // §12.4 INT 1Bh - 2DD Device Type Dispatch
 // ============================================================================
 
-// 2DD (DA=0x70) is not supported on VM/VX/RS/RA - returns error 0x40.
+// VM/VX/RS/RA return error 0x40 for 2DD (DA=0x70) in the 1 MB interface mode.
+// The separate 640 KB drives of the F always answer.
 
 const DA_FDD_640KB_DRIVE0: u8 = 0x70;
 
@@ -2785,7 +2786,7 @@ fn int1bh_fdd_640kb_sense_f() {
     let code = make_int1bh_simple(0x04, DA_FDD_640KB_DRIVE0);
     let machine = boot_and_run_fdd_f(&code, Some((0, disk)), INT1BH_BUDGET);
     let state = machine.inspection_state();
-    assert_result_ah(&state.memory.ram, 0x01, "DA=0x01 (640KB) sense");
+    assert_result_ah(&state.memory.ram, 0x07, "DA=0x70 (640KB) sense");
 }
 
 #[test]

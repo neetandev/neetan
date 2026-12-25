@@ -11,10 +11,11 @@
 //! delivers the Seek End statuses that waited. A motor start or stop and a disk
 //! insertion let the sequencers follow the new spindle speed or disk.
 //!
-//! The four drives share one motor signal. In the 640 KB interface mode MTON
-//! controls it. In the 1 MB interface mode the [`MotorWiring`] of the model
-//! decides. The PC-9801 models turn the disk in FD1155D drives. The PC-9821
-//! models use the fixed-delay profile.
+//! The four drives of a set share one motor signal, and the [`MotorWiring`] of
+//! the model selects its control. Both interfaces of a model with dual mode
+//! drives share one set. Each interface of the PC-9801F has a set of its own.
+//! The PC-9801 models turn the disk in FD1155D drives. The PC-9821 models use
+//! the fixed-delay profile.
 
 use common::{
     MachineModel, TraceContext, TraceDeviceEvent, TraceEvent, TraceEventKey, TraceField,
@@ -68,6 +69,9 @@ const FDC_MEDIA_HIGH_DENSITY: u8 = 0x02;
 /// Port BEh bit of the 1 MB interface mode.
 const FDC_MEDIA_1MB_INTERFACE: u8 = 0x01;
 
+/// Number of FDC interfaces: 0 for 1 MB and 1 for 640 KB.
+pub(super) const FDC_INTERFACES: u8 = 2;
+
 /// Work area address of the BIOS flags.
 pub(super) const BIOS_FLAG: usize = 0x0500;
 
@@ -110,10 +114,12 @@ impl FloppyTiming {
     }
 }
 
-/// Wiring of the MTON bit of the 1 MB interface mode of a machine model. In
-/// the 640 KB interface mode MTON always controls the spindle motors.
+/// Wiring of the spindle motors of a machine model. MTON of the 640 KB
+/// interface always controls the motors of the drives on that interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MotorWiring {
+    /// The motors of the separate 1 MB drives always run.
+    SeparateDrives,
     /// The motors always run in the 1 MB interface mode.
     AlwaysOn,
     /// MTON controls the motors in the 1 MB interface mode when EMTON is set.
@@ -127,9 +133,9 @@ impl MotorWiring {
     /// measured on a PC-9801VM2).
     pub(crate) const fn of_model(model: MachineModel) -> Self {
         match model {
+            MachineModel::PC9801F => Self::SeparateDrives,
             MachineModel::PC9801VM | MachineModel::PC9801VX => Self::AlwaysOn,
-            MachineModel::PC9801F
-            | MachineModel::PC9801RS
+            MachineModel::PC9801RS
             | MachineModel::PC9801RA
             | MachineModel::PC9821AS
             | MachineModel::PC9821AP => Self::EnabledByEmton,
@@ -156,12 +162,17 @@ pub(super) const fn bios_access_mode(device_type: u8) -> AccessMode {
 impl<T: TraceSink> Pc9801Bus<T> {
     /// Starts the execution phase of a data command of an interface.
     pub(super) fn start_fdc_execution(&mut self, interface: u8) {
-        self.floppy.set_active_interface(interface);
-        if self.floppy.active_fdc().state.active_command == FdcCommand::ReadData {
-            self.trace_fdc_read();
+        if self
+            .floppy
+            .interface_fdc_mut(interface)
+            .state
+            .active_command
+            == FdcCommand::ReadData
+        {
+            self.trace_fdc_read(interface);
         }
         let now = self.fdc_now();
-        let density = self.fdc_density();
+        let density = self.floppy.interface_density(interface);
         self.fdc_sequencers[usize::from(interface)].start(now, density);
         self.handle_fdc_execution();
     }
@@ -169,19 +180,20 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Runs every due step of both sequencers and schedules the next one.
     pub(super) fn handle_fdc_execution(&mut self) {
         let now = self.fdc_now();
-        for interface in 0..2u8 {
+        for interface in 0..FDC_INTERFACES {
             let index = usize::from(interface);
+            let drive_set = self.floppy_drive_set(interface);
             while let Some(due) = self.fdc_sequencers[index].next_due() {
                 if due > now {
                     break;
                 }
-                let density = self.fdc_density();
+                let density = self.floppy.interface_density(interface);
                 let drive = self.floppy.interface_fdc_mut(interface).current_drive();
                 let access_mode = self.floppy_access_mode(drive);
                 let (fdc, image) = self.floppy.interface_fdc_with_image_mut(interface, drive);
                 let mut medium = SequencerMedium {
                     image,
-                    drives: &mut self.floppy_drives,
+                    drives: &mut self.floppy_drives[drive_set],
                     density,
                     access_mode,
                 };
@@ -210,6 +222,16 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.update_next_event_cycle();
     }
 
+    /// Returns the index of the drives on an interface. Both interfaces of dual
+    /// mode drives share the first set.
+    pub(super) fn floppy_drive_set(&self, interface: u8) -> usize {
+        if self.machine_model.has_dual_mode_floppy_drives() {
+            0
+        } else {
+            usize::from(interface)
+        }
+    }
+
     /// Returns the drive time of the current CPU cycle.
     fn fdc_now(&self) -> u64 {
         clock_cycles_to_nanoseconds(self.current_cycle, self.clocks.cpu_clock_hz)
@@ -218,7 +240,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Starts SEEK or RECALIBRATE of an interface on a drive.
     pub(super) fn start_fdc_seek(&mut self, interface: u8, drive: usize, target: SeekTarget) {
         let now = self.fdc_now();
-        let density = self.fdc_density();
+        let density = self.floppy.interface_density(interface);
+        let drive_set = self.floppy_drive_set(interface);
         let fdc = self.floppy.interface_fdc_mut(interface);
         let action = self.fdc_sequencers[usize::from(interface)].start_seek(
             now,
@@ -226,7 +249,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             drive,
             target,
             density,
-            &mut self.floppy_drives,
+            &mut self.floppy_drives[drive_set],
         );
         self.perform_fdc_sequencer_action(interface, drive, action);
         self.handle_fdc_execution();
@@ -237,8 +260,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// to idle delivers the waiting Seek End statuses.
     pub(super) fn write_fdc_data(&mut self, interface: u8, value: u8) {
         let now = self.fdc_now();
+        let drive_set = self.floppy_drive_set(interface);
         let fdc = self.floppy.interface_fdc_mut(interface);
-        for (drive, floppy_drive) in self.floppy_drives.iter().enumerate() {
+        for (drive, floppy_drive) in self.floppy_drives[drive_set].iter().enumerate() {
             fdc.set_track_zero_line(drive, floppy_drive.at_track_zero(now));
         }
         let phase_before = fdc.state.phase;
@@ -266,7 +290,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// 5 is clear.
     pub(super) fn write_fdc_control(&mut self, interface: u8, value: u8) {
         let now = self.fdc_now();
-        let density = self.fdc_density();
+        let density = self.floppy.interface_density(interface);
         let index = usize::from(interface);
         let keeps_forced_ready = interface == 1
             && value & FDC_CONTROL_FORCED_READY_CHANGE == 0
@@ -284,33 +308,35 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if fdc.reset_released_by_control() {
             self.fdc_sequencers[index].release_reset(now, density);
         }
-        self.update_floppy_motor();
+        self.update_floppy_motor(interface);
         self.handle_fdc_execution();
     }
 
-    /// Returns whether the motor control of the active interface mode powers
-    /// the spindle motors.
-    fn floppy_motor_requested(&self) -> bool {
-        if !self.floppy.port_exc_is_1mb() {
-            return self.floppy.fdc_640k().state.control & FDC_CONTROL_MOTOR_ON != 0;
-        }
+    /// Returns whether the motor control powers the spindle motors of the drives
+    /// on an interface.
+    fn floppy_motor_requested(&self, interface: u8) -> bool {
+        let motor_on_of_640k = self.floppy.fdc_640k().state.control & FDC_CONTROL_MOTOR_ON != 0;
+        let is_1mb = self.floppy.port_exc_is_1mb();
         match MotorWiring::of_model(self.machine_model) {
-            MotorWiring::AlwaysOn => true,
-            MotorWiring::EnabledByEmton => {
+            MotorWiring::SeparateDrives => interface == 0 || motor_on_of_640k,
+            MotorWiring::AlwaysOn => is_1mb || motor_on_of_640k,
+            MotorWiring::EnabledByEmton if is_1mb => {
                 self.floppy.fdc_media() & FDC_MEDIA_ENABLE_MOTOR_ON == 0
                     || self.floppy.fdc_1mb().state.control & FDC_CONTROL_MOTOR_ON != 0
             }
+            MotorWiring::EnabledByEmton => motor_on_of_640k,
         }
     }
 
-    /// Powers the spindle motors of all drives on or off as the motor control
-    /// requests. The sequencers follow the new spindle speed.
-    pub(super) fn update_floppy_motor(&mut self) {
+    /// Powers the spindle motors of the drives on an interface on or off as the
+    /// motor control requests. The sequencers follow the new spindle speed.
+    pub(super) fn update_floppy_motor(&mut self, interface: u8) {
         self.handle_fdc_execution();
         let now = self.fdc_now();
-        let requested = self.floppy_motor_requested();
+        let requested = self.floppy_motor_requested(interface);
+        let drive_set = self.floppy_drive_set(interface);
         let mut changed = false;
-        for drive in &mut self.floppy_drives {
+        for drive in &mut self.floppy_drives[drive_set] {
             changed |= drive.spindle().motor_on() != requested;
             if requested {
                 drive.start_motor(now);
@@ -327,29 +353,21 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// disk.
     pub(super) fn follow_fdc_spindles(&mut self) {
         let now = self.fdc_now();
-        let density = self.fdc_density();
-        for interface in 0..2u8 {
+        for interface in 0..FDC_INTERFACES {
+            let density = self.floppy.interface_density(interface);
+            let drive_set = self.floppy_drive_set(interface);
             let drive = self.floppy.interface_fdc_mut(interface).current_drive();
             let access_mode = self.floppy_access_mode(drive);
             let (fdc, image) = self.floppy.interface_fdc_with_image_mut(interface, drive);
             let mut medium = SequencerMedium {
                 image,
-                drives: &mut self.floppy_drives,
+                drives: &mut self.floppy_drives[drive_set],
                 density,
                 access_mode,
             };
             self.fdc_sequencers[usize::from(interface)].follow_spindle(now, fdc, &mut medium);
         }
         self.schedule_fdc_execution();
-    }
-
-    /// Returns the media density of the data rate port BEh selects.
-    fn fdc_density(&self) -> MediaDensity {
-        if self.floppy.effective_fdc_media() & FDC_MEDIA_HIGH_DENSITY != 0 {
-            MediaDensity::High
-        } else {
-            MediaDensity::Double
-        }
     }
 
     /// Returns the access mode of a drive with 1.44 MB access, or `None` on the
@@ -366,10 +384,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let timing =
             FloppyTiming::of_model(self.machine_model).sequencer_timing(self.clocks.cpu_clock_hz);
         self.fdc_sequencers = std::array::from_fn(|_| FdcSequencer::new(timing));
-        for drive in &mut self.floppy_drives {
+        for drive in self.floppy_drives.iter_mut().flatten() {
             drive.place_head(0);
         }
-        self.fdd_seek_cylinder = [0; 4];
         self.schedule_fdc_execution();
     }
 
@@ -401,7 +418,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         } else {
             self.memory.state.ram[BIOS_FLAG] &= !BIOS_FLAG_1MB_INTERFACE;
         }
-        self.update_floppy_motor();
+        self.update_floppy_motor(if is_1mb { 0 } else { 1 });
     }
 
     /// Selects the access mode of a BIOS device type for a dual mode drive. The
@@ -492,7 +509,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// This is an assumption, not verified on hardware. The DMA wrap signals
     /// the terminal count.
     fn transfer_fdc_dma_byte(&mut self, interface: u8) {
-        let channel = self.floppy.dma_channel();
+        let channel = FloppyController::interface_dma_channel(interface);
         let step = self.dma.transfer_step(channel);
         let address = if self.dma_access_ctrl & DMA_ACCESS_CONTROL_20BIT != 0 {
             step.address & DMA_ADDRESS_MASK_20BIT
@@ -539,7 +556,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// sequencer.
     pub(super) fn note_fdc_data_write(&mut self, interface: u8, phase_before: FdcPhase) {
         let now = self.fdc_now();
-        let density = self.fdc_density();
+        let density = self.floppy.interface_density(interface);
         let fdc = self.floppy.interface_fdc_mut(interface);
         self.fdc_sequencers[usize::from(interface)].note_data_write(
             now,
@@ -550,7 +567,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Emits an FDC read device trace event for the active command sector.
-    fn trace_fdc_read(&mut self) {
+    fn trace_fdc_read(&mut self, interface: u8) {
         if !T::ENABLED
             || !self.tracer.interested(TraceEventKey::Device {
                 device: trace_id::device::PC98_FDC,
@@ -559,7 +576,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         {
             return;
         }
-        let fdc = self.floppy.active_fdc();
+        let fdc = self.floppy.interface_fdc_mut(interface);
         let fields = [
             TraceField {
                 name: trace_id::field::DRIVE,
@@ -729,7 +746,7 @@ mod tests {
 
     /// Returns whether the spindle motor of drive 0 runs.
     fn motor_on(bus: &Pc9801Bus<NoTrace>) -> bool {
-        bus.floppy_drives[0].spindle().motor_on()
+        bus.floppy_drives[0][0].spindle().motor_on()
     }
 
     /// Issues READ ID on drive 0 head 0 of the 1MB interface.
@@ -760,7 +777,6 @@ mod tests {
             assert_eq!(MotorWiring::of_model(model), MotorWiring::AlwaysOn);
         }
         for model in [
-            MachineModel::PC9801F,
             MachineModel::PC9801RS,
             MachineModel::PC9801RA,
             MachineModel::PC9821AS,
@@ -768,6 +784,10 @@ mod tests {
         ] {
             assert_eq!(MotorWiring::of_model(model), MotorWiring::EnabledByEmton);
         }
+        assert_eq!(
+            MotorWiring::of_model(MachineModel::PC9801F),
+            MotorWiring::SeparateDrives
+        );
     }
 
     /// Models with 1.44 MB floppy drives.
@@ -911,6 +931,22 @@ mod tests {
     }
 
     #[test]
+    fn the_pc9801f_controls_only_the_motors_of_the_640k_drives() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::High, 48000);
+        let motors = |bus: &Pc9801Bus<NoTrace>| {
+            [0, 1].map(|interface| bus.floppy_drives[interface][1].spindle().motor_on())
+        };
+        assert_eq!(motors(&bus), [true, true], "the disks spin at power-on");
+        bus.set_current_cycle(1000);
+        bus.io_write_byte(0x94, 0x00);
+        assert_eq!(motors(&bus), [true, true]);
+        bus.io_write_byte(0xCC, 0x00);
+        assert_eq!(motors(&bus), [true, false]);
+        bus.io_write_byte(0xCC, 0x08);
+        assert_eq!(motors(&bus), [true, true]);
+    }
+
+    #[test]
     fn command_follows_the_spindle_through_a_motor_stop_and_start() {
         let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801RS, CpuMode::High, 48000);
         bus.insert_floppy(0, patterned_disk(), None);
@@ -979,7 +1015,7 @@ mod tests {
                 cycle += 100;
                 bus.set_current_cycle(cycle);
             }
-            (cycle, bus.floppy_drives[0].resting_cylinder())
+            (cycle, bus.floppy_drives[0][0].resting_cylinder())
         };
         let first = seek_end(&mut bus);
         bus.restore_runtime_state(state)

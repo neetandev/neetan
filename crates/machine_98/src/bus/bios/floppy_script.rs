@@ -4,7 +4,7 @@
 //! once for each step of the call. The frame holds the whole state of the call.
 //! A step writes a script of up to eight words into the frame. The stub
 //! executes the script as guest code and traps for the next step. The layout
-//! and the operation codes match `utils/bios/bios.asm`.
+//! and the operation codes match `utils/bios/floppy_script.inc`.
 
 use stack_vec::StackVec;
 
@@ -348,7 +348,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
 pub(super) mod tests {
     use common::{Bus, Cpu, CpuMode, MachineModel, NoTrace};
 
-    use super::{super::tests::TestCpu, *};
+    use super::{
+        super::{floppy_call::FloppyService, tests::TestCpu},
+        *,
+    };
 
     /// Cycles that one poll of the interpreter takes at most.
     const POLL_CYCLES: u64 = 50_000;
@@ -492,7 +495,7 @@ pub(super) mod tests {
             bus.write_mem_word(address + offset, value);
         }
         loop {
-            bus.run_floppy_step(address);
+            bus.run_floppy_step(address, FloppyService::SystemBios);
             let step = bus.load_floppy_frame(address).step;
             interrupt(bus, step);
             if run_script(bus, address).is_none() {

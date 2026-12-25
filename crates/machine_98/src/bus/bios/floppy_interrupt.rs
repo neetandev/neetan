@@ -68,13 +68,13 @@ struct FdcStatus {
 }
 
 impl<T: TraceSink> Pc9801Bus<T> {
-    pub(super) fn hle_int12h(&mut self, _cpu: &mut impl Cpu) {
+    pub(in crate::bus) fn hle_int12h(&mut self, _cpu: &mut impl Cpu) {
         if self.drain_fdc_640k_statuses() && self.memory.state.ram[0x05D7] > 0 {
             self.memory.state.ram[0x05D7] -= 1;
         }
     }
 
-    pub(super) fn hle_int13h(&mut self, _cpu: &mut impl Cpu) {
+    pub(in crate::bus) fn hle_int13h(&mut self, _cpu: &mut impl Cpu) {
         self.drain_fdc_1mb_statuses();
 
         // Motor-off timer: decrement counter, mark drives for motor-off at zero.
@@ -200,8 +200,7 @@ mod tests {
 
             bus.memory.state.ram[results] = 0x20;
             bus.memory.state.ram[flags] = unit_flag;
-            let interface = u8::from(!is_1mb);
-            bus.signal_floppy_ready_change(interface, 0, true);
+            bus.signal_floppy_ready_change(0, true);
             bus.drain_fdc_1mb_statuses();
             bus.drain_fdc_640k_statuses();
             assert_eq!(bus.memory.state.ram[results], 0x20);

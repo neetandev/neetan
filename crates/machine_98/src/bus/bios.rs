@@ -23,8 +23,8 @@ mod serial_rs232c;
 mod timer;
 
 use common::{Cpu, CpuAccess, SegmentRegister, inspect::capture_x86_snapshot, warn};
-pub(super) use disk::{F2DD_POINTER, F2HD_POINTER, FddCall};
-pub(super) use floppy_call::{COMMAND_SEEKS, MOTOR_COUNTER_START};
+pub(super) use disk::{F2DD_MODE, F2DD_POINTER, F2HD_MODE, F2HD_POINTER};
+pub(super) use floppy_call::{MOTOR_COUNTER_640K, MOTOR_COUNTER_START};
 pub(super) use graphics::{PRXDUPD_5MHZ_ALLOWED, PRXDUPD_ADDRESS};
 pub(super) use port_writes::PORT_WRITE_CAPACITY;
 
@@ -429,7 +429,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.read_byte_with_access_page(phys)
     }
 
-    fn read_mem_word(&mut self, addr: u32) -> u16 {
+    pub(super) fn read_mem_word(&mut self, addr: u32) -> u16 {
         u16::from(self.read_mem_byte(addr)) | (u16::from(self.read_mem_byte(addr + 1)) << 8)
     }
 
@@ -1968,7 +1968,7 @@ mod tests {
                 0x70,
                 D88MediaType::Disk2DD,
                 0x05CC,
-                9,
+                8,
             ),
         ] {
             let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
@@ -2341,17 +2341,17 @@ mod tests {
     #[test]
     fn int1bh_fdd_transfer_takes_the_eot_from_the_table_of_the_pointer() {
         // 3000:0000 locates the table of unit 0 at 3000:0010. Its EOT for
-        // 1024 bytes differs from the BIOS table. The PC-9801F ignores it.
+        // 1024 bytes differs from the BIOS table.
         let high = || test_floppy_from_tracks(test_track(0, 1..=8, 3), Vec::new());
         let double =
             || test_floppy_of_media(D88MediaType::Disk2DD, test_track(0, 1..=5, 3), Vec::new());
         for (machine_model, floppy, device, pointer, record, result) in [
             (MachineModel::PC9801RA, high(), 0x90, 0x05F8, 4, 0x00),
             (MachineModel::PC9801RA, high(), 0x90, 0x05F8, 5, 0x30),
-            (MachineModel::PC9801F, high(), 0x90, 0x05F8, 5, 0x00),
-            (MachineModel::PC9801F, high(), 0x90, 0x05F8, 8, 0x30),
-            (MachineModel::PC9801F, double(), 0x50, 0x05CC, 3, 0x00),
-            (MachineModel::PC9801F, double(), 0x50, 0x05CC, 5, 0x30),
+            (MachineModel::PC9801F, high(), 0x90, 0x05F8, 4, 0x00),
+            (MachineModel::PC9801F, high(), 0x90, 0x05F8, 5, 0x30),
+            (MachineModel::PC9801F, double(), 0x50, 0x05CC, 2, 0x00),
+            (MachineModel::PC9801F, double(), 0x50, 0x05CC, 3, 0x30),
         ] {
             let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48000);
             bus.initialize_post_boot_state();
@@ -2786,7 +2786,9 @@ mod tests {
             (MachineModel::PC9821AP, 0x8E, 0xB2, [0x2F, 0xFF]),
             (MachineModel::PC9821AP, 0x0E, 0x71, [0xFF, 0xF1]),
             (MachineModel::PC9821AP, 0x8E, 0xF1, [0xFF, 0x1F]),
-            (MachineModel::PC9801F, 0x0E, 0x71, [0xFF, 0xFF]),
+            (MachineModel::PC9801F, 0x0E, 0x71, [0xFF, 0xF1]),
+            (MachineModel::PC9801F, 0x8E, 0x91, [0x1F, 0xFF]),
+            (MachineModel::PC9801F, 0x8E, 0x51, [0xFF, 0x1F]),
         ] {
             let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
             bus.pic.state.chips[1].imr = 0x00;
@@ -2820,8 +2822,8 @@ mod tests {
             (PC9821AP, true, 0x83, 0xF0, [0x00, 0x00], 0x00, 0x40),
             (PC9821AP, false, 0x03, 0xF0, [0x00, 0xFF], 0x00, 0x00),
             (PC9821AP, false, 0x83, 0x70, [0x00, 0x00], 0x04, 0x00),
-            (PC9801F, false, 0x03, 0x70, [0x00, 0x00], 0x00, 0x00),
-            (PC9801F, false, 0x83, 0x70, [0x00, 0x00], 0x04, 0x00),
+            (PC9801F, false, 0x03, 0x70, [0x00, 0xFF], 0x00, 0x00),
+            (PC9801F, false, 0x83, 0x70, [0x00, 0xFF], 0x00, 0x00),
         ] {
             let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
             bus.pic.state.chips[1].imr = 0x00;
@@ -2864,7 +2866,8 @@ mod tests {
             (MachineModel::PC9801RA, 0xFF, 0x70, [0x07, 0x0F, 0x0F]),
             (MachineModel::PC9801RS, 0xFF, 0xF0, [0x01, 0x09, 0x09]),
             (MachineModel::PC9801RS, 0x00, 0xF0, [0x01, 0x09, 0x09]),
-            (MachineModel::PC9801F, 0xFF, 0x70, [0x01, 0x01, 0x01]),
+            (MachineModel::PC9801F, 0xFF, 0x70, [0x07, 0x07, 0x07]),
+            (MachineModel::PC9801F, 0xFF, 0x50, [0x03, 0x03, 0x03]),
             (MachineModel::PC9801RS, 0x00, 0x90, [0x01, 0x09, 0x09]),
         ] {
             let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
@@ -3010,14 +3013,12 @@ mod tests {
         ] {
             let mut bus = test_boot(machine_model, [floppy], None);
             assert_eq!(bus.pic.state.chips[1].imr, mask, "{machine_model:?}");
-            let reaches_fdc = bus.floppy_call_reaches_fdc(0x70);
             for function in 0x00..=0x0E {
                 let sector = (0, 0, 1, 2);
                 let result = int1bh_floppy_call(&mut bus, (0x50 | function, 0x70), sector, 4);
-                let undefined = !reaches_fdc && matches!(function, 0x08 | 0x09 | 0x0B | 0x0C);
                 assert_eq!(
                     result == 0x40,
-                    rejected || undefined,
+                    rejected,
                     "{machine_model:?}, mask {mask:#04X}, function {function:#04X}"
                 );
             }

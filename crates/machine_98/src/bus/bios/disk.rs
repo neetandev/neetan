@@ -1,30 +1,17 @@
 //! INT 1Bh disk service (FDD + SASI HDD + IDE HDD).
 
-use common::{Cpu, MachineModel, SegmentRegister};
+use common::{Cpu, SegmentRegister};
 use device::{
-    floppy::{
-        FloppyImage,
-        d88::{D88Sector, SectorDefect},
-    },
-    floppy_drive::{TrackEncoding, disk_access::recorded_density},
-    upd765a_fdc::{
-        CMD_READ_DATA, CMD_READ_DIAGNOSTIC, ST3_READY, ST3_TWO_SIDE, ST3_WRITE_PROTECT,
-        sequencer::{MAX_SIZE_CODE, data_field_read_bytes},
-    },
+    floppy_drive::TrackEncoding,
+    upd765a_fdc::{ST3_READY, ST3_TWO_SIDE, ST3_WRITE_PROTECT},
 };
 
 use super::{
-    super::{
-        Pc9801Bus,
-        fdc_execution::{BIOS_FLAG, bios_media_density},
-    },
+    super::{Pc9801Bus, fdc_execution::BIOS_FLAG},
     FLAGS_CARRY,
-    floppy_transfer::{FDD_RESULT_NOT_READY, FDD_RESULT_WRITE_PROTECTED},
+    floppy_transfer::FDD_RESULT_NOT_READY,
 };
-use crate::{
-    TraceSink,
-    memory::{FORMAT_TABLE_2DD, FORMAT_TABLE_2HD, FORMAT_TABLE_1440K},
-};
+use crate::{TraceSink, memory::FORMAT_TABLE_1440K};
 
 /// INT 1Bh floppy result of a sector whose ID field has a CRC error.
 pub(super) const FDD_RESULT_ID_CRC_ERROR: u8 = 0xA0;
@@ -57,9 +44,6 @@ pub(super) const FDD_RESULT_DMA_BOUNDARY: u8 = 0x20;
 /// access.
 pub(super) const FDD_RESULT_EQUIPMENT_CHECK: u8 = 0x40;
 
-/// Attempts of an INT 1Bh floppy read ID with retries.
-const FDD_READ_ID_ATTEMPTS: usize = 8;
-
 /// Slave PIC mask bit of IRQ 10, the interrupt of the 640 KB FDC.
 pub(super) const SLAVE_PIC_MASK_FDC_640K: u8 = 0x04;
 
@@ -73,10 +57,10 @@ pub(in crate::bus) const F2DD_POINTER: usize = 0x05CC;
 pub(in crate::bus) const F2HD_POINTER: usize = 0x05F8;
 
 /// Work area address of the 640 KB drive modes in the 1 MB interface mode.
-const F2HD_MODE: usize = 0x0493;
+pub(in crate::bus) const F2HD_MODE: usize = 0x0493;
 
 /// Work area address of the 640 KB drive modes in the 640 KB interface mode.
-const F2DD_MODE: usize = 0x05CA;
+pub(in crate::bus) const F2DD_MODE: usize = 0x05CA;
 
 /// BIOS flag of the attention interrupts in the 640 KB interface mode.
 pub(super) const BIOS_FLAG_ATTENTION_INTERRUPT: u8 = 0x04;
@@ -111,69 +95,6 @@ pub(super) const FORMAT_TABLE_FORMAT_SECTORS: u16 = 2;
 /// Offset of the gap 3 of a format in a format table entry.
 pub(super) const FORMAT_TABLE_FORMAT_GAP3: u16 = 3;
 
-/// Returns whether a BIOS device type names a drive with 40 cylinders.
-const fn fdd_drive_has_40_cylinders(device: u8) -> bool {
-    device & 0xF0 == 0x50
-}
-
-/// Registers of an INT 1Bh floppy call.
-pub(in crate::bus) struct FddCall {
-    /// Command and its MT, MF, retry and seek bits in AH.
-    pub(in crate::bus) command: u8,
-    /// Device type and unit number in AL.
-    pub(in crate::bus) device: u8,
-    /// Transfer size in BX.
-    pub(in crate::bus) transfer_bytes: u16,
-    /// Cylinder number in CL.
-    pub(in crate::bus) cylinder: u8,
-    /// Head number in DH.
-    pub(in crate::bus) head: u8,
-    /// Record number, or the fill byte of a format, in DL.
-    pub(in crate::bus) record: u8,
-    /// Size code in CH.
-    pub(in crate::bus) size_code: u8,
-    /// Linear address of the buffer ES:BP.
-    pub(in crate::bus) buffer_address: u32,
-}
-
-/// Sector that an INT 1Bh floppy read or write transfers next.
-struct FddSectorPosition {
-    /// Track under the selected head.
-    track_index: usize,
-    /// Cylinder number of the wanted ID field.
-    cylinder: u8,
-    /// Head number of the wanted ID field.
-    head: u8,
-    /// Record number of the wanted ID field.
-    record: u8,
-    /// Size code of the wanted ID field.
-    size_code: u8,
-    /// Record number of the last sector of a track, the EOT of the FDC.
-    end_of_track: u8,
-    /// Whether the transfer continues on head 1 after head 0.
-    multi_track: bool,
-}
-
-impl FddSectorPosition {
-    /// Advances to the next sector after a transferred one. The sector with
-    /// the EOT record number ends the track. A multi-track transfer on head 0
-    /// continues with record 1 of head 1. Returns `false` at the end of the
-    /// cylinder.
-    fn advance(&mut self) -> bool {
-        if self.record != self.end_of_track {
-            self.record = self.record.wrapping_add(1);
-            return true;
-        }
-        if !self.multi_track || self.track_index & 1 != 0 {
-            return false;
-        }
-        self.track_index |= 1;
-        self.head ^= 1;
-        self.record = 1;
-        true
-    }
-}
-
 impl<T: TraceSink> Pc9801Bus<T> {
     /// Runs INT 1Bh. The carry flag of the CPU tells the ROM stub whether the
     /// call continues in steps.
@@ -187,34 +108,29 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // SASI/IDE: DA high nibble 0x80 or 0x00.
             0x80 | 0x00 => self.int1bh_hdd(cpu, function),
             // FDD: all known DA high nibbles for 1MB, 640KB, and 320KB FDCs.
-            0x90 | 0x10 | 0x30 | 0xB0 | 0x70 | 0xF0 | 0x50 => self.int1bh_fdd(cpu, function),
+            0x90 | 0x10 | 0x30 | 0xB0 | 0x70 | 0xF0 | 0x50 => self.int1bh_fdd(cpu),
             _ => self.write_result_ah_cf(cpu, 0x40),
         }
     }
 
-    /// Runs an INT 1Bh floppy command. A command for an FDC that answers on its
-    /// ports runs in steps on the FDC. A command for the 320 KB drive or for
-    /// the other FDC of the PC-9801F accesses the disk image at once.
-    fn int1bh_fdd(&mut self, cpu: &mut impl Cpu, function: u8) {
+    /// Starts an INT 1Bh floppy call. The call runs in steps on the FDC unless
+    /// the BIOS rejects it.
+    fn int1bh_fdd(&mut self, cpu: &mut impl Cpu) {
         if self.fdd_call_rejected(cpu.al()) {
             self.write_result_ah_cf(cpu, FDD_RESULT_EQUIPMENT_CHECK);
-            return;
-        }
-        if self.floppy_call_reaches_fdc(cpu.al()) {
+        } else {
             Self::request_floppy_steps(cpu);
-            return;
         }
-        let result_ah = self.int1bh_fdd_dispatch(cpu, function);
-        self.write_result_ah_cf(cpu, result_ah);
     }
 
     /// Returns whether the BIOS rejects every call for a device type. The BIOS
     /// of the models with dual mode drives accepts only the device types of the
     /// active interface. A masked interrupt of the FDC rejects the call where
-    /// the BIOS of the model checks it.
-    fn fdd_call_rejected(&self, device: u8) -> bool {
+    /// the BIOS of the model checks it. The PC-9801F has drives for the device
+    /// types 50h, 70h and 90h.
+    pub(super) fn fdd_call_rejected(&self, device: u8) -> bool {
         if !self.machine_model.has_dual_mode_floppy_drives() {
-            return false;
+            return !matches!(device & 0xF0, 0x50 | 0x70 | 0x90);
         }
         let interface_is_1mb = self.floppy.port_exc_is_1mb();
         let interface_is_active = match device & 0xF0 {
@@ -226,94 +142,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
             || self.floppy_interrupt_is_required(device) && self.floppy_interrupt_is_masked(device)
     }
 
-    fn int1bh_fdd_dispatch(&mut self, cpu: &mut impl Cpu, function: u8) -> u8 {
-        let drive = (cpu.al() & 0x03) as usize;
-        let ah = cpu.ah();
-
-        let devtype = cpu.al() & 0xF0;
-        if self.machine_model == MachineModel::PC9801F && !matches!(devtype, 0x50 | 0x70 | 0x90) {
-            return FDD_RESULT_EQUIPMENT_CHECK;
-        }
-
-        let mut call = FddCall {
-            command: ah,
-            device: cpu.al(),
-            transfer_bytes: cpu.bx(),
-            cylinder: cpu.cl(),
-            head: cpu.dh(),
-            record: cpu.dl(),
-            size_code: cpu.ch(),
-            buffer_address: self.hle_linear_address(cpu, SegmentRegister::ES, u32::from(cpu.bp())),
-        };
-        match function {
-            0x00 => {
-                if ah & 0x10 != 0 {
-                    self.fdd_seek_cylinder[drive] = cpu.cl();
-                }
-                0x00
-            }
-            0x03 => {
-                let da = cpu.al();
-                let devtype = da & 0xF0;
-                let is_1mb = matches!(devtype, 0x90 | 0x30 | 0xB0 | 0x10);
-                let equip = if is_1mb {
-                    u16::from(self.floppy.fdc_1mb().state.drive_equipped & 0x0F)
-                } else {
-                    u16::from(self.floppy.fdc_640k().state.drive_equipped & 0x0F)
-                };
-                let mut disk_equip = self.ram_read_u16(0x055C);
-                if is_1mb {
-                    disk_equip = (disk_equip & 0xFFF0) | equip;
-                } else {
-                    disk_equip = (disk_equip & 0x0FFF) | (equip << 12);
-                }
-                self.ram_write_u16(0x055C, disk_equip);
-
-                0x00
-            }
-            0x04 => {
-                if !self.floppy.has_drive(drive) {
-                    FDD_RESULT_NOT_READY
-                } else if self.floppy.is_write_protected(drive) {
-                    SENSE_WRITE_PROTECTED | SENSE_TWO_SIDES
-                } else {
-                    SENSE_TWO_SIDES
-                }
-            }
-            0x05 => self.int1bh_fdd_write(&call, drive),
-            0x02 => self.int1bh_fdd_read_diagnostic(&call, drive),
-            0x06 => self.int1bh_fdd_read(&call, drive),
-            0x07 => {
-                // Recalibrate: seek to cylinder 0 (always succeeds).
-                self.fdd_seek_cylinder[drive] = 0;
-                0x00
-            }
-            0x0A => {
-                let result = self.int1bh_fdd_read_id(&mut call, drive);
-                cpu.set_cl(call.cylinder);
-                cpu.set_dh(call.head);
-                cpu.set_dl(call.record);
-                cpu.set_ch(call.size_code);
-                result
-            }
-            0x01 => self.int1bh_fdd_verify(&call, drive),
-            0x0D => self.int1bh_fdd_format(&call, drive),
-            0x0E => 0x00,
-            _ => FDD_RESULT_EQUIPMENT_CHECK,
-        }
-    }
-
     /// Returns the work area address of the 640 KB drive modes of the interface
-    /// that a device type uses. The PC-9801F has no such modes. Device types
-    /// 30h and B0h need 1.44 MB drives.
+    /// that a device type uses. Device types 30h and B0h need 1.44 MB drives.
     pub(super) fn fdd_mode_address(&self, device: u8) -> Option<usize> {
-        if !self.machine_model.has_dual_mode_floppy_drives() {
-            return None;
-        }
         match device & 0xF0 {
             0x10 | 0x90 => Some(F2HD_MODE),
             0x30 | 0xB0 if self.machine_model.has_1440k_floppy_drives() => Some(F2HD_MODE),
-            0x70 | 0xF0 => Some(F2DD_MODE),
+            0x50 | 0x70 | 0xF0 => Some(F2DD_MODE),
             _ => None,
         }
     }
@@ -321,12 +156,15 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Stores the drive modes of the INT 1Bh functions 0Eh and 8Eh. The low
     /// nibble of `al` holds one bit per unit. 0Eh sets the modes for two sides
     /// and 8Eh sets the modes for 80 cylinders. The next call of each unit
-    /// starts with a recalibration.
+    /// starts with a recalibration. The separate 640 KB drives of the PC-9801F
+    /// need none.
     pub(super) fn set_fdd_operation_mode(&mut self, ah: u8, al: u8) {
         let Some(address) = self.fdd_mode_address(al) else {
             return;
         };
-        self.request_floppy_recalibration(al);
+        if self.machine_model.has_dual_mode_floppy_drives() || address == F2HD_MODE {
+            self.request_floppy_recalibration(al);
+        }
         let mode = &mut self.memory.state.ram[address];
         *mode = if ah & 0x80 != 0 {
             *mode & 0x0F | al << 4
@@ -351,18 +189,18 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Returns the mode bits of the INT 1Bh sense of a ready drive. Bit 0
-    /// reports the two side signal of ST3. The 640 KB device types of the dual
-    /// mode drives take it from the work area, together with the mode for 80
-    /// cylinders in bit 2. Device type 70h reports disabled attention
-    /// interrupts in bit 1.
+    /// reports the two side signal of ST3. The 640 KB device types take it from
+    /// the work area, together with the mode for 80 cylinders in bit 2. Bit 1
+    /// reports disabled attention interrupts of the 640 KB interface.
     fn fdd_sense_mode(&self, device: u8, status: u8) -> u8 {
         let mode_address = match (device & 0xF0, self.fdd_mode_address(device)) {
-            (0x10 | 0x70, Some(address)) => address,
+            (0x10 | 0x50 | 0x70, Some(address)) => address,
             _ if status & ST3_TWO_SIDE != 0 => return SENSE_TWO_SIDES,
             _ => return 0x00,
         };
         let ram = &self.memory.state.ram;
-        let attention_enabled = ram[BIOS_FLAG] & BIOS_FLAG_ATTENTION_INTERRUPT != 0;
+        let attention_enabled = self.machine_model.has_dual_mode_floppy_drives()
+            && ram[BIOS_FLAG] & BIOS_FLAG_ATTENTION_INTERRUPT != 0;
         let attention = if mode_address == F2DD_MODE && !attention_enabled {
             SENSE_NO_ATTENTION
         } else {
@@ -370,7 +208,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         };
         let mode = ram[mode_address] >> (device & 0x03);
         let sides = if mode & 0x01 != 0 { SENSE_TWO_SIDES } else { 0 };
-        let cylinders = if mode & 0x10 != 0 {
+        let cylinders = if mode & 0x10 != 0 && device & 0xF0 != 0x50 {
             SENSE_80_CYLINDERS
         } else {
             0
@@ -382,7 +220,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// The bits are independent of the disk. 84h and C4h report a drive for
     /// 1 MB and 640 KB disks in bit 3. C4h reports a drive with 1.44 MB access
     /// in bit 2 for the device types of the 1 MB interface.
-    pub(in crate::bus) fn fdd_sense_capabilities(&self, command: u8, device: u8) -> u8 {
+    pub(super) fn fdd_sense_capabilities(&self, command: u8, device: u8) -> u8 {
         let equipped = self.floppy.fdc_1mb().state.drive_equipped & (1 << (device & 0x03)) != 0;
         let device_uses_1mb_interface = matches!(device & 0xF0, 0x10 | 0x30 | 0x90 | 0xB0);
         if !self.machine_model.has_dual_mode_floppy_drives() || !equipped || command & 0x8F != 0x84
@@ -399,250 +237,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    /// Runs the INT 1Bh write (05h). The terminal count ends a transfer inside
-    /// its last sector. The FDC writes 00h to the rest of that sector.
-    pub(in crate::bus) fn int1bh_fdd_write(&mut self, call: &FddCall, drive: usize) -> u8 {
-        let track_index = self.fdd_position_head(call, drive);
-        if !self.floppy.has_drive(drive) {
-            return 0x60;
-        }
-        if self.floppy.is_write_protected(drive) {
-            return FDD_RESULT_WRITE_PROTECTED;
-        }
-        let sector_size = Self::fdd_sector_size(call);
-        let Some(size) = Self::fdd_dma_length(call) else {
-            return FDD_RESULT_DMA_BOUNDARY;
-        };
-        let buffer_address = call.buffer_address;
-        let mut position = self.fdd_first_sector(call, track_index);
-
-        let mut offset = 0usize;
-        for sector_index in 0..size.div_ceil(sector_size) {
-            if sector_index > 0 && !position.advance() {
-                return FDD_RESULT_END_OF_CYLINDER;
-            }
-            let Some((track_index, slot)) = self.fdd_find_sector(call, drive, &position) else {
-                return self.fdd_missing_sector_result(call, drive, &position);
-            };
-            let id_mark_missing = self
-                .floppy
-                .sector_at_index(drive, track_index, slot)
-                .is_some_and(|sector| sector.defect() == SectorDefect::NoIdAddressMark);
-            if id_mark_missing {
-                return FDD_RESULT_MISSING_ADDRESS_MARK;
-            }
-            let transfer = (size - offset).min(sector_size);
-            let mut data = vec![0u8; sector_size];
-            for (index, byte) in data.iter_mut().take(transfer).enumerate() {
-                *byte = self.read_mem_byte(buffer_address + (offset + index) as u32);
-            }
-            self.floppy
-                .write_sector_at(drive, track_index, slot, &data, false);
-            offset += transfer;
-        }
-        0x00
-    }
-
-    /// Runs the INT 1Bh read (06h).
-    pub(in crate::bus) fn int1bh_fdd_read(&mut self, call: &FddCall, drive: usize) -> u8 {
-        self.fdd_read_sectors(call, drive, true)
-    }
-
-    /// Runs the INT 1Bh verify (01h). It reads the sectors without a transfer
-    /// to memory.
-    pub(in crate::bus) fn int1bh_fdd_verify(&mut self, call: &FddCall, drive: usize) -> u8 {
-        self.fdd_read_sectors(call, drive, false)
-    }
-
-    /// Reads the sectors of a read or a verify. `transfer_to_memory` selects
-    /// whether their data goes to the buffer of the call.
-    fn fdd_read_sectors(&mut self, call: &FddCall, drive: usize, transfer_to_memory: bool) -> u8 {
-        let track_index = self.fdd_position_head(call, drive);
-        if !self.floppy.has_drive(drive) {
-            return 0x60;
-        }
-        let sector_size = Self::fdd_sector_size(call);
-        let Some(size) = Self::fdd_dma_length(call) else {
-            return FDD_RESULT_DMA_BOUNDARY;
-        };
-        let buffer_address = call.buffer_address;
-        let mut position = self.fdd_first_sector(call, track_index);
-
-        let mut offset = 0usize;
-        for sector_index in 0..size.div_ceil(sector_size) {
-            if sector_index > 0 && !position.advance() {
-                return FDD_RESULT_END_OF_CYLINDER;
-            }
-            let Some((defect, data)) = self.fdd_read_sector(call, drive, &position) else {
-                return self.fdd_missing_sector_result(call, drive, &position);
-            };
-            match defect {
-                SectorDefect::NoIdAddressMark => return FDD_RESULT_MISSING_ADDRESS_MARK,
-                SectorDefect::IdCrcError => return FDD_RESULT_ID_CRC_ERROR,
-                SectorDefect::NoDataAddressMark => return FDD_RESULT_NO_DATA_ADDRESS_MARK,
-                SectorDefect::None | SectorDefect::DataCrcError => {}
-            }
-            let transfer = (size - offset).min(data.len());
-            if transfer_to_memory {
-                for (index, &byte) in data.iter().take(transfer).enumerate() {
-                    self.write_mem_byte(buffer_address + (offset + index) as u32, byte);
-                }
-            }
-            if defect == SectorDefect::DataCrcError {
-                return FDD_RESULT_DATA_CRC_ERROR;
-            }
-            offset += transfer;
-        }
-        0x00
-    }
-
-    /// Runs the INT 1Bh format (0Dh). The buffer holds the C/H/R/N of each
-    /// sector. The format table gives the number of sectors. The terminal count
-    /// ends the transfer after BX bytes. The FDC records 00h for the ID bytes
-    /// after the terminal count.
-    pub(in crate::bus) fn int1bh_fdd_format(&mut self, call: &FddCall, drive: usize) -> u8 {
-        let (cylinder, head) = self.fdd_position_carriage(call, drive);
-        if !self.floppy.has_drive(drive) {
-            return 0x60;
-        }
-        if self.floppy.is_write_protected(drive) {
-            return FDD_RESULT_WRITE_PROTECTED;
-        }
-        let Some(transfer_bytes) = Self::fdd_dma_length(call) else {
-            return FDD_RESULT_DMA_BOUNDARY;
-        };
-        let sector_count = u32::from(self.fdd_format_table_byte(
-            call.command,
-            call.device,
-            call.size_code,
-            FORMAT_TABLE_FORMAT_SECTORS,
-        ));
-        let mut identifier_byte = |index: u32| {
-            if index < transfer_bytes as u32 {
-                self.read_mem_byte(call.buffer_address + index)
-            } else {
-                0x00
-            }
-        };
-        let identifiers: Vec<(u8, u8, u8, u8)> = (0..sector_count)
-            .map(|sector| {
-                let base = sector * 4;
-                (
-                    identifier_byte(base),
-                    identifier_byte(base + 1),
-                    identifier_byte(base + 2),
-                    identifier_byte(base + 3),
-                )
-            })
-            .collect();
-        let mfm = Self::fdd_command_encoding(call.command, call.device) == TrackEncoding::Mfm;
-        let (size_code, fill_byte) = (call.size_code, call.record);
-        if fdd_drive_has_40_cylinders(call.device) {
-            let track_index = usize::from(cylinder) * 2 + usize::from(head);
-            self.floppy
-                .format_track(drive, track_index, &identifiers, size_code, fill_byte, mfm);
-        } else {
-            self.floppy.format_track_under_head(
-                drive,
-                cylinder,
-                head,
-                &identifiers,
-                size_code,
-                fill_byte,
-                mfm,
-            );
-        }
-        0x00
-    }
-
-    /// Runs the INT 1Bh read ID (0Ah). Each call returns the next readable ID of
-    /// the track in recording order. The disk must have the density of the
-    /// device type in AL and the ID the recording mode of the call. An ID with
-    /// a CRC error starts a retry with the next ID. Bit 5 of AH turns the
-    /// retries off. The last ID is returned with the error.
-    pub(in crate::bus) fn int1bh_fdd_read_id(&mut self, call: &mut FddCall, drive: usize) -> u8 {
-        let track_index = self.fdd_position_head(call, drive);
-        if !self.floppy.has_drive(drive) {
-            return 0x60;
-        }
-        let slots = self.fdd_readable_slots(call, drive, track_index);
-        if slots.is_empty() {
-            return FDD_RESULT_MISSING_ADDRESS_MARK;
-        }
-        let attempts = if call.command & 0x20 != 0 {
-            1
-        } else {
-            FDD_READ_ID_ATTEMPTS
-        };
-        for _ in 0..attempts {
-            let index = self.fdd_read_id_index[drive] % slots.len();
-            self.fdd_read_id_index[drive] = (index + 1) % slots.len();
-            let Some(sector) = self
-                .floppy
-                .sector_at_index(drive, track_index, slots[index])
-            else {
-                return FDD_RESULT_MISSING_ADDRESS_MARK;
-            };
-            call.cylinder = sector.cylinder;
-            call.head = sector.head;
-            call.record = sector.record;
-            call.size_code = sector.size_code;
-            if sector.defect() != SectorDefect::IdCrcError {
-                return 0x00;
-            }
-        }
-        FDD_RESULT_ID_CRC_ERROR
-    }
-
-    /// Positions the carriage of the drive at once and returns its cylinder and
-    /// the selected head.
-    fn fdd_position_carriage(&mut self, call: &FddCall, drive: usize) -> (u8, u8) {
-        self.position_floppy_at_once(call.command, call.device, call.cylinder);
-        let head = (call.head ^ (call.device >> 2)) & 1;
-        let cylinder = if self.floppy_call_reaches_fdc(call.device) {
-            self.floppy_drives[drive].resting_cylinder()
-        } else {
-            self.fdd_seek_cylinder[drive]
-        };
-        (cylinder, head)
-    }
-
-    /// Positions the head of the drive at once and returns the image track under
-    /// it. The image numbers its tracks by the cylinders of a 40-cylinder
-    /// drive.
-    fn fdd_position_head(&mut self, call: &FddCall, drive: usize) -> usize {
-        let (cylinder, head) = self.fdd_position_carriage(call, drive);
-        match self.floppy.drive(drive) {
-            Some(image) if !fdd_drive_has_40_cylinders(call.device) => {
-                image.track_index_under_head(cylinder, head)
-            }
-            _ => usize::from(cylinder) * 2 + usize::from(head),
-        }
-    }
-
-    /// Returns the first sector of a read or write on the track under the head.
-    fn fdd_first_sector(&mut self, call: &FddCall, track_index: usize) -> FddSectorPosition {
-        FddSectorPosition {
-            track_index,
-            cylinder: call.cylinder,
-            head: call.head,
-            record: call.record,
-            size_code: call.size_code,
-            end_of_track: self.fdd_format_table_byte(
-                call.command,
-                call.device,
-                call.size_code,
-                FORMAT_TABLE_END_OF_TRACK,
-            ),
-            multi_track: call.command & 0x80 != 0,
-        }
-    }
-
     /// Returns the byte at `field` of a format table entry. The device type and
     /// the drive in AL, the size code in CH and the recording mode in AH select
     /// the entry. Far pointers in the work area locate the tables of 1 MB and
-    /// 640 KB. The work area of the PC-9801F holds no pointers. The 1.44 MB
-    /// table has no pointer on any model. The 320 KB drive has the sector
+    /// 640 KB. The 1.44 MB table has no pointer. The 320 KB drive has the sector
     /// counts of the 640 KB table.
     pub(super) fn fdd_format_table_byte(
         &mut self,
@@ -656,28 +254,22 @@ impl<T: TraceSink> Pc9801Bus<T> {
             TrackEncoding::Fm => FORMAT_TABLE_FM_ENTRY,
         };
         let entry = u16::from(size_code) * FORMAT_TABLE_SIZE_CODE_STRIDE + mode_entry + field;
-        let constant_entry = |table: &[u8; 32]| table.get(usize::from(entry)).copied().unwrap_or(0);
-        let (pointer, constant_table) = match device & 0xF0 {
-            0x30 | 0xB0 => return constant_entry(&FORMAT_TABLE_1440K),
-            0x10 | 0x50 | 0x70 => (F2DD_POINTER, &FORMAT_TABLE_2DD),
-            _ => (F2HD_POINTER, &FORMAT_TABLE_2HD),
-        };
-        match self.machine_model {
-            MachineModel::PC9801F => constant_entry(constant_table),
-            MachineModel::PC9801VM
-            | MachineModel::PC9801VX
-            | MachineModel::PC9801RS
-            | MachineModel::PC9801RA
-            | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => {
-                let offset = self
-                    .ram_read_u16(pointer)
-                    .wrapping_add(u16::from(device & 0x03) * 2);
-                let base = u32::from(self.ram_read_u16(pointer + 2)) << 4;
-                let table = self.read_mem_word(base + u32::from(offset));
-                self.read_mem_byte(base + u32::from(table.wrapping_add(entry)))
+        let pointer = match device & 0xF0 {
+            0x30 | 0xB0 => {
+                return FORMAT_TABLE_1440K
+                    .get(usize::from(entry))
+                    .copied()
+                    .unwrap_or(0);
             }
-        }
+            0x10 | 0x50 | 0x70 => F2DD_POINTER,
+            _ => F2HD_POINTER,
+        };
+        let offset = self
+            .ram_read_u16(pointer)
+            .wrapping_add(u16::from(device & 0x03) * 2);
+        let base = u32::from(self.ram_read_u16(pointer + 2)) << 4;
+        let table = self.read_mem_word(base + u32::from(offset));
+        self.read_mem_byte(base + u32::from(table.wrapping_add(entry)))
     }
 
     /// Returns the recording mode in the MF bit of AH. The calls of the 320 KB
@@ -688,241 +280,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
         } else {
             TrackEncoding::Fm
         }
-    }
-
-    /// Runs the INT 1Bh diagnostic read (02h), the READ DIAGNOSTIC of the
-    /// FDC. A read that the image records as a special read returns the
-    /// recorded data and result. Any other read starts at the first sector
-    /// after the index mark, whatever DL holds, and transfers the data field of
-    /// each sector with a readable ID in recording order until BX bytes. Each
-    /// field gives 128 bytes shifted left by the N of CH. ID and data CRC
-    /// errors and deleted data marks do not end the read. The result reports
-    /// them. The read ends at the last sector of the track, the EOT of the
-    /// command.
-    pub(in crate::bus) fn int1bh_fdd_read_diagnostic(
-        &mut self,
-        call: &FddCall,
-        drive: usize,
-    ) -> u8 {
-        let track_index = self.fdd_position_head(call, drive);
-        if !self.floppy.has_drive(drive) {
-            return 0x60;
-        }
-        let field_length = Self::fdd_sector_size(call);
-        let buffer_address = call.buffer_address;
-        let Some(size) = Self::fdd_dma_length(call) else {
-            return FDD_RESULT_DMA_BOUNDARY;
-        };
-        let encoding = Self::fdd_command_encoding(call.command, call.device);
-        let special_slot = self.floppy.find_special_read_slot(
-            drive,
-            track_index,
-            CMD_READ_DIAGNOSTIC,
-            call.cylinder,
-            call.head,
-            call.record,
-            call.size_code,
-        );
-        let slots = match special_slot {
-            Some(slot) => vec![slot],
-            None => self.fdd_readable_slots(call, drive, track_index),
-        };
-        if slots.is_empty() {
-            return FDD_RESULT_MISSING_ADDRESS_MARK;
-        }
-
-        let mut id_crc_error = false;
-        let mut data_crc_error = false;
-        let mut control_mark = false;
-        let mut offset = 0usize;
-        for slot in slots {
-            if offset == size {
-                break;
-            }
-            let Some(defect) = self
-                .floppy
-                .sector_or_special_read(drive, track_index, slot)
-                .map(D88Sector::defect)
-            else {
-                break;
-            };
-            if defect == SectorDefect::NoIdAddressMark {
-                return FDD_RESULT_MISSING_ADDRESS_MARK;
-            }
-            if defect == SectorDefect::NoDataAddressMark {
-                return FDD_RESULT_NO_DATA_ADDRESS_MARK;
-            }
-            let Some((sector, data)) = self.floppy.read_sector_at_index(
-                drive,
-                track_index,
-                slot,
-                &mut self.floppy_drives[drive],
-            ) else {
-                break;
-            };
-            let deleted_mark = sector.has_deleted_mark();
-            id_crc_error |= defect == SectorDefect::IdCrcError;
-            data_crc_error |= defect == SectorDefect::DataCrcError;
-            control_mark |= deleted_mark;
-            let length = field_length.min(size - offset);
-            let field = data_field_read_bytes(data, deleted_mark, encoding, length).into_owned();
-            for (index, &byte) in field.iter().enumerate() {
-                self.write_mem_byte(buffer_address + (offset + index) as u32, byte);
-            }
-            offset += length;
-        }
-        if data_crc_error {
-            FDD_RESULT_DATA_CRC_ERROR
-        } else if id_crc_error {
-            FDD_RESULT_ID_CRC_ERROR
-        } else if offset < size {
-            FDD_RESULT_END_OF_CYLINDER
-        } else if control_mark {
-            FDD_RESULT_CONTROL_MARK
-        } else {
-            0x00
-        }
-    }
-
-    /// Returns the disk in a drive when it was recorded with the density of the
-    /// device type in AL.
-    fn fdd_image(&self, call: &FddCall, drive: usize) -> Option<&FloppyImage> {
-        self.floppy
-            .drive(drive)
-            .filter(|image| recorded_density(image) == bios_media_density(call.device))
-    }
-
-    /// Returns whether the call can read a sector in its recording mode.
-    fn fdd_mode_matches(call: &FddCall, sector: &D88Sector) -> bool {
-        let encoding = Self::fdd_command_encoding(call.command, call.device);
-        sector.readable_in_mode(encoding == TrackEncoding::Mfm)
-    }
-
-    /// Returns the slots of the sectors on a track whose ID field the call can
-    /// read: the density, the recording mode and the ID address mark fit.
-    fn fdd_readable_slots(&self, call: &FddCall, drive: usize, track_index: usize) -> Vec<usize> {
-        let Some(image) = self.fdd_image(call, drive) else {
-            return Vec::new();
-        };
-        (0..image.sector_count(track_index))
-            .filter(|&slot| {
-                image
-                    .sector_at_index(track_index, slot)
-                    .is_some_and(|sector| {
-                        sector.defect() != SectorDefect::NoIdAddressMark
-                            && Self::fdd_mode_matches(call, sector)
-                    })
-            })
-            .collect()
-    }
-
-    /// Finds the sector at `position` near its track and returns its track
-    /// index and slot, or `None` when the disk holds no such sector in the
-    /// density and the recording mode of the call. A copy with a readable ID
-    /// address mark wins over a copy without one.
-    fn fdd_find_sector(
-        &self,
-        call: &FddCall,
-        drive: usize,
-        position: &FddSectorPosition,
-    ) -> Option<(usize, usize)> {
-        let image = self.fdd_image(call, drive)?;
-        let (track_index, _) = image.find_readable_sector_slot_near_track_index(
-            position.track_index,
-            position.cylinder,
-            position.head,
-            position.record,
-            position.size_code,
-        )?;
-        let copies = (0..image.sector_count(track_index)).filter_map(|slot| {
-            let sector = image.sector_at_index(track_index, slot)?;
-            let wanted = sector.cylinder == position.cylinder
-                && sector.head == position.head
-                && sector.record == position.record
-                && sector.size_code == position.size_code
-                && Self::fdd_mode_matches(call, sector);
-            wanted.then_some((slot, sector.defect() == SectorDefect::NoIdAddressMark))
-        });
-        let (slot, _) = copies.min_by_key(|&(_, id_mark_missing)| id_mark_missing)?;
-        Some((track_index, slot))
-    }
-
-    /// Reads the floppy sector at `position` and returns its defect and the
-    /// data the read returns, or `None` when the call finds no such sector and
-    /// the disk records no such special read. A sector with a defect that ends
-    /// the read before its data field gives no data.
-    fn fdd_read_sector(
-        &mut self,
-        call: &FddCall,
-        drive: usize,
-        position: &FddSectorPosition,
-    ) -> Option<(SectorDefect, Vec<u8>)> {
-        let (target, slot) = self.fdd_find_sector(call, drive, position).or_else(|| {
-            self.floppy
-                .find_special_read_slot(
-                    drive,
-                    position.track_index,
-                    CMD_READ_DATA,
-                    position.cylinder,
-                    position.head,
-                    position.record,
-                    position.size_code,
-                )
-                .map(|slot| (position.track_index, slot))
-        })?;
-        let defect = self
-            .floppy
-            .sector_or_special_read(drive, target, slot)?
-            .defect();
-        if matches!(
-            defect,
-            SectorDefect::NoIdAddressMark
-                | SectorDefect::IdCrcError
-                | SectorDefect::NoDataAddressMark
-        ) {
-            return Some((defect, Vec::new()));
-        }
-        let (_, data) = self.floppy.read_sector_at_index(
-            drive,
-            target,
-            slot,
-            &mut self.floppy_drives[drive],
-        )?;
-        Some((defect, data.to_vec()))
-    }
-
-    /// Returns the INT 1Bh result of a read or write whose sector at
-    /// `position` the call does not find.
-    fn fdd_missing_sector_result(
-        &self,
-        call: &FddCall,
-        drive: usize,
-        position: &FddSectorPosition,
-    ) -> u8 {
-        if self
-            .fdd_readable_slots(call, drive, position.track_index)
-            .is_empty()
-        {
-            FDD_RESULT_MISSING_ADDRESS_MARK
-        } else {
-            FDD_RESULT_NO_DATA
-        }
-    }
-
-    /// Returns the number of bytes in a sector of the size code in CH. The FDC
-    /// counts the bytes of the size code 7 for each larger size code.
-    fn fdd_sector_size(call: &FddCall) -> usize {
-        128 << call.size_code.min(MAX_SIZE_CODE)
-    }
-
-    /// Returns the number of bytes of the DMA transfer of a call. A BX of zero
-    /// transfers 64 KB. Returns `None` for a buffer that crosses a 64 KB
-    /// boundary of the address space. The DMA controller cannot cross it.
-    fn fdd_dma_length(call: &FddCall) -> Option<usize> {
-        let last_byte = call.transfer_bytes.wrapping_sub(1);
-        (call.buffer_address as u16)
-            .checked_add(last_byte)
-            .map(|_| usize::from(last_byte) + 1)
     }
 
     fn int1bh_hdd(&mut self, cpu: &mut impl Cpu, function: u8) {

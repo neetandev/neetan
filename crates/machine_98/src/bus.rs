@@ -364,7 +364,8 @@ pub(crate) struct Pc9801BusState {
     gdc_slave: device::upd7220_gdc::GdcState,
     floppy: device::upd765a_fdc::FloppyControllerState,
     three_mode_port: Option<three_mode_port::ThreeModePortState>,
-    floppy_drives: [device::floppy_drive::FloppyDriveState; 4],
+    floppy_drives: [[device::floppy_drive::FloppyDriveState; 4]; 2],
+    fdc_interrupt_interfaces: u8,
     fdc_sequencers: [device::upd765a_fdc::sequencer::FdcSequencerState; 2],
     fdd640k_hle: device::fdd640k_hle::Fdd640kHleState,
     fdd320_ppi: device::fdd320_ppi::Fdd320PpiState,
@@ -440,8 +441,6 @@ pub(crate) struct Pc9801BusState {
     simm_data: [u8; 32],
     memory_bank_063c: u8,
     cache_control_063f: u8,
-    fdd_seek_cylinder: [u8; 4],
-    fdd_read_id_index: [usize; 4],
     hle_cr0: u32,
     hle_cr3: u32,
     boot_device: u8,
@@ -472,10 +471,14 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
     floppy: FloppyController,
     /// Port 04BEh of the models with 1.44 MB floppy drives.
     three_mode_port: Option<ThreeModePort>,
-    /// The four floppy disk drives with their spindles.
-    floppy_drives: [FloppyDrive; 4],
+    /// The four floppy disk drives of each FDC interface with their spindles.
+    /// Both interfaces of dual mode drives use the first set.
+    floppy_drives: [[FloppyDrive; 4]; 2],
     /// Execution phase sequencers of the 1MB and the 640KB FDC interface.
     fdc_sequencers: [FdcSequencer; 2],
+    /// Interfaces whose interrupt the scheduled FDC interrupt event delivers.
+    /// Bit 0 is the 1 MB and bit 1 the 640 KB interface.
+    fdc_interrupt_interfaces: u8,
     /// PC-9801-09-style 640KB FDD BIOS HLE extension.
     fdd640k_hle: Fdd640kHle,
     fdd320_ppi: Fdd320Ppi,
@@ -648,10 +651,6 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
     cache_control_063f: u8,
     /// Trace sink that receives the trace events of the bus and its devices.
     tracer: T,
-    /// HLE BIOS: per-drive seek cylinder position.
-    fdd_seek_cylinder: [u8; 4],
-    /// HLE BIOS: per-drive rotating sector ID cursor for READ ID.
-    fdd_read_id_index: [usize; 4],
     /// Cached CR0 from the CPU, set before HLE dispatch.
     hle_cr0: u32,
     /// Cached CR3 from the CPU, set before HLE dispatch.
@@ -813,8 +812,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Inserts a mounted floppy into the specified drive (0-3), with the
     /// ready line changes of [`Self::insert_floppy_backed`].
     pub fn insert_mounted_floppy(&mut self, drive: usize, mounted: device::floppy::MountedFloppy) {
-        let install_fdd640k_hle = self.machine_model == MachineModel::PC9801F;
-        let interface = self.floppy.port_interface();
         let delay_cycles = device::floppy_drive::insert_delay_cycles(
             u64::from(self.clocks.cpu_clock_hz),
             FLOPPY_REVOLUTIONS_PER_MINUTE,
@@ -823,17 +820,19 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .floppy
             .insert_mounted(drive, mounted, self.current_cycle, delay_cycles);
         self.sync_floppy_arrival_event();
-        self.signal_floppy_presence_edges(interface, edges);
-        self.update_floppy_motor();
+        self.signal_floppy_presence_edges(edges);
         self.follow_fdc_spindles();
-        if let Some(floppy_drive) = self.floppy_drives.get_mut(drive) {
-            floppy_drive.change_medium();
-        }
-        if install_fdd640k_hle {
-            self.fdd640k_hle.install_rom();
-            self.update_device_pages();
-        }
+        self.change_floppy_medium(drive);
         self.invalidate_floppy_drive_caches(drive);
+    }
+
+    /// Tells a drive of both interfaces that its disk changed.
+    fn change_floppy_medium(&mut self, drive: usize) {
+        for drives in &mut self.floppy_drives {
+            if let Some(floppy_drive) = drives.get_mut(drive) {
+                floppy_drive.change_medium();
+            }
+        }
     }
 
     /// Returns whether the disk in the given drive is present. A disk on its
@@ -869,14 +868,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Takes the floppy out of the specified drive without a flush, with the
     /// ready line changes of an eject. A disk on its way never arrives.
     pub fn take_floppy(&mut self, drive: usize) -> Option<device::floppy::MountedFloppy> {
-        let interface = self.floppy.port_interface();
         let (mounted, edges) = self.floppy.take_drive(drive);
-        if let Some(floppy_drive) = self.floppy_drives.get_mut(drive) {
-            floppy_drive.change_medium();
-        }
+        self.change_floppy_medium(drive);
         self.sync_floppy_arrival_event();
-        self.signal_floppy_presence_edges(interface, edges);
-        self.update_floppy_motor();
+        self.signal_floppy_presence_edges(edges);
         self.follow_fdc_spindles();
         self.invalidate_floppy_drive_caches(drive);
         mounted
@@ -1538,12 +1533,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Returns whether the PIC has a pending IRQ for the CPU.
     pub fn has_irq_pending(&self) -> bool {
         self.pic.has_pending_irq()
-    }
-
-    /// Returns PIC master chip debug info (IRR, IMR, ISR).
-    pub fn pic_debug(&self) -> (u8, u8, u8) {
-        let c = &self.pic.state.chips[0];
-        (c.irr, c.imr, c.isr)
     }
 
     /// Returns PIT channel 0 debug info (ctrl, value, flag).
@@ -2246,7 +2235,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
             gdc_slave: self.gdc_slave.capture_state(),
             floppy: self.floppy.capture_state()?,
             three_mode_port: self.three_mode_port.as_ref().map(|port| port.state.clone()),
-            floppy_drives: std::array::from_fn(|drive| self.floppy_drives[drive].capture_state()),
+            floppy_drives: std::array::from_fn(|set| {
+                std::array::from_fn(|drive| self.floppy_drives[set][drive].capture_state())
+            }),
+            fdc_interrupt_interfaces: self.fdc_interrupt_interfaces,
             fdc_sequencers: std::array::from_fn(|interface| {
                 self.fdc_sequencers[interface].capture_state()
             }),
@@ -2352,8 +2344,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             simm_data: self.simm_data,
             memory_bank_063c: self.memory_bank_063c,
             cache_control_063f: self.cache_control_063f,
-            fdd_seek_cylinder: self.fdd_seek_cylinder,
-            fdd_read_id_index: self.fdd_read_id_index,
             hle_cr0: self.hle_cr0,
             hle_cr3: self.hle_cr3,
             boot_device: self.boot_device as u8,
@@ -2423,7 +2413,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
         for sequencer_state in &state.fdc_sequencers {
             FdcSequencer::validate_state(sequencer_state)?;
         }
-        for (drive, drive_state) in self.floppy_drives.iter().zip(&state.floppy_drives) {
+        for (drive, drive_state) in self
+            .floppy_drives
+            .iter()
+            .flatten()
+            .zip(state.floppy_drives.iter().flatten())
+        {
             drive.validate_state(drive_state)?;
         }
         let Some(dos_version) = hle_dos_version_from_state(state.dos_version) else {
@@ -2514,9 +2509,15 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.dma.state = state.dma;
             self.keyboard.state = state.keyboard;
             self.serial.state = state.serial;
-            for (drive, drive_state) in self.floppy_drives.iter_mut().zip(state.floppy_drives) {
+            for (drive, drive_state) in self
+                .floppy_drives
+                .iter_mut()
+                .flatten()
+                .zip(state.floppy_drives.into_iter().flatten())
+            {
                 drive.restore_state(drive_state);
             }
+            self.fdc_interrupt_interfaces = state.fdc_interrupt_interfaces;
             for (sequencer, sequencer_state) in
                 self.fdc_sequencers.iter_mut().zip(state.fdc_sequencers)
             {
@@ -2591,8 +2592,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.simm_data = state.simm_data;
             self.memory_bank_063c = state.memory_bank_063c;
             self.cache_control_063f = state.cache_control_063f;
-            self.fdd_seek_cylinder = state.fdd_seek_cylinder;
-            self.fdd_read_id_index = state.fdd_read_id_index;
             self.hle_cr0 = state.hle_cr0;
             self.hle_cr3 = state.hle_cr3;
             self.boot_device = match state.boot_device {

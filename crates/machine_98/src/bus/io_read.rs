@@ -257,56 +257,24 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
             }
 
-            // FDC uPD765A - 1MB interface (active when PORT EXC = 1).
-            0x90 => {
-                if self.floppy.port_exc_is_1mb() {
-                    self.read_fdc_status(0)
-                } else {
-                    0xFF
-                }
-            }
-            0x92 => {
-                if self.floppy.port_exc_is_1mb() {
-                    self.read_fdc_data(0)
-                } else {
-                    0xFF
-                }
-            }
-            0x94 => {
-                if self.floppy.port_exc_is_1mb() {
-                    FDC_1MB_INPUT_REGISTER
-                } else {
-                    0xFF
-                }
-            }
-            // FDC uPD765A - 640KB interface (active when PORT EXC = 0).
-            0xC8 => {
-                if !self.floppy.port_exc_is_1mb() {
-                    self.read_fdc_status(1)
-                } else {
-                    0xFF
-                }
-            }
-            0xCA => {
-                if !self.floppy.port_exc_is_1mb() {
-                    self.read_fdc_data(1)
-                } else {
-                    0xFF
-                }
-            }
-            0xCC => {
-                if !self.floppy.port_exc_is_1mb() {
-                    self.read_fdc_640k_input_register()
-                } else {
-                    0xFF
-                }
-            }
+            // FDC uPD765A of the 1 MB interface.
+            0x90 if self.floppy.interface_answers(0) => self.read_fdc_status(0),
+            0x92 if self.floppy.interface_answers(0) => self.read_fdc_data(0),
+            0x94 if self.floppy.interface_answers(0) => FDC_1MB_INPUT_REGISTER,
+            // FDC uPD765A of the 640 KB interface.
+            0xC8 if self.floppy.interface_answers(1) => self.read_fdc_status(1),
+            0xCA if self.floppy.interface_answers(1) => self.read_fdc_data(1),
+            0xCC if self.floppy.interface_answers(1) => self.read_fdc_640k_input_register(),
+            0x90 | 0x92 | 0x94 | 0xC8 | 0xCA | 0xCC => 0xFF,
 
             // VRAM drawing page select.
             0xA6 => self.display_control.read_access_page(),
 
-            // Dual-mode FDC interface control. Bits 0-1 give the modes in effect.
-            0xBE => (self.floppy.effective_fdc_media() & 3) | FDC_MEDIA_READ_FIXED_BITS,
+            // Interface control of the dual mode drives. Bits 0-1 give the modes.
+            0xBE if self.machine_model.has_dual_mode_floppy_drives() => {
+                (self.floppy.fdc_media() & 3) | FDC_MEDIA_READ_FIXED_BITS
+            }
+            0xBE => 0xFF,
             // Access mode of the drives with 1.44 MB access.
             0x04BE if self.three_mode_port.is_some() => {
                 let interface_is_1mb = self.floppy.port_exc_is_1mb();

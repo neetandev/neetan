@@ -9,6 +9,7 @@
 
 use common::{Cpu, MachineModel};
 use device::{
+    fdd640k_hle::{Fdd640kHle, ROM_SEGMENT},
     floppy_drive::{MediaDensity, disk_access::AccessMode},
     upd765a_fdc::{CMD_RECALIBRATE, CMD_SEEK, CMD_SENSE_DRIVE_STATUS, CMD_SPECIFY, ST3_READY},
 };
@@ -46,7 +47,7 @@ const FDD_RESULT_FIRST_RETRIED: u8 = 0x40;
 const COMMAND_WITHOUT_RETRIES: u8 = 0x20;
 
 /// AH bit that seeks before the function runs.
-pub(in crate::bus) const COMMAND_SEEKS: u8 = 0x10;
+const COMMAND_SEEKS: u8 = 0x10;
 
 /// AH bit that selects the second variant of a function.
 const COMMAND_VARIANT: u8 = 0x80;
@@ -118,7 +119,7 @@ const SYSTEM_TYPE_MOTOR_CONTROL: u8 = 0x10;
 const MOTOR_COUNTER_1MB: usize = 0x0485;
 
 /// Work area address of the motor counter of the 640 KB interface.
-const MOTOR_COUNTER_640K: usize = 0x05D7;
+pub(in crate::bus) const MOTOR_COUNTER_640K: usize = 0x05D7;
 
 /// Work area address of the start value of the motor counters.
 const MOTOR_COUNTER_RELOAD: usize = 0x05CB;
@@ -194,6 +195,9 @@ const CONTROL_RESET: u8 = 0xC8;
 /// the 640 KB interface.
 const CONTROL_RESET_AND_FORCE_READY: u8 = 0xE8;
 
+/// Control value of the FDC reset of the separate 640 KB drives.
+const CONTROL_RESET_SEPARATE_640K: u8 = 0x88;
+
 /// Control value after the FDC reset.
 const CONTROL_FORCED_READY: u8 = 0x48;
 
@@ -242,25 +246,40 @@ const BIOS_FLAG_1MB_INTERFACE: u8 = 0x02;
 /// Generation of the floppy service in the system BIOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BiosGeneration {
-    /// The PC-9801F, the PC-9801VM and the PC-9801VX. The BIOS controls the
-    /// motor only for the 640 KB interface.
+    /// The PC-9801VM and the PC-9801VX, and the 1 MB interface of the
+    /// PC-9801F. The BIOS controls the motor only for the 640 KB interface.
     Vm,
+    /// The separate 640 KB drives of the PC-9801F with the extension ROM.
+    Separate640K,
     /// The PC-9801RS and the later models. The BIOS also controls the motor of
     /// the 1 MB interface mode and has timings for the built-in drives.
     Rs,
 }
 
 impl BiosGeneration {
-    /// Returns the generation of a machine model.
-    const fn of_model(model: MachineModel) -> Self {
+    /// Returns the generation that serves an interface of a machine model.
+    const fn of_interface(model: MachineModel, interface: FloppyInterface) -> Self {
         match model {
-            MachineModel::PC9801F | MachineModel::PC9801VM | MachineModel::PC9801VX => Self::Vm,
+            MachineModel::PC9801F => match interface {
+                FloppyInterface::High => Self::Vm,
+                FloppyInterface::Double => Self::Separate640K,
+            },
+            MachineModel::PC9801VM | MachineModel::PC9801VX => Self::Vm,
             MachineModel::PC9801RS
             | MachineModel::PC9801RA
             | MachineModel::PC9821AS
             | MachineModel::PC9821AP => Self::Rs,
         }
     }
+}
+
+/// Firmware that serves a floppy call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::bus) enum FloppyService {
+    /// The INT 1Bh handler of the system BIOS.
+    SystemBios,
+    /// The extension ROM of the PC-9801F.
+    ExtensionRom,
 }
 
 /// Parameter bytes of the SPECIFY command.
@@ -278,6 +297,9 @@ const TIMING_INITIAL_DOUBLE_DENSITY_VM: SpecifyTiming = [0xD6, 0x1E];
 
 /// SPECIFY timing of the separate 640 KB drives.
 const TIMING_SEPARATE_640K: SpecifyTiming = [0xE6, 0x18];
+
+/// SPECIFY timing of the separate 640 KB drives during an initialization.
+const TIMING_INITIAL_SEPARATE_640K: SpecifyTiming = [0xD6, 0x18];
 
 /// SPECIFY timing of 1 MB disks in the built-in drives.
 const TIMING_HIGH_DENSITY_BUILT_IN: SpecifyTiming = [0xCF, 0x24];
@@ -304,7 +326,7 @@ impl FloppyInterface {
     /// Returns the interface of a BIOS device type.
     const fn of_device(device: u8) -> Self {
         match device & 0xF0 {
-            0x70 | 0xF0 => Self::Double,
+            0x50 | 0x70 | 0xF0 => Self::Double,
             _ => Self::High,
         }
     }
@@ -403,14 +425,6 @@ impl FloppyInterface {
         match self {
             Self::High => MOTOR_COUNTER_1MB,
             Self::Double => MOTOR_COUNTER_640K,
-        }
-    }
-
-    /// Returns the number of the interface on the bus.
-    const fn number(self) -> u8 {
-        match self {
-            Self::High => 0,
-            Self::Double => 1,
         }
     }
 
@@ -555,6 +569,10 @@ pub(super) struct FloppyCall {
     pub(super) interface: FloppyInterface,
     /// Unit number of the drive.
     pub(super) unit: usize,
+    /// Generation that decides the steps.
+    generation: BiosGeneration,
+    /// Firmware that runs the script.
+    service: FloppyService,
     /// Script for the ROM stub.
     pub(super) script: FloppyScript,
     /// Result of a call that ends with the step.
@@ -572,13 +590,18 @@ impl FloppyCall {
         self.frame.command & 0x0F
     }
 
-    /// Returns whether the function runs without a ready drive. The PC-9801VM
-    /// generation also checks the ready signal before a sense.
-    fn needs_no_ready_drive(&self, generation: BiosGeneration) -> bool {
+    /// Returns whether the function runs without a ready drive. The PC-9801RS
+    /// generation senses a drive without a ready check. The separate 640 KB
+    /// drives check the ready signal only for the functions that need the disk.
+    fn needs_no_ready_drive(&self) -> bool {
         match self.function() {
             FUNCTION_INITIALIZE | FUNCTION_SET_MODE => true,
-            FUNCTION_SENSE => generation == BiosGeneration::Rs,
-            _ => false,
+            FUNCTION_SENSE => self.generation == BiosGeneration::Rs,
+            function => {
+                self.generation == BiosGeneration::Separate640K
+                    && (matches!(function, FUNCTION_SEEK | FUNCTION_RECALIBRATE)
+                        || FUNCTIONS_WITHOUT_OPERATION.contains(&function))
+            }
         }
     }
 
@@ -623,19 +646,6 @@ impl FloppyCall {
 }
 
 impl<T: TraceSink> Pc9801Bus<T> {
-    /// Returns whether the FDC of a device type answers on its ports. The disk
-    /// in drive 0 selects the FDC of the PC-9801F that answers.
-    pub(super) fn floppy_call_reaches_fdc(&self, device: u8) -> bool {
-        if self.machine_model.has_dual_mode_floppy_drives() {
-            return true;
-        }
-        match device & 0xF0 {
-            0x70 => !self.floppy.port_exc_is_1mb(),
-            0x90 => self.floppy.port_exc_is_1mb(),
-            _ => false,
-        }
-    }
-
     /// Asks the ROM stub to run the INT 1Bh call in steps.
     pub(super) fn request_floppy_steps(cpu: &mut impl Cpu) {
         cpu.set_flags(cpu.flags() | FLAGS_CARRY);
@@ -654,7 +664,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let FloppyCallFrame {
             command, device, ..
         } = self.load_floppy_frame(address);
-        let Some(result) = self.run_floppy_step(address) else {
+        let Some(result) = self.run_floppy_step(address, FloppyService::SystemBios) else {
             return;
         };
         self.trace_call(
@@ -667,22 +677,63 @@ impl<T: TraceSink> Pc9801Bus<T> {
         );
     }
 
+    /// Runs the next step of a floppy call of the extension ROM. The stack
+    /// pointer addresses the script area. The first step traces the entry of the
+    /// call and the last step its exit.
+    pub(in crate::bus) fn hle_extension_rom_floppy_step(&mut self, cpu: &impl Cpu) {
+        let address = iret_stack_base(cpu).wrapping_add(SCRIPT_BYTES);
+        let FloppyCallFrame {
+            command,
+            device,
+            status_port,
+            ..
+        } = self.load_floppy_frame(address);
+        if status_port == 0 {
+            self.trace_extension_rom_call(command, device, None);
+        }
+        if let Some(result) = self.run_floppy_step(address, FloppyService::ExtensionRom) {
+            self.trace_extension_rom_call(command, device, Some(result));
+        }
+    }
+
+    /// Traces the entry of a call of the extension ROM, or its exit with a
+    /// result.
+    fn trace_extension_rom_call(&mut self, command: u8, device: u8, result: Option<u8>) {
+        let phase = match result {
+            Some(_) => common::TraceCallPhase::Exit,
+            None => common::TraceCallPhase::Enter,
+        };
+        self.trace_call(
+            common::trace_id::provider::PC98_FDD_640K,
+            common::TraceCallInterface::Named(common::trace_id::interface::EXTENSION_ROM),
+            Some(u64::from(command)),
+            Some(u64::from(device)),
+            phase,
+            result.map(u64::from),
+        );
+    }
+
     /// Runs the next step of the floppy call whose state is at the linear
     /// address `address` and stores the script for the ROM stub. Returns the
     /// result of a call that ends with the step.
-    pub(super) fn run_floppy_step(&mut self, address: u32) -> Option<u8> {
+    pub(super) fn run_floppy_step(&mut self, address: u32, service: FloppyService) -> Option<u8> {
         let frame = self.load_floppy_frame(address);
         let interface = FloppyInterface::of_device(frame.device);
         let mut call = FloppyCall {
             frame,
             interface,
             unit: usize::from(frame.device & 0x03),
+            generation: BiosGeneration::of_interface(self.machine_model, interface),
+            service,
             script: FloppyScript::new(),
             result: None,
         };
         if call.frame.status_port == 0 {
             call.frame.status_port = interface.status_port();
             call.frame.attempts = ATTEMPTS;
+            if service == FloppyService::ExtensionRom && self.fdd_call_rejected(frame.device) {
+                self.finish_floppy_call(&mut call, FDD_RESULT_EQUIPMENT_CHECK);
+            }
         }
         if call.frame.timed_out {
             self.handle_floppy_timeout(&mut call);
@@ -698,13 +749,15 @@ impl<T: TraceSink> Pc9801Bus<T> {
         call.result
     }
 
-    /// Handles an FDC that did not answer in time. An initialization continues
-    /// with its last step. Every other command starts an initialization, and
-    /// the attempt ends with a timeout after it.
+    /// Handles an FDC that did not answer in time. An initialization unmasks
+    /// the FDC interrupt and continues with its last step. Every other command
+    /// starts an initialization, and the attempt ends with a timeout after it.
     fn handle_floppy_timeout(&mut self, call: &mut FloppyCall) {
         let initializes =
             FloppyStep::from_code(call.frame.step).is_some_and(FloppyStep::is_initialization);
         if initializes {
+            call.script
+                .unmask_interrupt(call.interface.interrupt_mask());
             call.next(FloppyStep::InitializeEnd);
         } else if call.frame.command != 0 {
             call.frame.reinitializes = true;
@@ -783,7 +836,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             FloppyStep::RecalibrateEnd => {
                 self.store_floppy_track_zero(call);
-                self.fdd_seek_cylinder[call.unit] = 0;
                 self.finish_floppy_attempt(call, call.frame.input);
             }
             FloppyStep::InitializeMask => self.mask_floppy_initialization(call),
@@ -802,6 +854,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     call.frame.on_cylinder = false;
                     FDD_RESULT_TIME_OUT
                 } else {
+                    if call.function() == FUNCTION_SET_MODE {
+                        self.set_fdd_operation_mode(call.frame.command, call.frame.device);
+                    }
                     0x00
                 };
                 self.finish_floppy_attempt(call, result);
@@ -814,15 +869,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// masked. The BIOS of the PC-9801VM and the PC-9801VX checks only the
     /// interrupt of the 640 KB interface.
     pub(super) fn floppy_interrupt_is_required(&self, device: u8) -> bool {
-        match FloppyInterface::of_device(device) {
-            FloppyInterface::Double => true,
-            FloppyInterface::High => match self.machine_model {
-                MachineModel::PC9801F | MachineModel::PC9801VM | MachineModel::PC9801VX => false,
-                MachineModel::PC9801RS
-                | MachineModel::PC9801RA
-                | MachineModel::PC9821AS
-                | MachineModel::PC9821AP => true,
-            },
+        let interface = FloppyInterface::of_device(device);
+        match BiosGeneration::of_interface(self.machine_model, interface) {
+            BiosGeneration::Vm => interface == FloppyInterface::Double,
+            BiosGeneration::Separate640K | BiosGeneration::Rs => true,
         }
     }
 
@@ -834,13 +884,31 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Returns whether the BIOS controls the motor of an interface. The 1 MB
     /// interface mode has the motor control after INT 1Bh function 83h.
     fn floppy_motor_is_controlled(&self, interface: FloppyInterface) -> bool {
-        match (interface, BiosGeneration::of_model(self.machine_model)) {
+        match (
+            interface,
+            BiosGeneration::of_interface(self.machine_model, interface),
+        ) {
             (FloppyInterface::Double, _) => true,
-            (FloppyInterface::High, BiosGeneration::Vm) => false,
+            (FloppyInterface::High, BiosGeneration::Vm | BiosGeneration::Separate640K) => false,
             (FloppyInterface::High, BiosGeneration::Rs) => {
                 self.memory.state.ram[SYSTEM_TYPE] & SYSTEM_TYPE_MOTOR_CONTROL != 0
             }
         }
+    }
+
+    /// Returns whether a call initializes the separate 640 KB drives, which
+    /// unmasks the FDC interrupt.
+    fn opens_floppy_interrupt(call: &FloppyCall) -> bool {
+        call.generation == BiosGeneration::Separate640K
+            && (call.function() == FUNCTION_INITIALIZE || Self::mode_starts_initialization(call))
+    }
+
+    /// Returns whether the operation mode function of a call first initializes
+    /// the FDC. 8Eh does this for the separate 640 KB drives.
+    fn mode_starts_initialization(call: &FloppyCall) -> bool {
+        call.generation == BiosGeneration::Separate640K
+            && call.function() == FUNCTION_SET_MODE
+            && call.frame.command & COMMAND_VARIANT != 0
     }
 
     /// Starts an attempt. A drive whose motor timer ran out gets time to reach
@@ -848,6 +916,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     fn begin_floppy_attempt(&mut self, call: &mut FloppyCall) {
         if self.floppy_interrupt_is_required(call.frame.device)
             && self.floppy_interrupt_is_masked(call.frame.device)
+            && !Self::opens_floppy_interrupt(call)
         {
             self.finish_floppy_attempt(call, FDD_RESULT_EQUIPMENT_CHECK);
             return;
@@ -877,8 +946,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if motor_was_off {
             return true;
         }
-        match BiosGeneration::of_model(self.machine_model) {
-            BiosGeneration::Vm => false,
+        match call.generation {
+            BiosGeneration::Vm | BiosGeneration::Separate640K => false,
             BiosGeneration::Rs => {
                 let results = call.interface.seek_results(call.unit);
                 let status = &mut self.memory.state.ram[results];
@@ -902,8 +971,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 call.read_ready_signal();
                 return;
             }
-            let generation = BiosGeneration::of_model(self.machine_model);
-            if call.interface == FloppyInterface::High && !call.needs_no_ready_drive(generation) {
+            if call.interface == FloppyInterface::High && !call.needs_no_ready_drive() {
                 self.finish_floppy_attempt(call, FDD_RESULT_NOT_READY);
                 return;
             }
@@ -916,7 +984,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
     pub(super) fn request_floppy_recalibration(&mut self, device: u8) {
         let units = FloppyInterface::of_device(device).all_unit_flags();
         self.memory.state.ram[PENDING_RECALIBRATIONS] |= units;
-        self.fdd_seek_cylinder = [0; UNITS];
     }
 
     /// Selects the access mode and the density of the device type. A density
@@ -958,56 +1025,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
             call.write_control(CONTROL_RESET_FOR_DENSITY);
             call.write_control(CONTROL_DMA_AND_MOTOR);
         }
-        if let Some(timing) = self.take_floppy_timing(device, density_changes) {
+        if let Some(timing) = self.take_floppy_timing(call.generation, device, density_changes) {
             call.script.command(CMD_SPECIFY, &timing);
-        }
-    }
-
-    /// Serves a pending recalibration and the seek of a call at once. The next
-    /// call in steps finds the head on the cylinder of the call. A call for an FDC
-    /// without ports only stores the cylinder.
-    pub(in crate::bus) fn position_floppy_at_once(
-        &mut self,
-        command: u8,
-        device: u8,
-        cylinder: u8,
-    ) {
-        let unit = usize::from(device & 0x03);
-        let seeks = command & COMMAND_SEEKS != 0;
-        if !self.floppy_call_reaches_fdc(device) {
-            if seeks {
-                self.fdd_seek_cylinder[unit] = cylinder;
-            }
-            return;
-        }
-        let flag = FloppyInterface::of_device(device).unit_flag(unit);
-        let pending = &mut self.memory.state.ram[PENDING_RECALIBRATIONS];
-        if *pending & flag != 0 {
-            *pending &= !flag;
-            self.place_floppy_head(device, 0);
-            self.fdd_seek_cylinder[unit] = 0;
-        }
-        if seeks {
-            let target = self.floppy_target_cylinder(device, cylinder);
-            self.place_floppy_head(device, target);
-            self.fdd_seek_cylinder[unit] = cylinder;
-        }
-    }
-
-    /// Places the head of a drive on a cylinder and stores the cylinder in the
-    /// FDC and in the work area.
-    fn place_floppy_head(&mut self, device: u8, cylinder: u8) {
-        let unit = usize::from(device & 0x03);
-        let interface = FloppyInterface::of_device(device);
-        self.floppy_drives[unit].place_head(cylinder);
-        self.floppy
-            .interface_fdc_mut(interface.number())
-            .state
-            .drive_cylinder[unit] = cylinder;
-        let ram = &mut self.memory.state.ram;
-        ram[interface.current_cylinder(unit)] = cylinder;
-        if interface == FloppyInterface::Double {
-            ram[interface.seek_results(unit)] = ST0_SEEK_END | unit as u8;
         }
     }
 
@@ -1020,9 +1039,15 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Returns the timing for the drive of a call when the FDC holds another
     /// one. The PC-9801RS generation notes the timing of the built-in drives in
     /// the system type flags.
-    fn take_floppy_timing(&mut self, device: u8, density_changes: bool) -> Option<SpecifyTiming> {
+    fn take_floppy_timing(
+        &mut self,
+        generation: BiosGeneration,
+        device: u8,
+        density_changes: bool,
+    ) -> Option<SpecifyTiming> {
         let density = bios_media_density(device);
-        match BiosGeneration::of_model(self.machine_model) {
+        match generation {
+            BiosGeneration::Separate640K => None,
             BiosGeneration::Vm => density_changes.then_some(match density {
                 MediaDensity::High => TIMING_HIGH_DENSITY_VM,
                 MediaDensity::Double => TIMING_DOUBLE_DENSITY_VM,
@@ -1097,14 +1122,16 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    /// Returns the drive cylinder of a disk cylinder. A 640 KB disk with 40
-    /// cylinders uses every second cylinder of the dual mode drives.
+    /// Returns the drive cylinder of a disk cylinder. A disk with 40 cylinders
+    /// uses every second cylinder of a 640 KB drive. The disks of device type 50h
+    /// have 40 cylinders. The drive mode tells it for the other device types.
     fn floppy_target_cylinder(&self, device: u8, cylinder: u8) -> u8 {
         let unit = device & 0x03;
-        let has_40_cylinders = bios_media_density(device) == MediaDensity::Double
-            && self
-                .fdd_mode_address(device)
-                .is_some_and(|address| self.memory.state.ram[address] & 0x10 << unit == 0);
+        let has_40_cylinders = device & 0xF0 == 0x50
+            || bios_media_density(device) == MediaDensity::Double
+                && self
+                    .fdd_mode_address(device)
+                    .is_some_and(|address| self.memory.state.ram[address] & 0x10 << unit == 0);
         if has_40_cylinders {
             cylinder << 1
         } else {
@@ -1113,7 +1140,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Starts the seek of a call. A drive on the wanted cylinder needs no
-    /// command.
+    /// command. The separate 640 KB drives always get the command.
     fn start_floppy_seek(&mut self, call: &mut FloppyCall) {
         if call.frame.command & COMMAND_SEEKS == 0 || call.frame.on_cylinder {
             call.next(FloppyStep::Ready);
@@ -1121,14 +1148,15 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         let target = self.floppy_target_cylinder(call.frame.device, call.frame.cylinder);
         let ram = &self.memory.state.ram;
-        let cylinder_is_known = match call.interface {
-            FloppyInterface::High => true,
-            FloppyInterface::Double => {
+        let cylinder_is_known = match (call.interface, call.generation) {
+            (_, BiosGeneration::Separate640K) => false,
+            (FloppyInterface::High, _) => true,
+            (FloppyInterface::Double, _) => {
                 ram[call.interface.seek_results(call.unit)] & ST0_SEEK_END != 0
             }
         };
         if cylinder_is_known && ram[call.interface.current_cylinder(call.unit)] == target {
-            self.complete_floppy_seek(call);
+            Self::complete_floppy_seek(call);
             return;
         }
         let parameters = [call.head_and_unit(), target];
@@ -1146,14 +1174,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if result >= FDD_RESULT_FIRST_ERROR {
             self.finish_floppy_attempt(call, result);
         } else {
-            self.complete_floppy_seek(call);
+            Self::complete_floppy_seek(call);
         }
     }
 
     /// Notes that the drive is on the wanted cylinder. The later attempts of
     /// the call keep the cylinder until a recalibration.
-    fn complete_floppy_seek(&mut self, call: &mut FloppyCall) {
-        self.fdd_seek_cylinder[call.unit] = call.frame.cylinder;
+    fn complete_floppy_seek(call: &mut FloppyCall) {
         call.frame.on_cylinder = true;
         call.next(FloppyStep::Ready);
     }
@@ -1162,10 +1189,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// function. With attention interrupts the FDC sees the ready signal itself
     /// and reports a drive that is not ready.
     fn start_floppy_ready_check(&mut self, call: &mut FloppyCall) {
-        let attention_enabled =
-            self.memory.state.ram[BIOS_FLAG] & BIOS_FLAG_ATTENTION_INTERRUPT != 0;
+        let attention_enabled = call.generation != BiosGeneration::Separate640K
+            && self.memory.state.ram[BIOS_FLAG] & BIOS_FLAG_ATTENTION_INTERRUPT != 0;
         if call.interface == FloppyInterface::High
-            || call.needs_no_ready_drive(BiosGeneration::of_model(self.machine_model))
+            || call.needs_no_ready_drive()
             || attention_enabled
         {
             call.next(FloppyStep::Function);
@@ -1193,6 +1220,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 call.script.read_result();
                 call.next(FloppyStep::EndSense);
             }
+            FUNCTION_SET_MODE if Self::mode_starts_initialization(call) => {
+                call.next(FloppyStep::InitializeMask);
+            }
             FUNCTION_SET_MODE => {
                 self.set_fdd_operation_mode(call.frame.command, call.frame.device);
                 call.next(FloppyStep::Complete);
@@ -1211,15 +1241,17 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Starts INT 1Bh function 03h or 83h. 83h enables the attention interrupts
     /// of the 640 KB interface. For the 1 MB interface it enables the motor
-    /// control of the PC-9801RS generation and equals 03h in the PC-9801VM
-    /// generation.
+    /// control of the PC-9801RS generation. It equals 03h for the 1 MB interface
+    /// of the PC-9801VM generation and for the separate 640 KB drives.
     fn start_floppy_initialization(&mut self, call: &mut FloppyCall) {
         if call.frame.command & COMMAND_VARIANT == 0 {
             call.next(FloppyStep::InitializeMask);
             return;
         }
-        match (call.interface, BiosGeneration::of_model(self.machine_model)) {
-            (FloppyInterface::High, BiosGeneration::Vm) => call.next(FloppyStep::InitializeMask),
+        match (call.interface, call.generation) {
+            (FloppyInterface::High, BiosGeneration::Vm) | (_, BiosGeneration::Separate640K) => {
+                call.next(FloppyStep::InitializeMask);
+            }
             (FloppyInterface::High, BiosGeneration::Rs) => {
                 let ram = &mut self.memory.state.ram;
                 ram[MOTOR_COUNTER_RELOAD] = MOTOR_COUNTER_START;
@@ -1229,7 +1261,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 call.write_control(CONTROL_MOTOR_ON);
                 call.next(FloppyStep::Complete);
             }
-            (FloppyInterface::Double, _) => {
+            (FloppyInterface::Double, BiosGeneration::Vm | BiosGeneration::Rs) => {
                 self.memory.state.ram[BIOS_FLAG] |= BIOS_FLAG_ATTENTION_INTERRUPT;
                 call.write_control(CONTROL_CLEAR_FORCED_READY);
                 call.write_control(CONTROL_MOTOR_ON);
@@ -1248,27 +1280,34 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Masks the FDC interrupt for the reset of an initialization. All units
-    /// get the modes for two sides and 80 cylinders.
+    /// get the modes for two sides and 80 cylinders. 8Eh of the separate 640 KB
+    /// drives keeps the modes.
     fn mask_floppy_initialization(&mut self, call: &mut FloppyCall) {
         call.frame.counter = 0;
         call.script.mask_interrupt(call.interface.interrupt_mask());
+        call.next(FloppyStep::InitializeReset);
+        if Self::mode_starts_initialization(call) {
+            return;
+        }
         if let Some(mode) = self.fdd_mode_address(call.frame.device) {
             self.memory.state.ram[mode] = 0xFF;
         }
         match call.interface {
             FloppyInterface::High => self.install_1mb_format_pointer(),
-            FloppyInterface::Double => self.install_640k_format_pointer(),
+            FloppyInterface::Double => {
+                self.install_640k_format_pointer();
+                self.memory.state.ram[MOTOR_COUNTER_RELOAD] = MOTOR_COUNTER_START;
+                if call.generation != BiosGeneration::Separate640K {
+                    call.write_control(CONTROL_MOTOR_ON);
+                    call.script.delay(self.floppy_reset_delay());
+                }
+            }
         }
-        if call.interface == FloppyInterface::Double {
-            self.memory.state.ram[MOTOR_COUNTER_RELOAD] = MOTOR_COUNTER_START;
-            call.write_control(CONTROL_MOTOR_ON);
-            call.script.delay(self.floppy_reset_delay());
-        }
-        call.next(FloppyStep::InitializeReset);
     }
 
-    /// Returns the delay before the reset of the 640 KB interface. It follows
-    /// the clock lineage and the CPU flag of the work area.
+    /// Returns the delay before the reset of the 640 KB interface of the dual
+    /// mode drives. It follows the clock lineage and the CPU flag of the work
+    /// area.
     fn floppy_reset_delay(&self) -> u16 {
         let is_8mhz_lineage = self.memory.state.ram[CLOCK_FLAGS] & 0x80 != 0;
         let is_v30 = self.memory.state.ram[CLOCK_FLAGS] & 0x40 != 0;
@@ -1285,11 +1324,20 @@ impl<T: TraceSink> Pc9801Bus<T> {
     fn reset_floppy_controller(&mut self, call: &mut FloppyCall) {
         let interface = call.interface;
         let units = interface.all_unit_flags();
-        let generation = BiosGeneration::of_model(self.machine_model);
         self.memory.state.ram[interface.equipment_flags()] &= !units;
         self.memory.state.ram[interface.interrupt_flags()] &= !units;
-        self.install_stub_bios_vector(interface.interrupt_vector());
-        let (reset, release) = match (interface, generation) {
+        match call.service {
+            FloppyService::SystemBios => {
+                self.install_stub_bios_vector(interface.interrupt_vector());
+            }
+            FloppyService::ExtensionRom => self.write_ivt_entry(
+                usize::from(interface.interrupt_vector()),
+                ROM_SEGMENT,
+                Fdd640kHle::interrupt_handler_offset(interface == FloppyInterface::High),
+            ),
+        }
+        let (reset, release) = match (interface, call.generation) {
+            (_, BiosGeneration::Separate640K) => (CONTROL_RESET_SEPARATE_640K, CONTROL_MOTOR_ON),
             (FloppyInterface::High, _) | (FloppyInterface::Double, BiosGeneration::Vm) => {
                 (CONTROL_RESET, CONTROL_FORCED_READY)
             }
@@ -1304,8 +1352,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 (CONTROL_RESET_AND_FORCE_READY, release)
             }
         };
-        match generation {
-            BiosGeneration::Vm => {}
+        match call.generation {
+            BiosGeneration::Vm | BiosGeneration::Separate640K => {}
             BiosGeneration::Rs => {
                 self.memory.state.ram[SYSTEM_TYPE] &= !SYSTEM_TYPE_BUILT_IN_TIMING;
             }
@@ -1315,24 +1363,16 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         call.write_control(reset);
         call.write_control(release);
-        let timing = self.floppy_initial_timing(interface);
+        let timing = self.floppy_initial_timing(call.generation);
         call.script.command(CMD_SPECIFY, &timing);
         call.next(FloppyStep::InitializeRecalibrate);
     }
 
     /// Returns the timing of the drives after an initialization.
-    fn floppy_initial_timing(&self, interface: FloppyInterface) -> SpecifyTiming {
-        if !self.machine_model.has_dual_mode_floppy_drives() {
-            return match interface {
-                FloppyInterface::High => TIMING_HIGH_DENSITY_VM,
-                FloppyInterface::Double => TIMING_SEPARATE_640K,
-            };
-        }
+    fn floppy_initial_timing(&self, generation: BiosGeneration) -> SpecifyTiming {
         let is_high_density = self.floppy.fdc_media() & INTERFACE_MODE_HIGH_DENSITY != 0;
-        match (
-            BiosGeneration::of_model(self.machine_model),
-            is_high_density,
-        ) {
+        match (generation, is_high_density) {
+            (BiosGeneration::Separate640K, _) => TIMING_INITIAL_SEPARATE_640K,
             (BiosGeneration::Vm, true) => TIMING_HIGH_DENSITY_VM,
             (BiosGeneration::Vm, false) => TIMING_INITIAL_DOUBLE_DENSITY_VM,
             (BiosGeneration::Rs, true) => TIMING_HIGH_DENSITY_EXTERNAL,
@@ -1342,8 +1382,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Unmasks the FDC interrupt and waits for the results of all units.
     fn await_floppy_initialization(&mut self, call: &mut FloppyCall) {
-        let rounds = match BiosGeneration::of_model(self.machine_model) {
-            BiosGeneration::Vm => INITIALIZE_WAIT_ROUNDS_VM,
+        let rounds = match call.generation {
+            BiosGeneration::Vm | BiosGeneration::Separate640K => INITIALIZE_WAIT_ROUNDS_VM,
             BiosGeneration::Rs => INITIALIZE_WAIT_ROUNDS_RS,
         };
         call.script
@@ -1378,7 +1418,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             ram[interface.current_cylinder(unit)] = 0;
         }
-        self.fdd_seek_cylinder = [0; UNITS];
         match interface {
             FloppyInterface::High => call.write_control(CONTROL_DMA_AND_MOTOR),
             FloppyInterface::Double => {
@@ -1386,14 +1425,19 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 Self::arm_floppy_motor_timer(call);
             }
         }
+        if call.generation == BiosGeneration::Separate640K {
+            call.script.command(CMD_SPECIFY, &TIMING_SEPARATE_640K);
+        }
         call.next(FloppyStep::InitializeEnd);
     }
 
     /// Stores the units that the type signals and DIP switch 2 leave in the
-    /// equipment word.
+    /// equipment word of a model with dual mode drives.
     fn store_floppy_equipment(&mut self, interface: FloppyInterface) {
-        let has_640kb_mode = self.machine_model.has_dual_mode_floppy_drives()
-            && self.floppy.fdc_media() & INTERFACE_MODE_1MB == 0;
+        if !self.machine_model.has_dual_mode_floppy_drives() {
+            return;
+        }
+        let has_640kb_mode = self.floppy.fdc_media() & INTERFACE_MODE_1MB == 0;
         if interface == FloppyInterface::Double && has_640kb_mode {
             let input = interface.input_register();
             let mut dual_mode_units = 0x00;
@@ -1462,7 +1506,7 @@ mod tests {
     use device::floppy::{D88Disk, D88MediaType, FloppyImage};
 
     use super::{
-        super::{floppy_script::tests::run_int1bh_with, tests::TestCpu},
+        super::{F2DD_MODE, floppy_script::tests::run_int1bh_with, tests::TestCpu},
         *,
     };
 
@@ -1510,9 +1554,19 @@ mod tests {
         cpu.ah()
     }
 
-    /// Returns the cylinder on which the head of a drive rests.
+    /// Returns the cylinder on which the head of a drive of the 1 MB interface
+    /// rests. The dual mode drives serve both interfaces.
     fn carriage(bus: &Pc9801Bus<NoTrace>, drive: usize) -> u8 {
-        bus.floppy_drives[drive].resting_cylinder()
+        carriage_on(bus, FloppyInterface::High, drive)
+    }
+
+    /// Returns the cylinder on which the head of a drive of an interface rests.
+    fn carriage_on(bus: &Pc9801Bus<NoTrace>, interface: FloppyInterface, drive: usize) -> u8 {
+        let set = bus.floppy_drive_set(match interface {
+            FloppyInterface::High => 0,
+            FloppyInterface::Double => 1,
+        });
+        bus.floppy_drives[set][drive].resting_cylinder()
     }
 
     #[test]
@@ -1538,8 +1592,8 @@ mod tests {
                     [(0x1000, 30, 30), (0x1000, 4, 4), (0x0700, 9, 0)]
                 {
                     assert_eq!(call(&mut bus, command | device, cylinder), 0x00, "{name}");
-                    assert_eq!(carriage(&bus, 0), position, "{name}");
-                    assert_eq!(bus.fdd_seek_cylinder[0], position, "{name}");
+                    let interface = FloppyInterface::of_device(device as u8);
+                    assert_eq!(carriage_on(&bus, interface, 0), position, "{name}");
                 }
             }
         }
@@ -1553,7 +1607,6 @@ mod tests {
         assert_eq!(call(&mut bus, 0x1070, 12), 0x00);
         assert_eq!(bus.memory.state.ram[PENDING_RECALIBRATIONS], 0xE0);
         assert_eq!(carriage(&bus, 0), 24);
-        assert_eq!(bus.fdd_seek_cylinder[0], 12);
     }
 
     #[test]
@@ -1594,13 +1647,13 @@ mod tests {
         for machine_model in [MachineModel::PC9801RS, MachineModel::PC9821AP] {
             let mut bus = bus_with_disk(machine_model, D88MediaType::Disk2HD);
             assert_eq!(call(&mut bus, 0x8390, 0), 0x00);
-            assert!(bus.floppy_drives[0].spindle().motor_on());
+            assert!(bus.floppy_drives[0][0].spindle().motor_on());
 
             bus.io_write_byte(0x94, 0x00);
             bus.memory.state.ram[MOTOR_COUNTER_1MB] = 0;
-            assert!(!bus.floppy_drives[0].spindle().motor_on());
+            assert!(!bus.floppy_drives[0][0].spindle().motor_on());
             assert_eq!(call(&mut bus, 0x1090, 7), 0x00, "{machine_model:?}");
-            assert!(bus.floppy_drives[0].spindle().motor_on());
+            assert!(bus.floppy_drives[0][0].spindle().motor_on());
             assert_eq!(bus.memory.state.ram[MOTOR_COUNTER_1MB], MOTOR_COUNTER_START);
 
             bus.memory.state.ram[MOTOR_COUNTER_1MB] = 0;
@@ -1716,9 +1769,41 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_640k_drive_of_the_pc9801f_fails_only_where_the_disk_is_needed() {
+        let mut bus = bus_with_disk(MachineModel::PC9801F, D88MediaType::Disk2DD);
+        for (command, result) in [
+            (0x1000, 0x00),
+            (0x0300, 0x00),
+            (0x0700, 0x00),
+            (0x0800, 0x00),
+            (0x0400, FDD_RESULT_NOT_READY),
+            (0x4A00, FDD_RESULT_NOT_READY),
+            (0x5600, FDD_RESULT_NOT_READY),
+        ] {
+            for device in [0x51, 0x71] {
+                assert_eq!(
+                    call(&mut bus, command | device, 7),
+                    result,
+                    "{command:04X}h"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_40_cylinder_mode_of_the_pc9801f_keeps_the_side_modes() {
+        let mut bus = bus_with_disk(MachineModel::PC9801F, D88MediaType::Disk2DD);
+        assert_eq!(call(&mut bus, 0x0E75, 0), 0x00);
+        assert_eq!(call(&mut bus, 0x8E72, 0), 0x00);
+        assert_eq!(bus.memory.state.ram[F2DD_MODE], 0x25);
+        assert_eq!(call(&mut bus, 0x0370, 0), 0x00);
+        assert_eq!(bus.memory.state.ram[F2DD_MODE], 0xFF);
+    }
+
+    #[test]
     fn an_empty_drive_of_the_640k_interface_is_not_ready() {
-        use MachineModel::{PC9801F, PC9801RA, PC9801VM, PC9821AS};
-        for machine_model in [PC9801F, PC9801VM, PC9801RA, PC9821AS] {
+        use MachineModel::{PC9801RA, PC9801VM, PC9821AS};
+        for machine_model in [PC9801VM, PC9801RA, PC9821AS] {
             let mut bus = bus_with_disk(machine_model, D88MediaType::Disk2DD);
             for attention in [false, true] {
                 if attention {

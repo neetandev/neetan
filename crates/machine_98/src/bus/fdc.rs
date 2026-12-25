@@ -5,7 +5,10 @@ use device::{
 
 use crate::{
     Pc9801Bus, TraceSink,
-    bus::{FDC_640K_INPUT_REGISTER, FDC_INPUT_READY, INTERRUPT_DELAY_CYCLES, pc98_drives},
+    bus::{
+        FDC_640K_INPUT_REGISTER, FDC_INPUT_READY, INTERRUPT_DELAY_CYCLES,
+        fdc_execution::FDC_INTERFACES, pc98_drives,
+    },
     scheduler::Event98,
 };
 
@@ -21,7 +24,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if edges.is_empty() {
             return;
         }
-        self.signal_floppy_arrivals(edges);
+        self.signal_floppy_presence_edges(edges);
         self.follow_fdc_spindles();
         for drive in 0..FLOPPY_DRIVE_COUNT {
             if edges.arrived(drive) {
@@ -31,30 +34,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Sets the ready lines of the drives for the presence changes of an
-    /// operation. A removal drops the line before an arrival raises it. The
-    /// FDC of `removal_interface`, the interface PORT EXC selected before the
-    /// change, reports a removal. The FDC of the interface PORT EXC selects
-    /// after the change reports an arrival.
-    pub(super) fn signal_floppy_presence_edges(
-        &mut self,
-        removal_interface: u8,
-        edges: PresenceEdges,
-    ) {
+    /// operation. A removal drops the line before an arrival raises it.
+    pub(super) fn signal_floppy_presence_edges(&mut self, edges: PresenceEdges) {
         for drive in 0..FLOPPY_DRIVE_COUNT {
             if edges.removed(drive) {
-                self.signal_floppy_ready_change(removal_interface, drive, false);
+                self.signal_floppy_ready_change(drive, false);
             }
-        }
-        self.signal_floppy_arrivals(edges);
-    }
-
-    /// Raises the ready lines of the drives whose disk arrived. The FDC of the
-    /// interface PORT EXC selects after the arrival reports it.
-    fn signal_floppy_arrivals(&mut self, edges: PresenceEdges) {
-        let interface = self.floppy.port_interface();
-        for drive in 0..FLOPPY_DRIVE_COUNT {
             if edges.arrived(drive) {
-                self.signal_floppy_ready_change(interface, drive, true);
+                self.signal_floppy_ready_change(drive, true);
             }
         }
     }
@@ -77,30 +64,28 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    /// Sets the ready line of a drive after a media change. The FDC of
-    /// `interface` reports it. The other FDC takes the level without a report.
-    /// The mounts at power-on report nothing.
-    pub(super) fn signal_floppy_ready_change(&mut self, interface: u8, drive: usize, ready: bool) {
-        let ready_pulled_up = self.machine_model.fdc_ready_pulled_up();
-        let other_interface = 1 - interface;
-        self.floppy
-            .interface_fdc_mut(other_interface)
-            .latch_ready_line(drive, ready);
-        let fdc = self.floppy.interface_fdc_mut(interface);
-        if FloppyPresence::is_power_on(self.current_cycle) || ready_pulled_up {
-            fdc.latch_ready_line(drive, ready);
-        } else if fdc.signal_ready_line_change(drive, ready) {
-            self.raise_fdc_ready_change_interrupt(interface);
+    /// Sets the ready line of a drive on both interfaces after a media change.
+    /// An FDC that answers on its ports reports the change. The other FDC takes
+    /// the level without a report. The mounts at power-on report nothing.
+    pub(super) fn signal_floppy_ready_change(&mut self, drive: usize, ready: bool) {
+        let is_power_on = FloppyPresence::is_power_on(self.current_cycle);
+        for interface in 0..FDC_INTERFACES {
+            let reports = !is_power_on && self.floppy.interface_answers(interface);
+            let fdc = self.floppy.interface_fdc_mut(interface);
+            if !reports {
+                fdc.latch_ready_line(drive, ready);
+            } else if fdc.signal_ready_line_change(drive, ready) {
+                self.raise_fdc_ready_change_interrupt(interface);
+            }
         }
     }
 
     /// Reads the external input register of the 640 KB interface. RDY gives the
-    /// ready signal of the selected drive in front of the forced ready signal.
-    /// A pulled up ready line is always active.
+    /// ready signal of the selected drive. The forced ready signal and the
+    /// pull-up of the RDY input join it behind the register.
     pub(super) fn read_fdc_640k_input_register(&self) -> u8 {
         let fdc = self.floppy.fdc_640k();
-        let ready = self.machine_model.fdc_ready_pulled_up()
-            || fdc.ready_signal(usize::from(fdc.state.selected_drive));
+        let ready = fdc.ready_signal(usize::from(fdc.state.selected_drive));
         FDC_640K_INPUT_REGISTER | if ready { FDC_INPUT_READY } else { 0 }
     }
 
@@ -120,31 +105,32 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Raises the interrupt of an FDC interface after its ready polling
-    /// reported a drive ready line change. A pending FDC interrupt event of the
-    /// same interface delivers it. Otherwise the event is scheduled, or, while
-    /// the event serves the other interface, the IRQ is raised at once.
+    /// reported a drive ready line change. One event delivers the interrupts of
+    /// both interfaces.
     pub(super) fn raise_fdc_ready_change_interrupt(&mut self, interface: u8) {
+        self.fdc_interrupt_interfaces |= 1 << interface;
         if !self.scheduler.is_scheduled(Event98::FdcInterrupt) {
-            self.floppy.set_active_interface(interface);
             self.scheduler.schedule(
                 Event98::FdcInterrupt,
                 self.current_cycle + INTERRUPT_DELAY_CYCLES,
             );
             self.update_next_event_cycle();
-        } else if self.floppy.irq_line() != FloppyController::interface_irq_line(interface)
-            && self
-                .floppy
-                .interface_fdc_mut(interface)
-                .take_interrupt_pending()
-        {
-            self.raise_pic_irq(FloppyController::interface_irq_line(interface));
         }
     }
 
+    /// Delivers the interrupts of the interfaces whose ready polling reported a
+    /// change.
     pub(super) fn handle_fdc_interrupt(&mut self) {
-        let irq = self.floppy.irq_line();
-        if self.floppy.active_fdc_mut().take_interrupt_pending() {
-            self.raise_pic_irq(irq);
+        let interfaces = std::mem::take(&mut self.fdc_interrupt_interfaces);
+        for interface in 0..FDC_INTERFACES {
+            if interfaces & (1 << interface) != 0
+                && self
+                    .floppy
+                    .interface_fdc_mut(interface)
+                    .take_interrupt_pending()
+            {
+                self.raise_pic_irq(FloppyController::interface_irq_line(interface));
+            }
         }
     }
 }
@@ -500,7 +486,7 @@ mod tests {
     fn the_640k_input_register_gives_the_ready_signal_of_the_selected_drive() {
         use MachineModel::{PC9801F, PC9801RA, PC9801VM, PC9821AS};
         for (machine_model, empty_drive) in [
-            (PC9801F, 0x74),
+            (PC9801F, 0x64),
             (PC9801VM, 0x64),
             (PC9801RA, 0x64),
             (PC9821AS, 0x64),

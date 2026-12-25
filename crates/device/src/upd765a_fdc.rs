@@ -28,11 +28,8 @@ pub use sector_outcome::{
 };
 
 use crate::{
-    floppy::{
-        FloppyImage, MountedFloppy,
-        d88::{D88MediaType, D88Sector},
-    },
-    floppy_drive::FloppyDrive,
+    floppy::{FloppyImage, MountedFloppy, d88::D88Sector},
+    floppy_drive::MediaDensity,
     floppy_presence::{FloppyPresence, PresenceEdges},
 };
 
@@ -257,6 +254,8 @@ pub struct Upd765aFdc {
     reset_held: bool,
     /// Whether the chip is in standby.
     standby: bool,
+    /// Whether a pull-up holds the RDY input active on every unit select.
+    ready_pulled_up: bool,
 }
 
 impl Deref for Upd765aFdc {
@@ -539,6 +538,16 @@ impl Upd765aFdc {
             two_side_line: true,
             reset_held: false,
             standby: false,
+            ready_pulled_up: false,
+        }
+    }
+
+    /// Creates a new uPD765A whose RDY input a pull-up holds active on every
+    /// unit select.
+    pub fn with_ready_pulled_up() -> Self {
+        Self {
+            ready_pulled_up: true,
+            ..Self::new()
         }
     }
 
@@ -594,12 +603,11 @@ impl Upd765aFdc {
     /// while the controller is idle. A drive gets a new status only after Sense
     /// Interrupt Status took its previous one. A removal followed by an
     /// insertion thus reports a not ready status first and a ready status after
-    /// it. The forced ready signal (FRY) holds the RDY input of the controller
-    /// active, so nothing is reported while it is set. Returns whether a change
+    /// it. An RDY input held active reports nothing. Returns whether a change
     /// was reported.
     fn poll_ready_lines(&mut self) -> bool {
         if self.state.phase != FdcPhase::Idle
-            || self.state.control & CTRL_FORCED_READY != 0
+            || self.ready_input_held()
             || self.state.ready_polling_held
         {
             return false;
@@ -1210,13 +1218,19 @@ impl Upd765aFdc {
         (self.state.hd_us >> HD_US_HEAD_SHIFT) & HD_US_HEAD_MASK
     }
 
+    /// Returns whether the forced ready signal (FRY) or a pull-up holds the RDY
+    /// input of the controller active on every unit select.
+    fn ready_input_held(&self) -> bool {
+        self.ready_pulled_up || self.state.control & CTRL_FORCED_READY != 0
+    }
+
     /// Returns whether the RDY input of the controller is active for a drive:
-    /// the drive is equipped and either holds a disk or the forced ready
-    /// signal (FRY) is set.
+    /// the drive is equipped and either holds a disk or the input is held
+    /// active.
     pub fn drive_ready(&self, drive: usize) -> bool {
         let mask = 1u8 << (drive & usize::from(HD_US_DRIVE_MASK));
         let equipped = self.state.drive_equipped & mask != 0;
-        equipped && self.state.control & CTRL_FORCED_READY != 0 || self.ready_signal(drive)
+        equipped && self.ready_input_held() || self.ready_signal(drive)
     }
 
     /// Returns whether a drive sends the ready signal: the drive is equipped
@@ -1494,17 +1508,22 @@ const FDC_IRQ_1MB: u8 = 11;
 /// FDC 640KB interface IRQ line number (IRQ 10).
 const FDC_IRQ_640K: u8 = 10;
 
-/// Default port 0xBE value: PORT EXC = 1 (1MB), FDD EXC = 1 (500 kbps).
-const FDC_MEDIA_DEFAULT: u8 = 0x03;
+/// Port 0xBE bit 0: PORT EXC, the 1 MB interface mode.
+const FDC_MEDIA_1MB_INTERFACE: u8 = 0x01;
 
-/// Drives of a machine and their control over the interface mode and the
-/// access mode in port 0xBE.
+/// Port 0xBE bit 1: FDD EXC, the data rate of 2HD disks.
+const FDC_MEDIA_HIGH_DENSITY: u8 = 0x02;
+
+/// Default port 0xBE value: the 1 MB interface at 500 kbps.
+const FDC_MEDIA_DEFAULT: u8 = FDC_MEDIA_1MB_INTERFACE | FDC_MEDIA_HIGH_DENSITY;
+
+/// Drives of a machine and their connection to the two FDC interfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InterfaceControl {
     /// Separate drives for 1 MB and 640 KB disks, each kind on an interface of
-    /// its own. The disk in drive 0 selects the kind of drive in use. A disk of
-    /// another type than 2HD selects the 640 KB drives and their interface.
-    /// Otherwise the value of port 0xBE applies.
+    /// its own. Both interfaces answer on their ports at all times, each with
+    /// the data rate of its drives. A pull-up holds the RDY input of the 640 KB
+    /// FDC active.
     SeparateDrives,
     /// Drives that take 1 MB and 640 KB disks on one dual mode interface. The
     /// value of port 0xBE applies with every disk.
@@ -1519,8 +1538,6 @@ pub struct FloppyControllerState {
     pub fdc_1mb: Upd765aFdcState,
     /// State of the 640 KB interface.
     pub fdc_640k: Upd765aFdcState,
-    /// Interface currently executing a command.
-    pub active_interface: u8,
     /// Dual-mode interface control register.
     pub fdc_media: u8,
     /// Presence of the disks in the drives.
@@ -1535,15 +1552,13 @@ pub struct FloppyController {
     fdc_1mb: Upd765aFdc,
     /// 640KB FDC (ports 0xC8/0xCA/0xCC).
     fdc_640k: Upd765aFdc,
-    /// Which FDC (0=1MB, 1=640K) is currently executing a command.
-    active_interface: u8,
     /// Mounted floppy disks (up to 4 drives, shared between both FDCs).
     /// Each `MountedFloppy` pairs the parsed image with its open file
     /// handle for synchronous write-through.
     drives: [Option<MountedFloppy>; 4],
     /// Dual-mode FDC interface control register (port 0xBE).
     fdc_media: u8,
-    /// Kind of the drives and source of the modes in port 0xBE.
+    /// Kind of the drives and their connection to the interfaces.
     interface_control: InterfaceControl,
     /// Presence of the disks in the drives. A disk on its way stays out of
     /// reach of every guest-facing accessor.
@@ -1570,8 +1585,10 @@ impl FloppyController {
     pub fn with_interface_control(interface_control: InterfaceControl) -> Self {
         Self {
             fdc_1mb: Upd765aFdc::new(),
-            fdc_640k: Upd765aFdc::new(),
-            active_interface: 0,
+            fdc_640k: match interface_control {
+                InterfaceControl::SeparateDrives => Upd765aFdc::with_ready_pulled_up(),
+                InterfaceControl::DualModeDrives => Upd765aFdc::new(),
+            },
             drives: [None, None, None, None],
             fdc_media: FDC_MEDIA_DEFAULT,
             interface_control,
@@ -1596,7 +1613,6 @@ impl FloppyController {
         Ok(FloppyControllerState {
             fdc_1mb: self.fdc_1mb.state.clone(),
             fdc_640k: self.fdc_640k.state.clone(),
-            active_interface: self.active_interface,
             fdc_media: self.fdc_media,
             presence: self.presence.clone(),
             media: self.media_manifest()?,
@@ -1861,38 +1877,27 @@ impl FloppyController {
         (fdc, image)
     }
 
-    /// Returns the interface (0=1MB, 1=640K) that PORT EXC maps to the I/O
-    /// ports.
-    pub fn port_interface(&self) -> u8 {
-        if self.port_exc_is_1mb() { 0 } else { 1 }
-    }
-
-    /// Returns a reference to the FDC for the currently active interface.
-    pub fn active_fdc(&self) -> &Upd765aFdc {
-        if self.active_interface == 0 {
-            &self.fdc_1mb
-        } else {
-            &self.fdc_640k
+    /// Returns whether an interface (0=1MB, 1=640K) answers on its I/O ports.
+    /// PORT EXC maps one interface of dual mode drives to the ports.
+    pub fn interface_answers(&self, interface: u8) -> bool {
+        match self.interface_control {
+            InterfaceControl::SeparateDrives => true,
+            InterfaceControl::DualModeDrives => (interface == 0) == self.port_exc_is_1mb(),
         }
     }
 
-    /// Returns a mutable reference to the FDC for the currently active interface.
-    pub fn active_fdc_mut(&mut self) -> &mut Upd765aFdc {
-        if self.active_interface == 0 {
-            &mut self.fdc_1mb
+    /// Returns the media density of the data rate of an interface (0=1MB,
+    /// 1=640K). FDD EXC selects it for dual mode drives.
+    pub fn interface_density(&self, interface: u8) -> MediaDensity {
+        let is_high = match self.interface_control {
+            InterfaceControl::SeparateDrives => interface == 0,
+            InterfaceControl::DualModeDrives => self.fdc_media & FDC_MEDIA_HIGH_DENSITY != 0,
+        };
+        if is_high {
+            MediaDensity::High
         } else {
-            &mut self.fdc_640k
+            MediaDensity::Double
         }
-    }
-
-    /// Sets which FDC interface (0=1MB, 1=640K) is active for the current command.
-    pub fn set_active_interface(&mut self, interface: u8) {
-        self.active_interface = interface;
-    }
-
-    /// Returns the IRQ line for the currently active FDC interface.
-    pub fn irq_line(&self) -> u8 {
-        Self::interface_irq_line(self.active_interface)
     }
 
     /// Returns the IRQ line of an interface (0=1MB, 1=640K).
@@ -1904,9 +1909,9 @@ impl FloppyController {
         }
     }
 
-    /// Returns the DMA channel for the currently active FDC interface.
-    pub fn dma_channel(&self) -> usize {
-        if self.active_interface == 0 { 2 } else { 3 }
+    /// Returns the DMA channel of an interface (0=1MB, 1=640K).
+    pub fn interface_dma_channel(interface: u8) -> usize {
+        if interface == 0 { 2 } else { 3 }
     }
 
     /// Returns the current port 0xBE register value.
@@ -1919,27 +1924,9 @@ impl FloppyController {
         self.fdc_media = value;
     }
 
-    /// Returns the port 0xBE value with PORT EXC (bit 0) and FDD EXC (bit 1) in
-    /// effect. With [`InterfaceControl::SeparateDrives`] a 2DD disk in drive 0
-    /// holds both bits low, also while it is on its way. This routes accesses
-    /// to the 640KB FDC at 250 kbps.
-    pub fn effective_fdc_media(&self) -> u8 {
-        let uses_640k_drives = match self.interface_control {
-            InterfaceControl::SeparateDrives => self
-                .mounted_image(0)
-                .is_some_and(|image| image.media_type != D88MediaType::Disk2HD),
-            InterfaceControl::DualModeDrives => false,
-        };
-        if uses_640k_drives {
-            self.fdc_media & !0x03
-        } else {
-            self.fdc_media
-        }
-    }
-
-    /// Returns whether PORT EXC is set (1MB interface active).
+    /// Returns whether PORT EXC in port 0xBE selects the 1 MB interface.
     pub fn port_exc_is_1mb(&self) -> bool {
-        self.effective_fdc_media() & 0x01 != 0
+        self.fdc_media & FDC_MEDIA_1MB_INTERFACE != 0
     }
 
     /// Returns whether a drive has a disk present.
@@ -2000,55 +1987,6 @@ impl FloppyController {
         self.reachable(drive)?
             .image()
             .find_readable_sector_slot_near_track_index(track_index, c, h, r, n)
-    }
-
-    /// Finds the recorded special read of a track with the given FDC command
-    /// index and C/H/R/N and returns its slot.
-    #[allow(clippy::too_many_arguments)]
-    pub fn find_special_read_slot(
-        &self,
-        drive: usize,
-        track_index: usize,
-        command: u8,
-        c: u8,
-        h: u8,
-        r: u8,
-        n: u8,
-    ) -> Option<usize> {
-        self.reachable(drive)?
-            .image()
-            .find_special_read_slot(track_index, command, c, h, r, n)
-    }
-
-    /// Reads the sector at the given slot of a track, or the special read at
-    /// that slot, and returns its record and the data the read returns. A weak
-    /// sector returns its recorded copies in turn, counted by `floppy_drive`. A
-    /// found sector records a drive access.
-    pub fn read_sector_at_index(
-        &self,
-        drive: usize,
-        track_index: usize,
-        sector_index: usize,
-        floppy_drive: &mut FloppyDrive,
-    ) -> Option<(&D88Sector, &[u8])> {
-        let image = self.reachable(drive)?.image();
-        let sector = image.sector_or_special_read(track_index, sector_index)?;
-        let data = image.read_sector_copy(track_index, sector_index, floppy_drive)?;
-        self.access.record();
-        Some((sector, data))
-    }
-
-    /// Returns the full sector record at the given slot of a track, or of the
-    /// special read at that slot.
-    pub fn sector_or_special_read(
-        &self,
-        drive: usize,
-        track_index: usize,
-        slot: usize,
-    ) -> Option<&D88Sector> {
-        self.reachable(drive)?
-            .image()
-            .sector_or_special_read(track_index, slot)
     }
 
     /// Returns the full sector record at the given rotational index on a track.
@@ -2260,11 +2198,6 @@ impl save_state::ValidateState<save_state::MediaManifest> for FloppyControllerSt
         &self,
         current_media: &save_state::MediaManifest,
     ) -> Result<(), save_state::StateValidationError> {
-        if self.active_interface > 1 {
-            return Err(save_state::StateValidationError::new(
-                "floppy active interface is out of range",
-            ));
-        }
         for controller in [&self.fdc_1mb, &self.fdc_640k] {
             controller.validate_runtime_state()?;
         }
@@ -2291,7 +2224,6 @@ impl save_state::RestoreTarget for FloppyController {
     fn replace_state(&mut self, state: Self::State) {
         self.fdc_1mb.state = state.fdc_1mb;
         self.fdc_640k.state = state.fdc_640k;
-        self.active_interface = state.active_interface;
         self.fdc_media = state.fdc_media;
         self.presence = state.presence;
     }
@@ -2302,6 +2234,7 @@ mod tests {
     use common::temporary::TemporaryFile;
 
     use super::*;
+    use crate::floppy::d88::D88MediaType;
 
     fn single_sector_floppy_image(fill: u8) -> FloppyImage {
         let sector = crate::floppy::D88Sector {
@@ -2327,22 +2260,51 @@ mod tests {
     }
 
     #[test]
-    fn a_2dd_disk_selects_the_640k_interface_of_separate_drives_only() {
-        for (interface_control, effective) in [
-            (InterfaceControl::SeparateDrives, 0x00),
-            (InterfaceControl::DualModeDrives, 0x03),
-        ] {
-            let mut floppy = FloppyController::with_interface_control(interface_control);
-            assert_eq!(floppy.effective_fdc_media(), 0x03);
-            floppy.insert_drive(0, single_sector_floppy_image(0x55), None, 0, 0);
-            assert_eq!(
-                floppy.effective_fdc_media(),
-                effective,
-                "{interface_control:?}"
-            );
-            floppy.set_fdc_media(0x01);
-            assert_eq!(floppy.port_exc_is_1mb(), effective != 0);
+    fn separate_drives_keep_both_interfaces_on_the_ports_with_every_disk() {
+        let mut floppy = FloppyController::with_interface_control(InterfaceControl::SeparateDrives);
+        for media in [0x03, 0x00] {
+            floppy.set_fdc_media(media);
+            for insert in [false, true] {
+                if insert {
+                    floppy.insert_drive(0, single_sector_floppy_image(0x55), None, 0, 0);
+                }
+                assert!(floppy.interface_answers(0) && floppy.interface_answers(1));
+                assert_eq!(floppy.interface_density(0), MediaDensity::High);
+                assert_eq!(floppy.interface_density(1), MediaDensity::Double);
+            }
         }
+    }
+
+    #[test]
+    fn port_beh_selects_the_interface_and_the_density_of_dual_mode_drives() {
+        let mut floppy = FloppyController::with_interface_control(InterfaceControl::DualModeDrives);
+        for (media, answers, density) in [
+            (0x00, [false, true], MediaDensity::Double),
+            (0x01, [true, false], MediaDensity::Double),
+            (0x02, [false, true], MediaDensity::High),
+            (0x03, [true, false], MediaDensity::High),
+        ] {
+            floppy.set_fdc_media(media);
+            for interface in 0..2u8 {
+                assert_eq!(
+                    floppy.interface_answers(interface),
+                    answers[usize::from(interface)],
+                    "{media:02X}h"
+                );
+                assert_eq!(floppy.interface_density(interface), density, "{media:02X}h");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pulled_up_ready_input_reports_an_empty_drive_as_ready() {
+        let mut fdc = Upd765aFdc::with_ready_pulled_up();
+        assert!(!fdc.signal_ready_line_change(0, true));
+        assert!(!fdc.signal_ready_line_change(0, false));
+        assert!(!fdc.take_interrupt_pending());
+        assert!(fdc.drive_ready(0));
+        assert!(!fdc.ready_signal(0), "the drive holds no disk");
+        assert!(!fdc.drive_ready(2), "unit 2 has no drive");
     }
 
     #[test]
@@ -3341,7 +3303,6 @@ mod tests {
     fn controller_state_restores_electronics_and_retains_media_writes() {
         let mut controller = FloppyController::new();
         controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
-        controller.set_active_interface(1);
         controller.fdc_640k_mut().state.command_byte = 0x46;
         controller.fdc_640k_mut().state.phase = FdcPhase::Execution;
         let encoded = save_state::encode_runtime_state(&controller.capture_state().unwrap());
@@ -3350,11 +3311,9 @@ mod tests {
 
         let replacement = [0x7Cu8; 128];
         assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &replacement, false));
-        controller.set_active_interface(0);
         controller.fdc_640k_mut().state.command_byte = 0;
         controller.restore_state(state).unwrap();
 
-        assert_eq!(controller.active_interface, 1);
         assert_eq!(controller.fdc_640k().state.command_byte, 0x46);
         assert_eq!(
             controller.read_sector_data(0, 0, 0, 0, 1, 0).unwrap(),
