@@ -5,6 +5,7 @@ use device::{
         FloppyImage, MountedFloppy,
         d88::{D88Disk, D88MediaType, D88Sector},
     },
+    floppy_drive::MediaDensity,
     wd17xx_fdc::{
         FixedDelayTiming, FixedSeek, WD17XX_PLATFORM_FM_TOWNS, WD17XX_PLATFORM_MSX,
         WD17XX_PLATFORM_X1, Wd17xxFdc, Wd17xxTiming,
@@ -106,6 +107,7 @@ fn make_controller() -> TownsWd17xxFdc {
         NO_INSERT_DELAY_CYCLES,
     );
     // Enable IRQ and spin up the motor; select side 0.
+    fdc.set_media_density(MediaDensity::High, POWER_ON_CYCLE);
     fdc.write_drive_control(IRQ_ENABLE | MOTOR, 0);
     fdc
 }
@@ -237,6 +239,7 @@ fn read_sector_matches_by_id_and_ignores_the_size_code() {
         POWER_ON_CYCLE,
         NO_INSERT_DELAY_CYCLES,
     );
+    fdc.set_media_density(MediaDensity::High, POWER_ON_CYCLE);
     fdc.write_drive_control(IRQ_ENABLE | MOTOR, 0);
 
     fdc.write_sector_register(6, 0);

@@ -12,6 +12,7 @@ use common::{
 };
 use device::{
     floppy::{FloppyImage, MountedFloppy},
+    floppy_drive::disk_access::recorded_density,
     upd765a_fdc::{
         FdcAction, FdcCommand, FdcPhase, ST0_NOT_READY, ST1_MISSING_ADDRESS_MARK, ST1_NOT_WRITABLE,
     },
@@ -365,7 +366,7 @@ impl<T: TraceSink> X68kBus<T> {
             self.fdc.complete_error(ST0_NOT_READY, 0, 0);
             return;
         }
-        let image = self.inserted_floppy(drive).map(MountedFloppy::image);
+        let image = self.readable_floppy(drive);
         match self.fdc.identifier_in_sequence(image) {
             Some(((c, h, r, n), next)) => {
                 self.fdc.provide_read_id(c, h, r, n);
@@ -389,9 +390,7 @@ impl<T: TraceSink> X68kBus<T> {
 
     /// Ends a data command whose sector the disk does not have.
     fn complete_fdc_missing_sector(&mut self, drive: usize) {
-        let (st1, st2) = self
-            .fdc
-            .missing_sector_status(self.inserted_floppy(drive).map(MountedFloppy::image));
+        let (st1, st2) = self.fdc.missing_sector_status(self.readable_floppy(drive));
         self.fdc.complete_error(0, st1, st2);
     }
 
@@ -400,7 +399,7 @@ impl<T: TraceSink> X68kBus<T> {
     /// A found sector of a read or a SCAN records a floppy access. Returns
     /// `false` when the command ended before the data field.
     fn begin_fdc_sector(&mut self, drive: usize) -> bool {
-        let image = self.inserted_floppy(drive).map(MountedFloppy::image);
+        let image = self.readable_floppy(drive);
         let Some((sector, outcome)) = self.fdc.command_sector(image) else {
             self.complete_fdc_missing_sector(drive);
             return false;
@@ -430,7 +429,7 @@ impl<T: TraceSink> X68kBus<T> {
     /// sector records a floppy access.
     fn flush_fdc_write_sector(&mut self) {
         let drive = self.fdc.current_drive();
-        let image = self.inserted_floppy(drive).map(MountedFloppy::image);
+        let image = self.readable_floppy(drive);
         let Some((track_index, slot)) = self.fdc.command_sector_slot(image) else {
             return;
         };
@@ -500,6 +499,13 @@ impl<T: TraceSink> X68kBus<T> {
             return None;
         }
         self.floppy_drives.get(drive)?.as_ref()
+    }
+
+    /// Returns the disk in `drive` when its density matches the selected data
+    /// rate. The FDC finds no address mark at the other data rate.
+    fn readable_floppy(&self, drive: usize) -> Option<&FloppyImage> {
+        let image = self.inserted_floppy(drive)?.image();
+        (recorded_density(image) == self.fdd.media_density()).then_some(image)
     }
 
     /// Returns the writable media of `drive` when it is inserted.
@@ -694,7 +700,9 @@ mod tests {
                 D88_STATUS_NO_ID_ADDRESS_MARK,
             },
         },
-        upd765a_fdc::{ST0_ABNORMAL_TERMINATION, ST1_NO_DATA, ST2_SCAN_NOT_SATISFIED},
+        upd765a_fdc::{
+            ST0_ABNORMAL_TERMINATION, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST2_SCAN_NOT_SATISFIED,
+        },
     };
 
     use crate::{
@@ -1928,6 +1936,30 @@ mod tests {
         bus.eject_floppy(0);
 
         assert!(bus.take_drive_activity().is_idle());
+    }
+
+    /// The FDC reads the ID of a disk only at the data rate of its density.
+    #[test]
+    fn read_id_needs_the_data_rate_of_the_disk() {
+        for (media_type, matching_select) in
+            [(D88MediaType::Disk2HD, 0x80), (D88MediaType::Disk2DD, 0x90)]
+        {
+            let mut image = ramp_disk();
+            image.media_type = media_type;
+            let mut bus = bus(X68kModel::X68000);
+            bus.insert_floppy(0, image, None).unwrap();
+            for select in [0x80, 0x90] {
+                write_register(&mut bus, 0xE94007, select);
+                write_fdc_command(&mut bus, &[0x4A, 0]);
+                let result: [u8; 7] = std::array::from_fn(|_| read_register(&mut bus, 0xE94003));
+                let expected = if select == matching_select {
+                    [0, 0]
+                } else {
+                    [ST0_ABNORMAL_TERMINATION, ST1_MISSING_ADDRESS_MARK]
+                };
+                assert_eq!(result[..2], expected, "{select:02X}");
+            }
+        }
     }
 
     /// Sector 1 is on the track in FM and in MFM. Each command reads and writes

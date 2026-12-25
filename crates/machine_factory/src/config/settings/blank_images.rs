@@ -6,7 +6,7 @@ use device::{disk::HddSizeType, floppy::FddType};
 use super::{
     Families,
     file_types::{FLOPPY_ID, FileTypes, HARD_DISK_ID},
-    model_limits::{MSX_FDD_MODELS, PC60_FDD_MODELS},
+    model_limits::MSX_FDD_MODELS,
 };
 use crate::config::Target;
 
@@ -62,6 +62,8 @@ pub struct BlankImages {
 pub const D88_EXTENSIONS: &[&str] = &["d88"];
 /// The extensions of an Anex86 FDI floppy disk image.
 pub const FDI_EXTENSIONS: &[&str] = &["fdi"];
+/// The extensions of a raw PC/AT floppy disk image.
+pub const IMG_EXTENSIONS: &[&str] = &["img"];
 /// The extensions of a PC-98 hard disk image.
 pub const HDI_EXTENSIONS: &[&str] = &["hdi"];
 /// The extensions of an FM Towns SCSI hard disk image, with `h0` first for SCSI ID 0. The digit
@@ -99,6 +101,14 @@ const fn fdi_floppy(floppy_type: FddType) -> BlankImage {
     }
 }
 
+/// Returns a raw IMG floppy disk image of `floppy_type`.
+const fn img_floppy(floppy_type: FddType) -> BlankImage {
+    BlankImage {
+        format: BlankFormat::Floppy(floppy_type),
+        extensions: IMG_EXTENSIONS,
+    }
+}
+
 /// Returns a hard disk image of `size` with the extensions `extensions`.
 const fn hard_disk(size: HddSizeType, extensions: &'static [&'static str]) -> BlankImage {
     BlankImage {
@@ -115,8 +125,16 @@ const PC9821_MODELS: &[&str] = &["PC9821AS", "PC9821AP"];
 const PC88_MODELS: &[&str] = &["PC8801MC"];
 /// The PC-88VA models.
 const PC88VA_MODELS: &[&str] = &["PC88VA2"];
-/// The FM Towns models.
+/// The PC-6600 models with 1D floppy disk drives.
+const PC6601_MODELS: &[&str] = &["PC6601"];
+/// The PC-6600 models with 1DD floppy disk drives.
+const PC6601_SR_MODELS: &[&str] = &["PC6601SR"];
+/// Every FM Towns model.
 const TOWNS_MODELS: &[&str] = &["FMTowns", "FMTownsIICX", "FMTownsIIMX"];
+/// The FM Towns models with 2DD and 1.2 MB floppy disk drives.
+const TOWNS_1200K_MODELS: &[&str] = &["FMTowns", "FMTownsIICX"];
+/// The FM Towns models with 1.44 MB floppy disk drives.
+const TOWNS_1440K_MODELS: &[&str] = &["FMTownsIIMX"];
 /// The X1 models with 2D floppy disk drives.
 const X1_MODELS: &[&str] = &["X1"];
 /// The X1 models with 2D, 2DD and 2HD floppy disk drives.
@@ -132,8 +150,6 @@ const X68K_SCSI_MODELS: &[&str] = &["X68000SUPER", "X68000XVI"];
 /// The PC/AT models.
 const AT_MODELS: &[&str] = &["AT486DX50", "AT486DX66"];
 
-/// The 2HD 1.2 MB D88 floppy disk.
-const HD2_D88_IMAGES: &[BlankImage] = &[d88_floppy(FddType::Hd2)];
 /// The floppy disks of the PC-9801: 2HD 1.2 MB and 2DD 640 KB, each as a D88 and as an FDI, then
 /// the other 2DD, 2HD and 2HC layouts.
 const PC9801_FLOPPY_IMAGES: &[BlankImage] = &[
@@ -180,6 +196,30 @@ const X1_TURBO_FLOPPY_IMAGES: &[BlankImage] = &[
     d88_floppy(FddType::Dd2),
     d88_floppy(FddType::Hd2Fmt256),
 ];
+/// The floppy disks of the PC-6601: 2D and 1D.
+const PC6601_FLOPPY_IMAGES: &[BlankImage] = &[d88_floppy(FddType::D2), d88_floppy(FddType::D1)];
+/// The floppy disks of the PC-6601SR: 2D, 1D and 1DD.
+const PC6601_SR_FLOPPY_IMAGES: &[BlankImage] = &[
+    d88_floppy(FddType::D2),
+    d88_floppy(FddType::D1),
+    d88_floppy(FddType::Dd1),
+];
+/// The floppy disks of the FM Towns and the FM Towns II CX: 2HD 1.2 MB, both 2DD layouts of DOS
+/// and 2HC.
+const TOWNS_1200K_FLOPPY_IMAGES: &[BlankImage] = &[
+    d88_floppy(FddType::Hd2),
+    d88_floppy(FddType::Dd2Fmt512),
+    d88_floppy(FddType::Dd2Fmt720),
+    d88_floppy(FddType::Hc2),
+];
+/// The floppy disks of the FM Towns II MX: the disks of the FM Towns II CX and 2HD 1.44 MB.
+const TOWNS_1440K_FLOPPY_IMAGES: &[BlankImage] = &[
+    d88_floppy(FddType::Hd2),
+    d88_floppy(FddType::Dd2Fmt512),
+    d88_floppy(FddType::Dd2Fmt720),
+    d88_floppy(FddType::Hc2),
+    d88_floppy(FddType::Hd2Fmt144),
+];
 /// The floppy disks of the MSX: 2DD 720 KB as a raw DSK and as a D88.
 const MSX_FLOPPY_IMAGES: &[BlankImage] = &[
     BlankImage {
@@ -188,24 +228,24 @@ const MSX_FLOPPY_IMAGES: &[BlankImage] = &[
     },
     d88_floppy(FddType::Dd2Fmt720),
 ];
-/// The floppy disks of the X68000: 2HD 1.2 MB as a raw XDF and as a D88.
+/// The floppy disks of the X68000: 2HD 1.2 MB as a raw XDF and as a D88, then both 2DD layouts of
+/// DOS and 2HC.
 const X68K_FLOPPY_IMAGES: &[BlankImage] = &[
     BlankImage {
         format: BlankFormat::Floppy(FddType::Hd2),
         extensions: &["xdf"],
     },
     d88_floppy(FddType::Hd2),
+    d88_floppy(FddType::Dd2Fmt512),
+    d88_floppy(FddType::Dd2Fmt720),
+    d88_floppy(FddType::Hc2),
 ];
-/// The floppy disks of the PC/AT: 2HD 1.44 MB and 2DD 720 KB as raw IMG files.
+/// The floppy disks of the PC/AT: 2HD 1.44 MB, 2DD 720 KB, 2HC and 2D 360 KB as raw IMG files.
 const AT_FLOPPY_IMAGES: &[BlankImage] = &[
-    BlankImage {
-        format: BlankFormat::Floppy(FddType::Hd2Fmt144),
-        extensions: &["img"],
-    },
-    BlankImage {
-        format: BlankFormat::Floppy(FddType::Dd2Fmt720),
-        extensions: &["img"],
-    },
+    img_floppy(FddType::Hd2Fmt144),
+    img_floppy(FddType::Dd2Fmt720),
+    img_floppy(FddType::Hc2),
+    img_floppy(FddType::D2Fmt360),
 ];
 
 /// The SASI hard disks of the PC-98.
@@ -324,9 +364,19 @@ pub const BLANK_IMAGES: &[BlankImages] = &[
     floppy_images(Families::PC98, PC9821_MODELS, PC9821_FLOPPY_IMAGES),
     floppy_images(Families::PC88, PC88_MODELS, PC88_FLOPPY_IMAGES),
     floppy_images(Families::PC88VA, PC88VA_MODELS, PC88VA_FLOPPY_IMAGES),
-    floppy_images(Families::PC60, PC60_FDD_MODELS, D2_D88_IMAGES),
+    floppy_images(Families::PC60, PC6601_MODELS, PC6601_FLOPPY_IMAGES),
+    floppy_images(Families::PC60, PC6601_SR_MODELS, PC6601_SR_FLOPPY_IMAGES),
     floppy_images(Families::MSX, MSX_FDD_MODELS, MSX_FLOPPY_IMAGES),
-    floppy_images(Families::TOWNS, TOWNS_MODELS, HD2_D88_IMAGES),
+    floppy_images(
+        Families::TOWNS,
+        TOWNS_1200K_MODELS,
+        TOWNS_1200K_FLOPPY_IMAGES,
+    ),
+    floppy_images(
+        Families::TOWNS,
+        TOWNS_1440K_MODELS,
+        TOWNS_1440K_FLOPPY_IMAGES,
+    ),
     floppy_images(Families::X1, X1_MODELS, D2_D88_IMAGES),
     floppy_images(Families::X1, X1_TURBO_MODELS, X1_TURBO_FLOPPY_IMAGES),
     floppy_images(Families::FM7, FM7_MODELS, D2_D88_IMAGES),
@@ -681,6 +731,58 @@ mod tests {
                 (FddType::D2, "d88"),
                 (FddType::Dd2, "d88"),
                 (FddType::Hd2Fmt256, "d88"),
+            ],
+        );
+    }
+
+    /// Verifies the blank floppy disks of the PC-6600 series. Only the PC-6601SR offers 1DD.
+    #[test]
+    fn the_pc6601_floppy_disks_have_1dd_only_on_the_sr() {
+        let pc6601 = [(FddType::D2, "d88"), (FddType::D1, "d88")];
+        let mut pc6601_sr = pc6601.to_vec();
+        pc6601_sr.push((FddType::Dd1, "d88"));
+        check_floppy_images(Target::Pc60, &["PC6601"], &pc6601);
+        check_floppy_images(Target::Pc60, &["PC6601SR"], &pc6601_sr);
+    }
+
+    /// Verifies the blank floppy disks of the FM Towns. Only the FM Towns II MX offers 2HD
+    /// 1.44 MB.
+    #[test]
+    fn the_towns_floppy_disks_have_1440k_only_on_the_mx() {
+        let towns = [
+            (FddType::Hd2, "d88"),
+            (FddType::Dd2Fmt512, "d88"),
+            (FddType::Dd2Fmt720, "d88"),
+            (FddType::Hc2, "d88"),
+        ];
+        let mut towns_mx = towns.to_vec();
+        towns_mx.push((FddType::Hd2Fmt144, "d88"));
+        check_floppy_images(Target::Towns, &["FMTowns", "FMTownsIICX"], &towns);
+        check_floppy_images(Target::Towns, &["FMTownsIIMX"], &towns_mx);
+    }
+
+    /// Verifies the blank floppy disks of the X68000 and the PC/AT.
+    #[test]
+    fn the_x68000_and_at_floppy_disks_cover_the_dos_layouts() {
+        check_floppy_images(
+            Target::X68k,
+            X68K_MODELS,
+            &[
+                (FddType::Hd2, "xdf"),
+                (FddType::Hd2, "d88"),
+                (FddType::Dd2Fmt512, "d88"),
+                (FddType::Dd2Fmt720, "d88"),
+                (FddType::Hc2, "d88"),
+            ],
+        );
+        check_floppy_images(
+            Target::At,
+            AT_MODELS,
+            &[
+                (FddType::Hd2Fmt144, "img"),
+                (FddType::Dd2Fmt720, "img"),
+                (FddType::Hc2, "img"),
+                (FddType::D2Fmt360, "img"),
             ],
         );
     }

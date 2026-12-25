@@ -11,7 +11,10 @@
 //! latches the status-change flag. The guest samples the drive status on the
 //! FDD interrupt and sees a swap only through the empty drive.
 
-use crate::floppy_presence::{FloppyPresence, PresenceEdges};
+use crate::{
+    floppy_drive::MediaDensity,
+    floppy_presence::{FloppyPresence, PresenceEdges},
+};
 
 /// Number of drive positions in the control block.
 const DRIVE_COUNT: usize = 4;
@@ -252,6 +255,16 @@ impl FddX68k {
     /// Returns the selected media data rate in bits per second.
     pub fn data_rate_hz(&self) -> u32 {
         if self.data_rate_2dd { 300_000 } else { 500_000 }
+    }
+
+    /// Returns the density of the media that the selected data rate reads.
+    #[must_use]
+    pub fn media_density(&self) -> MediaDensity {
+        if self.data_rate_2dd {
+            MediaDensity::Double
+        } else {
+            MediaDensity::High
+        }
     }
 
     /// Returns the ready mask: drives with media inserted while the motor runs.
