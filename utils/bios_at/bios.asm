@@ -55,7 +55,7 @@ metadata:
     dw config_table                 ; +8: INT 15h AH=C0h configuration table offset
     dw control_break_helper         ; +10: Ctrl-Break int 1Bh helper offset
     dw pause_wait_loop              ; +12: pause hold loop offset
-    dw diskette_parameter_table     ; +14: INT 1Eh diskette parameter table offset
+    dw diskette_parameter_tables    ; +14: INT 13h diskette parameter tables offset
     dw hard_disk_parameter_table_0  ; +16: INT 41h hard disk parameter table offset
     dw hard_disk_parameter_table_1  ; +18: INT 46h hard disk parameter table offset
     dw rtc_alarm_helper             ; +20: INT 70h alarm int 4Ah helper offset
@@ -323,27 +323,23 @@ hard_disk_parameter_table_0:
 hard_disk_parameter_table_1:
     times 16 db 0x00
 
-; --- INT 13h AH=08h diskette parameter table ---
-; The parameter block INT 13h AH=08h returns to the guest as ES:DI. The real
-; AMI BIOS keeps this separate from its INT 1Eh default block below.
+; --- INT 13h diskette parameter tables ---
+; The parameter blocks INT 13h AH=08h and AH=18h return to the guest as ES:DI,
+; one for each CMOS drive type. Byte order: step rate and head unload time, head
+; load time and DMA mode, motor shutoff ticks, sector size code, sectors per
+; track, gap length, data length, format gap length, format fill byte, head
+; settle time in milliseconds, motor start time in eighths of a second.
 
-diskette_parameter_table:
-    db 0xAF                         ; step rate 0Ah, head unload 0Fh
-    db 0x02                         ; head load 1, DMA mode
-    db 0x25                         ; motor shutoff ticks (about two seconds)
-    db 0x02                         ; sector size code: 512 bytes
-    db 0x12                         ; sectors per track: 18
-    db 0x1B                         ; gap length
-    db 0xFF                         ; data length
-    db 0x6C                         ; format gap length
-    db 0xF6                         ; format fill byte
-    db 0x0F                         ; head settle time in milliseconds
-    db 0x08                         ; motor start time in eighths of a second
+diskette_parameter_tables:
+    db 0xDF, 0x02, 0x25, 0x02, 0x09, 0x2A, 0xFF, 0x50, 0xF6, 0x0F, 0x08 ; 360 KB
+    db 0xDF, 0x02, 0x25, 0x02, 0x0F, 0x1B, 0xFF, 0x54, 0xF6, 0x0F, 0x08 ; 1.2 MB
+    db 0xDF, 0x02, 0x25, 0x02, 0x09, 0x2A, 0xFF, 0x50, 0xF6, 0x0F, 0x08 ; 720 KB
+    db 0xAF, 0x02, 0x25, 0x02, 0x12, 0x1B, 0xFF, 0x6C, 0xF6, 0x0F, 0x08 ; 1.44 MB
 
 ; --- INT 1Eh diskette parameter table ---
 ; The ROM default the INT 1Eh vector points at; DOS installs its own copy at
-; boot. Its byte values match the real AMI BIOS default block, which differs
-; from the AH=08h table above (larger sectors-per-track and gap lengths).
+; boot. Its byte values match the default block of the real AMI BIOS. The last
+; sector number of 36 covers the tracks of every drive type.
 
 int1eh_parameter_table:
     db 0xDF                         ; step rate 0Dh, head unload 0Fh

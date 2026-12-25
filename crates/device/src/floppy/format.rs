@@ -82,7 +82,9 @@ pub fn floppy_bpb_params(layout: FloppyLayout, geometry: &FloppyGeometry) -> Opt
         geometry.cylinders,
     );
     match (layout, shape) {
-        (FloppyLayout::Pc98 | FloppyLayout::Towns, (1024, 8, 77)) => Some(BPB_2HD_1024),
+        (FloppyLayout::Pc98 | FloppyLayout::At | FloppyLayout::Towns, (1024, 8, 77)) => {
+            Some(BPB_2HD_1024)
+        }
         (FloppyLayout::Pc98 | FloppyLayout::Towns, (512, 8, 80)) => Some(BPB_2DD_640),
         (
             FloppyLayout::Pc98 | FloppyLayout::At | FloppyLayout::Towns | FloppyLayout::Msx,
@@ -388,6 +390,12 @@ mod tests {
             (
                 FloppyLayout::At,
                 FddType::Hc2,
+                FloppyContainer::Raw,
+                "f.img",
+            ),
+            (
+                FloppyLayout::At,
+                FddType::Hd2,
                 FloppyContainer::Raw,
                 "f.img",
             ),

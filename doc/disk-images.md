@@ -80,7 +80,7 @@ raw extension creates a headerless image. Format the disk in the emulated system
 
 | Type     | Size    | Systems                                           | Raw extensions                 |
 | -------- | ------- | ------------------------------------------------- | ------------------------------ |
-| `2hd`    | 1232 KB | PC-98, PC-88, PC-88VA, FM Towns, X68000           | `.xdf`, `.2hd`, `.img`, `.ima` |
+| `2hd`    | 1232 KB | PC-98, PC-88, PC-88VA, FM Towns, X68000, PC/AT    | `.xdf`, `.2hd`, `.img`, `.ima` |
 | `2hc`    | 1200 KB | PC/AT, PC-98, FM Towns, X68000                    | `.img`, `.ima`                 |
 | `2hd256` | 1001 KB | PC-88, PC-88VA, PC-98, X1 turbo (BASIC)           | -                              |
 | `2hd144` | 1440 KB | PC/AT, PC-9821, FM Towns II MX                    | `.img`, `.ima`                 |

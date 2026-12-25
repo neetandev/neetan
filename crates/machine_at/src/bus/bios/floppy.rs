@@ -11,11 +11,11 @@
 
 use common::{Cpu, SegmentRegister, TraceSink};
 use device::upd765a_fdc::{
-    ST1_DATA_ERROR, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, SectorCommand, find_sector_outcome,
-    find_sector_slot, missing_sector_status,
+    ST1_DATA_ERROR, ST1_END_OF_CYLINDER, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, SectorCommand,
+    find_sector_outcome, find_sector_slot, missing_sector_status,
 };
 
-use super::{AtBus, BIOS_CODE_SEGMENT, METADATA_DISKETTE_PARAMETER_TABLE};
+use super::{AtBus, BIOS_CODE_SEGMENT, METADATA_DISKETTE_PARAMETER_TABLES};
 use crate::{
     cmos::{FLOPPY_TYPE_360K, FLOPPY_TYPE_720K, FLOPPY_TYPE_1200K, FLOPPY_TYPE_1440K},
     scheduler::EventAt,
@@ -74,10 +74,8 @@ const DRIVE_TYPE_FLOPPY_CHANGE_LINE: u8 = 0x02;
 pub(super) const FIRST_HARD_DISK_DRIVE: u8 = 0x80;
 /// Number of diskette drive slots on the controller.
 const FLOPPY_DRIVE_COUNT: usize = 2;
-/// Largest sector identifier count one format call accepts.
+/// Largest number of sector identifiers one format call writes.
 const FORMAT_IDENTIFIER_LIMIT: u8 = 40;
-/// Fill byte of freshly formatted sectors.
-const FORMAT_FILL_BYTE: u8 = 0xF6;
 /// Motor shutoff tick count armed after every operation (about two seconds,
 /// captured from the real AMI BIOS).
 const FLOPPY_MOTOR_TICKS: u8 = 0x25;
@@ -101,8 +99,11 @@ const MEDIA_STATE_1440K: u8 = 0x17;
 /// Media control byte the real AMI BIOS leaves in 40:8B after establishing
 /// media, captured from the post-boot state.
 const MEDIA_CONTROL_ESTABLISHED: u8 = 0x81;
-/// Bits 7:6 of the media state and control bytes hold the data transfer rate.
+/// Bits 7:6 of the media state and control bytes hold the data transfer rate in
+/// the encoding of the data rate select bits.
 const DATA_RATE_MASK: u8 = 0xC0;
+/// Position of the data transfer rate in the media state byte.
+const DATA_RATE_SHIFT: u32 = 6;
 
 /// FDC status register 0: abnormal termination.
 const ST0_ABNORMAL_TERMINATION: u8 = 0x40;
@@ -122,10 +123,6 @@ const DOR_NOT_RESET: u8 = 0x04;
 const DOR_IRQ_DMA_ENABLE: u8 = 0x08;
 /// DOR bit 4: drive 0 motor enable (drive 1 follows at bit 5).
 const DOR_MOTOR_0: u8 = 0x10;
-/// CCR data rate select: 500 kbps.
-const DATA_RATE_500_KBPS: u8 = 0x00;
-/// CCR data rate select: 250 kbps.
-const DATA_RATE_250_KBPS: u8 = 0x02;
 
 /// DMA channel wired to the FDC.
 const FLOPPY_DMA_CHANNEL: usize = 2;
@@ -150,6 +147,20 @@ const DMA_MODE_MEMORY_TO_DEVICE: u8 = 0x4A;
 /// DMA mode: single transfer, verify, channel 2.
 const DMA_MODE_VERIFY: u8 = 0x42;
 
+/// Interrupt vector table entry of INT 1Eh, the far pointer to the active
+/// diskette parameter table.
+const DISKETTE_PARAMETER_TABLE_VECTOR: u32 = 0x78;
+/// Size of a diskette parameter table in bytes.
+const DISKETTE_PARAMETER_TABLE_SIZE: u16 = 11;
+/// Diskette parameter table offset of the FDC size code of the sectors.
+const PARAMETER_SECTOR_SIZE_CODE: u32 = 3;
+/// Diskette parameter table offset of the last sector number of a track.
+const PARAMETER_LAST_SECTOR: u32 = 4;
+/// Diskette parameter table offset of the fill byte of formatted sectors.
+const PARAMETER_FORMAT_FILL_BYTE: u32 = 8;
+/// Largest FDC size code.
+const MAXIMUM_SECTOR_SIZE_CODE: u8 = 7;
+
 /// CMOS register holding the diskette drive type nibbles.
 const CMOS_FLOPPY_TYPE: usize = 0x10;
 
@@ -165,53 +176,45 @@ enum TransferKind {
 }
 
 /// One diskette drive type the INT 13h service can address. The geometry
-/// follows the CMOS drive type, not the mounted media: media the drive type
-/// cannot address (like 1.23 MB 3-mode disks with 1024-byte sectors) fails
-/// sector by sector like it does on the real controller.
-pub(super) struct FloppyGeometry {
+/// follows the CMOS drive type.
+struct FloppyGeometry {
+    /// CMOS drive type.
+    drive_type: u8,
     /// Cylinder count.
     cylinders: u8,
     /// Sectors per track and head.
     sectors_per_track: u8,
-    /// FDC size code of the sectors.
-    sector_size_code: u8,
     /// BDA 40:90/91 value after the media is established.
     media_state: u8,
-    /// Configuration control register data rate select value.
-    data_rate_select: u8,
 }
 
 /// 360K drive: 40 cylinders of 9 sectors at 250 kbps.
 const GEOMETRY_360K: FloppyGeometry = FloppyGeometry {
+    drive_type: FLOPPY_TYPE_360K,
     cylinders: 40,
     sectors_per_track: 9,
-    sector_size_code: 2,
     media_state: MEDIA_STATE_360K_IN_360K,
-    data_rate_select: DATA_RATE_250_KBPS,
 };
 /// 720K drive: 80 cylinders of 9 sectors at 250 kbps.
 const GEOMETRY_720K: FloppyGeometry = FloppyGeometry {
+    drive_type: FLOPPY_TYPE_720K,
     cylinders: 80,
     sectors_per_track: 9,
-    sector_size_code: 2,
     media_state: MEDIA_STATE_720K,
-    data_rate_select: DATA_RATE_250_KBPS,
 };
 /// 1.2M drive: 80 cylinders of 15 sectors at 500 kbps.
 const GEOMETRY_1200K: FloppyGeometry = FloppyGeometry {
+    drive_type: FLOPPY_TYPE_1200K,
     cylinders: 80,
     sectors_per_track: 15,
-    sector_size_code: 2,
     media_state: MEDIA_STATE_1200K,
-    data_rate_select: DATA_RATE_500_KBPS,
 };
 /// 1.44M drive: 80 cylinders of 18 sectors at 500 kbps.
 const GEOMETRY_1440K: FloppyGeometry = FloppyGeometry {
+    drive_type: FLOPPY_TYPE_1440K,
     cylinders: 80,
     sectors_per_track: 18,
-    sector_size_code: 2,
     media_state: MEDIA_STATE_1440K,
-    data_rate_select: DATA_RATE_500_KBPS,
 };
 /// Every drive geometry the INT 13h service can address.
 const FLOPPY_GEOMETRIES: [&FloppyGeometry; 4] = [
@@ -230,6 +233,23 @@ fn geometry_for_drive_type(drive_type: u8) -> &'static FloppyGeometry {
         FLOPPY_TYPE_1200K => &GEOMETRY_1200K,
         FLOPPY_TYPE_1440K => &GEOMETRY_1440K,
         _ => &GEOMETRY_1440K,
+    }
+}
+
+/// Fields of the active diskette parameter table that the FDC commands take.
+struct DisketteParameters {
+    /// FDC size code of the sectors.
+    sector_size_code: u8,
+    /// Last sector number of a track.
+    last_sector: u8,
+    /// Fill byte of formatted sectors.
+    format_fill_byte: u8,
+}
+
+impl DisketteParameters {
+    /// Returns the size of a sector in bytes.
+    fn sector_bytes(&self) -> usize {
+        128 << self.sector_size_code.min(MAXIMUM_SECTOR_SIZE_CODE)
     }
 }
 
@@ -320,9 +340,12 @@ impl<T: TraceSink> AtBus<T> {
 
     /// The shared read/write/verify core: validates the request, establishes
     /// the media, moves whole sectors and maintains the diskette BDA state.
+    /// The active diskette parameter table gives the sector size and the last
+    /// sector of a track. After that sector the transfer goes on with sector 1
+    /// of head 1 and ends when head 1 is complete.
     /// A read and a verify skip the sectors with a deleted data address mark.
-    /// Returns the status byte and the sectors passed, which include the skipped
-    /// ones.
+    /// Returns the status byte and the sectors passed on the first head, which
+    /// include the skipped ones.
     fn floppy_transfer(&mut self, cpu: &mut impl Cpu, kind: TransferKind) -> (u8, u8) {
         let drive = usize::from(cpu.dl());
         if drive >= FLOPPY_DRIVE_COUNT {
@@ -338,13 +361,12 @@ impl<T: TraceSink> AtBus<T> {
         if let Some(status) = self.consume_media_change(drive) {
             return (status, 0);
         }
-        let (geometry, already_established) = self.establish_media(drive);
-        if already_established {
+        if self.establish_media(drive) {
             self.refresh_media_data_rate(drive);
         }
-        let sectors_per_track = geometry.sectors_per_track;
-        let sector_size_code = geometry.sector_size_code;
-        let sector_bytes = 128usize << sector_size_code;
+        let parameters = self.diskette_parameters();
+        let sector_size_code = parameters.sector_size_code;
+        let sector_bytes = parameters.sector_bytes();
 
         if kind == TransferKind::Write && self.fdc.is_write_protected(drive) {
             return (STATUS_WRITE_PROTECT, 0);
@@ -367,11 +389,15 @@ impl<T: TraceSink> AtBus<T> {
         self.program_floppy_dma(dma_mode, buffer_linear, byte_count);
 
         let cylinder = cpu.ch();
-        let head = cpu.dh();
-        let track_index = usize::from(cylinder) * 2 + usize::from(head);
+        let mut result_cylinder = cylinder;
+        let mut head = cpu.dh();
+        let mut selected_head = head & 1;
         let mut transferred: Vec<u8> = Vec::with_capacity(byte_count);
         let mut record = cpu.cl();
         let mut sectors_done: u8 = 0;
+        let mut sectors_passed: u8 = 0;
+        let mut first_head_active = true;
+        let mut last_transfer_head = selected_head;
         let command = match kind {
             TransferKind::Read | TransferKind::Verify => SectorCommand::ReadData,
             TransferKind::Write => SectorCommand::WriteData,
@@ -380,19 +406,17 @@ impl<T: TraceSink> AtBus<T> {
         let mut error_status = None;
         let mut skipped_st2 = 0;
         while sectors_done < sector_count {
+            if result_cylinder != cylinder {
+                error_status = Some((ST1_END_OF_CYLINDER, 0));
+                break;
+            }
             let target = (cylinder, head, record, sector_size_code);
-            // The controller searches the track for the requested record; a
-            // record past the end of the track (or record zero) is never
-            // found, so multi-sector runs stop at the end of the track.
-            let found = if record == 0 || record > sectors_per_track {
-                None
-            } else {
-                self.fdc.drive(drive).and_then(|image| {
-                    find_sector_outcome(image, track_index, target, command, true, true)
-                })
-            };
+            let track_index = usize::from(cylinder) * 2 + usize::from(head);
+            let found = self.fdc.drive(drive).and_then(|image| {
+                find_sector_outcome(image, track_index, target, command, true, true)
+            });
             let Some((sector, outcome)) = found else {
-                let searched_track = usize::from(cylinder) * 2 + usize::from(head & 1);
+                let searched_track = usize::from(cylinder) * 2 + usize::from(selected_head);
                 error_status = Some(
                     self.fdc
                         .drive(drive)
@@ -408,37 +432,49 @@ impl<T: TraceSink> AtBus<T> {
             }
             if outcome.skipped {
                 skipped_st2 |= outcome.st2;
-                record += 1;
+            } else {
+                match kind {
+                    TransferKind::Read | TransferKind::Verify => {
+                        transferred.extend_from_slice(&sector.data);
+                        self.fdc.record_drive_access();
+                    }
+                    TransferKind::Write => {
+                        let offset = usize::from(sectors_done) * sector_bytes;
+                        let mut sector_data = vec![0u8; sector_bytes];
+                        for (index, byte) in sector_data.iter_mut().enumerate() {
+                            *byte = self.read_mem_byte(buffer_linear + (offset + index) as u32);
+                        }
+                        let found = self
+                            .fdc
+                            .drive(drive)
+                            .and_then(|image| find_sector_slot(image, track_index, target, true));
+                        if let Some((found_track, slot)) = found {
+                            self.fdc
+                                .write_sector_at(drive, found_track, slot, &sector_data, false);
+                        }
+                        transferred.extend_from_slice(&sector_data);
+                    }
+                }
+                if outcome.abnormal {
+                    error_status = Some((outcome.st1, outcome.st2));
+                    break;
+                }
+                sectors_done += 1;
+            }
+            last_transfer_head = selected_head;
+            sectors_passed += u8::from(first_head_active);
+            if record != parameters.last_sector {
+                record = record.wrapping_add(1);
                 continue;
             }
-            match kind {
-                TransferKind::Read | TransferKind::Verify => {
-                    transferred.extend_from_slice(&sector.data);
-                    self.fdc.record_drive_access();
-                }
-                TransferKind::Write => {
-                    let offset = usize::from(sectors_done) * sector_bytes;
-                    let mut sector_data = vec![0u8; sector_bytes];
-                    for (index, byte) in sector_data.iter_mut().enumerate() {
-                        *byte = self.read_mem_byte(buffer_linear + (offset + index) as u32);
-                    }
-                    let found = self
-                        .fdc
-                        .drive(drive)
-                        .and_then(|image| find_sector_slot(image, track_index, target, true));
-                    if let Some((found_track, slot)) = found {
-                        self.fdc
-                            .write_sector_at(drive, found_track, slot, &sector_data, false);
-                    }
-                    transferred.extend_from_slice(&sector_data);
-                }
+            record = 1;
+            head ^= 1;
+            first_head_active = false;
+            if selected_head == 0 {
+                selected_head = 1;
+            } else {
+                result_cylinder = cylinder.wrapping_add(1);
             }
-            if outcome.abnormal {
-                error_status = Some((outcome.st1, outcome.st2));
-                break;
-            }
-            sectors_done += 1;
-            record += 1;
         }
 
         // Step the guest-visible DMA registers over the transferred bytes;
@@ -464,19 +500,21 @@ impl<T: TraceSink> AtBus<T> {
             }
         }
 
-        let mut st0 = ((head & 1) << 2) | drive as u8;
         let (st1, st2) = error_status.unwrap_or_default();
-        let status = if error_status.is_none() {
-            STATUS_OK
+        let (st0, status) = if error_status.is_none() {
+            ((last_transfer_head << 2) | drive as u8, STATUS_OK)
         } else {
-            st0 |= ST0_ABNORMAL_TERMINATION;
-            if st1 & ST1_DATA_ERROR != 0 {
+            let st0 = ST0_ABNORMAL_TERMINATION | (selected_head << 2) | drive as u8;
+            let status = if st1 & ST1_END_OF_CYLINDER != 0 {
+                STATUS_SECTOR_NOT_FOUND
+            } else if st1 & ST1_DATA_ERROR != 0 {
                 STATUS_CRC_ERROR
             } else if st1 & ST1_NO_DATA != 0 {
                 STATUS_SECTOR_NOT_FOUND
             } else {
                 STATUS_ADDRESS_MARK
-            }
+            };
+            (st0, status)
         };
         self.floppy_operation_epilogue(
             drive,
@@ -485,13 +523,13 @@ impl<T: TraceSink> AtBus<T> {
                 st0,
                 st1,
                 st2 | skipped_st2,
-                cylinder,
+                result_cylinder,
                 head,
                 record,
                 sector_size_code,
             ],
         );
-        (status, record - cpu.cl())
+        (status, sectors_passed)
     }
 
     /// AH=05h: formats one track from the caller's identifier list.
@@ -501,7 +539,9 @@ impl<T: TraceSink> AtBus<T> {
     }
 
     /// Format core: validates the request and rewrites the track's sector
-    /// identifiers with freshly filled data fields.
+    /// identifiers with freshly filled data fields. The active diskette
+    /// parameter table gives the number of sectors, their size and the fill
+    /// byte.
     fn floppy_format_track(&mut self, cpu: &mut impl Cpu) -> u8 {
         let drive = usize::from(cpu.dl());
         if drive >= FLOPPY_DRIVE_COUNT {
@@ -510,18 +550,15 @@ impl<T: TraceSink> AtBus<T> {
         if !self.fdc.has_drive(drive) {
             return STATUS_TIMEOUT;
         }
-        let identifier_count = cpu.al();
-        if identifier_count == 0 || identifier_count > FORMAT_IDENTIFIER_LIMIT {
-            return STATUS_BAD_COMMAND;
-        }
         if let Some(status) = self.consume_media_change(drive) {
             return status;
         }
-        let (geometry, already_established) = self.establish_media(drive);
-        if already_established {
+        if self.establish_media(drive) {
             self.refresh_media_data_rate(drive);
         }
-        let sector_size_code = geometry.sector_size_code;
+        let parameters = self.diskette_parameters();
+        let sector_size_code = parameters.sector_size_code;
+        let identifier_count = parameters.last_sector.min(FORMAT_IDENTIFIER_LIMIT);
         if self.fdc.is_write_protected(drive) {
             return STATUS_WRITE_PROTECT;
         }
@@ -558,7 +595,7 @@ impl<T: TraceSink> AtBus<T> {
             track_index,
             &identifiers,
             sector_size_code,
-            FORMAT_FILL_BYTE,
+            parameters.format_fill_byte,
             true,
         );
 
@@ -609,9 +646,7 @@ impl<T: TraceSink> AtBus<T> {
         cpu.set_cl(geometry.sectors_per_track);
         cpu.set_dh(1);
         cpu.set_dl(drive_count);
-        let table_offset = self.stub_rom_metadata_word(METADATA_DISKETTE_PARAMETER_TABLE);
-        cpu.load_segment_real_mode(SegmentRegister::ES, BIOS_CODE_SEGMENT);
-        cpu.set_di(table_offset);
+        self.return_diskette_parameter_table(cpu, geometry);
         self.set_floppy_result(cpu, STATUS_OK);
     }
 
@@ -646,7 +681,9 @@ impl<T: TraceSink> AtBus<T> {
         }
     }
 
-    /// AH=17h: sets the media state byte from the DASD type code.
+    /// AH=17h: sets the media state byte from the DASD type code. Every type
+    /// of a drive with a change line reports and consumes a pending media
+    /// change.
     fn int13h_set_dasd_type(&mut self, cpu: &mut impl Cpu) {
         let drive = usize::from(cpu.dl());
         if drive >= FLOPPY_DRIVE_COUNT {
@@ -667,8 +704,13 @@ impl<T: TraceSink> AtBus<T> {
                 return;
             }
         };
+        let status = if media_state == MEDIA_STATE_360K_IN_360K {
+            STATUS_OK
+        } else {
+            self.consume_media_change(drive).unwrap_or(STATUS_OK)
+        };
         self.write_mem_byte(BDA_FLOPPY_MEDIA_STATE_0 + drive as u32, media_state);
-        self.set_floppy_result(cpu, STATUS_OK);
+        self.set_floppy_result(cpu, status);
     }
 
     /// AH=18h: sets the media type for format from the track and sector
@@ -695,9 +737,8 @@ impl<T: TraceSink> AtBus<T> {
                     BDA_FLOPPY_MEDIA_STATE_0 + drive as u32,
                     geometry.media_state,
                 );
-                let table_offset = self.stub_rom_metadata_word(METADATA_DISKETTE_PARAMETER_TABLE);
-                cpu.load_segment_real_mode(SegmentRegister::ES, BIOS_CODE_SEGMENT);
-                cpu.set_di(table_offset);
+                self.refresh_media_data_rate(drive);
+                self.return_diskette_parameter_table(cpu, geometry);
                 self.set_floppy_result(cpu, STATUS_OK);
             }
             None => self.set_floppy_result(cpu, STATUS_UNSUPPORTED_COMBINATION),
@@ -724,9 +765,8 @@ impl<T: TraceSink> AtBus<T> {
     /// Establishes the media of `drive` from its CMOS drive type: programs
     /// the data rate and writes the media state and control bytes on first
     /// use. Media the drive type cannot address fails at the sector level.
-    /// Returns the geometry and whether the media was already established
-    /// before this call.
-    pub(super) fn establish_media(&mut self, drive: usize) -> (&'static FloppyGeometry, bool) {
+    /// Returns whether the media was already established before this call.
+    pub(super) fn establish_media(&mut self, drive: usize) -> bool {
         let type_nibbles = self.rtc.cmos[CMOS_FLOPPY_TYPE];
         let drive_type = if drive == 0 {
             type_nibbles >> 4
@@ -738,14 +778,35 @@ impl<T: TraceSink> AtBus<T> {
         let already_established =
             self.read_mem_byte(media_state_address) & MEDIA_STATE_ESTABLISHED != 0;
         if !already_established {
-            self.fdc_io_write(FDC_CCR_PORT, geometry.data_rate_select);
+            self.fdc_io_write(FDC_CCR_PORT, geometry.media_state >> DATA_RATE_SHIFT);
             self.write_mem_byte(media_state_address, geometry.media_state);
             self.write_mem_byte(BDA_FLOPPY_MEDIA_CONTROL, MEDIA_CONTROL_ESTABLISHED);
         }
-        (geometry, already_established)
+        already_established
     }
 
-    /// Refreshes 40:8B for an operation on already established media, taking
+    /// Reads the active diskette parameter table, the target of INT 1Eh.
+    fn diskette_parameters(&mut self) -> DisketteParameters {
+        let table_offset = self.read_mem_word(DISKETTE_PARAMETER_TABLE_VECTOR);
+        let table_segment = self.read_mem_word(DISKETTE_PARAMETER_TABLE_VECTOR + 2);
+        let table_address = (u32::from(table_segment) << 4) + u32::from(table_offset);
+        DisketteParameters {
+            sector_size_code: self.read_mem_byte(table_address + PARAMETER_SECTOR_SIZE_CODE),
+            last_sector: self.read_mem_byte(table_address + PARAMETER_LAST_SECTOR),
+            format_fill_byte: self.read_mem_byte(table_address + PARAMETER_FORMAT_FILL_BYTE),
+        }
+    }
+
+    /// Loads ES:DI with the ROM diskette parameter table of `geometry`.
+    fn return_diskette_parameter_table(&self, cpu: &mut impl Cpu, geometry: &FloppyGeometry) {
+        let table_index = u16::from(geometry.drive_type - FLOPPY_TYPE_360K);
+        let table_offset = self.stub_rom_metadata_word(METADATA_DISKETTE_PARAMETER_TABLES)
+            + table_index * DISKETTE_PARAMETER_TABLE_SIZE;
+        cpu.load_segment_real_mode(SegmentRegister::ES, BIOS_CODE_SEGMENT);
+        cpu.set_di(table_offset);
+    }
+
+    /// Refreshes the data rate register and 40:8B for an operation on already established media, taking
     /// the data rate bits from the media state and keeping the low six bits.
     /// The real BIOS runs this on every access once the media is known, which
     /// is why 40:8B settles from its post-boot value to the operating rate.
@@ -754,6 +815,7 @@ impl<T: TraceSink> AtBus<T> {
         let control = self.read_mem_byte(BDA_FLOPPY_MEDIA_CONTROL);
         let refreshed = (control & !DATA_RATE_MASK) | (media_state & DATA_RATE_MASK);
         self.write_mem_byte(BDA_FLOPPY_MEDIA_CONTROL, refreshed);
+        self.fdc_io_write(FDC_CCR_PORT, media_state >> DATA_RATE_SHIFT);
     }
 
     /// Selects `drive` in the DOR with its motor running and mirrors the
