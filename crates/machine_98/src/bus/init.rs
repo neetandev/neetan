@@ -4,6 +4,7 @@ use device::{
     cgrom::Cgrom,
     display_control::DisplayControl,
     egc::Egc,
+    fdd640k_hle,
     floppy_drive::{FD1155D, FloppyDrive},
     grcg::Grcg,
     i8237_dma::I8237Dma,
@@ -34,11 +35,11 @@ use crate::{
         KEYBOARD_ROM_OFFSET_VM, MOUSE_TIMER_DEFAULT_SETTING, MOUSE_TIMER_IRQ_LINE,
         RAM_WINDOW_AREA_START, RAM_WINDOW_IDENTITY,
         bios::{
-            BIOS_CODE_OFFSET, BIOS_CODE_SEGMENT, F2DD_POINTER, F2HD_POINTER, MOTOR_COUNTER_START,
-            PORT_WRITE_CAPACITY,
+            BIOS_CODE_OFFSET, BIOS_CODE_SEGMENT, F2DD_MODE, F2DD_POINTER, F2HD_MODE, F2HD_POINTER,
+            MOTOR_COUNTER_640K, MOTOR_COUNTER_START, PORT_WRITE_CAPACITY,
         },
         bus_timing::{BusTiming, BusTimingTable},
-        fdc_execution::FloppyTiming,
+        fdc_execution::{FDC_INTERFACES, FloppyTiming},
         three_mode_port::ThreeModePort,
     },
     memory::Pc9801Memory,
@@ -226,13 +227,16 @@ impl<T: TraceSink> Pc9801Bus<T> {
             three_mode_port: machine_model
                 .has_1440k_floppy_drives()
                 .then(ThreeModePort::default),
-            floppy_drives: std::array::from_fn(|_| FloppyDrive::spinning(FD1155D)),
+            floppy_drives: std::array::from_fn(|_| {
+                std::array::from_fn(|_| FloppyDrive::spinning(FD1155D))
+            }),
+            fdc_interrupt_interfaces: 0,
             fdc_sequencers: std::array::from_fn(|_| {
                 FdcSequencer::new(
                     FloppyTiming::of_model(machine_model).sequencer_timing(clocks.cpu_clock_hz),
                 )
             }),
-            fdd640k_hle: device::fdd640k_hle::Fdd640kHle::new(),
+            fdd640k_hle: fdd640k_hle::Fdd640kHle::new(),
             fdd320_ppi: device::fdd320_ppi::Fdd320Ppi::new(),
             system_ppi: I8255SystemPpi::new(is_8mhz_lineage),
             printer: Printer::new(),
@@ -333,8 +337,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             memory_bank_063c: 0x00,
             cache_control_063f: 0x00,
             tracer,
-            fdd_seek_cylinder: [0; 4],
-            fdd_read_id_index: [0; 4],
             hle_cr0: 0,
             hle_cr3: 0,
             bios_port_writes: Vec::with_capacity(PORT_WRITE_CAPACITY),
@@ -380,6 +382,18 @@ impl<T: TraceSink> Pc9801Bus<T> {
             | MachineModel::PC9821AS
             | MachineModel::PC9821AP => false,
         });
+        match machine_model {
+            MachineModel::PC9801F => {
+                bus.fdd640k_hle.install_rom();
+                bus.update_device_pages();
+            }
+            MachineModel::PC9801VM
+            | MachineModel::PC9801VX
+            | MachineModel::PC9801RS
+            | MachineModel::PC9801RA
+            | MachineModel::PC9821AS
+            | MachineModel::PC9821AP => {}
+        }
         bus.update_inlined_main_memory_end();
         bus.update_next_event_cycle();
         bus.initialize_post_boot_state();
@@ -451,7 +465,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Points the IVT entry of `vector_number` to `segment:offset`.
-    fn write_ivt_entry(&mut self, vector_number: usize, segment: u16, offset: u16) {
+    pub(super) fn write_ivt_entry(&mut self, vector_number: usize, segment: u16, offset: u16) {
         let ivt_addr = vector_number * 4;
         self.memory.state.ram[ivt_addr..ivt_addr + 2].copy_from_slice(&offset.to_le_bytes());
         self.memory.state.ram[ivt_addr + 2..ivt_addr + 4].copy_from_slice(&segment.to_le_bytes());
@@ -459,37 +473,38 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Points the far pointer to the 640 KB format tables to the ROM.
     pub(super) fn install_640k_format_pointer(&mut self) {
-        let table_offset = match self.machine_model {
-            MachineModel::PC9801F => None,
-            MachineModel::PC9801VM | MachineModel::PC9801VX => Some(0x1ADC),
+        let (segment, offset) = match self.machine_model {
+            MachineModel::PC9801F => (
+                fdd640k_hle::ROM_SEGMENT,
+                fdd640k_hle::FORMAT_TABLES_640K_OFFSET,
+            ),
+            MachineModel::PC9801VM | MachineModel::PC9801VX => (BIOS_CODE_SEGMENT, 0x1ADC),
             MachineModel::PC9801RS
             | MachineModel::PC9801RA
             | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => Some(0x1AD7),
+            | MachineModel::PC9821AP => (BIOS_CODE_SEGMENT, 0x1AD7),
         };
-        self.write_format_pointer(F2DD_POINTER, table_offset);
+        self.write_format_pointer(F2DD_POINTER, segment, offset);
     }
 
     /// Points the far pointer to the 1 MB format tables to the ROM.
     pub(super) fn install_1mb_format_pointer(&mut self) {
-        let table_offset = match self.machine_model {
-            MachineModel::PC9801F => None,
-            MachineModel::PC9801VM | MachineModel::PC9801VX => Some(0x1AB4),
+        let (segment, offset) = match self.machine_model {
+            MachineModel::PC9801F => (
+                fdd640k_hle::ROM_SEGMENT,
+                fdd640k_hle::FORMAT_TABLES_1MB_OFFSET,
+            ),
+            MachineModel::PC9801VM | MachineModel::PC9801VX => (BIOS_CODE_SEGMENT, 0x1AB4),
             MachineModel::PC9801RS
             | MachineModel::PC9801RA
             | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => Some(0x1AAF),
+            | MachineModel::PC9821AP => (BIOS_CODE_SEGMENT, 0x1AAF),
         };
-        self.write_format_pointer(F2HD_POINTER, table_offset);
+        self.write_format_pointer(F2HD_POINTER, segment, offset);
     }
 
-    /// Writes a far pointer to format tables in the BIOS code segment. A model
-    /// without the tables gets a null pointer.
-    fn write_format_pointer(&mut self, address: usize, table_offset: Option<u16>) {
-        let (segment, offset) = match table_offset {
-            Some(offset) => (BIOS_CODE_SEGMENT, offset),
-            None => (0, 0),
-        };
+    /// Writes a far pointer to format tables into the work area.
+    fn write_format_pointer(&mut self, address: usize, segment: u16, offset: u16) {
         self.memory.state.ram[address..address + 2].copy_from_slice(&offset.to_le_bytes());
         self.memory.state.ram[address + 2..address + 4].copy_from_slice(&segment.to_le_bytes());
     }
@@ -593,30 +608,21 @@ impl<T: TraceSink> Pc9801Bus<T> {
             CpuType::I386 | CpuType::I486DX => 0x20,
         };
 
-        // F2HD_MODE (0x0493): all drives 2HD on later machines.
-        self.memory.state.ram[0x0493] = match self.machine_model {
-            MachineModel::PC9801F => 0x00,
-            MachineModel::PC9801VM
-            | MachineModel::PC9801VX
-            | MachineModel::PC9801RS
-            | MachineModel::PC9801RA
-            | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => 0xFF,
-        };
-
-        // F2DD_MODE (0x05CA): all drives normal density on later machines.
-        self.memory.state.ram[0x05CA] = match self.machine_model {
-            MachineModel::PC9801F => 0x00,
-            MachineModel::PC9801VM
-            | MachineModel::PC9801VX
-            | MachineModel::PC9801RS
-            | MachineModel::PC9801RA
-            | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => 0xFF,
-        };
+        // All drives have two sides and 80 cylinders.
+        self.memory.state.ram[F2HD_MODE] = 0xFF;
+        self.memory.state.ram[F2DD_MODE] = 0xFF;
 
         self.install_640k_format_pointer();
         self.install_1mb_format_pointer();
+        self.memory.state.ram[MOTOR_COUNTER_640K] = match self.machine_model {
+            MachineModel::PC9801F => MOTOR_COUNTER_START,
+            MachineModel::PC9801VM
+            | MachineModel::PC9801VX
+            | MachineModel::PC9801RS
+            | MachineModel::PC9801RA
+            | MachineModel::PC9821AS
+            | MachineModel::PC9821AP => 0x00,
+        };
         self.memory.state.ram[0x05CB] = MOTOR_COUNTER_START;
 
         // CRT_RASTER (0x053B): raster count.
@@ -1041,7 +1047,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
         fdc.state.srt = step_rate;
         fdc.state.hut = head_unload;
         fdc.state.hlt = head_load;
-        self.update_floppy_motor();
+        for interface in 0..FDC_INTERFACES {
+            self.update_floppy_motor(interface);
+        }
 
         // Text VRAM: character area filled with space words (0x0020).
         for i in (0..0x2000).step_by(2) {

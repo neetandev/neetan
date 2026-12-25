@@ -38,19 +38,9 @@ TEXT_COLUMNS    equ 80          ; Text cells in one row
 SYSTEM_DISK_ROW equ 12          ; Text row of the system disk message
 SYSTEM_DISK_COLUMN equ 22       ; Text column of the system disk message
 
-; Floppy call constants. The Rust side holds the same values in
-; crates/machine_98/src/bus/bios/floppy_script.rs.
-FLOPPY_SCRIPT_BYTES     equ 16      ; Script area: eight words
-FLOPPY_STATE_BYTES      equ 4       ; Call state below the saved registers
-FLOPPY_STATE_INPUT      equ 2       ; State byte: result or input register byte
-FLOPPY_STATE_INTERFACE  equ 3       ; State byte: MSR port, bit 0 = timeout
-FLOPPY_PORT_OPERATION   equ 0x10    ; First operation that writes a port
-FLOPPY_INTERRUPT_FLAGS  equ 0x055E  ; Work area word with the FDC interrupt flags
-FDC_INPUT_REGISTER      equ 0x04    ; Port bit from the MSR to the input register
-FDC_STATUS_BUSY         equ 0x10    ; MSR: command in progress
-FDC_STATUS_TRANSFER     equ 0xC0    ; MSR: RQM and DIO
-FDC_STATUS_TAKES_BYTE   equ 0x80    ; MSR: RQM set, DIO clear
-SLAVE_PIC_MASK_PORT     equ 0x0A    ; Slave PIC IMR
+; Parameters of the floppy script interpreter.
+FLOPPY_STEP_TRAP  equ VEC_FLOPPY_STEP
+FLOPPY_TABLE_BASE equ BIOS_BASE_OFF
 
 ; --- HLE interrupt stub macros ---
 ;
@@ -235,23 +225,7 @@ master_eoi_iret:
     pop  ax
     iret
 
-; Ends a slave interrupt and returns.
-slave_eoi_iret:
-    push ax
-    mov  al, 0x20                   ; Non-specific EOI to the slave
-    out  0x08, al
-    jmp  short $+2                  ; I/O wait
-    mov  al, 0x0B                   ; OCW3: read the ISR
-    out  0x08, al
-    jmp  short $+2                  ; I/O wait
-    in   al, 0x08
-    cmp  al, 0x00                   ; Slave interrupt still in service?
-    jne  .done
-    mov  al, 0x20                   ; Non-specific EOI to the master
-    out  0x00, al
-.done:
-    pop  ax
-    iret
+%include "slave_eoi.inc"
 
 ; --- Unclaimed hardware interrupt handlers ---
 ; Each vector of an IR line without a BIOS service (INT 0Bh, 0Dh, 0Eh, 10h,
@@ -406,20 +380,7 @@ port_table:
 ; The INT 1Bh trap returns with CF clear when the call is complete. CF set
 ; starts a floppy call that runs in steps. The stub saves the registers of the
 ; caller and traps with VEC_FLOPPY_STEP for each step. The HLE handler writes a
-; script of up to eight words into the frame. The stub executes the script and
-; traps again. All port accesses and waits of the call are guest instructions.
-; A protected-mode or V86 monitor observes them, and the interrupts of the
-; guest run during a wait. The frame holds the complete state of the call:
-;
-;   SS:BP-16  script words, SP points to the next one
-;   SS:BP+0   state: step, attempts, input byte, FDC interface and timeout
-;   SS:BP+4   AX, BX, CX, DX, BP, ES, DI, SI, DS, then the IRET frame
-;
-; A script word holds a value in AL and an operation in AH. A script of eight
-; words ends with an implied step operation. Operations from
-; FLOPPY_PORT_OPERATION on write AL to an entry of floppy_port_table. The order
-; of both tables is part of the HLE interface. The code runs on every CPU of the
-; PC-98 and uses only 8086 instructions.
+; script into the frame and the interpreter of the include file executes it.
 [cpu 8086]
 floppy_call_iret:
     jc   .start
@@ -434,186 +395,7 @@ floppy_call_iret:
     push cx
     push bx
     push ax
-    xor  ax, ax
-    push ax                         ; State: input byte and interface
-    push ax                         ; State: step and attempts
-    mov  ds, ax
-    mov  bp, sp
-
-.step:
-    lea  sp, [bp - FLOPPY_SCRIPT_BYTES]
-    push ax
-    push dx
-    mov  dx, TRAP_PORT
-    mov  al, VEC_FLOPPY_STEP
-    out  dx, al
-.next:
-    cmp  sp, bp
-    je   .step
-    pop  ax                         ; AL = value, AH = operation
-    mov  bl, ah
-    xor  bh, bh
-    shl  bx, 1
-    cmp  ah, FLOPPY_PORT_OPERATION
-    jae  .write_port
-    jmp  [cs:bx + floppy_operation_table - BIOS_BASE_OFF]
-
-.write_port:
-    mov  dx, [cs:bx + floppy_port_table - 2 * FLOPPY_PORT_OPERATION - BIOS_BASE_OFF]
-    out  dx, al
-    jmp  .next
-
-.finish:
-    lea  sp, [bp + FLOPPY_STATE_BYTES]
-    pop  ax
-    pop  bx
-    pop  cx
-    pop  dx
-    pop  bp
-    pop  es
-    pop  di
-    pop  si
-    pop  ds
-    iret
-
-; Waits AL times 0400h loops.
-.delay:
-    mov  cx, 0x0400
-    loop $
-    dec  al
-    jnz  .delay
-    jmp  .next
-
-; Writes a command byte after the FDC completed its previous command.
-.write_command:
-    mov  ah, al
-    mov  dl, [bp + FLOPPY_STATE_INTERFACE]
-    xor  dh, dh
-    xor  cx, cx
-.poll_busy:
-    in   al, dx
-    test al, FDC_STATUS_BUSY
-    loopne .poll_busy
-    jne  .timeout
-    mov  al, ah
-
-; Writes a byte when the FDC requests one.
-.write_parameter:
-    mov  ah, al
-    mov  dl, [bp + FLOPPY_STATE_INTERFACE]
-    xor  dh, dh
-    xor  cx, cx
-.poll_write_request:
-    in   al, dx
-    and  al, FDC_STATUS_TRANSFER
-    cmp  al, FDC_STATUS_TAKES_BYTE
-    loopne .poll_write_request
-    jne  .timeout
-    mov  al, ah
-    inc  dx                         ; Data register
-    inc  dx
-    out  dx, al
-    jmp  .next
-
-; Reads a result byte into the input byte of the state.
-.read_result:
-    mov  dl, [bp + FLOPPY_STATE_INTERFACE]
-    xor  dh, dh
-    xor  cx, cx
-.poll_read_request:
-    in   al, dx
-    and  al, FDC_STATUS_TRANSFER
-    cmp  al, FDC_STATUS_TRANSFER
-    loopne .poll_read_request
-    jne  .timeout
-    inc  dx                         ; Data register
-    inc  dx
-    in   al, dx
-    mov  [bp + FLOPPY_STATE_INPUT], al
-    jmp  .next
-
-; Reads the external input register of the FDC into the input byte of the
-; state.
-.read_input_register:
-    mov  dl, [bp + FLOPPY_STATE_INTERFACE]
-    or   dl, FDC_INPUT_REGISTER
-    xor  dh, dh
-    in   al, dx
-    mov  [bp + FLOPPY_STATE_INPUT], al
-    jmp  .next
-
-; Sets the slave IMR bits of AL.
-.mask_interrupt:
-    mov  ah, al
-    cli
-    in   al, SLAVE_PIC_MASK_PORT
-    or   al, ah
-    jmp  short .write_interrupt_mask
-
-; Clears the slave IMR bits of AL.
-.unmask_interrupt:
-    mov  ah, al
-    not  ah
-    cli
-    in   al, SLAVE_PIC_MASK_PORT
-    and  al, ah
-.write_interrupt_mask:
-    out  SLAVE_PIC_MASK_PORT, al
-    sti
-    jmp  .next
-
-; Waits until the INT 12h or INT 13h handler set all interrupt flags of AL.
-; Bits 0-3 name the units of the 1 MB interface and bits 4-7 the units of the
-; 640 KB interface. The next script word gives the poll rounds in its low byte.
-.wait_interrupt:
-    mov  si, FLOPPY_INTERRUPT_FLAGS
-    mov  ah, al
-    test al, 0x0F
-    jnz  .start_wait
-    inc  si                         ; Flags of the 640 KB interface
-.start_wait:
-    pop  dx
-    xor  cx, cx
-.poll_flags:
-    mov  al, [si]
-    and  al, ah
-    cmp  al, ah
-    loopne .poll_flags
-    jne  .end_round
-    jmp  .next
-.end_round:
-    dec  dl
-    jnz  .poll_flags
-.timeout:
-    or   byte [bp + FLOPPY_STATE_INTERFACE], 0x01
-    jmp  .step
-
-floppy_operation_table:
-    dw floppy_call_iret.step             - BIOS_BASE_OFF ; 0
-    dw floppy_call_iret.finish           - BIOS_BASE_OFF ; 1
-    dw floppy_call_iret.delay            - BIOS_BASE_OFF ; 2
-    dw floppy_call_iret.write_command    - BIOS_BASE_OFF ; 3
-    dw floppy_call_iret.write_parameter  - BIOS_BASE_OFF ; 4
-    dw floppy_call_iret.read_result      - BIOS_BASE_OFF ; 5
-    dw floppy_call_iret.mask_interrupt   - BIOS_BASE_OFF ; 6
-    dw floppy_call_iret.unmask_interrupt - BIOS_BASE_OFF ; 7
-    dw floppy_call_iret.wait_interrupt   - BIOS_BASE_OFF ; 8
-    dw floppy_call_iret.read_input_register - BIOS_BASE_OFF ; 9
-
-floppy_port_table:
-    dw 0x0094                       ; 10h: control register, 1 MB interface
-    dw 0x00CC                       ; 11h: control register, 640 KB interface
-    dw 0x00BE                       ; 12h: interface mode of the dual mode drives
-    dw 0x04BE                       ; 13h: access mode of the 1.44 MB drives
-    dw 0x0019                       ; 14h: DMA byte pointer reset
-    dw 0x0017                       ; 15h: DMA mode
-    dw 0x0015                       ; 16h: DMA channel mask
-    dw 0x0009                       ; 17h: DMA address, channel 2
-    dw 0x0023                       ; 18h: DMA bank, channel 2
-    dw 0x000B                       ; 19h: DMA count, channel 2
-    dw 0x000D                       ; 1Ah: DMA address, channel 3
-    dw 0x0025                       ; 1Bh: DMA bank, channel 3
-    dw 0x000F                       ; 1Ch: DMA count, channel 3
+%include "floppy_script.inc"
 [cpu 186]
 
 ; --- HLE-dispatched interrupt handler stubs ---

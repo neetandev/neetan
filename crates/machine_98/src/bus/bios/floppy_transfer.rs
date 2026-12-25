@@ -51,6 +51,9 @@ const COMMAND_FDC_BITS: u8 = 0xCF;
 /// AH bits of MT and MF.
 const COMMAND_MODE_BITS: u8 = 0xC0;
 
+/// AH bit of MF.
+const COMMAND_MFM: u8 = 0x40;
+
 /// SK bit of an FDC command, which skips the sectors with a deleted mark.
 const COMMAND_SKIPS_DELETED: u8 = 0x20;
 
@@ -130,10 +133,24 @@ struct FloppyTransfer {
     formats: bool,
 }
 
+impl FloppyCall {
+    /// Returns the function code of AH with the bits that the FDC knows. The
+    /// disks of device type 50h are always in MFM.
+    fn fdc_command(&self) -> u8 {
+        let encoding = if self.frame.device & 0xF0 == 0x50 {
+            COMMAND_MFM
+        } else {
+            0x00
+        };
+        self.frame.command & COMMAND_FDC_BITS | encoding
+    }
+}
+
 impl FloppyTransfer {
-    /// Returns the transfer of the function in AH, or `None` for a function
-    /// without a transfer.
+    /// Returns the transfer of the function in a function code, or `None` for a
+    /// function without a transfer.
     fn of_command(command: u8) -> Option<Self> {
+        let command = command & COMMAND_FDC_BITS;
         match command & 0x0F {
             FUNCTION_VERIFY => Some(Self {
                 command: command & COMMAND_MODE_BITS | COMMAND_SKIPS_DELETED | CMD_READ_DATA,
@@ -142,14 +159,14 @@ impl FloppyTransfer {
             }),
             FUNCTION_READ_DIAGNOSTIC | FUNCTION_READ_DATA | FUNCTION_READ_DELETED_DATA => {
                 Some(Self {
-                    command: command & COMMAND_FDC_BITS,
+                    command,
                     dma_mode: DMA_MODE_TO_MEMORY,
                     formats: false,
                 })
             }
             function @ (FUNCTION_WRITE_DATA | FUNCTION_WRITE_DELETED_DATA | FUNCTION_FORMAT) => {
                 Some(Self {
-                    command: command & COMMAND_FDC_BITS,
+                    command,
                     dma_mode: DMA_MODE_FROM_MEMORY,
                     formats: function == FUNCTION_FORMAT,
                 })
@@ -205,7 +222,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Programs the DMA channel with the mode, the address and the byte count of
     /// a transfer. A byte count of zero transfers 64 KB.
     pub(super) fn program_floppy_dma(&mut self, call: &mut FloppyCall) {
-        let Some(transfer) = FloppyTransfer::of_command(call.frame.command) else {
+        let Some(transfer) = FloppyTransfer::of_command(call.fdc_command()) else {
             self.finish_floppy_attempt(call, FDD_RESULT_EQUIPMENT_CHECK);
             return;
         };
@@ -226,7 +243,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// controller cannot cross a 64 KB boundary. A buffer across one ends the
     /// attempt before the command.
     pub(super) fn start_floppy_transfer(&mut self, call: &mut FloppyCall) {
-        let Some(transfer) = FloppyTransfer::of_command(call.frame.command) else {
+        let Some(transfer) = FloppyTransfer::of_command(call.fdc_command()) else {
             self.finish_floppy_attempt(call, FDD_RESULT_EQUIPMENT_CHECK);
             return;
         };
@@ -276,7 +293,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
             size_code,
             ..
         } = call.frame;
-        let formats = FloppyTransfer::of_command(command).is_some_and(|transfer| transfer.formats);
+        let formats =
+            FloppyTransfer::of_command(call.fdc_command()).is_some_and(|transfer| transfer.formats);
         let fields = if formats {
             [FORMAT_TABLE_FORMAT_SECTORS, FORMAT_TABLE_FORMAT_GAP3]
         } else {
@@ -299,7 +317,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     pub(super) fn end_floppy_transfer(&mut self, call: &mut FloppyCall) {
         let result = self.take_floppy_result(call, call.interface.data_results(call.unit));
         Self::stop_floppy_dma(call);
-        let writes = FloppyTransfer::of_command(call.frame.command)
+        let writes = FloppyTransfer::of_command(call.fdc_command())
             .is_some_and(|transfer| transfer.dma_mode == DMA_MODE_FROM_MEMORY);
         if writes {
             Self::settle_floppy_write(call, result);
@@ -329,7 +347,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Starts READ ID and the wait for its interrupt.
     pub(super) fn start_floppy_read_id(&mut self, call: &mut FloppyCall) {
-        let command = call.frame.command & COMMAND_FDC_BITS;
+        let command = call.fdc_command();
         let head_and_unit = call.head_and_unit();
         self.start_floppy_command(call, command, &[head_and_unit], FloppyStep::EndReadId);
     }

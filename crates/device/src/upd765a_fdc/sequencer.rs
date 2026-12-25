@@ -86,10 +86,10 @@
 use std::borrow::Cow;
 
 use super::{
-    CTRL_FORCED_READY, FdcCommand, FdcPhase, MSR_DIO, MSR_RQM, ST0_ABNORMAL_TERMINATION,
-    ST0_EQUIPMENT_CHECK, ST0_NOT_READY, ST0_READY_LINE_CHANGED, ST0_SEEK_END, ST1_DATA_ERROR,
-    ST1_END_OF_CYLINDER, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST1_NOT_WRITABLE, ST1_OVERRUN,
-    ST2_CONTROL_MARK, ST2_DATA_ERROR, ST2_MISSING_DATA_ADDRESS_MARK, SeekTarget, Upd765aFdc,
+    FdcCommand, FdcPhase, MSR_DIO, MSR_RQM, ST0_ABNORMAL_TERMINATION, ST0_EQUIPMENT_CHECK,
+    ST0_NOT_READY, ST0_READY_LINE_CHANGED, ST0_SEEK_END, ST1_DATA_ERROR, ST1_END_OF_CYLINDER,
+    ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST1_NOT_WRITABLE, ST1_OVERRUN, ST2_CONTROL_MARK,
+    ST2_DATA_ERROR, ST2_MISSING_DATA_ADDRESS_MARK, SeekTarget, Upd765aFdc,
     missing_sector::{identifier_readable, search_status, sector_identifier},
     sector_outcome::find_search_track,
 };
@@ -1059,9 +1059,10 @@ impl FdcSequencer {
     }
 
     /// Returns whether the RDY input of the controller is active for a drive.
-    /// The forced ready signal holds it active on all four unit selects.
+    /// The forced ready signal and a pull-up hold it active on all four unit
+    /// selects.
     fn ready_input(fdc: &Upd765aFdc, drive: usize) -> bool {
-        fdc.state.control & CTRL_FORCED_READY != 0 || fdc.drive_ready(drive)
+        fdc.ready_input_held() || fdc.drive_ready(drive)
     }
 
     /// Returns the first tick of the internal timer at or after `at`.
@@ -1180,17 +1181,17 @@ impl FdcSequencer {
     }
 
     /// Polls the ready lines after a reset release. Every drive whose RDY
-    /// input is active reports a ready line change. The forced ready signal
-    /// holds RDY active on all four unit selects.
+    /// input is active reports a ready line change. The forced ready signal and
+    /// a pull-up hold RDY active on all four unit selects.
     fn poll_after_reset(&mut self, fdc: &mut Upd765aFdc) -> SequencerAction {
         self.state.reset_poll_pending = false;
         fdc.state.ready_polling_held = false;
-        let forced_ready = fdc.state.control & CTRL_FORCED_READY != 0;
+        let ready_held = fdc.ready_input_held();
         let mut reported = false;
         for drive in 0..DRIVE_COUNT {
             let mask = 1u8 << drive;
             let ready =
-                forced_ready || fdc.state.drive_equipped & fdc.state.drive_ready_line & mask != 0;
+                ready_held || fdc.state.drive_equipped & fdc.state.drive_ready_line & mask != 0;
             if ready && fdc.state.drive_st0[drive] == 0 {
                 fdc.state.drive_st0[drive] = ST0_READY_LINE_CHANGED | drive as u8;
                 reported = true;
@@ -2111,7 +2112,8 @@ mod tests {
         },
         floppy_drive::FD1155D,
         upd765a_fdc::{
-            CTRL_RESET, FdcAction, ST0_HEAD_ADDRESS, ST2_BAD_CYLINDER, ST2_WRONG_CYLINDER,
+            CTRL_FORCED_READY, CTRL_RESET, FdcAction, ST0_HEAD_ADDRESS, ST2_BAD_CYLINDER,
+            ST2_WRONG_CYLINDER,
         },
     };
 

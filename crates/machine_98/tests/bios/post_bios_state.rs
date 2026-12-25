@@ -681,7 +681,7 @@ fn post_bios_state_f() {
     check!(f, state.mouse_ppi.buttons, 0xE0, "Mouse buttons");
 
     // === Memory: BDA fields ===
-    check!(f, state.memory.ram[0x0493], 0x00, "BDA F2HD_MODE");
+    check!(f, state.memory.ram[0x0493], 0xFF, "BDA F2HD_MODE");
     check!(f, state.memory.ram[0x053C], 0x84, "BDA CRT_STS_FLAG");
     // The F has a high resolution CRT, 63 user-defined characters and neither the 16-color
     // graphics VRAM, the GRCG nor DIP SW 1-8 (undoc98 `memsys.txt` 0000:054Ch, 0000:054Dh).
@@ -700,7 +700,7 @@ fn post_bios_state_f() {
         0x0A58,
         "KB shift table pointer"
     );
-    check!(f, state.memory.ram[0x05CA], 0x00, "BDA F2DD_MODE");
+    check!(f, state.memory.ram[0x05CA], 0xFF, "BDA F2DD_MODE");
 
     // === Memory: HLE booted the inserted 2HD halt disk ===
     check!(f, state.memory.ram[0x1FC00], 0xFA, "Boot sector byte 0");

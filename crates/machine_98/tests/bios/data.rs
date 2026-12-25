@@ -375,8 +375,8 @@ fn bda_f2dd_mode_initialized_f() {
 
     assert_eq!(
         machine.bus.read_byte(BDA_F2DD_MODE),
-        0x00,
-        "F2DD_MODE should remain 0x00"
+        0xFF,
+        "F2DD_MODE should be 0xFF (all drives normal density)"
     );
 }
 
@@ -398,8 +398,8 @@ fn bda_f2dd_pointer_f() {
 
     let offset = machine.bus.read_word(BDA_F2DD_POINTER);
     let segment = machine.bus.read_word(BDA_F2DD_POINTER + 2);
-    assert_eq!(offset, 0x0000, "F2DD_POINTER offset");
-    assert_eq!(segment, 0x0000, "F2DD_POINTER segment");
+    assert_eq!(offset, 0x0030, "F2DD_POINTER offset");
+    assert_eq!(segment, 0xD600, "F2DD_POINTER segment");
 }
 
 #[test]
@@ -420,8 +420,8 @@ fn bda_f2hd_pointer_f() {
 
     let offset = machine.bus.read_word(BDA_F2HD_POINTER);
     let segment = machine.bus.read_word(BDA_F2HD_POINTER + 2);
-    assert_eq!(offset, 0x0000, "F2HD_POINTER offset");
-    assert_eq!(segment, 0x0000, "F2HD_POINTER segment");
+    assert_eq!(offset, 0x0058, "F2HD_POINTER offset");
+    assert_eq!(segment, 0xD600, "F2HD_POINTER segment");
 }
 
 /// Verify keyboard translation tables are installed at FD80:0B28 in ROM.

@@ -258,28 +258,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 self.process_sasi_action(action);
             }
 
-            // FDC uPD765A - 1MB interface (active when PORT EXC = 1).
-            0x92 => {
-                if self.floppy.port_exc_is_1mb() {
-                    self.write_fdc_data(0, value);
-                }
-            }
-            0x94 => {
-                if self.floppy.port_exc_is_1mb() {
-                    self.write_fdc_control(0, value);
-                }
-            }
-            // FDC uPD765A - 640KB interface (active when PORT EXC = 0).
-            0xCA => {
-                if !self.floppy.port_exc_is_1mb() {
-                    self.write_fdc_data(1, value);
-                }
-            }
-            0xCC => {
-                if !self.floppy.port_exc_is_1mb() {
-                    self.write_fdc_control(1, value);
-                }
-            }
+            // FDC uPD765A of the 1 MB interface.
+            0x92 if self.floppy.interface_answers(0) => self.write_fdc_data(0, value),
+            0x94 if self.floppy.interface_answers(0) => self.write_fdc_control(0, value),
+            // FDC uPD765A of the 640 KB interface.
+            0xCA if self.floppy.interface_answers(1) => self.write_fdc_data(1, value),
+            0xCC if self.floppy.interface_answers(1) => self.write_fdc_control(1, value),
+            0x92 | 0x94 | 0xCA | 0xCC => {}
 
             // GDC slave (graphics)
             0xA0 => {
@@ -409,11 +394,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     }
                 }
             }
-            // Dual-mode FDC interface control.
-            0xBE => {
+            // Interface control of the dual mode drives.
+            0xBE if self.machine_model.has_dual_mode_floppy_drives() => {
                 self.floppy.set_fdc_media(value);
-                self.update_floppy_motor();
+                self.update_floppy_motor(0);
             }
+            0xBE => {}
             // Access mode of the drives with 1.44 MB access.
             0x04BE if self.three_mode_port.is_some() => {
                 if let Some(port) = self.three_mode_port.as_mut() {
