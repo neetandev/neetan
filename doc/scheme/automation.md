@@ -231,12 +231,12 @@ See the joystick-control table in the API index for the `control` vocabulary.
     `table` raises `neetan/argument`. A geometry outside the table below and
     the other machine families raise `neetan/unsupported`.
 
-  | Family   | Floppy geometries                                                          |
-  | -------- | -------------------------------------------------------------------------- |
-  | PC-98    | 2HD 1.2 MB (`\|2hd\|`), 2DD 640 KB (`\|2dd512\|`)                          |
-  | FM Towns | 2HD 1.2 MB (`\|2hd\|`), 2HC 1.2 MB (`\|2hc\|`), 2HD 1.44 MB (`\|2hd144\|`) |
-  | PC/AT    | 2HD 1.44 MB (`\|2hd144\|`), 2DD 720 KB (`\|2dd720\|`)                      |
-  | MSX      | 2DD 720 KB (`\|2dd720\|`)                                                  |
+  | Family   | Floppy geometries                                                                                                                |
+  | -------- | -------------------------------------------------------------------------------------------------------------------------------- |
+  | PC-98    | 2HD 1.2 MB (`\|2hd\|`), 2HC 1.2 MB (`\|2hc\|`), 2HD 1.44 MB (`\|2hd144\|`), 2DD 640 KB (`\|2dd512\|`), 2DD 720 KB (`\|2dd720\|`) |
+  | FM Towns | 2HD 1.2 MB (`\|2hd\|`), 2HC 1.2 MB (`\|2hc\|`), 2HD 1.44 MB (`\|2hd144\|`), 2DD 640 KB (`\|2dd512\|`), 2DD 720 KB (`\|2dd720\|`) |
+  | PC/AT    | 2HC 1.2 MB (`\|2hc\|`), 2HD 1.44 MB (`\|2hd144\|`), 2DD 720 KB (`\|2dd720\|`), 2D 360 KB (`\|2d360\|`)                           |
+  | MSX      | 2DD 720 KB (`\|2dd720\|`)                                                                                                        |
 
 See the media-type and slot-count table in the API index.
 

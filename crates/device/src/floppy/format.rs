@@ -10,11 +10,13 @@ use crate::disk::format::{
 /// The machine family whose FAT12 floppy formats a formatter writes.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FloppyLayout {
-    /// NEC PC-98 with MS-DOS: 2HD 1.2 MB and 2DD 640 KB.
+    /// NEC PC-98 with MS-DOS: 2HD 1.2 MB, 2HC 1.2 MB, 2HD 1.44 MB, 2DD 640 KB and
+    /// 2DD 720 KB.
     Pc98,
-    /// IBM PC/AT with DOS: 2HD 1.44 MB and 2DD 720 KB.
+    /// IBM PC/AT with DOS: 2HC 1.2 MB, 2HD 1.44 MB, 2DD 720 KB and 2D 360 KB.
     At,
-    /// Fujitsu FM Towns with Towns OS: 2HD 1.2 MB, 2HC 1.2 MB and 2HD 1.44 MB.
+    /// Fujitsu FM Towns with Towns OS: 2HD 1.2 MB, 2HC 1.2 MB, 2HD 1.44 MB,
+    /// 2DD 640 KB and 2DD 720 KB.
     Towns,
     /// MSX with MSX-DOS: 2DD 720 KB.
     Msx,
@@ -58,13 +60,15 @@ const fn floppy_bpb(
 /// 2HD 1.2 MB with 8 sectors of 1024 bytes on 77 cylinders.
 const BPB_2HD_1024: BpbParams = floppy_bpb(1024, 1, 192, 0xFE, 2);
 /// 2DD 640 KB with 8 sectors of 512 bytes on 80 cylinders.
-const BPB_2DD_640: BpbParams = floppy_bpb(512, 2, 112, 0xFE, 3);
+const BPB_2DD_640: BpbParams = floppy_bpb(512, 2, 112, 0xFB, 2);
 /// 2HC 1.2 MB with 15 sectors of 512 bytes on 80 cylinders.
 const BPB_2HC_1200: BpbParams = floppy_bpb(512, 1, 224, 0xF9, 7);
 /// 2HD 1.44 MB with 18 sectors of 512 bytes on 80 cylinders.
 const BPB_2HD_1440: BpbParams = floppy_bpb(512, 1, 224, 0xF0, 9);
 /// 2DD 720 KB with 9 sectors of 512 bytes on 80 cylinders.
 const BPB_2DD_720: BpbParams = floppy_bpb(512, 2, 112, 0xF9, 3);
+/// 2D 360 KB with 9 sectors of 512 bytes on 40 cylinders.
+const BPB_2D_360: BpbParams = floppy_bpb(512, 2, 112, 0xFD, 2);
 
 /// Returns the FAT12 BPB of a floppy of `geometry` on `layout`, or `None` for a
 /// geometry the family does not format.
@@ -79,10 +83,18 @@ pub fn floppy_bpb_params(layout: FloppyLayout, geometry: &FloppyGeometry) -> Opt
     );
     match (layout, shape) {
         (FloppyLayout::Pc98 | FloppyLayout::Towns, (1024, 8, 77)) => Some(BPB_2HD_1024),
-        (FloppyLayout::Pc98, (512, 8, 80)) => Some(BPB_2DD_640),
-        (FloppyLayout::Towns, (512, 15, 80)) => Some(BPB_2HC_1200),
-        (FloppyLayout::At | FloppyLayout::Towns, (512, 18, 80)) => Some(BPB_2HD_1440),
-        (FloppyLayout::At | FloppyLayout::Msx, (512, 9, 80)) => Some(BPB_2DD_720),
+        (FloppyLayout::Pc98 | FloppyLayout::Towns, (512, 8, 80)) => Some(BPB_2DD_640),
+        (
+            FloppyLayout::Pc98 | FloppyLayout::At | FloppyLayout::Towns | FloppyLayout::Msx,
+            (512, 9, 80),
+        ) => Some(BPB_2DD_720),
+        (FloppyLayout::Pc98 | FloppyLayout::At | FloppyLayout::Towns, (512, 15, 80)) => {
+            Some(BPB_2HC_1200)
+        }
+        (FloppyLayout::Pc98 | FloppyLayout::At | FloppyLayout::Towns, (512, 18, 80)) => {
+            Some(BPB_2HD_1440)
+        }
+        (FloppyLayout::At, (512, 9, 40)) => Some(BPB_2D_360),
         _ => None,
     }
 }
@@ -233,8 +245,71 @@ mod tests {
             .clone()
     }
 
-    /// Verifies the BPB, the FAT media byte and the root directory of every
-    /// supported layout and geometry, after a round trip through the bytes.
+    /// The BPB fields that a formatted floppy holds.
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    struct ExpectedBpb {
+        bytes_per_sector: u16,
+        sectors_per_cluster: u8,
+        root_entry_count: u16,
+        total_sectors: u16,
+        media_descriptor: u8,
+        sectors_per_fat: u16,
+        sectors_per_track: u16,
+        heads: u16,
+    }
+
+    impl ExpectedBpb {
+        /// Reads the fields from the boot sector `boot`.
+        fn read(boot: &[u8]) -> Self {
+            let word = |offset: usize| u16::from_le_bytes([boot[offset], boot[offset + 1]]);
+            Self {
+                bytes_per_sector: word(11),
+                sectors_per_cluster: boot[13],
+                root_entry_count: word(17),
+                total_sectors: word(19),
+                media_descriptor: boot[21],
+                sectors_per_fat: word(22),
+                sectors_per_track: word(24),
+                heads: word(26),
+            }
+        }
+    }
+
+    /// Returns the BPB that the FORMAT command of the guest writes to `fdd_type`.
+    fn expected_bpb(fdd_type: FddType) -> ExpectedBpb {
+        let (
+            bytes_per_sector,
+            sectors_per_cluster,
+            root_entry_count,
+            total_sectors,
+            media_descriptor,
+            sectors_per_fat,
+            sectors_per_track,
+        ) = match fdd_type {
+            FddType::Hd2 => (1024, 1, 192, 1232, 0xFE, 2, 8),
+            FddType::Dd2Fmt512 => (512, 2, 112, 1280, 0xFB, 2, 8),
+            FddType::Dd2Fmt720 => (512, 2, 112, 1440, 0xF9, 3, 9),
+            FddType::Hc2 => (512, 1, 224, 2400, 0xF9, 7, 15),
+            FddType::Hd2Fmt144 => (512, 1, 224, 2880, 0xF0, 9, 18),
+            FddType::D2Fmt360 => (512, 2, 112, 720, 0xFD, 2, 9),
+            FddType::Hd2Fmt256 | FddType::Dd2 | FddType::D2 | FddType::Dd1 | FddType::D1 => {
+                panic!("{fdd_type:?} has no DOS format")
+            }
+        };
+        ExpectedBpb {
+            bytes_per_sector,
+            sectors_per_cluster,
+            root_entry_count,
+            total_sectors,
+            media_descriptor,
+            sectors_per_fat,
+            sectors_per_track,
+            heads: 2,
+        }
+    }
+
+    /// Verifies the BPB and the media byte of both FATs of every supported
+    /// layout and geometry, after a round trip through the bytes.
     #[test]
     fn every_supported_floppy_formats_and_parses_back() {
         let cases = [
@@ -243,72 +318,108 @@ mod tests {
                 FddType::Hd2,
                 FloppyContainer::D88,
                 "f.d88",
-                0xFE,
             ),
             (
                 FloppyLayout::Pc98,
                 FddType::Hd2,
                 FloppyContainer::Fdi,
                 "f.fdi",
-                0xFE,
+            ),
+            (
+                FloppyLayout::Pc98,
+                FddType::Dd2Fmt512,
+                FloppyContainer::D88,
+                "f.d88",
+            ),
+            (
+                FloppyLayout::Pc98,
+                FddType::Dd2Fmt720,
+                FloppyContainer::D88,
+                "f.d88",
+            ),
+            (
+                FloppyLayout::Pc98,
+                FddType::Hc2,
+                FloppyContainer::D88,
+                "f.d88",
+            ),
+            (
+                FloppyLayout::Pc98,
+                FddType::Hd2Fmt144,
+                FloppyContainer::D88,
+                "f.d88",
             ),
             (
                 FloppyLayout::Towns,
                 FddType::Hd2,
                 FloppyContainer::D88,
                 "f.d88",
-                0xFE,
+            ),
+            (
+                FloppyLayout::Towns,
+                FddType::Dd2Fmt512,
+                FloppyContainer::D88,
+                "f.d88",
+            ),
+            (
+                FloppyLayout::Towns,
+                FddType::Dd2Fmt720,
+                FloppyContainer::D88,
+                "f.d88",
+            ),
+            (
+                FloppyLayout::Towns,
+                FddType::Hc2,
+                FloppyContainer::D88,
+                "f.d88",
             ),
             (
                 FloppyLayout::Towns,
                 FddType::Hd2Fmt144,
                 FloppyContainer::D88,
                 "f.d88",
-                0xF0,
+            ),
+            (
+                FloppyLayout::At,
+                FddType::Dd2Fmt720,
+                FloppyContainer::Raw,
+                "f.img",
+            ),
+            (
+                FloppyLayout::At,
+                FddType::Hc2,
+                FloppyContainer::Raw,
+                "f.img",
             ),
             (
                 FloppyLayout::At,
                 FddType::Hd2Fmt144,
                 FloppyContainer::Raw,
                 "f.img",
-                0xF0,
             ),
             (
                 FloppyLayout::At,
-                FddType::Dd2Fmt720,
+                FddType::D2Fmt360,
                 FloppyContainer::Raw,
                 "f.img",
-                0xF9,
             ),
             (
                 FloppyLayout::Msx,
                 FddType::Dd2Fmt720,
                 FloppyContainer::Raw,
                 "f.dsk",
-                0xF9,
             ),
         ];
-        for (layout, fdd_type, container, name, media) in cases {
+        for (layout, fdd_type, container, name) in cases {
             let tag = format!("{layout:?} {fdd_type:?} {name}");
             let mut image = blank_image(fdd_type, container, name);
             format_floppy_image(&mut image, layout)
                 .unwrap_or_else(|error| panic!("{tag}: {error}"));
             let image = load_floppy_image(Path::new(name), &image.to_bytes()).expect("reparse");
 
-            let geometry = fdd_type.geometry();
-            let bpb = floppy_bpb_params(layout, &geometry).expect("bpb");
+            let expected = expected_bpb(fdd_type);
             let boot = read_logical_sector(&image, 0);
-            assert_eq!(
-                u16::from_le_bytes([boot[11], boot[12]]),
-                geometry.sector_size,
-                "{tag}"
-            );
-            assert_eq!(
-                u32::from(u16::from_le_bytes([boot[19], boot[20]])),
-                total_sectors(&geometry),
-                "{tag}"
-            );
-            assert_eq!(boot[21], media, "{tag}");
+            assert_eq!(ExpectedBpb::read(&boot), expected, "{tag}");
             match layout {
                 FloppyLayout::Msx => {
                     assert_eq!(boot[0..3], MSX_BOOT_JUMP, "{tag}");
@@ -320,10 +431,16 @@ mod tests {
                 }
             }
 
-            for fat_index in 0..u32::from(bpb.num_fats) {
-                let fat =
-                    read_logical_sector(&image, 1 + fat_index * u32::from(bpb.sectors_per_fat));
-                assert_eq!(fat[0..3], [media, 0xFF, 0xFF], "{tag} FAT {fat_index}");
+            for fat_index in 0..2 {
+                let fat = read_logical_sector(
+                    &image,
+                    1 + fat_index * u32::from(expected.sectors_per_fat),
+                );
+                assert_eq!(
+                    fat[0..3],
+                    [expected.media_descriptor, 0xFF, 0xFF],
+                    "{tag} FAT {fat_index}"
+                );
             }
         }
     }
@@ -331,15 +448,18 @@ mod tests {
     /// Verifies that a geometry outside the formats of the family is rejected.
     #[test]
     fn unsupported_geometry_is_rejected() {
-        let mut image = blank_image(FddType::Hd2Fmt144, FloppyContainer::D88, "f.d88");
-        assert_eq!(
-            format_floppy_image(&mut image, FloppyLayout::Pc98),
-            Err(FormatError::UnsupportedGeometry)
-        );
-        let mut image = blank_image(FddType::D2, FloppyContainer::D88, "f.d88");
-        assert_eq!(
-            format_floppy_image(&mut image, FloppyLayout::At),
-            Err(FormatError::UnsupportedGeometry)
-        );
+        for (layout, fdd_type) in [
+            (FloppyLayout::Pc98, FddType::D2Fmt360),
+            (FloppyLayout::Towns, FddType::D2Fmt360),
+            (FloppyLayout::At, FddType::Dd2Fmt512),
+            (FloppyLayout::Msx, FddType::Hd2Fmt144),
+        ] {
+            let mut image = blank_image(fdd_type, FloppyContainer::D88, "f.d88");
+            assert_eq!(
+                format_floppy_image(&mut image, layout),
+                Err(FormatError::UnsupportedGeometry),
+                "{layout:?} {fdd_type:?}"
+            );
+        }
     }
 }
