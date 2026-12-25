@@ -171,6 +171,8 @@ pub struct Upd765aFdcState {
     /// Head/drive select byte of the last processed sector, which ST0 reports
     /// after a normal termination.
     pub sector_hd_us: u8,
+    /// Drive on the unit select lines. Every command with a unit number sets it.
+    pub selected_drive: u8,
     /// Current rotational sector counter for READ ID.
     pub crcn: u8,
     /// Specify SRT (Step Rate Time).
@@ -393,10 +395,10 @@ const CMD_INDEX_MASK: u8 = 0x1F;
 pub const CMD_READ_DIAGNOSTIC: u8 = 0x02;
 
 /// SPECIFY command index.
-const CMD_SPECIFY: u8 = 0x03;
+pub const CMD_SPECIFY: u8 = 0x03;
 
 /// SENSE DRIVE STATUS command index.
-const CMD_SENSE_DRIVE_STATUS: u8 = 0x04;
+pub const CMD_SENSE_DRIVE_STATUS: u8 = 0x04;
 
 /// WRITE DATA command index.
 const CMD_WRITE_DATA: u8 = 0x05;
@@ -405,7 +407,7 @@ const CMD_WRITE_DATA: u8 = 0x05;
 pub const CMD_READ_DATA: u8 = 0x06;
 
 /// RECALIBRATE command index.
-const CMD_RECALIBRATE: u8 = 0x07;
+pub const CMD_RECALIBRATE: u8 = 0x07;
 
 /// SENSE INTERRUPT STATUS command index.
 const CMD_SENSE_INTERRUPT_STATUS: u8 = 0x08;
@@ -423,7 +425,7 @@ const CMD_READ_DELETED_DATA: u8 = 0x0C;
 const CMD_WRITE_ID: u8 = 0x0D;
 
 /// SEEK command index.
-const CMD_SEEK: u8 = 0x0F;
+pub const CMD_SEEK: u8 = 0x0F;
 
 /// SCAN EQUAL command index.
 const CMD_SCAN_EQUAL: u8 = 0x11;
@@ -507,6 +509,7 @@ impl Upd765aFdc {
                 dtl: 0,
                 hd_us: 0,
                 sector_hd_us: 0,
+                selected_drive: 0,
                 crcn: 0,
                 srt: 0,
                 hut: 0,
@@ -1178,7 +1181,7 @@ impl Upd765aFdc {
             || self.state.command == CMD_SENSE_INTERRUPT_STATUS
     }
 
-    /// Returns the drive number from the current command parameters.
+    /// Returns the drive that the last data command selected.
     pub fn current_drive(&self) -> usize {
         (self.state.hd_us & HD_US_DRIVE_MASK) as usize
     }
@@ -1213,8 +1216,15 @@ impl Upd765aFdc {
     pub fn drive_ready(&self, drive: usize) -> bool {
         let mask = 1u8 << (drive & usize::from(HD_US_DRIVE_MASK));
         let equipped = self.state.drive_equipped & mask != 0;
-        let has_disk = self.state.drive_has_disk & mask != 0;
-        equipped && (self.state.control & CTRL_FORCED_READY != 0 || has_disk)
+        equipped && self.state.control & CTRL_FORCED_READY != 0 || self.ready_signal(drive)
+    }
+
+    /// Returns whether a drive sends the ready signal: the drive is equipped
+    /// and holds a disk. The forced ready signal (FRY) joins the signal behind
+    /// the drive.
+    pub fn ready_signal(&self, drive: usize) -> bool {
+        let mask = 1u8 << (drive & usize::from(HD_US_DRIVE_MASK));
+        self.state.drive_equipped & self.state.drive_has_disk & mask != 0
     }
 
     /// Returns the track index under the selected head (cylinder*2 + head).
@@ -1247,6 +1257,9 @@ impl Upd765aFdc {
     }
 
     fn execute_command(&mut self) -> FdcAction {
+        if self.state.params_expected > 0 && self.state.command != CMD_SPECIFY {
+            self.state.selected_drive = self.state.params[0] & HD_US_DRIVE_MASK;
+        }
         match self.state.command {
             // Specify: store timing params, no result phase.
             CMD_SPECIFY => {
@@ -2189,12 +2202,20 @@ impl FloppyController {
     /// Sets all FDC state to match the PC-98 post-ITF boot state of the 8 MHz clock lineage
     /// when `is_8mhz_lineage` is set and of the 5/10 MHz lineage otherwise.
     pub fn initialize_boot_state(&mut self, is_8mhz_lineage: bool) {
+        for fdc in [&mut self.fdc_1mb, &mut self.fdc_640k] {
+            fdc.state.phase = FdcPhase::Idle;
+            fdc.state.interrupt_pending = false;
+            fdc.state.drive_cylinder = [0; 4];
+            fdc.state.drive_st0 = [0; 4];
+            fdc.state.drive_st0_waiting = [0; 4];
+            fdc.state.drive_ready_reported = fdc.state.drive_ready_line;
+            fdc.state.ready_polling_held = false;
+        }
         self.fdc_1mb.state.status = 0x80;
         self.fdc_1mb.state.control = 0x18;
         self.fdc_1mb.state.prev_control = 0xC8;
         self.fdc_1mb.state.command = 0x07;
         self.fdc_1mb.state.params[0] = 0x03;
-        self.fdc_1mb.state.drive_st0 = [0x20, 0x21, 0x22, 0x23];
         if is_8mhz_lineage {
             self.fdc_1mb.state.srt = 12;
             self.fdc_1mb.state.hut = 15;
@@ -2211,7 +2232,6 @@ impl FloppyController {
         self.fdc_640k.state.prev_control = 0xC8;
         self.fdc_640k.state.command = 0x07;
         self.fdc_640k.state.params[0] = 0x03;
-        self.fdc_640k.state.drive_st0 = [0x20, 0x21, 0x22, 0x23];
     }
 }
 

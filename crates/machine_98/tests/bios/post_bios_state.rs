@@ -547,7 +547,7 @@ fn post_bios_state_f() {
         [0x11, 0x10, 0x07, 0x09],
         "Slave PIC ICW"
     );
-    check!(f, state.pic.chips[1].imr, 0xFD, "Slave PIC IMR");
+    check!(f, state.pic.chips[1].imr, 0xF1, "Slave PIC IMR");
     check!(f, state.pic.chips[1].isr, 0x00, "Slave PIC ISR");
     check!(f, state.pic.chips[1].ocw3, 0x0B, "Slave PIC OCW3");
     check!(f, state.pic.chips[1].pry, 0x00, "Slave PIC priority");

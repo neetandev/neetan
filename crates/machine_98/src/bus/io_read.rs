@@ -6,8 +6,8 @@ use device::{ga1280a::is_ga1280a_port, soundboard_amd98::SoundboardAmd98Psg};
 use crate::{
     Pc9801Bus, TraceSink,
     bus::{
-        FDC_1MB_INPUT_REGISTER, FDC_640K_INPUT_REGISTER, FDC_MEDIA_READ_FIXED_BITS,
-        MODE_DETECT_NORMAL, SYSTEM_STATUS_DEFAULT,
+        FDC_1MB_INPUT_REGISTER, FDC_MEDIA_READ_FIXED_BITS, MODE_DETECT_NORMAL,
+        SYSTEM_STATUS_DEFAULT,
     },
     scheduler::Event98,
 };
@@ -296,7 +296,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             0xCC => {
                 if !self.floppy.port_exc_is_1mb() {
-                    FDC_640K_INPUT_REGISTER
+                    self.read_fdc_640k_input_register()
                 } else {
                     0xFF
                 }

@@ -269,10 +269,14 @@ const FDC_1MB_INPUT_REGISTER: u8 = 0x44;
 /// 640KB FDC external circuit input register value (port 0x00CC read).
 /// Bit 6: FINT0 = 1 (fixed for dual-mode FD I/F).
 /// Bit 5: DMACH = 1 (fixed for 640KB I/F mode).
-/// Bit 4: RDY = 1 (drive ready).
+/// Bit 4: RDY = 0 (set while the selected drive is ready).
 /// Bit 2: TYP0 = 1 (internal drives are #1, #2, DIP SW 1-4 OFF).
 /// Ref: undoc98 `io_fdd.txt`
-const FDC_640K_INPUT_REGISTER: u8 = 0x74;
+const FDC_640K_INPUT_REGISTER: u8 = 0x64;
+
+/// Bit of the 640KB FDC external circuit input register that gives the RDY
+/// signal of the selected drive.
+const FDC_INPUT_READY: u8 = 0x10;
 
 /// FDC media read mask: bits 0-1 from stored value, upper bits fixed at 1.
 const FDC_MEDIA_READ_FIXED_BITS: u8 = 0xF8;
