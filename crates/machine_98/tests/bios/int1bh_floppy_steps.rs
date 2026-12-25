@@ -223,6 +223,43 @@ macro_rules! boot_from {
     }};
 }
 
+/// Writes the source of a write or of a format to the buffer. A write takes
+/// `pattern_byte`, a format the IDs of 8 sectors.
+fn write_source(bus: &mut impl Bus, (ax, cx, dx): (u16, u16, u16)) {
+    for offset in 0..TRACK_BYTES {
+        let byte = if ax & 0x0F00 == 0x0D00 {
+            let identifier = [cx as u8, (dx >> 8) as u8, (offset / 4 + 1) as u8];
+            let size_code = (cx >> 8) as u8;
+            *identifier.get(offset as usize % 4).unwrap_or(&size_code)
+        } else {
+            pattern_byte(offset)
+        };
+        bus.write_byte(BUFFER + offset, byte);
+    }
+}
+
+/// Returns the byte of the write pattern at an offset.
+fn pattern_byte(offset: u32) -> u8 {
+    (offset ^ offset >> 8) as u8 ^ 0x5A
+}
+
+/// Returns whether a disk holds the result of a write or a format of track 0
+/// with 8 sectors that `write_source` prepared.
+fn track_is_written(image: &FloppyImage, ax: u16) -> bool {
+    let formats = ax & 0x0F00 == 0x0D00;
+    let mut offset = 0;
+    (0..8).all(|slot| {
+        let Some(sector) = image.sector_at_index(0, slot) else {
+            return false;
+        };
+        sector.data.iter().all(|&byte| {
+            let expected = if formats { 0xE5 } else { pattern_byte(offset) };
+            offset += 1;
+            byte == expected
+        })
+    })
+}
+
 /// Starts INT 1Bh in guest code of a booted machine. `$others` holds the
 /// registers of `CALLER_REGISTERS`.
 macro_rules! start_call_after_boot {
@@ -340,7 +377,12 @@ fn an_initialization_finds_the_drives_and_takes_the_time_of_their_recalibration(
 
 #[test]
 fn a_call_without_an_fdc_interrupt_times_out() {
-    for registers in [(0x3090, 0x000A, 0x0000), (0x6690, 0x0300, 0x0001)] {
+    for registers in [
+        (0x3090, 0x000A, 0x0000),
+        (0x6690, 0x0300, 0x0001),
+        (0x6590, 0x0300, 0x0001),
+        (0x6D90, 0x0300, 0x00E5),
+    ] {
         let mut machine = create_machine_ra();
         boot_from!(machine, bootable_disk(0x90, 0x00));
         start_call_after_boot!(machine, registers, READ_REGISTERS, COUNT_TICK);
@@ -566,22 +608,33 @@ macro_rules! check_disk_change_during_a_read {
     }};
 }
 
+/// Runs a started call of the 640 KB interface until its command waits for the
+/// first ID or the index.
+macro_rules! run_into_search {
+    ($machine:expr) => {{
+        const FDC_STATUS_PORT: u16 = 0xC8;
+        const FDC_BUSY: u8 = 0x10;
+        const FDC_REQUEST: u8 = 0x80;
+        let mut busy_polls = 0;
+        let mut cycles = 0;
+        while busy_polls < 20 {
+            assert!(cycles < 100_000_000, "the FDC did not start the command");
+            cycles += $machine.run_for(100);
+            let status = $machine.bus.io_read_byte(FDC_STATUS_PORT);
+            let searches = status & (FDC_BUSY | FDC_REQUEST) == FDC_BUSY;
+            busy_polls = if searches { busy_polls + 1 } else { 0 };
+        }
+    }};
+}
+
 /// Swaps the disk while a read of the 640 KB interface searches its first ID.
 macro_rules! check_swap_before_the_first_id {
-    ($machine:expr, $status_port:expr, $busy:expr, $request:expr) => {{
+    ($machine:expr) => {{
         boot_from!($machine, bootable_disk(0x70, 0x00));
         let mut others = READ_REGISTERS;
         others[0] = 0x0400;
         start_call_after_boot!($machine, (0x5670, 0x0200, 0x0002), others, COUNT_TICK);
-        let mut busy_polls = 0;
-        let mut cycles = 0;
-        while busy_polls < 20 {
-            assert!(cycles < 100_000_000, "the FDC did not start the read");
-            cycles += $machine.run_for(100);
-            let status = $machine.bus.io_read_byte($status_port);
-            let searches = status & ($busy | $request) == $busy;
-            busy_polls = if searches { busy_polls + 1 } else { 0 };
-        }
+        run_into_search!($machine);
         assert_eq!(
             $machine.bus.read_byte(BUFFER),
             0x00,
@@ -615,24 +668,317 @@ fn a_disk_change_during_a_read_ends_the_call_with_not_ready() {
 /// for the first ID waits for the next disk and reads it.
 #[test]
 fn a_disk_swap_before_the_first_id_of_a_640k_read_reads_the_new_disk() {
-    const FDC_STATUS_PORT: u16 = 0xC8;
-    const FDC_BUSY: u8 = 0x10;
-    const FDC_REQUEST: u8 = 0x80;
     let mut machine = create_machine_vm();
-    check_swap_before_the_first_id!(machine, FDC_STATUS_PORT, FDC_BUSY, FDC_REQUEST);
+    check_swap_before_the_first_id!(machine);
     let mut machine = create_machine_ra();
-    check_swap_before_the_first_id!(machine, FDC_STATUS_PORT, FDC_BUSY, FDC_REQUEST);
+    check_swap_before_the_first_id!(machine);
+}
+
+/// Writes and formats of track 0: AX, CX, DX and BX.
+const TRACK_WRITES: [((u16, u16, u16), u16); 4] = [
+    ((0x5590, 0x0300, 0x0001), 0x2000),
+    ((0x5D90, 0x0300, 0x00E5), 0x0020),
+    ((0x5570, 0x0200, 0x0001), 0x1000),
+    ((0x5D70, 0x0200, 0x00E5), 0x0020),
+];
+
+/// Prepares the source and starts a write or a format of a booted machine.
+macro_rules! start_write {
+    ($machine:expr, $registers:expr, $bytes:expr) => {{
+        write_source(&mut $machine.bus, $registers);
+        let mut others = READ_REGISTERS;
+        others[0] = $bytes;
+        start_call_after_boot!($machine, $registers, others, COUNT_TICK);
+    }};
+}
+
+/// Runs a machine for some milliseconds.
+macro_rules! run_milliseconds {
+    ($machine:expr, $milliseconds:expr) => {{
+        let clock_hz = f64::from($machine.inspection_state().clocks.cpu_clock_hz);
+        let target = (clock_hz * $milliseconds / 1000.0) as u64;
+        let mut cycles = 0;
+        while cycles < target {
+            cycles += $machine.run_for(1_000);
+        }
+    }};
+}
+
+/// Milliseconds before the end of a write or a format of a track at which the
+/// command runs in the middle of the track.
+const BEFORE_THE_END: f64 = 80.0;
+
+#[test]
+fn a_track_write_and_a_format_take_the_time_of_the_disk_and_timer_interrupts_arrive_vm() {
+    for ((registers, bytes), revolutions) in
+        TRACK_WRITES
+            .into_iter()
+            .zip([0.9..2.3, 1.0..2.3, 0.9..4.0, 1.0..4.0])
+    {
+        let mut machine = create_machine_vm();
+        boot_from!(machine, bootable_disk(registers.0 & 0x00FF, 0x00));
+        start_write!(machine, registers, bytes);
+        let milliseconds = finish_call!(machine, 2000);
+        let name = format!("{:04X}h took {milliseconds} ms", registers.0);
+        assert!(
+            revolutions.contains(&(milliseconds / REVOLUTION_MILLISECONDS)),
+            "{name}"
+        );
+        let mut others = READ_REGISTERS;
+        others[0] = bytes;
+        assert_eq!(
+            read_returned(&mut machine.bus),
+            Returned {
+                ax: registers.0 & 0x00FF,
+                carry: false,
+                interrupts: false,
+                cx: registers.1,
+                dx: registers.2,
+                others,
+            },
+            "{name}"
+        );
+        let disk = machine.bus.floppy_disk(0).expect("the disk is inserted");
+        assert!(track_is_written(disk, registers.0), "{name}");
+        let ticks = f64::from(read_word(&mut machine.bus, TICKS));
+        assert!(
+            (ticks - milliseconds / TICK_MILLISECONDS).abs() <= 1.5,
+            "{ticks} timer interrupts, {name}"
+        );
+    }
+}
+
+/// Boots a machine and replaces the boot disk by `$disk` with the file `$path`.
+macro_rules! boot_and_insert {
+    ($machine:expr, $device:expr, $disk:expr, $path:expr) => {{
+        boot_from!($machine, bootable_disk($device, 0x00));
+        $machine.bus.insert_floppy(0, $disk, Some($path.clone()));
+        while !$machine.bus.floppy_present(0) {
+            $machine.run_for(100_000);
+        }
+    }};
+}
+
+/// Returns the path of a disk file of this test process.
+fn disk_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{name}_{}.d88", std::process::id()))
+}
+
+/// A state names the disk by its path and holds no disk content. The second
+/// machine gets the content of the disk at the capture.
+#[test]
+fn a_state_in_the_middle_of_a_write_or_a_format_resumes_and_finishes_the_track() {
+    for (registers, bytes) in TRACK_WRITES {
+        let name = format!("{:04X}h", registers.0);
+        let path = disk_path(&format!("int1bh_state_{name}"));
+        let device = registers.0 & 0x00FF;
+        let mut machine = create_machine_vm();
+        boot_and_insert!(machine, device, bootable_disk(device, 0x00), path);
+        start_write!(machine, registers, bytes);
+        let total = finish_call!(machine, 2000);
+
+        let mut machine = create_machine_vm();
+        boot_and_insert!(machine, device, bootable_disk(device, 0x00), path);
+        start_write!(machine, registers, bytes);
+        run_milliseconds!(machine, total - BEFORE_THE_END);
+        assert_eq!(machine.bus.read_byte(RETURNED), 0x00, "{name}");
+        let snapshot = machine.capture_state().expect("the capture succeeds");
+        let disk = machine.bus.floppy_disk(0).expect("the disk is inserted");
+        assert!(!track_is_written(disk, registers.0), "{name}");
+        let snapshot_disk = FloppyImage::from_d88_bytes(&disk.to_bytes()).expect("the disk parses");
+        let expected_time = finish_call!(machine, 1000);
+        let expected = read_returned(&mut machine.bus);
+        assert_eq!((expected.ax >> 8, expected.carry), (0, false), "{name}");
+        let expected_image = machine.bus.floppy_image_bytes(0);
+
+        let mut resumed = create_machine_vm();
+        boot_and_insert!(resumed, device, snapshot_disk, path);
+        resumed
+            .restore_state(&snapshot)
+            .expect("a state in the middle of a write restores");
+        assert_eq!(resumed.bus.read_byte(RETURNED), 0x00, "{name}");
+        assert_eq!(finish_call!(resumed, 1000), expected_time, "{name}");
+        assert_eq!(read_returned(&mut resumed.bus), expected, "{name}");
+        assert_eq!(resumed.bus.floppy_image_bytes(0), expected_image, "{name}");
+        let disk = resumed.bus.floppy_disk(0).expect("the disk is inserted");
+        assert!(track_is_written(disk, registers.0), "{name}");
+    }
+}
+
+/// Ejects or swaps the disk in the middle of a write or a format. The call ends
+/// with Not Ready, leaves no interrupt flag and keeps the content of the new
+/// disk. The same call on the new disk succeeds.
+macro_rules! check_disk_change_during_a_write {
+    ($create:expr, $registers:expr, $bytes:expr, $swaps:expr) => {{
+        let device = $registers.0 & 0x00FF;
+        let name = format!("{:04X}h, swap {}", $registers.0, $swaps);
+        let mut machine = $create;
+        boot_from!(machine, bootable_disk(device, 0x00));
+        start_write!(machine, $registers, $bytes);
+        let total = finish_call!(machine, 2000);
+
+        let mut machine = $create;
+        boot_from!(machine, bootable_disk(device, 0x00));
+        start_write!(machine, $registers, $bytes);
+        run_milliseconds!(machine, total - BEFORE_THE_END);
+        assert_eq!(machine.bus.read_byte(RETURNED), 0x00, "{name}");
+        if $swaps {
+            machine
+                .bus
+                .insert_floppy(0, bootable_disk(device, 0x80), None);
+        } else {
+            machine.bus.eject_floppy(0);
+        }
+        let _milliseconds = finish_call!(machine, 5000);
+        let returned = read_returned(&mut machine.bus);
+        assert_eq!(
+            (returned.ax, returned.carry),
+            (0x6000 | device, true),
+            "{name}"
+        );
+        assert_eq!(read_word(&mut machine.bus, INTERRUPT_FLAGS), 0, "{name}");
+
+        if !$swaps {
+            machine
+                .bus
+                .insert_floppy(0, bootable_disk(device, 0x80), None);
+        }
+        while !machine.bus.floppy_present(0) {
+            machine.run_for(100_000);
+        }
+        let disk = machine.bus.floppy_disk(0).expect("the disk is inserted");
+        assert_eq!(
+            disk.to_bytes(),
+            bootable_disk(device, 0x80).to_bytes(),
+            "{name}"
+        );
+        start_write!(machine, $registers, $bytes);
+        let _milliseconds = finish_call!(machine, 5000);
+        let returned = read_returned(&mut machine.bus);
+        assert_eq!((returned.ax, returned.carry), (device, false), "{name}");
+        assert_eq!(read_word(&mut machine.bus, INTERRUPT_FLAGS), 0, "{name}");
+        let disk = machine.bus.floppy_disk(0).expect("the disk is inserted");
+        assert!(track_is_written(disk, $registers.0), "{name}");
+    }};
+}
+
+#[test]
+fn a_disk_change_during_a_write_or_a_format_ends_the_call_with_not_ready() {
+    for swaps in [false, true] {
+        for (registers, bytes) in TRACK_WRITES {
+            check_disk_change_during_a_write!(create_machine_vm(), registers, bytes, swaps);
+            check_disk_change_during_a_write!(create_machine_ra(), registers, bytes, swaps);
+        }
+    }
+}
+
+/// Swaps the disk while a write or a format of the 640 KB interface waits for
+/// the first ID or the index. The command runs on the new disk. A new disk with
+/// write protection keeps its content and gives 70h.
+macro_rules! check_swap_before_the_track {
+    ($machine:expr, $registers:expr, $bytes:expr, $protected:expr) => {{
+        let name = format!("{:04X}h, protected {}", $registers.0, $protected);
+        let mut new_disk = bootable_disk(0x70, 0x80);
+        new_disk.write_protected = $protected;
+        let before = new_disk.to_bytes();
+        boot_from!($machine, bootable_disk(0x70, 0x00));
+        start_write!($machine, $registers, $bytes);
+        run_into_search!($machine);
+        $machine.bus.insert_floppy(0, new_disk, None);
+        let _milliseconds = finish_call!($machine, 5000);
+        let returned = read_returned(&mut $machine.bus);
+        let result = if $protected { 0x7070 } else { 0x0070 };
+        assert_eq!(
+            (returned.ax, returned.carry),
+            (result, $protected),
+            "{name}"
+        );
+        assert_eq!(read_word(&mut $machine.bus, INTERRUPT_FLAGS), 0, "{name}");
+        let disk = $machine.bus.floppy_disk(0).expect("the disk is inserted");
+        assert_eq!(track_is_written(disk, $registers.0), !$protected, "{name}");
+        assert_eq!(disk.to_bytes() == before, $protected, "{name}");
+    }};
+}
+
+#[test]
+fn a_disk_swap_before_the_track_of_a_640k_write_or_format_uses_the_new_disk() {
+    for ((mut registers, bytes), without_retries, protected) in
+        TRACK_WRITES[2..].iter().flat_map(|&write| {
+            [
+                (write, false, false),
+                (write, false, true),
+                (write, true, true),
+            ]
+        })
+    {
+        if without_retries {
+            registers.0 |= 0x2000;
+        }
+        let mut machine = create_machine_vm();
+        check_swap_before_the_track!(machine, registers, bytes, protected);
+        let mut machine = create_machine_ra();
+        check_swap_before_the_track!(machine, registers, bytes, protected);
+    }
+}
+
+/// A write to a sector ID that the new disk lacks keeps the new disk.
+#[test]
+fn a_disk_swap_before_a_640k_write_needs_the_id_on_the_new_disk() {
+    let mut machine = create_machine_vm();
+    boot_from!(machine, bootable_disk(0x70, 0x00));
+    start_write!(machine, (0x7570, 0x0200, 0x0008), 0x0200);
+    run_into_search!(machine);
+    let sectors: Vec<(u8, Vec<u8>)> = boot_track(7, 512, 0x80);
+    let sectors: Vec<(u8, &[u8])> = sectors
+        .iter()
+        .map(|(record, data)| (*record, data.as_slice()))
+        .collect();
+    let bytes = build_2dd_d88(&[(0, 0, sectors.as_slice())], false);
+    let new_disk = || FloppyImage::from_d88_bytes(&bytes).expect("the disk parses");
+    machine.bus.insert_floppy(0, new_disk(), None);
+    let _milliseconds = finish_call!(machine, 5000);
+    let returned = read_returned(&mut machine.bus);
+    assert_eq!((returned.ax, returned.carry), (0xC070, true));
+    let disk = machine.bus.floppy_disk(0).expect("the disk is inserted");
+    assert_eq!(disk.to_bytes(), new_disk().to_bytes());
+}
+
+#[test]
+fn the_file_of_a_mounted_disk_gets_the_written_and_formatted_track() {
+    for (registers, bytes) in TRACK_WRITES {
+        let name = format!("{:04X}h", registers.0);
+        let path = disk_path(&format!("int1bh_file_{name}"));
+        let device = registers.0 & 0x00FF;
+        let disk = bootable_disk(device, 0x00);
+        std::fs::write(&path, disk.to_bytes()).expect("the file is written");
+        let mut machine = create_machine_ra();
+        boot_and_insert!(machine, device, disk, path);
+        start_write!(machine, registers, bytes);
+        let _milliseconds = finish_call!(machine, 5000);
+        assert_eq!(read_returned(&mut machine.bus).ax >> 8, 0x00, "{name}");
+        machine.bus.eject_floppy(0);
+        let stored = std::fs::read(&path).expect("the file is readable");
+        std::fs::remove_file(&path).expect("the file is removed");
+        let stored = FloppyImage::from_d88_bytes(&stored).expect("the disk parses");
+        assert!(track_is_written(&stored, registers.0), "{name}");
+    }
 }
 
 /// The buffer 3456:1234 crosses a 64 KB boundary. The call programs the DMA
 /// controller and ends before the FDC command. A verify reaches port CCh only
 /// after a passed boundary check.
 #[test]
-fn a_v86_monitor_observes_the_dma_setup_of_a_read_and_a_verify() {
+fn a_v86_monitor_observes_the_dma_setup_of_the_transfers() {
     const PORTS: [u16; 11] = [
         0x09, 0x0B, 0x0D, 0x0F, 0x15, 0x17, 0x19, 0x23, 0x25, 0x94, 0xCC,
     ];
-    for (function, mode) in [(0x4690, 0x46), (0x4190, 0x42)] {
+    for (function, mode) in [
+        (0x4690, 0x46),
+        (0x4190, 0x42),
+        (0x4590, 0x4A),
+        (0x4D90, 0x4A),
+    ] {
         let mut machine = create_machine_ra();
         boot_from!(machine, bootable_disk(0x90, 0x00));
         let vector = super::read_ivt_vector(&machine.inspection_state().memory.ram, 0x1B);

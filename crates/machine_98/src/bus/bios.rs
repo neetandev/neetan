@@ -912,6 +912,189 @@ mod tests {
         }
     }
 
+    /// Writes the buffer at offset 0000h of `segment` to the sector R3 with
+    /// INT 1Bh and returns the data of the sector.
+    fn write_sector_3_from(bus: &mut Pc9801Bus<NoTrace>, segment: u16) -> Vec<u8> {
+        let result = int1bh_floppy_call_at(bus, (0x55, 0x90), (0, 0, 3, 3), 1024, segment);
+        assert_eq!(result, 0x00);
+        let floppy = bus.floppy.drive(0).expect("the disk is inserted");
+        let sector = floppy.sector_at_index(0, 2).expect("the sector exists");
+        sector.data.clone()
+    }
+
+    #[test]
+    fn int1bh_fdd_write_takes_the_ems_page_of_a_page_frame_slot() {
+        const FIRST_PAGE: u32 = 0x0012_0000;
+        const SECOND_PAGE: u32 = FIRST_PAGE + EMS_PAGE_BYTES;
+        for machine_model in [MachineModel::PC9801RA, MachineModel::PC9821AP] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+            bus.insert_floppy(0, test_defect_floppy(0x00), None);
+            bus.memory.enable_ems_page_frame();
+            for (page, value) in [(FIRST_PAGE, 0xA1), (SECOND_PAGE, 0xA2)] {
+                bus.memory.map_ems_page_frame_slot(1, Some(page));
+                for offset in 0..1024 {
+                    bus.write_byte(0x000C_4000 + offset, value);
+                }
+            }
+            assert_eq!(write_sector_3_from(&mut bus, 0xC400), [0xA2; 1024]);
+            bus.memory.map_ems_page_frame_slot(1, Some(FIRST_PAGE));
+            assert_eq!(write_sector_3_from(&mut bus, 0xC400), [0xA1; 1024]);
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_write_takes_the_upper_memory_blocks() {
+        for backing in [None, Some(0x0014_0000)] {
+            let mut bus = test_bus();
+            bus.insert_floppy(0, test_defect_floppy(0x00), None);
+            bus.memory.enable_ems_page_frame();
+            bus.memory.enable_umb_region(backing);
+            for offset in 0..1024 {
+                bus.write_byte(0x000D_2000 + offset, 0xA3);
+            }
+            let data = write_sector_3_from(&mut bus, 0xD200);
+            assert_eq!(data, [0xA3; 1024], "{backing:?}");
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_writes_and_formats_return_the_fdc_errors() {
+        const WRITE: u8 = 0x75;
+        const FORMAT: u8 = 0x7D;
+        for machine_model in DUAL_MODE_MODELS {
+            for (media_type, device, size_code, sectors) in [
+                (D88MediaType::Disk2HD, 0x90, 3, 8),
+                (D88MediaType::Disk2DD, 0x70, 2, 9),
+            ] {
+                let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+                bus.initialize_post_boot_state();
+                activate_interface(&mut bus, device);
+                let mut track = test_track(0, 1..=sectors, size_code);
+                track[1].status = 0xA0;
+                let floppy = |protected| {
+                    FloppyImage::from_d88(D88Disk::from_tracks(
+                        String::new(),
+                        protected,
+                        media_type,
+                        vec![Some(track.clone())],
+                    ))
+                };
+                bus.insert_floppy(0, floppy(false), None);
+                let sector_bytes = 128 << size_code;
+                let other_density = device ^ 0x80;
+                for (name, command, device, record, bytes, result) in [
+                    ("success", WRITE, device, 1, sector_bytes, 0x00),
+                    ("ID CRC", WRITE, device, 2, sector_bytes, 0xA0),
+                    ("no sector", WRITE, device, 20, sector_bytes, 0xC0),
+                    (
+                        "past the EOT",
+                        WRITE,
+                        device,
+                        sectors,
+                        2 * sector_bytes,
+                        0x30,
+                    ),
+                    ("no disk", WRITE, device | 1, 1, sector_bytes, 0x60),
+                    ("density", WRITE, other_density, 1, sector_bytes, 0xE0),
+                    ("no disk", FORMAT, device | 1, 1, 32, 0x60),
+                ] {
+                    let sector = (0, 0, record, size_code);
+                    assert_eq!(
+                        int1bh_floppy_call(&mut bus, (command, device), sector, bytes),
+                        result,
+                        "{machine_model:?} {command:02X}h {device:02X}h {name}"
+                    );
+                }
+
+                let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+                bus.initialize_post_boot_state();
+                activate_interface(&mut bus, device);
+                bus.insert_floppy(0, floppy(true), None);
+                let before = bus.floppy_image_bytes(0);
+                for command in [WRITE, FORMAT] {
+                    let sector = (0, 0, 1, size_code);
+                    assert_eq!(
+                        int1bh_floppy_call(&mut bus, (command, device), sector, 32),
+                        0x70,
+                        "{machine_model:?} {command:02X}h {device:02X}h protected"
+                    );
+                }
+                assert_eq!(bus.floppy_image_bytes(0), before);
+            }
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_calls_write_and_read_deleted_data() {
+        for machine_model in DUAL_MODE_MODELS {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+            bus.initialize_post_boot_state();
+            bus.insert_floppy(0, test_defect_floppy(0x00), None);
+            for offset in 0..1024 {
+                bus.write_byte(0x0002_0000 + offset, 0x5A);
+            }
+            for (command, result) in [(0x59, 0x00), (0x56, 0x10), (0x5C, 0x00), (0x55, 0x00)] {
+                let sector = (0, 0, 3, 3);
+                assert_eq!(
+                    int1bh_floppy_call(&mut bus, (command, 0x90), sector, 1024),
+                    result,
+                    "{machine_model:?} {command:02X}h"
+                );
+                assert_eq!(bus.read_byte(0x0002_03FF), 0x5A, "{machine_model:?}");
+            }
+            let result = int1bh_floppy_call(&mut bus, (0x5C, 0x90), (0, 0, 3, 3), 1024);
+            assert_eq!(result, 0x10, "{machine_model:?}");
+        }
+    }
+
+    #[test]
+    fn int1bh_fdd_functions_without_an_operation_only_seek() {
+        for machine_model in DUAL_MODE_MODELS {
+            let mut bus = test_boot(
+                machine_model,
+                [test_floppy_from_tracks(test_track(0, 1..=8, 3), Vec::new())],
+                None,
+            );
+            for (function, cylinder) in [(0x18, 5), (0x1B, 6), (0x1F, 7)] {
+                let sector = (cylinder, 0, 0, 0);
+                let result = int1bh_floppy_call(&mut bus, (function, 0x90), sector, 0);
+                assert_eq!(result, 0x00, "{machine_model:?} {function:02X}h");
+                assert_eq!(bus.memory.state.ram[0x056B], cylinder, "{machine_model:?}");
+            }
+            for function in [0x08, 0x0B, 0x0F] {
+                let result = int1bh_floppy_call(&mut bus, (function, 0x91), (0, 0, 0, 0), 0);
+                assert_eq!(result, 0x00, "{machine_model:?} {function:02X}h");
+            }
+        }
+    }
+
+    /// The forced ready signal of the 640 KB interface reports an empty drive
+    /// as ready. The PC-9801VM generation checks the ready line of the drive
+    /// before the sense.
+    #[test]
+    fn int1bh_fdd_sense_of_an_empty_640k_drive_follows_the_generation() {
+        use MachineModel::{PC9801RA, PC9801RS, PC9801VM, PC9801VX, PC9821AP, PC9821AS};
+        for (machine_model, results) in [
+            (PC9801VM, [0x60, 0x68, 0x60]),
+            (PC9801VX, [0x60, 0x68, 0x60]),
+            (PC9801RS, [0x07, 0x0F, 0x0F]),
+            (PC9801RA, [0x07, 0x0F, 0x0F]),
+            (PC9821AS, [0x07, 0x0F, 0x0F]),
+            (PC9821AP, [0x07, 0x0F, 0x0F]),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+            bus.initialize_post_boot_state();
+            activate_interface(&mut bus, 0x70);
+            for (command, expected) in [0x04, 0x84, 0xC4].into_iter().zip(results) {
+                assert_eq!(
+                    int1bh_floppy_call(&mut bus, (command, 0x71), (0, 0, 0, 0), 0),
+                    expected,
+                    "{machine_model:?} {command:02X}h"
+                );
+            }
+        }
+    }
+
     /// Builds a 1024-byte sector of cylinder 0 filled with `fill`.
     fn test_sector(head: u8, record: u8, status: u8, fill: u8) -> D88Sector {
         test_sector_with_size(head, record, 3, status, fill)
@@ -1824,9 +2007,9 @@ mod tests {
 
     #[test]
     fn int1bh_fdd_sense_of_the_pc9801f_reports_no_dual_mode_drive() {
-        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::Low, 48_000);
-        bus.initialize_post_boot_state();
         for command in [0x04, 0x84, 0xC4] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801F, CpuMode::Low, 48_000);
+            bus.initialize_post_boot_state();
             let floppy = test_floppy_from_tracks(test_track(0, 1..=8, 3), Vec::new());
             bus.insert_floppy(0, floppy, None);
             int1bh_floppy_call(&mut bus, (0x04, 0x90), (0, 0, 0, 0), 0);
@@ -2827,10 +3010,11 @@ mod tests {
         ] {
             let mut bus = test_boot(machine_model, [floppy], None);
             assert_eq!(bus.pic.state.chips[1].imr, mask, "{machine_model:?}");
+            let reaches_fdc = bus.floppy_call_reaches_fdc(0x70);
             for function in 0x00..=0x0E {
                 let sector = (0, 0, 1, 2);
                 let result = int1bh_floppy_call(&mut bus, (0x50 | function, 0x70), sector, 4);
-                let undefined = matches!(function, 0x08 | 0x09 | 0x0B | 0x0C);
+                let undefined = !reaches_fdc && matches!(function, 0x08 | 0x09 | 0x0B | 0x0C);
                 assert_eq!(
                     result == 0x40,
                     rejected || undefined,

@@ -19,8 +19,11 @@
 //! step takes the new time at which the spindle reaches it. Without a disk, or
 //! with a stopped spindle, no index pulse comes and the command waits until a
 //! disk arrives, the motor starts or a reset ends it. A drive that loses its
-//! ready signal ends the command with Not Ready. A disk that leaves the drive
-//! under the forced ready signal ends a data field with Data Error.
+//! ready signal ends the command with Not Ready. Under the forced ready signal
+//! a disk that leaves the drive ends the data field of a read with Data Error.
+//! It ends the data field of a write and a FORMAT TRACK with Equipment Check.
+//! The search of a write and the wait of a FORMAT TRACK for the index continue
+//! on the next disk.
 //!
 //! The search sees only the ID fields in the recording mode of the command. The
 //! fields in the other mode pass the head and take their time. A sector of 128
@@ -885,7 +888,8 @@ impl FdcSequencer {
     /// rotation when the spindle stops before it. A command that waits for a
     /// disk starts its search. A command whose drive lost the ready signal ends
     /// with Not Ready. The interrupt code of abnormal termination in this
-    /// status is an assumption.
+    /// status is an assumption. [`Self::follow_removal`] handles a disk that
+    /// left the drive under the forced ready signal.
     pub fn follow_spindle(
         &mut self,
         now: u64,
@@ -897,6 +901,9 @@ impl FdcSequencer {
         }
         if self.lost_ready_signal(fdc) {
             self.schedule_completion(fdc, now, true, ST0_NOT_READY, 0, 0);
+            return;
+        }
+        if medium.image.is_none() && self.follow_removal(now, fdc) {
             return;
         }
         if self.fixed_delay() && !self.state.wait.held {
@@ -915,6 +922,41 @@ impl FdcSequencer {
             self.begin_first_step(fdc, &active);
         } else {
             self.state.wait.follow(active.drive.spindle());
+        }
+    }
+
+    /// Follows a disk that left the drive of a write or a format at `now`. The
+    /// search and the wait for the index get no more index pulses and wait for
+    /// the next disk. A data field or a track in progress ends with Equipment
+    /// Check, as the drive reports a fault. The fault signal is an assumption.
+    /// Returns `false` for a command or a step that keeps its time.
+    fn follow_removal(&mut self, now: u64, fdc: &Upd765aFdc) -> bool {
+        match fdc.state.active_command {
+            FdcCommand::WriteData | FdcCommand::FormatTrack => {}
+            FdcCommand::ReadData | FdcCommand::ReadId | FdcCommand::Scan | FdcCommand::None => {
+                return false;
+            }
+        }
+        match self.state.step {
+            SequencerStep::IdFound | SequencerStep::SearchEnd | SequencerStep::FormatIndex => {
+                self.await_disk();
+                true
+            }
+            SequencerStep::DataByte
+            | SequencerStep::SectorEnd
+            | SequencerStep::FormatIdByte
+            | SequencerStep::FormatEnd => {
+                self.schedule_completion(fdc, now, true, ST0_EQUIPMENT_CHECK, 0, 0);
+                true
+            }
+            SequencerStep::Idle
+            | SequencerStep::Start
+            | SequencerStep::HeadLoad
+            | SequencerStep::SectorStored
+            | SequencerStep::SectorSkipped
+            | SequencerStep::DiagnosticIndex
+            | SequencerStep::Complete
+            | SequencerStep::Interrupt => false,
         }
     }
 
@@ -1331,15 +1373,11 @@ impl FdcSequencer {
     /// reads after its settle time from the start of the load.
     fn begin_command(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
         let now = self.state.wait.time_nanoseconds;
-        let command = fdc.state.active_command;
         if !medium.ready {
             self.schedule_completion(fdc, now, true, ST0_NOT_READY, 0, 0);
             return;
         }
-        let writes = matches!(command, FdcCommand::WriteData | FdcCommand::FormatTrack);
-        let write_protected = medium.image.is_some_and(|image| image.write_protected);
-        if writes && write_protected {
-            self.schedule_completion(fdc, now, true, 0, ST1_NOT_WRITABLE, 0);
+        if self.end_protected_write(now, fdc, medium) {
             return;
         }
         let drive = fdc.current_drive();
@@ -1358,10 +1396,35 @@ impl FdcSequencer {
         self.begin_first_step(fdc, medium);
     }
 
+    /// Ends a write or a format with Not Writable when the disk in the drive
+    /// has write protection. Returns whether the command ended.
+    fn end_protected_write(
+        &mut self,
+        now: u64,
+        fdc: &Upd765aFdc,
+        medium: &ActiveMedium<'_>,
+    ) -> bool {
+        let writes = matches!(
+            fdc.state.active_command,
+            FdcCommand::WriteData | FdcCommand::FormatTrack
+        );
+        let write_protected = medium.image.is_some_and(|image| image.write_protected);
+        let ends = writes && write_protected;
+        if ends {
+            self.schedule_completion(fdc, now, true, 0, ST1_NOT_WRITABLE, 0);
+        }
+        ends
+    }
+
     /// Starts the first step of a command with the head loaded: the ID
     /// search, or the wait for the index of FORMAT TRACK and READ DIAGNOSTIC.
+    /// The disk can arrive after the start of the command. A write or a format
+    /// checks its write protection here.
     fn begin_first_step(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
         let now = self.state.wait.time_nanoseconds;
+        if self.end_protected_write(now, fdc, medium) {
+            return;
+        }
         match fdc.state.active_command {
             FdcCommand::ReadData if fdc.is_read_track() => {
                 self.await_next_index(medium, now, SequencerStep::DiagnosticIndex);
@@ -3391,6 +3454,164 @@ mod tests {
             result_bytes(&mut fdc)[..3],
             [0x40, ST1_DATA_ERROR, ST2_DATA_ERROR]
         );
+    }
+
+    /// WRITE DATA of all sectors of cylinder 0 head 0.
+    const WRITE_TRACK: &[u8] = &[0x45, 0, 0, 0, 1, 3, 8, 0x35, 0xFF];
+
+    /// FORMAT TRACK with 8 sectors of 1024 bytes.
+    const FORMAT_TRACK: &[u8] = &[0x4D, 0, 3, 8, 0x74, 0xE5];
+
+    /// Runs a write or a format until its interrupt, a held wait or `bytes`
+    /// more bytes. Returns the number of the sectors and tracks that the
+    /// machine stores and the time of the last step.
+    fn advance_write(
+        fdc: &mut Upd765aFdc,
+        sequencer: &mut FdcSequencer,
+        medium: &mut SequencerMedium<'_>,
+        bytes: usize,
+    ) -> (usize, u64) {
+        let mut transferred = 0;
+        let mut stored = 0;
+        let mut time = 0;
+        while let Some(now) = sequencer.next_due() {
+            time = now;
+            match sequencer.advance(now, fdc, medium) {
+                SequencerAction::TransferByte => {
+                    fdc.write_data(0x03);
+                    transferred += 1;
+                    if transferred == bytes {
+                        break;
+                    }
+                }
+                SequencerAction::StoreSector { .. } | SequencerAction::FormatTrack { .. } => {
+                    stored += 1;
+                }
+                SequencerAction::Interrupt => break,
+                SequencerAction::None => {}
+            }
+        }
+        (stored, time)
+    }
+
+    #[test]
+    fn a_disk_that_leaves_during_a_write_or_a_format_stores_nothing_more() {
+        let image = patterned_disk();
+        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
+            for (command, bytes, sectors) in
+                [(WRITE_TRACK, SECTOR_BYTES + 100, 1), (FORMAT_TRACK, 10, 0)]
+            {
+                for (control, result) in [
+                    (0x00, 0x48),
+                    (CTRL_FORCED_READY, 0x40 | ST0_EQUIPMENT_CHECK),
+                ] {
+                    let mut drives = drives();
+                    let mut fdc = controller_with_command(SPECIFY_DMA, command);
+                    fdc.state.control = control;
+                    let mut sequencer = FdcSequencer::new(timing);
+                    sequencer.start(0, MediaDensity::High);
+                    let mut loaded = medium(Some(&image), &mut drives);
+                    let (stored, now) = advance_write(&mut fdc, &mut sequencer, &mut loaded, bytes);
+                    assert_eq!(stored, sectors, "{:02X}h", command[0]);
+
+                    fdc.state.drive_has_disk = 0;
+                    let mut empty = medium(None, &mut drives);
+                    sequencer.follow_spindle(now, &mut fdc, &mut empty);
+                    let mut next = medium(Some(&image), &mut drives);
+                    sequencer.follow_spindle(now, &mut fdc, &mut next);
+                    let (stored, _) = advance_write(&mut fdc, &mut sequencer, &mut next, 0);
+                    assert_eq!(stored, 0, "{:02X}h", command[0]);
+                    assert_eq!(
+                        result_bytes(&mut fdc)[..3],
+                        [result, 0x00, 0x00],
+                        "{:02X}h control {control:02X}h",
+                        command[0]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_disk_that_leaves_before_the_data_lets_a_write_or_a_format_wait_for_the_next_disk() {
+        let image = patterned_disk();
+        for (command, step, stores) in [
+            (WRITE_TRACK, SequencerStep::IdFound, 8),
+            (FORMAT_TRACK, SequencerStep::FormatIndex, 1),
+        ] {
+            let mut drives = drives();
+            let mut fdc = controller_with_command(SPECIFY_DMA, command);
+            fdc.state.control = CTRL_FORCED_READY;
+            let mut sequencer = FdcSequencer::new(TIMING);
+            sequencer.start(0, MediaDensity::High);
+            let mut loaded = medium(Some(&image), &mut drives);
+            while sequencer.state.step != step {
+                let now = sequencer.next_due().expect("the command starts");
+                sequencer.advance(now, &mut fdc, &mut loaded);
+            }
+            fdc.state.drive_has_disk = 0;
+            let mut empty = medium(None, &mut drives);
+            sequencer.follow_spindle(1_000_000, &mut fdc, &mut empty);
+            assert_eq!(sequencer.next_due(), None, "{:02X}h", command[0]);
+
+            let mut next = medium(Some(&image), &mut drives);
+            sequencer.follow_spindle(500_000_000, &mut fdc, &mut next);
+            let (stored, end) = advance_write(&mut fdc, &mut sequencer, &mut next, usize::MAX);
+            assert_eq!(stored, stores, "{:02X}h", command[0]);
+            assert!(end > 500_000_000, "{:02X}h", command[0]);
+        }
+    }
+
+    /// The protected disk arrives after a swap in the search, on a drive that
+    /// was empty from the start, or during the head load on an empty drive.
+    #[test]
+    fn a_protected_disk_that_arrives_during_a_write_or_a_format_keeps_its_content() {
+        const HEAD_LOAD_ARRIVAL: u64 = 1_000_000;
+        const LATE_ARRIVAL: u64 = 500_000_000;
+        let image = patterned_disk();
+        let mut protected = patterned_disk();
+        protected.write_protected = true;
+        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
+            for command in [WRITE_TRACK, FORMAT_TRACK] {
+                for (first, arrival) in [
+                    (Some(&image), LATE_ARRIVAL),
+                    (None, LATE_ARRIVAL),
+                    (None, HEAD_LOAD_ARRIVAL),
+                ] {
+                    let name = format!(
+                        "{:02X}h, first disk {}, arrival {arrival}",
+                        command[0],
+                        first.is_some()
+                    );
+                    let mut drives = drives();
+                    let mut fdc = controller_with_command(SPECIFY_DMA, command);
+                    fdc.state.control = CTRL_FORCED_READY;
+                    let mut sequencer = FdcSequencer::new(timing);
+                    sequencer.start(0, MediaDensity::High);
+                    let mut before = medium(first, &mut drives);
+                    let searches =
+                        |step| matches!(step, SequencerStep::IdFound | SequencerStep::FormatIndex);
+                    while !searches(sequencer.state.step)
+                        && let Some(now) = sequencer.next_due().filter(|&now| now <= arrival)
+                    {
+                        sequencer.advance(now, &mut fdc, &mut before);
+                    }
+                    let mut empty = medium(None, &mut drives);
+                    sequencer.follow_spindle(arrival, &mut fdc, &mut empty);
+
+                    let mut next = medium(Some(&protected), &mut drives);
+                    sequencer.follow_spindle(arrival, &mut fdc, &mut next);
+                    let (stored, _) =
+                        advance_write(&mut fdc, &mut sequencer, &mut next, usize::MAX);
+                    assert_eq!(stored, 0, "{name}");
+                    assert_eq!(
+                        result_bytes(&mut fdc)[..3],
+                        [0x40, ST1_NOT_WRITABLE, 0x00],
+                        "{name}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

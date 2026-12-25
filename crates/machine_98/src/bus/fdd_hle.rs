@@ -129,7 +129,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     fn execute_fdd640k_sense(&mut self, ax: u16, drive: usize) -> u8 {
-        let capabilities = self.fdd_sense_capabilities(ax, drive);
+        let capabilities = self.fdd_sense_capabilities((ax >> 8) as u8, ax as u8);
         if !self.floppy.has_drive(drive) {
             return 0x60 | capabilities;
         }

@@ -368,16 +368,16 @@ pub const ST2_DATA_ERROR: u8 = 0x20;
 pub const ST2_CONTROL_MARK: u8 = 0x40;
 
 /// ST3 bit 5: RY (Ready) - drive is ready.
-const ST3_READY: u8 = 0x20;
+pub const ST3_READY: u8 = 0x20;
 
 /// ST3 bit 4: T0 (Track 0) - head is at track 0.
 const ST3_TRACK_0: u8 = 0x10;
 
 /// ST3 bit 6: WP (Write Protected) - disk is write-protected.
-const ST3_WRITE_PROTECT: u8 = 0x40;
+pub const ST3_WRITE_PROTECT: u8 = 0x40;
 
 /// ST3 bit 3: TS (Two Side) - drive is double-sided.
-const ST3_TWO_SIDE: u8 = 0x08;
+pub const ST3_TWO_SIDE: u8 = 0x08;
 
 /// Command byte bit 7: MT (Multi-Track) flag.
 const CMD_FLAG_MT: u8 = 0x80;
