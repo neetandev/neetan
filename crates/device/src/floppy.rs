@@ -53,7 +53,7 @@ pub use msx_dsk::{MsxDskError, MsxDskGeometry};
 use nfd::NfdR1TrackExtra;
 pub use nfd::{NfdExtra, NfdRevision};
 
-use crate::floppy_drive::FloppyDrive;
+use crate::floppy_drive::{FloppyDrive, TrackPitch};
 
 /// The original format of a loaded floppy image (used for serialization).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,6 +534,25 @@ impl FloppyImage {
         }
     }
 
+    /// Prepares a format under a head and returns the index of the track it
+    /// replaces. An erased track loses its NFD metadata. See
+    /// [`D88Disk::prepare_format_under_head`].
+    pub fn prepare_format_under_head(
+        &mut self,
+        drive_cylinder: u8,
+        head: u8,
+        drive_pitch: TrackPitch,
+    ) -> usize {
+        let erased_track =
+            self.disk
+                .second_track_index_under_head(drive_cylinder, head, drive_pitch);
+        if let (Some(track_index), Some(extra)) = (erased_track, self.nfd_extra_mut()) {
+            extra.erase_track(track_index);
+        }
+        self.disk
+            .prepare_format_under_head(drive_cylinder, head, drive_pitch)
+    }
+
     /// Formats a track in place and resets the NFD per-track metadata so the
     /// image can still be re-emitted losslessly. Delegates the disk mutation
     /// to `D88Disk::format_track`.
@@ -934,14 +953,15 @@ impl MountedFloppy {
         self.dirty = false;
     }
 
-    /// Formats the track under a head of an 80-cylinder drive. See
-    /// [`D88Disk::prepare_format_under_head`] for the track and
+    /// Formats the track under a head of a drive with the track pitch
+    /// `drive_pitch`. See [`D88Disk::prepare_format_under_head`] for the track and
     /// [`MountedFloppy::format_track`] for the write-back.
     #[allow(clippy::too_many_arguments)]
     pub fn format_track_under_head(
         &mut self,
         drive_cylinder: u8,
         head: u8,
+        drive_pitch: TrackPitch,
         chrn: &[(u8, u8, u8, u8)],
         data_n: u8,
         fill_byte: u8,
@@ -950,7 +970,9 @@ impl MountedFloppy {
         if self.read_only {
             return;
         }
-        let track_index = self.image.prepare_format_under_head(drive_cylinder, head);
+        let track_index = self
+            .image
+            .prepare_format_under_head(drive_cylinder, head, drive_pitch);
         self.format_track(track_index, chrn, data_n, fill_byte, mfm, &[]);
     }
 
@@ -1248,7 +1270,7 @@ mod tests {
         file::read_floppy_file,
         test_support::{
             D88_FIRST_TRACK_OFFSET, NFD_R1_SECTOR_BYTES, SINGLE_SIDED_TRACK_BYTES,
-            build_mode_tracks, build_nfd_r1, build_single_sided_d88,
+            build_mode_tracks, build_nfd_r1, build_nfd_r1_special_reads, build_single_sided_d88,
         },
         *,
     };
@@ -1470,12 +1492,15 @@ mod tests {
 
         for cylinder in [0, 1] {
             let ids = [2, 3, 1].map(|record| (cylinder, 0, record, 1));
-            mounted.format_track_under_head(cylinder, 0, &ids, 1, 0xE5, true);
+            mounted.format_track_under_head(cylinder, 0, TrackPitch::Narrow, &ids, 1, 0xE5, true);
             assert!(!mounted.is_dirty());
         }
         assert_eq!(mounted.image().media_type, D88MediaType::Disk2DD);
         for (cylinder, records) in [(0, [2, 3, 1]), (1, [2, 3, 1]), (2, [1, 2, 3])] {
-            let track_index = mounted.image().track_index_under_head(cylinder, 0);
+            let track_index =
+                mounted
+                    .image()
+                    .track_index_under_head(cylinder, 0, TrackPitch::Narrow);
             assert_eq!(records_from_index(mounted.image(), track_index), records);
         }
     }
@@ -1497,12 +1522,15 @@ mod tests {
             let image = load_floppy_image(file.path(), &bytes).unwrap();
             let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
             let ids: Vec<_> = (1..=sectors).map(|r| (1, 0, r, size_code)).collect();
-            mounted.format_track_under_head(1, 0, &ids, size_code, 0xE5, true);
+            mounted.format_track_under_head(1, 0, TrackPitch::Narrow, &ids, size_code, 0xE5, true);
             assert!(mounted.is_dirty(), "{name}");
             assert!(mounted.flush().is_err(), "{name}");
             assert_eq!(std::fs::read(file.path()).unwrap(), bytes, "{name}");
             for (drive_cylinder, fill) in [(1, 0xE5), (2, 0x5A)] {
-                let track_index = mounted.image().track_index_under_head(drive_cylinder, 0);
+                let track_index =
+                    mounted
+                        .image()
+                        .track_index_under_head(drive_cylinder, 0, TrackPitch::Narrow);
                 let sector = mounted.image().sector_at_index(track_index, 0).unwrap();
                 assert_eq!((sector.cylinder, sector.data[0]), (1, fill), "{name}");
             }
@@ -1518,11 +1546,22 @@ mod tests {
                 let image = load_floppy_image(file.path(), &bytes).unwrap();
                 let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
                 let ids: Vec<_> = (1..=8).map(|r| (cylinder, head, r, 3)).collect();
-                mounted.format_track_under_head(cylinder, head, &ids, 3, 0xE5, true);
+                mounted.format_track_under_head(
+                    cylinder,
+                    head,
+                    TrackPitch::Narrow,
+                    &ids,
+                    3,
+                    0xE5,
+                    true,
+                );
                 assert!(mounted.is_dirty(), "{name}");
                 assert!(mounted.flush().is_err(), "{name}");
                 assert_eq!(std::fs::read(file.path()).unwrap(), bytes, "{name}");
-                let track_index = mounted.image().track_index_under_head(cylinder, head);
+                let track_index =
+                    mounted
+                        .image()
+                        .track_index_under_head(cylinder, head, TrackPitch::Narrow);
                 assert_eq!(mounted.image().sector_count(track_index), 8, "{name}");
             }
         }
@@ -1589,8 +1628,34 @@ mod tests {
     fn format_of_a_read_only_disk_keeps_its_pitch() {
         let disk = D88Disk::from_tracks(String::new(), false, D88MediaType::Disk2D, Vec::new());
         let mut mounted = MountedFloppy::new_read_only(FloppyImage::from_d88(disk));
-        mounted.format_track_under_head(1, 0, &[(1, 0, 1, 1)], 1, 0xE5, true);
+        mounted.format_track_under_head(1, 0, TrackPitch::Narrow, &[(1, 0, 1, 1)], 1, 0xE5, true);
         assert_eq!(mounted.image().media_type, D88MediaType::Disk2D);
+    }
+
+    #[test]
+    fn a_format_of_a_wide_head_drops_the_nfd_metadata_of_the_erased_track() {
+        const TRACK_TABLE: usize = 0x120;
+        const ERASED_TRACK: usize = 2;
+        let read = (0x06, [9, 0, 9, 1], 0x00, vec![0x77; NFD_R1_SECTOR_BYTES]);
+        let mut original = build_nfd_r1_special_reads(&[read]);
+        original.copy_within(TRACK_TABLE..TRACK_TABLE + 4, TRACK_TABLE + ERASED_TRACK * 4);
+        original[TRACK_TABLE..TRACK_TABLE + 4].fill(0);
+        let file = TemporaryFile::new("floppy_test", "image.nfd", &original);
+        let image = load_floppy_image(file.path(), &original).unwrap();
+        let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+        let special_read = |mounted: &MountedFloppy| {
+            mounted
+                .image()
+                .find_special_read_slot(ERASED_TRACK, 0x06, 9, 0, 9, 1)
+        };
+        assert_eq!(mounted.image().sector_count(ERASED_TRACK), 1);
+        assert!(special_read(&mounted).is_some());
+
+        mounted.format_track_under_head(0, 0, TrackPitch::Wide, &[(0, 0, 1, 1)], 1, 0xE5, true);
+        assert!(!mounted.is_dirty());
+        assert_eq!(mounted.image().sector_count(0), 1);
+        assert_eq!(mounted.image().sector_count(ERASED_TRACK), 0);
+        assert!(special_read(&mounted).is_none());
     }
 
     #[test]

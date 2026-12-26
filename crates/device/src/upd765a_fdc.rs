@@ -29,7 +29,7 @@ pub use sector_outcome::{
 
 use crate::{
     floppy::{FloppyImage, MountedFloppy, d88::D88Sector},
-    floppy_drive::MediaDensity,
+    floppy_drive::{MediaDensity, TrackPitch},
     floppy_presence::{FloppyPresence, PresenceEdges},
 };
 
@@ -2062,8 +2062,8 @@ impl FloppyController {
         }
     }
 
-    /// Formats the track under a head of an 80-cylinder drive. The arguments
-    /// after `head` and the access record are those of
+    /// Formats the track under a head of a drive with the track pitch
+    /// `drive_pitch`. The arguments after it and the access record are those of
     /// [`FloppyController::format_track`].
     #[allow(clippy::too_many_arguments)]
     pub fn format_track_under_head(
@@ -2071,13 +2071,22 @@ impl FloppyController {
         drive: usize,
         drive_cylinder: u8,
         head: u8,
+        drive_pitch: TrackPitch,
         chrn: &[(u8, u8, u8, u8)],
         data_n: u8,
         fill_byte: u8,
         mfm: bool,
     ) {
         if let Some(mounted) = self.reachable_mut(drive) {
-            mounted.format_track_under_head(drive_cylinder, head, chrn, data_n, fill_byte, mfm);
+            mounted.format_track_under_head(
+                drive_cylinder,
+                head,
+                drive_pitch,
+                chrn,
+                data_n,
+                fill_byte,
+                mfm,
+            );
             self.access.record();
         }
     }

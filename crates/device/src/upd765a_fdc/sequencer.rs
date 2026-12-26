@@ -1309,7 +1309,10 @@ impl FdcSequencer {
         let head = fdc.selected_head();
         medium.image.map_or_else(
             || usize::from(cylinder) * 2 + usize::from(head),
-            |image| image.track_index_under_head(cylinder, head),
+            |image| {
+                let drive_pitch = medium.drive.model().track_pitch;
+                image.track_index_under_head(cylinder, head, drive_pitch)
+            },
         )
     }
 
@@ -2042,7 +2045,7 @@ mod tests {
                 build_mode_tracks, build_nfd_r1, build_nfd_r1_special_reads,
             },
         },
-        floppy_drive::{FD235HG, FD1155D},
+        floppy_drive::{FD235HG, FD1155D, YD580, YD625},
         upd765a_fdc::{
             CTRL_FORCED_READY, CTRL_RESET, FdcAction, ST0_HEAD_ADDRESS, ST2_BAD_CYLINDER,
             ST2_WRONG_CYLINDER,
@@ -4149,6 +4152,38 @@ mod tests {
     }
 
     #[test]
+    fn read_id_of_a_40_cylinder_drive_finds_the_track_for_the_pitch_of_the_disk() {
+        for (media_byte, track_count, cylinder, record) in [
+            (0x00, 80, 21, 42),
+            (0x00, 80, 24, 48),
+            (0x10, 160, 21, 84),
+            (0x10, 160, 24, 96),
+        ] {
+            let tracks: Vec<_> = (0..track_count)
+                .map(|track| [(true, track, 1, 0)])
+                .collect();
+            let tracks: Vec<&[ModeSector]> = tracks.iter().map(|track| track.as_slice()).collect();
+            let mut bytes = build_mode_tracks(&tracks).to_bytes();
+            // The media byte of the header.
+            bytes[0x1B] = media_byte;
+            let image = FloppyImage::from_d88_bytes(&bytes).unwrap();
+            for model in [YD580, YD625] {
+                let mut drives = std::array::from_fn(|_| FloppyDrive::spinning(model));
+                drives[0].place_head(cylinder);
+                let mut medium = medium(Some(&image), &mut drives);
+                medium.density = MediaDensity::Double;
+                let fdc = controller_with_command(SPECIFY_DMA, READ_ID);
+                let mut fdc = run_dma(fdc, TIMING, &mut medium, 0, None, |_| 0).fdc;
+                assert_eq!(
+                    result_bytes(&mut fdc)[5],
+                    record,
+                    "{media_byte:02X}h {cylinder}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn format_track_stores_on_the_track_that_a_read_finds() {
         for (media_type, cylinder, formatted) in [
             (D88MediaType::Disk2D, 20, 20),
@@ -4177,7 +4212,7 @@ mod tests {
                 }
             }
             assert_eq!(position, Some((cylinder, 0)), "{media_type:?} {cylinder}");
-            let track_index = image.prepare_format_under_head(cylinder, 0);
+            let track_index = image.prepare_format_under_head(cylinder, 0, DRIVE.track_pitch);
             assert_eq!(track_index, formatted, "{media_type:?} {cylinder}");
             image.format_track(track_index, &[(10, 0, 1, 1)], 1, 0xE5, true);
 

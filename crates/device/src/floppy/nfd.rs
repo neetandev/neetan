@@ -345,6 +345,22 @@ impl NfdExtra {
         changed
     }
 
+    /// Drops the preserved metadata of an erased track.
+    pub(crate) fn erase_track(&mut self, track_index: usize) {
+        match &mut self.revision {
+            NfdRevisionExtra::R0(r0) => {
+                if let Some(track) = r0.tracks.get_mut(track_index) {
+                    track.clear();
+                }
+            }
+            NfdRevisionExtra::R1(r1) => {
+                if let Some(track) = r1.tracks.get_mut(track_index) {
+                    *track = None;
+                }
+            }
+        }
+    }
+
     /// Resets a track's preserved metadata to defaults after a format. Newly
     /// formatted sectors are MFM with cleared FDC status; the track's retry
     /// copies and diagnostic entries are dropped.
