@@ -32,7 +32,10 @@ use crate::{
         FormatDataField, MountedFloppy,
         d88::{D88Sector, SectorDefect},
     },
-    floppy_drive::{MediaDensity, disk_access::recorded_density},
+    floppy_drive::{
+        MediaDensity,
+        disk_access::{AccessMode, recorded_density},
+    },
     floppy_presence::{FloppyPresence, PresenceEdges},
 };
 
@@ -234,6 +237,7 @@ pub struct Wd17xxFdcState {
     irq_enable: bool,
     mode_b: bool,
     high_speed: bool,
+    high_capacity: bool,
     select_bits: u8,
     track_position: [i32; DRIVE_COUNT],
     last_step_direction: i32,
@@ -278,6 +282,7 @@ pub struct Wd17xxFdc<const PLATFORM: u8> {
     irq_enable: bool,
     mode_b: bool,
     media_density: MediaDensity,
+    access_mode: AccessMode,
     select_bits: u8,
     track_pos: [i32; DRIVE_COUNT],
     last_step_dir: i32,
@@ -337,6 +342,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             irq_enable: false,
             mode_b: false,
             media_density: MediaDensity::Double,
+            access_mode: AccessMode::Standard,
             select_bits: 0,
             track_pos: [0; DRIVE_COUNT],
             last_step_dir: 1,
@@ -433,6 +439,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             irq_enable: self.irq_enable,
             mode_b: self.mode_b,
             high_speed: self.media_density == MediaDensity::High,
+            high_capacity: self.access_mode == AccessMode::HighCapacity,
             select_bits: self.select_bits,
             track_position: self.track_pos,
             last_step_direction: self.last_step_dir,
@@ -480,6 +487,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             MediaDensity::High
         } else {
             MediaDensity::Double
+        };
+        let access_mode = if state.high_capacity {
+            AccessMode::HighCapacity
+        } else {
+            AccessMode::Standard
         };
         if let (Some(engine), Some(rotational)) = (&self.rotational, &state.rotational) {
             let transfers_bytes = state.pio_read_index < state.pio_read_buffer.len()
@@ -539,6 +551,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.irq_enable = state.irq_enable;
         self.mode_b = state.mode_b;
         self.media_density = media_density;
+        self.access_mode = access_mode;
         self.select_bits = state.select_bits;
         self.track_pos = state.track_position;
         self.last_step_dir = state.last_step_direction;
@@ -629,6 +642,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.drives[drive] = Some(mounted);
         let edges = self.presence.insert(drive, now, delay_cycles);
         self.apply_presence_edges(edges, FloppyPresence::is_power_on(now));
+        self.follow_speed_selection(now);
         if drive == self.drive_select {
             self.continue_access(now);
         }
@@ -696,6 +710,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     pub fn complete_arrivals(&mut self, now: u64) -> PresenceEdges {
         let edges = self.presence.complete_arrivals(now);
         self.apply_presence_edges(edges, false);
+        if !edges.is_empty() {
+            self.follow_speed_selection(now);
+        }
         if edges.arrived(self.drive_select) {
             self.continue_access(now);
         }
@@ -1328,7 +1345,18 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     pub fn set_media_density(&mut self, media_density: MediaDensity, now: u64) {
         if self.media_density != media_density {
             self.media_density = media_density;
-            self.follow_media_density(now);
+            self.follow_speed_selection(now);
+            self.continue_access(now);
+        }
+    }
+
+    /// Selects the access mode at machine cycle `now`. A 1.44 MB disk needs
+    /// [`AccessMode::HighCapacity`]. Physical drives turn at the speed of the
+    /// mode.
+    pub fn set_access_mode(&mut self, access_mode: AccessMode, now: u64) {
+        if self.access_mode != access_mode {
+            self.access_mode = access_mode;
+            self.follow_speed_selection(now);
             self.continue_access(now);
         }
     }
@@ -1341,7 +1369,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Selects the active drive at machine cycle `now`.
     pub fn select_drive(&mut self, drive: usize, now: u64) {
         if drive < DRIVE_COUNT && self.drive_select != drive {
-            self.drive_select = drive;
+            self.switch_selected_drive(drive, now);
             self.continue_access(now);
         }
     }
