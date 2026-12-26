@@ -1940,12 +1940,12 @@ impl Intel808x {
             self.queue_bytes = self.queue_bytes.wrapping_sub(1);
         }
 
-        if (self.queue_bytes < 3
-            || (self.bus_t_state == TState::TIdle
-                && (self.last_bus_status != BusStatus::InstructionFetch || (!self.t4 && !self.t5))))
-            && self.bus_t_state == TState::TIdle
-            && !(self.t4 && self.last_bus_status == BusStatus::InstructionFetch)
+        // The BIU sees free space in the queue one clock after the T4 of a fetch, with three or
+        // more queued bytes two clocks after it.
+        let refill_delay = self.t4 || (self.t5 && self.queue_bytes >= 3);
+        if self.bus_t_state == TState::TIdle
             && self.queue_bytes < self.queue_fill_limit()
+            && (self.last_bus_status != BusStatus::InstructionFetch || !refill_delay)
         {
             self.queue_filled = false;
         }
@@ -1954,10 +1954,11 @@ impl Intel808x {
         let start_halt_cycle = self.execution_unit == ExecutionUnitState::HaltingStart
             && self.bus_t_state == TState::TIdle
             && self.bus_status == BusStatus::Passive;
-        // A fetch that completes while an interrupt ends the halt delays the next fetch until
-        // two clocks after its T4.
-        self.halt_blocks_prefetch =
-            halt_decoded || (self.halt_blocks_prefetch && (self.t4 || self.t5 || self.t6));
+        // After the halt a completed bus cycle delays the next fetch by the refill delay. In the
+        // T1 of the halt bus cycle the delay is one clock longer.
+        self.halt_blocks_prefetch = halt_decoded
+            || (self.halt_blocks_prefetch
+                && (refill_delay || (self.t6 && cycle_bus_status == BusStatus::Halt)));
         if (self.loader & 2) != 0 && !halt_decoded {
             self.execute_eu::<CAPTURE>(snapshot);
         }
