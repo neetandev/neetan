@@ -1372,15 +1372,8 @@ impl Intel808x {
         }
     }
 
-    /// Starts the instruction of the loaded opcode and clears the prefixes of a new instruction.
+    /// Starts the instruction of the loaded opcode.
     fn start_instruction(&mut self) {
-        if (self.group & GROUP_CLEARS_PREFIXES) != 0 {
-            self.segment_override = None;
-            self.f1 = false;
-            self.repne = false;
-            self.lock = false;
-        }
-
         if !self.read_prefix {
             self.instruction_ip = self.next_ip;
             self.instruction_cs = self.next_cs;
@@ -1973,6 +1966,15 @@ impl Intel808x {
         match self.loader {
             0 => self.read_opcode(0, interrupts_enabled, host),
             1 | 3 => {
+                // The first byte of an instruction ends the prefixes of the last one, also when
+                // the ModR/M byte is not in the queue yet.
+                if (self.group & GROUP_CLEARS_PREFIXES) != 0 {
+                    self.segment_override = None;
+                    self.f1 = false;
+                    self.repne = false;
+                    self.lock = false;
+                }
+
                 if self.interrupt_entry != 0 {
                     self.start_interrupt();
                 } else if (self.next_group & GROUP_MICROCODED) == 0 {
