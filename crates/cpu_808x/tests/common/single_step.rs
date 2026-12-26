@@ -2,12 +2,13 @@
 //!
 //! The runner loads the initial registers, RAM and queue into a reset CPU and clocks the CPU
 //! up to the clock that ends the trace of the test, which reports a first byte. It drives the
-//! INTR, NMI and TEST inputs with the levels of the trace. It compares the final registers with the
-//! full FLAGS word, the final RAM, the ordered operand and I/O transfers and the trace of every
-//! clock from the first byte of the test instruction on. A suite is a directory of MOO files
-//! below the SingleStepTests submodule.
+//! READY, INTR, NMI and TEST inputs with the levels of the trace. It compares the final registers
+//! with the full FLAGS word, the final RAM, the ordered operand and I/O transfers and the trace of
+//! every clock from the first byte of the test instruction on. A suite is a directory of MOO files
+//! below the SingleStepTests submodule. The runner skips the tests of the revocation lists.
 
 use std::{
+    collections::HashSet,
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
@@ -17,10 +18,10 @@ use cpu_808x::{BusStatus, CycleSnapshot, Intel808x, Intel808xModel, QueueReadSta
 
 use super::{
     moo::{
-        MooCycle, MooFile, MooMetadata, MooTest, MooVersion, REGISTER_COUNT, REGISTER_DI,
-        REGISTER_FLAGS, REGISTER_IP, REGISTER_NAMES,
+        META_CPU_TYPE_8086, META_CPU_TYPE_8088, MooCycle, MooFile, MooMetadata, MooTest,
+        REGISTER_COUNT, REGISTER_DI, REGISTER_FLAGS, REGISTER_IP, REGISTER_NAMES,
     },
-    single_step_bus::{BusAccess, CodeSource, SingleStepBus},
+    single_step_bus::{BusAccess, SingleStepBus},
 };
 
 /// Clock limit of one test.
@@ -35,10 +36,17 @@ const PRELOADED_LEADING_CLOCKS: usize = 1;
 /// schedules the fetch in the first clock and starts it after one more clock.
 const FETCH_LEADING_CLOCKS: usize = 2;
 
-/// Clocks before the queue status reports the first byte of a test with an empty queue: the
-/// two clocks before the first code fetch, its four T-states and the clock in which the loader
-/// takes the byte.
-const EMPTY_QUEUE_LEADING_CLOCKS: usize = 7;
+/// Clocks before the queue status reports the first byte of a test that starts during a code
+/// fetch: the two clocks before the first code fetch, its four T-states and the clock in which
+/// the loader takes the byte.
+const RUNNING_FETCH_LEADING_CLOCKS: usize = 7;
+
+/// Name of the suites whose captures establish INTR and NMI in the clock before the first
+/// record. The other suites change both levels at the recorded clocks.
+const ESTABLISHED_INTERRUPTS_SUITE: &str = "tin_instruction";
+
+/// Name of the file that lists the hashes of the revoked tests of a collection.
+const REVOCATION_LIST: &str = "revocation_list.txt";
 
 /// Number of failing tests per file with a detailed report.
 const DETAIL_LIMIT: usize = 3;
@@ -70,12 +78,6 @@ const MOO_REGISTERS: [Register; REGISTER_COUNT] = [
     Register::Flags,
 ];
 
-/// META CPU type of the 8088.
-const META_CPU_TYPE_8088: u8 = 0;
-
-/// META CPU type of the 8086.
-const META_CPU_TYPE_8086: u8 = 1;
-
 /// META CPU mode of real mode tests.
 const META_REAL_MODE: u8 = 0;
 
@@ -91,8 +93,8 @@ const LOW_LANE: u16 = 0x00FF;
 /// High byte lane of the data column.
 const HIGH_LANE: u16 = 0xFF00;
 
-/// Read and advanced write command bits of the memory and I/O status fields.
-const TRANSFER_COMMANDS: u8 = 6;
+/// MOO number of the Ti state.
+const MOO_TI: u8 = 0;
 
 /// MOO number of the T2 state.
 const MOO_T2: u8 = 2;
@@ -133,16 +135,16 @@ const FLAG_NAMES: [&str; 16] = [
 struct TraceCycle {
     /// ALE pin.
     ale: bool,
-    /// READY input, `None` when the MOO record lacks it.
-    ready: Option<bool>,
-    /// LOCK pin, `None` when the MOO record lacks it.
-    lock: Option<bool>,
+    /// READY input.
+    ready: bool,
+    /// LOCK pin.
+    lock: bool,
     /// INTR input.
     intr: bool,
     /// NMI input.
     nmi: bool,
-    /// BUSY input, `None` when the MOO record lacks it.
-    busy: Option<bool>,
+    /// BUSY column, the level of the TEST input.
+    busy: bool,
     /// Multiplexed address and data bus.
     address: u32,
     /// Segment status S4:S3, 4 when not valid.
@@ -169,19 +171,16 @@ struct TraceCycle {
 
 impl TraceCycle {
     /// Converts the pins of one clock in which the harness drives INTR, NMI and TEST with
-    /// `pins`. The data counts as valid on the clock that completes a transfer with a
-    /// memory or I/O command or an interrupt acknowledge cycle, `acknowledge` marks the
-    /// latter.
-    fn from_snapshot(snapshot: &CycleSnapshot, pins: InputPins, acknowledge: bool) -> Self {
-        let data_valid = snapshot.data_valid()
-            && (acknowledge || (snapshot.memory | snapshot.io) & TRANSFER_COMMANDS != 0);
+    /// `pins`.
+    fn from_snapshot(snapshot: &CycleSnapshot, pins: InputPins) -> Self {
+        let data_valid = snapshot.data_valid();
         Self {
             ale: snapshot.ale,
-            ready: Some(snapshot.ready),
-            lock: Some(!snapshot.lock),
+            ready: snapshot.ready,
+            lock: !snapshot.lock,
             intr: pins.intr,
             nmi: pins.nmi,
-            busy: Some(pins.test),
+            busy: pins.test,
             address: snapshot.address,
             segment: snapshot.segment,
             memory: snapshot.memory,
@@ -231,31 +230,58 @@ struct InputPins {
     test: bool,
 }
 
-/// Returns the INTR, NMI and TEST levels of record `record` of `cycles`. Before the first record
-/// all inputs are low. Past the last record they keep the levels of the last record. A record
-/// without a BUSY column drives TEST low.
-fn input_pins(cycles: &[MooCycle], record: Option<usize>) -> InputPins {
-    let Some(record) = record else {
-        return InputPins::default();
-    };
+/// Returns the INTR, NMI and TEST levels of record `record` of `cycles`. Past the last record they
+/// keep the levels of the last record.
+fn input_pins(cycles: &[MooCycle], record: usize) -> InputPins {
     cycles
         .get(record)
         .or(cycles.last())
         .map_or_else(InputPins::default, |cycle| InputPins {
             intr: cycle.intr,
             nmi: cycle.nmi,
-            test: cycle.busy.unwrap_or(false),
+            test: cycle.busy,
         })
+}
+
+/// Returns the input levels in the clock before the first record of `test`. INTR and NMI have the
+/// levels of the first record when `established_interrupts` is set, else both are low. TEST is
+/// low.
+fn entry_pins(test: &MooTest, established_interrupts: bool) -> InputPins {
+    let first = input_pins(&test.cycles, 0);
+    InputPins {
+        intr: first.intr && established_interrupts,
+        nmi: first.nmi && established_interrupts,
+        test: false,
+    }
+}
+
+/// Returns true when the captures of the suite `suite` establish INTR and NMI in the clock before
+/// the first record.
+fn establishes_interrupts(suite: &str) -> bool {
+    Path::new(suite).ends_with(ESTABLISHED_INTERRUPTS_SUITE)
+}
+
+/// Returns true when the trace of `test` starts during a code fetch. The initial queue then holds
+/// the byte of the fetch before it. A trace that starts with a full queue starts with an idle
+/// clock.
+fn starts_during_fetch(test: &MooTest) -> bool {
+    test.initial.queue.is_some()
+        && test
+            .cycles
+            .first()
+            .is_some_and(|cycle| cycle.t_state != MOO_TI)
 }
 
 /// Returns the clocks before the first record of the trace of `test`. The trace starts at the
 /// T1 of the first bus cycle in a test without a `QUEU` chunk, else at the first byte of the
 /// test instruction.
 fn expected_leading_clocks(test: &MooTest) -> usize {
-    match test.initial.queue.as_deref() {
-        None => FETCH_LEADING_CLOCKS,
-        Some([]) => EMPTY_QUEUE_LEADING_CLOCKS,
-        Some(_) => PRELOADED_LEADING_CLOCKS,
+    if test.initial.queue.is_none() {
+        FETCH_LEADING_CLOCKS
+    } else if starts_during_fetch(test) {
+        RUNNING_FETCH_LEADING_CLOCKS
+    } else {
+        PRELOADED_LEADING_CLOCKS
     }
 }
 
@@ -276,60 +302,46 @@ type SignalCheck = (Category, &'static str, u32, u32);
 /// Number of signals compared on every clock.
 const SIGNAL_COUNT: usize = 17;
 
-/// Returns the expected and the recorded level of a pin that a MOO record may lack. A pin
-/// without an expected level compares equal.
-fn optional_pin(expected: Option<bool>, actual: Option<bool>) -> (u32, u32) {
-    let actual = u32::from(actual.unwrap_or(false));
-    (expected.map_or(actual, u32::from), actual)
-}
-
 /// Returns every compared signal of one clock in comparison order.
 ///
 /// The address column is compared on an ALE clock, where it holds the address, in the bits
-/// that `compared_address_bits` selects. On the T3 or Tw clock that completes a transfer the
-/// data column is compared in the byte lanes of `lanes`, on an interrupt acknowledge cycle in
-/// the low lane that carries the vector byte. The data valid check requires that
-/// the CPU completes a transfer on exactly these clocks. The queue byte column holds the byte
-/// taken from the queue on a first or subsequent byte clock and zero on a clock without a
-/// queue operation. READY, LOCK and BUSY are compared when the record holds them. The capture
-/// format `version` selects the clocks of the segment column, of the data column outside a
-/// transfer and of the queue byte column on a flush, see `compares_segment`,
-/// `compares_idle_data` and `compares_flush_queue_byte`. INTR, NMI and BUSY hold the levels
-/// that the harness drives. Every other column is compared on every clock.
+/// that `compared_address_bits` selects. The segment column is compared on the clocks that
+/// `compares_segment` selects. On the T3 or Tw clock that completes a transfer the data column
+/// is compared in the byte lanes of `lanes`, on an interrupt acknowledge cycle in the low lane
+/// that carries the vector byte. On the other clocks the data column holds the level of the
+/// AD15:AD0 pins, which the core does not model. The data valid check requires that the CPU
+/// completes a transfer on exactly these clocks. The queue byte column holds the byte taken from
+/// the queue on a first or subsequent byte clock and zero on a clock without a queue operation.
+/// On a flush clock the core reports the last byte taken from the queue, the record holds zero
+/// and the column is not compared. READY, INTR, NMI and BUSY hold the levels that the harness
+/// drives. Every other column is compared on every clock.
 fn signal_checks(
     expected: &MooCycle,
     actual: &TraceCycle,
     lanes: TransferLanes,
-    version: MooVersion,
 ) -> [SignalCheck; SIGNAL_COUNT] {
     let address = if expected.ale && actual.ale {
-        let compared = compared_address_bits(version, expected);
+        let compared = compared_address_bits(expected);
         (actual.address & compared) | (expected.address & !compared)
     } else {
         expected.address
     };
-    let segment = if compares_segment(version, expected) {
+    let segment = if compares_segment(expected) {
         actual.segment
     } else {
         expected.segment
     };
-    let transfer = expects_data(expected, lanes);
+    let transfer = expects_data(expected);
     let (expected_data, data) = if transfer {
         (expected.data & lanes.mask, actual.data & lanes.mask)
-    } else if compares_idle_data(version) {
-        (expected.data, actual.data)
     } else {
-        (expected.data, expected.data)
+        (0, 0)
     };
-    let queue_byte =
-        if expected.queue_operation != MOO_QUEUE_FLUSH || compares_flush_queue_byte(version) {
-            actual.queue_byte
-        } else {
-            expected.queue_byte
-        };
-    let (ready_expected, ready_actual) = optional_pin(expected.ready, actual.ready);
-    let (lock_expected, lock_actual) = optional_pin(expected.lock, actual.lock);
-    let (busy_expected, busy_actual) = optional_pin(expected.busy, actual.busy);
+    let queue_byte = if expected.queue_operation == MOO_QUEUE_FLUSH {
+        expected.queue_byte
+    } else {
+        actual.queue_byte
+    };
     [
         (
             Category::Timing,
@@ -343,8 +355,18 @@ fn signal_checks(
             u32::from(expected.ale),
             u32::from(actual.ale),
         ),
-        (Category::Bus, "READY", ready_expected, ready_actual),
-        (Category::Bus, "LOCK", lock_expected, lock_actual),
+        (
+            Category::Bus,
+            "READY",
+            u32::from(expected.ready),
+            u32::from(actual.ready),
+        ),
+        (
+            Category::Bus,
+            "LOCK",
+            u32::from(expected.lock),
+            u32::from(actual.lock),
+        ),
         (
             Category::Bus,
             "INTR",
@@ -357,7 +379,12 @@ fn signal_checks(
             u32::from(expected.nmi),
             u32::from(actual.nmi),
         ),
-        (Category::Bus, "BUSY", busy_expected, busy_actual),
+        (
+            Category::Bus,
+            "BUSY",
+            u32::from(expected.busy),
+            u32::from(actual.busy),
+        ),
         (
             Category::Bus,
             "BHE",
@@ -468,7 +495,7 @@ struct FailureCounts {
     timing: usize,
     /// Tests with a differing bus signal or transfer.
     bus: usize,
-    /// Tests with a differing queue status, queue byte or final queue.
+    /// Tests with a differing queue status or queue byte.
     queue: usize,
     /// Tests whose trace does not reach the clock count of the MOO trace within the clock limit.
     timeout: usize,
@@ -482,11 +509,28 @@ fn suite_directory(suite: &str) -> PathBuf {
         .join(suite)
 }
 
+/// Returns the hashes that the revocation lists in the directories above the suite `suite` name.
+/// A line that starts with `#` is a comment.
+fn revoked_hashes(suite: &str) -> HashSet<String> {
+    let suites = suite_directory("");
+    suite_directory(suite)
+        .ancestors()
+        .take_while(|directory| directory.starts_with(&suites))
+        .filter_map(|directory| fs::read_to_string(directory.join(REVOCATION_LIST)).ok())
+        .flat_map(|list| {
+            list.lines()
+                .map(|line| line.trim().to_lowercase())
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Returns true when the CPU name of a MOO header belongs to `model`.
 fn cpu_name_matches(model: Intel808xModel, cpu_name: &str) -> bool {
     match model {
         Intel808xModel::I8086 => cpu_name == "8086",
-        Intel808xModel::I8088 => cpu_name == "8088" || cpu_name == "88  ",
+        Intel808xModel::I8088 => cpu_name == "8088",
     }
 }
 
@@ -515,8 +559,8 @@ fn stem_opcode(stem: &str) -> (u32, Option<u8>) {
     (opcode, extension)
 }
 
-/// Asserts that the metadata of a suite file names the CPU `model`, real mode and the opcode
-/// of the file stem `stem`.
+/// Asserts that the metadata of a suite file names the CPU `model` and real mode. The metadata of
+/// a file with a single opcode must name the opcode of the file stem `stem`.
 fn check_metadata(model: Intel808xModel, file_name: &str, stem: &str, metadata: &MooMetadata) {
     assert_eq!(
         metadata.cpu_type,
@@ -527,11 +571,13 @@ fn check_metadata(model: Intel808xModel, file_name: &str, stem: &str, metadata: 
         metadata.cpu_mode, META_REAL_MODE,
         "{file_name}: META CPU mode is not real mode"
     );
-    assert_eq!(
-        (metadata.opcode, metadata.extension),
-        stem_opcode(stem),
-        "{file_name}: META opcode and extension do not match the file name"
-    );
+    if let Some(opcode) = metadata.opcode {
+        assert_eq!(
+            (opcode, metadata.extension),
+            stem_opcode(stem),
+            "{file_name}: META opcode and extension do not match the file name"
+        );
+    }
 }
 
 /// Returns true when the model has a 16-bit data bus.
@@ -570,7 +616,7 @@ pub fn check_suite_listing(suite: &str, stems: &[&str]) {
 }
 
 /// Runs every test of the suite file `stem` of the suite `suite` on a CPU of `model` and
-/// panics with a report when a test fails.
+/// panics with a report when a test fails. Revoked tests are skipped.
 pub fn run_suite_file(model: Intel808xModel, suite: &str, stem: &str) {
     let file_name = format!("{stem}{SUITE_FILE_SUFFIX}");
     let path = suite_directory(suite).join(&file_name);
@@ -581,10 +627,10 @@ pub fn run_suite_file(model: Intel808xModel, suite: &str, stem: &str) {
         file.cpu_name
     );
     assert!(file.test_count > 0, "{file_name}: no tests");
-    if let Some(metadata) = &file.metadata {
-        check_metadata(model, &file_name, stem, metadata);
-    }
+    check_metadata(model, &file_name, stem, &file.metadata);
 
+    let revoked = revoked_hashes(suite);
+    let established_interrupts = establishes_interrupts(suite);
     let mut cpu = Intel808x::new(model);
     let mut bus = SingleStepBus::new();
     let mut counts = FailureCounts::default();
@@ -596,8 +642,12 @@ pub fn run_suite_file(model: Intel808xModel, suite: &str, stem: &str) {
             "{file_name}: test {position} carries the index {}",
             test.index
         );
+        if test.hash_hex().is_some_and(|hash| revoked.contains(&hash)) {
+            continue;
+        }
         total += 1;
-        if let Some(report) = run_test(&mut cpu, &mut bus, &test, file.version, &mut counts)
+        let entry = entry_pins(&test, established_interrupts);
+        if let Some(report) = run_test(&mut cpu, &mut bus, &test, entry, &mut counts)
             && details.len() < DETAIL_LIMIT
         {
             details.push(format!(
@@ -610,15 +660,11 @@ pub fn run_suite_file(model: Intel808xModel, suite: &str, stem: &str) {
     }
 
     if counts.failed > 0 {
-        let description = file
-            .metadata
-            .as_ref()
-            .map(|metadata| format!(" ({})", metadata.describe()))
-            .unwrap_or_default();
         let mut message = format!(
-            "{file_name}{description}: {} of {total} tests failed (registers {}, ip {}, flags \
+            "{file_name} ({}): {} of {total} tests failed (registers {}, ip {}, flags \
              {}, only undefined register bits {}, memory {}, timing {}, bus {}, queue {}, \
              timeout {})\n",
+            file.metadata.describe(),
             counts.failed,
             counts.registers,
             counts.ip,
@@ -665,13 +711,13 @@ fn test_context(test: &MooTest) -> String {
     text
 }
 
-/// Runs one test of a file of `version` and returns the failure report, or `None` when the
-/// test passes.
+/// Runs one test with the input levels `entry` in the clock before its first record and returns
+/// the failure report, or `None` when the test passes.
 fn run_test(
     cpu: &mut Intel808x,
     bus: &mut SingleStepBus,
     test: &MooTest,
-    version: MooVersion,
+    entry: InputPins,
     counts: &mut FailureCounts,
 ) -> Option<String> {
     cpu.reset();
@@ -682,17 +728,19 @@ fn run_test(
     for &(address, value) in &test.initial.ram {
         bus.set_memory(address, value);
     }
-    let initial_queue = test.initial.queue.as_deref().unwrap_or_default();
-    let prefetched = test.bytes.len().min(initial_queue.len());
-    bus.set_code(code_source(version), &test.bytes, prefetched);
-    cpu.set_prefetch_queue(initial_queue);
+    bus.set_acknowledge_bytes(acknowledge_bytes(&test.cycles));
+    if let Some(queue) = &test.initial.queue
+        && !starts_during_fetch(test)
+    {
+        cpu.set_prefetch_queue(queue);
+    }
     let seed_difference = seed_bhe_latch(cpu, test);
 
     let leading_clocks = expected_leading_clocks(test);
-    let step = run_single_step(cpu, bus, test, leading_clocks);
+    let step = run_single_step(cpu, bus, test, leading_clocks, entry);
     let word_bus = word_bus(cpu.model());
 
-    let mut comparison = compare_trace(&test.cycles, &step.trace, word_bus, version);
+    let mut comparison = compare_trace(&test.cycles, &step.trace, word_bus);
     if test.cycles.is_empty() {
         comparison.timing = Some("the test has no cycle trace".to_owned());
     }
@@ -703,17 +751,6 @@ fn run_test(
         )
     });
     let access_difference = compare_accesses(&test.cycles, bus.accesses(), word_bus);
-    let queue_difference = test.final_state.queue.as_ref().and_then(|expected| {
-        let final_queue = final_queue(cpu, &step.trace, word_bus);
-        (final_queue != *expected).then(|| {
-            format!(
-                "final queue: expected [{}], got [{}]",
-                hex_bytes(expected),
-                hex_bytes(&final_queue)
-            )
-        })
-    });
-
     let end_difference = match step.end {
         StepEnd::FirstByte => None,
         StepEnd::OtherQueueStatus(status) => Some(format!(
@@ -737,7 +774,6 @@ fn run_test(
         &access_difference,
         &seed_difference,
         &comparison.queue,
-        &queue_difference,
     ]
     .into_iter()
     .flatten()
@@ -810,7 +846,7 @@ fn run_test(
 
     let bus_failed =
         comparison.bus.is_some() || access_difference.is_some() || seed_difference.is_some();
-    let queue_failed = comparison.queue.is_some() || queue_difference.is_some();
+    let queue_failed = comparison.queue.is_some();
     let trace_differs =
         comparison.timing.is_some() || comparison.bus.is_some() || comparison.queue.is_some();
     let timing_failed =
@@ -840,46 +876,14 @@ fn run_test(
     counts.timeout += usize::from(timed_out);
 
     if trace_differs {
-        report.push_str(&trace_window(&test.cycles, &step.trace, word_bus, version));
+        report.push_str(&trace_window(&test.cycles, &step.trace, word_bus));
     }
     Some(report)
 }
 
-/// Returns the queue contents in the view of the capture at the end of a test.
-///
-/// The capture adds a fetched byte to its queue on the clock after the T4 of the fetch. The
-/// core takes the bytes into its queue in the T3. The view therefore holds the queued bytes
-/// without the bytes of a fetch whose T3 ends the trace. Then the clock that ends the test is
-/// the T4. A fetch transfers two bytes on a word bus at an even address, else one byte. The
-/// 8088 suite exercises the rule with traces that end on a T3. The 8086 v2 suites record no
-/// final queue.
-fn final_queue(cpu: &Intel808x, trace: &[TraceCycle], word_bus: bool) -> Vec<u8> {
-    let mut fetch = false;
-    let mut fetch_bytes = 0;
-    let mut ends_with_fetch_t3 = false;
-    for cycle in trace {
-        if cycle.ale {
-            fetch = cycle.bus_status == BusStatus::InstructionFetch as u8;
-            fetch_bytes = if word_bus && cycle.address & 1 == 0 {
-                2
-            } else {
-                1
-            };
-        }
-        ends_with_fetch_t3 = fetch && cycle.t_state == MOO_T3;
-    }
-    let queue = cpu.prefetch_queue();
-    let length = if ends_with_fetch_t3 {
-        queue.len().saturating_sub(fetch_bytes)
-    } else {
-        queue.len()
-    };
-    (0..length).map(|index| queue.entry(index).data).collect()
-}
-
 /// Seeds the BHE latch of an 8086 from bit 0 of the initial DI and returns a report when a
-/// leading idle clock of the test expects another BHE level. The 8088 has no BHE pin and is
-/// not seeded.
+/// leading idle clock of the test expects another BHE level. The level of the 8088 is constant
+/// and is not seeded.
 ///
 /// The capture shows on the clocks before the first ALE of a test the BHE level that the
 /// setup code of the test generator left. The initial state of a test does not record that
@@ -918,29 +922,38 @@ fn seed_bhe_latch(cpu: &mut Intel808x, test: &MooTest) -> Option<String> {
 /// capture records the INTR, NMI and TEST levels after the falling clock edge, and the CPU
 /// samples them at the rising edge that starts the next clock. The core samples its inputs at
 /// the start of a clock. The runner therefore drives the levels of a record in the clock after
-/// the record. The BUSY column holds the level of the TEST input.
+/// the record. The BUSY column holds the level of the TEST input. The levels `entry` belong to the
+/// clock before the first record. All three inputs are low before it.
+///
+/// A Tw follows a T3 or Tw whose own record has a low READY. The runner drives the READY level of a
+/// record in the clock of the record. READY is high before the first record.
 fn run_single_step(
     cpu: &mut Intel808x,
     bus: &mut SingleStepBus,
     test: &MooTest,
     expected_leading: usize,
+    entry: InputPins,
 ) -> StepResult {
     let from_first_fetch = test.initial.queue.is_none();
     let mut trace = Vec::new();
     let mut started = false;
     let mut leading_clocks = 0;
     let mut previous_pins = InputPins::default();
-    let mut acknowledge = false;
     for clock in 0..CLOCK_LIMIT as usize {
-        let pins = input_pins(&test.cycles, clock.checked_sub(expected_leading));
+        let record = clock.checked_sub(expected_leading);
+        let pins = match record {
+            Some(record) => input_pins(&test.cycles, record),
+            None if clock + 1 == expected_leading => entry,
+            None => InputPins::default(),
+        };
+        if let Some(cycle) = record.and_then(|record| test.cycles.get(record)) {
+            bus.set_ready(cycle.ready);
+        }
         cpu.set_nmi_line(previous_pins.nmi);
         cpu.set_test_pin(previous_pins.test);
         bus.set_interrupt_request(previous_pins.intr);
         let snapshot = cpu.clock_with_cycles(bus);
         previous_pins = pins;
-        if snapshot.ale {
-            acknowledge = snapshot.status == BusStatus::InterruptAcknowledge;
-        }
         let status = cpu.queue_status();
         if status == QueueReadState::FirstByte || (from_first_fetch && snapshot.ale) {
             started = true;
@@ -961,7 +974,7 @@ fn run_single_step(
                 trace,
             };
         }
-        trace.push(TraceCycle::from_snapshot(&snapshot, pins, acknowledge));
+        trace.push(TraceCycle::from_snapshot(&snapshot, pins));
     }
     StepResult {
         end: StepEnd::ClockLimit,
@@ -970,76 +983,46 @@ fn run_single_step(
     }
 }
 
-/// Returns the source of the code fetches of a test of a file of `version`.
+/// Returns true when the segment column of a MOO record is compared.
 ///
-/// The `RAM ` chunk of a MOO 1.2 test holds every byte that the code fetches of the trace
-/// read, also on a fetch after a queue flush that reads the instruction again. In all files of
-/// the 8086 v2 suites each fetched byte equals the memory byte at its address. A MOO 1.0 test
-/// lacks most of the fetched NOP bytes in its `RAM ` chunk.
-fn code_source(version: MooVersion) -> CodeSource {
-    match version {
-        MooVersion::Version1_0 => CodeSource::InstructionStream,
-        MooVersion::Version1_2 => CodeSource::Memory,
-    }
+/// The column records the level of the AD17:AD16 pins on every clock. The pins carry S4:S3 on
+/// the T2, T3, T4 and Tw clocks.
+fn compares_segment(expected: &MooCycle) -> bool {
+    matches!(expected.t_state, MOO_T2 | MOO_T3 | MOO_T4 | MOO_TW)
 }
 
-/// Returns true when the segment column of the MOO record of a file of `version` is compared.
+/// Returns the bits of the address column of the ALE clock `expected` that are compared.
 ///
-/// MOO 1.0 records S4:S3 on the T2, T3, T4 and Tw clocks and 4 on every other clock. The
-/// column is compared on every clock. MOO 1.2 records the level of the AD17:AD16 pins on every
-/// clock. The pins carry S4:S3 on the T2, T3, T4 and Tw clocks, where the column is compared.
-fn compares_segment(version: MooVersion, expected: &MooCycle) -> bool {
-    match version {
-        MooVersion::Version1_0 => true,
-        MooVersion::Version1_2 => matches!(expected.t_state, MOO_T2 | MOO_T3 | MOO_T4 | MOO_TW),
-    }
-}
-
-/// Returns the bits of the address column of the ALE clock `expected` of a file of `version`
-/// that are compared.
-///
-/// MOO 1.2 records on the T1 of an interrupt acknowledge cycle the AD15:AD0 level that the
-/// capture board holds, because the CPU drives no address on that clock. Only A19:A16 are
-/// compared there. Every other ALE clock compares the whole address.
-fn compared_address_bits(version: MooVersion, expected: &MooCycle) -> u32 {
-    match version {
-        MooVersion::Version1_0 => FULL_ADDRESS_BITS,
-        MooVersion::Version1_2 if expected.bus_status == BusStatus::InterruptAcknowledge as u8 => {
-            HIGH_ADDRESS_BITS
-        }
-        MooVersion::Version1_2 => FULL_ADDRESS_BITS,
-    }
-}
-
-/// Returns true when the data column of a file of `version` is compared on a clock without a
-/// completed transfer.
-///
-/// MOO 1.0 records zero on these clocks. MOO 1.2 records the level of the AD15:AD0 pins in
-/// the byte lanes of the last transfer, which the core does not model.
-fn compares_idle_data(version: MooVersion) -> bool {
-    match version {
-        MooVersion::Version1_0 => true,
-        MooVersion::Version1_2 => false,
-    }
-}
-
-/// Returns true when the queue byte column of a file of `version` is compared on a flush
-/// clock.
-///
-/// MOO 1.0 records the last byte taken from the queue on a flush clock, the same byte the core
-/// reports. MOO 1.2 records zero on a flush clock.
-fn compares_flush_queue_byte(version: MooVersion) -> bool {
-    match version {
-        MooVersion::Version1_0 => true,
-        MooVersion::Version1_2 => false,
+/// The T1 of an interrupt acknowledge cycle records the AD15:AD0 level that the capture board
+/// holds, because the CPU drives no address on that clock. Only A19:A16 are compared there. Every
+/// other ALE clock compares the whole address.
+fn compared_address_bits(expected: &MooCycle) -> u32 {
+    if expected.bus_status == BusStatus::InterruptAcknowledge as u8 {
+        HIGH_ADDRESS_BITS
+    } else {
+        FULL_ADDRESS_BITS
     }
 }
 
 /// Returns true when the MOO record holds the data of a completing read, write or interrupt
-/// acknowledge transfer. `lanes` describes the bus cycle of the record.
-fn expects_data(expected: &MooCycle, lanes: TransferLanes) -> bool {
-    (expected.t_state == MOO_T3 || expected.t_state == MOO_TW)
-        && (lanes.acknowledge || ((expected.memory | expected.io) & TRANSFER_COMMANDS) != 0)
+/// acknowledge transfer. A transfer completes in the T3 or Tw clock with a high READY.
+fn expects_data(expected: &MooCycle) -> bool {
+    matches!(expected.t_state, MOO_T3 | MOO_TW) && expected.ready
+}
+
+/// Returns the bytes that the interrupt acknowledge cycles of a MOO trace read, in bus order.
+fn acknowledge_bytes(cycles: &[MooCycle]) -> Vec<u8> {
+    let mut acknowledge = false;
+    let mut bytes = Vec::new();
+    for cycle in cycles {
+        if cycle.ale {
+            acknowledge = cycle.bus_status == BusStatus::InterruptAcknowledge as u8;
+        }
+        if acknowledge && expects_data(cycle) {
+            bytes.push(cycle.data as u8);
+        }
+    }
+    bytes
 }
 
 /// Data bus lanes of the bus cycle of one clock.
@@ -1047,8 +1030,6 @@ fn expects_data(expected: &MooCycle, lanes: TransferLanes) -> bool {
 struct TransferLanes {
     /// Mask of the compared bits of the data column.
     mask: u16,
-    /// The bus cycle is an interrupt acknowledge cycle.
-    acknowledge: bool,
 }
 
 /// Returns the data bus lanes of the bus cycle of each clock of a MOO trace. The bus status,
@@ -1056,14 +1037,8 @@ struct TransferLanes {
 /// acknowledge cycle carries the vector byte in the low lane. Otherwise a word bus enables the
 /// low lane at an even address and the high lane while BHE is low, and a byte bus compares the
 /// whole data column, its high byte is zero.
-///
-/// The completing clock of every interrupt acknowledge cycle of the 8086 v2 suites, 105,380
-/// clocks, records the vector 20h in the low lane.
 fn data_lanes(cycles: &[MooCycle], word_bus: bool) -> Vec<TransferLanes> {
-    let mut lanes = TransferLanes {
-        mask: 0xFFFF,
-        acknowledge: false,
-    };
+    let mut lanes = TransferLanes { mask: 0xFFFF };
     cycles
         .iter()
         .map(|cycle| {
@@ -1078,7 +1053,7 @@ fn data_lanes(cycles: &[MooCycle], word_bus: bool) -> Vec<TransferLanes> {
                     let high = if cycle.bhe { 0 } else { HIGH_LANE };
                     low | high
                 };
-                lanes = TransferLanes { mask, acknowledge };
+                lanes = TransferLanes { mask };
             }
             lanes
         })
@@ -1087,12 +1062,7 @@ fn data_lanes(cycles: &[MooCycle], word_bus: bool) -> Vec<TransferLanes> {
 
 /// Compares the recorded trace with the MOO trace and returns the first difference of each
 /// signal category.
-fn compare_trace(
-    expected: &[MooCycle],
-    actual: &[TraceCycle],
-    word_bus: bool,
-    version: MooVersion,
-) -> TraceComparison {
+fn compare_trace(expected: &[MooCycle], actual: &[TraceCycle], word_bus: bool) -> TraceComparison {
     let mut result = TraceComparison::default();
     if expected.len() != actual.len() {
         result.timing = Some(format!(
@@ -1103,7 +1073,7 @@ fn compare_trace(
     }
     let lanes = data_lanes(expected, word_bus);
     for (index, (expected, actual)) in expected.iter().zip(actual).enumerate() {
-        for (category, name, want, got) in signal_checks(expected, actual, lanes[index], version) {
+        for (category, name, want, got) in signal_checks(expected, actual, lanes[index]) {
             let message = match category {
                 Category::Timing => &mut result.timing,
                 Category::Bus => &mut result.bus,
@@ -1125,9 +1095,8 @@ fn first_signal_difference(
     expected: &MooCycle,
     actual: &TraceCycle,
     lanes: TransferLanes,
-    version: MooVersion,
 ) -> Option<&'static str> {
-    signal_checks(expected, actual, lanes, version)
+    signal_checks(expected, actual, lanes)
         .into_iter()
         .find_map(|(_, name, want, got)| (want != got).then_some(name))
 }
@@ -1208,23 +1177,19 @@ fn format_accesses(accesses: &[BusAccess]) -> String {
 }
 
 /// Formats the ALE, READY, LOCK, INTR, NMI and BUSY pins of one clock: the letter of an
-/// active pin, `-` for an inactive pin and `.` for a pin the MOO record lacks. LOCK is active
-/// at the low level, the other pins at the high level.
+/// active pin and `-` for an inactive pin. LOCK is active at the low level, the other pins at
+/// the high level.
 fn pin_letters(cycle: &TraceCycle) -> String {
     [
-        (Some(cycle.ale), 'A'),
+        (cycle.ale, 'A'),
         (cycle.ready, 'R'),
-        (cycle.lock.map(|level| !level), 'L'),
-        (Some(cycle.intr), 'I'),
-        (Some(cycle.nmi), 'N'),
+        (!cycle.lock, 'L'),
+        (cycle.intr, 'I'),
+        (cycle.nmi, 'N'),
         (cycle.busy, 'B'),
     ]
     .iter()
-    .map(|&(active, letter)| match active {
-        Some(true) => letter,
-        Some(false) => '-',
-        None => '.',
-    })
+    .map(|&(active, letter)| if active { letter } else { '-' })
     .collect()
 }
 
@@ -1260,16 +1225,11 @@ fn format_cycle(cycle: &TraceCycle) -> String {
 
 /// Formats the expected and recorded clocks around the first differing clock, with the
 /// first differing signal named and its clock marked by `>`.
-fn trace_window(
-    expected: &[MooCycle],
-    actual: &[TraceCycle],
-    word_bus: bool,
-    version: MooVersion,
-) -> String {
+fn trace_window(expected: &[MooCycle], actual: &[TraceCycle], word_bus: bool) -> String {
     let common = expected.len().min(actual.len());
     let lanes = data_lanes(expected, word_bus);
     let difference = expected.iter().enumerate().find_map(|(index, cycle)| {
-        let signal = first_signal_difference(cycle, actual.get(index)?, lanes[index], version)?;
+        let signal = first_signal_difference(cycle, actual.get(index)?, lanes[index])?;
         Some((index, format!("signal {signal}")))
     });
     let (first, mut text) = match difference {
