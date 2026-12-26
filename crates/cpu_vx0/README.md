@@ -11,6 +11,15 @@ python3 codegen/transpile_vx0.py codegen/microcode_dispatch.inc codegen/microcod
 cargo +nightly fmt --all
 ```
 
+## Verification
+
+The feature `verification` runs the SingleStepTests suites of the V20 and the V30 with cycle traces. Fetch the
+submodules `tests/SingleStepTests/v20` and `tests/SingleStepTests/v30` first.
+
+```bash
+cargo nextest run --release -p cpu_vx0 --features verification
+```
+
 ## License
 
 This project is licensed under [MIT](https://opensource.org/license/mit) license.

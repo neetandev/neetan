@@ -1,12 +1,13 @@
 //! Shared code of the SingleStepTests verification harness.
 
 pub mod moo;
+pub mod open_traces;
 pub mod single_step;
 pub mod single_step_bus;
 
 /// Declares the stems of the files of the suite `$suite` that the model `$model` runs, the
-/// listing check and one test function per suite file. `$suite` is the directory of the suite
-/// relative to the SingleStepTests submodule.
+/// listing check, the check of the open traces and one test function per suite file. `$suite` is
+/// the directory of the suite relative to the SingleStepTests submodule.
 macro_rules! suite_files {
     ($model:ident, $cpu:literal, $suite:literal; $($name:ident => $stem:literal,)*) => {
         /// Directory of the suite relative to the SingleStepTests submodule.
@@ -19,6 +20,12 @@ macro_rules! suite_files {
         #[test]
         fn every_suite_file_has_a_test() {
             $crate::common::single_step::check_suite_listing(SUITE, SUITE_FILES);
+        }
+
+        /// Checks that every open trace of the suite fails with the listed first divergence.
+        #[test]
+        fn open_traces_fail_as_listed() {
+            $crate::common::open_traces::check_list(::cpu_vx0::NecVx0Model::$model, SUITE);
         }
 
         $(
