@@ -1355,7 +1355,7 @@ mod save_state_tests {
 
 #[cfg(test)]
 mod trace_yield_tests {
-    use common::{CpuMode, MachineModel, TraceAccessKind, TraceEvent, TraceSink};
+    use common::{BootDevice, CpuMode, MachineModel, TraceAccessKind, TraceEvent, TraceSink};
 
     use super::*;
 
@@ -1389,12 +1389,15 @@ mod trace_yield_tests {
 
     #[test]
     fn scheduled_trace_yield_prevents_a_later_fetch() {
-        let bus = Pc9801Bus::new_with_trace_sink(
+        let mut bus = Pc9801Bus::new_with_trace_sink(
             MachineModel::PC9801VM,
             CpuMode::High,
             48_000,
             YieldOnScheduled::default(),
         );
+        // The HLE DOS boots without a floppy access. The first event is then due
+        // at the end of a run slice.
+        bus.set_boot_device(BootDevice::Dos);
         let mut machine = Pc98Machine::new(pc9801vm_cpu(), bus);
 
         machine.run_for(200_000);

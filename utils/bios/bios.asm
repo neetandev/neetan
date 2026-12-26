@@ -23,16 +23,15 @@ BIOS_CODE_SEG   equ 0xFD80      ; BIOS code segment (0xFD80:0000 = physical 0xFD
 BIOS_BASE_OFF   equ 0x15800     ; Offset within ROM where BIOS code starts (physical 0xFD800)
 
 ; Pseudo-vector IDs for non-interrupt HLE entry points (>= 0xF0).
-VEC_ITF_ENTRY   equ 0xF0        ; ITF phase: hardware init, then bank switch to BIOS
-VEC_BIOS_INIT   equ 0xF1        ; BIOS init: memory clear, vector setup, BDA, boot
-VEC_BOOTSTRAP   equ 0xF2        ; Bootstrap: load and execute boot sector
+VEC_BOOTSTRAP   equ 0xF0        ; Bootstrap: start with the first boot device
+VEC_BOOT_STEP   equ 0xF1        ; Bootstrap: take the result of an INT 1Bh call
 VEC_N88_BASIC   equ 0xF3        ; N88-BASIC ROM entry was invoked
 VEC_FLOPPY_STEP equ 0xF4        ; Next step of a running INT 1Bh floppy call
 
 ; Boot entry constants.
-IPL_SEG         equ 0x1FC0      ; Segment the bootstrap loads the IPL to
-IPL_STACK_SEG   equ 0x0030      ; Stack segment of the IPL call
-IPL_STACK_TOP   equ 0x00EA      ; Stack pointer before the far call to the IPL
+BOOT_STACK_TOP  equ 0x7C00      ; Stack pointer of the bootstrap in segment 0
+IPL_SEG         equ 0x1FC0      ; Segment of an IPL
+IPL_SEG_FM      equ 0x1FE0      ; Segment of an IPL from an FM track
 TEXT_VRAM_SEG   equ 0xA000      ; Text VRAM character plane
 TEXT_COLUMNS    equ 80          ; Text cells in one row
 SYSTEM_DISK_ROW equ 12          ; Text row of the system disk message
@@ -189,17 +188,16 @@ function_flags:
 ; with offsets relative to that segment base.
 
 ; --- Metadata header at fixed offset 0x15800 ---
-; The Rust side reads these at BIOS_CODE_OFFSET + 0/2/4/6/8/10/12 to find entry
+; The Rust side reads these at BIOS_CODE_OFFSET + 0/2/4/6/8/10 to find entry
 ; points, the port table and the default vector handler.
 
 metadata:
     dw vector_table     - BIOS_BASE_OFF     ; +0: vector table offset
-    dw itf_entry        - BIOS_BASE_OFF     ; +2: ITF entry point offset
-    dw bios_init_entry  - BIOS_BASE_OFF     ; +4: BIOS init entry offset
-    dw bootstrap_entry  - BIOS_BASE_OFF     ; +6: bootstrap entry offset
-    dw ipl_call         - BIOS_BASE_OFF     ; +8: IPL call entry offset
-    dw port_table       - BIOS_BASE_OFF     ; +10: port table offset
-    dw iret_stub        - BIOS_BASE_OFF     ; +12: default vector handler offset
+    dw bootstrap_entry  - BIOS_BASE_OFF     ; +2: bootstrap entry offset
+    dw ipl_call         - BIOS_BASE_OFF     ; +4: IPL call entry offset
+    dw ipl_call_fm      - BIOS_BASE_OFF     ; +6: IPL call entry offset, FM track
+    dw port_table       - BIOS_BASE_OFF     ; +8: port table offset
+    dw iret_stub        - BIOS_BASE_OFF     ; +10: default vector handler offset
 
 ; --- Shared IRET stub ---
 ; Every vector without a handler points here. The NEC BIOS points INT 20h-FFh
@@ -495,11 +493,25 @@ int_67h_handler:    hle_stub 0x67            ; EMS: Expanded Memory Manager
 
 ; --- Special HLE entry points (pseudo-vectors) ---
 
-itf_entry:
-    mov sp, 0x7C00                              ; Safe stack before HLE stub
-    hle_stub VEC_ITF_ENTRY                      ; ITF phase
-bios_init_entry:    hle_stub VEC_BIOS_INIT      ; BIOS initialization
-bootstrap_entry:    hle_stub VEC_BOOTSTRAP      ; Bootstrap loader
+; Bootstrap. The HLE handler selects the boot devices. It returns with CF set
+; and the registers of an INT 1Bh floppy call, and the next trap takes the result
+; of the call. SI and DI hold the state of the bootstrap across the call. CF clear
+; ends the bootstrap. SS:SP then holds the IRET frame of the IPL call or of the
+; HLE DOS.
+bootstrap_entry:
+    cli
+    cld
+    xor  ax, ax
+    mov  ss, ax
+    mov  sp, BOOT_STACK_TOP
+    hle_stub_tail VEC_BOOTSTRAP, boot_step_iret
+
+boot_step_iret:
+    jc   .call
+    iret
+.call:
+    int  0x1B
+    hle_stub_tail VEC_BOOT_STEP, boot_step_iret
 
 ; --- Vector initialization table ---
 ; (vector_number, handler_offset) pairs. The Rust-side initialization reads
@@ -558,23 +570,21 @@ vector_table:
     dw 0xFFFF                                  ; Sentinel
 
 ; --- IPL call ---
-; Far-calls the IPL at 1FC0:0000 on the BIOS stack at 0030:00EA. The IPL
-; starts with SS:SP at 0030:00E6 and DS at 0000 like on the NEC BIOS. A program
-; that restarts the machine with a jump to FFFF:0000 leaves its own DS, and IPLs
-; read the BIOS data area without loading DS. The stack lies below
-; linear 0400h and stays clear of the memory that loaders fill from 0060:0000
-; upwards. An IPL that returns shows the system disk message and halts with
-; interrupts disabled. The screen is set to 80x25 text with the simple
-; graphics attribute mode, cleared with spaces of attribute E1h (white) and
-; the message is written at row 12, column 22. Each kanji fills the left cell
-; of its two cells.
+; Far-calls the IPL at 1FC0:0000, or at 1FE0:0000 for an IPL from an FM track.
+; The HLE handler sets the registers of the IPL and the BIOS stack at 0030:00EA.
+; The IPL starts with SS:SP at 0030:00E6 and DS at 0000 like on the NEC BIOS. The
+; stack of a floppy IPL on the PC-9801F is two bytes lower. IPLs read the BIOS
+; data area without loading DS. An IPL that returns shows the
+; system disk message and halts with interrupts disabled. The screen is set to
+; 80x25 text with the simple graphics attribute mode, cleared with spaces of
+; attribute E1h (white) and the message is written at row 12, column 22. Each
+; kanji fills the left cell of its two cells.
+ipl_call_fm:
+    call IPL_SEG_FM:0x0000
+    jmp  ipl_returned
 ipl_call:
-    mov  ax, IPL_STACK_SEG
-    mov  ss, ax
-    mov  sp, IPL_STACK_TOP
-    xor  ax, ax
-    mov  ds, ax
     call IPL_SEG:0x0000
+ipl_returned:
     mov  ax, 0x0A04                     ; CRT mode: 80x25, simple graphics
     int  0x18
     mov  ah, 0x0C                       ; Text display on
@@ -632,12 +642,12 @@ system_disk_message_end:
 ; Section 3: Reset vector at offset 0x17FF0 (physical 0xFFFF0)
 ; ===========================================================================
 ; CPU begins execution here at cold reset (FFFF:0000 = physical 0xFFFF0).
-; FAR JMP to the ITF entry point stub.
+; FAR JMP to the bootstrap entry.
 
     noise_fill 0x17FF0
 
 reset_vector:
-    jmp BIOS_CODE_SEG:itf_entry - BIOS_BASE_OFF
+    jmp BIOS_CODE_SEG:bootstrap_entry - BIOS_BASE_OFF
     noise_fill 0x17FFE
 
 ; IBM PC model byte at F000:FFFEh. DOS/16M extenders read it to find the machine

@@ -532,9 +532,9 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
     /// Set when the guest triggers a SYSTEM SHUTDOWN (SHUT0=1, SHUT1=0 when
     /// port 0xF0 is written). The host application should exit cleanly.
     shutdown_requested: bool,
-    /// Set when a cold reset (port 0xF0 write) has occurred. The HLE
-    /// VEC_ITF_ENTRY handler checks this to decide whether to reinitialize
-    /// all devices to post-BIOS state. Cleared after the HLE handler processes it.
+    /// Set by a cold reset (port 0xF0 write) and by the first start of the HLE
+    /// bootstrap. A bootstrap that finds it set initializes all devices to the
+    /// post-BIOS state.
     needs_full_reinit: bool,
     /// Warm-reset context captured at the moment of the port 0xF0 write.
     /// On real hardware the CPU stops immediately; in our emulator the CPU

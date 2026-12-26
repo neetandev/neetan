@@ -421,23 +421,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.update_floppy_motor(if is_1mb { 0 } else { 1 });
     }
 
-    /// Selects the access mode of a BIOS device type for a dual mode drive. The
-    /// interface mode stays.
-    pub(super) fn select_bios_access_mode(&mut self, device_type: u8, drive: usize) {
-        if !self.machine_model.has_dual_mode_floppy_drives() {
-            return;
-        }
-        if let Some(port) = self.three_mode_port.as_mut() {
-            port.set_access_mode(drive, bios_access_mode(device_type));
-        }
-        let other_bits = self.floppy.fdc_media() & !FDC_MEDIA_HIGH_DENSITY;
-        let density_bit = match bios_media_density(device_type) {
-            MediaDensity::High => FDC_MEDIA_HIGH_DENSITY,
-            MediaDensity::Double => 0,
-        };
-        self.floppy.set_fdc_media(other_bits | density_bit);
-    }
-
     /// Performs the action of a sequencer step of an interface.
     fn perform_fdc_sequencer_action(
         &mut self,

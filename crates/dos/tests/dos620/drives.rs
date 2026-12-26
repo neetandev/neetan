@@ -1,5 +1,3 @@
-use common::Bus;
-
 use crate::harness;
 
 const IOSYS_BASE: u32 = 0x0600;
@@ -34,10 +32,9 @@ fn assert_boot_and_current_drive_are_a(machine: &mut machine_98::Pc9801Ra) {
 #[test]
 fn hdd_gets_lower_drive_letters_when_present() {
     let mut machine = harness::create_hle_machine();
-
-    // Set BDA DISK_EQUIP: bit 0 = 1MB FDD unit 0, bit 8 = HDD unit 0.
-    machine.bus.write_byte(0x055C, 0x01);
-    machine.bus.write_byte(0x055D, 0x01);
+    machine
+        .bus
+        .insert_hdd(0, harness::create_empty_hdd(256), None);
 
     let mut total_cycles = 0u64;
     loop {
@@ -74,10 +71,6 @@ fn hdd_gets_lower_drive_letters_when_present() {
 #[test]
 fn floppy_gets_lower_drive_letters_without_hdd() {
     let mut machine = harness::create_hle_machine();
-
-    // Set BDA DISK_EQUIP: bit 0 = 1MB FDD unit 0, no HDDs.
-    machine.bus.write_byte(0x055C, 0x01);
-    machine.bus.write_byte(0x055D, 0x00);
 
     let mut total_cycles = 0u64;
     loop {
@@ -297,10 +290,6 @@ fn dpb_chain_matches_drives() {
 fn boot_drive_is_first_drive_when_media_present() {
     let mut machine = harness::create_hle_machine();
 
-    // Set BDA DISK_EQUIP: bit 8 = HDD unit 0.
-    machine.bus.write_byte(0x055C, 0x00);
-    machine.bus.write_byte(0x055D, 0x01);
-
     // Insert HDD with media BEFORE boot so sector_size() returns Some.
     let hdd = harness::create_empty_hdd(256);
     machine.bus.insert_hdd(0, hdd, None);
@@ -343,10 +332,6 @@ fn boot_drive_is_first_drive_when_media_present() {
 #[test]
 fn boot_drive_is_virtual_when_floppy_has_no_media() {
     let mut machine = harness::create_hle_machine();
-
-    // Set BDA DISK_EQUIP: bit 0 = 1MB FDD unit 0, no HDDs.
-    machine.bus.write_byte(0x055C, 0x01);
-    machine.bus.write_byte(0x055D, 0x00);
 
     // Do NOT insert floppy media -- drive exists but has no disk.
     let mut total_cycles = 0u64;

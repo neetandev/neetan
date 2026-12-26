@@ -9,7 +9,7 @@ use crate::TraceSink;
 const INTERFACE_1MB: u8 = 0;
 
 /// Number of the 640 KB interface.
-const INTERFACE_640K: u8 = 1;
+pub(super) const INTERFACE_640K: u8 = 1;
 
 /// Work area address of the results of the 1 MB interface.
 pub(super) const RESULTS_1MB: usize = 0x0564;

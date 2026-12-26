@@ -15,8 +15,8 @@ fn sasi_initialization_f() {
 
     let disk_equip = read_ram_u16(&state.memory.ram, BDA_DISK_EQUIP);
     assert_eq!(
-        disk_equip, 0x0100,
-        "DISK_EQUIP should have SASI drive 0 without FDD bits (got {disk_equip:#06X})"
+        disk_equip, 0x3103,
+        "DISK_EQUIP should have SASI drive 0 and the FDD drives of both interfaces (got {disk_equip:#06X})"
     );
     assert_eq!(
         state.memory.ram[BDA_BOOT_DEVICE], 0x80,

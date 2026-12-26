@@ -389,7 +389,11 @@ fn assert_hle_dos_prompt<C: Pc98RuntimeCpu>(machine: &mut Pc98Machine<C>, label:
 }
 
 /// Boots the entry probe IPL and checks IF, SS:SP and the far return address at its entry.
-fn assert_ipl_entry_state<C: Pc98RuntimeCpu>(mut machine: Pc98Machine<C>, label: &str) {
+fn assert_ipl_entry_state<C: Pc98RuntimeCpu>(
+    mut machine: Pc98Machine<C>,
+    entry_stack_pointer: u16,
+    label: &str,
+) {
     machine
         .bus
         .insert_floppy(0, make_boot_disk(ENTRY_PROBE_IPL), None);
@@ -403,7 +407,10 @@ fn assert_ipl_entry_state<C: Pc98RuntimeCpu>(mut machine: Pc98Machine<C>, label:
 
     assert_ne!(flags & FLAGS_INTERRUPT, 0, "{label}: IF at IPL entry");
     assert_eq!(stack_segment, 0x0030, "{label}: SS at IPL entry");
-    assert_eq!(stack_pointer, 0x00E6, "{label}: SP at IPL entry");
+    assert_eq!(
+        stack_pointer, entry_stack_pointer,
+        "{label}: SP at IPL entry"
+    );
     assert_eq!(return_segment, BIOS_CODE_SEGMENT, "{label}: return segment");
 
     let call_address = (u32::from(return_segment) << 4) + u32::from(return_offset) - 5;
@@ -426,11 +433,11 @@ fn assert_ipl_entry_state<C: Pc98RuntimeCpu>(mut machine: Pc98Machine<C>, label:
 
 #[test]
 fn ipl_entry_has_interrupts_enabled_and_a_far_return_address() {
-    assert_ipl_entry_state(create_machine_f(), "F");
-    assert_ipl_entry_state(create_machine_vm(), "VM");
-    assert_ipl_entry_state(create_machine_vx(), "VX");
-    assert_ipl_entry_state(create_machine_ra(), "RA");
-    assert_ipl_entry_state(create_machine_pc9821as(), "9821AS");
+    assert_ipl_entry_state(create_machine_f(), 0x00E4, "F");
+    assert_ipl_entry_state(create_machine_vm(), 0x00E6, "VM");
+    assert_ipl_entry_state(create_machine_vx(), 0x00E6, "VX");
+    assert_ipl_entry_state(create_machine_ra(), 0x00E6, "RA");
+    assert_ipl_entry_state(create_machine_pc9821as(), 0x00E6, "9821AS");
 }
 
 #[test]

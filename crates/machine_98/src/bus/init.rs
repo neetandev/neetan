@@ -35,8 +35,7 @@ use crate::{
         KEYBOARD_ROM_OFFSET_VM, MOUSE_TIMER_DEFAULT_SETTING, MOUSE_TIMER_IRQ_LINE,
         RAM_WINDOW_AREA_START, RAM_WINDOW_IDENTITY,
         bios::{
-            BIOS_CODE_OFFSET, BIOS_CODE_SEGMENT, F2DD_MODE, F2DD_POINTER, F2HD_MODE, F2HD_POINTER,
-            MOTOR_COUNTER_640K, MOTOR_COUNTER_START, PORT_WRITE_CAPACITY,
+            BIOS_CODE_OFFSET, BIOS_CODE_SEGMENT, F2DD_POINTER, F2HD_POINTER, PORT_WRITE_CAPACITY,
         },
         bus_timing::{BusTiming, BusTimingTable},
         fdc_execution::{FDC_INTERFACES, FloppyTiming},
@@ -54,6 +53,9 @@ const STUB_BIOS_VECTOR_TABLE_END: u16 = 0xFFFF;
 
 /// Offset of memory switch 4 in text VRAM.
 const MEMORY_SWITCH_4_OFFSET: usize = 0x3FEE;
+
+/// Text VRAM offset of memory switch 8 with the BCD year of the calendar clock.
+const MEMORY_SWITCH_8_OFFSET: usize = 0x3FFE;
 
 /// Memory switch 4 bit 3: an expansion ROM occupies CC000h-CFFFFh.
 const MEMORY_SWITCH_4_EXPANSION_ROM_CC000: u8 = 0x08;
@@ -396,6 +398,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         bus.update_inlined_main_memory_end();
         bus.update_next_event_cycle();
+        bus.set_default_memory_switches();
         bus.initialize_post_boot_state();
         bus
     }
@@ -408,7 +411,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Each entry is a (vector_number, handler_offset) pair of 16-bit words, terminated
     /// by 0xFFFF. The handler offsets are relative to segment 0xFD80.
     pub(super) fn populate_ivt_from_stub_bios(&mut self) {
-        const METADATA_DEFAULT_HANDLER: usize = 12;
+        const METADATA_DEFAULT_HANDLER: usize = 10;
         const VECTOR_COUNT: usize = 256;
 
         let default_handler_offset =
@@ -457,7 +460,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Reads a little-endian word of the stub BIOS ROM at `rom_offset`.
-    fn stub_bios_word(&self, rom_offset: usize) -> u16 {
+    pub(super) fn stub_bios_word(&self, rom_offset: usize) -> u16 {
         u16::from_le_bytes([
             self.memory.rom_byte(rom_offset),
             self.memory.rom_byte(rom_offset + 1),
@@ -608,25 +611,16 @@ impl<T: TraceSink> Pc9801Bus<T> {
             CpuType::I386 | CpuType::I486DX => 0x20,
         };
 
-        // All drives have two sides and 80 cylinders.
-        self.memory.state.ram[F2HD_MODE] = 0xFF;
-        self.memory.state.ram[F2DD_MODE] = 0xFF;
-
-        self.install_640k_format_pointer();
-        self.install_1mb_format_pointer();
-        self.memory.state.ram[MOTOR_COUNTER_640K] = match self.machine_model {
-            MachineModel::PC9801F => MOTOR_COUNTER_START,
-            MachineModel::PC9801VM
-            | MachineModel::PC9801VX
-            | MachineModel::PC9801RS
-            | MachineModel::PC9801RA
-            | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => 0x00,
-        };
-        self.memory.state.ram[0x05CB] = MOTOR_COUNTER_START;
+        self.initialize_floppy_work_area();
 
         // CRT_RASTER (0x053B): raster count.
         self.memory.state.ram[0x053B] = 0x0F;
+
+        // Extended CRT status (0x0459): bit 0 = 480-line mode.
+        self.memory.state.ram[0x0459] = 0x00;
+
+        // Font type and display areas (0x0546): no call has set them yet.
+        self.memory.state.ram[0x0546..0x054C].fill(0x00);
 
         // CRT_STS_FLAG (0x053C): display status.
         self.memory.state.ram[0x053C] = 0x84;
@@ -642,17 +636,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             extended_screen_flags |= 0x04;
         }
         self.memory.state.ram[0x0597] = extended_screen_flags;
-
-        // DISK_EQUIP (0x055C): 2 built-in 1MB FDD drives on later machines.
-        self.memory.state.ram[0x055C] = match self.machine_model {
-            MachineModel::PC9801F => 0x00,
-            MachineModel::PC9801VM
-            | MachineModel::PC9801VX
-            | MachineModel::PC9801RS
-            | MachineModel::PC9801RA
-            | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => 0x03,
-        };
 
         // F144_SUP (0x05AE): drives with 1.44 MB access in bits 0-3.
         self.memory.state.ram[0x05AE] = match self.machine_model.has_1440k_floppy_drives() {
@@ -702,6 +685,20 @@ impl<T: TraceSink> Pc9801Bus<T> {
             MEMORY_SWITCH_4_EXPANSION_ROM_CC000
         } else {
             0x00
+        }
+    }
+
+    /// Writes the default values of the battery backed memory switches.
+    fn set_default_memory_switches(&mut self) {
+        // The switches are in text VRAM (stride 4).
+        // MSW3 bits 0-2 encode conventional memory in 128 KB units above
+        // the base 128 KB: 0x04 = 4 * 128 KB + 128 KB = 640 KB.
+        let msw_values: [u8; 8] = [0x48, 0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00];
+        let msw_offsets: [usize; 8] = [
+            0x3FE2, 0x3FE6, 0x3FEA, 0x3FEE, 0x3FF2, 0x3FF6, 0x3FFA, 0x3FFE,
+        ];
+        for (&offset, &value) in msw_offsets.iter().zip(msw_values.iter()) {
+            self.memory.state.text_vram[offset] = value;
         }
     }
 
@@ -769,15 +766,18 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.pic.invalidate_irq_cache();
 
         // PIT: ch0 mode 0 (interrupt on terminal count), ch1 mode 3 (beep),
-        // ch2 mode 3 (baud rate). ch1 value is already set correctly by I8253Pit::new().
+        // ch2 mode 3 (baud rate). The clock lineage selects the count of ch1.
         // After POST, the real BIOS leaves ch0 in mode 0 (one-shot, already expired)
         // with IRQ 0 masked. The event must be scheduled so on_timer0_event keeps
         // the counter running (needed for correct get_count behavior), matching
         // the real BIOS where the PIT free-runs even without raising IRQ.
+        self.pit = I8253Pit::new(self.system_ppi.is_8mhz_lineage());
+        for channel in &mut self.pit.state.channels {
+            channel.last_load_cycle = self.current_cycle;
+        }
         self.pit.state.channels[0].ctrl = 0x30;
         self.pit.state.channels[0].value = 0;
         self.pit.state.channels[0].flag = 0;
-        self.pit.state.channels[0].last_load_cycle = self.current_cycle;
         self.pit.state.channels[0].output = true;
         self.pit.state.channels[0].reload_pending = None;
         let cpu_cycles = self
@@ -822,8 +822,21 @@ impl<T: TraceSink> Pc9801Bus<T> {
             | MachineModel::PC9821AP => 0xB8,
         };
 
+        self.set_ram_window(RAM_WINDOW_IDENTITY);
+
         // NMI gate enabled.
         self.nmi_enabled = true;
+
+        // Both GDCs start without a drawing and with the SYNC of 400 lines.
+        for event in [
+            Event98::GdcDrawingStart,
+            Event98::GdcDrawingComplete,
+            Event98::GdcMasterDrawingComplete,
+        ] {
+            self.scheduler.cancel(event);
+        }
+        self.gdc_master = Gdc::new_master(self.clocks.cpu_clock_hz);
+        self.gdc_slave = Gdc::new_slave(self.clocks.cpu_clock_hz);
 
         // GDC master (text): scroll areas, pitch, mask, display enable.
         self.gdc_master.state.scroll[0] = GdcScrollPartition {
@@ -913,7 +926,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
             | MachineModel::PC9821AP => {}
         }
 
-        // Display control.
+        // Display control: 24 kHz scan, display page 0 and access page 0.
+        self.display_control = DisplayControl::new();
+        self.pegc = Pegc::new();
         self.display_control.state.video_mode = 0x99;
         self.display_control.state.mode2 = 0x0100;
         self.display_control.state.display_line_count = match self.machine_model {
@@ -925,7 +940,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             | MachineModel::PC9821AS
             | MachineModel::PC9821AP => 1,
         };
-        self.display_control.state.vsync_irq_enabled = true;
 
         // Analog palette: indices 0-7 dim, 8 half-bright, 9-15 bright (0x0F).
         let (dim, half_bright) = match self.machine_model {
@@ -962,6 +976,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.palette.state.digital = [0x37, 0x15, 0x26, 0x04];
 
         // GRCG: mode and tile registers. PC-9801F has no GRCG hardware.
+        self.grcg = Grcg::new(self.machine_model.grcg_chip_version());
         match self.machine_model {
             MachineModel::PC9801F => {}
             MachineModel::PC9801VM => {
@@ -1031,22 +1046,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
         self.initialize_floppy_interface_mode();
         // FDC 1MB + 640K: post-Recalibrate state.
-        self.floppy
-            .initialize_boot_state(self.system_ppi.is_8mhz_lineage());
+        self.floppy.initialize_boot_state();
         self.initialize_floppy_positions();
-        // SPECIFY timing of the 640 KB drives: SRT, HUT and HLT.
-        let (step_rate, head_unload, head_load) = match self.machine_model {
-            MachineModel::PC9801F => (14, 6, 12),
-            MachineModel::PC9801VM | MachineModel::PC9801VX => (13, 6, 15),
-            MachineModel::PC9801RS
-            | MachineModel::PC9801RA
-            | MachineModel::PC9821AS
-            | MachineModel::PC9821AP => (13, 15, 11),
-        };
-        let fdc = self.floppy.fdc_640k_mut();
-        fdc.state.srt = step_rate;
-        fdc.state.hut = head_unload;
-        fdc.state.hlt = head_load;
+        self.initialize_floppy_controllers();
         for interface in 0..FDC_INTERFACES {
             self.update_floppy_motor(interface);
         }
@@ -1061,25 +1063,18 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.memory.state.text_vram[i] = 0xE1;
         }
 
-        // Memory switches at text VRAM (stride 4).
-        // MSW3 bits 0-2 encode conventional memory in 128 KB units above
-        // the base 128 KB: 0x04 = 4 * 128 KB + 128 KB = 640 KB.
-        let year_bcd = self.rtc.calendar(self.host_date_time_source.now())[0];
-        let msw4 = self.memory_switch_4_expansion_roms();
-        let msw_values: [u8; 8] = [0x48, 0x05, 0x04, msw4, 0x01, 0x00, 0x00, year_bcd];
-        let msw_offsets: [usize; 8] = [
-            0x3FE2, 0x3FE6, 0x3FEA, 0x3FEE, 0x3FF2, 0x3FF6, 0x3FFA, 0x3FFE,
-        ];
-        for (&offset, &value) in msw_offsets.iter().zip(msw_values.iter()) {
-            self.memory.state.text_vram[offset] = value;
-        }
+        // The BIOS updates the expansion ROM bits and the year in the memory
+        // switches. The other switches keep their values over a restart.
+        self.declare_expansion_roms_in_memory_switch();
+        self.memory.state.text_vram[MEMORY_SWITCH_8_OFFSET] =
+            self.rtc.calendar(self.host_date_time_source.now())[0];
 
         // RAM trampoline at 0x04F8.
         self.memory.state.ram[0x04F8..0x04FE]
             .copy_from_slice(&[0xEE, 0xEA, 0x00, 0x00, 0xFF, 0xFF]);
 
         // BDA fields derived from machine model and memory switch configuration.
-        // Must run after memory switch initialization above.
+        // Must run after the update of the memory switches above.
         self.populate_bda();
 
         // Apply display line/mode2 clock selection and refresh VSYNC timing.

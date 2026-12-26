@@ -118,11 +118,6 @@ fn create_hle_machine_ap() -> machine_98::Pc9821Ap {
     machine
 }
 
-fn write_disk_equipment(bus: &mut machine_98::Pc9801Bus, disk_equip_low: u8, disk_equip_high: u8) {
-    bus.write_byte(0x055C, disk_equip_low);
-    bus.write_byte(0x055D, disk_equip_high);
-}
-
 fn wait_for_prompt<C: machine_98::Pc98RuntimeCpu>(
     machine: &mut machine_98::Pc98Machine<C>,
     max_cycles: u64,
@@ -610,20 +605,13 @@ pub fn boot_hle_with_forced_os(
     let mut machine = create_hle_machine();
     machine.bus.set_boot_device(machine_98::BootDevice::Dos);
 
-    let mut disk_equip_low = 0u8;
-    let mut disk_equip_high = 0u8;
-
     if let Some(floppy_image) = floppy {
-        disk_equip_low |= 0x01;
         machine.bus.insert_floppy(0, floppy_image, None);
     }
 
     if let Some(hdd_image) = hdd {
-        disk_equip_high |= 0x01;
         machine.bus.insert_hdd(0, hdd_image, None);
     }
-
-    write_disk_equipment(&mut machine.bus, disk_equip_low, disk_equip_high);
     wait_for_prompt(
         &mut machine,
         HLE_BOOT_MAX_CYCLES,
@@ -644,7 +632,6 @@ pub fn boot_hle_with_two_hdds(
     machine.bus.set_boot_device(machine_98::BootDevice::Dos);
     machine.bus.insert_hdd(0, first, None);
     machine.bus.insert_hdd(1, second, None);
-    write_disk_equipment(&mut machine.bus, 0x00, 0x03);
     wait_for_prompt(
         &mut machine,
         HLE_BOOT_MAX_CYCLES,
@@ -844,10 +831,8 @@ pub fn create_test_floppy_with_attributed_files(
 
 /// Boots an HLE machine, then inserts a test floppy as drive A:.
 /// The floppy is inserted after boot so the BIOS doesn't try to boot from it.
-/// BDA_DISK_EQUIP is set before boot so discover_drives() sees the FDD.
 pub fn boot_hle_with_floppy() -> machine_98::Pc9801Ra {
     let mut machine = create_hle_machine();
-    write_disk_equipment(&mut machine.bus, 0x01, 0x00);
     wait_for_prompt(
         &mut machine,
         HLE_BOOT_MAX_CYCLES,
@@ -862,7 +847,6 @@ pub fn boot_hle_with_floppy() -> machine_98::Pc9801Ra {
 /// Boots an HLE machine with a custom floppy image as drive A:.
 pub fn boot_hle_with_floppy_image(floppy: device::floppy::FloppyImage) -> machine_98::Pc9801Ra {
     let mut machine = create_hle_machine();
-    write_disk_equipment(&mut machine.bus, 0x01, 0x00);
     wait_for_prompt(
         &mut machine,
         HLE_BOOT_MAX_CYCLES,
@@ -915,7 +899,6 @@ pub fn create_parsed_empty_d88_floppy() -> device::floppy::FloppyImage {
 
 pub fn boot_hle_with_two_floppies() -> machine_98::Pc9801Ra {
     let mut machine = create_hle_machine();
-    write_disk_equipment(&mut machine.bus, 0x03, 0x00);
     wait_for_prompt(
         &mut machine,
         HLE_BOOT_MAX_CYCLES,
@@ -936,7 +919,6 @@ pub fn boot_hle_with_two_floppy_images(
     floppy_b: device::floppy::FloppyImage,
 ) -> machine_98::Pc9801Ra {
     let mut machine = create_hle_machine();
-    write_disk_equipment(&mut machine.bus, 0x03, 0x00);
     wait_for_prompt(
         &mut machine,
         HLE_BOOT_MAX_CYCLES,
@@ -1475,49 +1457,45 @@ pub fn create_test_hdd_mismatched_sectors() -> device::disk::HddImage {
 /// physical (256) and BPB logical (1024) sector sizes.
 pub fn boot_hle_with_sasi_hdd_mismatched_sectors() -> machine_98::Pc9801Ra {
     let mut machine = create_ra_machine(false);
-    write_disk_equipment(&mut machine.bus, 0x00, 0x01);
+    machine.bus.set_boot_device(machine_98::BootDevice::Dos);
+    let hdd = create_test_hdd_mismatched_sectors();
+    machine.bus.insert_hdd(0, hdd, None);
     wait_for_prompt(
         &mut machine,
         HLE_BOOT_MAX_CYCLES,
         HLE_BOOT_CHECK_INTERVAL,
         "HLE DOS did not show prompt within 500000000 cycles (SASI mismatched)",
     );
-
-    let hdd = create_test_hdd_mismatched_sectors();
-    machine.bus.insert_hdd(0, hdd, None);
-
     machine
 }
 
 /// Boots an HLE machine (PC-9801RA / SASI) with a test HDD as the first drive.
 pub fn boot_hle_with_sasi_hdd(sector_size: u16) -> machine_98::Pc9801Ra {
     let mut machine = create_ra_machine(false);
-    write_disk_equipment(&mut machine.bus, 0x00, 0x01);
+    machine.bus.set_boot_device(machine_98::BootDevice::Dos);
+    let hdd = create_test_hdd(sector_size);
+    machine.bus.insert_hdd(0, hdd, None);
     wait_for_prompt(
         &mut machine,
         HLE_BOOT_MAX_CYCLES,
         HLE_BOOT_CHECK_INTERVAL,
         "HLE DOS did not show prompt within 500000000 cycles (SASI)",
     );
-    let hdd = create_test_hdd(sector_size);
-    machine.bus.insert_hdd(0, hdd, None);
-
     machine
 }
 
 /// Boots an HLE machine (PC-9821AP / IDE) with a test HDD as the first drive.
 pub fn boot_hle_with_ide_hdd(sector_size: u16) -> machine_98::Pc9821Ap {
     let mut machine = create_hle_machine_ap();
-    write_disk_equipment(&mut machine.bus, 0x00, 0x01);
+    machine.bus.set_boot_device(machine_98::BootDevice::Dos);
+    let hdd = create_test_hdd(sector_size);
+    machine.bus.insert_hdd(0, hdd, None);
     wait_for_prompt(
         &mut machine,
         HLE_BOOT_MAX_CYCLES,
         HLE_BOOT_CHECK_INTERVAL,
         "HLE DOS did not show prompt within 500000000 cycles (IDE)",
     );
-    let hdd = create_test_hdd(sector_size);
-    machine.bus.insert_hdd(0, hdd, None);
-
     machine
 }
 
@@ -1541,7 +1519,6 @@ pub fn create_empty_hdd(sector_size: u16) -> device::disk::HddImage {
 /// Boots an HLE machine (PC-9801RA / SASI) with an empty HDD for format testing.
 pub fn boot_hle_with_empty_sasi_hdd() -> machine_98::Pc9801Ra {
     let mut machine = create_ra_machine(false);
-    write_disk_equipment(&mut machine.bus, 0x00, 0x01);
 
     let hdd = create_empty_hdd(256);
     machine.bus.insert_hdd(0, hdd, None);
@@ -1579,7 +1556,6 @@ pub fn boot_hle_f() -> machine_98::Pc9801F {
 /// Boots a PC-9821AP with two empty 1.44 MB floppy drives.
 pub fn boot_hle_ap() -> machine_98::Pc9821Ap {
     let mut machine = create_hle_machine_ap();
-    write_disk_equipment(&mut machine.bus, 0x03, 0x00);
     wait_for_prompt(
         &mut machine,
         HLE_BOOT_MAX_CYCLES,
@@ -1592,7 +1568,6 @@ pub fn boot_hle_ap() -> machine_98::Pc9821Ap {
 /// Boots an HLE machine (PC-9821AP / IDE) with `hdd` as its only drive.
 pub fn boot_hle_with_ide_hdd_image(hdd: device::disk::HddImage) -> machine_98::Pc9821Ap {
     let mut machine = create_hle_machine_ap();
-    write_disk_equipment(&mut machine.bus, 0x00, 0x01);
 
     machine.bus.insert_hdd(0, hdd, None);
     wait_for_prompt(

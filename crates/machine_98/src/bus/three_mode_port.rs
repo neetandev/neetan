@@ -96,7 +96,7 @@ impl ThreeModePort {
 
     /// Selects the access mode of a drive. A drive without 1.44 MB access
     /// keeps its mode.
-    pub(super) fn set_access_mode(&mut self, drive: usize, mode: AccessMode) {
+    fn set_access_mode(&mut self, drive: usize, mode: AccessMode) {
         let mask = Self::drive_mask(drive);
         match mode {
             AccessMode::HighCapacity => self.state.high_capacity_drives |= mask,

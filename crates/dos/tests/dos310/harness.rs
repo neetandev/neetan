@@ -51,14 +51,6 @@ const TEXT_VRAM_COLUMNS: usize = 80;
 const TEXT_VRAM_ROWS: usize = 25;
 /// Cells of the text screen.
 const TEXT_VRAM_CELL_COUNT: usize = TEXT_VRAM_COLUMNS * TEXT_VRAM_ROWS;
-/// BDA byte of the connected floppy drives.
-const FLOPPY_EQUIPMENT_ADDRESS: u32 = 0x055C;
-/// BDA byte of the connected hard disks.
-const HARD_DISK_EQUIPMENT_ADDRESS: u32 = 0x055D;
-/// Equipment bit of the first floppy drive.
-const FLOPPY_DRIVE_ONE: u8 = 0x01;
-/// Equipment bit of the first hard disk.
-const HARD_DISK_ONE: u8 = 0x01;
 /// End of the BDA keyboard buffer.
 const KEYBOARD_BUFFER_HEAD_LIMIT: u32 = 0x0522;
 /// Start of the BDA keyboard buffer.
@@ -450,9 +442,6 @@ pub fn boot_with_floppy(floppy: device::floppy::FloppyImage) -> Machine {
     let mut machine = create_machine();
     machine.bus.set_boot_device(machine_98::BootDevice::Dos);
     machine.bus.insert_floppy(0, floppy, None);
-    machine
-        .bus
-        .write_byte(FLOPPY_EQUIPMENT_ADDRESS, FLOPPY_DRIVE_ONE);
     wait_for_prompt(&mut machine);
     machine
 }
@@ -463,9 +452,6 @@ pub fn boot_with_hdd(hdd: HddImage) -> Machine {
     let mut machine = create_machine();
     machine.bus.set_boot_device(machine_98::BootDevice::Dos);
     machine.bus.insert_hdd(0, hdd, None);
-    machine
-        .bus
-        .write_byte(HARD_DISK_EQUIPMENT_ADDRESS, HARD_DISK_ONE);
     wait_for_prompt(&mut machine);
     machine
 }
@@ -477,12 +463,6 @@ pub fn boot_with_floppy_and_hdd(floppy: device::floppy::FloppyImage, hdd: HddIma
     machine.bus.set_boot_device(machine_98::BootDevice::Dos);
     machine.bus.insert_floppy(0, floppy, None);
     machine.bus.insert_hdd(0, hdd, None);
-    machine
-        .bus
-        .write_byte(FLOPPY_EQUIPMENT_ADDRESS, FLOPPY_DRIVE_ONE);
-    machine
-        .bus
-        .write_byte(HARD_DISK_EQUIPMENT_ADDRESS, HARD_DISK_ONE);
     wait_for_prompt(&mut machine);
     machine
 }

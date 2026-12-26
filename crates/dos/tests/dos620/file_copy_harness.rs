@@ -1,6 +1,5 @@
 use std::{fs, path::Path};
 
-use common::Bus;
 use device::{
     disk::{self, HddImage},
     floppy::{
@@ -306,8 +305,6 @@ pub fn boot_hle_with_temp_hdd_and_floppy(
     floppy: FloppyImage,
 ) -> machine_98::Pc9801Ra {
     let mut machine = create_hle_machine();
-    machine.bus.write_byte(0x055C, 0x01);
-    machine.bus.write_byte(0x055D, 0x01);
     machine.bus.insert_hdd(
         0,
         load_hdd_from_path(hdd_path),
