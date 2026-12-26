@@ -1,10 +1,11 @@
 //! Flat 1 MiB test bus of the SingleStepTests harness.
 //!
-//! Code fetches return either the memory at the fetch address or, as on the test bus of the
-//! reference runner, the instruction bytes of the test after the prefetched ones and then NOP,
-//! independent of the fetch address. I/O reads return all ones. An interrupt acknowledge cycle
-//! reads the vector byte of the capture. Every operand and I/O byte transfer is recorded in
-//! order. The INTR input follows the level that the runner sets.
+//! Code fetches and memory reads return the memory at their address. I/O reads return all ones.
+//! The interrupt acknowledge cycles read the bytes that the capture drives on the data bus.
+//! Every operand and I/O byte transfer is recorded in order. The READY and INTR inputs follow
+//! the levels that the runner sets.
+
+use std::collections::VecDeque;
 
 use cpu_808x::{BusStatus, Host};
 
@@ -14,20 +15,8 @@ const MEMORY_SIZE: usize = 1 << 20;
 const MEMORY_MASK: u32 = 0xF_FFFF;
 /// Mask of a 16-bit I/O address.
 const PORT_MASK: u32 = 0xFFFF;
-/// Byte returned by a fetch after the instruction bytes of the test.
-const NOP: u8 = 0x90;
-/// Byte that the capture drives on the data bus in both interrupt acknowledge cycles.
-const INTERRUPT_VECTOR: u8 = 0x20;
-
-/// Source of the bytes that code fetches return.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CodeSource {
-    /// The instruction bytes of the test after the prefetched ones, then NOP, independent of
-    /// the fetch address.
-    InstructionStream,
-    /// The memory at the fetch address.
-    Memory,
-}
+/// Byte returned by a read that no device answers.
+const OPEN_BUS: u8 = 0xFF;
 
 /// One byte of an operand or I/O transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +31,7 @@ pub struct BusAccess {
     pub port: bool,
 }
 
-/// Test bus with flat memory, an instruction byte stream and an access log.
+/// Test bus with flat memory and an access log.
 pub struct SingleStepBus {
     /// Flat 1 MiB memory.
     memory: Box<[u8]>,
@@ -58,16 +47,14 @@ pub struct SingleStepBus {
     transfer_width: u8,
     /// Bus status of the current transfer.
     transfer_status: BusStatus,
-    /// Source of the bytes that code fetches return.
-    code_source: CodeSource,
-    /// Instruction bytes of the test.
-    stream: Vec<u8>,
-    /// Index of the instruction byte the next fetch returns.
-    stream_cursor: usize,
+    /// Bytes that the interrupt acknowledge cycles read, in bus order.
+    acknowledge_bytes: VecDeque<u8>,
     /// Operand and I/O byte transfers in bus order.
     accesses: Vec<BusAccess>,
     /// Level of the INTR input.
     interrupt_request: bool,
+    /// Level of the READY input.
+    ready: bool,
 }
 
 impl SingleStepBus {
@@ -81,15 +68,15 @@ impl SingleStepBus {
             transfer_address: 0,
             transfer_width: 1,
             transfer_status: BusStatus::Passive,
-            code_source: CodeSource::InstructionStream,
-            stream: Vec::new(),
-            stream_cursor: 0,
+            acknowledge_bytes: VecDeque::new(),
             accesses: Vec::new(),
             interrupt_request: false,
+            ready: true,
         }
     }
 
-    /// Zeroes the memory, clears the instruction stream and the access log.
+    /// Zeroes the memory, clears the acknowledge bytes and the access log and sets INTR low and
+    /// READY high.
     pub fn reset(&mut self) {
         for &address in &self.written {
             self.memory[address as usize] = 0;
@@ -100,10 +87,10 @@ impl SingleStepBus {
         self.transfer_address = 0;
         self.transfer_width = 1;
         self.transfer_status = BusStatus::Passive;
-        self.stream.clear();
-        self.stream_cursor = 0;
+        self.acknowledge_bytes.clear();
         self.accesses.clear();
         self.interrupt_request = false;
+        self.ready = true;
     }
 
     /// Writes a memory byte. The address wraps at 20 bits.
@@ -118,13 +105,15 @@ impl SingleStepBus {
         self.memory[(address & MEMORY_MASK) as usize]
     }
 
-    /// Sets the source of the bytes that code fetches return and the instruction bytes of the
-    /// test. A stream starts after the `prefetched` bytes that the initial queue already holds.
-    pub fn set_code(&mut self, source: CodeSource, bytes: &[u8], prefetched: usize) {
-        self.code_source = source;
-        self.stream.clear();
-        self.stream.extend_from_slice(bytes);
-        self.stream_cursor = prefetched;
+    /// Sets the bytes that the interrupt acknowledge cycles read, in bus order.
+    pub fn set_acknowledge_bytes(&mut self, bytes: impl IntoIterator<Item = u8>) {
+        self.acknowledge_bytes.clear();
+        self.acknowledge_bytes.extend(bytes);
+    }
+
+    /// Sets the level of the READY input.
+    pub fn set_ready(&mut self, level: bool) {
+        self.ready = level;
     }
 
     /// Sets the level of the INTR input.
@@ -160,23 +149,13 @@ impl SingleStepBus {
 
     /// Reads the byte of the current access and records operand and I/O reads.
     fn read_byte(&mut self) -> u8 {
-        let mut value = 0xFF;
-        if matches!(
-            self.status,
-            BusStatus::InstructionFetch | BusStatus::MemoryRead | BusStatus::MemoryWrite
-        ) {
-            if self.status == BusStatus::InstructionFetch {
-                return match self.code_source {
-                    CodeSource::Memory => self.memory(self.address),
-                    CodeSource::InstructionStream => {
-                        let byte = self.stream.get(self.stream_cursor).copied().unwrap_or(NOP);
-                        self.stream_cursor += 1;
-                        byte
-                    }
-                };
-            }
-            value = self.memory(self.address);
+        if self.status == BusStatus::InstructionFetch {
+            return self.memory(self.address);
         }
+        let value = match self.status {
+            BusStatus::MemoryRead => self.memory(self.address),
+            _ => OPEN_BUS,
+        };
         self.accesses.push(BusAccess {
             address: self.byte_address(),
             value,
@@ -214,7 +193,7 @@ impl SingleStepBus {
 
 impl Host for SingleStepBus {
     fn ready(&mut self) -> bool {
-        true
+        self.ready
     }
 
     fn start_access(&mut self, address: u32, status: BusStatus, width: u8) {
@@ -229,7 +208,7 @@ impl Host for SingleStepBus {
 
     fn read(&mut self) -> u16 {
         if self.transfer_status == BusStatus::InterruptAcknowledge {
-            return u16::from(INTERRUPT_VECTOR);
+            return u16::from(self.acknowledge_bytes.pop_front().unwrap_or(OPEN_BUS));
         }
         if self.transfer_width == 1 {
             return u16::from(self.read_byte());
