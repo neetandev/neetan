@@ -33,6 +33,10 @@
 //! its track 0 sensor is active. At the last cylinder an end stop holds the
 //! rotor. After its last step the head reads only after the step settle time.
 //!
+//! The step of the carriage from cylinder to cylinder is the track pitch of the
+//! drive. A drive with 40 cylinders has twice the pitch of a drive with 80
+//! cylinders, and its head covers two tracks of the narrow pitch.
+//!
 //! A disk inserted while the machine runs reaches the drive after
 //! [`INSERT_DELAY_REVOLUTIONS`] revolutions.
 
@@ -42,7 +46,10 @@ mod models;
 use std::collections::BTreeMap;
 
 use disk_access::AccessMode;
-pub use models::{FD235HG, FD1155D, FD1155D_DUAL_SPEED};
+pub use models::{
+    F353, FD55GFR, FD55GFR_DUAL_SPEED, FD235HG, FD1155D, FD1155D_DUAL_SPEED, JU312, MFD11W, YD580,
+    YD625,
+};
 
 /// Spindle position units per revolution (32 fraction bits).
 pub const POSITION_UNITS_PER_REVOLUTION: u64 = 1 << 32;
@@ -76,6 +83,15 @@ pub const INSERT_DELAY_REVOLUTIONS: u64 = 3;
 /// the drive reports it, for a spindle at `revolutions_per_minute`.
 pub const fn insert_delay_cycles(clock_hz: u64, revolutions_per_minute: u64) -> u64 {
     clock_hz * 60 * INSERT_DELAY_REVOLUTIONS / revolutions_per_minute
+}
+
+/// Distance between two neighboring cylinders of a drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackPitch {
+    /// Pitch of a drive with 80 cylinders.
+    Narrow,
+    /// Pitch of a drive with 40 cylinders.
+    Wide,
 }
 
 /// Electrical and mechanical constants of a drive model.
@@ -119,6 +135,8 @@ pub struct DriveModel {
     pub head_load_settle_nanoseconds: u64,
     /// Innermost cylinder the carriage reaches.
     pub last_cylinder: u8,
+    /// Distance between two neighboring cylinders.
+    pub track_pitch: TrackPitch,
 }
 
 impl DriveModel {
@@ -1494,6 +1512,37 @@ mod tests {
         assert_eq!(drive.settle_until(), last + 14_600_000);
     }
 
+    #[test]
+    fn a_drive_with_40_cylinders_stops_at_cylinder_41_and_reads_at_250_kbit_per_second() {
+        for model in [YD580, YD625, JU312] {
+            let mut drive = FloppyDrive::spinning(model);
+            pulse_inward(&mut drive, 50, 6_000_000);
+            assert_eq!(drive.resting_cylinder(), 41);
+            assert_eq!(
+                drive.bytes_per_second(MediaDensity::Double, TrackEncoding::Mfm),
+                31_250
+            );
+        }
+    }
+
+    #[test]
+    fn a_seek_with_two_steps_per_cylinder_arrives_at_the_rotor_step_time() {
+        for model in [YD580, YD625, JU312] {
+            assert_eq!(model.stepper_steps_per_cylinder, 2);
+            let period = model.rotor_step_time_nanoseconds;
+            let mut drive = FloppyDrive::spinning(model);
+            let last = pulse_inward(&mut drive, 30, period);
+            let arrival = last + period / 2;
+            assert_eq!(drive.resting_cylinder(), 30);
+            assert_eq!(drive.cylinder_at(arrival - 1), 29);
+            assert_eq!(drive.cylinder_at(arrival), 30);
+            assert_eq!(
+                drive.settle_until(),
+                arrival + model.step_settle_nanoseconds
+            );
+        }
+    }
+
     /// Pauses the motor of a spindle at full speed for `pause` nanoseconds and
     /// returns the delay of the index after the restart in nanoseconds.
     fn fd235hg_restart_delay(pause: u64) -> u64 {
@@ -1573,6 +1622,13 @@ mod tests {
         for (model, disks, expected) in [
             (FD1155D, &every_disk[..], [FAST; 4]),
             (FD1155D_DUAL_SPEED, &every_disk, [FAST, FAST, SLOW, SLOW]),
+            (YD580, &every_disk, [SLOW; 4]),
+            (YD625, &every_disk, [SLOW; 4]),
+            (JU312, &every_disk, [SLOW; 4]),
+            (F353, &every_disk, [SLOW; 4]),
+            (MFD11W, &every_disk, [SLOW; 4]),
+            (FD55GFR, &every_disk, [FAST; 4]),
+            (FD55GFR_DUAL_SPEED, &every_disk, [FAST, FAST, SLOW, SLOW]),
             (FD235HG, &[Some(High)], [FAST, SLOW, SLOW, SLOW]),
             (FD235HG, &[Some(Double)], [SLOW; 4]),
         ] {

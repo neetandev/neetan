@@ -467,10 +467,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     .iter()
                     .map(|&[cylinder, head, record, size_code]| (cylinder, head, record, size_code))
                     .collect();
+                let drive_set = self.floppy_drive_set(interface);
+                let drive_pitch = self.floppy_drives[drive_set][drive].model().track_pitch;
                 self.floppy.format_track_under_head(
                     drive,
                     cylinder,
                     head,
+                    drive_pitch,
                     &identifiers,
                     data_size_code,
                     fill_byte,

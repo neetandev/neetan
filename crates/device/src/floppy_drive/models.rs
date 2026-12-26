@@ -1,6 +1,6 @@
 //! Constants of the floppy drive models.
 
-use super::DriveModel;
+use super::{DriveModel, TrackPitch};
 
 /// NEC FD1155D 5.25-inch dual mode drive.
 ///
@@ -24,6 +24,8 @@ use super::DriveModel;
 ///   READ ID after a seek misses an ID 11.1 ms after the start of the head
 ///   load and reads an ID 12.9 ms after it.
 /// - Last cylinder 83: an assumption.
+/// - The NEC FD1155C data sheet gives the same 500 ms spin-up and 15 ms step
+///   settle, as limits.
 pub const FD1155D: DriveModel = DriveModel {
     high_density_revolution_nanoseconds: 166_666_000,
     high_capacity_revolution_nanoseconds: 166_666_000,
@@ -40,6 +42,7 @@ pub const FD1155D: DriveModel = DriveModel {
     step_settle_nanoseconds: 15_000_000,
     head_load_settle_nanoseconds: 12_000_000,
     last_cylinder: 83,
+    track_pitch: TrackPitch::Narrow,
 };
 
 /// [`FD1155D`] mechanism with two spindle speeds. High density turns the disk
@@ -97,4 +100,188 @@ pub const FD235HG: DriveModel = DriveModel {
     step_settle_nanoseconds: 14_600_000,
     head_load_settle_nanoseconds: 0,
     last_cylinder: 81,
+    track_pitch: TrackPitch::Narrow,
+};
+
+/// Y-E Data YD-580 5.25-inch drive with 40 cylinders.
+///
+/// - Revolution, bit rate, rotor step time 5 ms and step settle 15 ms: catalogue
+///   values.
+/// - The drive has no high density. Its high density fields have no use and hold
+///   the double density values.
+/// - Spin-up 400 ms: assumed, the data sheet value of drives of the same class.
+/// - Phase count 4 and two steps per cylinder: assumed, the data sheet values of
+///   drives of the same class.
+/// - Head load settle 12 ms, coast-down 1 s, signal hold 0 and last cylinder 41:
+///   assumed.
+pub const YD580: DriveModel = DriveModel {
+    high_density_revolution_nanoseconds: 200_000_000,
+    high_capacity_revolution_nanoseconds: 200_000_000,
+    double_density_revolution_nanoseconds: 200_000_000,
+    senses_disk_type: false,
+    spin_up_nanoseconds: 400_000_000,
+    coast_down_nanoseconds: 1_000_000_000,
+    signal_hold_nanoseconds: 0,
+    high_density_bits_per_second: 250_000,
+    double_density_bits_per_second: 250_000,
+    rotor_step_time_nanoseconds: 5_000_000,
+    stepper_phase_count: 4,
+    stepper_steps_per_cylinder: 2,
+    step_settle_nanoseconds: 15_000_000,
+    head_load_settle_nanoseconds: 12_000_000,
+    last_cylinder: 41,
+    track_pitch: TrackPitch::Wide,
+};
+
+/// Y-E Data YD-625 3.5-inch drive with 40 cylinders.
+///
+/// - Revolution, bit rate, rotor step time 5 ms, step settle 30 ms and spin-up
+///   400 ms: values of the Y-E Data YD-600 series data sheet.
+/// - The drive has no high density. Its high density fields have no use and hold
+///   the double density values.
+/// - Head load settle 0: assumed. The data sheet lists no head load solenoid.
+/// - Phase count 4, two steps per cylinder, coast-down 60 ms, signal hold 0 and
+///   last cylinder 41: assumed.
+pub const YD625: DriveModel = DriveModel {
+    high_density_revolution_nanoseconds: 200_000_000,
+    high_capacity_revolution_nanoseconds: 200_000_000,
+    double_density_revolution_nanoseconds: 200_000_000,
+    senses_disk_type: false,
+    spin_up_nanoseconds: 400_000_000,
+    coast_down_nanoseconds: 60_000_000,
+    signal_hold_nanoseconds: 0,
+    high_density_bits_per_second: 250_000,
+    double_density_bits_per_second: 250_000,
+    rotor_step_time_nanoseconds: 5_000_000,
+    stepper_phase_count: 4,
+    stepper_steps_per_cylinder: 2,
+    step_settle_nanoseconds: 30_000_000,
+    head_load_settle_nanoseconds: 0,
+    last_cylinder: 41,
+    track_pitch: TrackPitch::Wide,
+};
+
+/// Matsushita JU-312 3.5-inch drive with 40 cylinders.
+///
+/// - Revolution, bit rate, rotor step time 6 ms, step settle 15 ms and spin-up
+///   500 ms: data sheet values.
+/// - The drive has no high density. Its high density fields have no use and hold
+///   the double density values.
+/// - Head load settle 0: assumed. The data sheet lists no head load time.
+/// - Phase count 4, two steps per cylinder, coast-down 60 ms, signal hold 0 and
+///   last cylinder 41: assumed.
+pub const JU312: DriveModel = DriveModel {
+    high_density_revolution_nanoseconds: 200_000_000,
+    high_capacity_revolution_nanoseconds: 200_000_000,
+    double_density_revolution_nanoseconds: 200_000_000,
+    senses_disk_type: false,
+    spin_up_nanoseconds: 500_000_000,
+    coast_down_nanoseconds: 60_000_000,
+    signal_hold_nanoseconds: 0,
+    high_density_bits_per_second: 250_000,
+    double_density_bits_per_second: 250_000,
+    rotor_step_time_nanoseconds: 6_000_000,
+    stepper_phase_count: 4,
+    stepper_steps_per_cylinder: 2,
+    step_settle_nanoseconds: 15_000_000,
+    head_load_settle_nanoseconds: 0,
+    last_cylinder: 41,
+    track_pitch: TrackPitch::Wide,
+};
+
+/// Chinon F-353 3.5-inch drive with 80 cylinders.
+///
+/// - Revolution, bit rate, rotor step time 3 ms, step settle 15 ms and spin-up
+///   500 ms: data sheet values of the Chinon F-354C, a drive of the same series.
+/// - The drive has no high density. Its high density fields have no use and hold
+///   the double density values.
+/// - Phase count 4, one step per cylinder, coast-down 60 ms, head load settle 0,
+///   signal hold 0 and last cylinder 81: assumed.
+pub const F353: DriveModel = DriveModel {
+    high_density_revolution_nanoseconds: 200_000_000,
+    high_capacity_revolution_nanoseconds: 200_000_000,
+    double_density_revolution_nanoseconds: 200_000_000,
+    senses_disk_type: false,
+    spin_up_nanoseconds: 500_000_000,
+    coast_down_nanoseconds: 60_000_000,
+    signal_hold_nanoseconds: 0,
+    high_density_bits_per_second: 250_000,
+    double_density_bits_per_second: 250_000,
+    rotor_step_time_nanoseconds: 3_000_000,
+    stepper_phase_count: 4,
+    stepper_steps_per_cylinder: 1,
+    step_settle_nanoseconds: 15_000_000,
+    head_load_settle_nanoseconds: 0,
+    last_cylinder: 81,
+    track_pitch: TrackPitch::Narrow,
+};
+
+/// Sony MFD-11W 3.5-inch drive with 80 cylinders.
+///
+/// - Revolution, bit rate, rotor step time 6 ms and step settle 15 ms: values of
+///   the Sony HB-F1XD service guide.
+/// - The drive has no high density. Its high density fields have no use and hold
+///   the double density values.
+/// - Phase count 4, one step per cylinder, spin-up 500 ms, coast-down 60 ms, head
+///   load settle 0, signal hold 0 and last cylinder 81: assumed.
+pub const MFD11W: DriveModel = DriveModel {
+    high_density_revolution_nanoseconds: 200_000_000,
+    high_capacity_revolution_nanoseconds: 200_000_000,
+    double_density_revolution_nanoseconds: 200_000_000,
+    senses_disk_type: false,
+    spin_up_nanoseconds: 500_000_000,
+    coast_down_nanoseconds: 60_000_000,
+    signal_hold_nanoseconds: 0,
+    high_density_bits_per_second: 250_000,
+    double_density_bits_per_second: 250_000,
+    rotor_step_time_nanoseconds: 6_000_000,
+    stepper_phase_count: 4,
+    stepper_steps_per_cylinder: 1,
+    step_settle_nanoseconds: 15_000_000,
+    head_load_settle_nanoseconds: 0,
+    last_cylinder: 81,
+    track_pitch: TrackPitch::Narrow,
+};
+
+/// TEAC FD-55GFR 5.25-inch drive that turns every disk at 360 rpm.
+///
+/// - Revolution, rotor step time 3 ms, phase count 4, one step per cylinder, step
+///   settle 15 ms and spin-up 500 ms: data sheet values.
+/// - Bit rates: the nominal rates at 360 rpm.
+/// - Signal hold 510 ms: the data sheet average from motor on to ready. The index
+///   and the read data stay false until the drive is ready.
+/// - Head load settle 0: the data sheet gives no head load solenoid. The heads
+///   load when the door closes.
+/// - Coast-down 1 s and last cylinder 83: assumed.
+pub const FD55GFR: DriveModel = DriveModel {
+    high_density_revolution_nanoseconds: 166_666_000,
+    high_capacity_revolution_nanoseconds: 166_666_000,
+    double_density_revolution_nanoseconds: 166_666_000,
+    senses_disk_type: false,
+    spin_up_nanoseconds: 500_000_000,
+    coast_down_nanoseconds: 1_000_000_000,
+    signal_hold_nanoseconds: 510_000_000,
+    high_density_bits_per_second: 500_000,
+    double_density_bits_per_second: 300_000,
+    rotor_step_time_nanoseconds: 3_000_000,
+    stepper_phase_count: 4,
+    stepper_steps_per_cylinder: 1,
+    step_settle_nanoseconds: 15_000_000,
+    head_load_settle_nanoseconds: 0,
+    last_cylinder: 83,
+    track_pitch: TrackPitch::Narrow,
+};
+
+/// [`FD55GFR`] mechanism with two spindle speeds. High density turns the disk
+/// at 360 rpm for 500 kbit/s in MFM. Double density turns it at 300 rpm for
+/// 250 kbit/s in MFM.
+///
+/// - Signal hold after a speed change: assumed to last the same 510 ms. The
+///   data sheet gives 600 ms as its limit.
+/// - Spin-up 500 ms: the data sheet value at 360 rpm. It gives 400 ms at
+///   300 rpm.
+pub const FD55GFR_DUAL_SPEED: DriveModel = DriveModel {
+    double_density_revolution_nanoseconds: 200_000_000,
+    double_density_bits_per_second: 250_000,
+    ..FD55GFR
 };
