@@ -44,15 +44,31 @@ fn dmac_floppy_writes(to_memory: bool) -> Vec<(u32, u8)> {
     ]
 }
 
+/// Polls SENSE DRIVE STATUS of drive 0 until ST3 reports the drive ready.
+const WAIT_FOR_READY: [u16; 13] = [
+    // move.b #$04, $E94003 and move.b #$00, $E94003
+    0x13FC, 0x0004, 0x00E9, 0x4003, 0x13FC, 0x0000, 0x00E9, 0x4003,
+    // btst #5, $E94003 and beq.s to the first instruction
+    0x0839, 0x0005, 0x00E9, 0x4003, 0x67E6,
+];
+
 /// Builds the scripted machine performing one DMA sector transfer with the
-/// given FDC command bytes, spinning in place afterwards.
+/// given FDC command bytes once the drive is ready, spinning in place
+/// afterwards.
 fn transfer_machine(command: &[u8], to_memory: bool) -> X68kMachine {
-    let mut writes = vec![(0xE94007u32, 0x80u8)];
-    writes.extend(dmac_floppy_writes(to_memory));
+    // SPECIFY with a step rate of 3 ms and DMA, then the motor start.
+    let mut program = byte_write_script(&[
+        (0xE94003, 0x03),
+        (0xE94003, 0xD1),
+        (0xE94003, 0x02),
+        (0xE94007, 0x80),
+    ]);
+    program.extend(WAIT_FOR_READY);
+    let mut writes = dmac_floppy_writes(to_memory);
     writes.extend([(0xE9C001, 0x0F), (0xE9C003, 0x40)]);
     writes.extend([(0xE94003, 0x07), (0xE94003, 0x00)]);
     writes.extend(command.iter().map(|&byte| (0xE94003, byte)));
-    let mut program = byte_write_script(&writes);
+    program.extend(byte_write_script(&writes));
     // bra.s * keeps the CPU running at interrupt mask 7.
     program.push(0x60FE);
     scripted_machine(X68kModel::X68000, &program)

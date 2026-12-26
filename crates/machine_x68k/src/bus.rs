@@ -3,6 +3,10 @@
 mod adpcm;
 mod dmac;
 mod fdc;
+mod fdc_execution;
+mod floppy;
+#[cfg(test)]
+mod floppy_test_support;
 mod gvram;
 mod midi;
 mod ppi;
@@ -25,6 +29,7 @@ use device::{
     crtc_x68k::CrtcX68k,
     fdd_x68k::FddX68k,
     floppy::MountedFloppy,
+    floppy_drive::{FloppyDrive, FloppyDriveState},
     hd63450_dmac::Hd63450Dmac,
     i8255::I8255,
     keyboard_x68k::{KEYBOARD_X68K_TICKS_PER_SECOND, KeyboardX68k},
@@ -36,7 +41,10 @@ use device::{
     sasi::X68kSasiHdc,
     scsi::Mb89352Spc,
     sprite_x68k::SpriteX68k,
-    upd765a_fdc::Upd765aFdc,
+    upd765a_fdc::{
+        Upd765aFdc,
+        sequencer::{DRIVE_COUNT, FdcSequencer, FdcSequencerState, SequencerTiming},
+    },
     video_controller_x68k::VideoControllerX68k,
     ym3802::{YM3802_CLKM_HZ, Ym3802},
     z8530::Z8530,
@@ -46,7 +54,12 @@ use step_synthesis::{Clock, Rate, StereoMixer, StereoMixerState};
 
 use crate::{
     InterruptSource, IocSource, LoadedRoms, X68kModel,
-    bus::{dmac::DMAC_CLOCK_HZ, scc::SCC_CLOCK_HZ, sound::OPM_CLOCK_HZ},
+    bus::{
+        dmac::DMAC_CLOCK_HZ,
+        floppy::{FLOPPY_DRIVE_MODEL, stopped_floppy_drives},
+        scc::SCC_CLOCK_HZ,
+        sound::OPM_CLOCK_HZ,
+    },
     clock::{cycle_to_tick, tick_to_cycle},
     interrupt::InterruptRouter,
     scheduler::{EventX68k, X68kScheduler},
@@ -219,6 +232,8 @@ pub(crate) struct X68kBusState {
     keyboard: KeyboardX68k,
     dmac: Hd63450Dmac,
     fdc: device::upd765a_fdc::Upd765aFdcState,
+    fdc_sequencer: FdcSequencerState,
+    floppy_drives: [FloppyDriveState; DRIVE_COUNT],
     floppy_media: save_state::MediaManifest,
     fdd: FddX68k,
     hdc: device::sasi::X68kSasiHdcState,
@@ -229,7 +244,6 @@ pub(crate) struct X68kBusState {
     midi_card: Option<Ym3802>,
     mt32: Option<X68kMt32State>,
     sc55: Option<X68kSc55State>,
-    fdc_forced_ready: bool,
     renderer: software_renderer::x68k::X68kRendererState,
     scheduler: common::SchedulerState,
     crtc_last_cycle: u64,
@@ -349,11 +363,14 @@ pub struct X68kBus<T: TraceSink = NoTrace> {
     keyboard: KeyboardX68k,
     dmac: Hd63450Dmac,
     fdc: Upd765aFdc,
+    fdc_sequencer: FdcSequencer,
+    floppy_drives: [FloppyDrive; DRIVE_COUNT],
     fdd: FddX68k,
     hdc: X68kSasiHdc,
     spc: Mb89352Spc,
     spc_irq_line: bool,
-    floppy_drives: [Option<MountedFloppy>; 4],
+    /// Disks in the drives, present or on their way.
+    mounted_floppies: [Option<MountedFloppy>; DRIVE_COUNT],
     /// The failed writes of the disks that the guest ejected.
     guest_eject_result: Result<(), common::FlushError>,
     /// Sticky flag of a floppy sector or track data transfer.
@@ -365,7 +382,6 @@ pub struct X68kBus<T: TraceSink = NoTrace> {
     mt32: Option<device::mt32::Mt32>,
     #[cfg(feature = "sc55")]
     sc55: Option<device::sc55::Sc55>,
-    fdc_forced_ready: bool,
     renderer: X68kRenderer,
     scheduler: X68kScheduler,
     sample_rate: u32,
@@ -475,11 +491,13 @@ impl<T: TraceSink> X68kBus<T> {
             keyboard: KeyboardX68k::new(),
             dmac: Hd63450Dmac::new(),
             fdc: Upd765aFdc::new_upd72065(),
+            fdc_sequencer: FdcSequencer::new(SequencerTiming::upd765a(&FLOPPY_DRIVE_MODEL)),
+            floppy_drives: stopped_floppy_drives(),
             fdd: FddX68k::new(),
             hdc: X68kSasiHdc::new(cpu_clock_hz),
             spc: Mb89352Spc::new(cpu_clock_hz),
             spc_irq_line: false,
-            floppy_drives: [None, None, None, None],
+            mounted_floppies: [None, None, None, None],
             guest_eject_result: Ok(()),
             floppy_access: common::DriveAccessFlag::new(),
             opm: OpnFm::new(model.cpu_clock_hz(cpu_mode), OPM_CLOCK_HZ),
@@ -489,7 +507,6 @@ impl<T: TraceSink> X68kBus<T> {
             mt32: None,
             #[cfg(feature = "sc55")]
             sc55: None,
-            fdc_forced_ready: false,
             renderer: X68kRenderer::new(),
             scheduler: X68kScheduler::new(),
             sample_rate,
@@ -588,6 +605,11 @@ impl<T: TraceSink> X68kBus<T> {
             keyboard: self.keyboard.capture_state(),
             dmac: self.dmac.capture_state(),
             fdc: self.fdc.state.clone(),
+            fdc_sequencer: self.fdc_sequencer.capture_state(),
+            floppy_drives: self
+                .floppy_drives
+                .each_ref()
+                .map(FloppyDrive::capture_state),
             floppy_media: self.floppy_media_manifest()?,
             fdd: self.fdd.capture_state(),
             hdc: self.hdc.capture_state()?,
@@ -614,7 +636,6 @@ impl<T: TraceSink> X68kBus<T> {
                 .map_err(|error| save_state::SaveStateError::WorkerFailure(error.to_string()))?,
             #[cfg(not(feature = "sc55"))]
             sc55: None,
-            fdc_forced_ready: self.fdc_forced_ready,
             renderer: self.renderer.capture_state(),
             scheduler: self.scheduler.capture_state(),
             crtc_last_cycle: self.crtc_last_cycle,
@@ -671,11 +692,15 @@ impl<T: TraceSink> X68kBus<T> {
         }
         self.mixer.validate_state(&state.mixer)?;
         state.fdc.validate_runtime_state()?;
+        FdcSequencer::validate_state(&state.fdc_sequencer, &self.fdc)?;
+        for (drive, drive_state) in self.floppy_drives.iter().zip(&state.floppy_drives) {
+            drive.validate_state(drive_state)?;
+        }
         state
             .floppy_media
             .verify_current(&self.floppy_media_manifest()?)?;
         state.fdd.validate_state(
-            self.floppy_drives
+            self.mounted_floppies
                 .each_ref()
                 .map(|mounted| mounted.is_some()),
         )?;
@@ -742,10 +767,12 @@ impl<T: TraceSink> X68kBus<T> {
             self.rtc.restore_state(state.rtc);
             self.dmac.restore_state(state.dmac);
             self.fdc.state = state.fdc;
+            self.fdc_sequencer.restore_state(state.fdc_sequencer);
+            for (drive, drive_state) in self.floppy_drives.iter_mut().zip(state.floppy_drives) {
+                drive.restore_state(drive_state);
+            }
             self.fdd.restore_state(state.fdd);
-            self.sync_floppy_arrival_event();
             self.spc_irq_line = state.spc_irq_line;
-            self.fdc_forced_ready = state.fdc_forced_ready;
             self.crtc_last_cycle = state.crtc_last_cycle;
             self.crtc_remainder = state.crtc_remainder;
             self.wait_cycles = state.wait_cycles;
@@ -754,6 +781,10 @@ impl<T: TraceSink> X68kBus<T> {
             self.dmac_wait_clocks = state.dmac_wait_clocks;
             self.dmac_refresh_access_count = state.dmac_refresh_access_count;
             self.current_cycle = state.current_cycle;
+            // The motor event depends on the time at which it was armed. The
+            // saved scheduler holds it.
+            self.schedule_fdc_execution();
+            self.sync_floppy_arrival_event();
             self.presented_frames = state.presented_frames;
             self.mixer.restore_state(state.mixer)?;
             Ok(())
@@ -799,7 +830,7 @@ impl<T: TraceSink> X68kBus<T> {
         &self,
     ) -> Result<save_state::MediaManifest, save_state::StateValidationError> {
         let mut bindings = Vec::new();
-        for (drive_index, mounted) in self.floppy_drives.iter().enumerate() {
+        for (drive_index, mounted) in self.mounted_floppies.iter().enumerate() {
             let Some(mounted) = mounted else {
                 continue;
             };
@@ -1075,8 +1106,8 @@ impl<T: TraceSink> X68kBus<T> {
                 | EventX68k::Dmac
                 | EventX68k::Midi
                 | EventX68k::SccMouse => {}
-                EventX68k::Fdc => self.on_fdc_drq(),
-                EventX68k::FdcInterrupt => self.on_fdc_seek_complete(),
+                EventX68k::Fdc => self.handle_fdc_execution(),
+                EventX68k::FloppyMotor => self.on_floppy_motor(),
                 EventX68k::FloppyArrival => self.on_floppy_arrival(),
                 EventX68k::Hdc => self.on_storage_hdc_due(),
                 EventX68k::Spc => self.on_storage_spc_due(),
@@ -1138,8 +1169,7 @@ impl<T: TraceSink> X68kBus<T> {
         self.rtc.reset();
         self.keyboard.reset();
         self.dmac.reset();
-        self.fdc.write_auxiliary_command(0x36);
-        self.fdd.reset();
+        self.reset_floppy();
         self.hdc.write_reset(0);
         self.spc.hard_reset();
         self.spc_irq_line = false;
@@ -1148,8 +1178,6 @@ impl<T: TraceSink> X68kBus<T> {
         if let Some(chip) = self.midi_card.as_mut() {
             chip.reset();
         }
-        self.fdc_forced_ready = false;
-        self.sync_fdc_ready_lines();
         self.crtc_last_cycle = self.current_cycle;
         self.crtc_remainder = 0;
         self.cpu_refresh_access_count = 0;
@@ -1159,7 +1187,7 @@ impl<T: TraceSink> X68kBus<T> {
         self.scheduler = X68kScheduler::new();
         self.initialize_device_pins();
         self.schedule_events();
-        self.sync_floppy_arrival_event();
+        self.sync_floppy_events();
     }
 
     /// Charges the region wait of one successful CPU bus access, counting

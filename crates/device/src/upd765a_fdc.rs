@@ -26,7 +26,7 @@ pub use missing_sector::missing_sector_status;
 pub use sector_outcome::{
     SectorCommand, SectorOutcome, find_sector_outcome, find_sector_slot, sector_outcome,
 };
-pub use x68k::AuxiliaryCommand;
+pub use x68k::{AUXILIARY_RESET, AuxiliaryCommand};
 
 use crate::{
     floppy::{FloppyImage, MountedFloppy, d88::D88Sector},
@@ -604,12 +604,13 @@ impl Upd765aFdc {
     /// while the controller is idle. A drive gets a new status only after Sense
     /// Interrupt Status took its previous one. A removal followed by an
     /// insertion thus reports a not ready status first and a ready status after
-    /// it. An RDY input held active reports nothing. Returns whether a change
-    /// was reported.
+    /// it. An RDY input held active reports nothing. The polling pauses during a
+    /// standby. Returns whether a change was reported.
     fn poll_ready_lines(&mut self) -> bool {
         if self.state.phase != FdcPhase::Idle
             || self.ready_input_held()
             || self.state.ready_polling_held
+            || self.state.standby
         {
             return false;
         }

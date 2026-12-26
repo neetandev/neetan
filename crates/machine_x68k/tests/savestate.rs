@@ -175,8 +175,10 @@ fn partial_floppy_command_replays_exactly() {
     let mut machine = machine(X68kModel::X68000);
     insert_floppy_from_path(&mut machine, 0, &path).unwrap();
     write_byte(&mut machine, 0xE94007, 0x80);
-    write_byte(&mut machine, 0xE94003, 0x07);
-    write_byte(&mut machine, 0xE94003, 0x00);
+    machine.run_for(6_000_000);
+    for byte in [0x03, 0xD1, 0x02] {
+        write_byte(&mut machine, 0xE94003, byte);
+    }
     let command = [0x46, 0, 0, 0, 1, 3, 1, 0x1B, 0xFF];
     for &byte in &command[..4] {
         write_byte(&mut machine, 0xE94003, byte);
@@ -187,8 +189,10 @@ fn partial_floppy_command_replays_exactly() {
         for &byte in &command[4..] {
             write_byte(machine, 0xE94003, byte);
         }
-        machine.run_for(100_000);
-        capture(machine).payload().to_vec()
+        let execution = capture(machine).payload().to_vec();
+        machine.run_for(3_000_000);
+        assert_eq!(read_byte(machine, 0xE94001), 0xD0, "the result phase");
+        (execution, capture(machine).payload().to_vec())
     };
     let expected = finish(&mut machine);
     machine.restore_state(&saved).unwrap();

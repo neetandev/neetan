@@ -74,29 +74,48 @@ save_state::runtime_state! {
 /// Authoritative X68000 I/O controller interrupt state.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Ioc {
+    /// Request latches of the sources. An acknowledge clears the latch.
     pending: u8,
+    /// Active outputs of the floppy controller and of the disk change detector.
+    /// An acknowledge leaves them active.
+    outputs: u8,
     mask: u8,
     vector_base: u8,
 }}
+
+/// Sources whose interrupt output keeps its level after an acknowledge.
+const LEVEL_SOURCES: u8 = IocSource::Fdc.bit() | IocSource::Fdd.bit();
 
 impl Ioc {
     /// Latches a request edge.
     pub(crate) fn signal(&mut self, source: IocSource) {
         self.pending |= source.bit();
+        self.outputs |= source.bit() & LEVEL_SOURCES;
     }
 
     /// Clears a request.
     pub(crate) fn clear(&mut self, source: IocSource) {
         self.pending &= !source.bit();
+        self.outputs &= !source.bit();
     }
 
-    /// Returns pending status bits.
+    /// Follows the interrupt output of a source. A rising output latches a
+    /// request and a low output clears it.
+    pub(crate) fn follow_output(&mut self, source: IocSource, active: bool) {
+        if !active {
+            self.clear(source);
+        } else if self.outputs & source.bit() == 0 {
+            self.signal(source);
+        }
+    }
+
+    /// Returns the interrupt signals of the sources and the enabled sources.
     pub(crate) fn status(&self) -> u8 {
-        let signals = (if self.pending & IocSource::Fdc.bit() != 0 {
+        let signals = (if self.outputs & IocSource::Fdc.bit() != 0 {
             0x80
         } else {
             0
-        }) | (if self.pending & IocSource::Fdd.bit() != 0 {
+        }) | (if self.outputs & IocSource::Fdd.bit() != 0 {
             0x40
         } else {
             0
@@ -112,9 +131,12 @@ impl Ioc {
         signals | self.mask
     }
 
-    /// Sets the legacy-source mask.
+    /// Sets the legacy-source mask. A source with an active output latches a new
+    /// request when the mask enables it.
     pub(crate) fn set_mask(&mut self, mask: u8) {
-        self.mask = mask & 0x0F;
+        let mask = mask & 0x0F;
+        self.pending |= self.outputs & mask & !self.mask;
+        self.mask = mask;
     }
 
     /// Sets the aligned vector base.
@@ -130,7 +152,7 @@ impl Ioc {
     /// Acknowledges the highest request.
     pub(crate) fn acknowledge(&mut self) -> Option<u8> {
         let source = self.selected()?;
-        self.clear(source);
+        self.pending &= !source.bit();
         Some(if source == IocSource::Spc {
             0x6C
         } else {
@@ -238,5 +260,29 @@ mod tests {
         assert_eq!(ioc.acknowledge(), Some(0x6C));
         assert_eq!(ioc.acknowledge(), Some(0x40));
         assert_eq!(ioc.acknowledge(), Some(0x43));
+    }
+
+    #[test]
+    fn an_acknowledge_keeps_the_floppy_outputs_visible() {
+        let mut ioc = Ioc::default();
+        ioc.set_mask(0x06);
+        ioc.follow_output(IocSource::Fdc, true);
+        ioc.signal(IocSource::Fdd);
+        assert_eq!(ioc.status(), 0xC6);
+        assert_eq!(ioc.acknowledge(), Some(0x00));
+        assert_eq!(ioc.acknowledge(), Some(0x01));
+        assert_eq!(ioc.status(), 0xC6);
+        ioc.follow_output(IocSource::Fdc, true);
+        assert!(!ioc.pending(), "a constant level is no new edge");
+
+        ioc.set_mask(0x00);
+        ioc.set_mask(0x04);
+        assert_eq!(ioc.acknowledge(), Some(0x00), "the mask is an enable edge");
+
+        ioc.follow_output(IocSource::Fdc, false);
+        ioc.clear(IocSource::Fdd);
+        assert_eq!(ioc.status(), 0x04);
+        ioc.follow_output(IocSource::Fdc, true);
+        assert!(ioc.pending());
     }
 }

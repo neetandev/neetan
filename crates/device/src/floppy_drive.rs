@@ -622,6 +622,16 @@ impl Spindle {
         self.state.motor_on
     }
 
+    /// Returns the drive time from which the spindle turns at full speed, or
+    /// `None` while the motor is off.
+    pub fn full_speed_from(&self) -> Option<u64> {
+        self.state.motor_on.then(|| {
+            self.state
+                .reference_nanoseconds
+                .saturating_add(self.ramp_end_nanoseconds())
+        })
+    }
+
     /// Returns whether the motor is powered or the disk still turns at `now`.
     pub fn turns_at(&self, now: u64) -> bool {
         let elapsed = now.saturating_sub(self.state.reference_nanoseconds);
@@ -1358,6 +1368,17 @@ mod tests {
         ] {
             assert!(drive.validate_state(&state).is_err(), "{state:?}");
         }
+    }
+
+    #[test]
+    fn spindle_reports_the_start_of_its_full_speed() {
+        let mut drive = FloppyDrive::stopped(FD1155D);
+        assert_eq!(drive.spindle().full_speed_from(), None);
+        drive.start_motor(1_000);
+        let spin_up = FD1155D.spin_up_nanoseconds;
+        assert_eq!(drive.spindle().full_speed_from(), Some(1_000 + spin_up));
+        drive.stop_motor(2_000 + spin_up);
+        assert_eq!(drive.spindle().full_speed_from(), None);
     }
 
     #[test]
