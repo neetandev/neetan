@@ -133,6 +133,17 @@ pub(crate) fn is_representable(disk: &D88Disk) -> bool {
     if disk.media_type != D88MediaType::Disk2D {
         return false;
     }
+    let track_count = usize::from(CYLINDERS) * usize::from(HEADS);
+    let expected_count = |track_index| {
+        if track_index < track_count {
+            usize::from(SECTORS_PER_TRACK)
+        } else {
+            0
+        }
+    };
+    if !disk.has_sector_counts(expected_count) {
+        return false;
+    }
     for cylinder in 0..CYLINDERS {
         for head in 0..HEADS {
             for record in 1..=SECTORS_PER_TRACK {

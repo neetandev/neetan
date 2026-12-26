@@ -1047,6 +1047,13 @@ impl D88Disk {
         self.wide_pitch = false;
     }
 
+    /// Returns whether every track slot holds the number of sectors that
+    /// `expected_count` gives for its track index.
+    pub(crate) fn has_sector_counts(&self, expected_count: impl Fn(usize) -> usize) -> bool {
+        (0..self.track_slot_count())
+            .all(|track_index| self.sector_count(track_index) == expected_count(track_index))
+    }
+
     /// Returns the total number of track slots (cylinder * 2 + head).
     pub fn track_slot_count(&self) -> usize {
         self.tracks

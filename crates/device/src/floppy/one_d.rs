@@ -119,11 +119,15 @@ pub fn to_bytes(disk: &D88Disk) -> Vec<u8> {
 
 /// Returns whether `disk` can be represented without data loss as 1D.
 pub(crate) fn is_representable(disk: &D88Disk) -> bool {
-    let only_known_tracks = (0..disk.track_slot_count()).all(|track_index| {
+    let expected_count = |track_index| {
         let known = track_index % 2 == 0 && track_index / 2 < usize::from(CYLINDERS);
-        known || disk.sector_count(track_index) == 0
-    });
-    only_known_tracks
+        if known {
+            usize::from(SECTORS_PER_TRACK)
+        } else {
+            0
+        }
+    };
+    disk.has_sector_counts(expected_count)
         && (0..CYLINDERS).all(|cylinder| {
             (1..=SECTORS_PER_TRACK).all(|record| {
                 disk.find_sector(cylinder, 0, record, SIZE_CODE)

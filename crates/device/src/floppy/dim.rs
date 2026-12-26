@@ -390,10 +390,11 @@ pub(crate) fn is_representable(disk: &D88Disk, header: &[u8; DIM_HEADER_SIZE]) -
             }
         }
     }
-    for track in tracks_per_disk..disk.track_slot_count() {
-        if disk.sector_count(track) != 0 {
-            return false;
+    disk.has_sector_counts(|track| {
+        if track < tracks_per_disk {
+            usize::from(geometry.sectors_per_track)
+        } else {
+            0
         }
-    }
-    true
+    })
 }
