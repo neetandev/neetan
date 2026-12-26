@@ -4,7 +4,8 @@ use super::{AF, ALU_FLAGS, Alu, CF, FLAGS, InstructionGroup, LC, NecVx0, OF, PF,
 
 impl NecVx0 {
     /// Returns the constant source K of the selected operation. A BITMASK or decimal adjust
-    /// operation computes it first. Every other operation reads all ones.
+    /// operation computes it first. A decimal adjust operation drives the low byte only and the high
+    /// byte reads ones. Every other operation reads all ones.
     pub(super) fn read_k(&mut self) -> u16 {
         if self.alu_operation == Alu::BitMask {
             self.evaluate_alu();
@@ -24,7 +25,8 @@ impl NecVx0 {
                 self.adjust_auxiliary
             };
 
-            self.k = (if self.adjust_auxiliary { 0x06 } else { 0 })
+            self.k = 0xFF00
+                | (if self.adjust_auxiliary { 0x06 } else { 0 })
                 | (if decimal && self.adjust_carry {
                     0x60
                 } else {
@@ -80,6 +82,17 @@ impl NecVx0 {
         (value >> 1) & if wide { 0x7FFF } else { 0x7F7F }
     }
 
+    /// Rotates `value` right by one bit and shifts `incoming` in at the top. A byte rotation
+    /// shifts it into both halves of the word.
+    const fn rotate_right(value: u32, incoming: bool, wide: bool) -> u32 {
+        let incoming_mask = match (incoming, wide) {
+            (false, _) => 0,
+            (true, true) => 0x8000,
+            (true, false) => 0x8080,
+        };
+        Self::shift_right(value, wide) | incoming_mask
+    }
+
     /// Sets up one step of a multiplication. A repeated step first shifts B:A.
     #[inline(never)]
     pub(super) fn setup_mul<const ALU_REPEAT: bool, const WRITE_FLAGS: bool>(
@@ -93,10 +106,11 @@ impl NecVx0 {
             } else {
                 u32::from(self.alu_old_tmp_b) & mask
             };
-            let incoming_mask: u32 = if self.word_size { 0x8000 } else { 0x8080 };
-            self.registers[TA] = (Self::shift_right(u32::from(self.registers[TA]), self.word_size)
-                | if (high & 1) != 0 { incoming_mask } else { 0 })
-                as u16;
+            self.registers[TA] = Self::rotate_right(
+                u32::from(self.registers[TA]),
+                (high & 1) != 0,
+                self.word_size,
+            ) as u16;
             self.registers[TB] = (high >> 1) as u16;
         }
         self.setup_alu::<ALU_REPEAT, WRITE_FLAGS>(Alu::Mul, temporary);
@@ -269,7 +283,7 @@ impl NecVx0 {
             }
             Alu::Ror => {
                 carry = (operand & 1) != 0;
-                result = ((operand & mask) >> 1) | if carry { sign } else { 0 };
+                result = Self::rotate_right(operand, carry, wide);
                 overflow = ((result ^ (result << 1)) & sign) != 0;
                 self.alu_flag_mask = CF | OF;
             }
@@ -281,7 +295,7 @@ impl NecVx0 {
             }
             Alu::Rcr => {
                 carry = (operand & 1) != 0;
-                result = ((operand & mask) >> 1) | if carry_in != 0 { sign } else { 0 };
+                result = Self::rotate_right(operand, carry_in != 0, wide);
                 overflow = ((result ^ (result << 1)) & sign) != 0;
                 self.alu_flag_mask = CF | OF;
             }
@@ -297,7 +311,7 @@ impl NecVx0 {
             }
             Alu::Sar => {
                 carry = (operand & 1) != 0;
-                result = ((operand & mask) >> 1) | (operand & sign);
+                result = Self::shift_right(operand, wide) | (operand & sign);
             }
             Alu::Rol12 => {
                 result = (operand << 1) | ((operand >> 11) & 1);
@@ -466,7 +480,7 @@ mod tests {
     fn decimal_adjust_computes_k_and_the_flags() {
         let mut cpu = cpu_with(false, 0, 0x9A);
         cpu.setup_alu::<false, false>(Alu::AdjustDecimal, TB);
-        assert_eq!(cpu.read_k(), 0x66);
+        assert_eq!(cpu.read_k(), 0xFF66);
         assert_eq!(cpu.evaluate_alu(), 0x9A);
         assert!(cpu.alu_carry());
         assert_eq!(cpu.adjust_kind, Alu::Pass);
@@ -476,7 +490,7 @@ mod tests {
     fn k_is_all_ones_after_a_decimal_adjust() {
         let mut cpu = cpu_with(false, 0, 0x9A);
         cpu.setup_alu::<false, false>(Alu::AdjustDecimal, TB);
-        assert_eq!(cpu.read_k(), 0x66);
+        assert_eq!(cpu.read_k(), 0xFF66);
         cpu.evaluate_alu();
         cpu.setup_alu::<false, false>(Alu::Pass, TA);
         assert_eq!(cpu.read_k(), 0xFFFF);
@@ -516,6 +530,30 @@ mod tests {
         assert!(cpu.alu_carry());
         cpu.word_size = true;
         assert_eq!(cpu.evaluate_alu(), 0x41C0);
+    }
+
+    #[test]
+    fn byte_rotate_right_shifts_the_carry_into_both_halves() {
+        let mut cpu = cpu_with(false, 0x7FB9, 0);
+        cpu.setup_alu::<false, false>(Alu::Ror, TA);
+        assert_eq!(cpu.evaluate_alu(), 0xBFDC);
+        cpu.registers[TA] = 0x374A;
+        cpu.registers[FLAGS] |= CF;
+        cpu.setup_alu::<false, false>(Alu::Rcr, TA);
+        assert_eq!(cpu.evaluate_alu(), 0x9BA5);
+        cpu.word_size = true;
+        assert_eq!(cpu.evaluate_alu(), 0x9BA5);
+        cpu.registers[TA] = 0x3700;
+        assert_eq!(cpu.evaluate_alu(), 0x9B80);
+    }
+
+    #[test]
+    fn byte_arithmetic_shift_right_extends_the_sign_of_the_low_half() {
+        let mut cpu = cpu_with(false, 0xB183, 0);
+        cpu.setup_alu::<false, false>(Alu::Sar, TA);
+        assert_eq!(cpu.evaluate_alu(), 0x58C1);
+        cpu.word_size = true;
+        assert_eq!(cpu.evaluate_alu(), 0xD8C1);
     }
 
     #[test]
