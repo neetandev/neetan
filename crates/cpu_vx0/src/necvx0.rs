@@ -1324,12 +1324,6 @@ impl NecVx0 {
         }
     }
 
-    /// Returns byte register `index` (AL, CL, DL, BL, AH, CH, DH, BH).
-    fn read_byte_reg(&self, index: u32) -> u8 {
-        let shift = if (index & 4) != 0 { 8 } else { 0 };
-        (self.registers[AX + (index & 3) as usize] >> shift) as u8
-    }
-
     /// Sets byte register `index`. A CMP in emulation mode leaves the accumulator unchanged.
     fn write_byte_reg(&mut self, index: u32, value: u16) {
         if !self.instruction_native && self.decoded_alu_operation == Alu::Cmp && index == 0 {
@@ -1375,12 +1369,23 @@ impl NecVx0 {
         }
     }
 
+    /// Returns the word register that holds byte register `index` (AL, CL, DL, BL, AH, CH, DH, BH),
+    /// with the byte in the low half. The halves of the word swap for AH, CH, DH and BH.
+    fn read_byte_operand(&self, index: u32) -> u16 {
+        let word = self.registers[AX + (index & 3) as usize];
+        if (index & 4) != 0 {
+            word.swap_bytes()
+        } else {
+            word
+        }
+    }
+
     /// Reads instruction operand `operand`. A memory operand takes a completed read that OPR has
     /// yet to latch.
     fn read_operand(&mut self, operand: Operand) -> u16 {
         match operand.kind {
             OperandKind::Word => self.registers[AX + usize::from(operand.index)],
-            OperandKind::Byte => u16::from(self.read_byte_reg(u32::from(operand.index))),
+            OperandKind::Byte => self.read_byte_operand(u32::from(operand.index)),
             OperandKind::Segment => self.registers[usize::from(operand.index & 3)],
             OperandKind::Memory => {
                 let operand = self.read_opr();
@@ -3236,7 +3241,8 @@ impl NecVx0 {
     }
 
     /// Drives the data pins with `value` at the bus width and alignment and returns the lanes.
-    /// Both halves of a split V30 word write drive the swapped word on both lanes.
+    /// A V30 byte write drives the whole write data word. The word is swapped for an odd address and
+    /// for both halves of a split word write.
     fn drive_data_pins(&mut self, value: u16) -> u16 {
         let shift = if self.is_v30() && (self.bus_address & 1) != 0 {
             8
@@ -3250,14 +3256,15 @@ impl NecVx0 {
         };
         let driven = ((u32::from(value) << shift) & mask) as u16;
 
-        if self.bus_write && self.is_v30() && self.bus_bytes == 1 && self.active_request.bytes == 2
-        {
+        if self.bus_write && self.is_v30() && self.bus_bytes == 1 {
             let word = if self.write_data_ready {
                 self.write_data
             } else {
                 self.registers[OPR]
             };
-            self.multiplexed = (self.multiplexed & 0xF0000) | u32::from(word.swap_bytes());
+            let swapped = self.active_request.bytes == 2 || (self.bus_address & 1) != 0;
+            let lanes = if swapped { word.swap_bytes() } else { word };
+            self.multiplexed = (self.multiplexed & 0xF0000) | u32::from(lanes);
         } else {
             self.multiplexed = (self.multiplexed & !mask) | u32::from(driven);
         }
@@ -3299,12 +3306,29 @@ mod tests {
     fn byte_registers_map_to_the_word_halves() {
         let mut cpu = NecVx0::new(NecVx0Model::V20);
         cpu.set_register(Register::Bx, 0x1234);
-        assert_eq!(cpu.read_byte_reg(3), 0x34);
-        assert_eq!(cpu.read_byte_reg(7), 0x12);
+        assert_eq!(cpu.read_byte_operand(3), 0x1234);
+        assert_eq!(cpu.read_byte_operand(7), 0x3412);
         cpu.write_byte_reg(7, 0x1AB);
         cpu.write_byte_reg(1, 0xCD);
         assert_eq!(cpu.register(Register::Bx), 0xAB34);
         assert_eq!(cpu.register(Register::Cx), 0x00CD);
+    }
+
+    #[test]
+    fn v30_byte_write_drives_the_whole_word() {
+        let mut cpu = NecVx0::new(NecVx0Model::V30);
+        cpu.bus_write = true;
+        cpu.bus_bytes = 1;
+        cpu.active_request.bytes = 1;
+        cpu.write_data = 0xA404;
+        cpu.write_data_ready = true;
+        cpu.bus_address = 0x6FA5A;
+        cpu.multiplexed = 0x1FA5A;
+        assert_eq!(cpu.drive_data_pins(0xA404), 0x0004);
+        assert_eq!(cpu.multiplexed, 0x1A404);
+        cpu.bus_address = 0x6FA5B;
+        assert_eq!(cpu.drive_data_pins(0xA404), 0x0400);
+        assert_eq!(cpu.multiplexed, 0x104A4);
     }
 
     #[test]
