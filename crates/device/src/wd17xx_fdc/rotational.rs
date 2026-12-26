@@ -27,9 +27,9 @@
 use std::cmp::Ordering;
 
 use super::{
-    CMD_MULTI_SECTOR, CMD_VERIFY, CommandType, DRIVE_COUNT, INDEX_HOLE_NS, STATUS_CRC_ERROR,
-    STATUS_LOST_DATA, STATUS_NOT_READY, STATUS_RECORD_NOT_FOUND, STATUS_SEEK_ERROR,
-    WRITE_TRACK_START_WINDOW_BYTES, Wd17xxFdc, Wd17xxLatencies, Wd17xxOutcome,
+    CMD_MULTI_SECTOR, CMD_VERIFY, CommandType, DRIVE_COUNT, DriveMode, INDEX_HOLE_NS,
+    STATUS_CRC_ERROR, STATUS_LOST_DATA, STATUS_NOT_READY, STATUS_RECORD_NOT_FOUND,
+    STATUS_SEEK_ERROR, WRITE_TRACK_START_WINDOW_BYTES, Wd17xxFdc, Wd17xxLatencies, Wd17xxOutcome,
     timing::RotationalTiming,
 };
 use crate::{
@@ -38,8 +38,8 @@ use crate::{
         DriveModel, FloppyDrive, FloppyDriveState, MAX_STATE_TIME_OR_POSITION, MediaDensity,
         POSITION_UNITS_PER_REVOLUTION, Spindle, StepDirection, TrackEncoding,
         disk_access::{
-            AccessMode, DiskTrack, DriveWait, HeadLoad, PassingId, index_position,
-            recorded_access_mode, recorded_density,
+            DiskTrack, DriveWait, HeadLoad, PassingId, index_position, recorded_access_mode,
+            recorded_density,
         },
     },
 };
@@ -461,23 +461,22 @@ impl RotationalEngine {
         self.drives[drive].signal_start() != signal_start
     }
 
-    /// Selects the speed of `density` and `access_mode` for the drives from
-    /// `now` on. `disks` holds the density of the disk in each drive. The wait
-    /// of `drive` follows its spindle. Returns whether `drive` began a signal
-    /// hold. Two holds that begin at the same time also end at the same time.
-    /// The revolution time tells them apart.
+    /// Selects the speed of each drive for its mode from `now` on. `disks` holds
+    /// the density of the disk in each drive. The wait of `drive` follows its
+    /// spindle. Returns whether `drive` began a signal hold. Two holds that begin
+    /// at the same time also end at the same time. The revolution time tells them
+    /// apart.
     fn change_speed(
         &mut self,
-        density: MediaDensity,
-        access_mode: AccessMode,
+        modes: [DriveMode; DRIVE_COUNT],
         disks: [Option<MediaDensity>; DRIVE_COUNT],
         drive: usize,
         now: u64,
     ) -> bool {
         self.count_idle_pulses(drive, now);
         let revolution = self.drives[drive].spindle().revolution_nanoseconds();
-        for (floppy_drive, disk) in self.drives.iter_mut().zip(disks) {
-            floppy_drive.select_speed(density, access_mode, disk, now);
+        for ((floppy_drive, mode), disk) in self.drives.iter_mut().zip(modes).zip(disks) {
+            floppy_drive.select_speed(mode.media_density, mode.access_mode, disk, now);
         }
         let floppy_drive = &self.drives[drive];
         let spindle = floppy_drive.spindle();
@@ -525,9 +524,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.spindle().turns_at(self.drive_time(now))
     }
 
-    /// Returns the controller latencies at the selected density.
+    /// Returns the controller latencies at the selected clock.
     fn latencies(&self) -> &Wd17xxLatencies {
-        self.engine().timing.latencies(self.media_density)
+        self.engine().timing.latencies(self.clock_density)
     }
 
     /// Returns the selected recording mode.
@@ -544,15 +543,18 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.selected_drive().at_track_zero(self.drive_time(now))
     }
 
+    /// Returns whether the selected drive gives the index and the read data.
+    pub(super) fn gives_signals(&self, now: u64) -> bool {
+        self.selected_drive()
+            .signal_start()
+            .is_some_and(|start| start <= self.drive_time(now))
+    }
+
     /// Returns whether the index sensor of the selected drive sees the open
     /// index hole. It sees none while the drive withholds its signals.
     pub(super) fn index_sensor(&self, now: u64) -> bool {
-        let gives_signals = self
-            .selected_drive()
-            .signal_start()
-            .is_some_and(|start| start <= self.drive_time(now));
         let angle = u128::from(self.spindle_position(now) % POSITION_UNITS_PER_REVOLUTION);
-        gives_signals
+        self.gives_signals(now)
             && angle * u128::from(self.spindle().revolution_nanoseconds())
                 < INDEX_HOLE_NS * u128::from(POSITION_UNITS_PER_REVOLUTION)
     }
@@ -581,19 +583,18 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
     }
 
-    /// Turns the physical drives from cycle `now` on at the speed of the
-    /// selected media density, the access mode and their disks.
+    /// Turns the physical drives from cycle `now` on at the speed of their modes
+    /// and their disks.
     pub(super) fn follow_speed_selection(&mut self, now: u64) {
         let time = self.drive_time(now);
         let drive = self.drive_select;
-        let density = self.media_density;
-        let access_mode = self.access_mode;
+        let modes = self.drive_modes;
         let disks = std::array::from_fn(|drive| {
             self.reachable(drive)
                 .map(|mounted| recorded_density(mounted.image()))
         });
         if let Some(engine) = &mut self.rotational {
-            if engine.change_speed(density, access_mode, disks, drive, time) {
+            if engine.change_speed(modes, disks, drive, time) {
                 self.restart_waiting_access(now);
             }
             self.follow_index_pulses(now);
@@ -899,7 +900,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// received data and takes the new place of the track.
     fn begin_track(&mut self, position: u64) {
         let drive = self.selected_drive();
-        let bytes_per_second = drive.bytes_per_second(self.media_density, self.encoding());
+        let bytes_per_second = drive.bytes_per_second(self.clock_density, self.encoding());
         let spindle = drive.spindle();
         let first_byte = if self.command_type == CommandType::WriteTrack {
             let window = WRITE_TRACK_START_WINDOW_BYTES as u32;
@@ -913,7 +914,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             request: position,
             start,
             end,
-            length: u64::from(spindle.cells_per_revolution(bytes_per_second)),
+            length: self.track_length(),
             record_end: end,
         };
         let length = field.length as usize;
@@ -923,6 +924,28 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.pio_write_expected = length;
         } else {
             self.schedule_transfer();
+        }
+    }
+
+    /// Returns the bytes of one revolution at the selected data rate.
+    fn track_length(&self) -> u64 {
+        let drive = self.selected_drive();
+        let bytes_per_second = drive.bytes_per_second(self.clock_density, self.encoding());
+        u64::from(drive.spindle().cells_per_revolution(bytes_per_second))
+    }
+
+    /// Gives a whole track that waits for its index at cycle `now` the length of
+    /// the selected data rate. The track keeps its place on the disk.
+    fn follow_data_rate(&mut self, now: u64) {
+        if !self.awaits_track_start(now) {
+            return;
+        }
+        let length = self.track_length();
+        if let Some(field) = &mut self.engine_mut().access.field {
+            field.length = length;
+        }
+        if self.pio_write_active() {
+            self.pio_write_expected = length as usize;
         }
     }
 
@@ -993,6 +1016,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// registers, drive, side, density and disk. The count of the index pulses
     /// goes on. A disk that arrives starts the access again.
     pub(super) fn continue_access(&mut self, now: u64) {
+        self.follow_data_rate(now);
         let Some(engine) = &self.rotational else {
             return;
         };
@@ -1036,7 +1060,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// selects this track for the whole command. An ID field on it also needs the
     /// selected side as the head number. The head reads no ID field of a track
     /// with another density or another access mode than the selected one. The
-    /// access mode counts only for a drive with a mode for the 1.44 MB format.
+    /// density of the drives and of the controller clock both count. The access
+    /// mode counts only for a drive with a mode for the 1.44 MB format.
     fn search_track(&mut self, position: u64) {
         let drive_select = self.drive_select;
         let Some(image) = self.reachable(drive_select).map(|mounted| mounted.image()) else {
@@ -1060,10 +1085,13 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         let track_index = nearby_track.unwrap_or(track_under_head);
         let drive = self.selected_drive();
         let end = self.engine().access.search_end;
+        let mode = self.drive_mode();
         let fits_access_mode = !has_high_capacity_mode(drive.model())
-            || recorded_access_mode(image, track_index) == self.access_mode;
-        let track = if recorded_density(image) == self.media_density && fits_access_mode {
-            DiskTrack::new(image, track_index, None, drive, self.media_density)
+            || recorded_access_mode(image, track_index) == mode.access_mode;
+        let recorded = recorded_density(image);
+        let fits_density = recorded == mode.media_density && recorded == self.clock_density;
+        let track = if fits_density && fits_access_mode {
+            DiskTrack::new(image, track_index, None, drive, recorded)
         } else {
             None
         };
@@ -1177,7 +1205,7 @@ mod tests {
                 D88_STATUS_NO_ID_ADDRESS_MARK, D88Disk, D88MediaType,
             },
         },
-        floppy_drive::{FD235HG, FD1155D, FD1155D_DUAL_SPEED},
+        floppy_drive::{FD235HG, FD1155D, FD1155D_DUAL_SPEED, disk_access::AccessMode},
     };
 
     /// Controller that transfers single bytes.
@@ -2012,7 +2040,7 @@ mod tests {
         fdc.insert(0, mounted, 0, 0);
         fdc.set_media_density(MediaDensity::High, 0);
         fdc.set_motor(true, MOTOR_START);
-        fdc.write_command(0xF0, MOTOR_START + 1);
+        fdc.write_command(0xF0, MOTOR_START + 485_000);
         while let Some(cycle) = fdc.next_task_cycle().filter(|&cycle| cycle <= change) {
             assert_eq!(fdc.run_task(cycle).dma_write_len, None);
         }
@@ -2144,6 +2172,39 @@ mod tests {
                 assert!(fdc.busy);
             }
         }
+    }
+
+    #[test]
+    fn a_track_that_waits_for_its_index_takes_the_length_of_the_new_data_rate() {
+        let command_cycle = MOTOR_START + 485_000;
+        let change = command_cycle + 200;
+        let start = |fdc: &mut BlockFdc, command| {
+            let mounted = disk(D88MediaType::Disk2HD, vec![vec![sector(0, 1, 256)]]);
+            fdc.insert(0, mounted, 0, 0);
+            fdc.set_media_density(MediaDensity::High, 0);
+            fdc.set_access_mode(AccessMode::HighCapacity, 0);
+            fdc.set_motor(true, MOTOR_START);
+            fdc.set_clock_density(MediaDensity::Double, command_cycle);
+            fdc.write_command(command, command_cycle);
+            while let Some(cycle) = fdc.next_task_cycle().filter(|&cycle| cycle <= change) {
+                fdc.run_task(cycle);
+            }
+            assert_eq!(fdc.field_length(), Some(6_250));
+            fdc.next_task_cycle().expect("the track is scheduled")
+        };
+        let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(HOLDING_DRIVE));
+
+        let mut fdc = BlockFdc::new(CLOCK_HZ, timing);
+        let request = start(&mut fdc, 0xF0);
+        fdc.set_clock_density(MediaDensity::High, change);
+        assert_eq!(fdc.next_task_cycle(), Some(request));
+        assert_eq!(fdc.run_task(request).dma_write_len, Some(12_500));
+
+        let mut fdc = BlockFdc::new(CLOCK_HZ, timing);
+        let end = start(&mut fdc, 0xE0);
+        fdc.set_clock_density(MediaDensity::High, change);
+        assert_eq!(fdc.next_task_cycle(), Some(end));
+        assert_eq!(fdc.field_length(), Some(12_500));
     }
 
     #[test]
@@ -2447,7 +2508,7 @@ mod tests {
         fdc.set_access_mode(AccessMode::Standard, MOTOR_START);
         fdc.restore_state(state, MOTOR_START)
             .expect("the state is valid");
-        assert_eq!(fdc.access_mode, AccessMode::HighCapacity);
+        assert_eq!(fdc.drive_mode().access_mode, AccessMode::HighCapacity);
     }
 
     #[test]

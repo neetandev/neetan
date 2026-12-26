@@ -343,7 +343,7 @@ fn irq_mask_disabled_suppresses_interrupt() {
 #[test]
 fn drive_status_reports_ready_and_no_change() {
     let mut fdc = make_controller();
-    let status = fdc.read_drive_status();
+    let status = fdc.read_drive_status(0);
     // Disk present from power-on -> DSKCHG clear (bit 0). Motor on + ready -> bit 1.
     assert_eq!(status & 0x01, 0, "no media change for a power-on disk");
     assert_ne!(
@@ -353,7 +353,7 @@ fn drive_status_reports_ready_and_no_change() {
     );
 
     fdc.eject(0);
-    let status = fdc.read_drive_status();
+    let status = fdc.read_drive_status(0);
     assert_ne!(status & 0x01, 0, "DSKCHG latches after ejecting the disk");
 }
 

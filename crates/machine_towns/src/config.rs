@@ -99,6 +99,17 @@ impl TownsModel {
         }
     }
 
+    /// Whether the machine drives the 1.44 MB mode of its internal floppy drives
+    /// and identifies their type. The FM Towns Technical Databook gives these
+    /// functions to the HR, the HG and the later models.
+    pub const fn three_mode_floppy_drives(self) -> bool {
+        match self {
+            TownsModel::FmTowns => false,
+            TownsModel::FmTownsIICx => false,
+            TownsModel::FmTownsIIMx => true,
+        }
+    }
+
     /// Whether the high-resolution CRTC (the 1024x768 / 16M-color "image out"
     /// register file at I/O 0x0470-0x0477 and the high-res VRAM windows) is
     /// present. Only the MX-class machines carry it.

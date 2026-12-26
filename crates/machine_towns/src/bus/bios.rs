@@ -408,6 +408,12 @@ pub(crate) mod tests {
 
     /// Builds an MX bus that runs the HLE system ROM with zero-filled ROMs.
     pub(crate) fn hle_bus() -> TownsBus {
+        hle_bus_of(TownsModel::FmTownsIIMx)
+    }
+
+    /// Builds a bus of `model` that runs the HLE system ROM with zero-filled
+    /// ROMs.
+    pub(crate) fn hle_bus_of(model: TownsModel) -> TownsBus {
         let roms = LoadedRoms {
             firmware: TownsFirmware::Hle,
             font: vec![0; 0x4_0000],
@@ -415,7 +421,7 @@ pub(crate) mod tests {
             dictionary: vec![0; 0x8_0000],
             serial: vec![0; 0x20],
         };
-        TownsBus::new(TownsModel::FmTownsIIMx, CpuMode::High, roms, 48_000)
+        TownsBus::new(model, CpuMode::High, roms, 48_000)
     }
 
     /// Builds a real-mode CPU with its stack at 0000:8000.

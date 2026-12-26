@@ -75,10 +75,6 @@ const STATUS_NOT_READY: u8 = 0x80;
 const DRIVE_STATUS_DISK_CHANGED: u8 = 0x01;
 /// Composite drive-status ready bit.
 const DRIVE_STATUS_READY: u8 = 0x02;
-/// 3-mode drive indicator (bits 2 and 3).
-const DRIVE_STATUS_THREE_MODE: u8 = 0x0C;
-/// Two internal drives are present.
-const DRIVE_STATUS_TWO_DRIVES: u8 = 0x80;
 
 /// Composite drive-control IRQ-enable bit.
 const CONTROL_IRQ_ENABLE: u8 = 0x01;
@@ -88,6 +84,9 @@ const CONTROL_DOUBLE_DENSITY: u8 = 0x02;
 const CONTROL_SIDE_ONE: u8 = 0x04;
 /// Composite drive-control motor bit.
 const CONTROL_MOTOR: u8 = 0x10;
+/// Composite drive-control clock bit: 0 selects 2 MHz for high density, 1
+/// selects 1 MHz for double density.
+const CONTROL_CLOCK_1_MHZ: u8 = 0x20;
 
 /// Composite drive-select drive mask.
 const SELECT_DRIVE_MASK: u8 = 0x0F;
@@ -241,9 +240,9 @@ pub struct Wd17xxFdcState {
     motor_on: bool,
     double_density: bool,
     irq_enable: bool,
-    mode_b: bool,
-    high_speed: bool,
-    high_capacity: bool,
+    high_speed: [bool; DRIVE_COUNT],
+    high_capacity: [bool; DRIVE_COUNT],
+    high_data_rate: bool,
     select_bits: u8,
     track_position: [i32; DRIVE_COUNT],
     last_step_direction: i32,
@@ -264,6 +263,13 @@ pub struct Wd17xxFdcState {
     rotational: Option<RotationalState>,
     media: save_state::MediaManifest,
 }}
+
+/// Density and access mode that select the spindle speed of a drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DriveMode {
+    media_density: MediaDensity,
+    access_mode: AccessMode,
+}
 
 /// WD17xx floppy disk controller specialized for a host platform.
 pub struct Wd17xxFdc<const PLATFORM: u8> {
@@ -287,9 +293,10 @@ pub struct Wd17xxFdc<const PLATFORM: u8> {
     motor_on: bool,
     double_density: bool,
     irq_enable: bool,
-    mode_b: bool,
-    media_density: MediaDensity,
-    access_mode: AccessMode,
+    /// Selected mode of each drive.
+    drive_modes: [DriveMode; DRIVE_COUNT],
+    /// Density whose data rate and step rate the controller clock gives.
+    clock_density: MediaDensity,
     select_bits: u8,
     track_pos: [i32; DRIVE_COUNT],
     last_step_dir: i32,
@@ -332,6 +339,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Whether the machine transfers the data of a record as one block.
     const TRANSFERS_BLOCKS: bool = PLATFORM == WD17XX_PLATFORM_FM_TOWNS;
 
+    /// Whether the ready line of a drive waits for the end of its signal hold.
+    const READY_AFTER_SIGNAL_HOLD: bool = PLATFORM == WD17XX_PLATFORM_FM_TOWNS;
+
     /// Creates a controller with all drives empty.
     pub fn new(cpu_clock_hz: u32, timing: Wd17xxTiming) -> Self {
         Self {
@@ -349,9 +359,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             motor_on: false,
             double_density: true,
             irq_enable: false,
-            mode_b: false,
-            media_density: MediaDensity::Double,
-            access_mode: AccessMode::Standard,
+            drive_modes: [DriveMode {
+                media_density: MediaDensity::Double,
+                access_mode: AccessMode::Standard,
+            }; DRIVE_COUNT],
+            clock_density: MediaDensity::Double,
             select_bits: 0,
             track_pos: [0; DRIVE_COUNT],
             last_step_dir: 1,
@@ -471,9 +483,13 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             motor_on: self.motor_on,
             double_density: self.double_density,
             irq_enable: self.irq_enable,
-            mode_b: self.mode_b,
-            high_speed: self.media_density == MediaDensity::High,
-            high_capacity: self.access_mode == AccessMode::HighCapacity,
+            high_speed: self
+                .drive_modes
+                .map(|mode| mode.media_density == MediaDensity::High),
+            high_capacity: self
+                .drive_modes
+                .map(|mode| mode.access_mode == AccessMode::HighCapacity),
+            high_data_rate: self.clock_density == MediaDensity::High,
             select_bits: self.select_bits,
             track_position: self.track_pos,
             last_step_direction: self.last_step_dir,
@@ -519,16 +535,22 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 "WD17xx state invariant is invalid",
             ));
         }
-        let media_density = if state.high_speed {
-            MediaDensity::High
-        } else {
-            MediaDensity::Double
+        let density = |high| {
+            if high {
+                MediaDensity::High
+            } else {
+                MediaDensity::Double
+            }
         };
-        let access_mode = if state.high_capacity {
-            AccessMode::HighCapacity
-        } else {
-            AccessMode::Standard
-        };
+        let drive_modes = std::array::from_fn(|drive| DriveMode {
+            media_density: density(state.high_speed[drive]),
+            access_mode: if state.high_capacity[drive] {
+                AccessMode::HighCapacity
+            } else {
+                AccessMode::Standard
+            },
+        });
+        let clock_density = density(state.high_data_rate);
         if let (Some(engine), Some(rotational)) = (&self.rotational, &state.rotational) {
             let transfers_bytes = state.pio_read_index < state.pio_read_buffer.len()
                 || state.pio_write_accumulator.len() < state.pio_write_expected;
@@ -585,9 +607,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.motor_on = state.motor_on;
         self.double_density = state.double_density;
         self.irq_enable = state.irq_enable;
-        self.mode_b = state.mode_b;
-        self.media_density = media_density;
-        self.access_mode = access_mode;
+        self.drive_modes = drive_modes;
+        self.clock_density = clock_density;
         self.select_bits = state.select_bits;
         self.track_pos = state.track_position;
         self.last_step_dir = state.last_step_direction;
@@ -958,9 +979,14 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     /// Returns whether the selected drive reports ready: it holds a present
-    /// disk, and the spindle of a physical drive is powered or still turns.
+    /// disk, and the spindle of a physical drive is powered or still turns. The
+    /// ready line of an FM Towns drive also waits for the end of the signal
+    /// hold.
     fn drive_ready(&self, now: u64) -> bool {
-        self.disk_present() && (self.rotational.is_none() || self.spindle_turns(now))
+        self.disk_present()
+            && (self.rotational.is_none()
+                || (self.spindle_turns(now)
+                    && (!Self::READY_AFTER_SIGNAL_HOLD || self.gives_signals(now))))
     }
 
     /// Physical track slot (cylinder*2 + head) for the selected drive.
@@ -1384,25 +1410,61 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
     }
 
-    /// Selects the media density at machine cycle `now`. Physical drives turn
-    /// at the speed of the density.
+    /// Selects the media density of all drives at machine cycle `now`. Physical
+    /// drives turn at the speed of the density, and the controller takes its data
+    /// rate.
     pub fn set_media_density(&mut self, media_density: MediaDensity, now: u64) {
-        if self.media_density != media_density {
-            self.media_density = media_density;
-            self.follow_speed_selection(now);
+        let previous_clock = std::mem::replace(&mut self.clock_density, media_density);
+        self.select_drive_modes(
+            self.drive_modes.map(|mode| DriveMode {
+                media_density,
+                ..mode
+            }),
+            now,
+        );
+        if previous_clock != media_density {
             self.continue_access(now);
         }
     }
 
-    /// Selects the access mode at machine cycle `now`. A 1.44 MB disk needs
-    /// [`AccessMode::HighCapacity`]. Physical drives turn at the speed of the
-    /// mode.
-    pub fn set_access_mode(&mut self, access_mode: AccessMode, now: u64) {
-        if self.access_mode != access_mode {
-            self.access_mode = access_mode;
-            self.follow_speed_selection(now);
+    /// Selects the density whose clock the controller takes at machine cycle
+    /// `now`. The clock gives the data rate and the step rate. The drives keep
+    /// their speed.
+    fn set_clock_density(&mut self, clock_density: MediaDensity, now: u64) {
+        if self.clock_density != clock_density {
+            self.clock_density = clock_density;
             self.continue_access(now);
         }
+    }
+
+    /// Selects the mode of each drive at machine cycle `now`. The controller
+    /// keeps its clock.
+    fn select_drive_modes(&mut self, drive_modes: [DriveMode; DRIVE_COUNT], now: u64) {
+        let previous = std::mem::replace(&mut self.drive_modes, drive_modes);
+        if previous != drive_modes {
+            self.follow_speed_selection(now);
+        }
+        if previous[self.drive_select] != self.drive_mode() {
+            self.continue_access(now);
+        }
+    }
+
+    /// Returns the mode of the selected drive.
+    const fn drive_mode(&self) -> DriveMode {
+        self.drive_modes[self.drive_select]
+    }
+
+    /// Selects the access mode of all drives at machine cycle `now`. A 1.44 MB
+    /// disk needs [`AccessMode::HighCapacity`]. Physical drives turn at the speed
+    /// of the mode.
+    pub fn set_access_mode(&mut self, access_mode: AccessMode, now: u64) {
+        self.select_drive_modes(
+            self.drive_modes.map(|mode| DriveMode {
+                access_mode,
+                ..mode
+            }),
+            now,
+        );
     }
 
     /// Enables or disables the completion interrupt.
@@ -1416,6 +1478,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.switch_selected_drive(drive, now);
             self.continue_access(now);
         }
+    }
+
+    /// Returns the number of the selected drive.
+    pub const fn drive_number(&self) -> usize {
+        self.drive_select
     }
 
     /// Reads the status register.
@@ -1458,46 +1525,63 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         core::mem::take(&mut self.disk_changed[self.drive_select])
     }
 
-    /// Reads the composite drive-status register (motor/ready, media change, and
-    /// optionally the 3-mode indicator bits).
-    pub fn read_drive_status(&self) -> u8 {
+    /// Reads the ready bit and the media-change bit of the composite drive-status
+    /// register at machine cycle `now`.
+    pub fn read_drive_status(&self, now: u64) -> u8 {
         let mut value = 0;
-        if PLATFORM == WD17XX_PLATFORM_FM_TOWNS {
-            value |= DRIVE_STATUS_THREE_MODE | DRIVE_STATUS_TWO_DRIVES;
-        }
         if self.disk_changed[self.drive_select] {
             value |= DRIVE_STATUS_DISK_CHANGED;
         }
-        if self.motor_on && self.disk_present() {
+        if self.motor_on && self.drive_ready(now) {
             value |= DRIVE_STATUS_READY;
         }
         value
     }
 
-    /// Writes the composite drive-control register (IRQ mask, density, side, and
-    /// motor) at machine cycle `now`, applying the host's IRQ-mask and side-select
-    /// polarities.
+    /// Writes the composite drive-control register (IRQ mask, density, side, motor
+    /// and controller clock) at machine cycle `now`, applying the host's IRQ-mask
+    /// and side-select polarities.
     pub fn write_drive_control(&mut self, value: u8, now: u64) {
         self.set_irq_enable(value & CONTROL_IRQ_ENABLE != 0);
+        let clock_density = if value & CONTROL_CLOCK_1_MHZ != 0 {
+            MediaDensity::Double
+        } else {
+            MediaDensity::High
+        };
+        self.set_clock_density(clock_density, now);
         self.set_double_density(value & CONTROL_DOUBLE_DENSITY != 0, now);
         self.set_side(u8::from(value & CONTROL_SIDE_ONE != 0), now);
         self.set_motor(value & CONTROL_MOTOR != 0, now);
     }
 
-    /// Writes the drive-select register (drive index plus the MODEB/HISPD density
-    /// latch sampled on a 0 -> nonzero transition) at machine cycle `now`.
+    /// Writes the drive-select register at machine cycle `now`: the drive bits and
+    /// the MODEB and HISPD bits that select the spindle speed. A drive latches the
+    /// mode bits when its own drive bit changes from zero to one. The other drives
+    /// keep their modes.
     pub fn write_drive_select(&mut self, value: u8, now: u64) {
         let select = value & SELECT_DRIVE_MASK;
-        // The MODEB / HISPD density latch samples on a 0 -> nonzero transition of
-        // the drive-select bits.
-        if self.select_bits == 0 && select != 0 {
-            self.mode_b = value & SELECT_MODEB != 0;
+        let rising = select & !self.select_bits;
+        if rising != 0 {
             let media_density = if value & SELECT_HISPD != 0 {
                 MediaDensity::High
             } else {
                 MediaDensity::Double
             };
-            self.set_media_density(media_density, now);
+            let access_mode = if value & SELECT_MODEB != 0 {
+                AccessMode::HighCapacity
+            } else {
+                AccessMode::Standard
+            };
+            let mut drive_modes = self.drive_modes;
+            for (drive, mode) in drive_modes.iter_mut().enumerate() {
+                if rising & (1 << drive) != 0 {
+                    *mode = DriveMode {
+                        media_density,
+                        access_mode,
+                    };
+                }
+            }
+            self.select_drive_modes(drive_modes, now);
         }
         self.select_bits = select;
         if select != 0 {
@@ -1905,8 +1989,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Returns whether the disk in the selected drive has the selected media
     /// density.
     fn media_density_matches(&self) -> bool {
-        self.reachable(self.drive_select)
-            .is_some_and(|mounted| recorded_density(mounted.image()) == self.media_density)
+        self.reachable(self.drive_select).is_some_and(|mounted| {
+            recorded_density(mounted.image()) == self.drive_mode().media_density
+        })
     }
 
     fn start_read_sector(&mut self, now: u64) -> Wd17xxOutcome {
@@ -2032,9 +2117,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
         // 2HD 1.44 MB streams the largest track; smaller media transfers fewer
         // bytes but the DMA count bounds the actual transfer.
-        match (self.media_density, self.mode_b) {
-            (MediaDensity::High, true) => 12_934,
-            (MediaDensity::High, false) => 10_416,
+        let mode = self.drive_mode();
+        match (mode.media_density, mode.access_mode) {
+            (MediaDensity::High, AccessMode::HighCapacity) => 12_934,
+            (MediaDensity::High, AccessMode::Standard) => 10_416,
             (MediaDensity::Double, _) => 6_198,
         }
     }
@@ -2732,6 +2818,34 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_latches_the_mode_when_its_own_select_bit_rises() {
+        const STANDARD_DOUBLE: DriveMode = DriveMode {
+            media_density: MediaDensity::Double,
+            access_mode: AccessMode::Standard,
+        };
+        const STANDARD_HIGH: DriveMode = DriveMode {
+            media_density: MediaDensity::High,
+            access_mode: AccessMode::Standard,
+        };
+        const HIGH_CAPACITY: DriveMode = DriveMode {
+            media_density: MediaDensity::High,
+            access_mode: AccessMode::HighCapacity,
+        };
+        let mut fdc = towns_fdc_with_disk();
+        fdc.set_media_density(MediaDensity::Double, 0);
+        for (value, drive, modes) in [
+            (0x41, 0, [STANDARD_HIGH, STANDARD_DOUBLE]),
+            (0xC2, 1, [STANDARD_HIGH, HIGH_CAPACITY]),
+            (0x02, 1, [STANDARD_HIGH, HIGH_CAPACITY]),
+            (0x01, 0, [STANDARD_DOUBLE, HIGH_CAPACITY]),
+        ] {
+            fdc.write_drive_select(value, 0);
+            assert_eq!(fdc.drive_number(), drive, "{value:02X}");
+            assert_eq!(fdc.drive_modes[..2], modes, "{value:02X}");
+        }
+    }
+
+    #[test]
     fn read_sector_and_read_track_record_drive_access_until_taken() {
         let mut fdc = towns_fdc_with_disk();
         assert!(!fdc.take_drive_access());
@@ -3068,7 +3182,7 @@ mod tests {
         fdc.write_drive_control(CONTROL_MOTOR, POWER_ON_CYCLE);
 
         assert_eq!(fdc.read_status(POWER_ON_CYCLE) & STATUS_NOT_READY, 0);
-        let drive_status = fdc.read_drive_status();
+        let drive_status = fdc.read_drive_status(POWER_ON_CYCLE);
         assert_ne!(drive_status & DRIVE_STATUS_READY, 0);
         assert_eq!(drive_status & DRIVE_STATUS_DISK_CHANGED, 0);
         assert_eq!(fdc.arrival_cycle(), None);
@@ -3089,7 +3203,7 @@ mod tests {
         assert!(!edges.arrived(0));
         assert_eq!(fdc.arrival_cycle(), Some(ARRIVAL_CYCLE));
         assert_ne!(fdc.read_status(SWAP_CYCLE) & STATUS_NOT_READY, 0);
-        let drive_status = fdc.read_drive_status();
+        let drive_status = fdc.read_drive_status(SWAP_CYCLE);
         assert_eq!(drive_status & DRIVE_STATUS_READY, 0);
         assert_ne!(drive_status & DRIVE_STATUS_DISK_CHANGED, 0);
         assert!(!fdc.drive_has_media(0));
@@ -3108,7 +3222,7 @@ mod tests {
         assert!(edges.arrived(0));
         assert_eq!(fdc.arrival_cycle(), None);
         assert_eq!(fdc.read_status(ARRIVAL_CYCLE) & STATUS_NOT_READY, 0);
-        assert_ne!(fdc.read_drive_status() & DRIVE_STATUS_READY, 0);
+        assert_ne!(fdc.read_drive_status(ARRIVAL_CYCLE) & DRIVE_STATUS_READY, 0);
         assert!(fdc.read_sector_direct(0, 0, 0, 1).is_some());
     }
 
@@ -3139,12 +3253,21 @@ mod tests {
             DELAY_CYCLES,
         );
         fdc.write_command(COMMAND_RESTORE, SWAP_CYCLE);
-        assert_ne!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+        assert_ne!(
+            fdc.read_drive_status(SWAP_CYCLE) & DRIVE_STATUS_DISK_CHANGED,
+            0
+        );
 
         fdc.complete_arrivals(ARRIVAL_CYCLE);
-        assert_ne!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+        assert_ne!(
+            fdc.read_drive_status(ARRIVAL_CYCLE) & DRIVE_STATUS_DISK_CHANGED,
+            0
+        );
         fdc.write_command(COMMAND_RESTORE, ARRIVAL_CYCLE);
-        assert_eq!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+        assert_eq!(
+            fdc.read_drive_status(ARRIVAL_CYCLE) & DRIVE_STATUS_DISK_CHANGED,
+            0
+        );
     }
 
     #[test]
@@ -3157,10 +3280,16 @@ mod tests {
             DELAY_CYCLES,
         );
         assert!(edges.is_empty());
-        assert_eq!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+        assert_eq!(
+            fdc.read_drive_status(SWAP_CYCLE) & DRIVE_STATUS_DISK_CHANGED,
+            0
+        );
 
         fdc.complete_arrivals(ARRIVAL_CYCLE);
-        assert_ne!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+        assert_ne!(
+            fdc.read_drive_status(ARRIVAL_CYCLE) & DRIVE_STATUS_DISK_CHANGED,
+            0
+        );
     }
 
     #[test]
@@ -3178,7 +3307,10 @@ mod tests {
         assert!(fdc.complete_arrivals(ARRIVAL_CYCLE).is_empty());
         assert!(!fdc.drive_has_media(0));
         assert!(fdc.drive_image_bytes(0).is_none());
-        assert_ne!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+        assert_ne!(
+            fdc.read_drive_status(ARRIVAL_CYCLE) & DRIVE_STATUS_DISK_CHANGED,
+            0
+        );
     }
 
     #[test]
@@ -3214,7 +3346,10 @@ mod tests {
         );
         fdc.complete_arrivals(ARRIVAL_CYCLE);
         fdc.write_command(COMMAND_RESTORE, ARRIVAL_CYCLE);
-        assert_ne!(fdc.read_drive_status() & DRIVE_STATUS_DISK_CHANGED, 0);
+        assert_ne!(
+            fdc.read_drive_status(ARRIVAL_CYCLE) & DRIVE_STATUS_DISK_CHANGED,
+            0
+        );
 
         assert!(fdc.take_disk_changed());
         assert!(!fdc.take_disk_changed());
