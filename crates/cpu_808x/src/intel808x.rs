@@ -416,9 +416,7 @@ impl CycleSnapshot {
 
     /// Returns true when `data` holds the data of a completed transfer.
     pub fn data_valid(&self) -> bool {
-        matches!(self.t_state, TState::T3 | TState::TWait)
-            && self.ready
-            && self.status == BusStatus::Passive
+        matches!(self.t_state, TState::T3 | TState::TWait) && self.ready
     }
 }
 
@@ -491,6 +489,8 @@ pub struct Intel808x {
     bus_word: bool,
     last_bus_word: bool,
     bhe_pin: bool,
+    /// S2:S0 went passive in the T3 or TWait of the current bus cycle.
+    status_released: bool,
     aborted_prefetch: bool,
     request: BusRequest,
     io_requested: bool,
@@ -595,6 +595,7 @@ impl Intel808x {
             bus_word: false,
             last_bus_word: false,
             bhe_pin: matches!(model, Intel808xModel::I8088),
+            status_released: false,
             aborted_prefetch: false,
             request: BusRequest::default(),
             io_requested: false,
@@ -1710,6 +1711,7 @@ impl Intel808x {
     ) {
         self.next_instruction = false;
         self.intr_line = host.interrupt_pending();
+        let previous_ready = self.ready;
         self.ready = host.ready();
         self.sample_nmi();
         let interrupts_enabled = self.clock_flags();
@@ -1741,6 +1743,8 @@ impl Intel808x {
         let cycle_bus_status = self.bus_status;
         // The BIU generates the fetch address from CS before the execution unit writes it.
         let code_segment = self.sr(1);
+        // The bus controller ends the command one clock after S2:S0 went passive.
+        let command_active = !self.status_released;
 
         match self.bus_t_state {
             TState::T1 if self.bus_status == BusStatus::Halt => {
@@ -1764,6 +1768,7 @@ impl Intel808x {
                 );
                 self.address_bus = self.io_address;
                 self.bhe_pin = !self.is_8086() || (!self.bus_word && (self.io_address & 1) == 0);
+                self.status_released = false;
                 if CAPTURE {
                     snapshot.ale = true;
                 }
@@ -1803,6 +1808,7 @@ impl Intel808x {
                 next_bus_t_state = TState::T3;
             }
             TState::T3 | TState::TWait => 'transfer: {
+                self.status_released |= previous_ready;
                 if self.bus_status == BusStatus::InstructionFetch
                     && self
                         .queue_bytes
@@ -1888,7 +1894,7 @@ impl Intel808x {
             snapshot.status = if self.bus_t_state == TState::T1
                 || self.bus_t_state == TState::T2
                 || ((self.bus_t_state == TState::T3 || self.bus_t_state == TState::TWait)
-                    && !self.ready)
+                    && !self.status_released)
             {
                 cycle_bus_status
             } else {
@@ -1901,7 +1907,7 @@ impl Intel808x {
             ) {
                 snapshot.segment = ((self.address_bus >> 16) & 3) as u8;
 
-                if self.bus_t_state != TState::T4 {
+                if self.bus_t_state != TState::T4 && command_active {
                     if cycle_bus_status == BusStatus::InstructionFetch
                         || cycle_bus_status == BusStatus::MemoryRead
                     {
@@ -2083,6 +2089,93 @@ mod tests {
         assert_eq!(
             Intel808x::resolve_dispatch(MICROCODE_ADDRESS_LIMIT, &MC_8086_DISPATCH_IDS),
             (INVALID_METHOD, 0)
+        );
+    }
+
+    /// Host that reads 90h and holds READY low in a range of clocks.
+    struct ReadyHost {
+        /// Index of the current clock.
+        clock: u64,
+        /// Clocks with READY low.
+        not_ready: std::ops::RangeInclusive<u64>,
+    }
+
+    impl Host for ReadyHost {
+        fn ready(&mut self) -> bool {
+            !self.not_ready.contains(&self.clock)
+        }
+
+        fn start_access(&mut self, _address: u32, _status: BusStatus, _width: u8) {}
+
+        fn drive_write_data(&mut self, _value: u16) {}
+
+        fn read(&mut self) -> u16 {
+            0x90
+        }
+
+        fn write(&mut self, _value: u16) {}
+
+        fn set_lock(&mut self, _locked: bool) {}
+
+        fn set_passive_or_halt(&mut self, _passive: bool) {}
+
+        fn interrupt_pending(&mut self) -> bool {
+            false
+        }
+
+        fn tick(&mut self) {
+            self.clock += 1;
+        }
+    }
+
+    /// Runs the first code fetch after a reset with READY low in the clocks `not_ready` and
+    /// returns the T-state, the bus status, the memory command and the data valid level from its
+    /// T1, which is clock 2, to its T4.
+    fn first_fetch(not_ready: std::ops::RangeInclusive<u64>) -> Vec<(TState, BusStatus, u8, bool)> {
+        let mut cpu = Intel808x::new(Intel808xModel::I8088);
+        let mut host = ReadyHost {
+            clock: 0,
+            not_ready,
+        };
+        let mut clocks = Vec::new();
+        loop {
+            let pins = cpu.clock_with_cycles(&mut host);
+            if pins.t_state != TState::TIdle {
+                clocks.push((pins.t_state, pins.status, pins.memory, pins.data_valid()));
+            }
+            if pins.t_state == TState::T4 {
+                return clocks;
+            }
+        }
+    }
+
+    #[test]
+    fn ready_low_from_t2_holds_the_status_to_the_last_wait_state() {
+        assert_eq!(
+            first_fetch(3..=5),
+            [
+                (TState::T1, BusStatus::InstructionFetch, 0, false),
+                (TState::T2, BusStatus::InstructionFetch, 4, false),
+                (TState::T3, BusStatus::InstructionFetch, 4, false),
+                (TState::TWait, BusStatus::InstructionFetch, 4, false),
+                (TState::TWait, BusStatus::InstructionFetch, 4, true),
+                (TState::T4, BusStatus::Passive, 0, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn ready_low_from_t3_releases_the_status_in_t3() {
+        assert_eq!(
+            first_fetch(4..=5),
+            [
+                (TState::T1, BusStatus::InstructionFetch, 0, false),
+                (TState::T2, BusStatus::InstructionFetch, 4, false),
+                (TState::T3, BusStatus::Passive, 4, false),
+                (TState::TWait, BusStatus::Passive, 0, false),
+                (TState::TWait, BusStatus::Passive, 0, true),
+                (TState::T4, BusStatus::Passive, 0, false),
+            ]
         );
     }
 
