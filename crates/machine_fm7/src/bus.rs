@@ -601,7 +601,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             || state.psg_command > 3
             || !matches!(state.opn_command, 0 | 1 | 2 | 3 | 4 | 9)
             || state.fdc_side > 1
-            || state.fdc_drive_select >= self.model.drive_count()
+            || state.fdc_drive_select > fdc::DRIVE_SELECT_MASK
             || state.scanline >= TOTAL_SCANLINES as u16
             || state.display_width != DISPLAY_WIDTH
             || state.display_height != DISPLAY_HEIGHT
@@ -2283,6 +2283,39 @@ mod tests {
         let expected = play(&mut bus);
         assert!(expected.iter().any(|sample| *sample != 0.0));
         assert_eq!(play(&mut restored), expected);
+    }
+
+    /// Confirms a restore accepts the select of an unfitted drive and rejects a value above the
+    /// register mask.
+    #[test]
+    fn restore_accepts_every_value_of_the_drive_select_register() {
+        const DRIVE_MOTOR_REGISTER: u16 = 0xFD1D;
+        let new_bus = || {
+            Fm7Bus::new(
+                Fm7Model::Fm77Av,
+                BootMode::Basic,
+                JoystickPortDevice::Joystick,
+                48_000,
+            )
+        };
+        let mut bus = new_bus();
+        bus.write_byte(DRIVE_MOTOR_REGISTER, 0x03);
+
+        let state = bus.capture_runtime_state().expect("the state is captured");
+        let mut restored = new_bus();
+        restored
+            .restore_runtime_state(state)
+            .expect("the state is restored");
+        assert_eq!(restored.fdc_drive_select, 3);
+        assert_eq!(restored.fdc.drive_number(), 3);
+        assert_eq!(
+            restored.read_byte(DRIVE_MOTOR_REGISTER),
+            bus.read_byte(DRIVE_MOTOR_REGISTER)
+        );
+
+        let mut state = bus.capture_runtime_state().expect("the state is captured");
+        state.fdc_drive_select = fdc::DRIVE_SELECT_MASK + 1;
+        assert!(new_bus().restore_runtime_state(state).is_err());
     }
 
     /// Confirms the OPN frames of many short steps cover the whole elapsed time.
