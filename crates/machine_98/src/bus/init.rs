@@ -5,7 +5,7 @@ use device::{
     display_control::DisplayControl,
     egc::Egc,
     fdd640k_hle,
-    floppy_drive::{FD1155D, FloppyDrive},
+    floppy_drive::FloppyDrive,
     grcg::Grcg,
     i8237_dma::I8237Dma,
     i8251_keyboard::I8251Keyboard,
@@ -20,7 +20,10 @@ use device::{
     printer::Printer,
     sasi::SasiController,
     sdip::Sdip,
-    upd765a_fdc::{FloppyController, InterfaceControl, sequencer::FdcSequencer},
+    upd765a_fdc::{
+        FloppyController, InterfaceControl,
+        sequencer::{FdcSequencer, SequencerTiming},
+    },
     upd4990a_rtc::Upd4990aRtc,
     upd7220_gdc::{DISPLAY_MODE_GRAPHICS, Gdc, GdcScrollPartition},
     upd52611_crtc::Upd52611Crtc,
@@ -38,7 +41,7 @@ use crate::{
             BIOS_CODE_OFFSET, BIOS_CODE_SEGMENT, F2DD_POINTER, F2HD_POINTER, PORT_WRITE_CAPACITY,
         },
         bus_timing::{BusTiming, BusTimingTable},
-        fdc_execution::{FDC_INTERFACES, FloppyTiming},
+        fdc_execution::floppy_drive_model,
         three_mode_port::ThreeModePort,
     },
     memory::Pc9801Memory,
@@ -230,13 +233,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 .has_1440k_floppy_drives()
                 .then(ThreeModePort::default),
             floppy_drives: std::array::from_fn(|_| {
-                std::array::from_fn(|_| FloppyDrive::spinning(FD1155D))
+                std::array::from_fn(|_| FloppyDrive::spinning(floppy_drive_model(machine_model)))
             }),
             fdc_interrupt_interfaces: 0,
             fdc_sequencers: std::array::from_fn(|_| {
-                FdcSequencer::new(
-                    FloppyTiming::of_model(machine_model).sequencer_timing(clocks.cpu_clock_hz),
-                )
+                FdcSequencer::new(SequencerTiming::upd765a(&floppy_drive_model(machine_model)))
             }),
             fdd640k_hle: fdd640k_hle::Fdd640kHle::new(),
             fdd320_ppi: device::fdd320_ppi::Fdd320Ppi::new(),
@@ -1048,11 +1049,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.initialize_floppy_interface_mode();
         // FDC 1MB + 640K: post-Recalibrate state.
         self.floppy.initialize_boot_state();
-        self.initialize_floppy_positions();
         self.initialize_floppy_controllers();
-        for interface in 0..FDC_INTERFACES {
-            self.update_floppy_motor(interface);
-        }
+        self.initialize_floppy_drives();
 
         // Text VRAM: character area filled with space words (0x0020).
         for i in (0..0x2000).step_by(2) {

@@ -8,14 +8,17 @@
 //! It passes SEEK, RECALIBRATE and the reset bit of the control port to the
 //! sequencer. Before each command byte it passes the track 0 signals of the
 //! drive carriages to the controller. When the controller turns idle it
-//! delivers the Seek End statuses that waited. A motor start or stop and a disk
-//! insertion let the sequencers follow the new spindle speed or disk.
+//! delivers the Seek End statuses that waited.
+//!
+//! The spindle speed of a drive follows the density of port BEh, the access mode
+//! of the drive in port 04BEh and its disk. The sequencers follow each change of
+//! the modes, the control ports and the disks. The drives turn at the selected speed
+//! from the power-on, and from each start of the HLE BIOS.
 //!
 //! The four drives of a set share one motor signal, and the [`MotorWiring`] of
 //! the model selects its control. Both interfaces of a model with dual mode
 //! drives share one set. Each interface of the PC-9801F has a set of its own.
-//! The PC-9801 models turn the disk in FD1155D drives. The PC-9821 models use
-//! the fixed-delay profile.
+//! The PC-9801 models have FD1155D drives and the PC-9821 models FD235HG drives.
 
 use common::{
     MachineModel, TraceContext, TraceDeviceEvent, TraceEvent, TraceEventKey, TraceField,
@@ -23,26 +26,22 @@ use common::{
 };
 use device::{
     floppy_drive::{
-        FD1155D, MediaDensity,
-        disk_access::{AccessMode, clock_cycles_to_nanoseconds, nanoseconds_to_clock_cycle},
+        DriveModel, FD235HG, FD1155D, MediaDensity,
+        disk_access::{
+            AccessMode, clock_cycles_to_nanoseconds, nanoseconds_to_clock_cycle, recorded_density,
+        },
     },
+    floppy_presence::FloppyPresence,
     upd765a_fdc::{
         FdcCommand, FdcPhase, FloppyController, SeekTarget,
         sequencer::{
-            FORMAT_ID_BYTES, FdcSequencer, SequencerAction, SequencerMedium, SequencerTiming,
+            DRIVE_COUNT, FORMAT_ID_BYTES, FdcSequencer, SequencerAction, SequencerMedium,
+            SequencerTiming,
         },
     },
 };
 
 use crate::{Pc9801Bus, TraceSink, scheduler::Event98};
-
-/// Fixed delay of the PC-9821 models from the last command byte to the
-/// execution step, and from the result phase to the interrupt.
-const FIXED_DELAY_CYCLES: u64 = 512;
-
-/// Fixed delay of the PC-9821 models from the last byte of SEEK or
-/// RECALIBRATE to the Seek End interrupt.
-const FIXED_SEEK_DELAY_CYCLES: u64 = 5000;
 
 /// Control port bit 3: MTON, the spindle motor control.
 const FDC_CONTROL_MOTOR_ON: u8 = 0x08;
@@ -78,39 +77,15 @@ pub(super) const BIOS_FLAG: usize = 0x0500;
 /// BIOS flag of the 1 MB interface mode.
 const BIOS_FLAG_1MB_INTERFACE: u8 = 0x02;
 
-/// FDD timing profile of a machine model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FloppyTiming {
-    /// The FD1155D drives turn the disk under the head of the uPD765A. The
-    /// execution phase follows the rotation and the data rate, and the MSR
-    /// shows the command and result phase latencies.
-    Rotational,
-    /// Every execution step completes after fixed delays.
-    FixedDelay,
-}
-
-impl FloppyTiming {
-    /// Returns the FDD timing profile of a machine model.
-    pub(crate) const fn of_model(model: MachineModel) -> Self {
-        match model {
-            MachineModel::PC9801F
-            | MachineModel::PC9801VM
-            | MachineModel::PC9801VX
-            | MachineModel::PC9801RS
-            | MachineModel::PC9801RA => Self::Rotational,
-            MachineModel::PC9821AS | MachineModel::PC9821AP => Self::FixedDelay,
-        }
-    }
-
-    /// Returns the sequencer timing of the profile at a CPU clock.
-    pub(crate) fn sequencer_timing(self, cpu_clock_hz: u32) -> SequencerTiming {
-        match self {
-            Self::Rotational => SequencerTiming::upd765a(&FD1155D),
-            Self::FixedDelay => SequencerTiming::fixed_delay(
-                clock_cycles_to_nanoseconds(FIXED_DELAY_CYCLES, cpu_clock_hz),
-                clock_cycles_to_nanoseconds(FIXED_SEEK_DELAY_CYCLES, cpu_clock_hz),
-            ),
-        }
+/// Returns the model of the floppy drives of a machine model.
+pub(crate) const fn floppy_drive_model(model: MachineModel) -> DriveModel {
+    match model {
+        MachineModel::PC9801F
+        | MachineModel::PC9801VM
+        | MachineModel::PC9801VX
+        | MachineModel::PC9801RS
+        | MachineModel::PC9801RA => FD1155D,
+        MachineModel::PC9821AS | MachineModel::PC9821AP => FD235HG,
     }
 }
 
@@ -295,20 +270,21 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let keeps_forced_ready = interface == 1
             && value & FDC_CONTROL_FORCED_READY_CHANGE == 0
             && self.machine_model.has_dual_mode_floppy_drives();
-        let fdc = self.floppy.interface_fdc_mut(interface);
-        let value = if keeps_forced_ready {
-            value & !FDC_CONTROL_FORCED_READY | fdc.state.control & FDC_CONTROL_FORCED_READY
-        } else {
-            value
-        };
-        fdc.write_control(value);
-        if fdc.reset_asserted_by_control() {
-            self.fdc_sequencers[index].assert_reset(fdc);
-        }
-        if fdc.reset_released_by_control() {
-            self.fdc_sequencers[index].release_reset(now, density);
-        }
-        self.update_floppy_motor(interface);
+        self.change_floppy_drives(|bus| {
+            let fdc = bus.floppy.interface_fdc_mut(interface);
+            let value = if keeps_forced_ready {
+                value & !FDC_CONTROL_FORCED_READY | fdc.state.control & FDC_CONTROL_FORCED_READY
+            } else {
+                value
+            };
+            fdc.write_control(value);
+            if fdc.reset_asserted_by_control() {
+                bus.fdc_sequencers[index].assert_reset(fdc);
+            }
+            if fdc.reset_released_by_control() {
+                bus.fdc_sequencers[index].release_reset(now, density);
+            }
+        });
         self.handle_fdc_execution();
     }
 
@@ -328,30 +304,51 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    /// Powers the spindle motors of the drives on an interface on or off as the
-    /// motor control requests. The sequencers follow the new spindle speed.
-    pub(super) fn update_floppy_motor(&mut self, interface: u8) {
+    /// Applies `change` to the modes, the motor control or the disks of the
+    /// drives. The steps that are due run before it at the present speed. The
+    /// drives then take their new speed and motor control, and the sequencers
+    /// follow the speeds, the disks and the ready signals. Returns the result
+    /// of `change`.
+    pub(super) fn change_floppy_drives<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> R {
         self.handle_fdc_execution();
+        let result = change(self);
+        self.update_floppy_spindles(FloppyPresence::is_power_on(self.current_cycle));
+        self.follow_fdc_spindles();
+        result
+    }
+
+    /// Selects the speed of every drive and powers its motor on or off as the
+    /// motor control requests. With `turns_already` a drive has the selected
+    /// speed at once.
+    fn update_floppy_spindles(&mut self, turns_already: bool) {
         let now = self.fdc_now();
-        let requested = self.floppy_motor_requested(interface);
-        let drive_set = self.floppy_drive_set(interface);
-        let mut changed = false;
-        for drive in &mut self.floppy_drives[drive_set] {
-            changed |= drive.spindle().motor_on() != requested;
-            if requested {
-                drive.start_motor(now);
-            } else {
-                drive.stop_motor(now);
+        for interface in 0..FDC_INTERFACES {
+            let density = self.floppy.interface_density(interface);
+            let motor_requested = self.floppy_motor_requested(interface);
+            let drive_set = self.floppy_drive_set(interface);
+            for drive in 0..DRIVE_COUNT {
+                let access_mode = self
+                    .floppy_access_mode(drive)
+                    .unwrap_or(AccessMode::Standard);
+                let disk = self.floppy.drive(drive).map(recorded_density);
+                let floppy_drive = &mut self.floppy_drives[drive_set][drive];
+                if turns_already {
+                    floppy_drive.run_at_selected_speed(density, access_mode, disk, now);
+                } else {
+                    floppy_drive.select_speed(density, access_mode, disk, now);
+                }
+                if motor_requested {
+                    floppy_drive.start_motor(now);
+                } else {
+                    floppy_drive.stop_motor(now);
+                }
             }
-        }
-        if changed {
-            self.follow_fdc_spindles();
         }
     }
 
-    /// Lets both sequencers follow a change of the spindle speed or of a
-    /// disk.
-    pub(super) fn follow_fdc_spindles(&mut self) {
+    /// Lets both sequencers follow the spindle speed, the disk and the ready
+    /// signal of their drives.
+    fn follow_fdc_spindles(&mut self) {
         let now = self.fdc_now();
         for interface in 0..FDC_INTERFACES {
             let density = self.floppy.interface_density(interface);
@@ -379,15 +376,31 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .map(|port| port.access_mode(drive, interface_is_1mb))
     }
 
-    /// Stops both sequencers and places every head on cylinder 0.
-    pub(super) fn initialize_floppy_positions(&mut self) {
-        let timing =
-            FloppyTiming::of_model(self.machine_model).sequencer_timing(self.clocks.cpu_clock_hz);
+    /// Stops both sequencers, places every head on cylinder 0 and turns the
+    /// disks at the full selected speed.
+    pub(super) fn initialize_floppy_drives(&mut self) {
+        let timing = SequencerTiming::upd765a(&floppy_drive_model(self.machine_model));
         self.fdc_sequencers = std::array::from_fn(|_| FdcSequencer::new(timing));
         for drive in self.floppy_drives.iter_mut().flatten() {
             drive.place_head(0);
         }
+        self.update_floppy_spindles(true);
         self.schedule_fdc_execution();
+    }
+
+    /// Writes port BEh, the interface mode, the density and the motor control
+    /// enable of dual mode drives.
+    pub(super) fn write_floppy_interface_mode(&mut self, value: u8) {
+        self.change_floppy_drives(|bus| bus.floppy.set_fdc_media(value));
+    }
+
+    /// Writes port 04BEh, the access mode of the drives with 1.44 MB access.
+    pub(super) fn write_floppy_access_mode(&mut self, value: u8) {
+        self.change_floppy_drives(|bus| {
+            if let Some(port) = bus.three_mode_port.as_mut() {
+                port.write(value);
+            }
+        });
     }
 
     /// Selects the 1 MB interface mode and the 1 MB access mode of dual mode
@@ -411,14 +424,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         let modes = FDC_MEDIA_1MB_INTERFACE | FDC_MEDIA_HIGH_DENSITY;
         let other_bits = self.floppy.fdc_media() & !modes;
-        self.floppy
-            .set_fdc_media(other_bits | if is_1mb { modes } else { 0 });
+        self.write_floppy_interface_mode(other_bits | if is_1mb { modes } else { 0 });
         if is_1mb {
             self.memory.state.ram[BIOS_FLAG] |= BIOS_FLAG_1MB_INTERFACE;
         } else {
             self.memory.state.ram[BIOS_FLAG] &= !BIOS_FLAG_1MB_INTERFACE;
         }
-        self.update_floppy_motor(if is_1mb { 0 } else { 1 });
     }
 
     /// Performs the action of a sequencer step of an interface.
@@ -608,7 +619,7 @@ mod tests {
         floppy_drive::disk_access::AccessMode,
     };
 
-    use super::{FDC_CONTROL_FORCED_READY, FloppyTiming, MotorWiring};
+    use super::{FD235HG, FD1155D, FDC_CONTROL_FORCED_READY, MotorWiring};
     use crate::{NoTrace, Pc9801Bus};
 
     /// Bytes of an HDM image: 77 cylinders, 2 heads, 8 sectors of 1024 bytes.
@@ -676,18 +687,20 @@ mod tests {
     }
 
     #[test]
-    fn pc9801_models_turn_the_disk_and_pc9821_models_use_fixed_delays() {
-        for model in [
-            MachineModel::PC9801F,
-            MachineModel::PC9801VM,
-            MachineModel::PC9801VX,
-            MachineModel::PC9801RS,
-            MachineModel::PC9801RA,
+    fn floppy_drives_follow_the_machine_model() {
+        for (model, drive_model) in [
+            (MachineModel::PC9801F, FD1155D),
+            (MachineModel::PC9801VM, FD1155D),
+            (MachineModel::PC9801VX, FD1155D),
+            (MachineModel::PC9801RS, FD1155D),
+            (MachineModel::PC9801RA, FD1155D),
+            (MachineModel::PC9821AS, FD235HG),
+            (MachineModel::PC9821AP, FD235HG),
         ] {
-            assert_eq!(FloppyTiming::of_model(model), FloppyTiming::Rotational);
-        }
-        for model in [MachineModel::PC9821AS, MachineModel::PC9821AP] {
-            assert_eq!(FloppyTiming::of_model(model), FloppyTiming::FixedDelay);
+            let bus = Pc9801Bus::<NoTrace>::new(model, CpuMode::High, 48000);
+            for drive in bus.floppy_drives.iter().flatten() {
+                assert_eq!(drive.model(), &drive_model, "{model:?}");
+            }
         }
     }
 
@@ -811,13 +824,249 @@ mod tests {
     /// Runs READ ID on drive 0 head 0 of the 1MB interface and returns whether
     /// it finds an ID.
     fn finds_an_id(bus: &mut Pc9801Bus<NoTrace>) -> bool {
-        issue_read_id(bus);
-        let result = (0..1000).find_map(|_| {
-            bus.set_current_cycle(bus.current_cycle() + 1000);
-            (bus.io_read_byte(0x90) & 0xC0 == 0xC0)
-                .then(|| (0..7).map(|_| bus.io_read_byte(0x92)).collect::<Vec<u8>>())
-        });
-        result.expect("READ ID ends")[0] & 0xC0 == 0
+        time_of_read_id(bus, 0).1
+    }
+
+    /// Runs READ ID on a drive of the 1MB interface. Returns its time in
+    /// milliseconds and whether it finds an ID.
+    fn time_of_read_id(bus: &mut Pc9801Bus<NoTrace>, drive: u8) -> (f64, bool) {
+        bus.io_write_byte(0x92, 0x4A);
+        bus.io_write_byte(0x92, drive);
+        let start = bus.current_cycle();
+        let step = cycles_of_microseconds(bus, 100);
+        for _ in 0..12_000 {
+            bus.set_current_cycle(bus.current_cycle() + step);
+            if bus.io_read_byte(0x90) & 0xC0 == 0xC0 {
+                let milliseconds = milliseconds_since(bus, start);
+                let result: Vec<u8> = (0..7).map(|_| bus.io_read_byte(0x92)).collect();
+                return (milliseconds, result[0] & 0xC0 == 0);
+            }
+        }
+        panic!("READ ID does not end");
+    }
+
+    /// Returns the milliseconds since a CPU cycle.
+    fn milliseconds_since(bus: &Pc9801Bus<NoTrace>, start: u64) -> f64 {
+        let cycles = bus.current_cycle() - start;
+        cycles as f64 * 1_000.0 / f64::from(bus.clocks.cpu_clock_hz)
+    }
+
+    /// Signal hold of the 3-mode drives in milliseconds.
+    const HOLD: f64 = 484.2;
+
+    /// Milliseconds in which a READ ID at 300 rpm finds an ID.
+    const REVOLUTION: f64 = 201.0;
+
+    /// Creates a bus after its power-on with a disk in drives 0 and 1.
+    fn bus_with_two_disks(
+        model: MachineModel,
+        disk: impl Fn() -> FloppyImage,
+    ) -> Pc9801Bus<NoTrace> {
+        let mut bus = Pc9801Bus::<NoTrace>::new(model, CpuMode::High, 48000);
+        bus.insert_floppy(0, disk(), None);
+        bus.insert_floppy(1, disk(), None);
+        bus.set_current_cycle(1000);
+        bus
+    }
+
+    #[test]
+    fn a_read_id_on_an_empty_drive_ends_when_the_forced_ready_signal_goes_away() {
+        for model in [
+            MachineModel::PC9801VM,
+            MachineModel::PC9801RA,
+            MachineModel::PC9821AP,
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(model, CpuMode::High, 48000);
+            bus.set_current_cycle(1000);
+            bus.io_write_byte(0x94, 0x58);
+            issue_read_id(&mut bus);
+            let limit = cycles_of_microseconds(&bus, 1_000_000);
+            assert_eq!(wait_for_read_id(&mut bus, limit), None, "{model:?}");
+
+            bus.io_write_byte(0x94, 0x18);
+            bus.set_current_cycle(bus.current_cycle() + cycles_of_microseconds(&bus, 1_000));
+            assert_eq!(bus.io_read_byte(0x90) & 0xC0, 0xC0, "{model:?}: result");
+            assert_eq!(bus.io_read_byte(0x92), 0x48, "{model:?}: Not Ready");
+        }
+    }
+
+    #[test]
+    fn a_2hd_disk_has_a_signal_hold_after_a_change_between_1_mb_and_1440k() {
+        let disk = || uniform_disk(D88MediaType::Disk2HD, 8, 3);
+        for model in THREE_MODE_MODELS {
+            let mut bus = bus_with_two_disks(model, disk);
+            let (milliseconds, found) = time_of_read_id(&mut bus, 0);
+            assert!(found && milliseconds < REVOLUTION, "{model:?}: cold start");
+
+            bus.io_write_byte(0x04BE, 0x11);
+            let (milliseconds, found) = time_of_read_id(&mut bus, 1);
+            assert!(
+                found && milliseconds < REVOLUTION,
+                "{model:?}: drive 1 keeps its mode"
+            );
+            let (_, found) = time_of_read_id(&mut bus, 0);
+            assert!(!found, "{model:?}: the 1.44 MB mode reads no 1 MB track");
+
+            bus.io_write_byte(0x04BE, 0x10);
+            let (milliseconds, found) = time_of_read_id(&mut bus, 0);
+            assert!(
+                found && (HOLD..HOLD + REVOLUTION).contains(&milliseconds),
+                "{model:?}: {milliseconds} ms after the change"
+            );
+            bus.io_write_byte(0x04BE, 0x10);
+            let (milliseconds, _) = time_of_read_id(&mut bus, 0);
+            assert!(milliseconds < REVOLUTION, "{model:?}: the same mode");
+        }
+    }
+
+    #[test]
+    fn a_2dd_disk_has_no_signal_hold_after_a_mode_change() {
+        let disk = || uniform_disk(D88MediaType::Disk2DD, 8, 2);
+        for model in THREE_MODE_MODELS {
+            let mut bus = bus_with_two_disks(model, disk);
+            for (media, access_mode) in [(0x03, 0x10), (0x03, 0x11), (0x03, 0x10)] {
+                bus.io_write_byte(0xBE, media);
+                bus.io_write_byte(0x04BE, access_mode);
+                bus.set_current_cycle(bus.current_cycle() + 1000);
+                bus.io_write_byte(0xBE, 0x01);
+                bus.io_write_byte(0x04BE, 0x10);
+                let (milliseconds, found) = time_of_read_id(&mut bus, 0);
+                assert!(
+                    found && milliseconds < REVOLUTION,
+                    "{model:?}: {milliseconds} ms"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_motor_start_through_mton_begins_a_signal_hold() {
+        let disk = || uniform_disk(D88MediaType::Disk2HD, 8, 3);
+        for model in THREE_MODE_MODELS {
+            let mut bus = bus_with_two_disks(model, disk);
+            bus.io_write_byte(0xBE, 0x07);
+            bus.io_write_byte(0x94, 0x18);
+            let (milliseconds, _) = time_of_read_id(&mut bus, 0);
+            assert!(milliseconds < REVOLUTION, "{model:?}: the motor runs");
+
+            bus.io_write_byte(0x94, 0x10);
+            issue_read_id(&mut bus);
+            let limit = cycles_of_microseconds(&bus, 300_000);
+            assert_eq!(wait_for_read_id(&mut bus, limit), None, "{model:?}");
+            let start = bus.current_cycle();
+            bus.io_write_byte(0x94, 0x18);
+            wait_for_read_id(&mut bus, 4 * limit).expect("the disk turns again");
+            let milliseconds = milliseconds_since(&bus, start);
+            assert!(
+                (HOLD..HOLD + REVOLUTION).contains(&milliseconds),
+                "{model:?}: {milliseconds} ms after the motor start"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_access_after_a_cold_start_finds_a_disk_at_full_speed() {
+        for model in THREE_MODE_MODELS {
+            for (media_type, count, size_code, media, access_mode) in [
+                (D88MediaType::Disk2HD, 8, 3, 0x03, 0x10),
+                (D88MediaType::Disk2HD, 18, 2, 0x03, 0x11),
+                (D88MediaType::Disk2DD, 8, 2, 0x01, 0x10),
+            ] {
+                for mounts_first in [true, false] {
+                    let mut bus = Pc9801Bus::<NoTrace>::new(model, CpuMode::High, 48000);
+                    let disk = uniform_disk(media_type, count, size_code);
+                    if mounts_first {
+                        bus.insert_floppy(0, disk.clone(), None);
+                    }
+                    bus.io_write_byte(0xBE, media);
+                    bus.io_write_byte(0x04BE, access_mode);
+                    if !mounts_first {
+                        bus.insert_floppy(0, disk, None);
+                    }
+                    let (milliseconds, found) = time_of_read_id(&mut bus, 0);
+                    assert!(
+                        found && milliseconds < REVOLUTION,
+                        "{model:?}, {media_type:?}: {milliseconds} ms"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_inserted_disk_has_a_signal_hold_after_its_arrival_changes_the_speed() {
+        for model in THREE_MODE_MODELS {
+            let double = || uniform_disk(D88MediaType::Disk2DD, 8, 2);
+            let mut bus = bus_with_two_disks(model, double);
+            bus.insert_floppy(0, uniform_disk(D88MediaType::Disk2HD, 8, 3), None);
+            while !bus.floppy_present(0) {
+                bus.set_current_cycle(bus.current_cycle() + 1000);
+            }
+            let (milliseconds, found) = time_of_read_id(&mut bus, 0);
+            assert!(
+                found && (HOLD - 1.0..HOLD + REVOLUTION).contains(&milliseconds),
+                "{model:?}: {milliseconds} ms after the arrival"
+            );
+        }
+    }
+
+    /// The carriage settles 14.6 ms after its last step. The head load takes 2 ms,
+    /// and an ID passes every 6.4 ms.
+    #[test]
+    fn the_head_of_a_3_mode_drive_reads_after_the_settle_time() {
+        for model in THREE_MODE_MODELS {
+            let disk = || uniform_disk(D88MediaType::Disk2HD, 26, 1);
+            let mut bus = bus_with_two_disks(model, disk);
+            for byte in [0x03, 0xCF, 0x02] {
+                bus.io_write_byte(0x92, byte);
+            }
+            for cylinder in [5, 0] {
+                for byte in [0x0F, 0x00, cylinder] {
+                    bus.io_write_byte(0x92, byte);
+                }
+                while bus.floppy.fdc_1mb().state.drive_st0[0] & 0x20 == 0 {
+                    bus.set_current_cycle(bus.current_cycle() + 100);
+                }
+                bus.io_write_byte(0x92, 0x08);
+                bus.io_read_byte(0x92);
+                bus.io_read_byte(0x92);
+            }
+            let last_pulse = bus.floppy_drives[0][0]
+                .capture_state()
+                .carriage
+                .last_pulse_nanoseconds;
+            let (_, found) = time_of_read_id(&mut bus, 0);
+            let milliseconds = (bus.fdc_now() - last_pulse) as f64 / 1_000_000.0;
+            assert!(
+                found && (14.6..14.6 + 2.3 + 8.0).contains(&milliseconds),
+                "{model:?}: {milliseconds} ms after the last step"
+            );
+        }
+    }
+
+    #[test]
+    fn state_captured_during_a_signal_hold_resumes_the_same_transfer() {
+        for model in THREE_MODE_MODELS {
+            let mut bus = bus_with_two_disks(model, patterned_disk);
+            bus.io_write_byte(0x04BE, 0x11);
+            bus.io_write_byte(0x04BE, 0x10);
+            let start = bus.current_cycle();
+            start_read_of_two_sectors(&mut bus);
+            let middle = start + cycles_of_microseconds(&bus, 200_000);
+            bus.set_current_cycle(middle);
+            let state = bus
+                .capture_runtime_state()
+                .expect("capture of the bus state");
+
+            let first_run = finish_transfer(&mut bus);
+            assert!(milliseconds_since(&bus, start) > HOLD, "{model:?}");
+            assert_eq!(first_run.1[..3], [0x00, 0x00, 0x00], "{model:?}");
+            assert_eq!(first_run.2[TRANSFER_BYTES as usize - 1], (2047 % 251) as u8);
+
+            bus.restore_runtime_state(state)
+                .expect("restore of the bus state");
+            assert_eq!(finish_transfer(&mut bus), first_run, "{model:?}");
+        }
     }
 
     #[test]

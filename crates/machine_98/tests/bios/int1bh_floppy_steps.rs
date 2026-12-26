@@ -8,7 +8,7 @@ use device::floppy::FloppyImage;
 use machine_98::Pc9801Bus;
 
 use super::{
-    TEST_CALLBACK, TEST_CODE, build_2dd_d88, build_2hd_d88, create_machine_pc9821as,
+    TEST_CALLBACK, TEST_CODE, build_2dd_d88, build_2hd_d88, create_machine_pc9821,
     create_machine_ra, create_machine_vm, start_cpu,
     v86_monitor::{
         Register, TrappedAccess, load_register, make_v86_call_code, run_under_v86_monitor_trapping,
@@ -51,6 +51,23 @@ const BUFFER: u32 = 0x3_0000;
 
 /// Bytes of a track with 8 sectors of 1024 bytes.
 const TRACK_BYTES: u32 = 0x2000;
+
+/// Bytes of a track with 18 sectors of 512 bytes.
+const TRACK_BYTES_1440K: u32 = 0x2400;
+
+/// Models with 3-mode floppy drives.
+const PC9821_MODELS: [MachineModel; 2] = [MachineModel::PC9821AS, MachineModel::PC9821AP];
+
+/// Disks of the 3-mode drives: device type, sector size code, bytes of a track
+/// and milliseconds of a revolution.
+const THREE_MODE_DISKS: [(u16, u16, u32, f64); 3] = [
+    (0x90, 0x03, TRACK_BYTES, REVOLUTION_MILLISECONDS),
+    (0x30, 0x02, TRACK_BYTES_1440K, 200.0),
+    (0x70, 0x02, 0x1000, 200.0),
+];
+
+/// Milliseconds without signals after a speed change of a 3-mode drive.
+const SIGNAL_HOLD_MILLISECONDS: f64 = 484.2;
 
 /// Registers of a read of a whole track in the order of `CALLER_REGISTERS`,
 /// with the buffer 3000:0000.
@@ -224,9 +241,9 @@ macro_rules! boot_from {
 }
 
 /// Writes the source of a write or of a format to the buffer. A write takes
-/// `pattern_byte`, a format the IDs of 8 sectors.
+/// `pattern_byte`, a format the IDs of the sectors.
 fn write_source(bus: &mut impl Bus, (ax, cx, dx): (u16, u16, u16)) {
-    for offset in 0..TRACK_BYTES {
+    for offset in 0..TRACK_BYTES_1440K {
         let byte = if ax & 0x0F00 == 0x0D00 {
             let identifier = [cx as u8, (dx >> 8) as u8, (offset / 4 + 1) as u8];
             let size_code = (cx >> 8) as u8;
@@ -244,11 +261,12 @@ fn pattern_byte(offset: u32) -> u8 {
 }
 
 /// Returns whether a disk holds the result of a write or a format of track 0
-/// with 8 sectors that `write_source` prepared.
+/// that `write_source` prepared.
 fn track_is_written(image: &FloppyImage, ax: u16) -> bool {
     let formats = ax & 0x0F00 == 0x0D00;
+    let sectors = if ax & 0x00F0 == 0x0030 { 18 } else { 8 };
     let mut offset = 0;
-    (0..8).all(|slot| {
+    (0..sectors).all(|slot| {
         let Some(sector) = image.sector_at_index(0, slot) else {
             return false;
         };
@@ -347,9 +365,11 @@ fn a_seek_takes_the_time_of_the_drive_and_timer_interrupts_arrive_ra() {
 }
 
 #[test]
-fn a_seek_takes_the_fixed_delay_pc9821as() {
-    let mut machine = create_machine_pc9821as();
-    check_seek_to_cylinder_10!(machine, 0.0..2.0);
+fn a_seek_takes_the_time_of_the_drive_and_timer_interrupts_arrive_pc9821() {
+    for model in PC9821_MODELS {
+        let mut machine = create_machine_pc9821(model);
+        check_seek_to_cylinder_10!(machine, 40.0..45.0);
+    }
 }
 
 #[test]
@@ -475,24 +495,28 @@ fn boot_track(sectors: u8, sector_bytes: usize, mark: u8) -> Vec<(u8, Vec<u8>)> 
         .collect()
 }
 
-/// Builds a disk for the device type 90h or 70h whose track 0 is
-/// `boot_track`.
+/// Returns the `boot_track` of the device type 90h, 30h or 70h.
+fn boot_track_of_device(device: u16, mark: u8) -> Vec<(u8, Vec<u8>)> {
+    match device & 0xF0 {
+        0x90 => boot_track(8, 1024, mark),
+        0x30 => boot_track(18, 512, mark),
+        _ => boot_track(8, 512, mark),
+    }
+}
+
+/// Builds a disk for the device type 90h, 30h or 70h. Both tracks of cylinder 0
+/// are `boot_track_of_device`.
 fn bootable_disk(device: u16, mark: u8) -> FloppyImage {
-    let is_1mb = device & 0xF0 == 0x90;
-    let track = if is_1mb {
-        boot_track(8, 1024, mark)
-    } else {
-        boot_track(8, 512, mark)
-    };
+    let track = boot_track_of_device(device, mark);
     let sectors: Vec<(u8, &[u8])> = track
         .iter()
         .map(|(record, data)| (*record, data.as_slice()))
         .collect();
-    let tracks = [(0, 0, sectors.as_slice())];
-    let bytes = if is_1mb {
-        build_2hd_d88(&tracks, false)
-    } else {
+    let tracks = [(0, 0, sectors.as_slice()), (0, 1, sectors.as_slice())];
+    let bytes = if device & 0xF0 == 0x70 {
         build_2dd_d88(&tracks, false)
+    } else {
+        build_2hd_d88(&tracks, false)
     };
     FloppyImage::from_d88_bytes(&bytes).expect("the disk parses")
 }
@@ -1099,5 +1123,115 @@ fn a_trace_shows_one_entry_and_one_exit_of_a_call() {
             "{:?}",
             trace.other_calls
         );
+    }
+}
+
+/// Runs INT 1Bh after the boot and returns its time in milliseconds, AH and the
+/// carry flag. `$bytes` holds BX.
+macro_rules! run_call {
+    ($machine:expr, $registers:expr, $bytes:expr) => {{
+        let mut others = READ_REGISTERS;
+        others[0] = $bytes as u16;
+        start_call_after_boot!($machine, $registers, others, COUNT_TICK);
+        let milliseconds = finish_call!($machine, 5_000);
+        let returned = read_returned(&mut $machine.bus);
+        (milliseconds, (returned.ax >> 8, returned.carry))
+    }};
+}
+
+/// Result of a call without an error: AH and the carry flag.
+const SUCCESS: (u16, bool) = (0x00, false);
+
+/// A repeated read waits for the first sector of the next revolution.
+#[test]
+fn a_track_of_each_disk_reads_in_the_time_of_the_3_mode_drive() {
+    for model in PC9821_MODELS {
+        for (device, size_code, bytes, revolution) in THREE_MODE_DISKS {
+            let name = format!("{model:?}, device type {device:02X}h");
+            let mut machine = create_machine_pc9821(model);
+            boot_from!(machine, bootable_disk(device, 0x00));
+            let registers = (0x5600 | device, size_code << 8, 0x0001);
+            let (first, result) = run_call!(machine, registers, bytes);
+            assert_eq!(result, SUCCESS, "{name}");
+            assert!(
+                (0.7 * revolution..2.0 * revolution).contains(&first),
+                "{name}: {first} ms"
+            );
+            let (repeated, result) = run_call!(machine, registers, bytes);
+            assert_eq!(result, SUCCESS, "{name}");
+            assert!(
+                (repeated - revolution).abs() < 0.5,
+                "{name}: {repeated} ms for a revolution"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_write_and_a_format_of_each_disk_read_back_on_the_3_mode_drive() {
+    for model in PC9821_MODELS {
+        for (device, size_code, bytes, revolution) in THREE_MODE_DISKS {
+            let mut machine = create_machine_pc9821(model);
+            boot_from!(machine, bootable_disk(device, 0x00));
+            for (function, record, source_bytes) in
+                [(0x5500, 0x0001, bytes), (0x5D00, 0x00E5, 0x0080)]
+            {
+                let ax = function | device;
+                let name = format!("{model:?}, {ax:04X}h");
+                let registers = (ax, size_code << 8, record);
+                write_source(&mut machine.bus, registers);
+                let (milliseconds, result) = run_call!(machine, registers, source_bytes);
+                assert_eq!(result, SUCCESS, "{name}");
+                assert!(
+                    (0.7 * revolution..2.2 * revolution).contains(&milliseconds),
+                    "{name}: {milliseconds} ms"
+                );
+                let disk = machine.bus.floppy_disk(0).expect("the disk is inserted");
+                assert!(track_is_written(disk, ax), "{name}");
+
+                let registers = (0x5600 | device, size_code << 8, 0x0001);
+                let (_, result) = run_call!(machine, registers, bytes);
+                assert_eq!(result, SUCCESS, "{name}: read back");
+                for offset in 0..bytes {
+                    let expected = if function == 0x5D00 {
+                        0xE5
+                    } else {
+                        pattern_byte(offset)
+                    };
+                    let byte = machine.bus.read_byte(BUFFER + offset);
+                    assert_eq!(byte, expected, "{name}: read back of byte {offset}");
+                }
+            }
+        }
+    }
+}
+
+/// The calls run without retries. The wait for the interrupt covers the signal
+/// hold, the search and both sides of the disk.
+#[test]
+fn a_call_without_retries_waits_for_the_speed_change_of_the_3_mode_drive() {
+    const MISSING_ADDRESS_MARK: (u16, bool) = (0xE0, true);
+
+    for model in PC9821_MODELS {
+        for (device, other_device, size_code, bytes) in [
+            (0x90, 0x30, 0x03, TRACK_BYTES),
+            (0x30, 0x90, 0x02, TRACK_BYTES_1440K),
+        ] {
+            let name = format!("{model:?}, device type {device:02X}h");
+            let mut machine = create_machine_pc9821(model);
+            boot_from!(machine, bootable_disk(device, 0x00));
+            let (milliseconds, result) = run_call!(machine, (0x6A00 | other_device, 0, 0), 0);
+            assert_eq!(result, MISSING_ADDRESS_MARK, "{name}");
+            assert!(milliseconds > SIGNAL_HOLD_MILLISECONDS, "{name}");
+
+            let registers = (0xE600 | device, size_code << 8, 0x0001);
+            let (milliseconds, result) = run_call!(machine, registers, 2 * bytes);
+            assert_eq!(result, SUCCESS, "{name}");
+            assert!(
+                (SIGNAL_HOLD_MILLISECONDS + 300.0..SIGNAL_HOLD_MILLISECONDS + 700.0)
+                    .contains(&milliseconds),
+                "{name}: {milliseconds} ms"
+            );
+        }
     }
 }

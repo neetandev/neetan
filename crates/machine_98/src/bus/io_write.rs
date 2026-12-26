@@ -396,16 +396,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             // Interface control of the dual mode drives.
             0xBE if self.machine_model.has_dual_mode_floppy_drives() => {
-                self.floppy.set_fdc_media(value);
-                self.update_floppy_motor(0);
+                self.write_floppy_interface_mode(value);
             }
             0xBE => {}
             // Access mode of the drives with 1.44 MB access.
-            0x04BE if self.three_mode_port.is_some() => {
-                if let Some(port) = self.three_mode_port.as_mut() {
-                    port.write(value);
-                }
-            }
+            0x04BE if self.three_mode_port.is_some() => self.write_floppy_access_mode(value),
 
             // A20 gate enable + restore V30 native mode (no reset).
             0xF2 => {

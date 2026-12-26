@@ -375,9 +375,14 @@ fn create_machine_ra() -> Pc9801Ra {
 }
 
 fn create_machine_pc9821as() -> Pc9821As {
+    create_machine_pc9821(MachineModel::PC9821AS)
+}
+
+/// Creates a machine of a PC-9821 model. The models share the machine type.
+fn create_machine_pc9821(model: MachineModel) -> Pc9821As {
     let mut machine = Pc9821As::new(
         cpu::I386::<{ cpu::CPU_MODEL_486_DX }>::new(),
-        machine_98::Pc9801Bus::new(MachineModel::PC9821AS, CpuMode::High, 48000),
+        machine_98::Pc9801Bus::new(model, CpuMode::High, 48000),
     );
     // TODO: We haven't verified our implementation yet against a real 9821 BIOS.
     machine.bus.load_font_rom(BUILTIN_FONT_ROM);

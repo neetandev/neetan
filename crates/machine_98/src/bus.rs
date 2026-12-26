@@ -284,7 +284,8 @@ const FDC_MEDIA_READ_FIXED_BITS: u8 = 0xF8;
 /// Interrupt delay after data transfer completes.
 const INTERRUPT_DELAY_CYCLES: u64 = 512;
 
-/// Rotation speed of a 2HD floppy disk in revolutions per minute.
+/// Rotation speed of a 1.23 MB floppy disk in revolutions per minute. It times
+/// the arrival of every inserted disk.
 const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 360;
 
 /// Mouse interrupt timer register default (port 0xBFDB).
@@ -816,12 +817,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
             u64::from(self.clocks.cpu_clock_hz),
             FLOPPY_REVOLUTIONS_PER_MINUTE,
         );
-        let edges = self
-            .floppy
-            .insert_mounted(drive, mounted, self.current_cycle, delay_cycles);
-        self.sync_floppy_arrival_event();
-        self.signal_floppy_presence_edges(edges);
-        self.follow_fdc_spindles();
+        self.change_floppy_drives(|bus| {
+            let edges = bus
+                .floppy
+                .insert_mounted(drive, mounted, bus.current_cycle, delay_cycles);
+            bus.sync_floppy_arrival_event();
+            bus.signal_floppy_presence_edges(edges);
+        });
         self.change_floppy_medium(drive);
         self.invalidate_floppy_drive_caches(drive);
     }
@@ -868,11 +870,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Takes the floppy out of the specified drive without a flush, with the
     /// ready line changes of an eject. A disk on its way never arrives.
     pub fn take_floppy(&mut self, drive: usize) -> Option<device::floppy::MountedFloppy> {
-        let (mounted, edges) = self.floppy.take_drive(drive);
-        self.change_floppy_medium(drive);
-        self.sync_floppy_arrival_event();
-        self.signal_floppy_presence_edges(edges);
-        self.follow_fdc_spindles();
+        let mounted = self.change_floppy_drives(|bus| {
+            let (mounted, edges) = bus.floppy.take_drive(drive);
+            bus.change_floppy_medium(drive);
+            bus.sync_floppy_arrival_event();
+            bus.signal_floppy_presence_edges(edges);
+            mounted
+        });
         self.invalidate_floppy_drive_caches(drive);
         mounted
     }
