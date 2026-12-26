@@ -5,10 +5,11 @@
 //! INTR, NMI and BUSY inputs with the levels of the trace. It compares the final registers with the
 //! full FLAGS word, the final RAM, the ordered operand and I/O transfers and the trace of every
 //! clock from the first byte of the test instruction on. A suite is a directory of MOO files
-//! below the SingleStepTests submodule.
+//! below the SingleStepTests submodule. The runner skips the tests of the revocation lists and of
+//! open_traces.txt.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
@@ -21,6 +22,7 @@ use super::{
         MooCycle, MooFile, MooMetadata, MooTest, MooVersion, REGISTER_COUNT, REGISTER_FLAGS,
         REGISTER_IP, REGISTER_NAMES,
     },
+    open_traces,
     single_step_bus::{BusAccess, CodeSource, SingleStepBus},
 };
 
@@ -474,6 +476,11 @@ fn suite_directory(suite: &str) -> PathBuf {
         .join(suite)
 }
 
+/// Returns the path of the file `stem` of the suite `suite`.
+pub fn suite_file_path(suite: &str, stem: &str) -> PathBuf {
+    suite_directory(suite).join(format!("{stem}{SUITE_FILE_SUFFIX}"))
+}
+
 /// Returns the hashes that the revocation lists in the directories above the suite `suite` name.
 /// A line that starts with `#` is a comment.
 fn revoked_hashes(suite: &str) -> HashSet<String> {
@@ -578,24 +585,58 @@ pub fn check_suite_listing(suite: &str, stems: &[&str]) {
     );
 }
 
-/// Runs every test of the suite file `stem` of the suite `suite` on a CPU of `model` and
-/// panics with a report when a test fails.
-pub fn run_suite_file(model: NecVx0Model, suite: &str, stem: &str) {
-    let file_name = format!("{stem}{SUITE_FILE_SUFFIX}");
-    let path = suite_directory(suite).join(&file_name);
-    let file = MooFile::open(&path);
+/// Opens the suite file `stem` of the suite `suite` and asserts that it belongs to `model`.
+fn open_suite_file(model: NecVx0Model, suite: &str, stem: &str) -> MooFile {
+    let file = MooFile::open(&suite_file_path(suite, stem));
     assert!(
         cpu_name_matches(model, &file.cpu_name),
-        "{file_name}: CPU {:?} does not match the model {model:?}",
+        "{stem}: CPU {:?} does not match the model {model:?}",
         file.cpu_name
     );
-    assert!(file.test_count > 0, "{file_name}: no tests");
+    assert!(file.test_count > 0, "{stem}: no tests");
     if let Some(metadata) = &file.metadata {
-        check_metadata(model, &file_name, stem, metadata);
+        check_metadata(model, stem, stem, metadata);
     }
+    file
+}
 
-    let revoked = revoked_hashes(suite);
-    let established_interrupts = Path::new(suite).ends_with(ESTABLISHED_INTERRUPTS_SUITE);
+/// Returns true when the captures of the suite `suite` establish INTR and NMI before the
+/// instruction entry.
+fn establishes_interrupts(suite: &str) -> bool {
+    Path::new(suite).ends_with(ESTABLISHED_INTERRUPTS_SUITE)
+}
+
+/// Runs the tests of the suite file `stem` whose hash is in `hashes` on a CPU of `model`.
+/// Returns the first divergence of every test found, or `None` for a test that passes.
+pub fn first_divergences(
+    model: NecVx0Model,
+    suite: &str,
+    stem: &str,
+    hashes: &HashSet<String>,
+) -> HashMap<String, Option<String>> {
+    let file = open_suite_file(model, suite, stem);
+    let mut cpu = create_cpu(model);
+    let mut bus = SingleStepBus::new();
+    let mut counts = FailureCounts::default();
+    let mut divergences = HashMap::new();
+    for test in file.tests() {
+        let Some(hash) = test.hash_hex().filter(|hash| hashes.contains(hash)) else {
+            continue;
+        };
+        let entry = entry_pins(&test, establishes_interrupts(suite));
+        let failure = run_test(&mut cpu, &mut bus, &test, file.version, entry, &mut counts);
+        divergences.insert(hash, failure.map(|failure| failure.first_divergence));
+    }
+    divergences
+}
+
+/// Runs every test of the suite file `stem` of the suite `suite` on a CPU of `model` and
+/// panics with a report when a test fails. Revoked tests and open traces are skipped.
+pub fn run_suite_file(model: NecVx0Model, suite: &str, stem: &str) {
+    let file_name = format!("{stem}{SUITE_FILE_SUFFIX}");
+    let file = open_suite_file(model, suite, stem);
+    let mut skipped = revoked_hashes(suite);
+    skipped.extend(open_traces::open_hashes(suite, stem));
     let mut cpu = create_cpu(model);
     let mut bus = SingleStepBus::new();
     let mut counts = FailureCounts::default();
@@ -607,19 +648,20 @@ pub fn run_suite_file(model: NecVx0Model, suite: &str, stem: &str) {
             "{file_name}: test {position} carries the index {}",
             test.index
         );
-        if test.hash_hex().is_some_and(|hash| revoked.contains(&hash)) {
+        if test.hash_hex().is_some_and(|hash| skipped.contains(&hash)) {
             continue;
         }
         total += 1;
-        let entry = entry_pins(&test, established_interrupts);
-        if let Some(report) = run_test(&mut cpu, &mut bus, &test, file.version, entry, &mut counts)
+        let entry = entry_pins(&test, establishes_interrupts(suite));
+        if let Some(failure) = run_test(&mut cpu, &mut bus, &test, file.version, entry, &mut counts)
             && details.len() < DETAIL_LIMIT
         {
             details.push(format!(
-                "{file_name} test {position} \"{}\" bytes [{}]\n{}{report}",
+                "{file_name} test {position} \"{}\" bytes [{}]\n{}{}",
                 test.name,
                 hex_bytes(&test.bytes),
                 test_context(&test),
+                failure.report,
             ));
         }
     }
@@ -689,9 +731,17 @@ fn test_context(test: &MooTest) -> String {
     text
 }
 
+/// Failure of one test.
+struct TestFailure {
+    /// Differences of the test as report lines.
+    report: String,
+    /// First difference of the trace as signal@clock, or `result` when only the final state
+    /// differs.
+    first_divergence: String,
+}
+
 /// Runs one test of a file of `version` with the input levels `entry` before its first record
-/// and returns the failure report, or `None` when the
-/// test passes.
+/// and returns the failure, or `None` when the test passes.
 fn run_test(
     cpu: &mut NecVx0,
     bus: &mut SingleStepBus,
@@ -699,7 +749,7 @@ fn run_test(
     version: MooVersion,
     entry: InputPins,
     counts: &mut FailureCounts,
-) -> Option<String> {
+) -> Option<TestFailure> {
     cpu.set_nmi_line(false);
     cpu.set_busy_pin(false);
     cpu.reset();
@@ -867,7 +917,15 @@ fn run_test(
     if trace_differs {
         report.push_str(&trace_window(&test.cycles, &step.trace, word_bus, version));
     }
-    Some(report)
+    let first_divergence = first_trace_difference(&test.cycles, &step.trace, word_bus, version)
+        .map_or_else(
+            || "result".to_owned(),
+            |(clock, signal)| format!("{}@{clock}", signal.replace(' ', "_")),
+        );
+    Some(TestFailure {
+        report,
+        first_divergence,
+    })
 }
 
 /// Returns the queue contents in the view of the capture at the end of a test.
@@ -1127,6 +1185,20 @@ fn first_signal_difference(
         .find_map(|(_, name, want, got)| (want != got).then_some(name))
 }
 
+/// Returns the first differing clock of both traces and the name of its first differing signal.
+fn first_trace_difference(
+    expected: &[MooCycle],
+    actual: &[TraceCycle],
+    word_bus: bool,
+    version: MooVersion,
+) -> Option<(usize, &'static str)> {
+    let lanes = data_lanes(expected, word_bus);
+    expected.iter().enumerate().find_map(|(index, cycle)| {
+        let signal = first_signal_difference(cycle, actual.get(index)?, lanes[index], version)?;
+        Some((index, signal))
+    })
+}
+
 /// Derives the ordered operand and I/O byte transfers from the MOO trace and compares them
 /// with the transfers of the bus.
 fn compare_accesses(cycles: &[MooCycle], actual: &[BusAccess], word_bus: bool) -> Option<String> {
@@ -1262,15 +1334,11 @@ fn trace_window(
     version: MooVersion,
 ) -> String {
     let common = expected.len().min(actual.len());
-    let lanes = data_lanes(expected, word_bus);
-    let difference = expected.iter().enumerate().find_map(|(index, cycle)| {
-        let signal = first_signal_difference(cycle, actual.get(index)?, lanes[index], version)?;
-        Some((index, format!("signal {signal}")))
-    });
+    let difference = first_trace_difference(expected, actual, word_bus, version);
     let (first, mut text) = match difference {
-        Some((index, cause)) => (
+        Some((index, signal)) => (
             index,
-            format!("  first difference: clock {index}, {cause}\n"),
+            format!("  first difference: clock {index}, signal {signal}\n"),
         ),
         None => (
             common,
