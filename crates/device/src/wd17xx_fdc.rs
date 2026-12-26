@@ -19,10 +19,16 @@
 //! way is out of reach of the commands and the direct sector accessors. The
 //! drive reads not ready until the disk arrives. A removal and a runtime
 //! arrival latch the media change of the drive.
+//!
+//! The controller converts the machine cycles of its callers to drive time. The
+//! due times of its tasks and of the disk arrival are drive times. They keep
+//! their distance when [`Wd17xxFdc::set_cpu_clock`] changes the clock.
 
+mod clock;
 mod rotational;
 mod timing;
 
+use clock::MachineClock;
 use common::DriveAccessFlag;
 use rotational::{RotationalEngine, RotationalState};
 pub use timing::{FixedDelayTiming, FixedSeek, RotationalTiming, Wd17xxLatencies, Wd17xxTiming};
@@ -243,8 +249,8 @@ pub struct Wd17xxFdcState {
     last_step_direction: i32,
     disk_changed: [bool; DRIVE_COUNT],
     irq_pending: bool,
-    command_task_cycle: Option<u64>,
-    motor_off_cycle: Option<u64>,
+    command_task_time: Option<u64>,
+    motor_off_time: Option<u64>,
     data_request: bool,
     pio_read_buffer: Vec<u8>,
     pio_read_index: usize,
@@ -253,6 +259,7 @@ pub struct Wd17xxFdcState {
     pio_next_byte_cycle: u64,
     pio_cycle_remainder: u64,
     transfer_result_status: u8,
+    clock: MachineClock,
     presence: FloppyPresence,
     rotational: Option<RotationalState>,
     media: save_state::MediaManifest,
@@ -288,14 +295,17 @@ pub struct Wd17xxFdc<const PLATFORM: u8> {
     last_step_dir: i32,
     disk_changed: [bool; DRIVE_COUNT],
     /// Presence of the disks in the drives. A disk on its way stays out of
-    /// reach of the commands and the direct sector accessors.
+    /// reach of the commands and the direct sector accessors. The cycles of
+    /// the presence are nanoseconds of drive time.
     presence: FloppyPresence,
     /// Physical drives, which exist with [`Wd17xxTiming::Rotational`].
     rotational: Option<RotationalEngine>,
 
     irq_pending: bool,
-    command_task_cycle: Option<u64>,
-    motor_off_cycle: Option<u64>,
+    /// Drive time at which the scheduled command task is due.
+    command_task_time: Option<u64>,
+    /// Drive time at which the motor switches off.
+    motor_off_time: Option<u64>,
 
     // PIO transfer state (unused in DMA mode).
     drq: bool,
@@ -307,9 +317,8 @@ pub struct Wd17xxFdc<const PLATFORM: u8> {
     pio_cycle_remainder: u64,
     transfer_result_status: u8,
 
-    cpu_clock_hz: u32,
+    clock: MachineClock,
     timing: Wd17xxTiming,
-    force_irq_delay_cycles: u64,
 
     /// Sticky flag of a sector or track data transfer on any drive.
     access: DriveAccessFlag,
@@ -353,8 +362,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 Wd17xxTiming::Rotational(timing) => Some(RotationalEngine::new(timing)),
             },
             irq_pending: false,
-            command_task_cycle: None,
-            motor_off_cycle: None,
+            command_task_time: None,
+            motor_off_time: None,
             drq: false,
             pio_read_buffer: Vec::new(),
             pio_read_index: 0,
@@ -363,11 +372,36 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             pio_next_byte_cycle: 0,
             pio_cycle_remainder: 0,
             transfer_result_status: 0,
-            cpu_clock_hz,
+            clock: MachineClock::new(cpu_clock_hz),
             timing,
-            force_irq_delay_cycles: ns_to_cycles(FORCE_IRQ_DELAY_NS, cpu_clock_hz).max(1),
             access: DriveAccessFlag::new(),
         }
+    }
+
+    /// Changes the clock that counts the machine cycles at machine cycle `now`.
+    /// The drives keep their speed. The due cycles of the tasks and of the disk
+    /// arrival change with the clock. Fixed delays need a constant clock.
+    pub fn set_cpu_clock(&mut self, cpu_clock_hz: u32, now: u64) {
+        debug_assert!(self.rotational.is_some());
+        if self.clock.clock_hz() != cpu_clock_hz {
+            self.clock.change_rate(cpu_clock_hz, now);
+        }
+    }
+
+    /// Schedules the command task at a machine cycle.
+    fn schedule_command_task(&mut self, cycle: u64) {
+        self.command_task_time = Some(self.drive_time(cycle));
+    }
+
+    /// Returns whether the command task is scheduled and due at `now`.
+    fn command_task_due(&self, now: u64) -> bool {
+        self.command_task_time
+            .is_some_and(|time| time <= self.drive_time(now))
+    }
+
+    /// Returns the delay of the immediate interrupt of a force interrupt.
+    fn force_irq_delay_cycles(&self) -> u64 {
+        ns_to_cycles(FORCE_IRQ_DELAY_NS, self.clock.clock_hz()).max(1)
     }
 
     /// Returns the delays of [`Wd17xxTiming::FixedDelay`].
@@ -389,14 +423,14 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             FixedSeek::WholeSeek(delay) => delay,
             FixedSeek::EachStep(periods) => periods[usize::from(self.command & 0x03)],
         };
-        ns_to_cycles(delay, self.cpu_clock_hz).max(1)
+        ns_to_cycles(delay, self.clock.clock_hz()).max(1)
     }
 
     /// Delay up to the start of a transfer.
     fn sector_delay_cycles(&self) -> u64 {
         ns_to_cycles(
             self.fixed_delay().sector_delay_nanoseconds,
-            self.cpu_clock_hz,
+            self.clock.clock_hz(),
         )
         .max(1)
     }
@@ -445,8 +479,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             last_step_direction: self.last_step_dir,
             disk_changed: self.disk_changed,
             irq_pending: self.irq_pending,
-            command_task_cycle: self.command_task_cycle,
-            motor_off_cycle: self.motor_off_cycle,
+            command_task_time: self.command_task_time,
+            motor_off_time: self.motor_off_time,
             data_request: self.drq,
             pio_read_buffer: self.pio_read_buffer.clone(),
             pio_read_index: self.pio_read_index,
@@ -455,6 +489,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             pio_next_byte_cycle: self.pio_next_byte_cycle,
             pio_cycle_remainder: self.pio_cycle_remainder,
             transfer_result_status: self.transfer_result_status,
+            clock: self.clock.clone(),
             presence: self.presence.clone(),
             rotational: self
                 .rotational
@@ -476,6 +511,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         if state.drive_select >= DRIVE_COUNT
             || state.rotational.is_some() != self.rotational.is_some()
             || state.side > 1
+            || !state.clock.is_valid_at(now)
             || state.pio_read_index > state.pio_read_buffer.len()
             || state.pio_write_accumulator.len() > state.pio_write_expected
         {
@@ -499,7 +535,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             engine.validate_state(
                 rotational,
                 state.drive_select,
-                self.drive_time(now),
+                state.clock.time_at(now),
                 transfers_bytes,
             )?;
         }
@@ -557,8 +593,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.last_step_dir = state.last_step_direction;
         self.disk_changed = state.disk_changed;
         self.irq_pending = state.irq_pending;
-        self.command_task_cycle = state.command_task_cycle;
-        self.motor_off_cycle = state.motor_off_cycle;
+        self.command_task_time = state.command_task_time;
+        self.motor_off_time = state.motor_off_time;
         self.drq = state.data_request;
         self.pio_read_buffer = state.pio_read_buffer;
         self.pio_read_index = state.pio_read_index;
@@ -567,6 +603,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.pio_next_byte_cycle = state.pio_next_byte_cycle;
         self.pio_cycle_remainder = state.pio_cycle_remainder;
         self.transfer_result_status = state.transfer_result_status;
+        self.clock = state.clock;
         self.presence = state.presence;
         if let (Some(engine), Some(rotational)) = (&mut self.rotational, state.rotational) {
             engine.restore_state(rotational);
@@ -607,8 +644,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.busy = false;
         self.pending = PendingTransfer::None;
         self.irq_pending = false;
-        self.command_task_cycle = None;
-        self.motor_off_cycle = None;
+        self.command_task_time = None;
+        self.motor_off_time = None;
         self.drq = false;
         self.pio_read_buffer.clear();
         self.pio_read_index = 0;
@@ -640,7 +677,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             previous.eject();
         }
         self.drives[drive] = Some(mounted);
-        let edges = self.presence.insert(drive, now, delay_cycles);
+        let time = self.drive_time(now);
+        let arrival = self.drive_time(now.saturating_add(delay_cycles));
+        let edges = self.presence.insert(drive, time, arrival - time);
         self.apply_presence_edges(edges, FloppyPresence::is_power_on(now));
         self.follow_speed_selection(now);
         if drive == self.drive_select {
@@ -708,7 +747,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Makes the disks on their way present once machine cycle `now` reached
     /// their arrival cycle. Returns the presence changes.
     pub fn complete_arrivals(&mut self, now: u64) -> PresenceEdges {
-        let edges = self.presence.complete_arrivals(now);
+        let edges = self.presence.complete_arrivals(self.drive_time(now));
         self.apply_presence_edges(edges, false);
         if !edges.is_empty() {
             self.follow_speed_selection(now);
@@ -721,7 +760,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Returns the machine cycle at which the disks on their way arrive.
     pub fn arrival_cycle(&self) -> Option<u64> {
-        self.presence.arrival_cycle()
+        self.presence
+            .arrival_cycle()
+            .map(|time| self.clock.cycle_at(time))
     }
 
     /// Updates the disk change latches for the presence changes of an
@@ -898,9 +939,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         } else {
             self.lost_data_cycle()
         };
+        let [command_task_cycle, motor_off_cycle] = [self.command_task_time, self.motor_off_time]
+            .map(|time| time.map(|time| self.clock.cycle_at(time)));
         [
-            self.command_task_cycle,
-            self.motor_off_cycle,
+            command_task_cycle,
+            motor_off_cycle,
             lost_data_cycle,
             self.step_cycle(),
         ]
@@ -939,7 +982,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     fn index_hole(&self, now: u64) -> bool {
-        if self.cpu_clock_hz == 0 {
+        if self.clock.clock_hz() == 0 {
             return false;
         }
         if self.rotational.is_some() {
@@ -951,7 +994,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Cycle at which the next index hole after `now` opens, or `None` when the
     /// spindle stops ahead of it.
     fn next_index_pulse_cycle(&self, now: u64) -> Option<u64> {
-        if self.cpu_clock_hz == 0 {
+        if self.clock.clock_hz() == 0 {
             return None;
         }
         if self.rotational.is_some() {
@@ -959,7 +1002,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
         let revolution = self.revolution_ns();
         let pulse_ns = (self.elapsed_ns(now) / revolution + 1) * revolution;
-        let cycle = (pulse_ns * u128::from(self.cpu_clock_hz)).div_ceil(1_000_000_000);
+        let cycle = (pulse_ns * u128::from(self.clock.clock_hz())).div_ceil(1_000_000_000);
         u64::try_from(cycle).ok()
     }
 
@@ -980,18 +1023,19 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Schedules the task of an idle controller at the next index pulse after
     /// `now` while the index condition is armed.
     fn schedule_index_interrupt(&mut self, now: u64) {
-        self.command_task_cycle = if self.index_interrupt_armed() {
+        let pulse_cycle = if self.index_interrupt_armed() {
             self.next_index_pulse_cycle(now)
         } else {
             None
         };
+        self.command_task_time = pulse_cycle.map(|cycle| self.drive_time(cycle));
     }
 
     /// Adapts the armed index condition to a change of the spindle speed at
     /// cycle `now`. A pending immediate interrupt and a pulse that is already
     /// due keep their cycle.
     fn follow_index_pulses(&mut self, now: u64) {
-        let task_due = self.command_task_cycle.is_some_and(|cycle| cycle <= now);
+        let task_due = self.command_task_due(now);
         if self.index_interrupt_armed() && self.command & CMD_FORCE_IRQ == 0 && !task_due {
             self.schedule_index_interrupt(now);
         }
@@ -999,7 +1043,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Converts a CPU cycle to nanoseconds.
     fn elapsed_ns(&self, now: u64) -> u128 {
-        u128::from(now) * 1_000_000_000 / u128::from(self.cpu_clock_hz)
+        u128::from(now) * 1_000_000_000 / u128::from(self.clock.clock_hz())
     }
 
     /// Number of ID fields on the track under the head.
@@ -1021,7 +1065,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// on a track without ID fields.
     fn next_id_field_cycle(&self, now: u64) -> Option<u64> {
         let count = self.id_field_count();
-        if count == 0 || self.cpu_clock_hz == 0 {
+        if count == 0 || self.clock.clock_hz() == 0 {
             return None;
         }
         let revolution = self.revolution_ns();
@@ -1032,14 +1076,14 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             .find(|&field_position| field_position > position)
             .unwrap_or(revolution + self.id_field_position_ns(0, count));
         let field_ns = now_ns - position + next_position;
-        let cycle = (field_ns * u128::from(self.cpu_clock_hz)).div_ceil(1_000_000_000);
+        let cycle = (field_ns * u128::from(self.clock.clock_hz())).div_ceil(1_000_000_000);
         u64::try_from(cycle).ok()
     }
 
     /// Slot of the ID field that reached the head last.
     fn id_field_under_head(&self, now: u64) -> usize {
         let count = self.id_field_count();
-        if count == 0 || self.cpu_clock_hz == 0 {
+        if count == 0 || self.clock.clock_hz() == 0 {
             return 0;
         }
         let position = self.elapsed_ns(now) % self.revolution_ns();
@@ -1172,7 +1216,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// single density FM half that.
     fn pio_byte_period_cycles(&self) -> u64 {
         let bytes_per_second = if self.double_density { 31_250 } else { 15_625 };
-        (u64::from(self.cpu_clock_hz) / bytes_per_second).max(1)
+        (u64::from(self.clock.clock_hz()) / bytes_per_second).max(1)
     }
 
     /// Advances the byte clock of the fixed delay timing without accumulating
@@ -1182,7 +1226,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             return;
         }
         let bytes_per_second = if self.double_density { 31_250 } else { 15_625 };
-        let numerator = u64::from(self.cpu_clock_hz).saturating_add(self.pio_cycle_remainder);
+        let numerator = u64::from(self.clock.clock_hz()).saturating_add(self.pio_cycle_remainder);
         let cycles = (numerator / bytes_per_second).max(1);
         self.pio_cycle_remainder = numerator % bytes_per_second;
         self.pio_next_byte_cycle = self.pio_next_byte_cycle.saturating_add(cycles);
@@ -1318,7 +1362,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Switches the motor of the drives on or off at machine cycle `now`.
     pub fn set_motor(&mut self, on: bool, now: u64) {
         self.motor_on = on;
-        self.motor_off_cycle = None;
+        self.motor_off_time = None;
         self.switch_spindles(on, now);
     }
 
@@ -1327,8 +1371,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// [`Self::set_motor`] cancels the delay.
     pub fn stop_motor_after(&mut self, delay_nanoseconds: u64, now: u64) {
         if self.motor_on {
-            let delay = ns_to_cycles(delay_nanoseconds, self.cpu_clock_hz);
-            self.motor_off_cycle = Some(now.saturating_add(delay));
+            let delay = ns_to_cycles(delay_nanoseconds, self.clock.clock_hz());
+            self.motor_off_time = Some(self.drive_time(now.saturating_add(delay)));
         }
     }
 
@@ -1482,7 +1526,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.command_type = CommandType::ForceInterrupt;
             self.clear_busy(now);
             self.status &= !STATUS_BUSY;
-            self.command_task_cycle = None;
+            self.command_task_time = None;
             self.pending = PendingTransfer::None;
             return;
         }
@@ -1497,7 +1541,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.status &= !STATUS_BUSY;
             self.pending = PendingTransfer::None;
             if command & CMD_FORCE_IRQ != 0 && PLATFORM != WD17XX_PLATFORM_MSX {
-                self.command_task_cycle = Some(now.saturating_add(self.force_irq_delay_cycles));
+                self.schedule_command_task(now.saturating_add(self.force_irq_delay_cycles()));
                 return;
             }
             if command & CMD_FORCE_IRQ != 0 {
@@ -1514,7 +1558,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.pending = PendingTransfer::None;
         self.transfer_result_status = 0;
         if self.rotational.is_some() {
-            self.command_task_cycle = None;
+            self.command_task_time = None;
             self.start_command(now);
             return;
         }
@@ -1528,7 +1572,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         } else {
             None
         };
-        self.command_task_cycle = Some(id_field_cycle.unwrap_or_else(|| now.saturating_add(delay)));
+        self.schedule_command_task(id_field_cycle.unwrap_or_else(|| now.saturating_add(delay)));
     }
 
     /// Runs the scheduled command task. For transfer commands the returned
@@ -1536,26 +1580,27 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// calls [`Wd17xxFdc::on_read_dma_complete`] or
     /// [`Wd17xxFdc::on_write_dma_complete`].
     pub fn run_task(&mut self, now: u64) -> Wd17xxOutcome {
-        if self.motor_off_cycle.is_some_and(|cycle| cycle <= now) {
-            self.motor_off_cycle = None;
+        let time = self.drive_time(now);
+        if self.motor_off_time.is_some_and(|due| due <= time) {
+            self.motor_off_time = None;
             self.motor_on = false;
             self.switch_spindles(false, now);
-            if self.command_task_cycle.is_none_or(|cycle| cycle > now) {
+            if !self.command_task_due(now) {
                 return Wd17xxOutcome::default();
             }
         }
-        if self.rotational.is_some() && self.command_task_cycle.is_none() {
+        if self.rotational.is_some() && self.command_task_time.is_none() {
             if self.step_cycle().is_some_and(|cycle| cycle <= now) {
                 return self.run_step(now);
             }
             self.expire_unserviced_drq(now);
             return Wd17xxOutcome::default();
         }
-        if self.command_task_cycle.is_none() {
+        if self.command_task_time.is_none() {
             self.expire_unserviced_drq(now);
             return Wd17xxOutcome::default();
         }
-        self.command_task_cycle = None;
+        self.command_task_time = None;
 
         if !self.command_type.is_type1()
             && self.command_type != CommandType::ForceInterrupt
@@ -1682,7 +1727,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Schedules another head step of a Type I command at the selected rate.
     fn schedule_next_type1_step(&mut self, now: u64) {
-        self.command_task_cycle = Some(now.saturating_add(self.seek_delay_cycles()));
+        self.schedule_command_task(now.saturating_add(self.seek_delay_cycles()));
     }
 
     /// Starts the access to the next record of a multi-sector transfer.
@@ -1690,7 +1735,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         if self.rotational.is_some() {
             self.begin_access(now);
         } else {
-            self.command_task_cycle = Some(now.saturating_add(self.sector_delay_cycles()));
+            self.schedule_command_task(now.saturating_add(self.sector_delay_cycles()));
         }
     }
 
@@ -3288,7 +3333,7 @@ mod tests {
         fdc.set_irq_enable(true);
         fdc.write_command(COMMAND_IMMEDIATE_AND_INDEX_INTERRUPT, 100);
         fdc.select_drive(1, 110);
-        let immediate = 100 + fdc.force_irq_delay_cycles;
+        let immediate = 100 + fdc.force_irq_delay_cycles();
         assert_eq!(
             interrupt_cycles(&mut fdc, REVOLUTION_CYCLES),
             [immediate],

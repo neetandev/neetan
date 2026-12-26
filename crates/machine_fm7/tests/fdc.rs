@@ -38,12 +38,17 @@ const STATUS_BUSY: u8 = 0x01;
 const STATUS_DRQ: u8 = 0x02;
 /// Cycles between two polls of the status register, below one byte period.
 const DRQ_POLL_CYCLES: u64 = 8;
-/// Polls until a missing data request fails a test.
-const DRQ_POLL_LIMIT: usize = 100_000;
+/// Polls until a missing data request fails a test. They cover two seconds.
+const DRQ_POLL_LIMIT: usize = 450_000;
+/// Cycles that cover the CRC bytes behind a data field.
+const CRC_CYCLES: u64 = 300;
 const STATUS_NOT_READY: u8 = 0x80;
 
 /// Spindle speed of the 2D drive in revolutions per minute.
 const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
+
+/// Main-clock cycles that cover the spin-up of the drive.
+const SPIN_UP_CYCLES: u64 = 800_000;
 
 /// Main-clock cycles the machine runs before the disk swap.
 const CYCLES_BEFORE_SWAP: u64 = 10_000;
@@ -62,7 +67,7 @@ fn make_sector(record: u8, first_value: u8) -> D88Sector {
         record,
         size_code: 1,
         sector_count: 1,
-        mfm_flag: 0x40,
+        mfm_flag: 0x00,
         deleted: 0x00,
         status: 0x00,
         reserved: [0; 5],
@@ -115,6 +120,7 @@ fn read_ready_byte(bus: &mut Fm7Bus) -> u8 {
 fn read_sector_streams_the_data_over_pio() {
     let mut bus = build_bus_with_synthetic_roms(BootMode::Dos, |_| {});
     mount_and_select(&mut bus, 0x10);
+    run_bus_cycles(&mut bus, SPIN_UP_CYCLES);
 
     bus.write_byte(FDC_TRACK, 0);
     bus.write_byte(FDC_SECTOR, 1);
@@ -126,7 +132,8 @@ fn read_sector_streams_the_data_over_pio() {
         .collect();
     assert_eq!(data, expected);
 
-    // The transfer completes: DRQ and BUSY drop once the last byte is read.
+    // The transfer completes: DRQ and BUSY drop once the CRC passed the head.
+    run_bus_cycles(&mut bus, CRC_CYCLES);
     let status = bus.read_byte(FDC_STATUS_COMMAND).0;
     assert_eq!(status & (STATUS_DRQ | STATUS_BUSY), 0);
 }
@@ -150,6 +157,7 @@ fn restore_seeks_to_track_zero() {
 fn drq_and_irq_mirror_into_fd1f() {
     let mut bus = build_bus_with_synthetic_roms(BootMode::Dos, |_| {});
     mount_and_select(&mut bus, 0x20);
+    run_bus_cycles(&mut bus, SPIN_UP_CYCLES);
 
     bus.write_byte(FDC_TRACK, 0);
     bus.write_byte(FDC_SECTOR, 1);
@@ -166,6 +174,7 @@ fn drq_and_irq_mirror_into_fd1f() {
     for _ in 0..256 {
         read_ready_byte(&mut bus);
     }
+    run_bus_cycles(&mut bus, CRC_CYCLES);
     let status = bus.read_byte(FDC_DRQ_IRQ).0;
     assert_eq!(status & IRQ_BIT, IRQ_BIT, "IRQ should mirror on completion");
     assert_eq!(status & DRQ_BIT, 0);
@@ -194,7 +203,7 @@ fn motor_readback_follows_the_control_latch_immediately() {
     );
 
     // The boot ROM checks the bit a few microseconds after switching the motor
-    // on, so the readback reflects the written latch without the spin-up delay.
+    // on, so the readback reflects the written latch while the disk spins up.
     bus.write_byte(FDC_DRIVE_MOTOR, MOTOR_BIT);
     assert_eq!(bus.read_byte(FDC_DRIVE_MOTOR).0 & MOTOR_BIT, MOTOR_BIT);
     run_bus_cycles(&mut bus, 600_000);
