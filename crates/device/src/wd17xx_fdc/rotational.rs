@@ -24,8 +24,8 @@ use crate::{
         FloppyDrive, FloppyDriveState, MAX_STATE_TIME_OR_POSITION, MediaDensity,
         POSITION_UNITS_PER_REVOLUTION, Spindle, StepDirection, TrackEncoding,
         disk_access::{
-            DiskTrack, DriveWait, HeadLoad, PassingId, clock_cycles_to_nanoseconds, index_position,
-            nanoseconds_to_clock_cycle, recorded_density,
+            AccessMode, DiskTrack, DriveWait, HeadLoad, PassingId, clock_cycles_to_nanoseconds,
+            index_position, nanoseconds_to_clock_cycle, recorded_density,
         },
     },
 };
@@ -214,14 +214,12 @@ impl RotationalEngine {
 
     /// Validates a runtime state at drive time `now`. `transfers_bytes` tells
     /// whether the controller transfers single bytes from `selected_drive`.
-    /// The spindles turn at the speed of `density`.
     pub(super) fn validate_state(
         &self,
         state: &RotationalState,
         selected_drive: usize,
         now: u64,
         transfers_bytes: bool,
-        density: MediaDensity,
     ) -> Result<(), save_state::StateValidationError> {
         for (drive, drive_state) in self.drives.iter().zip(&state.drives) {
             drive.validate_state(drive_state)?;
@@ -229,7 +227,6 @@ impl RotationalEngine {
         let access = &state.access;
         let head = &access.head;
         let mut drive = self.drives[selected_drive].clone();
-        drive.set_media_density(density, 0);
         drive.restore_state(state.drives[selected_drive].clone());
         let position = drive
             .spindle()
@@ -255,11 +252,9 @@ impl RotationalEngine {
         Ok(())
     }
 
-    /// Restores a validated runtime state with the spindles at the speed of
-    /// `density`.
-    pub(super) fn restore_state(&mut self, state: RotationalState, density: MediaDensity) {
+    /// Restores a validated runtime state.
+    pub(super) fn restore_state(&mut self, state: RotationalState) {
         for (drive, drive_state) in self.drives.iter_mut().zip(state.drives) {
-            drive.set_media_density(density, 0);
             drive.restore_state(drive_state);
         }
         self.access = state.access;
@@ -344,11 +339,18 @@ impl RotationalEngine {
         self.access.wait.follow(self.drives[drive].spindle());
     }
 
-    /// Turns the drives at the speed of `density` from `now` on. The wait of
-    /// `drive` follows its spindle.
-    fn change_speed(&mut self, density: MediaDensity, drive: usize, now: u64) {
-        for floppy_drive in &mut self.drives {
-            floppy_drive.set_media_density(density, now);
+    /// Selects the speed of `density` for the drives from `now` on. `disks`
+    /// holds the density of the disk in each drive. The wait of `drive` follows
+    /// its spindle.
+    fn change_speed(
+        &mut self,
+        density: MediaDensity,
+        disks: [Option<MediaDensity>; DRIVE_COUNT],
+        drive: usize,
+        now: u64,
+    ) {
+        for (floppy_drive, disk) in self.drives.iter_mut().zip(disks) {
+            floppy_drive.select_speed(density, AccessMode::Standard, disk, now);
         }
         self.access.wait.follow(self.drives[drive].spindle());
     }
@@ -442,8 +444,12 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         let time = self.drive_time(now);
         let drive = self.drive_select;
         let density = self.media_density;
+        let disks = std::array::from_fn(|drive| {
+            self.reachable(drive)
+                .map(|mounted| recorded_density(mounted.image()))
+        });
         if let Some(engine) = &mut self.rotational {
-            engine.change_speed(density, drive, time);
+            engine.change_speed(density, disks, drive, time);
             self.follow_index_pulses(now);
         }
     }
@@ -785,7 +791,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
         if !self.disk_present() {
             self.await_disk();
-        } else if engine.access.wait.awaits_disk() {
+        } else if engine.access.wait.awaits_drive_change() {
             self.begin_access(now);
         } else if step.searches() {
             self.search_track(self.spindle_position(now));
@@ -809,7 +815,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     fn await_disk(&mut self) {
         let access = &mut self.engine_mut().access;
         access.step = CommandStep::SearchFailed;
-        access.wait = DriveWait::for_disk();
+        access.wait = DriveWait::for_drive_change();
     }
 
     /// Tests the ID fields that pass after `position` and schedules the first one

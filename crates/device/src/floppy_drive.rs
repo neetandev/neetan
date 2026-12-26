@@ -9,6 +9,13 @@
 //! time. The position at a time integrates this ramp, and the time of a
 //! position inverts it.
 //!
+//! The host selects the spindle speed through the media density and the access
+//! mode. A drive that senses the disk type turns a double density disk at the
+//! double density speed for every selection. After a motor start and after a
+//! speed change some drives withhold the index and the read data for a fixed
+//! time, the signal hold. Such a drive also gives no signals while its motor is
+//! off, although the disk still turns during the coast-down.
+//!
 //! A track records its fields at fixed byte cells after the index, so a cell
 //! maps to a fixed angle. [`TrackLayout`] derives the cells of the address
 //! marks and the data fields from the sector list of a disk image.
@@ -34,6 +41,7 @@ mod models;
 
 use std::collections::BTreeMap;
 
+use disk_access::AccessMode;
 pub use models::{FD235HG, FD1155D, FD1155D_DUAL_SPEED};
 
 /// Spindle position units per revolution (32 fraction bits).
@@ -82,6 +90,9 @@ pub struct DriveModel {
     /// Revolution time at full speed for double density (2DD and 2D) media in
     /// nanoseconds.
     pub double_density_revolution_nanoseconds: u64,
+    /// Whether the drive senses the disk type. It then turns a double density
+    /// disk at the double density speed for every selected speed.
+    pub senses_disk_type: bool,
     /// Time from standstill to full speed in nanoseconds.
     pub spin_up_nanoseconds: u64,
     /// Time from full speed to standstill after the motor stops, in
@@ -111,13 +122,45 @@ pub struct DriveModel {
 }
 
 impl DriveModel {
-    /// Returns the revolution time at full speed for a media density in
-    /// nanoseconds.
-    pub const fn revolution_nanoseconds(&self, density: MediaDensity) -> u64 {
-        match density {
-            MediaDensity::High => self.high_density_revolution_nanoseconds,
-            MediaDensity::Double => self.double_density_revolution_nanoseconds,
-        }
+    /// Returns the revolution time at full speed in nanoseconds for a selected
+    /// media density and access mode and the density of the inserted disk. A
+    /// drive that senses the disk type selects no speed without a disk and
+    /// returns `None`.
+    pub const fn revolution_nanoseconds(
+        &self,
+        density: MediaDensity,
+        access_mode: AccessMode,
+        disk: Option<MediaDensity>,
+    ) -> Option<u64> {
+        let density = if self.senses_disk_type {
+            match disk {
+                Some(MediaDensity::High) => density,
+                Some(MediaDensity::Double) => MediaDensity::Double,
+                None => return None,
+            }
+        } else {
+            density
+        };
+        Some(match (density, access_mode) {
+            (MediaDensity::High, AccessMode::Standard) => self.high_density_revolution_nanoseconds,
+            (MediaDensity::High, AccessMode::HighCapacity) => {
+                self.high_capacity_revolution_nanoseconds
+            }
+            (MediaDensity::Double, AccessMode::Standard | AccessMode::HighCapacity) => {
+                self.double_density_revolution_nanoseconds
+            }
+        })
+    }
+
+    /// Returns whether the drive turns a disk with a revolution time at full
+    /// speed.
+    fn has_revolution_nanoseconds(&self, revolution_nanoseconds: u64) -> bool {
+        [
+            self.high_density_revolution_nanoseconds,
+            self.high_capacity_revolution_nanoseconds,
+            self.double_density_revolution_nanoseconds,
+        ]
+        .contains(&revolution_nanoseconds)
     }
 }
 
@@ -127,6 +170,8 @@ save_state::runtime_state! {
 pub struct SpindleState {
     /// Whether the motor is powered.
     pub motor_on: bool,
+    /// Revolution time at full speed in nanoseconds.
+    pub revolution_nanoseconds: u64,
     /// Drive time of the reference point in nanoseconds.
     pub reference_nanoseconds: u64,
     /// Spindle position at the reference point.
@@ -164,6 +209,9 @@ save_state::runtime_state! {
 pub struct FloppyDriveState {
     /// Spindle motor state.
     pub spindle: SpindleState,
+    /// Drive time from which the drive gives the index and the read data while
+    /// its motor runs, in nanoseconds.
+    pub signal_start_nanoseconds: u64,
     /// Head carriage state.
     pub carriage: CarriageState,
     /// Reads of each weak sector of the medium, keyed by track index and
@@ -460,7 +508,6 @@ impl TrackLayout {
 /// Spindle motor with a linear spin-up ramp and a linear coast-down.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spindle {
-    revolution_nanoseconds: u64,
     spin_up_nanoseconds: u64,
     coast_down_nanoseconds: u64,
     state: SpindleState,
@@ -475,11 +522,11 @@ impl Spindle {
         coast_down_nanoseconds: u64,
     ) -> Self {
         Self {
-            revolution_nanoseconds,
             spin_up_nanoseconds,
             coast_down_nanoseconds,
             state: SpindleState {
                 motor_on: true,
+                revolution_nanoseconds,
                 reference_nanoseconds: 0,
                 reference_position: 0,
                 reference_speed: FULL_SPEED,
@@ -494,11 +541,11 @@ impl Spindle {
         coast_down_nanoseconds: u64,
     ) -> Self {
         Self {
-            revolution_nanoseconds,
             spin_up_nanoseconds,
             coast_down_nanoseconds,
             state: SpindleState {
                 motor_on: false,
+                revolution_nanoseconds,
                 reference_nanoseconds: 0,
                 reference_position: 0,
                 reference_speed: 0,
@@ -532,16 +579,24 @@ impl Spindle {
 
     /// Returns the revolution time at full speed in nanoseconds.
     pub fn revolution_nanoseconds(&self) -> u64 {
-        self.revolution_nanoseconds
+        self.state.revolution_nanoseconds
     }
 
     /// Changes the revolution time at full speed at `now`. The spindle keeps
     /// its position and its fraction of the full speed.
     pub fn set_revolution_nanoseconds(&mut self, revolution_nanoseconds: u64, now: u64) {
-        if self.revolution_nanoseconds != revolution_nanoseconds {
+        if self.state.revolution_nanoseconds != revolution_nanoseconds {
             self.rebase(now, self.state.motor_on);
-            self.revolution_nanoseconds = revolution_nanoseconds;
+            self.state.revolution_nanoseconds = revolution_nanoseconds;
         }
+    }
+
+    /// Powers the motor and turns the spindle at full speed at once at `now`.
+    /// The spindle keeps its position.
+    fn run_at_full_speed(&mut self, revolution_nanoseconds: u64, now: u64) {
+        self.rebase(now, true);
+        self.state.reference_speed = FULL_SPEED;
+        self.state.revolution_nanoseconds = revolution_nanoseconds;
     }
 
     /// Returns whether the motor is powered.
@@ -560,7 +615,7 @@ impl Spindle {
         let elapsed = now.saturating_sub(self.state.reference_nanoseconds);
         let travelled = self.equivalent_nanoseconds(elapsed)
             * u128::from(POSITION_UNITS_PER_REVOLUTION)
-            / u128::from(self.revolution_nanoseconds);
+            / u128::from(self.state.revolution_nanoseconds);
         self.state.reference_position + travelled as u64
     }
 
@@ -571,7 +626,7 @@ impl Spindle {
             return Some(self.state.reference_nanoseconds);
         }
         let distance = u128::from(position - self.state.reference_position);
-        let needed = (distance * u128::from(self.revolution_nanoseconds))
+        let needed = (distance * u128::from(self.state.revolution_nanoseconds))
             .div_ceil(u128::from(POSITION_UNITS_PER_REVOLUTION));
         let ramp_end = self.ramp_end_nanoseconds();
         let ramp_travel = self.equivalent_nanoseconds(ramp_end);
@@ -598,14 +653,14 @@ impl Spindle {
 
     /// Returns the whole byte cells of one revolution at full speed.
     pub fn cells_per_revolution(&self, bytes_per_second: u32) -> u32 {
-        (u128::from(self.revolution_nanoseconds) * u128::from(bytes_per_second)
+        (u128::from(self.state.revolution_nanoseconds) * u128::from(bytes_per_second)
             / NANOSECONDS_PER_SECOND) as u32
     }
 
     /// Returns the angle of a byte cell past the index in position units.
     pub fn cell_position(&self, cell: u32, bytes_per_second: u32) -> u64 {
         (u128::from(cell) * u128::from(POSITION_UNITS_PER_REVOLUTION) * NANOSECONDS_PER_SECOND
-            / (u128::from(bytes_per_second) * u128::from(self.revolution_nanoseconds)))
+            / (u128::from(bytes_per_second) * u128::from(self.state.revolution_nanoseconds)))
             as u64
     }
 
@@ -617,6 +672,7 @@ impl Spindle {
         let speed = self.speed_after(now - self.state.reference_nanoseconds);
         self.state = SpindleState {
             motor_on,
+            revolution_nanoseconds: self.state.revolution_nanoseconds,
             reference_nanoseconds: now,
             reference_position: position,
             reference_speed: speed,
@@ -696,13 +752,15 @@ impl Spindle {
 pub struct FloppyDrive {
     model: DriveModel,
     spindle: Spindle,
+    signal_start_nanoseconds: u64,
     carriage: CarriageState,
     weak_reads: BTreeMap<(u32, u32), u32>,
 }
 
 impl FloppyDrive {
     /// Creates a drive whose spindle turns at the full speed of double density
-    /// from drive time zero and whose head stands on cylinder 0.
+    /// from drive time zero without a signal hold. The head stands on
+    /// cylinder 0.
     pub fn spinning(model: DriveModel) -> Self {
         Self::with_spindle(
             model,
@@ -732,6 +790,7 @@ impl FloppyDrive {
         Self {
             model,
             spindle,
+            signal_start_nanoseconds: 0,
             carriage: CarriageState {
                 rotor_step: 0,
                 phase_step: 0,
@@ -749,6 +808,7 @@ impl FloppyDrive {
     pub fn capture_state(&self) -> FloppyDriveState {
         FloppyDriveState {
             spindle: self.spindle.state().clone(),
+            signal_start_nanoseconds: self.signal_start_nanoseconds,
             carriage: self.carriage.clone(),
             weak_reads: self.weak_reads.clone(),
         }
@@ -759,6 +819,14 @@ impl FloppyDrive {
         &self,
         state: &FloppyDriveState,
     ) -> Result<(), save_state::StateValidationError> {
+        if !self
+            .model
+            .has_revolution_nanoseconds(state.spindle.revolution_nanoseconds)
+        {
+            return Err(save_state::StateValidationError::new(
+                "floppy spindle speed is unknown to the drive",
+            ));
+        }
         if state.spindle.reference_speed > FULL_SPEED {
             return Err(save_state::StateValidationError::new(
                 "floppy spindle speed exceeds the full speed",
@@ -769,6 +837,15 @@ impl FloppyDrive {
         {
             return Err(save_state::StateValidationError::new(
                 "floppy spindle reference is out of range",
+            ));
+        }
+        let last_signal_start = match self.model.signal_hold_nanoseconds {
+            0 => 0,
+            hold => state.spindle.reference_nanoseconds.saturating_add(hold),
+        };
+        if state.signal_start_nanoseconds > last_signal_start {
+            return Err(save_state::StateValidationError::new(
+                "floppy drive signal start is out of range",
             ));
         }
         let phase_range = self.phase_range();
@@ -788,6 +865,7 @@ impl FloppyDrive {
     /// Restores the runtime state.
     pub fn restore_state(&mut self, state: FloppyDriveState) {
         self.spindle.restore_state(state.spindle);
+        self.signal_start_nanoseconds = state.signal_start_nanoseconds;
         self.carriage = state.carriage;
         self.weak_reads = state.weak_reads;
     }
@@ -818,15 +896,70 @@ impl FloppyDrive {
         &self.spindle
     }
 
-    /// Turns the spindle at the speed of a media density from `now` on.
-    pub fn set_media_density(&mut self, density: MediaDensity, now: u64) {
-        self.spindle
-            .set_revolution_nanoseconds(self.model.revolution_nanoseconds(density), now);
+    /// Selects the spindle speed from `now` on. `disk` holds the density of
+    /// the inserted disk. An empty drive that senses the disk type keeps its
+    /// speed. A speed change with a running motor begins a signal hold.
+    pub fn select_speed(
+        &mut self,
+        density: MediaDensity,
+        access_mode: AccessMode,
+        disk: Option<MediaDensity>,
+        now: u64,
+    ) {
+        let present = self.spindle.revolution_nanoseconds();
+        let selected = self
+            .model
+            .revolution_nanoseconds(density, access_mode, disk)
+            .unwrap_or(present);
+        if selected == present {
+            return;
+        }
+        self.spindle.set_revolution_nanoseconds(selected, now);
+        if self.spindle.motor_on() {
+            self.hold_signals(now);
+        }
     }
 
-    /// Powers the spindle motor at `now`.
+    /// Powers the motor and turns the spindle at the full selected speed at
+    /// once at `now`, without a signal hold. The selection follows
+    /// [`Self::select_speed`].
+    pub fn run_at_selected_speed(
+        &mut self,
+        density: MediaDensity,
+        access_mode: AccessMode,
+        disk: Option<MediaDensity>,
+        now: u64,
+    ) {
+        let selected = self
+            .model
+            .revolution_nanoseconds(density, access_mode, disk)
+            .unwrap_or(self.spindle.revolution_nanoseconds());
+        self.spindle.run_at_full_speed(selected, now);
+        self.signal_start_nanoseconds = 0;
+    }
+
+    /// Withholds the index and the read data from `now` for the signal hold of
+    /// the drive model.
+    fn hold_signals(&mut self, now: u64) {
+        if self.model.signal_hold_nanoseconds > 0 {
+            self.signal_start_nanoseconds = now.saturating_add(self.model.signal_hold_nanoseconds);
+        }
+    }
+
+    /// Returns the drive time from which the drive gives the index and the read
+    /// data. A drive with a signal hold gives none while its motor is off and
+    /// returns `None`.
+    pub fn signal_start(&self) -> Option<u64> {
+        (self.model.signal_hold_nanoseconds == 0 || self.spindle.motor_on())
+            .then_some(self.signal_start_nanoseconds)
+    }
+
+    /// Powers the spindle motor at `now`. A stopped motor begins a signal hold.
     pub fn start_motor(&mut self, now: u64) {
-        self.spindle.start_motor(now);
+        if !self.spindle.motor_on() {
+            self.spindle.start_motor(now);
+            self.hold_signals(now);
+        }
     }
 
     /// Cuts the spindle motor power at `now`.
@@ -1191,6 +1324,10 @@ mod tests {
         far_pulse.carriage.last_step_nanoseconds = MAX_STATE_TIME_OR_POSITION + 1;
         let mut far_phase = valid.clone();
         far_phase.carriage.phase_step = i32::MIN;
+        let mut unknown_speed = valid.clone();
+        unknown_speed.spindle.revolution_nanoseconds = 0;
+        let mut far_signal_start = valid.clone();
+        far_signal_start.signal_start_nanoseconds = 1;
         for state in [
             far_position,
             far_time,
@@ -1198,6 +1335,8 @@ mod tests {
             past_last_cylinder,
             far_pulse,
             far_phase,
+            unknown_speed,
+            far_signal_start,
         ] {
             assert!(drive.validate_state(&state).is_err(), "{state:?}");
         }
@@ -1402,22 +1541,181 @@ mod tests {
     }
 
     #[test]
-    fn the_revolution_time_follows_the_media_density() {
-        let cases = [
-            (FD1155D, MediaDensity::High, 166_666_000),
-            (FD1155D, MediaDensity::Double, 166_666_000),
-            (FD1155D_DUAL_SPEED, MediaDensity::High, 166_666_000),
-            (FD1155D_DUAL_SPEED, MediaDensity::Double, 200_000_000),
-        ];
-        for (model, density, expected) in cases {
-            let mut drive = FloppyDrive::spinning(model);
-            drive.set_media_density(density, 0);
-            assert_eq!(drive.spindle().revolution_nanoseconds(), expected);
+    fn a_signal_start_past_the_hold_from_the_spindle_reference_fails_validation() {
+        const START: u64 = 1_000_000_000;
+        let mut drive = FloppyDrive::stopped(FD235HG);
+        drive.start_motor(START);
+        let mut state = drive.capture_state();
+        assert_eq!(state.signal_start_nanoseconds, START + 484_200_000);
+        assert!(drive.validate_state(&state).is_ok());
+        state.signal_start_nanoseconds += 1;
+        assert!(drive.validate_state(&state).is_err());
+    }
+
+    /// Every selection of a media density and an access mode.
+    const SELECTIONS: [(MediaDensity, AccessMode); 4] = [
+        (MediaDensity::High, AccessMode::Standard),
+        (MediaDensity::High, AccessMode::HighCapacity),
+        (MediaDensity::Double, AccessMode::Standard),
+        (MediaDensity::Double, AccessMode::HighCapacity),
+    ];
+
+    /// Revolution time at 360 rpm.
+    const FAST: u64 = 166_666_000;
+
+    /// Revolution time at 300 rpm.
+    const SLOW: u64 = 200_000_000;
+
+    #[test]
+    fn the_revolution_time_follows_the_selection_and_the_sensed_disk() {
+        use MediaDensity::{Double, High};
+        let every_disk = [None, Some(High), Some(Double)];
+        for (model, disks, expected) in [
+            (FD1155D, &every_disk[..], [FAST; 4]),
+            (FD1155D_DUAL_SPEED, &every_disk, [FAST, FAST, SLOW, SLOW]),
+            (FD235HG, &[Some(High)], [FAST, SLOW, SLOW, SLOW]),
+            (FD235HG, &[Some(Double)], [SLOW; 4]),
+        ] {
+            for &disk in disks {
+                for ((density, access_mode), expected) in SELECTIONS.into_iter().zip(expected) {
+                    let mut drive = FloppyDrive::spinning(model);
+                    drive.select_speed(density, access_mode, disk, 0);
+                    assert_eq!(
+                        drive.spindle().revolution_nanoseconds(),
+                        expected,
+                        "{density:?} {access_mode:?} {disk:?}"
+                    );
+                    assert!(
+                        drive
+                            .spindle()
+                            .position_at(expected)
+                            .abs_diff(POSITION_UNITS_PER_REVOLUTION)
+                            <= 1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_fd235hg_keeps_its_speed() {
+        for (present, revolution) in [
+            (AccessMode::Standard, FAST),
+            (AccessMode::HighCapacity, SLOW),
+        ] {
+            for (density, access_mode) in SELECTIONS {
+                let mut drive = FloppyDrive::spinning(FD235HG);
+                let disk = Some(MediaDensity::High);
+                drive.run_at_selected_speed(MediaDensity::High, present, disk, 0);
+                drive.select_speed(density, access_mode, None, 1_000_000);
+                assert_eq!(drive.spindle().revolution_nanoseconds(), revolution);
+                assert_eq!(drive.signal_start(), Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_motor_start_holds_the_signals_until_the_disk_has_full_speed() {
+        const START: u64 = 1_000_000_000;
+        const HOLD: u64 = 484_200_000;
+        const SHORT_PAUSE: u64 = 50_000_000;
+        let mut drive = FloppyDrive::stopped(FD235HG);
+        assert_eq!(drive.signal_start(), None);
+        drive.start_motor(START);
+        let signal_start = START + HOLD;
+        assert_eq!(drive.signal_start(), Some(signal_start));
+        drive.start_motor(START + 1_000_000);
+        assert_eq!(drive.signal_start(), Some(signal_start), "the motor runs");
+        let travelled = drive.spindle().position_at(signal_start + SLOW)
+            - drive.spindle().position_at(signal_start);
+        assert!(travelled.abs_diff(POSITION_UNITS_PER_REVOLUTION) <= 1);
+
+        let mut drive = FloppyDrive::spinning(FD235HG);
+        assert_eq!(drive.signal_start(), Some(0));
+        drive.stop_motor(START);
+        assert_eq!(drive.signal_start(), None);
+        drive.start_motor(START + SHORT_PAUSE);
+        assert_eq!(drive.signal_start(), Some(START + SHORT_PAUSE + HOLD));
+    }
+
+    #[test]
+    fn only_a_change_of_the_revolution_time_with_a_running_motor_holds_the_signals() {
+        use AccessMode::{HighCapacity, Standard};
+        use MediaDensity::{Double, High};
+        const CHANGE: u64 = 1_000_000_000;
+        let held = CHANGE + 484_200_000;
+        for (disk, before, after, signal_start) in [
+            (High, (High, Standard), (High, HighCapacity), held),
+            (High, (High, HighCapacity), (High, Standard), held),
+            (High, (Double, Standard), (High, Standard), held),
+            (High, (High, Standard), (High, Standard), 0),
+            (High, (High, HighCapacity), (Double, Standard), 0),
+            (Double, (High, HighCapacity), (Double, Standard), 0),
+            (Double, (High, Standard), (Double, Standard), 0),
+            (Double, (Double, Standard), (High, Standard), 0),
+            (Double, (High, Standard), (High, HighCapacity), 0),
+        ] {
+            let mut drive = FloppyDrive::spinning(FD235HG);
+            drive.run_at_selected_speed(before.0, before.1, Some(disk), 0);
+            drive.select_speed(after.0, after.1, Some(disk), CHANGE);
+            drive.select_speed(after.0, after.1, Some(disk), CHANGE + 1_000_000);
             assert_eq!(
-                drive.spindle().position_at(expected),
-                POSITION_UNITS_PER_REVOLUTION
+                drive.signal_start(),
+                Some(signal_start),
+                "{disk:?} disk from {before:?} to {after:?}"
             );
         }
+
+        let mut drive = FloppyDrive::stopped(FD235HG);
+        drive.select_speed(High, Standard, Some(High), CHANGE);
+        assert_eq!(drive.signal_start(), None);
+        drive.start_motor(2 * CHANGE);
+        assert_eq!(drive.signal_start(), Some(2 * CHANGE + 484_200_000));
+    }
+
+    #[test]
+    fn a_drive_without_a_hold_gives_its_signals_at_all_times() {
+        let mut drive = FloppyDrive::stopped(FD1155D_DUAL_SPEED);
+        assert_eq!(drive.signal_start(), Some(0));
+        drive.start_motor(1_000_000);
+        assert_eq!(drive.signal_start(), Some(0));
+        drive.select_speed(MediaDensity::High, AccessMode::Standard, None, 2_000_000);
+        assert_eq!(drive.signal_start(), Some(0));
+        drive.stop_motor(3_000_000);
+        assert_eq!(drive.signal_start(), Some(0));
+    }
+
+    #[test]
+    fn a_drive_runs_at_the_selected_speed_at_once() {
+        const START: u64 = 300_000_000;
+        for mut drive in [
+            FloppyDrive::spinning(FD235HG),
+            FloppyDrive::stopped(FD235HG),
+        ] {
+            let position = drive.spindle().position_at(START);
+            let disk = Some(MediaDensity::High);
+            drive.run_at_selected_speed(MediaDensity::High, AccessMode::Standard, disk, START);
+            assert_eq!(drive.signal_start(), Some(0));
+            assert_eq!(drive.spindle().position_at(START), position);
+            assert_eq!(
+                drive.spindle().position_at(START + FAST),
+                position + POSITION_UNITS_PER_REVOLUTION
+            );
+        }
+    }
+
+    #[test]
+    fn a_restored_drive_keeps_its_speed_and_its_signal_hold() {
+        let mut drive = FloppyDrive::spinning(FD235HG);
+        let disk = Some(MediaDensity::High);
+        drive.select_speed(MediaDensity::High, AccessMode::Standard, disk, 1_000_000);
+        let encoded = save_state::encode_runtime_state(&drive.capture_state());
+        let state =
+            save_state::decode_runtime_state::<FloppyDriveState>(&encoded, 1 << 16).unwrap();
+        let mut restored = FloppyDrive::stopped(FD235HG);
+        assert!(restored.validate_state(&state).is_ok());
+        restored.restore_state(state);
+        assert_eq!(restored, drive);
     }
 
     #[test]
@@ -1427,7 +1725,7 @@ mod tests {
             let mut drive = FloppyDrive::stopped(FD1155D_DUAL_SPEED);
             drive.start_motor(0);
             let before = drive.spindle().position_at(change);
-            drive.set_media_density(MediaDensity::High, change);
+            drive.select_speed(MediaDensity::High, AccessMode::Standard, None, change);
             assert_eq!(drive.spindle().position_at(change), before);
 
             let at_speed = change + spin_up;
@@ -1438,7 +1736,7 @@ mod tests {
 
             let back = at_speed + revolution;
             let before = drive.spindle().position_at(back);
-            drive.set_media_density(MediaDensity::Double, back);
+            drive.select_speed(MediaDensity::Double, AccessMode::Standard, None, back);
             assert_eq!(drive.spindle().position_at(back), before);
         }
     }
@@ -1491,6 +1789,21 @@ mod tests {
             574 + 84
         );
         assert!(sectors[14].crc_end < 10_416);
+    }
+
+    #[test]
+    fn layout_of_eighteen_512_byte_sectors_fits_a_revolution_at_300_rpm() {
+        let spindle = Spindle::at_speed(FD235HG.high_capacity_revolution_nanoseconds, 0, 0);
+        let cells = spindle.cells_per_revolution(HIGH_DENSITY_MFM_BYTES_PER_SECOND);
+        assert_eq!(cells, 12_500);
+        let layout = TrackLayout::standard(&uniform_sectors(TrackEncoding::Mfm, 18, 2), cells);
+        let sectors = layout.sectors();
+        assert_eq!(sectors[0].id_address_mark, 158);
+        for pair in sectors.windows(2) {
+            assert_eq!(pair[1].id_address_mark - pair[0].id_address_mark, 574 + 84);
+        }
+        assert_eq!(sectors[17].crc_end, 158 + 17 * 658 + 562);
+        assert!(sectors[17].crc_end < cells);
     }
 
     #[test]

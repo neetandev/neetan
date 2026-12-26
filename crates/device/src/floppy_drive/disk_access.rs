@@ -103,7 +103,7 @@ pub struct DriveWait {
     /// Spindle position at which the wait ends.
     pub position: Option<u64>,
     /// Whether the wait has no end: the spindle stops ahead of the position,
-    /// or the drive holds no disk.
+    /// the drive holds no disk, or a stopped motor withholds the signals.
     pub held: bool,
 }}
 
@@ -137,8 +137,9 @@ impl DriveWait {
         }
     }
 
-    /// Creates a wait for a disk.
-    pub fn for_disk() -> Self {
+    /// Creates a wait for a change of the drive: a disk that arrives or a
+    /// motor start.
+    pub fn for_drive_change() -> Self {
         Self {
             time_nanoseconds: 0,
             position: None,
@@ -146,8 +147,8 @@ impl DriveWait {
         }
     }
 
-    /// Returns whether the wait needs a disk to arrive.
-    pub fn awaits_disk(&self) -> bool {
+    /// Returns whether the wait needs a disk to arrive or the motor to start.
+    pub fn awaits_drive_change(&self) -> bool {
         self.held && self.position.is_none()
     }
 

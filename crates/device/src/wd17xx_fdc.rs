@@ -489,7 +489,6 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
                 state.drive_select,
                 self.drive_time(now),
                 transfers_bytes,
-                media_density,
             )?;
         }
         let command_type = match state.command_type {
@@ -557,7 +556,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.transfer_result_status = state.transfer_result_status;
         self.presence = state.presence;
         if let (Some(engine), Some(rotational)) = (&mut self.rotational, state.rotational) {
-            engine.restore_state(rotational, media_density);
+            engine.restore_state(rotational);
         }
         Ok(())
     }
