@@ -34,7 +34,7 @@ mod models;
 
 use std::collections::BTreeMap;
 
-pub use models::{FD1155D, FD1155D_DUAL_SPEED};
+pub use models::{FD235HG, FD1155D, FD1155D_DUAL_SPEED};
 
 /// Spindle position units per revolution (32 fraction bits).
 pub const POSITION_UNITS_PER_REVOLUTION: u64 = 1 << 32;
@@ -76,6 +76,9 @@ pub struct DriveModel {
     /// Revolution time at full speed for high density (2HD) media in
     /// nanoseconds.
     pub high_density_revolution_nanoseconds: u64,
+    /// Revolution time at full speed for high density media in the 1.44 MB
+    /// format, in nanoseconds.
+    pub high_capacity_revolution_nanoseconds: u64,
     /// Revolution time at full speed for double density (2DD and 2D) media in
     /// nanoseconds.
     pub double_density_revolution_nanoseconds: u64,
@@ -84,6 +87,9 @@ pub struct DriveModel {
     /// Time from full speed to standstill after the motor stops, in
     /// nanoseconds.
     pub coast_down_nanoseconds: u64,
+    /// Time after a motor start or a change of the revolution time in which
+    /// the drive withholds the index and the read data, in nanoseconds.
+    pub signal_hold_nanoseconds: u64,
     /// Bit rate of high density (2HD) media in bits per second.
     pub high_density_bits_per_second: u32,
     /// Bit rate of double density (2DD and 2D) media in bits per second.
@@ -1313,6 +1319,74 @@ mod tests {
         assert_eq!(drive.cylinder_at(last), FD1155D.last_cylinder);
         drive.place_head(200);
         assert_eq!(drive.resting_cylinder(), FD1155D.last_cylinder);
+    }
+
+    /// Sends 40 step pulses `period` apart from rest at `start` and returns the
+    /// cylinder on which the FD-235HG comes to rest.
+    fn fd235hg_seek_end(start: u8, direction: StepDirection, period: u64) -> u8 {
+        let mut drive = FloppyDrive::spinning(FD235HG);
+        drive.place_head(start);
+        for pulse in 0..40 {
+            drive.step_pulse(pulse * period, direction);
+        }
+        drive.resting_cylinder()
+    }
+
+    #[test]
+    fn fd235hg_carriage_reproduces_the_measured_end_cylinders() {
+        for period in [2_270_000, 2_300_000, 2_500_000, 3_000_000, 4_000_000] {
+            assert_eq!(fd235hg_seek_end(0, StepDirection::Inward, period), 40);
+            assert_eq!(fd235hg_seek_end(60, StepDirection::Outward, period), 20);
+        }
+    }
+
+    #[test]
+    fn fd235hg_carriage_stops_at_cylinder_81_and_settles_after_the_last_step() {
+        let mut drive = FloppyDrive::spinning(FD235HG);
+        drive.place_head(76);
+        for pulse in 0..8 {
+            drive.step_pulse(pulse * 10_000_000, StepDirection::Inward);
+        }
+        assert_eq!(drive.resting_cylinder(), 81);
+
+        let mut drive = FloppyDrive::spinning(FD235HG);
+        let last = pulse_inward(&mut drive, 70, 3_000_000);
+        assert_eq!(drive.resting_cylinder(), 70);
+        assert_eq!(drive.settle_until(), last + 14_600_000);
+    }
+
+    /// Pauses the motor of a spindle at full speed for `pause` nanoseconds and
+    /// returns the delay of the index after the restart in nanoseconds.
+    fn fd235hg_restart_delay(pause: u64) -> u64 {
+        let revolution = FD235HG.high_density_revolution_nanoseconds;
+        let mut spindle = Spindle::at_speed(
+            revolution,
+            FD235HG.spin_up_nanoseconds,
+            FD235HG.coast_down_nanoseconds,
+        );
+        spindle.stop_motor(revolution);
+        spindle.start_motor(revolution + pause);
+        let revolutions = 20;
+        let index = spindle
+            .time_at_position(revolutions * POSITION_UNITS_PER_REVOLUTION)
+            .unwrap();
+        index - revolutions * revolution
+    }
+
+    #[test]
+    fn fd235hg_restart_delays_the_index_as_measured() {
+        let short_pause = fd235hg_restart_delay(20_000_000);
+        assert!(
+            (1_000_000..=6_200_000).contains(&short_pause),
+            "delay {short_pause} after a pause of 20 ms"
+        );
+        for pause in [1_000_000_000, 2_000_000_000] {
+            let delay = fd235hg_restart_delay(pause);
+            assert!(
+                (pause - 12_000_000..=pause).contains(&delay),
+                "delay {delay} after a pause of {pause}"
+            );
+        }
     }
 
     #[test]
