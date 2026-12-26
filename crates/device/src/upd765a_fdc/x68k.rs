@@ -7,23 +7,42 @@ const AUXILIARY_SET_STANDBY: u8 = 0x35;
 /// X68000 auxiliary command that leaves standby.
 const AUXILIARY_RESET_STANDBY: u8 = 0x34;
 
+/// Command of the X68000 auxiliary command register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuxiliaryCommand {
+    /// SOFTWARE RESET.
+    SoftwareReset,
+    /// SET STANDBY.
+    SetStandby,
+    /// RESET STANDBY.
+    ResetStandby,
+}
+
 impl Upd765aFdc {
-    /// Writes the X68000 auxiliary command register.
-    pub fn write_auxiliary_command(&mut self, value: u8) {
+    /// Writes the X68000 auxiliary command register. SOFTWARE RESET also ends
+    /// the standby. Returns the command, or `None` for an unknown value.
+    pub fn write_auxiliary_command(&mut self, value: u8) -> Option<AuxiliaryCommand> {
         match value {
             AUXILIARY_RESET => {
                 self.write_control(CTRL_RESET);
                 self.write_control(0);
+                Some(AuxiliaryCommand::SoftwareReset)
             }
-            AUXILIARY_SET_STANDBY => self.standby = true,
-            AUXILIARY_RESET_STANDBY => self.standby = false,
-            _ => {}
+            AUXILIARY_SET_STANDBY => {
+                self.state.standby = true;
+                Some(AuxiliaryCommand::SetStandby)
+            }
+            AUXILIARY_RESET_STANDBY => {
+                self.state.standby = false;
+                Some(AuxiliaryCommand::ResetStandby)
+            }
+            _ => None,
         }
     }
 
     /// Returns whether the X68000 controller is in standby.
     pub fn standby(&self) -> bool {
-        self.standby
+        self.state.standby
     }
 
     /// Updates which X68000 drives report ready.
