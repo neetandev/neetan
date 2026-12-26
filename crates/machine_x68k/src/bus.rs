@@ -354,6 +354,8 @@ pub struct X68kBus<T: TraceSink = NoTrace> {
     spc: Mb89352Spc,
     spc_irq_line: bool,
     floppy_drives: [Option<MountedFloppy>; 4],
+    /// The failed writes of the disks that the guest ejected.
+    guest_eject_result: Result<(), common::FlushError>,
     /// Sticky flag of a floppy sector or track data transfer.
     floppy_access: common::DriveAccessFlag,
     opm: OpnFm<Ym2151>,
@@ -478,6 +480,7 @@ impl<T: TraceSink> X68kBus<T> {
             spc: Mb89352Spc::new(cpu_clock_hz),
             spc_irq_line: false,
             floppy_drives: [None, None, None, None],
+            guest_eject_result: Ok(()),
             floppy_access: common::DriveAccessFlag::new(),
             opm: OpnFm::new(model.cpu_clock_hz(cpu_mode), OPM_CLOCK_HZ),
             adpcm: Msm6258::new(cycle_clock),

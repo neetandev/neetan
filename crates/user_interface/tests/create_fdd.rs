@@ -1,7 +1,9 @@
 //! Tests for the `neetan create-fdd` subcommand geometries.
 
 use common::temporary::TemporaryFolder;
-use device::floppy::{FLOPPY_EXTENSIONS, FddType, d88::D88MediaType, load_floppy_image};
+use device::floppy::{
+    FLOPPY_EXTENSIONS, FddType, d88::D88MediaType, file::read_floppy_file, load_floppy_image,
+};
 use user_interface::create::create_fdd_image;
 
 #[test]
@@ -217,4 +219,26 @@ fn rejects_the_extensions_of_other_types() {
             assert!(!path.exists(), "{fdd_type:?} {extension}");
         }
     }
+}
+
+/// Verifies that a compression ending gives a smaller file with the same image, and that the
+/// extension before it still selects the format.
+#[test]
+fn creates_compressed_floppies() {
+    let folder = TemporaryFolder::new("create_fdd_compressed");
+    for name in ["image.d88", "image.fdi", "image.img"] {
+        let plain = folder.path().join(name);
+        create_fdd_image(&plain, FddType::Hd2Fmt144).expect("create plain image");
+        let expected = read_floppy_file(&plain).expect("read plain image");
+        for compression in ["lz", "gz", "zst"] {
+            let path = folder.path().join(format!("{name}.{compression}"));
+            create_fdd_image(&path, FddType::Hd2Fmt144).expect("create compressed image");
+            assert_eq!(read_floppy_file(&path).as_ref(), Ok(&expected), "{name}");
+            let size = std::fs::metadata(&path).expect("file exists").len();
+            assert!(size < 65_536, "{name}.{compression} has {size} bytes");
+        }
+    }
+    let wrong = folder.path().join("image.hdi.gz");
+    create_fdd_image(&wrong, FddType::Hd2).expect_err("wrong extension");
+    assert!(!wrong.exists());
 }

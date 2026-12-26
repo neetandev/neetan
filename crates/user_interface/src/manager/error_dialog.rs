@@ -60,16 +60,16 @@ pub(super) const CANCEL_ID: &str = "error cancel";
 /// The id of the button that saves over a game file that changed outside the manager.
 pub(super) const OVERWRITE_ID: &str = "error overwrite";
 
+/// The id of the button that discards the pending writes of the disks.
+const DISCARD_ID: &str = "error discard";
+
 /// The hint of the OK button.
 const OK_HINT: HintText = HintText::new(ACTIVATE_KEYS, common::OK);
 
 /// The hint of the focused cancel button.
 const CANCEL_HINT: HintText = HintText::new(ACTIVATE_KEYS, common::CANCEL);
 
-/// The hint of the focused overwrite button.
-const OVERWRITE_HINT: HintText = HintText::new(ACTIVATE_KEYS, errors::OVERWRITE);
-
-/// The hint of cancel beside the focused overwrite button.
+/// The hint of cancel beside the focused danger button.
 const CANCEL_KEYS_HINT: HintText = HintText::new(CANCEL_KEYS, common::CANCEL);
 
 /// The id of the modal layer of the dialog.
@@ -103,6 +103,8 @@ pub(crate) enum ErrorMessage {
     Edit,
     /// The dialog closes to save the changes of the editor over its game file.
     Overwrite,
+    /// The dialog closes to repeat its disk change without the pending writes.
+    Discard,
 }
 
 /// The result of an error dialog that closes with a request to its owner.
@@ -112,6 +114,51 @@ pub(crate) enum ErrorChoice {
     Edit,
     /// Save the changes of the editor over the game file of the dialog.
     Overwrite,
+    /// Repeat the cancelled disk change and discard the pending writes.
+    Discard,
+}
+
+/// The danger button of a dialog that shows it beside Cancel.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum DangerButton {
+    /// Saves over a game file that changed outside the manager.
+    Overwrite,
+    /// Discards the pending writes of the disks.
+    Discard,
+}
+
+impl DangerButton {
+    /// The id of the button.
+    fn id(self) -> UiId {
+        UiId::from(match self {
+            Self::Overwrite => OVERWRITE_ID,
+            Self::Discard => DISCARD_ID,
+        })
+    }
+
+    /// The key of the label of the button.
+    fn label(self) -> Key {
+        match self {
+            Self::Overwrite => errors::OVERWRITE,
+            Self::Discard => errors::DISCARD_CHANGES,
+        }
+    }
+
+    /// The icon of the button.
+    fn icon(self) -> Icon {
+        match self {
+            Self::Overwrite => Icon::Check,
+            Self::Discard => Icon::Delete,
+        }
+    }
+
+    /// The answer of the button.
+    fn message(self) -> ErrorMessage {
+        match self {
+            Self::Overwrite => ErrorMessage::Overwrite,
+            Self::Discard => ErrorMessage::Discard,
+        }
+    }
 }
 
 /// The game file that an error dialog opens in the editor.
@@ -136,9 +183,8 @@ pub(crate) struct ErrorDialog {
     detail: ErrorDetail,
     /// The game file that the dialog offers to open in the editor.
     edit: Option<EditTarget>,
-    /// Whether the dialog offers to save over a game file that changed
-    /// outside the manager. It shows Cancel and Overwrite in place of OK.
-    overwrite: bool,
+    /// The danger button that the dialog shows with Cancel in place of OK.
+    danger: Option<DangerButton>,
     /// The sentence of the event in the catalog of the last pass.
     message_text: TextBuffer<()>,
     /// The error text in the catalog of the last pass.
@@ -158,7 +204,7 @@ impl ErrorDialog {
             event,
             detail,
             edit: None,
-            overwrite: false,
+            danger: None,
             message_text: TextBuffer::new(),
             detail_text: TextBuffer::new(),
             message_lines: WrappedText::new(),
@@ -218,7 +264,7 @@ impl ErrorDialog {
     /// to the editor, and Overwrite saves over the file.
     pub(crate) fn changed_outside(subject: &EditedFile, shown: &str) -> Self {
         Self {
-            overwrite: true,
+            danger: Some(DangerButton::Overwrite),
             ..Self::new(
                 editor_titles(subject).1,
                 ErrorEvent::ChangedOutside(subject.clone()),
@@ -271,6 +317,20 @@ impl ErrorDialog {
         )
     }
 
+    /// The dialog of a disk change that was cancelled because the write back
+    /// of the disk images failed with `error`. Cancel keeps the disks with
+    /// their changes, and Discard repeats the disk change without them.
+    pub(crate) fn disk_change_cancelled(error: &FlushError) -> Self {
+        Self {
+            danger: Some(DangerButton::Discard),
+            ..Self::new(
+                errors::MEDIA_NOT_SAVED_TITLE,
+                ErrorEvent::DiskChangeCancelled,
+                ErrorDetail::Error(error.to_string()),
+            )
+        }
+    }
+
     /// The dialog of the game `name` whose file at the shown path `path`
     /// was not removed with the error `error` of the operating system.
     pub(crate) fn delete_failed(name: &str, path: String, error: String) -> Self {
@@ -289,11 +349,12 @@ impl ErrorDialog {
     /// The hints of the status line while the dialog is open. The focused
     /// button gives the first hint, and Esc and B cancel.
     pub(crate) fn hints(&self, context: &UiContext) -> HintTexts {
-        if !self.overwrite {
+        let Some(danger) = self.danger else {
             return HintTexts::from([OK_HINT]);
-        }
-        if context.focused() == Some(UiId::from(OVERWRITE_ID)) {
-            HintTexts::from([OVERWRITE_HINT, CANCEL_KEYS_HINT])
+        };
+        if context.focused() == Some(danger.id()) {
+            let hint = HintText::new(ACTIVATE_KEYS, danger.label());
+            HintTexts::from([hint, CANCEL_KEYS_HINT])
         } else {
             HintTexts::from([CANCEL_HINT])
         }
@@ -428,8 +489,8 @@ impl ErrorDialog {
         );
 
         let footer = response.content.cut_bottom(theme.control_height).0;
-        if self.overwrite {
-            return Self::overwrite_buttons(context, footer, response.closed);
+        if let Some(danger) = self.danger {
+            return Self::danger_buttons(context, footer, danger, response.closed);
         }
         let ok = Button::new(ok_id, catalog.text(common::OK)).kind(ButtonKind::Primary);
         let (ok_area, rest) = footer.cut_right(ok.width(context));
@@ -448,22 +509,23 @@ impl ErrorDialog {
         }
     }
 
-    /// Draws Cancel and the danger button Overwrite into `footer`. Cancel
-    /// takes the focus first. Returns the answer of the pass, with `closed`
-    /// for the close button and cancel of the modal.
-    fn overwrite_buttons(
+    /// Draws Cancel and the button `danger` into `footer`. Cancel takes the
+    /// focus first. Returns the answer of the pass, with `closed` for the
+    /// close button and cancel of the modal.
+    fn danger_buttons(
         context: &mut UiContext,
         footer: Rect,
+        danger: DangerButton,
         closed: bool,
     ) -> Option<ErrorMessage> {
         let theme = context.theme;
         let cancel_id = UiId::from(CANCEL_ID);
         let catalog = context.catalog;
-        let overwrite = Button::new(OVERWRITE_ID, catalog.text(errors::OVERWRITE))
-            .icon(Icon::Check)
+        let button = Button::new(danger.id(), catalog.text(danger.label()))
+            .icon(danger.icon())
             .kind(ButtonKind::Danger);
         let cancel = Button::new(cancel_id, catalog.text(common::CANCEL));
-        let (overwrite_area, rest) = footer.cut_right(overwrite.width(context));
+        let (button_area, rest) = footer.cut_right(button.width(context));
         let cancel_area = rest
             .cut_right(theme.gap)
             .1
@@ -471,9 +533,9 @@ impl ErrorDialog {
             .0;
         context.default_focus(cancel_id);
         let cancelled = cancel.show(context, cancel_area);
-        let overwritten = overwrite.show(context, overwrite_area);
-        if overwritten {
-            Some(ErrorMessage::Overwrite)
+        let confirmed = button.show(context, button_area);
+        if confirmed {
+            Some(danger.message())
         } else if closed || cancelled {
             Some(ErrorMessage::Close)
         } else {
@@ -515,6 +577,7 @@ impl Component for ErrorDialog {
             ErrorMessage::Close => Status::Closed,
             ErrorMessage::Edit => Status::Done(ErrorChoice::Edit),
             ErrorMessage::Overwrite => Status::Done(ErrorChoice::Overwrite),
+            ErrorMessage::Discard => Status::Done(ErrorChoice::Discard),
         }
     }
 }
@@ -536,6 +599,7 @@ mod tests {
                 LAUNCH_FAILED_TITLE, MEDIA_NOT_SAVED_TITLE, SETTINGS_OPEN_FAILED_TITLE,
                 SETTINGS_SAVE_FAILED_TITLE,
             },
+            repository::repository_languages,
             test_catalog,
         },
     };
@@ -622,6 +686,7 @@ mod tests {
     fn the_media_dialog_lists_the_images_that_were_not_saved() {
         let error = FlushError {
             messages: vec!["first".to_owned(), "second".to_owned()],
+            pending: Vec::new(),
         };
         let dialog = drawn(ErrorDialog::media_not_saved(Some("Edge"), &error));
         assert_eq!(dialog.title(), MEDIA_NOT_SAVED_TITLE);
@@ -853,6 +918,58 @@ mod tests {
         );
         let hints = harness.frame(|context| plain.hints(context));
         assert_eq!(*hints, [OK_HINT]);
+    }
+
+    /// Verifies that the dialog of a cancelled disk change starts on Cancel, and that the discard
+    /// button gives its answer.
+    #[test]
+    fn the_cancelled_disk_change_offers_cancel_and_discard() {
+        let mut harness = GuiHarness::minimum();
+        let mut dialog = ErrorDialog::disk_change_cancelled(&FlushError::pending("denied"));
+        for _ in 0..2 {
+            harness.frame(|context| pass(&mut dialog, context, AREA));
+        }
+        assert_eq!(harness.state.focused(), Some(UiId::from(CANCEL_ID)));
+        harness.input.navigation = Some(Navigation::Right);
+        let labels = harness.frame(|context| {
+            pass(&mut dialog, context, AREA);
+            english_labels(&dialog.hints(context))
+        });
+        assert_eq!(labels, ["Discard changes", "Cancel"]);
+        assert_eq!(harness.state.focused(), Some(UiId::from(DISCARD_ID)));
+        harness.input.confirm = true;
+        assert_eq!(
+            harness.frame(|context| pass(&mut dialog, context, AREA)),
+            Status::Done(ErrorChoice::Discard)
+        );
+    }
+
+    /// Verifies that the text of a cancelled disk change fits into the lines of the message in every
+    /// language.
+    #[test]
+    fn the_cancelled_disk_change_fits_in_every_language() {
+        let mut harness = GuiHarness::minimum();
+        for language in repository_languages() {
+            harness.set_catalog(language.catalog());
+            let mut dialog = ErrorDialog::disk_change_cancelled(&FlushError::pending("denied"));
+            harness.frame(|context| {
+                pass(&mut dialog, context, AREA);
+                let theme = context.theme;
+                let indent = theme.icon_size + theme.gap * ICON_GAP_FACTOR;
+                let width = DIALOG_WIDTH - theme.padding * 2.0 - indent;
+                let text = dialog
+                    .message()
+                    .expect("the pass drew the message")
+                    .to_owned();
+                let mut height =
+                    |lines| WrappedText::new().height(context, &theme.body(), &text, width, lines);
+                assert_eq!(
+                    height(MAXIMUM_MESSAGE_LINES),
+                    height(MAXIMUM_MESSAGE_LINES * 2),
+                    "{text}"
+                );
+            });
+        }
     }
 
     /// The top of the message below the top of the panel in the DESIGN figures.

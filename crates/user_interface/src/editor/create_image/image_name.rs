@@ -4,8 +4,11 @@
 
 use std::path::Path;
 
+use device::floppy::compression::split_compression;
 use gui::ui::TextValue;
-use machine_factory::config::settings::blank_images::{BlankImage, is_blank_image_extension};
+use machine_factory::config::settings::blank_images::{
+    BlankFormat, BlankImage, is_blank_image_extension,
+};
 
 use crate::catalog::{MAXIMUM_FILE_STEM_LENGTH, free_file_name, is_reserved_stem, title_file_stem};
 
@@ -73,16 +76,29 @@ pub(crate) fn default_name(folder: &Path, stem: &str, image: &BlankImage) -> Str
     )
 }
 
+/// Splits `name` before the ending of a compression, for example `save.d88.gz` into `save.d88` and
+/// `.gz`. Only a floppy disk image takes such an ending. Any other name has an empty second part.
+fn split_name<'a>(name: &'a str, image: &BlankImage) -> (&'a str, &'a str) {
+    match (image.format, split_compression(Path::new(name))) {
+        (BlankFormat::Floppy(_), (image_name, Some(_))) => {
+            name.split_at(image_name.as_os_str().len())
+        }
+        (BlankFormat::Floppy(_) | BlankFormat::HardDisk(_), _) => (name, ""),
+    }
+}
+
 /// Returns the edited name `name` after a change of the type to `image`. A trimmed name with
 /// the extension of a blank image takes the default extension of `image`, unless `image` takes
-/// its extension. Any other name stays as typed and gives `None`.
+/// its extension. The ending of a compression stays. Any other name stays as typed and gives
+/// `None`.
 pub(crate) fn followed_name(name: &str, image: &BlankImage) -> Option<String> {
-    let (stem, extension) = name.trim().rsplit_once('.')?;
+    let (image_name, compression) = split_name(name.trim(), image);
+    let (stem, extension) = image_name.rsplit_once('.')?;
     if !is_blank_image_extension(extension) || image.takes_extension(extension) {
         return None;
     }
     let default = image.extensions.first()?;
-    Some(format!("{stem}.{default}"))
+    Some(format!("{stem}.{default}{compression}"))
 }
 
 /// Checks the name `name` of a new image of `image` in `folder`. The trimmed name gives the
@@ -101,7 +117,7 @@ pub(crate) fn check_name(name: &str, folder: &Path, image: &BlankImage) -> NameC
     if is_reserved_stem(&device.to_ascii_lowercase()) {
         return NameCheck::ReservedName;
     }
-    let extension = Path::new(name)
+    let extension = Path::new(split_name(name, image).0)
         .extension()
         .and_then(|extension| extension.to_str());
     if !extension.is_some_and(|extension| image.takes_extension(extension)) {
@@ -211,8 +227,41 @@ mod tests {
             followed_name("save.d88", &MSX_DSK).as_deref(),
             Some("save.dsk")
         );
+        assert_eq!(
+            followed_name("save.dsk.GZ", &MSX_D88).as_deref(),
+            Some("save.d88.GZ")
+        );
+        assert_eq!(followed_name("save.d88.gz", &MSX_D88), None);
+        assert_eq!(followed_name("save.hdi.gz", &SASI), None);
+        assert_eq!(followed_name("notes.txt.gz", &MSX_DSK), None);
         assert_eq!(followed_name("notes.txt", &MSX_DSK), None);
         assert_eq!(followed_name("save", &MSX_DSK), None);
+    }
+
+    /// Verifies that only a floppy disk image takes the ending of a compression.
+    #[test]
+    fn the_check_accepts_compressed_floppies_only() {
+        let folder = TemporaryFolder::new("image_name_compressed");
+        let path = folder.path();
+        for name in ["save.d88.gz", "save.d88.LZ", " save.D88.zst "] {
+            assert_eq!(check_name(name, path, &MSX_D88), NameCheck::Valid, "{name}");
+        }
+        for name in ["save.gz", "save.dsk.gz", "save.d88.gz.gz", "save.d88.zip"] {
+            assert_eq!(
+                check_name(name, path, &MSX_D88),
+                NameCheck::WrongExtension,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            check_name("save.hdi.gz", path, &SASI),
+            NameCheck::WrongExtension
+        );
+        folder.write_file("taken.d88.gz", b"");
+        assert_eq!(
+            check_name("taken.d88.gz", path, &MSX_D88),
+            NameCheck::FileExists
+        );
     }
 
     /// Verifies every variant of the check in its order.

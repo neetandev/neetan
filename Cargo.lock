@@ -149,13 +149,16 @@ version = "0.1.0"
 dependencies = [
  "chd",
  "common",
+ "deflate",
  "flac",
+ "lzma",
  "munt_oxide",
  "nuked_sc55_oxide",
  "save_state",
  "step_synthesis",
  "test_support",
  "ymfm_oxide",
+ "zstd_oxide",
 ]
 
 [[package]]

@@ -183,9 +183,12 @@ See the joystick-control table in the API index for the `control` vocabulary.
   guest writes included, to `artifact-path` beneath the artifact root. `type` is
   `floppy` or `hdd`. The file keeps the format of the mounted image, and the
   extension of `artifact-path` must name that format (`.d88` for a D88 floppy,
-  `.hdi` for an HDI hard disk). An empty slot or a wrong extension raises
-  `neetan/argument`. Other media types and a machine that cannot read back its
-  image raise `neetan/unsupported`. A failed write raises `neetan/io`.
+  `.hdi` for an HDI hard disk). A floppy path with a second ending `.lz`, `.gz`
+  or `.zst`, such as `disk.d88.gz`, writes a
+  [compressed image](../disk-images.md#compressed-floppy-images). An empty slot
+  or a wrong extension raises `neetan/argument`. Other media types and a machine
+  that cannot read back its image raise `neetan/unsupported`. A failed write
+  raises `neetan/io`.
 - `(media-info machine type slot)` -> media alist or `#f`. Reports `type`,
   `slot`, `format`, `description`, `source`, `private` (the printer output path,
   otherwise `#f`), and `write-protected`. `#f` when the slot is empty.

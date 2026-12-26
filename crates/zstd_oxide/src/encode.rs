@@ -21,7 +21,7 @@ use crate::{
         ZSTD_FRAMEHEADERSIZE_MAX, ZSTD_FRAMEIDSIZE, ZSTD_MAGIC_DICTIONARY, ZSTD_MAGICNUMBER,
         ZSTD_WINDOWLOG_ABSOLUTEMIN, ZSTD_WINDOWLOG_MAX,
     },
-    hash::highbit32,
+    hash::{highbit32, xxh64},
 };
 
 /// Smallest hash log.
@@ -68,8 +68,8 @@ const ZSTD_MAX_INPUT_SIZE: usize = if usize::BITS == 64 {
 const MIN_COMPRESSIBLE_BLOCK_SIZE: usize = 7;
 /// Whether a frame declares its content size.
 const FRAME_CONTENT_SIZE_FLAG: bool = true;
-/// Whether a frame ends with a checksum.
-const FRAME_CHECKSUM_FLAG: bool = false;
+/// Number of bytes of the checksum at the end of a frame.
+const FRAME_CHECKSUM_SIZE: usize = 4;
 /// Whether a frame declares its dictionary ID.
 const FRAME_DICT_ID_FLAG: bool = true;
 
@@ -85,12 +85,15 @@ pub const MAX_LEVEL: u8 = 22;
 pub struct EncodeOptions {
     /// Compression level used only to select the maximum history window.
     pub level: u8,
+    /// Whether the frame ends with a checksum of its content.
+    pub checksum: bool,
 }
 
 impl EncodeOptions {
-    /// Default compression options.
+    /// Default compression options. The frame ends with a checksum.
     pub const DEFAULT: Self = Self {
         level: DEFAULT_LEVEL,
+        checksum: true,
     };
 }
 
@@ -148,7 +151,10 @@ struct CompressionParameters {
 impl CompressionParameters {
     /// Returns the parameters of a level for the size of the input and the dictionary.
     fn for_level(level: u8, src_size: u64, dict_size: usize) -> Self {
-        let options = EncodeOptions { level };
+        let options = EncodeOptions {
+            level,
+            ..EncodeOptions::DEFAULT
+        };
         fixed_level9_cparams(options, src_size, dict_size, CParamMode::NoAttach).unwrap()
     }
 }
@@ -257,6 +263,8 @@ fn reduce_window_index(index: usize, correction: usize) -> usize {
 struct Parameters {
     /// Core compression parameters.
     pub c_params: CompressionParameters,
+    /// Whether the frame ends with a checksum of its content.
+    pub checksum: bool,
 }
 
 /// Returns the parameters for `options`.
@@ -267,7 +275,10 @@ fn parameters_for_options(
     mode: CParamMode,
 ) -> Result<Parameters> {
     let c_params = fixed_level9_cparams(options, src_size, dict_size, mode)?;
-    Ok(Parameters { c_params })
+    Ok(Parameters {
+        c_params,
+        checksum: options.checksum,
+    })
 }
 
 /// Returns the parameters of level 9 with the window of the level in `options`.
@@ -327,7 +338,10 @@ impl Parameters {
             dict.size,
             mode,
         );
-        Self { c_params }
+        Self {
+            c_params,
+            checksum: self.checksum,
+        }
     }
 
     /// Takes the table sizes of a prepared dictionary and the window of `selected`.
@@ -611,18 +625,18 @@ pub fn encode_dictionary_workspace_bound(
 
 /// Compresses `src` into `dst` with the default options and returns the size of the frame.
 ///
-/// `dst` needs the size of the frame header and of raw blocks for all of `src`. `compress_bound`
-/// always gives enough space. A smaller `dst` can give `ErrorCode::DstSizeTooSmall`, also when the
-/// compressed frame would fit.
+/// `dst` needs the size of the frame header and of raw blocks for all of `src`, and 4 bytes for a
+/// checksum. `compress_bound` always gives enough space. A smaller `dst` can give
+/// `ErrorCode::DstSizeTooSmall`, also when the compressed frame would fit.
 pub fn compress(dst: &mut [u8], src: &[u8], workspace: &mut [u8]) -> Result<usize> {
     compress_with_options(dst, src, EncodeOptions::DEFAULT, workspace)
 }
 
 /// Compresses `src` into `dst` with explicit options and returns the size of the frame.
 ///
-/// `dst` needs the size of the frame header and of raw blocks for all of `src`. `compress_bound`
-/// always gives enough space. A smaller `dst` can give `ErrorCode::DstSizeTooSmall`, also when the
-/// compressed frame would fit.
+/// `dst` needs the size of the frame header and of raw blocks for all of `src`, and 4 bytes for a
+/// checksum. `compress_bound` always gives enough space. A smaller `dst` can give
+/// `ErrorCode::DstSizeTooSmall`, also when the compressed frame would fit.
 pub fn compress_with_options(
     dst: &mut [u8],
     src: &[u8],
@@ -642,8 +656,14 @@ fn compress_frame(
 ) -> Result<usize> {
     let params = params.applied_for_frame(src.len(), dict);
     check_parameters(&params)?;
+    let checksum_size = if params.checksum {
+        FRAME_CHECKSUM_SIZE
+    } else {
+        0
+    };
     let total = encoded_frame_header_size(&params, Some(src.len() as u64), dict.dict_id)
         .checked_add(raw_blocks_bound(src.len(), block_size_max(&params))?)
+        .and_then(|size| size.checked_add(checksum_size))
         .ok_or(ErrorCode::DstSizeTooSmall)?;
     if dst.len() < total {
         return Err(ErrorCode::DstSizeTooSmall);
@@ -659,14 +679,21 @@ fn compress_frame(
         dict.prepared,
         workspace,
     )?;
+    if params.checksum {
+        let checksum = dst
+            .get_mut(op..op + FRAME_CHECKSUM_SIZE)
+            .ok_or(ErrorCode::DstSizeTooSmall)?;
+        write_le32(checksum, xxh64(src, 0) as u32)?;
+        op += FRAME_CHECKSUM_SIZE;
+    }
     Ok(op)
 }
 
 /// Compresses `src` into `dst` with a raw or full dictionary and returns the size of the frame.
 ///
-/// `dst` needs the size of the frame header and of raw blocks for all of `src`. `compress_bound`
-/// always gives enough space. A smaller `dst` can give `ErrorCode::DstSizeTooSmall`, also when the
-/// compressed frame would fit.
+/// `dst` needs the size of the frame header and of raw blocks for all of `src`, and 4 bytes for a
+/// checksum. `compress_bound` always gives enough space. A smaller `dst` can give
+/// `ErrorCode::DstSizeTooSmall`, also when the compressed frame would fit.
 pub fn compress_using_dict(
     dst: &mut [u8],
     src: &[u8],
@@ -694,9 +721,9 @@ pub fn compress_using_dict(
 
 /// Compresses `src` into `dst` with a prepared dictionary and returns the size of the frame.
 ///
-/// `dst` needs the size of the frame header and of raw blocks for all of `src`. `compress_bound`
-/// always gives enough space. A smaller `dst` can give `ErrorCode::DstSizeTooSmall`, also when the
-/// compressed frame would fit.
+/// `dst` needs the size of the frame header and of raw blocks for all of `src`, and 4 bytes for a
+/// checksum. `compress_bound` always gives enough space. A smaller `dst` can give
+/// `ErrorCode::DstSizeTooSmall`, also when the compressed frame would fit.
 pub fn compress_using_prepared_dict(
     dst: &mut [u8],
     src: &[u8],
@@ -799,7 +826,7 @@ fn write_frame_header(
     let descriptor = dict_id_size_code
         | (fcs_code << 6)
         | if single_segment { 1 << 5 } else { 0 }
-        | ((FRAME_CHECKSUM_FLAG as u8) << 2);
+        | (u8::from(params.checksum) << 2);
     dst[op] = descriptor;
     op += 1;
 
@@ -1740,7 +1767,10 @@ mod tests {
     #[test]
     fn frame_start_cparams_include_direct_dictionary_size() {
         let dict = [0u8; 20 * 1024];
-        let options = EncodeOptions { level: 1 };
+        let options = EncodeOptions {
+            level: 1,
+            ..EncodeOptions::DEFAULT
+        };
         let requested =
             parameters_for_options(options, 32, dict.len(), CParamMode::NoAttach).unwrap();
 
@@ -1765,7 +1795,10 @@ mod tests {
     #[test]
     fn frame_start_cparams_use_attach_mode_for_small_prepared_dictionary_frames() {
         let dict = [0u8; 40 * 1024];
-        let options = EncodeOptions { level: 1 };
+        let options = EncodeOptions {
+            level: 1,
+            ..EncodeOptions::DEFAULT
+        };
         let requested =
             parameters_for_options(options, 1024, dict.len(), CParamMode::NoAttach).unwrap();
         let prepared_params = parameters_for_options(

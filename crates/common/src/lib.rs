@@ -23,6 +23,8 @@ use test_support::allocation::CountingAllocator;
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+#[cfg(feature = "std")]
+pub mod atomic_file;
 mod automation;
 pub mod cd_sector;
 pub mod display;
@@ -2134,8 +2136,11 @@ pub struct StartupCapabilities {
 /// The failed write back of one or more media to their host files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlushError {
-    /// One message for each medium that could not be written.
+    /// One message for each medium whose write failed for good.
     pub messages: alloc::vec::Vec<String>,
+    /// One message for each medium whose changes stay in memory. A later flush
+    /// writes them again.
+    pub pending: alloc::vec::Vec<String>,
 }
 
 impl FlushError {
@@ -2143,6 +2148,15 @@ impl FlushError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             messages: alloc::vec![message.into()],
+            pending: alloc::vec::Vec::new(),
+        }
+    }
+
+    /// The error with `message` of one medium whose changes stay in memory.
+    pub fn pending(message: impl Into<String>) -> Self {
+        Self {
+            messages: alloc::vec::Vec::new(),
+            pending: alloc::vec![message.into()],
         }
     }
 
@@ -2151,27 +2165,33 @@ impl FlushError {
     pub fn combine(
         results: impl IntoIterator<Item = Result<(), FlushError>>,
     ) -> Result<(), FlushError> {
-        let mut messages: alloc::vec::Vec<String> = alloc::vec::Vec::new();
-        for message in results
-            .into_iter()
-            .filter_map(Result::err)
-            .flat_map(|error| error.messages)
-        {
-            if !messages.contains(&message) {
-                messages.push(message);
+        let mut combined = Self {
+            messages: alloc::vec::Vec::new(),
+            pending: alloc::vec::Vec::new(),
+        };
+        for error in results.into_iter().filter_map(Result::err) {
+            for (target, messages) in [
+                (&mut combined.messages, error.messages),
+                (&mut combined.pending, error.pending),
+            ] {
+                for message in messages {
+                    if !target.contains(&message) {
+                        target.push(message);
+                    }
+                }
             }
         }
-        if messages.is_empty() {
+        if combined.messages.is_empty() && combined.pending.is_empty() {
             Ok(())
         } else {
-            Err(Self { messages })
+            Err(combined)
         }
     }
 }
 
 impl core::fmt::Display for FlushError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for (index, message) in self.messages.iter().enumerate() {
+        for (index, message) in self.messages.iter().chain(&self.pending).enumerate() {
             if index > 0 {
                 formatter.write_str("\n")?;
             }
@@ -2328,33 +2348,6 @@ pub trait Machine {
         image: MediaImage<'_>,
         backing: MediaBacking,
     ) -> Result<String, String>;
-
-    // TODO: Remove this function and always use insert_floppy() directly instead.
-    /// Inserts a floppy disk image from a host path with write-through backing.
-    ///
-    /// Reads the file, then delegates to [`insert_floppy`](Self::insert_floppy).
-    /// This is the path-based convenience used by the interactive frontend.
-    #[cfg(feature = "std")]
-    fn insert_floppy_from_path(
-        &mut self,
-        drive: usize,
-        path: &std::path::Path,
-    ) -> Result<String, String> {
-        let bytes = std::fs::read(path)
-            .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("floppy");
-        self.insert_floppy(
-            drive,
-            MediaImage {
-                name,
-                bytes: &bytes,
-            },
-            MediaBacking::WriteThrough(path.to_path_buf()),
-        )
-    }
 
     /// Returns the current in-memory bytes of the floppy in `drive`, if mounted.
     ///
@@ -2622,12 +2615,15 @@ mod tests {
             Err(FlushError::new("first")),
             Ok(()),
             Err(FlushError {
-                messages: vec!["second".into(), "first".into(), "third".into()],
+                messages: vec!["second".into(), "first".into()],
+                pending: vec!["third".into()],
             }),
             Err(FlushError::new("second")),
+            Err(FlushError::pending("third")),
         ])
         .expect_err("two flushes failed");
-        assert_eq!(combined.messages, ["first", "second", "third"]);
+        assert_eq!(combined.messages, ["first", "second"]);
+        assert_eq!(combined.pending, ["third"]);
         assert_eq!(combined.to_string(), "first\nsecond\nthird");
     }
 

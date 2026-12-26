@@ -23,7 +23,10 @@ use gui::{
     },
 };
 use i18n::Catalog;
-use machine_factory::config::settings::{PathKind, Setting, file_types::FileTypes};
+use machine_factory::config::settings::{
+    PathKind, Setting,
+    file_types::{CompressionList, FileTypes},
+};
 use stack_vec::StackVec;
 
 use crate::{
@@ -216,7 +219,7 @@ pub(crate) fn english_title(request: &BrowseRequest) -> String {
 struct ExtensionList<'a>(&'a FileTypes);
 
 impl fmt::Display for ExtensionList<'_> {
-    /// Writes the extensions with their dots, separated by spaces.
+    /// Writes the extensions with their dots, separated by spaces, and the compression endings.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (index, extension) in self.0.extensions.iter().enumerate() {
             if index > 0 {
@@ -224,7 +227,7 @@ impl fmt::Display for ExtensionList<'_> {
             }
             write!(formatter, ".{extension}")?;
         }
-        Ok(())
+        CompressionList(self.0.compression_extensions).fmt(formatter)
     }
 }
 

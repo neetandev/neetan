@@ -1,4 +1,8 @@
-use std::{fmt, iter::Peekable, path::PathBuf};
+use std::{
+    fmt,
+    iter::Peekable,
+    path::{Path, PathBuf},
+};
 
 use common::{StringError, bail};
 use device::{cdrom::ChdCodecs, floppy::FddType};
@@ -10,7 +14,8 @@ pub use machine_factory::config::{
 use machine_factory::config::{
     settings::{
         Families, MACHINE_KEY, PathKind, SETTINGS, Scope, Setting, ValueKind,
-        file_types::FileTypes, find_setting,
+        file_types::{CompressionList, FileTypes},
+        find_setting,
     },
     systems::{compiled_systems, rom_folders},
 };
@@ -33,12 +38,11 @@ pub use self::{
     reading::check_value,
 };
 use crate::{
-    copy::is_disk_image_extension,
+    copy::is_disk_image_path,
     input::KeyOverrides,
     texts::{command_line, english, setting_help},
 };
 
-pub(crate) mod atomic_file;
 pub(crate) mod diagnostic;
 mod discovery;
 pub mod document;
@@ -158,7 +162,7 @@ impl CompiledExtensions {
 }
 
 impl fmt::Display for CompiledExtensions {
-    /// Writes each extension once, in the order of the table.
+    /// Writes each extension once, in the order of the table, and the compression endings.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (index, extension) in self.extensions().enumerate() {
             if self
@@ -173,7 +177,15 @@ impl fmt::Display for CompiledExtensions {
             }
             write!(formatter, ".{extension}")?;
         }
-        Ok(())
+        let compiled = Families::compiled();
+        let compressions = self
+            .0
+            .iter()
+            .filter(|types| types.families.intersects(compiled))
+            .map(|types| types.compression_extensions)
+            .find(|extensions| !extensions.is_empty())
+            .unwrap_or_default();
+        CompressionList(compressions).fmt(formatter)
     }
 }
 
@@ -311,6 +323,8 @@ Arguments:
           .xdf, .2hd   raw image of 2hd
           .img, .ima   raw image of 2hd, 2hc, 2hd144, 2dd720 and 2d360
           .dsk         raw image of 2dd720
+          A second ending compresses the image, for example disk.d88.gz:
+          .lz (lzip), .gz (gzip) or .zst (Zstandard)
 
 Options:
       --type <TYPE>  Floppy type [default: 2hd]
@@ -415,6 +429,8 @@ Examples:
 Image formats: HDI, NHD, THD, HDD (HDD);
                D88, D98, 88D, 98D, D77, HDM, NFD, FDI, 2D, DIM, XDF, 2HD, IMG,
                IMA, DSK (FDD).
+               A floppy image can have a compression around it: .lz, .gz or .zst,
+               for example disk.d88.gz.
 
 Notes:
   - Directories are copied recursively (no -r flag).
@@ -581,11 +597,7 @@ fn parse_copy_arg(raw: &str) -> CopyArg {
             continue;
         }
         let head = &raw[..idx];
-        let Some(dot) = head.rfind('.') else {
-            continue;
-        };
-        let ext = &head[dot + 1..];
-        if is_disk_image_extension(ext) {
+        if is_disk_image_path(Path::new(head)) {
             return CopyArg::Image {
                 image_path: PathBuf::from(head),
                 dos_path: raw.as_bytes()[idx + 1..].to_vec(),
@@ -870,8 +882,6 @@ fn launch_action(mut request: LaunchRequest, locations: &Locations) -> crate::Re
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     #[cfg(feature = "pc98")]
     use common::MachineModel;
     #[cfg(feature = "pc88")]
@@ -1384,6 +1394,28 @@ mod tests {
                 assert_eq!(image_path, PathBuf::from(format!("disk.{extension}")));
                 assert_eq!(dos_path, b"A:\\FILE.TXT");
             }
+        }
+    }
+
+    #[test]
+    fn copy_parser_recognizes_compressed_floppies_only() {
+        for name in ["disk.d88.gz", "games.gz/Disk 1.HDM.ZST", "disk.xdf.lz"] {
+            let CopyArg::Image {
+                image_path,
+                dos_path,
+            } = parse_copy_arg(&format!("{name}:A:\\FILE.TXT"))
+            else {
+                panic!("{name} should identify a disk image");
+            };
+            assert_eq!(image_path, PathBuf::from(name));
+            assert_eq!(dos_path, b"A:\\FILE.TXT");
+        }
+        for name in ["disk.hdi.gz", "disk.gz", "disk.txt.gz"] {
+            let argument = format!("{name}:A:\\FILE.TXT");
+            assert!(
+                matches!(parse_copy_arg(&argument), CopyArg::Host(_)),
+                "{name}"
+            );
         }
     }
 

@@ -1,13 +1,19 @@
-//! The overlay of a session over the paused game: the media dialog or the
-//! help overlay.
+//! The overlay of a session over the paused game: the media dialog, the help
+//! overlay or an error dialog.
 
 use std::convert::Infallible;
 
 use common::{JoystickState, warn};
 use gui::component::{Status, run};
 
-use super::Session;
-use crate::{gui_host::GuiEvent, help_overlay::HelpOverlay, host::Host, media_dialog::MediaDialog};
+use super::{Session, disk_change::DiskChange};
+use crate::{
+    gui_host::GuiEvent,
+    help_overlay::HelpOverlay,
+    host::Host,
+    manager::error_dialog::{ErrorChoice, ErrorDialog},
+    media_dialog::MediaDialog,
+};
 
 /// The open overlay of a session. The session shows at most one.
 pub(super) enum SessionOverlay {
@@ -15,6 +21,13 @@ pub(super) enum SessionOverlay {
     Media(Box<MediaDialog>),
     /// The list of the hotkeys.
     Help(Box<HelpOverlay>),
+    /// The error dialog of a cancelled disk change.
+    Error {
+        /// The dialog.
+        dialog: Box<ErrorDialog>,
+        /// The cancelled change.
+        change: DiskChange,
+    },
 }
 
 impl Session {
@@ -79,6 +92,7 @@ impl Session {
         match self.overlay {
             Some(SessionOverlay::Media(_)) => self.media_pass(host),
             Some(SessionOverlay::Help(_)) => self.help_pass(host),
+            Some(SessionOverlay::Error { .. }) => self.error_pass(host),
             None => {}
         }
     }
@@ -98,6 +112,38 @@ impl Session {
             SessionOverlay::Help(Box::new(HelpOverlay::new(hotkeys))),
             host,
         );
+    }
+
+    /// Runs one pass of the error dialog and closes it when the pass ends it.
+    /// A discard repeats the cancelled change.
+    fn error_pass(&mut self, host: &mut Host) {
+        let (Some(gui), Some(SessionOverlay::Error { dialog, change })) =
+            (host.gui.as_mut(), self.overlay.as_mut())
+        else {
+            return;
+        };
+        let change = *change;
+        let status = gui.pass(|context| {
+            let area = context.bounds();
+            run(
+                dialog.as_mut(),
+                context,
+                area,
+                (),
+                &mut |never: Infallible| match never {},
+            )
+        });
+        gui.sync_text_input(&host.window);
+        match status {
+            Status::Open => {}
+            Status::Closed | Status::Done(ErrorChoice::Edit | ErrorChoice::Overwrite) => {
+                self.close_overlay(host);
+            }
+            Status::Done(ErrorChoice::Discard) => {
+                self.close_overlay(host);
+                self.repeat_change(change, host);
+            }
+        }
     }
 
     /// Runs one pass of the help overlay and closes it when the pass ends it.

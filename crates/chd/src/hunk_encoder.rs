@@ -227,6 +227,12 @@ impl HunkEncoder {
     }
 }
 
+/// Options of the Zstandard frames. The map holds a checksum of each hunk.
+pub(crate) const ZSTANDARD_OPTIONS: EncodeOptions = EncodeOptions {
+    checksum: false,
+    ..EncodeOptions::DEFAULT
+};
+
 /// Encoder of the two Zstandard frames of a hunk.
 struct ZstandardEncoder {
     /// The working memory.
@@ -243,7 +249,7 @@ impl ZstandardEncoder {
         let output =
             |size| vec![0; compress_bound(size).expect("the size of a hunk is a valid input size")];
         let workspace_size = |size| {
-            compress_workspace_bound(EncodeOptions::DEFAULT, size, 0)
+            compress_workspace_bound(ZSTANDARD_OPTIONS, size, 0)
                 .expect("the size of a hunk is a valid input size")
         };
         let size = workspace_size(HUNK_SECTOR_SIZE).max(workspace_size(HUNK_SUBCODE_SIZE));
@@ -258,7 +264,7 @@ impl ZstandardEncoder {
     fn encode(&mut self, sectors: &[u8], subcode: &[u8]) -> (&[u8], &[u8]) {
         let workspace = &mut self.workspace;
         let mut encode = |input: &[u8], output: &mut [u8]| {
-            compress_with_options(output, input, EncodeOptions::DEFAULT, workspace)
+            compress_with_options(output, input, ZSTANDARD_OPTIONS, workspace)
                 .expect("the output and the workspace have the largest size")
         };
         let sector_length = encode(sectors, &mut self.sector_stream);
@@ -306,6 +312,16 @@ mod tests {
         }
         hunks.push(vec![0; HUNK_SIZE]);
         hunks
+    }
+
+    /// Verifies that the Zstandard frames of a hunk have no checksum.
+    #[test]
+    fn zstandard_frames_have_no_checksum() {
+        let mut encoder = ZstandardEncoder::new();
+        let (sectors, subcode) = encoder.encode(&[1; HUNK_SECTOR_SIZE], &[2; HUNK_SUBCODE_SIZE]);
+        for frame in [sectors, subcode] {
+            assert!(!zstd_oxide::frame_header(frame).unwrap().checksum_flag);
+        }
     }
 
     /// Verifies the result against the complete results of all codecs.

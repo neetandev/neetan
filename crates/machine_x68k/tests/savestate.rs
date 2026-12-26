@@ -9,6 +9,7 @@ use common::{
     AutomatedMachine, CpuMode, Machine, RunRequest, RunTarget, StopReason,
     temporary::TemporaryFile, tracing::ApplicationTraceSink,
 };
+use device::floppy::file::insert_floppy_from_path;
 use harness::{
     machine, machine_from_roms, patterned_sasi_hdf, patterned_scsi_hdf, read_byte, scripted_roms,
     test_roms, word_write_script, write_byte,
@@ -172,7 +173,7 @@ fn partial_floppy_command_replays_exactly() {
     let file = TemporaryFile::new("x68k_savestate", "image.xdf", &vec![0x5A; 1_261_568]);
     let path = file.path().to_path_buf();
     let mut machine = machine(X68kModel::X68000);
-    machine.insert_floppy_from_path(0, &path).unwrap();
+    insert_floppy_from_path(&mut machine, 0, &path).unwrap();
     write_byte(&mut machine, 0xE94007, 0x80);
     write_byte(&mut machine, 0xE94003, 0x07);
     write_byte(&mut machine, 0xE94003, 0x00);

@@ -681,6 +681,7 @@ impl<T: TraceSink> Machine for X68kMachine<T> {
 #[cfg(test)]
 mod tests {
     use common::{CpuMode, TraceAccessKind, TraceEvent, TraceSink, temporary::TemporaryFile};
+    use device::floppy::file::insert_floppy_from_path;
 
     use super::*;
 
@@ -793,13 +794,13 @@ mod tests {
 
         let mut machine: X68kMachine =
             crate::bus::test_support::machine(X68kModel::X68000, CpuMode::High, roms());
-        let label = machine.insert_floppy_from_path(0, &path).unwrap();
+        let label = insert_floppy_from_path(&mut machine, 0, &path).unwrap();
         assert!(
             label.contains("D88"),
             "label reports the container: {label}"
         );
         assert!(
-            machine.insert_floppy_from_path(2, &path).is_err(),
+            insert_floppy_from_path(&mut machine, 2, &path).is_err(),
             "the X68000 only installs drives 0 and 1"
         );
         machine.flush_floppies().expect("flush succeeds");

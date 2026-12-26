@@ -2,19 +2,25 @@
 
 use std::{
     cell::{Cell, RefCell},
-    path::{Path, PathBuf},
+    path::Path,
     rc::Rc,
     time::Instant,
 };
 
 use common::{
     DriveActivity, FlushError, JoystickState, LineDoubling, Machine, MediaBacking, MediaImage,
+    temporary::TemporaryFolder,
+};
+use save_state::{
+    MachineStateBlob, MediaManifest, MediaMismatch, ResourceManifest, SaveStateError,
+    capture_machine_state,
 };
 
 use super::{DriveLights, Session};
 use crate::{
     config::{ScalingMode, test_support::first_model_config},
     input::{KeyOverrides, KeyboardForwardingState},
+    media_dialog::ImageEntry,
 };
 
 /// The calls a fake machine records.
@@ -35,13 +41,18 @@ pub(super) struct FakeMachine {
     pub(super) hard_disk_flush_error: Option<&'static str>,
     /// The error of the flush of the floppy disks.
     pub(super) floppy_flush_error: Option<&'static str>,
+    /// The pending write of the disk in each floppy drive. An insert and an
+    /// eject lose it.
+    pub(super) pending_floppies: Rc<Cell<[Option<&'static str>; 2]>>,
+    /// The media difference that the next restore of a state finds.
+    pub(super) media_mismatch: Option<MediaMismatch>,
     /// The drive activity since the last take.
     pub(super) drive_activity: DriveActivity,
     /// Whether each floppy drive holds a disk.
     pub(super) floppies_inserted: [bool; 2],
-    /// The paths of the inserted floppy and CD-ROM images in insert order.
-    pub(super) inserted_paths: Vec<PathBuf>,
-    /// The path of the image that fails to insert.
+    /// The names of the inserted floppy and CD-ROM images in insert order.
+    pub(super) inserted_names: Vec<String>,
+    /// The name of the image that fails to insert.
     pub(super) unreadable_image: Option<&'static str>,
     /// The battery-backed memory.
     pub(super) battery_memory: Option<Vec<u8>>,
@@ -52,21 +63,38 @@ pub(super) struct FakeMachine {
 }
 
 impl FakeMachine {
-    /// Records the insert of the image at `path`, or fails when the image is
+    /// Records the insert of the image `name`, or fails when the image is
     /// unreadable.
-    fn record_insert(&mut self, path: &Path) -> Result<(), String> {
-        if self
-            .unreadable_image
-            .is_some_and(|image| path == Path::new(image))
-        {
+    fn record_insert(&mut self, name: &str) -> Result<(), String> {
+        if self.unreadable_image == Some(name) {
             return Err("the image is unreadable".to_owned());
         }
-        self.inserted_paths.push(path.to_owned());
+        self.inserted_names.push(name.to_owned());
         Ok(())
+    }
+
+    /// Forgets the pending write of the disk in `drive`.
+    fn lose_pending_write(&mut self, drive: usize) {
+        let mut pending = self.pending_floppies.get();
+        if let Some(message) = pending.get_mut(drive) {
+            *message = None;
+        }
+        self.pending_floppies.set(pending);
     }
 }
 
 impl Machine for FakeMachine {
+    fn capture_state(&mut self) -> Result<MachineStateBlob, SaveStateError> {
+        Ok(empty_state())
+    }
+
+    fn restore_state(&mut self, _blob: &MachineStateBlob) -> Result<(), SaveStateError> {
+        match self.media_mismatch.take() {
+            Some(mismatch) => Err(SaveStateError::MediaMismatch(mismatch)),
+            None => Ok(()),
+        }
+    }
+
     fn cpu_clock_hz(&self) -> f64 {
         8_000_000.0
     }
@@ -108,18 +136,15 @@ impl Machine for FakeMachine {
 
     fn insert_floppy(
         &mut self,
-        _drive: usize,
-        _image: MediaImage<'_>,
+        drive: usize,
+        image: MediaImage<'_>,
         _backing: MediaBacking,
     ) -> Result<String, String> {
-        Err("no floppy drive".to_owned())
-    }
-
-    fn insert_floppy_from_path(&mut self, drive: usize, path: &Path) -> Result<String, String> {
-        self.record_insert(path)?;
+        self.record_insert(image.name)?;
         if let Some(inserted) = self.floppies_inserted.get_mut(drive) {
             *inserted = true;
         }
+        self.lose_pending_write(drive);
         self.log.borrow_mut().push(match drive {
             0 => "insert floppy 0",
             1 => "insert floppy 1",
@@ -132,6 +157,7 @@ impl Machine for FakeMachine {
         if let Some(inserted) = self.floppies_inserted.get_mut(drive) {
             *inserted = false;
         }
+        self.lose_pending_write(drive);
         self.log.borrow_mut().push(match drive {
             0 => "eject floppy 0",
             1 => "eject floppy 1",
@@ -144,7 +170,8 @@ impl Machine for FakeMachine {
     }
 
     fn insert_cdrom(&mut self, path: &Path) -> Result<String, String> {
-        self.record_insert(path)?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.record_insert(&name)?;
         self.log.borrow_mut().push("insert cdrom");
         Ok(String::new())
     }
@@ -156,10 +183,18 @@ impl Machine for FakeMachine {
     fn flush_floppies(&mut self) -> Result<(), FlushError> {
         self.log.borrow_mut().push("floppies");
         assert!(!self.panic_on_floppy_flush, "the floppy image is gone");
-        match self.floppy_flush_error {
-            Some(message) => Err(FlushError::new(message)),
-            None => Ok(()),
-        }
+        FlushError::combine(
+            self.floppy_flush_error
+                .map(|message| Err(FlushError::new(message)))
+                .into_iter()
+                .chain(
+                    self.pending_floppies
+                        .get()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| Err(FlushError::pending(message))),
+                ),
+        )
     }
 
     fn flush_hdds(&mut self) -> Result<(), FlushError> {
@@ -191,6 +226,16 @@ impl Machine for FakeMachine {
             LineDoubling::Off => "line doubling off",
         });
     }
+}
+
+/// The state of a machine without content.
+pub(super) fn empty_state() -> MachineStateBlob {
+    capture_machine_state(
+        0u8,
+        ResourceManifest::new(Vec::new()).expect("an empty resource manifest"),
+        MediaManifest::new(Vec::new()).expect("an empty media manifest"),
+    )
+    .expect("an empty state")
 }
 
 /// A session over `machine` without media.
@@ -230,6 +275,8 @@ pub(super) fn session_with(machine: FakeMachine) -> Session {
         exit: None,
         media_flushed: false,
         earlier_flush_errors: Vec::new(),
+        cancelled_flush: None,
+        discarded_writes: None,
         config,
     }
 }
@@ -243,12 +290,23 @@ pub(super) fn fake_machine(log: &CallLog) -> FakeMachine {
         panic_on_framebuffer: false,
         hard_disk_flush_error: None,
         floppy_flush_error: None,
+        pending_floppies: Rc::default(),
+        media_mismatch: None,
         drive_activity: DriveActivity::default(),
         floppies_inserted: [false; 2],
-        inserted_paths: Vec::new(),
+        inserted_names: Vec::new(),
         unreadable_image: None,
         battery_memory: None,
         overshoot_cycles: 0,
         ran_cycles: None,
     }
+}
+
+/// Writes an empty floppy image for each of `names` into `folder` and returns
+/// their entries.
+pub(super) fn floppy_entries(folder: &TemporaryFolder, names: [&str; 2]) -> Vec<ImageEntry> {
+    names
+        .into_iter()
+        .map(|name| ImageEntry::new(folder.write_file(name, b"")))
+        .collect()
 }

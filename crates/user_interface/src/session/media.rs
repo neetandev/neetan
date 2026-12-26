@@ -3,10 +3,11 @@
 use std::convert::Infallible;
 
 use common::{error, info};
+use device::floppy::file::insert_floppy_from_path;
 use gui::component::{Status, run};
 use stack_vec::StackVec;
 
-use super::{Session, overlay::SessionOverlay};
+use super::{Session, disk_change::DiskChange, overlay::SessionOverlay};
 use crate::{
     host::Host,
     media_dialog::{
@@ -17,8 +18,8 @@ use crate::{
 
 impl Session {
     /// Writes the floppy disks back and ejects the floppy of `drive`.
-    pub(super) fn eject_floppy(&mut self, drive: usize) {
-        self.flush_floppies_before_swap();
+    pub(super) fn eject_floppy(&mut self, drive: usize) -> Result<(), String> {
+        self.flush_floppies_before_swap()?;
         self.machine.eject_floppy(drive);
         match drive {
             0 => self.fdd1_index = None,
@@ -26,6 +27,7 @@ impl Session {
             _ => {}
         }
         info!("Ejected FDD{}", drive + 1);
+        Ok(())
     }
 
     /// Forgets the loaded image of every floppy drive that the machine reports
@@ -56,8 +58,8 @@ impl Session {
         }
 
         let path = entries[index].path.clone();
-        self.flush_floppies_before_swap();
-        match self.machine.insert_floppy_from_path(drive, &path) {
+        self.flush_floppies_before_swap()?;
+        match insert_floppy_from_path(self.machine.as_mut(), drive, &path) {
             Ok(description) => {
                 info!(
                     "Selected FDD{}: {description} from {}",
@@ -156,7 +158,7 @@ impl Session {
         let drives = self.media_drives();
         let open_tab = match &self.overlay {
             Some(SessionOverlay::Media(dialog)) => Some(dialog.tab()),
-            Some(SessionOverlay::Help(_)) | None => None,
+            Some(SessionOverlay::Help(_) | SessionOverlay::Error { .. }) | None => None,
         };
         match hotkey_action(&drives, open_tab, drive) {
             HotkeyAction::Open(tab) => self.open_media_dialog(drives, tab, host),
@@ -219,32 +221,38 @@ impl Session {
         });
         drop(media);
         gui.sync_text_input(&host.window);
-        if self.apply_media_status(status) {
-            self.close_overlay(host);
+        match status {
+            Status::Open => {}
+            Status::Closed => self.close_overlay(host),
+            Status::Done(choice) => {
+                self.apply_media_choice(choice);
+                self.close_overlay(host);
+                self.show_cancelled_change(DiskChange::Media(choice), host);
+            }
         }
     }
 
-    /// Applies the change that the media dialog closes with in `status` and
-    /// returns whether the dialog closes.
-    fn apply_media_status(&mut self, status: Status<MediaChoice>) -> bool {
-        match status {
-            Status::Open => false,
-            Status::Closed => true,
-            Status::Done(MediaChoice::Insert { drive, index }) => {
-                let _ = match drive {
-                    Drive::Floppy(number) => self.select_floppy(number, index),
-                    Drive::CdRom => self.select_cdrom(index),
-                };
-                true
+    /// Applies the change `choice` of the media dialog.
+    pub(super) fn apply_media_choice(&mut self, choice: MediaChoice) {
+        let _ = match choice {
+            MediaChoice::Insert {
+                drive: Drive::Floppy(number),
+                index,
+            } => self.select_floppy(number, index),
+            MediaChoice::Insert {
+                drive: Drive::CdRom,
+                index,
+            } => self.select_cdrom(index),
+            MediaChoice::Eject {
+                drive: Drive::Floppy(number),
+            } => self.eject_floppy(number),
+            MediaChoice::Eject {
+                drive: Drive::CdRom,
+            } => {
+                self.eject_cdrom();
+                Ok(())
             }
-            Status::Done(MediaChoice::Eject { drive }) => {
-                match drive {
-                    Drive::Floppy(number) => self.eject_floppy(number),
-                    Drive::CdRom => self.eject_cdrom(),
-                }
-                true
-            }
-        }
+        };
     }
 }
 
@@ -252,60 +260,35 @@ impl Session {
 mod tests {
     use std::path::PathBuf;
 
-    use gui::component::Status;
+    use common::temporary::TemporaryFolder;
 
-    use super::super::test_support::{CallLog, fake_machine, session_with};
+    use super::super::test_support::{CallLog, fake_machine, floppy_entries, session_with};
     use crate::media_dialog::{Drive, ImageEntry, MediaChoice};
 
-    /// A session with two images for each floppy drive and the CD-ROM that records into `log`.
-    fn session_with_media(log: &CallLog) -> super::Session {
+    /// A session with two images for each floppy drive and the CD-ROM that records into `log`. The
+    /// folder holds the floppy images.
+    fn session_with_media(log: &CallLog) -> (TemporaryFolder, super::Session) {
+        let folder = TemporaryFolder::new("session_media");
         let mut session = session_with(fake_machine(log));
-        session.fdd1_entries = vec![
-            ImageEntry::new(PathBuf::from("first-a.d88")),
-            ImageEntry::new(PathBuf::from("first-b.d88")),
-        ];
-        session.fdd2_entries = vec![
-            ImageEntry::new(PathBuf::from("second-a.d88")),
-            ImageEntry::new(PathBuf::from("second-b.d88")),
-        ];
+        session.fdd1_entries = floppy_entries(&folder, ["first-a.d88", "first-b.d88"]);
+        session.fdd2_entries = floppy_entries(&folder, ["second-a.d88", "second-b.d88"]);
         session.cdrom_entries = vec![
             ImageEntry::new(PathBuf::from("disc-a.cue")),
             ImageEntry::new(PathBuf::from("disc-b.cue")),
         ];
-        session
-    }
-
-    /// Verifies that an open dialog stays open and changes nothing.
-    #[test]
-    fn an_open_dialog_stays_open_and_changes_nothing() {
-        let log = CallLog::default();
-        let mut session = session_with_media(&log);
-        assert!(!session.apply_media_status(Status::Open));
-        assert!(log.borrow().is_empty());
-        assert_eq!(session.fdd1_index, None);
-        assert_eq!(session.fdd2_index, None);
-        assert_eq!(session.cdrom_index, None);
-    }
-
-    /// Verifies that a closed dialog closes without a change of the media.
-    #[test]
-    fn a_closed_dialog_closes() {
-        let log = CallLog::default();
-        let mut session = session_with_media(&log);
-        assert!(session.apply_media_status(Status::Closed));
-        assert!(log.borrow().is_empty());
+        (folder, session)
     }
 
     /// Verifies that an insert into floppy drive 1 selects its image and closes.
     #[test]
     fn an_insert_into_floppy_drive_one_selects_its_image_and_closes() {
         let log = CallLog::default();
-        let mut session = session_with_media(&log);
+        let (_folder, mut session) = session_with_media(&log);
         let choice = MediaChoice::Insert {
             drive: Drive::Floppy(0),
             index: 1,
         };
-        assert!(session.apply_media_status(Status::Done(choice)));
+        session.apply_media_choice(choice);
         assert_eq!(*log.borrow(), ["floppies", "insert floppy 0"]);
         assert_eq!(session.fdd1_index, Some(1));
         assert_eq!(session.fdd2_index, None);
@@ -315,12 +298,12 @@ mod tests {
     #[test]
     fn a_failed_insert_still_closes() {
         let log = CallLog::default();
-        let mut session = session_with_media(&log);
+        let (_folder, mut session) = session_with_media(&log);
         let choice = MediaChoice::Insert {
             drive: Drive::Floppy(0),
             index: 5,
         };
-        assert!(session.apply_media_status(Status::Done(choice)));
+        session.apply_media_choice(choice);
         assert!(log.borrow().is_empty());
         assert_eq!(session.fdd1_index, None);
     }
@@ -329,12 +312,12 @@ mod tests {
     #[test]
     fn an_insert_into_floppy_drive_two_selects_its_image_and_closes() {
         let log = CallLog::default();
-        let mut session = session_with_media(&log);
+        let (_folder, mut session) = session_with_media(&log);
         let choice = MediaChoice::Insert {
             drive: Drive::Floppy(1),
             index: 0,
         };
-        assert!(session.apply_media_status(Status::Done(choice)));
+        session.apply_media_choice(choice);
         assert_eq!(*log.borrow(), ["floppies", "insert floppy 1"]);
         assert_eq!(session.fdd1_index, None);
         assert_eq!(session.fdd2_index, Some(0));
@@ -344,12 +327,12 @@ mod tests {
     #[test]
     fn an_insert_into_the_cdrom_drive_selects_its_image_and_closes() {
         let log = CallLog::default();
-        let mut session = session_with_media(&log);
+        let (_folder, mut session) = session_with_media(&log);
         let choice = MediaChoice::Insert {
             drive: Drive::CdRom,
             index: 1,
         };
-        assert!(session.apply_media_status(Status::Done(choice)));
+        session.apply_media_choice(choice);
         assert_eq!(*log.borrow(), ["insert cdrom"]);
         assert_eq!(session.cdrom_index, Some(1));
     }
@@ -358,13 +341,13 @@ mod tests {
     #[test]
     fn an_eject_of_a_floppy_drive_ejects_and_closes() {
         let log = CallLog::default();
-        let mut session = session_with_media(&log);
+        let (_folder, mut session) = session_with_media(&log);
         session.fdd1_index = Some(0);
         session.fdd2_index = Some(1);
         let choice = MediaChoice::Eject {
             drive: Drive::Floppy(1),
         };
-        assert!(session.apply_media_status(Status::Done(choice)));
+        session.apply_media_choice(choice);
         assert_eq!(*log.borrow(), ["floppies", "eject floppy 1"]);
         assert_eq!(session.fdd1_index, Some(0));
         assert_eq!(session.fdd2_index, None);
@@ -375,13 +358,13 @@ mod tests {
     #[test]
     fn a_guest_eject_forgets_the_loaded_image_of_its_drive() {
         let log = CallLog::default();
-        let mut session = session_with_media(&log);
+        let (_folder, mut session) = session_with_media(&log);
         for (drive, index) in [(0, 1), (1, 0)] {
             let choice = MediaChoice::Insert {
                 drive: Drive::Floppy(drive),
                 index,
             };
-            assert!(session.apply_media_status(Status::Done(choice)));
+            session.apply_media_choice(choice);
         }
         session.forget_guest_ejected_floppies();
         assert_eq!(session.fdd1_index, Some(1));
@@ -399,12 +382,12 @@ mod tests {
     #[test]
     fn an_eject_of_the_cdrom_drive_ejects_and_closes() {
         let log = CallLog::default();
-        let mut session = session_with_media(&log);
+        let (_folder, mut session) = session_with_media(&log);
         session.cdrom_index = Some(0);
         let choice = MediaChoice::Eject {
             drive: Drive::CdRom,
         };
-        assert!(session.apply_media_status(Status::Done(choice)));
+        session.apply_media_choice(choice);
         assert_eq!(*log.borrow(), ["eject cdrom"]);
         assert_eq!(session.cdrom_index, None);
     }

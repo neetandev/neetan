@@ -15,6 +15,8 @@ use device::{
     },
     floppy::{
         FddType, FloppyContainer, blank_floppy_image_bytes,
+        compression::split_compression,
+        file::{floppy_file_bytes, read_floppy_file},
         format::{FloppyLayout, format_floppy_image},
         load_floppy_image,
     },
@@ -219,24 +221,32 @@ impl AutomationSession {
             | MediaKind::Cassette => read_root,
         };
         let resolved = resolve_within(root, &request.source).map_err(OpError::PathEscape)?;
-        let file_name = resolved
+        let image_path = match kind {
+            MediaKind::Floppy => split_compression(&resolved).0,
+            MediaKind::Hdd
+            | MediaKind::Cdrom
+            | MediaKind::Cartridge
+            | MediaKind::Cassette
+            | MediaKind::Printer => resolved.clone(),
+        };
+        let file_name = image_path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("media")
             .to_owned();
-        let format = resolved
+        let format = image_path
             .extension()
             .and_then(|extension| extension.to_str())
             .map_or_else(|| "unknown".to_owned(), str::to_uppercase);
 
         let mount = match kind {
             MediaKind::Floppy | MediaKind::Hdd => {
-                let bytes = match written {
-                    Some(bytes) => bytes.to_vec(),
-                    None => std::fs::read(&resolved).map_err(|error| {
-                        OpError::Io(format!("cannot read {}: {error}", request.source))
-                    })?,
-                };
+                let bytes = match (written, kind) {
+                    (Some(bytes), _) => Ok(bytes.to_vec()),
+                    (None, MediaKind::Floppy) => read_floppy_file(&resolved).map(|file| file.bytes),
+                    (None, _) => std::fs::read(&resolved).map_err(|error| error.to_string()),
+                }
+                .map_err(|error| OpError::Io(format!("cannot read {}: {error}", request.source)))?;
                 let image = MediaImage {
                     name: &file_name,
                     bytes: &bytes,
@@ -684,7 +694,9 @@ impl AutomationSession {
 
     /// Writes the current image of the floppy or hard disk mounted in `slot`
     /// beneath the artifact root. The extension of `path` must match the
-    /// format of the mounted image so the saved file mounts again.
+    /// format of the mounted image so the saved file mounts again. A
+    /// compression ending after the extension of a floppy image compresses
+    /// the file.
     pub fn media_save(
         &mut self,
         kind: MediaKind,
@@ -698,7 +710,15 @@ impl AutomationSession {
             .and_then(|active| active.mounts.get(&(kind, slot)))
             .map(|mount| mount.format.clone())
             .ok_or(OpError::NoMachine)?;
-        let extension = Path::new(path)
+        let image_path = match kind {
+            MediaKind::Floppy => split_compression(Path::new(path)).0,
+            MediaKind::Hdd
+            | MediaKind::Cdrom
+            | MediaKind::Cartridge
+            | MediaKind::Cassette
+            | MediaKind::Printer => PathBuf::from(path),
+        };
+        let extension = image_path
             .extension()
             .and_then(|extension| extension.to_str())
             .unwrap_or("");
@@ -710,6 +730,16 @@ impl AutomationSession {
                 format.to_ascii_lowercase()
             )));
         }
+        let bytes = match kind {
+            MediaKind::Floppy => floppy_file_bytes(Path::new(path), bytes).map_err(|error| {
+                OpError::Io(format!("cannot compress the image for {path}: {error}"))
+            })?,
+            MediaKind::Hdd
+            | MediaKind::Cdrom
+            | MediaKind::Cartridge
+            | MediaKind::Cassette
+            | MediaKind::Printer => bytes,
+        };
         self.write_artifact(path, &bytes)
     }
 

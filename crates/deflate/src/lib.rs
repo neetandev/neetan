@@ -2,7 +2,8 @@
 //!
 //! [`Decoder`] decodes a raw Deflate stream from a byte slice into an output slice. One value
 //! decodes any number of streams and never allocates memory. [`decompress_gzip`] reads a whole
-//! gzip file and verifies its checksums. [`crc32()`] computes the checksum of the gzip format.
+//! gzip file and verifies its checksums. [`compress_gzip`] writes one.
+//! [`crc32()`] computes the checksum of the gzip format.
 //!
 //! [`Encoder`] encodes a byte slice as a raw Deflate stream. It searches for matches with hash
 //! chains and lazy evaluation and divides the data into blocks with similar statistics. One value
@@ -36,7 +37,7 @@ mod test_data;
 pub use crc32::crc32;
 pub use decoder::{DecodeError, DecodedLengths, Decoder};
 pub use encoder::{EncodeError, Encoder, maximum_encoded_length};
-pub use gzip::{GzipError, decompress_gzip};
+pub use gzip::{GzipError, compress_gzip, decompress_gzip, decompress_gzip_with_limit};
 #[cfg(test)]
 use test_support::allocation::CountingAllocator;
 

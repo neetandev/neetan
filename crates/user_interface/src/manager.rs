@@ -7,7 +7,7 @@ mod counts;
 mod delete;
 mod editing;
 mod entries;
-mod error_dialog;
+pub(crate) mod error_dialog;
 mod filter;
 mod game_table;
 mod hints;
@@ -556,7 +556,7 @@ impl Manager {
             return;
         };
         match ended {
-            Ended::Closed => {}
+            Ended::Closed | Ended::Done(ErrorChoice::Discard) => {}
             Ended::Done(ErrorChoice::Edit) => {
                 if matches!(self.mode, ManagerMode::Library)
                     && let Some(target) = dialog.edit_target()

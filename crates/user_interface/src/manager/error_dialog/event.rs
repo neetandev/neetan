@@ -36,6 +36,9 @@ pub(super) enum ErrorEvent {
     /// A game ended while the write back of its disk images failed. The
     /// title of a game that the manager does not know is `None`.
     MediaNotSaved(Option<String>),
+    /// A disk change or a reset was cancelled because the write back of the
+    /// disk images failed.
+    DiskChangeCancelled,
     /// The game file with this name was not deleted.
     DeleteFailed(String),
 }
@@ -147,6 +150,10 @@ impl ErrorEvent {
             Self::MediaNotSaved(Some(game)) => catalog.write(out, errors::media_not_saved(game)),
             Self::MediaNotSaved(None) => {
                 out.push_str(catalog.text(errors::GAME_MEDIA_NOT_SAVED));
+                Ok(())
+            }
+            Self::DiskChangeCancelled => {
+                out.push_str(catalog.text(errors::DISK_CHANGE_CANCELLED));
                 Ok(())
             }
             Self::DeleteFailed(name) => catalog.write(out, errors::delete_failed(name)),
@@ -280,6 +287,11 @@ mod tests {
             (
                 ErrorEvent::MediaNotSaved(None),
                 "The game ended. Some of its disk images were not saved.",
+            ),
+            (
+                ErrorEvent::DiskChangeCancelled,
+                "The action was canceled. The game keeps its disks and their changes. Fix the \
+                 problem and try again, or discard the changes to continue.",
             ),
             (
                 ErrorEvent::DeleteFailed("Edge".to_owned()),
