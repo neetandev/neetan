@@ -367,7 +367,8 @@ pub struct CycleSnapshot {
     pub qs0: bool,
     /// QS1 pin.
     pub qs1: bool,
-    /// BHE pin level. The pin is active low, true is the high level.
+    /// BHE pin level. The pin is active low, true is the high level. The 8088 holds the pin high
+    /// in maximum mode.
     pub bhe: bool,
     /// Microcode address fetched in this clock.
     pub microcode_pointer: Option<u16>,
@@ -593,7 +594,7 @@ impl Intel808x {
             committed_write: 0,
             bus_word: false,
             last_bus_word: false,
-            bhe_pin: false,
+            bhe_pin: matches!(model, Intel808xModel::I8088),
             aborted_prefetch: false,
             request: BusRequest::default(),
             io_requested: false,
@@ -1744,7 +1745,7 @@ impl Intel808x {
         match self.bus_t_state {
             TState::T1 if self.bus_status == BusStatus::Halt => {
                 self.address_bus = self.halt_address();
-                self.bhe_pin = self.is_8086();
+                self.bhe_pin = true;
                 if CAPTURE {
                     snapshot.ale = true;
                 }
@@ -1762,7 +1763,7 @@ impl Intel808x {
                     if self.bus_word { 2 } else { 1 },
                 );
                 self.address_bus = self.io_address;
-                self.bhe_pin = self.is_8086() && !self.bus_word && (self.io_address & 1) == 0;
+                self.bhe_pin = !self.is_8086() || (!self.bus_word && (self.io_address & 1) == 0);
                 if CAPTURE {
                     snapshot.ale = true;
                 }
