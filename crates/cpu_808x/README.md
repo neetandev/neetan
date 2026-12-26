@@ -11,6 +11,15 @@ python3 codegen/transpile_808x.py codegen/microcode_dispatch.inc codegen/microco
 cargo +nightly fmt --all
 ```
 
+## Verification
+
+The feature `verification` runs the SingleStepTests suites of the 8088 and the 8086 with cycle traces. Fetch the
+submodules `tests/SingleStepTests/8088` and `tests/SingleStepTests/8086` first.
+
+```bash
+cargo nextest run --release -p cpu_808x --features verification
+```
+
 ## License
 
 This project is licensed under [MIT](https://opensource.org/license/mit) license.
