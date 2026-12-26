@@ -26,6 +26,7 @@ pub use missing_sector::missing_sector_status;
 pub use sector_outcome::{
     SectorCommand, SectorOutcome, find_sector_outcome, find_sector_slot, sector_outcome,
 };
+pub use x68k::AuxiliaryCommand;
 
 use crate::{
     floppy::{FloppyImage, MountedFloppy, d88::D88Sector},
@@ -222,6 +223,8 @@ pub struct Upd765aFdcState {
     pub mark_skipped: bool,
     /// Last byte that passed through the data register in either direction.
     pub data_latch: u8,
+    /// Whether the chip is in standby.
+    pub standby: bool,
 }}
 
 impl Upd765aFdcState {
@@ -252,8 +255,6 @@ pub struct Upd765aFdc {
     two_side_line: bool,
     /// Whether the host holds the reset input active.
     reset_held: bool,
-    /// Whether the chip is in standby.
-    standby: bool,
     /// Whether a pull-up holds the RDY input active on every unit select.
     ready_pulled_up: bool,
 }
@@ -533,11 +534,11 @@ impl Upd765aFdc {
                 mark_skipped: false,
                 scan_bytes_equal: false,
                 data_latch: 0,
+                standby: false,
             },
             recalibrate_step_limit: UPD765A_RECALIBRATE_STEP_LIMIT,
             two_side_line: true,
             reset_held: false,
-            standby: false,
             ready_pulled_up: false,
         }
     }
@@ -769,7 +770,7 @@ impl Upd765aFdc {
     /// Writes the data register (command/parameter bytes).
     /// Returns an [`FdcAction`] indicating what the bus should do.
     pub fn write_data(&mut self, value: u8) -> FdcAction {
-        if self.reset_held || self.standby {
+        if self.reset_held || self.state.standby {
             return FdcAction::None;
         }
 
@@ -809,8 +810,10 @@ impl Upd765aFdc {
             }
             FdcPhase::Execution => {
                 // Execution-phase write: accept (or, for SCAN, compare) the next
-                // sector byte on either the PIO or the DMA-paced path.
-                if (self.state.exec_pio || self.state.exec_dma) && !self.state.exec_reading {
+                // sector byte on either the PIO or the DMA-paced path. The PIO
+                // path takes no byte after the terminal count.
+                let accepts = self.state.exec_dma || self.state.exec_pio && !self.state.tc;
+                if accepts && !self.state.exec_reading {
                     if self.state.exec_index < self.state.exec_len {
                         self.note_sector_transfer();
                         if self.state.active_command == FdcCommand::Scan {
@@ -901,6 +904,14 @@ impl Upd765aFdc {
         }
         if self.state.exec_index < self.state.exec_len {
             self.state.status |= MSR_RQM;
+        }
+    }
+
+    /// Withdraws the request for a non-DMA (PIO) byte that the host did not
+    /// serve.
+    fn withdraw_pio_byte(&mut self) {
+        if self.pio_active() {
+            self.state.status &= !MSR_RQM;
         }
     }
 
@@ -1267,6 +1278,7 @@ impl Upd765aFdc {
         self.state.exec_dma = false;
         self.state.exec_index = 0;
         self.state.exec_len = 0;
+        self.state.standby = false;
         // Keep drive_cylinder - track positions survive reset.
     }
 

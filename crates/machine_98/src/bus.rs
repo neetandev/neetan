@@ -2414,8 +2414,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if let Some(port_state) = &state.three_mode_port {
             port_state.validate()?;
         }
-        for sequencer_state in &state.fdc_sequencers {
-            FdcSequencer::validate_state(sequencer_state)?;
+        for (sequencer_state, fdc) in state
+            .fdc_sequencers
+            .iter()
+            .zip([self.floppy.fdc_1mb(), self.floppy.fdc_640k()])
+        {
+            FdcSequencer::validate_state(sequencer_state, fdc)?;
         }
         for (drive, drive_state) in self
             .floppy_drives

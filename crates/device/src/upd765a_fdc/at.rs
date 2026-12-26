@@ -77,7 +77,6 @@ pub struct AtFloppyControllerState {
     rate: u8,
     disk_change: [bool; AT_DRIVE_COUNT],
     reset_held: bool,
-    standby: bool,
     presence: FloppyPresence,
     media: save_state::MediaManifest,
 }}
@@ -142,7 +141,6 @@ impl AtFloppyController {
             },
             disk_change: self.disk_change,
             reset_held: self.chip.reset_held,
-            standby: self.chip.standby,
             presence: self.presence.clone(),
             media: self.mounted_media_manifest()?,
         })
@@ -181,7 +179,6 @@ impl AtFloppyController {
         self.rate = rate;
         self.disk_change = state.disk_change;
         self.chip.reset_held = state.reset_held;
-        self.chip.standby = state.standby;
         self.presence = state.presence;
         Ok(())
     }

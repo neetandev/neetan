@@ -36,7 +36,7 @@ use device::{
         FdcCommand, FdcPhase, FloppyController, SeekTarget,
         sequencer::{
             DRIVE_COUNT, FORMAT_ID_BYTES, FdcSequencer, SequencerAction, SequencerMedium,
-            SequencerTiming,
+            SequencerTiming, StepWidth,
         },
     },
 };
@@ -148,7 +148,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         let now = self.fdc_now();
         let density = self.floppy.interface_density(interface);
-        self.fdc_sequencers[usize::from(interface)].start(now, density);
+        self.fdc_sequencers[usize::from(interface)].start(now, density.into());
         self.handle_fdc_execution();
     }
 
@@ -169,7 +169,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 let mut medium = SequencerMedium {
                     image,
                     drives: &mut self.floppy_drives[drive_set],
-                    density,
+                    data_rate: density.into(),
                     access_mode,
                 };
                 let action = self.fdc_sequencers[index].advance(now, fdc, &mut medium);
@@ -217,8 +217,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let now = self.fdc_now();
         let density = self.floppy.interface_density(interface);
         let fdc = self.floppy.interface_fdc_mut(interface);
-        let action = self.fdc_sequencers[usize::from(interface)]
-            .start_seek(now, fdc, drive, target, density);
+        let action = self.fdc_sequencers[usize::from(interface)].start_seek(
+            now,
+            fdc,
+            drive,
+            target,
+            density.into(),
+            StepWidth::OneCylinder,
+        );
         self.perform_fdc_sequencer_action(interface, drive, action);
         self.handle_fdc_execution();
     }
@@ -275,7 +281,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 bus.fdc_sequencers[index].assert_reset(fdc);
             }
             if fdc.reset_released_by_control() {
-                bus.fdc_sequencers[index].release_reset(now, density);
+                bus.fdc_sequencers[index].release_reset(now, density.into());
             }
         });
         self.handle_fdc_execution();
@@ -352,7 +358,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             let mut medium = SequencerMedium {
                 image,
                 drives: &mut self.floppy_drives[drive_set],
-                density,
+                data_rate: density.into(),
                 access_mode,
             };
             self.fdc_sequencers[usize::from(interface)].follow_spindle(now, fdc, &mut medium);
@@ -552,7 +558,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             now,
             phase_before,
             fdc,
-            density,
+            density.into(),
         );
     }
 

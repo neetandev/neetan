@@ -245,8 +245,11 @@ pub const MFD11W: DriveModel = DriveModel {
 
 /// TEAC FD-55GFR 5.25-inch drive that turns every disk at 360 rpm.
 ///
-/// - Revolution, rotor step time 3 ms, phase count 4, one step per cylinder, step
-///   settle 15 ms and spin-up 500 ms: data sheet values.
+/// - Revolution, phase count 4, one step per cylinder, step settle 15 ms and
+///   spin-up 500 ms: data sheet values.
+/// - Rotor step time 2.26 ms: assumed from the measured [`FD235HG`]. Both data
+///   sheets give 3 ms. The PC-88VA2 steps with 2.56 ms per cylinder in its
+///   48 TPI mode.
 /// - Bit rates: the nominal rates at 360 rpm.
 /// - Signal hold 510 ms: the data sheet average from motor on to ready. The index
 ///   and the read data stay false until the drive is ready.
@@ -263,7 +266,7 @@ pub const FD55GFR: DriveModel = DriveModel {
     signal_hold_nanoseconds: 510_000_000,
     high_density_bits_per_second: 500_000,
     double_density_bits_per_second: 300_000,
-    rotor_step_time_nanoseconds: 3_000_000,
+    rotor_step_time_nanoseconds: 2_260_000,
     stepper_phase_count: 4,
     stepper_steps_per_cylinder: 1,
     step_settle_nanoseconds: 15_000_000,

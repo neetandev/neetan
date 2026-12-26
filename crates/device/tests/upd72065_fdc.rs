@@ -52,6 +52,10 @@ fn standby_set_and_reset_gate_command_writes() {
     assert!(!fdc.standby());
     fdc.write_data(0x06);
     assert_eq!(fdc.state.phase, FdcPhase::Command);
+
+    fdc.write_auxiliary_command(0x35);
+    fdc.write_auxiliary_command(0x36);
+    assert_eq!(issue_read_data(&mut fdc), FdcAction::StartReadData);
 }
 
 #[test]
