@@ -8,7 +8,9 @@ mod harness;
 
 use common::Bus;
 use device::{disk::HddImage, scsi::command::opcode};
-use harness::{machine_mx, program_dma_channel};
+use harness::{
+    DMA_MODE_DEVICE_TO_MEMORY, DMA_MODE_MEMORY_TO_DEVICE, machine_mx, program_dma_channel,
+};
 
 /// The SCSI SPC drives main-DMA channel 1.
 const SCSI_DMA_CHANNEL: u8 = 1;
@@ -49,7 +51,13 @@ fn read10_dmas_sector_from_disk_to_memory() {
     machine.insert_hdd(0, HddImage::from_raw_flat(data).unwrap(), None);
 
     let buffer = 0x0000_2000u32;
-    program_dma_channel(&mut machine.bus, SCSI_DMA_CHANNEL, buffer, 512);
+    program_dma_channel(
+        &mut machine.bus,
+        SCSI_DMA_CHANNEL,
+        DMA_MODE_DEVICE_TO_MEMORY,
+        buffer,
+        512,
+    );
     run_command(&mut machine, &[opcode::READ10, 0, 0, 0, 0, 3, 0, 0, 1, 0]);
 
     for index in 0..512u32 {
@@ -73,13 +81,25 @@ fn write10_then_read10_round_trips_through_memory() {
             .bus
             .write_byte(source + index, (index as u8).wrapping_add(1));
     }
-    program_dma_channel(&mut machine.bus, SCSI_DMA_CHANNEL, source, 512);
+    program_dma_channel(
+        &mut machine.bus,
+        SCSI_DMA_CHANNEL,
+        DMA_MODE_MEMORY_TO_DEVICE,
+        source,
+        512,
+    );
     run_command(&mut machine, &[opcode::WRITE10, 0, 0, 0, 0, 7, 0, 0, 1, 0]);
     drain_status(&mut machine);
 
     // Read LBA 7 back into a different buffer and compare.
     let destination = 0x0000_6000u32;
-    program_dma_channel(&mut machine.bus, SCSI_DMA_CHANNEL, destination, 512);
+    program_dma_channel(
+        &mut machine.bus,
+        SCSI_DMA_CHANNEL,
+        DMA_MODE_DEVICE_TO_MEMORY,
+        destination,
+        512,
+    );
     run_command(&mut machine, &[opcode::READ10, 0, 0, 0, 0, 7, 0, 0, 1, 0]);
 
     for index in 0..512u32 {

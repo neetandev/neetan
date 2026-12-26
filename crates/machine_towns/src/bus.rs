@@ -1295,7 +1295,7 @@ impl<T: TraceSink> TownsBus<T> {
         let outcome = self.fdc.run_task(self.current_cycle);
         if let Some(sector) = outcome.dma_read {
             let result = self.dmac[DMA_MAIN].transfer_write_to_memory(FDC_DMA_CHANNEL, &sector);
-            let transferred = result.writes.len();
+            let transferred = result.transferred;
             for (address, byte) in result.writes {
                 self.memory.write_byte(address, byte);
             }
@@ -1375,7 +1375,7 @@ impl<T: TraceSink> TownsBus<T> {
         }
         let data = self.scsi.data_in_remaining().to_vec();
         let result = self.dmac[DMA_MAIN].transfer_write_to_memory(SCSI_DMA_CHANNEL, &data);
-        let transferred = result.writes.len();
+        let transferred = result.transferred;
         for (address, byte) in result.writes {
             self.memory.write_byte(address, byte);
         }

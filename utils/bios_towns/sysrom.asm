@@ -15,8 +15,9 @@
 ; The emulator yields on the OUT, restores AX and DX from the stack, runs the
 ; Rust handler with direct register access and resumes the CPU after the OUT.
 ; The POST, the boot device search, the disk BIOS and the CMOS BIOS are Rust
-; code in crates/machine_towns/src/bus/bios/. The wait loop at FFFB:0023 is plain
-; code that polls the free running 1 us counter at port 0026h.
+; code in crates/machine_towns/src/bus/bios/. A floppy call of the disk BIOS runs
+; in steps, and floppy_script.inc accesses the hardware for them. The wait loop at
+; FFFB:0023 is plain code that polls the free running 1 us counter at port 0026h.
 ;
 ; Build: make (renders font12.bin from fonts/*.bit and icons.bin from icons.txt,
 ; then assembles sysrom.rom)
@@ -39,6 +40,8 @@ FONT12_AREA_BYTES   equ 0x1B000 ; Size of the 12-dot font area at image offset 0
 ICON_AREA           equ 0x28000 ; Image offset of the system icons (FFFE8000h)
 ICON_AREA_BYTES     equ 0x8000  ; 128 icons of 256 bytes
 CODE_AREA           equ 0x3C000 ; Image offset of the code segment FC00h
+IPL_SEGMENT         equ 0xB000  ; Segment of the IPL
+IPL_FLOPPY_RECORDS  equ 4       ; Sectors read from a floppy boot disk
 
 ; Pseudo vectors of the HLE entry points.
 VEC_POST            equ 0xF0    ; Power on self test
@@ -51,6 +54,8 @@ VEC_RESTART         equ 0xF6    ; POST tail re-entry FFFB:0005
 VEC_DISPLAY_INIT    equ 0xF7    ; Display initialization FFFB:000F
 VEC_PRINT           equ 0xF8    ; String print FFFB:001E
 VEC_UNEXPECTED      equ 0xF9    ; Unexpected interrupt handler
+VEC_FLOPPY_STEP     equ 0xFA    ; Next step of a floppy call of the disk BIOS
+VEC_FLOPPY_IPL      equ 0xFB    ; Enters the IPL read from a floppy
 
 ; --- HLE trap macro ---
 ;
@@ -109,6 +114,8 @@ metadata:
     dw unexpected_interrupt         ; +6: default interrupt handler offset
     dw nmi_handler                  ; +8: NMI handler offset
     dw gdt_register                 ; +10: LGDT pseudo descriptor offset
+    dw floppy_call                  ; +12: floppy call interpreter offset
+    dw boot_floppy                  ; +14: IPL load from a floppy offset
 
 ; ===========================================================================
 ; GDT at FC00:0080 (physical FFFFC080h)
@@ -164,6 +171,27 @@ boot_search:
     hle_trap VEC_BOOTSTRAP
     iret
 
+; Reads the boot sectors of the floppy drive with the device code in AL to
+; B000:0000. The bootstrap enters this routine with the stack of the boot device
+; search. The trap enters the IPL or the next boot device through the reserved
+; IRET frame. BX tells it how many sectors are missing.
+boot_floppy:
+    mov  bx, IPL_FLOPPY_RECORDS
+    mov  ah, 0x03                   ; Restore
+    call ENTRY_SEGMENT:entry_disk_bios
+    jc   .loaded
+    mov  dx, IPL_SEGMENT
+    mov  ds, dx
+    xor  di, di
+    xor  cx, cx                     ; Cylinder 0
+    mov  dx, 0x0001                 ; Head 0, sector 1
+    mov  ah, 0x05                   ; Read
+    call ENTRY_SEGMENT:entry_disk_bios
+.loaded:
+    sub  sp, 6                      ; IRET frame filled by the trap
+    hle_trap VEC_FLOPPY_IPL
+    iret
+
 ; Waits ten seconds and restarts the boot device search. Without bootable
 ; media the real ROM spends this time in the CD-ROM drive check retries of each
 ; search round.
@@ -198,9 +226,13 @@ display_init:
     hle_trap VEC_DISPLAY_INIT
     retf
 
-; FFFB:0014: disk BIOS. The handler sets AH, CF and the outputs.
+; FFFB:0014: disk BIOS. The handler sets AH, CF and the outputs. It replaces
+; the near return address with floppy_call for a call that runs in steps.
 disk_bios:
+    push word .return
     hle_trap VEC_DISK_BIOS
+    ret
+.return:
     retf
 
 ; FFFB:0019: CMOS BIOS. The handler sets AH, CF and the outputs.
@@ -260,6 +292,8 @@ unexpected_interrupt:
     hle_trap VEC_UNEXPECTED
     iret
 
+%include "floppy_script.inc"
+
 ; ===========================================================================
 ; Far jump table at FFFB:0000 (physical FFFB0h)
 ; ===========================================================================
@@ -271,6 +305,7 @@ entry_table:
     jmp  CODE_SEGMENT:restart           ; FFFB:0005
     jmp  CODE_SEGMENT:boot_search_entry ; FFFB:000A
     jmp  CODE_SEGMENT:display_init      ; FFFB:000F
+entry_disk_bios equ $ - entry_table
     jmp  CODE_SEGMENT:disk_bios         ; FFFB:0014
     jmp  CODE_SEGMENT:cmos_bios         ; FFFB:0019
     jmp  CODE_SEGMENT:print_string      ; FFFB:001E

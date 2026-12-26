@@ -7,6 +7,8 @@ and of the FM Towns font ROM (`fonts/font.rom`, 256 KiB).
 
 - `sysrom.asm` - the system ROM image mapped at `FFFC0000h`. It holds the 12-dot font area, the
   system icons and the code segment `FC00h` with the HLE entry points.
+- `floppy_script.inc` - the interpreter of the floppy calls of the disk BIOS. It accesses the
+  floppy controller, the drive registers and DMA channel 0.
 - `icons.txt` - the art of the 128 system icons (Neetan art).
 - `fonts/` - the `.bit` sources of the FM Towns fonts and the generated font ROM, see
   `fonts/README.md`.

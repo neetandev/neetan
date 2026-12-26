@@ -3,9 +3,10 @@
 //! The register convention equals `INT 93h`: `AH` selects the function and
 //! `AL` the device (high nibble class, low nibble unit). The BIOS returns the
 //! status in `AH` and sets CF when it is non-zero. A hard error (80h) returns
-//! its detail bits in `CX`. Reads and writes access the media through the
-//! device models directly and transfer the data to and from `DS:DI` as a
-//! linear address without a 64 KiB wrap.
+//! its detail bits in `CX`. The data goes to and from `DS:DI` as a linear
+//! address without a 64 KiB wrap. The floppy functions that access the drive run
+//! in steps on the floppy controller. The other device classes access their
+//! device models directly.
 
 use common::{Cpu, SegmentRegister, TraceSink};
 use device::cdrom_towns::CdDriveCheck;
@@ -19,9 +20,14 @@ use crate::bus::{
 const CMOS_SAVED_SS: u16 = 0x319C;
 /// CMOS port where the disk BIOS saves the caller SP.
 const CMOS_SAVED_SP: u16 = 0x31A0;
+/// Bytes of the near return address of the stub at the stack pointer.
+const NEAR_RETURN_BYTES: u16 = 2;
+/// Bytes of the registers below the far return address of the caller at the SP
+/// that the disk BIOS saves.
+const SAVED_REGISTER_BYTES: u16 = 4;
 
 /// Device class of the floppy drives.
-const CLASS_FLOPPY: u8 = 0x2;
+pub(super) const CLASS_FLOPPY: u8 = 0x2;
 /// Device class of the physical memory windows.
 const CLASS_MEMORY: u8 = 0x4;
 /// Device class of the SCSI hard disks.
@@ -37,17 +43,21 @@ const STATUS_DEVICE: u8 = 0x02;
 const STATUS_HARD_ERROR: u8 = 0x80;
 
 /// Detail bit: drive not ready.
-const DETAIL_NOT_READY: u16 = 0x0001;
+pub(super) const DETAIL_NOT_READY: u16 = 0x0001;
 /// Detail bit: parameter error (CD-ROM, SCSI, memory windows).
 const DETAIL_PARAMETER: u16 = 0x0002;
 /// Detail bit: write protected (floppy, memory windows).
-const DETAIL_WRITE_PROTECTED: u16 = 0x0002;
+pub(super) const DETAIL_WRITE_PROTECTED: u16 = 0x0002;
 /// Detail bit: device not connected (CD-ROM, SCSI).
 const DETAIL_NOT_CONNECTED: u16 = 0x0004;
 /// Detail bit: record not found (floppy).
-const DETAIL_RECORD_NOT_FOUND: u16 = 0x0008;
+pub(super) const DETAIL_RECORD_NOT_FOUND: u16 = 0x0008;
 /// Detail bit: CRC error (floppy) or media error (CD-ROM, SCSI).
-const DETAIL_MEDIA_ERROR: u16 = 0x0010;
+pub(super) const DETAIL_MEDIA_ERROR: u16 = 0x0010;
+/// Detail bit: the DMA controller missed a byte (floppy).
+pub(super) const DETAIL_LOST_DATA: u16 = 0x0020;
+/// Detail bit: the controller stays busy (floppy).
+pub(super) const DETAIL_TIME_OUT: u16 = 0x0040;
 /// Detail bit: media changed (CD-ROM).
 const DETAIL_MEDIA_CHANGED: u16 = 0x0080;
 
@@ -100,6 +110,18 @@ pub(super) enum DiskStatus {
     HardError(u16),
 }
 
+impl DiskStatus {
+    /// Returns the status code for AH and the detail for CX.
+    pub(super) const fn registers(self) -> (u8, Option<u16>) {
+        match self {
+            Self::Ok => (0, None),
+            Self::Undefined => (STATUS_UNDEFINED, None),
+            Self::Device => (STATUS_DEVICE, None),
+            Self::HardError(detail) => (STATUS_HARD_ERROR, Some(detail)),
+        }
+    }
+}
+
 /// Direction of a sector transfer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transfer {
@@ -148,40 +170,49 @@ fn memory_window(unit: u8) -> Option<MemoryWindow> {
 }
 
 /// Returns the linear address of the `DS:DI` buffer.
-fn buffer_address(cpu: &impl Cpu) -> u32 {
+pub(super) fn buffer_address(cpu: &impl Cpu) -> u32 {
     cpu.segment_base(SegmentRegister::DS)
         .wrapping_add(u32::from(cpu.di()))
 }
 
 impl<T: TraceSink> TownsBus<T> {
-    /// Runs the disk BIOS (vector F1h).
-    pub(super) fn hle_disk_bios(&mut self, cpu: &mut impl Cpu) {
+    /// Runs the disk BIOS (vector F1h). Returns whether the call is complete. A
+    /// floppy call that runs in steps completes in the script interpreter.
+    pub(super) fn hle_disk_bios(&mut self, cpu: &mut impl Cpu) -> bool {
+        let near_return = cpu.sp();
+        let caller_stack = near_return.wrapping_add(NEAR_RETURN_BYTES);
         self.set_cmos_port_word(CMOS_SAVED_SS, cpu.ss());
-        self.set_cmos_port_word(CMOS_SAVED_SP, cpu.sp().wrapping_sub(4));
+        self.set_cmos_port_word(
+            CMOS_SAVED_SP,
+            caller_stack.wrapping_sub(SAVED_REGISTER_BYTES),
+        );
 
         let device = cpu.al();
         let unit = device & 0x0F;
         let status = match device >> 4 {
-            CLASS_FLOPPY => self.floppy_bios(cpu, unit),
+            CLASS_FLOPPY => match self.floppy_bios(cpu, unit) {
+                Some(status) => status,
+                None => {
+                    self.start_floppy_call(cpu, near_return, caller_stack);
+                    return false;
+                }
+            },
             CLASS_MEMORY => self.memory_window_bios(cpu, unit),
             CLASS_SCSI => self.scsi_bios(cpu, unit),
             _ if device == DEVICE_CDROM => self.cdrom_bios(cpu),
             _ => DiskStatus::Device,
         };
         Self::apply_disk_status(cpu, status);
+        true
     }
 
     /// Stores `status` in AH, CF and CX.
     fn apply_disk_status(cpu: &mut impl Cpu, status: DiskStatus) {
-        match status {
-            DiskStatus::Ok => Self::set_bios_status(cpu, 0),
-            DiskStatus::Undefined => Self::set_bios_status(cpu, STATUS_UNDEFINED),
-            DiskStatus::Device => Self::set_bios_status(cpu, STATUS_DEVICE),
-            DiskStatus::HardError(detail) => {
-                cpu.set_cx(detail);
-                Self::set_bios_status(cpu, STATUS_HARD_ERROR);
-            }
+        let (code, detail) = status.registers();
+        if let Some(detail) = detail {
+            cpu.set_cx(detail);
         }
+        Self::set_bios_status(cpu, code);
     }
 
     /// Runs a CD-ROM function (device C0h).
@@ -271,35 +302,36 @@ impl<T: TraceSink> TownsBus<T> {
     }
 
     /// Copies `bytes` to physical memory at `address`.
-    fn write_buffer(&mut self, address: u32, bytes: &[u8]) {
+    pub(super) fn write_buffer(&mut self, address: u32, bytes: &[u8]) {
         for (offset, &byte) in bytes.iter().enumerate() {
             self.hle_write_byte(address.wrapping_add(offset as u32), byte);
         }
     }
 
     /// Copies `length` bytes of physical memory at `address`.
-    fn read_buffer(&mut self, address: u32, length: usize) -> Vec<u8> {
+    pub(super) fn read_buffer(&mut self, address: u32, length: usize) -> Vec<u8> {
         (0..length)
             .map(|offset| self.hle_read_byte(address.wrapping_add(offset as u32)))
             .collect()
     }
 
-    /// Runs a floppy function (devices 20h-23h).
-    fn floppy_bios(&mut self, cpu: &mut impl Cpu, unit: u8) -> DiskStatus {
+    /// Runs a floppy function (devices 20h-23h). Returns `None` for a call that
+    /// runs in steps.
+    fn floppy_bios(&mut self, cpu: &mut impl Cpu, unit: u8) -> Option<DiskStatus> {
         let drive = usize::from(unit);
         if drive >= FLOPPY_DRIVES {
-            return DiskStatus::Device;
+            return Some(DiskStatus::Device);
         }
         match cpu.ah() {
             0x00 => {
                 self.bios_state.floppy_modes[drive] = cpu.dl();
                 self.bios_state.floppy_geometries[drive] = cpu.bx();
-                DiskStatus::Ok
+                Some(DiskStatus::Ok)
             }
             0x01 => {
                 cpu.set_dl(self.bios_state.floppy_modes[drive]);
                 cpu.set_bx(self.bios_state.floppy_geometries[drive]);
-                DiskStatus::Ok
+                Some(DiskStatus::Ok)
             }
             0x02 => {
                 let mut status = FLOPPY_STATUS_DOUBLE_SIDED;
@@ -310,146 +342,24 @@ impl<T: TraceSink> TownsBus<T> {
                     status |= FLOPPY_STATUS_WRITE_PROTECTED;
                 }
                 cpu.set_dl(status);
-                DiskStatus::Ok
+                Some(DiskStatus::Ok)
             }
-            0x03 | 0x04 => {
-                if !self.fdc.drive_has_media(drive) {
-                    return DiskStatus::HardError(DETAIL_NOT_READY);
-                }
-                let cylinder = if cpu.ah() == 0x03 { 0 } else { cpu.cx() };
-                let Ok(cylinder) = u8::try_from(cylinder) else {
-                    return DiskStatus::Device;
-                };
-                self.fdc.position_head_direct(drive, cylinder, 0);
-                DiskStatus::Ok
-            }
-            0x05 => self.floppy_transfer(cpu, drive, Transfer::Read),
-            0x06 => self.floppy_transfer(cpu, drive, Transfer::Write),
-            0x07 => self.floppy_transfer(cpu, drive, Transfer::Verify),
-            0x08 => DiskStatus::Ok,
-            0x09 => self.floppy_read_id(cpu, drive),
-            _ => DiskStatus::Undefined,
+            0x03 | 0x04 | 0x09 => None,
+            0x05..=0x07 if cpu.bx() == 0 => Some(DiskStatus::Ok),
+            0x05..=0x07 if cpu.ch() != 0 || cpu.dh() > 1 => Some(DiskStatus::Device),
+            0x05..=0x07 => None,
+            0x08 => Some(DiskStatus::Ok),
+            _ => Some(DiskStatus::Undefined),
         }
-    }
-
-    /// Transfers `BX` floppy sectors starting at cylinder `CX`, head `DH` and
-    /// sector `DL`. The sector number counts up to the end of the track, then
-    /// the head, then the cylinder. `BX` returns the sectors not transferred.
-    fn floppy_transfer(
-        &mut self,
-        cpu: &mut impl Cpu,
-        drive: usize,
-        transfer: Transfer,
-    ) -> DiskStatus {
-        let count = cpu.bx();
-        if count == 0 {
-            return DiskStatus::Ok;
-        }
-        let (Ok(mut cylinder), mut head, mut record) = (u8::try_from(cpu.cx()), cpu.dh(), cpu.dl())
-        else {
-            return DiskStatus::Device;
-        };
-        if head > 1 {
-            return DiskStatus::Device;
-        }
-        if !self.fdc.drive_has_media(drive) {
-            return DiskStatus::HardError(DETAIL_NOT_READY);
-        }
-        if transfer == Transfer::Write && self.fdc.drive_write_protected(drive) {
-            return DiskStatus::HardError(DETAIL_WRITE_PROTECTED);
-        }
-        let mut address = buffer_address(cpu);
-        for index in 0..count {
-            self.fdc.position_head_direct(drive, cylinder, head);
-            let failure = match transfer {
-                Transfer::Read | Transfer::Verify => {
-                    match self.fdc.read_sector_direct(drive, cylinder, head, record) {
-                        None => Some(DETAIL_RECORD_NOT_FOUND),
-                        Some((data, crc_error)) => {
-                            if transfer == Transfer::Read {
-                                self.write_buffer(address, &data);
-                            }
-                            address = address.wrapping_add(data.len() as u32);
-                            crc_error.then_some(DETAIL_MEDIA_ERROR)
-                        }
-                    }
-                }
-                Transfer::Write => {
-                    match self
-                        .fdc
-                        .sector_size_code_direct(drive, cylinder, head, record)
-                    {
-                        None => Some(DETAIL_RECORD_NOT_FOUND),
-                        Some(size_code) => {
-                            let length = 128usize << size_code.min(7);
-                            let data = self.read_buffer(address, length);
-                            address = address.wrapping_add(length as u32);
-                            (!self
-                                .fdc
-                                .write_sector_direct(drive, cylinder, head, record, &data))
-                            .then_some(DETAIL_RECORD_NOT_FOUND)
-                        }
-                    }
-                }
-            };
-            if let Some(detail) = failure {
-                cpu.set_bx(count - index);
-                return DiskStatus::HardError(detail);
-            }
-            let sectors_per_track = self.floppy_sectors_per_track(drive, cylinder, head);
-            record = record.wrapping_add(1);
-            if usize::from(record) > sectors_per_track {
-                record = 1;
-                head += 1;
-                if head > 1 {
-                    head = 0;
-                    cylinder = cylinder.wrapping_add(1);
-                }
-            }
-        }
-        cpu.set_bx(0);
-        DiskStatus::Ok
     }
 
     /// Returns the sectors per track of `drive`: the count of the medium, or
     /// the drive mode when the track is empty.
-    fn floppy_sectors_per_track(&self, drive: usize, cylinder: u8, head: u8) -> usize {
+    pub(super) fn floppy_sectors_per_track(&self, drive: usize, cylinder: u8, head: u8) -> usize {
         match self.fdc.drive_sector_count(drive, cylinder, head) {
             0 => usize::from(self.bios_state.floppy_geometries[drive] as u8),
             count => count,
         }
-    }
-
-    /// Function 09h: writes the ID of sector 1 of cylinder `CX`, head `DH` to
-    /// the buffer: track, head, sector, size code and two CRC bytes.
-    fn floppy_read_id(&mut self, cpu: &mut impl Cpu, drive: usize) -> DiskStatus {
-        if !self.fdc.drive_has_media(drive) {
-            return DiskStatus::HardError(DETAIL_NOT_READY);
-        }
-        let Ok(cylinder) = u8::try_from(cpu.cx()) else {
-            return DiskStatus::Device;
-        };
-        let head = cpu.dh();
-        let Some(size_code) = self.fdc.sector_size_code_direct(drive, cylinder, head, 1) else {
-            return DiskStatus::HardError(DETAIL_RECORD_NOT_FOUND);
-        };
-        let address = buffer_address(cpu);
-        self.write_buffer(address, &[cylinder, head, 1, size_code, 0, 0]);
-        DiskStatus::Ok
-    }
-
-    /// Reads the first two floppy sectors of `drive` to `address` for the boot
-    /// device search, as the real system ROM does. Fails without sector 1.
-    pub(super) fn floppy_read_boot_sectors_to(&mut self, drive: usize, address: u32) -> bool {
-        let Some((first, _)) = self.fdc.read_sector_direct(drive, 0, 0, 1) else {
-            return false;
-        };
-        self.fdc.position_head_direct(drive, 0, 0);
-        self.write_buffer(address, &first);
-        if let Some((second, _)) = self.fdc.read_sector_direct(drive, 0, 0, 2) {
-            self.write_buffer(address.wrapping_add(first.len() as u32), &second);
-        }
-        true
     }
 
     /// Runs a SCSI hard disk function (devices B0h-B6h).
@@ -635,20 +545,26 @@ impl<T: TraceSink> TownsBus<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use common::{Cpu, SegmentRegister};
 
     use super::*;
     use crate::bus::bios::{
-        VECTOR_DISK_BIOS,
-        tests::{TestCpu, hle_bus, real_mode_cpu, trap},
+        floppy_script::tests::run_disk_bios,
+        tests::{TestCpu, hle_bus, real_mode_cpu},
     };
 
     /// Physical address of the transfer buffer in the tests.
-    const BUFFER: u32 = 0x4000;
+    pub(in crate::bus::bios) const BUFFER: u32 = 0x4000;
 
     /// Calls the disk BIOS with the given registers and DS:DI = 0400:0000.
-    fn call(bus: &mut TownsBus, ax: u16, bx: u16, cx: u16, dx: u16) -> TestCpu {
+    pub(in crate::bus::bios) fn call(
+        bus: &mut TownsBus,
+        ax: u16,
+        bx: u16,
+        cx: u16,
+        dx: u16,
+    ) -> TestCpu {
         let mut cpu = real_mode_cpu();
         cpu.load_segment_real_mode(SegmentRegister::DS, (BUFFER >> 4) as u16);
         cpu.set_di(0);
@@ -656,7 +572,7 @@ mod tests {
         cpu.set_bx(bx);
         cpu.set_cx(cx);
         cpu.set_dx(dx);
-        trap(bus, &mut cpu, VECTOR_DISK_BIOS);
+        run_disk_bios(bus, &mut cpu);
         cpu
     }
 

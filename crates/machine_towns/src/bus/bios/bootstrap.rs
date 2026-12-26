@@ -5,12 +5,16 @@
 //! fixed order: the OS ROM, the CD-ROM, the floppy drives 0-3 and the SCSI
 //! IDs 0-4. Each attempt reads the boot sectors of the device to B000:0000 and
 //! checks the `IPL4` signature at offset 0 (entry B000:0004) or offset 3 (entry
-//! B000:0000). The stub calls the IPL with a far return to its search loop on
-//! the stack, so a `RETF` of the IPL tries the next device.
+//! B000:0000). The stub reads a floppy with calls of the disk BIOS and traps
+//! again for the check. The stub calls the IPL with a far return to its search
+//! loop on the stack, so a `RETF` of the IPL tries the next device.
 
 use common::{SegmentRegister, TraceSink, warn};
 
-use super::{CODE_SEGMENT, METADATA_BOOT_RETRY, TownsBiosCpu, disk::DEVICE_CDROM};
+use super::{
+    CODE_SEGMENT, METADATA_BOOT_FLOPPY, METADATA_BOOT_RETRY, TownsBiosCpu,
+    disk::{CLASS_FLOPPY, DEVICE_CDROM},
+};
 use crate::bus::TownsBus;
 
 /// CMOS port of the one-shot boot request: high nibble type (8 CD, 2 floppy,
@@ -66,11 +70,13 @@ const IPL_ENTRY_SIGNATURE_FIRST: u16 = 0x0004;
 const IPL_ENTRY_JUMP_FIRST: u16 = 0x0000;
 /// Number of 512-byte blocks read from a SCSI boot disk.
 const SCSI_BOOT_BLOCKS: u16 = 4;
+/// Number of sectors read from a floppy boot disk.
+const FLOPPY_BOOT_SECTORS: u16 = 4;
 
 /// FLAGS image at the IPL entry, as the real system ROM leaves it.
 const IPL_ENTRY_FLAGS: u16 = 0x0097;
-/// FLAGS image of the retry wait: interrupts disabled.
-const RETRY_FLAGS: u16 = 0x0002;
+/// FLAGS image of the stub ROM routines: interrupts disabled.
+const ROM_ROUTINE_FLAGS: u16 = 0x0002;
 /// EAX at the IPL entry.
 const IPL_ENTRY_EAX: u32 = 0x0000_FFFF;
 /// EDX at the IPL entry, a leftover of the real system ROM.
@@ -128,7 +134,8 @@ impl<T: TraceSink> TownsBus<T> {
 
     /// Loads the IPL of the next boot device (vector F2h). The stub reserved
     /// an IRET frame at SS:SP above the far return to its search loop. The
-    /// frame enters the IPL, or the retry wait when no device is left.
+    /// frame enters the IPL, the floppy read routine of the stub, or the retry
+    /// wait when no device is left.
     pub(super) fn hle_bootstrap(&mut self, cpu: &mut impl TownsBiosCpu) {
         while let Some(&device) = self
             .bios_state
@@ -136,6 +143,12 @@ impl<T: TraceSink> TownsBus<T> {
             .get(usize::from(self.bios_state.boot_position))
         {
             self.bios_state.boot_position += 1;
+            if device >> 4 == CLASS_FLOPPY {
+                cpu.set_al(device);
+                let boot_floppy = self.stub_metadata(METADATA_BOOT_FLOPPY);
+                self.write_iret_frame(cpu, boot_floppy, CODE_SEGMENT, ROM_ROUTINE_FLAGS);
+                return;
+            }
             if let Some(entry) = self.load_ipl(device) {
                 self.enter_ipl(cpu, device, entry);
                 return;
@@ -148,7 +161,26 @@ impl<T: TraceSink> TownsBus<T> {
         }
         self.start_boot_search();
         let retry = self.stub_metadata(METADATA_BOOT_RETRY);
-        self.write_iret_frame(cpu, retry, CODE_SEGMENT, RETRY_FLAGS);
+        self.write_iret_frame(cpu, retry, CODE_SEGMENT, ROM_ROUTINE_FLAGS);
+    }
+
+    /// Enters the IPL that the stub read from a floppy (vector FBh), or continues
+    /// the search. `BX` holds the number of sectors that are missing. The first
+    /// sector alone makes an IPL.
+    pub(super) fn hle_floppy_ipl(&mut self, cpu: &mut impl TownsBiosCpu) {
+        let position = usize::from(self.bios_state.boot_position);
+        let device = position
+            .checked_sub(1)
+            .and_then(|position| self.bios_state.boot_queue.get(position))
+            .copied();
+        if cpu.bx() < FLOPPY_BOOT_SECTORS
+            && let Some(device) = device
+            && let Some(entry) = self.ipl_entry()
+        {
+            self.enter_ipl(cpu, device, entry);
+        } else {
+            self.hle_bootstrap(cpu);
+        }
     }
 
     /// Reads the boot sectors of `device` to B000:0000. Returns the IPL entry
@@ -156,11 +188,6 @@ impl<T: TraceSink> TownsBus<T> {
     fn load_ipl(&mut self, device: u8) -> Option<u16> {
         let unit = device & 0x0F;
         let loaded = match device >> 4 {
-            0x2 => {
-                let drive = usize::from(unit);
-                self.fdc.drive_has_media(drive)
-                    && self.floppy_read_boot_sectors_to(drive, IPL_ADDRESS)
-            }
             0x4 => self.memory_window_read_boot_block_to(unit, IPL_ADDRESS),
             0xB => {
                 let target = usize::from(unit);
@@ -174,9 +201,12 @@ impl<T: TraceSink> TownsBus<T> {
                 self.cdc.has_disc() && self.cdrom_read_sector_to(0, IPL_ADDRESS)
             }
         };
-        if !loaded {
-            return None;
-        }
+        if loaded { self.ipl_entry() } else { None }
+    }
+
+    /// Returns the entry offset of the IPL at B000:0000, or `None` without the
+    /// `IPL4` signature.
+    fn ipl_entry(&mut self) -> Option<u16> {
         let signature_at = |bus: &mut Self, offset: u32| {
             (0..4u32).all(|index| {
                 bus.hle_read_byte(IPL_ADDRESS + offset + index) == IPL_SIGNATURE[index as usize]
@@ -215,7 +245,8 @@ mod tests {
 
     use super::*;
     use crate::bus::bios::{
-        VECTOR_BOOTSTRAP,
+        VECTOR_BOOTSTRAP, VECTOR_FLOPPY_IPL,
+        floppy_script::tests::run_disk_bios,
         tests::{TestCpu, hle_bus, real_mode_cpu, trap},
     };
 
@@ -223,12 +254,33 @@ mod tests {
     /// address and reserved the IRET frame.
     const FRAME_STACK_POINTER: u16 = 0x0574 - 6;
 
-    /// Runs one bootstrap trap from the boot stack and returns the CPU.
+    /// Reads the boot sectors of the floppy drive in AL like the stub.
+    fn boot_floppy(bus: &mut TownsBus, cpu: &mut TestCpu) {
+        cpu.set_bx(FLOPPY_BOOT_SECTORS);
+        cpu.set_ah(0x03);
+        run_disk_bios(bus, cpu);
+        if cpu.flags() & 1 == 0 {
+            cpu.load_segment_real_mode(SegmentRegister::DS, IPL_SEGMENT);
+            cpu.set_di(0);
+            cpu.set_cx(0);
+            cpu.set_dx(1);
+            cpu.set_ah(0x05);
+            run_disk_bios(bus, cpu);
+        }
+        trap(bus, cpu, VECTOR_FLOPPY_IPL);
+    }
+
+    /// Runs the bootstrap from the boot stack to the next IPL or the retry wait
+    /// and returns the CPU.
     fn bootstrap(bus: &mut TownsBus) -> TestCpu {
         let mut cpu = real_mode_cpu();
         cpu.load_segment_real_mode(SegmentRegister::SS, 0xF7A0);
         cpu.set_sp(FRAME_STACK_POINTER);
         trap(bus, &mut cpu, VECTOR_BOOTSTRAP);
+        let boot_floppy_routine = bus.stub_metadata(METADATA_BOOT_FLOPPY);
+        while frame(bus).0 == boot_floppy_routine {
+            boot_floppy(bus, &mut cpu);
+        }
         cpu
     }
 
@@ -341,7 +393,7 @@ mod tests {
         enter_os_rom_ipl(&mut bus);
         let _ = bootstrap(&mut bus);
         let retry = bus.stub_metadata(METADATA_BOOT_RETRY);
-        assert_eq!(frame(&mut bus), (retry, CODE_SEGMENT, RETRY_FLAGS));
+        assert_eq!(frame(&mut bus), (retry, CODE_SEGMENT, ROM_ROUTINE_FLAGS));
         assert!(bus.bios_state.boot_failure_reported);
         assert_eq!(bus.bios_state.boot_position, 0);
     }

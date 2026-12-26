@@ -8,7 +8,9 @@ use common::{
     tracing::ApplicationTraceSink,
 };
 use device::{disk::HddImage, scsi::command::opcode};
-use harness::{hle_roms, machine_base, machine_cx, machine_mx, program_dma_channel};
+use harness::{
+    DMA_MODE_DEVICE_TO_MEMORY, hle_roms, machine_base, machine_cx, machine_mx, program_dma_channel,
+};
 use machine_towns::{TownsBootDevice, TownsBus, TownsModel, TownsPadType};
 
 fn capture(machine: &mut impl Machine) -> common::MachineStateBlob {
@@ -29,7 +31,7 @@ fn exercise(
     machine.bus.io_write_byte(0x0442, 0x31);
     machine.bus.io_write_byte(0x0450, 0x01);
     machine.bus.io_write_byte(0x0452, 0x80);
-    program_dma_channel(&mut machine.bus, 3, 0x6000, 2048);
+    program_dma_channel(&mut machine.bus, 3, DMA_MODE_DEVICE_TO_MEMORY, 0x6000, 2048);
     machine.push_keyboard_scancode(0x1E);
     machine.push_mouse_delta(-6, 9);
     machine.set_mouse_buttons(true, true, false);
@@ -93,7 +95,13 @@ fn partial_scsi_command_and_dma_replay_exactly() {
     }
     machine.insert_hdd(0, HddImage::from_raw_flat(disk).unwrap(), None);
     let destination = 0x7000;
-    program_dma_channel(&mut machine.bus, 1, destination, 512);
+    program_dma_channel(
+        &mut machine.bus,
+        1,
+        DMA_MODE_DEVICE_TO_MEMORY,
+        destination,
+        512,
+    );
     machine.bus.io_write_byte(0x0C30, (1 << 0) | (1 << 7));
     machine.bus.io_write_byte(0x0C32, 0x04);
     machine.bus.io_write_byte(0x0C32, 0x00);
