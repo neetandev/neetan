@@ -1503,6 +1503,63 @@ mod tests {
     }
 
     #[test]
+    fn a_format_with_an_extra_track_or_sector_leaves_a_raw_file_as_it_is() {
+        let mut dim_header = dim::blank_header();
+        dim_header[1..155].fill(0x01);
+        let dim = [&dim_header[..], &vec![0x5A; hdm::HDM_FILE_SIZE]].concat();
+        let mut fdi = blank_floppy_image_bytes(FddType::Hd2, FloppyContainer::Fdi).unwrap();
+        fdi[4096..].fill(0x5A);
+        for (name, bytes, extra_track) in [
+            ("image.hdm", vec![0x5A; hdm::HDM_FILE_SIZE], 154),
+            ("image.xdf", vec![0x5A; hdm::HDM_FILE_SIZE], 154),
+            ("image.2d", vec![0x5A; 327_680], 80),
+            ("one_side.dsk", vec![0x5A; 163_840], 1),
+            ("40_cylinders.dsk", vec![0x5A; 368_640], 160),
+            ("80_cylinders.dsk", vec![0x5A; 737_280], 160),
+            ("image.img", vec![0x5A; 1_474_560], 160),
+            ("ibm.xdf", vec![0x5A; ibm_xdf::IBM_XDF_FILE_SIZE], 160),
+            ("image.dim", dim, 154),
+            ("image.fdi", fdi, 154),
+        ] {
+            let image = load_floppy_image(Path::new(name), &bytes).unwrap();
+            let ids: Vec<_> = (0..image.sector_count(0))
+                .map(|slot| image.sector_at_index(0, slot).unwrap())
+                .map(|sector| {
+                    (
+                        sector.cylinder,
+                        sector.head,
+                        sector.record,
+                        sector.size_code,
+                    )
+                })
+                .collect();
+            let size_code = ids[0].3;
+            let mut more_ids = ids.clone();
+            more_ids.push((0, 0, 0xF0, size_code));
+            for (track_index, ids, fits) in [
+                (0, &ids, true),
+                (0, &more_ids, false),
+                (extra_track, &ids, false),
+            ] {
+                let case = format!("{name}, track {track_index}, {} sectors", ids.len());
+                let file = TemporaryFile::new("floppy_test", name, &bytes);
+                let image = load_floppy_image(file.path(), &bytes).unwrap();
+                let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+                mounted.format_track(track_index, ids, size_code, 0xE5, true, &[]);
+                assert_eq!(mounted.is_dirty(), !fits, "{case}");
+                assert_eq!(mounted.flush().is_ok(), fits, "{case}");
+                assert_eq!(
+                    mounted.image().sector_count(track_index),
+                    ids.len(),
+                    "{case}"
+                );
+                let unchanged = std::fs::read(file.path()).unwrap() == bytes;
+                assert_eq!(unchanged, !fits, "{case}");
+            }
+        }
+    }
+
+    #[test]
     fn format_of_a_read_only_disk_keeps_its_pitch() {
         let disk = D88Disk::from_tracks(String::new(), false, D88MediaType::Disk2D, Vec::new());
         let mut mounted = MountedFloppy::new_read_only(FloppyImage::from_d88(disk));

@@ -196,14 +196,19 @@ pub fn to_bytes(disk: &D88Disk, geometry: MsxDskGeometry) -> Vec<u8> {
 
 /// Returns whether the disk fits the selected raw geometry without loss.
 pub(crate) fn is_representable(disk: &D88Disk, geometry: MsxDskGeometry) -> bool {
-    for track_index in 0..disk.track_slot_count() {
+    let expected_count = |track_index| {
         let cylinder = track_index / 2;
         let head = track_index % 2;
-        let expected =
+        let known =
             cylinder < usize::from(geometry.cylinders()) && head < usize::from(geometry.heads());
-        if !expected && disk.sector_count(track_index) != 0 {
-            return false;
+        if known {
+            usize::from(SECTORS_PER_TRACK)
+        } else {
+            0
         }
+    };
+    if !disk.has_sector_counts(expected_count) {
+        return false;
     }
     for cylinder in 0..geometry.cylinders() {
         for head in 0..geometry.heads() {

@@ -205,7 +205,12 @@ pub fn to_bytes(disk: &D88Disk) -> Vec<u8> {
 
 /// Returns whether `disk` can be represented without data loss as IBM XDF.
 pub(crate) fn is_representable(disk: &D88Disk) -> bool {
-    let mut representable = true;
+    let mut representable =
+        disk.has_sector_counts(|track_index| match track_index / usize::from(HEADS) {
+            0 => CYL0_SECTORS_PER_TRACK,
+            cylinder if cylinder < usize::from(CYLINDERS) => TRACK_SECTORS_PER_TRACK,
+            _ => 0,
+        });
     for_each_expected_sector(|cylinder, head, _physical_index, id, size| {
         match disk.find_sector(cylinder, head, id, size_code_for(size)) {
             Some(sector) if sector.data.len() == size => {}
