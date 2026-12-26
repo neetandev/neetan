@@ -34,8 +34,7 @@
 //! hold. When a hold begins during a search or during this wait, the search or
 //! the wait starts again at the end of the hold. A READ DIAGNOSTIC that still
 //! searches its first ID waits for the index again. While the motor of such a
-//! drive is off, the search and the wait last until the motor starts. The
-//! fixed-delay profile ignores the hold.
+//! drive is off, the search and the wait last until the motor starts.
 //!
 //! The model assumes that a data field or a format track in progress continues
 //! during a hold. After a speed change its bytes follow the data rate at the
@@ -96,9 +95,6 @@
 //! A reset ends every operation and holds the ready polling. After the
 //! release the controller polls the ready lines once, reports every drive
 //! with RDY active and restarts the timer.
-//!
-//! The fixed-delay profile ignores the disk rotation and the stepping. Each
-//! step completes after a fixed delay and a seek places the head at once.
 
 use std::borrow::Cow;
 
@@ -271,19 +267,6 @@ const STEP_PULSE_UNLOADS_HEAD: bool = true;
 /// Drive time that represents "never" in the runtime state.
 const NEVER: u64 = MAX_STATE_TIME_OR_POSITION;
 
-/// Timing model of the execution phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutionProfile {
-    /// The disk turns under the head. A search waits for the ID fields, and
-    /// each data byte waits for its cell.
-    Rotational,
-    /// Every step completes after the fixed latencies of the timing. A search
-    /// finds its sector at once, and READ ID returns the IDs of a track in
-    /// recording order, one per command. A seek places the head on the
-    /// target cylinder at once.
-    FixedDelay,
-}
-
 /// Latencies of a controller at one clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SequencerLatencies {
@@ -299,8 +282,6 @@ pub struct SequencerLatencies {
     pub read_completion_nanoseconds: u64,
     /// End of the data CRC of a write to the result phase.
     pub write_completion_nanoseconds: u64,
-    /// Result phase to the interrupt.
-    pub interrupt_delay_nanoseconds: u64,
     /// Byte cells by which a write requests a data byte ahead of its cell.
     pub write_request_lead_bytes: u32,
     /// One step rate unit, the tick of the internal timer.
@@ -328,7 +309,6 @@ impl SequencerLatencies {
             invalid_command_result_nanoseconds: duration(UPD765A_INVALID_COMMAND_RESULT_CYCLES),
             read_completion_nanoseconds: duration(UPD765A_READ_COMPLETION_CYCLES),
             write_completion_nanoseconds: duration(UPD765A_WRITE_COMPLETION_CYCLES),
-            interrupt_delay_nanoseconds: 0,
             write_request_lead_bytes: UPD765A_WRITE_REQUEST_LEAD_BYTES,
             step_unit_nanoseconds: duration(UPD765A_STEP_UNIT_CYCLES),
             seek_end_nanoseconds: duration(UPD765A_SEEK_END_CYCLES),
@@ -347,8 +327,6 @@ impl SequencerLatencies {
 /// controller clock of each media density.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SequencerTiming {
-    /// Timing model of the execution phase.
-    pub profile: ExecutionProfile,
     /// Latencies while the controller runs at the high density data rate.
     pub high_density: SequencerLatencies,
     /// Latencies while the controller runs at the double density data rate.
@@ -356,47 +334,17 @@ pub struct SequencerTiming {
 }
 
 impl SequencerTiming {
-    /// Returns the rotational timing of a uPD765A in front of drives of a
-    /// drive model. The controller clock of each density is the MFM bit rate
-    /// of the drive at that density times the clock cycles of one MFM bit.
+    /// Returns the timing of a uPD765A in front of drives of a drive model. The
+    /// controller clock of each density is the MFM bit rate of the drive at that
+    /// density times the clock cycles of one MFM bit.
     pub fn upd765a(drive: &DriveModel) -> Self {
         let clock_hz =
             |bits_per_second: u32| u64::from(bits_per_second) * UPD765A_CLOCKS_PER_MFM_BIT;
         Self {
-            profile: ExecutionProfile::Rotational,
             high_density: SequencerLatencies::upd765a(clock_hz(drive.high_density_bits_per_second)),
             double_density: SequencerLatencies::upd765a(clock_hz(
                 drive.double_density_bits_per_second,
             )),
-        }
-    }
-
-    /// Returns the fixed-delay timing: the execution phase starts `delay`
-    /// nanoseconds after the last command byte, its steps complete at once,
-    /// and the interrupt follows the result phase after `delay` nanoseconds.
-    /// A seek and the ready polling after a reset raise their interrupt
-    /// `seek_delay` and `delay` nanoseconds after their start. The head loads
-    /// at once, and the main status register shows no busy time.
-    pub fn fixed_delay(delay: u64, seek_delay: u64) -> Self {
-        let latencies = SequencerLatencies {
-            execution_start_nanoseconds: delay,
-            command_decode_nanoseconds: 0,
-            sense_result_nanoseconds: 0,
-            invalid_command_result_nanoseconds: 0,
-            read_completion_nanoseconds: 0,
-            write_completion_nanoseconds: 0,
-            interrupt_delay_nanoseconds: delay,
-            write_request_lead_bytes: 0,
-            step_unit_nanoseconds: 0,
-            seek_end_nanoseconds: seek_delay,
-            head_load_unit_nanoseconds: 0,
-            head_unload_unit_nanoseconds: 0,
-            reset_poll_nanoseconds: delay,
-        };
-        Self {
-            profile: ExecutionProfile::FixedDelay,
-            high_density: latencies,
-            double_density: latencies,
         }
     }
 
@@ -526,9 +474,6 @@ pub struct FdcSequencerState {
     pub accumulated_st2: u8,
     /// Sectors READ DIAGNOSTIC has read, counted modulo 256.
     pub diagnostic_sectors: u8,
-    /// Place after the found sector in the order from the index. READ
-    /// DIAGNOSTIC continues there in the fixed-delay profile.
-    pub diagnostic_ordinal: usize,
     /// Drive time until which the main status register shows the controller
     /// busy with a command or result byte, in nanoseconds.
     pub status_busy_until_nanoseconds: u64,
@@ -643,7 +588,6 @@ impl FdcSequencer {
                 accumulated_st1: 0,
                 accumulated_st2: 0,
                 diagnostic_sectors: 0,
-                diagnostic_ordinal: 0,
                 status_busy_until_nanoseconds: 0,
                 double_density: false,
                 seek_slots: std::array::from_fn(|_| Self::idle_seek_slot()),
@@ -726,7 +670,7 @@ impl FdcSequencer {
                 "floppy sequencer seek or head state is invalid",
             ));
         }
-        if state.sector_slot > MAX_SECTOR_SLOT || state.diagnostic_ordinal > MAX_SECTOR_SLOT + 1 {
+        if state.sector_slot > MAX_SECTOR_SLOT {
             return Err(save_state::StateValidationError::new(
                 "floppy sequencer sector slot is invalid",
             ));
@@ -931,9 +875,6 @@ impl FdcSequencer {
         if medium.image.is_none() && self.follow_removal(now, fdc) {
             return;
         }
-        if self.fixed_delay() && !self.state.wait.held {
-            return;
-        }
         let drive = fdc.current_drive();
         let active = ActiveMedium {
             image: medium.image,
@@ -1059,10 +1000,9 @@ impl FdcSequencer {
         drive: usize,
         target: SeekTarget,
         density: MediaDensity,
-        drives: &mut [FloppyDrive; DRIVE_COUNT],
     ) -> SequencerAction {
         let reported = fdc.poll_ready_lines();
-        self.schedule_seek(now, fdc, drive, target, density, drives);
+        self.schedule_seek(now, fdc, drive, target, density);
         if reported {
             SequencerAction::Interrupt
         } else {
@@ -1078,7 +1018,6 @@ impl FdcSequencer {
         drive: usize,
         target: SeekTarget,
         density: MediaDensity,
-        drives: &mut [FloppyDrive; DRIVE_COUNT],
     ) {
         let drive = drive % DRIVE_COUNT;
         let latencies = *self.timing.latencies(density);
@@ -1106,24 +1045,6 @@ impl FdcSequencer {
             self.state.seek_slots[drive] = slot;
             return;
         }
-        if self.fixed_delay() {
-            let equipped = fdc.state.drive_equipped & (1u8 << drive) != 0;
-            let carriage = drives[drive].resting_cylinder();
-            if recalibrate && carriage > UPD765A_RECALIBRATE_PULSE_LIMIT {
-                drives[drive].place_head(carriage - UPD765A_RECALIBRATE_PULSE_LIMIT);
-            } else {
-                drives[drive].place_head(target_cylinder);
-            }
-            let track_zero = equipped && drives[drive].at_track_zero(now);
-            fdc.set_track_zero_line(drive, track_zero);
-            if recalibrate && !track_zero {
-                slot.end_st0 = ST0_ABNORMAL_TERMINATION | ST0_SEEK_END | ST0_EQUIPMENT_CHECK;
-            }
-            fdc.state.drive_cylinder[drive] = target_cylinder;
-            slot.due_nanoseconds = now.saturating_add(latencies.seek_end_nanoseconds);
-            self.state.seek_slots[drive] = slot;
-            return;
-        }
         let decision = now.saturating_add(latencies.execution_start_nanoseconds);
         if recalibrate {
             fdc.state.drive_cylinder[drive] = 0;
@@ -1147,8 +1068,8 @@ impl FdcSequencer {
     /// Returns the first tick of the internal timer at or after `at`.
     fn next_tick(&self, at: u64, step_unit: u64) -> u64 {
         let origin = self.state.tick_origin_nanoseconds;
-        if at <= origin || step_unit == 0 {
-            return at.max(origin);
+        if at <= origin {
+            return origin;
         }
         origin + (at - origin).div_ceil(step_unit) * step_unit
     }
@@ -1347,20 +1268,6 @@ impl FdcSequencer {
         }
     }
 
-    /// Returns whether the timing completes every step after fixed delays.
-    fn fixed_delay(&self) -> bool {
-        self.timing.profile == ExecutionProfile::FixedDelay
-    }
-
-    /// Returns the spindle position at `now`. The fixed-delay profile keeps
-    /// the spindle at the index.
-    fn position_at(&self, drive: &FloppyDrive, now: u64) -> u64 {
-        if self.fixed_delay() {
-            return 0;
-        }
-        drive.spindle().position_at(now)
-    }
-
     /// Returns the angle of a byte cell of the current track.
     fn cell_position(&self, drive: &FloppyDrive, cell: u32) -> u64 {
         drive
@@ -1368,14 +1275,9 @@ impl FdcSequencer {
             .cell_position(cell, self.state.bytes_per_second)
     }
 
-    /// Schedules a step at the time the spindle reaches `position`. The
-    /// fixed-delay profile reaches every position at the current step.
+    /// Schedules a step at the time the spindle reaches `position`.
     fn schedule_at_position(&mut self, drive: &FloppyDrive, step: SequencerStep, position: u64) {
-        self.state.wait = if self.fixed_delay() {
-            DriveWait::reached(position, self.state.wait.time_nanoseconds)
-        } else {
-            DriveWait::at_position(drive.spindle(), position)
-        };
+        self.state.wait = DriveWait::at_position(drive.spindle(), position);
         self.state.step = step;
     }
 
@@ -1392,9 +1294,6 @@ impl FdcSequencer {
     fn await_signals(&mut self, drive: &FloppyDrive, now: u64, step: SequencerStep) -> Option<u64> {
         let signal_start = drive.signal_start();
         self.state.signal_start_nanoseconds = signal_start;
-        if self.fixed_delay() {
-            return Some(now);
-        }
         if signal_start.is_none() {
             self.state.wait = DriveWait::for_drive_change();
             self.state.step = step;
@@ -1540,8 +1439,7 @@ impl FdcSequencer {
     }
 
     /// Schedules a step at the next index pulse the drive gives after `now`.
-    /// The fixed-delay profile reaches the index at once. Without a disk the
-    /// command waits for one.
+    /// Without a disk the command waits for one.
     fn await_next_index(&mut self, medium: &ActiveMedium<'_>, now: u64, step: SequencerStep) {
         if medium.image.is_none() {
             self.await_disk();
@@ -1550,11 +1448,7 @@ impl FdcSequencer {
         let Some(now) = self.await_signals(medium.drive, now, step) else {
             return;
         };
-        let next_index = if self.fixed_delay() {
-            0
-        } else {
-            index_position(self.position_at(medium.drive, now), 1)
-        };
+        let next_index = index_position(medium.drive.spindle().position_at(now), 1);
         self.state.data_start_position = next_index;
         self.state.data_end_position = next_index;
         self.state.crc_end_position = next_index;
@@ -1587,13 +1481,7 @@ impl FdcSequencer {
             return;
         };
         let physical_track = Self::track_index_under_head(fdc, medium);
-        let read_id = fdc.state.active_command == FdcCommand::ReadId;
-        if read_id && self.fixed_delay() {
-            self.read_id_in_sequence(now, fdc, medium, physical_track);
-            return;
-        }
-        let diagnostic = Self::reads_diagnostic(fdc);
-        let any_id = read_id || diagnostic;
+        let any_id = fdc.state.active_command == FdcCommand::ReadId || Self::reads_diagnostic(fdc);
 
         let target = (fdc.state.c, fdc.state.h, fdc.state.r, fdc.state.n);
         let target_track = medium
@@ -1619,17 +1507,10 @@ impl FdcSequencer {
                 )
             });
 
-        let start_position = self.position_at(medium.drive, now);
+        let start_position = medium.drive.spindle().position_at(now);
         let settled = now.max(self.state.head.readable_at(medium.drive));
-        let readable_position = self.position_at(medium.drive, settled);
+        let readable_position = medium.drive.spindle().position_at(settled);
         let deadline = index_position(start_position, index_pulses);
-        // The fixed-delay profile searches from position 0. Its first revolution
-        // lies below POSITION_UNITS_PER_REVOLUTION.
-        let first_ordinal = if self.fixed_delay() && diagnostic {
-            self.state.diagnostic_ordinal
-        } else {
-            0
-        };
 
         let mut passed_identifiers = Vec::new();
         let track = Self::readable_image(medium, track_index).and_then(|image| {
@@ -1645,11 +1526,6 @@ impl FdcSequencer {
             let from = start_position.max(readable_position);
             track.find_id(medium.drive.spindle(), from, deadline, |passing| {
                 if !passing.sector.readable_in_mode(fdc.state.mf) {
-                    return false;
-                }
-                if passing.id_address_mark < POSITION_UNITS_PER_REVOLUTION
-                    && passing.ordinal < first_ordinal
-                {
                     return false;
                 }
                 let identifier = sector_identifier(passing.sector);
@@ -1676,7 +1552,6 @@ impl FdcSequencer {
         let field_cells = Self::field_length(fdc) as u32;
         self.state.track_index = track_index;
         self.state.sector_slot = passing.slot;
-        self.state.diagnostic_ordinal = passing.ordinal + 1;
         self.state.data_start_position = passing.data_start;
         self.state.data_end_position =
             self.state.data_start_position + self.cell_position(medium.drive, field_cells);
@@ -1705,41 +1580,6 @@ impl FdcSequencer {
         } else {
             Self::field_length(fdc)
         }
-    }
-
-    /// Serves READ ID in the fixed-delay profile: the readable IDs of a track in
-    /// the recording mode of the command follow one another in recording order,
-    /// one per command.
-    fn read_id_in_sequence(
-        &mut self,
-        now: u64,
-        fdc: &mut Upd765aFdc,
-        medium: &ActiveMedium<'_>,
-        track_index: usize,
-    ) {
-        let readable = Self::readable_image(medium, track_index);
-        let count = readable.map_or(0, |image| image.sector_count(track_index));
-        let first = usize::from(fdc.state.crcn);
-        let found = readable.and_then(|image| {
-            (0..count)
-                .map(|offset| (first + offset) % count)
-                .filter_map(|slot| {
-                    image
-                        .sector_at_index(track_index, slot)
-                        .map(|sector| (slot, sector))
-                })
-                .find(|(_, sector)| {
-                    sector.readable_in_mode(fdc.state.mf) && identifier_readable(sector)
-                })
-        });
-        let Some((slot, sector)) = found else {
-            self.schedule_completion(fdc, now, true, 0, ST1_MISSING_ADDRESS_MARK, 0);
-            return;
-        };
-        let (cylinder, head, record, size_code) = sector_identifier(sector);
-        fdc.provide_read_id(cylinder, head, record, size_code);
-        fdc.state.crcn = ((slot + 1) % count) as u8;
-        self.complete_read_id(fdc, now, sector.defect());
     }
 
     /// Schedules the completion of READ ID. An ID with a CRC error ends with
@@ -1827,7 +1667,7 @@ impl FdcSequencer {
                 .state
                 .wait
                 .position
-                .unwrap_or_else(|| self.position_at(medium.drive, now));
+                .unwrap_or_else(|| medium.drive.spindle().position_at(now));
             let search_end = id_end + self.cell_position(medium.drive, window);
             self.schedule_at_position(medium.drive, SequencerStep::SearchEnd, search_end);
             return;
@@ -2007,8 +1847,7 @@ impl FdcSequencer {
     }
 
     /// Ends SCAN at a terminal count, at a hit or at EOT, or searches the next
-    /// sector. In the fixed-delay profile a skipped sector takes no time. A step
-    /// of R past 255 ends the command there with the error of a missing sector.
+    /// sector.
     fn decide_after_scan_sector(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
         let now = self.state.wait.time_nanoseconds;
         if fdc.state.tc || fdc.scan_ends_at_sector() {
@@ -2016,12 +1855,7 @@ impl FdcSequencer {
             self.schedule_completion(fdc, now, false, 0, 0, verdict);
             return;
         }
-        let record = fdc.state.r;
         fdc.advance_scan_sector();
-        if self.fixed_delay() && record != fdc.state.eot && fdc.state.r < record {
-            self.schedule_completion(fdc, now, true, 0, ST1_NO_DATA, 0);
-            return;
-        }
         self.search(now, fdc, medium, ID_SEARCH_INDEX_PULSES);
     }
 
@@ -2091,11 +1925,7 @@ impl FdcSequencer {
     fn schedule_format_byte(&mut self, fdc: &Upd765aFdc, medium: &ActiveMedium<'_>) {
         let index_position = self.state.data_start_position;
         if self.state.byte_index >= self.state.byte_count {
-            let next_index = if self.fixed_delay() {
-                index_position
-            } else {
-                index_position.saturating_add(POSITION_UNITS_PER_REVOLUTION)
-            };
+            let next_index = index_position.saturating_add(POSITION_UNITS_PER_REVOLUTION);
             self.schedule_at_position(medium.drive, SequencerStep::FormatEnd, next_index);
             return;
         }
@@ -2132,7 +1962,7 @@ impl FdcSequencer {
         SequencerAction::TransferByte
     }
 
-    /// Enters the result phase.
+    /// Enters the result phase. The interrupt rises at the same time.
     fn complete(&mut self, fdc: &mut Upd765aFdc) {
         let st1 = self.state.completion_st1 | self.state.accumulated_st1;
         let st2 = self.state.completion_st2 | self.state.accumulated_st2;
@@ -2147,8 +1977,6 @@ impl FdcSequencer {
                 now.saturating_add(self.head_unload_nanoseconds(fdc));
         }
         self.state.step = SequencerStep::Interrupt;
-        self.state.wait =
-            DriveWait::at_time(now.saturating_add(self.latencies().interrupt_delay_nanoseconds));
     }
 }
 
@@ -2270,7 +2098,6 @@ mod tests {
         invalid_command_result_nanoseconds: 40_000,
         read_completion_nanoseconds: 60_000,
         write_completion_nanoseconds: 50_000,
-        interrupt_delay_nanoseconds: 0,
         write_request_lead_bytes: 4,
         step_unit_nanoseconds: 1_000_000,
         seek_end_nanoseconds: 30_000,
@@ -2281,7 +2108,6 @@ mod tests {
 
     /// Timing of a rotating drive with the same latencies at both densities.
     const TIMING: SequencerTiming = SequencerTiming {
-        profile: ExecutionProfile::Rotational,
         high_density: LATENCIES,
         double_density: LATENCIES,
     };
@@ -2742,26 +2568,24 @@ mod tests {
 
     #[test]
     fn read_id_without_a_disk_waits_until_a_reset_or_follows_the_ready_line() {
-        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 500_000)] {
-            let mut drives = drives();
-            let mut ready = medium(None, &mut drives);
-            let mut fdc = controller_with_command(SPECIFY_DMA, &[0x4A, 0x00]);
-            fdc.state.drive_has_disk = 0;
-            fdc.state.control = CTRL_FORCED_READY;
-            let mut sequencer = FdcSequencer::new(timing);
-            sequencer.start(0, MediaDensity::High);
-            while let Some(now) = sequencer.next_due() {
-                assert_eq!(
-                    sequencer.advance(now, &mut fdc, &mut ready),
-                    SequencerAction::None
-                );
-            }
-            assert!(sequencer.state.wait.held);
-            assert_eq!(fdc.state.phase, FdcPhase::Execution);
-            sequencer.assert_reset(&mut fdc);
-            fdc.write_control(0x80);
-            assert_eq!(fdc.state.phase, FdcPhase::Idle);
+        let mut ready_drives = drives();
+        let mut ready = medium(None, &mut ready_drives);
+        let mut fdc = controller_with_command(SPECIFY_DMA, &[0x4A, 0x00]);
+        fdc.state.drive_has_disk = 0;
+        fdc.state.control = CTRL_FORCED_READY;
+        let mut sequencer = FdcSequencer::new(TIMING);
+        sequencer.start(0, MediaDensity::High);
+        while let Some(now) = sequencer.next_due() {
+            assert_eq!(
+                sequencer.advance(now, &mut fdc, &mut ready),
+                SequencerAction::None
+            );
         }
+        assert!(sequencer.state.wait.held);
+        assert_eq!(fdc.state.phase, FdcPhase::Execution);
+        sequencer.assert_reset(&mut fdc);
+        fdc.write_control(0x80);
+        assert_eq!(fdc.state.phase, FdcPhase::Idle);
 
         let mut drives = drives();
         let mut not_ready = medium(None, &mut drives);
@@ -2774,32 +2598,6 @@ mod tests {
             run.interrupt,
             LATENCIES.execution_start_nanoseconds + LATENCIES.read_completion_nanoseconds
         );
-    }
-
-    #[test]
-    fn fixed_delay_read_id_returns_the_ids_in_recording_order() {
-        const DELAY: u64 = 64_000;
-        let image = patterned_disk();
-        let mut drives = drives();
-        let mut medium = medium(Some(&image), &mut drives);
-        let mut fdc = specified_controller(SPECIFY_DMA);
-        let mut start = 1_000_000;
-        for record in 1..=3 {
-            fdc.write_data(0x4A);
-            fdc.write_data(0x00);
-            let run = run_dma(
-                fdc,
-                SequencerTiming::fixed_delay(DELAY, DELAY),
-                &mut medium,
-                start,
-                None,
-                |_| 0,
-            );
-            assert_eq!(run.interrupt, start + 2 * DELAY);
-            fdc = run.fdc;
-            assert_eq!(result_bytes(&mut fdc), [0x00, 0x00, 0x00, 0, 0, record, 3]);
-            start = run.interrupt;
-        }
     }
 
     /// Returns a controller after SPECIFY with a step rate, HLT = 1 and DMA
@@ -2818,7 +2616,6 @@ mod tests {
     fn write_seek(
         fdc: &mut Upd765aFdc,
         sequencer: &mut FdcSequencer,
-        drives: &mut [FloppyDrive; DRIVE_COUNT],
         now: u64,
         drive: u8,
         cylinder: Option<u8>,
@@ -2835,7 +2632,7 @@ mod tests {
         let FdcAction::StartSeek { drive, target } = action else {
             panic!("the command started no seek: {action:?}");
         };
-        sequencer.start_seek(now, fdc, drive, target, density, drives);
+        sequencer.start_seek(now, fdc, drive, target, density);
     }
 
     /// Runs the due items of the sequencer up to its first interrupt and
@@ -2872,15 +2669,7 @@ mod tests {
                     let mut drives = drives();
                     let mut fdc = controller_with_step_rate(step_rate);
                     let mut sequencer = FdcSequencer::new(timing);
-                    write_seek(
-                        &mut fdc,
-                        &mut sequencer,
-                        &mut drives,
-                        0,
-                        0,
-                        Some(cylinders),
-                        density,
-                    );
+                    write_seek(&mut fdc, &mut sequencer, 0, 0, Some(cylinders), density);
                     let interrupt =
                         run_to_interrupt(&mut sequencer, &mut fdc, &mut medium(None, &mut drives));
                     let period = u64::from(16 - step_rate) * unit;
@@ -2908,7 +2697,6 @@ mod tests {
         write_seek(
             &mut fdc,
             &mut sequencer,
-            &mut drives,
             start,
             0,
             Some(0),
@@ -2933,15 +2721,7 @@ mod tests {
             let mut fdc = controller_with_step_rate(0x0B);
             fdc.state.drive_cylinder[0] = cylinders;
             let mut sequencer = FdcSequencer::new(timing);
-            write_seek(
-                &mut fdc,
-                &mut sequencer,
-                &mut drives,
-                0,
-                0,
-                None,
-                MediaDensity::High,
-            );
+            write_seek(&mut fdc, &mut sequencer, 0, 0, None, MediaDensity::High);
             let interrupt =
                 run_to_interrupt(&mut sequencer, &mut fdc, &mut medium(None, &mut drives));
             assert_eq!(
@@ -2963,15 +2743,7 @@ mod tests {
         drives[0].place_head(DRIVE.last_cylinder);
         let mut fdc = controller_with_step_rate(0x0B);
         let mut sequencer = FdcSequencer::new(timing);
-        write_seek(
-            &mut fdc,
-            &mut sequencer,
-            &mut drives,
-            0,
-            0,
-            None,
-            MediaDensity::High,
-        );
+        write_seek(&mut fdc, &mut sequencer, 0, 0, None, MediaDensity::High);
         let interrupt = run_to_interrupt(&mut sequencer, &mut fdc, &mut medium(None, &mut drives));
         assert_eq!(
             interrupt,
@@ -2994,15 +2766,7 @@ mod tests {
         let mut drives = drives();
         let mut fdc = controller_with_step_rate(0x0B);
         let mut sequencer = FdcSequencer::new(timing);
-        write_seek(
-            &mut fdc,
-            &mut sequencer,
-            &mut drives,
-            0,
-            2,
-            Some(5),
-            MediaDensity::High,
-        );
+        write_seek(&mut fdc, &mut sequencer, 0, 2, Some(5), MediaDensity::High);
         let interrupt = run_to_interrupt(&mut sequencer, &mut fdc, &mut medium(None, &mut drives));
         assert_eq!(
             interrupt,
@@ -3020,30 +2784,20 @@ mod tests {
 
     #[test]
     fn recalibrate_of_a_unit_without_a_drive_ends_with_equipment_check() {
-        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
-            let mut drives = drives();
-            let mut fdc = controller_with_step_rate(0x0B);
-            fdc.state.drive_equipped = 0x03;
-            fdc.write_control(CTRL_FORCED_READY);
-            let mut sequencer = FdcSequencer::new(timing);
-            write_seek(
-                &mut fdc,
-                &mut sequencer,
-                &mut drives,
-                0,
-                2,
-                None,
-                MediaDensity::High,
-            );
-            run_to_interrupt(&mut sequencer, &mut fdc, &mut medium(None, &mut drives));
-            assert_eq!(
-                sense_interrupt(&mut fdc),
-                (
-                    ST0_ABNORMAL_TERMINATION | ST0_SEEK_END | ST0_EQUIPMENT_CHECK | 2,
-                    0
-                )
-            );
-        }
+        let mut drives = drives();
+        let mut fdc = controller_with_step_rate(0x0B);
+        fdc.state.drive_equipped = 0x03;
+        fdc.write_control(CTRL_FORCED_READY);
+        let mut sequencer = FdcSequencer::new(TIMING);
+        write_seek(&mut fdc, &mut sequencer, 0, 2, None, MediaDensity::High);
+        run_to_interrupt(&mut sequencer, &mut fdc, &mut medium(None, &mut drives));
+        assert_eq!(
+            sense_interrupt(&mut fdc),
+            (
+                ST0_ABNORMAL_TERMINATION | ST0_SEEK_END | ST0_EQUIPMENT_CHECK | 2,
+                0
+            )
+        );
     }
 
     #[test]
@@ -3055,15 +2809,7 @@ mod tests {
             let mut fdc = controller_with_step_rate(0x0B);
             fdc.state.drive_cylinder[0] = present_cylinder;
             let mut sequencer = FdcSequencer::new(timing);
-            write_seek(
-                &mut fdc,
-                &mut sequencer,
-                &mut drives,
-                0,
-                0,
-                Some(0),
-                MediaDensity::High,
-            );
+            write_seek(&mut fdc, &mut sequencer, 0, 0, Some(0), MediaDensity::High);
             let interrupt =
                 run_to_interrupt(&mut sequencer, &mut fdc, &mut medium(None, &mut drives));
             assert_eq!(sense_interrupt(&mut fdc), (ST0_SEEK_END, 0));
@@ -3080,15 +2826,7 @@ mod tests {
             let mut drives = drives();
             let mut fdc = controller_with_step_rate(step_rate);
             let mut sequencer = FdcSequencer::new(timing);
-            write_seek(
-                &mut fdc,
-                &mut sequencer,
-                &mut drives,
-                0,
-                0,
-                Some(40),
-                MediaDensity::High,
-            );
+            write_seek(&mut fdc, &mut sequencer, 0, 0, Some(40), MediaDensity::High);
             let interrupt = run_to_interrupt(
                 &mut sequencer,
                 &mut fdc,
@@ -3124,19 +2862,10 @@ mod tests {
         let mut drives = drives();
         let mut fdc = controller_with_step_rate(0x0B);
         let mut sequencer = FdcSequencer::new(timing);
+        write_seek(&mut fdc, &mut sequencer, 0, 0, Some(10), MediaDensity::High);
         write_seek(
             &mut fdc,
             &mut sequencer,
-            &mut drives,
-            0,
-            0,
-            Some(10),
-            MediaDensity::High,
-        );
-        write_seek(
-            &mut fdc,
-            &mut sequencer,
-            &mut drives,
             200_000,
             1,
             Some(5),
@@ -3165,7 +2894,6 @@ mod tests {
             ..LATENCIES
         };
         let timing = SequencerTiming {
-            profile: ExecutionProfile::Rotational,
             high_density: latencies,
             double_density: latencies,
         };
@@ -3202,7 +2930,6 @@ mod tests {
         write_seek(
             &mut fdc,
             &mut sequencer,
-            &mut drives,
             now,
             0,
             Some(0),
@@ -3217,7 +2944,6 @@ mod tests {
         write_seek(
             &mut fdc,
             &mut sequencer,
-            &mut drives,
             now,
             0,
             Some(1),
@@ -3265,15 +2991,7 @@ mod tests {
         let mut drives = drives();
         let mut fdc = controller_with_step_rate(0x0B);
         let mut sequencer = FdcSequencer::new(timing);
-        write_seek(
-            &mut fdc,
-            &mut sequencer,
-            &mut drives,
-            0,
-            1,
-            Some(1),
-            MediaDensity::High,
-        );
+        write_seek(&mut fdc, &mut sequencer, 0, 1, Some(1), MediaDensity::High);
         fdc.write_data(0x4A);
         fdc.write_data(0x00);
         sequencer.start(5_000_000, MediaDensity::High);
@@ -3297,15 +3015,7 @@ mod tests {
         let mut drives = drives();
         let mut fdc = controller_with_step_rate(0x0B);
         let mut sequencer = FdcSequencer::new(timing);
-        write_seek(
-            &mut fdc,
-            &mut sequencer,
-            &mut drives,
-            0,
-            0,
-            Some(2),
-            MediaDensity::High,
-        );
+        write_seek(&mut fdc, &mut sequencer, 0, 0, Some(2), MediaDensity::High);
         fdc.state.drive_st0[0] = ST0_READY_LINE_CHANGED;
         run_to_interrupt(&mut sequencer, &mut fdc, &mut medium(None, &mut drives));
         assert_eq!(sense_interrupt(&mut fdc), (ST0_SEEK_END, 2));
@@ -3315,7 +3025,6 @@ mod tests {
     #[test]
     fn seek_start_reports_a_pending_ready_line_change() {
         let timing = SequencerTiming::upd765a(&DRIVE);
-        let mut drives = drives();
         let mut fdc = controller_with_step_rate(0x0B);
         fdc.state.drive_ready_line = 0x01;
         fdc.state.drive_ready_reported = 0x00;
@@ -3323,14 +3032,8 @@ mod tests {
         for byte in [0x0F, 0x01, 3] {
             fdc.write_data(byte);
         }
-        let action = sequencer.start_seek(
-            0,
-            &mut fdc,
-            1,
-            SeekTarget::Cylinder(3),
-            MediaDensity::High,
-            &mut drives,
-        );
+        let action =
+            sequencer.start_seek(0, &mut fdc, 1, SeekTarget::Cylinder(3), MediaDensity::High);
         assert_eq!(action, SequencerAction::Interrupt);
         assert_eq!(sense_interrupt(&mut fdc), (ST0_READY_LINE_CHANGED, 0));
     }
@@ -3342,15 +3045,7 @@ mod tests {
         let mut fdc = controller_with_step_rate(0x0B);
         fdc.latch_ready_line(0, true);
         let mut sequencer = FdcSequencer::new(timing);
-        write_seek(
-            &mut fdc,
-            &mut sequencer,
-            &mut drives,
-            0,
-            0,
-            Some(10),
-            MediaDensity::High,
-        );
+        write_seek(&mut fdc, &mut sequencer, 0, 0, Some(10), MediaDensity::High);
         let mut medium = medium(None, &mut drives);
         while let Some(now) = sequencer.next_due() {
             if now > 12_000_000 {
@@ -3393,15 +3088,7 @@ mod tests {
                 fdc.write_control(0);
                 sequencer.release_reset(0, MediaDensity::High);
             } else {
-                write_seek(
-                    &mut fdc,
-                    &mut sequencer,
-                    &mut drives,
-                    0,
-                    0,
-                    Some(10),
-                    MediaDensity::High,
-                );
+                write_seek(&mut fdc, &mut sequencer, 0, 0, Some(10), MediaDensity::High);
             }
             {
                 let mut medium = medium(None, &mut drives);
@@ -4138,23 +3825,6 @@ mod tests {
     }
 
     #[test]
-    fn the_fixed_delay_profile_ignores_the_signal_hold() {
-        const DELAY: u64 = 64_000;
-        let image = patterned_disk();
-        let mut drives = holding_drives(AccessMode::Standard);
-        drives[0].stop_motor(1_000);
-        let run = run_dma(
-            controller_with_command(SPECIFY_DMA, READ_ID),
-            SequencerTiming::fixed_delay(DELAY, DELAY),
-            &mut medium(Some(&image), &mut drives),
-            2_000,
-            None,
-            |_| 0,
-        );
-        assert_eq!(run.interrupt, 2_000 + 2 * DELAY);
-    }
-
-    #[test]
     fn a_sector_of_a_1440k_disk_passes_at_500_kbit_per_second_and_300_rpm() {
         const PITCH_CELLS: u64 = 658;
         const ID_MARK_TO_CRC_END: u64 = ID_MARK_TO_DATA_CELLS + 512 + 2;
@@ -4326,37 +3996,35 @@ mod tests {
     #[test]
     fn a_disk_that_leaves_during_a_write_or_a_format_stores_nothing_more() {
         let image = patterned_disk();
-        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
-            for (command, bytes, sectors) in
-                [(WRITE_TRACK, SECTOR_BYTES + 100, 1), (FORMAT_TRACK, 10, 0)]
-            {
-                for (control, result) in [
-                    (0x00, 0x48),
-                    (CTRL_FORCED_READY, 0x40 | ST0_EQUIPMENT_CHECK),
-                ] {
-                    let mut drives = drives();
-                    let mut fdc = controller_with_command(SPECIFY_DMA, command);
-                    fdc.state.control = control;
-                    let mut sequencer = FdcSequencer::new(timing);
-                    sequencer.start(0, MediaDensity::High);
-                    let mut loaded = medium(Some(&image), &mut drives);
-                    let (stored, now) = advance_write(&mut fdc, &mut sequencer, &mut loaded, bytes);
-                    assert_eq!(stored, sectors, "{:02X}h", command[0]);
+        for (command, bytes, sectors) in
+            [(WRITE_TRACK, SECTOR_BYTES + 100, 1), (FORMAT_TRACK, 10, 0)]
+        {
+            for (control, result) in [
+                (0x00, 0x48),
+                (CTRL_FORCED_READY, 0x40 | ST0_EQUIPMENT_CHECK),
+            ] {
+                let mut drives = drives();
+                let mut fdc = controller_with_command(SPECIFY_DMA, command);
+                fdc.state.control = control;
+                let mut sequencer = FdcSequencer::new(TIMING);
+                sequencer.start(0, MediaDensity::High);
+                let mut loaded = medium(Some(&image), &mut drives);
+                let (stored, now) = advance_write(&mut fdc, &mut sequencer, &mut loaded, bytes);
+                assert_eq!(stored, sectors, "{:02X}h", command[0]);
 
-                    fdc.state.drive_has_disk = 0;
-                    let mut empty = medium(None, &mut drives);
-                    sequencer.follow_spindle(now, &mut fdc, &mut empty);
-                    let mut next = medium(Some(&image), &mut drives);
-                    sequencer.follow_spindle(now, &mut fdc, &mut next);
-                    let (stored, _) = advance_write(&mut fdc, &mut sequencer, &mut next, 0);
-                    assert_eq!(stored, 0, "{:02X}h", command[0]);
-                    assert_eq!(
-                        result_bytes(&mut fdc)[..3],
-                        [result, 0x00, 0x00],
-                        "{:02X}h control {control:02X}h",
-                        command[0]
-                    );
-                }
+                fdc.state.drive_has_disk = 0;
+                let mut empty = medium(None, &mut drives);
+                sequencer.follow_spindle(now, &mut fdc, &mut empty);
+                let mut next = medium(Some(&image), &mut drives);
+                sequencer.follow_spindle(now, &mut fdc, &mut next);
+                let (stored, _) = advance_write(&mut fdc, &mut sequencer, &mut next, 0);
+                assert_eq!(stored, 0, "{:02X}h", command[0]);
+                assert_eq!(
+                    result_bytes(&mut fdc)[..3],
+                    [result, 0x00, 0x00],
+                    "{:02X}h control {control:02X}h",
+                    command[0]
+                );
             }
         }
     }
@@ -4400,45 +4068,42 @@ mod tests {
         let image = patterned_disk();
         let mut protected = patterned_disk();
         protected.write_protected = true;
-        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
-            for command in [WRITE_TRACK, FORMAT_TRACK] {
-                for (first, arrival) in [
-                    (Some(&image), LATE_ARRIVAL),
-                    (None, LATE_ARRIVAL),
-                    (None, HEAD_LOAD_ARRIVAL),
-                ] {
-                    let name = format!(
-                        "{:02X}h, first disk {}, arrival {arrival}",
-                        command[0],
-                        first.is_some()
-                    );
-                    let mut drives = drives();
-                    let mut fdc = controller_with_command(SPECIFY_DMA, command);
-                    fdc.state.control = CTRL_FORCED_READY;
-                    let mut sequencer = FdcSequencer::new(timing);
-                    sequencer.start(0, MediaDensity::High);
-                    let mut before = medium(first, &mut drives);
-                    let searches =
-                        |step| matches!(step, SequencerStep::IdFound | SequencerStep::FormatIndex);
-                    while !searches(sequencer.state.step)
-                        && let Some(now) = sequencer.next_due().filter(|&now| now <= arrival)
-                    {
-                        sequencer.advance(now, &mut fdc, &mut before);
-                    }
-                    let mut empty = medium(None, &mut drives);
-                    sequencer.follow_spindle(arrival, &mut fdc, &mut empty);
-
-                    let mut next = medium(Some(&protected), &mut drives);
-                    sequencer.follow_spindle(arrival, &mut fdc, &mut next);
-                    let (stored, _) =
-                        advance_write(&mut fdc, &mut sequencer, &mut next, usize::MAX);
-                    assert_eq!(stored, 0, "{name}");
-                    assert_eq!(
-                        result_bytes(&mut fdc)[..3],
-                        [0x40, ST1_NOT_WRITABLE, 0x00],
-                        "{name}"
-                    );
+        for command in [WRITE_TRACK, FORMAT_TRACK] {
+            for (first, arrival) in [
+                (Some(&image), LATE_ARRIVAL),
+                (None, LATE_ARRIVAL),
+                (None, HEAD_LOAD_ARRIVAL),
+            ] {
+                let name = format!(
+                    "{:02X}h, first disk {}, arrival {arrival}",
+                    command[0],
+                    first.is_some()
+                );
+                let mut drives = drives();
+                let mut fdc = controller_with_command(SPECIFY_DMA, command);
+                fdc.state.control = CTRL_FORCED_READY;
+                let mut sequencer = FdcSequencer::new(TIMING);
+                sequencer.start(0, MediaDensity::High);
+                let mut before = medium(first, &mut drives);
+                let searches =
+                    |step| matches!(step, SequencerStep::IdFound | SequencerStep::FormatIndex);
+                while !searches(sequencer.state.step)
+                    && let Some(now) = sequencer.next_due().filter(|&now| now <= arrival)
+                {
+                    sequencer.advance(now, &mut fdc, &mut before);
                 }
+                let mut empty = medium(None, &mut drives);
+                sequencer.follow_spindle(arrival, &mut fdc, &mut empty);
+
+                let mut next = medium(Some(&protected), &mut drives);
+                sequencer.follow_spindle(arrival, &mut fdc, &mut next);
+                let (stored, _) = advance_write(&mut fdc, &mut sequencer, &mut next, usize::MAX);
+                assert_eq!(stored, 0, "{name}");
+                assert_eq!(
+                    result_bytes(&mut fdc)[..3],
+                    [0x40, ST1_NOT_WRITABLE, 0x00],
+                    "{name}"
+                );
             }
         }
     }
@@ -4446,19 +4111,17 @@ mod tests {
     #[test]
     fn sectors_of_128_bytes_marked_as_mfm_answer_commands_in_both_modes() {
         let image = build_mode_track(&[(true, 1, 0, 0x31), (true, 2, 1, 0x32)]);
-        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
-            for mode in [0x00, 0x40] {
-                let read = [mode | 0x06, 0, 0, 0, 1, 0, 1, 0x1B, 0x80];
-                let run = run_command(&image, timing, &read, Some(128));
-                assert_eq!(run.bytes_read, [0x31; 128]);
-                let run = run_command(&image, timing, &[mode | 0x0A, 0], None);
-                let mut fdc = run.fdc;
-                assert_eq!(result_bytes(&mut fdc), [0, 0, 0, 0, 0, 1, 0]);
-            }
-            let read = [0x06, 0, 0, 0, 2, 1, 2, 0x1B, 0xFF];
-            let run = run_command(&image, timing, &read, Some(256));
-            assert!(run.bytes_read.is_empty(), "only 128 bytes fit both modes");
+        for mode in [0x00, 0x40] {
+            let read = [mode | 0x06, 0, 0, 0, 1, 0, 1, 0x1B, 0x80];
+            let run = run_command(&image, &read, Some(128));
+            assert_eq!(run.bytes_read, [0x31; 128]);
+            let run = run_command(&image, &[mode | 0x0A, 0], None);
+            let mut fdc = run.fdc;
+            assert_eq!(result_bytes(&mut fdc), [0, 0, 0, 0, 0, 1, 0]);
         }
+        let read = [0x06, 0, 0, 0, 2, 1, 2, 0x1B, 0xFF];
+        let run = run_command(&image, &read, Some(256));
+        assert!(run.bytes_read.is_empty(), "only 128 bytes fit both modes");
     }
 
     #[test]
@@ -4632,10 +4295,6 @@ mod tests {
             sector_slot: usize::MAX,
             ..valid.clone()
         };
-        let far_diagnostic_ordinal = FdcSequencerState {
-            diagnostic_ordinal: usize::MAX,
-            ..valid.clone()
-        };
         let slot_with = |slot: SeekSlotState| {
             let mut state = valid.clone();
             state.seek_slots[2] = slot;
@@ -4682,7 +4341,6 @@ mod tests {
             far_position,
             far_signal_start,
             diagnostic_sector_end_in_a_far_slot,
-            far_diagnostic_ordinal,
         ] {
             assert!(FdcSequencer::validate_state(&state).is_err(), "{state:?}");
         }
@@ -4719,17 +4377,15 @@ mod tests {
     /// terminal count follows the byte `terminal_count_after` names.
     fn run_command(
         image: &FloppyImage,
-        timing: SequencerTiming,
         command: &[u8],
         terminal_count_after: Option<usize>,
     ) -> DmaRun {
-        run_command_at(image, timing, command, terminal_count_after, 0)
+        run_command_at(image, command, terminal_count_after, 0)
     }
 
     /// Runs a data command on track 0 of an image from a drive time.
     fn run_command_at(
         image: &FloppyImage,
-        timing: SequencerTiming,
         command: &[u8],
         terminal_count_after: Option<usize>,
         start: u64,
@@ -4738,7 +4394,7 @@ mod tests {
         let fdc = controller_with_command(SPECIFY_DMA, command);
         run_dma(
             fdc,
-            timing,
+            TIMING,
             &mut medium(Some(image), &mut drives),
             start,
             terminal_count_after,
@@ -4830,7 +4486,7 @@ mod tests {
         ];
         for (opcode, record, byte, status) in cases {
             let command = [opcode, 0x00, 0, 0, record, 3, 8, 0x35, 0xFF];
-            let run = run_command(&image, TIMING, &command, Some(256));
+            let run = run_command(&image, &command, Some(256));
             let case = format!("opcode {opcode:#04X} record {record:#04X}");
             let expected = byte.map_or(Vec::new(), |byte| vec![byte; 256]);
             assert_eq!(run.bytes_read, expected, "{case}");
@@ -4841,7 +4497,7 @@ mod tests {
         // The second sector of READ DIAGNOSTIC is the listed one, also when a
         // special read matches the incremented R.
         let command = [READ_DIAGNOSTIC, 0x00, 0, 0, 0xF6, 3, 2, 0x35, 0xFF];
-        let run = run_command(&image, TIMING, &command, None);
+        let run = run_command(&image, &command, None);
         assert_eq!(run.bytes_read.len(), 2 * 1024);
         assert_eq!(run.bytes_read[0], 0xC6);
         assert_eq!(run.bytes_read[1024], 0xA5);
@@ -4874,7 +4530,6 @@ mod tests {
             image.sector_at_index_mut(0, 1).unwrap().deleted = expected_mark;
             let run = run_command(
                 &image,
-                TIMING,
                 &[opcode, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF],
                 Some(SECTOR_BYTES),
             );
@@ -4898,12 +4553,7 @@ mod tests {
     #[test]
     fn control_mark_without_sk_ends_after_the_sector_before_eot() {
         let image = disk_with_sector(0, D88_DELETED_MARK, D88_STATUS_DELETED);
-        let run = run_command(
-            &image,
-            TIMING,
-            &[0x46, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF],
-            None,
-        );
+        let run = run_command(&image, &[0x46, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF], None);
         assert_eq!(run.bytes_read, slot_bytes(0));
         let mut fdc = run.fdc;
         assert_eq!(
@@ -4915,12 +4565,7 @@ mod tests {
     #[test]
     fn sk_skips_the_sector_at_eot_after_its_data_mark() {
         let image = disk_with_sector(0, D88_DELETED_MARK, D88_STATUS_DELETED);
-        let run = run_command(
-            &image,
-            TIMING,
-            &[0x66, 0x00, 0, 0, 1, 3, 1, 0x35, 0xFF],
-            None,
-        );
+        let run = run_command(&image, &[0x66, 0x00, 0, 0, 1, 3, 1, 0x35, 0xFF], None);
         assert!(run.bytes_read.is_empty());
         assert_time(
             run.interrupt,
@@ -4983,7 +4628,6 @@ mod tests {
             let image = disk_with_sector(0, 0x00, status);
             let run = run_command(
                 &image,
-                TIMING,
                 &[0x46, 0x00, 0, 0, 1, 3, 1, 0x35, 0xFF],
                 Some(SECTOR_BYTES),
             );
@@ -5008,12 +4652,7 @@ mod tests {
     #[test]
     fn data_crc_error_is_checked_after_a_terminal_count() {
         let image = disk_with_sector(0, 0x00, D88_STATUS_DATA_CRC_ERROR);
-        let run = run_command(
-            &image,
-            TIMING,
-            &[0x46, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF],
-            Some(100),
-        );
+        let run = run_command(&image, &[0x46, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF], Some(100));
         assert_eq!(run.bytes_read.len(), 100);
         assert_time(
             run.interrupt,
@@ -5219,22 +4858,16 @@ mod tests {
         }
     }
 
-    /// The track has the deleted records 0 to 255. A step of 2 from record 2
-    /// never reaches the odd EOT.
+    /// The track has the deleted records 250, 252 and 254. A step of 2 after
+    /// record 254 reaches the missing record 0.
     #[test]
-    fn fixed_delay_scan_of_only_skipped_sectors_ends_with_an_error() {
-        let sectors: Vec<(u8, u8, Vec<u8>)> =
-            (0..=u8::MAX).map(|record| (record, 3, vec![0])).collect();
+    fn scan_of_only_skipped_sectors_ends_with_an_error() {
+        let sectors = [250, 252, 254].map(|record| (record, 3, vec![0; SECTOR_BYTES]));
         let mut image = track_disk(&sectors);
         for slot in 0..sectors.len() {
             image.sector_at_index_mut(0, slot).unwrap().deleted = D88_DELETED_MARK;
         }
-        let run = run_command(
-            &image,
-            SequencerTiming::fixed_delay(10, 20),
-            &[0x71, 0x00, 0, 0, 2, 3, 5, 0x35, 2],
-            None,
-        );
+        let run = run_command(&image, &[0x71, 0x00, 0, 0, 250, 3, 5, 0x35, 2], None);
         assert!(run.byte_times.is_empty());
         let mut fdc = run.fdc;
         assert_eq!(
@@ -5248,13 +4881,12 @@ mod tests {
         let image = disk_with_sector(0, 0x00, D88_STATUS_NO_ID_ADDRESS_MARK);
         let run = run_command(
             &image,
-            TIMING,
             &[0x46, 0x00, 0, 0, 2, 3, 2, 0x35, 0xFF],
             Some(SECTOR_BYTES),
         );
         assert_eq!(run.bytes_read, slot_bytes(1));
 
-        let run = run_command(&image, TIMING, &[0x4A, 0x00], None);
+        let run = run_command(&image, &[0x4A, 0x00], None);
         let mut fdc = run.fdc;
         assert_eq!(result_bytes(&mut fdc), [0x00, 0x00, 0x00, 0, 0, 2, 3]);
         assert_time(
@@ -5268,14 +4900,12 @@ mod tests {
     #[test]
     fn read_id_of_an_id_with_a_crc_error_ends_with_data_error() {
         let image = disk_with_sector(0, 0x00, D88_STATUS_ID_CRC_ERROR);
-        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
-            let run = run_command(&image, timing, &[0x4A, 0x00], None);
-            let mut fdc = run.fdc;
-            assert_eq!(
-                result_bytes(&mut fdc),
-                [0x40, ST1_DATA_ERROR, 0x00, 0, 0, 1, 3]
-            );
-        }
+        let run = run_command(&image, &[0x4A, 0x00], None);
+        let mut fdc = run.fdc;
+        assert_eq!(
+            result_bytes(&mut fdc),
+            [0x40, ST1_DATA_ERROR, 0x00, 0, 0, 1, 3]
+        );
     }
 
     #[test]
@@ -5284,7 +4914,6 @@ mod tests {
         for (opcode, deleted_mark) in [(0x45, false), (0x49, true)] {
             let run = run_command(
                 &image,
-                TIMING,
                 &[opcode, 0x00, 0, 0, 2, 3, 2, 0x35, 0xFF],
                 Some(SECTOR_BYTES),
             );
@@ -5298,7 +4927,6 @@ mod tests {
         let mut image = disk_with_sector(1, 0x00, D88_STATUS_DATA_CRC_ERROR);
         let stored = run_command(
             &image,
-            TIMING,
             &[0x49, 0x00, 0, 0, 2, 3, 2, 0x35, 0xFF],
             Some(SECTOR_BYTES),
         )
@@ -5312,7 +4940,6 @@ mod tests {
         });
         let run = run_command(
             &image,
-            TIMING,
             &[0x4C, 0x00, 0, 0, 2, 3, 2, 0x35, 0xFF],
             Some(SECTOR_BYTES),
         );
@@ -5323,12 +4950,7 @@ mod tests {
     #[test]
     fn write_to_an_id_with_a_crc_error_ends_with_data_error() {
         let image = disk_with_sector(1, 0x00, D88_STATUS_ID_CRC_ERROR);
-        let run = run_command(
-            &image,
-            TIMING,
-            &[0x45, 0x00, 0, 0, 2, 3, 2, 0x35, 0xFF],
-            None,
-        );
+        let run = run_command(&image, &[0x45, 0x00, 0, 0, 2, 3, 2, 0x35, 0xFF], None);
         assert!(run.stored.is_empty());
         assert!(run.byte_times.is_empty());
         let mut fdc = run.fdc;
@@ -5345,7 +4967,6 @@ mod tests {
         let after_slot_1 = cell_time(id_mark_cell(2));
         let run = run_command_at(
             &image,
-            TIMING,
             &[0x46, 0x00, 0, 0, 2, 3, 8, 0x35, 0xFF],
             Some(SECTOR_BYTES),
             after_slot_1,
@@ -5354,7 +4975,6 @@ mod tests {
 
         let run = run_command_at(
             &image,
-            TIMING,
             &[0x45, 0x00, 0, 0, 2, 3, 8, 0x35, 0xFF],
             Some(SECTOR_BYTES),
             after_slot_1,
@@ -5363,7 +4983,6 @@ mod tests {
 
         let run = run_command(
             &image,
-            TIMING,
             &[0x46, 0x00, 0, 0, 2, 3, 8, 0x35, 0xFF],
             Some(SECTOR_BYTES),
         );
@@ -5373,12 +4992,7 @@ mod tests {
     #[test]
     fn size_code_other_than_the_id_finds_no_sector() {
         let image = patterned_disk();
-        let run = run_command(
-            &image,
-            TIMING,
-            &[0x46, 0x00, 0, 0, 1, 2, 8, 0x35, 0xFF],
-            None,
-        );
+        let run = run_command(&image, &[0x46, 0x00, 0, 0, 1, 2, 8, 0x35, 0xFF], None);
         assert!(run.bytes_read.is_empty());
         assert_time(
             run.interrupt,
@@ -5399,7 +5013,6 @@ mod tests {
         let image = track_disk(&[(1, 7, data.clone())]);
         let run = run_command(
             &image,
-            TIMING,
             &[0x46, 0x00, 0, 0, 1, 7, 1, 0x35, 0xFF],
             Some(FIELD_BYTES),
         );
@@ -5426,7 +5039,6 @@ mod tests {
         let image = track_disk(&[(1, 4, vec![0x11; SECTOR_BYTES])]);
         let run = run_command(
             &image,
-            TIMING,
             &[0x46, 0x00, 0, 0, 1, 4, 1, 0x35, 0xFF],
             Some(2 * SECTOR_BYTES),
         );
@@ -5469,12 +5081,7 @@ mod tests {
     fn size_code_0_transfers_dtl_bytes_of_the_128_byte_field() {
         const DATA_START_CELL: u64 = FIRST_ID_MARK_CELL + ID_MARK_TO_DATA_CELLS;
         let image = track_disk(&[(1, 0, vec![0x22; 128])]);
-        let run = run_command(
-            &image,
-            TIMING,
-            &[0x46, 0x00, 0, 0, 1, 0, 1, 0x35, 0x40],
-            None,
-        );
+        let run = run_command(&image, &[0x46, 0x00, 0, 0, 1, 0, 1, 0x35, 0x40], None);
         assert_eq!(run.bytes_read, vec![0x22; 0x40]);
         assert_time(
             run.interrupt,
@@ -5495,7 +5102,6 @@ mod tests {
         let revolution = DRIVE.high_density_revolution_nanoseconds;
         let run = run_command_at(
             &image,
-            TIMING,
             &[0x42, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF],
             None,
             cell_time(id_mark_cell(2)),
@@ -5528,12 +5134,7 @@ mod tests {
         image.sector_at_index_mut(0, 4).unwrap().status = D88_STATUS_DATA_CRC_ERROR;
         image.sector_at_index_mut(0, 5).unwrap().deleted = D88_DELETED_MARK;
         image.sector_at_index_mut(0, 6).unwrap().status = D88_STATUS_ID_CRC_ERROR;
-        let run = run_command(
-            &image,
-            TIMING,
-            &[0x42, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF],
-            None,
-        );
+        let run = run_command(&image, &[0x42, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF], None);
         assert_eq!(run.bytes_read.len(), TRACK_BYTES);
         let mut fdc = run.fdc;
         assert_eq!(
@@ -5553,12 +5154,7 @@ mod tests {
     #[test]
     fn read_diagnostic_transfers_the_field_of_the_command_size_code() {
         let image = patterned_disk();
-        let run = run_command(
-            &image,
-            TIMING,
-            &[0x42, 0x00, 0, 0, 1, 2, 3, 0x35, 0xFF],
-            None,
-        );
+        let run = run_command(&image, &[0x42, 0x00, 0, 0, 1, 2, 3, 0x35, 0xFF], None);
         let expected: Vec<u8> = (0..3)
             .flat_map(|slot| slot_bytes(slot)[..SECTOR_BYTES / 2].to_vec())
             .collect();
@@ -5573,28 +5169,20 @@ mod tests {
     #[test]
     fn read_diagnostic_ends_at_a_terminal_count() {
         let image = patterned_disk();
-        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
-            let run = run_command(
-                &image,
-                timing,
-                &[0x42, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF],
-                Some(2 * SECTOR_BYTES),
-            );
-            assert_eq!(run.bytes_read, [slot_bytes(0), slot_bytes(1)].concat());
-            let mut fdc = run.fdc;
-            assert_eq!(result_bytes(&mut fdc), [0x00, 0x00, 0x00, 0, 0, 3, 3]);
-        }
+        let run = run_command(
+            &image,
+            &[0x42, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF],
+            Some(2 * SECTOR_BYTES),
+        );
+        assert_eq!(run.bytes_read, [slot_bytes(0), slot_bytes(1)].concat());
+        let mut fdc = run.fdc;
+        assert_eq!(result_bytes(&mut fdc), [0x00, 0x00, 0x00, 0, 0, 3, 3]);
     }
 
     #[test]
-    fn fixed_delay_read_diagnostic_reads_the_sectors_in_recording_order() {
+    fn read_diagnostic_past_the_last_sector_goes_on_from_the_index() {
         let image = patterned_disk();
-        let run = run_command(
-            &image,
-            SequencerTiming::fixed_delay(64_000, 64_000),
-            &[0x42, 0x00, 0, 0, 1, 3, 10, 0x35, 0xFF],
-            None,
-        );
+        let run = run_command(&image, &[0x42, 0x00, 0, 0, 1, 3, 10, 0x35, 0xFF], None);
         let track: Vec<u8> = (0..TRACK_BYTES).map(pattern_byte).collect();
         assert_eq!(
             run.bytes_read,
@@ -5611,21 +5199,14 @@ mod tests {
     fn read_diagnostic_of_a_rotated_track_reads_each_sector_once_from_the_index() {
         let sectors = [4, 5, 1, 2, 3].map(|record| (true, record, 1, record));
         let image = build_mode_track(&sectors);
-        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
-            let run = run_command(
-                &image,
-                timing,
-                &[0x42, 0x00, 0, 0, 1, 1, 5, 0x1B, 0xFF],
-                None,
-            );
-            let expected: Vec<u8> = (1..=5).flat_map(|record| [record; 256]).collect();
-            assert_eq!(run.bytes_read, expected);
-            let mut fdc = run.fdc;
-            assert_eq!(
-                result_bytes(&mut fdc),
-                [0x40, ST1_END_OF_CYLINDER, 0x00, 0, 0, 5, 1]
-            );
-        }
+        let run = run_command(&image, &[0x42, 0x00, 0, 0, 1, 1, 5, 0x1B, 0xFF], None);
+        let expected: Vec<u8> = (1..=5).flat_map(|record| [record; 256]).collect();
+        assert_eq!(run.bytes_read, expected);
+        let mut fdc = run.fdc;
+        assert_eq!(
+            result_bytes(&mut fdc),
+            [0x40, ST1_END_OF_CYLINDER, 0x00, 0, 0, 5, 1]
+        );
     }
 
     #[test]
@@ -5634,12 +5215,7 @@ mod tests {
         for slot in 0..8 {
             image.sector_at_index_mut(0, slot).unwrap().status = D88_STATUS_NO_ID_ADDRESS_MARK;
         }
-        let run = run_command(
-            &image,
-            TIMING,
-            &[0x42, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF],
-            None,
-        );
+        let run = run_command(&image, &[0x42, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF], None);
         assert!(run.bytes_read.is_empty());
         assert_time(
             run.interrupt,
@@ -5656,12 +5232,7 @@ mod tests {
     #[test]
     fn read_diagnostic_without_a_data_mark_ends_after_the_search_window() {
         let image = disk_with_sector(3, 0x00, D88_STATUS_NO_DATA_ADDRESS_MARK);
-        let run = run_command(
-            &image,
-            TIMING,
-            &[0x42, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF],
-            None,
-        );
+        let run = run_command(&image, &[0x42, 0x00, 0, 0, 1, 3, 8, 0x35, 0xFF], None);
         assert_eq!(run.bytes_read.len(), 3 * SECTOR_BYTES);
         assert_time(
             run.interrupt,
@@ -5696,24 +5267,20 @@ mod tests {
             (0x0A, 0, vec![0x21, 0x22, 0x23, 0x21, 0x22, 0x23, 0x21]),
             (0x4A, 3, vec![2, 3, 4, 5, 6, 7, 8, 2, 3]),
         ] {
-            for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
-                let mut drives = drives();
-                let mut medium = medium(Some(&image), &mut drives);
-                let mut fdc = specified_controller(SPECIFY_DMA);
-                let mut start = 0;
-                for &record in &records {
-                    fdc.write_data(opcode);
-                    fdc.write_data(0x00);
-                    let run = run_dma(fdc, timing, &mut medium, start, None, |_| 0);
-                    start = run.interrupt;
-                    fdc = run.fdc;
-                    assert_eq!(result_bytes(&mut fdc), [0, 0, 0, 0, 0, record, size_code]);
-                }
-                if timing == TIMING {
-                    assert!(start > DRIVE.high_density_revolution_nanoseconds);
-                    assert!(start < 3 * DRIVE.high_density_revolution_nanoseconds);
-                }
+            let mut drives = drives();
+            let mut medium = medium(Some(&image), &mut drives);
+            let mut fdc = specified_controller(SPECIFY_DMA);
+            let mut start = 0;
+            for &record in &records {
+                fdc.write_data(opcode);
+                fdc.write_data(0x00);
+                let run = run_dma(fdc, TIMING, &mut medium, start, None, |_| 0);
+                start = run.interrupt;
+                fdc = run.fdc;
+                assert_eq!(result_bytes(&mut fdc), [0, 0, 0, 0, 0, record, size_code]);
             }
+            assert!(start > DRIVE.high_density_revolution_nanoseconds);
+            assert!(start < 3 * DRIVE.high_density_revolution_nanoseconds);
         }
     }
 
@@ -5727,7 +5294,6 @@ mod tests {
             let length = SECTOR_LENGTH_UNIT << size_code;
             let run = run_command(
                 &image,
-                TIMING,
                 &[
                     opcode,
                     0x00,
@@ -5766,7 +5332,7 @@ mod tests {
             (&mfm_only, 0x06, 5, 3, ST1_MISSING_ADDRESS_MARK),
         ] {
             let command = [opcode, 0, 0, 0, record, size_code, record, 0x1B, 0x80];
-            let run = run_command(image, TIMING, &command, None);
+            let run = run_command(image, &command, None);
             assert!(run.bytes_read.is_empty());
             let mut fdc = run.fdc;
             assert_eq!(result_bytes(&mut fdc)[..3], [0x40, expected_st1, 0x00]);
@@ -5776,30 +5342,28 @@ mod tests {
     #[test]
     fn equal_ids_in_both_modes_answer_the_command_of_their_mode() {
         let image = build_mode_track(&[(false, 1, 1, 0xF1), (true, 1, 1, 0x31), (true, 2, 1, 0)]);
-        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
-            for (mode, slot, fill) in [(0x00, 0, 0xF1), (0x40, 1, 0x31)] {
-                let read = [mode | 0x06, 0, 0, 0, 1, 1, 2, 0x1B, 0xFF];
-                let run = run_command(&image, timing, &read, Some(256));
-                assert_eq!(run.bytes_read, [fill; 256]);
+        for (mode, slot, fill) in [(0x00, 0, 0xF1), (0x40, 1, 0x31)] {
+            let read = [mode | 0x06, 0, 0, 0, 1, 1, 2, 0x1B, 0xFF];
+            let run = run_command(&image, &read, Some(256));
+            assert_eq!(run.bytes_read, [fill; 256]);
 
-                let write = [mode | 0x05, 0, 0, 0, 1, 1, 2, 0x1B, 0xFF];
-                let run = run_command(&image, timing, &write, Some(256));
-                assert_eq!(run.stored.len(), 1);
-                assert_eq!(run.stored[0].slot, slot);
+            let write = [mode | 0x05, 0, 0, 0, 1, 1, 2, 0x1B, 0xFF];
+            let run = run_command(&image, &write, Some(256));
+            assert_eq!(run.stored.len(), 1);
+            assert_eq!(run.stored[0].slot, slot);
 
-                let scan = [mode | 0x11, 0, 0, 0, 1, 1, 1, 0x1B, 1];
-                let mut drives = drives();
-                let run = run_dma(
-                    controller_with_command(SPECIFY_DMA, &scan),
-                    timing,
-                    &mut medium(Some(&image), &mut drives),
-                    0,
-                    None,
-                    |_| fill,
-                );
-                let mut fdc = run.fdc;
-                assert_eq!(result_bytes(&mut fdc)[..3], [0x00, 0x00, 0x08]);
-            }
+            let scan = [mode | 0x11, 0, 0, 0, 1, 1, 1, 0x1B, 1];
+            let mut drives = drives();
+            let run = run_dma(
+                controller_with_command(SPECIFY_DMA, &scan),
+                TIMING,
+                &mut medium(Some(&image), &mut drives),
+                0,
+                None,
+                |_| fill,
+            );
+            let mut fdc = run.fdc;
+            assert_eq!(result_bytes(&mut fdc)[..3], [0x00, 0x00, 0x08]);
         }
     }
 
@@ -5812,7 +5376,7 @@ mod tests {
             (false, 3, 1, 0xF3),
         ]);
         let command = [0x46, 0, 0, 0, 1, 1, 3, 0x1B, 0xFF];
-        let run = run_command(&image, TIMING, &command, None);
+        let run = run_command(&image, &command, None);
         assert_eq!(run.bytes_read, [[0x31; 256], [0x32; 256]].concat());
         let mut fdc = run.fdc;
         assert_eq!(
@@ -5824,16 +5388,14 @@ mod tests {
     #[test]
     fn read_diagnostic_of_a_mixed_track_starts_with_the_first_sector_of_the_mode() {
         let image = build_mixed_track();
-        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
-            for (opcode, first_record, size_code) in [(0x42, 2, 3), (0x02, 0x21, 0)] {
-                let length = SECTOR_LENGTH_UNIT << size_code;
-                let command = [opcode, 0, 0, 0, first_record, size_code, 2, 0x1B, 0x80];
-                let run = run_command(&image, timing, &command, None);
-                let expected = [vec![first_record; length], vec![first_record + 1; length]];
-                assert_eq!(run.bytes_read, expected.concat());
-                let mut fdc = run.fdc;
-                assert_eq!(result_bytes(&mut fdc)[..3], [0x40, ST1_END_OF_CYLINDER, 0]);
-            }
+        for (opcode, first_record, size_code) in [(0x42, 2, 3), (0x02, 0x21, 0)] {
+            let length = SECTOR_LENGTH_UNIT << size_code;
+            let command = [opcode, 0, 0, 0, first_record, size_code, 2, 0x1B, 0x80];
+            let run = run_command(&image, &command, None);
+            let expected = [vec![first_record; length], vec![first_record + 1; length]];
+            assert_eq!(run.bytes_read, expected.concat());
+            let mut fdc = run.fdc;
+            assert_eq!(result_bytes(&mut fdc)[..3], [0x40, ST1_END_OF_CYLINDER, 0]);
         }
     }
 
@@ -5850,21 +5412,19 @@ mod tests {
         ];
         for (under_the_head, expected_st1) in cases {
             let image = build_mode_tracks(&[under_the_head, &[], neighbor]);
-            for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
-                for opcode in [0x46, 0x45] {
-                    let command = [opcode, 0, 0, 0, 1, 1, 1, 0x1B, 0xFF];
-                    let run = run_command(&image, timing, &command, Some(256));
-                    let found = expected_st1.is_none();
-                    let read = if found && opcode == 0x46 { 256 } else { 0 };
-                    assert_eq!(run.bytes_read, vec![0x32; read]);
-                    let stored = usize::from(found && opcode == 0x45);
-                    assert_eq!(run.stored.len(), stored);
-                    let mut fdc = run.fdc;
-                    let result = result_bytes(&mut fdc);
-                    match expected_st1 {
-                        Some(st1) => assert_eq!(result[..3], [0x40, st1, 0x00]),
-                        None => assert_eq!(result[..3], [0x00, 0x00, 0x00]),
-                    }
+            for opcode in [0x46, 0x45] {
+                let command = [opcode, 0, 0, 0, 1, 1, 1, 0x1B, 0xFF];
+                let run = run_command(&image, &command, Some(256));
+                let found = expected_st1.is_none();
+                let read = if found && opcode == 0x46 { 256 } else { 0 };
+                assert_eq!(run.bytes_read, vec![0x32; read]);
+                let stored = usize::from(found && opcode == 0x45);
+                assert_eq!(run.stored.len(), stored);
+                let mut fdc = run.fdc;
+                let result = result_bytes(&mut fdc);
+                match expected_st1 {
+                    Some(st1) => assert_eq!(result[..3], [0x40, st1, 0x00]),
+                    None => assert_eq!(result[..3], [0x00, 0x00, 0x00]),
                 }
             }
         }
