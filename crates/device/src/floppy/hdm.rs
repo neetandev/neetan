@@ -142,7 +142,8 @@ pub(crate) fn is_representable(disk: &D88Disk) -> bool {
             }
         }
     }
-    true
+    let track_count = usize::from(CYLINDERS) * usize::from(HEADS);
+    (track_count..disk.track_slot_count()).all(|track| disk.sector_count(track) == 0)
 }
 
 #[cfg(test)]

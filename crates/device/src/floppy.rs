@@ -1484,6 +1484,25 @@ mod tests {
     }
 
     #[test]
+    fn format_past_the_last_cylinder_of_a_raw_2hd_file_stays_in_memory() {
+        let bytes = vec![0x5A; hdm::HDM_FILE_SIZE];
+        for name in ["image.hdm", "image.xdf"] {
+            for (cylinder, head) in [(77, 0), (79, 1)] {
+                let file = TemporaryFile::new("floppy_test", name, &bytes);
+                let image = load_floppy_image(file.path(), &bytes).unwrap();
+                let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+                let ids: Vec<_> = (1..=8).map(|r| (cylinder, head, r, 3)).collect();
+                mounted.format_track_under_head(cylinder, head, &ids, 3, 0xE5, true);
+                assert!(mounted.is_dirty(), "{name}");
+                assert!(mounted.flush().is_err(), "{name}");
+                assert_eq!(std::fs::read(file.path()).unwrap(), bytes, "{name}");
+                let track_index = mounted.image().track_index_under_head(cylinder, head);
+                assert_eq!(mounted.image().sector_count(track_index), 8, "{name}");
+            }
+        }
+    }
+
+    #[test]
     fn format_of_a_read_only_disk_keeps_its_pitch() {
         let disk = D88Disk::from_tracks(String::new(), false, D88MediaType::Disk2D, Vec::new());
         let mut mounted = MountedFloppy::new_read_only(FloppyImage::from_d88(disk));
