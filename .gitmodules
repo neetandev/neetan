@@ -28,3 +28,6 @@
 [submodule "crates/cpu/tests/test286/upstream"]
 	path = crates/cpu_286/tests/test286/upstream
 	url = https://github.com/dbalsom/test286.asm
+[submodule "crates/cpu_vx0/tests/SingleStepTests/v30"]
+	path = crates/cpu_vx0/tests/SingleStepTests/v30
+	url = https://github.com/SingleStepTests/v30

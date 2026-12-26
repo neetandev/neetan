@@ -1,8 +1,10 @@
 //! Flat 1 MiB test bus of the SingleStepTests harness.
 //!
-//! Code fetches return the instruction bytes of the test after the prefetched ones and then
-//! NOP, independent of the fetch address. I/O reads and interrupt acknowledge cycles return all
-//! ones. Every operand, I/O and acknowledge byte transfer is recorded in order.
+//! Code fetches return either the memory at the fetch address or the instruction bytes of the
+//! test after the prefetched ones and then NOP, independent of the fetch address. I/O reads
+//! return all ones. An interrupt acknowledge cycle reads the vector byte of the capture. Every
+//! operand and I/O byte transfer is recorded in order. The INTR input follows the level that
+//! the runner sets.
 
 use cpu_vx0::{BusStatus, Host};
 
@@ -14,8 +16,20 @@ const MEMORY_MASK: u32 = 0xF_FFFF;
 const PORT_MASK: u32 = 0xFFFF;
 /// Byte returned by a fetch after the instruction bytes of the test.
 const NOP: u8 = 0x90;
-/// Byte returned by an I/O read and an interrupt acknowledge cycle.
+/// Byte returned by an I/O read.
 const OPEN_BUS: u8 = 0xFF;
+/// Byte that the capture drives on the data bus in both interrupt acknowledge cycles.
+const INTERRUPT_VECTOR: u8 = 0x20;
+
+/// Source of the bytes that code fetches return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeSource {
+    /// The instruction bytes of the test after the prefetched ones, then NOP, independent of
+    /// the fetch address.
+    InstructionStream,
+    /// The memory at the fetch address.
+    Memory,
+}
 
 /// One byte of an operand or I/O transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,12 +50,16 @@ pub struct SingleStepBus {
     memory: Box<[u8]>,
     /// Addresses written since the last reset.
     written: Vec<u32>,
+    /// Source of the bytes that code fetches return.
+    code_source: CodeSource,
     /// Instruction bytes of the test.
     stream: Vec<u8>,
     /// Index of the instruction byte the next fetch returns.
     stream_cursor: usize,
-    /// Operand, I/O and acknowledge byte transfers in bus order.
+    /// Operand and I/O byte transfers in bus order.
     accesses: Vec<BusAccess>,
+    /// Level of the INTR input.
+    interrupt_request: bool,
 }
 
 impl SingleStepBus {
@@ -50,13 +68,15 @@ impl SingleStepBus {
         Self {
             memory: vec![0; MEMORY_SIZE].into_boxed_slice(),
             written: Vec::new(),
+            code_source: CodeSource::InstructionStream,
             stream: Vec::new(),
             stream_cursor: 0,
             accesses: Vec::new(),
+            interrupt_request: false,
         }
     }
 
-    /// Zeroes the memory, clears the instruction stream and the access log.
+    /// Zeroes the memory, clears the instruction stream and the access log and sets INTR low.
     pub fn reset(&mut self) {
         for &address in &self.written {
             self.memory[address as usize] = 0;
@@ -65,6 +85,7 @@ impl SingleStepBus {
         self.stream.clear();
         self.stream_cursor = 0;
         self.accesses.clear();
+        self.interrupt_request = false;
     }
 
     /// Writes a memory byte. The address wraps at 20 bits.
@@ -79,12 +100,18 @@ impl SingleStepBus {
         self.memory[(address & MEMORY_MASK) as usize]
     }
 
-    /// Sets the bytes that code fetches return, starting after the `prefetched` bytes that the
-    /// initial queue already holds.
-    pub fn set_instruction_stream(&mut self, bytes: &[u8], prefetched: usize) {
+    /// Sets the source of the bytes that code fetches return and the instruction bytes of the
+    /// test. A stream starts after the `prefetched` bytes that the initial queue already holds.
+    pub fn set_code(&mut self, source: CodeSource, bytes: &[u8], prefetched: usize) {
+        self.code_source = source;
         self.stream.clear();
         self.stream.extend_from_slice(bytes);
         self.stream_cursor = prefetched;
+    }
+
+    /// Sets the level of the INTR input.
+    pub fn set_interrupt_request(&mut self, level: bool) {
+        self.interrupt_request = level;
     }
 
     /// Returns the operand and I/O byte transfers in bus order.
@@ -92,14 +119,18 @@ impl SingleStepBus {
         &self.accesses
     }
 
-    /// Returns the next byte of the instruction stream, or NOP after its end.
-    fn fetch_byte(&mut self) -> u8 {
-        match self.stream.get(self.stream_cursor) {
-            Some(&byte) => {
-                self.stream_cursor += 1;
-                byte
-            }
-            None => NOP,
+    /// Returns the code byte at `address`, or the next byte of the instruction stream and NOP
+    /// after its end.
+    fn fetch_byte(&mut self, address: u32) -> u8 {
+        match self.code_source {
+            CodeSource::Memory => self.memory(address),
+            CodeSource::InstructionStream => match self.stream.get(self.stream_cursor) {
+                Some(&byte) => {
+                    self.stream_cursor += 1;
+                    byte
+                }
+                None => NOP,
+            },
         }
     }
 
@@ -144,7 +175,7 @@ impl Host for SingleStepBus {
     fn set_passive_or_halt(&mut self, _passive: bool) {}
 
     fn interrupt_pending(&mut self) -> bool {
-        false
+        self.interrupt_request
     }
 
     fn ready(&mut self) -> bool {
@@ -164,7 +195,7 @@ impl Host for SingleStepBus {
         for lane in 0..u32::from(width) {
             let lane_address = address.wrapping_add(lane) & mask;
             let byte = if status == BusStatus::InstructionFetch {
-                self.fetch_byte()
+                self.fetch_byte(lane_address)
             } else {
                 self.read_byte(lane_address, port)
             };
@@ -186,12 +217,6 @@ impl Host for SingleStepBus {
     }
 
     fn acknowledge(&mut self) -> u16 {
-        self.accesses.push(BusAccess {
-            address: 0,
-            value: OPEN_BUS,
-            write: false,
-            port: false,
-        });
-        u16::from(OPEN_BUS)
+        u16::from(INTERRUPT_VECTOR)
     }
 }

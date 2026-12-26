@@ -7,7 +7,7 @@
 mod common;
 
 suite_files! {
-    V20, "V20";
+    V20, "V20", "v20/v1_native_binary";
     op_00 => "00",
     op_01 => "01",
     op_02 => "02",
