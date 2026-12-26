@@ -574,11 +574,11 @@ vector_table:
 ; The HLE handler sets the registers of the IPL and the BIOS stack at 0030:00EA.
 ; The IPL starts with SS:SP at 0030:00E6 and DS at 0000 like on the NEC BIOS. The
 ; stack of a floppy IPL on the PC-9801F is two bytes lower. IPLs read the BIOS
-; data area without loading DS. An IPL that returns shows the
-; system disk message and halts with interrupts disabled. The screen is set to
-; 80x25 text with the simple graphics attribute mode, cleared with spaces of
-; attribute E1h (white) and the message is written at row 12, column 22. Each
-; kanji fills the left cell of its two cells.
+; data area without loading DS. An IPL that returns shows the system disk message
+; and halts with interrupts disabled. The screen is set to 80x25 text with the
+; simple graphics attribute mode, cleared with spaces of attribute E1h (white) and
+; the message is written at row 12, column 22. Each kanji fills the left cell of
+; its two cells.
 ipl_call_fm:
     call IPL_SEG_FM:0x0000
     jmp  ipl_returned
