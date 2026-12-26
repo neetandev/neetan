@@ -109,6 +109,8 @@ save_state::runtime_state! {
         last_bus_word: bool,
         /// Level of the BHE latch.
         bhe_pin: bool,
+        /// S2:S0 went passive in the T3 or TWait of the current bus cycle.
+        status_released: bool,
         /// An EU transfer aborted a prefetch.
         aborted_prefetch: bool,
         /// Pending EU bus request.
@@ -366,6 +368,7 @@ impl Intel808x {
             bus_word,
             last_bus_word,
             bhe_pin,
+            status_released,
             aborted_prefetch,
             request,
             io_requested,
@@ -463,6 +466,7 @@ impl Intel808x {
             bus_word: *bus_word,
             last_bus_word: *last_bus_word,
             bhe_pin: *bhe_pin,
+            status_released: *status_released,
             aborted_prefetch: *aborted_prefetch,
             request: *request,
             io_requested: *io_requested,
@@ -581,6 +585,7 @@ impl save_state::RestoreTarget for Intel808x {
             bus_word,
             last_bus_word,
             bhe_pin,
+            status_released,
             aborted_prefetch,
             request,
             io_requested,
@@ -679,6 +684,7 @@ impl save_state::RestoreTarget for Intel808x {
             bus_word,
             last_bus_word,
             bhe_pin,
+            status_released,
             aborted_prefetch,
             request,
             io_requested,
