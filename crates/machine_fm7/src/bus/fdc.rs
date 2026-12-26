@@ -53,7 +53,7 @@ const SIDE_SELECT_MASK: u8 = 0x01;
 const SIDE_READBACK_BASE: u8 = 0xFE;
 
 /// `0xFD1D` write bits selecting the active drive.
-const DRIVE_SELECT_MASK: u8 = 0x03;
+pub(super) const DRIVE_SELECT_MASK: u8 = 0x03;
 /// `0xFD1D` write bit switching the motor on.
 const MOTOR_ON_BIT: u8 = 0x80;
 /// `0xFD1D` read base with the drive-select and motor bits overlaid.
