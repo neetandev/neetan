@@ -13,11 +13,17 @@
 //! - **IMG** (.img/.ima): Headerless raw sector format for IBM PC floppies.
 //! - **IBM XDF** (.xdf/.img, 1,884,160 bytes): IBM Extended Density Format.
 //! - **MSX DSK** (.dsk): Headerless raw sector format for MSX floppies.
+//!
+//! A file of every format can have a compression around it: lzip (.lz), gzip (.gz) or
+//! Zstandard (.zst).
 
+mod backend;
 mod blank;
+pub mod compression;
 pub mod d88;
 pub mod dim;
 pub mod fdi;
+pub mod file;
 pub mod format;
 mod geometry;
 pub mod hdm;
@@ -38,6 +44,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use backend::FloppyBackend;
 pub use blank::{FloppyContainer, blank_floppy_image_bytes};
 use common::error;
 pub use d88::{D88Disk, D88Error, D88MediaType, D88Sector};
@@ -46,7 +53,7 @@ pub use msx_dsk::{MsxDskError, MsxDskGeometry};
 use nfd::NfdR1TrackExtra;
 pub use nfd::{NfdExtra, NfdRevision};
 
-use crate::{disk_backend::DiskBackend, floppy_drive::FloppyDrive};
+use crate::floppy_drive::FloppyDrive;
 
 /// The original format of a loaded floppy image (used for serialization).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -654,11 +661,12 @@ pub struct SectorWriteBack {
     pub mark_changed: bool,
 }
 
-/// A floppy image bound to its source file for synchronous write-through.
+/// A floppy image bound to its source file. An uncompressed file takes every
+/// write at once, a compressed file takes the writes with the next flush.
 #[derive(Debug)]
 pub struct MountedFloppy {
     image: FloppyImage,
-    backend: Option<DiskBackend>,
+    backend: Option<FloppyBackend>,
     /// The host file that could not be opened for writing and the reason.
     unwritable_path: Option<(PathBuf, String)>,
     /// The error of the last flush. An eject does not log it again.
@@ -746,7 +754,7 @@ impl MountedFloppy {
             }
         };
         let mut unwritable_path = None;
-        let backend = path.and_then(|p| match DiskBackend::open(p.clone()) {
+        let backend = path.and_then(|p| match FloppyBackend::open(p.clone()) {
             Ok(b) => Some(b),
             Err(err) => {
                 error!(
@@ -908,11 +916,11 @@ impl MountedFloppy {
             return;
         }
         let bytes = self.image.to_bytes();
-        if let Err(err) = backend.replace_atomic(&bytes) {
+        if let Err(err) = backend.replace(&bytes) {
             error!("Floppy FORMAT TRACK re-emit failed: {err}");
             return;
         }
-        match load_floppy_image(backend.path(), &bytes) {
+        match load_floppy_image(backend.image_path(), &bytes) {
             Ok(reparsed) => self.adopt_written_image(reparsed),
             Err(err) => error!("Floppy reparse after FORMAT TRACK failed: {err}"),
         }
@@ -974,13 +982,10 @@ impl MountedFloppy {
             )));
         }
         let bytes = self.image.to_bytes();
-        if let Err(err) = backend.replace_atomic(&bytes) {
-            return Err(common::FlushError::new(format!(
-                "floppy image {} could not be written: {err}",
-                backend.path().display()
-            )));
+        if let Err(err) = backend.replace(&bytes) {
+            return Err(write_error(backend, &err));
         }
-        match load_floppy_image(backend.path(), &bytes) {
+        match load_floppy_image(backend.image_path(), &bytes) {
             Ok(reparsed) => {
                 self.adopt_written_image(reparsed);
                 Ok(())
@@ -998,11 +1003,8 @@ impl MountedFloppy {
         let dirty_result = self.flush_if_dirty();
         let buffered_result = match self.backend.as_mut() {
             Some(backend) => backend.flush().map_err(|err| {
-                self.dirty = true;
-                common::FlushError::new(format!(
-                    "floppy image {} could not be written: {err}",
-                    backend.path().display()
-                ))
+                self.dirty |= !backend.keeps_content();
+                write_error(backend, &err)
             }),
             None => Ok(()),
         };
@@ -1011,8 +1013,17 @@ impl MountedFloppy {
         result
     }
 
-    /// Flushes any pending writes and drops the backend handle. Logs a
-    /// failed write unless the last flush already reported the same error.
+    /// Flushes any pending writes and drops the backend handle. Returns the
+    /// error of a failed write. Its changes are lost.
+    pub fn close(mut self) -> Result<(), common::FlushError> {
+        self.flush().map_err(|mut error| {
+            error.messages.append(&mut error.pending);
+            error
+        })
+    }
+
+    /// Closes the mount. Logs a failed write unless the last flush already
+    /// reported the same error.
     pub fn eject(mut self) {
         let reported = self.last_flush_error.take();
         if let Err(err) = self.flush()
@@ -1020,6 +1031,19 @@ impl MountedFloppy {
         {
             error!("Floppy eject flush failed: {err}");
         }
+    }
+}
+
+/// Returns the flush error of a write to the file of `backend` that failed with `error`.
+fn write_error(backend: &FloppyBackend, error: &std::io::Error) -> common::FlushError {
+    let message = format!(
+        "floppy image {} could not be written: {error}",
+        backend.path().display()
+    );
+    if backend.can_retry(error) {
+        common::FlushError::pending(message)
+    } else {
+        common::FlushError::new(message)
     }
 }
 
@@ -1220,6 +1244,8 @@ mod tests {
     use common::temporary::TemporaryFile;
 
     use super::{
+        compression::Compression,
+        file::read_floppy_file,
         test_support::{
             D88_FIRST_TRACK_OFFSET, NFD_R1_SECTOR_BYTES, SINGLE_SIDED_TRACK_BYTES,
             build_mode_tracks, build_nfd_r1, build_single_sided_d88,
@@ -2188,11 +2214,259 @@ mod tests {
         assert!(sector.data.iter().all(|&byte| byte == 0x42));
     }
 
+    /// Mounts `original` from a file with `extension` and each compression ending, runs `change`
+    /// and checks that the file keeps its bytes until the flush. The flushed file must hold the
+    /// bytes of the mounted image. `check` gets the image of this file.
+    fn with_compressed_mounts(
+        extension: &str,
+        original: &[u8],
+        change: impl Fn(&mut MountedFloppy),
+        check: impl Fn(&FloppyImage),
+    ) {
+        for (compression, ending) in [
+            (Compression::Lzip, "lz"),
+            (Compression::Gzip, "gz"),
+            (Compression::Zstandard, "zst"),
+        ] {
+            let name = format!("image.{extension}.{ending}");
+            let compressed = compression.compress(original).unwrap();
+            let file = TemporaryFile::new("floppy_test", &name, &compressed);
+            let loaded = read_floppy_file(file.path()).unwrap();
+            let image = load_floppy_image(Path::new(&loaded.name), &loaded.bytes).unwrap();
+            let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+
+            change(&mut mounted);
+            assert_eq!(std::fs::read(file.path()).unwrap(), compressed, "{name}");
+
+            mounted.flush().expect("flush succeeds");
+            assert!(!mounted.is_dirty(), "{name}");
+            let written = read_floppy_file(file.path()).unwrap();
+            assert_eq!(written.bytes, mounted.image_bytes(), "{name}");
+            check(&load_floppy_image(Path::new(&written.name), &written.bytes).unwrap());
+        }
+    }
+
+    #[test]
+    fn compressed_files_take_sector_writes_with_the_flush() {
+        with_compressed_mounts(
+            "d88",
+            &build_minimal_d88(0x00),
+            |mounted| assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &[0x42; 256], false)),
+            |image| assert_eq!(image.find_sector(0, 0, 1, 1).unwrap().data, [0x42; 256]),
+        );
+        with_compressed_mounts(
+            "d88",
+            &build_minimal_d88(0x00),
+            |mounted| assert!(mounted.write_sector_at(0, 0, &[0x24; 256], true)),
+            |image| {
+                let sector = image.find_sector(0, 0, 1, 1).unwrap();
+                assert!(sector.has_deleted_mark());
+                assert_eq!(sector.data, [0x24; 256]);
+            },
+        );
+    }
+
+    #[test]
+    fn compressed_files_take_formats_with_the_flush() {
+        with_compressed_mounts(
+            "d88",
+            &build_minimal_d88(0x00),
+            |mounted| {
+                mounted.format_track(0, &[(0, 0, 1, 1), (0, 0, 2, 1)], 1, 0xE5, true, &[]);
+                assert!(mounted.write_sector_data(0, 0, 0, 2, 1, &[0x55; 256], false));
+            },
+            |image| {
+                assert_eq!(image.sector_count(0), 2);
+                assert_eq!(image.find_sector(0, 0, 1, 1).unwrap().data, [0xE5; 256]);
+                assert_eq!(image.find_sector(0, 0, 2, 1).unwrap().data, [0x55; 256]);
+            },
+        );
+    }
+
+    #[test]
+    fn compressed_files_take_the_retry_copies_with_the_flush() {
+        with_compressed_mounts(
+            "nfd",
+            &build_mount_r1(1, 0),
+            |mounted| assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &[0x77; 256], false)),
+            |image| {
+                assert_eq!(image.sector_at_index(0, 0).unwrap().data, [0x77; 256]);
+                assert_eq!(image.retry_copies(0, 0), [vec![0x77; 256]]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_format_that_a_compressed_file_cannot_hold_keeps_the_earlier_writes() {
+        let original = vec![0; 1_261_568];
+        let compressed = Compression::Gzip.compress(&original).unwrap();
+        let file = TemporaryFile::new("floppy_test", "image.hdm.gz", &compressed);
+        let image = FloppyImage::from_hdm_bytes(&original).unwrap();
+        let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 3, &[0x42; 1024], false));
+        mounted.format_track(2, &[(1, 0, 1, 1)], 1, 0xE5, true, &[]);
+        mounted
+            .flush()
+            .expect_err("the file cannot hold the format");
+        let written = read_floppy_file(file.path()).unwrap().bytes;
+        assert_eq!(written[..1024], [0x42; 1024]);
+        assert_eq!(written[1024..], original[1024..]);
+    }
+
+    #[test]
+    fn every_floppy_extension_loads_with_every_compression() {
+        for extension in FLOPPY_EXTENSIONS {
+            let (bytes, format) = build_image_for_extension(extension);
+            with_compressed_mounts(
+                extension,
+                &bytes,
+                |_| {},
+                |image| {
+                    assert_eq!(image.format, format, "{extension}");
+                },
+            );
+        }
+    }
+
+    /// Runs `action` while the folder of `file` takes no new files. Returns whether the system
+    /// enforces this.
+    #[cfg(unix)]
+    fn with_locked_folder(file: &TemporaryFile, action: impl FnOnce()) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = file.path().parent().unwrap();
+        let original = std::fs::metadata(folder).unwrap().permissions();
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = folder.join("probe");
+        let is_locked = std::fs::write(&probe, b"").is_err();
+        if is_locked {
+            action();
+        }
+        std::fs::set_permissions(folder, original).unwrap();
+        is_locked
+    }
+
+    /// Creates the compressed D88 file with the content `compressed` and mounts it.
+    #[cfg(unix)]
+    fn mount_compressed(compressed: &[u8]) -> (TemporaryFile, MountedFloppy) {
+        let file = TemporaryFile::new("floppy_test", "image.d88.gz", compressed);
+        let mounted = mount_file(&file);
+        (file, mounted)
+    }
+
+    /// Mounts the D88 image in `file`.
+    #[cfg(unix)]
+    fn mount_file(file: &TemporaryFile) -> MountedFloppy {
+        let bytes = read_floppy_file(file.path()).unwrap().bytes;
+        let image = FloppyImage::from_d88_bytes(&bytes).unwrap();
+        MountedFloppy::new(image, Some(file.path().to_path_buf()))
+    }
+
+    /// Verifies that the writes stay in memory after a failed flush, that the next flush writes
+    /// them, and that a close after a failed flush drops them.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_flush_keeps_the_writes_of_a_compressed_file() {
+        let original = build_minimal_d88(0x00);
+        let compressed = Compression::Gzip.compress(&original).unwrap();
+        let (file, mut mounted) = mount_compressed(&compressed);
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &[0x42; 256], false));
+        let is_locked = with_locked_folder(&file, || {
+            let error = mounted.flush().expect_err("the folder is locked");
+            assert_eq!((error.messages.len(), error.pending.len()), (0, 1));
+            assert!(!mounted.is_dirty());
+        });
+        if !is_locked {
+            return;
+        }
+        assert_eq!(std::fs::read(file.path()).unwrap(), compressed);
+        assert_eq!(mounted.flush(), Ok(()));
+        let written = read_floppy_file(file.path()).unwrap().bytes;
+        assert_eq!(written, mounted.image_bytes());
+
+        let flushed = std::fs::read(file.path()).unwrap();
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &[0x24; 256], false));
+        with_locked_folder(&file, || {
+            let error = mounted.close().expect_err("the folder is locked");
+            assert_eq!((error.messages.len(), error.pending.len()), (1, 0));
+        });
+        assert_eq!(std::fs::read(file.path()).unwrap(), flushed);
+    }
+
+    /// Verifies that a format of a plain file fails for good in a folder that takes no new files.
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_folder_makes_the_format_of_a_plain_file_fail_for_good() {
+        let original = build_minimal_d88(0x00);
+        let file = TemporaryFile::new("floppy_test", "image.d88", &original);
+        with_locked_folder(&file, || {
+            let mut mounted = mount_file(&file);
+            mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, true, &[]);
+            let error = mounted.flush().expect_err("the folder is locked");
+            assert_eq!((error.messages.len(), error.pending.len()), (1, 0));
+        });
+    }
+
+    /// Verifies that a format of a plain file is pending while its folder is missing, and that a
+    /// flush writes it once the folder is back.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_folder_keeps_the_format_of_a_plain_file_pending() {
+        let folder = common::temporary::TemporaryFolder::new("floppy_test");
+        let path = folder.write_file("disks/image.d88", &build_minimal_d88(0x00));
+        let image = FloppyImage::from_d88_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        let mut mounted = MountedFloppy::new(image, Some(path.clone()));
+        let (disks, renamed) = (folder.path().join("disks"), folder.path().join("renamed"));
+        std::fs::rename(&disks, &renamed).unwrap();
+        mounted.format_track(0, &[(0, 0, 1, 1)], 1, 0xE5, true, &[]);
+        for _ in 0..2 {
+            let error = mounted.flush().expect_err("the folder is missing");
+            assert_eq!((error.messages.len(), error.pending.len()), (0, 1));
+        }
+
+        std::fs::rename(&renamed, &disks).unwrap();
+        assert_eq!(mounted.flush(), Ok(()));
+        assert_eq!(std::fs::read(&path).unwrap(), mounted.image_bytes());
+    }
+
+    /// Verifies that a compressed file in a folder that takes no new files counts as unwritable at
+    /// the mount.
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_folder_makes_a_compressed_file_unwritable() {
+        let compressed = Compression::Gzip
+            .compress(&build_minimal_d88(0x00))
+            .unwrap();
+        let file = TemporaryFile::new("floppy_test", "image.d88.gz", &compressed);
+        with_locked_folder(&file, || {
+            let mut mounted = mount_file(&file);
+            assert_eq!(mounted.flush(), Ok(()));
+            assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &[0x42; 256], false));
+            let error = mounted.flush().expect_err("the folder is locked");
+            assert!(error.pending.is_empty(), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("could not be opened for writing")
+            );
+        });
+        assert_eq!(std::fs::read(file.path()).unwrap(), compressed);
+    }
+
     /// Verifies that the changes to a read-only host file make the flush fail and leave the file as it was.
     #[test]
     fn a_read_only_host_file_makes_the_flush_fail() {
         let original = build_minimal_d88(0x00);
-        let file = TemporaryFile::new("floppy_test", "image.d88", &original);
+        let compressed = Compression::Gzip.compress(&original).unwrap();
+        for (name, bytes) in [("image.d88", &original), ("image.d88.gz", &compressed)] {
+            check_flush_to_a_read_only_file(name, bytes, &original);
+        }
+    }
+
+    /// Checks the flush to the read-only file `name` with the content `bytes` and the image
+    /// `original`.
+    fn check_flush_to_a_read_only_file(name: &str, bytes: &[u8], original: &[u8]) {
+        let file = TemporaryFile::new("floppy_test", name, bytes);
         let path = file.path().to_path_buf();
         let mut permissions = std::fs::metadata(&path).unwrap().permissions();
         permissions.set_readonly(true);
@@ -2200,7 +2474,7 @@ mod tests {
         if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
             return;
         }
-        let image = FloppyImage::from_d88_bytes(&original).unwrap();
+        let image = FloppyImage::from_d88_bytes(original).unwrap();
         let mut mounted =
             mounted_from_backing(image, common::MediaBacking::WriteThrough(path.clone()));
         assert!(mounted.flush().is_ok());
@@ -2218,7 +2492,7 @@ mod tests {
         assert!(message.ends_with(". Its changes are lost"), "{message}");
         #[cfg(unix)]
         assert!(message.contains("Permission denied"), "{message}");
-        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
 
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);

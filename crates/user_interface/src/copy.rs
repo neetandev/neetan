@@ -15,7 +15,10 @@ use common::{Context, StringError, bail, info, shift_jis_to_string};
 use device::{
     disk::{HddFormat, HddGeometry, HddImage, load_hdd_image, pc98_ide, pc98_sasi},
     floppy::{
-        FLOPPY_EXTENSIONS, FloppyFormat, FloppyGeometry, FloppyImage, d88::D88Sector,
+        FLOPPY_EXTENSIONS, FloppyFormat, FloppyGeometry, FloppyImage,
+        compression::split_compression,
+        d88::D88Sector,
+        file::{floppy_file_bytes, read_floppy_file},
         load_floppy_image,
     },
 };
@@ -28,6 +31,7 @@ use dos::{
     drive_map::{PartitionScheme, pc98},
     filesystem::fat_api::{FatError, FatFs, Metadata},
 };
+use machine_factory::config::settings::file_types::has_extension;
 
 use crate::config::CopyArg;
 
@@ -44,12 +48,29 @@ const WINDOWS_DEVICE_NAMES: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// Returns whether an extension identifies a supported disk image.
-pub(crate) fn is_disk_image_extension(extension: &str) -> bool {
-    HDD_EXTENSIONS
-        .iter()
-        .chain(FLOPPY_EXTENSIONS)
-        .any(|known| extension.eq_ignore_ascii_case(known))
+/// The type of a disk image file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageType {
+    /// A hard disk image.
+    HardDisk,
+    /// A floppy disk image, with or without a compression.
+    Floppy,
+}
+
+/// Returns the type of the disk image at `path` from its extension, or `None` for any other file.
+fn image_type(path: &Path) -> Option<ImageType> {
+    if has_extension(path, HDD_EXTENSIONS) {
+        Some(ImageType::HardDisk)
+    } else if has_extension(&split_compression(path).0, FLOPPY_EXTENSIONS) {
+        Some(ImageType::Floppy)
+    } else {
+        None
+    }
+}
+
+/// Returns whether the extension of `path` identifies a supported disk image.
+pub(crate) fn is_disk_image_path(path: &Path) -> bool {
+    image_type(path).is_some()
 }
 
 /// Top-level dispatcher for the `copy` subcommand.
@@ -746,25 +767,23 @@ fn write_tree_into_image(
 /// Loads an image file and wraps it in a `FileImageDiskIo`. The extension
 /// determines the format. Returns `Err` for unrecognized extensions.
 fn load_image_as_disk_io(path: &Path) -> crate::Result<FileImageDiskIo> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("failed to read image {}", path.display()))?;
-    let extension = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-
-    match extension.as_deref() {
-        Some(ext) if HDD_EXTENSIONS.contains(&ext) => {
+    match image_type(path) {
+        Some(ImageType::HardDisk) => {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("failed to read image {}", path.display()))?;
             let image = load_hdd_image(path, &bytes)
                 .with_context(|| format!("failed to parse HDD image {}", path.display()))?;
             Ok(FileImageDiskIo::new_hdd(image))
         }
-        Some(ext) if FLOPPY_EXTENSIONS.contains(&ext) => {
-            let image = load_floppy_image(path, &bytes)
+        Some(ImageType::Floppy) => {
+            let file = read_floppy_file(path)
+                .map_err(StringError)
+                .with_context(|| format!("failed to read image {}", path.display()))?;
+            let image = load_floppy_image(Path::new(&file.name), &file.bytes)
                 .with_context(|| format!("failed to parse FDD image {}", path.display()))?;
             FileImageDiskIo::new_fdd(image).map_err(|e| StringError(e).into())
         }
-        _ => bail!("unrecognized image extension: {}", path.display()),
+        None => bail!("unrecognized image extension: {}", path.display()),
     }
 }
 
@@ -790,7 +809,12 @@ fn mount_fat<'a>(io: &'a mut FileImageDiskIo, image_path: &Path) -> crate::Resul
 }
 
 fn write_image_back(path: &Path, io: FileImageDiskIo) -> crate::Result<()> {
-    let bytes = io.into_bytes();
+    let is_floppy = io.is_floppy();
+    let mut bytes = io.into_bytes();
+    if is_floppy {
+        bytes = floppy_file_bytes(path, bytes)
+            .with_context(|| format!("failed to compress {}", path.display()))?;
+    }
     let tmp_extension = match path.extension().and_then(|e| e.to_str()) {
         Some(orig) => format!("{orig}.tmp"),
         None => "tmp".to_string(),
@@ -885,6 +909,14 @@ impl FileImageDiskIo {
         match &self.image {
             FileImage::Hdd(image) => image.format == HddFormat::AtFlat,
             FileImage::Fdd { .. } => false,
+        }
+    }
+
+    /// Whether the image is a floppy disk image.
+    fn is_floppy(&self) -> bool {
+        match &self.image {
+            FileImage::Hdd(_) => false,
+            FileImage::Fdd { .. } => true,
         }
     }
 

@@ -8,10 +8,8 @@ use std::{
     thread::available_parallelism,
 };
 
-use common::{Context, StringError, bail, info, warn};
+use common::{Context, StringError, atomic_file::Replacement, bail, info, warn};
 use device::cdrom::{CdError, CdImage, ChdCodecs, ChdExport, UnreadableSectors, load_cd_image};
-
-use crate::config::atomic_file::Replacement;
 
 /// The extensions of the images that the conversion reads, in lowercase without the dot.
 const INPUT_EXTENSIONS: [&str; 5] = ["cue", CCD_EXTENSION, "mds", "nrg", ISO_EXTENSION];

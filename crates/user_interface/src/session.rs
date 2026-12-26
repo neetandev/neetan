@@ -2,6 +2,7 @@
 //! overlay.
 
 mod access_lights;
+mod disk_change;
 mod display;
 mod emulation;
 mod input_events;
@@ -16,6 +17,7 @@ mod test_support;
 use std::{result, time::Instant};
 
 use common::{Error, FlushError, JoystickState, Machine, StringError, error, info, warn};
+use device::floppy::file::insert_floppy_from_path;
 use save_state::MachineStateBlob;
 use sdl3_backend::DisplayAspectMode;
 
@@ -122,6 +124,11 @@ pub(crate) struct Session {
     /// The failed writes of the flushes before a media swap, an eject and a
     /// hard reset. The flush at the end of the session reports them too.
     earlier_flush_errors: Vec<FlushError>,
+    /// The pending write that cancelled the last disk change.
+    cancelled_flush: Option<FlushError>,
+    /// The messages of the pending writes that the running disk change
+    /// discards. A disk change without a discard has none.
+    discarded_writes: Option<Vec<String>>,
 }
 
 impl Drop for Session {
@@ -144,7 +151,7 @@ fn flush_guarded(
         )))
     });
     if let Err(error) = &result {
-        for message in &error.messages {
+        for message in error.messages.iter().chain(&error.pending) {
             error!("Flushing the {what} failed: {message}");
         }
     }
@@ -190,7 +197,7 @@ impl Session {
 
         let mut fdd1_index = None;
         if let Some(entry) = fdd1_entries.first() {
-            match machine.insert_floppy_from_path(0, &entry.path) {
+            match insert_floppy_from_path(machine.as_mut(), 0, &entry.path) {
                 Ok(desc) => {
                     info!("Inserted FDD1: {desc} from {}", entry.path.display());
                     fdd1_index = Some(0);
@@ -200,7 +207,7 @@ impl Session {
         }
         let mut fdd2_index = None;
         if let Some(entry) = fdd2_entries.first() {
-            match machine.insert_floppy_from_path(1, &entry.path) {
+            match insert_floppy_from_path(machine.as_mut(), 1, &entry.path) {
                 Ok(desc) => {
                     info!("Inserted FDD2: {desc} from {}", entry.path.display());
                     fdd2_index = Some(0);
@@ -255,6 +262,8 @@ impl Session {
             exit: None,
             media_flushed: false,
             earlier_flush_errors: Vec::new(),
+            cancelled_flush: None,
+            discarded_writes: None,
             config,
         })
     }
@@ -268,22 +277,6 @@ impl Session {
         let earlier = std::mem::take(&mut self.earlier_flush_errors);
         let last = flush_machine_media(self.machine.as_mut());
         FlushError::combine(earlier.into_iter().map(Err).chain(std::iter::once(last)))
-    }
-
-    /// Keeps the error of a flush during the session for the end of the
-    /// session.
-    pub(super) fn keep_flush_result(&mut self, result: result::Result<(), FlushError>) {
-        if let Err(error) = result {
-            self.earlier_flush_errors.push(error);
-        }
-    }
-
-    /// Writes the floppy disks back before a floppy swap or eject and keeps
-    /// a failed write for the end of the session.
-    pub(super) fn flush_floppies_before_swap(&mut self) {
-        let machine = self.machine.as_mut();
-        let result = flush_guarded("floppy disks", || machine.flush_floppies());
-        self.keep_flush_result(result);
     }
 
     /// The display aspect mode of the graphics engine for the game.
@@ -579,7 +572,7 @@ mod tests {
             ..fake_machine(&log)
         };
         let mut session = session_with(machine);
-        session.eject_floppy(0);
+        assert_eq!(session.eject_floppy(0), Ok(()));
         let error = session.flush_media().expect_err("the writes failed");
         assert_eq!(
             error.messages,
@@ -597,7 +590,7 @@ mod tests {
         };
         let mut session = session_with(machine);
         for _ in 0..3 {
-            session.eject_floppy(0);
+            assert_eq!(session.eject_floppy(0), Ok(()));
         }
         assert_eq!(
             log.borrow()

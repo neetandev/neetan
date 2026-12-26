@@ -563,7 +563,8 @@ impl<T: TraceSink> X68kBus<T> {
                 continue;
             }
             if let Some(mounted) = self.floppy_drives[drive].take() {
-                mounted.eject();
+                let earlier = self.guest_eject_result.clone();
+                self.guest_eject_result = common::FlushError::combine([earlier, mounted.close()]);
             }
             self.fdd.eject(drive);
         }
@@ -683,7 +684,8 @@ impl<T: TraceSink> X68kBus<T> {
             self.floppy_drives
                 .iter_mut()
                 .flatten()
-                .map(|drive| drive.flush()),
+                .map(|drive| drive.flush())
+                .chain(std::iter::once(self.guest_eject_result.clone())),
         )
     }
 }
@@ -983,6 +985,24 @@ mod tests {
         write_register(&mut bus, 0xE94005, 0x01);
         assert_ne!(read_register(&mut bus, 0xE94005) & 0x80, 0);
         assert!(bus.inserted_floppy(0).is_some());
+    }
+
+    #[test]
+    fn a_failed_write_at_a_guest_eject_reaches_every_later_flush() {
+        let mut bus = bus(X68kModel::X68000);
+        let path = std::env::temp_dir().join("neetan-missing-folder/disk.d88");
+        bus.insert_floppy(0, ramp_disk(), Some(path)).unwrap();
+        assert_eq!(bus.flush_floppies(), Ok(()));
+        let mounted = bus.floppy_drives[0].as_mut().unwrap();
+        assert!(mounted.write_sector_data(0, 0, 0, 1, 3, &[0x42; SECTOR_BYTES], false));
+
+        bus.process_fdd_ejects(1);
+        assert!(bus.floppy_drives[0].is_none());
+        for _ in 0..2 {
+            let error = bus.flush_floppies().expect_err("the file is missing");
+            assert_eq!(error.messages.len(), 1);
+            assert!(error.pending.is_empty());
+        }
     }
 
     #[test]

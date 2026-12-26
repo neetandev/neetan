@@ -8,6 +8,7 @@ use save_state::{MachineStateBlob, MediaKind, MediaMismatch, MediaSlot, SaveStat
 
 use super::{
     Session,
+    disk_change::DiskChange,
     removable_media::{
         RemovableMediaAction, RemovableMediaRollback, RemovableMediaSelection,
         RemovableMediaTransaction, apply_media_and_state_transactionally,
@@ -44,7 +45,7 @@ impl Session {
     /// Applies one planned removable-media change.
     fn apply_removable_media_action(&mut self, action: RemovableMediaAction) -> Result<(), String> {
         match action {
-            RemovableMediaAction::EjectFloppy { drive } => self.eject_floppy(drive),
+            RemovableMediaAction::EjectFloppy { drive } => self.eject_floppy(drive)?,
             RemovableMediaAction::SelectFloppy { drive, index } => {
                 self.select_floppy(drive, index)?;
             }
@@ -76,7 +77,7 @@ impl Session {
             }
             match selected {
                 Some(index) => self.select_floppy(drive, index)?,
-                None => self.eject_floppy(drive),
+                None => self.eject_floppy(drive)?,
             }
         }
         let cdrom_slot = MediaSlot::new(MediaKind::CdRom, 0);
@@ -136,6 +137,16 @@ impl Session {
                         "quick load media change failed: {mismatch}: {error}"
                     ))
                 })?;
+        if actions
+            .iter()
+            .any(|action| action.slot().kind == MediaKind::Floppy)
+        {
+            self.flush_floppies_before_swap().map_err(|error| {
+                SaveStateError::InvalidInvariant(format!(
+                    "quick load media change cancelled: {error}"
+                ))
+            })?;
+        }
         apply_media_and_state_transactionally(
             self,
             RemovableMediaTransaction {
@@ -193,7 +204,68 @@ impl Session {
                 host.audio_engine.resume();
                 info!("Quick load restored");
             }
-            Err(error) => warn!("Quick load failed: {error}"),
+            Err(error) => {
+                warn!("Quick load failed: {error}");
+                self.show_cancelled_change(DiskChange::QuickLoad, host);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common::temporary::TemporaryFolder;
+    use save_state::{
+        MediaBinding, MediaBindingId, MediaKind, MediaManifest, MediaMismatch, MediaSlot,
+        ResourceIdentity,
+    };
+
+    use super::super::test_support::{
+        CallLog, FakeMachine, empty_state, fake_machine, floppy_entries, session_with,
+    };
+
+    /// The difference of a snapshot without a disk to a machine with a disk in drive 1.
+    fn additional_floppy() -> MediaMismatch {
+        let active = MediaBinding {
+            identifier: MediaBindingId::new("floppy-0").unwrap(),
+            slot: MediaSlot::new(MediaKind::Floppy, 0),
+            source_path: None,
+            media_type: "floppy".to_owned(),
+            identity: ResourceIdentity::from_bytes(b"floppy-0"),
+            geometry: None,
+            write_protected: false,
+            backend_generation: None,
+        };
+        MediaManifest::new(Vec::new())
+            .unwrap()
+            .compare_current(&MediaManifest::new(vec![active]).unwrap())
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Verifies that a pending write cancels a quick load that changes a floppy disk before any
+    /// medium changes, and that the quick load ejects the disk after a successful write.
+    #[test]
+    fn a_pending_write_cancels_a_quick_load_with_a_floppy_change() {
+        const MESSAGE: &str = "floppy image /games/a.d88 could not be written";
+        for pending_write in [Some(MESSAGE), None] {
+            let log = CallLog::default();
+            let folder = TemporaryFolder::new("session_quick_load");
+            let machine = FakeMachine {
+                media_mismatch: Some(additional_floppy()),
+                ..fake_machine(&log)
+            };
+            machine.pending_floppies.set([pending_write, None]);
+            let mut session = session_with(machine);
+            session.fdd1_entries = floppy_entries(&folder, ["a.d88", "b.d88"]);
+            session.fdd1_index = Some(0);
+
+            let result = session.restore_runtime_snapshot(&empty_state());
+            let is_cancelled = pending_write.is_some();
+            assert_eq!(result.is_err(), is_cancelled);
+            assert_eq!(session.cancelled_flush.is_some(), is_cancelled);
+            assert_eq!(session.fdd1_index.is_some(), is_cancelled);
+            assert_eq!(log.borrow().contains(&"eject floppy 0"), !is_cancelled);
         }
     }
 }

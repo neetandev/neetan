@@ -4,8 +4,8 @@
 //! workspace can serve any number of operations.
 //!
 //! The encoder has the algorithm of level 9 of the Zstandard library. The level in `EncodeOptions`
-//! sets the size of the window. The encoder writes one frame with a content size and without a
-//! checksum.
+//! sets the size of the window. The encoder writes one frame with a content size and a
+//! checksum, the low 32 bits of the XXH64 hash of the content. The options can turn the checksum off.
 //!
 //! The decoder supports all standard frames, skippable frames, and raw and full dictionaries. It
 //! contains no `unsafe` code.

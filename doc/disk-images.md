@@ -20,6 +20,22 @@
 Writes made by the emulated software, for example game saves, are written back to the
 source file for all formats.
 
+### Compressed floppy images
+
+Every floppy disk image can have a compression around it. The last ending of the file name
+selects the compression. The ending before it selects the image format, for example
+`game.d88.gz`.
+
+| Compression | Ending |
+| ----------- | ------ |
+| lzip        | `.lz`  |
+| gzip        | `.gz`  |
+| Zstandard   | `.zst` |
+
+The emulator decompresses the image when it inserts the disk and keeps all writes in memory.
+It compresses the image and replaces the file when a disk is swapped or ejected, at a hard
+reset and at the end of the game. An unchanged image keeps its file.
+
 ## CD-ROM disc image formats
 
 CD-ROM discs apply to the PC-9821, PC-8801, PC/AT, FM Towns, and X68000 SUPER/XVI targets.
@@ -77,7 +93,8 @@ command line offers the same and more.
 is `2hd`. The extension of the path selects the format. A `.d88` path creates a D88 image
 of every type. A `.fdi` path creates an FDI image of every type except `1d` and `1dd`. A
 raw extension creates a headerless image. Format the disk in the emulated system before
-`copy` writes to it.
+`copy` writes to it. A path with a second ending, for example `.d88.gz`, creates a
+[compressed image](#compressed-floppy-images).
 
 | Type     | Size    | Systems                                           | Raw extensions                 |
 | -------- | ------- | ------------------------------------------------- | ------------------------------ |

@@ -11,7 +11,7 @@
 
 use std::{error::Error, fmt, fs::Metadata, io, path::Path};
 
-use super::atomic_file::write_atomically;
+use common::atomic_file::write_atomically;
 
 /// The characters that start a comment line.
 pub const COMMENT_PREFIXES: [char; 2] = [';', '#'];

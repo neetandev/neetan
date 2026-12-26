@@ -1,9 +1,9 @@
-//! Reader of gzip files (RFC 1952).
+//! Reader and writer of gzip files (RFC 1952).
 
 use alloc::{vec, vec::Vec};
 use core::fmt;
 
-use crate::{DecodeError, Decoder, crc32};
+use crate::{DecodeError, Decoder, Encoder, crc32, maximum_encoded_length};
 
 /// Magic bytes at the start of a member.
 const MAGIC: [u8; 2] = [0x1F, 0x8B];
@@ -28,6 +28,13 @@ const RESERVED_FLAGS: u8 = 0xE0;
 
 /// Size of the header without the optional fields.
 const FIXED_HEADER_SIZE: usize = 10;
+
+/// Header of a written member: no optional fields, no time and an unknown operating system.
+const WRITTEN_HEADER: [u8; FIXED_HEADER_SIZE] =
+    [MAGIC[0], MAGIC[1], METHOD_DEFLATE, 0, 0, 0, 0, 0, 0, 0xFF];
+
+/// Size of the checksum and the length after the data of a member.
+const TRAILER_SIZE: usize = 8;
 
 /// Largest ratio of decompressed to compressed size that Deflate reaches.
 const MAXIMUM_EXPANSION: usize = 1032;
@@ -68,6 +75,8 @@ pub enum GzipError {
         /// Length of the decompressed data, modulo 2^32.
         computed: u32,
     },
+    /// The decompressed data exceeds the size limit.
+    TooLarge,
 }
 
 impl fmt::Display for GzipError {
@@ -99,6 +108,7 @@ impl fmt::Display for GzipError {
                 formatter,
                 "the gzip length is {stored}, the data has {computed} bytes"
             ),
+            Self::TooLarge => formatter.write_str("the gzip data is too large"),
         }
     }
 }
@@ -113,7 +123,8 @@ impl core::error::Error for GzipError {
             | Self::ReservedFlags(_)
             | Self::HeaderChecksumMismatch
             | Self::ChecksumMismatch { .. }
-            | Self::LengthMismatch { .. } => None,
+            | Self::LengthMismatch { .. }
+            | Self::TooLarge => None,
         }
     }
 }
@@ -124,23 +135,46 @@ impl From<DecodeError> for GzipError {
     }
 }
 
+/// Compresses `input` into a gzip file with one member.
+///
+/// The same input always gives the same file.
+pub fn compress_gzip(input: &[u8]) -> Vec<u8> {
+    let stream_bound = maximum_encoded_length(input.len());
+    let mut file = vec![0; FIXED_HEADER_SIZE + stream_bound + TRAILER_SIZE];
+    file[..FIXED_HEADER_SIZE].copy_from_slice(&WRITTEN_HEADER);
+    let length = Encoder::new()
+        .encode(input, &mut file[FIXED_HEADER_SIZE..])
+        .expect("the output has space for the largest stream");
+    file.truncate(FIXED_HEADER_SIZE + length);
+    file.extend_from_slice(&crc32(input).to_le_bytes());
+    file.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    file
+}
+
 /// Decompresses a gzip file and checks the checksum and the length of each member.
 ///
 /// The result joins the data of all members. Data after the last member is an error.
 pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>, GzipError> {
+    decompress_gzip_with_limit(input, usize::MAX)
+}
+
+/// Decompresses a gzip file like [`decompress_gzip`]. Data of more than `limit` bytes is an error,
+/// and the output buffer never exceeds `limit` bytes.
+pub fn decompress_gzip_with_limit(input: &[u8], limit: usize) -> Result<Vec<u8>, GzipError> {
     read_header(input)?;
     // The length field at the end of the file belongs to the last member. It is a good first
     // size for a file with one member. The buffer doubles when it is too small.
     let size = input
         .last_chunk::<4>()
         .map_or(0, |field| u32::from_le_bytes(*field) as usize)
-        .min(input.len().saturating_mul(FIRST_EXPANSION));
+        .min(input.len().saturating_mul(FIRST_EXPANSION))
+        .min(limit);
     let mut output = vec![0; size];
     let mut decoder = Decoder::new();
     let mut produced = 0;
     let mut rest = input;
     loop {
-        rest = decompress_member(&mut decoder, rest, &mut output, &mut produced)?;
+        rest = decompress_member(&mut decoder, rest, &mut output, &mut produced, limit)?;
         if rest.is_empty() {
             output.truncate(produced);
             return Ok(output);
@@ -151,12 +185,13 @@ pub fn decompress_gzip(input: &[u8]) -> Result<Vec<u8>, GzipError> {
 /// Decompresses the first member of `input` and returns the input after the member.
 ///
 /// `output` is a buffer whose first `produced` bytes hold the data so far. It grows when the
-/// data of the member does not fit.
+/// data of the member does not fit, up to `limit` bytes.
 fn decompress_member<'a>(
     decoder: &mut Decoder,
     input: &'a [u8],
     output: &mut Vec<u8>,
     produced: &mut usize,
+    limit: usize,
 ) -> Result<&'a [u8], GzipError> {
     let data = &input[read_header(input)?..];
     let start = *produced;
@@ -164,8 +199,12 @@ fn decompress_member<'a>(
     let lengths = loop {
         match decoder.decode(data, &mut output[start..]) {
             Err(DecodeError::OutputTooSmall) if output.len() - start < largest_size => {
+                if output.len() >= limit {
+                    return Err(GzipError::TooLarge);
+                }
                 let doubled = output.len().saturating_mul(2).max(MINIMUM_SIZE);
-                output.resize(doubled.min(start.saturating_add(largest_size)), 0);
+                let largest = start.saturating_add(largest_size).min(limit);
+                output.resize(doubled.min(largest), 0);
             }
             result => break result?,
         }
@@ -244,6 +283,7 @@ mod tests {
     use test_support::allocation::count_allocated_bytes;
 
     use super::*;
+    use crate::test_data::Random;
 
     /// Data of the test member.
     const DATA: &[u8] = b"track 1 track 2 track 3";
@@ -291,6 +331,21 @@ mod tests {
             header.extend_from_slice(&checksum.to_le_bytes());
         }
         header
+    }
+
+    #[test]
+    fn a_written_file_holds_one_member() {
+        assert!(compress_gzip(DATA).starts_with(PLAIN_HEADER));
+        assert_eq!(decompress_gzip(&compress_gzip(DATA)).as_deref(), Ok(DATA));
+        let mut random = Random::new(1);
+        for data in [
+            Vec::new(),
+            vec![0; 1_261_568],
+            random.bytes(300_000, 256),
+            random.bytes(300_000, 4),
+        ] {
+            assert!(decompress_gzip(&compress_gzip(&data)) == Ok(data));
+        }
     }
 
     #[test]
@@ -453,6 +508,22 @@ mod tests {
             "the gzip header flags 0x20 hold reserved bits"
         );
         assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn the_limit_bounds_the_data_and_the_memory() {
+        let file = member_of_zeros(125_000);
+        let size = zeros_size(125_000);
+        let whole = decompress_gzip_with_limit(&file, size);
+        assert_eq!(whole.map(|data| data.len()), Ok(size));
+        let below = decompress_gzip_with_limit(&file, size - 1);
+        assert_eq!(below, Err(GzipError::TooLarge));
+
+        let limit = 1 << 20;
+        let (allocated, result) =
+            count_allocated_bytes(|| decompress_gzip_with_limit(&file, limit));
+        assert_eq!(result, Err(GzipError::TooLarge));
+        assert!(allocated < 4 * limit, "{allocated} bytes");
     }
 
     /// Verifies that the length field causes no allocation in front of a wrong header, and that a

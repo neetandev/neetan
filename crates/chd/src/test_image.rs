@@ -4,7 +4,7 @@ use common::cd_sector::{HEADER_OFFSET, P_PARITY_OFFSET, has_valid_sync_and_parit
 use deflate::Encoder as DeflateEncoder;
 use flac::{FrameEncoder, Level};
 use lzma::{EndMarker, LzmaEncoder};
-use zstd_oxide::{EncodeOptions, compress, compress_workspace_bound};
+use zstd_oxide::{compress_with_options, compress_workspace_bound};
 
 use crate::{
     ChdError, ChdImage, FRAME_SIZE, HunkDecoder, Pregap, SECTOR_DATA_SIZE, SubcodeType, Track,
@@ -13,6 +13,7 @@ use crate::{
     checksum::{Checksum, checksum},
     decoder::flac_properties,
     header::{FILE_TAG, HEADER_LENGTH, VERSION},
+    hunk_encoder::ZSTANDARD_OPTIONS,
     map::{
         MAP_HEADER_LENGTH, TYPE_REPEAT, TYPE_REPEAT_NEXT, TYPE_REPEAT_SAME, TYPE_UNCOMPRESSED,
         expand_entry,
@@ -369,10 +370,10 @@ pub(crate) fn compress_lzma(input: &[u8]) -> Vec<u8> {
 
 /// Compresses bytes with Zstandard.
 pub(crate) fn compress_zstandard(input: &[u8]) -> Vec<u8> {
-    let size = compress_workspace_bound(EncodeOptions::DEFAULT, input.len(), 0).unwrap();
+    let size = compress_workspace_bound(ZSTANDARD_OPTIONS, input.len(), 0).unwrap();
     let mut workspace = vec![0; size];
     encode(input, |output| {
-        compress(output, input, &mut workspace).unwrap()
+        compress_with_options(output, input, ZSTANDARD_OPTIONS, &mut workspace).unwrap()
     })
 }
 

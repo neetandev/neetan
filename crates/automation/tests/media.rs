@@ -18,6 +18,9 @@ use automation::{
     CommonConfig, MessageProtocol, RunTermination, execute_script, watchdog::CancelHandle,
 };
 use common::temporary::TemporaryFolder;
+use device::floppy::{
+    FddType, FloppyContainer, blank_floppy_image_bytes, compression::Compression,
+};
 use harness::assert_completed_ok;
 
 /// Builds a minimal one-track, one-sector D88 floppy image.
@@ -358,6 +361,44 @@ fn media_save_writes_the_floppy_image() {
     assert_eq!(workspace.read("disk.d88"), baseline);
 }
 
+/// Verifies that a compressed floppy mounts under its image format, keeps its changes across a hard
+/// reset, saves plain and compressed, and that its host file stays as it was.
+#[test]
+fn compressed_floppies_mount_reset_and_save() {
+    let baseline = blank_floppy_image_bytes(FddType::Hd2, FloppyContainer::D88).unwrap();
+    for (compression, ending) in [
+        (Compression::Lzip, "lz"),
+        (Compression::Gzip, "gz"),
+        (Compression::Zstandard, "zst"),
+    ] {
+        let workspace = Workspace::new(&format!("compressed-{ending}"));
+        let compressed = compression.compress(&baseline).unwrap();
+        workspace.write(&format!("disk.d88.{ending}"), &compressed);
+        let script = format!(
+            "(import (scheme base) (neetan automation 1) (neetan test 1))\n\
+             (test-suite \"Compressed media\"\n\
+             (test-case \"mounts, resets and saves\"\n\
+             (with-machine (machine '((model . pc9801vm)\n\
+                                      (media . ((floppy 0 \"disk.d88.{ending}\")))))\n\
+             (if (not (equal? \"D88\" (alist-ref (media-info machine 'floppy 0) 'format)))\n\
+                 (fail \"format\"))\n\
+             (media-format! machine 'floppy 0)\n\
+             (media-save! machine 'floppy 0 \"before.d88\")\n\
+             (reset! machine 'hard)\n\
+             (media-save! machine 'floppy 0 \"after.d88\")\n\
+             (media-save! machine 'floppy 0 \"after.d88.{ending}\"))))\n"
+        );
+        workspace.write("script.scm", script.as_bytes());
+        assert_completed_ok(&workspace.run("script.scm", 60));
+        let before = workspace.read("artifacts/before.d88");
+        assert_ne!(before, baseline);
+        assert_eq!(workspace.read("artifacts/after.d88"), before);
+        let saved = workspace.read(&format!("artifacts/after.d88.{ending}"));
+        assert_eq!(compression.decompress(&saved).as_ref(), Ok(&before));
+        assert_eq!(workspace.read(&format!("disk.d88.{ending}")), compressed);
+    }
+}
+
 #[test]
 fn saved_media_mounts_as_a_checkpoint() {
     let workspace = Workspace::new("save-checkpoint");
@@ -411,6 +452,11 @@ fn media_save_rejects_a_mismatched_extension() {
     assert_media_raises(
         "save-extension",
         "(media-save! machine 'floppy 0 \"saved.hdm\")",
+        "neetan/argument",
+    );
+    assert_media_raises(
+        "save-compressed-extension",
+        "(media-save! machine 'floppy 0 \"saved.hdm.gz\")",
         "neetan/argument",
     );
 }

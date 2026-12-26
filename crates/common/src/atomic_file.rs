@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use common::warn;
+use crate::warn;
 
 /// The extension of the temporary file of a write.
 const TEMPORARY_EXTENSION: &str = "tmp";
@@ -23,7 +23,7 @@ static TEMPORARY_COUNTER: AtomicUsize = AtomicUsize::new(0);
 ///
 /// The drop of the value removes the file unless [`Self::place`] succeeded.
 #[derive(Debug)]
-pub(crate) struct Replacement {
+pub struct Replacement {
     /// The path of the new file.
     temporary: PathBuf,
     /// The path that the file gets in the end.
@@ -34,7 +34,7 @@ pub(crate) struct Replacement {
 impl Replacement {
     /// Creates an empty file with an unused name for the replacement of the file at `path`. A
     /// symbolic link at `path` is followed to its real target.
-    pub(crate) fn create(path: &Path) -> io::Result<(Self, File)> {
+    pub fn create(path: &Path) -> io::Result<(Self, File)> {
         let target = link_target(path)?;
         loop {
             let temporary = temporary_path(&target)?;
@@ -54,12 +54,12 @@ impl Replacement {
     }
 
     /// Returns the path of the new file.
-    pub(crate) fn temporary_path(&self) -> &Path {
+    pub fn temporary_path(&self) -> &Path {
         &self.temporary
     }
 
     /// Gives the file the name of the target. Windows needs all handles of the file closed.
-    pub(crate) fn place(mut self) -> io::Result<()> {
+    pub fn place(mut self) -> io::Result<()> {
         std::fs::rename(&self.temporary, &self.target)?;
         self.is_placed = true;
         if let Err(error) = sync_folder(&self.target) {
@@ -95,7 +95,7 @@ impl Drop for Replacement {
 ///
 /// Returns the metadata of the written file. The open temporary file gives
 /// it after the sync, before the rename puts the file in place.
-pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<Metadata> {
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<Metadata> {
     let target = link_target(path)?;
     if let Some(folder) = target
         .parent()
@@ -193,9 +193,8 @@ fn write_synced(
 
 #[cfg(test)]
 mod tests {
-    use common::temporary::TemporaryFolder;
-
     use super::*;
+    use crate::temporary::TemporaryFolder;
 
     /// Verifies that a write follows a symbolic link, keeps the permissions and creates the folder.
     #[cfg(unix)]

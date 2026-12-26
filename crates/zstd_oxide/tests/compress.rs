@@ -26,7 +26,10 @@ fn encoder_workspace(options: EncodeOptions, length: usize, dictionary: usize) -
 
 /// Compresses `original` with the given level and checks the frame.
 fn round_trip(original: &[u8], level: u8) -> Vec<u8> {
-    let options = EncodeOptions { level };
+    let options = EncodeOptions {
+        level,
+        ..EncodeOptions::DEFAULT
+    };
     let mut workspace = encoder_workspace(options, original.len(), 0);
     let mut compressed = vec![0; compress_bound(original.len()).unwrap()];
     let written = compress_with_options(&mut compressed, original, options, &mut workspace);
@@ -67,6 +70,42 @@ fn small_sizes() {
     for length in 0..300 {
         round_trip(&synthetic("text", length), 9);
         round_trip(&vec![7; length], 9);
+    }
+}
+
+/// Compresses with and without a checksum. The checksum adds its size to the frame, and a changed
+/// checksum gives an error.
+#[test]
+fn checksums() {
+    let unchecked = EncodeOptions {
+        checksum: false,
+        ..EncodeOptions::DEFAULT
+    };
+    for kind in KINDS {
+        for length in [0, 1, 200, 131_071, 131_072, 131_073, 400_000] {
+            let original = synthetic(kind, length);
+            let mut compressed = round_trip(&original, EncodeOptions::DEFAULT.level);
+            assert!(frame_header(&compressed).unwrap().checksum_flag);
+
+            let mut workspace = encoder_workspace(unchecked, length, 0);
+            let mut plain = vec![0; compress_bound(length).unwrap()];
+            let written =
+                compress_with_options(&mut plain, &original, unchecked, &mut workspace).unwrap();
+            plain.truncate(written);
+            assert_eq!(written + 4, compressed.len());
+            assert!(!frame_header(&plain).unwrap().checksum_flag);
+
+            let mut output = vec![0; length];
+            let mut workspace = vec![0; decompress_workspace_bound()];
+            let options = DecodeOptions::DEFAULT;
+            let decoded = decompress_frame(&mut output, &plain, options, &mut workspace);
+            assert_eq!(decoded.map(|frame| frame.written), Ok(length));
+            assert!(output == original);
+
+            *compressed.last_mut().unwrap() ^= 1;
+            let decoded = decompress_frame(&mut output, &compressed, options, &mut workspace);
+            assert_eq!(decoded, Err(ErrorCode::ChecksumWrong));
+        }
     }
 }
 
@@ -114,7 +153,10 @@ fn dictionaries() {
     let large = synthetic("mixed", 200_000);
     for dictionary in [&full[..], &raw, &large, b"short", b""] {
         for level in [1, 9, 22] {
-            let options = EncodeOptions { level };
+            let options = EncodeOptions {
+                level,
+                ..EncodeOptions::DEFAULT
+            };
             let size = encode_dictionary_workspace_bound(options, dictionary.len()).unwrap();
             let mut storage = vec![0; size];
             let encode = EncodeDictionary::new(dictionary, options, &mut storage).unwrap();
@@ -190,7 +232,10 @@ fn dictionary_gain() {
 fn damaged_dictionaries() {
     let mut random = Random::new(2);
     let original = synthetic("text", 3000);
-    let options = EncodeOptions { level: 1 };
+    let options = EncodeOptions {
+        level: 1,
+        ..EncodeOptions::DEFAULT
+    };
     let valid = stored("text.dictionary");
     let mut encoder = encoder_workspace(options, original.len(), valid.len());
     let mut decoder = vec![0; decompress_workspace_bound()];
@@ -226,7 +271,10 @@ fn damaged_dictionaries() {
 #[test]
 fn invalid_levels() {
     for level in [0, MAX_LEVEL + 1, u8::MAX] {
-        let options = EncodeOptions { level };
+        let options = EncodeOptions {
+            level,
+            ..EncodeOptions::DEFAULT
+        };
         let expected = Err(ErrorCode::ParameterOutOfBound);
         assert_eq!(compress_workspace_bound(options, 100, 0), expected);
         assert_eq!(encode_dictionary_workspace_bound(options, 100), expected);
@@ -240,7 +288,10 @@ fn invalid_levels() {
 #[test]
 fn workspace_of_a_level() {
     let size = |level| {
-        let options = EncodeOptions { level };
+        let options = EncodeOptions {
+            level,
+            ..EncodeOptions::DEFAULT
+        };
         compress_workspace_bound(options, 1 << 28, 1 << 27).unwrap()
     };
     assert!(size(1) < size(9));
@@ -308,7 +359,10 @@ fn input_limit() {
     }
     sizes.extend((0..4).map(|distance| usize::MAX - distance));
     for level in MIN_LEVEL..=MAX_LEVEL {
-        let options = EncodeOptions { level };
+        let options = EncodeOptions {
+            level,
+            ..EncodeOptions::DEFAULT
+        };
         assert_eq!(compress_workspace_bound(options, usize::MAX, 0), expected);
         assert_eq!(compress_workspace_bound(options, usize::MAX, 1), expected);
         for &dictionary in &sizes {

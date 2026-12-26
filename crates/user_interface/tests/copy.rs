@@ -15,8 +15,11 @@ use device::{
     floppy::{
         FddType, FloppyContainer, FloppyFormat, FloppyGeometry, FloppyImage,
         blank_floppy_image_bytes,
+        compression::Compression,
         d88::{D88Disk, D88MediaType, D88Sector},
-        fdi, format as floppy_format, load_floppy_image,
+        fdi,
+        file::read_floppy_file,
+        format as floppy_format, load_floppy_image,
     },
 };
 use user_interface::{config::CopyArg, copy::copy};
@@ -448,6 +451,41 @@ fn missing_source_in_image_returns_error() {
     let result = copy(image(&image_path, b"A:\\NOSUCH.TXT".to_vec()), host(&out));
     assert!(result.is_err());
     assert!(!out.exists());
+}
+
+/// Verifies that a write into a compressed floppy image keeps its compression, that the file reads
+/// back, and that a compressed hard disk image is rejected.
+#[test]
+fn compressed_floppy_roundtrip_preserves_file_contents() {
+    let folder = TemporaryFolder::new("copy_compressed");
+    let dir = folder.path();
+    let plain = make_blank_d88_image(dir, "disk.d88");
+    let blank = std::fs::read(&plain).unwrap();
+    let src = dir.join("source.txt");
+    std::fs::write(&src, b"compressed data").unwrap();
+    copy(host(&src), image(&plain, b"A:\\FILE.TXT".to_vec())).unwrap();
+
+    for (compression, ending) in [
+        (Compression::Lzip, "lz"),
+        (Compression::Gzip, "gz"),
+        (Compression::Zstandard, "zst"),
+    ] {
+        let path = dir.join(format!("disk.d88.{ending}"));
+        std::fs::write(&path, compression.compress(&blank).unwrap()).unwrap();
+        let out = dir.join(format!("out-{ending}.txt"));
+        copy(host(&src), image(&path, b"A:\\FILE.TXT".to_vec())).unwrap();
+        copy(image(&path, b"A:\\FILE.TXT".to_vec()), host(&out)).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"compressed data");
+        let written = read_floppy_file(&path).unwrap();
+        assert_eq!(written.bytes.len(), blank.len());
+        let disk = load_floppy_image(Path::new(&written.name), &written.bytes).unwrap();
+        assert_eq!(disk.format, FloppyFormat::D88);
+    }
+
+    let hard_disk = dir.join("disk.hdi.gz");
+    std::fs::write(&hard_disk, Compression::Gzip.compress(&blank).unwrap()).unwrap();
+    let out = dir.join("out.txt");
+    assert!(copy(image(&hard_disk, b"A:\\X.TXT".to_vec()), host(&out)).is_err());
 }
 
 #[test]

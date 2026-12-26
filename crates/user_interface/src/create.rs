@@ -5,7 +5,10 @@ use std::{io::Write, path::Path};
 use common::{Context, bail, info};
 use device::{
     disk::HddSizeType,
-    floppy::{FddType, FloppyContainer, blank_floppy_image_bytes, fdi},
+    floppy::{
+        FddType, FloppyContainer, blank_floppy_image_bytes, compression::split_compression, fdi,
+        file::floppy_file_bytes,
+    },
 };
 use machine_factory::config::settings::blank_images::{
     AT_HDD_EXTENSIONS, BlankFormat, D88_EXTENSIONS, FDI_EXTENSIONS, HDF_EXTENSIONS, HDI_EXTENSIONS,
@@ -131,9 +134,11 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> crate::Result<()> {
 
 /// Creates a blank floppy disk image of `fdd_type` at `path`. A `.d88` path writes the D88
 /// container. A `.fdi` path of a two-sided type writes the Anex86 FDI header and the sectors. A
-/// raw extension of the type writes the headerless sectors.
+/// raw extension of the type writes the headerless sectors. A compression ending after the extension
+/// compresses the image.
 pub fn create_fdd_image(path: &Path, fdd_type: FddType) -> crate::Result<()> {
-    let Some(bytes) = floppy_container(fdd_type, extension_of(path))
+    let image_path = split_compression(path).0;
+    let Some(bytes) = floppy_container(fdd_type, extension_of(&image_path))
         .and_then(|container| blank_floppy_image_bytes(fdd_type, container))
     else {
         bail!(
@@ -142,10 +147,13 @@ pub fn create_fdd_image(path: &Path, fdd_type: FddType) -> crate::Result<()> {
         );
     };
 
+    let size = bytes.len();
+    let bytes = floppy_file_bytes(path, bytes)
+        .with_context(|| format!("failed to compress {}", path.display()))?;
     write_new_file(path, &bytes)?;
     info!(
         "Created {} KB floppy image: {}",
-        bytes.len() / 1024,
+        size / 1024,
         path.display()
     );
     Ok(())

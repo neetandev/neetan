@@ -1,10 +1,12 @@
 //! Floppy layouts of the PC-98 drives: file access, INT 21h answers and
 //! FORMAT after disk swaps.
 
-use common::Machine;
+use common::{Machine, temporary::TemporaryFolder};
 use device::floppy::{
     D88MediaType, FloppyImage,
+    compression::Compression,
     d88::{D88Disk, D88Sector},
+    file::{insert_floppy_from_path, read_floppy_file},
 };
 use dos::drive_map::pc98::{self, FloppyLayout};
 
@@ -18,6 +20,9 @@ const FILE_COUNT: usize = 20;
 
 /// Contents of the probe file on every disk.
 const PROBE_CONTENT: &[u8] = b"floppy layout probe";
+
+/// Cycles for the arrival of an inserted floppy disk in its drive.
+const FLOPPY_INSERT_CYCLES: u64 = 100_000_000;
 
 /// Offset of the results of `PROBE_CODE` in the code segment.
 const PROBE_RESULTS: u32 = INJECT_CODE_BASE + 0x0400;
@@ -945,5 +950,44 @@ fn current_directory_follows_the_disk_in_the_drive() {
         let text = text_vram_row_to_string(&machine.bus, row);
         assert_eq!(text.trim_end(), expected, "{name}");
         run_command(&mut machine, b"Z:\r");
+    }
+}
+
+/// Verifies that a file that the shell writes to a compressed image reaches the host file at the
+/// eject and is there after a new insert.
+#[test]
+fn a_compressed_image_keeps_the_files_of_the_shell() {
+    let blank = create_test_floppy().to_bytes();
+    let folder = TemporaryFolder::new("dos_compressed_floppy");
+    for (compression, ending) in [
+        (Compression::Lzip, "lz"),
+        (Compression::Gzip, "gz"),
+        (Compression::Zstandard, "zst"),
+    ] {
+        let compressed = compression.compress(&blank).expect("compress the image");
+        let path = folder.write_file(format!("disk.d88.{ending}"), &compressed);
+        let mut machine = create_hle_machine();
+        run_until_prompt_generic(&mut machine);
+        insert_floppy_from_path(&mut machine, 0, &path).expect("insert the image");
+        machine.run_for(FLOPPY_INSERT_CYCLES);
+        run_command(&mut machine, b"COPY A:\\TESTFILE.TXT A:\\COPIED.TXT\r");
+        assert_eq!(std::fs::read(&path).expect("read the file"), compressed);
+
+        machine.eject_floppy(0);
+        assert_ne!(std::fs::read(&path).expect("read the file"), compressed);
+        let written = read_floppy_file(&path).expect("read the image");
+        assert!(
+            written.bytes.windows(11).any(|name| name == b"COPIED  TXT"),
+            "{ending}"
+        );
+
+        insert_floppy_from_path(&mut machine, 0, &path).expect("insert the image again");
+        machine.run_for(FLOPPY_INSERT_CYCLES);
+        run_command(&mut machine, b"CLS\r");
+        run_command(&mut machine, b"TYPE A:\\COPIED.TXT\r");
+        assert!(
+            find_row_containing(&machine.bus, "HELLO WORLD").is_some(),
+            "{ending}"
+        );
     }
 }

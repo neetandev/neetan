@@ -2,7 +2,9 @@
 //! extensions and their icon on each set of families. The section
 //! `[file-type.<id>]` of the language files holds the texts of each type.
 
-use std::path::Path;
+use std::{fmt, path::Path};
+
+use device::floppy::compression::COMPRESSION_EXTENSIONS;
 
 use super::{CDROM_FAMILIES, Families};
 
@@ -16,6 +18,9 @@ pub struct FileTypes {
     pub families: Families,
     /// The file extensions in lowercase without the dot.
     pub extensions: &'static [&'static str],
+    /// The endings that can follow an extension for a compressed file, in lowercase without the
+    /// dot.
+    pub compression_extensions: &'static [&'static str],
     /// The icon of the images.
     pub icon: ImageIcon,
 }
@@ -30,16 +35,44 @@ pub enum ImageIcon {
 }
 
 impl FileTypes {
-    /// Returns whether the extension of `path` is one of the extensions, ignoring the case.
+    /// Returns whether the extension of `path` is one of the extensions, ignoring the case. The
+    /// ending of a compressed file is skipped.
     #[must_use]
     pub fn matches(&self, path: &Path) -> bool {
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                self.extensions
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(extension))
-            })
+        if has_extension(path, self.compression_extensions) {
+            has_extension(&path.with_extension(""), self.extensions)
+        } else {
+            has_extension(path, self.extensions)
+        }
+    }
+}
+
+/// Returns whether the extension of `path` is one of `extensions`, ignoring the case.
+#[must_use]
+pub fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extensions
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(extension))
+        })
+}
+
+/// The compression endings of a file type in brackets after its extensions, or nothing for a type
+/// without them.
+pub struct CompressionList(pub &'static [&'static str]);
+
+impl fmt::Display for CompressionList {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        formatter.write_str(" (+")?;
+        for extension in self.0 {
+            write!(formatter, " .{extension}")?;
+        }
+        formatter.write_str(")")
     }
 }
 
@@ -59,6 +92,7 @@ pub(super) const FLOPPY_FILES: &[FileTypes] = &[FileTypes {
     id: FLOPPY_ID,
     families: Families::ALL,
     extensions: device::floppy::FLOPPY_EXTENSIONS,
+    compression_extensions: COMPRESSION_EXTENSIONS,
     icon: ImageIcon::Disk,
 }];
 
@@ -67,6 +101,7 @@ pub(super) const CDROM_FILES: &[FileTypes] = &[FileTypes {
     id: CDROM_ID,
     families: CDROM_FAMILIES,
     extensions: device::cdrom::CDROM_EXTENSIONS,
+    compression_extensions: &[],
     icon: ImageIcon::Disc,
 }];
 
@@ -76,24 +111,28 @@ pub(super) const HARD_DISK_FILES: &[FileTypes] = &[
         id: HARD_DISK_ID,
         families: Families::PC98,
         extensions: &["hdi", "nhd", "thd"],
+        compression_extensions: &[],
         icon: ImageIcon::Disk,
     },
     FileTypes {
         id: HARD_DISK_ID,
         families: Families::TOWNS,
         extensions: &["h0", "h1", "h2", "h3", "h4"],
+        compression_extensions: &[],
         icon: ImageIcon::Disk,
     },
     FileTypes {
         id: HARD_DISK_ID,
         families: Families::X68K,
         extensions: &["hdf"],
+        compression_extensions: &[],
         icon: ImageIcon::Disk,
     },
     FileTypes {
         id: HARD_DISK_ID,
         families: Families::AT,
         extensions: &["hdd"],
+        compression_extensions: &[],
         icon: ImageIcon::Disk,
     },
 ];
@@ -103,6 +142,7 @@ pub(super) const CARTRIDGE_FILES: &[FileTypes] = &[FileTypes {
     id: CARTRIDGE_ID,
     families: Families::PC60.with(Families::MSX),
     extensions: &["rom"],
+    compression_extensions: &[],
     icon: ImageIcon::Disk,
 }];
 
@@ -112,24 +152,28 @@ pub(super) const CASSETTE_FILES: &[FileTypes] = &[
         id: TAPE_ID,
         families: Families::PC60,
         extensions: &["cas", "p6", "p6t"],
+        compression_extensions: &[],
         icon: ImageIcon::Disk,
     },
     FileTypes {
         id: TAPE_ID,
         families: Families::MSX,
         extensions: &["cas"],
+        compression_extensions: &[],
         icon: ImageIcon::Disk,
     },
     FileTypes {
         id: TAPE_ID,
         families: Families::X1,
         extensions: &["tap"],
+        compression_extensions: &[],
         icon: ImageIcon::Disk,
     },
     FileTypes {
         id: TAPE_ID,
         families: Families::FM7,
         extensions: &["t77"],
+        compression_extensions: &[],
         icon: ImageIcon::Disk,
     },
 ];
@@ -197,6 +241,38 @@ mod tests {
             [
                 "hdi", "nhd", "thd", "h0", "h1", "h2", "h3", "h4", "hdf", "hdd"
             ]
+        );
+    }
+
+    /// Verifies that only the floppy images take the ending of a compression.
+    #[test]
+    fn only_floppy_images_match_with_a_compression() {
+        for list in FILE_LISTS {
+            for types in list {
+                for extension in types.extensions {
+                    for compression in ["gz", "LZ", "zst"] {
+                        let name = format!("Disk 1.{extension}.{compression}");
+                        assert_eq!(
+                            types.matches(Path::new(&name)),
+                            types.id == FLOPPY_ID,
+                            "{name}"
+                        );
+                    }
+                }
+            }
+        }
+        let floppy = FLOPPY_FILES[0];
+        for name in ["disk.gz", "disk.txt.gz", "disk.d88.gz.gz", "disk.d88.zip"] {
+            assert!(!floppy.matches(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_compression_list_follows_the_extensions() {
+        assert_eq!(CompressionList(&[]).to_string(), "");
+        assert_eq!(
+            CompressionList(FLOPPY_FILES[0].compression_extensions).to_string(),
+            " (+ .lz .gz .zst)"
         );
     }
 

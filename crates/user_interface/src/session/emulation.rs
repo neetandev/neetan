@@ -4,8 +4,9 @@
 use std::time::{Duration, Instant};
 
 use common::{Machine, info, warn};
+use device::floppy::file::insert_floppy_from_path;
 
-use super::{Session, SessionExit};
+use super::{Session, SessionExit, disk_change::DiskChange};
 use crate::{
     host::Host,
     machines::{initialize_machine, sdl_host_date_time_source},
@@ -39,10 +40,14 @@ impl Session {
     /// inserts the current image of every drive. An empty drive stays empty.
     /// The new machine takes over the battery-backed memory.
     /// The keys, mouse buttons and joystick controls the host holds stay held
-    /// on the new machine. A failed flush is logged.
+    /// on the new machine. A pending write of a floppy disk cancels the reset and
+    /// opens the error dialog.
     pub(super) fn hard_reset(&mut self, host: &mut Host) {
-        let result = super::flush_machine_media(self.machine.as_mut());
-        self.keep_flush_result(result);
+        if let Err(error) = self.flush_media_before_reset() {
+            warn!("Hard reset cancelled: {error}");
+            self.show_cancelled_change(DiskChange::HardReset, host);
+            return;
+        }
 
         let mut machine = match initialize_machine(
             &self.config,
@@ -99,7 +104,7 @@ impl Session {
                 continue;
             };
             let number = drive + 1;
-            match machine.insert_floppy_from_path(drive, &entry.path) {
+            match insert_floppy_from_path(machine, drive, &entry.path) {
                 Ok(description) => info!(
                     "Re-inserted FDD{number}: {description} from {}",
                     entry.path.display()
@@ -238,21 +243,18 @@ impl Session {
 mod tests {
     use std::{cell::Cell, path::PathBuf, rc::Rc};
 
-    use super::super::test_support::{CallLog, fake_machine, session_with};
+    use common::temporary::TemporaryFolder;
+
+    use super::super::test_support::{CallLog, fake_machine, floppy_entries, session_with};
     use crate::media_dialog::ImageEntry;
 
     /// A session with two images for each drive and the second image of each
-    /// drive as the current one.
-    fn session_with_second_images() -> super::Session {
+    /// drive as the current one. The folder holds the floppy images.
+    fn session_with_second_images() -> (TemporaryFolder, super::Session) {
+        let folder = TemporaryFolder::new("session_emulation");
         let mut session = session_with(fake_machine(&CallLog::default()));
-        session.fdd1_entries = vec![
-            ImageEntry::new(PathBuf::from("first-a.d88")),
-            ImageEntry::new(PathBuf::from("first-b.d88")),
-        ];
-        session.fdd2_entries = vec![
-            ImageEntry::new(PathBuf::from("second-a.d88")),
-            ImageEntry::new(PathBuf::from("second-b.d88")),
-        ];
+        session.fdd1_entries = floppy_entries(&folder, ["first-a.d88", "first-b.d88"]);
+        session.fdd2_entries = floppy_entries(&folder, ["second-a.d88", "second-b.d88"]);
         session.cdrom_entries = vec![
             ImageEntry::new(PathBuf::from("disc-a.cue")),
             ImageEntry::new(PathBuf::from("disc-b.cue")),
@@ -260,7 +262,7 @@ mod tests {
         session.fdd1_index = Some(1);
         session.fdd2_index = Some(1);
         session.cdrom_index = Some(1);
-        session
+        (folder, session)
     }
 
     /// Verifies that the cycles a machine runs past each budget count toward
@@ -324,7 +326,7 @@ mod tests {
     #[test]
     fn the_current_image_of_each_drive_goes_into_the_new_machine() {
         let log = CallLog::default();
-        let mut session = session_with_second_images();
+        let (_folder, mut session) = session_with_second_images();
         let mut machine = fake_machine(&log);
         session.insert_current_media(&mut machine);
         assert_eq!(
@@ -332,8 +334,8 @@ mod tests {
             ["insert floppy 0", "insert floppy 1", "insert cdrom"]
         );
         assert_eq!(
-            machine.inserted_paths,
-            ["first-b.d88", "second-b.d88", "disc-b.cue"].map(PathBuf::from)
+            machine.inserted_names,
+            ["first-b.d88", "second-b.d88", "disc-b.cue"]
         );
         assert_eq!(session.fdd1_index, Some(1));
         assert_eq!(session.fdd2_index, Some(1));
@@ -344,7 +346,7 @@ mod tests {
     #[test]
     fn an_empty_drive_stays_empty() {
         let log = CallLog::default();
-        let mut session = session_with_second_images();
+        let (_folder, mut session) = session_with_second_images();
         session.fdd1_index = None;
         session.cdrom_index = None;
         let mut machine = fake_machine(&log);
@@ -362,7 +364,7 @@ mod tests {
     #[test]
     fn no_configured_disc_leaves_the_cdrom_drive_alone() {
         let log = CallLog::default();
-        let mut session = session_with_second_images();
+        let (_folder, mut session) = session_with_second_images();
         session.cdrom_entries.clear();
         session.cdrom_index = None;
         let mut machine = fake_machine(&log);
@@ -380,7 +382,7 @@ mod tests {
             ("second-b.d88", [Some(1), None, Some(1)]),
             ("disc-b.cue", [Some(1), Some(1), None]),
         ] {
-            let mut session = session_with_second_images();
+            let (_folder, mut session) = session_with_second_images();
             let mut machine = fake_machine(&CallLog::default());
             machine.unreadable_image = Some(unreadable);
             session.insert_current_media(&mut machine);
