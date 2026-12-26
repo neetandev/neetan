@@ -1645,7 +1645,11 @@ impl Intel808x {
                 self.set_opr(self.io_read);
 
                 if !self.word_size || self.bus_word {
-                    self.access_done(0);
+                    // The 8088 fills the high byte of the operand with ones on a byte read of
+                    // the memory.
+                    let fills_high_byte =
+                        !self.is_8086() && self.last_bus_status == BusStatus::MemoryRead;
+                    self.access_done(if fills_high_byte { 0xFF } else { 0 });
                 } else {
                     self.set_opr(self.opr() & 0xFF);
                     self.io_index = self.ind().wrapping_add(1);
