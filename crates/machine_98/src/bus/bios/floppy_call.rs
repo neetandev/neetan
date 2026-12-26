@@ -159,8 +159,17 @@ pub(super) const ST0_INTERRUPT_CODE: u8 = 0xC0;
 /// ST0 bits of a report that a drive lost its ready signal.
 const ST0_NOT_READY_REPORT: u8 = 0xC8;
 
-/// Poll rounds of the wait for the interrupt of a command.
-pub(super) const COMMAND_WAIT_ROUNDS: u8 = 0x28;
+/// Poll rounds of the wait for the interrupt of a command. A round has 10000h
+/// polls. The rounds take 2.8 seconds on a PC-9801RA and 4.2 seconds on a
+/// PC-9801RS.
+const COMMAND_WAIT_ROUNDS: u8 = 0x28;
+
+/// Poll rounds of the wait for the interrupt of a command on the PC-9821. A
+/// round has 10000h polls, and its 486 takes 12 clocks for a poll. The rounds
+/// take 4.8 seconds on a PC-9821AS and 2.4 seconds on a PC-9821AP. A read of
+/// both sides of a 1.44 MB disk after a speed change of the drive takes up to
+/// 1.1 seconds.
+const COMMAND_WAIT_ROUNDS_PC9821: u8 = 0xC8;
 
 /// Poll rounds of the initialization of the PC-9801VM generation.
 const INITIALIZE_WAIT_ROUNDS_VM: u8 = 0x10;
@@ -1083,6 +1092,19 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.memory.state.ram[call.interface.interrupt_flags()] &= !call.unit_flag();
     }
 
+    /// Adds the wait for the interrupt of a command to the script.
+    pub(super) fn await_floppy_command(&self, call: &mut FloppyCall) {
+        let rounds = match self.machine_model {
+            MachineModel::PC9801F
+            | MachineModel::PC9801VM
+            | MachineModel::PC9801VX
+            | MachineModel::PC9801RS
+            | MachineModel::PC9801RA => COMMAND_WAIT_ROUNDS,
+            MachineModel::PC9821AS | MachineModel::PC9821AP => COMMAND_WAIT_ROUNDS_PC9821,
+        };
+        call.script.wait_interrupt(call.unit_flag(), rounds);
+    }
+
     /// Starts a command and the wait for its interrupt.
     pub(super) fn start_floppy_command(
         &mut self,
@@ -1093,8 +1115,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     ) {
         self.clear_floppy_interrupt_flag(call);
         call.script.command(command, parameters);
-        call.script
-            .wait_interrupt(call.unit_flag(), COMMAND_WAIT_ROUNDS);
+        self.await_floppy_command(call);
         call.next(next);
     }
 

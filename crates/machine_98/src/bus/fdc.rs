@@ -24,13 +24,12 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Makes the floppy disks present that arrive up to machine cycle `limit`
     /// and raises their ready lines.
     pub(super) fn complete_floppy_arrivals(&mut self, limit: u64) {
-        let edges = self.floppy.complete_arrivals(limit);
-        self.sync_floppy_arrival_event();
-        if edges.is_empty() {
-            return;
-        }
-        self.signal_floppy_presence_edges(edges);
-        self.follow_fdc_spindles();
+        let edges = self.change_floppy_drives(|bus| {
+            let edges = bus.floppy.complete_arrivals(limit);
+            bus.sync_floppy_arrival_event();
+            bus.signal_floppy_presence_edges(edges);
+            edges
+        });
         for drive in 0..FLOPPY_DRIVE_COUNT {
             if edges.arrived(drive) {
                 self.invalidate_floppy_drive_caches(drive);

@@ -1807,9 +1807,9 @@ mod tests {
         check_format_write_and_read(&mut bus, &name, FormatPath::Bios, device, format, cylinders);
     }
 
-    #[test]
-    fn fdd_format_of_80_cylinders_keeps_every_track_of_a_40_cylinder_disk() {
-        use D88MediaType::{Disk1D, Disk1DD, Disk2D, Disk2DD};
+    /// Formats 80 cylinders of a disk with 40 cylinders. The disk grows to 80
+    /// cylinders and keeps every track.
+    fn check_format_of_80_cylinders(media_type: D88MediaType) {
         const DEVICE: u8 = 0x70;
         const FORMAT: (u8, u8) = (9, 2);
         for (machine_model, format_path) in [
@@ -1819,28 +1819,39 @@ mod tests {
             (MachineModel::PC9801RA, FormatPath::FormatTrackCommand),
             (MachineModel::PC9821AP, FormatPath::Bios),
         ] {
-            for media_type in [Disk1D, Disk2D] {
-                let name = format!("{machine_model:?} {format_path:?} {media_type:?}");
-                let mut bus = bus_with_blank_disk(machine_model, media_type, DEVICE);
-                check_format_write_and_read(&mut bus, &name, format_path, DEVICE, FORMAT, 0..80);
-                let converted = bus.floppy.drive(0).unwrap().media_type;
-                assert!(matches!(converted, Disk1DD | Disk2DD), "{name}");
+            let name = format!("{machine_model:?} {format_path:?} {media_type:?}");
+            let mut bus = bus_with_blank_disk(machine_model, media_type, DEVICE);
+            check_format_write_and_read(&mut bus, &name, format_path, DEVICE, FORMAT, 0..80);
+            let converted = bus.floppy.drive(0).unwrap().media_type;
+            assert!(
+                matches!(converted, D88MediaType::Disk1DD | D88MediaType::Disk2DD),
+                "{name}"
+            );
 
-                if machine_model != MachineModel::PC9801F {
-                    let name = format!("{name}, then 40 cylinders");
-                    int1bh_floppy_call(&mut bus, (0x8E, DEVICE), (0, 0, 0, 0), 0);
-                    let cylinders = 0..40;
-                    check_format_write_and_read(
-                        &mut bus,
-                        &name,
-                        format_path,
-                        DEVICE,
-                        FORMAT,
-                        cylinders,
-                    );
-                }
+            if machine_model != MachineModel::PC9801F {
+                let name = format!("{name}, then 40 cylinders");
+                int1bh_floppy_call(&mut bus, (0x8E, DEVICE), (0, 0, 0, 0), 0);
+                let cylinders = 0..40;
+                check_format_write_and_read(
+                    &mut bus,
+                    &name,
+                    format_path,
+                    DEVICE,
+                    FORMAT,
+                    cylinders,
+                );
             }
         }
+    }
+
+    #[test]
+    fn fdd_format_of_80_cylinders_keeps_every_track_of_a_1d_disk() {
+        check_format_of_80_cylinders(D88MediaType::Disk1D);
+    }
+
+    #[test]
+    fn fdd_format_of_80_cylinders_keeps_every_track_of_a_2d_disk() {
+        check_format_of_80_cylinders(D88MediaType::Disk2D);
     }
 
     #[test]
@@ -2021,32 +2032,50 @@ mod tests {
         }
     }
 
-    #[test]
-    fn int1bh_fdd_calls_accept_every_size_code() {
+    /// Runs a floppy command with every sector size code. Checks the result of a
+    /// size code that fits no sector.
+    fn check_every_size_code(command: u8, invalid_size_code_result: u8) {
         for machine_model in [MachineModel::PC9801F, MachineModel::PC9821AP] {
-            for (command, invalid_size_code_result) in [
-                (0x51, 0xC0),
-                (0x52, 0x00),
-                (0x55, 0xC0),
-                (0x56, 0xC0),
-                (0x5D, 0x00),
-            ] {
-                let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
-                bus.initialize_post_boot_state();
-                let floppy = test_floppy_from_tracks(test_track(0, 1..=8, 3), Vec::new());
-                bus.insert_floppy(0, floppy, None);
-                for size_code in 0..=0xFF {
-                    let sector = (0, 0, 1, size_code);
-                    let result = int1bh_floppy_call(&mut bus, (command, 0x90), sector, 1024);
-                    if size_code == 57 {
-                        assert_eq!(
-                            result, invalid_size_code_result,
-                            "{machine_model:?} {command:02X}h"
-                        );
-                    }
+            let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48_000);
+            bus.initialize_post_boot_state();
+            let floppy = test_floppy_from_tracks(test_track(0, 1..=8, 3), Vec::new());
+            bus.insert_floppy(0, floppy, None);
+            for size_code in 0..=0xFF {
+                let sector = (0, 0, 1, size_code);
+                let result = int1bh_floppy_call(&mut bus, (command, 0x90), sector, 1024);
+                if size_code == 57 {
+                    assert_eq!(
+                        result, invalid_size_code_result,
+                        "{machine_model:?} {command:02X}h"
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn int1bh_fdd_verify_accepts_every_size_code() {
+        check_every_size_code(0x51, 0xC0);
+    }
+
+    #[test]
+    fn int1bh_fdd_diagnostic_read_accepts_every_size_code() {
+        check_every_size_code(0x52, 0x00);
+    }
+
+    #[test]
+    fn int1bh_fdd_write_accepts_every_size_code() {
+        check_every_size_code(0x55, 0xC0);
+    }
+
+    #[test]
+    fn int1bh_fdd_read_accepts_every_size_code() {
+        check_every_size_code(0x56, 0xC0);
+    }
+
+    #[test]
+    fn int1bh_fdd_format_accepts_every_size_code() {
+        check_every_size_code(0x5D, 0x00);
     }
 
     #[test]

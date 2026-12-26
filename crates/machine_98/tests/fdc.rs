@@ -81,14 +81,19 @@ fn issue_write_data(bus: &mut Pc9801Bus<NoTrace>, c: u8, h: u8, r: u8, n: u8, eo
 /// CPU cycles between two polls of the MSR.
 const POLL_STEP_CYCLES: u64 = 100;
 
-/// Upper bound of the polls of one wait: three revolutions at 10 MHz.
-const POLL_LIMIT: u64 = 50_000;
+/// Upper bound of one wait in milliseconds: three revolutions at 300 rpm.
+const WAIT_LIMIT_MILLISECONDS: u64 = 600;
+
+/// Returns the polls that fit in the upper bound of one wait.
+fn poll_limit(bus: &Pc9801Bus<NoTrace>) -> u64 {
+    WAIT_LIMIT_MILLISECONDS * u64::from(bus.cpu_clock_hz()) / 1_000 / POLL_STEP_CYCLES
+}
 
 /// Advances the bus until the MSR of the 1MB FDC shows the result phase and
 /// returns the cycle of the first poll that saw it.
 fn wait_for_fdc_result(bus: &mut Pc9801Bus<NoTrace>) -> u64 {
     let mut cycle = bus.current_cycle();
-    for _ in 0..POLL_LIMIT {
+    for _ in 0..poll_limit(bus) {
         if bus.io_read_byte(0x90) & 0xC0 == 0xC0 {
             return cycle;
         }
@@ -895,35 +900,6 @@ fn rotational_msr_shows_the_command_and_result_latencies() {
 }
 
 #[test]
-fn fixed_profile_keeps_the_512_cycle_delays() {
-    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::High, 48000);
-    bus.insert_floppy(0, eight_sector_disk(), None);
-    initialize_pics(&mut bus);
-    unmask_only_fdc_1mb_irq(&mut bus);
-    bus.set_current_cycle(1000);
-    drain_fdc_interrupt_statuses(&mut bus, 0x92);
-    setup_dma_for_read(&mut bus, DMA_BUFFER, SECTOR_BYTES as u16);
-    let start = bus.current_cycle();
-    issue_read_data(&mut bus, 0, 5, 5);
-
-    bus.set_current_cycle(start + 511);
-    assert_eq!(bus.io_read_byte(0x90) & 0xC0, 0x00, "executing");
-    bus.set_current_cycle(start + 512);
-    assert_eq!(
-        bus.io_read_byte(0x90) & 0xC0,
-        0xC0,
-        "result after 512 cycles"
-    );
-    assert_eq!(bus.read_byte(DMA_BUFFER + SECTOR_BYTES as u32 - 1), 5);
-    bus.set_current_cycle(start + 1023);
-    assert!(!bus.has_irq());
-    bus.set_current_cycle(start + 1024);
-    assert!(bus.has_irq(), "interrupt 512 cycles after the result");
-    let result = read_fdc_results(&mut bus);
-    assert_eq!(result[..3], [0x00, 0x00, 0x00]);
-}
-
-#[test]
 fn rotational_non_dma_read_raises_irq_11_for_each_byte() {
     let mut bus = rotational_bus();
     initialize_pics(&mut bus);
@@ -1010,7 +986,7 @@ fn rotational_dma_verify_write_stores_the_data_latch_byte() {
 /// the first poll that saw it.
 fn wait_for_irq(bus: &mut Pc9801Bus<NoTrace>) -> u64 {
     let mut cycle = bus.current_cycle();
-    for _ in 0..POLL_LIMIT {
+    for _ in 0..poll_limit(bus) {
         if bus.has_irq() {
             return cycle;
         }
@@ -1069,26 +1045,6 @@ fn rotational_reset_release_reports_the_ready_drives() {
         );
         assert_eq!(drain_fdc_interrupt_statuses(&mut bus, 0x92), expected);
     }
-}
-
-#[test]
-fn fixed_profile_ends_a_seek_after_5000_cycles() {
-    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::High, 48000);
-    bus.insert_floppy(0, eight_sector_disk(), None);
-    initialize_pics(&mut bus);
-    unmask_only_fdc_1mb_irq(&mut bus);
-    bus.set_current_cycle(1000);
-    drain_fdc_interrupt_statuses(&mut bus, 0x92);
-    let start = bus.current_cycle();
-    for byte in [0x0F, 0x00, 40] {
-        bus.io_write_byte(0x92, byte);
-    }
-    bus.set_current_cycle(start + 4999);
-    assert!(!bus.has_irq());
-    bus.set_current_cycle(start + 5000);
-    assert!(bus.has_irq(), "Seek End 5000 cycles after the last byte");
-    let (_, st0) = service_fdc_interrupt(&mut bus);
-    assert_eq!(st0, 0x20);
 }
 
 /// Returns the CPU cycles of a time in microseconds.

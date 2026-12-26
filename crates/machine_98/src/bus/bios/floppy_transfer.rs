@@ -24,9 +24,9 @@ use super::{
         FORMAT_TABLE_GAP3,
     },
     floppy_call::{
-        COMMAND_WAIT_ROUNDS, FUNCTION_FORMAT, FUNCTION_READ_DATA, FUNCTION_READ_DELETED_DATA,
-        FUNCTION_READ_DIAGNOSTIC, FUNCTION_VERIFY, FUNCTION_WRITE_DATA,
-        FUNCTION_WRITE_DELETED_DATA, FloppyCall, FloppyInterface, FloppyStep, ST0_INTERRUPT_CODE,
+        FUNCTION_FORMAT, FUNCTION_READ_DATA, FUNCTION_READ_DELETED_DATA, FUNCTION_READ_DIAGNOSTIC,
+        FUNCTION_VERIFY, FUNCTION_WRITE_DATA, FUNCTION_WRITE_DELETED_DATA, FloppyCall,
+        FloppyInterface, FloppyStep, ST0_INTERRUPT_CODE,
     },
     floppy_script::{FloppyCallFrame, FloppyPort},
 };
@@ -308,8 +308,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             call.script
                 .parameters(&[record, size_code, sectors, gap3, DATA_LENGTH]);
         }
-        call.script
-            .wait_interrupt(call.unit_flag(), COMMAND_WAIT_ROUNDS);
+        self.await_floppy_command(call);
         call.next(FloppyStep::EndTransfer);
     }
 
