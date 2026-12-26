@@ -506,9 +506,9 @@ pub struct FdcSequencerState {
     pub accumulated_st2: u8,
     /// Sectors READ DIAGNOSTIC has read, counted modulo 256.
     pub diagnostic_sectors: u8,
-    /// Slot of the sector READ DIAGNOSTIC reads next in the fixed-delay
-    /// profile.
-    pub diagnostic_slot: usize,
+    /// Place after the found sector in the order from the index. READ
+    /// DIAGNOSTIC continues there in the fixed-delay profile.
+    pub diagnostic_ordinal: usize,
     /// Drive time until which the main status register shows the controller
     /// busy with a command or result byte, in nanoseconds.
     pub status_busy_until_nanoseconds: u64,
@@ -622,7 +622,7 @@ impl FdcSequencer {
                 accumulated_st1: 0,
                 accumulated_st2: 0,
                 diagnostic_sectors: 0,
-                diagnostic_slot: 0,
+                diagnostic_ordinal: 0,
                 status_busy_until_nanoseconds: 0,
                 double_density: false,
                 seek_slots: std::array::from_fn(|_| Self::idle_seek_slot()),
@@ -702,7 +702,7 @@ impl FdcSequencer {
                 "floppy sequencer seek or head state is invalid",
             ));
         }
-        if state.sector_slot > MAX_SECTOR_SLOT || state.diagnostic_slot > MAX_SECTOR_SLOT + 1 {
+        if state.sector_slot > MAX_SECTOR_SLOT || state.diagnostic_ordinal > MAX_SECTOR_SLOT + 1 {
             return Err(save_state::StateValidationError::new(
                 "floppy sequencer sector slot is invalid",
             ));
@@ -1521,8 +1521,8 @@ impl FdcSequencer {
         let deadline = index_position(start_position, index_pulses);
         // The fixed-delay profile searches from position 0. Its first revolution
         // lies below POSITION_UNITS_PER_REVOLUTION.
-        let first_slot = if self.fixed_delay() && diagnostic {
-            self.state.diagnostic_slot
+        let first_ordinal = if self.fixed_delay() && diagnostic {
+            self.state.diagnostic_ordinal
         } else {
             0
         };
@@ -1544,7 +1544,7 @@ impl FdcSequencer {
                     return false;
                 }
                 if passing.id_address_mark < POSITION_UNITS_PER_REVOLUTION
-                    && passing.slot < first_slot
+                    && passing.ordinal < first_ordinal
                 {
                     return false;
                 }
@@ -1572,6 +1572,7 @@ impl FdcSequencer {
         let field_cells = Self::field_length(fdc) as u32;
         self.state.track_index = track_index;
         self.state.sector_slot = passing.slot;
+        self.state.diagnostic_ordinal = passing.ordinal + 1;
         self.state.data_start_position = passing.data_start;
         self.state.data_end_position =
             self.state.data_start_position + self.cell_position(medium.drive, field_cells);
@@ -1933,7 +1934,6 @@ impl FdcSequencer {
             self.schedule_completion(fdc, now, true, 0, ST1_END_OF_CYLINDER, 0);
         } else {
             fdc.state.r = fdc.state.r.wrapping_add(1);
-            self.state.diagnostic_slot = self.state.sector_slot + 1;
             self.search(now, fdc, medium, ID_SEARCH_INDEX_PULSES);
         }
     }
@@ -3801,8 +3801,8 @@ mod tests {
             sector_slot: usize::MAX,
             ..valid.clone()
         };
-        let far_diagnostic_slot = FdcSequencerState {
-            diagnostic_slot: usize::MAX,
+        let far_diagnostic_ordinal = FdcSequencerState {
+            diagnostic_ordinal: usize::MAX,
             ..valid.clone()
         };
         let slot_with = |slot: SeekSlotState| {
@@ -3850,7 +3850,7 @@ mod tests {
             far_step,
             far_position,
             diagnostic_sector_end_in_a_far_slot,
-            far_diagnostic_slot,
+            far_diagnostic_ordinal,
         ] {
             assert!(FdcSequencer::validate_state(&state).is_err(), "{state:?}");
         }
@@ -4773,6 +4773,27 @@ mod tests {
             result_bytes(&mut fdc)[..3],
             [0x40, ST1_END_OF_CYLINDER | ST1_NO_DATA, 0x00]
         );
+    }
+
+    #[test]
+    fn read_diagnostic_of_a_rotated_track_reads_each_sector_once_from_the_index() {
+        let sectors = [4, 5, 1, 2, 3].map(|record| (true, record, 1, record));
+        let image = build_mode_track(&sectors);
+        for timing in [TIMING, SequencerTiming::fixed_delay(64_000, 64_000)] {
+            let run = run_command(
+                &image,
+                timing,
+                &[0x42, 0x00, 0, 0, 1, 1, 5, 0x1B, 0xFF],
+                None,
+            );
+            let expected: Vec<u8> = (1..=5).flat_map(|record| [record; 256]).collect();
+            assert_eq!(run.bytes_read, expected);
+            let mut fdc = run.fdc;
+            assert_eq!(
+                result_bytes(&mut fdc),
+                [0x40, ST1_END_OF_CYLINDER, 0x00, 0, 0, 5, 1]
+            );
+        }
     }
 
     #[test]

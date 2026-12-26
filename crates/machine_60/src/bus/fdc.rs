@@ -484,10 +484,11 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
-    /// Returns the slots of the sectors that READ TRACK transfers.
+    /// Returns the slots of the sectors that READ TRACK transfers, in the order
+    /// from the index.
     fn read_track_slots(&self, drive: usize) -> Vec<usize> {
         self.floppy.drive(drive).map_or_else(Vec::new, |image| {
-            image.slots_in_mode(self.fdc.current_track_index(), self.fdc.state.mf)
+            image.slots_in_mode_from_index(self.fdc.current_track_index(), self.fdc.state.mf)
         })
     }
 
@@ -1224,6 +1225,22 @@ mod tests {
             let unused_page = 0xD0 + pages.len() as u16;
             assert_eq!(read_dma_sector(&mut bus, unused_page), [0; SECTOR_SIZE]);
         }
+    }
+
+    /// READ TRACK of a rotated track begins with the sector after the index.
+    #[test]
+    fn read_track_of_a_rotated_track_begins_at_the_index() {
+        let mut bus = bus_with_disk(image_with_sectors(
+            "TRACK",
+            vec![sector(2, 2, 0x20), sector(3, 2, 0x30), sector(1, 2, 0x10)],
+        ));
+        specify_dma_mode(&mut bus);
+        bus.fdc_write(0xDA, 0x0D);
+        issue_command(&mut bus, 0x42, 0, 1, 3);
+        pump_until_result_phase(&mut bus, 2);
+        assert_eq!(read_result(&mut bus)[..6], [0, 0, 0, 0, 0, 3]);
+        assert_sector_pattern(&read_dma_sector(&mut bus, 0xD0), 0x10);
+        assert_sector_pattern(&read_dma_sector(&mut bus, 0xD1), 0x20);
     }
 
     /// The terminal count ends SCAN EQUAL with the verdict of the current

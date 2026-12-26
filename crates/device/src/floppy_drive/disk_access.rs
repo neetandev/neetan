@@ -225,6 +225,8 @@ impl HeadLoad {
 pub struct PassingId<'a> {
     /// Slot of the sector on the track.
     pub slot: usize,
+    /// Place of the ID field in the order from the index, counted from 0.
+    pub ordinal: usize,
     /// Sector of the ID field.
     pub sector: &'a D88Sector,
     /// Position of the ID address mark.
@@ -264,7 +266,8 @@ impl<'a> DiskTrack<'a> {
         if image.sector_count(track_index) == 0 {
             return None;
         }
-        let sectors: Vec<(usize, &D88Sector)> = (0..image.sector_count(track_index))
+        let sectors: Vec<(usize, &D88Sector)> = image
+            .slots_from_index(track_index)
             .chain(special_slot)
             .map_while(|slot| {
                 image
@@ -303,7 +306,9 @@ impl<'a> DiskTrack<'a> {
                 revolution * POSITION_UNITS_PER_REVOLUTION
                     + spindle.cell_position(cell, self.cells_per_second)
             };
-            for (&(slot, sector), placement) in self.sectors.iter().zip(self.layout.sectors()) {
+            for (ordinal, (&(slot, sector), placement)) in
+                self.sectors.iter().zip(self.layout.sectors()).enumerate()
+            {
                 let id_address_mark = position(placement.id_address_mark);
                 if id_address_mark < from {
                     continue;
@@ -313,6 +318,7 @@ impl<'a> DiskTrack<'a> {
                 }
                 let passing = PassingId {
                     slot,
+                    ordinal,
                     sector,
                     id_address_mark,
                     id_field: position(placement.id_field),
@@ -333,7 +339,7 @@ impl<'a> DiskTrack<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::floppy::D88Disk;
+    use crate::{floppy::D88Disk, floppy_drive::FD1155D};
 
     /// Builds the sectors of a track from their number and their size code.
     fn track((count, size_code): (u8, u8)) -> Option<Vec<D88Sector>> {
@@ -379,6 +385,33 @@ mod tests {
                 modes,
                 "{media_type:?} {tracks:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_rotated_dump_has_the_layout_of_the_track_from_the_index() {
+        let id_address_marks = |rotation: usize| {
+            let mut sectors = track((5, 3)).unwrap();
+            sectors.rotate_left(rotation);
+            let image = FloppyImage::from_d88(D88Disk::from_tracks(
+                String::new(),
+                false,
+                D88MediaType::Disk2HD,
+                vec![Some(sectors)],
+            ));
+            let drive = FloppyDrive::spinning(FD1155D);
+            let track = DiskTrack::new(&image, 0, None, &drive, MediaDensity::High).unwrap();
+            let mut marks = Vec::new();
+            track.find_id(drive.spindle(), 0, POSITION_UNITS_PER_REVOLUTION, |id| {
+                marks.push((id.sector.record, id.id_address_mark));
+                false
+            });
+            marks
+        };
+        let marks = id_address_marks(0);
+        assert_eq!(marks.len(), 5);
+        for rotation in 1..5 {
+            assert_eq!(id_address_marks(rotation), marks, "rotation {rotation}");
         }
     }
 }

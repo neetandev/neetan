@@ -46,7 +46,8 @@ impl Upd765aFdc {
         revolution_cycles: u64,
     ) -> Option<(SectorIdentifier, u64)> {
         let track_index = self.current_track_index();
-        let sectors: Vec<_> = (0..image.sector_count(track_index))
+        let sectors: Vec<_> = image
+            .slots_from_index(track_index)
             .filter_map(|slot| image.sector_at_index(track_index, slot))
             .collect();
         let recorded: Vec<_> = sectors

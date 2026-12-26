@@ -3060,8 +3060,8 @@ mod tests {
         let floppy = test_floppy_from_tracks(
             vec![
                 test_sector(0, 3, 0x00, 3),
-                test_sector(0, 1, 0x00, 1),
                 test_sector(0, 2, 0x00, 2),
+                test_sector(0, 1, 0x00, 1),
             ],
             Vec::new(),
         );
@@ -3069,8 +3069,24 @@ mod tests {
 
         assert_eq!(int1bh_read_diagnostic(&mut bus, 3, 2, 2048), 0x00);
         assert_eq!(bus.read_byte(0x0002_0000), 3);
-        assert_eq!(bus.read_byte(0x0002_0400), 1);
+        assert_eq!(bus.read_byte(0x0002_0400), 2);
         assert_eq!(bus.read_byte(0x0002_0800), 0);
+    }
+
+    #[test]
+    fn int1bh_fdd_diagnostic_read_of_a_rotated_track_reads_each_sector_once() {
+        for model in [MachineModel::PC9801RA, MachineModel::PC9821AS] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(model, CpuMode::Low, 48000);
+            let floppy = test_floppy_from_tracks(test_track(0, [2, 3, 1], 3), Vec::new());
+            bus.insert_floppy(0, floppy, None);
+
+            assert_eq!(int1bh_read_diagnostic(&mut bus, 3, 1, 3072), 0x00);
+            for record in 1..=3 {
+                let address = 0x0002_0000 + (u32::from(record) - 1) * 1024;
+                assert_eq!(bus.read_byte(address), record, "{model:?}");
+                assert_eq!(bus.read_byte(address + 1023), record, "{model:?}");
+            }
+        }
     }
 
     #[test]
