@@ -24,7 +24,7 @@ use common::{
 use device::{
     floppy::{self, FloppyImage, MountedFloppy},
     floppy_drive::{self, DriveModel, YD580, YD625},
-    wd17xx_fdc::{RotationalTiming, WD17XX_PLATFORM_FM7, Wd17xxFdc, Wd17xxTiming},
+    wd17xx_fdc::{RotationalTiming, WD17XX_PLATFORM_FM7, Wd17xxFdc},
 };
 
 use super::{Fm7Bus, OPEN_BUS};
@@ -84,7 +84,7 @@ const fn drive_model(model: Fm7Model) -> DriveModel {
 /// Builds the MB8877 controller with the FM-7 wiring. The 1 MHz clock of the
 /// controller gives the step periods 6, 12, 20 and 30 ms.
 pub(super) fn new_fdc(model: Fm7Model) -> Wd17xxFdc<WD17XX_PLATFORM_FM7> {
-    let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(drive_model(model)));
+    let timing = RotationalTiming::fd179x(drive_model(model));
     let mut fdc = Wd17xxFdc::new(model.main_clock_hz(), timing);
     // The real WD1793 always asserts its interrupt line on command completion;
     // the FM-7 gates delivery to the CPU with the `0xFD02` bit 4 mask instead. So

@@ -28,7 +28,7 @@ use common::{
 use device::{
     floppy::{self, FloppyImage, MountedFloppy},
     floppy_drive::{self, FD1155D_DUAL_SPEED, MediaDensity},
-    wd17xx_fdc::{RotationalTiming, Wd17xxTiming},
+    wd17xx_fdc::RotationalTiming,
 };
 
 use super::{OPEN_BUS, X1Bus};
@@ -57,8 +57,7 @@ const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
 
 /// Timing of the MB8877 with 5.25-inch drives. The disk turns at 360 rpm for
 /// 2HD and at 300 rpm for 2D and 2DD.
-pub(super) const FDC_TIMING: Wd17xxTiming =
-    Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD1155D_DUAL_SPEED));
+pub(super) const FDC_TIMING: RotationalTiming = RotationalTiming::fd179x(FD1155D_DUAL_SPEED);
 
 /// Control-latch bit fields at `0x0FFC`.
 const CONTROL_DRIVE_MASK: u8 = 0x03;

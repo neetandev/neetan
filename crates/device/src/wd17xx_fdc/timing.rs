@@ -9,17 +9,7 @@ use crate::floppy_drive::{
 /// data sheet, page 1-72).
 const CLOCK_CYCLES_PER_MFM_BIT: u32 = 4;
 
-/// Timing model of the drives, which a machine selects for its controller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Wd17xxTiming {
-    // TODO: Remove this variant when every machine passes a drive model.
-    /// Seeks and sector accesses end after fixed delays.
-    FixedDelay(FixedDelayTiming),
-    /// Commands follow the turning disk and the head of a physical drive.
-    Rotational(RotationalTiming),
-}
-
-/// Drive model and controller latencies of [`Wd17xxTiming::Rotational`].
+/// Drive model and controller latencies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RotationalTiming {
     /// Model of the connected drives.
@@ -102,30 +92,4 @@ impl Wd17xxLatencies {
             TrackEncoding::Fm => self.fm_status_nanoseconds,
         }
     }
-}
-
-/// Delays of [`Wd17xxTiming::FixedDelay`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FixedDelayTiming {
-    /// Time of the head movement of a seek, restore or step command.
-    pub seek: FixedSeek,
-    /// Time from a read or write command, or from the end of the previous
-    /// record, to the start of the data transfer. Read Address starts at the
-    /// next ID field and uses the delay only on a track without ID fields.
-    pub sector_delay_nanoseconds: u64,
-    /// Time between two index pulses.
-    pub revolution_nanoseconds: u64,
-}
-
-/// Time of a head movement with fixed delays. The drives either take the same
-/// time for every distance or a time for each cylinder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FixedSeek {
-    /// The head reaches its target cylinder after this time in nanoseconds,
-    /// whatever the distance.
-    WholeSeek(u64),
-    /// The head passes one cylinder in each step period. The array holds the
-    /// periods in nanoseconds for the values 0 to 3 of the step rate bits of
-    /// the command.
-    EachStep([u64; 4]),
 }

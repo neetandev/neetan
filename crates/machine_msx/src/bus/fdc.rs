@@ -20,7 +20,7 @@ use common::{
 use device::{
     floppy::{self, FloppyImage, MountedFloppy},
     floppy_drive::{self, MFD11W},
-    wd17xx_fdc::{RotationalTiming, Wd17xxTiming},
+    wd17xx_fdc::RotationalTiming,
 };
 
 use super::{MsxBus, OPEN_BUS};
@@ -54,8 +54,7 @@ const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
 /// Timing of the WD2793 with Sony 3.5-inch 2DD drives. The 1 MHz clock of the
 /// controller gives the step periods 6, 12, 20 and 30 ms. The HB-F1XD has the
 /// MFD-11W drive. The HB-F1XDJ is assumed to have the same drive.
-pub(super) const FDC_TIMING: Wd17xxTiming =
-    Wd17xxTiming::Rotational(RotationalTiming::fd179x(MFD11W));
+pub(super) const FDC_TIMING: RotationalTiming = RotationalTiming::fd179x(MFD11W);
 
 /// Time the drive motor keeps running after the motor latch clears.
 const MOTOR_OFF_DELAY_NANOSECONDS: u64 = 4_000_000_000;
