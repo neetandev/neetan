@@ -4,11 +4,13 @@
 //! saves AX and DX on the stack, writes a vector number to port 07F0h and
 //! continues. The machine loop then calls [`TownsBus::execute_bios_hle`], which
 //! restores AX and DX from the stack and runs the handler of the vector with
-//! direct register access. All entries run in real mode.
+//! direct register access. The CPU runs in real mode or in V86 mode.
 
 mod bootstrap;
 mod cmos;
 mod disk;
+mod floppy_call;
+mod floppy_script;
 mod post;
 
 use common::{
@@ -33,6 +35,10 @@ const METADATA_UNEXPECTED_INTERRUPT: usize = 6;
 const METADATA_NMI_HANDLER: usize = 8;
 /// Stub ROM metadata word: LGDT pseudo descriptor offset.
 const METADATA_GDT_REGISTER: usize = 10;
+/// Stub ROM metadata word: floppy call interpreter offset.
+const METADATA_FLOPPY_CALL: usize = 12;
+/// Stub ROM metadata word: IPL load from a floppy offset.
+const METADATA_BOOT_FLOPPY: usize = 14;
 
 /// Pseudo vector of the power on self test.
 pub(crate) const VECTOR_POST: u8 = 0xF0;
@@ -54,6 +60,10 @@ pub(crate) const VECTOR_DISPLAY_INIT: u8 = 0xF7;
 pub(crate) const VECTOR_PRINT: u8 = 0xF8;
 /// Pseudo vector of the default interrupt handler.
 pub(crate) const VECTOR_UNEXPECTED_INTERRUPT: u8 = 0xF9;
+/// Pseudo vector of the next step of a floppy call of the disk BIOS.
+pub(crate) const VECTOR_FLOPPY_STEP: u8 = 0xFA;
+/// Pseudo vector that enters the IPL read from a floppy.
+pub(crate) const VECTOR_FLOPPY_IPL: u8 = 0xFB;
 
 /// Carry flag bit of FLAGS.
 const FLAG_CARRY: u16 = 0x0001;
@@ -126,6 +136,11 @@ pub(crate) struct TownsBiosState {
     undefined_cmos_function_reported: bool,
     floppy_modes: [u8; 4],
     floppy_geometries: [u16; 4],
+    floppy_formats: [floppy_call::FloppyFormat; 4],
+    floppy_format_confirmed: [bool; 4],
+    floppy_cylinders: [Option<u8>; 4],
+    floppy_drive: Option<u8>,
+    floppy_id_search_end: Option<u64>,
 }}
 
 impl TownsBiosState {
@@ -158,6 +173,11 @@ impl<T: TraceSink> TownsBus<T> {
 
         device::bios::restore_trap_registers(cpu, |address| self.hle_read_word(address));
 
+        if vector == VECTOR_FLOPPY_STEP {
+            self.hle_floppy_step();
+            return;
+        }
+
         let function = cpu.ah();
         let subfunction = cpu.al();
         self.trace_bios_call(
@@ -170,7 +190,11 @@ impl<T: TraceSink> TownsBus<T> {
 
         match vector {
             VECTOR_POST => self.hle_post(cpu),
-            VECTOR_DISK_BIOS => self.hle_disk_bios(cpu),
+            VECTOR_DISK_BIOS => {
+                if !self.hle_disk_bios(cpu) {
+                    return;
+                }
+            }
             VECTOR_BOOTSTRAP => self.hle_bootstrap(cpu),
             VECTOR_BOOT_SEARCH => self.start_boot_search(),
             VECTOR_CMOS_BIOS => self.hle_cmos_bios(cpu),
@@ -178,6 +202,7 @@ impl<T: TraceSink> TownsBus<T> {
             VECTOR_RESTART => self.hle_restart(cpu, false),
             VECTOR_DISPLAY_INIT => self.reinitialize_display(),
             VECTOR_PRINT => self.hle_print(cpu),
+            VECTOR_FLOPPY_IPL => self.hle_floppy_ipl(cpu),
             VECTOR_UNEXPECTED_INTERRUPT => self.hle_unexpected_interrupt(),
             byte if self.dos.is_some() && hle_dos::is_dos_entry(byte) => {
                 self.execute_dos_entry(cpu, byte)
@@ -302,6 +327,18 @@ impl<T: TraceSink> TownsBus<T> {
     fn hle_write_word(&mut self, address: u32, value: u16) {
         self.hle_write_byte(address, value as u8);
         self.hle_write_byte(address.wrapping_add(1), (value >> 8) as u8);
+    }
+
+    /// Reads a little-endian double word of physical memory for an HLE handler.
+    fn hle_read_dword(&mut self, address: u32) -> u32 {
+        u32::from(self.hle_read_word(address))
+            | (u32::from(self.hle_read_word(address.wrapping_add(2))) << 16)
+    }
+
+    /// Writes a little-endian double word of physical memory for an HLE handler.
+    fn hle_write_dword(&mut self, address: u32, value: u32) {
+        self.hle_write_word(address, value as u16);
+        self.hle_write_word(address.wrapping_add(2), (value >> 16) as u16);
     }
 
     /// Reads a CMOS byte by its I/O port.

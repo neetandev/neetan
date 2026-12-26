@@ -348,11 +348,6 @@ impl RotationalEngine {
         self.access.follows_record = true;
     }
 
-    /// Places the head of a drive on a cylinder.
-    pub(super) fn place_head(&mut self, drive: usize, cylinder: u8) {
-        self.drives[drive].place_head(cylinder);
-    }
-
     /// Ends the running command and unloads the head. The Restore after a reset
     /// has a clear h flag (page 1-61).
     pub(super) fn reset(&mut self) {

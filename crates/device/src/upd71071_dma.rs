@@ -39,10 +39,13 @@ const CHANNEL_SELECT_MASK: u8 = 0x03;
 const CHANNEL_BASE_BIT: u8 = 0x04;
 const CHANNEL_READ_BASE_FLAG: u8 = 0x10;
 
-/// Mode-control register (0x0A): bit 0 selects word transfers, bit 4 enables
-/// auto-initialize (reload address and count from the base registers at
-/// terminal count). Bit 1 reads back as zero.
+/// Mode-control register (0x0A): bit 0 selects word transfers, bits 3:2 select
+/// the transfer direction, bit 4 enables auto-initialize (reload address and
+/// count from the base registers at terminal count). Bit 1 reads back as zero.
 const MODE_WORD_TRANSFER_BIT: u8 = 0x01;
+const MODE_DIRECTION_MASK: u8 = 0x0C;
+/// Direction of a verify, which counts the units and accesses no memory.
+const MODE_DIRECTION_VERIFY: u8 = 0x00;
 const MODE_AUTO_INITIALIZE_BIT: u8 = 0x10;
 const MODE_READ_MASK: u8 = 0xFD;
 
@@ -91,6 +94,11 @@ impl Upd71071ChannelState {
         } else {
             1
         }
+    }
+
+    /// Returns whether the channel counts its units without a memory access.
+    fn verifies(&self) -> bool {
+        self.mode & MODE_DIRECTION_MASK == MODE_DIRECTION_VERIFY
     }
 
     fn auto_initialize(&self) -> bool {
@@ -306,15 +314,21 @@ impl Upd71071Dma {
 
     /// Performs a device-to-memory transfer: consumes `data` and returns the
     /// (address, byte) writes the bus must apply, plus whether terminal count was
-    /// reached. Word transfers advance the address by two per count decrement.
+    /// reached. Word transfers advance the address by two per count decrement. A
+    /// verify advances the address and the count and returns no writes.
     pub fn transfer_write_to_memory(&mut self, channel: usize, data: &[u8]) -> Upd71071WriteResult {
         let mut writes = Vec::with_capacity(data.len());
+        let mut transferred = 0;
         let terminal_count = self.step_transfer(channel, data.len(), |channel, index| {
-            writes.push((channel.current_address, data[index]));
+            if !channel.verifies() {
+                writes.push((channel.current_address, data[index]));
+            }
             channel.current_address = channel.current_address.wrapping_add(1);
+            transferred += 1;
         });
         Upd71071WriteResult {
             writes,
+            transferred,
             terminal_count,
         }
     }
@@ -388,6 +402,8 @@ fn replace_byte_u32(value: u32, shift: u32, byte: u8) -> u32 {
 pub struct Upd71071WriteResult {
     /// (physical_address, byte) pairs the bus must write to memory.
     pub writes: Vec<(u32, u8)>,
+    /// Bytes the channel took from the device.
+    pub transferred: usize,
     /// Whether the transfer reached terminal count.
     pub terminal_count: bool,
 }
@@ -403,6 +419,9 @@ pub struct Upd71071ReadResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Transfer direction from the device to the memory.
+    const MODE_DIRECTION_DEVICE_TO_MEMORY: u8 = 0x04;
 
     /// Programs channel 2 with a 32-bit address and a 16-bit count through the
     /// current-register bank, then reads every register back.
@@ -511,7 +530,7 @@ mod tests {
     fn byte_transfer_reaches_terminal_count() {
         let mut dma = Upd71071Dma::new();
         dma.write(0x01, 0x02); // channel 2, current bank
-        dma.write(0x0A, 0x00); // byte transfers
+        dma.write(0x0A, MODE_DIRECTION_DEVICE_TO_MEMORY); // byte transfers
         dma.state.channels[2].current_address = 0x0010_0000;
         dma.state.channels[2].current_count = 3; // 4 bytes
 
@@ -531,7 +550,11 @@ mod tests {
     fn word_transfer_steps_two_bytes_per_count() {
         let mut dma = Upd71071Dma::new();
         dma.write(0x01, 0x00); // channel 0, current bank
-        dma.write(0x0A, MODE_WORD_TRANSFER_BIT); // word transfers
+        // word transfers
+        dma.write(
+            0x0A,
+            MODE_DIRECTION_DEVICE_TO_MEMORY | MODE_WORD_TRANSFER_BIT,
+        );
         dma.state.channels[0].current_address = 0x2000;
         dma.state.channels[0].current_count = 1; // 2 words = 4 bytes
 
@@ -548,6 +571,7 @@ mod tests {
     fn partial_transfer_no_terminal_count() {
         let mut dma = Upd71071Dma::new();
         dma.write(0x01, 0x01); // channel 1, current bank
+        dma.write(0x0A, MODE_DIRECTION_DEVICE_TO_MEMORY);
         dma.state.channels[1].current_address = 0x3000;
         dma.state.channels[1].current_count = 0x03FF;
 
@@ -565,7 +589,10 @@ mod tests {
     fn auto_initialize_reloads_address_and_count() {
         let mut dma = Upd71071Dma::new();
         dma.write(0x01, 0x02); // channel 2, current bank
-        dma.write(0x0A, MODE_AUTO_INITIALIZE_BIT);
+        dma.write(
+            0x0A,
+            MODE_DIRECTION_DEVICE_TO_MEMORY | MODE_AUTO_INITIALIZE_BIT,
+        );
         dma.state.channels[2].current_address = 0x1000;
         dma.state.channels[2].base_address = 0x1000;
         dma.state.channels[2].current_count = 3;
@@ -591,6 +618,28 @@ mod tests {
         assert!(result.terminal_count);
         assert_eq!(dma.state.channels[2].current_count, 0xFFFF);
         assert_eq!(dma.state.channels[2].current_address, 0x1004);
+    }
+
+    /// A verify counts the bytes and writes no memory.
+    #[test]
+    fn verify_counts_without_memory_writes() {
+        let mut dma = Upd71071Dma::new();
+        dma.write(0x01, 0x01); // channel 1, current bank
+        dma.write(0x0A, MODE_DIRECTION_VERIFY);
+        dma.state.channels[1].current_address = 0x3000;
+        dma.state.channels[1].current_count = 3; // 4 bytes
+
+        let result = dma.transfer_write_to_memory(1, &[0x01, 0x02, 0x03]);
+        assert!(result.writes.is_empty());
+        assert_eq!(result.transferred, 3);
+        assert!(!result.terminal_count);
+        assert_eq!(dma.state.channels[1].current_address, 0x3003);
+        assert_eq!(dma.state.channels[1].current_count, 0);
+
+        let result = dma.transfer_write_to_memory(1, &[0x04, 0x05]);
+        assert_eq!(result.transferred, 1);
+        assert!(result.terminal_count);
+        assert!(dma.terminal_count(1));
     }
 
     /// Memory-to-device transfers return the read addresses in order.

@@ -85,6 +85,12 @@ pub fn machine_mx_hle() -> TownsMachine<{ CPU_MODEL_486_DX }> {
     build_machine(TownsModel::FmTownsIIMx, CpuMode::High, hle_roms())
 }
 
+/// A machine of `model` in its fastest mode that runs the HLE system ROM.
+/// `CPU_MODEL` is the CPU of the model.
+pub fn machine_hle_of<const CPU_MODEL: u8>(model: TownsModel) -> TownsMachine<CPU_MODEL> {
+    build_machine(model, CpuMode::High, hle_roms())
+}
+
 /// A CX machine (i386, Low mode) over synthetic ROMs.
 pub fn machine_cx() -> TownsMachine<{ CPU_MODEL_386_DX }> {
     build_machine(TownsModel::FmTownsIICx, CpuMode::Low, synthetic_roms())
@@ -166,11 +172,23 @@ const DMA_ADDRESS_BYTE0: u16 = 0x04;
 const DMA_ADDRESS_BYTE1: u16 = 0x05;
 const DMA_ADDRESS_BYTE2: u16 = 0x06;
 const DMA_ADDRESS_BYTE3: u16 = 0x07;
+const DMA_MODE: u16 = 0x0A;
 const DMA_MASK: u16 = 0x0F;
 
+/// uPD71071 mode of a transfer from the device to the memory in single mode.
+pub const DMA_MODE_DEVICE_TO_MEMORY: u8 = 0x44;
+/// uPD71071 mode of a transfer from the memory to the device in single mode.
+pub const DMA_MODE_MEMORY_TO_DEVICE: u8 = 0x48;
+
 /// Programs a main-DMA channel for a `byte_count`-byte transfer at `address`
-/// through the uPD71071's I/O ports, then unmasks all channels.
-pub fn program_dma_channel(bus: &mut impl Bus, channel: u8, address: u32, byte_count: u16) {
+/// with `mode` through the uPD71071's I/O ports, then unmasks all channels.
+pub fn program_dma_channel(
+    bus: &mut impl Bus,
+    channel: u8,
+    mode: u8,
+    address: u32,
+    byte_count: u16,
+) {
     bus.io_write_byte(DMA_BASE_PORT + DMA_CHANNEL_SELECT, channel);
     let count = byte_count - 1; // the count register holds transfers minus one
     bus.io_write_byte(DMA_BASE_PORT + DMA_COUNT_LOW, count as u8);
@@ -179,6 +197,7 @@ pub fn program_dma_channel(bus: &mut impl Bus, channel: u8, address: u32, byte_c
     bus.io_write_byte(DMA_BASE_PORT + DMA_ADDRESS_BYTE1, (address >> 8) as u8);
     bus.io_write_byte(DMA_BASE_PORT + DMA_ADDRESS_BYTE2, (address >> 16) as u8);
     bus.io_write_byte(DMA_BASE_PORT + DMA_ADDRESS_BYTE3, (address >> 24) as u8);
+    bus.io_write_byte(DMA_BASE_PORT + DMA_MODE, mode);
     bus.io_write_byte(DMA_BASE_PORT + DMA_MASK, 0x00);
 }
 

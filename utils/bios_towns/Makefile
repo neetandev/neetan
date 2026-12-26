@@ -16,7 +16,7 @@ font12.bin: $(FONT12_SOURCES)
 fonts/font.rom: $(FONT_ROM_SOURCES)
 	cargo run --release -p create_font --bin towns_fonts -- --fonts fonts --font-rom $@
 
-sysrom.rom: sysrom.asm icons.bin font12.bin
+sysrom.rom: sysrom.asm floppy_script.inc icons.bin font12.bin
 	nasm -f bin -o $@ $<
 
 clean:

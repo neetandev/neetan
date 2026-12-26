@@ -927,26 +927,6 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         written
     }
 
-    /// Positions the head of `drive` on `cylinder` and selects the drive and
-    /// `head`, as a seek of the firmware leaves the controller. The track
-    /// register follows the head. The media-change latch clears when the drive
-    /// holds a present disk.
-    pub fn position_head_direct(&mut self, drive: usize, cylinder: u8, head: u8) {
-        if drive >= DRIVE_COUNT {
-            return;
-        }
-        self.drive_select = drive;
-        self.side = head & 1;
-        match &mut self.rotational {
-            Some(engine) => engine.place_head(drive, cylinder),
-            None => self.track_pos[drive] = i32::from(cylinder),
-        }
-        self.track_reg = cylinder;
-        if self.presence.present(drive) {
-            self.disk_changed[drive] = false;
-        }
-    }
-
     /// The interrupt line level into PIC IRQ 6.
     pub fn irq_line(&self) -> bool {
         self.irq_pending
@@ -3156,7 +3136,7 @@ mod tests {
             POWER_ON_CYCLE,
             DELAY_CYCLES,
         );
-        fdc.position_head_direct(0, 5, 0);
+        fdc.track_pos[0] = 5;
 
         let (id, cycle) = read_address(&mut fdc, POWER_ON_CYCLE);
         assert!(id.is_empty());

@@ -326,6 +326,7 @@ impl<T: TraceSink> TownsBus<T> {
             self.io_write(FDC_DRIVE_SELECT_PORT, (1 << drive) | FDC_SELECT_HIGH_SPEED);
             self.io_write(FDC_DRIVE_SELECT_PORT, 0x00);
         }
+        self.forget_floppy_drives();
         for (data_port, command_port) in ELECTRONIC_VOLUME_PORTS {
             for channel in 0..ELECTRONIC_VOLUME_CHANNELS {
                 self.io_write(command_port, channel);

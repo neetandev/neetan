@@ -175,7 +175,7 @@ impl<T: TraceSink> TownsBus<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use common::Bus;
     use device::floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage};
 
@@ -385,7 +385,7 @@ mod tests {
     }
 
     /// Runs the scheduled events up to `cycle`.
-    fn advance_to(bus: &mut TownsBus, cycle: u64) {
+    pub(in crate::bus) fn advance_to(bus: &mut TownsBus, cycle: u64) {
         while bus.next_event_cycle <= cycle {
             let event_cycle = bus.next_event_cycle.max(bus.current_cycle);
             bus.set_current_cycle(event_cycle);
