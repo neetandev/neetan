@@ -8,6 +8,7 @@ use super::DriveModel;
 ///   capacity media take the same revolution time.
 /// - Spin-up 500 ms and coast-down 1 s: assumed typical values of a
 ///   5.25-inch drive.
+/// - Disk type sense: none. The host alone selects the speed.
 /// - Signal hold 0: assumed.
 /// - Rotor step time 2.9 ms: fitted to a PC-9801VM2. Steps 3 ms apart arrive.
 ///   From rest, 40 steps 2 ms apart end after 29 cylinders and 40 steps 1 ms
@@ -27,6 +28,7 @@ pub const FD1155D: DriveModel = DriveModel {
     high_density_revolution_nanoseconds: 166_666_000,
     high_capacity_revolution_nanoseconds: 166_666_000,
     double_density_revolution_nanoseconds: 166_666_000,
+    senses_disk_type: false,
     spin_up_nanoseconds: 500_000_000,
     coast_down_nanoseconds: 1_000_000_000,
     signal_hold_nanoseconds: 0,
@@ -54,6 +56,7 @@ pub const FD1155D_DUAL_SPEED: DriveModel = DriveModel {
 /// - Revolution: nominal values. A 2HD disk measures 361.33 rpm in the 360 rpm
 ///   mode and 301.11 rpm in the 300 rpm mode. A 2DD disk measures 301.0 to
 ///   301.1 rpm in both modes.
+/// - Disk type sense: measured. The drive turns at 360 rpm only with a 2HD disk.
 /// - Signal hold 484.2 ms: the measured median from a motor start to the first
 ///   index and read data signals. A speed change holds them back as long. The
 ///   disk has full speed when they return.
@@ -82,6 +85,7 @@ pub const FD235HG: DriveModel = DriveModel {
     high_density_revolution_nanoseconds: 166_666_000,
     high_capacity_revolution_nanoseconds: 200_000_000,
     double_density_revolution_nanoseconds: 200_000_000,
+    senses_disk_type: true,
     spin_up_nanoseconds: 47_000_000,
     coast_down_nanoseconds: 60_000_000,
     signal_hold_nanoseconds: 484_200_000,
