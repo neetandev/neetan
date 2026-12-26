@@ -910,6 +910,25 @@ const VIDEO_MODE_IPL: &[u8] = &[
     0xEA, 0x00, 0x00, 0xFF, 0xFF, // JMP FFFF:0000
 ];
 
+/// Enables the EGC and writes its registers at 04A0h-04AEh.
+fn write_egc_registers(bus: &mut Pc9801Bus) {
+    for (port, value) in [(0x6A, 0x07), (0x6A, 0x05), (0x7C, 0x80)] {
+        bus.io_write_byte(port, value);
+    }
+    for (port, value) in [
+        (0x04A0, 0xFFF5),
+        (0x04A2, 0x00FF),
+        (0x04A4, 0x28F0),
+        (0x04A6, 0x0003),
+        (0x04A8, 0x0F0F),
+        (0x04AA, 0x0005),
+        (0x04AC, 0x1023),
+        (0x04AE, 0x0123),
+    ] {
+        bus.io_write_word(port, value);
+    }
+}
+
 #[test]
 fn a_restart_sets_the_display_and_the_beep_to_the_state_of_a_power_on() {
     for model in MODELS {
@@ -929,6 +948,9 @@ fn a_restart_sets_the_display_and_the_beep_to_the_state_of_a_power_on() {
             }
             machine.bus.write_byte(0x0002_5000, 0x5A);
             machine.bus.io_write_byte(0x0461, 0x0A);
+            write_egc_registers(&mut machine.bus);
+            let has_egc = machine.inspection_state().egc != before.egc;
+            assert_eq!(has_egc, model.has_egc(), "{name}: written EGC registers");
 
             machine.bus.write_byte(0x2000, 1);
             while machine.cpu.cs() == IPL_SEGMENT {
@@ -961,6 +983,7 @@ fn a_restart_sets_the_display_and_the_beep_to_the_state_of_a_power_on() {
                 after.memory.ram[0x0459], before.memory.ram[0x0459],
                 "{name}: CRT status"
             );
+            assert_eq!(after.egc, before.egc, "{name}: EGC registers");
             assert_eq!(after.memory.ram[0x2_5000], 0x5A, "{name}: main memory");
         });
     }

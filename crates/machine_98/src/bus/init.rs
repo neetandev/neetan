@@ -929,6 +929,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         // Display control: 24 kHz scan, display page 0 and access page 0.
         self.display_control = DisplayControl::new();
         self.pegc = Pegc::new();
+        self.egc.reset();
         self.display_control.state.video_mode = 0x99;
         self.display_control.state.mode2 = 0x0100;
         self.display_control.state.display_line_count = match self.machine_model {
