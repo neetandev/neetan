@@ -27,10 +27,10 @@
 use std::cmp::Ordering;
 
 use super::{
-    CMD_MULTI_SECTOR, CMD_VERIFY, CommandType, DRIVE_COUNT, DriveMode, INDEX_HOLE_NS,
-    STATUS_CRC_ERROR, STATUS_LOST_DATA, STATUS_NOT_READY, STATUS_RECORD_NOT_FOUND,
-    STATUS_SEEK_ERROR, WRITE_TRACK_START_WINDOW_BYTES, Wd17xxFdc, Wd17xxLatencies, Wd17xxOutcome,
-    timing::RotationalTiming,
+    CMD_MULTI_SECTOR, CMD_VERIFY, CommandType, DRIVE_COUNT, DriveMode, STATUS_CRC_ERROR,
+    STATUS_LOST_DATA, STATUS_NOT_READY, STATUS_RECORD_NOT_FOUND, STATUS_SEEK_ERROR,
+    STATUS_WRITE_PROTECT, Wd17xxFdc, Wd17xxLatencies, Wd17xxOutcome,
+    byte_transfer::WRITE_TRACK_START_WINDOW_BYTES, timing::RotationalTiming,
 };
 use crate::{
     floppy::d88::{D88Sector, SectorDefect},
@@ -43,6 +43,9 @@ use crate::{
         },
     },
 };
+
+/// Duration of the index pulse in nanoseconds.
+const INDEX_HOLE_NS: u128 = 2_000_000;
 
 /// Index pulses after which a search ends (pages 1-61 and 1-64).
 const SEARCH_INDEX_PULSES: u64 = 5;
@@ -483,16 +486,6 @@ impl RotationalEngine {
 }
 
 impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
-    /// Returns the engine of the physical drives.
-    fn engine(&self) -> &RotationalEngine {
-        self.rotational.as_ref().expect("the timing is rotational")
-    }
-
-    /// Returns the writable engine of the physical drives.
-    fn engine_mut(&mut self) -> &mut RotationalEngine {
-        self.rotational.as_mut().expect("the timing is rotational")
-    }
-
     /// Converts a machine cycle to drive time.
     pub(super) fn drive_time(&self, cycle: u64) -> u64 {
         self.clock.time_at(cycle)
@@ -500,7 +493,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Returns the selected drive.
     fn selected_drive(&self) -> &FloppyDrive {
-        self.engine().drive(self.drive_select)
+        self.engine.drive(self.drive_select)
     }
 
     /// Returns the spindle of the selected drive.
@@ -521,7 +514,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Returns the controller latencies at the selected clock.
     fn latencies(&self) -> &Wd17xxLatencies {
-        self.engine().timing.latencies(self.clock_density)
+        self.engine.timing.latencies(self.clock_density)
     }
 
     /// Returns the selected recording mode.
@@ -570,12 +563,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     pub(super) fn switch_spindles(&mut self, on: bool, now: u64) {
         let time = self.drive_time(now);
         let drive = self.drive_select;
-        if let Some(engine) = &mut self.rotational {
-            if engine.switch_motor(on, drive, time) {
-                self.restart_waiting_access(now);
-            }
-            self.follow_index_pulses(now);
+        if self.engine.switch_motor(on, drive, time) {
+            self.restart_waiting_access(now);
         }
+        self.follow_index_pulses(now);
     }
 
     /// Turns the physical drives from cycle `now` on at the speed of their modes
@@ -588,12 +579,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.reachable(drive)
                 .map(|mounted| recorded_density(mounted.image()))
         });
-        if let Some(engine) = &mut self.rotational {
-            if engine.change_speed(modes, disks, drive, time) {
-                self.restart_waiting_access(now);
-            }
-            self.follow_index_pulses(now);
+        if self.engine.change_speed(modes, disks, drive, time) {
+            self.restart_waiting_access(now);
         }
+        self.follow_index_pulses(now);
     }
 
     /// Selects a physical drive at cycle `now`. The running command and the
@@ -604,23 +593,22 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         let time = self.drive_time(now);
         let awaits_track_start = self.awaits_track_start(now);
         let previous = std::mem::replace(&mut self.drive_select, drive);
-        if let Some(engine) = &mut self.rotational {
-            engine.switch_drive(previous, drive, time);
-            let signals_differ =
-                engine.drive(previous).signal_start() != engine.drive(drive).signal_start();
-            if (engine.access.step.searches() && signals_differ)
-                || (awaits_track_start && has_signal_hold(engine.drive(drive).model()))
-            {
-                self.begin_access(now);
-            }
-            self.follow_index_pulses(now);
+        let engine = &mut self.engine;
+        engine.switch_drive(previous, drive, time);
+        let signals_differ =
+            engine.drive(previous).signal_start() != engine.drive(drive).signal_start();
+        if (engine.access.step.searches() && signals_differ)
+            || (awaits_track_start && has_signal_hold(engine.drive(drive).model()))
+        {
+            self.begin_access(now);
         }
+        self.follow_index_pulses(now);
     }
 
     /// Starts a search or a wait for the index of a whole track again after the
     /// selected drive began a signal hold or lost its signals.
     fn restart_waiting_access(&mut self, now: u64) {
-        if self.engine().access.step.searches() || self.awaits_track_start(now) {
+        if self.engine.access.step.searches() || self.awaits_track_start(now) {
             self.begin_access(now);
         }
     }
@@ -632,18 +620,19 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.command_type,
             CommandType::ReadTrack | CommandType::WriteTrack
         );
-        let field = self
-            .rotational
-            .as_ref()
-            .and_then(|engine| engine.access.field.as_ref());
         self.busy
             && transfers_track
-            && field.is_some_and(|field| field.start > self.spindle_position(now))
+            && self
+                .engine
+                .access
+                .field
+                .as_ref()
+                .is_some_and(|field| field.start > self.spindle_position(now))
     }
 
     /// Cycle at which the waiting step of the running command is due.
     pub(super) fn step_cycle(&self) -> Option<u64> {
-        let access = &self.rotational.as_ref()?.access;
+        let access = &self.engine.access;
         if access.step == CommandStep::Idle {
             return None;
         }
@@ -654,7 +643,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// byte, or `None` when the spindle stops ahead of it or the disk access
     /// waits for the drive.
     pub(super) fn data_request_cycle(&self, bytes: u64) -> Option<u64> {
-        let access = &self.rotational.as_ref()?.access;
+        let access = &self.engine.access;
         if access.step.searches() {
             return None;
         }
@@ -673,18 +662,15 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Returns the bytes of the field under transfer.
     pub(super) fn field_length(&self) -> Option<usize> {
-        let field = self.rotational.as_ref()?.access.field.as_ref()?;
+        let field = self.engine.access.field.as_ref()?;
         Some(field.length as usize)
     }
 
     /// Ends the wait of the command and records the spindle position at which the
     /// controller turned idle. An idle controller keeps its position.
     pub(super) fn note_idle(&mut self, now: u64) {
-        if self.rotational.is_none() {
-            return;
-        }
         let position = self.spindle_position(now);
-        let access = &mut self.engine_mut().access;
+        let access = &mut self.engine.access;
         access.step = CommandStep::Idle;
         access.idle_position = access.idle_position.or(Some(position));
     }
@@ -696,7 +682,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         let command = self.command;
         let latencies = *self.latencies();
         let status_delay = latencies.status_nanoseconds(self.encoding());
-        self.engine_mut().release_idle_head(drive, time);
+        self.engine.release_idle_head(drive, time);
         if self.command_type.is_type1() {
             if self.command_type == CommandType::Restore {
                 self.track_reg = RESTORE_TRACK;
@@ -710,7 +696,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             } else {
                 status_delay
             };
-            let engine = self.engine_mut();
+            let engine = &mut self.engine;
             if command & CMD_HEAD_LOAD != 0 {
                 engine.load_head(drive, time);
             } else if command & CMD_VERIFY == 0 {
@@ -720,7 +706,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             return;
         }
         let ready = self.drive_ready(now);
-        let engine = self.engine_mut();
+        let engine = &mut self.engine;
         if !ready {
             engine.schedule(CommandStep::NotReady, time + status_delay);
             return;
@@ -759,7 +745,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Runs the step that is due at cycle `now`. The returned outcome holds the
     /// block transfer of a machine that transfers blocks.
     pub(super) fn run_step(&mut self, now: u64) -> Wd17xxOutcome {
-        let access = &mut self.engine_mut().access;
+        let access = &mut self.engine.access;
         let step = access.step;
         access.step = CommandStep::Idle;
         match step {
@@ -795,7 +781,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Returns the CRC error bit of the last ID field that answered the search.
     fn id_crc_status(&self) -> u8 {
-        u8::from(self.engine().access.id_crc_error) * STATUS_CRC_ERROR
+        u8::from(self.engine.access.id_crc_error) * STATUS_CRC_ERROR
     }
 
     /// Runs one turn of the step loop (page 1-62): it compares the track register
@@ -823,14 +809,14 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
         let time = self.drive_time(now);
         let drive = self.drive_select;
-        self.engine_mut().drives[drive].step_pulse(time, direction);
+        self.engine.drives[drive].step_pulse(time, direction);
         let step = if seeks {
             CommandStep::StepPulse
         } else {
             CommandStep::StepsDone
         };
         let period = self.latencies().step_period_nanoseconds[usize::from(self.command & 0x03)];
-        self.engine_mut().schedule(step, time + period);
+        self.engine.schedule(step, time + period);
     }
 
     /// Ends the stepping of a Type I command and starts the verify.
@@ -842,17 +828,16 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         let time = self.drive_time(now);
         let settle = self.latencies().settle_nanoseconds;
         let drive = self.drive_select;
-        let engine = self.engine_mut();
+        let engine = &mut self.engine;
         engine.load_head(drive, time);
         engine.schedule(CommandStep::HeadSettled, time + settle);
     }
 
     /// Waits for the HLT input and starts the disk access.
     fn check_head(&mut self, now: u64) {
-        let readable = self.engine().access.head.readable_at(self.selected_drive());
+        let readable = self.engine.access.head.readable_at(self.selected_drive());
         if readable > self.drive_time(now) {
-            self.engine_mut()
-                .schedule(CommandStep::HeadSettled, readable);
+            self.engine.schedule(CommandStep::HeadSettled, readable);
         } else {
             self.begin_access(now);
         }
@@ -866,8 +851,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.command_type,
             CommandType::WriteSector | CommandType::WriteTrack
         );
-        if writes && let Some(error) = self.write_protect_error() {
-            self.fail_command(error, now);
+        if writes && self.drive_write_protected(self.drive_select) {
+            self.fail_command(STATUS_WRITE_PROTECT, now);
             return;
         }
         let signal_start = self.selected_drive().signal_start();
@@ -913,9 +898,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             record_end: end,
         };
         let length = field.length as usize;
-        self.engine_mut().access.field = Some(field);
+        self.engine.access.field = Some(field);
         if self.pio_write_active() {
-            self.engine_mut().access.step = CommandStep::Idle;
+            self.engine.access.step = CommandStep::Idle;
             self.pio_write_expected = length;
         } else {
             self.schedule_transfer();
@@ -936,7 +921,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             return;
         }
         let length = self.track_length();
-        if let Some(field) = &mut self.engine_mut().access.field {
+        if let Some(field) = &mut self.engine.access.field {
             field.length = length;
         }
         if self.pio_write_active() {
@@ -953,7 +938,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             CommandType::WriteSector | CommandType::WriteTrack
         );
         let drive = self.drive_select;
-        let engine = self.engine_mut();
+        let engine = &mut self.engine;
         let Some(field) = &engine.access.field else {
             return;
         };
@@ -988,7 +973,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Schedules the end of the record after its last byte was transferred.
     pub(super) fn await_record_end(&mut self) {
         let drive = self.drive_select;
-        let engine = self.engine_mut();
+        let engine = &mut self.engine;
         if let Some(field) = &engine.access.field {
             let record_end = field.record_end;
             engine.schedule_at_position(drive, CommandStep::FieldEnd, record_end);
@@ -1003,7 +988,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         } else {
             SEARCH_INDEX_PULSES
         };
-        self.engine_mut().access.search_end = index_position(position, pulses);
+        self.engine.access.search_end = index_position(position, pulses);
         self.search_track(position);
     }
 
@@ -1012,16 +997,13 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// goes on. A disk that arrives starts the access again.
     pub(super) fn continue_access(&mut self, now: u64) {
         self.follow_data_rate(now);
-        let Some(engine) = &self.rotational else {
-            return;
-        };
-        let step = engine.access.step;
+        let step = self.engine.access.step;
         if !step.needs_disk() {
             return;
         }
         if !self.disk_present() {
             self.await_drive_change();
-        } else if engine.access.wait.awaits_drive_change() {
+        } else if self.engine.access.wait.awaits_drive_change() {
             self.begin_access(now);
         } else if step.searches() {
             let time = self.drive_time(now);
@@ -1032,11 +1014,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Makes a waiting disk access wait for a disk while the selected drive is
     /// empty.
     pub(super) fn hold_without_disk(&mut self) {
-        let waits = self
-            .rotational
-            .as_ref()
-            .is_some_and(|engine| engine.access.step.needs_disk());
-        if waits && !self.disk_present() {
+        if self.engine.access.step.needs_disk() && !self.disk_present() {
             self.await_drive_change();
         }
     }
@@ -1044,7 +1022,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Makes the disk access wait for a disk or for a motor start. The index
     /// sensor gives no pulses until then.
     fn await_drive_change(&mut self) {
-        let access = &mut self.engine_mut().access;
+        let access = &mut self.engine.access;
         access.step = CommandStep::SearchFailed;
         access.wait = DriveWait::for_drive_change();
     }
@@ -1068,8 +1046,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             CommandType::ReadSector | CommandType::WriteSector
         );
         let track_under_head = self.track_index();
-        let nearby_track = if self.engine().access.follows_record {
-            self.engine().access.nearby_track
+        let nearby_track = if self.engine.access.follows_record {
+            self.engine.access.nearby_track
         } else if sector_command {
             self.find_command_sector()
                 .map(|(track, _)| track)
@@ -1079,7 +1057,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         };
         let track_index = nearby_track.unwrap_or(track_under_head);
         let drive = self.selected_drive();
-        let end = self.engine().access.search_end;
+        let end = self.engine.access.search_end;
         let mode = self.drive_mode();
         let fits_access_mode = !has_high_capacity_mode(drive.model())
             || recorded_access_mode(image, track_index) == mode.access_mode;
@@ -1098,7 +1076,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             })
         });
         let Some(found) = found else {
-            let engine = self.engine_mut();
+            let engine = &mut self.engine;
             engine.access.id_crc_error = id_crc_error;
             engine.schedule_at_position(drive_select, CommandStep::SearchFailed, end);
             return;
@@ -1110,7 +1088,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             found.id_end
         };
         let field = self.found_field(&found);
-        let engine = self.engine_mut();
+        let engine = &mut self.engine;
         engine.access.found_track = track_index;
         engine.access.found_slot = found_slot;
         engine.access.nearby_track = nearby_track;
@@ -1187,8 +1165,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 mod tests {
     use super::{
         super::{
-            STATUS_BUSY, STATUS_INDEX, STATUS_WRITE_PROTECT, WD17XX_PLATFORM_FM_TOWNS,
-            WD17XX_PLATFORM_X1, Wd17xxFdc, Wd17xxTiming,
+            STATUS_BUSY, STATUS_INDEX,
+            test_support::{
+                self, BYTE, BlockFdc, ByteFdc, CLOCK_HZ, INDEX_PULSE, REVOLUTION, disk,
+                interrupt_cycles, run_to_end, run_to_transfer, sector,
+            },
         },
         *,
     };
@@ -1203,25 +1184,11 @@ mod tests {
         floppy_drive::{FD235HG, FD1155D, FD1155D_DUAL_SPEED, disk_access::AccessMode},
     };
 
-    /// Controller that transfers single bytes.
-    type ByteFdc = Wd17xxFdc<WD17XX_PLATFORM_X1>;
-    /// Controller that transfers blocks.
-    type BlockFdc = Wd17xxFdc<WD17XX_PLATFORM_FM_TOWNS>;
-
-    /// Clock at which one machine cycle lasts one microsecond.
-    const CLOCK_HZ: u32 = 1_000_000;
-    /// Machine cycles of one revolution at 300 rpm.
-    const REVOLUTION: u64 = 200_000;
-    /// Cycle of an index pulse at 300 rpm after the spin-up. The spin-up of
-    /// 500 ms turns the disk by 1.25 revolutions.
-    const INDEX_PULSE: u64 = 650_000;
     /// Machine cycles of one revolution at 360 rpm.
     const HIGH_DENSITY_REVOLUTION: u64 = 166_666;
     /// Cycle of an index pulse at 360 rpm after the spin-up. The spin-up of
     /// 500 ms turns the disk as far as 250 ms at full speed.
     const HIGH_DENSITY_INDEX_PULSE: u64 = 250_000 + 2 * HIGH_DENSITY_REVOLUTION;
-    /// Machine cycles of one byte at 250 kbit/s.
-    const BYTE: u64 = 32;
     /// Cell after the ID field of the first record: gap 4a, sync, index mark
     /// and gap 1, then sync, mark, ID and CRC.
     const ID_END_CELL: u64 = 80 + 12 + 4 + 50 + 12 + 4 + 4 + 2;
@@ -1229,40 +1196,9 @@ mod tests {
     /// the data mark.
     const DATA_FIELD_CELL: u64 = ID_END_CELL + 22 + 12 + 4;
 
-    /// Builds one MFM sector on side 0.
-    fn sector(cylinder: u8, record: u8, length: usize) -> D88Sector {
-        D88Sector {
-            cylinder,
-            head: 0,
-            record,
-            size_code: 1,
-            sector_count: 1,
-            mfm_flag: 0x00,
-            deleted: 0x00,
-            status: 0x00,
-            reserved: [0; 5],
-            data: vec![record; length],
-            source_offset: None,
-        }
-    }
-
-    /// Builds a disk whose cylinders hold the given sectors on side 0.
-    fn disk(media_type: D88MediaType, cylinders: Vec<Vec<D88Sector>>) -> MountedFloppy {
-        let tracks = cylinders
-            .into_iter()
-            .flat_map(|sectors| [Some(sectors), None])
-            .collect();
-        let disk = D88Disk::from_tracks(String::new(), false, media_type, tracks);
-        MountedFloppy::new(FloppyImage::from_d88(disk), None)
-    }
-
     /// Builds a controller with a running motor and a 2D disk in drive 0.
     fn controller(cylinders: Vec<Vec<D88Sector>>) -> ByteFdc {
-        let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD1155D_DUAL_SPEED));
-        let mut fdc = Wd17xxFdc::new(CLOCK_HZ, timing);
-        fdc.insert(0, disk(D88MediaType::Disk2D, cylinders), 0, 0);
-        fdc.set_motor(true, 0);
-        fdc
+        test_support::controller(disk(D88MediaType::Disk2D, cylinders))
     }
 
     /// Builds the controller of [`controller`] with one 256-byte sector.
@@ -1275,27 +1211,6 @@ mod tests {
         while let Some(cycle) = fdc.next_task_cycle().filter(|&cycle| cycle <= end) {
             fdc.run_task(cycle);
         }
-    }
-
-    /// Runs the tasks until a transfer starts or the command ends. Returns the
-    /// cycle reached.
-    fn run_to_transfer(fdc: &mut ByteFdc) -> u64 {
-        let mut cycle = 0;
-        while fdc.busy && fdc.next_drq_cycle().is_none() {
-            cycle = fdc.next_task_cycle().expect("the command is scheduled");
-            fdc.run_task(cycle);
-        }
-        cycle
-    }
-
-    /// Runs the tasks until the command ends. Returns the cycle reached.
-    fn run_to_end(fdc: &mut ByteFdc) -> u64 {
-        let mut cycle = 0;
-        while fdc.busy {
-            cycle = fdc.next_task_cycle().expect("the command is scheduled");
-            fdc.run_task(cycle);
-        }
-        cycle
     }
 
     #[test]
@@ -1478,7 +1393,7 @@ mod tests {
             let mut fdc = controller(vec![sectors.clone()]);
             fdc.write_sector_register(1, 0);
             fdc.write_command(0x80, start);
-            while fdc.engine().access.step != CommandStep::TransferStart {
+            while fdc.engine.access.step != CommandStep::TransferStart {
                 let cycle = fdc.next_task_cycle().expect("the search is scheduled");
                 fdc.run_task(cycle);
             }
@@ -1672,7 +1587,7 @@ mod tests {
         /// Machine cycles of one byte at 500 kbit/s.
         const BYTE: u64 = 16;
 
-        let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD1155D));
+        let timing = RotationalTiming::fd179x(FD1155D);
         let mut fdc = BlockFdc::new(CLOCK_HZ, timing);
         let cylinders = vec![vec![sector(0, 1, 256)], vec![sector(1, 1, 256)]];
         fdc.insert(0, disk(D88MediaType::Disk2HD, cylinders), 0, 0);
@@ -1709,20 +1624,6 @@ mod tests {
         fdc.run_task(crc_end);
         assert!(fdc.irq_line());
         assert_eq!(fdc.read_status(crc_end), 0);
-    }
-
-    /// Runs the tasks that are due up to cycle `end` and returns the cycles at
-    /// which the interrupt line rises. A status read clears the line each time.
-    fn interrupt_cycles(fdc: &mut ByteFdc, end: u64) -> Vec<u64> {
-        let mut cycles = Vec::new();
-        while let Some(cycle) = fdc.next_task_cycle().filter(|&cycle| cycle <= end) {
-            fdc.run_task(cycle);
-            if fdc.irq_line() {
-                cycles.push(cycle);
-                fdc.read_status(cycle);
-            }
-        }
-        cycles
     }
 
     #[test]
@@ -1765,7 +1666,7 @@ mod tests {
             [INDEX_PULSE + 3 * REVOLUTION]
         );
 
-        let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD1155D_DUAL_SPEED));
+        let timing = RotationalTiming::fd179x(FD1155D_DUAL_SPEED);
         let mut resting = ByteFdc::new(CLOCK_HZ, timing);
         let mounted = disk(D88MediaType::Disk2D, vec![vec![sector(0, 1, 256)]]);
         resting.insert(0, mounted, 0, 0);
@@ -1880,7 +1781,7 @@ mod tests {
     /// Builds a stopped controller with a disk in drive 0 of the given model and
     /// the high density selected.
     fn stopped_controller(model: DriveModel, mounted: MountedFloppy) -> ByteFdc {
-        let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(model));
+        let timing = RotationalTiming::fd179x(model);
         let mut fdc = Wd17xxFdc::new(CLOCK_HZ, timing);
         fdc.insert(0, mounted, 0, 0);
         fdc.set_media_density(MediaDensity::High, 0);
@@ -2029,7 +1930,7 @@ mod tests {
         let change = MOTOR_START + 490_000;
         // The change comes 6 * 166,666 - 490,000 us ahead of the index pulse.
         let start = change + (6 * HIGH_DENSITY_REVOLUTION - 490_000) * 6 / 5;
-        let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(HOLDING_DRIVE));
+        let timing = RotationalTiming::fd179x(HOLDING_DRIVE);
         let mut fdc = BlockFdc::new(CLOCK_HZ, timing);
         let mounted = disk(D88MediaType::Disk2HD, vec![vec![sector(0, 1, 256)]]);
         fdc.insert(0, mounted, 0, 0);
@@ -2043,7 +1944,7 @@ mod tests {
         let request = fdc.next_task_cycle().expect("the block is scheduled");
         assert_cycle(request / 10, start / 10, "block request");
         assert_eq!(fdc.run_task(request).dma_write_len, Some(12_500));
-        fdc.on_write_dma_complete(request, &[0x4E; 12_500]);
+        fdc.on_write_dma_complete(&[0x4E; 12_500]);
         let end = fdc.next_task_cycle().expect("the track ends");
         assert_cycle(end, request + REVOLUTION, "end of the block");
 
@@ -2187,7 +2088,7 @@ mod tests {
             assert_eq!(fdc.field_length(), Some(6_250));
             fdc.next_task_cycle().expect("the track is scheduled")
         };
-        let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(HOLDING_DRIVE));
+        let timing = RotationalTiming::fd179x(HOLDING_DRIVE);
 
         let mut fdc = BlockFdc::new(CLOCK_HZ, timing);
         let request = start(&mut fdc, 0xF0);
@@ -2200,6 +2101,24 @@ mod tests {
         fdc.set_clock_density(MediaDensity::High, change);
         assert_eq!(fdc.next_task_cycle(), Some(end));
         assert_eq!(fdc.field_length(), Some(12_500));
+
+        let mut fdc = holding_controller(vec![sector(0, 1, 256)]);
+        fdc.set_clock_density(MediaDensity::Double, MOTOR_START);
+        fdc.write_command(0xF0, command_cycle);
+        let track_start = run_to_disk_access(&mut fdc);
+        assert_eq!(fdc.pio_write_expected, 5_208);
+        fdc.set_clock_density(MediaDensity::High, change);
+        assert_eq!(fdc.pio_write_expected, 10_416);
+        assert_eq!(fdc.pio_write_accum, [0x4E]);
+        assert_eq!(fdc.next_drq_cycle(), Some(track_start));
+        fdc.write_data_pio(0x4E, track_start);
+        let second_byte = track_start + HIGH_DENSITY_BYTE;
+        assert_cycle(
+            fdc.next_drq_cycle().expect("the track runs"),
+            second_byte,
+            "second byte",
+        );
+        assert_eq!(fdc.read_status(track_start) & STATUS_LOST_DATA, 0);
     }
 
     #[test]
@@ -2292,7 +2211,7 @@ mod tests {
                     fdc.set_motor(true, restart);
                 }
                 fdc.write_command(0x04, command_cycle);
-                assert_eq!(fdc.engine().access.head.loaded_on(0), loaded);
+                assert_eq!(fdc.engine.access.head.loaded_on(0), loaded);
             }
         }
     }
@@ -2520,8 +2439,7 @@ mod tests {
             run_until(&mut fdc, captured);
             let mut state = fdc.capture_state().expect("capture of the state");
             assert!(fdc.restore_state(state.clone(), captured).is_ok());
-            let rotational = state.rotational.as_mut().expect("the drives turn");
-            corrupt(&mut rotational.access);
+            corrupt(&mut state.engine.access);
             assert!(fdc.restore_state(state, captured).is_err());
         }
     }

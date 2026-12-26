@@ -38,7 +38,7 @@ use device::{
     timer_towns::{TIMER_CLOCK_HZ, TownsTimer},
     upd71071_dma::Upd71071Dma,
     video_towns::TownsVideo,
-    wd17xx_fdc::{RotationalTiming, WD17XX_PLATFORM_FM_TOWNS, Wd17xxFdc, Wd17xxTiming},
+    wd17xx_fdc::{RotationalTiming, WD17XX_PLATFORM_FM_TOWNS, Wd17xxFdc},
 };
 use software_renderer::{RenderInputsTowns, TownsRenderer};
 use step_synthesis::{Clock, Rate, StereoMixer, StereoMixerState};
@@ -105,7 +105,7 @@ const FDC_DMA_CHANNEL: usize = 0;
 
 /// Timing of the MB8877 with 3.5-inch drives. The FD-235HG is assumed for every
 /// model.
-const FDC_TIMING: Wd17xxTiming = Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD235HG));
+const FDC_TIMING: RotationalTiming = RotationalTiming::fd179x(FD235HG);
 
 /// FM Towns SCSI interrupt line into the slave PIC (slave IR0 = IRQ 8).
 const IRQ_SCSI: u8 = 8;
@@ -1308,7 +1308,7 @@ impl<T: TraceSink> TownsBus<T> {
                 .iter()
                 .map(|&address| self.memory.read_byte(address))
                 .collect();
-            self.fdc.on_write_dma_complete(self.current_cycle, &data);
+            self.fdc.on_write_dma_complete(&data);
         }
         self.refresh_fdc_irq();
         self.reschedule_fdc();
