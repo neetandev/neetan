@@ -1940,13 +1940,6 @@ impl FloppyController {
             .is_some_and(|m| m.image().write_protected)
     }
 
-    /// Returns the size code (N) of the first sector on track 0 of the specified drive.
-    pub fn boot_sector_size_code(&self, drive: usize) -> Option<u8> {
-        self.reachable(drive)
-            .and_then(|mounted| mounted.image().sector_at_index(0, 0))
-            .map(|s| s.size_code)
-    }
-
     /// Reads sector data from the specified drive by C/H/R/N near the given track index.
     /// A found sector records a drive access.
     pub fn read_sector_data(
@@ -2157,9 +2150,8 @@ impl FloppyController {
         Some(128u16 << size_code)
     }
 
-    /// Sets all FDC state to match the PC-98 post-ITF boot state of the 8 MHz clock lineage
-    /// when `is_8mhz_lineage` is set and of the 5/10 MHz lineage otherwise.
-    pub fn initialize_boot_state(&mut self, is_8mhz_lineage: bool) {
+    /// Sets both FDCs to the PC-98 post-ITF boot state. The caller sets the SPECIFY timing.
+    pub fn initialize_boot_state(&mut self) {
         for fdc in [&mut self.fdc_1mb, &mut self.fdc_640k] {
             fdc.state.phase = FdcPhase::Idle;
             fdc.state.interrupt_pending = false;
@@ -2174,15 +2166,6 @@ impl FloppyController {
         self.fdc_1mb.state.prev_control = 0xC8;
         self.fdc_1mb.state.command = 0x07;
         self.fdc_1mb.state.params[0] = 0x03;
-        if is_8mhz_lineage {
-            self.fdc_1mb.state.srt = 12;
-            self.fdc_1mb.state.hut = 15;
-            self.fdc_1mb.state.hlt = 18;
-        } else {
-            self.fdc_1mb.state.srt = 11;
-            self.fdc_1mb.state.hut = 10;
-            self.fdc_1mb.state.hlt = 25;
-        }
         self.fdc_1mb.state.tc = true;
 
         self.fdc_640k.state.status = 0x80;
@@ -3412,7 +3395,6 @@ mod tests {
         controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
 
         assert!(controller.sector_at_index(0, 0, 0).is_some());
-        assert_eq!(controller.boot_sector_size_code(0), Some(0));
         assert!(controller.read_sector_data(0, 0, 0, 0, 9, 0).is_none());
         assert!(!controller.write_sector_data(1, 0, 0, 0, 1, 0, &[0; 128], false));
         assert!(!controller.take_drive_access());

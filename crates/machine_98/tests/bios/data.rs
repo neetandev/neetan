@@ -233,8 +233,8 @@ fn system_config_vm() {
     assert_eq!(machine.bus.read_byte(BDA_BIOS_FLAG1), 0x64, "BIOS_FLAG1");
 }
 
-/// PC-9801VM in 8 MHz mode: the 8 MHz clock lineage sets BIOS_FLAG1 bit 7, port 42h bit 5,
-/// the beep counter and the FDC step, unload and load times.
+/// PC-9801VM in 8 MHz mode: the 8 MHz clock lineage sets BIOS_FLAG1 bit 7, port 42h bit 5 and
+/// the beep counter. The FDC step, unload and load times follow the model.
 #[test]
 fn system_config_vm_8mhz_mode() {
     let mut machine = create_machine_vm_8mhz();
@@ -251,9 +251,9 @@ fn system_config_vm_8mhz_mode() {
 
     let state = machine.inspection_state();
     assert_eq!(state.pit.channels[1].value, 998, "PIT ch1 beep counter");
-    assert_eq!(state.fdc_1mb.srt, 12, "FDC 1MB SRT");
-    assert_eq!(state.fdc_1mb.hut, 15, "FDC 1MB HUT");
-    assert_eq!(state.fdc_1mb.hlt, 18, "FDC 1MB HLT");
+    assert_eq!(state.fdc_1mb.srt, 11, "FDC 1MB SRT");
+    assert_eq!(state.fdc_1mb.hut, 10, "FDC 1MB HUT");
+    assert_eq!(state.fdc_1mb.hlt, 25, "FDC 1MB HLT");
 }
 
 /// The VSYNC rate of the PC-9801VM is about 56.42 Hz in both CPU modes.

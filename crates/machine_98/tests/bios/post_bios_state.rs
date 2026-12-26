@@ -3,6 +3,9 @@ use device::upd7220_gdc::{DISPLAY_MODE_GRAPHICS, DISPLAY_MODE_MIXED};
 
 use super::read_ram_u16;
 
+/// Memory that the stack of the bootstrap uses.
+const BOOT_STACK: std::ops::Range<usize> = 0x7B00..0x7C06;
+
 macro_rules! check {
     ($f:ident, $left:expr, $right:expr, $label:expr) => {
         let left = $left;
@@ -469,9 +472,13 @@ fn post_bios_state_vm() {
     // === Memory: Conventional RAM zeroed ===
     check_true!(
         f,
-        state.memory.ram[0x1000..0x7C00].iter().all(|&b| b == 0)
-            && state.memory.ram[0x7C06..0x1FC00].iter().all(|&b| b == 0),
-        "Conventional RAM zeroed (excluding IRET frame at 0x7C00)"
+        state.memory.ram[0x1000..BOOT_STACK.start]
+            .iter()
+            .all(|&b| b == 0)
+            && state.memory.ram[BOOT_STACK.end..0x1FC00]
+                .iter()
+                .all(|&b| b == 0),
+        "Conventional RAM zeroed (excluding the boot stack)"
     );
     check!(
         f,
@@ -624,15 +631,15 @@ fn post_bios_state_f() {
     check!(f, state.fdc_1mb.status, 0x80, "FDC 1MB MSR");
     check!(f, state.fdc_1mb.control, 0x18, "FDC 1MB control");
     check_false!(f, state.fdc_1mb.interrupt_pending, "FDC 1MB no interrupt");
-    check!(f, state.fdc_1mb.srt, 12, "FDC 1MB SRT");
-    check!(f, state.fdc_1mb.hut, 15, "FDC 1MB HUT");
-    check!(f, state.fdc_1mb.hlt, 18, "FDC 1MB HLT");
+    check!(f, state.fdc_1mb.srt, 11, "FDC 1MB SRT");
+    check!(f, state.fdc_1mb.hut, 10, "FDC 1MB HUT");
+    check!(f, state.fdc_1mb.hlt, 25, "FDC 1MB HLT");
     check_true!(f, state.fdc_1mb.tc, "FDC 1MB TC");
     check!(f, state.fdc_1mb.drive_equipped, 3, "FDC 1MB equipped");
 
     // === FDC 640K ===
     check!(f, state.fdc_640k.status, 0x80, "FDC 640K MSR");
-    check!(f, state.fdc_640k.control, 0x48, "FDC 640K control");
+    check!(f, state.fdc_640k.control, 0x08, "FDC 640K control");
     check_false!(f, state.fdc_640k.interrupt_pending, "FDC 640K no interrupt");
     check!(f, state.fdc_640k.drive_equipped, 3, "FDC 640K equipped");
 
@@ -971,9 +978,13 @@ fn post_bios_state_vx() {
     // === Memory: Conventional RAM zeroed ===
     check_true!(
         f,
-        state.memory.ram[0x1000..0x7C00].iter().all(|&b| b == 0)
-            && state.memory.ram[0x7C06..0x1FC00].iter().all(|&b| b == 0),
-        "Conventional RAM zeroed (excluding IRET frame at 0x7C00)"
+        state.memory.ram[0x1000..BOOT_STACK.start]
+            .iter()
+            .all(|&b| b == 0)
+            && state.memory.ram[BOOT_STACK.end..0x1FC00]
+                .iter()
+                .all(|&b| b == 0),
+        "Conventional RAM zeroed (excluding the boot stack)"
     );
     check!(
         f,
@@ -1239,26 +1250,15 @@ fn post_bios_state_ra() {
     );
 
     // === Memory: Conventional RAM zeroed ===
-    // The BIOS HLE ROM stubs push AX and DX below the IRET frame at 0x7C00.
-    // On the 386 the reset value of DX is the component identifier 0x0308,
-    // so the stub's DX save slot at 0x7BFC keeps that non-zero residue.
     check_true!(
         f,
-        state.memory.ram[0x1000..0x7BFC].iter().all(|&b| b == 0)
-            && state.memory.ram[0x7C06..0x1FC00].iter().all(|&b| b == 0),
-        "Conventional RAM zeroed (excluding stack at 0x7BFC..0x7C06)"
-    );
-    check!(
-        f,
-        read_ram_u16(&state.memory.ram, 0x7BFC),
-        0x0308,
-        "Stub DX save slot holds 386 reset component identifier"
-    );
-    check!(
-        f,
-        read_ram_u16(&state.memory.ram, 0x7BFE),
-        0x0000,
-        "Stub AX save slot"
+        state.memory.ram[0x1000..BOOT_STACK.start]
+            .iter()
+            .all(|&b| b == 0)
+            && state.memory.ram[BOOT_STACK.end..0x1FC00]
+                .iter()
+                .all(|&b| b == 0),
+        "Conventional RAM zeroed (excluding the boot stack)"
     );
     check!(
         f,

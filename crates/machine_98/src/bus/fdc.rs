@@ -16,10 +16,15 @@ use crate::{
 const FLOPPY_DRIVE_COUNT: usize = 4;
 
 impl<T: TraceSink> Pc9801Bus<T> {
-    /// Makes the floppy disks on their way present and raises their ready
-    /// lines.
+    /// Makes the floppy disks present whose arrival cycle is reached.
     pub(super) fn on_floppy_arrival(&mut self) {
-        let edges = self.floppy.complete_arrivals(self.current_cycle);
+        self.complete_floppy_arrivals(self.current_cycle);
+    }
+
+    /// Makes the floppy disks present that arrive up to machine cycle `limit`
+    /// and raises their ready lines.
+    pub(super) fn complete_floppy_arrivals(&mut self, limit: u64) {
+        let edges = self.floppy.complete_arrivals(limit);
         self.sync_floppy_arrival_event();
         if edges.is_empty() {
             return;

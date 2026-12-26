@@ -19,13 +19,13 @@ use super::{
         FDC_1MB_INPUT_REGISTER, FDC_640K_INPUT_REGISTER, FDC_INPUT_READY, Pc9801Bus,
         fdc_execution::{BIOS_FLAG, bios_access_mode, bios_media_density},
     },
-    DISK_BIOS_VECTOR, FLAGS_CARRY,
+    DISK_BIOS_VECTOR, F2DD_MODE, F2HD_MODE, FLAGS_CARRY,
     disk::{
         BIOS_FLAG_ATTENTION_INTERRUPT, FDD_RESULT_EQUIPMENT_CHECK, SLAVE_PIC_MASK_FDC_1MB,
         SLAVE_PIC_MASK_FDC_640K,
     },
     floppy_interrupt::{
-        DATA_RESULTS_640K, FLAGS_1MB, FLAGS_640K, RESULTS_1MB, RESULTS_1MB_STRIDE,
+        DATA_RESULTS_640K, FLAGS_1MB, FLAGS_640K, INTERFACE_640K, RESULTS_1MB, RESULTS_1MB_STRIDE,
         SEEK_RESULTS_640K, SEEK_RESULTS_640K_STRIDE, ST0_READY_REPORT, ST0_SEEK_END,
     },
     floppy_script::{FloppyCallFrame, FloppyPort, FloppyScript, SCRIPT_BYTES},
@@ -38,7 +38,11 @@ use crate::TraceSink;
 const FDD_RESULT_TIME_OUT: u8 = 0x90;
 
 /// Smallest INT 1Bh floppy result that sets the carry flag.
-const FDD_RESULT_FIRST_ERROR: u8 = 0x20;
+pub(super) const FDD_RESULT_FIRST_ERROR: u8 = 0x20;
+
+/// ST0 of a seek on a unit without a drive: abnormal end, seek end and equipment
+/// check.
+const ST0_MISSING_DRIVE: u8 = 0x70;
 
 /// Smallest INT 1Bh floppy result that starts another attempt.
 const FDD_RESULT_FIRST_RETRIED: u8 = 0x40;
@@ -119,13 +123,13 @@ const SYSTEM_TYPE_MOTOR_CONTROL: u8 = 0x10;
 const MOTOR_COUNTER_1MB: usize = 0x0485;
 
 /// Work area address of the motor counter of the 640 KB interface.
-pub(in crate::bus) const MOTOR_COUNTER_640K: usize = 0x05D7;
+const MOTOR_COUNTER_640K: usize = 0x05D7;
 
 /// Work area address of the start value of the motor counters.
 const MOTOR_COUNTER_RELOAD: usize = 0x05CB;
 
 /// Start value of the motor counters after the initialization.
-pub(in crate::bus) const MOTOR_COUNTER_START: u8 = 0x96;
+const MOTOR_COUNTER_START: u8 = 0x96;
 
 /// Work area address of the units that need a recalibration.
 const PENDING_RECALIBRATIONS: usize = 0x0492;
@@ -1462,6 +1466,122 @@ impl<T: TraceSink> Pc9801Bus<T> {
             let equipment = self.ram_read_u16(EQUIPMENT) & units;
             self.ram_write_u16(EQUIPMENT, equipment);
         }
+    }
+
+    /// Sets the floppy work area to the state after the initialization of both
+    /// interfaces. All motors run.
+    pub(in crate::bus) fn initialize_floppy_work_area(&mut self) {
+        self.install_640k_format_pointer();
+        self.install_1mb_format_pointer();
+        let ram = &mut self.memory.state.ram;
+        // All drives have two sides and 80 cylinders.
+        ram[F2HD_MODE] = 0xFF;
+        ram[F2DD_MODE] = 0xFF;
+        ram[PENDING_RECALIBRATIONS] = 0x00;
+        ram[DUAL_MODE_EQUIPMENT] = 0x00;
+        ram[MOTOR_COUNTER_640K] = MOTOR_COUNTER_START;
+        ram[MOTOR_COUNTER_RELOAD] = MOTOR_COUNTER_START;
+        ram[FLAGS_1MB] = 0x00;
+        ram[FLAGS_640K] = 0x00;
+        ram[RESULTS_1MB..RESULTS_1MB + UNITS * RESULTS_1MB_STRIDE].fill(0);
+        ram[SEEK_RESULTS_640K..SEEK_RESULTS_640K + UNITS * SEEK_RESULTS_640K_STRIDE].fill(0);
+        if self.machine_model.has_dual_mode_floppy_drives() {
+            self.store_floppy_recalibrations(FloppyInterface::High);
+        } else {
+            for unit in 0..UNITS {
+                let results = FloppyInterface::Double.seek_results(unit);
+                self.memory.state.ram[results] = ST0_INTERRUPT_CODE | unit as u8;
+            }
+        }
+        let units = self.floppy.fdc_1mb().state.drive_equipped & 0x0F;
+        let ram = &mut self.memory.state.ram;
+        ram[EQUIPMENT] = units;
+        ram[EQUIPMENT_HIGH] = if self.machine_model.has_dual_mode_floppy_drives() {
+            0x00
+        } else {
+            units << 4
+        };
+    }
+
+    /// Sets the timing of both FDCs to the state after the initialization of the
+    /// 1 MB interface mode. The control register of the separate 640 KB drives
+    /// gets no forced ready signal.
+    pub(in crate::bus) fn initialize_floppy_controllers(&mut self) {
+        let (high, double) = match self.machine_model {
+            MachineModel::PC9801F => {
+                self.floppy.fdc_640k_mut().state.control = CONTROL_MOTOR_ON;
+                (TIMING_HIGH_DENSITY_VM, TIMING_SEPARATE_640K)
+            }
+            MachineModel::PC9801VM | MachineModel::PC9801VX => {
+                (TIMING_HIGH_DENSITY_VM, TIMING_INITIAL_DOUBLE_DENSITY_VM)
+            }
+            MachineModel::PC9801RS
+            | MachineModel::PC9801RA
+            | MachineModel::PC9821AS
+            | MachineModel::PC9821AP => {
+                (TIMING_HIGH_DENSITY_BUILT_IN, TIMING_DOUBLE_DENSITY_BUILT_IN)
+            }
+        };
+        self.set_floppy_timing(FloppyInterface::High, high);
+        self.set_floppy_timing(FloppyInterface::Double, double);
+    }
+
+    /// Sets the timing of an FDC like the SPECIFY command.
+    fn set_floppy_timing(&mut self, interface: FloppyInterface, timing: SpecifyTiming) {
+        let fdc = match interface {
+            FloppyInterface::High => self.floppy.fdc_1mb_mut(),
+            FloppyInterface::Double => self.floppy.fdc_640k_mut(),
+        };
+        let [step_and_unload, load] = timing;
+        fdc.state.srt = step_and_unload >> 4;
+        fdc.state.hut = step_and_unload & 0x0F;
+        fdc.state.hlt = load >> 1;
+    }
+
+    /// Stores the results of a recalibration of all units of an interface.
+    fn store_floppy_recalibrations(&mut self, interface: FloppyInterface) {
+        let units = self.floppy.fdc_1mb().state.drive_equipped;
+        let ram = &mut self.memory.state.ram;
+        for unit in 0..UNITS {
+            let status = if units & 0x01 << unit != 0 {
+                ST0_SEEK_END
+            } else {
+                ST0_MISSING_DRIVE
+            };
+            ram[interface.seek_results(unit)] = status | unit as u8;
+            ram[interface.current_cylinder(unit)] = 0;
+        }
+    }
+
+    /// Changes the dual mode drives to the 640 KB interface. The FDC and the work
+    /// area get the state after an initialization of the interface, and the motor
+    /// timer starts.
+    pub(super) fn take_640k_interface(&mut self) {
+        self.select_floppy_interface_mode(false);
+        let ram = &mut self.memory.state.ram;
+        let units = ram[EQUIPMENT] & 0x0F;
+        ram[EQUIPMENT] &= 0xF0;
+        ram[EQUIPMENT_HIGH] = ram[EQUIPMENT_HIGH] & 0x0F | units << 4;
+        ram[DUAL_MODE_EQUIPMENT] = 0x00;
+        ram[MOTOR_COUNTER_640K] = MOTOR_COUNTER_START;
+        self.store_floppy_recalibrations(FloppyInterface::Double);
+
+        let generation = BiosGeneration::of_interface(self.machine_model, FloppyInterface::Double);
+        match generation {
+            BiosGeneration::Vm | BiosGeneration::Separate640K => {}
+            BiosGeneration::Rs => {
+                self.memory.state.ram[SYSTEM_TYPE] &= !SYSTEM_TYPE_BUILT_IN_TIMING;
+            }
+        }
+        let timing = self.floppy_initial_timing(generation);
+        self.set_floppy_timing(FloppyInterface::Double, timing);
+        for control in [CONTROL_START_MOTOR_TIMER, CONTROL_ARM_MOTOR_TIMER] {
+            self.write_fdc_control(INTERFACE_640K, control);
+        }
+
+        let mask = &mut self.pic.state.chips[1].imr;
+        *mask = *mask & !SLAVE_PIC_MASK_FDC_640K | SLAVE_PIC_MASK_FDC_1MB;
+        self.pic.invalidate_irq_cache();
     }
 
     /// Restarts the motor timer of the interface of a call.

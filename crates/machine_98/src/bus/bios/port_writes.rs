@@ -290,7 +290,7 @@ mod tests {
     };
 
     /// Offset of the port table pointer in the metadata header of the BIOS ROM.
-    const METADATA_PORT_TABLE: u32 = 10;
+    const METADATA_PORT_TABLE: u32 = 8;
     /// Physical address of the BIOS code segment FD80h.
     const BIOS_CODE_BASE: u32 = 0xFD800;
 

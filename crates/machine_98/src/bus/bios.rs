@@ -24,7 +24,6 @@ mod timer;
 
 use common::{Cpu, CpuAccess, SegmentRegister, inspect::capture_x86_snapshot, warn};
 pub(super) use disk::{F2DD_MODE, F2DD_POINTER, F2HD_MODE, F2HD_POINTER};
-pub(super) use floppy_call::{MOTOR_COUNTER_640K, MOTOR_COUNTER_START};
 pub(super) use graphics::{PRXDUPD_5MHZ_ALLOWED, PRXDUPD_ADDRESS};
 pub(super) use port_writes::PORT_WRITE_CAPACITY;
 
@@ -44,12 +43,18 @@ const PAGE_PRESENT: u32 = 0x01;
 const PAGE_ACCESSED: u32 = 0x20;
 const PAGE_DIRTY: u32 = 0x40;
 
-/// FLAGS carry bit. Set, it requests a change of an IR mask bit, or the steps
-/// of an INT 1Bh floppy call.
+/// FLAGS carry bit. Set, it requests a change of an IR mask bit, the steps of an
+/// INT 1Bh floppy call, or an INT 1Bh call of the bootstrap.
 const FLAGS_CARRY: u16 = 0x0001;
 
 /// Interrupt vector of the disk BIOS.
 const DISK_BIOS_VECTOR: u8 = 0x1B;
+
+/// Trap code of the start of the bootstrap.
+const BOOTSTRAP_VECTOR: u8 = 0xF0;
+
+/// Trap code of the next step of the bootstrap.
+const BOOT_STEP_VECTOR: u8 = 0xF1;
 
 /// Trap code of the next step of a floppy call.
 const FLOPPY_STEP_VECTOR: u8 = 0xF4;
@@ -357,13 +362,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
             }
             0xD2 => {}
-            0xF0 => {
-                if std::mem::take(&mut self.needs_full_reinit) {
-                    self.initialize_post_boot_state();
-                }
-                self.hle_bootstrap(cpu);
-            }
-            0xF1 | 0xF2 => self.hle_bootstrap(cpu),
+            BOOTSTRAP_VECTOR => self.hle_bootstrap(cpu),
+            BOOT_STEP_VECTOR => self.hle_boot_step(cpu),
             0xF3 => self.hle_n88_basic_entry(),
             _ => {}
         }
@@ -2370,6 +2370,18 @@ mod tests {
         }
     }
 
+    /// Runs the bootstrap until an IPL or the HLE DOS starts and returns the
+    /// registers at its entry.
+    fn run_bootstrap(bus: &mut Pc9801Bus<NoTrace>) -> TestCpu {
+        let mut cpu = TestCpu::default();
+        bus.hle_bootstrap(&mut cpu);
+        while cpu.flags() & super::FLAGS_CARRY != 0 {
+            run_int1bh(bus, &mut cpu);
+            bus.hle_boot_step(&mut cpu);
+        }
+        cpu
+    }
+
     /// Boots a machine with the floppies in drive 0 and drive 1 and the hard
     /// disk.
     fn test_boot(
@@ -2385,7 +2397,7 @@ mod tests {
         if let Some(hard_disk) = hard_disk {
             bus.insert_hdd(0, hard_disk, None);
         }
-        bus.hle_bootstrap(&mut TestCpu::default());
+        run_bootstrap(&mut bus);
         bus
     }
 
@@ -2395,7 +2407,7 @@ mod tests {
         bus.initialize_post_boot_state();
         bus.push_keyboard_scancode(0x70);
         bus.push_keyboard_scancode(0x61);
-        bus.hle_bootstrap(&mut TestCpu::default());
+        run_bootstrap(&mut bus);
 
         assert_eq!(bus.memory.state.ram[0x0536], 0x02, "COPY key status");
         assert_eq!(bus.memory.state.ram[0x0538], 0x01, "SHIFT key status");
@@ -2538,7 +2550,7 @@ mod tests {
                     bus.insert_hdd(0, boot_hard_disk(machine_model), None);
                 }
                 bus.set_boot_device(boot_device);
-                bus.hle_bootstrap(&mut TestCpu::default());
+                run_bootstrap(&mut bus);
 
                 assert_eq!(bus.dos.is_some(), !hard_disk, "{name}");
                 assert_eq!(bus.io_read_byte(0xBE), 0xFB, "{name}");
@@ -2575,13 +2587,19 @@ mod tests {
         for (name, first, second, separate_drives) in [
             ("empty", None, None, [0x90, 0x91]),
             ("2HD in drive 1", Some(&high), None, [0x90, 0x91]),
-            ("2DD in drive 1", Some(&double), None, [0x70, 0x71]),
-            ("2DD in drive 2", None, Some(&double), [0x70, 0x71]),
+            ("2DD in drive 1", Some(&double), None, [0x70, 0x91]),
+            ("2DD in drive 2", None, Some(&double), [0x90, 0x71]),
             (
                 "2HD in drive 1 and 2DD in drive 2",
                 Some(&high),
                 Some(&double),
                 [0x90, 0x71],
+            ),
+            (
+                "2DD in drive 1 and 2HD in drive 2",
+                Some(&double),
+                Some(&high),
+                [0x70, 0x91],
             ),
         ] {
             for (machine_model, devices) in [
@@ -2597,7 +2615,7 @@ mod tests {
                         bus.insert_floppy(drive, floppy.clone(), None);
                     }
                 }
-                bus.hle_bootstrap(&mut TestCpu::default());
+                run_bootstrap(&mut bus);
                 assert_eq!(
                     bus.memory.state.ram[DEVICE_TABLE..DEVICE_TABLE + 3],
                     [devices[0], devices[1], 0x00],

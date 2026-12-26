@@ -355,10 +355,16 @@ pub fn hard_disk_devices(disk_equipment: u16) -> Vec<u8> {
 /// gets the device id that reads its disk.
 pub fn discover_drive_map(memory: &dyn MemoryAccess, disk: &mut dyn DiskIo) -> DriveMap {
     let disk_equipment = memory.read_word(tables::BDA_DISK_EQUIP);
-    let floppies: Vec<u8> = floppy_devices(disk_equipment)
-        .into_iter()
-        .map(|device_id| floppy_disk_device(device_id, disk))
-        .collect();
+    // The equipment word can list a drive in both classes.
+    let mut floppies: Vec<u8> = Vec::new();
+    for device_id in floppy_devices(disk_equipment) {
+        let is_listed = floppies
+            .iter()
+            .any(|floppy| floppy & UNIT_MASK == device_id & UNIT_MASK);
+        if !is_listed {
+            floppies.push(floppy_disk_device(device_id, disk));
+        }
+    }
     let hard_disks = hard_disk_devices(disk_equipment);
     let floppy_has_autoexec = floppies
         .iter()
@@ -509,6 +515,31 @@ mod tests {
         }
     }
 
+    /// Drives that read a disk under the listed DA/UAs.
+    struct DisksAt(&'static [u8]);
+
+    impl DiskIo for DisksAt {
+        fn read_sectors(&mut self, _device_id: u8, _lba: u32, _count: u32) -> Result<Vec<u8>, u8> {
+            Err(0x60)
+        }
+
+        fn write_sectors(&mut self, _device_id: u8, _lba: u32, _data: &[u8]) -> Result<(), u8> {
+            Err(0x60)
+        }
+
+        fn sector_size(&self, device_id: u8) -> Option<u16> {
+            self.0.contains(&device_id).then_some(1024)
+        }
+
+        fn total_sectors(&self, _device_id: u8) -> Option<u32> {
+            None
+        }
+
+        fn drive_geometry(&self, _device_id: u8) -> Option<(u16, u8, u8)> {
+            None
+        }
+    }
+
     /// Returns the drive letters and DA/UAs of a map.
     fn assignment(map: &DriveMap) -> Vec<(u8, Option<u8>)> {
         map.drives()
@@ -544,6 +575,25 @@ mod tests {
     fn floppies_only_start_at_a() {
         let map = discover(FLOPPY_2HD_UNIT_0 | FLOPPY_2HD_UNIT_1);
         assert_eq!(assignment(&map), vec![(0, Some(0x90)), (1, Some(0x91))]);
+    }
+
+    #[test]
+    fn drives_in_both_floppy_classes_get_one_letter_each() {
+        let mut memory = MockMemory::with_extended_memory(0x0010_0000, 0);
+        memory.write_word(tables::BDA_DISK_EQUIP, 0x3003);
+        for (disks, devices) in [
+            ([].as_slice(), [0x90, 0x91]),
+            (&[0x90, 0x71], [0x90, 0x71]),
+            (&[0x70, 0x91], [0x70, 0x91]),
+            (&[0x70, 0x71], [0x70, 0x71]),
+        ] {
+            let map = discover_drive_map(&memory, &mut DisksAt(disks));
+            assert_eq!(
+                assignment(&map),
+                vec![(0, Some(devices[0])), (1, Some(devices[1]))],
+                "{disks:02X?}"
+            );
+        }
     }
 
     #[test]
