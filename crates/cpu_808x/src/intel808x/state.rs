@@ -127,8 +127,8 @@ save_state::runtime_state! {
         t5: bool,
         /// The clock two before the last one was the T4 clock of a bus cycle.
         t6: bool,
-        /// HLT blocks new prefetches. The block ends two clocks after the T4 of a bus cycle that
-        /// completes while the halt ends.
+        /// HLT blocks new prefetches. After the halt the block lasts for the refill delay of the
+        /// queue.
         halt_blocks_prefetch: bool,
         /// The queue holds enough bytes to stop prefetching.
         queue_filled: bool,
