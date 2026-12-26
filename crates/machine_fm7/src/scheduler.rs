@@ -18,10 +18,6 @@ pub(crate) enum EventFm7 {
     TimerIrq,
     /// Sub CPU display NMI.
     SubDisplayNmi,
-    /// FDC motor spin-up completion.
-    FdcMotorOn,
-    /// FDC motor spin-down completion.
-    FdcMotorOff,
     /// FDC seek / command completion.
     FdcSeekComplete,
     /// Beeper one-shot gate off.
@@ -79,8 +75,6 @@ impl EventFm7 {
             Self::Scanline => fm7::VIDEO_SCANLINE,
             Self::TimerIrq => fm7::TIMER_IRQ,
             Self::SubDisplayNmi => fm7::SUB_DISPLAY_NMI,
-            Self::FdcMotorOn => fm7::FDC_MOTOR_ON,
-            Self::FdcMotorOff => fm7::FDC_MOTOR_OFF,
             Self::FdcSeekComplete => fm7::FDC_SEEK_COMPLETE,
             Self::BeepOneShotOff => fm7::BEEPER_ONE_SHOT_OFF,
             Self::SubBusyClearDelay => fm7::SUB_BUSY_CLEAR,
@@ -100,7 +94,7 @@ impl EventFm7 {
 }
 
 /// Number of distinct FM-7 scheduler event kinds.
-const EVENT_COUNT: usize = 20;
+const EVENT_COUNT: usize = 18;
 
 impl EventFm7 {
     /// Event kinds indexed by their discriminant.
@@ -109,8 +103,6 @@ impl EventFm7 {
         EventFm7::Scanline,
         EventFm7::TimerIrq,
         EventFm7::SubDisplayNmi,
-        EventFm7::FdcMotorOn,
-        EventFm7::FdcMotorOff,
         EventFm7::FdcSeekComplete,
         EventFm7::BeepOneShotOff,
         EventFm7::SubBusyClearDelay,

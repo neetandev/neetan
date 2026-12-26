@@ -3,15 +3,17 @@
 //! The MB8877 (WD1793 family) hangs off the main 6809 at `0xFD18-0xFD1F` and moves
 //! sector data one byte at a time through the data register: the base FM-7 has no
 //! DMA, so software polls the `0xFD1F` DRQ line to transfer each byte and the
-//! `0xFD1F` IRQ line / `0xFD18` status for completion. Motor spin-up is deferred
-//! 0.3 s and spin-down 0.05 s after the `0xFD1D` motor bit changes; the controller
-//! only sees the motor once the delay elapses.
+//! `0xFD1F` IRQ line / `0xFD18` status for completion.
+//!
+//! The drives follow the physical model of the 2D drive of the machine. A
+//! command waits for the head and for the sectors on the turning disk. The
+//! `0xFD1D` motor bit switches the motor of the drives directly.
 //!
 //! A disk that replaces another one empties the drive first. A disk inserted
 //! while the machine runs arrives after
 //! `floppy_drive::INSERT_DELAY_REVOLUTIONS` revolutions of the drive. The
 //! MB8877 status reads not ready while the selected drive holds no present
-//! disk.
+//! disk and while the disk does not turn.
 
 use std::path::PathBuf;
 
@@ -21,12 +23,12 @@ use common::{
 };
 use device::{
     floppy::{self, FloppyImage, MountedFloppy},
-    floppy_drive,
-    wd17xx_fdc::{FixedDelayTiming, FixedSeek, WD17XX_PLATFORM_FM7, Wd17xxFdc, Wd17xxTiming},
+    floppy_drive::{self, DriveModel, YD580, YD625},
+    wd17xx_fdc::{RotationalTiming, WD17XX_PLATFORM_FM7, Wd17xxFdc, Wd17xxTiming},
 };
 
 use super::{Fm7Bus, OPEN_BUS};
-use crate::scheduler::EventFm7;
+use crate::{Fm7Model, scheduler::EventFm7};
 
 /// `0xFD18` MB8877 status (read) and command (write) register.
 const PORT_FDC_STATUS_COMMAND: u8 = 0x18;
@@ -52,11 +54,11 @@ const SIDE_READBACK_BASE: u8 = 0xFE;
 
 /// `0xFD1D` write bits selecting the active drive.
 const DRIVE_SELECT_MASK: u8 = 0x03;
-/// `0xFD1D` write bit requesting the motor to spin.
-const MOTOR_REQUEST_BIT: u8 = 0x80;
+/// `0xFD1D` write bit switching the motor on.
+const MOTOR_ON_BIT: u8 = 0x80;
 /// `0xFD1D` read base with the drive-select and motor bits overlaid.
 const DRIVE_MOTOR_READBACK_BASE: u8 = 0x3C;
-/// `0xFD1D` read bit reporting the motor as spinning on a fitted drive.
+/// `0xFD1D` read bit reporting the motor as switched on for a fitted drive.
 const MOTOR_READY_BIT: u8 = 0x80;
 
 /// `0xFD1F` read base; the low six bits always read as one.
@@ -66,27 +68,24 @@ const DRQ_STATUS_BIT: u8 = 0x80;
 /// `0xFD1F` read bit reporting a pending controller interrupt (IRQ).
 const IRQ_STATUS_BIT: u8 = 0x40;
 
-/// Spindle speed of the 2D drive in revolutions per minute. The 2D drive
-/// spins at 300 rpm.
+/// Spindle speed in revolutions per minute that sets the arrival delay of an
+/// inserted disk.
 const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
 
-/// Timing of the MB8877 and its drives. A seek takes the step period of rate 0
-/// at the 1 MHz controller clock of the 2D drives. The sector delay covers the
-/// head settle and the wait for the addressed record.
-const FDC_TIMING: Wd17xxTiming = Wd17xxTiming::FixedDelay(FixedDelayTiming {
-    seek: FixedSeek::WholeSeek(6_000_000),
-    sector_delay_nanoseconds: 15_000_000,
-    revolution_nanoseconds: 200_000_000,
-});
+/// Returns the model of the 2D drives of a machine: the drives of the external
+/// 5.25-inch unit of the FM-7 and the built-in 3.5-inch drives of the FM-77AV.
+const fn drive_model(model: Fm7Model) -> DriveModel {
+    match model {
+        Fm7Model::Fm7 => YD580,
+        Fm7Model::Fm77Av => YD625,
+    }
+}
 
-/// Motor spin-up delay before the controller sees the motor, in microseconds.
-const MOTOR_SPIN_UP_MICROS: u64 = 300_000;
-/// Motor spin-down delay after the motor request clears, in microseconds.
-const MOTOR_SPIN_DOWN_MICROS: u64 = 50_000;
-
-/// Builds the MB8877 controller with the FM-7 wiring.
-pub(super) fn new_fdc(cpu_clock_hz: u32) -> Wd17xxFdc<WD17XX_PLATFORM_FM7> {
-    let mut fdc = Wd17xxFdc::new(cpu_clock_hz, FDC_TIMING);
+/// Builds the MB8877 controller with the FM-7 wiring. The 1 MHz clock of the
+/// controller gives the step periods 6, 12, 20 and 30 ms.
+pub(super) fn new_fdc(model: Fm7Model) -> Wd17xxFdc<WD17XX_PLATFORM_FM7> {
+    let timing = Wd17xxTiming::Rotational(RotationalTiming::fd179x(drive_model(model)));
+    let mut fdc = Wd17xxFdc::new(model.main_clock_hz(), timing);
     // The real WD1793 always asserts its interrupt line on command completion;
     // the FM-7 gates delivery to the CPU with the `0xFD02` bit 4 mask instead. So
     // the chip output stays enabled and `0xFD1F` bit 6 reports the raw line.
@@ -101,16 +100,14 @@ impl<T: TraceSink> Fm7Bus<T> {
         match port {
             PORT_FDC_STATUS_COMMAND => {
                 let value = self.fdc.read_status(now);
-                self.sync_fdc_schedule();
-                self.sync_fdc_interrupt();
+                self.sync_fdc();
                 value
             }
             PORT_FDC_TRACK => self.fdc.read_track_register(),
             PORT_FDC_SECTOR => self.fdc.read_sector_register(),
             PORT_FDC_DATA => {
                 let value = self.fdc.read_data_pio(now);
-                self.sync_fdc_schedule();
-                self.sync_fdc_interrupt();
+                self.sync_fdc();
                 value
             }
             PORT_FDC_SIDE => SIDE_READBACK_BASE | self.fdc_side,
@@ -182,16 +179,10 @@ impl<T: TraceSink> Fm7Bus<T> {
             PORT_FDC_STATUS_COMMAND => {
                 self.fdc.write_command(value, now);
                 self.trace_fdc_read_command(value);
-                self.sync_fdc_schedule();
-                self.sync_fdc_interrupt();
             }
             PORT_FDC_TRACK => self.fdc.write_track_register(value, now),
             PORT_FDC_SECTOR => self.fdc.write_sector_register(value, now),
-            PORT_FDC_DATA => {
-                self.fdc.write_data_pio(value, now);
-                self.sync_fdc_schedule();
-                self.sync_fdc_interrupt();
-            }
+            PORT_FDC_DATA => self.fdc.write_data_pio(value, now),
             PORT_FDC_SIDE => {
                 self.fdc_side = value & SIDE_SELECT_MASK;
                 self.fdc.set_side(self.fdc_side, now);
@@ -200,62 +191,47 @@ impl<T: TraceSink> Fm7Bus<T> {
                 self.fdc_drive_select = value & DRIVE_SELECT_MASK;
                 self.fdc
                     .select_drive(usize::from(self.fdc_drive_select), now);
-                self.request_fdc_motor(value & MOTOR_REQUEST_BIT != 0);
+                self.fdc_motor_on = value & MOTOR_ON_BIT != 0;
+                self.fdc.set_motor(self.fdc_motor_on, now);
             }
             PORT_FDC_UNUSED | PORT_FDC_DRQ_IRQ => {}
             _ => {}
         }
+        self.sync_fdc();
     }
 
     /// The `0xFD1D` readback: drive-select bits over the fixed base, plus the motor
-    /// bit when the motor is requested and the selected drive is fitted. The bit
+    /// bit when the motor is switched on and the selected drive is fitted. The bit
     /// reflects the written control latch immediately; the boot ROM checks it a
     /// few microseconds after switching the motor on and performs the physical
     /// spin-up wait itself.
     fn fdc_drive_motor_readback(&self) -> u8 {
         let mut value = DRIVE_MOTOR_READBACK_BASE | self.fdc_drive_select;
-        if self.fdc_motor_requested && self.fdc_drive_select < self.model().drive_count() {
+        if self.fdc_motor_on && self.fdc_drive_select < self.model().drive_count() {
             value |= MOTOR_READY_BIT;
         }
         value
     }
 
-    /// Requests the motor on or off, scheduling the spin-up/spin-down delay after
-    /// which the controller sees the change. A new request cancels any pending
-    /// transition so rapid toggles do not stack.
-    fn request_fdc_motor(&mut self, requested: bool) {
-        if requested == self.fdc_motor_requested {
-            return;
-        }
-        self.fdc_motor_requested = requested;
-        self.scheduler.cancel(EventFm7::FdcMotorOn);
-        self.scheduler.cancel(EventFm7::FdcMotorOff);
-        if requested {
-            let delay = self.micros_to_main_cycles(MOTOR_SPIN_UP_MICROS);
-            self.scheduler
-                .schedule(EventFm7::FdcMotorOn, self.current_cycle() + delay);
-        } else {
-            let delay = self.micros_to_main_cycles(MOTOR_SPIN_DOWN_MICROS);
-            self.scheduler
-                .schedule(EventFm7::FdcMotorOff, self.current_cycle() + delay);
-        }
+    /// Passes the main clock in effect to the controller and arms its events at
+    /// the cycles of this clock.
+    pub(super) fn follow_main_clock_in_fdc(&mut self) {
+        self.fdc
+            .set_cpu_clock(self.cpu_clock_hz(), self.current_cycle);
+        self.sync_fdc_schedule();
+        self.sync_floppy_arrival_event();
     }
 
-    /// Handles the motor spin-up event: the controller now sees the motor.
-    pub(crate) fn on_fdc_motor_on(&mut self) {
-        self.fdc_motor_on = true;
-        self.fdc.set_motor(true, self.current_cycle);
-    }
-
-    /// Handles the motor spin-down event: the controller now sees the motor stop.
-    pub(crate) fn on_fdc_motor_off(&mut self) {
-        self.fdc_motor_on = false;
-        self.fdc.set_motor(false, self.current_cycle);
+    /// Updates the scheduled task and the interrupt line after an access to the
+    /// controller or a change of its drives.
+    fn sync_fdc(&mut self) {
+        self.sync_fdc_schedule();
+        self.sync_fdc_interrupt();
     }
 
     /// Schedules (or cancels) the controller's next command-completion task or
     /// lost-data deadline.
-    pub(crate) fn sync_fdc_schedule(&mut self) {
+    fn sync_fdc_schedule(&mut self) {
         match self.fdc.next_task_cycle() {
             Some(cycle) => self.scheduler.schedule(EventFm7::FdcSeekComplete, cycle),
             None => self.scheduler.cancel(EventFm7::FdcSeekComplete),
@@ -268,8 +244,7 @@ impl<T: TraceSink> Fm7Bus<T> {
     pub(crate) fn on_fdc_seek_complete(&mut self, now: u64) {
         let outcome = self.fdc.run_task(now);
         debug_assert!(outcome.dma_read.is_none() && outcome.dma_write_len.is_none());
-        self.sync_fdc_schedule();
-        self.sync_fdc_interrupt();
+        self.sync_fdc();
     }
 
     /// Mirrors the controller's interrupt line into the main IRQ controller, where
@@ -315,6 +290,7 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.fdc
             .insert(drive, mounted, self.current_cycle, delay_cycles);
         self.sync_floppy_arrival_event();
+        self.sync_fdc();
     }
 
     /// Returns the floppy image mounted in `drive`, present or on its way.
@@ -340,6 +316,7 @@ impl<T: TraceSink> Fm7Bus<T> {
     pub fn take_floppy(&mut self, drive: usize) -> Option<MountedFloppy> {
         let (mounted, _) = self.fdc.take(drive);
         self.sync_floppy_arrival_event();
+        self.sync_fdc();
         mounted
     }
 
@@ -347,11 +324,12 @@ impl<T: TraceSink> Fm7Bus<T> {
     pub(crate) fn on_floppy_arrival(&mut self) {
         self.fdc.complete_arrivals(self.current_cycle);
         self.sync_floppy_arrival_event();
+        self.sync_fdc();
     }
 
     /// Arms the floppy arrival event at the arrival cycle of the disks on
     /// their way, or cancels it when no disk is on its way.
-    pub(crate) fn sync_floppy_arrival_event(&mut self) {
+    fn sync_floppy_arrival_event(&mut self) {
         match self.fdc.arrival_cycle() {
             Some(cycle) => self.scheduler.schedule(EventFm7::FloppyArrival, cycle),
             None => self.scheduler.cancel(EventFm7::FloppyArrival),
@@ -378,33 +356,112 @@ mod tests {
     use device::floppy::d88::{D88Disk, D88MediaType, D88Sector};
 
     use super::*;
-    use crate::{BootMode, Fm7Model, JoystickPortDevice};
+    use crate::{BootMode, JoystickPortDevice};
 
     /// Machine cycle of the disk swap.
     const SWAP_CYCLE: u64 = 1_000;
 
+    /// Revolution time of the drives in nanoseconds.
+    const REVOLUTION_NANOSECONDS: u64 = 200_000_000;
+
+    /// Time of one byte at 250 kbit/s in nanoseconds.
+    const BYTE_NANOSECONDS: u64 = 32_000;
+
+    /// Data bytes of each sector of the test disks.
+    const SECTOR_BYTES: u64 = 256;
+
     /// MB8877 status bit of a drive without a present disk.
     const STATUS_NOT_READY: u8 = 0x80;
+
+    /// MB8877 status bit of a running command.
+    const STATUS_BUSY: u8 = 0x01;
+
+    /// MB8877 status bit of a write to a protected disk.
+    const STATUS_WRITE_PROTECT: u8 = 0x40;
+
+    /// MB8877 command byte of SEEK at the fastest step rate.
+    const COMMAND_SEEK: u8 = 0x10;
 
     /// MB8877 command byte of READ SECTOR.
     const COMMAND_READ_SECTOR: u8 = 0x80;
 
-    /// Builds a 2D disk with one 256-byte sector on track 0.
-    fn single_sector_image() -> FloppyImage {
-        filled_image(0xA5)
+    /// MB8877 command byte of WRITE SECTOR.
+    const COMMAND_WRITE_SECTOR: u8 = 0xA0;
+
+    /// MB8877 command byte of WRITE TRACK.
+    const COMMAND_WRITE_TRACK: u8 = 0xF0;
+
+    /// `0xFD1D` value that selects drive 0 with the motor on.
+    const SELECT_DRIVE_0: u8 = MOTOR_ON_BIT;
+
+    /// `0xFD1D` value that selects drive 1 with the motor on.
+    const SELECT_DRIVE_1: u8 = MOTOR_ON_BIT | 0x01;
+
+    /// `0xFD93` value that enables the MMR and slows the main clock.
+    const MMR_ENABLE: u8 = 0x80;
+
+    /// Address of the interrupt status register.
+    const IRQ_STATUS: u16 = 0xFD03;
+
+    /// `0xFD03` active-low bit of a pending controller interrupt.
+    const IRQ_STATUS_EXTERNAL: u8 = 0x08;
+
+    /// Every machine with its drives.
+    const MODELS: [Fm7Model; 2] = [Fm7Model::Fm7, Fm7Model::Fm77Av];
+
+    /// Builds a bus without a disk.
+    fn new_bus(model: Fm7Model) -> Fm7Bus {
+        Fm7Bus::new(model, BootMode::Dos, JoystickPortDevice::Joystick, 48_000)
     }
 
-    /// Mounts a disk at power-on, selects drive 0 and swaps the disk in place
+    /// Builds a 2D disk whose track 0 holds the given 256-byte sectors with the
+    /// records from 1 on.
+    fn track_image(contents: &[Vec<u8>], write_protected: bool) -> FloppyImage {
+        let sectors = (1..)
+            .zip(contents)
+            .map(|(record, data)| D88Sector {
+                cylinder: 0,
+                head: 0,
+                record,
+                size_code: 1,
+                sector_count: contents.len() as u16,
+                mfm_flag: 0x00,
+                deleted: 0x00,
+                status: 0x00,
+                reserved: [0; 5],
+                data: data.clone(),
+                source_offset: None,
+            })
+            .collect();
+        FloppyImage::from_d88(D88Disk::from_tracks(
+            String::new(),
+            write_protected,
+            D88MediaType::Disk2D,
+            vec![Some(sectors)],
+        ))
+    }
+
+    /// Builds a 2D disk whose single 256-byte sector on track 0 holds `fill`.
+    fn filled_image(fill: u8) -> FloppyImage {
+        track_image(&[vec![fill; 256]], false)
+    }
+
+    /// Builds a bus with a disk in drive 0 that turns at full speed.
+    fn bus_with_turning_disk(model: Fm7Model, image: FloppyImage) -> Fm7Bus {
+        let mut bus = new_bus(model);
+        bus.insert_floppy_backed(0, image, common::MediaBacking::Ram);
+        bus.fdc_write(PORT_FDC_DRIVE_MOTOR, SELECT_DRIVE_0);
+        let full_speed = cycles(&bus, drive_model(model).spin_up_nanoseconds);
+        advance_to(&mut bus, full_speed);
+        bus
+    }
+
+    /// Mounts a disk at power-on, starts the motor and swaps the disk in place
     /// at [`SWAP_CYCLE`]. Returns the bus and the arrival cycle.
     fn swap_disk() -> (Fm7Bus, u64) {
-        let mut bus = Fm7Bus::new(
-            Fm7Model::Fm7,
-            BootMode::Dos,
-            JoystickPortDevice::Joystick,
-            48_000,
-        );
+        let mut bus = new_bus(Fm7Model::Fm7);
         bus.insert_floppy_backed(0, filled_image(0x55), common::MediaBacking::Ram);
-        bus.fdc_write(PORT_FDC_DRIVE_MOTOR, 0);
+        bus.fdc_write(PORT_FDC_DRIVE_MOTOR, SELECT_DRIVE_0);
         bus.set_current_cycle(SWAP_CYCLE);
         bus.insert_floppy_backed(0, filled_image(0xAA), common::MediaBacking::Ram);
         let arrival = SWAP_CYCLE
@@ -415,52 +472,100 @@ mod tests {
         (bus, arrival)
     }
 
-    /// Returns the armed cycle of the floppy arrival event.
-    fn arrival_event_cycle(bus: &Fm7Bus) -> Option<u64> {
-        bus.scheduler.capture_state().fire_cycles[EventFm7::FloppyArrival as usize]
+    /// Returns the armed cycle of an event.
+    fn event_cycle(bus: &Fm7Bus, event: EventFm7) -> Option<u64> {
+        bus.scheduler.capture_state().fire_cycles[event as usize]
     }
 
-    /// Reads sector 1 of drive 0 and returns its first byte, or `None` when
-    /// the command transfers no data.
-    fn read_first_byte(bus: &mut Fm7Bus) -> Option<u8> {
-        bus.fdc_write(PORT_FDC_SECTOR, 1);
+    /// Returns the machine cycles of a time at the main clock in effect.
+    fn cycles(bus: &Fm7Bus, nanoseconds: u64) -> u64 {
+        nanoseconds * u64::from(bus.cpu_clock_hz()) / 1_000_000_000
+    }
+
+    /// Runs the scheduled events up to `cycle`.
+    fn advance_to(bus: &mut Fm7Bus, cycle: u64) {
+        while let Some(event_cycle) = bus.next_event_cycle().filter(|&event| event <= cycle) {
+            bus.set_current_cycle(event_cycle.max(bus.current_cycle));
+            bus.process_events();
+        }
+        bus.set_current_cycle(cycle);
+    }
+
+    /// Runs the machine to the next data request of the running command.
+    /// Returns `false` when the command ends first.
+    fn run_to_data_request(bus: &mut Fm7Bus) -> bool {
+        let limit = bus.current_cycle + cycles(bus, 3_000_000_000);
+        while bus.fdc_read(PORT_FDC_DRQ_IRQ) & DRQ_STATUS_BIT == 0 {
+            if bus.fdc_read(PORT_FDC_STATUS_COMMAND) & STATUS_BUSY == 0 {
+                return false;
+            }
+            let cycle = [bus.fdc.next_drq_cycle(), bus.next_event_cycle()]
+                .into_iter()
+                .flatten()
+                .min()
+                .expect("the scanline is scheduled");
+            assert!(cycle < limit, "the command never ends");
+            advance_to(bus, cycle);
+        }
+        true
+    }
+
+    /// Reads the bytes of the running command up to its end.
+    fn read_transfer(bus: &mut Fm7Bus) -> Vec<u8> {
+        let mut data = Vec::new();
+        while run_to_data_request(bus) {
+            data.push(bus.fdc_read(PORT_FDC_DATA));
+        }
+        data
+    }
+
+    /// Writes the bytes of the running command up to its end. Zeros follow the
+    /// last byte of `data`. Returns the count of the requested bytes.
+    fn write_transfer(bus: &mut Fm7Bus, data: &[u8]) -> usize {
+        let mut count = 0;
+        while run_to_data_request(bus) {
+            bus.fdc_write(PORT_FDC_DATA, data.get(count).copied().unwrap_or(0));
+            count += 1;
+        }
+        count
+    }
+
+    /// Starts READ SECTOR on the selected drive.
+    fn start_sector_read(bus: &mut Fm7Bus, record: u8) {
+        bus.fdc_write(PORT_FDC_SECTOR, record);
         bus.fdc_write(PORT_FDC_STATUS_COMMAND, COMMAND_READ_SECTOR);
-        let task_cycle = bus
-            .fdc
-            .next_task_cycle()
-            .expect("the read sector task is scheduled");
-        bus.set_current_cycle(task_cycle);
-        bus.process_events();
-        let first_byte_cycle = bus.fdc.next_drq_cycle()?;
-        bus.set_current_cycle(first_byte_cycle);
-        Some(bus.fdc_read(PORT_FDC_DATA))
     }
 
-    /// Asserts that drive 0 reports no present disk.
-    fn assert_drive_empty(bus: &mut Fm7Bus) {
+    /// Reads a sector of the selected drive. The data is empty when the command
+    /// transfers none.
+    fn read_sector(bus: &mut Fm7Bus, record: u8) -> Vec<u8> {
+        start_sector_read(bus, record);
+        read_transfer(bus)
+    }
+
+    /// Asserts that the selected drive reads not ready and transfers no data.
+    fn assert_drive_not_ready(bus: &mut Fm7Bus) {
         assert_ne!(bus.fdc_read(PORT_FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
-        assert_eq!(read_first_byte(bus), None);
+        assert!(read_sector(bus, 1).is_empty());
         assert_ne!(bus.fdc_read(PORT_FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
     }
 
     /// Advances to the arrival cycle and asserts the readable new disk.
     fn assert_new_disk_arrives(bus: &mut Fm7Bus, arrival: u64) {
-        bus.set_current_cycle(arrival - 1);
-        bus.process_events();
+        advance_to(bus, arrival - 1);
         assert_ne!(bus.fdc_read(PORT_FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
 
-        bus.set_current_cycle(arrival);
-        bus.process_events();
-        assert_eq!(arrival_event_cycle(bus), None);
+        advance_to(bus, arrival);
+        assert_eq!(event_cycle(bus, EventFm7::FloppyArrival), None);
         assert_eq!(bus.fdc_read(PORT_FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
-        assert_eq!(read_first_byte(bus), Some(0xAA));
+        assert_eq!(read_sector(bus, 1), vec![0xAA; 256]);
     }
 
     #[test]
     fn swap_hides_the_new_disk_until_it_arrives() {
         let (mut bus, arrival) = swap_disk();
-        assert_eq!(arrival_event_cycle(&bus), Some(arrival));
-        assert_drive_empty(&mut bus);
+        assert_eq!(event_cycle(&bus, EventFm7::FloppyArrival), Some(arrival));
+        assert_drive_not_ready(&mut bus);
         assert_eq!(
             bus.floppy_image_bytes(0),
             Some(filled_image(0xAA).to_bytes()),
@@ -473,11 +578,10 @@ mod tests {
     fn eject_during_the_arrival_keeps_the_drive_empty() {
         let (mut bus, arrival) = swap_disk();
         bus.eject_floppy(0);
-        assert_eq!(arrival_event_cycle(&bus), None);
+        assert_eq!(event_cycle(&bus, EventFm7::FloppyArrival), None);
 
-        bus.set_current_cycle(arrival);
-        bus.process_events();
-        assert_drive_empty(&mut bus);
+        advance_to(&mut bus, arrival);
+        assert_drive_not_ready(&mut bus);
         assert_eq!(bus.floppy_image_bytes(0), None);
     }
 
@@ -488,57 +592,22 @@ mod tests {
             .capture_runtime_state()
             .expect("capture of the bus state");
         state.scheduler.fire_cycles[EventFm7::FloppyArrival as usize] = None;
-        bus.set_current_cycle(arrival);
-        bus.process_events();
-        assert_eq!(arrival_event_cycle(&bus), None);
+        advance_to(&mut bus, arrival);
+        assert_eq!(event_cycle(&bus, EventFm7::FloppyArrival), None);
 
         bus.restore_runtime_state(state)
             .expect("restore of the bus state");
-        assert_eq!(arrival_event_cycle(&bus), Some(arrival));
+        assert_eq!(event_cycle(&bus, EventFm7::FloppyArrival), Some(arrival));
         assert_new_disk_arrives(&mut bus, arrival);
-    }
-
-    /// Builds a 2D disk whose single 256-byte sector on track 0 holds `fill`.
-    fn filled_image(fill: u8) -> FloppyImage {
-        let sector = D88Sector {
-            cylinder: 0,
-            head: 0,
-            record: 1,
-            size_code: 1,
-            sector_count: 1,
-            mfm_flag: 0x00,
-            deleted: 0x00,
-            status: 0x00,
-            reserved: [0; 5],
-            data: vec![fill; 256],
-            source_offset: None,
-        };
-        FloppyImage::from_d88(D88Disk::from_tracks(
-            String::new(),
-            false,
-            D88MediaType::Disk2D,
-            vec![Some(vec![sector])],
-        ))
     }
 
     #[test]
     fn guest_sector_read_records_floppy_activity_until_taken() {
-        let mut bus = Fm7Bus::new(
-            Fm7Model::Fm7,
-            BootMode::Dos,
-            JoystickPortDevice::Joystick,
-            48_000,
-        );
-        bus.insert_floppy_backed(0, single_sector_image(), common::MediaBacking::Ram);
-        bus.fdc_write(PORT_FDC_SECTOR, 1);
-        bus.fdc_write(PORT_FDC_STATUS_COMMAND, 0x80);
+        let mut bus = bus_with_turning_disk(Fm7Model::Fm7, filled_image(0xA5));
+        start_sector_read(&mut bus, 1);
         assert!(bus.take_drive_activity().is_idle());
 
-        let task_cycle = bus
-            .fdc
-            .next_task_cycle()
-            .expect("the read sector task is scheduled");
-        bus.on_fdc_seek_complete(task_cycle);
+        assert!(run_to_data_request(&mut bus));
         assert_eq!(
             bus.take_drive_activity(),
             common::DriveActivity {
@@ -547,5 +616,217 @@ mod tests {
             }
         );
         assert!(bus.take_drive_activity().is_idle());
+    }
+
+    #[test]
+    fn a_sector_passes_the_head_once_per_revolution_at_every_main_clock() {
+        for (model, mmr_control) in [
+            (Fm7Model::Fm7, 0),
+            (Fm7Model::Fm77Av, 0),
+            (Fm7Model::Fm77Av, MMR_ENABLE),
+        ] {
+            let mut bus = bus_with_turning_disk(model, filled_image(0xA5));
+            bus.write_mmr_control(mmr_control);
+            let mut request_cycles = Vec::new();
+            for _ in 0..2 {
+                start_sector_read(&mut bus, 1);
+                while run_to_data_request(&mut bus) {
+                    request_cycles.push(bus.current_cycle);
+                    bus.fdc_read(PORT_FDC_DATA);
+                }
+            }
+            assert_eq!(request_cycles.len() as u64, 2 * SECTOR_BYTES);
+            let sector = request_cycles[255] - request_cycles[0];
+            let revolution = request_cycles[256] - request_cycles[0];
+            let sector_time = (SECTOR_BYTES - 1) * BYTE_NANOSECONDS;
+            assert!(sector.abs_diff(cycles(&bus, sector_time)) <= 1);
+            assert!(revolution.abs_diff(cycles(&bus, REVOLUTION_NANOSECONDS)) <= 1);
+        }
+    }
+
+    #[test]
+    fn a_clock_change_during_a_transfer_keeps_the_speed_of_the_disk() {
+        let mut bus = bus_with_turning_disk(Fm7Model::Fm77Av, filled_image(0xA5));
+        bus.write_mmr_control(MMR_ENABLE);
+        start_sector_read(&mut bus, 1);
+        assert!(run_to_data_request(&mut bus));
+        let slow_start = bus.current_cycle;
+        for _ in 0..100 {
+            assert!(run_to_data_request(&mut bus));
+            bus.fdc_read(PORT_FDC_DATA);
+        }
+        let slow_cycles = bus.current_cycle - slow_start;
+        assert!(slow_cycles.abs_diff(cycles(&bus, 99 * BYTE_NANOSECONDS)) <= 1);
+
+        bus.write_mmr_control(0);
+        let next_byte = bus.current_cycle + cycles(&bus, BYTE_NANOSECONDS);
+        assert!(run_to_data_request(&mut bus));
+        assert!(bus.current_cycle.abs_diff(next_byte) <= 2);
+        let lost_data = event_cycle(&bus, EventFm7::FdcSeekComplete).expect("the byte has an end");
+        let period = cycles(&bus, BYTE_NANOSECONDS);
+        assert!(lost_data.abs_diff(bus.current_cycle + period) <= 1);
+        assert_eq!(read_transfer(&mut bus).len(), 156);
+        assert_eq!(bus.fdc_read(PORT_FDC_STATUS_COMMAND), 0);
+    }
+
+    #[test]
+    fn a_clock_change_adapts_the_arrival_of_a_disk() {
+        let mut bus = bus_with_turning_disk(Fm7Model::Fm77Av, filled_image(0x55));
+        bus.insert_floppy_backed(0, filled_image(0xAA), common::MediaBacking::Ram);
+        let half = cycles(&bus, REVOLUTION_NANOSECONDS * 3 / 2);
+        let change = bus.current_cycle + half;
+        advance_to(&mut bus, change);
+        bus.write_mmr_control(MMR_ENABLE);
+        let arrival = event_cycle(&bus, EventFm7::FloppyArrival).expect("the disk arrives");
+        let expected = change + cycles(&bus, REVOLUTION_NANOSECONDS * 3 / 2);
+        assert!(arrival.abs_diff(expected) <= 2);
+        assert_new_disk_arrives(&mut bus, arrival);
+    }
+
+    #[test]
+    fn a_restored_state_continues_a_transfer_at_the_slow_clock() {
+        let mut bus = bus_with_turning_disk(Fm7Model::Fm77Av, filled_image(0xA5));
+        bus.write_mmr_control(MMR_ENABLE);
+        start_sector_read(&mut bus, 1);
+        assert!(run_to_data_request(&mut bus));
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        let scheduler = bus.scheduler.capture_state();
+        assert_eq!(read_transfer(&mut bus), vec![0xA5; 256]);
+        let end = bus.current_cycle;
+
+        bus.write_mmr_control(0);
+        bus.restore_runtime_state(state)
+            .expect("restore of the bus state");
+        assert_eq!(
+            bus.scheduler.capture_state().fire_cycles,
+            scheduler.fire_cycles
+        );
+        assert_eq!(read_transfer(&mut bus), vec![0xA5; 256]);
+        assert_eq!(bus.current_cycle, end);
+    }
+
+    #[test]
+    fn a_seek_steps_at_the_rates_of_the_1_mhz_clock() {
+        for (rate, period) in [(0, 6), (1, 12), (2, 20), (3, 30)] {
+            let mut bus = bus_with_turning_disk(Fm7Model::Fm77Av, filled_image(0xA5));
+            let start = bus.current_cycle;
+            bus.fdc_write(PORT_FDC_DATA, 3);
+            bus.fdc_write(PORT_FDC_STATUS_COMMAND, COMMAND_SEEK | rate);
+            let steps = cycles(&bus, 3 * period * 1_000_000);
+            advance_to(&mut bus, start + steps);
+            assert_ne!(bus.fdc_read(PORT_FDC_STATUS_COMMAND) & STATUS_BUSY, 0);
+            let setup = cycles(&bus, 30_000);
+            advance_to(&mut bus, start + steps + setup);
+            assert_ne!(bus.fdc_read(PORT_FDC_DRQ_IRQ) & IRQ_STATUS_BIT, 0);
+            assert_eq!(bus.fdc_read(PORT_FDC_STATUS_COMMAND) & STATUS_BUSY, 0);
+            assert_eq!(bus.fdc_read(PORT_FDC_TRACK), 3);
+        }
+    }
+
+    #[test]
+    fn guest_writes_one_sector_of_the_disk_in_drive_1() {
+        let original = [vec![0x11; 256], vec![0x22; 256], vec![0x33; 256]];
+        let written: Vec<u8> = (0..=255).collect();
+        for model in MODELS {
+            let mut bus = bus_with_turning_disk(model, track_image(&original, false));
+            bus.insert_floppy_backed(1, track_image(&original, false), common::MediaBacking::Ram);
+            let arrival = event_cycle(&bus, EventFm7::FloppyArrival).expect("the disk arrives");
+            advance_to(&mut bus, arrival);
+            bus.fdc_write(PORT_FDC_DRIVE_MOTOR, SELECT_DRIVE_1);
+            bus.fdc_write(PORT_FDC_SECTOR, 2);
+            bus.fdc_write(PORT_FDC_STATUS_COMMAND, COMMAND_WRITE_SECTOR);
+
+            assert_eq!(write_transfer(&mut bus, &written), written.len());
+            assert_eq!(bus.fdc_read(PORT_FDC_STATUS_COMMAND), 0);
+            assert_eq!(read_sector(&mut bus, 2), written);
+            assert_eq!(read_sector(&mut bus, 3), original[2]);
+            assert_eq!(
+                bus.floppy_image_bytes(0),
+                Some(track_image(&original, false).to_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn guest_formats_a_track_and_reads_its_last_sector() {
+        let mut stream = vec![0x4E; 80];
+        for record in 1..=16 {
+            stream.extend([0x00; 12]);
+            stream.extend([0xF5, 0xF5, 0xF5, 0xFE, 0, 0, record, 1, 0xF7]);
+            stream.extend([0x4E; 22]);
+            stream.extend([0x00; 12]);
+            stream.extend([0xF5, 0xF5, 0xF5, 0xFB]);
+            stream.extend([record; 256]);
+            stream.push(0xF7);
+            stream.extend([0x4E; 54]);
+        }
+        for model in MODELS {
+            let mut bus = bus_with_turning_disk(model, filled_image(0xA5));
+            bus.fdc_write(PORT_FDC_STATUS_COMMAND, COMMAND_WRITE_TRACK);
+            assert_eq!(write_transfer(&mut bus, &stream), 6250);
+            assert_eq!(bus.fdc_read(PORT_FDC_STATUS_COMMAND), 0);
+            assert_eq!(read_sector(&mut bus, 16), vec![16; 256]);
+        }
+    }
+
+    #[test]
+    fn a_waiting_sector_read_continues_on_the_swapped_disk() {
+        let mut bus = bus_with_turning_disk(Fm7Model::Fm7, filled_image(0x55));
+        start_sector_read(&mut bus, 1);
+        let swap = bus.current_cycle + cycles(&bus, 20_000_000);
+        advance_to(&mut bus, swap);
+        bus.eject_floppy(0);
+        assert_eq!(event_cycle(&bus, EventFm7::FdcSeekComplete), None);
+        bus.insert_floppy_backed(0, filled_image(0xAA), common::MediaBacking::Ram);
+        assert_eq!(read_transfer(&mut bus), vec![0xAA; 256]);
+    }
+
+    #[test]
+    fn a_waiting_write_ends_with_an_interrupt_on_a_protected_disk() {
+        let mut bus = bus_with_turning_disk(Fm7Model::Fm7, filled_image(0x55));
+        bus.fdc_write(PORT_FDC_SECTOR, 9);
+        bus.fdc_write(PORT_FDC_STATUS_COMMAND, COMMAND_WRITE_SECTOR);
+        let swap = bus.current_cycle + cycles(&bus, 20_000_000);
+        advance_to(&mut bus, swap);
+        let protected = track_image(&[vec![0xAA; 256]], true);
+        bus.insert_floppy_backed(0, protected, common::MediaBacking::Ram);
+        let arrival = event_cycle(&bus, EventFm7::FloppyArrival).expect("the disk arrives");
+        advance_to(&mut bus, arrival);
+        assert_eq!(bus.read_byte(IRQ_STATUS).0 & IRQ_STATUS_EXTERNAL, 0);
+        let status = bus.fdc_read(PORT_FDC_STATUS_COMMAND);
+        assert_eq!(
+            status & (STATUS_WRITE_PROTECT | STATUS_BUSY),
+            STATUS_WRITE_PROTECT
+        );
+    }
+
+    #[test]
+    fn a_register_write_schedules_the_running_search_again() {
+        let contents = [vec![0x11; 256], vec![0x22; 256]];
+        let mut bus = bus_with_turning_disk(Fm7Model::Fm7, track_image(&contents, false));
+        start_sector_read(&mut bus, 9);
+        let searching = bus.current_cycle + cycles(&bus, 20_000_000);
+        advance_to(&mut bus, searching);
+        let search_end = event_cycle(&bus, EventFm7::FdcSeekComplete);
+        bus.fdc_write(PORT_FDC_SECTOR, 2);
+        assert!(event_cycle(&bus, EventFm7::FdcSeekComplete) < search_end);
+        assert_eq!(read_transfer(&mut bus), contents[1]);
+    }
+
+    #[test]
+    fn the_drive_reads_ready_until_its_disk_stops() {
+        for model in MODELS {
+            let mut bus = bus_with_turning_disk(model, filled_image(0xA5));
+            bus.fdc_write(PORT_FDC_DRIVE_MOTOR, 0);
+            assert_eq!(bus.fdc_read(PORT_FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
+            let coast_down = cycles(&bus, drive_model(model).coast_down_nanoseconds);
+            let stopped = bus.current_cycle + coast_down + 1;
+            advance_to(&mut bus, stopped);
+            assert_drive_not_ready(&mut bus);
+            bus.fdc_write(PORT_FDC_DRIVE_MOTOR, SELECT_DRIVE_0);
+            assert_eq!(read_sector(&mut bus, 1), vec![0xA5; 256]);
+        }
     }
 }

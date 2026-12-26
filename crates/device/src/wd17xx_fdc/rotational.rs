@@ -38,8 +38,8 @@ use crate::{
         DriveModel, FloppyDrive, FloppyDriveState, MAX_STATE_TIME_OR_POSITION, MediaDensity,
         POSITION_UNITS_PER_REVOLUTION, Spindle, StepDirection, TrackEncoding,
         disk_access::{
-            AccessMode, DiskTrack, DriveWait, HeadLoad, PassingId, clock_cycles_to_nanoseconds,
-            index_position, nanoseconds_to_clock_cycle, recorded_access_mode, recorded_density,
+            AccessMode, DiskTrack, DriveWait, HeadLoad, PassingId, index_position,
+            recorded_access_mode, recorded_density,
         },
     },
 };
@@ -501,7 +501,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
 
     /// Converts a machine cycle to drive time.
     pub(super) fn drive_time(&self, cycle: u64) -> u64 {
-        clock_cycles_to_nanoseconds(cycle, self.cpu_clock_hz)
+        self.clock.time_at(cycle)
     }
 
     /// Returns the selected drive.
@@ -566,7 +566,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         let position = index_position(signal_position(drive, self.drive_time(now)), 1);
         self.spindle()
             .time_at_position(position)
-            .map(|time| nanoseconds_to_clock_cycle(time, self.cpu_clock_hz))
+            .map(|time| self.clock.cycle_at(time))
     }
 
     /// Switches the spindles of the physical drives at cycle `now`.
@@ -651,10 +651,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         if access.step == CommandStep::Idle {
             return None;
         }
-        access
-            .wait
-            .due()
-            .map(|time| nanoseconds_to_clock_cycle(time, self.cpu_clock_hz))
+        access.wait.due().map(|time| self.clock.cycle_at(time))
     }
 
     /// Cycle that lies `bytes` byte times after the data request of the current
@@ -675,7 +672,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         };
         self.spindle()
             .time_at_position(position)
-            .map(|time| nanoseconds_to_clock_cycle(time, self.cpu_clock_hz))
+            .map(|time| self.clock.cycle_at(time))
     }
 
     /// Returns the bytes of the field under transfer.
@@ -2335,6 +2332,111 @@ mod tests {
                 assert_eq!(finish(&mut fdc), expected, "{command:02X}");
             }
         }
+    }
+
+    /// Clock rates of the tests with a changing clock.
+    const CHANGING_CLOCK_HZ: [u32; 3] = [CLOCK_HZ, 2 * CLOCK_HZ, 700_000];
+
+    /// Runs the tasks and reads the bytes up to the drive time `end`. The clock
+    /// changes to the next one of `clocks` after each `period` cycles. Returns the
+    /// drive times of the read bytes, of the interrupts and of the disk arrivals.
+    fn run_with_clocks(fdc: &mut ByteFdc, clocks: &[u32], period: u64, end: u64) -> Vec<u64> {
+        let mut events = Vec::new();
+        let mut now = 0;
+        for &clock_hz in clocks.iter().cycle() {
+            let time = fdc.drive_time(now);
+            if time > end {
+                break;
+            }
+            fdc.set_cpu_clock(clock_hz, now);
+            assert_eq!(fdc.drive_time(now), time);
+            let change = now + period;
+            loop {
+                let request = fdc.next_drq_cycle().filter(|_| fdc.pio_read_active());
+                let cycles = [fdc.next_task_cycle(), fdc.arrival_cycle(), request];
+                let Some(cycle) = cycles.into_iter().flatten().min() else {
+                    break;
+                };
+                if cycle >= change {
+                    break;
+                }
+                let cycle = cycle.max(now);
+                if fdc.arrival_cycle().is_some_and(|arrival| arrival <= cycle) {
+                    fdc.complete_arrivals(cycle);
+                    events.push(fdc.drive_time(cycle));
+                } else if request.is_some_and(|request| request <= cycle) {
+                    fdc.read_data_pio(cycle);
+                    events.push(fdc.drive_time(cycle));
+                } else {
+                    fdc.run_task(cycle);
+                }
+                if std::mem::take(&mut fdc.irq_pending) {
+                    events.push(fdc.drive_time(cycle));
+                }
+            }
+            now = change;
+        }
+        events
+    }
+
+    #[test]
+    fn the_drive_keeps_its_time_while_the_clock_changes() {
+        let sectors = || vec![vec![sector(0, 1, 256), sector(0, 2, 256)]; 3];
+        for command in [0x90, 0x14, 0xC0, 0xE0, 0xD4, 0xD8] {
+            let run = |clocks: &[u32], period: u64| {
+                let mut fdc = controller(sectors());
+                fdc.set_irq_enable(true);
+                fdc.write_data_register(2);
+                fdc.write_command(command, 1);
+                let events = run_with_clocks(&mut fdc, clocks, period, 2_500_000_000);
+                (events, fdc.status, fdc.selected_drive().resting_cylinder())
+            };
+            let constant = run(&[CLOCK_HZ], 1_000);
+            assert!(!constant.0.is_empty());
+            for period in [50, 997, 123_457] {
+                let changing = run(&CHANGING_CLOCK_HZ, period);
+                assert_eq!((changing.1, changing.2), (constant.1, constant.2));
+                assert_eq!(changing.0.len(), constant.0.len(), "{command:02X}");
+                for (&changing, &constant) in changing.0.iter().zip(&constant.0) {
+                    // Each clock change rounds the time by one nanosecond. The
+                    // fastest clock counts a period in 500 ns a cycle.
+                    let clock_changes = constant / (period * 500);
+                    assert!(
+                        changing.abs_diff(constant) <= 3_000 + clock_changes,
+                        "{command:02X}: {changing} is not {constant}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_disk_arrives_at_its_time_while_the_clock_changes() {
+        let arrival = |clocks: &[u32]| {
+            let mut fdc = controller_with_sector();
+            let mounted = disk(D88MediaType::Disk2D, vec![vec![sector(0, 1, 256)]]);
+            fdc.insert(0, mounted, 1, 3 * REVOLUTION);
+            run_with_clocks(&mut fdc, clocks, 100, 700_000_000)
+        };
+        let constant = arrival(&[CLOCK_HZ]);
+        let changing = arrival(&CHANGING_CLOCK_HZ);
+        assert_eq!([constant.len(), changing.len()], [1, 1]);
+        assert!(changing[0].abs_diff(constant[0]) <= 10_000);
+    }
+
+    #[test]
+    fn a_state_holds_the_changed_clock() {
+        let mut fdc = controller_with_sector();
+        fdc.write_command(0x80, 1);
+        fdc.set_cpu_clock(700_000, 300_000);
+        let state = fdc.capture_state().expect("capture of the state");
+        let request = run_to_transfer(&mut fdc);
+        fdc.set_cpu_clock(CLOCK_HZ, request);
+
+        fdc.restore_state(state.clone(), 300_000)
+            .expect("the state is valid");
+        assert_eq!(run_to_transfer(&mut fdc), request);
+        assert!(fdc.restore_state(state, 299_999).is_err());
     }
 
     #[test]

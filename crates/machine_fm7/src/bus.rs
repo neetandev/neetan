@@ -213,7 +213,6 @@ pub(crate) struct Fm7BusState {
     fdc_side: u8,
     fdc_drive_select: u8,
     fdc_motor_on: bool,
-    fdc_motor_requested: bool,
     cassette: device::cassette::CassetteDeckState,
     kanji: device::kanji_rom_fm7::KanjiRomState,
     video: device::video_fm7::VideoState,
@@ -310,10 +309,8 @@ pub struct Fm7Bus<T: TraceSink = NoTrace> {
     fdc_side: u8,
     /// Selected drive index latched by `0xFD1D` (two bits).
     fdc_drive_select: u8,
-    /// Whether the controller currently sees the motor spinning (post spin-up).
+    /// Motor bit latched by `0xFD1D`.
     fdc_motor_on: bool,
-    /// Last motor state requested by `0xFD1D` bit 7, tracked to detect changes.
-    fdc_motor_requested: bool,
     /// Cassette data recorder gated by `0xFD00` and sampled through `0xFD02`.
     cassette: CassetteDeck,
     /// JIS level-1 kanji ROM addressed through `0xFD20-0xFD23`.
@@ -454,11 +451,10 @@ impl<T: TraceSink> Fm7Bus<T> {
             beeper_continuous_gate: false,
             beeper_one_shot_active: false,
             joystick_port_a: sound::JOYSTICK_IDLE,
-            fdc: fdc::new_fdc(model.main_clock_hz()),
+            fdc: fdc::new_fdc(model),
             fdc_side: 0,
             fdc_drive_select: 0,
             fdc_motor_on: false,
-            fdc_motor_requested: false,
             cassette: CassetteDeck::new(),
             kanji: KanjiRom::new(),
             video: VideoState::new(),
@@ -582,7 +578,6 @@ impl<T: TraceSink> Fm7Bus<T> {
             fdc_side: self.fdc_side,
             fdc_drive_select: self.fdc_drive_select,
             fdc_motor_on: self.fdc_motor_on,
-            fdc_motor_requested: self.fdc_motor_requested,
             cassette: self.cassette.capture_state(),
             kanji: self.kanji.capture_state(),
             video: self.video.clone(),
@@ -676,7 +671,6 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.fdc_side = state.fdc_side;
         self.fdc_drive_select = state.fdc_drive_select;
         self.fdc_motor_on = state.fdc_motor_on;
-        self.fdc_motor_requested = state.fdc_motor_requested;
         self.kanji.restore_state(state.kanji);
         self.video = state.video;
         self.alu = state.alu;
@@ -685,7 +679,7 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.frame_number = state.frame_number;
         self.scanline = state.scanline;
         self.frame_start_cycle = state.frame_start_cycle;
-        self.sync_floppy_arrival_event();
+        self.follow_main_clock_in_fdc();
         Ok(())
     }
 
@@ -1029,8 +1023,6 @@ impl<T: TraceSink> Fm7Bus<T> {
                     }
                 }
                 EventFm7::BeepOneShotOff => self.end_beep_one_shot(),
-                EventFm7::FdcMotorOn => self.on_fdc_motor_on(),
-                EventFm7::FdcMotorOff => self.on_fdc_motor_off(),
                 EventFm7::FdcSeekComplete => self.on_fdc_seek_complete(self.current_cycle),
                 EventFm7::OpnTimerA => self.on_opn_timer(0),
                 EventFm7::OpnTimerB => self.on_opn_timer(1),
@@ -1460,10 +1452,12 @@ impl<T: TraceSink> Fm7Bus<T> {
 
     /// Records a main-clock change: the sub credit remainder is expressed in the
     /// old main-clock units, so it is dropped and the machine is asked to
-    /// re-anchor its sub cycle target on the next slice.
+    /// re-anchor its sub cycle target on the next slice. The floppy controller
+    /// takes the new clock.
     fn note_main_clock_change(&mut self) {
         self.sub_clock_credit = 0;
         self.clock_reanchor_pending = true;
+        self.follow_main_clock_in_fdc();
     }
 
     /// Returns and clears the pending main-clock re-anchor request.
