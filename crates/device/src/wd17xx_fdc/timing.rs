@@ -31,8 +31,8 @@ pub struct RotationalTiming {
 }
 
 impl RotationalTiming {
-    /// Creates the timing of an FD179x or MB8877 whose clock follows the data
-    /// rates of `drive`.
+    /// Creates the timing of an FD179x, WD279x or MB8877 whose clock follows the
+    /// data rates of `drive`.
     pub const fn fd179x(drive: DriveModel) -> Self {
         Self {
             high_density: Wd17xxLatencies::fd179x(
@@ -72,7 +72,7 @@ pub struct Wd17xxLatencies {
 }
 
 impl Wd17xxLatencies {
-    /// Calculates the latencies of an FD179x or MB8877 at `clock_hz`.
+    /// Calculates the latencies of an FD179x, WD279x or MB8877 at `clock_hz`.
     ///
     /// The data sheets state the times at 2 MHz:
     ///

@@ -1,11 +1,15 @@
 //! Sony WD2793 disk-system glue.
 //!
+//! The drives follow the physical model of a 3.5-inch drive. A command waits
+//! for the head and for the sectors on the turning disk.
+//!
 //! A disk that replaces another one empties the drive first. A disk inserted
 //! while the machine runs arrives after
 //! `floppy_drive::INSERT_DELAY_REVOLUTIONS` revolutions of the drive. The
-//! drive reads not ready while it holds no present disk, and the disk change
-//! latch of `0x3FFD` bit 2 records each removal and runtime arrival until the
-//! guest reads it.
+//! READY input of the WD2793 is wired to the drive. The status reads not ready
+//! while the selected drive holds no present disk and while the disk does not
+//! turn. The disk change latch of `0x3FFD` bit 2 records each removal and
+//! runtime arrival until the guest reads it.
 
 use std::path::PathBuf;
 
@@ -15,8 +19,8 @@ use common::{
 };
 use device::{
     floppy::{self, FloppyImage, MountedFloppy},
-    floppy_drive,
-    wd17xx_fdc::{FixedDelayTiming, FixedSeek, Wd17xxTiming},
+    floppy_drive::{self, MFD11W},
+    wd17xx_fdc::{RotationalTiming, Wd17xxTiming},
 };
 
 use super::{MsxBus, OPEN_BUS};
@@ -43,17 +47,15 @@ const DRIVE_CONTROL_SELECT_MASK: u8 = 0x03;
 /// Drive-control readback bit that reads one while no disk change is latched.
 const DRIVE_CONTROL_NO_DISK_CHANGE: u8 = 0x04;
 
-/// Spindle speed of the Sony 3.5-inch 2DD drive in revolutions per minute.
-/// The 2DD drive spins at 300 rpm.
+/// Spindle speed in revolutions per minute that sets the arrival delay of an
+/// inserted disk.
 const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
 
-/// Timing of the WD2793 and its drives. The step periods belong to the rates 0
-/// to 3. The sector delay covers the wait for the addressed record.
-pub(super) const FDC_TIMING: Wd17xxTiming = Wd17xxTiming::FixedDelay(FixedDelayTiming {
-    seek: FixedSeek::EachStep([6_000_000, 12_000_000, 20_000_000, 30_000_000]),
-    sector_delay_nanoseconds: 15_000_000,
-    revolution_nanoseconds: 200_000_000,
-});
+/// Timing of the WD2793 with Sony 3.5-inch 2DD drives. The 1 MHz clock of the
+/// controller gives the step periods 6, 12, 20 and 30 ms. The HB-F1XD has the
+/// MFD-11W drive. The HB-F1XDJ is assumed to have the same drive.
+pub(super) const FDC_TIMING: Wd17xxTiming =
+    Wd17xxTiming::Rotational(RotationalTiming::fd179x(MFD11W));
 
 /// Time the drive motor keeps running after the motor latch clears.
 const MOTOR_OFF_DELAY_NANOSECONDS: u64 = 4_000_000_000;
@@ -241,6 +243,7 @@ impl<T: TraceSink> MsxBus<T> {
             controller.insert(drive, mounted, now, delay_cycles);
         }
         self.sync_floppy_arrival_event();
+        self.sync_fdc_schedule();
     }
 
     /// Returns the floppy image mounted in a built-in drive, present or on
@@ -273,6 +276,7 @@ impl<T: TraceSink> MsxBus<T> {
             .as_mut()
             .and_then(|controller| controller.take(drive).0);
         self.sync_floppy_arrival_event();
+        self.sync_fdc_schedule();
         mounted
     }
 
@@ -283,6 +287,7 @@ impl<T: TraceSink> MsxBus<T> {
             controller.complete_arrivals(now);
         }
         self.sync_floppy_arrival_event();
+        self.sync_fdc_schedule();
     }
 
     /// Arms the floppy arrival event at the arrival cycle of the disks on
@@ -376,13 +381,7 @@ mod tests {
         bus.fdc_write(FDC_STATUS_COMMAND, 0x80);
         assert!(bus.take_drive_activity().is_idle());
 
-        let task_cycle = bus
-            .fdc
-            .as_ref()
-            .and_then(|controller| controller.next_task_cycle())
-            .expect("the read sector task is scheduled");
-        bus.set_current_cycle(task_cycle);
-        bus.run_fdc_task(task_cycle);
+        assert!(run_to_data_request(&mut bus));
         assert_eq!(
             bus.take_drive_activity(),
             common::DriveActivity {
@@ -405,6 +404,12 @@ mod tests {
     /// Line status bit that reads one while no data request is active.
     const LINE_STATUS_NO_DATA_REQUEST: u8 = 0x80;
 
+    /// WD2793 status bit of a transfer with a late data register access.
+    const STATUS_LOST_DATA: u8 = 0x04;
+
+    /// Line status bit that reads one while no interrupt request is active.
+    const LINE_STATUS_NO_INTERRUPT_REQUEST: u8 = 0x40;
+
     /// WD2793 command byte of READ SECTOR.
     const COMMAND_READ_SECTOR: u8 = 0x80;
 
@@ -413,6 +418,12 @@ mod tests {
 
     /// WD2793 command byte of WRITE SECTOR.
     const COMMAND_WRITE_SECTOR: u8 = 0xA0;
+
+    /// WD2793 command byte of SEEK at the fastest step rate.
+    const COMMAND_SEEK: u8 = 0x10;
+
+    /// WD2793 command byte of WRITE TRACK.
+    const COMMAND_WRITE_TRACK: u8 = 0xF0;
 
     /// Drive control value that selects drive 0 with the motor on.
     const SELECT_DRIVE_0: u8 = DRIVE_CONTROL_MOTOR;
@@ -445,44 +456,94 @@ mod tests {
         bus.scheduler.capture_state().fire_cycles[EventMsx::FloppyArrival as usize]
     }
 
-    /// Reads sector 1 of the selected drive and returns its first byte, or `None` when
-    /// the command transfers no data.
-    fn read_first_byte(bus: &mut MsxBus) -> Option<u8> {
-        bus.fdc_write(FDC_SECTOR, 1);
-        bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_READ_SECTOR);
-        let task_cycle = bus
-            .fdc
-            .as_ref()
-            .and_then(|controller| controller.next_task_cycle())
-            .expect("the read sector task is scheduled");
-        bus.set_current_cycle(task_cycle);
-        bus.process_events();
-        let first_byte_cycle = bus
-            .fdc
-            .as_ref()
-            .and_then(|controller| controller.next_drq_cycle())?;
-        bus.set_current_cycle(first_byte_cycle);
-        Some(bus.fdc_read(FDC_DATA))
+    /// Returns the machine cycles of a time.
+    fn cycles(bus: &MsxBus, nanoseconds: u64) -> u64 {
+        nanoseconds * u64::from(bus.cpu_clock_hz()) / 1_000_000_000
     }
 
-    /// Asserts that the selected drive reports no present disk.
-    fn assert_drive_empty(bus: &mut MsxBus) {
+    /// Runs the scheduled events up to `cycle`.
+    fn advance_to(bus: &mut MsxBus, cycle: u64) {
+        while let Some(event_cycle) = bus.next_event_cycle().filter(|&event| event <= cycle) {
+            bus.set_current_cycle(event_cycle);
+            bus.process_events();
+        }
+        bus.set_current_cycle(cycle);
+    }
+
+    /// Runs the scheduled events until the running command requests a data
+    /// byte. Returns `false` when the command ends first.
+    fn run_to_data_request(bus: &mut MsxBus) -> bool {
+        let limit = bus.current_cycle + cycles(bus, 3_000_000_000);
+        while bus.fdc_read(FDC_LINE_STATUS) & LINE_STATUS_NO_DATA_REQUEST != 0 {
+            if bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_BUSY == 0 {
+                return false;
+            }
+            let cycle = bus.next_event_cycle().expect("the scanline is scheduled");
+            assert!(cycle < limit, "the command never ends");
+            advance_to(bus, cycle);
+        }
+        true
+    }
+
+    /// Reads the bytes of the running command up to its end.
+    fn read_transfer(bus: &mut MsxBus) -> Vec<u8> {
+        let mut data = Vec::new();
+        while run_to_data_request(bus) {
+            data.push(bus.fdc_read(FDC_DATA));
+        }
+        data
+    }
+
+    /// Writes the bytes of the running command up to its end. Zeros follow the
+    /// last byte of `data`. Returns the count of the requested bytes.
+    fn write_transfer(bus: &mut MsxBus, data: &[u8]) -> usize {
+        let mut count = 0;
+        while run_to_data_request(bus) {
+            bus.fdc_write(FDC_DATA, data.get(count).copied().unwrap_or(0));
+            count += 1;
+        }
+        count
+    }
+
+    /// Starts READ SECTOR on the selected drive.
+    fn start_sector_read(bus: &mut MsxBus, record: u8) {
+        bus.fdc_write(FDC_SECTOR, record);
+        bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_READ_SECTOR);
+    }
+
+    /// Reads a sector of the selected drive. The data is empty when the command
+    /// transfers none.
+    fn read_sector(bus: &mut MsxBus, record: u8) -> Vec<u8> {
+        start_sector_read(bus, record);
+        read_transfer(bus)
+    }
+
+    /// Builds a bus with a disk in drive 0 that turns at full speed.
+    fn bus_with_turning_disk(model: MsxModel, image: FloppyImage) -> MsxBus {
+        let mut bus = MsxBus::new(model, 48_000);
+        bus.insert_floppy_backed(0, image, common::MediaBacking::Ram);
+        bus.fdc_write(FDC_DRIVE_CONTROL, SELECT_DRIVE_0);
+        let full_speed = cycles(&bus, MFD11W.spin_up_nanoseconds);
+        advance_to(&mut bus, full_speed);
+        bus
+    }
+
+    /// Asserts that the selected drive reads not ready and transfers no data.
+    fn assert_drive_not_ready(bus: &mut MsxBus) {
         assert_ne!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
-        assert_eq!(read_first_byte(bus), None);
+        assert!(read_sector(bus, 1).is_empty());
         assert_ne!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
     }
 
     /// Advances to the arrival cycle and asserts the readable new disk.
     fn assert_new_disk_arrives(bus: &mut MsxBus, arrival: u64) {
-        bus.set_current_cycle(arrival - 1);
-        bus.process_events();
+        advance_to(bus, arrival - 1);
         assert_ne!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
 
-        bus.set_current_cycle(arrival);
-        bus.process_events();
+        advance_to(bus, arrival);
         assert_eq!(arrival_event_cycle(bus), None);
         assert_eq!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
-        assert_eq!(read_first_byte(bus), Some(0xAA));
+        assert_eq!(read_sector(bus, 1), vec![0xAA; 512]);
     }
 
     /// Selects a drive and returns whether the selected drive is ready.
@@ -501,7 +562,7 @@ mod tests {
     fn swap_hides_the_new_disk_until_it_arrives() {
         let (mut bus, arrival) = swap_disk();
         assert_eq!(arrival_event_cycle(&bus), Some(arrival));
-        assert_drive_empty(&mut bus);
+        assert_drive_not_ready(&mut bus);
         assert_eq!(
             bus.floppy_image_bytes(0),
             Some(filled_image(0xAA).to_bytes()),
@@ -513,8 +574,7 @@ mod tests {
     #[test]
     fn disk_change_latch_clears_on_a_read_of_the_drive_control() {
         let (mut bus, arrival) = swap_disk();
-        bus.set_current_cycle(arrival);
-        bus.process_events();
+        advance_to(&mut bus, arrival);
         bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_RESTORE);
         assert_eq!(
             bus.fdc_read(FDC_DRIVE_CONTROL) & DRIVE_CONTROL_NO_DISK_CHANGE,
@@ -534,9 +594,8 @@ mod tests {
         bus.eject_floppy(0);
         assert_eq!(arrival_event_cycle(&bus), None);
 
-        bus.set_current_cycle(arrival);
-        bus.process_events();
-        assert_drive_empty(&mut bus);
+        advance_to(&mut bus, arrival);
+        assert_drive_not_ready(&mut bus);
         assert_eq!(bus.floppy_image_bytes(0), None);
     }
 
@@ -547,8 +606,7 @@ mod tests {
             .capture_runtime_state()
             .expect("capture of the bus state");
         state.scheduler.fire_cycles[EventMsx::FloppyArrival as usize] = None;
-        bus.set_current_cycle(arrival);
-        bus.process_events();
+        advance_to(&mut bus, arrival);
         assert_eq!(arrival_event_cycle(&bus), None);
 
         bus.restore_runtime_state(state)
@@ -562,20 +620,11 @@ mod tests {
         let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
         bus.insert_floppy_backed(1, filled_image(0xAA), common::MediaBacking::Ram);
         bus.fdc_write(FDC_DRIVE_CONTROL, SELECT_DRIVE_0);
-        assert_drive_empty(&mut bus);
+        assert_drive_not_ready(&mut bus);
         assert!(bus.take_drive_activity().is_idle());
 
         assert!(select_reads_ready(&mut bus, SELECT_DRIVE_1));
-        let mut data = vec![read_first_byte(&mut bus).expect("drive 1 transfers the sector")];
-        while let Some(byte_cycle) = bus
-            .fdc
-            .as_ref()
-            .and_then(|controller| controller.next_drq_cycle())
-        {
-            bus.set_current_cycle(byte_cycle);
-            data.push(bus.fdc_read(FDC_DATA));
-        }
-        assert_eq!(data, vec![0xAA; 512]);
+        assert_eq!(read_sector(&mut bus, 1), vec![0xAA; 512]);
         assert_eq!(
             bus.take_drive_activity(),
             common::DriveActivity {
@@ -594,7 +643,7 @@ mod tests {
         bus.insert_floppy_backed(1, filled_image(0xAA), common::MediaBacking::Ram);
         for (drive_control, fill) in [(SELECT_DRIVE_1, 0xAA), (SELECT_DRIVE_0, 0x55)] {
             assert!(select_reads_ready(&mut bus, drive_control));
-            assert_eq!(read_first_byte(&mut bus), Some(fill));
+            assert_eq!(read_sector(&mut bus, 1), vec![fill; 512]);
         }
     }
 
@@ -610,19 +659,7 @@ mod tests {
         bus.fdc_write(FDC_SECTOR, 2);
         bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_WRITE_SECTOR);
 
-        let mut remaining = written.iter();
-        while bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_BUSY != 0 {
-            let cycle = bus
-                .next_event_cycle()
-                .expect("the write command has a scheduled event");
-            bus.set_current_cycle(cycle);
-            bus.process_events();
-            if bus.fdc_read(FDC_LINE_STATUS) & LINE_STATUS_NO_DATA_REQUEST == 0 {
-                let byte = remaining.next().expect("the sector takes 512 bytes");
-                bus.fdc_write(FDC_DATA, *byte);
-            }
-        }
-        assert_eq!(remaining.len(), 0);
+        assert_eq!(write_transfer(&mut bus, &written), written.len());
         assert_eq!(bus.fdc_read(FDC_STATUS_COMMAND), 0);
 
         let [first, _, third] = original.clone();
@@ -634,6 +671,115 @@ mod tests {
             bus.floppy_image_bytes(0),
             Some(track_image(&original).to_bytes())
         );
+    }
+
+    #[test]
+    fn a_sector_passes_the_head_once_per_revolution() {
+        let mut bus = bus_with_turning_disk(MsxModel::Msx2, single_sector_image());
+        let mut request_cycles = Vec::new();
+        for _ in 0..2 {
+            start_sector_read(&mut bus, 1);
+            while run_to_data_request(&mut bus) {
+                request_cycles.push(bus.current_cycle);
+                bus.fdc_read(FDC_DATA);
+            }
+        }
+        assert_eq!(request_cycles.len(), 2 * 512);
+        let sector = request_cycles[511] - request_cycles[0];
+        let revolution = request_cycles[512] - request_cycles[0];
+        assert!(sector.abs_diff(cycles(&bus, 511 * 32_000)) <= 1);
+        assert!(revolution.abs_diff(cycles(&bus, 200_000_000)) <= 1);
+    }
+
+    #[test]
+    fn an_unserviced_sector_read_ends_with_lost_data_behind_the_sector() {
+        let mut bus = bus_with_turning_disk(MsxModel::Msx2, single_sector_image());
+        start_sector_read(&mut bus, 1);
+        assert!(run_to_data_request(&mut bus));
+        let first_request = bus.current_cycle;
+        let sector_time = cycles(&bus, 512 * 32_000);
+        advance_to(&mut bus, first_request + sector_time - 1);
+        assert_ne!(
+            bus.fdc_read(FDC_LINE_STATUS) & LINE_STATUS_NO_INTERRUPT_REQUEST,
+            0
+        );
+        let crc_time = cycles(&bus, 3 * 32_000);
+        advance_to(&mut bus, first_request + sector_time + crc_time);
+        assert_eq!(
+            bus.fdc_read(FDC_LINE_STATUS) & LINE_STATUS_NO_INTERRUPT_REQUEST,
+            0
+        );
+        assert_eq!(bus.fdc_read(FDC_STATUS_COMMAND), STATUS_LOST_DATA);
+    }
+
+    #[test]
+    fn a_seek_steps_at_the_rates_of_the_1_mhz_clock() {
+        for (rate, period) in [(0, 6), (1, 12), (2, 20), (3, 30)] {
+            let mut bus = bus_with_turning_disk(MsxModel::Msx2, single_sector_image());
+            let start = bus.current_cycle;
+            bus.fdc_write(FDC_DATA, 3);
+            bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_SEEK | rate);
+            let steps = cycles(&bus, 3 * period * 1_000_000);
+            advance_to(&mut bus, start + steps);
+            assert_ne!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_BUSY, 0);
+            let setup = cycles(&bus, 30_000);
+            advance_to(&mut bus, start + steps + setup);
+            assert_eq!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_BUSY, 0);
+            assert_eq!(bus.fdc_read(FDC_TRACK), 3);
+        }
+    }
+
+    #[test]
+    fn guest_formats_a_track_and_reads_its_last_sector() {
+        let mut stream = vec![0x4E; 80];
+        for record in 1..=9 {
+            stream.extend([0x00; 12]);
+            stream.extend([0xF5, 0xF5, 0xF5, 0xFE, 0, 0, record, 2, 0xF7]);
+            stream.extend([0x4E; 22]);
+            stream.extend([0x00; 12]);
+            stream.extend([0xF5, 0xF5, 0xF5, 0xFB]);
+            stream.extend([record; 512]);
+            stream.push(0xF7);
+            stream.extend([0x4E; 80]);
+        }
+        for model in [MsxModel::Msx2, MsxModel::Msx2Plus] {
+            let mut bus = bus_with_turning_disk(model, single_sector_image());
+            bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_WRITE_TRACK);
+            assert_eq!(write_transfer(&mut bus, &stream), 6250);
+            assert_eq!(bus.fdc_read(FDC_STATUS_COMMAND), 0);
+            assert_eq!(read_sector(&mut bus, 9), vec![9; 512]);
+        }
+    }
+
+    #[test]
+    fn a_waiting_sector_read_continues_on_the_swapped_disk() {
+        let mut bus = MsxBus::new(MsxModel::Msx2, 48_000);
+        bus.insert_floppy_backed(0, filled_image(0x55), common::MediaBacking::Ram);
+        bus.fdc_write(FDC_DRIVE_CONTROL, SELECT_DRIVE_0);
+        start_sector_read(&mut bus, 1);
+        advance_to(&mut bus, SWAP_CYCLE);
+        bus.eject_floppy(0);
+        assert_eq!(
+            bus.scheduler.capture_state().fire_cycles[EventMsx::FdcTask as usize],
+            None
+        );
+        bus.insert_floppy_backed(0, filled_image(0xAA), common::MediaBacking::Ram);
+        assert_eq!(read_transfer(&mut bus), vec![0xAA; 512]);
+    }
+
+    #[test]
+    fn the_drive_reads_ready_until_its_disk_stops() {
+        let mut bus = bus_with_turning_disk(MsxModel::Msx2, single_sector_image());
+        let motor_off = bus.current_cycle + cycles(&bus, MOTOR_OFF_DELAY_NANOSECONDS);
+        assert!(select_reads_ready(&mut bus, 0));
+        advance_to(&mut bus, motor_off);
+        assert_eq!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
+
+        let stopped = motor_off + cycles(&bus, MFD11W.coast_down_nanoseconds) + 1;
+        advance_to(&mut bus, stopped);
+        assert_drive_not_ready(&mut bus);
+        assert!(select_reads_ready(&mut bus, SELECT_DRIVE_0));
+        assert_eq!(read_sector(&mut bus, 1), vec![0xA5; 512]);
     }
 
     #[test]
