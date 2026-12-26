@@ -356,6 +356,44 @@ impl D88Sector {
 #[derive(Debug, Clone)]
 struct D88Track {
     sectors: Vec<D88Sector>,
+    /// Slot of the first sector after the index.
+    index_slot: usize,
+}
+
+impl D88Track {
+    /// Creates a track from the sectors of an image file. A dump can begin at
+    /// any sector of a track, and the file records the following sectors in the
+    /// order in which they passed the head. A track of one recording mode with
+    /// the records from 1 up to its sector count in ascending order has its
+    /// index ahead of record 1. Every other track begins at the index.
+    fn from_dump(sectors: Vec<D88Sector>) -> Self {
+        let first_record = sectors.iter().position(|sector| sector.record == 1);
+        let ascends_from = |first_slot: &usize| {
+            let (before, after) = sectors.split_at(*first_slot);
+            let recorded_in_mfm = after[0].recorded_in_mfm();
+            after
+                .iter()
+                .chain(before)
+                .zip(1usize..)
+                .all(|(sector, record)| {
+                    usize::from(sector.record) == record
+                        && sector.recorded_in_mfm() == recorded_in_mfm
+                })
+        };
+        let index_slot = first_record.filter(ascends_from).unwrap_or(0);
+        Self {
+            sectors,
+            index_slot,
+        }
+    }
+
+    /// Creates a track from the sectors that a format records after the index.
+    fn from_format(sectors: Vec<D88Sector>) -> Self {
+        Self {
+            sectors,
+            index_slot: 0,
+        }
+    }
 }
 
 /// Most track slots of a disk whose tracks have the pitch of two cylinders of
@@ -405,7 +443,7 @@ impl D88Disk {
     ) -> Self {
         let tracks: Vec<Option<D88Track>> = track_sectors
             .into_iter()
-            .map(|opt| opt.map(|sectors| D88Track { sectors }))
+            .map(|opt| opt.map(D88Track::from_dump))
             .collect();
         let uses_side_1 = tracks.iter().skip(1).step_by(2).any(Option::is_some);
         let track_order = if media_type.is_single_sided() && !uses_side_1 {
@@ -500,7 +538,7 @@ impl D88Disk {
             };
 
             if !sectors.is_empty() {
-                slots[track_idx] = Some(D88Track { sectors });
+                slots[track_idx] = Some(D88Track::from_dump(sectors));
             }
         }
 
@@ -651,9 +689,9 @@ impl D88Disk {
     }
 
     /// Finds a sector by C/H/R/N near the provided physical track index and
-    /// returns its track index and its rotational slot. On the track of the
-    /// sector, a copy with a readable ID address mark wins over a copy
-    /// without one.
+    /// returns its track index and its position in the image file. On the
+    /// track of the sector, a copy with a readable ID address mark wins over a
+    /// copy without one.
     pub fn find_readable_sector_slot_near_track_index(
         &self,
         track_index: usize,
@@ -683,7 +721,7 @@ impl D88Disk {
 
     /// Finds the first sector that `accepts` takes, searching outward from the
     /// provided physical track index, and returns its track index and its
-    /// rotational slot.
+    /// position in the image file.
     pub fn find_slot_near_track_index(
         &self,
         track_index: usize,
@@ -723,7 +761,7 @@ impl D88Disk {
         self.sector_at_index(index, slot)
     }
 
-    /// Returns the sector at the given rotational index on the specified track.
+    /// Returns the sector of a track at the given position in the image file.
     pub fn sector_at_index(&self, track_index: usize, sector_index: usize) -> Option<&D88Sector> {
         let track = self.tracks.get(track_index)?.as_ref()?;
         if track.sectors.is_empty() {
@@ -733,8 +771,8 @@ impl D88Disk {
         Some(&track.sectors[idx])
     }
 
-    /// Returns a mutable reference to the sector at the given rotational index
-    /// on the specified track.
+    /// Returns a mutable reference to the sector of a track at the given
+    /// position in the image file.
     pub fn sector_at_index_mut(
         &mut self,
         track_index: usize,
@@ -860,7 +898,7 @@ impl D88Disk {
                 source_offset: None,
             })
             .collect();
-        self.tracks[track_index] = Some(D88Track { sectors });
+        self.tracks[track_index] = Some(D88Track::from_format(sectors));
         if track_index % 2 == 1 {
             self.media_type = self.media_type.double_sided();
             self.track_order = TrackOrder::CylinderAndHead;
@@ -1026,8 +1064,42 @@ impl D88Disk {
             .unwrap_or(0)
     }
 
+    /// Returns the slots of the sectors on a track in the order in which they
+    /// pass the head after the index.
+    pub fn slots_from_index(&self, track_index: usize) -> impl Iterator<Item = usize> {
+        let (index_slot, count) = self
+            .tracks
+            .get(track_index)
+            .and_then(Option::as_ref)
+            .map_or((0, 0), |track| (track.index_slot, track.sectors.len()));
+        (index_slot..count).chain(0..index_slot)
+    }
+
+    /// Copies the place of the index on each track from a disk with the same
+    /// sectors.
+    pub(crate) fn copy_index_slots(&mut self, source: &D88Disk) {
+        for (track, source) in self.tracks.iter_mut().zip(&source.tracks) {
+            if let (Some(track), Some(source)) = (track, source)
+                && track.sectors.len() == source.sectors.len()
+            {
+                track.index_slot = source.index_slot;
+            }
+        }
+    }
+
+    /// Returns the slots of the sectors on a track that are recorded in MFM or
+    /// in FM, in the order in which they pass the head after the index.
+    pub fn slots_in_mode_from_index(&self, track_index: usize, mfm: bool) -> Vec<usize> {
+        self.slots_from_index(track_index)
+            .filter(|&slot| {
+                self.sector_at_index(track_index, slot)
+                    .is_some_and(|sector| sector.recorded_in_mfm() == mfm)
+            })
+            .collect()
+    }
+
     /// Returns the slots of the sectors on a track that are recorded in MFM or in
-    /// FM.
+    /// FM, in the order of the image file.
     pub fn slots_in_mode(&self, track_index: usize, mfm: bool) -> Vec<usize> {
         let sectors = self
             .tracks
@@ -1053,7 +1125,7 @@ impl D88Disk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::floppy::test_support::{build_mode_track, build_single_sided_d88};
+    use crate::floppy::test_support::{ModeSector, build_mode_track, build_single_sided_d88};
 
     /// Builds a minimal D88 image with one track (track 0) containing
     /// the given sectors.
@@ -1747,6 +1819,69 @@ mod tests {
         assert_eq!(single.slots_in_mode(0, true), [0, 1]);
         assert!(single.slots_in_mode(0, false).is_empty());
         assert!(single.slots_in_mode(1, true).is_empty());
+        for (disk, track_index, mfm) in [(&mixed, 0, false), (&mixed, 0, true), (&single, 1, true)]
+        {
+            assert_eq!(
+                disk.slots_in_mode_from_index(track_index, mfm),
+                disk.slots_in_mode(track_index, mfm)
+            );
+        }
+    }
+
+    #[test]
+    fn slots_in_mode_of_a_rotated_track_begin_at_the_index_or_in_the_file() {
+        let sectors = [2, 3, 1].map(|record| (true, record, 0, 0));
+        let rotated = build_mode_track(&sectors);
+        assert_eq!(rotated.slots_in_mode(0, true), [0, 1, 2]);
+        assert_eq!(rotated.slots_in_mode_from_index(0, true), [2, 0, 1]);
+        assert!(rotated.slots_in_mode_from_index(0, false).is_empty());
+    }
+
+    /// Returns the record numbers of a track in the order from the index.
+    fn records_from_index(disk: &D88Disk, track_index: usize) -> Vec<u8> {
+        disk.slots_from_index(track_index)
+            .map(|slot| disk.sector_at_index(track_index, slot).unwrap().record)
+            .collect()
+    }
+
+    #[test]
+    fn a_dump_that_begins_within_the_track_has_its_index_ahead_of_record_1() {
+        for (recorded, from_index) in [
+            (&[5, 1, 2, 3, 4][..], &[1, 2, 3, 4, 5][..]),
+            (&[3, 4, 5, 1, 2], &[1, 2, 3, 4, 5]),
+            (&[0xF7, 1, 2, 3], &[0xF7, 1, 2, 3]),
+            (&[1, 2, 3, 0], &[1, 2, 3, 0]),
+            (&[4, 5, 2, 3], &[4, 5, 2, 3]),
+            (&[1, 2, 3, 4, 5], &[1, 2, 3, 4, 5]),
+            (&[1, 4, 2, 5, 3], &[1, 4, 2, 5, 3]),
+            (&[5, 4, 3, 2, 1], &[5, 4, 3, 2, 1]),
+            (&[7, 7, 7], &[7, 7, 7]),
+            (&[9], &[9]),
+        ] {
+            let sectors: Vec<ModeSector> = recorded
+                .iter()
+                .map(|&record| (true, record, 0, 0))
+                .collect();
+            let disk = build_mode_track(&sectors);
+            assert_eq!(records_from_index(&disk, 0), from_index, "{recorded:?}");
+            assert_eq!(disk.sector_at_index(0, 0).unwrap().record, recorded[0]);
+            assert!(records_from_index(&disk, 1).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_dump_of_two_recording_modes_begins_at_the_index() {
+        let disk = build_mode_track(&[(false, 2, 0, 0), (true, 1, 0, 0)]);
+        assert_eq!(records_from_index(&disk, 0), [2, 1]);
+    }
+
+    #[test]
+    fn a_format_records_its_first_sector_after_the_index() {
+        let mut disk = build_mode_track(&[(true, 2, 0, 0), (true, 1, 0, 0)]);
+        assert_eq!(records_from_index(&disk, 0), [1, 2]);
+        let sectors = [3, 1, 2].map(|record| (0, 0, record, 1));
+        disk.format_track(0, &sectors, 1, 0xE5, true);
+        assert_eq!(records_from_index(&disk, 0), [3, 1, 2]);
     }
 
     /// Media byte, media type and cylinder count of the single-sided disks.

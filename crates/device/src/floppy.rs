@@ -913,12 +913,17 @@ impl MountedFloppy {
             return;
         }
         match load_floppy_image(backend.path(), &bytes) {
-            Ok(reparsed) => {
-                self.image = reparsed;
-                self.dirty = false;
-            }
+            Ok(reparsed) => self.adopt_written_image(reparsed),
             Err(err) => error!("Floppy reparse after FORMAT TRACK failed: {err}"),
         }
+    }
+
+    /// Takes over the image that was parsed from the written file. Each track
+    /// keeps the place of its index, which the file does not record.
+    fn adopt_written_image(&mut self, mut reparsed: FloppyImage) {
+        reparsed.copy_index_slots(&self.image);
+        self.image = reparsed;
+        self.dirty = false;
     }
 
     /// Formats the track under a head of an 80-cylinder drive. See
@@ -977,8 +982,7 @@ impl MountedFloppy {
         }
         match load_floppy_image(backend.path(), &bytes) {
             Ok(reparsed) => {
-                self.image = reparsed;
-                self.dirty = false;
+                self.adopt_written_image(reparsed);
                 Ok(())
             }
             Err(err) => Err(common::FlushError::new(format!(
@@ -1217,8 +1221,8 @@ mod tests {
 
     use super::{
         test_support::{
-            D88_FIRST_TRACK_OFFSET, NFD_R1_SECTOR_BYTES, SINGLE_SIDED_TRACK_BYTES, build_nfd_r1,
-            build_single_sided_d88,
+            D88_FIRST_TRACK_OFFSET, NFD_R1_SECTOR_BYTES, SINGLE_SIDED_TRACK_BYTES,
+            build_mode_tracks, build_nfd_r1, build_single_sided_d88,
         },
         *,
     };
@@ -1392,6 +1396,62 @@ mod tests {
             Some(&save_state::MediaSourcePath::from_path(&path))
         );
         drop(remounted);
+    }
+
+    /// Returns the record numbers of a track in the order from the index.
+    fn records_from_index(image: &FloppyImage, track_index: usize) -> Vec<u8> {
+        image
+            .slots_from_index(track_index)
+            .map(|slot| image.sector_at_index(track_index, slot).unwrap().record)
+            .collect()
+    }
+
+    #[test]
+    fn a_format_of_a_file_backed_d88_keeps_the_index_of_every_track() {
+        let track = |records: [u8; 3]| records.map(|record| (true, record, 1, record));
+        let original =
+            build_mode_tracks(&[&track([1, 2, 3]), &track([1, 2, 3]), &track([3, 1, 2])])
+                .to_bytes();
+        let file = TemporaryFile::new("floppy_test", "image.d88", &original);
+        let image = load_floppy_image(file.path(), &original).unwrap();
+        let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+
+        let ids = [2, 3, 1].map(|record| (0, 0, record, 1));
+        mounted.format_track(0, &ids, 1, 0xE5, true, &[]);
+        assert!(!mounted.is_dirty());
+        assert_eq!(records_from_index(mounted.image(), 0), [2, 3, 1]);
+
+        let ids = [3, 1, 2].map(|record| (0, 1, record, 1));
+        mounted.format_track(1, &ids, 1, 0xE5, true, &[]);
+        assert!(mounted.write_sector_at(0, 0, &[0x24; 256], true));
+        assert!(mounted.is_dirty());
+        mounted.flush().expect("flush succeeds");
+        assert!(!mounted.is_dirty());
+        assert_eq!(records_from_index(mounted.image(), 0), [2, 3, 1]);
+        assert_eq!(records_from_index(mounted.image(), 1), [3, 1, 2]);
+        assert_eq!(records_from_index(mounted.image(), 2), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_format_that_gives_a_d88_80_cylinders_keeps_the_index_of_every_track() {
+        let track = |records: [u8; 3]| records.map(|record| (true, record, 1, record));
+        let mut image = build_mode_tracks(&[&track([1, 2, 3]), &[], &track([3, 1, 2])]);
+        image.media_type = D88MediaType::Disk2D;
+        let original = image.to_bytes();
+        let file = TemporaryFile::new("floppy_test", "image.d88", &original);
+        let image = load_floppy_image(file.path(), &original).unwrap();
+        let mut mounted = MountedFloppy::new(image, Some(file.path().to_path_buf()));
+
+        for cylinder in [0, 1] {
+            let ids = [2, 3, 1].map(|record| (cylinder, 0, record, 1));
+            mounted.format_track_under_head(cylinder, 0, &ids, 1, 0xE5, true);
+            assert!(!mounted.is_dirty());
+        }
+        assert_eq!(mounted.image().media_type, D88MediaType::Disk2DD);
+        for (cylinder, records) in [(0, [2, 3, 1]), (1, [2, 3, 1]), (2, [1, 2, 3])] {
+            let track_index = mounted.image().track_index_under_head(cylinder, 0);
+            assert_eq!(records_from_index(mounted.image(), track_index), records);
+        }
     }
 
     #[test]

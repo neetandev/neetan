@@ -290,7 +290,7 @@ fn read_track_returns_every_sector_in_physical_order() {
     // Records are out of numeric order to prove physical-order traversal.
     let mut machine = machine_with_disk(
         Pc6000Model::Pc6601,
-        vec![sector_with(2, 2, 0x10, 0, 0), sector_with(1, 2, 0x90, 0, 0)],
+        vec![sector_with(3, 2, 0x10, 0, 0), sector_with(1, 2, 0x90, 0, 0)],
     );
     let bus = &mut machine.bus;
     issue_read_cmd(bus, 0x42, 2); // READ DIAGNOSTIC (READ TRACK), MFM

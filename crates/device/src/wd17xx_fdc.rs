@@ -994,9 +994,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     /// Angular position of an ID field as the time after the start of the index
-    /// hole. The fields divide the revolution after the index hole evenly.
-    fn id_field_position_ns(&self, slot: usize, count: usize) -> u128 {
-        INDEX_HOLE_NS + (self.revolution_ns() - INDEX_HOLE_NS) * slot as u128 / count.max(1) as u128
+    /// hole. `ordinal` counts the fields in the order from the index. The fields
+    /// divide the revolution after the index hole evenly.
+    fn id_field_position_ns(&self, ordinal: usize, count: usize) -> u128 {
+        INDEX_HOLE_NS
+            + (self.revolution_ns() - INDEX_HOLE_NS) * ordinal as u128 / count.max(1) as u128
     }
 
     /// Cycle at which the next ID field after `now` reaches the head, or `None`
@@ -1010,7 +1012,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         let now_ns = self.elapsed_ns(now);
         let position = now_ns % revolution;
         let next_position = (0..count)
-            .map(|slot| self.id_field_position_ns(slot, count))
+            .map(|ordinal| self.id_field_position_ns(ordinal, count))
             .find(|&field_position| field_position > position)
             .unwrap_or(revolution + self.id_field_position_ns(0, count));
         let field_ns = now_ns - position + next_position;
@@ -1025,10 +1027,14 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             return 0;
         }
         let position = self.elapsed_ns(now) % self.revolution_ns();
-        (0..count)
+        let ordinal = (0..count)
             .rev()
-            .find(|&slot| self.id_field_position_ns(slot, count) <= position)
-            .unwrap_or(count - 1)
+            .find(|&ordinal| self.id_field_position_ns(ordinal, count) <= position)
+            .unwrap_or(count - 1);
+        let track_index = self.track_index();
+        self.reachable(self.drive_select)
+            .and_then(|mounted| mounted.image().slots_from_index(track_index).nth(ordinal))
+            .unwrap_or(0)
     }
 
     /// Writes the command register, decoding and starting the command.
@@ -1906,14 +1912,14 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         }
     }
 
+    /// Transfers the data of every sector on the track, from the index on.
     fn start_read_track(&mut self, now: u64) -> Wd17xxOutcome {
         let track_index = self.track_index();
         let bytes = self.reachable(self.drive_select).map(|mounted| {
             let image = mounted.image();
-            let count = image.sector_count(track_index);
             let mut track = Vec::new();
-            for index in 0..count {
-                if let Some(sector) = image.sector_at_index(track_index, index) {
+            for slot in image.slots_from_index(track_index) {
+                if let Some(sector) = image.sector_at_index(track_index, slot) {
                     track.extend_from_slice(&sector.data);
                 }
             }
@@ -2180,6 +2186,7 @@ mod tests {
     use crate::floppy::{
         FloppyImage,
         d88::{D88Disk, D88MediaType, D88Sector},
+        test_support::build_mode_track,
     };
 
     /// Controller clock used by the PIO timing tests.
@@ -2342,6 +2349,12 @@ mod tests {
             vec![Some(sectors)],
         );
         FloppyImage::from_d88(disk)
+    }
+
+    /// Builds a disk whose image file records the sectors 2, 3 and 1 of track 0.
+    /// The data bytes of each sector hold its record number.
+    fn rotated_image() -> FloppyImage {
+        build_mode_track(&[2, 3, 1].map(|record| (true, record, 1, record)))
     }
 
     #[test]
@@ -2665,6 +2678,20 @@ mod tests {
     }
 
     #[test]
+    fn read_track_of_a_rotated_track_begins_at_the_index() {
+        let mut fdc = towns_fdc_with_disk();
+        fdc.insert(
+            0,
+            MountedFloppy::new(rotated_image(), None),
+            POWER_ON_CYCLE,
+            DELAY_CYCLES,
+        );
+        let outcome = run_command(&mut fdc, 0xE0);
+        let track: Vec<u8> = (1..=3).flat_map(|record| [record; 256]).collect();
+        assert_eq!(outcome.dma_read, Some(track));
+    }
+
+    #[test]
     fn write_sector_and_write_track_record_drive_access() {
         let mut fdc = towns_fdc_with_disk();
 
@@ -2884,6 +2911,24 @@ mod tests {
             assert_eq!(id[..4], [0, 0, record, 1]);
             assert_eq!(field_cycle, cycle);
             assert!(!fdc.busy);
+            now = field_cycle + 10_000;
+        }
+    }
+
+    #[test]
+    fn read_address_of_a_rotated_track_follows_the_order_from_the_index() {
+        let mut fdc = Wd17xxFdc::<WD17XX_PLATFORM_X1>::new(CPU_CLOCK_HZ, TIMING);
+        fdc.insert(
+            0,
+            MountedFloppy::new(rotated_image(), None),
+            POWER_ON_CYCLE,
+            DELAY_CYCLES,
+        );
+        let mut now = POWER_ON_CYCLE;
+        for (record, cycle) in [(1, 8_000), (2, 272_000), (3, 536_000), (1, 808_000)] {
+            let (id, field_cycle) = read_address(&mut fdc, now);
+            assert_eq!(id[..4], [0, 0, record, 1]);
+            assert_eq!(field_cycle, cycle);
             now = field_cycle + 10_000;
         }
     }
