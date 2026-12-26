@@ -101,7 +101,9 @@ jobs:
               crates/cpu_808x/tests/SingleStepTests/8086
               crates/cpu_808x/tests/SingleStepTests/8088
           - crate: cpu_vx0
-            submodules: crates/cpu_vx0/tests/SingleStepTests/v20
+            submodules: >-
+              crates/cpu_vx0/tests/SingleStepTests/v20
+              crates/cpu_vx0/tests/SingleStepTests/v30
           - crate: cpu_z80
             submodules: crates/cpu_z80/tests/SingleStepTests/z80
     steps:
