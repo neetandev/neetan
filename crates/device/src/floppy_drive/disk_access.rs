@@ -117,16 +117,6 @@ impl DriveWait {
         }
     }
 
-    /// Creates a wait for a position that the disk reaches at a known drive
-    /// time.
-    pub fn reached(position: u64, time_nanoseconds: u64) -> Self {
-        Self {
-            time_nanoseconds,
-            position: Some(position),
-            held: false,
-        }
-    }
-
     /// Creates a wait until the spindle reaches a position.
     pub fn at_position(spindle: &Spindle, position: u64) -> Self {
         let time = spindle.time_at_position(position);
@@ -226,8 +216,6 @@ impl HeadLoad {
 pub struct PassingId<'a> {
     /// Slot of the sector on the track.
     pub slot: usize,
-    /// Place of the ID field in the order from the index, counted from 0.
-    pub ordinal: usize,
     /// Sector of the ID field.
     pub sector: &'a D88Sector,
     /// Position of the ID address mark.
@@ -307,9 +295,7 @@ impl<'a> DiskTrack<'a> {
                 revolution * POSITION_UNITS_PER_REVOLUTION
                     + spindle.cell_position(cell, self.cells_per_second)
             };
-            for (ordinal, (&(slot, sector), placement)) in
-                self.sectors.iter().zip(self.layout.sectors()).enumerate()
-            {
+            for (&(slot, sector), placement) in self.sectors.iter().zip(self.layout.sectors()) {
                 let id_address_mark = position(placement.id_address_mark);
                 if id_address_mark < from {
                     continue;
@@ -319,7 +305,6 @@ impl<'a> DiskTrack<'a> {
                 }
                 let passing = PassingId {
                     slot,
-                    ordinal,
                     sector,
                     id_address_mark,
                     id_field: position(placement.id_field),

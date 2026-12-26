@@ -216,16 +216,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
     pub(super) fn start_fdc_seek(&mut self, interface: u8, drive: usize, target: SeekTarget) {
         let now = self.fdc_now();
         let density = self.floppy.interface_density(interface);
-        let drive_set = self.floppy_drive_set(interface);
         let fdc = self.floppy.interface_fdc_mut(interface);
-        let action = self.fdc_sequencers[usize::from(interface)].start_seek(
-            now,
-            fdc,
-            drive,
-            target,
-            density,
-            &mut self.floppy_drives[drive_set],
-        );
+        let action = self.fdc_sequencers[usize::from(interface)]
+            .start_seek(now, fdc, drive, target, density);
         self.perform_fdc_sequencer_action(interface, drive, action);
         self.handle_fdc_execution();
     }
