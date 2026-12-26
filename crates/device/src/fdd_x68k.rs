@@ -7,6 +7,9 @@
 //! (0xE94007: motor, data rate, and unit select). Media presence changes
 //! latch a status-change flag the machine turns into an IOC FDD interrupt.
 //!
+//! The drives share one motor line. After the line turns off the spindle
+//! motors run on for the time the machine gives.
+//!
 //! A [`FloppyPresence`] holds the media of the drives. Every presence change
 //! latches the status-change flag. The guest samples the drive status on the
 //! FDD interrupt and sees a swap only through the empty drive.
@@ -57,8 +60,6 @@ pub struct FddControlEffects {
 pub struct FddSelectEffects {
     /// The write clears the latched IOC FDD interrupt.
     pub clear_fdd_interrupt: bool,
-    /// The motor line changed state with this write.
-    pub motor_changed: bool,
 }
 
 save_state::runtime_state! {
@@ -82,6 +83,9 @@ pub struct FddX68k {
     control_target_mask: u8,
     /// Spindle motor line shared by the drives.
     motor_on: bool,
+    /// Machine cycle at which the running motors stop after the motor line
+    /// turned off.
+    motor_stop_cycle: Option<u64>,
     /// Data rate selection: true selects the 300 kbps 2DD rate.
     data_rate_2dd: bool,
     /// Unit selected by the drive select register.
@@ -101,7 +105,10 @@ impl FddX68k {
         &self,
         mounted: [bool; DRIVE_COUNT],
     ) -> Result<(), save_state::StateValidationError> {
-        if self.selected_unit >= DRIVE_COUNT || self.control_target_mask & !DRIVE_MASK != 0 {
+        if self.selected_unit >= DRIVE_COUNT
+            || self.control_target_mask & !DRIVE_MASK != 0
+            || self.motor_on && self.motor_stop_cycle.is_some()
+        {
             return Err(save_state::StateValidationError::new(
                 "X68000 floppy drive state is invalid",
             ));
@@ -126,11 +133,46 @@ impl FddX68k {
         Self::default()
     }
 
-    /// Resets the control block. Inserted and arriving media stay.
-    pub fn reset(&mut self) {
-        let presence = std::mem::take(&mut self.presence);
-        *self = Self::default();
-        self.presence = presence;
+    /// Resets the control block at machine cycle `now`. Inserted and arriving
+    /// media stay. The reset turns the motor line off, and running motors run
+    /// on for `run_on_cycles`.
+    pub fn reset(&mut self, now: u64, run_on_cycles: u64) {
+        self.set_motor_line(false, now, run_on_cycles);
+        *self = Self {
+            presence: std::mem::take(&mut self.presence),
+            motor_stop_cycle: self.motor_stop_cycle,
+            ..Self::default()
+        };
+    }
+
+    /// Sets the motor line at machine cycle `now`. The motors start with the
+    /// line and stop `run_on_cycles` after it turns off.
+    fn set_motor_line(&mut self, motor_on: bool, now: u64, run_on_cycles: u64) {
+        if motor_on {
+            self.motor_stop_cycle = None;
+        } else if self.motor_on {
+            self.motor_stop_cycle = Some(now.saturating_add(run_on_cycles));
+        }
+        self.motor_on = motor_on;
+    }
+
+    /// Stops the motors once machine cycle `now` reached the end of their run
+    /// on.
+    pub fn complete_motor_run_on(&mut self, now: u64) {
+        if self.motor_stop_cycle.is_some_and(|cycle| now >= cycle) {
+            self.motor_stop_cycle = None;
+        }
+    }
+
+    /// Returns the machine cycle at which the motors stop after the motor line
+    /// turned off.
+    pub fn motor_stop_cycle(&self) -> Option<u64> {
+        self.motor_stop_cycle
+    }
+
+    /// Returns whether the spindle motors have power.
+    pub fn motors_powered(&self) -> bool {
+        self.motor_on || self.motor_stop_cycle.is_some()
     }
 
     /// Writes the drive option control register (guest 0xE94005).
@@ -169,16 +211,14 @@ impl FddX68k {
         status & !STATUS_MIS_INSERTED
     }
 
-    /// Writes the drive select register (guest 0xE94007).
-    pub fn write_select(&mut self, value: u8) -> FddSelectEffects {
-        let motor = value & SELECT_MOTOR_ON != 0;
-        let motor_changed = motor != self.motor_on;
-        self.motor_on = motor;
+    /// Writes the drive select register (guest 0xE94007) at machine cycle
+    /// `now`. The motors run on for `run_on_cycles` after the motor bit clears.
+    pub fn write_select(&mut self, value: u8, now: u64, run_on_cycles: u64) -> FddSelectEffects {
+        self.set_motor_line(value & SELECT_MOTOR_ON != 0, now, run_on_cycles);
         self.data_rate_2dd = value & SELECT_DATA_RATE_2DD != 0;
         self.selected_unit = usize::from(value & 0x03);
         FddSelectEffects {
             clear_fdd_interrupt: true,
-            motor_changed,
         }
     }
 
@@ -242,7 +282,7 @@ impl FddX68k {
         drive < DRIVE_COUNT && self.drives[drive].led_blink
     }
 
-    /// Returns whether the spindle motor is on.
+    /// Returns whether the motor line is on.
     pub fn motor_on(&self) -> bool {
         self.motor_on
     }
@@ -250,11 +290,6 @@ impl FddX68k {
     /// Returns the unit selected by the drive select register.
     pub fn selected_drive(&self) -> usize {
         self.selected_unit
-    }
-
-    /// Returns the selected media data rate in bits per second.
-    pub fn data_rate_hz(&self) -> u32 {
-        if self.data_rate_2dd { 300_000 } else { 500_000 }
     }
 
     /// Returns the density of the media that the selected data rate reads.
@@ -265,14 +300,6 @@ impl FddX68k {
         } else {
             MediaDensity::High
         }
-    }
-
-    /// Returns the ready mask: drives with media inserted while the motor runs.
-    pub fn ready_mask(&self) -> u8 {
-        if !self.motor_on {
-            return 0;
-        }
-        self.presence.present_mask() & DRIVE_MASK
     }
 
     /// Consumes the latched media status-change flag (IOC FDD edge).
@@ -290,6 +317,9 @@ mod tests {
 
     /// Insert delay of the tests in machine cycles.
     const DELAY_CYCLES: u64 = 500;
+
+    /// Run on of the motors of the tests in machine cycles.
+    const RUN_ON_CYCLES: u64 = 3_000;
 
     #[test]
     fn control_write_updates_led_and_prevent_state_per_mask() {
@@ -369,21 +399,56 @@ mod tests {
     #[test]
     fn select_write_sets_motor_rate_and_unit() {
         let mut fdd = FddX68k::new();
-        let effects = fdd.write_select(SELECT_MOTOR_ON | SELECT_DATA_RATE_2DD | 0x02);
+        let select = SELECT_MOTOR_ON | SELECT_DATA_RATE_2DD | 0x02;
+        let effects = fdd.write_select(select, RUNTIME_CYCLE, RUN_ON_CYCLES);
         assert!(effects.clear_fdd_interrupt);
-        assert!(effects.motor_changed);
         assert!(fdd.motor_on());
-        assert_eq!(fdd.data_rate_hz(), 300_000);
+        assert_eq!(fdd.media_density(), MediaDensity::Double);
         assert_eq!(fdd.selected_drive(), 2);
 
-        let effects = fdd.write_select(SELECT_MOTOR_ON | 0x01);
-        assert!(!effects.motor_changed);
-        assert_eq!(fdd.data_rate_hz(), 500_000);
+        fdd.write_select(SELECT_MOTOR_ON | 0x01, RUNTIME_CYCLE, RUN_ON_CYCLES);
+        assert!(fdd.motor_on());
+        assert_eq!(fdd.media_density(), MediaDensity::High);
         assert_eq!(fdd.selected_drive(), 1);
 
-        let effects = fdd.write_select(0x00);
-        assert!(effects.motor_changed);
+        fdd.write_select(0x00, RUNTIME_CYCLE, RUN_ON_CYCLES);
         assert!(!fdd.motor_on());
+    }
+
+    #[test]
+    fn motors_run_on_after_the_motor_line_turns_off() {
+        let mut fdd = FddX68k::new();
+        fdd.write_select(0x00, RUNTIME_CYCLE, RUN_ON_CYCLES);
+        assert!(!fdd.motors_powered(), "stopped motors stay stopped");
+
+        fdd.write_select(SELECT_MOTOR_ON, RUNTIME_CYCLE, RUN_ON_CYCLES);
+        fdd.write_select(0x00, RUNTIME_CYCLE, RUN_ON_CYCLES);
+        fdd.write_select(0x01, RUNTIME_CYCLE + 1, RUN_ON_CYCLES);
+        let stop = RUNTIME_CYCLE + RUN_ON_CYCLES;
+        assert_eq!(fdd.motor_stop_cycle(), Some(stop), "one run on per stop");
+        fdd.complete_motor_run_on(stop - 1);
+        assert!(fdd.motors_powered());
+        fdd.complete_motor_run_on(stop);
+        assert!(!fdd.motors_powered());
+
+        fdd.write_select(SELECT_MOTOR_ON, stop, RUN_ON_CYCLES);
+        fdd.reset(stop, RUN_ON_CYCLES);
+        assert_eq!(fdd.motor_stop_cycle(), Some(stop + RUN_ON_CYCLES));
+        fdd.write_select(SELECT_MOTOR_ON, stop + 1, RUN_ON_CYCLES);
+        assert_eq!(
+            fdd.motor_stop_cycle(),
+            None,
+            "a new start keeps the motors on"
+        );
+    }
+
+    #[test]
+    fn validate_state_rejects_a_run_on_with_the_motor_line_on() {
+        let mut fdd = FddX68k::new();
+        fdd.write_select(SELECT_MOTOR_ON, RUNTIME_CYCLE, RUN_ON_CYCLES);
+        assert!(fdd.validate_state([false; 4]).is_ok());
+        fdd.motor_stop_cycle = Some(RUNTIME_CYCLE);
+        assert!(fdd.validate_state([false; 4]).is_err());
     }
 
     #[test]
@@ -408,7 +473,6 @@ mod tests {
     fn delayed_swap_reports_the_empty_drive_until_the_arrival() {
         let mut fdd = FddX68k::new();
         fdd.insert(0, 0, DELAY_CYCLES);
-        fdd.write_select(SELECT_MOTOR_ON);
         fdd.write_control(0x01);
         fdd.take_status_changed();
 
@@ -417,14 +481,12 @@ mod tests {
         assert!(!fdd.inserted(0));
         assert!(fdd.arriving(0));
         assert_eq!(fdd.read_status(), 0x00);
-        assert_eq!(fdd.ready_mask(), 0x00);
 
         fdd.complete_arrivals(RUNTIME_CYCLE + DELAY_CYCLES);
         assert!(fdd.take_status_changed(), "the new media arrives");
         assert!(fdd.inserted(0));
         assert!(!fdd.arriving(0));
         assert_eq!(fdd.read_status(), STATUS_INSERTED);
-        assert_eq!(fdd.ready_mask(), 0x01);
     }
 
     #[test]
@@ -450,34 +512,24 @@ mod tests {
     }
 
     #[test]
-    fn ready_mask_requires_motor_and_media() {
-        let mut fdd = FddX68k::new();
-        fdd.insert(0, 0, DELAY_CYCLES);
-        fdd.insert(1, 0, DELAY_CYCLES);
-        assert_eq!(fdd.ready_mask(), 0, "motor off");
-
-        fdd.write_select(SELECT_MOTOR_ON);
-        assert_eq!(fdd.ready_mask(), 0x03);
-
-        fdd.eject(1);
-        assert_eq!(fdd.ready_mask(), 0x01);
-    }
-
-    #[test]
     fn reset_keeps_media_but_clears_control_state() {
         let mut fdd = FddX68k::new();
         fdd.insert(0, 0, DELAY_CYCLES);
-        fdd.write_select(SELECT_MOTOR_ON | SELECT_DATA_RATE_2DD | 0x03);
+        fdd.write_select(
+            SELECT_MOTOR_ON | SELECT_DATA_RATE_2DD | 0x03,
+            RUNTIME_CYCLE,
+            RUN_ON_CYCLES,
+        );
         fdd.write_control(CONTROL_LED_BLINK | 0x01);
 
         fdd.insert(1, RUNTIME_CYCLE, DELAY_CYCLES);
 
-        fdd.reset();
+        fdd.reset(RUNTIME_CYCLE, RUN_ON_CYCLES);
         assert!(fdd.inserted(0));
         assert!(fdd.arriving(1), "media on its way keeps arriving");
         assert!(!fdd.motor_on());
         assert!(!fdd.led_blink(0));
-        assert_eq!(fdd.data_rate_hz(), 500_000);
+        assert_eq!(fdd.media_density(), MediaDensity::High);
         assert_eq!(fdd.selected_drive(), 0);
     }
 }

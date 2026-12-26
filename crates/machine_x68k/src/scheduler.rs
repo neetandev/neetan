@@ -21,10 +21,10 @@ pub(crate) enum EventX68k {
     Keyboard,
     /// HD63450 DMAC reaches a scheduled transfer boundary.
     Dmac,
-    /// uPD72065 FDC execution-phase byte cadence.
+    /// The next step of the uPD72065 FDC sequencer is due.
     Fdc,
-    /// uPD72065 FDC delayed interrupt delivery.
-    FdcInterrupt,
+    /// The floppy drives reach their full speed or the end of their run on.
+    FloppyMotor,
     /// A floppy disk inserted while the machine runs arrives in its drive.
     FloppyArrival,
     /// YM2151 OPM timer A overflow.
@@ -70,7 +70,7 @@ impl EventX68k {
         EventX68k::Keyboard,
         EventX68k::Dmac,
         EventX68k::Fdc,
-        EventX68k::FdcInterrupt,
+        EventX68k::FloppyMotor,
         EventX68k::FloppyArrival,
         EventX68k::OpmTimerA,
         EventX68k::OpmTimerB,
@@ -94,7 +94,7 @@ impl EventX68k {
             Self::Keyboard => x68k::KEYBOARD,
             Self::Dmac => x68k::DMAC,
             Self::Fdc => x68k::FDC,
-            Self::FdcInterrupt => x68k::FDC_INTERRUPT,
+            Self::FloppyMotor => x68k::FLOPPY_MOTOR,
             Self::FloppyArrival => x68k::FLOPPY_ARRIVAL,
             Self::OpmTimerA => x68k::OPM_TIMER_A,
             Self::OpmTimerB => x68k::OPM_TIMER_B,

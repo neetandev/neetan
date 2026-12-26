@@ -143,11 +143,6 @@ impl FloppyPresence {
         self.present(drive) || self.arriving(drive)
     }
 
-    /// Returns the drives with a present disk (bit per drive).
-    pub const fn present_mask(&self) -> u8 {
-        self.present
-    }
-
     /// Returns the machine cycle at which the disks on their way arrive.
     pub const fn arrival_cycle(&self) -> Option<u64> {
         self.arrival_cycle
@@ -243,7 +238,6 @@ mod tests {
         );
         assert!(!presence.present(0));
         assert!(presence.arriving(0));
-        assert_eq!(presence.present_mask(), 0);
     }
 
     #[test]

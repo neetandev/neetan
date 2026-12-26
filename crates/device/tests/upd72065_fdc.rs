@@ -39,6 +39,16 @@ fn auxiliary_reset_aborts_command() {
 }
 
 #[test]
+fn auxiliary_reset_keeps_the_forced_ready_signal() {
+    let mut fdc = Upd765aFdc::new_upd72065();
+    fdc.set_forced_ready(true);
+    fdc.write_auxiliary_command(0x36);
+    assert!(fdc.forced_ready());
+    fdc.set_forced_ready(false);
+    assert!(!fdc.forced_ready());
+}
+
+#[test]
 fn standby_set_and_reset_gate_command_writes() {
     let mut fdc = Upd765aFdc::new_upd72065();
     assert!(!fdc.standby());
@@ -56,6 +66,22 @@ fn standby_set_and_reset_gate_command_writes() {
     fdc.write_auxiliary_command(0x35);
     fdc.write_auxiliary_command(0x36);
     assert_eq!(issue_read_data(&mut fdc), FdcAction::StartReadData);
+}
+
+/// A ready change during a standby gives its status at the end of the standby.
+#[test]
+fn ready_polling_pauses_during_a_standby() {
+    let mut fdc = Upd765aFdc::new_upd72065();
+    fdc.latch_ready_line(0, true);
+    fdc.write_auxiliary_command(0x35);
+    assert!(!fdc.signal_ready_line_change(0, false));
+    assert!(!fdc.drive_status_pending());
+    fdc.write_auxiliary_command(0x34);
+    assert!(fdc.drive_status_pending());
+    fdc.write_data(0x08);
+    assert_eq!(fdc.read_data(), 0xC8);
+    fdc.read_data();
+    assert!(!fdc.drive_status_pending());
 }
 
 #[test]

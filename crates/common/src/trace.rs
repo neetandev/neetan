@@ -475,7 +475,7 @@ pub mod trace_id {
             KEYBOARD => "x68k.keyboard",
             DMAC => "x68k.dmac",
             FDC => "x68k.fdc",
-            FDC_INTERRUPT => "x68k.fdc.interrupt",
+            FLOPPY_MOTOR => "x68k.floppy.motor",
             FLOPPY_ARRIVAL => "x68k.floppy.arrival",
             OPM_TIMER_A => "x68k.opm.timer_a",
             OPM_TIMER_B => "x68k.opm.timer_b",
