@@ -25,6 +25,7 @@ use device::{
     cdrom_towns::TownsCdController,
     disk::HddImage,
     electronic_volume_towns::ElectronicVolume,
+    floppy_drive::FD235HG,
     gameport_towns::TownsGamePort,
     i8251_serial::I8251Serial,
     i8259a_pic::I8259aPic,
@@ -37,7 +38,7 @@ use device::{
     timer_towns::{TIMER_CLOCK_HZ, TownsTimer},
     upd71071_dma::Upd71071Dma,
     video_towns::TownsVideo,
-    wd17xx_fdc::{FixedDelayTiming, FixedSeek, WD17XX_PLATFORM_FM_TOWNS, Wd17xxFdc, Wd17xxTiming},
+    wd17xx_fdc::{RotationalTiming, WD17XX_PLATFORM_FM_TOWNS, Wd17xxFdc, Wd17xxTiming},
 };
 use software_renderer::{RenderInputsTowns, TownsRenderer};
 use step_synthesis::{Clock, Rate, StereoMixer, StereoMixerState};
@@ -102,13 +103,9 @@ const IRQ_FDC: u8 = 6;
 /// The MB8877 FDC drives DMA channel 0 of the main uPD71071.
 const FDC_DMA_CHANNEL: usize = 0;
 
-/// Timing of the MB8877 and its drives. A seek takes one delay. The index
-/// pulses follow a disk at 360 rpm.
-const FDC_TIMING: Wd17xxTiming = Wd17xxTiming::FixedDelay(FixedDelayTiming {
-    seek: FixedSeek::WholeSeek(300_000),
-    sector_delay_nanoseconds: 200_000,
-    revolution_nanoseconds: 166_000_000,
-});
+/// Timing of the MB8877 with 3.5-inch drives. The FD-235HG is assumed for every
+/// model.
+const FDC_TIMING: Wd17xxTiming = Wd17xxTiming::Rotational(RotationalTiming::fd179x(FD235HG));
 
 /// FM Towns SCSI interrupt line into the slave PIC (slave IR0 = IRQ 8).
 const IRQ_SCSI: u8 = 8;
@@ -1227,8 +1224,8 @@ impl<T: TraceSink> TownsBus<T> {
             0x02 => self.fdc.read_track_register(),
             0x04 => self.fdc.read_sector_register(),
             0x06 => self.fdc.read_data_register(),
-            0x08 => self.fdc.read_drive_status(),
-            0x0D => 0x7F,
+            0x08 => self.read_drive_status(),
+            0x0D => self.read_drive_identification(),
             0x0E => 0xFF,
             _ => 0xFF,
         };
@@ -1284,7 +1281,7 @@ impl<T: TraceSink> TownsBus<T> {
             0x04 => self.fdc.write_sector_register(value, self.current_cycle),
             0x06 => self.fdc.write_data_register(value),
             0x08 => self.fdc.write_drive_control(value, self.current_cycle),
-            0x0C => self.fdc.write_drive_select(value, self.current_cycle),
+            0x0C => self.write_drive_select(value),
             _ => {}
         }
         self.refresh_fdc_irq();
