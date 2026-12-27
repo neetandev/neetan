@@ -24,8 +24,8 @@ the 400-line 24 kHz hi-res video mode, and a hi-speed PCG mode. The turbo is fit
 with the CZ-8BS1 FM sound board (YM2151 OPM), which software detects through the
 board's detection port; the base X1 has the PSG only.
 
-To use the mouse, capture the pointer with `Right Ctrl + M` (see
-[Controls](controls.md)).
+The mouse needs the X1 turbo. To use it, capture the pointer with `Right Ctrl + M`
+(see [Controls](controls.md)).
 
 Both machines have two joystick ports. `Right Ctrl + J` switches the gamepad between
 joystick 1 and joystick 2 (see [Controls](controls.md#joystick)).
