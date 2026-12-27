@@ -2333,6 +2333,10 @@ pub trait Machine {
     /// for machines without such gap rasters.
     fn set_line_doubling(&mut self, _line_doubling: LineDoubling) {}
 
+    /// Turns the crossfade at the key-on of a sounding FM note on or off. The
+    /// default is a no-op for machines without an FM chip.
+    fn set_fm_crossfade(&mut self, _enabled: bool) {}
+
     /// Returns the startup peripherals supported by this machine.
     fn startup_capabilities(&self) -> StartupCapabilities {
         StartupCapabilities::default()

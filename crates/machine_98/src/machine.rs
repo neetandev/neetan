@@ -916,6 +916,10 @@ impl<C: Pc98RuntimeCpu, T: TraceSink> common::Machine for Pc98Machine<C, T> {
         self.bus.set_line_doubling(line_doubling);
     }
 
+    fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.bus.set_fm_crossfade(enabled);
+    }
+
     fn startup_capabilities(&self) -> common::StartupCapabilities {
         common::StartupCapabilities {
             hard_disk: true,

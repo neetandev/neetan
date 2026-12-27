@@ -111,6 +111,11 @@ impl Soundboard26k {
         }
     }
 
+    /// Turns the crossfade at the key-on of a sounding FM note on or off.
+    pub fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.core.set_crossfade(enabled);
+    }
+
     /// Captures complete board, YM2203, and stream state.
     pub fn capture_state(&self) -> Soundboard26kRuntimeState {
         Soundboard26kRuntimeState {

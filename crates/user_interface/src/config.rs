@@ -1025,6 +1025,14 @@ mod tests {
         assert!(!config.adpcm_ram);
     }
 
+    /// Verifies that the FM crossfade is off by default and that its flag takes both values.
+    #[test]
+    fn the_fm_crossfade_flag_turns_the_crossfade_on_and_off() {
+        assert!(!parse_run_config(&[]).0.fm_crossfade);
+        assert!(parse_run_config(&["--fm-crossfade", "on"]).0.fm_crossfade);
+        assert!(!parse_run_config(&["--fm-crossfade=off"]).0.fm_crossfade);
+    }
+
     /// Verifies that the access lights flag takes its values and `on` in both forms and that
     /// the bare flag is an error.
     #[test]

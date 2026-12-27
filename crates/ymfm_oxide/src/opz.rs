@@ -104,8 +104,6 @@ pub(crate) struct OpzRegisters {
     noise_state: u8,
     lfo_am: [u8; 2],
     regdata: [u8; REGISTERS],
-    // Fixed frequency phase substeps with 12 bits of extra resolution.
-    phase_substep: [u16; OPERATORS],
     // LFO waveforms; AM in the low 8 bits, PM in the upper 8.
     lfo_waveform: [[i16; LFO_WAVEFORM_LENGTH]; 4],
     waveform: [[u16; WAVEFORM_LENGTH]; WAVEFORMS],
@@ -404,7 +402,6 @@ impl FmRegisters for OpzRegisters {
             noise_state: 0,
             lfo_am: [0; 2],
             regdata: [0; REGISTERS],
-            phase_substep: [0; OPERATORS],
             lfo_waveform,
             waveform,
         }
@@ -412,7 +409,6 @@ impl FmRegisters for OpzRegisters {
 
     fn reset(&mut self) {
         self.regdata.fill(0);
-        self.phase_substep.fill(0);
         // enable output on both channels by default
         self.regdata[0x30..=0x37].fill(0x01);
     }
@@ -662,11 +658,12 @@ impl FmRegisters for OpzRegisters {
     }
 
     fn compute_phase_step(
-        &mut self,
+        &self,
         choffs: u32,
         opoffs: u32,
         cache: &OpdataCache,
         lfo_raw_pm: i32,
+        substep: &mut u16,
     ) -> u32 {
         if self.op_fix_mode(opoffs) == 0 {
             return self.keyed_phase_step(choffs, opoffs, cache, lfo_raw_pm);
@@ -682,9 +679,9 @@ impl FmRegisters for OpzRegisters {
         freq <<= self.op_fix_range(opoffs);
 
         // a per-operator substep adds 12 bits of resolution to the phase step
-        let substep = self.phase_substep[opoffs as usize] as u32 + 75 * freq;
-        self.phase_substep[opoffs as usize] = (substep & 0xFFF) as u16;
-        substep >> 12
+        let fine_step = u32::from(*substep) + 75 * freq;
+        *substep = (fine_step & 0xFFF) as u16;
+        fine_step >> 12
     }
 
     fn clock_noise_and_lfo(&mut self) -> i32 {

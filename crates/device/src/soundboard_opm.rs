@@ -22,6 +22,11 @@ impl SoundBoardOpm {
         }
     }
 
+    /// Turns the crossfade at the key-on of a sounding FM note on or off.
+    pub fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.core.set_crossfade(enabled);
+    }
+
     /// Captures the complete OPM and stream state.
     pub fn capture_state(&self) -> Ym2151RuntimeState {
         self.core.capture_state()

@@ -511,9 +511,17 @@ impl MsxMemory {
         slot: usize,
         cpu_clock_hz: u32,
         current_cycle: u64,
+        fm_crossfade: bool,
     ) {
         if let Some(cartridge) = self.cartridges.get_mut(slot).and_then(Option::as_mut) {
-            cartridge.configure_audio(cpu_clock_hz, current_cycle);
+            cartridge.configure_audio(cpu_clock_hz, current_cycle, fm_crossfade);
+        }
+    }
+
+    /// Turns the key-on crossfade of the FM chips in all cartridges on or off.
+    pub(crate) fn set_cartridge_fm_crossfade(&mut self, enabled: bool) {
+        for cartridge in self.cartridges.iter_mut().flatten() {
+            cartridge.set_fm_crossfade(enabled);
         }
     }
 

@@ -402,6 +402,10 @@ impl<T: TraceSink> common::Machine for Pc8801Machine<T> {
         self.bus.set_host_date_time_source(source);
     }
 
+    fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.bus.set_fm_crossfade(enabled);
+    }
+
     fn startup_capabilities(&self) -> common::StartupCapabilities {
         common::StartupCapabilities {
             floppy_drives: 2,

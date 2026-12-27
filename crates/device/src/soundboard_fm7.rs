@@ -47,6 +47,11 @@ impl Fm7Opn {
         Self { core }
     }
 
+    /// Turns the crossfade at the key-on of a sounding FM note on or off.
+    pub fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.core.set_crossfade(enabled);
+    }
+
     /// Latches the register address (command 3 of the FM-7 latch protocol).
     pub fn write_address(&mut self, value: u8, current_cycle: u64) {
         self.core.write_address(value, current_cycle);

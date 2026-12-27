@@ -6,7 +6,9 @@
 //! interrupt service routine runs, proving the OPNA -> i8214 INT4 -> Z80 IM 2
 //! delivery and the port 0x32 SINTM mask.
 
+use common::Machine as _;
 use machine_88::Pc8801Machine;
+use test_support::fm::{OPN_RESTART, assert_crossfade_changes_the_sound};
 
 mod harness;
 use harness::{build_machine_with, build_machine_with_rom};
@@ -215,4 +217,27 @@ fn opna_note_produces_audio() {
         output.iter().any(|&sample| sample != 0.0),
         "OPNA SSG tone produced silence"
     );
+}
+
+/// Verifies that the machine passes the key-on crossfade to its FM chip.
+#[test]
+fn the_crossfade_reaches_the_fm_chip() {
+    assert_crossfade_changes_the_sound("FM", |enabled| {
+        let mut machine = build_machine_with(|_| {});
+        machine.set_fm_crossfade(enabled);
+        let clock_hz = machine.cpu_clock_hz();
+        OPN_RESTART.play(
+            &mut machine,
+            clock_hz,
+            |machine, cycle, (register, value)| {
+                machine.bus.set_current_cycle(cycle);
+                machine.bus.io_write(0x44, register);
+                machine.bus.io_write(0x45, value);
+            },
+            |machine, cycle, output| {
+                machine.bus.set_current_cycle(cycle);
+                machine.generate_audio_samples(1.0, output)
+            },
+        )
+    });
 }

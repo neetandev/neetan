@@ -1022,6 +1022,11 @@ impl<T: TraceSink> X68kBus<T> {
         self.host_date_time_source = source;
     }
 
+    /// Turns the crossfade at the key-on of a sounding FM note on or off.
+    pub(crate) fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.opm.set_crossfade(enabled);
+    }
+
     /// Returns the number of frames presented within the current epoch.
     pub(crate) fn presented_frames(&self) -> u64 {
         self.presented_frames

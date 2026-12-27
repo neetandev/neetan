@@ -5,6 +5,7 @@ mod harness;
 use common::Machine as _;
 use harness::{build_machine, run_bus_cycles};
 use machine_x1::X1Model;
+use test_support::fm::{OPM_RESTART, assert_crossfade_changes_the_sound};
 
 fn write_psg(bus: &mut machine_x1::X1Bus, register: u8, value: u8) {
     bus.io_write(0x1C00, register); // address latch
@@ -143,4 +144,26 @@ fn psg_ports_read_their_own_joystick() {
         });
         assert_eq!(ports, expected, "joystick index {index}");
     }
+}
+
+/// Verifies that the machine passes the key-on crossfade to its FM chip.
+#[test]
+fn the_crossfade_reaches_the_fm_chip() {
+    assert_crossfade_changes_the_sound("FM", |enabled| {
+        let mut machine = build_machine(X1Model::X1Turbo);
+        machine.set_fm_crossfade(enabled);
+        let clock_hz = machine.cpu_clock_hz();
+        OPM_RESTART.play(
+            &mut machine,
+            clock_hz,
+            |machine, cycle, (register, value)| {
+                machine.bus.set_current_cycle(cycle);
+                write_opm(&mut machine.bus, register, value);
+            },
+            |machine, cycle, output| {
+                machine.bus.set_current_cycle(cycle);
+                machine.generate_audio_samples(1.0, output)
+            },
+        )
+    });
 }

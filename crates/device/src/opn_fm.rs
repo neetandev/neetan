@@ -26,6 +26,15 @@
 //! together. The next sample and the next tick keep their time. The new distance applies after
 //! them. A held level continues without a step.
 //!
+//! # Key-on crossfade
+//!
+//! The crossfade is no behavior of the real chips. It is a workaround for badly behaving software.
+//!
+//! A key-on resets the phase of a note that still sounds, and its waveform jumps. The crossfade
+//! blends the old note into the new one for 1 ms. The driver converts this time into FM samples of
+//! the chip clock and the prescaler. The crossfade is a setting of the player and lies outside of
+//! the saved state.
+//!
 //! # SSG part
 //!
 //! The SSG part has its own clock and changes its level at exact ticks. Both parts have the delay of
@@ -48,6 +57,9 @@ const RESERVED_SAMPLES: usize = 4096;
 
 /// Samples that the chip makes in one step.
 const SAMPLES_PER_STEP: usize = 64;
+
+/// Key-on crossfades in one second. Each one takes 1 ms.
+const CROSSFADES_PER_SECOND: u32 = 1_000;
 
 /// SSG part of an FM chip.
 type FmSsgSound = SsgSound<SSG_VARIANT_OPN>;
@@ -164,6 +176,8 @@ pub struct OpnFm<C: OpnChip> {
     ssg: Option<FmSsgSound>,
     /// Gain of the next FM samples.
     fm_gain: C::Frame,
+    /// Whether the key-on crossfade is on.
+    crossfade: bool,
     chip_action_cycle: u64,
     busy_end_cycle: u64,
     irq_asserted: bool,
@@ -205,6 +219,7 @@ impl<C: OpnChip> OpnFm<C> {
             stream: SampleStream::new(sample_rate, first_sample, RESERVED_SAMPLES),
             ssg,
             fm_gain: C::Frame::FULL_GAIN,
+            crossfade: false,
             chip_action_cycle: start_cycle,
             busy_end_cycle: start_cycle,
             irq_asserted: false,
@@ -273,6 +288,7 @@ impl<C: OpnChip> OpnFm<C> {
         self.validate_state(&state)?;
         self.chip.replace_state(state.chip);
         self.sample_clocks = state.sample_clocks;
+        self.apply_crossfade();
         self.stream.restore_state(state.stream)?;
         if let (Some(ssg), Some(state)) = (&mut self.ssg, state.ssg) {
             ssg.replace_state(state);
@@ -314,6 +330,24 @@ impl<C: OpnChip> OpnFm<C> {
     pub fn set_fm_gain(&mut self, gain: C::Frame, current_cycle: u64) {
         self.sync(current_cycle);
         self.fm_gain = gain;
+    }
+
+    /// Turns the key-on crossfade on or off.
+    pub fn set_crossfade(&mut self, enabled: bool) {
+        self.crossfade = enabled;
+        self.apply_crossfade();
+    }
+
+    /// Passes the length of the crossfade at the current FM sample rate to the chip.
+    fn apply_crossfade(&mut self) {
+        let samples = if self.crossfade {
+            let crossfade_clocks = CROSSFADES_PER_SECOND * self.sample_clocks;
+            let samples = (self.chip_clock_hz + crossfade_clocks / 2) / crossfade_clocks;
+            samples.clamp(1, u32::from(u16::MAX)) as u16
+        } else {
+            0
+        };
+        self.chip.set_crossfade_samples(samples);
     }
 
     fn apply_busy(&mut self, busy_clocks: u32, current_cycle: u64) {
@@ -370,6 +404,7 @@ impl<C: OpnChip> OpnFm<C> {
             }
             self.sample_clocks = sample_clocks;
             self.stream.set_rate(self.sample_rate(sample_clocks));
+            self.apply_crossfade();
         }
     }
 
@@ -516,6 +551,7 @@ impl<C: OpnChip> OpnFm<C> {
         if let Some(ssg) = &mut self.ssg {
             ssg.reset(current_cycle);
         }
+        self.apply_crossfade();
         self.update_streams(current_cycle);
         self.chip_action_cycle = current_cycle;
         self.busy_end_cycle = current_cycle;
@@ -936,5 +972,135 @@ mod tests {
         let state = fm.capture_state();
         fm.restore_state(state).unwrap();
         assert_eq!(play_blocks(&mut fm, 20..40), 0);
+    }
+
+    /// Slow release of the tone. A key-on after a key-off restarts a loud note.
+    const SLOW_RELEASE: (u8, u8) = (0x80, 0x01);
+
+    /// Key-off and key-on of the tone.
+    const KEYS: [(u8, u8); 2] = [(0x28, 0x00), (0x28, 0xF0)];
+
+    /// Returns the samples from a restart of the tone up to the last one with a change by the
+    /// crossfade of the chip.
+    fn measured_crossfade(fm: &OpnFm<Ym2203>) -> usize {
+        let play = |mut chip: Ym2203| {
+            let mut output = vec![Ym2203::SILENCE; 2_000];
+            let write = |chip: &mut Ym2203, register, value| {
+                chip.write_address(register);
+                chip.write_data(value);
+            };
+            for (register, value) in TONE.into_iter().chain([SLOW_RELEASE]) {
+                write(&mut chip, register, value);
+            }
+            chip.generate(&mut output[..310]);
+            for (register, value) in KEYS {
+                write(&mut chip, register, value);
+                chip.generate(&mut output[..1]);
+            }
+            chip.generate(&mut output);
+            output
+        };
+        let mut reference = fm.chip().capture_state();
+        reference.set_crossfade_samples(0);
+        let expected = play(reference);
+        play(fm.chip().capture_state())
+            .iter()
+            .zip(&expected)
+            .rposition(|(left, right)| left.data != right.data)
+            .map_or(0, |index| index + 2)
+    }
+
+    /// Asserts a crossfade of `samples`. The last samples can round to the new note.
+    fn assert_crossfade(fm: &OpnFm<Ym2203>, samples: usize) {
+        let measured = measured_crossfade(fm);
+        assert!(
+            (samples.saturating_sub(4)..=samples).contains(&measured),
+            "{measured} of {samples}"
+        );
+    }
+
+    #[test]
+    fn the_crossfade_takes_one_millisecond_for_every_prescaler() {
+        for (chip_clock_hz, lengths) in [
+            (YM2203_CLOCK_HZ, [55, 111, 166]),
+            (LOW_CLOCK_HZ, [17, 34, 51]),
+        ] {
+            let mut fm = OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, chip_clock_hz);
+            assert_crossfade(&fm, 0);
+            fm.set_crossfade(true);
+            for (address, samples) in PRESCALER_ADDRESSES.into_iter().zip(lengths) {
+                fm.write_address(address, 0);
+                assert_crossfade(&fm, samples);
+            }
+            fm.set_crossfade(false);
+            assert_crossfade(&fm, 0);
+        }
+    }
+
+    #[test]
+    fn the_crossfade_setting_survives_a_reset_and_a_restored_state() {
+        let mut on = OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, YM2203_CLOCK_HZ);
+        let mut off = OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, YM2203_CLOCK_HZ);
+        on.set_crossfade(true);
+        on.write_address(0x2F, 0);
+        on.reset(1_000);
+        assert_crossfade(&on, 55);
+        let on_state = on.capture_state();
+        on.restore_state(off.capture_state()).unwrap();
+        assert_crossfade(&on, 55);
+        off.restore_state(on_state).unwrap();
+        assert_crossfade(&off, 0);
+    }
+
+    #[test]
+    fn a_state_within_a_crossfade_continues_bit_identically() {
+        const KEY_ON: u64 = 50_000;
+        const SPLIT: u64 = KEY_ON + 4_000;
+        let new_chip = || {
+            let mut fm = OpnFm::<Ym2203>::new(CPU_CLOCK_HZ, YM2203_CLOCK_HZ);
+            fm.set_crossfade(true);
+            fm
+        };
+        let mut original = new_chip();
+        write_all(&mut original, &TONE, 0);
+        write_all(&mut original, &[SLOW_RELEASE], 0);
+        write_all(&mut original, &KEYS[..1], KEY_ON - 200);
+        write_all(&mut original, &KEYS[1..], KEY_ON);
+        original.sync(SPLIT);
+
+        let encoded = save_state::encode_runtime_state(&original.capture_state());
+        let quiet = save_state::encode_runtime_state(&new_chip().capture_state());
+        assert!(encoded.len() > quiet.len() + 200, "the state has a note");
+        let decoded: Ym2203RuntimeState =
+            save_state::decode_runtime_state(&encoded, 1 << 20).unwrap();
+        let mut restored = new_chip();
+        restored.restore_state(decoded).unwrap();
+        let play = |fm: &mut OpnFm<Ym2203>| {
+            play_block(fm, &mut StereoMixer::default(), SPLIT + BLOCK_CYCLES)
+        };
+        let expected = play(&mut original);
+        assert!(expected.iter().any(|sample| *sample > 0.1));
+        assert_eq!(play(&mut restored), expected);
+    }
+
+    #[test]
+    fn restarts_with_a_crossfade_make_no_allocation() {
+        let mut fm = OpnFm::<Ym2608>::new(CPU_CLOCK_HZ, YM2608_CLOCK_HZ);
+        fm.set_crossfade(true);
+        write_all(&mut fm, &TONE, 0);
+        write_all(&mut fm, &[SLOW_RELEASE], 0);
+        let play_restarts = |fm: &mut OpnFm<Ym2608>, cycles: Range<u64>| {
+            count_allocations(|| {
+                for cycle in cycles.step_by(1_000) {
+                    write_all(fm, &KEYS[..1], cycle);
+                    write_all(fm, &KEYS[1..], cycle + 500);
+                }
+            })
+            .0
+        };
+        assert_eq!(play_restarts(&mut fm, 1_000..100_000), 0);
+        let state = fm.capture_state();
+        fm.restore_state(state).unwrap();
+        assert_eq!(play_restarts(&mut fm, 100_000..200_000), 0);
     }
 }

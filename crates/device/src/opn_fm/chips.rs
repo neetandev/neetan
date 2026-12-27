@@ -51,6 +51,9 @@ pub trait OpnChip {
     /// Returns the input clocks of one FM sample.
     fn sample_clocks(&self) -> u32;
 
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    fn set_crossfade_samples(&mut self, samples: u16);
+
     /// Generates native samples into `out`.
     fn generate(&mut self, out: &mut [Self::Native]);
 
@@ -148,6 +151,10 @@ impl OpnChip for Ym2203 {
         Ym2203::sample_clocks(self)
     }
 
+    fn set_crossfade_samples(&mut self, samples: u16) {
+        Ym2203::set_crossfade_samples(self, samples);
+    }
+
     fn generate(&mut self, out: &mut [Self::Native]) {
         Ym2203::generate(self, out);
     }
@@ -226,6 +233,10 @@ impl OpnChip for Ym2608 {
 
     fn sample_clocks(&self) -> u32 {
         Ym2608::sample_clocks(self)
+    }
+
+    fn set_crossfade_samples(&mut self, samples: u16) {
+        Ym2608::set_crossfade_samples(self, samples);
     }
 
     fn generate(&mut self, out: &mut [Self::Native]) {
@@ -319,6 +330,10 @@ impl OpnChip for Ymf276 {
         Ymf276::sample_clocks(self)
     }
 
+    fn set_crossfade_samples(&mut self, samples: u16) {
+        Ymf276::set_crossfade_samples(self, samples);
+    }
+
     fn generate(&mut self, out: &mut [Self::Native]) {
         Ymf276::generate(self, out);
     }
@@ -393,6 +408,10 @@ impl OpnChip for Ym2151 {
         Ym2151::sample_clocks(self)
     }
 
+    fn set_crossfade_samples(&mut self, samples: u16) {
+        Ym2151::set_crossfade_samples(self, samples);
+    }
+
     fn generate(&mut self, out: &mut [Self::Native]) {
         Ym2151::generate(self, out);
     }
@@ -464,6 +483,10 @@ impl OpnChip for Ym2413 {
         Ym2413::sample_clocks(self)
     }
 
+    fn set_crossfade_samples(&mut self, samples: u16) {
+        Ym2413::set_crossfade_samples(self, samples);
+    }
+
     fn generate(&mut self, out: &mut [Self::Native]) {
         Ym2413::generate(self, out);
     }
@@ -528,6 +551,10 @@ impl OpnChip for Y8950 {
 
     fn sample_clocks(&self) -> u32 {
         Y8950::sample_clocks(self)
+    }
+
+    fn set_crossfade_samples(&mut self, samples: u16) {
+        Y8950::set_crossfade_samples(self, samples);
     }
 
     fn generate(&mut self, out: &mut [Self::Native]) {
@@ -598,6 +625,10 @@ impl OpnChip for Ymf262 {
 
     fn sample_clocks(&self) -> u32 {
         Ymf262::sample_clocks(self)
+    }
+
+    fn set_crossfade_samples(&mut self, samples: u16) {
+        Ymf262::set_crossfade_samples(self, samples);
     }
 
     fn generate(&mut self, out: &mut [Self::Native]) {

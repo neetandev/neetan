@@ -49,6 +49,11 @@ impl FsCa1 {
         })
     }
 
+    /// Turns the crossfade at the key-on of a sounding FM note on or off.
+    pub fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.y8950.set_crossfade(enabled);
+    }
+
     /// Captures mapped RAM, bank controls, and Y8950 state.
     pub fn capture_state(&self) -> FsCa1State {
         FsCa1State {

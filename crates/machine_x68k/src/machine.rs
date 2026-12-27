@@ -384,6 +384,10 @@ impl<T: TraceSink> Machine for X68kMachine<T> {
         self.bus.set_host_date_time_source(source);
     }
 
+    fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.bus.set_fm_crossfade(enabled);
+    }
+
     fn startup_capabilities(&self) -> common::StartupCapabilities {
         common::StartupCapabilities {
             hard_disk: true,

@@ -45,10 +45,11 @@ joystick 1 and joystick 2 (see [Controls](controls.md#joystick)).
 
 ## Platform options
 
-| Option             | Description                                                       | Default  |
-| ------------------ | ----------------------------------------------------------------- | -------- |
-| `--at-roms <PATH>` | Directory with the `ct486` and `et4000` ROM sets, by content hash | -        |
-| `--bios [on\|off]` | Boot the real BIOS from `--at-roms` instead of the HLE BIOS       | HLE BIOS |
+| Option                     | Description                                                         | Default  |
+| -------------------------- | ------------------------------------------------------------------- | -------- |
+| `--at-roms <PATH>`         | Directory with the `ct486` and `et4000` ROM sets, by content hash   | -        |
+| `--bios [on\|off]`         | Boot the real BIOS from `--at-roms` instead of the HLE BIOS         | HLE BIOS |
+| `--fm-crossfade [on\|off]` | 1 ms crossfade of restarted FM notes, for games with a harsh attack | `off`    |
 
 Floppy images attach with `--fdd1` / `--fdd2`, hard disks with `--hdd1` /
 `--hdd2` (flat `.hdd` images with an MBR partition table), and CD-ROM images with

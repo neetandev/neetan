@@ -36,12 +36,13 @@ targets have HLE firmware, and they require a real ROM set (see [ROM set](#rom-s
 
 ## Platform options
 
-| Option                 | Description                                    | Default |
-| ---------------------- | ---------------------------------------------- | ------- |
-| `--x1-roms <PATH>`     | Directory with the Sharp X1 ROM set (required) | -       |
-| `--x1-keyboard <A\|B>` | X1 turbo keyboard mode switch                  | `A`     |
-| `--monitor <MODE>`     | Monitor timing: `auto`, `15k`, `24k` (turbo)   | `auto`  |
-| `--cassette <PATH>`    | Cassette tape image (`.tap`)                   | -       |
+| Option                     | Description                                                                 | Default |
+| -------------------------- | --------------------------------------------------------------------------- | ------- |
+| `--x1-roms <PATH>`         | Directory with the Sharp X1 ROM set (required)                              | -       |
+| `--x1-keyboard <A\|B>`     | X1 turbo keyboard mode switch                                               | `A`     |
+| `--monitor <MODE>`         | Monitor timing: `auto`, `15k`, `24k` (turbo)                                | `auto`  |
+| `--cassette <PATH>`        | Cassette tape image (`.tap`)                                                | -       |
+| `--fm-crossfade [on\|off]` | 1 ms crossfade of restarted FM notes, for games with a harsh attack (turbo) | `off`   |
 
 The X1 turbo keyboard has a physical A/B mode switch. Mode A is the standard
 layout; mode B rearranges the kana assignments and lets games read the key matrix

@@ -80,6 +80,8 @@ pub(super) const PC98_REAL_BIOS_MODELS: &[&str] =
 pub(super) const PC98_CDROM_MODELS: &[&str] = &["PC9821AS", "PC9821AP"];
 /// PC-6000 models with built-in floppy drives.
 pub(super) const PC60_FDD_MODELS: &[&str] = &["PC6601", "PC6601SR"];
+/// PC-6000 models with an FM chip.
+pub(super) const PC60_FM_MODELS: &[&str] = &["PC6001MK2SR", "PC6601SR"];
 /// MSX models with a floppy drive.
 pub(super) const MSX_FDD_MODELS: &[&str] = &["MSX2", "MSX2PLUS"];
 /// FM Towns models with a selectable CPU clock.
@@ -90,6 +92,10 @@ pub(super) const X68K_CPU_MODE_MODELS: &[&str] = &["X68000XVI"];
 pub(super) const X68K_CDROM_MODELS: &[&str] = &["X68000SUPER", "X68000XVI"];
 /// FM-7 models with a mouse on joystick port 1.
 pub(super) const FM7_MOUSE_MODELS: &[&str] = &["FM77AV"];
+/// FM-7 models with an FM chip.
+pub(super) const FM7_FM_MODELS: &[&str] = &["FM77AV"];
+/// X1 models with an FM chip.
+pub(super) const X1_FM_MODELS: &[&str] = &["X1TURBO"];
 /// X1 models with the turbo monitor and keyboard switches.
 pub(super) const X1_TURBO_MODELS: &[&str] = &["X1TURBO"];
 
@@ -98,17 +104,20 @@ mod tests {
     use super::{super::MODEL_CHOICES, *};
 
     /// The model lists of the limits with the family of their models.
-    const MODEL_LISTS: [(&[&str], Families); 11] = [
+    const MODEL_LISTS: [(&[&str], Families); 14] = [
         (PC98_CPU_MODE_MODELS, Families::PC98),
         (PC98_VX_AND_LATER_MODELS, Families::PC98),
         (PC98_REAL_BIOS_MODELS, Families::PC98),
         (PC98_CDROM_MODELS, Families::PC98),
         (PC60_FDD_MODELS, Families::PC60),
+        (PC60_FM_MODELS, Families::PC60),
         (MSX_FDD_MODELS, Families::MSX),
         (TOWNS_CPU_MODE_MODELS, Families::TOWNS),
         (X68K_CPU_MODE_MODELS, Families::X68K),
         (X68K_CDROM_MODELS, Families::X68K),
         (FM7_MOUSE_MODELS, Families::FM7),
+        (FM7_FM_MODELS, Families::FM7),
+        (X1_FM_MODELS, Families::X1),
         (X1_TURBO_MODELS, Families::X1),
     ];
 

@@ -99,7 +99,7 @@ impl EditorSection {
 
     /// The sentence of a section of a game or a system defaults file
     /// without fields on the system `label`, for example `The PC-88 has no
-    /// sound settings.` The Metadata section and the sections of the
+    /// advanced settings.` The Metadata section and the sections of the
     /// settings page have none.
     pub(crate) fn empty_text(self, label: &dyn fmt::Display) -> Option<Message<'_, 1>> {
         match self {
@@ -217,8 +217,8 @@ fn split_model_name(name: &str) -> (&str, &str) {
 /// name whole and drop the prefix from the others, for example `PC9821AS`
 /// and `AP`. Names with several prefixes drop the prefix from every name,
 /// for example `VX`, `RS`, `RA`, `AS` and `AP` for the PC-9801 and PC-9821
-/// models. The names stay whole when a name would lose all of its letters or
-/// start with a digit.
+/// models. The names stay whole when a name would lose all of its letters,
+/// start with a digit or be equal to another short name.
 pub(crate) fn short_model_names(models: &[&'static str]) -> Vec<&'static str> {
     let Some(first) = models.first() else {
         return Vec::new();
@@ -228,7 +228,11 @@ pub(crate) fn short_model_names(models: &[&'static str]) -> Vec<&'static str> {
     let shortens = parts
         .iter()
         .all(|(_, rest)| rest.starts_with(|character: char| character.is_ascii_alphabetic()));
-    if !shortens || models.len() < 2 {
+    let are_distinct = parts
+        .iter()
+        .enumerate()
+        .all(|(index, (_, rest))| parts[..index].iter().all(|(_, other)| other != rest));
+    if !shortens || !are_distinct || models.len() < 2 {
         return models.to_vec();
     }
     let one_prefix = parts.iter().all(|(prefix, _)| *prefix == parts[0].0);
@@ -441,7 +445,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             keys(target, EditorSection::Sound),
-            ["soundboard", "adpcm-ram", "midi"]
+            ["soundboard", "adpcm-ram", "fm-crossfade", "midi"]
         );
         assert_eq!(
             keys(target, EditorSection::Display),
@@ -505,15 +509,23 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "pc60")]
-    /// Verifies the media of the PC-6000 and the floppy drives that only the PC-6601 models have.
+    /// Verifies the media and the sound of the PC-6000, the floppy drives that only the PC-6601
+    /// models have and the crossfade that only the SR models have.
     #[test]
-    fn the_pc6000_form_limits_its_floppy_drives() {
+    fn the_pc6000_form_limits_its_floppy_drives_and_its_crossfade() {
         let target = Target::Pc60;
         assert_eq!(
             keys(target, EditorSection::Media),
             ["fdd1", "fdd2", "cartridge", "cassette"]
         );
-        assert!(keys(target, EditorSection::Sound).is_empty());
+        assert_eq!(keys(target, EditorSection::Sound), ["fm-crossfade"]);
+        let crossfade =
+            machine_factory::config::settings::find_setting("fm-crossfade").expect("key");
+        assert_eq!(
+            ignored_note(crossfade, model("PC6001")).as_deref(),
+            Some("PC6001 has no FM sound chip. PC6001MK2SR and PC6601SR only.")
+        );
+        assert_eq!(ignored_note(crossfade, model("PC6601SR")), None);
         let fdd1 = machine_factory::config::settings::find_setting("fdd1").expect("key");
         assert_eq!(
             ignored_note(fdd1, model("PC6001MK2SR")).as_deref(),
@@ -595,6 +607,10 @@ pub(crate) mod tests {
         assert_eq!(
             short_model_names(&["FMTownsIICX", "FMTownsIIMX"]),
             ["FMTownsIICX", "FMTownsIIMX"]
+        );
+        assert_eq!(
+            short_model_names(&["PC6001MK2SR", "PC6601SR"]),
+            ["PC6001MK2SR", "PC6601SR"]
         );
         assert_eq!(short_model_names(&["X1TURBO"]), ["X1TURBO"]);
         assert!(short_model_names(&[]).is_empty());

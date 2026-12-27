@@ -49,6 +49,7 @@ The MT-32 and SC-55 modules are configured separately via `--midi`; see
 | ---------------------------- | ----------------------------------------------------------------------------- | -------- |
 | `--soundboard <TYPE>`        | Sound board: `none`, `14`, `26k`, `86`, `86+26k`, `sb16`, `sb16+26k`, `amd98` | `86+26k` |
 | `--adpcm-ram [on\|off]`      | ADPCM RAM option for the PC-9801-86                                           | `on`     |
+| `--fm-crossfade [on\|off]`   | 1 ms crossfade of restarted FM notes, for games with a harsh attack           | `off`    |
 | `--ems [on\|off]`            | Enable EMS expanded memory                                                    | `on`     |
 | `--xms [on\|off]`            | Enable XMS extended memory                                                    | `on`     |
 | `--force-gdc-clock <2.5\|5>` | Force GDC clock to 2.5 or 5 MHz (VX and later only)                           | auto     |

@@ -371,6 +371,10 @@ impl<T: TraceSink> Machine for AtMachine<T> {
         self.bus.set_host_date_time_source(source);
     }
 
+    fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.bus.set_fm_crossfade(enabled);
+    }
+
     fn cpu_clock_hz(&self) -> f64 {
         f64::from(self.bus.cpu_clock_hz())
     }

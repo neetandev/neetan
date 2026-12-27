@@ -540,11 +540,12 @@ impl FmRegisters for OpnRegisters {
     }
 
     fn compute_phase_step(
-        &mut self,
+        &self,
         choffs: u32,
         _opoffs: u32,
         cache: &OpdataCache,
         lfo_raw_pm: i32,
+        _substep: &mut u16,
     ) -> u32 {
         opn_compute_phase_step::<false>(&self.regdata, choffs, cache, lfo_raw_pm)
     }
@@ -772,11 +773,12 @@ impl FmRegisters for OpnaRegisters {
     }
 
     fn compute_phase_step(
-        &mut self,
+        &self,
         choffs: u32,
         _opoffs: u32,
         cache: &OpdataCache,
         lfo_raw_pm: i32,
+        _substep: &mut u16,
     ) -> u32 {
         opn_compute_phase_step::<true>(&self.regdata, choffs, cache, lfo_raw_pm)
     }

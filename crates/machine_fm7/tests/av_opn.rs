@@ -2,8 +2,12 @@
 
 mod harness;
 
-use harness::{build_av_bus_with_synthetic_roms, run_bus_cycles};
+use common::Machine as _;
+use harness::{
+    build_av_bus_with_synthetic_roms, build_av_machine_with_synthetic_roms, run_bus_cycles,
+};
 use machine_fm7::{BootMode, Fm7Bus};
+use test_support::fm::{OPN_RESTART, assert_crossfade_changes_the_sound};
 
 /// `0xFD0D` PSG-aliased command port.
 const PSG_COMMAND_PORT: u16 = 0xFD0D;
@@ -78,4 +82,32 @@ fn opn_status_reports_the_timer_a_overflow() {
     bus.write_byte(OPN_COMMAND_PORT, OPN_READ_STATUS);
     let status = bus.read_byte(OPN_DATA_PORT).0;
     assert_ne!(status & 0x01, 0, "timer A overflow flag should be set");
+}
+
+/// Verifies that the machine passes the key-on crossfade to its FM chip.
+#[test]
+fn the_crossfade_reaches_the_fm_chip() {
+    assert_crossfade_changes_the_sound("FM", |enabled| {
+        let mut machine = build_av_machine_with_synthetic_roms(BootMode::Basic, |_| {});
+        machine.set_fm_crossfade(enabled);
+        let clock_hz = machine.cpu_clock_hz();
+        OPN_RESTART.play(
+            &mut machine,
+            clock_hz,
+            |machine, cycle, (register, value)| {
+                machine.bus.set_current_cycle(cycle);
+                write_opn_register(
+                    &mut machine.bus,
+                    OPN_COMMAND_PORT,
+                    OPN_DATA_PORT,
+                    register,
+                    value,
+                );
+            },
+            |machine, cycle, output| {
+                machine.bus.set_current_cycle(cycle);
+                machine.generate_audio_samples(1.0, output)
+            },
+        )
+    });
 }

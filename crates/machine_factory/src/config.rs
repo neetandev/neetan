@@ -296,6 +296,8 @@ pub struct EmulatorConfig {
     pub debug_bios: Option<PathBuf>,
     pub soundboard: SoundboardType,
     pub adpcm_ram: bool,
+    /// Crossfade at the key-on of an FM note that still sounds.
+    pub fm_crossfade: bool,
     pub force_gdc_clock: Option<ForceGdcClock>,
     pub graphicboard: GraphicboardType,
     pub printer: Option<PathBuf>,
@@ -389,6 +391,7 @@ impl EmulatorConfig {
             debug_bios: None,
             soundboard: SoundboardType::Sb86And26k,
             adpcm_ram: true,
+            fm_crossfade: false,
             force_gdc_clock: None,
             graphicboard: GraphicboardType::None,
             printer: None,

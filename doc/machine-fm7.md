@@ -32,12 +32,13 @@ firmware and require a real ROM set (see [ROM set](#rom-set)).
 
 ## Platform options
 
-| Option                  | Description                                          | Default |
-| ----------------------- | ---------------------------------------------------- | ------- |
-| `--fm7-roms <PATH>`     | Directory with the FM-7 / FM-77AV ROM set (required) | -       |
-| `--boot-mode <MODE>`    | Boot mode: `basic`, `dos`                            | `basic` |
-| `--fm7-mouse [on\|off]` | FM-77AV mouse in joystick port 1                     | `off`   |
-| `--cassette <PATH>`     | Cassette tape image (`.t77`)                         | -       |
+| Option                     | Description                                                                   | Default |
+| -------------------------- | ----------------------------------------------------------------------------- | ------- |
+| `--fm7-roms <PATH>`        | Directory with the FM-7 / FM-77AV ROM set (required)                          | -       |
+| `--boot-mode <MODE>`       | Boot mode: `basic`, `dos`                                                     | `basic` |
+| `--fm7-mouse [on\|off]`    | FM-77AV mouse in joystick port 1                                              | `off`   |
+| `--cassette <PATH>`        | Cassette tape image (`.t77`)                                                  | -       |
+| `--fm-crossfade [on\|off]` | 1 ms crossfade of restarted FM notes, for games with a harsh attack (FM-77AV) | `off`   |
 
 `--boot-mode` selects the boot path. `basic` boots the BASIC-mode boot ROM;
 `dos` boots the DOS-mode boot ROM for DOS-style IPL media. On the FM-77AV the

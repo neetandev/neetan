@@ -66,6 +66,7 @@ single family are listed on the page of that family:
 | `--cdrom <PATH>`            | PC-9821, PC-88, PC/AT, FM Towns, X68000 | CD-ROM image `.cue`, `.ccd`, `.mds`, `.nrg`, `.chd` or `.iso` (repeatable)      | -                            |
 | `--cartridge <PATH>`        | PC-6000, MSX                            | Cartridge ROM image                                                             | -                            |
 | `--cassette <PATH>`         | PC-6000, MSX, X1, FM-7                  | Cassette tape image                                                             | -                            |
+| `--fm-crossfade [on\|off]`  | All                                     | 1 ms crossfade of restarted FM notes, for games with a harsh attack             | `off`                        |
 | `--midi <DEVICE>`           | PC-98, PC/AT, FM Towns, X68000          | MIDI device: `none`, `mt32`, `sc55`                                             | `none`                       |
 | `--mt32-roms <PATH>`        | PC-98, PC/AT, FM Towns, X68000          | Folder of the MT-32 ROM set (requires the `mt32` feature)                       | `roms/mt32`                  |
 | `--sc55-roms <PATH>`        | PC-98, PC/AT, FM Towns, X68000          | Folder of the SC-55 ROM set (requires the `sc55` feature)                       | `roms/sc55`                  |
