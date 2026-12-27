@@ -57,9 +57,9 @@ pub struct VideoState {
     frame_digital_palette: [u8; DIGITAL_PALETTE_ENTRIES],
     /// Live FM-77AV analog palette; each entry packs a 12-bit colour as
     /// `blue | red << 4 | green << 8`, four bits per channel.
-    analog_palette: [u16; ANALOG_PALETTE_ENTRIES],
+    analog_palette: Box<[u16; ANALOG_PALETTE_ENTRIES]>,
     /// Analog palette snapshot committed at frame start and fed to the renderer.
-    frame_analog_palette: [u16; ANALOG_PALETTE_ENTRIES],
+    frame_analog_palette: Box<[u16; ANALOG_PALETTE_ENTRIES]>,
     /// Selected analog palette entry (`0xFD30`/`0xFD31`), a 12-bit index.
     analog_index: u16,
     /// Per-plane CPU access mask; a set bit blocks that plane from the sub CPU.
@@ -95,15 +95,19 @@ impl VideoState {
         for (index, entry) in digital_palette.iter_mut().enumerate() {
             *entry = index as u8;
         }
-        let mut analog_palette = [0u16; ANALOG_PALETTE_ENTRIES];
+        let mut analog_palette: Box<[u16; ANALOG_PALETTE_ENTRIES]> =
+            vec![0u16; ANALOG_PALETTE_ENTRIES]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap();
         for (index, entry) in analog_palette.iter_mut().enumerate() {
             *entry = index as u16;
         }
         Self {
             digital_palette,
             frame_digital_palette: digital_palette,
+            frame_analog_palette: analog_palette.clone(),
             analog_palette,
-            frame_analog_palette: analog_palette,
             analog_index: 0,
             access_mask: 0,
             display_mask: 0,
@@ -188,12 +192,12 @@ impl VideoState {
 
     /// Copies the live analog palette into the frame snapshot at frame start.
     pub fn commit_frame_analog_palette(&mut self) {
-        self.frame_analog_palette = self.analog_palette;
+        *self.frame_analog_palette = *self.analog_palette;
     }
 
     /// The analog palette snapshot fed to the renderer.
     pub fn frame_analog_palette(&self) -> &[u16] {
-        &self.frame_analog_palette
+        self.frame_analog_palette.as_slice()
     }
 
     /// Writes the `0xFD37` multipage register: low nibble access mask, high nibble
@@ -398,21 +402,21 @@ pub struct SubMemoryState {
 
 /// Backing storage for the display sub CPU address space.
 pub struct SubMemory {
-    vram: [u8; VRAM_SIZE],
-    console_ram: [u8; CONSOLE_RAM_SIZE],
+    vram: Box<[u8; VRAM_SIZE]>,
+    console_ram: Box<[u8; CONSOLE_RAM_SIZE]>,
     work_ram: [u8; WORK_RAM_SIZE],
     shared_ram: [u8; SHARED_RAM_SIZE],
     /// FM-77AV hidden RAM behind the I/O page (`0xD500-0xD7FF`); open bus on the
     /// FM-7, whose I/O decode covers the whole `0xD400-0xD7FF` region.
     hidden_ram: [u8; HIDDEN_RAM_SIZE],
     /// Type-C monitor (`0xD800-0xFFFF`), the FM-7-compatible default bank.
-    sub_monitor_rom_c: [u8; SUB_MONITOR_ROM_SIZE],
+    sub_monitor_rom_c: Box<[u8; SUB_MONITOR_ROM_SIZE]>,
     /// Type-A monitor (`0xE000-0xFFFF`), FM-77AV 640x200 mode.
-    sub_monitor_rom_a: [u8; SUB_MONITOR_ALT_ROM_SIZE],
+    sub_monitor_rom_a: Box<[u8; SUB_MONITOR_ALT_ROM_SIZE]>,
     /// Type-B monitor (`0xE000-0xFFFF`), FM-77AV 320x200 mode.
-    sub_monitor_rom_b: [u8; SUB_MONITOR_ALT_ROM_SIZE],
+    sub_monitor_rom_b: Box<[u8; SUB_MONITOR_ALT_ROM_SIZE]>,
     /// CG font ROM, used both as the `0xD800-0xDFFF` CG window and as bank 3.
-    sub_monitor_rom_cg: [u8; SUB_MONITOR_ALT_ROM_SIZE],
+    sub_monitor_rom_cg: Box<[u8; SUB_MONITOR_ALT_ROM_SIZE]>,
     /// Active sub-monitor bank selected by `0xFD13` (FM-7 stays on type-C).
     sub_monitor_bank: u8,
     /// CG ROM window bank selected by `0xD430` bits 1-0 (FM-77AV).
@@ -433,15 +437,30 @@ impl SubMemory {
     /// Creates zero-filled sub memory with no ROM installed yet.
     pub fn new() -> Self {
         Self {
-            vram: [0; VRAM_SIZE],
-            console_ram: [0; CONSOLE_RAM_SIZE],
+            vram: vec![0u8; VRAM_SIZE].into_boxed_slice().try_into().unwrap(),
+            console_ram: vec![0u8; CONSOLE_RAM_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
             work_ram: [0; WORK_RAM_SIZE],
             shared_ram: [0; SHARED_RAM_SIZE],
             hidden_ram: [0; HIDDEN_RAM_SIZE],
-            sub_monitor_rom_c: [0; SUB_MONITOR_ROM_SIZE],
-            sub_monitor_rom_a: [0; SUB_MONITOR_ALT_ROM_SIZE],
-            sub_monitor_rom_b: [0; SUB_MONITOR_ALT_ROM_SIZE],
-            sub_monitor_rom_cg: [0; SUB_MONITOR_ALT_ROM_SIZE],
+            sub_monitor_rom_c: vec![0u8; SUB_MONITOR_ROM_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            sub_monitor_rom_a: vec![0u8; SUB_MONITOR_ALT_ROM_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            sub_monitor_rom_b: vec![0u8; SUB_MONITOR_ALT_ROM_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            sub_monitor_rom_cg: vec![0u8; SUB_MONITOR_ALT_ROM_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
             sub_monitor_bank: SUB_MONITOR_BANK_C,
             cg_window_bank: 0,
             av_layout: false,
@@ -497,15 +516,15 @@ impl SubMemory {
         subsystem_b: Option<&[u8]>,
         subsystem_cg: Option<&[u8]>,
     ) {
-        copy_prefix(subsystem_c, &mut self.sub_monitor_rom_c);
+        copy_prefix(subsystem_c, self.sub_monitor_rom_c.as_mut_slice());
         if let Some(rom) = subsystem_a {
-            copy_prefix(rom, &mut self.sub_monitor_rom_a);
+            copy_prefix(rom, self.sub_monitor_rom_a.as_mut_slice());
         }
         if let Some(rom) = subsystem_b {
-            copy_prefix(rom, &mut self.sub_monitor_rom_b);
+            copy_prefix(rom, self.sub_monitor_rom_b.as_mut_slice());
         }
         if let Some(rom) = subsystem_cg {
-            copy_prefix(rom, &mut self.sub_monitor_rom_cg);
+            copy_prefix(rom, self.sub_monitor_rom_cg.as_mut_slice());
             self.av_layout = true;
         }
     }
@@ -608,7 +627,7 @@ impl SubMemory {
 
     /// Borrows the whole VRAM blob (both pages) for the renderer.
     pub fn vram(&self) -> &[u8] {
-        &self.vram
+        self.vram.as_slice()
     }
 
     /// Reads a VRAM byte by its already-translated index into the blob. The 96

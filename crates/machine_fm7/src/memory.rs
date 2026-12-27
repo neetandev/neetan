@@ -152,9 +152,9 @@ pub(crate) struct Fm7MemoryState {
 /// MMR paging state and initiator boot RAM.
 pub(crate) struct Fm7Memory {
     model: Fm7Model,
-    lower_ram: [u8; LOWER_RAM_SIZE],
-    upper_ram: [u8; UPPER_RAM_SIZE],
-    basic_rom: [u8; BASIC_ROM_WINDOW_SIZE],
+    lower_ram: Box<[u8; LOWER_RAM_SIZE]>,
+    upper_ram: Box<[u8; UPPER_RAM_SIZE]>,
+    basic_rom: Box<[u8; BASIC_ROM_WINDOW_SIZE]>,
     bios_work: [u8; BIOS_WORK_SIZE],
     boot_rom: [u8; BOOT_ROM_SIZE],
     vector_ram: [u8; VECTOR_RAM_SIZE],
@@ -189,9 +189,18 @@ impl Fm7Memory {
         let has_av = model.has_boot_ram();
         Self {
             model,
-            lower_ram: [0; LOWER_RAM_SIZE],
-            upper_ram: [0; UPPER_RAM_SIZE],
-            basic_rom: [0; BASIC_ROM_WINDOW_SIZE],
+            lower_ram: vec![0u8; LOWER_RAM_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            upper_ram: vec![0u8; UPPER_RAM_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            basic_rom: vec![0u8; BASIC_ROM_WINDOW_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
             bios_work: [0; BIOS_WORK_SIZE],
             boot_rom: [0; BOOT_ROM_SIZE],
             vector_ram: [0; VECTOR_RAM_SIZE],
@@ -277,7 +286,7 @@ impl Fm7Memory {
     /// Creates memory initialized from the loaded ROM set.
     pub(crate) fn new(roms: &LoadedRoms, boot_mode: BootMode) -> Self {
         let mut memory = Self::empty(roms.model, boot_mode);
-        copy_prefix(&roms.fbasic, &mut memory.basic_rom);
+        copy_prefix(&roms.fbasic, memory.basic_rom.as_mut_slice());
 
         match roms.model {
             Fm7Model::Fm7 => {
