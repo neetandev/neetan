@@ -93,7 +93,9 @@ impl<T: TraceSink> Pc88VaBus<T> {
             let kept = bus.fdc.state.control & !CONTROL_RESET;
             bus.fdc.write_control(kept | value & CONTROL_RESET);
             if bus.fdc.reset_asserted_by_control() {
-                bus.fdc_sequencer.assert_reset(&mut bus.fdc);
+                let now = bus.fdc_now();
+                bus.fdc_sequencer
+                    .assert_reset(now, &mut bus.fdc, &mut bus.floppy_drives);
             }
             if bus.fdc.reset_released_by_control() {
                 let data_rate = bus.fdc_data_rate(bus.fdc.current_drive());

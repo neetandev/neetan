@@ -284,8 +284,10 @@ impl FdcSequencer {
                 self.send_second_pulse(drive, now, fdc, medium);
                 self.send_step_pulse(drive, now, direction, fdc, medium);
                 self.state.second_pulses[drive] = second_pulse;
-                if STEP_PULSE_UNLOADS_HEAD && self.state.head.loaded_on(drive) {
-                    self.state.head.unload();
+                if STEP_PULSE_UNLOADS_HEAD
+                    && self.state.head_loaded_drive == Some(medium.drive_number(drive))
+                {
+                    self.unload_head(now, medium.drives);
                 }
                 SequencerAction::StepPulse
             }
@@ -338,7 +340,7 @@ impl FdcSequencer {
 mod tests {
     use super::*;
     use crate::{
-        floppy_drive::{FD55GFR, FD55GFR_DUAL_SPEED, FloppyDrive},
+        floppy_drive::{DriveModel, FD55GFR, FD55GFR_DUAL_SPEED, FloppyDrive},
         upd765a_fdc::{
             CTRL_FORCED_READY, CTRL_RESET, ST0_READY_LINE_CHANGED,
             sequencer::{
@@ -697,7 +699,7 @@ mod tests {
             let mut sequencer = FdcSequencer::new(timing);
             if reset {
                 fdc.write_control(CTRL_RESET);
-                sequencer.assert_reset(&mut fdc);
+                sequencer.assert_reset(0, &mut fdc, &mut drives);
                 fdc.write_control(0);
                 sequencer.release_reset(0, HIGH_DENSITY);
             } else {
@@ -819,7 +821,13 @@ mod tests {
             Standby,
         }
 
-        let timing = SequencerTiming::upd765a(&FD55GFR_DUAL_SPEED);
+        /// Drive that takes the pulses of two seeks in succession.
+        const FAST_DRIVE: DriveModel = DriveModel {
+            rotor_step_time_nanoseconds: 1_000,
+            ..FD55GFR_DUAL_SPEED
+        };
+
+        let timing = SequencerTiming::upd765a(&FAST_DRIVE);
         for (event, rest) in [
             (Event::Seek(1), 2),
             (Event::Seek(0), 0),
@@ -827,7 +835,7 @@ mod tests {
             (Event::Reset, 2),
             (Event::Standby, 2),
         ] {
-            let mut drives = std::array::from_fn(|_| FloppyDrive::spinning(FD55GFR_DUAL_SPEED));
+            let mut drives = std::array::from_fn(|_| FloppyDrive::spinning(FAST_DRIVE));
             let mut medium = medium(None, &mut drives);
             let mut fdc = controller_with_step_rate(0x0D);
             let mut sequencer = FdcSequencer::new(timing);
@@ -839,7 +847,9 @@ mod tests {
                 Event::Seek(target) => {
                     start_wide_seek(&mut sequencer, &mut fdc, between, Some(target));
                 }
-                Event::Reset => sequencer.software_reset(between, &mut fdc, DOUBLE_DENSITY),
+                Event::Reset => {
+                    sequencer.software_reset(between, &mut fdc, medium.drives, DOUBLE_DENSITY)
+                }
                 Event::Standby => sequencer.enter_standby(between),
             }
             while let Some(now) = sequencer.next_due() {

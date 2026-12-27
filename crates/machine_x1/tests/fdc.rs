@@ -28,6 +28,10 @@ const STATUS_BUSY: u8 = 0x01;
 const STATUS_DRQ: u8 = 0x02;
 const STATUS_RECORD_NOT_FOUND: u8 = 0x10;
 
+/// Machine cycles that cover the time from a motor start to the ready signal
+/// of the drive.
+const MOTOR_START_CYCLES: u64 = 1_700_000;
+
 /// Cycles between two polls of the status register, below one byte period.
 const DRQ_POLL_CYCLES: u64 = 32;
 /// Polls until a missing data request fails a test. They last longer than the
@@ -70,10 +74,12 @@ fn synthetic_disk(sectors: Vec<D88Sector>) -> FloppyImage {
     ))
 }
 
-/// Selects drive 0 (motor on, side 0) and MFM density.
+/// Selects drive 0 (motor on, side 0) and MFM density, and waits until the
+/// drive is ready.
 fn select_drive(bus: &mut machine_x1::X1Bus) {
     bus.io_write(FDC_CONTROL, 0x80); // drive 0, motor on
     bus.io_read(FDC_CONTROL_MFM); // MFM density
+    run_bus_cycles(bus, MOTOR_START_CYCLES);
 }
 
 /// Polls the status register until the controller requests a byte.

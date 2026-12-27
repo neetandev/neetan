@@ -1235,3 +1235,49 @@ fn a_call_without_retries_waits_for_the_speed_change_of_the_3_mode_drive() {
         }
     }
 }
+
+/// The first call after a change of the access mode waits for the ready signal.
+/// The next call ends at once.
+#[test]
+fn a_call_on_an_empty_3_mode_drive_returns_not_ready_after_the_ready_wait() {
+    const NOT_READY: (u16, bool) = (0x60, true);
+
+    for model in PC9821_MODELS {
+        let mut machine = create_machine_pc9821(model);
+        boot_from!(machine, bootable_disk(0x90, 0x00));
+        for wait in [600.0..680.0, 0.0..5.0] {
+            let (milliseconds, result) = run_call!(machine, (0xE631, 0x0200, 0x0001), 512);
+            assert_eq!(result, NOT_READY, "{model:?}");
+            assert!(
+                wait.contains(&milliseconds),
+                "{model:?}: {milliseconds} ms, expected {wait:?}"
+            );
+        }
+    }
+}
+
+/// The read of the 2DD disk changes the density. The calls on the empty drive
+/// run with retries.
+#[test]
+fn a_density_change_waits_once_for_an_empty_3_mode_drive() {
+    const NOT_READY: (u16, bool) = (0x60, true);
+
+    for model in PC9821_MODELS {
+        let mut machine = create_machine_pc9821(model);
+        boot_from!(machine, bootable_disk(0x90, 0x00));
+        machine
+            .bus
+            .insert_floppy(0, bootable_disk(0x70, 0x00), None);
+        run_milliseconds!(machine, 2_000.0);
+        let (_, result) = run_call!(machine, (0xD610, 0x0200, 0x0001), 512);
+        assert_eq!(result, SUCCESS, "{model:?}");
+        for wait in [600.0..680.0, 0.0..5.0] {
+            let (milliseconds, result) = run_call!(machine, (0xD611, 0x0200, 0x0001), 512);
+            assert_eq!(result, NOT_READY, "{model:?}");
+            assert!(
+                wait.contains(&milliseconds),
+                "{model:?}: {milliseconds} ms, expected {wait:?}"
+            );
+        }
+    }
+}

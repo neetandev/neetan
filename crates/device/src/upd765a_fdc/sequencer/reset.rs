@@ -17,13 +17,22 @@ use super::{
     DRIVE_COUNT, FdcSequencer, NEVER, SequencerAction, SequencerMedium, SequencerStep,
     seek::SeekStep, timing::ControllerDataRate,
 };
-use crate::upd765a_fdc::{FdcPhase, ST0_READY_LINE_CHANGED, ST1_OVERRUN, Upd765aFdc};
+use crate::{
+    floppy_drive::FloppyDrive,
+    upd765a_fdc::{FdcPhase, ST0_READY_LINE_CHANGED, ST1_OVERRUN, Upd765aFdc},
+};
 
 impl FdcSequencer {
-    /// Holds the controller in reset: every operation ends, the head unloads,
-    /// and the ready polling stops with every drive reported as not ready. The
+    /// Holds the controller in reset from `now`: every operation ends, the head
+    /// load ends, and the ready polling stops with every drive reported as not ready. The
     /// drive interface still sends the second pulse of a step.
-    pub fn assert_reset(&mut self, fdc: &mut Upd765aFdc) {
+    pub fn assert_reset(
+        &mut self,
+        now: u64,
+        fdc: &mut Upd765aFdc,
+        drives: &mut [FloppyDrive; DRIVE_COUNT],
+    ) {
+        self.unload_head(now, drives);
         let busy = self.state.status_busy_until_nanoseconds;
         let origin = self.state.tick_origin_nanoseconds;
         let second_pulses = self.state.second_pulses.clone();
@@ -60,9 +69,10 @@ impl FdcSequencer {
         &mut self,
         now: u64,
         fdc: &mut Upd765aFdc,
+        drives: &mut [FloppyDrive; DRIVE_COUNT],
         data_rate: ControllerDataRate,
     ) {
-        self.assert_reset(fdc);
+        self.assert_reset(now, fdc, drives);
         self.release_reset(now, data_rate);
     }
 
@@ -222,7 +232,7 @@ mod tests {
             sequencer.advance(now, &mut fdc, &mut medium);
         }
         fdc.write_control(CTRL_RESET);
-        sequencer.assert_reset(&mut fdc);
+        sequencer.assert_reset(12_000_000, &mut fdc, medium.drives);
         assert_eq!(sequencer.next_due(), None);
         fdc.write_control(0);
         sequencer.release_reset(13_000_000, HIGH_DENSITY);
@@ -255,7 +265,7 @@ mod tests {
             let mut sequencer = FdcSequencer::new(TIMING);
             fdc.write_control(control | CTRL_RESET);
             assert!(fdc.reset_asserted_by_control());
-            sequencer.assert_reset(&mut fdc);
+            sequencer.assert_reset(1_000_000, &mut fdc, &mut drives);
             let release = 2_000_000;
             fdc.write_control(control);
             assert!(fdc.reset_released_by_control());
@@ -304,7 +314,7 @@ mod tests {
             let reset = 700_000;
             let command = fdc.write_auxiliary_command(0x36);
             assert_eq!(command, Some(AuxiliaryCommand::SoftwareReset));
-            sequencer.software_reset(reset, &mut fdc, HIGH_DENSITY);
+            sequencer.software_reset(reset, &mut fdc, &mut drives, HIGH_DENSITY);
             let interrupt =
                 run_to_interrupt(&mut sequencer, &mut fdc, &mut medium(None, &mut drives));
             assert_eq!(interrupt, reset + LATENCIES.reset_poll_nanoseconds);

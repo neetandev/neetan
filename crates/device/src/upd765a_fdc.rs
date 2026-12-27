@@ -188,7 +188,8 @@ pub struct Upd765aFdcState {
     pub tc: bool,
     /// Bitmask of equipped drives (bit per drive 0-3).
     pub drive_equipped: u8,
-    /// Bitmask of drives that have a disk inserted (bit per drive 0-3).
+    /// Bitmask of drives with a disk that send the ready signal (bit per drive
+    /// 0-3).
     pub drive_has_disk: u8,
     /// Bitmask of drives that have a write-protected disk (bit per drive 0-3).
     pub drive_write_protected: u8,
@@ -1265,7 +1266,7 @@ impl Upd765aFdc {
     }
 
     /// Returns whether the RDY input of the controller is active for a drive:
-    /// the drive is equipped and either holds a disk or the input is held
+    /// the drive is equipped, and it sends its ready signal or the input is held
     /// active.
     pub fn drive_ready(&self, drive: usize) -> bool {
         let mask = 1u8 << (drive & usize::from(HD_US_DRIVE_MASK));
@@ -1273,9 +1274,8 @@ impl Upd765aFdc {
         equipped && self.ready_input_held() || self.ready_signal(drive)
     }
 
-    /// Returns whether a drive sends the ready signal: the drive is equipped
-    /// and holds a disk. The forced ready signal (FRY) joins the signal behind
-    /// the drive.
+    /// Returns whether a drive sends the ready signal. The forced ready signal
+    /// (FRY) joins the signal behind the drive.
     pub fn ready_signal(&self, drive: usize) -> bool {
         let mask = 1u8 << (drive & usize::from(HD_US_DRIVE_MASK));
         self.state.drive_equipped & self.state.drive_has_disk & mask != 0

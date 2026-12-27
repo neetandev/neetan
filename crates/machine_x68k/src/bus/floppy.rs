@@ -7,9 +7,10 @@
 //! service manual). The motor bit of the drive select register controls it. The
 //! motors run on after the bit clears.
 //!
-//! A drive is ready when its disk is clamped and its spindle turns at full
-//! speed (Inside X68000, X68000 Technical Guide). The CT2 output of the OPM
-//! forces the ready signal of the controller on every unit.
+//! A drive is ready when its disk is clamped and the signal hold after the motor
+//! start is over. The spindle then turns at full speed (Inside X68000, X68000
+//! Technical Guide). The CT2 output of the OPM forces the ready signal of the
+//! controller on every unit.
 //!
 //! The insert and the eject of a disk raise the FDD interrupt of the I/O
 //! controller. A write to either drive control register clears it.
@@ -130,12 +131,11 @@ impl<T: TraceSink> X68kBus<T> {
         let mut protected_mask = 0u8;
         for drive in 0..INSTALLED_DRIVES {
             let mask = 1u8 << drive;
-            let at_full_speed = self.floppy_drives[drive]
-                .spindle()
-                .full_speed_from()
+            let is_ready = self.floppy_drives[drive]
+                .signal_start()
                 .is_some_and(|start| start <= now);
             if let Some(mounted) = self.inserted_floppy(drive) {
-                if at_full_speed {
+                if is_ready {
                     ready_mask |= mask;
                 }
                 if mounted.image().write_protected {
@@ -165,19 +165,19 @@ impl<T: TraceSink> X68kBus<T> {
         MOTOR_RUN_ON_SECONDS * self.cpu_clock_hz
     }
 
-    /// Follows the drives at their full speed and at the end of the run on.
+    /// Follows the drives when one becomes ready and at the end of the run on.
     pub(super) fn on_floppy_motor(&mut self) {
         self.change_floppy_drives(|bus| bus.fdd.complete_motor_run_on(bus.current_cycle));
     }
 
-    /// Arms the motor event at the next time at which a drive reaches its full
-    /// speed or the motors stop, or cancels it.
+    /// Arms the motor event at the next time at which a drive becomes ready or the
+    /// motors stop, or cancels it.
     fn sync_floppy_motor_event(&mut self) {
         let now = self.fdc_now();
         let clock_hz = self.floppy_clock_hz();
         let next = self.floppy_drives[..INSTALLED_DRIVES]
             .iter()
-            .filter_map(|drive| drive.spindle().full_speed_from())
+            .filter_map(FloppyDrive::signal_start)
             .filter(|&start| start > now)
             .map(|start| nanoseconds_to_clock_cycle(start, clock_hz))
             .chain(self.fdd.motor_stop_cycle())
@@ -605,21 +605,21 @@ mod tests {
         }
     }
 
-    /// The drive with a disk turns ready at the full speed of the spindle. The
-    /// ready polling reports the change.
+    /// The drive with a disk turns ready at the end of the signal hold. The ready
+    /// polling reports the change.
     #[test]
-    fn motor_start_makes_the_drive_ready_at_full_speed() {
+    fn motor_start_makes_the_drive_ready_after_the_signal_hold() {
         for mut bus in [bus(X68kModel::X68000), fast_bus()] {
             bus.insert_floppy(0, disk(1), None).unwrap();
             run_milliseconds(&mut bus, 1);
             assert_eq!(sense_drive(&mut bus, 0) & READY, 0);
             let start = bus.current_cycle;
             write_register(&mut bus, FDD_SELECT, MOTOR_ON | 0x01);
-            let full_speed = start + milliseconds(&bus, 500);
-            run_to(&mut bus, full_speed - 100);
+            let ready = start + milliseconds(&bus, 807) / 2;
+            run_to(&mut bus, ready - 100);
             assert_eq!(sense_drive(&mut bus, 0) & READY, 0);
             assert!(!fdc_signal(&mut bus));
-            run_to(&mut bus, full_speed + 100);
+            run_to(&mut bus, ready + 100);
             assert_ne!(sense_drive(&mut bus, 0) & READY, 0);
             assert_eq!(sense_drive(&mut bus, 1) & READY, 0, "the empty drive");
             assert!(fdc_signal(&mut bus));
@@ -750,26 +750,26 @@ mod tests {
         assert_eq!(sense_drive(&mut bus, 0), 0x60);
     }
 
-    /// The CPU cycle of a capture lies before the full speed of the spindle, and
-    /// the pending wait cycles reach past it.
+    /// The CPU cycle of a capture lies before the end of the signal hold, and the
+    /// pending wait cycles reach past it.
     #[test]
     fn state_restore_with_wait_cycles_keeps_the_ready_change() {
         let mut bus = bus(X68kModel::X68000);
         bus.insert_floppy(0, disk(1), None).unwrap();
         run_milliseconds(&mut bus, 1);
         write_register(&mut bus, FDD_SELECT, MOTOR_ON);
-        let full_speed = bus.scheduler.event_cycle(EventX68k::FloppyMotor).unwrap();
-        run_to(&mut bus, full_speed - 10);
+        let ready = bus.scheduler.event_cycle(EventX68k::FloppyMotor).unwrap();
+        run_to(&mut bus, ready - 10);
         bus.add_test_wait_cycles(20);
         let state = bus.capture_runtime_state().unwrap();
 
         for _ in 0..2 {
             assert_eq!(
                 bus.scheduler.event_cycle(EventX68k::FloppyMotor),
-                Some(full_speed)
+                Some(ready)
             );
             assert!(!fdc_signal(&mut bus));
-            run_to(&mut bus, full_speed);
+            run_to(&mut bus, ready);
             assert!(fdc_signal(&mut bus));
             assert_ne!(sense_drive(&mut bus, 0) & READY, 0);
             bus.restore_runtime_state(state.clone()).unwrap();
@@ -796,7 +796,7 @@ mod tests {
         }
     }
 
-    /// A state of the spin-up and of the run on keeps the times of the ready
+    /// A state of the signal hold and of the run on keeps the times of the ready
     /// signal.
     #[test]
     fn state_restore_keeps_the_motor_times() {
@@ -807,7 +807,7 @@ mod tests {
         let state = bus.capture_runtime_state().unwrap();
         run_milliseconds(&mut bus, 1_000);
         bus.restore_runtime_state(state).unwrap();
-        run_milliseconds(&mut bus, 290);
+        run_milliseconds(&mut bus, 200);
         assert_eq!(sense_drive(&mut bus, 0) & READY, 0);
         run_milliseconds(&mut bus, 20);
         assert_ne!(sense_drive(&mut bus, 0) & READY, 0);

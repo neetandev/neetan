@@ -49,8 +49,12 @@ impl<T: TraceSink> X68kBus<T> {
         match self.fdc.write_auxiliary_command(value) {
             Some(AuxiliaryCommand::SoftwareReset) => {
                 let data_rate = self.fdd.media_density().into();
-                self.fdc_sequencer
-                    .software_reset(now, &mut self.fdc, data_rate);
+                self.fdc_sequencer.software_reset(
+                    now,
+                    &mut self.fdc,
+                    &mut self.floppy_drives,
+                    data_rate,
+                );
             }
             Some(AuxiliaryCommand::SetStandby) => self.fdc_sequencer.enter_standby(now),
             Some(AuxiliaryCommand::ResetStandby) => self.leave_fdc_standby(),

@@ -209,7 +209,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Returns the drive time of the current CPU cycle.
-    fn fdc_now(&self) -> u64 {
+    pub(super) fn fdc_now(&self) -> u64 {
         clock_cycles_to_nanoseconds(self.current_cycle, self.clocks.cpu_clock_hz)
     }
 
@@ -267,6 +267,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         let now = self.fdc_now();
         let density = self.floppy.interface_density(interface);
         let index = usize::from(interface);
+        let drive_set = self.floppy_drive_set(interface);
         let keeps_forced_ready = interface == 1
             && value & FDC_CONTROL_FORCED_READY_CHANGE == 0
             && self.machine_model.has_dual_mode_floppy_drives();
@@ -279,7 +280,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
             };
             fdc.write_control(value);
             if fdc.reset_asserted_by_control() {
-                bus.fdc_sequencers[index].assert_reset(fdc);
+                let drives = &mut bus.floppy_drives[drive_set];
+                bus.fdc_sequencers[index].assert_reset(now, fdc, drives);
             }
             if fdc.reset_released_by_control() {
                 bus.fdc_sequencers[index].release_reset(now, density.into());
@@ -313,6 +315,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.handle_fdc_execution();
         let result = change(self);
         self.update_floppy_spindles(FloppyPresence::is_power_on(self.current_cycle));
+        self.update_floppy_ready_signals();
+        self.sync_floppy_ready_event();
         self.follow_fdc_spindles();
         result
     }
@@ -386,6 +390,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
             drive.place_head(0);
         }
         self.update_floppy_spindles(true);
+        self.update_floppy_ready_signals();
+        self.sync_floppy_ready_event();
         self.schedule_fdc_execution();
     }
 
@@ -873,6 +879,12 @@ mod tests {
         bus
     }
 
+    /// Holds the RDY input of the 1 MB FDC active and turns the motors on. A
+    /// command then starts during a signal hold.
+    fn force_ready(bus: &mut Pc9801Bus<NoTrace>) {
+        bus.io_write_byte(0x94, 0x58);
+    }
+
     #[test]
     fn a_read_id_on_an_empty_drive_ends_when_the_forced_ready_signal_goes_away() {
         for model in [
@@ -899,6 +911,7 @@ mod tests {
         let disk = || uniform_disk(D88MediaType::Disk2HD, 8, 3);
         for model in THREE_MODE_MODELS {
             let mut bus = bus_with_two_disks(model, disk);
+            force_ready(&mut bus);
             let (milliseconds, found) = time_of_read_id(&mut bus, 0);
             assert!(found && milliseconds < REVOLUTION, "{model:?}: cold start");
 
@@ -949,16 +962,16 @@ mod tests {
         for model in THREE_MODE_MODELS {
             let mut bus = bus_with_two_disks(model, disk);
             bus.io_write_byte(0xBE, 0x07);
-            bus.io_write_byte(0x94, 0x18);
+            force_ready(&mut bus);
             let (milliseconds, _) = time_of_read_id(&mut bus, 0);
             assert!(milliseconds < REVOLUTION, "{model:?}: the motor runs");
 
-            bus.io_write_byte(0x94, 0x10);
+            bus.io_write_byte(0x94, 0x50);
             issue_read_id(&mut bus);
             let limit = cycles_of_microseconds(&bus, 300_000);
             assert_eq!(wait_for_read_id(&mut bus, limit), None, "{model:?}");
             let start = bus.current_cycle();
-            bus.io_write_byte(0x94, 0x18);
+            force_ready(&mut bus);
             wait_for_read_id(&mut bus, 4 * limit).expect("the disk turns again");
             let milliseconds = milliseconds_since(&bus, start);
             assert!(
@@ -1002,6 +1015,7 @@ mod tests {
         for model in THREE_MODE_MODELS {
             let double = || uniform_disk(D88MediaType::Disk2DD, 8, 2);
             let mut bus = bus_with_two_disks(model, double);
+            force_ready(&mut bus);
             bus.insert_floppy(0, uniform_disk(D88MediaType::Disk2HD, 8, 3), None);
             while !bus.floppy_present(0) {
                 bus.set_current_cycle(bus.current_cycle() + 1000);
@@ -1035,12 +1049,13 @@ mod tests {
                 bus.io_read_byte(0x92);
                 bus.io_read_byte(0x92);
             }
-            let last_pulse = bus.floppy_drives[0][0]
+            let last_step = bus.floppy_drives[0][0]
                 .capture_state()
                 .carriage
-                .last_pulse_nanoseconds;
+                .pulse_start_nanoseconds
+                .expect("the seek stepped");
             let (_, found) = time_of_read_id(&mut bus, 0);
-            let milliseconds = (bus.fdc_now() - last_pulse) as f64 / 1_000_000.0;
+            let milliseconds = (bus.fdc_now() - last_step) as f64 / 1_000_000.0;
             assert!(
                 found && (14.6..14.6 + 2.3 + 8.0).contains(&milliseconds),
                 "{model:?}: {milliseconds} ms after the last step"
@@ -1052,6 +1067,7 @@ mod tests {
     fn state_captured_during_a_signal_hold_resumes_the_same_transfer() {
         for model in THREE_MODE_MODELS {
             let mut bus = bus_with_two_disks(model, patterned_disk);
+            force_ready(&mut bus);
             bus.io_write_byte(0x04BE, 0x11);
             bus.io_write_byte(0x04BE, 0x10);
             let start = bus.current_cycle();
@@ -1077,6 +1093,7 @@ mod tests {
     fn three_mode_drive_reads_each_disk_in_its_access_mode_after_a_swap() {
         for model in THREE_MODE_MODELS {
             let mut bus = Pc9801Bus::<NoTrace>::new(model, CpuMode::High, 48000);
+            force_ready(&mut bus);
             for (name, media_type, count, size_code, readable_mode) in [
                 ("2DD 8 sectors", D88MediaType::Disk2DD, 8, 2, 0),
                 ("2HD 8 sectors", D88MediaType::Disk2HD, 8, 3, 1),
@@ -1183,46 +1200,75 @@ mod tests {
     }
 
     #[test]
-    fn command_follows_the_spindle_through_a_motor_stop_and_start() {
+    fn a_command_with_forced_ready_waits_for_the_signals_of_the_drive() {
+        /// Signal hold of the FD1155D in milliseconds.
+        const HOLD: f64 = 403.5;
         let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801RS, CpuMode::High, 48000);
         bus.insert_floppy(0, patterned_disk(), None);
         bus.set_current_cycle(1000);
         bus.io_write_byte(0xBE, 0x07);
-        bus.io_write_byte(0x94, 0x18);
-        let revolution = cycles_of_microseconds(&bus, 200_000);
-        wait_for_read_id(&mut bus, revolution);
+        bus.io_write_byte(0x94, 0x58);
+        let limit = cycles_of_microseconds(&bus, 300_000);
         issue_read_id(&mut bus);
+        bus.io_write_byte(0x94, 0x50);
+        assert_eq!(wait_for_read_id(&mut bus, limit), None);
         let start = bus.current_cycle();
-        let (full_speed, record) = wait_for_read_id(&mut bus, revolution).unwrap();
-
-        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801RS, CpuMode::High, 48000);
-        bus.insert_floppy(0, patterned_disk(), None);
-        bus.set_current_cycle(1000);
-        bus.io_write_byte(0xBE, 0x07);
-        bus.io_write_byte(0x94, 0x18);
-        wait_for_read_id(&mut bus, revolution);
-        issue_read_id(&mut bus);
-        assert_eq!(bus.current_cycle(), start);
-        bus.io_write_byte(0x94, 0x10);
-        let (coasting, coasting_record) = wait_for_read_id(&mut bus, revolution).unwrap();
-        assert_eq!(coasting_record, record);
+        bus.io_write_byte(0x94, 0x58);
+        wait_for_read_id(&mut bus, 2 * limit).expect("the disk turns again");
+        let milliseconds = milliseconds_since(&bus, start);
         assert!(
-            coasting > full_speed,
-            "the coasting disk brings the ID later"
+            (HOLD..HOLD + REVOLUTION).contains(&milliseconds),
+            "{milliseconds} ms after the motor start"
         );
+    }
 
-        let stopped = bus.current_cycle() + cycles_of_microseconds(&bus, 2_000_000);
-        bus.set_current_cycle(stopped);
-        issue_read_id(&mut bus);
-        assert_eq!(
-            wait_for_read_id(&mut bus, revolution),
-            None,
-            "the disk stands"
-        );
-        let motor_start = bus.current_cycle();
-        bus.io_write_byte(0x94, 0x18);
-        let (cycle, _) = wait_for_read_id(&mut bus, 4 * revolution).unwrap();
-        assert!(cycle > motor_start);
+    #[test]
+    fn the_ready_signal_follows_the_motor() {
+        for (model, hold_microseconds) in [
+            (MachineModel::PC9801RS, 403_500),
+            (MachineModel::PC9821AP, 484_200),
+        ] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(model, CpuMode::High, 48000);
+            bus.insert_floppy(0, patterned_disk(), None);
+            bus.set_current_cycle(1000);
+            bus.io_write_byte(0xBE, 0x07);
+            bus.io_write_byte(0x94, 0x18);
+            let ready = |bus: &mut Pc9801Bus<NoTrace>| {
+                bus.io_write_byte(0x92, 0x04);
+                bus.io_write_byte(0x92, 0x00);
+                let end = bus.current_cycle() + 1_000;
+                bus.set_current_cycle(end);
+                bus.io_read_byte(0x92) & 0x20 != 0
+            };
+            assert!(ready(&mut bus), "{model:?}: the drives turn at power-on");
+            for _ in 0..2 {
+                bus.io_write_byte(0x92, 0x08);
+                bus.io_read_byte(0x92);
+                bus.io_read_byte(0x92);
+            }
+
+            bus.io_write_byte(0x94, 0x10);
+            assert!(!ready(&mut bus), "{model:?}: the motor is off");
+            bus.io_write_byte(0x92, 0x08);
+            assert_eq!(bus.io_read_byte(0x92), 0xC8, "{model:?}");
+            bus.io_read_byte(0x92);
+
+            let start = bus.current_cycle();
+            bus.io_write_byte(0x94, 0x18);
+            let end = start + cycles_of_microseconds(&bus, hold_microseconds);
+            bus.set_current_cycle(end - 2_000);
+            assert!(!ready(&mut bus), "{model:?}: the signal hold runs");
+            let state = bus.capture_runtime_state().expect("capture of the bus");
+            for _ in 0..2 {
+                bus.set_current_cycle(end + 10);
+                assert!(ready(&mut bus), "{model:?}: the signal hold is over");
+                bus.io_write_byte(0x92, 0x08);
+                assert_eq!(bus.io_read_byte(0x92), 0xC0, "{model:?}");
+                bus.io_read_byte(0x92);
+                bus.restore_runtime_state(state.clone())
+                    .expect("restore of the bus");
+            }
+        }
     }
 
     #[test]

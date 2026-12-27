@@ -302,9 +302,6 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Whether the machine transfers the data of a record as one block.
     const TRANSFERS_BLOCKS: bool = PLATFORM == WD17XX_PLATFORM_FM_TOWNS;
 
-    /// Whether the ready line of a drive waits for the end of its signal hold.
-    const READY_AFTER_SIGNAL_HOLD: bool = PLATFORM == WD17XX_PLATFORM_FM_TOWNS;
-
     /// Creates a controller with all drives empty.
     pub fn new(cpu_clock_hz: u32, timing: RotationalTiming) -> Self {
         Self {
@@ -555,8 +552,8 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         save_state::MediaManifest::new(bindings)
     }
 
-    /// Resets the controller to its power-on register state.
-    pub fn reset(&mut self) {
+    /// Resets the controller at machine cycle `now` to its power-on register state.
+    pub fn reset(&mut self, now: u64) {
         self.command = 0;
         self.track_reg = 0;
         self.sector_reg = 1;
@@ -569,7 +566,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         self.motor_off_time = None;
         self.clear_pio();
         self.transfer_result_status = 0;
-        self.engine.reset();
+        self.engine.reset(self.clock.time_at(now));
     }
 
     /// Inserts a mounted floppy into a drive at machine cycle `now`. The disk
@@ -851,12 +848,10 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     /// Returns whether the selected drive reports ready: it holds a present
-    /// disk, and its spindle is powered or still turns. The ready line of an FM
-    /// Towns drive also waits for the end of the signal hold.
+    /// disk, its spindle is powered or still turns, and the drive gives its
+    /// signals.
     fn drive_ready(&self, now: u64) -> bool {
-        self.disk_present()
-            && self.spindle_turns(now)
-            && (!Self::READY_AFTER_SIGNAL_HOLD || self.gives_signals(now))
+        self.disk_present() && self.spindle_turns(now) && self.gives_signals(now)
     }
 
     /// Physical track slot (cylinder*2 + head) for the selected drive.
@@ -967,6 +962,11 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             let delay = ns_to_cycles(delay_nanoseconds, self.clock.clock_hz());
             self.motor_off_time = Some(self.drive_time(now.saturating_add(delay)));
         }
+    }
+
+    /// Returns whether the motor runs on until the end of a stop delay.
+    pub fn motor_stop_pending(&self) -> bool {
+        self.motor_off_time.is_some()
     }
 
     /// Selects MFM (double density) or FM recording at machine cycle `now`.
@@ -1551,8 +1551,11 @@ mod tests {
     /// Machine cycle of the power-on.
     const POWER_ON_CYCLE: u64 = 0;
 
+    /// Machine cycle after the signal hold of a motor start at power-on.
+    const READY_CYCLE: u64 = 500_000;
+
     /// Machine cycle of the runtime disk swaps.
-    const SWAP_CYCLE: u64 = 1_000;
+    const SWAP_CYCLE: u64 = READY_CYCLE + 1_000;
 
     /// Insert delay of the presence tests in machine cycles.
     const DELAY_CYCLES: u64 = 500;
@@ -1916,8 +1919,8 @@ mod tests {
         let mut fdc = block_controller();
         fdc.write_drive_control(CONTROL_MOTOR, POWER_ON_CYCLE);
 
-        assert_eq!(fdc.read_status(POWER_ON_CYCLE) & STATUS_NOT_READY, 0);
-        let drive_status = fdc.read_drive_status(POWER_ON_CYCLE);
+        assert_eq!(fdc.read_status(READY_CYCLE) & STATUS_NOT_READY, 0);
+        let drive_status = fdc.read_drive_status(READY_CYCLE);
         assert_ne!(drive_status & DRIVE_STATUS_READY, 0);
         assert_eq!(drive_status & DRIVE_STATUS_DISK_CHANGED, 0);
         assert_eq!(fdc.arrival_cycle(), None);
@@ -2081,7 +2084,7 @@ mod tests {
         assert_eq!(fdc.next_task_cycle(), None);
 
         fdc.write_command(COMMAND_INDEX_INTERRUPT, end);
-        fdc.reset();
+        fdc.reset(end);
         assert_eq!(fdc.next_task_cycle(), None);
     }
 

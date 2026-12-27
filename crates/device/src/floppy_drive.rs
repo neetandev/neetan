@@ -12,26 +12,31 @@
 //! The host selects the spindle speed through the media density and the access
 //! mode. A drive that senses the disk type turns a double density disk at the
 //! double density speed for every selection. After a motor start and after a
-//! speed change some drives withhold the index and the read data for a fixed
-//! time, the signal hold. Such a drive also gives no signals while its motor is
-//! off, although the disk still turns during the coast-down.
+//! speed change some drives withhold the ready signal, the index and the read
+//! data for a fixed time, the signal hold. Such a drive also gives no signals
+//! while its motor is off, although the disk still turns during the coast-down.
 //!
 //! A track records its fields at fixed byte cells after the index, so a cell
 //! maps to a fixed angle. [`TrackLayout`] derives the cells of the address
 //! marks and the data fields from the sector list of a disk image.
 //!
 //! The carriage is driven by a stepper motor. Its position counts full steps
-//! of the rotor. Every step pulse advances the coil phase by the steps of one
-//! cylinder. The rotor follows the coil phase at most one step per rotor step
-//! time, so faster pulses build up a lag. While the lag is at most half an
-//! electrical cycle, the rotor stays synchronous and comes to rest on the
-//! coil phase. A larger lag loses synchronism. The rotor then runs on at its
-//! step rate while the pulses arrive and stops one rotor step time after the
-//! last pulse. The next pulse starts from the step where it stopped. This
-//! fits the end cylinders of fast seeks on a PC-9801VM2, which do not follow
-//! the coil phase. The drive is assumed to ignore step pulses outward while
-//! its track 0 sensor is active. At the last cylinder an end stop holds the
-//! rotor. After its last step the head reads only after the step settle time.
+//! of the rotor. The drive electronics take one step pulse at a time. A pulse
+//! moves the carriage by one cylinder in the rotor step time. The drive
+//! remembers one pulse that arrives in this time and starts its step when the
+//! step before it ends. Further pulses are lost while a pulse waits. A pulse
+//! against the end stop takes the same time as any other pulse. This rule
+//! gives the end cylinders of 71 of 72 fast seeks on a PC-9801VM2. The drive is
+//! assumed to ignore step pulses outward while its track 0 sensor is active.
+//!
+//! At the last cylinder an end stop holds the rotor while each pulse still
+//! advances the coil phase. A coil phase that leads the stop by more than half
+//! an electrical cycle pulls the rotor back into the equilibrium one cycle
+//! before it. A seek that runs far past the stop loses cylinders this way. After
+//! its last step the head reads only after the step settle time.
+//!
+//! The head stays on the disk for the head lift time after the end of a head
+//! load. A new head load in this time needs no head load settle time.
 //!
 //! The step of the carriage from cylinder to cylinder is the track pitch of the
 //! drive. A drive with 40 cylinders has twice the pitch of a drive with 80
@@ -117,15 +122,16 @@ pub struct DriveModel {
     /// Time from full speed to standstill after the motor stops, in
     /// nanoseconds.
     pub coast_down_nanoseconds: u64,
-    /// Time after a motor start or a change of the revolution time in which
-    /// the drive withholds the index and the read data, in nanoseconds.
+    /// Time after a motor start or a change of the revolution time in which the
+    /// drive withholds the ready signal, the index and the read data, in
+    /// nanoseconds.
     pub signal_hold_nanoseconds: u64,
     /// Bit rate of high density (2HD) media in bits per second.
     pub high_density_bits_per_second: u32,
     /// Bit rate of double density (2DD and 2D) media in bits per second.
     pub double_density_bits_per_second: u32,
     /// Time the rotor needs for the steps of one cylinder, in nanoseconds.
-    /// Step pulses at this period or slower keep the rotor synchronous.
+    /// Step pulses at this period or slower are all taken.
     pub rotor_step_time_nanoseconds: u64,
     /// Equilibrium positions of the stepper rotor per electrical cycle.
     pub stepper_phase_count: u8,
@@ -139,6 +145,9 @@ pub struct DriveModel {
     /// Time after the start of a head load until the head reads, in
     /// nanoseconds.
     pub head_load_settle_nanoseconds: u64,
+    /// Time after the end of a head load until the head leaves the disk, in
+    /// nanoseconds.
+    pub head_lift_nanoseconds: u64,
     /// Innermost cylinder the carriage reaches.
     pub last_cylinder: u8,
     /// Distance between two neighboring cylinders.
@@ -205,26 +214,55 @@ pub struct SpindleState {
     pub reference_speed: u64,
 }}
 
+save_state::runtime_state_enum! {
+/// Direction of a step pulse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepDirection {
+    /// Toward the center of the disk, to a higher cylinder.
+    Inward = 0,
+    /// Toward the edge of the disk, to cylinder 0.
+    Outward = 1,
+}}
+
 save_state::runtime_state! {
 /// Authoritative state of a head carriage and its stepper motor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarriageState {
-    /// Rotor position in full steps at the reference time.
+    /// Rotor position in full steps before the last started step pulse.
     pub rotor_step: u16,
-    /// Coil phase in full steps: the equilibrium of a synchronous rotor. It
-    /// lies outside the travel of the carriage when pulses run past a stop.
-    pub phase_step: i32,
-    /// Whether the rotor follows the coil phase.
-    pub synchronous: bool,
-    /// Drive time of the last step pulse in nanoseconds.
-    pub last_pulse_nanoseconds: u64,
-    /// Whether the rotor took a step since power-on.
-    pub stepped: bool,
-    /// Drive time of the start of the last rotor step in nanoseconds.
-    pub last_step_nanoseconds: u64,
-    /// Drive time from which the rotor follows the present coil phase, in
+    /// Coil phase in full steps after this pulse: the step the rotor heads for. It
+    /// lies past the innermost step while pulses push the carriage against the end
+    /// stop.
+    pub phase_step: u16,
+    /// Drive time at which this pulse started in nanoseconds, or `None` for a
+    /// carriage at rest since power-on.
+    pub pulse_start_nanoseconds: Option<u64>,
+    /// Pulse that waits for the end of the started pulse.
+    pub waiting_pulse: Option<StepDirection>,
+}}
+
+impl CarriageState {
+    /// Creates the state of a carriage at rest on a rotor step.
+    fn at_rest(rotor_step: u16) -> Self {
+        Self {
+            rotor_step,
+            phase_step: rotor_step,
+            pulse_start_nanoseconds: None,
+            waiting_pulse: None,
+        }
+    }
+}
+
+save_state::runtime_state! {
+/// Authoritative state of the head load solenoid of a drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadState {
+    /// Drive time at which the head settles after it came down on the disk, in
     /// nanoseconds.
-    pub lag_start_nanoseconds: u64,
+    pub settle_until_nanoseconds: u64,
+    /// Drive time from which the head is off the disk in nanoseconds, or `None`
+    /// during a head load.
+    pub lifted_from_nanoseconds: Option<u64>,
 }}
 
 save_state::runtime_state! {
@@ -233,25 +271,18 @@ save_state::runtime_state! {
 pub struct FloppyDriveState {
     /// Spindle motor state.
     pub spindle: SpindleState,
-    /// Drive time from which the drive gives the index and the read data while
-    /// its motor runs, in nanoseconds.
+    /// Drive time from which the drive gives the ready signal, the index and the
+    /// read data while its motor runs, in nanoseconds.
     pub signal_start_nanoseconds: u64,
     /// Head carriage state.
     pub carriage: CarriageState,
+    /// Head load state.
+    pub head: HeadState,
     /// Reads of each weak sector of the medium, keyed by track index and
     /// rotational slot. The count selects the recorded copy of the next read
     /// of the sector.
     pub weak_reads: BTreeMap<(u32, u32), u32>,
 }}
-
-/// Direction of a step pulse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StepDirection {
-    /// Toward the center of the disk, to a higher cylinder.
-    Inward,
-    /// Toward the edge of the disk, to cylinder 0.
-    Outward,
-}
 
 /// Recording density of a medium, which selects the bit rate and the spindle
 /// speed of the drive.
@@ -791,6 +822,7 @@ pub struct FloppyDrive {
     spindle: Spindle,
     signal_start_nanoseconds: u64,
     carriage: CarriageState,
+    head: HeadState,
     weak_reads: BTreeMap<(u32, u32), u32>,
 }
 
@@ -828,14 +860,10 @@ impl FloppyDrive {
             model,
             spindle,
             signal_start_nanoseconds: 0,
-            carriage: CarriageState {
-                rotor_step: 0,
-                phase_step: 0,
-                synchronous: true,
-                last_pulse_nanoseconds: 0,
-                stepped: false,
-                last_step_nanoseconds: 0,
-                lag_start_nanoseconds: 0,
+            carriage: CarriageState::at_rest(0),
+            head: HeadState {
+                settle_until_nanoseconds: 0,
+                lifted_from_nanoseconds: Some(0),
             },
             weak_reads: BTreeMap::new(),
         }
@@ -847,6 +875,7 @@ impl FloppyDrive {
             spindle: self.spindle.state().clone(),
             signal_start_nanoseconds: self.signal_start_nanoseconds,
             carriage: self.carriage.clone(),
+            head: self.head.clone(),
             weak_reads: self.weak_reads.clone(),
         }
     }
@@ -885,15 +914,27 @@ impl FloppyDrive {
                 "floppy drive signal start is out of range",
             ));
         }
-        let phase_range = self.phase_range();
-        if state.carriage.rotor_step > self.last_step()
-            || !phase_range.contains(&state.carriage.phase_step)
-            || state.carriage.last_pulse_nanoseconds > MAX_STATE_TIME_OR_POSITION
-            || state.carriage.last_step_nanoseconds > MAX_STATE_TIME_OR_POSITION
-            || state.carriage.lag_start_nanoseconds > MAX_STATE_TIME_OR_POSITION
+        let carriage = &state.carriage;
+        let rest_step = carriage.phase_step.min(self.last_step());
+        if carriage.rotor_step > self.last_step()
+            || carriage.phase_step > self.last_step() + self.largest_phase_lead()
+            || rest_step.abs_diff(carriage.rotor_step) > self.steps_per_cylinder()
+            || carriage
+                .pulse_start_nanoseconds
+                .is_some_and(|start| start > MAX_STATE_TIME_OR_POSITION)
         {
             return Err(save_state::StateValidationError::new(
                 "floppy carriage state is out of range",
+            ));
+        }
+        if state.head.settle_until_nanoseconds > MAX_STATE_TIME_OR_POSITION
+            || state
+                .head
+                .lifted_from_nanoseconds
+                .is_some_and(|lifted| lifted > MAX_STATE_TIME_OR_POSITION)
+        {
+            return Err(save_state::StateValidationError::new(
+                "floppy head state is out of range",
             ));
         }
         Ok(())
@@ -904,6 +945,7 @@ impl FloppyDrive {
         self.spindle.restore_state(state.spindle);
         self.signal_start_nanoseconds = state.signal_start_nanoseconds;
         self.carriage = state.carriage;
+        self.head = state.head;
         self.weak_reads = state.weak_reads;
     }
 
@@ -975,17 +1017,17 @@ impl FloppyDrive {
         self.signal_start_nanoseconds = 0;
     }
 
-    /// Withholds the index and the read data from `now` for the signal hold of
-    /// the drive model.
+    /// Withholds the signals of the drive from `now` for the signal hold of the
+    /// drive model.
     fn hold_signals(&mut self, now: u64) {
         if self.model.signal_hold_nanoseconds > 0 {
             self.signal_start_nanoseconds = now.saturating_add(self.model.signal_hold_nanoseconds);
         }
     }
 
-    /// Returns the drive time from which the drive gives the index and the read
-    /// data. A drive with a signal hold gives none while its motor is off and
-    /// returns `None`.
+    /// Returns the drive time from which the drive with a disk gives the ready
+    /// signal, the index and the read data. A drive with a signal hold gives none
+    /// while its motor is off and returns `None`.
     pub fn signal_start(&self) -> Option<u64> {
         (self.model.signal_hold_nanoseconds == 0 || self.spindle.motor_on())
             .then_some(self.signal_start_nanoseconds)
@@ -1033,7 +1075,7 @@ impl FloppyDrive {
     /// Returns the cylinder on which the head comes to rest after the step
     /// pulses so far.
     pub fn resting_cylinder(&self) -> u8 {
-        self.cylinder_of(self.rest_step())
+        self.cylinder_of(self.rotor_at(u64::MAX))
     }
 
     /// Returns whether the track 0 sensor sees the head on cylinder 0 at
@@ -1042,180 +1084,169 @@ impl FloppyDrive {
         self.rotor_at(now) == 0
     }
 
-    /// Returns the time the head takes to settle after the start of a head
-    /// load, in nanoseconds.
-    pub fn head_load_settle_nanoseconds(&self) -> u64 {
-        self.model.head_load_settle_nanoseconds
+    /// Loads the head at `now`. A head that already left the disk needs the head
+    /// load settle time. A head still on the disk keeps the settle time of its
+    /// last load.
+    pub fn load_head(&mut self, now: u64) {
+        let lifted = self.head.lifted_from_nanoseconds.take();
+        if lifted.is_some_and(|lifted| now >= lifted) {
+            self.head.settle_until_nanoseconds =
+                now.saturating_add(self.model.head_load_settle_nanoseconds);
+        }
+    }
+
+    /// Ends the head load at `now`. The head leaves the disk after the head lift
+    /// time.
+    pub fn unload_head(&mut self, now: u64) {
+        self.head
+            .lifted_from_nanoseconds
+            .get_or_insert(now.saturating_add(self.model.head_lift_nanoseconds));
+    }
+
+    /// Returns the drive time from which the loaded head reads: it settled after
+    /// its load and after the last step.
+    pub fn readable_at(&self) -> u64 {
+        self.head.settle_until_nanoseconds.max(self.settle_until())
     }
 
     /// Returns the drive time at which the head settles after its last step.
     pub fn settle_until(&self) -> u64 {
-        let carriage = &self.carriage;
-        let remaining = self.rest_step().abs_diff(carriage.rotor_step);
-        if remaining == 0 {
-            if !carriage.stepped {
-                return 0;
-            }
-            return carriage
-                .last_step_nanoseconds
-                .saturating_add(self.model.step_settle_nanoseconds);
-        }
-        self.next_step_nanoseconds()
-            .saturating_add(u64::from(remaining - 1) * self.rotor_step_nanoseconds())
+        let carriage = self.carriage_at(u64::MAX);
+        let Some(start) = carriage.pulse_start_nanoseconds else {
+            return 0;
+        };
+        let following_steps = u64::from(self.steps_per_cylinder() - 1);
+        start
+            .saturating_add(following_steps * self.rotor_step_nanoseconds())
             .saturating_add(self.model.step_settle_nanoseconds)
     }
 
-    /// Sends a step pulse to the stepper motor at `now`. The coil phase
-    /// advances by the steps of one cylinder. A rotor that then lags it by
-    /// more than half an electrical cycle loses synchronism. After a rotor
-    /// without synchronism stopped, the pulse starts from its step. The drive
-    /// is assumed to ignore an outward pulse while the track 0 sensor is
-    /// active.
+    /// Sends a step pulse to the stepper motor at `now`. A pulse that arrives
+    /// while another one runs waits for its end. A pulse that arrives while
+    /// another one waits is lost. The drive is assumed to ignore an outward pulse
+    /// while the track 0 sensor is active.
     pub fn step_pulse(&mut self, now: u64, direction: StepDirection) {
-        self.advance_rotor(now);
         if direction == StepDirection::Outward && self.at_track_zero(now) {
             return;
         }
-        if !self.carriage.synchronous && now >= self.run_on_end() {
-            self.carriage.phase_step = i32::from(self.carriage.rotor_step);
-            self.carriage.synchronous = true;
+        self.carriage = self.carriage_at(now);
+        if self.carriage.waiting_pulse.is_some() {
+            return;
         }
-        if self.carriage.rotor_step == self.rest_step() {
-            self.carriage.lag_start_nanoseconds = now;
+        if self.pulse_end(&self.carriage) > now {
+            self.carriage.waiting_pulse = Some(direction);
+        } else {
+            self.carriage = self.after_pulse(&self.carriage, now, direction);
         }
-        let steps = i32::from(self.model.stepper_steps_per_cylinder.max(1));
-        let pull_out_limit = i32::from(self.phase_count()) / 2;
-        let phase_range = self.phase_range();
-        let carriage = &mut self.carriage;
-        let phase_step = carriage.phase_step
-            + match direction {
-                StepDirection::Inward => steps,
-                StepDirection::Outward => -steps,
-            };
-        carriage.phase_step = phase_step.clamp(*phase_range.start(), *phase_range.end());
-        carriage.last_pulse_nanoseconds = now;
-        if (carriage.phase_step - i32::from(carriage.rotor_step)).abs() > pull_out_limit {
-            carriage.synchronous = false;
-        }
-        self.advance_rotor(now);
     }
 
     /// Places the head on a cylinder at once and at rest, without step pulses
     /// and without settle time. The cylinder stops at the last cylinder.
     pub fn place_head(&mut self, cylinder: u8) {
-        let step = u16::from(cylinder.min(self.model.last_cylinder))
-            * u16::from(self.model.stepper_steps_per_cylinder.max(1));
-        self.carriage.rotor_step = step;
-        self.carriage.phase_step = i32::from(step);
-        self.carriage.synchronous = true;
-        self.carriage.stepped = false;
+        let step = u16::from(cylinder.min(self.model.last_cylinder)) * self.steps_per_cylinder();
+        self.carriage = CarriageState::at_rest(step);
+    }
+
+    /// Returns the carriage at `now`: a waiting pulse starts at the end of the
+    /// pulse before it.
+    fn carriage_at(&self, now: u64) -> CarriageState {
+        let pulse_end = self.pulse_end(&self.carriage);
+        match self.carriage.waiting_pulse {
+            Some(direction) if pulse_end <= now => {
+                self.after_pulse(&self.carriage, pulse_end, direction)
+            }
+            Some(_) | None => self.carriage.clone(),
+        }
+    }
+
+    /// Returns the carriage after the start of a pulse at `start`. The pulse
+    /// before it has ended. The coil phase advances by the steps of one cylinder.
+    fn after_pulse(
+        &self,
+        carriage: &CarriageState,
+        start: u64,
+        direction: StepDirection,
+    ) -> CarriageState {
+        let steps = self.steps_per_cylinder();
+        let phase_step = match direction {
+            StepDirection::Inward => carriage.phase_step + steps,
+            StepDirection::Outward => carriage.phase_step.saturating_sub(steps),
+        };
+        let slips = phase_step > self.last_step() + self.largest_phase_lead();
+        CarriageState {
+            rotor_step: self.rest_step(carriage),
+            phase_step: if slips {
+                phase_step.saturating_sub(self.phase_count())
+            } else {
+                phase_step
+            },
+            pulse_start_nanoseconds: Some(start),
+            waiting_pulse: None,
+        }
+    }
+
+    /// Returns the drive time at which the started pulse of a carriage ends.
+    fn pulse_end(&self, carriage: &CarriageState) -> u64 {
+        carriage.pulse_start_nanoseconds.map_or(0, |start| {
+            start.saturating_add(self.model.rotor_step_time_nanoseconds)
+        })
+    }
+
+    /// Returns the full steps of the rotor per cylinder, at least 1.
+    fn steps_per_cylinder(&self) -> u16 {
+        u16::from(self.model.stepper_steps_per_cylinder.max(1))
     }
 
     /// Returns the step of the innermost cylinder.
     fn last_step(&self) -> u16 {
-        u16::from(self.model.last_cylinder)
-            * u16::from(self.model.stepper_steps_per_cylinder.max(1))
+        u16::from(self.model.last_cylinder) * self.steps_per_cylinder()
     }
 
-    /// Returns the range the coil phase step keeps: the travel of the
-    /// carriage and one electrical cycle beyond each stop.
-    fn phase_range(&self) -> std::ops::RangeInclusive<i32> {
-        let phase_count = i32::from(self.phase_count());
-        -phase_count..=i32::from(self.last_step()) + phase_count
+    /// Returns the steps of one electrical cycle, at least 2.
+    fn phase_count(&self) -> u16 {
+        u16::from(self.model.stepper_phase_count.max(2))
     }
 
-    /// Returns the phase count, at least 2.
-    fn phase_count(&self) -> u8 {
-        self.model.stepper_phase_count.max(2)
+    /// Returns the steps by which the coil phase can lead the end stop before the
+    /// rotor slips by one electrical cycle.
+    fn largest_phase_lead(&self) -> u16 {
+        self.phase_count() / 2
     }
 
     /// Returns the time of one rotor step in nanoseconds.
     fn rotor_step_nanoseconds(&self) -> u64 {
-        (self.model.rotor_step_time_nanoseconds
-            / u64::from(self.model.stepper_steps_per_cylinder.max(1)))
-        .max(1)
+        (self.model.rotor_step_time_nanoseconds / u64::from(self.steps_per_cylinder())).max(1)
     }
 
-    /// Returns the step the rotor heads for: the coil phase clamped to the
-    /// travel of the carriage.
-    fn heading_step(&self) -> u16 {
-        self.carriage
-            .phase_step
-            .clamp(0, i32::from(self.last_step())) as u16
+    /// Returns the step at which the rotor rests after the started pulse: the coil
+    /// phase limited to the travel of the carriage.
+    fn rest_step(&self, carriage: &CarriageState) -> u16 {
+        carriage.phase_step.min(self.last_step())
     }
 
-    /// Returns the drive time at which a rotor that lost synchronism stops:
-    /// one rotor step time after the last pulse.
-    fn run_on_end(&self) -> u64 {
-        self.carriage
-            .last_pulse_nanoseconds
-            .saturating_add(self.rotor_step_nanoseconds())
-    }
-
-    /// Returns the step at which the rotor comes to rest.
-    fn rest_step(&self) -> u16 {
-        if self.carriage.synchronous {
-            self.heading_step()
-        } else {
-            self.rotor_at(self.run_on_end())
-        }
-    }
-
-    /// Returns the earliest drive time of the next rotor step.
-    fn next_step_nanoseconds(&self) -> u64 {
-        let carriage = &self.carriage;
-        if !carriage.stepped {
-            return carriage.lag_start_nanoseconds;
-        }
-        carriage
-            .last_step_nanoseconds
-            .saturating_add(self.rotor_step_nanoseconds())
-            .max(carriage.lag_start_nanoseconds)
-    }
-
-    /// Returns the rotor steps taken toward the heading step up to `now`. A
-    /// rotor that lost synchronism takes no step after it stops.
-    fn steps_until(&self, now: u64) -> u16 {
-        let remaining = self.heading_step().abs_diff(self.carriage.rotor_step);
-        let next = self.next_step_nanoseconds();
-        let horizon = if self.carriage.synchronous {
-            now
-        } else {
-            now.min(self.run_on_end())
-        };
-        if remaining == 0 || horizon < next {
-            return 0;
-        }
-        let possible = (horizon - next) / self.rotor_step_nanoseconds() + 1;
-        possible.min(u64::from(remaining)) as u16
-    }
-
-    /// Returns the rotor position at `now`.
+    /// Returns the rotor position at `now`. The first step starts with the pulse.
     fn rotor_at(&self, now: u64) -> u16 {
-        let steps = self.steps_until(now);
-        if self.heading_step() >= self.carriage.rotor_step {
-            self.carriage.rotor_step + steps
+        let carriage = self.carriage_at(now);
+        let Some(start) = carriage.pulse_start_nanoseconds else {
+            return carriage.rotor_step;
+        };
+        let rest = self.rest_step(&carriage);
+        if now < start {
+            return carriage.rotor_step;
+        }
+        let distance = rest.abs_diff(carriage.rotor_step);
+        let started = (now - start) / self.rotor_step_nanoseconds() + 1;
+        let steps = started.min(u64::from(distance)) as u16;
+        if rest >= carriage.rotor_step {
+            carriage.rotor_step + steps
         } else {
-            self.carriage.rotor_step - steps
+            carriage.rotor_step - steps
         }
-    }
-
-    /// Takes the rotor steps due up to `now`.
-    fn advance_rotor(&mut self, now: u64) {
-        let steps = self.steps_until(now);
-        if steps == 0 {
-            return;
-        }
-        let first = self.next_step_nanoseconds();
-        self.carriage.rotor_step = self.rotor_at(now);
-        self.carriage.last_step_nanoseconds =
-            first + u64::from(steps - 1) * self.rotor_step_nanoseconds();
-        self.carriage.stepped = true;
     }
 
     /// Returns the cylinder of a rotor step.
     fn cylinder_of(&self, step: u16) -> u8 {
-        (step / u16::from(self.model.stepper_steps_per_cylinder.max(1))) as u8
+        (step / self.steps_per_cylinder()) as u8
     }
 
     /// Returns the recorded bytes per second of a medium density in a
@@ -1376,16 +1407,25 @@ mod tests {
         far_time.spindle.reference_nanoseconds = MAX_STATE_TIME_OR_POSITION + 1;
         let mut too_fast = valid.clone();
         too_fast.spindle.reference_speed = FULL_SPEED + 1;
+        let last_step = u16::from(FD1155D.last_cylinder);
+        let far_time_of_head_or_pulse = Some(MAX_STATE_TIME_OR_POSITION + 1);
         let mut past_last_cylinder = valid.clone();
-        past_last_cylinder.carriage.rotor_step = u16::from(FD1155D.last_cylinder) + 1;
+        past_last_cylinder.carriage = CarriageState::at_rest(last_step + 1);
         let mut far_pulse = valid.clone();
-        far_pulse.carriage.last_step_nanoseconds = MAX_STATE_TIME_OR_POSITION + 1;
+        far_pulse.carriage.pulse_start_nanoseconds = far_time_of_head_or_pulse;
         let mut far_phase = valid.clone();
-        far_phase.carriage.phase_step = i32::MIN;
+        far_phase.carriage.rotor_step = last_step;
+        far_phase.carriage.phase_step = last_step + 3;
+        let mut two_cylinders_in_one_pulse = valid.clone();
+        two_cylinders_in_one_pulse.carriage.phase_step = 2;
+        let mut far_head_settle = valid.clone();
+        far_head_settle.head.settle_until_nanoseconds = MAX_STATE_TIME_OR_POSITION + 1;
+        let mut far_head_lift = valid.clone();
+        far_head_lift.head.lifted_from_nanoseconds = far_time_of_head_or_pulse;
         let mut unknown_speed = valid.clone();
         unknown_speed.spindle.revolution_nanoseconds = 0;
         let mut far_signal_start = valid.clone();
-        far_signal_start.signal_start_nanoseconds = 1;
+        far_signal_start.signal_start_nanoseconds = FD1155D.signal_hold_nanoseconds + 1;
         for state in [
             far_position,
             far_time,
@@ -1393,6 +1433,9 @@ mod tests {
             past_last_cylinder,
             far_pulse,
             far_phase,
+            two_cylinders_in_one_pulse,
+            far_head_settle,
+            far_head_lift,
             unknown_speed,
             far_signal_start,
         ] {
@@ -1478,36 +1521,134 @@ mod tests {
     }
 
     #[test]
-    fn rotor_that_loses_synchronism_stops_one_rotor_step_time_after_the_last_pulse() {
-        for (period_milliseconds, rest) in [(1, 15), (2, 28)] {
-            let mut drive = FloppyDrive::spinning(FD1155D);
-            let last = pulse_inward(&mut drive, 40, period_milliseconds * 1_000_000);
+    fn a_pulse_waits_for_the_step_before_it_and_further_pulses_are_lost() {
+        let period = FD1155D.rotor_step_time_nanoseconds;
+        let mut drive = FloppyDrive::spinning(FD1155D);
+        for time in [0, 1_000_000, 2_000_000] {
+            drive.step_pulse(time, StepDirection::Inward);
+        }
+        assert_eq!(drive.cylinder_at(0), 1);
+        assert_eq!(drive.cylinder_at(period - 1), 1, "the second step waits");
+        assert_eq!(drive.cylinder_at(period), 2);
+        assert_eq!(drive.resting_cylinder(), 2, "the third pulse is lost");
+        assert_eq!(
+            drive.settle_until(),
+            period + FD1155D.step_settle_nanoseconds
+        );
+        drive.step_pulse(period, StepDirection::Inward);
+        assert_eq!(drive.cylinder_at(2 * period), 3);
+    }
+
+    #[test]
+    fn an_opposite_pulse_waits_like_any_other_pulse() {
+        for model in [FD1155D, FD235HG, JU312, F353] {
+            let mut drive = FloppyDrive::spinning(model);
+            drive.place_head(10);
+            for (time, direction) in [
+                (0, StepDirection::Inward),
+                (1_000_000, StepDirection::Outward),
+                (2_000_000, StepDirection::Inward),
+                (2_200_000, StepDirection::Inward),
+            ] {
+                drive.step_pulse(time, direction);
+            }
+            let period = model.rotor_step_time_nanoseconds;
+            assert_eq!(drive.cylinder_at(period - 1), 11);
+            assert_eq!(drive.resting_cylinder(), 10);
+            let last_step = model.stepper_steps_per_cylinder - 1;
+            assert_eq!(
+                drive.settle_until(),
+                period + u64::from(last_step) * period / 2 + model.step_settle_nanoseconds
+            );
+        }
+    }
+
+    #[test]
+    fn a_pulse_against_the_end_stop_takes_the_time_of_a_step() {
+        for model in [FD1155D, FD235HG, JU312, F353] {
+            let mut drive = FloppyDrive::spinning(model);
+            drive.place_head(model.last_cylinder);
+            for time in [0, 1_000_000, 2_000_000] {
+                drive.step_pulse(time, StepDirection::Inward);
+            }
+            let state = drive.capture_state().carriage;
+            assert_eq!(state.waiting_pulse, Some(StepDirection::Inward));
+            assert_eq!(state.pulse_start_nanoseconds, Some(0));
+            let period = model.rotor_step_time_nanoseconds;
+            drive.step_pulse(period, StepDirection::Inward);
+            let state = drive.capture_state().carriage;
+            assert_eq!(state.pulse_start_nanoseconds, Some(period));
             assert_eq!(
                 drive.resting_cylinder(),
-                rest,
-                "pulses {period_milliseconds} ms apart"
+                model.last_cylinder - u8::from(model == FD1155D || model == F353)
             );
-            assert!(drive.settle_until() > last);
-            assert_eq!(drive.cylinder_at(drive.settle_until()), rest);
-            let resume = drive.settle_until();
-            let period = FD1155D.rotor_step_time_nanoseconds;
-            for pulse in 0..5 {
-                drive.step_pulse(resume + pulse * period, StepDirection::Outward);
-            }
-            assert_eq!(drive.resting_cylinder(), rest - 5, "locked again");
         }
-        let mut drive = FloppyDrive::spinning(FD1155D);
-        drive.step_pulse(0, StepDirection::Inward);
-        drive.step_pulse(1_000_000, StepDirection::Inward);
-        assert_eq!(drive.cylinder_at(1_000_000), 1, "the rotor lags one step");
-        assert_eq!(drive.cylinder_at(3_000_000), 2, "and catches up");
-        drive.step_pulse(2_000_000, StepDirection::Inward);
-        drive.step_pulse(2_500_000, StepDirection::Inward);
-        assert_eq!(
-            drive.resting_cylinder(),
-            2,
-            "a lag of three steps loses synchronism"
-        );
+    }
+
+    #[test]
+    fn the_head_of_a_drive_lifts_after_the_head_lift_time() {
+        const UNLOAD: u64 = 100_000_000;
+        let settle = FD1155D.head_load_settle_nanoseconds;
+        let lifted = UNLOAD + FD1155D.head_lift_nanoseconds;
+        for (load, readable) in [(lifted - 1, settle), (lifted, lifted + settle)] {
+            let mut drive = FloppyDrive::spinning(FD1155D);
+            drive.load_head(0);
+            drive.unload_head(UNLOAD);
+            drive.unload_head(UNLOAD + 1);
+            let mut restored = FloppyDrive::spinning(FD1155D);
+            restored.restore_state(drive.capture_state());
+            restored.load_head(load);
+            assert_eq!(restored.readable_at(), readable, "load at {load}");
+        }
+    }
+
+    #[test]
+    fn fast_steps_end_on_the_measured_cylinders() {
+        const DISTANCES: [u64; 18] = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 18, 21, 25, 30, 35, 40,
+        ];
+        let measured: [(u64, [u8; 18]); 2] = [
+            (
+                1_023_722,
+                [1, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 6, 8, 9, 10, 12, 14, 15],
+            ),
+            (
+                2_047_444,
+                [1, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9, 11, 14, 16, 19, 22, 26, 29],
+            ),
+        ];
+        for (period, cylinders) in measured {
+            for (distance, cylinders) in DISTANCES.into_iter().zip(cylinders) {
+                for (start, direction, end) in [
+                    (20, StepDirection::Inward, 20 + cylinders),
+                    (60, StepDirection::Outward, 60 - cylinders),
+                ] {
+                    let mut drive = FloppyDrive::spinning(FD1155D);
+                    drive.place_head(start);
+                    for pulse in 0..distance {
+                        drive.step_pulse(pulse * period, direction);
+                    }
+                    assert_eq!(drive.resting_cylinder(), end, "{distance} at {period} ns");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_seek_past_the_end_stop_returns_to_the_measured_cylinder() {
+        const PERIOD: u64 = 6_000_000;
+        for (target, measured) in [(79, 76), (81, 76), (83, 76), (85, 72)] {
+            let mut drive = FloppyDrive::spinning(FD1155D);
+            drive.place_head(76);
+            let distance = target - 76;
+            for pulse in 0..distance {
+                drive.step_pulse(pulse * PERIOD, StepDirection::Inward);
+            }
+            for pulse in distance..2 * distance {
+                drive.step_pulse(pulse * PERIOD, StepDirection::Outward);
+            }
+            assert_eq!(drive.resting_cylinder(), measured, "target {target}");
+        }
     }
 
     #[test]
@@ -1523,7 +1664,7 @@ mod tests {
         drive.step_pulse(10 * period, StepDirection::Inward);
         assert_eq!(drive.cylinder_at(11 * period), 1);
         let mut drive = FloppyDrive::spinning(FD1155D);
-        let last = pulse_inward(&mut drive, 100, period);
+        let last = pulse_inward(&mut drive, u64::from(FD1155D.last_cylinder) + 2, period);
         assert_eq!(drive.cylinder_at(last), FD1155D.last_cylinder);
         drive.place_head(200);
         assert_eq!(drive.resting_cylinder(), FD1155D.last_cylinder);
@@ -1803,7 +1944,10 @@ mod tests {
 
     #[test]
     fn a_drive_without_a_hold_gives_its_signals_at_all_times() {
-        let mut drive = FloppyDrive::stopped(FD1155D_DUAL_SPEED);
+        let mut drive = FloppyDrive::stopped(DriveModel {
+            signal_hold_nanoseconds: 0,
+            ..FD1155D_DUAL_SPEED
+        });
         assert_eq!(drive.signal_start(), Some(0));
         drive.start_motor(1_000_000);
         assert_eq!(drive.signal_start(), Some(0));

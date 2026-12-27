@@ -23,7 +23,7 @@ pub(crate) enum EventX68k {
     Dmac,
     /// The next step of the uPD72065 FDC sequencer is due.
     Fdc,
-    /// The floppy drives reach their full speed or the end of their run on.
+    /// The floppy drives become ready or end their run on.
     FloppyMotor,
     /// A floppy disk inserted while the machine runs arrives in its drive.
     FloppyArrival,

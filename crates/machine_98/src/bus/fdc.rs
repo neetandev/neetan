@@ -1,5 +1,6 @@
 use device::{
-    floppy_presence::{FloppyPresence, PresenceEdges},
+    floppy_drive::{FloppyDrive, disk_access::nanoseconds_to_clock_cycle},
+    floppy_presence::FloppyPresence,
     upd765a_fdc::FloppyController,
 };
 
@@ -21,31 +22,16 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.complete_floppy_arrivals(self.current_cycle);
     }
 
-    /// Makes the floppy disks present that arrive up to machine cycle `limit`
-    /// and raises their ready lines.
+    /// Makes the floppy disks present that arrive up to machine cycle `limit`.
     pub(super) fn complete_floppy_arrivals(&mut self, limit: u64) {
         let edges = self.change_floppy_drives(|bus| {
             let edges = bus.floppy.complete_arrivals(limit);
             bus.sync_floppy_arrival_event();
-            bus.signal_floppy_presence_edges(edges);
             edges
         });
         for drive in 0..FLOPPY_DRIVE_COUNT {
             if edges.arrived(drive) {
                 self.invalidate_floppy_drive_caches(drive);
-            }
-        }
-    }
-
-    /// Sets the ready lines of the drives for the presence changes of an
-    /// operation. A removal drops the line before an arrival raises it.
-    pub(super) fn signal_floppy_presence_edges(&mut self, edges: PresenceEdges) {
-        for drive in 0..FLOPPY_DRIVE_COUNT {
-            if edges.removed(drive) {
-                self.signal_floppy_ready_change(drive, false);
-            }
-            if edges.arrived(drive) {
-                self.signal_floppy_ready_change(drive, true);
             }
         }
     }
@@ -68,20 +54,68 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    /// Sets the ready line of a drive on both interfaces after a media change.
-    /// An FDC that answers on its ports reports the change. The other FDC takes
-    /// the level without a report. The mounts at power-on report nothing.
-    pub(super) fn signal_floppy_ready_change(&mut self, drive: usize, ready: bool) {
+    /// Returns whether a drive of an interface sends its ready signal at `now`:
+    /// its disk is present and the drive is ready with it.
+    fn floppy_ready_signal(&self, interface: u8, drive: usize, now: u64) -> bool {
+        self.floppy.has_drive(drive)
+            && self.floppy_drives[self.floppy_drive_set(interface)][drive]
+                .signal_start()
+                .is_some_and(|start| start <= now)
+    }
+
+    /// Passes the ready signals of the drives to both interfaces. An FDC that
+    /// answers on its ports reports a change. The other FDC takes the level
+    /// without a report. The mounts at power-on report nothing.
+    pub(super) fn update_floppy_ready_signals(&mut self) {
+        let now = self.fdc_now();
         let is_power_on = FloppyPresence::is_power_on(self.current_cycle);
         for interface in 0..FDC_INTERFACES {
+            let ready: [bool; FLOPPY_DRIVE_COUNT] =
+                std::array::from_fn(|drive| self.floppy_ready_signal(interface, drive, now));
+            let ready_mask = (0..FLOPPY_DRIVE_COUNT)
+                .filter(|&drive| ready[drive])
+                .fold(0, |mask, drive| mask | 1 << drive);
             let reports = !is_power_on && self.floppy.interface_answers(interface);
             let fdc = self.floppy.interface_fdc_mut(interface);
-            if !reports {
-                fdc.latch_ready_line(drive, ready);
-            } else if fdc.signal_ready_line_change(drive, ready) {
+            fdc.set_drive_ready_mask(ready_mask);
+            let mut reported = false;
+            for (drive, ready) in ready.into_iter().enumerate() {
+                if reports {
+                    reported |= fdc.signal_ready_line_change(drive, ready);
+                } else {
+                    fdc.latch_ready_line(drive, ready);
+                }
+            }
+            if reported {
                 self.raise_fdc_ready_change_interrupt(interface);
             }
         }
+    }
+
+    /// Follows the drives when one of them becomes ready.
+    pub(super) fn on_floppy_ready(&mut self) {
+        self.change_floppy_drives(|_| {});
+    }
+
+    /// Arms the floppy ready event at the next time at which a drive becomes
+    /// ready, or cancels it.
+    pub(super) fn sync_floppy_ready_event(&mut self) {
+        let now = self.fdc_now();
+        let next = self
+            .floppy_drives
+            .iter()
+            .flatten()
+            .filter_map(FloppyDrive::signal_start)
+            .filter(|&start| start > now)
+            .min();
+        match next {
+            Some(start) => {
+                let cycle = nanoseconds_to_clock_cycle(start, self.clocks.cpu_clock_hz);
+                self.scheduler.schedule(Event98::FloppyReady, cycle);
+            }
+            None => self.scheduler.cancel(Event98::FloppyReady),
+        }
+        self.update_next_event_cycle();
     }
 
     /// Reads the external input register of the 640 KB interface. RDY gives the
@@ -142,7 +176,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
 #[cfg(test)]
 mod tests {
     use common::{Bus, CpuMode, MachineModel};
-    use device::floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage};
+    use device::{
+        floppy::{D88Disk, D88MediaType, D88Sector, FloppyImage},
+        floppy_drive::{FD235HG, disk_access::nanoseconds_to_clock_cycle, insert_delay_cycles},
+    };
 
     use crate::{NoTrace, Pc9801Bus, bus::FLOPPY_REVOLUTIONS_PER_MINUTE, scheduler::Event98};
 
@@ -333,7 +370,7 @@ mod tests {
     }
 
     /// Asserts that a swap of `old` for `new` in drive 0 reports the removal and
-    /// the arrival on the interface that port BEh selects.
+    /// the ready new disk on the interface that port BEh selects.
     fn assert_swap_on_the_selected_interface(
         machine_model: MachineModel,
         is_1mb: bool,
@@ -353,6 +390,7 @@ mod tests {
         initialize_pics(&mut bus);
         bus.io_write_byte(0x0A, slave_mask);
         bus.io_write_byte(0xBE, media);
+        let old_media_type = old.media_type;
         bus.insert_floppy(0, old, None);
         assert_eq!(bus.floppy.port_exc_is_1mb(), is_1mb, "{name}");
         let service = if is_1mb {
@@ -365,21 +403,31 @@ mod tests {
         bus.set_current_cycle(SWAP_CYCLE);
         drain_fdc_interrupt_statuses(&mut bus, if is_1mb { 0x92 } else { 0xCA });
 
+        // A 3-mode drive turns the two densities of the 1 MB mode at two speeds.
+        let speed_changes =
+            machine_model.has_1440k_floppy_drives() && is_1mb && old_media_type != new.media_type;
         bus.insert_floppy(0, new, None);
-        let arrival = SWAP_CYCLE
-            + device::floppy_drive::insert_delay_cycles(
-                u64::from(bus.clocks.cpu_clock_hz),
-                FLOPPY_REVOLUTIONS_PER_MINUTE,
-            );
+        let clock_hz = bus.clocks.cpu_clock_hz;
+        let hold_nanoseconds = if speed_changes {
+            FD235HG.signal_hold_nanoseconds
+        } else {
+            0
+        };
+        let presence =
+            SWAP_CYCLE + insert_delay_cycles(u64::from(clock_hz), FLOPPY_REVOLUTIONS_PER_MINUTE);
+        let arrival = presence + nanoseconds_to_clock_cycle(hold_nanoseconds, clock_hz);
         bus.set_current_cycle(SWAP_CYCLE + 1000);
         assert!(bus.has_irq(), "{name}, the old disk leaves the drive");
         assert_eq!(service(&mut bus), (vector, ST0_NOT_READY_CHANGE), "{name}");
 
+        if speed_changes {
+            bus.set_current_cycle(presence);
+        }
         bus.set_current_cycle(arrival - 1);
-        assert!(!bus.has_irq(), "{name}, the new disk is on its way");
+        assert!(!bus.has_irq(), "{name}, the new disk is not ready");
         bus.set_current_cycle(arrival);
         bus.set_current_cycle(arrival + 1000);
-        assert!(bus.has_irq(), "{name}, the new disk arrives");
+        assert!(bus.has_irq(), "{name}, the new disk is ready");
         assert_eq!(service(&mut bus), (vector, ST0_READY_CHANGE), "{name}");
         bus.set_current_cycle(arrival + 2000);
         assert!(!bus.has_irq(), "{name}");
