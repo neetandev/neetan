@@ -40,6 +40,9 @@ switches to the US mode with the normal DOS text mode.
 | COM1 16450 UART (0x3F8) | Serial mouse, IRQ 4                                      |
 | PC speaker              | PIT channel 2 through port 0x61                          |
 
+The game port needs a gamepad. `Right Ctrl + J` switches the gamepad between
+joystick 1 and joystick 2 (see [Controls](controls.md#joystick)).
+
 ## Platform options
 
 | Option             | Description                                                       | Default  |

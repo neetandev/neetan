@@ -22,6 +22,9 @@ Cartridge and cassette images can be inserted with `--cartridge` and `--cassette
 options. Like the PC-8801MC, none of these targets have HLE firmware, and they require
 a real ROM set (see [ROM set](#rom-set)).
 
+All five machines have two joystick ports. `Right Ctrl + J` switches the gamepad
+between joystick 1 and joystick 2 (see [Controls](controls.md#joystick)).
+
 ## Platform options
 
 | Option                 | Description                                   | Default |

@@ -9,14 +9,14 @@ use std::{
 
 use common::{
     DriveActivity, FlushError, JoystickState, LineDoubling, Machine, MediaBacking, MediaImage,
-    temporary::TemporaryFolder,
+    StartupCapabilities, temporary::TemporaryFolder,
 };
 use save_state::{
     MachineStateBlob, MediaManifest, MediaMismatch, ResourceManifest, SaveStateError,
     capture_machine_state,
 };
 
-use super::{DriveLights, Session};
+use super::{DriveLights, SelectedJoystick, Session};
 use crate::{
     config::{ScalingMode, test_support::first_model_config},
     input::{KeyOverrides, KeyboardForwardingState},
@@ -25,6 +25,9 @@ use crate::{
 
 /// The calls a fake machine records.
 pub(super) type CallLog = Rc<RefCell<Vec<&'static str>>>;
+
+/// The state and the analog axes of a connected joystick.
+pub(super) type ConnectedJoystick = (JoystickState, Option<(i16, i16)>);
 
 /// A machine that records its flushes, its media changes and its line
 /// doubling and panics on request.
@@ -60,6 +63,10 @@ pub(super) struct FakeMachine {
     pub(super) overshoot_cycles: u64,
     /// The sum of the cycles of all runs, when the test reads it.
     pub(super) ran_cycles: Option<Rc<Cell<u64>>>,
+    /// The connected joysticks.
+    pub(super) joysticks: Rc<Cell<[Option<ConnectedJoystick>; 2]>>,
+    /// The capabilities of the machine.
+    pub(super) capabilities: StartupCapabilities,
 }
 
 impl FakeMachine {
@@ -93,6 +100,30 @@ impl Machine for FakeMachine {
             Some(mismatch) => Err(SaveStateError::MediaMismatch(mismatch)),
             None => Ok(()),
         }
+    }
+
+    fn startup_capabilities(&self) -> StartupCapabilities {
+        self.capabilities
+    }
+
+    fn set_joystick(&mut self, index: usize, state: JoystickState) {
+        let mut joysticks = self.joysticks.get();
+        joysticks[index] = Some((state, None));
+        self.joysticks.set(joysticks);
+    }
+
+    fn disconnect_joystick(&mut self, index: usize) {
+        let mut joysticks = self.joysticks.get();
+        joysticks[index] = None;
+        self.joysticks.set(joysticks);
+    }
+
+    fn set_joystick_axes(&mut self, index: usize, axes: Option<(i16, i16)>) {
+        let mut joysticks = self.joysticks.get();
+        if let Some((_, connected_axes)) = &mut joysticks[index] {
+            *connected_axes = axes;
+        }
+        self.joysticks.set(joysticks);
     }
 
     fn cpu_clock_hz(&self) -> f64 {
@@ -253,6 +284,7 @@ pub(super) fn session_with(machine: FakeMachine) -> Session {
         mouse_right: false,
         mouse_middle: false,
         mouse_captured: false,
+        selected_joystick: SelectedJoystick::First,
         gamepad_buttons: JoystickState::default(),
         gamepad_axis_x: 0,
         gamepad_axis_y: 0,
@@ -299,6 +331,8 @@ pub(super) fn fake_machine(log: &CallLog) -> FakeMachine {
         battery_memory: None,
         overshoot_cycles: 0,
         ran_cycles: None,
+        joysticks: Rc::default(),
+        capabilities: StartupCapabilities::default(),
     }
 }
 

@@ -50,6 +50,33 @@ pub(crate) enum SessionExit {
     },
 }
 
+/// One of the two joysticks of a machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectedJoystick {
+    /// Joystick 1.
+    First,
+    /// Joystick 2.
+    Second,
+}
+
+impl SelectedJoystick {
+    /// The index of the joystick on the machine.
+    const fn index(self) -> usize {
+        match self {
+            SelectedJoystick::First => 0,
+            SelectedJoystick::Second => 1,
+        }
+    }
+
+    /// The other joystick.
+    const fn other(self) -> Self {
+        match self {
+            SelectedJoystick::First => SelectedJoystick::Second,
+            SelectedJoystick::Second => SelectedJoystick::First,
+        }
+    }
+}
+
 /// One running game.
 pub(crate) struct Session {
     /// The configuration of the game.
@@ -76,6 +103,8 @@ pub(crate) struct Session {
     mouse_middle: bool,
     /// Whether relative mouse mode is active (Right Ctrl + M toggles).
     mouse_captured: bool,
+    /// The joystick that the gamepad and the keyboard fallback drive.
+    selected_joystick: SelectedJoystick,
     /// Joystick directions and triggers from the gamepad d-pad and face buttons.
     gamepad_buttons: JoystickState,
     /// Left analog stick X position (range -32768 to 32767).
@@ -240,6 +269,7 @@ impl Session {
             mouse_right: false,
             mouse_middle: false,
             mouse_captured: false,
+            selected_joystick: SelectedJoystick::First,
             gamepad_buttons: JoystickState::default(),
             gamepad_axis_x: 0,
             gamepad_axis_y: 0,
@@ -398,11 +428,17 @@ impl Session {
         self.update_joystick(host);
     }
 
-    /// Recomputes the effective joystick state and pushes it to the machine.
-    /// A connected gamepad takes precedence over the keyboard fallback.
+    /// Recomputes the effective joystick state and pushes it to the selected
+    /// joystick of the machine.
     fn update_joystick(&mut self, host: &Host) {
-        let connected = host.gamepad.is_some();
-        let state = if connected {
+        self.drive_joystick(host.gamepad.is_some());
+    }
+
+    /// Pushes the joystick state to the selected joystick of the machine and
+    /// disconnects the other joystick. A connected gamepad takes precedence
+    /// over the keyboard fallback.
+    fn drive_joystick(&mut self, gamepad_connected: bool) {
+        let state = if gamepad_connected {
             let mut state = self.gamepad_buttons;
             state.left |= self.gamepad_axis_x <= -GAMEPAD_AXIS_DEADZONE;
             state.right |= self.gamepad_axis_x >= GAMEPAD_AXIS_DEADZONE;
@@ -412,15 +448,43 @@ impl Session {
         } else {
             self.keyboard_joystick
         };
-        self.machine.set_joystick(0, state);
-        let axes = connected.then_some((self.gamepad_axis_x, self.gamepad_axis_y));
-        self.machine.set_joystick_axes(0, axes);
+        let axes = gamepad_connected.then_some((self.gamepad_axis_x, self.gamepad_axis_y));
+        self.machine
+            .disconnect_joystick(self.selected_joystick.other().index());
+        let index = self.selected_joystick.index();
+        self.machine.set_joystick(index, state);
+        self.machine.set_joystick_axes(index, axes);
     }
 
-    /// Toggles mouse capture (relative mouse mode) on the window.
-    fn toggle_mouse_capture(&mut self, host: &Host) {
-        let desired = !self.mouse_captured;
+    /// Switches between joystick 1 and joystick 2. A captured mouse is released
+    /// when joystick 2 takes its port.
+    fn toggle_joystick(&mut self, host: &Host) {
+        self.selected_joystick = self.selected_joystick.other();
+        self.update_joystick(host);
+        info!("Joystick {} selected", self.selected_joystick.index() + 1);
+        if self.mouse_captured && self.joystick_occupies_mouse_port() {
+            self.set_mouse_capture(false, host);
+        }
+    }
 
+    /// Whether joystick 2 is selected and uses the port of the mouse.
+    fn joystick_occupies_mouse_port(&self) -> bool {
+        self.selected_joystick == SelectedJoystick::Second
+            && self.machine.startup_capabilities().mouse_shares_joystick_2
+    }
+
+    /// Toggles mouse capture. The mouse stays released while joystick 2
+    /// occupies its port.
+    fn toggle_mouse_capture(&mut self, host: &Host) {
+        if self.joystick_occupies_mouse_port() {
+            info!("The mouse is disabled while joystick 2 uses its port");
+            return;
+        }
+        self.set_mouse_capture(!self.mouse_captured, host);
+    }
+
+    /// Switches mouse capture (relative mouse mode) on the window on or off.
+    fn set_mouse_capture(&mut self, desired: bool, host: &Host) {
         if let Err(error) = host.window.set_relative_mouse_mode(desired) {
             warn!("Failed to set relative mouse mode: {error}");
             return;
@@ -456,10 +520,63 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
+    use common::{JoystickState, StartupCapabilities};
+
     use super::{
-        SessionExit,
+        SelectedJoystick, SessionExit,
         test_support::{CallLog, FakeMachine, fake_machine, session_with},
     };
+
+    #[test]
+    fn the_selected_joystick_gets_the_input_and_the_other_one_is_disconnected() {
+        let machine = fake_machine(&CallLog::default());
+        let joysticks = Rc::clone(&machine.joysticks);
+        let mut session = session_with(machine);
+        let left = JoystickState {
+            left: true,
+            ..JoystickState::default()
+        };
+        session.keyboard_joystick = left;
+        session.gamepad_axis_x = i16::MAX;
+
+        session.drive_joystick(false);
+        assert_eq!(joysticks.get(), [Some((left, None)), None]);
+
+        session.selected_joystick = session.selected_joystick.other();
+        session.drive_joystick(false);
+        assert_eq!(joysticks.get(), [None, Some((left, None))]);
+
+        let right = JoystickState {
+            right: true,
+            ..JoystickState::default()
+        };
+        session.drive_joystick(true);
+        assert_eq!(joysticks.get(), [None, Some((right, Some((i16::MAX, 0))))]);
+
+        session.selected_joystick = session.selected_joystick.other();
+        session.drive_joystick(true);
+        assert_eq!(joysticks.get(), [Some((right, Some((i16::MAX, 0)))), None]);
+    }
+
+    #[test]
+    fn joystick_2_occupies_the_mouse_port_only_when_they_share_it() {
+        for shared in [false, true] {
+            let mut session = session_with(FakeMachine {
+                capabilities: StartupCapabilities {
+                    mouse: true,
+                    joystick_ports: 2,
+                    mouse_shares_joystick_2: shared,
+                    ..StartupCapabilities::default()
+                },
+                ..fake_machine(&CallLog::default())
+            });
+            assert!(!session.joystick_occupies_mouse_port());
+            session.selected_joystick = SelectedJoystick::Second;
+            assert_eq!(session.joystick_occupies_mouse_port(), shared);
+        }
+    }
 
     #[test]
     fn a_panic_ends_the_session_and_skips_later_calls() {

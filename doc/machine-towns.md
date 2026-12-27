@@ -22,6 +22,12 @@ sound source. All three targets have a built-in CD-ROM drive, a SCSI interface, 
 drive, and support the 2-button and 6-button Towns game pads. MIDI sound modules can
 be used as well; see [MIDI sound modules](#midi-sound-modules).
 
+The machines have two game ports. `Right Ctrl + J` switches the gamepad between
+joystick 1 in port 1 and joystick 2 in port 2 (see
+[Controls](controls.md#joystick)). The mouse uses port 2 too. The selection of
+joystick 2 releases the mouse and disables it. Select joystick 1 to use the mouse
+again, and capture the pointer with `Right Ctrl + M`.
+
 The FM Towns targets run on a built-in HLE firmware and a built-in font by default and
 need no ROM files (see [ROM set](#rom-set)).
 

@@ -48,6 +48,10 @@ the joystick and `on` connects the mouse. Use `on` only for games with mouse
 support. To use the mouse, capture the pointer with `Right Ctrl + M` (see
 [Controls](controls.md)). The FM-7 has no mouse port and ignores the setting.
 
+The FM-77AV has two joystick ports. `Right Ctrl + J` switches the gamepad between
+joystick 1 and joystick 2 (see [Controls](controls.md#joystick)). Joystick 2 works
+together with the mouse in port 1. The FM-7 has one joystick.
+
 Floppy images are supplied with the shared `--fdd1` / `--fdd2` options.
 
 ## ROM set

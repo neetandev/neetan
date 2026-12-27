@@ -23,6 +23,8 @@ pub(crate) struct HotkeyFeatures {
     pub(crate) drives: Drives,
     /// Whether the machine has a mouse.
     pub(crate) mouse: bool,
+    /// Whether the machine has a port for joystick 2.
+    pub(crate) second_joystick: bool,
     /// Whether the backend draws the CRT effect.
     pub(crate) crt_effect: bool,
     /// Whether the machine drives a composite monitor.
@@ -54,6 +56,8 @@ pub(crate) enum Hotkey {
     Fullscreen,
     /// Captures or releases the mouse.
     MouseCapture,
+    /// Switches between joystick 1 and joystick 2.
+    Joystick,
     /// Rebuilds the machine.
     HardReset,
     /// Runs the machine fast while held.
@@ -77,11 +81,12 @@ pub(crate) enum Hotkey {
 
 impl Hotkey {
     /// Every hotkey in the order of the help list.
-    pub(crate) const ALL: [Hotkey; 15] = [
+    pub(crate) const ALL: [Hotkey; 16] = [
         Hotkey::Help,
         Hotkey::Exit,
         Hotkey::Fullscreen,
         Hotkey::MouseCapture,
+        Hotkey::Joystick,
         Hotkey::HardReset,
         Hotkey::FastForward,
         Hotkey::Crt,
@@ -109,6 +114,7 @@ impl Hotkey {
             Hotkey::Exit => Scancode::Escape,
             Hotkey::Fullscreen => Scancode::Return,
             Hotkey::MouseCapture => Scancode::M,
+            Hotkey::Joystick => Scancode::J,
             Hotkey::HardReset => Scancode::R,
             Hotkey::FastForward => Scancode::F,
             Hotkey::Crt => Scancode::C,
@@ -130,6 +136,7 @@ impl Hotkey {
             Hotkey::Exit => HintKey::Key(keys::ESCAPE),
             Hotkey::Fullscreen => HintKey::Key(keys::ENTER),
             Hotkey::MouseCapture => HintKey::Text("M"),
+            Hotkey::Joystick => HintKey::Text("J"),
             Hotkey::HardReset => HintKey::Text("R"),
             Hotkey::FastForward => HintKey::Text("F"),
             Hotkey::Crt => HintKey::Text("C"),
@@ -151,6 +158,7 @@ impl Hotkey {
             Hotkey::Exit => labels::EXIT,
             Hotkey::Fullscreen => labels::FULLSCREEN,
             Hotkey::MouseCapture => labels::MOUSE_CAPTURE,
+            Hotkey::Joystick => labels::JOYSTICK,
             Hotkey::HardReset => labels::HARD_RESET,
             Hotkey::FastForward => labels::FAST_FORWARD,
             Hotkey::Crt => labels::CRT,
@@ -169,6 +177,7 @@ impl Hotkey {
     pub(crate) fn available(self, features: &HotkeyFeatures) -> bool {
         match self {
             Hotkey::MouseCapture => features.mouse,
+            Hotkey::Joystick => features.second_joystick,
             Hotkey::Crt => features.crt_effect,
             Hotkey::CompositePhase => features.composite_video,
             Hotkey::LineDoubling => features.line_doubling,
@@ -190,6 +199,7 @@ impl Hotkey {
         match self {
             Hotkey::Help | Hotkey::Exit | Hotkey::Fullscreen | Hotkey::Media(_) => true,
             Hotkey::MouseCapture
+            | Hotkey::Joystick
             | Hotkey::HardReset
             | Hotkey::FastForward
             | Hotkey::Crt
@@ -210,7 +220,7 @@ mod tests {
     /// The features of a machine with `floppy_drives` floppy drives, a CD-ROM drive when
     /// `cdrom` is set, a mouse when `mouse` is set, the CRT effect when `crt_effect` is set,
     /// composite video when `composite_video` is set and line doubling when `line_doubling` is
-    /// set.
+    /// set. The machine has a port for joystick 2.
     fn features(
         floppy_drives: u8,
         cdrom: bool,
@@ -222,6 +232,7 @@ mod tests {
         HotkeyFeatures {
             drives: available_drives(floppy_drives, cdrom),
             mouse,
+            second_joystick: true,
             crt_effect,
             composite_video,
             line_doubling,
@@ -279,6 +290,17 @@ mod tests {
                 .iter()
                 .all(|hotkey| !matches!(hotkey, Hotkey::Media(_)))
         );
+    }
+
+    #[test]
+    fn only_a_second_joystick_port_gives_the_joystick_hotkey() {
+        let two_ports = features(2, false, false, false, false, false);
+        assert!(two_ports.hotkeys().contains(&Hotkey::Joystick));
+        let one_port = HotkeyFeatures {
+            second_joystick: false,
+            ..two_ports
+        };
+        assert!(!one_port.hotkeys().contains(&Hotkey::Joystick));
     }
 
     #[test]

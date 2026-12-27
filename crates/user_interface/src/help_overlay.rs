@@ -19,7 +19,7 @@ use crate::{
 
 /// The size of the overlay panel in logical units: the header and one row
 /// for each hotkey.
-const PANEL_SIZE: (f32, f32) = (560.0, 530.0);
+const PANEL_SIZE: (f32, f32) = (560.0, 560.0);
 
 /// The id of the modal layer of the overlay.
 const HELP_LAYER_ID: &str = "help";
@@ -231,6 +231,7 @@ mod tests {
         HotkeyFeatures {
             drives: available_drives(2, true),
             mouse: true,
+            second_joystick: false,
             crt_effect: true,
             composite_video: false,
             line_doubling: true,
@@ -320,6 +321,7 @@ mod tests {
                 HotkeyFeatures {
                     drives: available_drives(2, true),
                     mouse: true,
+                    second_joystick: true,
                     crt_effect: true,
                     composite_video: true,
                     line_doubling: true,

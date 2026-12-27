@@ -25,7 +25,10 @@ All three targets install the Panasonic FS-CA1 MSX-AUDIO expansion internally.
 It provides a Y8950 with FM, ADPCM RAM, timers, and interrupt support.
 
 To use the mouse, capture the pointer with `Right Ctrl + M` (see
-[Controls](controls.md)).
+[Controls](controls.md)). The mouse uses joystick port 1.
+
+All three machines have two joystick ports. `Right Ctrl + J` switches the gamepad
+between joystick 1 and joystick 2 (see [Controls](controls.md#joystick)).
 
 ## Platform options
 
