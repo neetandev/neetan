@@ -15,7 +15,10 @@ use super::{
     AtBus,
     bios::{BIOS_CODE_SEGMENT, METADATA_VECTOR_TABLE},
 };
-use crate::config::PIT_CLOCK_HZ;
+use crate::{
+    cmos::{FLOPPY_TYPE_360K, FLOPPY_TYPE_720K, FLOPPY_TYPE_1200K, FLOPPY_TYPE_NONE},
+    config::PIT_CLOCK_HZ,
+};
 
 /// BIOS data area: COM1 base I/O address (word).
 const BDA_COM1_BASE: u32 = 0x400;
@@ -70,6 +73,8 @@ const BDA_FLOPPY_MEDIA_CONTROL: u32 = 0x48B;
 const BDA_FLOPPY_DRIVE_INFO: u32 = 0x48F;
 /// BIOS data area: diskette drive 0 media state.
 const BDA_FLOPPY_MEDIA_STATE_0: u32 = 0x490;
+/// Number of diskette drives with a media state byte.
+const FLOPPY_DRIVE_COUNT: usize = 2;
 /// BIOS data area: keyboard mode/type flags.
 const BDA_KEYBOARD_MODE: u32 = 0x496;
 /// BIOS data area: keyboard LED flags.
@@ -138,6 +143,24 @@ const PORT_B_POST: u8 = 0x0C;
 /// FDC digital output register value after POST: reset released, IRQ and
 /// DMA gates open, motors off.
 const FDC_DOR_POST: u8 = 0x0C;
+/// FDC data rate select value after POST: 250 kbps.
+const FDC_DATA_RATE_POST: u8 = 0x02;
+/// Diskette media control byte after POST: the last data rate is 250 kbps
+/// (captured from the AMI BIOS).
+const MEDIA_CONTROL_POST: u8 = 0x81;
+
+/// Returns the media state that the POST leaves for a CMOS drive type (captured
+/// from the AMI BIOS).
+fn post_media_state(drive_type: u8) -> u8 {
+    match drive_type {
+        FLOPPY_TYPE_NONE => 0x00,
+        FLOPPY_TYPE_360K => 0x93,
+        FLOPPY_TYPE_1200K => 0x02,
+        FLOPPY_TYPE_720K => 0x97,
+        _ => 0x07,
+    }
+}
+
 impl<T: TraceSink> AtBus<T> {
     /// Populates the IVT at 0x0000-0x03FF from the stub BIOS ROM's vector
     /// table.
@@ -265,9 +288,12 @@ impl<T: TraceSink> AtBus<T> {
         self.bda_write_u8(BDA_FLOPPY_MOTOR, 0);
         self.bda_write_u8(BDA_FLOPPY_MOTOR_COUNT, 0);
         self.bda_write_u8(BDA_FLOPPY_STATUS, 0);
-        self.bda_write_u8(BDA_FLOPPY_MEDIA_CONTROL, 0);
+        self.bda_write_u8(BDA_FLOPPY_MEDIA_CONTROL, MEDIA_CONTROL_POST);
         self.bda_write_u8(BDA_FLOPPY_DRIVE_INFO, 0x07);
-        self.bda_write_u8(BDA_FLOPPY_MEDIA_STATE_0, 0);
+        for drive in 0..FLOPPY_DRIVE_COUNT {
+            let media_state = post_media_state(self.floppy_cmos_drive_type(drive));
+            self.bda_write_u8(BDA_FLOPPY_MEDIA_STATE_0 + drive as u32, media_state);
+        }
 
         // Protected-mode return pointer scratch at 40:67 (AMI POST leftover,
         // captured).
@@ -337,6 +363,7 @@ impl<T: TraceSink> AtBus<T> {
         self.fdc_io_write(0x3F2, 0x08);
         self.fdc_io_write(0x3F2, FDC_DOR_POST);
         self.finish_fdc_reset_polling();
+        self.fdc_io_write(0x3F7, FDC_DATA_RATE_POST);
 
         // KBC and keyboard: self test (sets the system flag), command byte,
         // typematic rate and LEDs, keyboard re-enabled last. Every response

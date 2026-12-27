@@ -406,7 +406,7 @@ pub const CMD_SPECIFY: u8 = 0x03;
 pub const CMD_SENSE_DRIVE_STATUS: u8 = 0x04;
 
 /// WRITE DATA command index.
-const CMD_WRITE_DATA: u8 = 0x05;
+pub const CMD_WRITE_DATA: u8 = 0x05;
 
 /// READ DATA command index.
 pub const CMD_READ_DATA: u8 = 0x06;
@@ -427,7 +427,7 @@ const CMD_READ_ID: u8 = 0x0A;
 const CMD_READ_DELETED_DATA: u8 = 0x0C;
 
 /// WRITE ID (FORMAT TRACK) command index.
-const CMD_WRITE_ID: u8 = 0x0D;
+pub const CMD_WRITE_ID: u8 = 0x0D;
 
 /// SEEK command index.
 pub const CMD_SEEK: u8 = 0x0F;

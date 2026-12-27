@@ -1,17 +1,16 @@
 //! INT 13h floppy disk services, also reachable through the INT 40h alias.
 //!
-//! The reset, the read and the verify run in steps on the controller. The write
-//! and the format run synchronously through direct device access. They program
-//! and step the DMA controller through the guest-visible I/O ports like a real
-//! INT 13h operation, and take their data through the paging-aware memory
-//! accessors. Behavior details (status codes, register effects, BDA bytes) are
-//! matched to the real AMI BIOS through the side-by-side probe tests in
+//! The reset, the read, the write, the verify, the format, the disk change check
+//! and the selection of a DASD type run in steps on the controller. The other
+//! services answer at once from the BIOS data area and the CMOS drive types.
+//! Behavior details (status codes, register effects, BDA bytes) are matched to
+//! the real AMI BIOS through the side-by-side probe tests in
 //! `tests/bios/int13h_floppy.rs`.
 
 use common::{Cpu, SegmentRegister, TraceSink};
 use device::upd765a_fdc::{
     ST1_DATA_ERROR, ST1_END_OF_CYLINDER, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST1_NOT_WRITABLE,
-    ST1_OVERRUN, SectorCommand, find_sector_outcome, find_sector_slot, missing_sector_status,
+    ST1_OVERRUN,
 };
 
 use super::{AtBus, BIOS_CODE_SEGMENT, METADATA_DISKETTE_PARAMETER_TABLES};
@@ -75,21 +74,31 @@ const DRIVE_TYPE_FLOPPY_CHANGE_LINE: u8 = 0x02;
 /// INT 13h function: reset.
 pub(super) const FUNCTION_RESET: u8 = 0x00;
 /// INT 13h function: read sectors.
-const FUNCTION_READ: u8 = 0x02;
+pub(super) const FUNCTION_READ: u8 = 0x02;
 /// INT 13h function: write sectors.
-const FUNCTION_WRITE: u8 = 0x03;
+pub(super) const FUNCTION_WRITE: u8 = 0x03;
 /// INT 13h function: verify sectors.
 pub(super) const FUNCTION_VERIFY: u8 = 0x04;
+/// INT 13h function: format a track.
+pub(super) const FUNCTION_FORMAT: u8 = 0x05;
+/// INT 13h function: check the disk change line.
+pub(super) const FUNCTION_DISK_CHANGE: u8 = 0x16;
+/// INT 13h function: select the DASD type for a format.
+pub(super) const FUNCTION_SET_DASD_TYPE: u8 = 0x17;
+
+/// INT 13h AH=17h: 360 KB disk in a 360 KB drive.
+const DASD_TYPE_360K_IN_360K: u8 = 0x01;
+/// INT 13h AH=17h: 360 KB disk in a 1.2 MB drive.
+const DASD_TYPE_360K_IN_1200K: u8 = 0x02;
+/// INT 13h AH=17h: 1.2 MB disk in a 1.2 MB drive.
+const DASD_TYPE_1200K: u8 = 0x03;
+/// INT 13h AH=17h: 720 KB disk in a 720 KB drive.
+const DASD_TYPE_720K: u8 = 0x04;
 
 /// First DL value addressing a hard disk.
 pub(super) const FIRST_HARD_DISK_DRIVE: u8 = 0x80;
 /// Number of diskette drive slots on the controller.
 const FLOPPY_DRIVE_COUNT: usize = 2;
-/// Largest number of sector identifiers one format call writes.
-const FORMAT_IDENTIFIER_LIMIT: u8 = 40;
-/// Motor shutoff tick count armed after every operation (about two seconds,
-/// captured from the real AMI BIOS).
-const FLOPPY_MOTOR_TICKS: u8 = 0x25;
 
 /// BDA 40:3E bit 7: a diskette interrupt occurred.
 pub(super) const FLOPPY_INTERRUPT_FLAG: u8 = 0x80;
@@ -107,6 +116,9 @@ const MEDIA_STATE_1200K: u8 = 0x15;
 const MEDIA_STATE_720K: u8 = 0x97;
 /// Media state: media in a 1.44M drive, established.
 const MEDIA_STATE_1440K: u8 = 0x17;
+/// Media state of a drive that found no disk for a DASD type: a rate of 300 kbps
+/// with the media not established.
+pub(super) const MEDIA_STATE_UNKNOWN: u8 = 0x61;
 /// Media control byte the real AMI BIOS leaves in 40:8B after establishing
 /// media, captured from the post-boot state.
 const MEDIA_CONTROL_ESTABLISHED: u8 = 0x81;
@@ -116,42 +128,16 @@ const DATA_RATE_MASK: u8 = 0xC0;
 /// Position of the data transfer rate in the media state byte.
 const DATA_RATE_SHIFT: u32 = 6;
 
-/// FDC status register 0: abnormal termination.
-const ST0_ABNORMAL_TERMINATION: u8 = 0x40;
-/// FDC status register 0: seek end, set by a completed recalibrate or seek.
-const ST0_SEEK_END: u8 = 0x20;
-
-/// FDC digital output register port.
-const FDC_DOR_PORT: u16 = 0x3F2;
 /// FDC configuration control register port.
 const FDC_CCR_PORT: u16 = 0x3F7;
 /// DOR bit 2: controller out of reset.
 pub(super) const DOR_NOT_RESET: u8 = 0x04;
 /// DOR bit 3: IRQ and DMA gates open.
 pub(super) const DOR_IRQ_DMA_ENABLE: u8 = 0x08;
-/// DOR bit 4: drive 0 motor enable (drive 1 follows at bit 5).
-const DOR_MOTOR_0: u8 = 0x10;
-
-/// DMA channel wired to the FDC.
-const FLOPPY_DMA_CHANNEL: usize = 2;
-/// DMA controller 1 mode register port.
-const DMA_MODE_PORT: u16 = 0x0B;
-/// DMA controller 1 single mask register port.
-const DMA_SINGLE_MASK_PORT: u16 = 0x0A;
-/// DMA controller 1 flip-flop clear port.
-const DMA_CLEAR_FLIP_FLOP_PORT: u16 = 0x0C;
-/// DMA channel 2 address register port.
-const DMA_CHANNEL_2_ADDRESS_PORT: u16 = 0x04;
-/// DMA channel 2 count register port.
-const DMA_CHANNEL_2_COUNT_PORT: u16 = 0x05;
-/// DMA channel 2 page register port.
-const DMA_CHANNEL_2_PAGE_PORT: u16 = 0x81;
-/// Single mask register value unmasking channel 2.
-const DMA_UNMASK_CHANNEL_2: u8 = 0x02;
 /// DMA mode: single transfer, device to memory, channel 2.
 pub(super) const DMA_MODE_DEVICE_TO_MEMORY: u8 = 0x46;
 /// DMA mode: single transfer, memory to device, channel 2.
-const DMA_MODE_MEMORY_TO_DEVICE: u8 = 0x4A;
+pub(super) const DMA_MODE_MEMORY_TO_DEVICE: u8 = 0x4A;
 /// DMA mode: single transfer, verify, channel 2.
 pub(super) const DMA_MODE_VERIFY: u8 = 0x42;
 
@@ -243,8 +229,10 @@ pub(super) struct DisketteParameters {
     pub(super) gap_length: u8,
     /// Data length parameter of a read or a write.
     pub(super) data_length: u8,
+    /// Gap length of a format.
+    pub(super) format_gap_length: u8,
     /// Fill byte of formatted sectors.
-    format_fill_byte: u8,
+    pub(super) format_fill_byte: u8,
     /// Head settle time in milliseconds.
     pub(super) head_settle_milliseconds: u8,
     /// Motor start time in eighths of a second.
@@ -278,6 +266,26 @@ pub(super) fn transfer_status(st1: u8) -> u8 {
     }
 }
 
+/// Returns the media state that a DASD type of INT 13h AH=17h selects.
+pub(super) fn dasd_media_state(dasd_type: u8) -> Option<u8> {
+    match dasd_type {
+        DASD_TYPE_360K_IN_360K => Some(MEDIA_STATE_360K_IN_360K),
+        DASD_TYPE_360K_IN_1200K => Some(MEDIA_STATE_360K_IN_1200K),
+        DASD_TYPE_1200K => Some(MEDIA_STATE_1200K),
+        DASD_TYPE_720K => Some(MEDIA_STATE_720K),
+        _ => None,
+    }
+}
+
+/// Returns the shortest head settle time of a write on a drive type in
+/// milliseconds.
+pub(super) fn write_settle_milliseconds(drive_type: u8) -> u8 {
+    match drive_type {
+        FLOPPY_TYPE_360K | FLOPPY_TYPE_720K => 20,
+        _ => 15,
+    }
+}
+
 /// Returns whether a transfer from `address` would cross a 64 KiB DMA page.
 pub(super) fn dma_boundary_violated(address: u32, byte_count: usize) -> bool {
     (address & 0xFFFF) as usize + byte_count > 0x1_0000
@@ -296,13 +304,12 @@ impl<T: TraceSink> AtBus<T> {
         match cpu.ah() {
             FUNCTION_RESET => Self::request_guest_steps(cpu),
             0x01 => self.int13h_last_status(cpu),
-            FUNCTION_READ | FUNCTION_VERIFY => self.int13h_read(cpu),
-            FUNCTION_WRITE => self.int13h_write(cpu),
-            0x05 => self.int13h_format_track(cpu),
+            FUNCTION_READ | FUNCTION_WRITE | FUNCTION_VERIFY => self.int13h_transfer(cpu),
+            FUNCTION_FORMAT => self.int13h_format(cpu),
+            FUNCTION_DISK_CHANGE => self.int13h_disk_change(cpu),
             0x08 => self.int13h_drive_parameters(cpu),
             0x15 => self.int13h_drive_type(cpu),
-            0x16 => self.int13h_media_change(cpu),
-            0x17 => self.int13h_set_dasd_type(cpu),
+            FUNCTION_SET_DASD_TYPE => self.int13h_set_dasd_type(cpu),
             0x18 => self.int13h_set_media_type(cpu),
             _ => self.set_floppy_result(cpu, STATUS_BAD_COMMAND),
         }
@@ -323,254 +330,54 @@ impl<T: TraceSink> AtBus<T> {
         self.set_iret_cf(cpu, status != STATUS_OK);
     }
 
-    /// AH=02h/04h: checks the drive number, the CMOS drive type and the sector
-    /// count, and starts the steps of the transfer.
-    fn int13h_read(&mut self, cpu: &mut impl Cpu) {
-        let drive = usize::from(cpu.dl());
-        let status = if drive >= FLOPPY_DRIVE_COUNT {
-            STATUS_BAD_COMMAND
+    /// Returns the status of a call for a drive number that is out of range or that
+    /// has no CMOS drive type.
+    fn missing_drive_status(&self, drive: usize) -> Option<u8> {
+        if drive >= FLOPPY_DRIVE_COUNT {
+            Some(STATUS_BAD_COMMAND)
         } else if self.floppy_cmos_drive_type(drive) == FLOPPY_TYPE_NONE {
-            STATUS_TIMEOUT
-        } else if cpu.al() == 0 {
-            STATUS_BAD_COMMAND
+            Some(STATUS_TIMEOUT)
         } else {
-            Self::request_guest_steps(cpu);
-            return;
-        };
-        cpu.set_al(0);
-        self.set_floppy_result(cpu, status);
+            None
+        }
     }
 
-    /// AH=03h: runs the write core. AL returns the count of the sectors passed
-    /// without an error, zero when the operation failed early.
-    fn int13h_write(&mut self, cpu: &mut impl Cpu) {
-        let (status, transferred) = self.floppy_write(cpu);
-        cpu.set_al(transferred);
-        self.set_floppy_result(cpu, status);
+    /// AH=02h/03h/04h: checks the drive and the sector count, and starts the steps
+    /// of the transfer.
+    fn int13h_transfer(&mut self, cpu: &mut impl Cpu) {
+        let bad_count = (cpu.al() == 0).then_some(STATUS_BAD_COMMAND);
+        match self
+            .missing_drive_status(usize::from(cpu.dl()))
+            .or(bad_count)
+        {
+            Some(status) => {
+                cpu.set_al(0);
+                self.set_floppy_result(cpu, status);
+            }
+            None => Self::request_guest_steps(cpu),
+        }
     }
 
-    /// The write core: validates the request, establishes the media, writes whole
-    /// sectors and maintains the diskette BDA state. The active diskette
-    /// parameter table gives the sector size and the last sector of a track.
-    /// After that sector the write goes on with sector 1 of head 1 and ends when
-    /// head 1 is complete. Returns the status byte and the sectors passed on the
-    /// first head.
-    fn floppy_write(&mut self, cpu: &mut impl Cpu) -> (u8, u8) {
+    /// AH=05h: checks the drive and starts the steps of the format. A media state
+    /// of zero names no drive.
+    fn int13h_format(&mut self, cpu: &mut impl Cpu) {
         let drive = usize::from(cpu.dl());
-        if drive >= FLOPPY_DRIVE_COUNT {
-            return (STATUS_BAD_COMMAND, 0);
+        let status = self.missing_drive_status(drive).or_else(|| {
+            let media_state = self.read_mem_byte(BDA_FLOPPY_MEDIA_STATE_0 + drive as u32);
+            (media_state == 0).then_some(STATUS_TIMEOUT)
+        });
+        match status {
+            Some(status) => self.set_floppy_result(cpu, status),
+            None => Self::request_guest_steps(cpu),
         }
-        if !self.fdc.has_drive(drive) {
-            return (STATUS_TIMEOUT, 0);
-        }
-        let sector_count = cpu.al();
-        if sector_count == 0 {
-            return (STATUS_BAD_COMMAND, 0);
-        }
-        if let Some(status) = self.consume_media_change(drive) {
-            return (status, 0);
-        }
-        let data_rate = self.select_media_data_rate(drive);
-        self.fdc_io_write(FDC_CCR_PORT, data_rate);
-        let parameters = self.diskette_parameters();
-        let sector_size_code = parameters.sector_size_code;
-        let sector_bytes = parameters.sector_bytes();
-
-        if self.fdc.is_write_protected(drive) {
-            return (STATUS_WRITE_PROTECT, 0);
-        }
-
-        let byte_count = usize::from(sector_count) * sector_bytes;
-        let buffer_linear = cpu
-            .segment_base(SegmentRegister::ES)
-            .wrapping_add(u32::from(cpu.bx()));
-        if dma_boundary_violated(buffer_linear, byte_count) {
-            return (STATUS_DMA_BOUNDARY, 0);
-        }
-
-        self.floppy_motor_on(drive);
-        self.program_floppy_dma(DMA_MODE_MEMORY_TO_DEVICE, buffer_linear, byte_count);
-
-        let cylinder = cpu.ch();
-        let mut result_cylinder = cylinder;
-        let mut head = cpu.dh();
-        let mut selected_head = head & 1;
-        let mut record = cpu.cl();
-        let mut sectors_done: u8 = 0;
-        let mut transferred_bytes = 0;
-        let mut sectors_passed: u8 = 0;
-        let mut first_head_active = true;
-        let mut last_transfer_head = selected_head;
-        // ST1 and ST2 of the sector that ended the transfer with an error.
-        let mut error_status = None;
-        while sectors_done < sector_count {
-            if result_cylinder != cylinder {
-                error_status = Some((ST1_END_OF_CYLINDER, 0));
-                break;
-            }
-            let target = (cylinder, head, record, sector_size_code);
-            let track_index = usize::from(cylinder) * 2 + usize::from(head);
-            let found = self.fdc.drive(drive).and_then(|image| {
-                find_sector_outcome(
-                    image,
-                    track_index,
-                    target,
-                    SectorCommand::WriteData,
-                    true,
-                    true,
-                )
-            });
-            let Some((_, outcome)) = found else {
-                let searched_track = usize::from(cylinder) * 2 + usize::from(selected_head);
-                error_status = Some(
-                    self.fdc
-                        .drive(drive)
-                        .map_or((ST1_MISSING_ADDRESS_MARK, 0), |image| {
-                            missing_sector_status(image, searched_track, true, target)
-                        }),
-                );
-                break;
-            };
-            if outcome.rejected {
-                error_status = Some((outcome.st1, outcome.st2));
-                break;
-            }
-            let offset = usize::from(sectors_done) * sector_bytes;
-            let mut sector_data = vec![0u8; sector_bytes];
-            for (index, byte) in sector_data.iter_mut().enumerate() {
-                *byte = self.read_mem_byte(buffer_linear + (offset + index) as u32);
-            }
-            let slot = self
-                .fdc
-                .drive(drive)
-                .and_then(|image| find_sector_slot(image, track_index, target, true));
-            if let Some((found_track, slot)) = slot {
-                self.fdc
-                    .write_sector_at(drive, found_track, slot, &sector_data, false);
-            }
-            transferred_bytes += sector_bytes;
-            if outcome.abnormal {
-                error_status = Some((outcome.st1, outcome.st2));
-                break;
-            }
-            sectors_done += 1;
-            last_transfer_head = selected_head;
-            sectors_passed += u8::from(first_head_active);
-            if record != parameters.last_sector {
-                record = record.wrapping_add(1);
-                continue;
-            }
-            record = 1;
-            head ^= 1;
-            first_head_active = false;
-            if selected_head == 0 {
-                selected_head = 1;
-            } else {
-                result_cylinder = cylinder.wrapping_add(1);
-            }
-        }
-
-        // The data comes from the paging-aware accessors. The DMA controller
-        // steps over the transferred bytes.
-        let _ = self
-            .dma
-            .transfer_read_from_memory(FLOPPY_DMA_CHANNEL, transferred_bytes);
-
-        let (st1, st2) = error_status.unwrap_or_default();
-        let (st0, status) = if error_status.is_none() {
-            ((last_transfer_head << 2) | drive as u8, STATUS_OK)
-        } else {
-            let st0 = ST0_ABNORMAL_TERMINATION | (selected_head << 2) | drive as u8;
-            (st0, transfer_status(st1))
-        };
-        self.floppy_operation_epilogue([
-            st0,
-            st1,
-            st2,
-            result_cylinder,
-            head,
-            record,
-            sector_size_code,
-        ]);
-        (status, sectors_passed)
     }
 
-    /// AH=05h: formats one track from the caller's identifier list.
-    fn int13h_format_track(&mut self, cpu: &mut impl Cpu) {
-        let status = self.floppy_format_track(cpu);
-        self.set_floppy_result(cpu, status);
-    }
-
-    /// Format core: validates the request and rewrites the track's sector
-    /// identifiers with freshly filled data fields. The active diskette
-    /// parameter table gives the number of sectors, their size and the fill
-    /// byte.
-    fn floppy_format_track(&mut self, cpu: &mut impl Cpu) -> u8 {
-        let drive = usize::from(cpu.dl());
-        if drive >= FLOPPY_DRIVE_COUNT {
-            return STATUS_BAD_COMMAND;
+    /// AH=16h: checks the drive and starts the steps of the call.
+    fn int13h_disk_change(&mut self, cpu: &mut impl Cpu) {
+        match self.missing_drive_status(usize::from(cpu.dl())) {
+            Some(status) => self.set_floppy_result(cpu, status),
+            None => Self::request_guest_steps(cpu),
         }
-        if !self.fdc.has_drive(drive) {
-            return STATUS_TIMEOUT;
-        }
-        if let Some(status) = self.consume_media_change(drive) {
-            return status;
-        }
-        let data_rate = self.select_media_data_rate(drive);
-        self.fdc_io_write(FDC_CCR_PORT, data_rate);
-        let parameters = self.diskette_parameters();
-        let sector_size_code = parameters.sector_size_code;
-        let identifier_count = parameters.last_sector.min(FORMAT_IDENTIFIER_LIMIT);
-        if self.fdc.is_write_protected(drive) {
-            return STATUS_WRITE_PROTECT;
-        }
-
-        let byte_count = usize::from(identifier_count) * 4;
-        let buffer_linear = cpu
-            .segment_base(SegmentRegister::ES)
-            .wrapping_add(u32::from(cpu.bx()));
-        if dma_boundary_violated(buffer_linear, byte_count) {
-            return STATUS_DMA_BOUNDARY;
-        }
-
-        self.floppy_motor_on(drive);
-        self.program_floppy_dma(DMA_MODE_MEMORY_TO_DEVICE, buffer_linear, byte_count);
-        let mut identifiers = Vec::with_capacity(usize::from(identifier_count));
-        for index in 0..u32::from(identifier_count) {
-            let base = buffer_linear + index * 4;
-            identifiers.push((
-                self.read_mem_byte(base),
-                self.read_mem_byte(base + 1),
-                self.read_mem_byte(base + 2),
-                self.read_mem_byte(base + 3),
-            ));
-        }
-        let _ = self
-            .dma
-            .transfer_read_from_memory(FLOPPY_DMA_CHANNEL, byte_count);
-
-        let cylinder = cpu.ch();
-        let head = cpu.dh();
-        let track_index = usize::from(cylinder) * 2 + usize::from(head);
-        self.fdc.format_track(
-            drive,
-            track_index,
-            &identifiers,
-            sector_size_code,
-            parameters.format_fill_byte,
-            true,
-        );
-
-        self.floppy_operation_epilogue([
-            (head << 2) | drive as u8,
-            0,
-            0,
-            cylinder,
-            head,
-            1,
-            sector_size_code,
-        ]);
-        STATUS_OK
     }
 
     /// AH=08h: returns the drive parameters from the CMOS drive type. An
@@ -620,68 +427,42 @@ impl<T: TraceSink> AtBus<T> {
         self.set_iret_cf(cpu, false);
     }
 
-    /// AH=16h: reports the change line without consuming the latch.
-    fn int13h_media_change(&mut self, cpu: &mut impl Cpu) {
-        let drive = usize::from(cpu.dl());
-        if drive >= FLOPPY_DRIVE_COUNT {
-            self.set_floppy_result(cpu, STATUS_BAD_COMMAND);
-            return;
-        }
-        if self.fdc.disk_changed(drive) {
-            self.set_floppy_result(cpu, STATUS_MEDIA_CHANGE);
-        } else {
-            self.set_floppy_result(cpu, STATUS_OK);
-        }
-    }
-
-    /// AH=17h: sets the media state byte from the DASD type code. Every type
-    /// of a drive with a change line reports and consumes a pending media
-    /// change.
+    /// AH=17h: checks the drive and the DASD type. The type of a 360 KB drive sets
+    /// the media state at once. The other types start the steps that check the disk
+    /// change line first.
     fn int13h_set_dasd_type(&mut self, cpu: &mut impl Cpu) {
         let drive = usize::from(cpu.dl());
-        if drive >= FLOPPY_DRIVE_COUNT {
-            self.set_floppy_result(cpu, STATUS_BAD_COMMAND);
+        let dasd_type = cpu.al();
+        if let Some(status) = self.missing_drive_status(drive) {
+            self.set_floppy_result(cpu, status);
             return;
         }
-        if !self.fdc.has_drive(drive) {
-            self.set_floppy_result(cpu, STATUS_TIMEOUT);
-            return;
-        }
-        let media_state = match cpu.al() {
-            0x01 => MEDIA_STATE_360K_IN_360K,
-            0x02 => MEDIA_STATE_360K_IN_1200K,
-            0x03 => MEDIA_STATE_1200K,
-            0x04 => MEDIA_STATE_720K,
-            _ => {
-                self.set_floppy_result(cpu, STATUS_BAD_COMMAND);
-                return;
+        match dasd_media_state(dasd_type) {
+            None => self.set_floppy_result(cpu, STATUS_BAD_COMMAND),
+            Some(media_state) if dasd_type == DASD_TYPE_360K_IN_360K => {
+                self.write_mem_byte(BDA_FLOPPY_MEDIA_STATE_0 + drive as u32, media_state);
+                self.set_floppy_result(cpu, STATUS_OK);
             }
-        };
-        let status = if media_state == MEDIA_STATE_360K_IN_360K {
-            STATUS_OK
-        } else {
-            self.consume_media_change(drive).unwrap_or(STATUS_OK)
-        };
-        self.write_mem_byte(BDA_FLOPPY_MEDIA_STATE_0 + drive as u32, media_state);
-        self.set_floppy_result(cpu, status);
+            Some(_) => Self::request_guest_steps(cpu),
+        }
     }
 
     /// AH=18h: sets the media type for format from the track and sector
-    /// counts, returning the parameter table like AH=08h.
+    /// counts, returning the parameter table like AH=08h. An error keeps the
+    /// value of 40:41.
     fn int13h_set_media_type(&mut self, cpu: &mut impl Cpu) {
         let drive = usize::from(cpu.dl());
         if drive >= FLOPPY_DRIVE_COUNT {
-            self.set_floppy_result(cpu, STATUS_BAD_COMMAND);
+            cpu.set_ah(STATUS_BAD_COMMAND);
+            self.set_iret_cf(cpu, true);
             return;
         }
-        if !self.fdc.has_drive(drive) {
-            self.set_floppy_result(cpu, STATUS_TIMEOUT);
-            return;
-        }
+        let drive_type = self.floppy_cmos_drive_type(drive);
         let cylinders_minus_one = cpu.ch();
         let sectors_per_track = cpu.cl();
         let matched = FLOPPY_GEOMETRIES.iter().find(|geometry| {
-            geometry.cylinders - 1 == cylinders_minus_one
+            drive_type != FLOPPY_TYPE_NONE
+                && geometry.cylinders - 1 == cylinders_minus_one
                 && geometry.sectors_per_track == sectors_per_track
         });
         match matched {
@@ -695,30 +476,16 @@ impl<T: TraceSink> AtBus<T> {
                 self.return_diskette_parameter_table(cpu, geometry);
                 self.set_floppy_result(cpu, STATUS_OK);
             }
-            None => self.set_floppy_result(cpu, STATUS_UNSUPPORTED_COMBINATION),
+            None => {
+                cpu.set_ah(STATUS_UNSUPPORTED_COMBINATION);
+                self.set_iret_cf(cpu, true);
+            }
         }
-    }
-
-    /// Reports and consumes a pending media change, clearing the established
-    /// bit so the next operation re-establishes the media. Clearing the latch
-    /// steps the drive with a recalibrate, whose Sense Interrupt Status (seek
-    /// end, present cylinder 0) is left in the first two FDC result bytes.
-    fn consume_media_change(&mut self, drive: usize) -> Option<u8> {
-        if !self.fdc.disk_changed(drive) {
-            return None;
-        }
-        self.fdc.clear_disk_change_on_step(drive);
-        let media_state_address = BDA_FLOPPY_MEDIA_STATE_0 + drive as u32;
-        let media_state = self.read_mem_byte(media_state_address);
-        self.write_mem_byte(media_state_address, media_state & !MEDIA_STATE_ESTABLISHED);
-        self.write_mem_byte(BDA_FLOPPY_FDC_RESULT, ST0_SEEK_END | drive as u8);
-        self.write_mem_byte(BDA_FLOPPY_FDC_RESULT + 1, 0x00);
-        Some(STATUS_MEDIA_CHANGE)
     }
 
     /// Returns the CMOS drive type of `drive`. A drive number without a slot has
     /// none.
-    fn floppy_cmos_drive_type(&self, drive: usize) -> u8 {
+    pub(in crate::bus) fn floppy_cmos_drive_type(&self, drive: usize) -> u8 {
         let type_nibbles = self.rtc.cmos[CMOS_FLOPPY_TYPE];
         match drive {
             0 => type_nibbles >> 4,
@@ -748,6 +515,19 @@ impl<T: TraceSink> AtBus<T> {
         media_state >> DATA_RATE_SHIFT
     }
 
+    /// Returns the data rate register value for a format on `drive`. The format
+    /// takes the rate of the media state, stores it in the upper bits of 40:8B and
+    /// leaves the state.
+    pub(super) fn select_format_data_rate(&mut self, drive: usize) -> u8 {
+        let media_state = self.read_mem_byte(BDA_FLOPPY_MEDIA_STATE_0 + drive as u32);
+        let control = self.read_mem_byte(BDA_FLOPPY_MEDIA_CONTROL);
+        self.write_mem_byte(
+            BDA_FLOPPY_MEDIA_CONTROL,
+            (control & !DATA_RATE_MASK) | (media_state & DATA_RATE_MASK),
+        );
+        media_state >> DATA_RATE_SHIFT
+    }
+
     /// Reads the active diskette parameter table, the target of INT 1Eh.
     pub(super) fn diskette_parameters(&mut self) -> DisketteParameters {
         let table_offset = self.read_mem_word(DISKETTE_PARAMETER_TABLE_VECTOR);
@@ -761,7 +541,7 @@ impl<T: TraceSink> AtBus<T> {
             last_sector,
             gap_length,
             data_length,
-            _format_gap_length,
+            format_gap_length,
             format_fill_byte,
             head_settle_milliseconds,
             motor_start_eighths,
@@ -775,6 +555,7 @@ impl<T: TraceSink> AtBus<T> {
             last_sector,
             gap_length,
             data_length,
+            format_gap_length,
             format_fill_byte,
             head_settle_milliseconds,
             motor_start_eighths,
@@ -788,40 +569,6 @@ impl<T: TraceSink> AtBus<T> {
             + table_index * DISKETTE_PARAMETER_TABLE_SIZE;
         cpu.load_segment_real_mode(SegmentRegister::ES, BIOS_CODE_SEGMENT);
         cpu.set_di(table_offset);
-    }
-
-    /// Selects `drive` in the DOR with its motor running and mirrors the
-    /// motor state into the BDA.
-    fn floppy_motor_on(&mut self, drive: usize) {
-        let dor_value = DOR_NOT_RESET | DOR_IRQ_DMA_ENABLE | (DOR_MOTOR_0 << drive) | drive as u8;
-        self.fdc_io_write(FDC_DOR_PORT, dor_value);
-        self.write_mem_byte(BDA_FLOPPY_MOTOR, 1 << drive);
-    }
-
-    /// Programs DMA channel 2 through the guest-visible ports the way the
-    /// real INT 13h handler does before a transfer.
-    fn program_floppy_dma(&mut self, mode: u8, address: u32, byte_count: usize) {
-        self.io_write(DMA_MODE_PORT, mode);
-        self.io_write(DMA_SINGLE_MASK_PORT, DMA_UNMASK_CHANNEL_2);
-        self.io_write(DMA_CLEAR_FLIP_FLOP_PORT, 0x00);
-        self.io_write(DMA_CHANNEL_2_ADDRESS_PORT, address as u8);
-        self.io_write(DMA_CHANNEL_2_ADDRESS_PORT, (address >> 8) as u8);
-        let count = byte_count.saturating_sub(1);
-        self.io_write(DMA_CHANNEL_2_COUNT_PORT, count as u8);
-        self.io_write(DMA_CHANNEL_2_COUNT_PORT, (count >> 8) as u8);
-        self.io_write(DMA_CHANNEL_2_PAGE_PORT, (address >> 16) as u8);
-    }
-
-    /// Arms the motor shutoff counter, consumes the interrupt flag and stores the
-    /// FDC result bytes. The head keeps its position, and the BDA keeps the
-    /// position bytes.
-    fn floppy_operation_epilogue(&mut self, result_bytes: [u8; 7]) {
-        self.write_mem_byte(BDA_FLOPPY_MOTOR_COUNT, FLOPPY_MOTOR_TICKS);
-        let recalibrate = self.read_mem_byte(BDA_FLOPPY_RECALIBRATE);
-        self.write_mem_byte(BDA_FLOPPY_RECALIBRATE, recalibrate & !FLOPPY_INTERRUPT_FLAG);
-        for (offset, value) in result_bytes.iter().enumerate() {
-            self.write_mem_byte(BDA_FLOPPY_FDC_RESULT + offset as u32, *value);
-        }
     }
 
     /// Returns the diskette drive count from the BDA equipment word.

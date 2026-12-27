@@ -85,13 +85,6 @@ metadata:
     dw hard_disk_parameter_table_1  ; +18: INT 46h hard disk parameter table offset
     dw rtc_alarm_helper             ; +20: INT 70h alarm int 4Ah helper offset
 
-; --- Shared IRET stub ---
-; All exception vectors (INT 00h-07h) and software interrupt vectors without
-; a phase 0 handler point here.
-
-iret_stub:
-    iret
-
 ; --- Pure-asm EOI stubs for hardware IRQ vectors ---
 ; A bare IRET on a hardware interrupt vector would leave the PIC in-service
 ; bit set and wedge the priority logic, so unhandled IRQs acknowledge their
@@ -525,6 +518,17 @@ vector_table:
     dw 0x76, int_76h_handler        ; INT 76h - Hard disk (IRQ 14)
     dw 0x77, eoi_slave_stub         ; INT 77h - Reserved (IRQ 15)
     dw 0xFFFF                       ; Sentinel
+
+; --- Shared IRET stub ---
+; The exception vectors (INT 00h-07h) and the software interrupt vectors without
+; a handler point here. The address is part of the interface. Without an extended
+; BIOS data area, $FDD12.SYS takes the high offset byte of the INT 4Bh vector as
+; the drive configuration. It accepts the drive when bits 5:4 are not both zero.
+
+    times 0xEA97 - ($ - $$) db 0xFF
+
+iret_stub:
+    iret
 
 ; 8x8 font of the codes 00h-7Fh at F000:FA6E, the fixed address of the AT
 ; BIOS graphics character table.

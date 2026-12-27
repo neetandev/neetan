@@ -16,23 +16,23 @@ use super::{
 };
 
 /// Cycles of one millisecond at 50 MHz.
-const CYCLES_PER_MILLISECOND: u64 = 50_000;
+pub(super) const CYCLES_PER_MILLISECOND: u64 = 50_000;
 
 /// Cycles between two checks for the end of a call.
 const SLICE_CYCLES: u64 = 5_000;
 
 /// Milliseconds of one revolution of a 1.44 MB disk.
-const REVOLUTION_MILLISECONDS: f64 = 200.0;
+pub(super) const REVOLUTION_MILLISECONDS: f64 = 200.0;
 
 /// Milliseconds of the motor start in the ROM parameter table.
-const MOTOR_START_MILLISECONDS: f64 = 1000.0;
+pub(super) const MOTOR_START_MILLISECONDS: f64 = 1000.0;
 
 /// Longest wait for an interrupt of the controller in milliseconds.
-const INTERRUPT_TIMEOUT_MILLISECONDS: f64 = 2000.0;
+pub(super) const INTERRUPT_TIMEOUT_MILLISECONDS: f64 = 2000.0;
 
 /// Milliseconds in which a call without a rotation wait ends: the commands and
 /// short head movements.
-const POSITIONING_MILLISECONDS: f64 = 80.0;
+pub(super) const POSITIONING_MILLISECONDS: f64 = 80.0;
 
 /// Milliseconds that the longest call of a test takes.
 const CALL_LIMIT_MILLISECONDS: u64 = 10_000;
@@ -40,44 +40,44 @@ const CALL_LIMIT_MILLISECONDS: u64 = 10_000;
 /// BIOS data area: calibrated drives and interrupt flag.
 const BDA_RECALIBRATE: u32 = 0x43E;
 /// BIOS data area: media state of drive 0 and of drive 1.
-const BDA_MEDIA_STATES: u32 = 0x490;
+pub(super) const BDA_MEDIA_STATES: u32 = 0x490;
 /// BIOS data area: cylinder of drive 0 and of drive 1.
-const BDA_CYLINDERS: u32 = 0x494;
+pub(super) const BDA_CYLINDERS: u32 = 0x494;
 /// Port of the digital output register.
 const DIGITAL_OUTPUT_PORT: u16 = 0x3F2;
 /// BIOS data area: motor status.
-const BDA_MOTOR_STATUS: u32 = 0x43F;
+pub(super) const BDA_MOTOR_STATUS: u32 = 0x43F;
 /// BIOS data area: status of the last diskette operation.
-const BDA_FLOPPY_STATUS: u32 = 0x441;
+pub(super) const BDA_FLOPPY_STATUS: u32 = 0x441;
 /// BIOS data area: controller result bytes of the last operation.
-const BDA_FLOPPY_RESULTS: u32 = 0x442;
+pub(super) const BDA_FLOPPY_RESULTS: u32 = 0x442;
 /// BIOS data area: motor shutoff counter.
-const BDA_MOTOR_COUNT: u32 = 0x440;
+pub(super) const BDA_MOTOR_COUNT: u32 = 0x440;
 /// BIOS data area: timer ticks.
 const BDA_TIMER_COUNT: u32 = 0x46C;
 /// BIOS data area: status of the last hard disk operation.
 const BDA_HDD_STATUS: u32 = 0x474;
 /// IVT address of INT 1Eh, the diskette parameter table.
-const PARAMETER_TABLE_VECTOR: u32 = 0x1E * 4;
+pub(super) const PARAMETER_TABLE_VECTOR: u32 = 0x1E * 4;
 /// Address of a parameter table in guest RAM.
-const GUEST_PARAMETER_TABLE: u32 = 0x7000;
+pub(super) const GUEST_PARAMETER_TABLE: u32 = 0x7000;
 /// Parameter table of the 1.44 MB drive type.
-const PARAMETER_TABLE: [u8; 11] = [
+pub(super) const PARAMETER_TABLE: [u8; 11] = [
     0xAF, 0x02, 0x25, 0x02, 0x12, 0x1B, 0xFF, 0x6C, 0xF6, 0x0F, 0x08,
 ];
 
 /// Segment of the buffer.
-const BUFFER_SEGMENT: u16 = 0x3000;
+pub(super) const BUFFER_SEGMENT: u16 = 0x3000;
 /// Offset of the buffer.
-const BUFFER_OFFSET: u16 = 0x0100;
+pub(super) const BUFFER_OFFSET: u16 = 0x0100;
 /// Linear address of the buffer.
-const BUFFER: u32 = 0x3_0100;
+pub(super) const BUFFER: u32 = 0x3_0100;
 
 /// Bytes of a sector.
-const SECTOR_SIZE: usize = 512;
+pub(super) const SECTOR_SIZE: usize = 512;
 
 /// Interrupt flag in the FLAGS register.
-const FLAGS_INTERRUPT: u16 = 0x0200;
+pub(super) const FLAGS_INTERRUPT: u16 = 0x0200;
 /// Flags that a call returns to its caller: OF, DF, IF, SF, ZF, AF and PF.
 const CALLER_FLAGS: u16 = 0x0ED4;
 
@@ -87,29 +87,29 @@ const MASTER_MASK_PORT: u8 = 0x21;
 const MASTER_MASK_WITHOUT_IRQ6: u8 = 0xF8;
 
 /// Registers of a call: AX, CX and DX.
-type CallRegisters = (u16, u16, u16);
+pub(super) type CallRegisters = (u16, u16, u16);
 
 /// Read of the sector 2 on cylinder 0 and head 0.
 const READ_SECTOR: CallRegisters = (0x0201, 0x0002, 0x0000);
 
 /// Registers that a call returned.
 #[derive(Debug, PartialEq, Eq)]
-struct Returned {
-    ax: u16,
+pub(super) struct Returned {
+    pub(super) ax: u16,
     flags: u16,
     cx: u16,
     dx: u16,
-    bx: u16,
+    pub(super) bx: u16,
     bp: u16,
     si: u16,
-    di: u16,
-    es: u16,
+    pub(super) di: u16,
+    pub(super) es: u16,
     ds: u16,
 }
 
 impl Returned {
     /// Returns whether the call set the carry flag.
-    fn carry(&self) -> bool {
+    pub(super) fn carry(&self) -> bool {
         self.flags & 0x0001 != 0
     }
 }
@@ -117,7 +117,7 @@ impl Returned {
 /// Machine code that runs INT 13h with FLAGS = `flags`, stores the returned
 /// registers at `RESULT` and halts.
 #[rustfmt::skip]
-fn make_call_code((ax, cx, dx): CallRegisters, flags: u16) -> Vec<u8> {
+pub(super) fn make_call_code((ax, cx, dx): CallRegisters, flags: u16) -> Vec<u8> {
     let mut code = Vec::new();
     for (opcode, value) in [
         ([0xB8].as_slice(), BUFFER_SEGMENT),    // MOV AX, BUFFER_SEGMENT
@@ -156,7 +156,7 @@ fn make_call_code((ax, cx, dx): CallRegisters, flags: u16) -> Vec<u8> {
 }
 
 /// Reads the registers that the call code stored.
-fn read_returned(machine: &AtMachine<NoTrace>) -> Returned {
+pub(super) fn read_returned(machine: &AtMachine<NoTrace>) -> Returned {
     let word = |index: u32| read_ram_u16(machine, RESULT + index * 2);
     Returned {
         ax: word(0),
@@ -173,7 +173,7 @@ fn read_returned(machine: &AtMachine<NoTrace>) -> Returned {
 }
 
 /// Runs the machine until the CPU halts. Returns the time in milliseconds.
-fn run_to_halt<T: TraceSink>(machine: &mut AtMachine<T>) -> f64 {
+pub(super) fn run_to_halt<T: TraceSink>(machine: &mut AtMachine<T>) -> f64 {
     let mut cycles = 0;
     while !machine.cpu.halted() {
         cycles += machine.run_for(SLICE_CYCLES);
@@ -187,7 +187,10 @@ fn run_to_halt<T: TraceSink>(machine: &mut AtMachine<T>) -> f64 {
 
 /// Runs one call with open interrupts. Returns its registers and its time in
 /// milliseconds.
-fn run_call(machine: &mut AtMachine<NoTrace>, registers: CallRegisters) -> (Returned, f64) {
+pub(super) fn run_call(
+    machine: &mut AtMachine<NoTrace>,
+    registers: CallRegisters,
+) -> (Returned, f64) {
     let code = make_call_code(registers, FLAGS_INTERRUPT);
     inject_and_run(machine, &code, &[], 0);
     let milliseconds = run_to_halt(machine);
@@ -195,13 +198,13 @@ fn run_call(machine: &mut AtMachine<NoTrace>, registers: CallRegisters) -> (Retu
 }
 
 /// Idles with open interrupts for a time in milliseconds.
-fn idle(machine: &mut AtMachine<NoTrace>, milliseconds: u64) {
+pub(super) fn idle(machine: &mut AtMachine<NoTrace>, milliseconds: u64) {
     let cycles = milliseconds * CYCLES_PER_MILLISECOND;
     inject_and_run(machine, IDLE_LOOP_CODE, &[], cycles);
 }
 
 /// Boots a 1.44 MB pattern floppy and idles until the timer stopped the motor.
-fn machine_with_stopped_motor() -> AtMachine<NoTrace> {
+pub(super) fn machine_with_stopped_motor() -> AtMachine<NoTrace> {
     let mut machine = create_machine_dx50();
     machine
         .bus
@@ -214,7 +217,7 @@ fn machine_with_stopped_motor() -> AtMachine<NoTrace> {
 }
 
 /// Boots from a hard disk with an empty floppy drive.
-fn machine_with_empty_drive() -> AtMachine<NoTrace> {
+pub(super) fn machine_with_empty_drive() -> AtMachine<NoTrace> {
     let mut machine = create_machine_dx50();
     machine
         .bus
@@ -226,7 +229,7 @@ fn machine_with_empty_drive() -> AtMachine<NoTrace> {
 }
 
 /// Points INT 1Eh to a parameter table in guest RAM.
-fn install_parameter_table(machine: &mut AtMachine<NoTrace>, table: [u8; 11]) {
+pub(super) fn install_parameter_table(machine: &mut AtMachine<NoTrace>, table: [u8; 11]) {
     write_bytes(machine, GUEST_PARAMETER_TABLE, &table);
     write_bytes(
         machine,
@@ -236,7 +239,7 @@ fn install_parameter_table(machine: &mut AtMachine<NoTrace>, table: [u8; 11]) {
 }
 
 /// Closes IRQ 6 in the master interrupt controller.
-fn close_irq6(machine: &mut AtMachine<NoTrace>) {
+pub(super) fn close_irq6(machine: &mut AtMachine<NoTrace>) {
     let code = [
         0xB0,
         MASTER_MASK_WITHOUT_IRQ6,
@@ -248,7 +251,7 @@ fn close_irq6(machine: &mut AtMachine<NoTrace>) {
 }
 
 /// Asserts that a time is at least `start` and below `start` plus `span`.
-fn assert_time(milliseconds: f64, start: f64, span: f64, label: &str) {
+pub(super) fn assert_time(milliseconds: f64, start: f64, span: f64, label: &str) {
     assert!(
         (start..start + span).contains(&milliseconds),
         "{label}: {milliseconds} ms, expected {start} ms to {} ms",
@@ -430,19 +433,19 @@ fn machine_with_two_drives() -> AtMachine<NoTrace> {
 }
 
 /// The disk change line of drive 1 is active from the insert before the start. Its
-/// media state is 0 until the first read without a disk change.
+/// media state is 07h, not established, until the first read without a disk change.
 /// The motor of a drive keeps running while the other drive works. The call that
 /// reports the change leaves the buffer.
 #[test]
 fn both_drives_keep_their_motor_their_media_and_their_cylinder() {
     let mut machine = machine_with_two_drives();
-    let state = [0x1C, 0x01, 0x01, 0x17, 0x00, 0x05, 0x00];
+    let state = [0x1C, 0x01, 0x01, 0x17, 0x07, 0x05, 0x00];
     let time = check_drive_read(&mut machine, 0, 0x0001, state, "drive 0");
     let motor_start = MOTOR_START_MILLISECONDS;
     assert_time(time, motor_start, 2.0 * REVOLUTION_MILLISECONDS, "drive 0");
     assert_drive_data(&machine, 0, "drive 0");
 
-    let state = [0x3D, 0x02, 0x13, 0x17, 0x00, 0x05, 0x00];
+    let state = [0x3D, 0x02, 0x13, 0x17, 0x07, 0x05, 0x00];
     let time = check_drive_read(&mut machine, 1, 0x0600, state, "drive 1 changed");
     assert_time(
         time,
@@ -697,7 +700,7 @@ fn a_state_in_the_middle_of_a_call_resumes_to_the_same_result() {
 
 /// V86 code that calls the handler of INT 13h with the buffer 3456:1234.
 #[rustfmt::skip]
-fn make_v86_call(machine: &AtMachine<NoTrace>, ax: u16) -> Vec<u8> {
+pub(super) fn make_v86_call(machine: &AtMachine<NoTrace>, ax: u16) -> Vec<u8> {
     let (segment, offset) = super::read_ivt_vector(machine, 0x13);
     vec![
         0xB8, 0x56, 0x34,                                   // MOV AX, 0x3456
@@ -717,10 +720,10 @@ fn make_v86_call(machine: &AtMachine<NoTrace>, ax: u16) -> Vec<u8> {
 const V86_BUFFER: u32 = 0x3_5794;
 
 /// Ports of DMA channel 2.
-const V86_PORTS: [u16; 6] = [0x04, 0x05, 0x0A, 0x0B, 0x0C, 0x81];
+pub(super) const V86_PORTS: [u16; 6] = [0x04, 0x05, 0x0A, 0x0B, 0x0C, 0x81];
 
 /// Boots a pattern floppy and stops with a running motor.
-fn booted_machine() -> AtMachine<NoTrace> {
+pub(super) fn booted_machine() -> AtMachine<NoTrace> {
     let mut machine = create_machine_dx50();
     machine
         .bus

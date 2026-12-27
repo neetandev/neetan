@@ -344,6 +344,8 @@ mod int11h_12h;
 mod int13h_floppy;
 #[path = "bios/int13h_floppy_steps.rs"]
 mod int13h_floppy_steps;
+#[path = "bios/int13h_floppy_write_steps.rs"]
+mod int13h_floppy_write_steps;
 #[path = "bios/int13h_hdd.rs"]
 mod int13h_hdd;
 #[path = "bios/int14h.rs"]
