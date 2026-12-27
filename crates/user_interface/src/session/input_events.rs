@@ -129,6 +129,7 @@ impl Session {
             Hotkey::Exit => self.request_exit(SessionExit::UserExit),
             Hotkey::Fullscreen => host.set_fullscreen(!host.fullscreen),
             Hotkey::MouseCapture => self.toggle_mouse_capture(host),
+            Hotkey::Joystick => self.toggle_joystick(host),
             Hotkey::HardReset => self.hard_reset(host),
             Hotkey::FastForward => self.set_fast_forward(true, host),
             Hotkey::Crt => self.toggle_crt(),
@@ -144,9 +145,11 @@ impl Session {
     /// The features of the machine and the backend that decide which
     /// hotkeys work.
     pub(super) fn hotkey_features(&self, host: &Host) -> HotkeyFeatures {
+        let capabilities = self.machine.startup_capabilities();
         HotkeyFeatures {
             drives: self.media_drives(),
-            mouse: self.machine.startup_capabilities().mouse,
+            mouse: capabilities.mouse,
+            second_joystick: capabilities.joystick_ports >= 2,
             crt_effect: host.backend == Backend::Modern,
             composite_video: self.config.target.has_composite_video(),
             line_doubling: reads_line_doubling(&self.config),

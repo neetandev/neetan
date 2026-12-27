@@ -19,8 +19,9 @@ ADPCM voice source. All targets have two 5.25-inch 2HD floppy drives and a hard
 disk interface: the original X68000 attaches SASI disks, while the SUPER and XVI
 attach SCSI disks and a SCSI CD-ROM drive with CDDA playback. The keyboard, the
 Sharp mouse (capture with `Right Ctrl + M`), and two two-button joystick ports
-are supported. MIDI sound modules can be used as well; see
-[MIDI sound modules](#midi-sound-modules).
+are supported. `Right Ctrl + J` switches the gamepad between joystick 1 and
+joystick 2 (see [Controls](controls.md#joystick)). MIDI sound modules can be used
+as well; see [MIDI sound modules](#midi-sound-modules).
 
 Floppy images use the D88 (`.d88`), DIM (`.dim`) or raw XDF (`.xdf`, `.2hd`)
 containers through the shared `--fdd1` / `--fdd2` options. Hard-disk images are

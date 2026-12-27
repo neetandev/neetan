@@ -27,6 +27,9 @@ board's detection port; the base X1 has the PSG only.
 To use the mouse, capture the pointer with `Right Ctrl + M` (see
 [Controls](controls.md)).
 
+Both machines have two joystick ports. `Right Ctrl + J` switches the gamepad between
+joystick 1 and joystick 2 (see [Controls](controls.md#joystick)).
+
 Cassette tape images are inserted with `--cassette` (`.tap`); the floppy drives use
 the shared `--fdd1` / `--fdd2` options with D88 or raw `.2d` images. None of these
 targets have HLE firmware, and they require a real ROM set (see [ROM set](#rom-set)).

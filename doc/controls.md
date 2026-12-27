@@ -11,6 +11,7 @@ Left Ctrl.
 | Right Ctrl + Esc   | Quit the emulator. A game of the manager returns to it |
 | Right Ctrl + Enter | Toggle fullscreen                                      |
 | Right Ctrl + M     | Toggle mouse capture                                   |
+| Right Ctrl + J     | Switch between joystick 1 and 2                        |
 | Right Ctrl + R     | Hard reset                                             |
 | Right Ctrl + F     | Fast forward 8x (hold)                                 |
 | Right Ctrl + C     | Toggle CRT effect                                      |
@@ -34,6 +35,21 @@ Hold Left Ctrl, press `Right Ctrl + R` and release Left Ctrl after the boot.
 
 Games with mouse support need a captured mouse pointer. `Right Ctrl + M` captures
 the pointer and a second `Right Ctrl + M` releases it.
+
+## Joystick
+
+A gamepad controls the joystick of the machine. Without a gamepad, the arrow keys
+give the directions and Z and X the two triggers. Every game starts with joystick 1.
+
+`Right Ctrl + J` switches between joystick 1 and joystick 2 on a machine with two
+joystick ports. The console shows the selected joystick. The other joystick is
+disconnected.
+
+These machines have two joystick ports: the PC-6000 series, the MSX family, the FM
+Towns family, the X68000 family, the X1 family, the FM-77AV and the PC/AT.
+
+On the FM Towns, joystick 2 and the mouse share one port. The selection of joystick 2
+releases the mouse and disables it. Select joystick 1 to capture the mouse again.
 
 ## Quick save
 
