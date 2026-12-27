@@ -18,8 +18,10 @@ of the HLE VGA BIOS ROM (`vgabios.rom`, 32 KiB).
 
 | Image offset      | Address  | Content                                                   |
 |-------------------|----------|-----------------------------------------------------------|
-| `00000h`-`004F8h` | `F0000h` | metadata, HLE stubs, parameter tables, vector table       |
-| `004F9h`-`0FA6Dh` | `F04F9h` | `FFh`                                                     |
+| `00000h`-`004F7h` | `F0000h` | metadata, HLE stubs, parameter tables, vector table       |
+| `004F8h`-`0EA96h` | `F04F8h` | `FFh`                                                     |
+| `0EA97h`          | `FEA97h` | dummy IRET handler of the unused vectors                  |
+| `0EA98h`-`0FA6Dh` | `FEA98h` | `FFh`                                                     |
 | `0FA6Eh`-`0FE6Dh` | `FFA6Eh` | 8x8 font, codes `00h`-`7Fh`                               |
 | `0FE6Eh`-`0FFEFh` | `FFE6Eh` | `FFh`                                                     |
 | `0FFF0h`-`0FFFFh` | `FFFF0h` | reset vector, BIOS date at `FFF5h`, model byte at `FFFEh` |

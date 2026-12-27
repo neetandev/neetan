@@ -3,10 +3,12 @@
 //! from side-by-side captures against the real ct486 ROM set.
 
 use common::NoTrace;
-use machine_at::{AtMachine, AtModel, LoadedRoms};
+use machine_at::{AtBootDevice, AtMachine, AtModel, LoadedRoms};
 
 use super::{
-    harness, make_halt_boot_floppy, read_ivt_vector, read_ram_u8, read_ram_u16, read_ram_u32,
+    FLOPPY_360K_SIZE, FLOPPY_720K_SIZE, FLOPPY_1200K_SIZE, FLOPPY_1232K_SIZE, FLOPPY_1440K_SIZE,
+    create_machine_dx50, harness, make_halt_boot_floppy, make_halt_boot_hdd, make_pattern_floppy,
+    read_ivt_vector, read_ram_u8, read_ram_u16, read_ram_u32,
 };
 
 macro_rules! check {
@@ -40,6 +42,10 @@ fn boot_to_halt_with_roms(model: AtModel, roms: LoadedRoms) -> AtMachine<NoTrace
     machine
 }
 
+/// BIOS data area: diskette media control.
+const BDA_MEDIA_CONTROL: u32 = 0x48B;
+/// BIOS data area: media state of drive 0 and of drive 1.
+const BDA_MEDIA_STATES: u32 = 0x490;
 /// BIOS data area: SAVE_PTR, the far pointer to the video save pointer table.
 const BDA_SAVE_POINTER: u32 = 0x4A8;
 /// Real-mode segment both video BIOS images are mapped at.
@@ -341,4 +347,38 @@ fn post_bios_state_dx50() {
 fn post_bios_state_dx66() {
     let mut machine = boot_to_halt_with_roms(AtModel::At486Dx66, LoadedRoms::hle_stub_set());
     check_post_state(&mut machine, "post_bios_state_dx66");
+}
+
+/// The boot from the hard disk leaves the diskette drives untouched. An empty
+/// drive 0 has the CMOS type of a 1.44 MB drive, an empty drive 1 has none.
+#[test]
+fn post_leaves_the_media_state_of_each_drive_type() {
+    for (size, media_state) in [
+        (None, [0x07, 0x00]),
+        (Some(FLOPPY_360K_SIZE), [0x93, 0x93]),
+        (Some(FLOPPY_720K_SIZE), [0x97, 0x97]),
+        (Some(FLOPPY_1200K_SIZE), [0x02, 0x02]),
+        (Some(FLOPPY_1232K_SIZE), [0x07, 0x07]),
+        (Some(FLOPPY_1440K_SIZE), [0x07, 0x07]),
+    ] {
+        let mut machine = create_machine_dx50();
+        machine
+            .bus
+            .insert_hdd(0, make_halt_boot_hdd(), None)
+            .expect("insert boot hard disk");
+        machine.bus.set_boot_device(AtBootDevice::HddFirst);
+        for drive in 0..2 {
+            if let Some(size) = size {
+                machine
+                    .bus
+                    .insert_floppy(drive, make_pattern_floppy(size), None)
+                    .expect("insert pattern floppy");
+            }
+        }
+        boot_to_halt!(machine);
+        let actual = [0, 1].map(|drive| read_ram_u8(&machine, BDA_MEDIA_STATES + drive));
+        assert_eq!(actual, media_state, "{size:?}: 40:90 and 40:91");
+        let control = read_ram_u8(&machine, BDA_MEDIA_CONTROL);
+        assert_eq!(control, 0x81, "{size:?}: 40:8B");
+    }
 }

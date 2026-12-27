@@ -1167,10 +1167,10 @@ pub(super) mod tests {
     /// reads its last sector.
     fn check_floppy_track(size: usize, sector_size_code: u8, last_sector: u8) {
         let mut bus = test_bus();
-        bus.initialize_post_boot_state();
         let image = device::floppy::FloppyImage::from_img_bytes(&vec![0u8; size])
             .expect("valid floppy image");
         bus.insert_floppy(0, image, None).expect("insert succeeds");
+        bus.initialize_post_boot_state();
         bus.fdc.clear_disk_change_on_step(0);
         install_diskette_parameter_table(&mut bus, sector_size_code, last_sector);
         let sector_bytes = 128u32 << sector_size_code;

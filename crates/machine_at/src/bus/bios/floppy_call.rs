@@ -2,24 +2,32 @@
 //!
 //! Each step decides the next port accesses and writes them as a script into the
 //! frame of the call. The ROM stub executes the script. A reset pulses the reset
-//! line and takes the interrupt of the controller. A read and a verify start the
-//! motor, check the disk change line, select the data rate, set the drive timing
-//! and the DMA channel, position the head and run READ DATA. The diskette
-//! parameter table behind INT 1Eh gives the times and the command parameters.
-//! The INT 0Eh handler reports the end of each command in BDA 40:3E.
+//! line and takes the interrupt of the controller. Every other call starts the
+//! motor and reads the disk change line. An active line resets the controller and
+//! steps the head in and out. A read, a write, a verify and a format then select
+//! the data rate, set the drive timing and the DMA channel, position the head and
+//! run their command. The diskette parameter table behind INT 1Eh gives the times
+//! and the command parameters. The INT 0Eh handler reports the end of each command
+//! in BDA 40:3E.
 
 use common::{Cpu, TraceCallInterface, TraceCallPhase, TraceSink, trace_id};
-use device::upd765a_fdc::{CMD_READ_DATA, CMD_RECALIBRATE, CMD_SEEK, CMD_SPECIFY};
+use device::upd765a_fdc::{
+    CMD_READ_DATA, CMD_RECALIBRATE, CMD_SEEK, CMD_SPECIFY, CMD_WRITE_DATA, CMD_WRITE_ID,
+    sequencer::FORMAT_ID_BYTES,
+};
 
 use super::{
     AtBus,
     floppy::{
         BDA_FLOPPY_FDC_RESULT, BDA_FLOPPY_MEDIA_STATE_0, BDA_FLOPPY_MOTOR, BDA_FLOPPY_MOTOR_COUNT,
         BDA_FLOPPY_RECALIBRATE, BDA_FLOPPY_STATUS, BDA_FLOPPY_TRACK_0, DMA_MODE_DEVICE_TO_MEMORY,
-        DMA_MODE_VERIFY, DOR_IRQ_DMA_ENABLE, DOR_NOT_RESET, DisketteParameters,
-        FIRST_HARD_DISK_DRIVE, FLOPPY_INTERRUPT_FLAG, FUNCTION_RESET, FUNCTION_VERIFY,
-        MEDIA_STATE_ESTABLISHED, RECALIBRATED_MASK, STATUS_CONTROLLER_FAILURE, STATUS_DMA_BOUNDARY,
-        STATUS_MEDIA_CHANGE, STATUS_OK, STATUS_TIMEOUT, dma_boundary_violated, transfer_status,
+        DMA_MODE_MEMORY_TO_DEVICE, DMA_MODE_VERIFY, DOR_IRQ_DMA_ENABLE, DOR_NOT_RESET,
+        DisketteParameters, FIRST_HARD_DISK_DRIVE, FLOPPY_INTERRUPT_FLAG, FUNCTION_DISK_CHANGE,
+        FUNCTION_FORMAT, FUNCTION_READ, FUNCTION_RESET, FUNCTION_SET_DASD_TYPE, FUNCTION_VERIFY,
+        FUNCTION_WRITE, MEDIA_STATE_ESTABLISHED, MEDIA_STATE_UNKNOWN, RECALIBRATED_MASK,
+        STATUS_CONTROLLER_FAILURE, STATUS_DMA_BOUNDARY, STATUS_MEDIA_CHANGE, STATUS_OK,
+        STATUS_TIMEOUT, dasd_media_state, dma_boundary_violated, transfer_status,
+        write_settle_milliseconds,
     },
     floppy_script::{FloppyCallFrame, FloppyScript, SCRIPT_BYTES},
     hdd::BDA_HDD_STATUS,
@@ -36,6 +44,12 @@ const ST0_INTERRUPT_CODE: u8 = 0xC0;
 /// READ DATA for MFM sectors on both sides that skips the deleted ones.
 const COMMAND_READ_BOTH_SIDES: u8 = 0xE0 | CMD_READ_DATA;
 
+/// WRITE DATA for MFM sectors on both sides.
+const COMMAND_WRITE_BOTH_SIDES: u8 = 0xC0 | CMD_WRITE_DATA;
+
+/// FORMAT TRACK for MFM sectors.
+const COMMAND_FORMAT_TRACK: u8 = 0x40 | CMD_WRITE_ID;
+
 /// Command byte of SENSE INTERRUPT STATUS.
 const COMMAND_SENSE_INTERRUPT_STATUS: u8 = 0x08;
 
@@ -44,6 +58,9 @@ const DIGITAL_INPUT_DISK_CHANGE: u8 = 0x80;
 
 /// BDA 40:3F bits 3:0: motors that run.
 const MOTOR_STATUS_RUNNING: u8 = 0x0F;
+
+/// BDA 40:3F bit 7: the operation is a write or a format.
+const MOTOR_STATUS_WRITE: u8 = 0x80;
 
 /// Position of the selected drive in BDA 40:3F.
 const MOTOR_STATUS_DRIVE_SHIFT: u32 = 4;
@@ -59,6 +76,9 @@ const MOTOR_TICKS_DURING_CALL: u8 = 0xFF;
 
 /// Shortest motor start time of a read or a verify in eighths of a second.
 const MINIMUM_MOTOR_START_EIGHTHS: u8 = 5;
+
+/// Shortest motor start time of a write or a format in eighths of a second.
+const MINIMUM_WRITE_MOTOR_START_EIGHTHS: u8 = 8;
 
 /// Longest wait for a diskette interrupt in eighths of a second.
 const INTERRUPT_WAIT_EIGHTHS: u8 = 16;
@@ -83,7 +103,7 @@ const DISK_CHANGE_CYLINDER: u8 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum FloppyStep {
-    /// Starts the call: a reset, or the motor of a transfer.
+    /// Starts the call: a reset, or the motor of the drive.
     Begin,
     /// Checks the disk change line.
     CheckDiskChange,
@@ -97,9 +117,9 @@ enum FloppyStep {
     Seek,
     /// Takes the result of a seek.
     EndSeek,
-    /// Starts READ DATA.
+    /// Starts the command of the transfer.
     StartTransfer,
-    /// Writes the last parameter of READ DATA and waits for its end.
+    /// Writes the last parameter of a read or a write and waits for its end.
     AwaitTransfer,
     /// Takes the result of the transfer.
     EndTransfer,
@@ -164,7 +184,15 @@ impl FloppyCall {
         self.frame.function == FUNCTION_RESET
     }
 
-    /// Returns the drive index of a transfer.
+    /// Returns whether the call moves sectors. It returns their count in AL.
+    fn transfers_sectors(&self) -> bool {
+        matches!(
+            self.frame.function,
+            FUNCTION_READ | FUNCTION_WRITE | FUNCTION_VERIFY
+        )
+    }
+
+    /// Returns the drive index of the call.
     fn drive(&self) -> u32 {
         u32::from(self.frame.drive)
     }
@@ -197,12 +225,11 @@ impl FloppyCall {
     }
 
     /// Seeks a cylinder and lets the head settle.
-    fn seek(&mut self, cylinder: u8) {
+    fn seek(&mut self, cylinder: u8, settle_milliseconds: u8) {
         self.script
             .write_data(&[CMD_SEEK, self.head_and_drive(), cylinder]);
         self.sense_interrupt();
-        self.script
-            .wait_milliseconds(self.parameters.head_settle_milliseconds);
+        self.script.wait_milliseconds(settle_milliseconds);
     }
 }
 
@@ -269,14 +296,7 @@ impl<T: TraceSink> AtBus<T> {
                     self.start_floppy_motor(call);
                 }
             }
-            FloppyStep::CheckDiskChange => {
-                call.frame.disk_changed = call.frame.input & DIGITAL_INPUT_DISK_CHANGE != 0;
-                call.next(if call.frame.disk_changed {
-                    FloppyStep::ResetController
-                } else {
-                    FloppyStep::PrepareTransfer
-                });
-            }
+            FloppyStep::CheckDiskChange => self.check_floppy_disk_change(call),
             FloppyStep::PrepareTransfer => self.prepare_floppy_transfer(call),
             FloppyStep::Recalibrate => self.recalibrate_floppy(call),
             FloppyStep::EndRecalibrate => self.end_floppy_recalibration(call),
@@ -287,19 +307,7 @@ impl<T: TraceSink> AtBus<T> {
                     call.next(FloppyStep::StartTransfer);
                 }
             }
-            FloppyStep::StartTransfer => {
-                call.script.write_data(&[
-                    COMMAND_READ_BOTH_SIDES,
-                    call.head_and_drive(),
-                    call.frame.cylinder,
-                    call.frame.head,
-                    call.frame.sector,
-                    call.parameters.sector_size_code,
-                    call.parameters.last_sector,
-                    call.parameters.gap_length,
-                ]);
-                call.next(FloppyStep::AwaitTransfer);
-            }
+            FloppyStep::StartTransfer => Self::start_floppy_command(call),
             FloppyStep::AwaitTransfer => {
                 call.script.write_data(&[call.parameters.data_length]);
                 call.script.wait_interrupt(INTERRUPT_WAIT_EIGHTHS);
@@ -320,13 +328,13 @@ impl<T: TraceSink> AtBus<T> {
             }
             FloppyStep::StepIn => {
                 self.forget_floppy_position(call);
-                call.seek(DISK_CHANGE_CYLINDER);
+                self.seek_floppy_head(call, DISK_CHANGE_CYLINDER);
                 call.next(FloppyStep::StepOut);
             }
             FloppyStep::StepOut => {
                 if self.end_floppy_positioning(call, DISK_CHANGE_CYLINDER) {
                     self.forget_floppy_position(call);
-                    call.seek(0);
+                    self.seek_floppy_head(call, 0);
                     call.script.read_digital_input();
                     call.next(FloppyStep::EndDiskChange);
                 }
@@ -349,53 +357,130 @@ impl<T: TraceSink> AtBus<T> {
     }
 
     /// Selects the drive with its motor on and reads the disk change line. A
-    /// motor that starts gets its start time first.
+    /// motor that starts gets its start time first. BDA 40:3F bit 7 tells a write
+    /// from a read. A call without a transfer keeps the bit.
     fn start_floppy_motor(&mut self, call: &mut FloppyCall) {
         let recalibrate = self.read_mem_byte(BDA_FLOPPY_RECALIBRATE);
         self.write_mem_byte(BDA_FLOPPY_RECALIBRATE, recalibrate & !FLOPPY_INTERRUPT_FLAG);
 
-        let running = self.read_mem_byte(BDA_FLOPPY_MOTOR) & MOTOR_STATUS_RUNNING;
+        let motor_status = self.read_mem_byte(BDA_FLOPPY_MOTOR);
+        let operation = match call.frame.function {
+            FUNCTION_READ | FUNCTION_VERIFY => 0,
+            FUNCTION_WRITE | FUNCTION_FORMAT => MOTOR_STATUS_WRITE,
+            _ => motor_status & MOTOR_STATUS_WRITE,
+        };
+        let running = motor_status & MOTOR_STATUS_RUNNING;
         let motors = running | call.drive_bit();
         self.write_mem_byte(
             BDA_FLOPPY_MOTOR,
-            motors | (call.frame.drive << MOTOR_STATUS_DRIVE_SHIFT),
+            operation | motors | (call.frame.drive << MOTOR_STATUS_DRIVE_SHIFT),
         );
         call.script.write_digital_output(
             (motors << DOR_MOTOR_SHIFT) | DOR_IRQ_DMA_ENABLE | DOR_NOT_RESET | call.frame.drive,
         );
         if running & call.drive_bit() == 0 {
-            call.script.wait_eighths(
-                call.parameters
-                    .motor_start_eighths
-                    .max(MINIMUM_MOTOR_START_EIGHTHS),
-            );
+            let minimum = if operation == MOTOR_STATUS_WRITE {
+                MINIMUM_WRITE_MOTOR_START_EIGHTHS
+            } else {
+                MINIMUM_MOTOR_START_EIGHTHS
+            };
+            call.script
+                .wait_eighths(call.parameters.motor_start_eighths.max(minimum));
         }
         call.script.read_digital_input();
         call.next(FloppyStep::CheckDiskChange);
     }
 
+    /// Checks the disk change line. The disk change check and the selection of a
+    /// DASD type end here when no reset of the line follows.
+    fn check_floppy_disk_change(&mut self, call: &mut FloppyCall) {
+        let changed = call.frame.input & DIGITAL_INPUT_DISK_CHANGE != 0;
+        if call.frame.function == FUNCTION_DISK_CHANGE {
+            let status = if changed {
+                STATUS_MEDIA_CHANGE
+            } else {
+                STATUS_OK
+            };
+            self.finish_floppy_call(call, status, 0);
+            return;
+        }
+        call.frame.disk_changed = changed;
+        if changed {
+            call.next(FloppyStep::ResetController);
+        } else if call.frame.function == FUNCTION_SET_DASD_TYPE {
+            self.finish_floppy_call(call, STATUS_OK, 0);
+        } else {
+            call.next(FloppyStep::PrepareTransfer);
+        }
+    }
+
     /// Selects the data rate of the media, sets the drive timing and programs DMA
-    /// channel 2 with the linear address of the buffer.
+    /// channel 2 with the linear address of the buffer. A format keeps the media
+    /// state that the caller selected and transfers the sector IDs of the track.
     fn prepare_floppy_transfer(&mut self, call: &mut FloppyCall) {
-        let data_rate = self.select_media_data_rate(usize::from(call.frame.drive));
+        let drive = usize::from(call.frame.drive);
+        let data_rate = if call.frame.function == FUNCTION_FORMAT {
+            self.select_format_data_rate(drive)
+        } else {
+            self.select_media_data_rate(drive)
+        };
         call.script.write_data_rate(data_rate);
         call.specify();
 
-        let byte_count = usize::from(call.frame.sector_count) * call.parameters.sector_bytes();
+        let byte_count = if call.frame.function == FUNCTION_FORMAT {
+            usize::from(call.parameters.last_sector) * FORMAT_ID_BYTES
+        } else {
+            usize::from(call.frame.sector_count) * call.parameters.sector_bytes()
+        };
         let address =
             (u32::from(call.frame.buffer_segment) << 4) + u32::from(call.frame.buffer_offset);
         if dma_boundary_violated(address, byte_count) {
             self.finish_floppy_call(call, STATUS_DMA_BOUNDARY, 0);
             return;
         }
-        let mode = if call.frame.function == FUNCTION_VERIFY {
-            DMA_MODE_VERIFY
-        } else {
-            DMA_MODE_DEVICE_TO_MEMORY
+        let mode = match call.frame.function {
+            FUNCTION_WRITE | FUNCTION_FORMAT => DMA_MODE_MEMORY_TO_DEVICE,
+            FUNCTION_VERIFY => DMA_MODE_VERIFY,
+            _ => DMA_MODE_DEVICE_TO_MEMORY,
         };
         call.script
-            .program_dma(mode, address, (byte_count - 1) as u16);
+            .program_dma(mode, address, (byte_count as u16).wrapping_sub(1));
         call.next(FloppyStep::Recalibrate);
+    }
+
+    /// Starts the command of the transfer. The parameters of a format fit into one
+    /// script with the wait for its end.
+    fn start_floppy_command(call: &mut FloppyCall) {
+        if call.frame.function == FUNCTION_FORMAT {
+            call.script.write_data(&[
+                COMMAND_FORMAT_TRACK,
+                call.head_and_drive(),
+                call.parameters.sector_size_code,
+                call.parameters.last_sector,
+                call.parameters.format_gap_length,
+                call.parameters.format_fill_byte,
+            ]);
+            call.script.wait_interrupt(INTERRUPT_WAIT_EIGHTHS);
+            call.script.read_results(DATA_COMMAND_RESULTS);
+            call.next(FloppyStep::EndTransfer);
+            return;
+        }
+        let command = if call.frame.function == FUNCTION_WRITE {
+            COMMAND_WRITE_BOTH_SIDES
+        } else {
+            COMMAND_READ_BOTH_SIDES
+        };
+        call.script.write_data(&[
+            command,
+            call.head_and_drive(),
+            call.frame.cylinder,
+            call.frame.head,
+            call.frame.sector,
+            call.parameters.sector_size_code,
+            call.parameters.last_sector,
+            call.parameters.gap_length,
+        ]);
+        call.next(FloppyStep::AwaitTransfer);
     }
 
     /// Recalibrates the drive when BDA 40:3E has no known position for it.
@@ -438,8 +523,20 @@ impl<T: TraceSink> AtBus<T> {
             return;
         }
         self.forget_floppy_position(call);
-        call.seek(call.frame.cylinder);
+        self.seek_floppy_head(call, call.frame.cylinder);
         call.next(FloppyStep::EndSeek);
+    }
+
+    /// Seeks a cylinder and waits the head settle time of the parameter table. A
+    /// write with a time of zero waits the shortest time of the drive type.
+    fn seek_floppy_head(&mut self, call: &mut FloppyCall, cylinder: u8) {
+        let mut settle_milliseconds = call.parameters.head_settle_milliseconds;
+        let writes = self.read_mem_byte(BDA_FLOPPY_MOTOR) & MOTOR_STATUS_WRITE != 0;
+        if writes && settle_milliseconds == 0 {
+            let drive_type = self.floppy_cmos_drive_type(usize::from(call.frame.drive));
+            settle_milliseconds = write_settle_milliseconds(drive_type);
+        }
+        call.seek(cylinder, settle_milliseconds);
     }
 
     /// Marks the position of the drive as unknown.
@@ -464,14 +561,15 @@ impl<T: TraceSink> AtBus<T> {
 
     /// Resets the controller through the digital output register, takes the
     /// interrupt of the reset and sets the drive timing. The motors and the drive
-    /// selection stay.
+    /// selection stay. The write bit of BDA 40:3F is clear afterwards.
     fn reset_floppy_controller(&mut self, call: &mut FloppyCall) {
         let recalibrate = self.read_mem_byte(BDA_FLOPPY_RECALIBRATE);
         self.write_mem_byte(
             BDA_FLOPPY_RECALIBRATE,
             recalibrate & !(FLOPPY_INTERRUPT_FLAG | RECALIBRATED_MASK),
         );
-        let motor_status = self.read_mem_byte(BDA_FLOPPY_MOTOR);
+        let motor_status = self.read_mem_byte(BDA_FLOPPY_MOTOR) & !MOTOR_STATUS_WRITE;
+        self.write_mem_byte(BDA_FLOPPY_MOTOR, motor_status);
         let selection = ((motor_status & MOTOR_STATUS_RUNNING) << DOR_MOTOR_SHIFT)
             | DOR_IRQ_DMA_ENABLE
             | ((motor_status >> MOTOR_STATUS_DRIVE_SHIFT) & DOR_DRIVE_MASK);
@@ -482,8 +580,8 @@ impl<T: TraceSink> AtBus<T> {
         call.next(FloppyStep::EndReset);
     }
 
-    /// Ends a read or a verify with the status of its result bytes. The sector
-    /// count holds the sectors of the first head that passed.
+    /// Ends a transfer with the status of its result bytes. The sector count holds
+    /// the sectors of the first head that passed.
     fn end_floppy_transfer(&mut self, call: &mut FloppyCall) {
         let [st0, st1, _, cylinder, head, sector, _] =
             std::array::from_fn(|index| self.read_mem_byte(BDA_FLOPPY_FDC_RESULT + index as u32));
@@ -502,8 +600,10 @@ impl<T: TraceSink> AtBus<T> {
     }
 
     /// Ends the call with a status in AH. A transfer returns the passed sectors in
-    /// AL and arms the motor shutoff. A reset through a hard disk number reports
-    /// the hard disk status.
+    /// AL. The selection of a DASD type sets the media state and leaves the motor
+    /// shutoff at the time of a call. Every other call on a drive arms the shutoff
+    /// with the time of the parameter table. A reset through a hard disk number
+    /// reports the hard disk status.
     fn finish_floppy_call(&mut self, call: &mut FloppyCall, status: u8, sectors: u8) {
         let mut status = status;
         if call.is_reset() && call.frame.drive >= FIRST_HARD_DISK_DRIVE {
@@ -512,8 +612,15 @@ impl<T: TraceSink> AtBus<T> {
         } else {
             self.write_mem_byte(BDA_FLOPPY_STATUS, status);
         }
-        if !call.is_reset() {
+        if call.frame.function == FUNCTION_SET_DASD_TYPE {
+            let media_state = dasd_media_state(call.frame.sector_count)
+                .filter(|_| status != STATUS_TIMEOUT)
+                .unwrap_or(MEDIA_STATE_UNKNOWN);
+            self.write_mem_byte(BDA_FLOPPY_MEDIA_STATE_0 + call.drive(), media_state);
+        } else if !call.is_reset() {
             self.write_mem_byte(BDA_FLOPPY_MOTOR_COUNT, call.parameters.motor_off_ticks);
+        }
+        if call.transfers_sectors() {
             call.frame.sector_count = sectors;
         }
         self.set_floppy_frame_carry(&call.frame, status != STATUS_OK);
