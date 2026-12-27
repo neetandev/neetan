@@ -7,6 +7,8 @@ of the HLE VGA BIOS ROM (`vgabios.rom`, 32 KiB).
 
 - `bios.asm` - the system BIOS ROM image mapped at `F0000h`. It holds the HLE stubs of the BIOS
   interrupt handlers, the 8x8 font and the reset vector.
+- `floppy_script.inc` - the interpreter of the INT 13h diskette calls. It accesses the floppy
+  controller, the DMA controller and the refresh timer as guest code.
 - `vgabios.asm` - the VGA BIOS option ROM image mapped at `C0000h`. It holds the fonts and the
   video parameter tables.
 - `fonts/` - the `.bit` sources of the PC/AT fonts, see `fonts/README.md`.
@@ -16,8 +18,8 @@ of the HLE VGA BIOS ROM (`vgabios.rom`, 32 KiB).
 
 | Image offset      | Address  | Content                                                   |
 |-------------------|----------|-----------------------------------------------------------|
-| `00000h`-`00391h` | `F0000h` | metadata, HLE stubs, parameter tables, vector table       |
-| `00392h`-`0FA6Dh` | `F0392h` | `FFh`                                                     |
+| `00000h`-`004F8h` | `F0000h` | metadata, HLE stubs, parameter tables, vector table       |
+| `004F9h`-`0FA6Dh` | `F04F9h` | `FFh`                                                     |
 | `0FA6Eh`-`0FE6Dh` | `FFA6Eh` | 8x8 font, codes `00h`-`7Fh`                               |
 | `0FE6Eh`-`0FFEFh` | `FFE6Eh` | `FFh`                                                     |
 | `0FFF0h`-`0FFFFh` | `FFFF0h` | reset vector, BIOS date at `FFF5h`, model byte at `FFFEh` |

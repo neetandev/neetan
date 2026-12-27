@@ -90,9 +90,10 @@ const WAIT_ELAPSED_BIT: u8 = 0x80;
 
 impl<T: TraceSink> AtBus<T> {
     /// INT 08h tick work: advances the BDA tick count with the midnight
-    /// rollover and runs the floppy motor shutoff countdown. Never touches
-    /// CPU registers or the IRET frame; the ROM stub chains INT 1Ch and
-    /// sends the EOI after the trap returns.
+    /// rollover and runs the floppy motor shutoff countdown. The countdown
+    /// wraps from 0 to FFh and stops the motors each time it reaches 0. Never
+    /// touches CPU registers or the IRET frame; the ROM stub chains INT 1Ch
+    /// and sends the EOI after the trap returns.
     pub(super) fn hle_int08h(&mut self) {
         let count = self.read_mem_dword(BDA_TIMER_COUNT).wrapping_add(1);
         if count >= TICKS_PER_DAY {
@@ -102,16 +103,13 @@ impl<T: TraceSink> AtBus<T> {
             self.write_mem_dword(BDA_TIMER_COUNT, count);
         }
 
-        let motor_ticks = self.read_mem_byte(BDA_FLOPPY_MOTOR_COUNT);
-        if motor_ticks != 0 {
-            let remaining = motor_ticks - 1;
-            self.write_mem_byte(BDA_FLOPPY_MOTOR_COUNT, remaining);
-            if remaining == 0 {
-                let status = self.read_mem_byte(BDA_FLOPPY_MOTOR);
-                self.write_mem_byte(BDA_FLOPPY_MOTOR, status & !MOTOR_STATUS_RUNNING_MASK);
-                let dor = self.fdc.read_dor();
-                self.fdc_io_write(FDC_DOR_PORT, dor & !DOR_MOTOR_MASK);
-            }
+        let motor_ticks = self.read_mem_byte(BDA_FLOPPY_MOTOR_COUNT).wrapping_sub(1);
+        self.write_mem_byte(BDA_FLOPPY_MOTOR_COUNT, motor_ticks);
+        if motor_ticks == 0 {
+            let status = self.read_mem_byte(BDA_FLOPPY_MOTOR);
+            self.write_mem_byte(BDA_FLOPPY_MOTOR, status & !MOTOR_STATUS_RUNNING_MASK);
+            let dor = self.fdc.read_dor();
+            self.fdc_io_write(FDC_DOR_PORT, dor & !DOR_MOTOR_MASK);
         }
 
         self.tick_teletype_beep();

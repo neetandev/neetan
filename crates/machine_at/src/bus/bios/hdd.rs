@@ -18,7 +18,7 @@ use device::disk::HddGeometry;
 use super::AtBus;
 
 /// BIOS data area: hard disk status of the last operation.
-const BDA_HDD_STATUS: u32 = 0x474;
+pub(super) const BDA_HDD_STATUS: u32 = 0x474;
 /// BIOS data area: number of hard disks.
 const BDA_HDD_COUNT: u32 = 0x475;
 /// BIOS data area: hard disk operation-complete interrupt flag.
@@ -103,7 +103,8 @@ impl<T: TraceSink> AtBus<T> {
     /// least one hard disk is installed.
     pub(super) fn hle_int13h_hdd(&mut self, cpu: &mut impl Cpu) {
         match cpu.ah() {
-            0x00 => self.int13h_hdd_reset(cpu),
+            // The reset covers the diskette controller too.
+            0x00 => Self::request_guest_steps(cpu),
             0x01 => self.int13h_hdd_last_status(cpu),
             0x02 => self.int13h_hdd_transfer(cpu, TransferKind::Read),
             0x03 => self.int13h_hdd_transfer(cpu, TransferKind::Write),
@@ -146,13 +147,6 @@ impl<T: TraceSink> AtBus<T> {
             Some(geometry) => Ok((drive, geometry)),
             None => Err(STATUS_BAD_COMMAND),
         }
-    }
-
-    /// AH=00h: resets the disk system. A DL >= 80h reset covers the
-    /// diskette controller too, like on the real BIOS.
-    fn int13h_hdd_reset(&mut self, cpu: &mut impl Cpu) {
-        self.floppy_controller_reset();
-        self.set_hdd_result(cpu, STATUS_OK);
     }
 
     /// AH=0Dh: alternate reset, without touching the diskette controller.

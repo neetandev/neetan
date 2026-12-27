@@ -1,9 +1,11 @@
 //! INT 1Ah time services against the fixed harness clock
 //! (2026-07-12 12:00:00, 24-hour BCD RTC).
 
+use machine_at::AtBootDevice;
+
 use super::{
-    RESULT, boot_and_run, create_machine_dx50, inject_and_run, read_ram_u8, read_ram_u16,
-    read_ram_u32, write_bytes,
+    RESULT, boot_and_run, create_machine_dx50, inject_and_run, make_halt_boot_hdd, read_ram_u8,
+    read_ram_u16, read_ram_u32, write_bytes,
 };
 
 /// BIOS data area: timer tick count (dword).
@@ -141,6 +143,12 @@ fn set_tick_count_writes_the_bda() {
 #[test]
 fn read_rtc_time_returns_the_seeded_clock() {
     let mut machine = create_machine_dx50();
+    // The boot from the hard disk ends within the first second.
+    machine
+        .bus
+        .insert_hdd(0, make_halt_boot_hdd(), None)
+        .expect("insert boot hard disk");
+    machine.bus.set_boot_device(AtBootDevice::HddFirst);
     boot_and_run(&mut machine, READ_RTC_TIME_CODE, &[], 1_000_000);
 
     // Noon from the fixed 2026-07-12 12:00:00 seed, BCD.

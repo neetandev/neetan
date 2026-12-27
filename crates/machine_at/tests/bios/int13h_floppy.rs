@@ -24,9 +24,9 @@ const FLAGS_CARRY: u16 = 0x0001;
 /// Guest scratch buffer for sector transfers.
 const DATA_BUFFER: u32 = 0x8000;
 /// Cycle budget for one injected INT 13h script against the HLE BIOS.
-const INT13H_BUDGET: u64 = 20_000_000;
+const INT13H_BUDGET: u64 = 200_000_000;
 /// Cycle budget of a script that must end before a runtime insert arrives.
-const ON_ITS_WAY_BUDGET: u64 = 1_000_000;
+const ON_ITS_WAY_BUDGET: u64 = 5_000_000;
 /// Bytes of one 1.44 MB sector.
 const SECTOR_SIZE: usize = 512;
 /// Fill byte of CHS 0/0/2 on the disk that replaces the pattern floppy.
@@ -1131,7 +1131,7 @@ fn parameter_table_of_1024_byte_sectors_reads_1232k_media() {
     let floppy = make_pattern_floppy(FLOPPY_1232K_SIZE);
     let machine = run_with_parameter_table(floppy, parameter_table, &[call, call]);
 
-    assert_slot(&machine, 0, 0x0600, true, "changed media");
+    assert_slot(&machine, 0, 0x0001, false, "first read after the boot");
     assert_slot(&machine, 1, 0x0001, false, "read CHS 0/0/2");
     assert_pattern_unit(&machine, DATA_BUFFER, 2, "first half of sector 2");
     assert_pattern_unit(&machine, DATA_BUFFER + 512, 3, "second half of sector 2");
@@ -1182,10 +1182,10 @@ fn mode_1232k_reads_fail_per_sector() {
     let script = int13h_script(&[call, call]);
     boot_and_run(&mut machine, &script, &[], INT13H_BUDGET);
 
-    // The insert latch reports the change first; the retry establishes the
-    // media by the drive type (1.44M class). The default parameter table names
-    // 512-byte sectors, and the track has none of them.
-    assert_slot(&machine, 0, 0x0600, true, "changed media");
+    // The boot attempts clear the disk change line and establish the media by
+    // the drive type (1.44M class). The default parameter table names 512-byte
+    // sectors, and the track has none of them.
+    assert_slot(&machine, 0, 0x0400, true, "first read after the boot");
     assert_slot(&machine, 1, 0x0400, true, "3-mode media is not addressable");
     assert_eq!(
         read_ram_u8(&machine, BDA_FLOPPY_MEDIA_STATE_0),

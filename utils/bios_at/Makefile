@@ -2,7 +2,7 @@ all: bios.rom vgabios.rom
 
 VGA_TABLES = vga_8x8.bin vga_8x14.bin vga_8x16.bin vga_9x14_alt.bin vga_9x16_alt.bin
 
-bios.rom: bios.asm system_8x8.bin
+bios.rom: bios.asm floppy_script.inc system_8x8.bin
 	nasm -f bin -o $@ $<
 
 # The raw font tables are rendered from the committed .bit files. Only the

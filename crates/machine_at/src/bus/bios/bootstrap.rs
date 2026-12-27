@@ -1,10 +1,10 @@
 //! HLE bootstrap: loads and enters the boot sector.
 //!
 //! Reached through pseudo-vector 0xF2 and through INT 19h. The boot order
-//! comes from the CMOS boot sequence bit; the sector transfer happens through
-//! direct device access, no DMA or IRQ round trip. On success the IRET frame
-//! of the trapping stub is rewritten so its IRET enters the boot sector at
-//! 0000:7C00.
+//! comes from the CMOS boot sequence bit. The stub ROM reads the boot sector of
+//! a floppy through INT 13h and traps with the result. The sector of a hard
+//! disk comes through direct device access. On success the IRET frame of the
+//! trapping stub is rewritten so its IRET enters the boot sector at 0000:7C00.
 
 use common::{Cpu, TraceSink, warn};
 
@@ -28,103 +28,40 @@ const BOOT_ENTRY_FLAGS: u16 = 0x0202;
 const HALT_ENTRY_FLAGS: u16 = 0x0002;
 /// MBR boot signature offset within the boot sector.
 const BOOT_SIGNATURE_OFFSET: usize = 510;
-/// DMA channel wired to the floppy controller.
-const FLOPPY_DMA_CHANNEL: usize = 2;
-/// Motor shutoff tick count the boot read leaves in BDA 40:40 (about two
-/// seconds, captured from the real AMI BIOS).
-const FLOPPY_MOTOR_TICKS: u8 = 0x25;
-/// FDC result bytes of the boot sector read as the real BIOS stores them in
-/// BDA 40:42-48: ST0/ST1/ST2 clear, C/H zero, next record 2, 512-byte
-/// sectors.
-const FDC_RESULT_BYTES: [u8; 7] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02];
 /// Text VRAM base of the mode 03h screen.
 const TEXT_VRAM_BASE: u32 = 0xB8000;
 /// Attribute byte for the boot failure message: light gray on black.
 const FAILURE_ATTRIBUTE: u8 = 0x07;
 
-/// One entry of the boot attempt order.
-#[derive(Clone, Copy)]
-enum BootAttempt {
-    /// The first floppy drive.
-    Floppy,
-    /// The first hard disk.
-    HardDisk,
-}
-
 impl<T: TraceSink> AtBus<T> {
-    /// Selects the boot device and hands control to its boot sector.
+    /// Boots the first hard disk or asks the stub ROM for the boot sector of the
+    /// first floppy drive. The CMOS boot sequence selects the device that comes
+    /// first.
     pub(super) fn hle_bootstrap(&mut self, cpu: &mut impl Cpu) {
-        let floppy_first = self.rtc.cmos[CMOS_AMI_MISC_FLAGS] & CMOS_BOOT_FLOPPY_FIRST != 0;
-        let order = if floppy_first {
-            [BootAttempt::Floppy, BootAttempt::HardDisk]
-        } else {
-            [BootAttempt::HardDisk, BootAttempt::Floppy]
-        };
-
-        for attempt in order {
-            let booted = match attempt {
-                BootAttempt::Floppy => self.try_boot_floppy(cpu, 0),
-                BootAttempt::HardDisk => self.try_boot_hdd(cpu, 0),
-            };
-            if booted {
-                return;
-            }
+        if !self.floppy_boots_first() && self.try_boot_hdd(cpu, 0) {
+            return;
         }
-
-        self.boot_failure(cpu);
+        Self::request_guest_steps(cpu);
     }
 
-    /// Reads CHS 0/0/1 of a floppy and enters it. Like the real AMI BIOS,
-    /// floppy boot sectors need no 0x55AA signature; all-zero sectors are
-    /// rejected. The transfer runs through DMA channel 2 so the controller
-    /// registers end up exactly as the real INT 13h read leaves them.
-    fn try_boot_floppy(&mut self, cpu: &mut impl Cpu, drive: usize) -> bool {
-        if !self.fdc.has_drive(drive) {
-            return false;
+    /// Enters the floppy boot sector after its read by the stub ROM. AH holds the
+    /// status of the read. Like the real AMI BIOS, floppy boot sectors need no
+    /// 0x55AA signature, and an all-zero sector is rejected. The hard disk follows
+    /// when the floppy comes first.
+    pub(super) fn hle_boot_sector(&mut self, cpu: &mut impl Cpu) {
+        let sector_is_bootable = cpu.ah() == 0
+            && (0..BOOT_SECTOR_SIZE as u32)
+                .any(|offset| self.read_mem_byte(BOOT_SECTOR_ADDRESS + offset) != 0);
+        if sector_is_bootable {
+            self.enter_boot_sector(cpu, BOOT_DRIVE_FLOPPY);
+        } else if !(self.floppy_boots_first() && self.try_boot_hdd(cpu, 0)) {
+            self.boot_failure(cpu);
         }
-        let mut sector = [0u8; BOOT_SECTOR_SIZE];
-        {
-            let Some(data) = self.fdc.read_sector_data(drive, 0, 0, 0, 1, 2) else {
-                return false;
-            };
-            if data.len() < BOOT_SECTOR_SIZE {
-                return false;
-            }
-            sector.copy_from_slice(&data[..BOOT_SECTOR_SIZE]);
-        }
-        if sector.iter().all(|&byte| byte == 0) {
-            return false;
-        }
+    }
 
-        // Program DMA channel 2 like the INT 13h read of the real BIOS:
-        // single mode write, buffer 0000:7C00, one 512-byte sector.
-        self.program_floppy_dma(
-            super::floppy::DMA_MODE_DEVICE_TO_MEMORY,
-            BOOT_SECTOR_ADDRESS,
-            BOOT_SECTOR_SIZE,
-        );
-        let dma_result = self
-            .dma
-            .transfer_write_to_memory(FLOPPY_DMA_CHANNEL, &sector);
-        for (address, byte) in &dma_result.writes {
-            self.memory.write_physical(*address, *byte);
-        }
-
-        // Diskette BDA state after the boot read, as the real BIOS leaves
-        // it: drive 0 recalibrated, motor running with the shutoff counter
-        // armed, the FDC result bytes of the read, the media established.
-        // The boot-time recalibrate also consumes the disk-change latch.
-        self.fdc.clear_disk_change_on_step(drive);
-        self.write_mem_byte(0x43E, 0x01);
-        self.write_mem_byte(0x43F, 0x01);
-        self.write_mem_byte(0x440, FLOPPY_MOTOR_TICKS);
-        for (offset, value) in FDC_RESULT_BYTES.iter().enumerate() {
-            self.write_mem_byte(0x442 + offset as u32, *value);
-        }
-        self.establish_media(drive);
-
-        self.enter_boot_sector(cpu, BOOT_DRIVE_FLOPPY);
-        true
+    /// Returns whether the CMOS boot sequence starts with the floppy drive.
+    fn floppy_boots_first(&self) -> bool {
+        self.rtc.cmos[CMOS_AMI_MISC_FLAGS] & CMOS_BOOT_FLOPPY_FIRST != 0
     }
 
     /// Reads the MBR of a hard disk and enters it when the 0x55AA signature
