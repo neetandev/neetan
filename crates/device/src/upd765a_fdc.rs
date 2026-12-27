@@ -251,8 +251,9 @@ pub struct Upd765aFdc {
     pub state: Upd765aFdcState,
     /// Maximum number of step pulses of RECALIBRATE.
     recalibrate_step_limit: u8,
-    /// Whether the two side line of an equipped drive is active.
-    two_side_line: bool,
+    /// Drives whose two side line is active, one bit for each unit select. An
+    /// unequipped unit reads inactive.
+    two_side_lines: u8,
     /// Whether the host holds the reset input active.
     reset_held: bool,
     /// Whether a pull-up holds the RDY input active on every unit select.
@@ -439,6 +440,9 @@ const CMD_SCAN_HIGH_OR_EQUAL: u8 = 0x1D;
 /// Mask for drive number (US bits 1-0) from HD/US parameter byte.
 const HD_US_DRIVE_MASK: u8 = 0x03;
 
+/// Signal lines of all four unit selects, one bit for each drive.
+const ALL_DRIVES_MASK: u8 = 0x0F;
+
 /// Head select bit (HD) of the HD/US parameter byte.
 const HD_US_HEAD_BIT: u8 = 0x04;
 
@@ -537,7 +541,7 @@ impl Upd765aFdc {
                 standby: false,
             },
             recalibrate_step_limit: UPD765A_RECALIBRATE_STEP_LIMIT,
-            two_side_line: true,
+            two_side_lines: ALL_DRIVES_MASK,
             reset_held: false,
             ready_pulled_up: false,
         }
@@ -557,7 +561,7 @@ impl Upd765aFdc {
     pub fn new_upd72065() -> Self {
         Self {
             recalibrate_step_limit: UPD72065_RECALIBRATE_STEP_LIMIT,
-            two_side_line: false,
+            two_side_lines: 0,
             ..Self::new()
         }
     }
@@ -675,6 +679,27 @@ impl Upd765aFdc {
             self.state.track_zero_lines |= mask;
         } else {
             self.state.track_zero_lines &= !mask;
+        }
+    }
+
+    /// Returns whether a drive status waits for SENSE INTERRUPT STATUS. An idle
+    /// controller holds its INT output active for it.
+    pub fn drive_status_pending(&self) -> bool {
+        self.pending_interrupt_drive().is_some()
+    }
+
+    /// Updates which drives report write-protected media.
+    pub fn set_drive_write_protected_mask(&mut self, mask: u8) {
+        self.state.drive_write_protected = mask & ALL_DRIVES_MASK;
+    }
+
+    /// Sets the two side signal of a drive.
+    pub fn set_two_side_line(&mut self, drive: usize, active: bool) {
+        let mask = 1u8 << (drive & usize::from(HD_US_DRIVE_MASK));
+        if active {
+            self.two_side_lines |= mask;
+        } else {
+            self.two_side_lines &= !mask;
         }
     }
 
@@ -1317,7 +1342,7 @@ impl Upd765aFdc {
                 } else {
                     0x00
                 };
-                let two_side = if equipped && self.two_side_line {
+                let two_side = if equipped && self.two_side_lines & (1 << drive) != 0 {
                     ST3_TWO_SIDE
                 } else {
                     0

@@ -434,7 +434,8 @@ impl TrackLayout {
     }
 
     /// Derives the layout of a track formatted with the given gap 3 in bytes.
-    /// When the sectors do not fit in one revolution, all cells scale into it.
+    /// When the sectors do not fit in one revolution, their cells scale into
+    /// the part of it after the preamble.
     pub fn with_gap3(sectors: &[RecordedSector], gap3: u32, cells_per_revolution: u32) -> Self {
         let cell_encoding = Self::cell_encoding(sectors);
         Self::with_gap3_cells(
@@ -453,9 +454,11 @@ impl TrackLayout {
     ) -> Self {
         let cell_encoding = Self::cell_encoding(sectors);
         let total = Self::recorded_cells(sectors, &gap3);
+        let revolution = u64::from(cells_per_revolution);
+        let preamble = Self::preamble_cells(sectors).min(revolution);
         let scale = |cell: u64| -> u32 {
-            if total > u64::from(cells_per_revolution) {
-                (cell * u64::from(cells_per_revolution) / total) as u32
+            if total > revolution {
+                (preamble + (cell - preamble) * (revolution - preamble) / (total - preamble)) as u32
             } else {
                 cell as u32
             }
@@ -1928,6 +1931,15 @@ mod tests {
         for pair in sectors.windows(2) {
             assert!(pair[1].id_address_mark > pair[0].crc_end);
         }
+    }
+
+    #[test]
+    fn layout_of_an_overfull_track_keeps_the_time_from_the_index_to_the_first_id() {
+        let fitting = TrackLayout::standard(&uniform_sectors(TrackEncoding::Mfm, 5, 3), 6_250);
+        let overfull = TrackLayout::standard(&uniform_sectors(TrackEncoding::Mfm, 7, 3), 6_250);
+        assert!(overfull.sectors()[6].crc_end <= 6_250);
+        let first_id_end = fitting.sectors()[0].id_end;
+        assert!(first_id_end.abs_diff(overfull.sectors()[0].id_end) <= 5);
     }
 
     #[test]

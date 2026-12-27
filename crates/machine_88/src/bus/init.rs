@@ -10,7 +10,10 @@ use device::{
     palette_pc88::Pc88Palette,
     pc80s31k::{Pc80s31kMemory, Pc80s31kPpiLink},
     soundboard_ii::SoundboardII,
-    upd765a_fdc::{FloppyController, Upd765aFdc},
+    upd765a_fdc::{
+        FloppyController, Upd765aFdc,
+        sequencer::{FdcSequencer, SequencerTiming},
+    },
     upd3301_crtc::Upd3301,
     upd4990a_rtc::Upd4990aRtc,
 };
@@ -18,7 +21,10 @@ use software_renderer::Pc88Renderer;
 use step_synthesis::{Clock, Rate, StereoMixer};
 
 use crate::{
-    bus::Pc8801Bus,
+    bus::{
+        Pc8801Bus,
+        floppy::{FLOPPY_DRIVE_MODEL, stopped_floppy_drives},
+    },
     config::{BootMode, ClockConfig, ClockSelect, Pc8801Model},
     memory::Pc8801Memory,
     rom::LoadedRoms,
@@ -69,8 +75,6 @@ impl<T: TraceSink> Pc8801Bus<T> {
         };
         let crtc_line_period = (u64::from(clocks.main_clock_hz) / horizontal_freq).max(1);
 
-        // PIO data-rate pacing: 250 kbps MFM is 31250 bytes/s.
-        let drq_byte_cycles = (u64::from(clocks.main_clock_hz) / 31_250).max(1);
         let cpu_clock_low = clocks.main_clock_hz < super::CPU_CLOCK_LOW_THRESHOLD_HZ;
         let sub_to_main_shift = if cpu_clock_low { 0 } else { 1 };
         let (gvram_access_limit_read, gvram_access_limit_write) = if cpu_clock_low {
@@ -160,15 +164,15 @@ impl<T: TraceSink> Pc8801Bus<T> {
             sub_mem: Pc80s31kMemory::new(),
             sub_cycle: 0,
             sub_to_main_shift,
-            sub_clock_credit: 0,
-            fdc: Upd765aFdc::new(),
+            fdc: Upd765aFdc::with_ready_pulled_up(),
+            fdc_sequencer: FdcSequencer::new(SequencerTiming::upd765a(&FLOPPY_DRIVE_MODEL)),
+            fdc_due_cycle: u64::MAX,
             floppy: FloppyController::new(),
+            floppy_drives: stopped_floppy_drives(),
             ppi_link: Pc80s31kPpiLink::new(),
             drive_mode: 0,
             motor_on: 0,
-            tc_active: false,
             resync_until: 0,
-            drq_byte_cycles,
             clocks,
             model,
             tracer,
