@@ -84,7 +84,7 @@ impl common::AutomatedMachine for Pc6000Machine<common::tracing::ApplicationTrac
             input: common::InputCapabilities {
                 keyboard: true,
                 mouse_buttons: 0,
-                joystick_ports: 1,
+                joystick_ports: 2,
             },
         }
     }
@@ -326,6 +326,7 @@ impl<T: TraceSink> common::Machine for Pc6000Machine<T> {
                 Pc6000Model::Pc6001 | Pc6000Model::Pc6001Mk2 | Pc6000Model::Pc6001Mk2Sr => 0,
                 Pc6000Model::Pc6601 | Pc6000Model::Pc6601Sr => 2,
             },
+            joystick_ports: 2,
             ..common::StartupCapabilities::default()
         }
     }
@@ -436,9 +437,7 @@ impl<T: TraceSink> common::Machine for Pc6000Machine<T> {
     }
 
     fn set_joystick(&mut self, index: usize, state: common::JoystickState) {
-        if index == 0 {
-            self.bus.set_joystick(state);
-        }
+        self.bus.set_joystick(index, state);
     }
 
     fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {

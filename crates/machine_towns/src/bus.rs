@@ -789,12 +789,18 @@ impl<T: TraceSink> TownsBus<T> {
         self.gameport.set_mouse_buttons(left, right);
     }
 
-    /// Updates the game pad direction and button state on port 0.
-    pub(crate) fn set_pad(&mut self, state: common::JoystickState) {
-        self.gameport.set_pad(state);
+    /// Connects a game pad to port `index` and updates its direction and button
+    /// state.
+    pub(crate) fn set_pad(&mut self, index: usize, state: common::JoystickState) {
+        self.gameport.set_pad(index, state);
     }
 
-    /// Selects the pad type on game port 0.
+    /// Disconnects the game pad from port `index`.
+    pub(crate) fn disconnect_pad(&mut self, index: usize) {
+        self.gameport.disconnect_pad(index);
+    }
+
+    /// Selects the type of the game pads.
     pub(crate) fn set_pad_type(&mut self, kind: crate::config::TownsPadType) {
         self.gameport.set_pad_type(kind);
     }

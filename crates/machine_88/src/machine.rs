@@ -407,6 +407,7 @@ impl<T: TraceSink> common::Machine for Pc8801Machine<T> {
             floppy_drives: 2,
             cdrom: true,
             mouse: true,
+            joystick_ports: 1,
             ..common::StartupCapabilities::default()
         }
     }

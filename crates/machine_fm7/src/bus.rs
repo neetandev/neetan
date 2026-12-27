@@ -208,7 +208,7 @@ pub(crate) struct Fm7BusState {
     beeper: device::beeper::BeeperState,
     beeper_continuous_gate: bool,
     beeper_one_shot_active: bool,
-    joystick_port_a: u8,
+    joystick_ports: [u8; 2],
     fdc: device::wd17xx_fdc::Wd17xxFdcState,
     fdc_side: u8,
     fdc_drive_select: u8,
@@ -301,8 +301,9 @@ pub struct Fm7Bus<T: TraceSink = NoTrace> {
     /// Whether a one-shot buzzer pulse (`0xFD03` bit 6 or the sub request) is
     /// currently armed.
     beeper_one_shot_active: bool,
-    /// Joystick pad state encoded for PSG parallel port A, active low.
-    joystick_port_a: u8,
+    /// Pads of joystick port 1 and 2 encoded for PSG parallel port A, active
+    /// low.
+    joystick_ports: [u8; 2],
     /// MB8877 floppy disk controller at `0xFD18-0xFD1F`.
     fdc: Wd17xxFdc<WD17XX_PLATFORM_FM7>,
     /// Selected head/side latched by `0xFD1C` (only bit 0 is meaningful).
@@ -450,7 +451,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             ),
             beeper_continuous_gate: false,
             beeper_one_shot_active: false,
-            joystick_port_a: sound::JOYSTICK_IDLE,
+            joystick_ports: [sound::JOYSTICK_IDLE; 2],
             fdc: fdc::new_fdc(model),
             fdc_side: 0,
             fdc_drive_select: 0,
@@ -573,7 +574,7 @@ impl<T: TraceSink> Fm7Bus<T> {
             beeper: self.beeper.capture_state(),
             beeper_continuous_gate: self.beeper_continuous_gate,
             beeper_one_shot_active: self.beeper_one_shot_active,
-            joystick_port_a: self.joystick_port_a,
+            joystick_ports: self.joystick_ports,
             fdc: self.fdc.capture_state()?,
             fdc_side: self.fdc_side,
             fdc_drive_select: self.fdc_drive_select,
@@ -667,7 +668,7 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.opn_mouse_enabled = state.opn_mouse_enabled;
         self.beeper_continuous_gate = state.beeper_continuous_gate;
         self.beeper_one_shot_active = state.beeper_one_shot_active;
-        self.joystick_port_a = state.joystick_port_a;
+        self.joystick_ports = state.joystick_ports;
         self.fdc_side = state.fdc_side;
         self.fdc_drive_select = state.fdc_drive_select;
         self.fdc_motor_on = state.fdc_motor_on;

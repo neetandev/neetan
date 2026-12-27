@@ -652,9 +652,13 @@ impl<T: TraceSink> X1Bus<T> {
         self.sync_interrupts();
     }
 
-    /// Updates the primary joystick state (AY port A / P1).
-    pub fn set_joystick(&mut self, state: JoystickState) {
-        self.joystick_p1 = joystick_to_port(state);
+    /// Updates the joystick at `index`: 0 on AY port A and 1 on AY port B.
+    pub fn set_joystick(&mut self, index: usize, state: JoystickState) {
+        match index {
+            0 => self.joystick_p1 = joystick_to_port(state),
+            1 => self.joystick_p2 = joystick_to_port(state),
+            _ => {}
+        }
     }
 
     /// Feeds host mouse movement and button state to the turbo mouse. Movement is

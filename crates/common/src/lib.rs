@@ -2131,6 +2131,10 @@ pub struct StartupCapabilities {
     pub cdrom: bool,
     /// Whether the machine has a mouse.
     pub mouse: bool,
+    /// The number of joystick ports of the machine.
+    pub joystick_ports: u8,
+    /// Whether the mouse and joystick 2 use the same port.
+    pub mouse_shares_joystick_2: bool,
 }
 
 /// The failed write back of one or more media to their host files.
@@ -2288,6 +2292,12 @@ pub trait Machine {
     /// and ignore the rest. The default is a no-op for machines without a
     /// joystick port.
     fn set_joystick(&mut self, _index: usize, _state: JoystickState) {}
+
+    /// Disconnects the controller at `index` and releases its controls. A port
+    /// that the mouse shares with the controller connects the mouse again.
+    fn disconnect_joystick(&mut self, index: usize) {
+        self.set_joystick(index, JoystickState::default());
+    }
 
     /// Updates the analog joystick axes for the controller at `index`.
     ///

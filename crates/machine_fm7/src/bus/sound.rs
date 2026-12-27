@@ -44,6 +44,8 @@ const SSG_REGISTER_PORT_B: u8 = 0x0F;
 const PORT_B_COM_MASK: u8 = 0xC0;
 /// COM line state selecting joystick port 1, where the mouse is emulated.
 const PORT_B_COM_MOUSE: u8 = 0x00;
+/// COM line state selecting joystick port 2.
+const PORT_B_COM_SECOND_PORT: u8 = 0x40;
 /// Port B bit strobing a mouse in joystick port 1 through its nibble sequence.
 const PORT_B_MOUSE_STROBE: u8 = 0x10;
 /// Microseconds without a strobe edge before the mouse nibble sequence resets.
@@ -128,7 +130,7 @@ impl<T: TraceSink> Fm7Bus<T> {
         if self.opn.is_some() {
             return self.read_opn_data();
         }
-        self.psg.set_port_a_input(self.joystick_port_a);
+        self.psg.set_port_a_input(self.joystick_ports[0]);
         if self.psg_command == PSG_COMMAND_READ {
             self.psg.data_r()
         } else {
@@ -207,16 +209,20 @@ impl<T: TraceSink> Fm7Bus<T> {
     }
 
     /// Reads the OPN data port. The read command returns the addressed register
-    /// (SSG port A carrying the joystick), the status command the chip status,
-    /// and the joystick command the device in the selected joystick port. A mouse
-    /// answers on joystick port 1 and leaves the pad lines idle.
+    /// (SSG port A carrying the pad in the selected joystick port), the status
+    /// command the chip status, and the joystick command the device in the
+    /// selected joystick port. A mouse answers on joystick port 1 and leaves the
+    /// pad lines of this port idle.
     pub(crate) fn read_opn_data(&mut self) -> u8 {
         let cycle = self.current_cycle();
         let has_mouse = self.has_mouse();
-        let port_a = if has_mouse {
+        let selected_port = self.opn_port_b & PORT_B_COM_MASK;
+        let port_a = if selected_port == PORT_B_COM_SECOND_PORT {
+            self.joystick_ports[1]
+        } else if has_mouse {
             JOYSTICK_IDLE
         } else {
-            self.joystick_port_a
+            self.joystick_ports[0]
         };
         let command = self.opn_command;
         let value = match self.opn.as_mut() {
@@ -226,7 +232,7 @@ impl<T: TraceSink> Fm7Bus<T> {
                     OPN_COMMAND_READ => opn.read_data(cycle),
                     OPN_COMMAND_READ_STATUS => opn.read_status(cycle),
                     OPN_COMMAND_READ_JOYSTICK => {
-                        if has_mouse && self.opn_port_b & PORT_B_COM_MASK == PORT_B_COM_MOUSE {
+                        if has_mouse && selected_port == PORT_B_COM_MOUSE {
                             self.mouse.read(self.opn_port_b)
                         } else {
                             port_a
@@ -356,9 +362,12 @@ impl<T: TraceSink> Fm7Bus<T> {
         self.beeper.set_buzzer_enabled(enabled, cycle);
     }
 
-    /// Updates the joystick pad state exposed through PSG port A.
-    pub fn set_joystick(&mut self, state: JoystickState) {
-        self.joystick_port_a = joystick_to_port(state);
+    /// Updates the pad in joystick port 1 or 2 (`index` 0 or 1) exposed through
+    /// PSG port A.
+    pub fn set_joystick(&mut self, index: usize, state: JoystickState) {
+        if let Some(port) = self.joystick_ports.get_mut(index) {
+            *port = joystick_to_port(state);
+        }
     }
 
     /// Feeds a relative mouse movement reported by the host.

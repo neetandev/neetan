@@ -100,7 +100,7 @@ impl common::AutomatedMachine for Fm7Machine<common::tracing::ApplicationTraceSi
             input: common::InputCapabilities {
                 keyboard: true,
                 mouse_buttons: if has_mouse { 2 } else { 0 },
-                joystick_ports: if has_mouse { 0 } else { 1 },
+                joystick_ports: self.bus.model().joystick_ports(),
             },
         }
     }
@@ -471,6 +471,7 @@ impl<T: TraceSink> common::Machine for Fm7Machine<T> {
             cassette: true,
             floppy_drives: self.bus.model().drive_count(),
             mouse: self.bus.has_mouse(),
+            joystick_ports: self.bus.model().joystick_ports(),
             ..common::StartupCapabilities::default()
         }
     }
@@ -604,9 +605,7 @@ impl<T: TraceSink> common::Machine for Fm7Machine<T> {
     }
 
     fn set_joystick(&mut self, index: usize, state: common::JoystickState) {
-        if index == 0 {
-            self.bus.set_joystick(state);
-        }
+        self.bus.set_joystick(index, state);
     }
 
     fn push_mouse_delta(&mut self, delta_x: i16, delta_y: i16) {
@@ -887,7 +886,11 @@ mod tests {
             let input = machine.automation_descriptor().input;
             assert_eq!(machine.startup_capabilities().mouse, has_mouse);
             assert_eq!(input.mouse_buttons, if has_mouse { 2 } else { 0 });
-            assert_eq!(input.joystick_ports, if has_mouse { 0 } else { 1 });
+            assert_eq!(input.joystick_ports, model.joystick_ports());
+            assert_eq!(
+                machine.startup_capabilities().joystick_ports,
+                model.joystick_ports()
+            );
         }
     }
 

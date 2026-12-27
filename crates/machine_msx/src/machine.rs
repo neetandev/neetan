@@ -325,6 +325,7 @@ impl<T: TraceSink> common::Machine for MsxMachine<T> {
             cassette: true,
             floppy_drives: self.bus.model().drive_count(),
             mouse: true,
+            joystick_ports: 2,
             ..common::StartupCapabilities::default()
         }
     }

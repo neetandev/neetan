@@ -463,6 +463,7 @@ impl<T: TraceSink> common::Machine for Pc88VaMachine<T> {
         common::StartupCapabilities {
             floppy_drives: 2,
             mouse: true,
+            joystick_ports: 1,
             ..common::StartupCapabilities::default()
         }
     }

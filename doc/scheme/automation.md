@@ -153,7 +153,10 @@ See the logical key-name table in the API index for the full `key` vocabulary.
 - `(joystick-set! machine index control pressed?)` -> unspecified. Sets one
   joystick `control` on port `index` to `pressed?`.
 - `(joystick-clear! machine index)` -> unspecified. Releases all controls on
-  port `index`.
+  port `index` and disconnects the joystick. On the FM Towns, `joystick-set!` on
+  port 1 replaces the mouse, and `joystick-clear!` connects the mouse again. On
+  the FM-77AV with `fm7-mouse`, the mouse uses port 0 and port 0 ignores the
+  joystick.
 - `(mouse-move! machine delta-x delta-y)` -> unspecified. Accumulates relative
   mouse motion (signed integers) until the next execution chunk.
 - `(mouse-button! machine button pressed?)` -> unspecified. Sets a mouse button
