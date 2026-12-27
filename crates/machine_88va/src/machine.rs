@@ -274,7 +274,7 @@ impl<T: TraceSink> Pc88VaMachine<T> {
             return 0;
         }
         if T::ENABLED {
-            self.run_sub_for_main_cycles(0);
+            self.run_sub_to_main_time();
             if self.bus.tracer().yield_requested() {
                 return 0;
             }
@@ -309,16 +309,11 @@ impl<T: TraceSink> Pc88VaMachine<T> {
             let slice_end = current_cycle + slice_cycles;
 
             self.run_main_until(slice_end);
-            let elapsed_cycles = self.bus.current_cycle() - current_cycle;
             if T::ENABLED && self.bus.tracer().yield_requested() {
-                self.bus.sub_clock_credit =
-                    self.bus.sub_clock_credit.saturating_add(elapsed_cycles);
                 break;
             }
 
-            // Run the sub CPU for the same elapsed wall-clock, converted to its
-            // T-state domain by the clock ratio.
-            self.run_sub_for_main_cycles(elapsed_cycles);
+            self.run_sub_to_main_time();
             if T::ENABLED && self.bus.tracer().yield_requested() {
                 break;
             }
@@ -343,24 +338,15 @@ impl<T: TraceSink> Pc88VaMachine<T> {
         }
     }
 
-    /// Runs the sub CPU for `main_cycles` of elapsed main-clock time, converting to
-    /// sub T-states and carrying the remainder for an exact long-run ratio.
-    fn run_sub_for_main_cycles(&mut self, main_cycles: u64) {
-        let shift = self.bus.sub_to_main_shift;
-        let available_cycles = main_cycles + self.bus.sub_clock_credit;
-        let sub_cycles = available_cycles >> shift;
-        self.bus.sub_clock_credit = available_cycles - (sub_cycles << shift);
-        if sub_cycles == 0 {
+    /// Runs the sub CPU up to the time of the V30. An instruction that ends after
+    /// it shortens the next run. A trace yield leaves the rest to the next run.
+    fn run_sub_to_main_time(&mut self) {
+        let target_cycle = self.bus.current_cycle() >> self.bus.sub_to_main_shift;
+        let Some(sub_cycles) = target_cycle.checked_sub(self.bus.sub_cycle) else {
             return;
-        }
+        };
         let mut view = SubBusView { bus: &mut self.bus };
-        let ran_cycles = self.sub_cpu.run_for(sub_cycles, &mut view);
-        if T::ENABLED && ran_cycles < sub_cycles {
-            let remaining_cycles = (sub_cycles - ran_cycles)
-                .checked_shl(shift)
-                .unwrap_or(u64::MAX);
-            self.bus.sub_clock_credit = self.bus.sub_clock_credit.saturating_add(remaining_cycles);
-        }
+        self.sub_cpu.run_for(sub_cycles, &mut view);
     }
 
     /// Mounts a floppy image into a drive with the requested backing.
@@ -704,12 +690,23 @@ mod tests {
     use common::{Bus, Machine, TraceAccessKind, TraceEvent, TraceSink};
 
     use super::{Pc88VaMachine, reset_cpu};
-    use crate::{bus::Pc88VaBus, config::Pc88VaModel, rom::LoadedRoms};
+    use crate::{
+        bus::{MAX_SUB_CYCLE_LEAD, Pc88VaBus},
+        config::Pc88VaModel,
+        rom::LoadedRoms,
+    };
 
     #[derive(Default)]
     struct YieldOnScheduled {
         saw_scheduled: bool,
         fetch_after_scheduled: bool,
+    }
+
+    impl YieldOnScheduled {
+        /// Clears the yield request until the next scheduled event.
+        fn resume(&mut self) {
+            self.saw_scheduled = false;
+        }
     }
 
     impl TraceSink for YieldOnScheduled {
@@ -836,16 +833,13 @@ mod tests {
 
         machine.run_for(100);
 
-        let shift = machine.bus.sub_to_main_shift;
-        let pending_tstates = machine.bus.sub_clock_credit >> shift;
-        let sub_cycle_before_resume = machine.bus.sub_cycle;
-        assert!(pending_tstates > 0);
+        let main_time = machine.bus.current_cycle >> machine.bus.sub_to_main_shift;
+        assert!(machine.bus.sub_cycle < main_time);
 
         machine.bus.tracer_mut().resume();
         assert_eq!(machine.run_for(0), 0);
 
-        assert!(machine.bus.sub_cycle >= sub_cycle_before_resume + pending_tstates);
-        assert!(machine.bus.sub_clock_credit < 1 << shift);
+        assert!(machine.bus.sub_cycle >= main_time);
     }
 
     #[test]
@@ -875,6 +869,68 @@ mod tests {
         machine.run_for(5_000);
         let actual = common::Machine::capture_state(&mut machine).expect("capture succeeds");
 
+        assert!(
+            actual.payload() == expected.payload(),
+            "the restored machine diverged from the original"
+        );
+    }
+
+    /// A halted V30 skips to a far event, and the yield of this event stops the
+    /// machine before the sub CPU follows. The state restores into another
+    /// machine, and both continue with the same state.
+    #[test]
+    fn yield_after_the_skip_of_a_halted_v30_restores_and_replays_exactly() {
+        const RESET_VECTOR_OFFSET: usize = 0xFFF0;
+        const HALT: u8 = 0xF4;
+        const RUN_CYCLES: u64 = 1_000_000;
+        const YIELDS: usize = 100;
+
+        let new_machine = || {
+            let mut rom1 = vec![0; 0x2_0000];
+            rom1[RESET_VECTOR_OFFSET] = HALT;
+            let roms = LoadedRoms {
+                rom00: vec![0; 0x8_0000],
+                rom08: vec![0; 0x2_0000],
+                rom1,
+                font: vec![0; 0x5_0000],
+                dictionary: vec![0; 0x8_0000],
+                subsys: vec![0; 0x2000],
+            };
+            let sink = YieldOnScheduled::default();
+            let bus = Pc88VaBus::new_with_trace_sink(Pc88VaModel::PC88VA2, roms, 48_000, sink);
+            let sub_cpu = cpu_z80::Z80::new(bus.clock_config().sub_clock_hz);
+            Pc88VaMachine::new(reset_cpu(), sub_cpu, bus)
+        };
+        let run_to_yield = |machine: &mut Pc88VaMachine<YieldOnScheduled>| {
+            machine.bus.tracer_mut().resume();
+            machine.run_for(RUN_CYCLES);
+            assert!(machine.bus.tracer().yield_requested());
+        };
+        let sub_cpu_lag = |machine: &Pc88VaMachine<YieldOnScheduled>| {
+            (machine.bus.current_cycle >> machine.bus.sub_to_main_shift)
+                .saturating_sub(machine.bus.sub_cycle)
+        };
+
+        let mut machine = new_machine();
+        let found = (0..YIELDS).any(|_| {
+            run_to_yield(&mut machine);
+            sub_cpu_lag(&machine) > MAX_SUB_CYCLE_LEAD
+        });
+        assert!(found, "the V30 skips to a far event");
+        assert!(machine.cpu.halted());
+        let snapshot = common::Machine::capture_state(&mut machine).expect("capture succeeds");
+
+        let mut restored = new_machine();
+        common::Machine::restore_state(&mut restored, &snapshot)
+            .expect("a state with a sub CPU far behind restores");
+        assert_eq!(sub_cpu_lag(&restored), sub_cpu_lag(&machine));
+        for machine in [&mut machine, &mut restored] {
+            for _ in 0..YIELDS {
+                run_to_yield(machine);
+            }
+        }
+        let expected = common::Machine::capture_state(&mut machine).expect("capture succeeds");
+        let actual = common::Machine::capture_state(&mut restored).expect("capture succeeds");
         assert!(
             actual.payload() == expected.payload(),
             "the restored machine diverged from the original"

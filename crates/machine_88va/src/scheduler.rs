@@ -4,7 +4,7 @@ use common::SchedulerState;
 use stack_vec::StackVec;
 
 /// Number of distinct PC-88VA2 event kinds.
-const EVENT88VA_KIND_COUNT: usize = 12;
+const EVENT88VA_KIND_COUNT: usize = 10;
 
 /// Kinds of scheduled PC-88VA2 events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -19,14 +19,10 @@ pub(crate) enum Event88Va {
     Sysp4Vsync,
     /// SGP blitter run completion (clears busy, raises the SGP IRQ).
     SgpComplete,
-    /// Floppy FDC PIO data-rate byte slot (releases the next DRQ byte).
-    FdcDrqByte,
-    /// Floppy FDC seek/recalibrate completion (raises the sub-CPU interrupt).
-    FdcSeekComplete,
-    /// Floppy FDC DMA data-command completion (raises the main-CPU IRQ 11).
-    FdcResultComplete,
-    /// Floppy FDC terminal-count pulse deassert.
-    FdcTcClear,
+    /// Next due step of the FDC sequencer in the DMA mode.
+    FdcExecution,
+    /// A floppy drive reaches the state in which it reports ready.
+    FloppyReady,
     /// YM2608 (OPNA) timer A expiry.
     OpnaTimerA,
     /// YM2608 (OPNA) timer B expiry.
@@ -64,10 +60,8 @@ impl Event88Va {
             Self::TspFrame => pc88va::TSP_FRAME,
             Self::Sysp4Vsync => pc88va::SYSTEM_VSYNC,
             Self::SgpComplete => pc88va::SGP_COMPLETE,
-            Self::FdcDrqByte => pc88va::FDC_DRQ,
-            Self::FdcSeekComplete => pc88va::FDC_SEEK_COMPLETE,
-            Self::FdcResultComplete => pc88va::FDC_RESULT_COMPLETE,
-            Self::FdcTcClear => pc88va::FDC_TC_CLEAR,
+            Self::FdcExecution => pc88va::FDC_EXECUTION,
+            Self::FloppyReady => pc88va::FLOPPY_READY,
             Self::OpnaTimerA => pc88va::OPNA_TIMER_A,
             Self::OpnaTimerB => pc88va::OPNA_TIMER_B,
             Self::Timer3 => pc88va::TIMER3,
@@ -82,10 +76,8 @@ impl Event88Va {
         Event88Va::TspFrame,
         Event88Va::Sysp4Vsync,
         Event88Va::SgpComplete,
-        Event88Va::FdcDrqByte,
-        Event88Va::FdcSeekComplete,
-        Event88Va::FdcResultComplete,
-        Event88Va::FdcTcClear,
+        Event88Va::FdcExecution,
+        Event88Va::FloppyReady,
         Event88Va::OpnaTimerA,
         Event88Va::OpnaTimerB,
         Event88Va::Timer3,

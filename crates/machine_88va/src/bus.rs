@@ -5,7 +5,12 @@
 //! the dispatch matches on the whole port value.
 
 mod cgrom;
+mod fdc;
+mod fdc_dma;
+mod fdc_execution;
 mod floppy;
+#[cfg(test)]
+mod floppy_test_support;
 mod init;
 mod io_read;
 mod io_write;
@@ -13,7 +18,6 @@ mod keyboard;
 mod main_fdc;
 mod sgp;
 mod sound;
-mod sub_fdc;
 mod sub_io_read;
 mod sub_io_write;
 
@@ -24,6 +28,7 @@ use common::{
 };
 use device::{
     cgrom_pc88va::CgromVa,
+    floppy_drive::{FloppyDrive, disk_access::clock_cycles_to_nanoseconds},
     graphics_access_pc88va::GraphicsAccessVa,
     i8253_pit::I8253Pit,
     i8259a_pic::I8259aPic,
@@ -33,7 +38,10 @@ use device::{
     soundboard_ii::SoundboardII,
     system_port_pc88va::SysPortVa,
     tsp_pc88va::{FramePhase, HsyncMode, Sysp4Phase, TspMemEffect, TspState},
-    upd765a_fdc::{FloppyController, Upd765aFdc},
+    upd765a_fdc::{
+        FloppyController, Upd765aFdc,
+        sequencer::{DRIVE_COUNT, FdcSequencer},
+    },
     upd4990a_rtc::Upd4990aRtc,
     upd71071_dma::Upd71071Dma,
     video_pc88va::VideoVa,
@@ -70,6 +78,12 @@ pub(crate) const SYNC_SLICE: u64 = 4;
 /// Default fine interleave slice (main-clock units) when the link is idle.
 pub(crate) const TIGHT_SLICE: u64 = 16;
 
+/// Largest lead of the sub CPU over the V30 in a restored state, in sub T-states:
+/// about 1 ms. The sub CPU runs up to the time of the V30 and passes it by less
+/// than one instruction. It can lag by any time: a halted V30 skips to the next
+/// event, and a trace yield can stop the machine before the sub CPU follows.
+pub(crate) const MAX_SUB_CYCLE_LEAD: u64 = 4000;
+
 save_state::runtime_state! {
 /// Complete authoritative PC-88VA bus state.
 #[derive(Clone)]
@@ -99,15 +113,19 @@ pub(crate) struct Pc88VaBusState {
     sub_memory: device::pc80s31k::Pc80s31kMemoryState,
     current_cycle: u64,
     sub_cycle: u64,
-    sub_clock_credit: u64,
     fdc: device::upd765a_fdc::Upd765aFdcState,
+    fdc_sequencer: device::upd765a_fdc::sequencer::FdcSequencerState,
+    fdc_mode_change_nanoseconds: u64,
     floppy: device::upd765a_fdc::FloppyControllerState,
+    floppy_drives: [device::floppy_drive::FloppyDriveState; DRIVE_COUNT],
     ppi_link: device::pc80s31k::Pc80s31kPpiLinkState,
     drive_mode: u8,
     motor_on: u8,
-    terminal_count_active: bool,
     resynchronize_until: u64,
     fdc_dma_mode: bool,
+    fdc_dma_enabled: bool,
+    fdc_forced_ready: bool,
+    fdc_irq_active: bool,
     dma: device::upd71071_dma::Upd71071State,
     timer3_control: u8,
 }}
@@ -177,29 +195,36 @@ pub struct Pc88VaBus<T: TraceSink = NoTrace> {
     pub(crate) sub_cycle: u64,
     /// Right-shift converting elapsed main-clock units to sub-CPU T-states.
     pub(crate) sub_to_main_shift: u32,
-    /// Main-clock units the sub CPU has not run yet: the remainder of the
-    /// clock-ratio conversion, plus the time a trace yield leaves unpaid.
-    pub(crate) sub_clock_credit: u64,
-    /// uPD765A floppy disk controller, driven by the sub-CPU via PIO.
+    /// uPD765A floppy disk controller of the V30 and the sub CPU.
     pub(crate) fdc: Upd765aFdc,
-    /// Mounted floppy images.
+    /// Seeks and execution phases of the FDC.
+    fdc_sequencer: FdcSequencer,
+    /// Sub-CPU cycle at which the next step of the sequencer is due in the
+    /// intelligent mode, or `u64::MAX` while none is due.
+    fdc_due_sub_cycle: u64,
+    /// Drive time of the last mode change of the floppy interface.
+    fdc_mode_change_nanoseconds: u64,
+    /// Disks in the drives.
     pub(crate) floppy: FloppyController,
+    /// Spindles and heads of the drives on the four unit selects.
+    floppy_drives: [FloppyDrive; DRIVE_COUNT],
     /// Linked main and disk-side PPI mailbox.
     pub(crate) ppi_link: Pc80s31kPpiLink,
-    /// Per-drive density select latch (sub I/O 0xF4).
+    /// Drive control latch: modes of the drives and clock of the FDC.
     pub(crate) drive_mode: u8,
-    /// Motor-control latch (sub I/O 0xF8).
+    /// Motor control latch.
     pub(crate) motor_on: u8,
-    /// Whether the FDC terminal-count line is currently asserted.
-    pub(crate) tc_active: bool,
     /// Main-clock cycle until which the CPUs interleave tightly for a handshake.
     pub(crate) resync_until: u64,
-    /// PIO data-rate pacing: main-clock units between DRQ byte slots.
-    pub(crate) drq_byte_cycles: u64,
-    /// FDC operating mode for the direct main-CPU path (port 0x1B0 bit 0):
-    /// `true` selects DMA mode, which routes the uPD765A interrupt to the main
-    /// 8259 (slave IR3, IRQ 11) instead of the floppy sub-CPU.
+    /// Mode of the floppy interface: the DMA mode connects the FDC and the drives
+    /// to the V30 and the intelligent mode to the sub CPU.
     pub(crate) fdc_dma_mode: bool,
+    /// Whether the byte requests of the FDC reach the DMA controller.
+    fdc_dma_enabled: bool,
+    /// Whether the V30 forces the ready signal of the drives in the DMA mode.
+    fdc_forced_ready: bool,
+    /// Level of the IRQ line of the FDC.
+    fdc_irq_active: bool,
     /// uPD71071 DMA controller (channel 2 serves the main-CPU FDC path).
     pub(crate) dmac: Upd71071Dma,
     /// General-purpose timer 3 (TCU) control latch (port 0x1A8): bit 7 MINTEN
@@ -312,15 +337,22 @@ impl<T: TraceSink> Pc88VaBus<T> {
             sub_memory: self.sub_mem.capture_state(),
             current_cycle: self.current_cycle,
             sub_cycle: self.sub_cycle,
-            sub_clock_credit: self.sub_clock_credit,
             fdc: self.fdc.state.clone(),
+            fdc_sequencer: self.fdc_sequencer.capture_state(),
+            fdc_mode_change_nanoseconds: self.fdc_mode_change_nanoseconds,
             floppy: self.floppy.capture_state()?,
+            floppy_drives: self
+                .floppy_drives
+                .each_ref()
+                .map(FloppyDrive::capture_state),
             ppi_link: self.ppi_link.capture_state(),
             drive_mode: self.drive_mode,
             motor_on: self.motor_on,
-            terminal_count_active: self.tc_active,
             resynchronize_until: self.resync_until,
             fdc_dma_mode: self.fdc_dma_mode,
+            fdc_dma_enabled: self.fdc_dma_enabled,
+            fdc_forced_ready: self.fdc_forced_ready,
+            fdc_irq_active: self.fdc_irq_active,
             dma: self.dmac.state.clone(),
             timer3_control: self.timer3_ctrl,
         })
@@ -330,7 +362,15 @@ impl<T: TraceSink> Pc88VaBus<T> {
         &mut self,
         state: Pc88VaBusState,
     ) -> Result<(), save_state::SaveStateError> {
-        if state.sub_clock_credit > state.current_cycle
+        let latest_drive_time =
+            clock_cycles_to_nanoseconds(state.current_cycle, self.clocks.main_clock_hz).max(
+                clock_cycles_to_nanoseconds(state.sub_cycle, self.clocks.sub_clock_hz),
+            );
+        if state
+            .sub_cycle
+            .saturating_sub(state.current_cycle >> self.sub_to_main_shift)
+            > MAX_SUB_CYCLE_LEAD
+            || state.fdc_mode_change_nanoseconds > latest_drive_time
             || state.display_width > software_renderer::va::VA_SURFACE_WIDTH as u32
             || state.display_height > software_renderer::va::VA_SURFACE_HEIGHT as u32
             || state.dma.selected_channel >= 4
@@ -342,6 +382,10 @@ impl<T: TraceSink> Pc88VaBus<T> {
         }
         self.mixer.validate_state(&state.mixer)?;
         state.fdc.validate_runtime_state()?;
+        FdcSequencer::validate_state(&state.fdc_sequencer, &self.fdc)?;
+        for (drive, drive_state) in self.floppy_drives.iter().zip(&state.floppy_drives) {
+            drive.validate_state(drive_state)?;
+        }
         state.mouse.validate_runtime_state()?;
         state.tsp.validate_runtime_state()?;
         self.memory.restore_state(state.memory)?;
@@ -370,17 +414,23 @@ impl<T: TraceSink> Pc88VaBus<T> {
         self.mixer.restore_state(state.mixer)?;
         self.current_cycle = state.current_cycle;
         self.sub_cycle = state.sub_cycle;
-        self.sub_clock_credit = state.sub_clock_credit;
         self.fdc.state = state.fdc;
+        self.fdc_sequencer.restore_state(state.fdc_sequencer);
+        self.fdc_mode_change_nanoseconds = state.fdc_mode_change_nanoseconds;
+        for (drive, drive_state) in self.floppy_drives.iter_mut().zip(state.floppy_drives) {
+            drive.restore_state(drive_state);
+        }
         self.ppi_link.restore_state(state.ppi_link);
         self.drive_mode = state.drive_mode;
         self.motor_on = state.motor_on;
-        self.tc_active = state.terminal_count_active;
         self.resync_until = state.resynchronize_until;
         self.fdc_dma_mode = state.fdc_dma_mode;
+        self.fdc_dma_enabled = state.fdc_dma_enabled;
+        self.fdc_forced_ready = state.fdc_forced_ready;
+        self.fdc_irq_active = state.fdc_irq_active;
         self.dmac.state = state.dma;
         self.timer3_ctrl = state.timer3_control;
-        self.sync_floppy_arrival_event();
+        self.sync_floppy_events();
         Ok(())
     }
 
@@ -495,13 +545,8 @@ impl<T: TraceSink> Pc88VaBus<T> {
                 Event88Va::TspFrame => self.on_tsp_frame(),
                 Event88Va::Sysp4Vsync => self.on_sysp4_vsync(),
                 Event88Va::SgpComplete => self.on_sgp_complete(),
-                Event88Va::FdcDrqByte => self.on_fdc_drq_byte(event.fire_cycle),
-                Event88Va::FdcSeekComplete | Event88Va::FdcResultComplete => {
-                    self.raise_delayed_fdc_interrupt();
-                }
-                Event88Va::FdcTcClear => {
-                    self.tc_active = false;
-                }
+                Event88Va::FdcExecution => self.handle_fdc_execution(),
+                Event88Va::FloppyReady => self.on_floppy_ready(),
                 Event88Va::OpnaTimerA => {
                     self.soundboard.timer_expired(0, self.current_cycle);
                     self.apply_sound_timers();
@@ -779,16 +824,6 @@ impl<T: TraceSink> Pc88VaBus<T> {
         self.sub_mem.write(address, value);
     }
 
-    /// Whether the floppy sub-CPU has a pending FDC interrupt. When the main-CPU
-    /// DMA path owns the FDC, its interrupt is routed to the main 8259 instead,
-    /// so the sub-CPU must not see (and consume) it.
-    pub(crate) fn sub_irq_pending(&self) -> bool {
-        if self.fdc_dma_mode {
-            return false;
-        }
-        self.fdc.state.interrupt_pending || self.fdc.pio_byte_ready()
-    }
-
     /// Acknowledges the sub-CPU interrupt, returning the 0x00 ack byte and
     /// leaving the level-sensitive FDC line asserted until the FDC condition is
     /// cleared by software.
@@ -796,10 +831,15 @@ impl<T: TraceSink> Pc88VaBus<T> {
         0x00
     }
 
-    /// Advances the sub-CPU T-state position. The sub clock is tracked separately
-    /// from the main-unit `current_cycle`, which alone drives scheduled events.
+    /// Advances the sub-CPU T-state position and runs the steps of the FDC that
+    /// are due in the intelligent mode. The main-unit `current_cycle` alone
+    /// drives scheduled events.
+    #[inline(always)]
     pub(crate) fn set_sub_cycle(&mut self, cycle: u64) {
         self.sub_cycle = cycle;
+        if cycle >= self.fdc_due_sub_cycle {
+            self.handle_fdc_execution();
+        }
     }
 
     /// Flushes any dirty mounted floppies back to their source files.
@@ -1276,7 +1316,7 @@ mod tests {
     use common::{Bus, LineDoubling};
     use software_renderer::va::va_color_to_rgba;
 
-    use super::{Pc88VaBus, test_support::test_bus};
+    use super::{MAX_SUB_CYCLE_LEAD, Pc88VaBus, test_support::test_bus};
 
     /// Sprite color of the picture raster (palette entry 1).
     const SPRITE_COLOR: u16 = 0xFC00;
@@ -1381,19 +1421,29 @@ mod tests {
         assert_eq!(gap_raster_pixel(&mut bus), sprite, "on after restore");
     }
 
+    /// The sub CPU may lag by the whole elapsed time of the V30. Its lead has a
+    /// limit.
     #[test]
-    fn state_restore_rejects_sub_clock_debt_beyond_the_elapsed_time() {
+    fn state_restore_rejects_a_sub_cpu_far_ahead_of_the_v30() {
         let mut bus = test_bus();
-        bus.current_cycle = 1_000;
+        bus.current_cycle = 100_000;
+        let main_time = 100_000 >> bus.sub_to_main_shift;
         let mut state = bus
             .capture_runtime_state()
             .expect("capture of the bus state");
-        state.sub_clock_credit = 1_000;
-        bus.restore_runtime_state(state.clone())
-            .expect("a debt of the whole elapsed time restores");
-
-        state.sub_clock_credit = 1_001;
-        assert!(bus.restore_runtime_state(state).is_err());
+        for (sub_cycle, accepted) in [
+            (0, true),
+            (main_time, true),
+            (main_time + MAX_SUB_CYCLE_LEAD, true),
+            (main_time + MAX_SUB_CYCLE_LEAD + 1, false),
+        ] {
+            state.sub_cycle = sub_cycle;
+            assert_eq!(
+                bus.restore_runtime_state(state.clone()).is_ok(),
+                accepted,
+                "{sub_cycle}"
+            );
+        }
     }
 
     /// Plays 10000 uneven audio steps and checks that no output frame is lost.
