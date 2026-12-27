@@ -60,7 +60,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
 
     /// Reads port 0xB2 of the PC-6001mkIISR / PC-6601SR. Bit 1 is set on the
     /// PC-6601SR, and bit 0 holds the interrupt line of its built-in FDC.
-    fn read_sr_floppy_status(&self) -> u8 {
+    fn read_sr_floppy_status(&mut self) -> u8 {
         match self.model {
             Pc6000Model::Pc6601Sr => 0x02 | u8::from(self.fdc_interrupt_line()),
             Pc6000Model::Pc6001
@@ -106,7 +106,10 @@ impl<T: TraceSink> Pc6000Bus<T> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{bus::Pc6000Bus, config::Pc6000Model, scheduler::Event60};
+    use crate::{
+        bus::{Pc6000Bus, floppy_test_support::run_until},
+        config::Pc6000Model,
+    };
 
     /// The seek interrupt sets bit 0, and SENSE INTERRUPT STATUS clears it.
     #[test]
@@ -118,10 +121,7 @@ mod tests {
             bus.io_write(0xDD, byte);
         }
         assert_eq!(bus.io_read(0xB2), (0x02, true));
-        let seek_end =
-            bus.scheduler.capture_state().fire_cycles[Event60::FdcSeekComplete as usize].unwrap();
-        bus.set_current_cycle(seek_end);
-        bus.process_events();
+        run_until(&mut bus, |bus| bus.fdc_interrupt_line());
         assert_eq!(bus.io_read(0xB2), (0x03, true));
 
         bus.io_write(0xDD, 0x08);

@@ -306,8 +306,7 @@ pub mod trace_id {
             CASSETTE_BYTE => "pc60.cassette.byte",
             KEYBOARD_SCAN => "pc60.keyboard.scan",
             GAME_KEY_REPLY => "pc60.keyboard.game_key_reply",
-            FDC_DRQ => "pc60.fdc.drq",
-            FDC_SEEK_COMPLETE => "pc60.fdc.seek_complete",
+            FDC_EXECUTION => "pc60.fdc.execution",
             FM_TIMER_A => "pc60.fm.timer_a",
             FM_TIMER_B => "pc60.fm.timer_b",
             VIDEO_SCANLINE => "pc60.video.scanline",
@@ -1436,7 +1435,7 @@ mod tests {
     #[test]
     fn scheduled_identifiers_are_stable_and_well_formed() {
         let catalogs = [
-            ("pc60", trace_id::scheduled::PC60, 13),
+            ("pc60", trace_id::scheduled::PC60, 12),
             ("pc88", trace_id::scheduled::PC88, 9),
             ("pc88va", trace_id::scheduled::PC88VA, 10),
             ("pc98", trace_id::scheduled::PC98, 30),

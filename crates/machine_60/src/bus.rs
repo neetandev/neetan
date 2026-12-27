@@ -1,7 +1,10 @@
 //! PC-6000 system bus.
 
 mod fdc;
+mod fdc_execution;
 mod floppy;
+#[cfg(test)]
+mod floppy_test_support;
 mod io_read;
 mod io_write;
 mod ppi_link;
@@ -13,14 +16,18 @@ use common::{
 };
 use device::{
     cassette::{CassetteDeck, CassetteError, CassetteRead, parse_tape},
+    floppy_drive::FloppyDrive,
     i8251_serial::I8251Serial,
     opn_fm::{FmTimerAction, OpnFm, Ym2203},
     psg::Ay38910,
     subcontroller_pc6000::SubHle,
-    upd765a_fdc::{FloppyController, Upd765aFdc},
+    upd765a_fdc::{
+        FloppyController, Upd765aFdc,
+        sequencer::{DRIVE_COUNT, FdcSequencer, SequencerTiming},
+    },
     upd7752::{self, Upd7752, Upd7752State},
 };
-use fdc::FdcReadState;
+use floppy::{MOTOR_LATCH_ALL_OFF, floppy_drive_model, stopped_floppy_drives};
 use ppi_link::{PpiEffect, PpiLink};
 use sector_buffer::SectorBuffer;
 use software_renderer::{
@@ -80,10 +87,11 @@ pub(crate) struct Pc6000BusState {
     cassette: device::cassette::CassetteDeckState,
     cassette_active: bool,
     fdc: device::upd765a_fdc::Upd765aFdcState,
+    fdc_sequencer: device::upd765a_fdc::sequencer::FdcSequencerState,
     floppy: device::upd765a_fdc::FloppyControllerState,
-    fdc_motor_on: bool,
+    floppy_drives: [device::floppy_drive::FloppyDriveState; DRIVE_COUNT],
+    floppy_motor_latch: u8,
     fdc_external_selected: bool,
-    fdc_read: crate::bus::fdc::FdcReadState,
     sector_buffer: crate::bus::sector_buffer::SectorBuffer,
     memory_wait_cycles: i64,
     bus_request_active: bool,
@@ -167,13 +175,6 @@ const SUB_COMMAND_CASSETTE_PLAY: u8 = 0x19;
 /// Sub-controller command that stops the cassette transport.
 const SUB_COMMAND_CASSETTE_STOP: u8 = 0x1A;
 
-/// Built-in FDC data rate: 250 kbit/s MFM is 31250 bytes/s.
-const FDC_DATA_RATE_BYTES_PER_SEC: u64 = 31_250;
-/// Forced-ready control bit on the uPD765A: the built-in drive presents as ready
-/// while its motor is driven, so a data command on an empty drive fails on a
-/// missing address mark rather than reporting "not ready".
-const FDC_FORCED_READY: u8 = 0x40;
-
 /// System-latch bit that drives the cassette motor (PLAY when set).
 const SYSTEM_LATCH_CASSETTE_MOTOR: u8 = 0x08;
 /// Sub-CPU vector raised when a cassette data byte is ready.
@@ -208,17 +209,17 @@ pub struct Pc6000Bus<T: TraceSink = NoTrace> {
     cassette_active: bool,
     /// Built-in non-intelligent uPD765A, driven directly by the main CPU.
     fdc: Upd765aFdc,
-    /// Mounted floppy drives backing the built-in FDC.
+    /// Seeks and execution phases of the built-in FDC.
+    fdc_sequencer: FdcSequencer,
+    /// Disks in the drives of the built-in FDC.
     floppy: FloppyController,
-    /// Whether the built-in drive motor is running.
-    fdc_motor_on: bool,
+    /// Spindles and heads of the drives on the four unit selects.
+    floppy_drives: [FloppyDrive; DRIVE_COUNT],
+    /// Motor latch of the drives (port 0xD6).
+    floppy_motor_latch: u8,
     /// Port 0xB1 bit 2: the external intelligent unit is selected. The external
     /// path is unimplemented, so the built-in FDC only answers while this is clear.
     fdc_external_selected: bool,
-    /// Main-clock cycles between non-DMA byte transfers at the FDC data rate.
-    fdc_drq_byte_cycles: u64,
-    /// Read-path state for deleted-mark / CRC / READ TRACK handling.
-    fdc_read: FdcReadState,
     /// Buffer RAM of the DMA transfers of the built-in FDC.
     sector_buffer: SectorBuffer,
     /// Memory/I/O wait cycles accrued since the CPU last drained them.
@@ -293,12 +294,11 @@ impl<T: TraceSink> Pc6000Bus<T> {
             cassette: CassetteDeck::new(),
             cassette_active: false,
             fdc: Upd765aFdc::new(),
+            fdc_sequencer: FdcSequencer::new(SequencerTiming::upd765a(&floppy_drive_model(model))),
             floppy: FloppyController::new(),
-            fdc_motor_on: false,
+            floppy_drives: stopped_floppy_drives(model),
+            floppy_motor_latch: MOTOR_LATCH_ALL_OFF,
             fdc_external_selected: false,
-            fdc_drq_byte_cycles: (u64::from(model.main_clock_hz()) / FDC_DATA_RATE_BYTES_PER_SEC)
-                .max(1),
-            fdc_read: FdcReadState::default(),
             sector_buffer: SectorBuffer::new(),
             memory_wait_cycles: 0,
             busreq_active: false,
@@ -507,10 +507,14 @@ impl<T: TraceSink> Pc6000Bus<T> {
             cassette: self.cassette.capture_state(),
             cassette_active: self.cassette_active,
             fdc: self.fdc.state.clone(),
+            fdc_sequencer: self.fdc_sequencer.capture_state(),
             floppy: self.floppy.capture_state()?,
-            fdc_motor_on: self.fdc_motor_on,
+            floppy_drives: self
+                .floppy_drives
+                .each_ref()
+                .map(FloppyDrive::capture_state),
+            floppy_motor_latch: self.floppy_motor_latch,
             fdc_external_selected: self.fdc_external_selected,
-            fdc_read: self.fdc_read.clone(),
             sector_buffer: self.sector_buffer.clone(),
             memory_wait_cycles: self.memory_wait_cycles,
             bus_request_active: self.busreq_active,
@@ -554,6 +558,10 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.mixer.validate_state(&state.mixer)?;
         self.voice.validate_state(&state.voice)?;
         state.fdc.validate_runtime_state()?;
+        FdcSequencer::validate_state(&state.fdc_sequencer, &self.fdc)?;
+        for (drive, drive_state) in self.floppy_drives.iter().zip(&state.floppy_drives) {
+            drive.validate_state(drive_state)?;
+        }
         state.interrupt.validate_runtime_state()?;
         match (&mut self.sound, state.sound_ay, state.sound_opn) {
             (SoundChip::Ay(sound), Some(state), None) => sound.restore_state(state)?,
@@ -576,9 +584,12 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.serial.state = state.serial;
         self.cassette_active = state.cassette_active;
         self.fdc.state = state.fdc;
-        self.fdc_motor_on = state.fdc_motor_on;
+        self.fdc_sequencer.restore_state(state.fdc_sequencer);
+        for (drive, drive_state) in self.floppy_drives.iter_mut().zip(state.floppy_drives) {
+            drive.restore_state(drive_state);
+        }
+        self.floppy_motor_latch = state.floppy_motor_latch;
         self.fdc_external_selected = state.fdc_external_selected;
-        self.fdc_read = state.fdc_read;
         self.sector_buffer = state.sector_buffer;
         self.memory_wait_cycles = state.memory_wait_cycles;
         self.busreq_active = state.bus_request_active;
@@ -604,6 +615,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.sr_bitmap_y_offset = state.sr_bitmap_y_offset;
         self.presented_frames = state.presented_frames;
         self.mixer.restore_state(state.mixer)?;
+        self.schedule_fdc_execution();
         self.sync_floppy_arrival_event();
         self.render_frame();
         Ok(())
@@ -900,8 +912,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
                 }
                 Event60::GameKeyReply => self.deliver_game_keys(),
                 Event60::CassetteByte => self.deliver_cassette_byte(),
-                Event60::FdcDrqByte => self.on_fdc_drq_byte(),
-                Event60::FdcSeekComplete => self.fdc.state.interrupt_pending = true,
+                Event60::FdcExecution => self.handle_fdc_execution(),
                 Event60::FmTimerA => self.fm_timer_expired(0),
                 Event60::FmTimerB => self.fm_timer_expired(1),
                 Event60::Scanline => self.on_scanline(),

@@ -6,8 +6,8 @@
 //! command transfers its data from the first byte of page 0 upward. The value
 //! at port 0xDA sets the length of the transfer in blocks of 256 bytes, and the
 //! buffer raises the terminal count after the last block. With zero blocks the
-//! terminal count is active before the first byte, and a read command verifies
-//! a sector without a change to the pages.
+//! terminal count comes with the first byte, and a read command verifies a sector
+//! without a change to the pages.
 
 /// Byte count of a buffer page and of a transfer block.
 const PAGE_SIZE: usize = 256;
