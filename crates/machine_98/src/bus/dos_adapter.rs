@@ -716,6 +716,31 @@ mod tests {
     }
 
     #[test]
+    fn floppy_sectors_come_only_from_the_track_of_their_number() {
+        const SECTORS_PER_CYLINDER: u32 = 16;
+        let identifiers =
+            |cylinder: u8| -> Vec<_> { (1..=8).map(|record| (cylinder, 0, record, 2)).collect() };
+        let mut image = blank_floppy(FddType::Dd2Fmt512);
+        image.format_track(2, &identifiers(2), 2, 0x22, true);
+        image.format_track(4, &identifiers(1), 2, 0x11, true);
+        image.format_track(6, &identifiers(3), 2, 0x33, true);
+        let before = image.to_bytes();
+        with_floppy(MachineModel::PC9801RA, image, |disk_io| {
+            for cylinder in [1, 2] {
+                let lba = cylinder * SECTORS_PER_CYLINDER;
+                assert_eq!(disk_io.read_sectors(0x91, lba, 1), Err(STATUS_SECTOR_ERROR));
+                assert_eq!(
+                    disk_io.write_sectors(0x91, lba, &[0x5A; 512]),
+                    Err(STATUS_SECTOR_ERROR)
+                );
+            }
+            assert_eq!(disk_io.floppy.drive(1).unwrap().to_bytes(), before);
+            let lba = 3 * SECTORS_PER_CYLINDER;
+            assert_eq!(disk_io.read_sectors(0x91, lba, 1), Ok(vec![0x33; 512]));
+        });
+    }
+
+    #[test]
     fn unreadable_and_write_protected_floppies_report_their_status() {
         let unformatted = FloppyImage::from_d88(D88Disk::from_tracks(
             String::new(),

@@ -1922,9 +1922,13 @@ mod tests {
         }
     }
 
-    /// The image holds 40 cylinders and has the media type of a disk with 80.
+    /// The first 40 of the 80 cylinders of the disk hold sectors. The
+    /// 40-cylinder mode steps to every second cylinder of the drive. Of the
+    /// requested sectors, only the one of cylinder 0 is then under the head.
     #[test]
-    fn int1bh_fdd_write_and_read_agree_on_a_40_cylinder_image_with_the_type_2dd() {
+    fn int1bh_fdd_finds_the_sectors_of_a_half_used_2dd_disk_by_the_mode_of_the_drive() {
+        const NO_DATA: u8 = 0xC0;
+        const MISSING_ADDRESS_MARK: u8 = 0xE0;
         let tracks = (0..80u8)
             .map(|track| {
                 let mut sector = test_sector(track & 1, 1, 0x00, 0xEE);
@@ -1933,26 +1937,32 @@ mod tests {
             })
             .collect();
         let disk = D88Disk::from_tracks(String::new(), false, D88MediaType::Disk2DD, tracks);
-        let mut image = FloppyImage::from_d88(disk);
-        for reloaded in [false, true] {
-            if reloaded {
-                image = FloppyImage::from_d88_bytes(&image.to_bytes()).expect("the image parses");
-            }
+        let image = FloppyImage::from_d88(disk);
+        for mode_40 in [false, true] {
             let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801RA, CpuMode::Low, 48_000);
             bus.initialize_post_boot_state();
             activate_interface(&mut bus, 0x70);
             bus.insert_floppy(0, image.clone(), None);
-            int1bh_floppy_call(&mut bus, (0x8E, 0x70), (0, 0, 0, 0), 0);
+            if mode_40 {
+                int1bh_floppy_call(&mut bus, (0x8E, 0x70), (0, 0, 0, 0), 0);
+            }
             for cylinder in 0..40 {
+                let expected = match cylinder {
+                    0 => 0x00,
+                    _ if !mode_40 => 0x00,
+                    1..20 => NO_DATA,
+                    _ => MISSING_ADDRESS_MARK,
+                };
+                let name = format!("C{cylinder}, 40-cylinder mode: {mode_40}");
                 let sector = (cylinder, 1, 1, 3);
                 bus.write_byte(0x0002_0000, cylinder);
                 let written = int1bh_floppy_call(&mut bus, (0x75, 0x70), sector, 1024);
+                assert_eq!(written, expected, "write of {name}");
                 bus.write_byte(0x0002_0000, 0xFF);
                 let read = int1bh_floppy_call(&mut bus, (0x76, 0x70), sector, 1024);
-                assert_eq!(written, read, "C{cylinder}, reloaded: {reloaded}");
-                let expected = if read == 0x00 { cylinder } else { 0xFF };
-                assert_eq!(bus.read_byte(0x0002_0000), expected, "C{cylinder}");
-                assert!(read == 0x00 || !reloaded, "C{cylinder}: {read:02X}h");
+                assert_eq!(read, expected, "read of {name}");
+                let byte = if expected == 0x00 { cylinder } else { 0xFF };
+                assert_eq!(bus.read_byte(0x0002_0000), byte, "{name}");
             }
         }
     }

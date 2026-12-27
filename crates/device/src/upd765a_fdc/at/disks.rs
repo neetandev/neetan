@@ -278,8 +278,8 @@ impl AtFloppyController {
             .is_some_and(|mounted| mounted.image().write_protected || mounted.is_read_only())
     }
 
-    /// Reads the data of an MFM sector by C/H/R/N near a track index. A found
-    /// sector records a drive access.
+    /// Reads the data of the MFM sector C/H/R/N on a track. A found sector records
+    /// a drive access.
     pub fn read_sector_data(
         &self,
         drive: usize,
@@ -294,8 +294,8 @@ impl AtFloppyController {
             .and_then(|mounted| {
                 let image = mounted.image();
                 let target = (cylinder, head, record, size_code);
-                let (found_track, slot) = find_sector_slot(image, track_index, target, true)?;
-                image.sector_at_index(found_track, slot)
+                let slot = find_sector_slot(image, track_index, target, true)?;
+                image.sector_at_index(track_index, slot)
             })
             .map(|sector| sector.data.as_slice())?;
         self.access.record();
@@ -631,6 +631,16 @@ mod tests {
         assert!(!fdc.write_sector_at(1, 0, 0, &[0; 512], false));
         fdc.format_track(1, 0, &[(0, 0, 1, 2)], 2, 0xF6, true);
         assert!(!fdc.take_drive_access());
+    }
+
+    #[test]
+    fn sector_reads_use_only_the_given_track() {
+        let mut fdc = AtFloppyController::new();
+        fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
+        for (track_index, found) in [(0, false), (1, false), (2, true), (3, false)] {
+            let data = fdc.read_sector_data(0, track_index, 1, 0, 1, 2);
+            assert_eq!(data.is_some(), found, "track {track_index}");
+        }
     }
 
     #[test]

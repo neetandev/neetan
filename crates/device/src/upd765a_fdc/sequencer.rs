@@ -120,7 +120,6 @@ use super::{
     ST1_END_OF_CYLINDER, ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST1_NOT_WRITABLE, ST1_OVERRUN,
     ST2_CONTROL_MARK, ST2_DATA_ERROR, ST2_MISSING_DATA_ADDRESS_MARK, Upd765aFdc,
     missing_sector::{identifier_readable, search_status, sector_identifier},
-    sector_outcome::find_search_track,
 };
 use crate::{
     floppy::{
@@ -1302,25 +1301,19 @@ impl FdcSequencer {
         let Some(now) = self.await_signals(medium, now, SequencerStep::SearchEnd) else {
             return;
         };
-        let physical_track = Self::track_index_under_head(fdc, medium);
+        let track_index = Self::track_index_under_head(fdc, medium);
         let any_id = fdc.state.active_command == FdcCommand::ReadId || Self::reads_diagnostic(fdc);
 
         let target = (fdc.state.c, fdc.state.h, fdc.state.r, fdc.state.n);
-        let target_track = medium
-            .image
-            .filter(|_| !any_id)
-            .and_then(|image| find_search_track(image, physical_track, target, fdc.state.mf));
-        let track_index = target_track.unwrap_or(physical_track);
         let special_slot = medium
             .image
             .filter(|_| {
                 fdc.state.active_command == FdcCommand::ReadData
-                    && target_track.is_none()
                     && self.state.diagnostic_sectors == 0
             })
             .and_then(|image| {
                 image.find_special_read_slot(
-                    physical_track,
+                    track_index,
                     fdc.state.command,
                     target.0,
                     target.1,
@@ -4406,6 +4399,19 @@ mod tests {
     }
 
     #[test]
+    fn a_special_read_depends_only_on_the_ids_of_its_track() {
+        let special_reads = [(0x06, [0, 0, 0xF5, 3], 0x00, vec![0xC5; 256])];
+        let bytes = build_nfd_r1_special_reads(&special_reads);
+        let mut image = FloppyImage::from_nfd_bytes(&bytes).unwrap();
+        image.format_track(2, &[(0, 0, 0xF5, 3)], 3, 0xEE, true);
+        let command = [0x46, 0x00, 0, 0, 0xF5, 3, 0xF5, 0x35, 0xFF];
+        let run = run_command(&image, &command, Some(256));
+        assert_eq!(run.bytes_read, [0xC5; 256]);
+        let mut fdc = run.fdc;
+        assert_eq!(result_bytes(&mut fdc)[..3], [0x00, 0x00, 0x00]);
+    }
+
+    #[test]
     fn data_mark_type_and_sk_follow_the_datasheet() {
         const READ_DATA: u8 = 0x46;
         const READ_DELETED_DATA: u8 = 0x4C;
@@ -5372,32 +5378,28 @@ mod tests {
     }
 
     #[test]
-    fn neighbor_track_is_searched_only_for_an_id_missing_in_both_modes() {
-        let neighbor: &[ModeSector] = &[(true, 1, 1, 0x32)];
-        let cases: [(&[ModeSector], Option<u8>); 3] = [
-            (&[(false, 1, 1, 0xF1)], Some(ST1_MISSING_ADDRESS_MARK)),
-            (
-                &[(false, 1, 1, 0xF1), (true, 5, 1, 0x35)],
-                Some(ST1_NO_DATA),
-            ),
-            (&[(false, 2, 1, 0xF2), (true, 5, 1, 0x35)], None),
+    fn a_sector_on_another_track_is_missing_for_read_and_write() {
+        let other_track: &[ModeSector] = &[(true, 1, 1, 0x32)];
+        let cases: [(&[ModeSector], u8); 4] = [
+            (&[], ST1_MISSING_ADDRESS_MARK),
+            (&[(false, 1, 1, 0xF1)], ST1_MISSING_ADDRESS_MARK),
+            (&[(false, 1, 1, 0xF1), (true, 5, 1, 0x35)], ST1_NO_DATA),
+            (&[(true, 5, 1, 0x35)], ST1_NO_DATA),
         ];
         for (under_the_head, expected_st1) in cases {
-            let image = build_mode_tracks(&[under_the_head, &[], neighbor]);
+            let image = build_mode_tracks(&[under_the_head, other_track, other_track]);
             for opcode in [0x46, 0x45] {
                 let command = [opcode, 0, 0, 0, 1, 1, 1, 0x1B, 0xFF];
                 let run = run_command(&image, &command, Some(256));
-                let found = expected_st1.is_none();
-                let read = if found && opcode == 0x46 { 256 } else { 0 };
-                assert_eq!(run.bytes_read, vec![0x32; read]);
-                let stored = usize::from(found && opcode == 0x45);
-                assert_eq!(run.stored.len(), stored);
+                assert!(run.bytes_read.is_empty());
+                assert!(run.stored.is_empty());
                 let mut fdc = run.fdc;
                 let result = result_bytes(&mut fdc);
-                match expected_st1 {
-                    Some(st1) => assert_eq!(result[..3], [0x40, st1, 0x00]),
-                    None => assert_eq!(result[..3], [0x00, 0x00, 0x00]),
-                }
+                assert_eq!(
+                    result[..3],
+                    [0x40, expected_st1, 0x00],
+                    "{opcode:02X} {under_the_head:?}"
+                );
             }
         }
     }

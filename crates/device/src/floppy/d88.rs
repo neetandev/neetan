@@ -690,6 +690,33 @@ impl D88Disk {
         None
     }
 
+    /// Finds a sector by C/H/R/N on a track and returns its position in the image
+    /// file. A copy with a readable ID address mark wins over a copy without one.
+    pub fn find_readable_sector_slot_on_track_index(
+        &self,
+        track_index: usize,
+        cylinder: u8,
+        head: u8,
+        record: u8,
+        size_code: u8,
+    ) -> Option<usize> {
+        let track = self.tracks.get(track_index)?.as_ref()?;
+        let mut matching = track.sectors.iter().enumerate().filter(|(_, sector)| {
+            sector.cylinder == cylinder
+                && sector.head == head
+                && sector.record == record
+                && sector.size_code == size_code
+        });
+        let (first, first_sector) = matching.next()?;
+        if first_sector.defect() != SectorDefect::NoIdAddressMark {
+            return Some(first);
+        }
+        let slot = matching
+            .find(|(_, sector)| sector.defect() != SectorDefect::NoIdAddressMark)
+            .map_or(first, |(slot, _)| slot);
+        Some(slot)
+    }
+
     /// Finds a sector by C/H/R/N near the provided physical track index and
     /// returns its track index and its position in the image file. On the
     /// track of the sector, a copy with a readable ID address mark wins over a
@@ -704,20 +731,8 @@ impl D88Disk {
     ) -> Option<(usize, usize)> {
         let target =
             self.find_target_track_index(track_index, cylinder, head, record, size_code)?;
-        let track = self.tracks.get(target)?.as_ref()?;
-        let mut matching = track.sectors.iter().enumerate().filter(|(_, sector)| {
-            sector.cylinder == cylinder
-                && sector.head == head
-                && sector.record == record
-                && sector.size_code == size_code
-        });
-        let (first, first_sector) = matching.next()?;
-        if first_sector.defect() != SectorDefect::NoIdAddressMark {
-            return Some((target, first));
-        }
-        let slot = matching
-            .find(|(_, sector)| sector.defect() != SectorDefect::NoIdAddressMark)
-            .map_or(first, |(slot, _)| slot);
+        let slot = self
+            .find_readable_sector_slot_on_track_index(target, cylinder, head, record, size_code)?;
         Some((target, slot))
     }
 
@@ -804,22 +819,6 @@ impl D88Disk {
                 && sector.record == record
                 && sector.size_code == size_code
         })
-    }
-
-    /// Finds a sector by C/H/R/N near the provided physical track index,
-    /// returning a mutable reference. Uses a two-pass approach: first locates
-    /// the target track index immutably, then gets a mutable reference.
-    pub fn find_sector_near_track_index_mut(
-        &mut self,
-        track_index: usize,
-        cylinder: u8,
-        head: u8,
-        record: u8,
-        size_code: u8,
-    ) -> Option<&mut D88Sector> {
-        let target =
-            self.find_target_track_index(track_index, cylinder, head, record, size_code)?;
-        self.find_sector_on_track_index_mut(target, cylinder, head, record, size_code)
     }
 
     /// Locates which track index holds a sector matching C/H/R/N,
@@ -1421,6 +1420,13 @@ mod tests {
             disk.find_readable_sector_slot_near_track_index(0, 0, 0, 2, 1),
             None
         );
+        for (track_index, slot) in [(0, Some(1)), (1, None), (2, None)] {
+            assert_eq!(
+                disk.find_readable_sector_slot_on_track_index(track_index, 0, 0, 1, 1),
+                slot,
+                "track {track_index}"
+            );
+        }
     }
 
     #[test]
@@ -1652,22 +1658,6 @@ mod tests {
 
         let sector = disk.find_sector(0, 0, 1, 3).unwrap();
         assert_eq!(sector.data[0], 0xBB);
-    }
-
-    #[test]
-    fn find_sector_near_mut_modifies_data() {
-        let sector_data = vec![0x5A; 1024];
-        let image =
-            build_test_d88_with_track_index(0x20, 5, &[(0, 1, 1, 3, sector_data.as_slice())]);
-        let mut disk = D88Disk::from_bytes(&image).unwrap();
-
-        let sector = disk
-            .find_sector_near_track_index_mut(1, 0, 1, 1, 3)
-            .unwrap();
-        sector.data[0] = 0xCC;
-
-        let sector = disk.find_sector(0, 1, 1, 3).unwrap();
-        assert_eq!(sector.data[0], 0xCC);
     }
 
     #[test]

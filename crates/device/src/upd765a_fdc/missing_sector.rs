@@ -1,8 +1,6 @@
 //! Result status of a READ, WRITE or SCAN whose sector the track does not have.
 
-use super::{
-    ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST2_BAD_CYLINDER, ST2_WRONG_CYLINDER, Upd765aFdc,
-};
+use super::{ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST2_BAD_CYLINDER, ST2_WRONG_CYLINDER};
 use crate::floppy::{
     FloppyImage,
     d88::{D88Sector, SectorDefect},
@@ -74,24 +72,6 @@ pub fn missing_sector_status(
         .filter(|sector| sector.recorded_in_mfm() == mfm)
         .map(|sector| (sector_identifier(sector), identifier_readable(sector)));
     search_status(identifiers, target)
-}
-
-impl Upd765aFdc {
-    /// Returns ST1 and ST2 of the active command when the track under the
-    /// selected head of `image` does not have the sector C/H/R/N. A drive
-    /// without a disk gives Missing Address Mark.
-    pub fn missing_sector_status(&self, image: Option<&FloppyImage>) -> (u8, u8) {
-        let Some(image) = image else {
-            return (ST1_MISSING_ADDRESS_MARK, 0);
-        };
-        let state = &self.state;
-        missing_sector_status(
-            image,
-            self.current_track_index(),
-            state.mf,
-            (state.c, state.h, state.r, state.n),
-        )
-    }
 }
 
 #[cfg(test)]
