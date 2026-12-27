@@ -26,9 +26,7 @@ pub use at::{
 };
 use common::DriveAccessFlag;
 pub use missing_sector::missing_sector_status;
-pub use sector_outcome::{
-    SectorCommand, SectorOutcome, find_sector_outcome, find_sector_slot, sector_outcome,
-};
+pub use sector_outcome::{SectorCommand, SectorOutcome, find_sector_slot, sector_outcome};
 pub use x68k::{AUXILIARY_RESET, AuxiliaryCommand};
 
 use crate::{
@@ -1981,7 +1979,7 @@ impl FloppyController {
             .is_some_and(|m| m.image().write_protected)
     }
 
-    /// Reads sector data from the specified drive by C/H/R/N near the given track index.
+    /// Reads the data of the sector C/H/R/N on a track of the specified drive.
     /// A found sector records a drive access.
     pub fn read_sector_data(
         &self,
@@ -1997,7 +1995,7 @@ impl FloppyController {
             .and_then(|mounted| {
                 mounted
                     .image()
-                    .find_sector_near_track_index(track_index, c, h, r, n)
+                    .find_sector_on_track_index(track_index, c, h, r, n)
             })
             .map(|s| s.data.as_slice());
         if data.is_some() {
@@ -2006,9 +2004,8 @@ impl FloppyController {
         data
     }
 
-    /// Finds the sector matching C/H/R/N near the given track index and
-    /// returns its track index and its rotational slot. A copy with a
-    /// readable ID address mark wins over a copy without one.
+    /// Finds the sector C/H/R/N on a track and returns its rotational slot. A
+    /// copy with a readable ID address mark wins over a copy without one.
     pub fn find_readable_sector_slot(
         &self,
         drive: usize,
@@ -2017,10 +2014,10 @@ impl FloppyController {
         h: u8,
         r: u8,
         n: u8,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<usize> {
         self.reachable(drive)?
             .image()
-            .find_readable_sector_slot_near_track_index(track_index, c, h, r, n)
+            .find_readable_sector_slot_on_track_index(track_index, c, h, r, n)
     }
 
     /// Returns the full sector record at the given rotational index on a track.
@@ -2035,10 +2032,10 @@ impl FloppyController {
     }
 
     /// Writes sector data and its data address mark, deleted or normal, to
-    /// the specified drive by C/H/R/N near the given track index. A
-    /// read-only disk keeps its data. Returns `false` if the drive is empty
-    /// or the sector does not exist on a writable disk. A successful write
-    /// records a drive access.
+    /// the sector C/H/R/N on a track of the specified drive. A read-only disk
+    /// keeps its data. Returns `false` if the drive is empty or the track of a
+    /// writable disk does not hold the sector. A successful write records a
+    /// drive access.
     #[allow(clippy::too_many_arguments)]
     pub fn write_sector_data(
         &mut self,
@@ -2052,7 +2049,16 @@ impl FloppyController {
         deleted_mark: bool,
     ) -> bool {
         let written = match self.reachable_mut(drive) {
-            Some(mounted) => mounted.write_sector_data(track_index, c, h, r, n, data, deleted_mark),
+            Some(mounted) => match mounted.image().find_readable_sector_slot_on_track_index(
+                track_index,
+                c,
+                h,
+                r,
+                n,
+            ) {
+                Some(slot) => mounted.write_sector_at(track_index, slot, data, deleted_mark),
+                None => mounted.is_read_only(),
+            },
             None => false,
         };
         if written {
@@ -2267,7 +2273,7 @@ mod tests {
     use common::temporary::TemporaryFile;
 
     use super::*;
-    use crate::floppy::d88::D88MediaType;
+    use crate::floppy::{d88::D88MediaType, test_support::build_mode_tracks};
 
     fn single_sector_floppy_image(fill: u8) -> FloppyImage {
         let sector = crate::floppy::D88Sector {
@@ -3448,6 +3454,33 @@ mod tests {
         assert!(controller.read_sector_data(0, 0, 0, 0, 9, 0).is_none());
         assert!(!controller.write_sector_data(1, 0, 0, 0, 1, 0, &[0; 128], false));
         assert!(!controller.take_drive_access());
+    }
+
+    #[test]
+    fn sector_lookups_use_only_the_given_track() {
+        const RECORDED: [u8; 256] = [0x32; 256];
+        const WRITTEN: [u8; 256] = [0x77; 256];
+        let mut controller = FloppyController::new();
+        let image = build_mode_tracks(&[&[(true, 5, 1, 0x35)], &[], &[(true, 1, 1, 0x32)]]);
+        controller.insert_drive(0, image, None, 0, 0);
+
+        for track_index in [0, 1, 3, 4] {
+            let slot = controller.find_readable_sector_slot(0, track_index, 0, 0, 1, 1);
+            assert_eq!(slot, None, "track {track_index}");
+            let data = controller.read_sector_data(0, track_index, 0, 0, 1, 1);
+            assert_eq!(data, None, "track {track_index}");
+            let written = controller.write_sector_data(0, track_index, 0, 0, 1, 1, &WRITTEN, false);
+            assert!(!written, "track {track_index}");
+        }
+        assert!(!controller.take_drive_access());
+
+        let slot = controller.find_readable_sector_slot(0, 2, 0, 0, 1, 1);
+        assert_eq!(slot, Some(0));
+        let data = controller.read_sector_data(0, 2, 0, 0, 1, 1);
+        assert_eq!(data, Some(&RECORDED[..]));
+        assert!(controller.write_sector_data(0, 2, 0, 0, 1, 1, &WRITTEN, false));
+        let data = controller.read_sector_data(0, 2, 0, 0, 1, 1);
+        assert_eq!(data, Some(&WRITTEN[..]));
     }
 
     #[test]
