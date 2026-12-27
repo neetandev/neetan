@@ -174,8 +174,6 @@ pub struct PassingId<'a> {
     pub slot: usize,
     /// Sector of the ID field.
     pub sector: &'a D88Sector,
-    /// Position of the ID address mark.
-    pub id_address_mark: u64,
     /// Position of the first byte of the ID field.
     pub id_field: u64,
     /// Position after the CRC of the ID field.
@@ -262,7 +260,6 @@ impl<'a> DiskTrack<'a> {
                 let passing = PassingId {
                     slot,
                     sector,
-                    id_address_mark,
                     id_field: position(placement.id_field),
                     id_end: position(placement.id_end),
                     data_start: position(placement.data_start),
@@ -332,7 +329,7 @@ mod tests {
 
     #[test]
     fn a_rotated_dump_has_the_layout_of_the_track_from_the_index() {
-        let id_address_marks = |rotation: usize| {
+        let id_fields = |rotation: usize| {
             let mut sectors = track((5, 3)).unwrap();
             sectors.rotate_left(rotation);
             let image = FloppyImage::from_d88(D88Disk::from_tracks(
@@ -343,17 +340,17 @@ mod tests {
             ));
             let drive = FloppyDrive::spinning(FD1155D);
             let track = DiskTrack::new(&image, 0, None, &drive, MediaDensity::High).unwrap();
-            let mut marks = Vec::new();
+            let mut fields = Vec::new();
             track.find_id(drive.spindle(), 0, POSITION_UNITS_PER_REVOLUTION, |id| {
-                marks.push((id.sector.record, id.id_address_mark));
+                fields.push((id.sector.record, id.id_field));
                 false
             });
-            marks
+            fields
         };
-        let marks = id_address_marks(0);
-        assert_eq!(marks.len(), 5);
+        let fields = id_fields(0);
+        assert_eq!(fields.len(), 5);
         for rotation in 1..5 {
-            assert_eq!(id_address_marks(rotation), marks, "rotation {rotation}");
+            assert_eq!(id_fields(rotation), fields, "rotation {rotation}");
         }
     }
 }

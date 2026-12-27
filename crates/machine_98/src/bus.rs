@@ -878,11 +878,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
         mounted
     }
 
-    /// Writes the floppy image back to its file if it has been modified.
-    pub fn flush_floppy(&mut self, drive: usize) -> Result<(), common::FlushError> {
-        self.floppy.flush_drive(drive)
-    }
-
     /// Flushes all dirty floppy images to disk.
     pub fn flush_all_floppies(&mut self) -> Result<(), common::FlushError> {
         self.floppy.flush_all_drives()
@@ -3454,8 +3449,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
         trace_access!(T, self, MAIN_MEMORY, Write, address, Word, value);
     }
 
-    /// Writes one doubleword for the CPU outside the inlined ranges of main memory below 512 KB and of
-    /// extended RAM below the device windows.
+    /// Writes one doubleword for the CPU outside the inlined ranges of main memory below 512 KB
+    /// and of extended RAM below the device windows.
     #[inline(never)]
     fn write_dword_to_bus(&mut self, address: u32, value: u32) {
         let address_masked = self.a20_mask(address);
@@ -4109,8 +4104,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.read_dword_for_cpu_from_bus::<FETCH>(address)
     }
 
-    /// Reads one doubleword for the CPU outside the inlined ranges of main memory below 512 KB and of
-    /// extended RAM below the device windows.
+    /// Reads one doubleword for the CPU outside the inlined ranges of main memory below 512 KB
+    /// and of extended RAM below the device windows.
     #[inline(never)]
     fn read_dword_for_cpu_from_bus<const FETCH: bool>(&mut self, address: u32) -> u32 {
         let trace_kind = if FETCH {

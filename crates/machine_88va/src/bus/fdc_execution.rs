@@ -984,10 +984,7 @@ mod tests {
                 write_fdc_command(&mut bus, &[0x03, step_rate, last]);
                 for _ in 0..2 {
                     seek(&mut bus, 0, last_cylinder);
-                    assert_eq!(
-                        bus.floppy_drives[0].cylinder_at(bus.fdc_now()),
-                        head_cylinder
-                    );
+                    assert_eq!(bus.floppy_drives[0].resting_cylinder(), head_cylinder);
                     let result = run_command(&mut bus, &[0x4A, 0x00], &[], None).result;
                     assert_eq!(result[..4], [0, 0, 0, last_cylinder], "{media_type:?}");
                     seek(&mut bus, 0, 0);

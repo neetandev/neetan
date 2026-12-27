@@ -200,9 +200,11 @@ impl AtFloppyController {
 
 #[cfg(test)]
 mod tests {
+    use common::MediaBacking;
+
     use super::*;
     use crate::{
-        floppy::FloppyImage,
+        floppy::{FloppyImage, mounted_from_backing},
         upd765a_fdc::{ST0_EQUIPMENT_CHECK, ST0_SEEK_END, at::AtFloppyControllerState},
     };
 
@@ -247,7 +249,8 @@ mod tests {
     ) -> AtFloppyController {
         let mut fdc = AtFloppyController::new();
         for (drive, image) in disks.into_iter().enumerate() {
-            let edges = fdc.insert_drive(drive, image, None, 0, 0);
+            let edges =
+                fdc.insert_mounted(drive, mounted_from_backing(image, MediaBacking::Ram), 0, 0);
             fdc.follow_presence_edges(edges, 0);
         }
         fdc.write_dor(DOR_BOTH_MOTORS, 0);
@@ -324,6 +327,24 @@ mod tests {
             (ST0_SEEK_END | unit, cylinder)
         );
         end
+    }
+
+    #[test]
+    fn dsr_and_ccr_select_the_data_rate() {
+        let rates = [
+            FdcDataRate::Rate500Kbps,
+            FdcDataRate::Rate300Kbps,
+            FdcDataRate::Rate250Kbps,
+            FdcDataRate::Rate1Mbps,
+        ];
+        let mut fdc = AtFloppyController::new();
+        for (select, rate) in (0u8..).zip(rates) {
+            fdc.write_ccr(select, 0);
+            assert_eq!(fdc.rate, rate);
+            fdc.write_ccr(!select, 0);
+            fdc.write_dsr(select, 0);
+            assert_eq!(fdc.rate, rate);
+        }
     }
 
     #[test]
@@ -571,7 +592,7 @@ mod tests {
         assert!(fdc.disk_changed(1));
         run_to_interrupt(&mut fdc);
 
-        fdc.eject_drive(0);
+        fdc.take_drive(0);
         fdc.write_data(0x08, now);
         fdc.read_data();
         fdc.read_data();
@@ -783,11 +804,16 @@ mod tests {
         let stop: Change = |fdc, now| fdc.write_dor(DOR_BOTH_MOTORS & !0x10, now);
         let start: Change = |fdc, now| fdc.write_dor(DOR_BOTH_MOTORS, now);
         let eject: Change = |fdc, now| {
-            let edges = fdc.eject_drive(0);
+            let (_, edges) = fdc.take_drive(0);
             fdc.follow_presence_edges(edges, now);
         };
         let insert: Change = |fdc, now| {
-            let edges = fdc.insert_drive(0, numbered_disk(1_474_560, 2, 0), None, 0, 0);
+            let edges = fdc.insert_mounted(
+                0,
+                mounted_from_backing(numbered_disk(1_474_560, 2, 0), MediaBacking::Ram),
+                0,
+                0,
+            );
             fdc.follow_presence_edges(edges, now);
         };
         for (interrupted, continued) in [(stop, start), (eject, insert)] {
@@ -825,7 +851,7 @@ mod tests {
     fn eject_during_a_data_field_ends_the_read() {
         let mut fdc = running_controller([numbered_disk(1_474_560, 2, 0)], SPECIFY_DMA);
         let now = start_read(&mut fdc, 100);
-        let edges = fdc.eject_drive(0);
+        let (_, edges) = fdc.take_drive(0);
         fdc.follow_presence_edges(edges, now);
         let transfer = run_transfer(&mut fdc, &[], usize::MAX);
         assert_eq!(transfer.result[..3], [0x40, 0x20, 0x20]);
@@ -840,19 +866,26 @@ mod tests {
             fdc.advance(now);
         }
         assert!(!fdc.interrupt_requested());
-        let edges = fdc.insert_drive(0, numbered_disk(1_474_560, 2, 0), None, 0, 0);
+        let edges = fdc.insert_mounted(
+            0,
+            mounted_from_backing(numbered_disk(1_474_560, 2, 0), MediaBacking::Ram),
+            0,
+            0,
+        );
         fdc.follow_presence_edges(edges, 3 * DRIVE_RUNNING);
         assert_eq!(run_transfer(&mut fdc, &[], 0).result[..3], [0, 0, 0]);
     }
 
     #[test]
     fn sense_drive_status_reports_a_mount_that_takes_no_writes() {
-        for (backing, status) in [
-            (common::MediaBacking::Ram, 0x38),
-            (common::MediaBacking::ReadOnly, 0x78),
-        ] {
+        for (backing, status) in [(MediaBacking::Ram, 0x38), (MediaBacking::ReadOnly, 0x78)] {
             let mut fdc = running_controller([], SPECIFY_DMA);
-            fdc.insert_drive_backed(0, numbered_disk(1_474_560, 2, 0), backing, 0, 0);
+            fdc.insert_mounted(
+                0,
+                mounted_from_backing(numbered_disk(1_474_560, 2, 0), backing),
+                0,
+                0,
+            );
             write_command(&mut fdc, &[0x04, 0], DRIVE_RUNNING);
             assert_eq!(fdc.read_data(), status);
         }

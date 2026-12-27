@@ -209,7 +209,7 @@ fn writing_an_absent_track_adds_its_flag_on_reemit() {
     let (mut disk, header) = dim::from_bytes(&data).unwrap();
 
     // Write into absent track 3 (C=1, H=1).
-    let sector = disk.find_sector_on_track_index_mut(3, 1, 1, 2, 3).unwrap();
+    let sector = disk.sector_at_index_mut(3, 1).unwrap();
     sector.data.fill(0x77);
 
     let emitted = dim::to_bytes(&disk, &header);

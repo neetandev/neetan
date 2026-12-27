@@ -331,7 +331,7 @@ mod tests {
     fn changed_sector_round_trips_through_raw_serialization() {
         let geometry = MsxDskGeometry::Tracks80Sides2;
         let mut disk = from_bytes_with_geometry(&image(geometry), geometry).unwrap();
-        disk.find_sector_on_track_index_mut(0, 0, 0, 1, SIZE_CODE)
+        disk.sector_at_index_mut(0, 0)
             .expect("first sector exists")
             .data
             .fill(0xA5);

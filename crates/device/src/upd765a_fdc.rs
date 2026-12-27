@@ -4,33 +4,26 @@
 //! [`FloppyController`] puts two chips behind the registers and drives of the
 //! PC-98, [`AtFloppyController`] one chip behind those of the IBM PC/AT.
 //!
-//! The FDC communicates with the bus via [`FdcAction`] return values
-//! from [`Upd765aFdc::write_data`]. The bus is responsible for disk
-//! image lookups, DMA transfers, and scheduling interrupts.
+//! [`Upd765aFdc::write_data`] returns an [`FdcAction`] for each command that
+//! needs a drive. [`sequencer::FdcSequencer`] runs the command on the physical
+//! model of the drive.
 
 mod at;
 mod missing_sector;
-mod read_id;
-mod sector_outcome;
 pub mod sequencer;
 mod x68k;
 
-use std::{
-    ops::{Deref, DerefMut},
-    path::PathBuf,
-};
+use std::ops::{Deref, DerefMut};
 
 pub use at::{
     AtFloppyController, AtFloppyControllerState, AtFloppyRequest, FdcDataRate,
     at_disk_revolution_nanoseconds,
 };
 use common::DriveAccessFlag;
-pub use missing_sector::missing_sector_status;
-pub use sector_outcome::{SectorCommand, SectorOutcome, find_sector_slot, sector_outcome};
 pub use x68k::{AUXILIARY_RESET, AuxiliaryCommand};
 
 use crate::{
-    floppy::{FloppyImage, MountedFloppy, d88::D88Sector},
+    floppy::{FloppyImage, MountedFloppy},
     floppy_drive::{MediaDensity, TrackPitch},
     floppy_presence::{FloppyPresence, PresenceEdges},
 };
@@ -43,7 +36,7 @@ pub enum FdcPhase {
     Idle = 0,
     /// Collecting parameter bytes for the current command.
     Command = 1,
-    /// Executing a data transfer command (bus handles the transfer).
+    /// Executing a data command.
     Execution = 2,
     /// Returning result bytes to the host.
     Result = 3,
@@ -58,10 +51,10 @@ pub enum SeekTarget {
     TrackZero,
 }
 
-/// Actions the bus must take after an FDC write_data call.
+/// Action that a byte written to the data register starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FdcAction {
-    /// No bus action needed.
+    /// No action.
     None,
     /// Start SEEK or RECALIBRATE on a drive. The drive shows busy in the main
     /// status register until SENSE INTERRUPT STATUS takes its Seek End status.
@@ -71,15 +64,15 @@ pub enum FdcAction {
         /// Target of the command.
         target: SeekTarget,
     },
-    /// Start a READ DATA transfer: bus should look up sector and DMA.
+    /// Start READ DATA, READ DELETED DATA or READ DIAGNOSTIC.
     StartReadData,
-    /// Start a READ ID: bus should provide sector ID at current rotation.
+    /// Start READ ID.
     StartReadId,
-    /// Start a WRITE DATA transfer: bus should DMA from memory and write to disk.
+    /// Start WRITE DATA or WRITE DELETED DATA.
     StartWriteData,
-    /// Start a FORMAT TRACK (WRITE ID) transfer: bus should read CHRN from DMA and format.
+    /// Start FORMAT TRACK (WRITE ID).
     StartFormatTrack,
-    /// Start a SCAN transfer: bus should arm sectors and compare host data.
+    /// Start a SCAN command.
     StartScan,
     /// Raise the interrupt for a ready line change that the ready polling
     /// reported.
@@ -116,9 +109,7 @@ pub struct Upd765aFdcState {
     pub control: u8,
     /// Previous control register value (for edge detection).
     pub prev_control: u8,
-    /// Current command byte (full byte, including flags).
-    pub command_byte: u8,
-    /// Current command index (low 5 bits).
+    /// Current command (low 5 bits of the command byte).
     pub command: u8,
     /// Active command type during execution.
     pub active_command: FdcCommand,
@@ -172,8 +163,6 @@ pub struct Upd765aFdcState {
     pub sector_hd_us: u8,
     /// Drive on the unit select lines. Every command with a unit number sets it.
     pub selected_drive: u8,
-    /// Current rotational sector counter for READ ID.
-    pub crcn: u8,
     /// Specify SRT (Step Rate Time).
     pub srt: u8,
     /// Specify HUT (Head Unload Time).
@@ -182,7 +171,7 @@ pub struct Upd765aFdcState {
     pub hlt: u8,
     /// Specify ND (Non-DMA mode).
     pub nd: bool,
-    /// Terminal count - set by the bus when DMA TC fires during a data transfer.
+    /// Whether a terminal count arrived during the active data command.
     pub tc: bool,
     /// Bitmask of equipped drives (bit per drive 0-3).
     pub drive_equipped: u8,
@@ -201,8 +190,7 @@ pub struct Upd765aFdcState {
     pub drive_ready_reported: u8,
     /// Whether the ready polling waits for the first polling after a reset.
     pub ready_polling_held: bool,
-    /// Non-DMA (PIO) execution-phase data FIFO (one sector at a time). Unused on
-    /// the DMA path; only touched while `exec_pio` is set.
+    /// Bytes of the current sector in the execution phase.
     pub exec_buf: Vec<u8>,
     /// Next byte to serve (read) or accept (write) in `exec_buf`.
     pub exec_index: usize,
@@ -218,11 +206,6 @@ pub struct Upd765aFdcState {
     pub scan_condition_held: bool,
     /// Whether all compared bytes of the current SCAN sector are equal.
     pub scan_bytes_equal: bool,
-    /// Handling of the current sector by the active data command.
-    pub sector_outcome: SectorOutcome,
-    /// Whether the active command skipped a sector because of its data address
-    /// mark. ST2 reports it as Control Mark.
-    pub mark_skipped: bool,
     /// Last byte that passed through the data register in either direction.
     pub data_latch: u8,
     /// Whether the chip is in standby.
@@ -340,11 +323,6 @@ pub const ST1_OVERRUN: u8 = 0x10;
 
 /// ST1 bit 5: DE (Data Error) - CRC error in the ID or data field.
 pub const ST1_DATA_ERROR: u8 = 0x20;
-
-/// Bytes of an MFM track from the end of a data field to the end of the next
-/// ID field: the data CRC, the gap 3 of a 256-byte format, the sync bytes, the
-/// ID address mark, the ID and its CRC.
-pub const SECTOR_ID_DISTANCE_BYTES: u64 = 2 + 54 + 12 + 4 + 4 + 2;
 
 /// ST2 bit 0: MD (Missing Address Mark in Data Field).
 pub const ST2_MISSING_DATA_ADDRESS_MARK: u8 = 0x01;
@@ -489,7 +467,6 @@ impl Upd765aFdc {
                 status: MSR_RQM,
                 control: 0,
                 prev_control: 0,
-                command_byte: 0,
                 command: 0,
                 active_command: FdcCommand::None,
                 params: [0; 9],
@@ -516,7 +493,6 @@ impl Upd765aFdc {
                 hd_us: 0,
                 sector_hd_us: 0,
                 selected_drive: 0,
-                crcn: 0,
                 srt: 0,
                 hut: 0,
                 hlt: 0,
@@ -536,8 +512,6 @@ impl Upd765aFdc {
                 exec_pio: false,
                 exec_dma: false,
                 scan_condition_held: false,
-                sector_outcome: SectorOutcome::default(),
-                mark_skipped: false,
                 scan_bytes_equal: false,
                 data_latch: 0,
                 standby: false,
@@ -643,12 +617,6 @@ impl Upd765aFdc {
         reported
     }
 
-    /// Moves a drive's seek status into the busy-command waiting latch.
-    pub fn defer_drive_status(&mut self, drive: usize) {
-        self.state.drive_st0_waiting[drive] = self.state.drive_st0[drive];
-        self.state.drive_st0[drive] = 0;
-    }
-
     /// Reports whether a seek status is waiting for later delivery.
     pub fn has_waiting_drive_status(&self) -> bool {
         self.state
@@ -717,8 +685,7 @@ impl Upd765aFdc {
     }
 
     /// Whether the forced-ready (FRY) control bit is asserted. When set, the
-    /// drive presents as ready regardless of disk presence, so a data command
-    /// on an empty drive fails on missing address marks rather than "not ready".
+    /// drive presents as ready regardless of disk presence.
     pub fn forced_ready(&self) -> bool {
         self.state.control & CTRL_FORCED_READY != 0
     }
@@ -796,7 +763,7 @@ impl Upd765aFdc {
     }
 
     /// Writes the data register (command/parameter bytes).
-    /// Returns an [`FdcAction`] indicating what the bus should do.
+    /// Returns the [`FdcAction`] that the byte starts.
     pub fn write_data(&mut self, value: u8) -> FdcAction {
         if self.reset_held || self.state.standby {
             return FdcAction::None;
@@ -807,7 +774,6 @@ impl Upd765aFdc {
             FdcPhase::Idle => {
                 self.state.interrupt_pending = false;
                 let cmd_index = (value & CMD_INDEX_MASK) as usize;
-                self.state.command_byte = value;
                 self.state.command = value & CMD_INDEX_MASK;
                 self.state.params_received = 0;
                 self.state.params_expected = CMD_PARAMS[cmd_index];
@@ -885,7 +851,7 @@ impl Upd765aFdc {
         }
     }
 
-    /// Called by the bus with READ ID result. Sets up result bytes.
+    /// Sets C/H/R/N of the result phase to the ID that READ ID found.
     pub fn provide_read_id(&mut self, c: u8, h: u8, r: u8, n: u8) {
         self.state.c = c;
         self.state.h = h;
@@ -893,7 +859,7 @@ impl Upd765aFdc {
         self.state.n = n;
     }
 
-    /// Called by the bus when DMA terminal count fires.
+    /// Signals the terminal count.
     pub fn signal_terminal_count(&mut self) {
         self.state.tc = true;
     }
@@ -952,16 +918,6 @@ impl Upd765aFdc {
     /// interrupt line.
     pub fn pio_byte_ready(&self) -> bool {
         self.pio_active() && self.state.status & MSR_RQM != 0
-    }
-
-    /// Returns whether the current PIO sector's FIFO is exhausted.
-    pub fn pio_sector_done(&self) -> bool {
-        self.state.exec_index >= self.state.exec_len
-    }
-
-    /// Returns the accumulated PIO write bytes for the current sector.
-    pub fn take_pio_write_buf(&self) -> &[u8] {
-        &self.state.exec_buf[..self.state.exec_len]
     }
 
     /// Begins a DMA-paced READ execution: loads one sector's bytes into the
@@ -1060,30 +1016,9 @@ impl Upd765aFdc {
     }
 
     /// Returns whether a SCAN ends at the current sector: the sector meets the
-    /// condition, its mark or its defect ends the command, or it is the last
-    /// one.
+    /// condition or it is the last one.
     pub fn scan_ends_at_sector(&self) -> bool {
-        (self.execution_sector_done() && self.scan_sector_satisfied())
-            || self.state.sector_outcome.ends_command
-            || self.at_last_sector()
-    }
-
-    /// Completes a SCAN with the verdict of the current sector. An error of the
-    /// sector replaces the verdict.
-    pub fn complete_scan(&mut self) {
-        let outcome = self.state.sector_outcome;
-        if outcome.abnormal {
-            self.end_command_at_sector();
-            return;
-        }
-        let verdict = self.end_scan_at_sector(outcome.ends_command);
-        self.complete_success_with_status(outcome.st1, outcome.st2 | verdict);
-    }
-
-    /// Completes a SCAN at a terminal count before the first byte of a sector.
-    /// C/H/R name that sector.
-    pub fn complete_scan_before_data(&mut self) {
-        self.complete_success_with_status(0, ST2_SCAN_NOT_SATISFIED);
+        (self.execution_sector_done() && self.scan_sector_satisfied()) || self.at_last_sector()
     }
 
     /// Ends a SCAN at the current sector and returns the ST2 bits of its
@@ -1123,11 +1058,6 @@ impl Upd765aFdc {
         self.state.scan_bytes_equal &= disk_byte == host_byte;
     }
 
-    /// Completes a data command successfully, filling the 7-byte result buffer.
-    pub fn complete_success(&mut self) {
-        self.complete_success_with_status(0x00, 0x00);
-    }
-
     /// Completes a data command with normal termination (IC=00) but with the
     /// given ST1/ST2 status bits set. Used for conditions the host inspects
     /// without the command failing, such as a deleted-data control mark.
@@ -1135,7 +1065,7 @@ impl Upd765aFdc {
         // ST0: normal termination (IC=00), head, drive.
         self.state.result[0] = self.state.sector_hd_us & HD_US_MASK;
         self.state.result[1] = st1;
-        self.state.result[2] = st2 | self.skipped_mark_status();
+        self.state.result[2] = st2;
         self.state.result[3] = self.state.c;
         self.state.result[4] = self.state.h;
         self.state.result[5] = self.state.r;
@@ -1152,22 +1082,13 @@ impl Upd765aFdc {
         self.state.result[0] =
             ST0_ABNORMAL_TERMINATION | st0_extra | (self.state.hd_us & HD_US_MASK);
         self.state.result[1] = st1;
-        self.state.result[2] = st2 | self.skipped_mark_status();
+        self.state.result[2] = st2;
         self.state.result[3] = self.state.c;
         self.state.result[4] = self.state.h;
         self.state.result[5] = self.state.r;
         self.state.result[6] = self.state.n;
         self.state.interrupt_pending = true;
         self.enter_result(7);
-    }
-
-    /// Returns the ST2 bits of the sectors the active command skipped.
-    fn skipped_mark_status(&self) -> u8 {
-        if self.state.mark_skipped {
-            ST2_CONTROL_MARK
-        } else {
-            0
-        }
     }
 
     /// Returns whether the current sector is the last one this command will
@@ -1234,8 +1155,7 @@ impl Upd765aFdc {
     }
 
     /// Whether the active read command is READ DIAGNOSTIC (READ TRACK), which
-    /// transfers every sector of the track in physical order rather than the
-    /// single sector named by C/H/R.
+    /// transfers every sector of the track in physical order.
     pub fn is_read_track(&self) -> bool {
         self.state.command == CMD_READ_DIAGNOSTIC
     }
@@ -1290,7 +1210,6 @@ impl Upd765aFdc {
         self.state.phase = FdcPhase::Idle;
         self.state.status = MSR_RQM;
         self.state.command = 0;
-        self.state.command_byte = 0;
         self.state.active_command = FdcCommand::None;
         self.state.params_received = 0;
         self.state.params_expected = 0;
@@ -1466,53 +1385,10 @@ impl Upd765aFdc {
         FdcAction::StartSeek { drive, target }
     }
 
-    /// Completes SEEK or RECALIBRATE at once: the cylinder and the head move
-    /// to the target, the track 0 signal follows the new cylinder, and the
-    /// Seek End status is pending. RECALIBRATE issues at most 77 step pulses
-    /// (255 on the uPD72065). A head beyond that ends short of track 0 with
-    /// Equipment Check. A unit without a drive never raises the track 0
-    /// signal and ends RECALIBRATE with Equipment Check as well.
-    pub fn complete_seek_at_once(&mut self, drive: usize, target: SeekTarget) {
-        let drive = drive & usize::from(HD_US_DRIVE_MASK);
-        let equipped = self.state.drive_equipped & (1u8 << drive) != 0;
-        match target {
-            SeekTarget::Cylinder(cylinder) => {
-                self.state.drive_cylinder[drive] = cylinder;
-                self.state.drive_st0[drive] = ST0_SEEK_END | (drive as u8);
-            }
-            SeekTarget::TrackZero => {
-                let position = self.state.drive_cylinder[drive];
-                let limit = self.recalibrate_step_limit;
-                if !equipped {
-                    self.state.drive_cylinder[drive] = 0;
-                    self.state.drive_st0[drive] = ST0_ABNORMAL_TERMINATION
-                        | ST0_SEEK_END
-                        | ST0_EQUIPMENT_CHECK
-                        | (drive as u8);
-                } else if position > limit {
-                    self.state.drive_cylinder[drive] = position - limit;
-                    self.state.drive_st0[drive] = ST0_ABNORMAL_TERMINATION
-                        | ST0_SEEK_END
-                        | ST0_EQUIPMENT_CHECK
-                        | (drive as u8);
-                } else {
-                    self.state.drive_cylinder[drive] = 0;
-                    self.state.drive_st0[drive] = ST0_SEEK_END | (drive as u8);
-                }
-            }
-        }
-        self.set_track_zero_line(drive, equipped && self.state.drive_cylinder[drive] == 0);
-        self.state.interrupt_pending = true;
-        self.poll_ready_lines();
-    }
-
-    /// Selects the head and the drive of a data command, which has not met a
-    /// sector yet.
+    /// Selects the head and the drive of a data command.
     fn select_head_and_drive(&mut self, hd_us: u8) {
         self.state.hd_us = hd_us;
         self.state.sector_hd_us = hd_us;
-        self.state.sector_outcome = SectorOutcome::default();
-        self.state.mark_skipped = false;
     }
 
     /// Extracts C/H/R/N/EOT/GPL/DTL from data command parameters.
@@ -1739,40 +1615,6 @@ impl FloppyController {
         save_state::MediaManifest::new(bindings)
     }
 
-    /// Inserts a floppy disk image into the specified drive (0-3) at machine
-    /// cycle `now`. Returns the presence changes, see
-    /// [`Self::insert_drive_backed`].
-    pub fn insert_drive(
-        &mut self,
-        drive: usize,
-        image: FloppyImage,
-        path: Option<PathBuf>,
-        now: u64,
-        delay_cycles: u64,
-    ) -> PresenceEdges {
-        self.insert_drive_backed(drive, image, path.into(), now, delay_cycles)
-    }
-
-    /// Inserts a floppy disk image with the requested backing at machine cycle
-    /// `now`. The disk in the drive leaves first. The new disk is present at
-    /// once at power-on or with a zero `delay_cycles`, and arrives after
-    /// `delay_cycles` otherwise. Returns the presence changes.
-    pub fn insert_drive_backed(
-        &mut self,
-        drive: usize,
-        image: FloppyImage,
-        backing: common::MediaBacking,
-        now: u64,
-        delay_cycles: u64,
-    ) -> PresenceEdges {
-        self.insert_mounted(
-            drive,
-            crate::floppy::mounted_from_backing(image, backing),
-            now,
-            delay_cycles,
-        )
-    }
-
     /// Inserts a mounted floppy into the specified drive (0-3) at machine
     /// cycle `now`. The disk in the drive leaves first. The new disk is
     /// present at once at power-on or with a zero `delay_cycles`, and arrives
@@ -1810,16 +1652,6 @@ impl FloppyController {
             .get(drive)?
             .as_ref()
             .map(MountedFloppy::image_bytes)
-    }
-
-    /// Ejects the floppy disk from the specified drive, flushing if dirty. A
-    /// disk on its way never arrives. Returns the presence changes.
-    pub fn eject_drive(&mut self, drive: usize) -> PresenceEdges {
-        let (mounted, edges) = self.take_drive(drive);
-        if let Some(mounted) = mounted {
-            mounted.eject();
-        }
-        edges
     }
 
     /// Takes the mounted floppy out of the specified drive without a flush.
@@ -2020,17 +1852,6 @@ impl FloppyController {
             .find_readable_sector_slot_on_track_index(track_index, c, h, r, n)
     }
 
-    /// Returns the full sector record at the given rotational index on a track.
-    pub fn sector_at_index(
-        &self,
-        drive: usize,
-        track_index: usize,
-        sector_index: usize,
-    ) -> Option<&D88Sector> {
-        self.reachable(drive)
-            .and_then(|mounted| mounted.image().sector_at_index(track_index, sector_index))
-    }
-
     /// Writes sector data and its data address mark, deleted or normal, to
     /// the sector C/H/R/N on a track of the specified drive. A read-only disk
     /// keeps its data. Returns `false` if the drive is empty or the track of a
@@ -2090,25 +1911,6 @@ impl FloppyController {
         written
     }
 
-    /// Formats a track on the specified drive. Replaces the track's sectors
-    /// with new ones described by `chrn` entries, filled with `fill_byte`.
-    /// `mfm` names the recording mode of the track. Formatting a mounted disk
-    /// records a drive access.
-    pub fn format_track(
-        &mut self,
-        drive: usize,
-        track_index: usize,
-        chrn: &[(u8, u8, u8, u8)],
-        data_n: u8,
-        fill_byte: u8,
-        mfm: bool,
-    ) {
-        if let Some(mounted) = self.reachable_mut(drive) {
-            mounted.format_track(track_index, chrn, data_n, fill_byte, mfm, &[]);
-            self.access.record();
-        }
-    }
-
     /// Formats the track under a head of a drive with the track pitch
     /// `drive_pitch`. The arguments after it and the access record are those of
     /// [`FloppyController::format_track`].
@@ -2136,13 +1938,6 @@ impl FloppyController {
             );
             self.access.record();
         }
-    }
-
-    /// Returns the number of sectors on a track for the specified drive.
-    pub fn sector_count(&self, drive: usize, track_index: usize) -> usize {
-        self.reachable(drive)
-            .map(|mounted| mounted.image().sector_count(track_index))
-            .unwrap_or(0)
     }
 
     /// Reads a single sector by LBA, given the floppy geometry parameters.
@@ -2194,16 +1989,6 @@ impl FloppyController {
             data,
             false,
         )
-    }
-
-    /// Returns the sector size for the given drive (from track 0, sector 0).
-    pub fn sector_size_for_drive(&self, drive: usize) -> Option<u16> {
-        let size_code = self
-            .reachable(drive)?
-            .image()
-            .sector_at_index(0, 0)?
-            .size_code;
-        Some(128u16 << size_code)
     }
 
     /// Sets both FDCs to the PC-98 post-ITF boot state. The caller sets the SPECIFY timing.
@@ -2270,10 +2055,10 @@ impl save_state::RestoreTarget for FloppyController {
 
 #[cfg(test)]
 mod tests {
-    use common::temporary::TemporaryFile;
+    use common::{MediaBacking, temporary::TemporaryFile};
 
     use super::*;
-    use crate::floppy::{d88::D88MediaType, test_support::build_mode_tracks};
+    use crate::floppy::{d88::D88MediaType, mounted_from_backing, test_support::build_mode_tracks};
 
     fn single_sector_floppy_image(fill: u8) -> FloppyImage {
         let sector = crate::floppy::D88Sector {
@@ -2305,7 +2090,12 @@ mod tests {
             floppy.set_fdc_media(media);
             for insert in [false, true] {
                 if insert {
-                    floppy.insert_drive(0, single_sector_floppy_image(0x55), None, 0, 0);
+                    floppy.insert_mounted(
+                        0,
+                        mounted_from_backing(single_sector_floppy_image(0x55), MediaBacking::Ram),
+                        0,
+                        0,
+                    );
                 }
                 assert!(floppy.interface_answers(0) && floppy.interface_answers(1));
                 assert_eq!(floppy.interface_density(0), MediaDensity::High);
@@ -2429,7 +2219,7 @@ mod tests {
         fdc.read_data();
         assert!(fdc.at_last_sector());
         assert!(fdc.advance_sector());
-        fdc.complete_success();
+        fdc.complete_success_with_status(0, 0);
         assert_eq!(
             result_bytes(&mut fdc),
             [ST0_HEAD_ADDRESS | 0x01, 0, 0, 5, 0, 1, 3]
@@ -2451,7 +2241,7 @@ mod tests {
         let mut fdc = multi_track_read_at_end_of_side_0();
         assert!(!fdc.advance_sector());
         fdc.begin_execution_read(&[0x00]);
-        fdc.complete_success();
+        fdc.complete_success_with_status(0, 0);
         assert_eq!(result_bytes(&mut fdc), [0x01, 0, 0, 4, 1, 1, 3]);
     }
 
@@ -2493,7 +2283,7 @@ mod tests {
     }
 
     #[test]
-    fn recalibrate_starts_a_seek_and_completes_at_once() {
+    fn recalibrate_starts_a_seek() {
         let mut fdc = Upd765aFdc::new();
         fdc.state.drive_cylinder[0] = 10;
 
@@ -2512,57 +2302,8 @@ mod tests {
             "the cylinder is 10 until the seek steps"
         );
         assert_eq!(fdc.state.drive_st0[0], 0);
-        fdc.complete_seek_at_once(0, SeekTarget::TrackZero);
-
-        assert_eq!(fdc.state.drive_cylinder[0], 0);
-        assert_eq!(fdc.state.drive_st0[0], 0x20);
         assert_eq!(fdc.state.phase, FdcPhase::Idle);
         assert_eq!(fdc.read_status() & MSR_DB, 0x01);
-    }
-
-    #[test]
-    fn recalibrate_default_limit_is_unchanged_for_normal_positions() {
-        // PC-98 regression pin: recalibrating from any cylinder within the
-        // default 77-step limit reaches track 0 with the unchanged ST0.
-        let mut fdc = Upd765aFdc::new();
-        fdc.state.drive_cylinder[1] = 77;
-
-        fdc.write_data(0x07);
-        fdc.write_data(0x01);
-        fdc.complete_seek_at_once(1, SeekTarget::TrackZero);
-        assert_eq!(fdc.state.drive_cylinder[1], 0);
-        assert_eq!(fdc.state.drive_st0[1], ST0_SEEK_END | 0x01);
-    }
-
-    #[test]
-    fn recalibrate_over_limit_sets_equipment_check() {
-        let mut fdc = Upd765aFdc::new();
-        fdc.state.drive_cylinder[0] = 100;
-
-        fdc.write_data(0x07);
-        fdc.write_data(0x00);
-        fdc.complete_seek_at_once(0, SeekTarget::TrackZero);
-        assert_eq!(fdc.state.drive_cylinder[0], 23);
-        assert_eq!(
-            fdc.state.drive_st0[0],
-            ST0_ABNORMAL_TERMINATION | ST0_SEEK_END | ST0_EQUIPMENT_CHECK
-        );
-    }
-
-    #[test]
-    fn recalibrate_of_a_unit_without_a_drive_sets_equipment_check() {
-        let mut fdc = Upd765aFdc::new_upd72065();
-        fdc.state.drive_equipped = 0x03;
-
-        fdc.write_data(0x07);
-        fdc.write_data(0x02);
-        fdc.complete_seek_at_once(2, SeekTarget::TrackZero);
-        assert_eq!(fdc.state.drive_cylinder[2], 0);
-        assert_eq!(
-            fdc.state.drive_st0[2],
-            ST0_ABNORMAL_TERMINATION | ST0_SEEK_END | ST0_EQUIPMENT_CHECK | 0x02
-        );
-        assert_eq!(fdc.state.track_zero_lines & 0x04, 0);
     }
 
     #[test]
@@ -2671,9 +2412,9 @@ mod tests {
             for value in host {
                 fdc.write_data(value);
             }
-            fdc.complete_scan();
             assert_eq!(
-                fdc.state.result[2], expected_st2,
+                fdc.end_scan_at_sector(false),
+                expected_st2,
                 "{command:#04X} {disk:02X?} {host:02X?}"
             );
         }
@@ -2710,7 +2451,7 @@ mod tests {
     }
 
     #[test]
-    fn seek_starts_a_seek_and_completes_at_once() {
+    fn seek_starts_a_seek() {
         let mut fdc = Upd765aFdc::new();
         let action = fdc.write_data(0x0F); // Seek
         assert_eq!(action, FdcAction::None);
@@ -2723,10 +2464,8 @@ mod tests {
                 target: SeekTarget::Cylinder(42)
             }
         );
-        fdc.complete_seek_at_once(1, SeekTarget::Cylinder(42));
-
-        assert_eq!(fdc.state.drive_cylinder[1], 42);
-        assert_eq!(fdc.state.drive_st0[1], 0x21);
+        assert_eq!(fdc.state.drive_cylinder[1], 0);
+        assert_eq!(fdc.state.drive_st0[1], 0);
         assert_eq!(fdc.read_status() & MSR_DB, 0x02);
     }
 
@@ -2736,7 +2475,7 @@ mod tests {
         fdc.state.drive_equipped = 0x0F;
         fdc.write_data(0x07);
         fdc.write_data(0x02); // Drive 2
-        fdc.complete_seek_at_once(2, SeekTarget::TrackZero);
+        fdc.state.drive_st0[2] = ST0_SEEK_END | 0x02;
         assert_eq!(fdc.read_status() & MSR_DB, 0x04);
 
         // Now Sense Interrupt Status.
@@ -2753,16 +2492,12 @@ mod tests {
     }
 
     #[test]
-    fn deferred_seek_keeps_drive_busy_until_sense_interrupt_status_takes_it() {
+    fn waiting_seek_status_keeps_drive_busy_until_sense_interrupt_status_takes_it() {
         let mut fdc = Upd765aFdc::new();
         fdc.write_data(CMD_SEEK);
         fdc.write_data(0x01);
         fdc.write_data(42);
-        fdc.complete_seek_at_once(1, SeekTarget::Cylinder(42));
-        fdc.defer_drive_status(1);
-
-        assert_eq!(fdc.state.drive_st0[1], 0);
-        assert_eq!(fdc.state.drive_st0_waiting[1], ST0_SEEK_END | 0x01);
+        fdc.state.drive_st0_waiting[1] = ST0_SEEK_END | 0x01;
         assert_eq!(fdc.read_status() & MSR_DB, 0x02);
 
         assert!(fdc.release_waiting_drive_statuses());
@@ -2823,11 +2558,11 @@ mod tests {
         fdc.write_data(CMD_SENSE_DRIVE_STATUS);
         fdc.write_data(0x00);
         assert_eq!(fdc.read_data() & ST3_TRACK_0, 0);
-        fdc.complete_seek_at_once(0, SeekTarget::Cylinder(0));
+        fdc.set_track_zero_line(0, true);
         fdc.write_data(CMD_SENSE_DRIVE_STATUS);
         fdc.write_data(0x00);
         assert_eq!(fdc.read_data() & ST3_TRACK_0, ST3_TRACK_0);
-        fdc.complete_seek_at_once(0, SeekTarget::Cylinder(5));
+        fdc.set_track_zero_line(0, false);
         fdc.write_data(CMD_SENSE_DRIVE_STATUS);
         fdc.write_data(0x00);
         assert_eq!(fdc.read_data() & ST3_TRACK_0, 0);
@@ -3060,7 +2795,7 @@ mod tests {
         fdc.state.r = 1;
         fdc.state.n = 3;
 
-        fdc.complete_success();
+        fdc.complete_success_with_status(0, 0);
 
         assert_eq!(fdc.state.phase, FdcPhase::Result);
         assert!(fdc.state.interrupt_pending);
@@ -3230,7 +2965,12 @@ mod tests {
         let parsed = FloppyImage::from_d88_bytes(&first_bytes).unwrap();
 
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, parsed, Some(path.clone()), 0, 0);
+        controller.insert_mounted(
+            0,
+            mounted_from_backing(parsed, MediaBacking::WriteThrough(path.clone())),
+            0,
+            0,
+        );
 
         let pattern = [0x7Au8; 128];
         assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &pattern, false));
@@ -3249,7 +2989,12 @@ mod tests {
         let first_path = first_path_file.path().to_path_buf();
 
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, first_image, Some(first_path.clone()), 0, 0);
+        controller.insert_mounted(
+            0,
+            mounted_from_backing(first_image, MediaBacking::WriteThrough(first_path.clone())),
+            0,
+            0,
+        );
 
         let pattern = [0x55u8; 128];
         assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &pattern, false));
@@ -3258,7 +3003,15 @@ mod tests {
         let second_path_file =
             TemporaryFile::new("fdc_test", "image.d88", &second_image.to_bytes());
         let second_path = second_path_file.path().to_path_buf();
-        controller.insert_drive(0, second_image, Some(second_path.clone()), 0, 0);
+        controller.insert_mounted(
+            0,
+            mounted_from_backing(
+                second_image,
+                MediaBacking::WriteThrough(second_path.clone()),
+            ),
+            0,
+            0,
+        );
 
         let raw = std::fs::read(&first_path).unwrap();
         let reparsed = FloppyImage::from_d88_bytes(&raw).unwrap();
@@ -3282,7 +3035,7 @@ mod tests {
             assert_eq!(fdc.read_data(), expected);
             assert_eq!(fdc.read_status() & MSR_RQM, 0, "RQM clears after the byte");
         }
-        assert!(fdc.pio_sector_done());
+        assert!(fdc.execution_sector_done());
         // No byte to release past the end.
         fdc.pio_release_byte();
         assert_eq!(fdc.read_status() & MSR_RQM, 0);
@@ -3316,8 +3069,8 @@ mod tests {
             assert_eq!(fdc.write_data(byte), FdcAction::None);
             assert_eq!(fdc.read_status() & MSR_RQM, 0);
         }
-        assert!(fdc.pio_sector_done());
-        assert_eq!(fdc.take_pio_write_buf(), &[0xAA, 0xBB, 0xCC]);
+        assert!(fdc.execution_sector_done());
+        assert_eq!(fdc.execution_write_buf(), &[0xAA, 0xBB, 0xCC]);
     }
 
     #[test]
@@ -3333,7 +3086,7 @@ mod tests {
         fdc.state.h = 0;
         fdc.state.r = 1;
         fdc.state.n = 3;
-        fdc.complete_success();
+        fdc.complete_success_with_status(0, 0);
         assert!(!fdc.pio_active(), "completion clears the PIO arm");
         assert_eq!(fdc.read_data(), 0x00, "result ST0");
     }
@@ -3341,8 +3094,13 @@ mod tests {
     #[test]
     fn controller_state_restores_electronics_and_retains_media_writes() {
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
-        controller.fdc_640k_mut().state.command_byte = 0x46;
+        controller.insert_mounted(
+            0,
+            mounted_from_backing(single_sector_floppy_image(0x11), MediaBacking::Ram),
+            0,
+            0,
+        );
+        controller.fdc_640k_mut().state.command = 0x06;
         controller.fdc_640k_mut().state.phase = FdcPhase::Execution;
         let encoded = save_state::encode_runtime_state(&controller.capture_state().unwrap());
         let state =
@@ -3350,10 +3108,10 @@ mod tests {
 
         let replacement = [0x7Cu8; 128];
         assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &replacement, false));
-        controller.fdc_640k_mut().state.command_byte = 0;
+        controller.fdc_640k_mut().state.command = 0;
         controller.restore_state(state).unwrap();
 
-        assert_eq!(controller.fdc_640k().state.command_byte, 0x46);
+        assert_eq!(controller.fdc_640k().state.command, 0x06);
         assert_eq!(
             controller.read_sector_data(0, 0, 0, 0, 1, 0).unwrap(),
             replacement
@@ -3363,11 +3121,21 @@ mod tests {
     #[test]
     fn controller_state_rejects_different_mounted_media() {
         let mut source = FloppyController::new();
-        source.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
+        source.insert_mounted(
+            0,
+            mounted_from_backing(single_sector_floppy_image(0x11), MediaBacking::Ram),
+            0,
+            0,
+        );
         let state = source.capture_state().unwrap();
 
         let mut target = FloppyController::new();
-        target.insert_drive(0, single_sector_floppy_image(0x22), None, 0, 0);
+        target.insert_mounted(
+            0,
+            mounted_from_backing(single_sector_floppy_image(0x22), MediaBacking::Ram),
+            0,
+            0,
+        );
         assert!(target.restore_state(state).is_err());
     }
 
@@ -3378,12 +3146,19 @@ mod tests {
         let path = file.path().to_path_buf();
 
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, original, Some(path.clone()), 0, 0);
-        let state = controller.capture_state().unwrap();
-        controller.insert_drive(
+        controller.insert_mounted(
             0,
-            single_sector_floppy_image(0x7C),
-            Some(path.clone()),
+            mounted_from_backing(original, MediaBacking::WriteThrough(path.clone())),
+            0,
+            0,
+        );
+        let state = controller.capture_state().unwrap();
+        controller.insert_mounted(
+            0,
+            mounted_from_backing(
+                single_sector_floppy_image(0x7C),
+                MediaBacking::WriteThrough(path.clone()),
+            ),
             0,
             0,
         );
@@ -3397,13 +3172,18 @@ mod tests {
                 .all(|byte| *byte == 0x7C)
         );
 
-        controller.eject_drive(0);
+        controller.take_drive(0);
     }
 
     #[test]
     fn a_taken_floppy_keeps_its_writes_in_another_drive() {
         let mut controller = FloppyController::new();
-        controller.insert_drive(1, single_sector_floppy_image(0x11), None, 0, 0);
+        controller.insert_mounted(
+            1,
+            mounted_from_backing(single_sector_floppy_image(0x11), MediaBacking::Ram),
+            0,
+            0,
+        );
         assert!(controller.write_sector_data(1, 0, 0, 0, 1, 0, &[0x22; 128], false));
 
         let (mounted, _) = controller.take_drive(1);
@@ -3424,7 +3204,12 @@ mod tests {
     #[test]
     fn sector_read_records_drive_access_until_taken() {
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
+        controller.insert_mounted(
+            0,
+            mounted_from_backing(single_sector_floppy_image(0x11), MediaBacking::Ram),
+            0,
+            0,
+        );
         assert!(!controller.take_drive_access());
 
         assert!(controller.read_sector_data(0, 0, 0, 0, 1, 0).is_some());
@@ -3433,24 +3218,31 @@ mod tests {
     }
 
     #[test]
-    fn sector_write_and_format_record_drive_access() {
+    fn sector_write_records_drive_access() {
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
+        controller.insert_mounted(
+            0,
+            mounted_from_backing(single_sector_floppy_image(0x11), MediaBacking::Ram),
+            0,
+            0,
+        );
 
         assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &[0x22; 128], false));
         assert!(controller.take_drive_access());
         assert!(controller.write_sector_at(0, 0, 0, &[0x33; 128], false));
         assert!(controller.take_drive_access());
-        controller.format_track(0, 0, &[(0, 0, 1, 0)], 0, 0xE5, true);
-        assert!(controller.take_drive_access());
     }
 
     #[test]
-    fn sector_lookups_and_missing_sectors_record_no_drive_access() {
+    fn missing_sectors_record_no_drive_access() {
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
+        controller.insert_mounted(
+            0,
+            mounted_from_backing(single_sector_floppy_image(0x11), MediaBacking::Ram),
+            0,
+            0,
+        );
 
-        assert!(controller.sector_at_index(0, 0, 0).is_some());
         assert!(controller.read_sector_data(0, 0, 0, 0, 9, 0).is_none());
         assert!(!controller.write_sector_data(1, 0, 0, 0, 1, 0, &[0; 128], false));
         assert!(!controller.take_drive_access());
@@ -3462,7 +3254,7 @@ mod tests {
         const WRITTEN: [u8; 256] = [0x77; 256];
         let mut controller = FloppyController::new();
         let image = build_mode_tracks(&[&[(true, 5, 1, 0x35)], &[], &[(true, 1, 1, 0x32)]]);
-        controller.insert_drive(0, image, None, 0, 0);
+        controller.insert_mounted(0, mounted_from_backing(image, MediaBacking::Ram), 0, 0);
 
         for track_index in [0, 1, 3, 4] {
             let slot = controller.find_readable_sector_slot(0, track_index, 0, 0, 1, 1);
@@ -3488,13 +3280,18 @@ mod tests {
         let image = single_sector_floppy_image(0x11);
         let file = TemporaryFile::new("fdc_access", "image.d88", &image.to_bytes());
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, image, Some(file.path().to_path_buf()), 0, 0);
+        controller.insert_mounted(
+            0,
+            mounted_from_backing(image, MediaBacking::WriteThrough(file.path().to_path_buf())),
+            0,
+            0,
+        );
         assert!(controller.write_sector_data(0, 0, 0, 0, 1, 0, &[0x22; 128], false));
         assert!(controller.take_drive_access());
         controller.flush_all_drives().expect("flush succeeds");
         let state = controller.capture_state().unwrap();
         controller.restore_state(state).unwrap();
-        controller.eject_drive(0);
+        controller.take_drive(0);
 
         assert!(!controller.take_drive_access());
     }
@@ -3508,11 +3305,15 @@ mod tests {
     #[test]
     fn disk_on_its_way_stays_out_of_reach_until_it_arrives() {
         let mut controller = FloppyController::new();
-        controller.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
-        let edges = controller.insert_drive(
+        controller.insert_mounted(
             0,
-            single_sector_floppy_image(0x22),
-            None,
+            mounted_from_backing(single_sector_floppy_image(0x11), MediaBacking::Ram),
+            0,
+            0,
+        );
+        let edges = controller.insert_mounted(
+            0,
+            mounted_from_backing(single_sector_floppy_image(0x22), MediaBacking::Ram),
             RUNTIME_CYCLE,
             DELAY_CYCLES,
         );
@@ -3547,10 +3348,9 @@ mod tests {
     #[test]
     fn arrival_raises_the_write_protect_line_of_a_read_only_disk() {
         let mut controller = FloppyController::new();
-        controller.insert_drive_backed(
+        controller.insert_mounted(
             1,
-            single_sector_floppy_image(0x11),
-            common::MediaBacking::ReadOnly,
+            mounted_from_backing(single_sector_floppy_image(0x11), MediaBacking::ReadOnly),
             RUNTIME_CYCLE,
             DELAY_CYCLES,
         );
@@ -3565,7 +3365,7 @@ mod tests {
             0x02
         );
 
-        let edges = controller.eject_drive(1);
+        let (_, edges) = controller.take_drive(1);
         assert!(edges.removed(1));
         assert_eq!(controller.fdc_1mb().state.drive_write_protected & 0x02, 0);
     }
@@ -3573,10 +3373,9 @@ mod tests {
     #[test]
     fn controller_state_keeps_a_disk_on_its_way() {
         let mut controller = FloppyController::new();
-        controller.insert_drive(
+        controller.insert_mounted(
             0,
-            single_sector_floppy_image(0x11),
-            None,
+            mounted_from_backing(single_sector_floppy_image(0x11), MediaBacking::Ram),
             RUNTIME_CYCLE,
             DELAY_CYCLES,
         );
@@ -3596,7 +3395,12 @@ mod tests {
     #[test]
     fn controller_state_rejects_presence_without_mounted_media() {
         let mut source = FloppyController::new();
-        source.insert_drive(0, single_sector_floppy_image(0x11), None, 0, 0);
+        source.insert_mounted(
+            0,
+            mounted_from_backing(single_sector_floppy_image(0x11), MediaBacking::Ram),
+            0,
+            0,
+        );
         let mut state = source.capture_state().unwrap();
         let empty = FloppyController::new();
         state.media = empty.media_manifest().unwrap();

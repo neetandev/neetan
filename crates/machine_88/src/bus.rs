@@ -848,13 +848,6 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.current_cycle
     }
 
-    /// Returns a read-only snapshot reference to the disk FDC state.
-    ///
-    /// Intended for integration tests and debugging long-running disk workflows.
-    pub fn fdc_state(&self) -> &device::upd765a_fdc::Upd765aFdcState {
-        &self.fdc.state
-    }
-
     /// Returns the cycle of the next scheduled event, if any.
     pub fn next_event_cycle(&self) -> Option<u64> {
         if self.next_event_cycle == u64::MAX {

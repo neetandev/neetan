@@ -1,14 +1,15 @@
 //! Shared test-only helpers for the controller modules.
 
 use super::{
-    RotationalTiming, WD17XX_PLATFORM_FM_TOWNS, WD17XX_PLATFORM_X1, Wd17xxFdc, Wd17xxOutcome,
+    DriveMode, RotationalTiming, WD17XX_PLATFORM_FM_TOWNS, WD17XX_PLATFORM_X1, Wd17xxFdc,
+    Wd17xxOutcome,
 };
 use crate::{
     floppy::{
         FloppyImage, MountedFloppy,
         d88::{D88Disk, D88MediaType, D88Sector},
     },
-    floppy_drive::{DriveModel, FD1155D_DUAL_SPEED},
+    floppy_drive::{DriveModel, FD1155D_DUAL_SPEED, disk_access::AccessMode},
 };
 
 /// Controller that transfers single bytes.
@@ -113,6 +114,19 @@ pub(super) fn controller_with_drive<const PLATFORM: u8>(
     fdc.insert(0, mounted, 0, 0);
     fdc.set_motor(true, 0);
     fdc
+}
+
+/// Selects the access mode of all drives at cycle `now`.
+pub(super) fn set_access_mode<const PLATFORM: u8>(
+    fdc: &mut Wd17xxFdc<PLATFORM>,
+    access_mode: AccessMode,
+    now: u64,
+) {
+    let drive_modes = fdc.drive_modes.map(|mode| DriveMode {
+        access_mode,
+        ..mode
+    });
+    fdc.select_drive_modes(drive_modes, now);
 }
 
 /// Writes `command` at cycle `now` and runs its tasks until the controller

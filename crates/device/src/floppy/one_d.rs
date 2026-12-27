@@ -191,10 +191,7 @@ mod tests {
     fn roundtrip_after_sector_mutation() {
         let mut expected = build_pattern_image();
         let mut disk = from_bytes(&expected).unwrap();
-        disk.find_sector_on_track_index_mut(78, 39, 0, 4, SIZE_CODE)
-            .unwrap()
-            .data
-            .fill(0xCC);
+        disk.sector_at_index_mut(78, 3).unwrap().data.fill(0xCC);
         let offset = 39 * 16 * 256 + 3 * 256;
         expected[offset..offset + 256].fill(0xCC);
         assert_eq!(to_bytes(&disk), expected);

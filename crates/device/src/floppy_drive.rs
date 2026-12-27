@@ -1067,11 +1067,6 @@ impl FloppyDrive {
         self.spindle.stop_motor(now);
     }
 
-    /// Returns the cylinder under the head at `now`.
-    pub fn cylinder_at(&self, now: u64) -> u8 {
-        self.cylinder_of(self.rotor_at(now))
-    }
-
     /// Returns the cylinder on which the head comes to rest after the step
     /// pulses so far.
     pub fn resting_cylinder(&self) -> u8 {
@@ -1510,12 +1505,17 @@ mod tests {
         (count - 1) * period
     }
 
+    /// Returns the cylinder under the head at `now`.
+    fn cylinder_at(drive: &FloppyDrive, now: u64) -> u8 {
+        drive.cylinder_of(drive.rotor_at(now))
+    }
+
     #[test]
     fn carriage_follows_pulses_at_the_rotor_step_time() {
         let mut drive = FloppyDrive::spinning(FD1155D);
         let period = FD1155D.rotor_step_time_nanoseconds;
         let last = pulse_inward(&mut drive, 5, period);
-        assert_eq!(drive.cylinder_at(last), 5);
+        assert_eq!(cylinder_at(&drive, last), 5);
         assert_eq!(drive.resting_cylinder(), 5);
         assert_eq!(drive.settle_until(), last + FD1155D.step_settle_nanoseconds);
     }
@@ -1527,16 +1527,16 @@ mod tests {
         for time in [0, 1_000_000, 2_000_000] {
             drive.step_pulse(time, StepDirection::Inward);
         }
-        assert_eq!(drive.cylinder_at(0), 1);
-        assert_eq!(drive.cylinder_at(period - 1), 1, "the second step waits");
-        assert_eq!(drive.cylinder_at(period), 2);
+        assert_eq!(cylinder_at(&drive, 0), 1);
+        assert_eq!(cylinder_at(&drive, period - 1), 1, "the second step waits");
+        assert_eq!(cylinder_at(&drive, period), 2);
         assert_eq!(drive.resting_cylinder(), 2, "the third pulse is lost");
         assert_eq!(
             drive.settle_until(),
             period + FD1155D.step_settle_nanoseconds
         );
         drive.step_pulse(period, StepDirection::Inward);
-        assert_eq!(drive.cylinder_at(2 * period), 3);
+        assert_eq!(cylinder_at(&drive, 2 * period), 3);
     }
 
     #[test]
@@ -1553,7 +1553,7 @@ mod tests {
                 drive.step_pulse(time, direction);
             }
             let period = model.rotor_step_time_nanoseconds;
-            assert_eq!(drive.cylinder_at(period - 1), 11);
+            assert_eq!(cylinder_at(&drive, period - 1), 11);
             assert_eq!(drive.resting_cylinder(), 10);
             let last_step = model.stepper_steps_per_cylinder - 1;
             assert_eq!(
@@ -1662,10 +1662,10 @@ mod tests {
         }
         assert_eq!(drive.resting_cylinder(), 0);
         drive.step_pulse(10 * period, StepDirection::Inward);
-        assert_eq!(drive.cylinder_at(11 * period), 1);
+        assert_eq!(cylinder_at(&drive, 11 * period), 1);
         let mut drive = FloppyDrive::spinning(FD1155D);
         let last = pulse_inward(&mut drive, u64::from(FD1155D.last_cylinder) + 2, period);
-        assert_eq!(drive.cylinder_at(last), FD1155D.last_cylinder);
+        assert_eq!(cylinder_at(&drive, last), FD1155D.last_cylinder);
         drive.place_head(200);
         assert_eq!(drive.resting_cylinder(), FD1155D.last_cylinder);
     }
@@ -1747,8 +1747,8 @@ mod tests {
             let last = pulse_inward(&mut drive, 30, period);
             let arrival = last + period / 2;
             assert_eq!(drive.resting_cylinder(), 30);
-            assert_eq!(drive.cylinder_at(arrival - 1), 29);
-            assert_eq!(drive.cylinder_at(arrival), 30);
+            assert_eq!(cylinder_at(&drive, arrival - 1), 29);
+            assert_eq!(cylinder_at(&drive, arrival), 30);
             assert_eq!(
                 drive.settle_until(),
                 arrival + model.step_settle_nanoseconds

@@ -138,11 +138,6 @@ impl FloppyPresence {
         drive < MAX_DRIVES && self.arriving & (1 << drive) != 0
     }
 
-    /// Returns whether `drive` holds a disk, present or on its way.
-    pub const fn holds_media(&self, drive: usize) -> bool {
-        self.present(drive) || self.arriving(drive)
-    }
-
     /// Returns the machine cycle at which the disks on their way arrive.
     pub const fn arrival_cycle(&self) -> Option<u64> {
         self.arrival_cycle
@@ -204,7 +199,6 @@ mod tests {
         assert!(edges.is_empty());
         assert!(!presence.present(0));
         assert!(presence.arriving(0));
-        assert!(presence.holds_media(0));
         let arrival = RUNTIME_CYCLE + DELAY_CYCLES;
         assert_eq!(presence.arrival_cycle(), Some(arrival));
 
@@ -256,7 +250,7 @@ mod tests {
         presence.insert(0, RUNTIME_CYCLE, DELAY_CYCLES);
         let edges = presence.eject(0);
         assert!(edges.is_empty(), "a disk on its way leaves unseen");
-        assert!(!presence.holds_media(0));
+        assert!(!presence.present(0) && !presence.arriving(0));
         assert_eq!(presence.arrival_cycle(), None);
         assert!(
             presence

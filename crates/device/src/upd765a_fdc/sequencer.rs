@@ -780,8 +780,9 @@ impl FdcSequencer {
     /// field in progress: the sector keeps its rate up to its end. A command that
     /// waits for a disk starts its search. A command whose drive lost the ready
     /// signal ends with Not Ready. The interrupt code of abnormal termination in
-    /// this status is an assumption. [`Self::follow_removal`] handles a disk that left the drive under the
-    /// forced ready signal. During a standby the command keeps its state.
+    /// this status is an assumption. [`Self::follow_removal`] handles a disk that
+    /// left the drive under the forced ready signal. During a standby the command
+    /// keeps its state.
     pub fn follow_spindle(
         &mut self,
         now: u64,

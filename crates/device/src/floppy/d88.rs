@@ -653,7 +653,7 @@ impl D88Disk {
     ///
     /// Some protected dumps place logical tracks at non-canonical pointer
     /// indices. This method preserves physical-track locality by searching
-    /// outward from `track_index` instead of globally.
+    /// outward from `track_index`.
     pub fn find_sector_near_track_index(
         &self,
         track_index: usize,
@@ -801,24 +801,6 @@ impl D88Disk {
         }
         let idx = sector_index % track.sectors.len();
         Some(&mut track.sectors[idx])
-    }
-
-    /// Finds the sector matching C/H/R/N on the given track index, returning a mutable reference.
-    pub fn find_sector_on_track_index_mut(
-        &mut self,
-        track_index: usize,
-        cylinder: u8,
-        head: u8,
-        record: u8,
-        size_code: u8,
-    ) -> Option<&mut D88Sector> {
-        let track = self.tracks.get_mut(track_index)?.as_mut()?;
-        track.sectors.iter_mut().find(|sector| {
-            sector.cylinder == cylinder
-                && sector.head == head
-                && sector.record == record
-                && sector.size_code == size_code
-        })
     }
 
     /// Locates which track index holds a sector matching C/H/R/N,
@@ -1142,30 +1124,6 @@ impl D88Disk {
                 track.index_slot = source.index_slot;
             }
         }
-    }
-
-    /// Returns the slots of the sectors on a track that are recorded in MFM or
-    /// in FM, in the order in which they pass the head after the index.
-    pub fn slots_in_mode_from_index(&self, track_index: usize, mfm: bool) -> Vec<usize> {
-        self.slots_from_index(track_index)
-            .filter(|&slot| {
-                self.sector_at_index(track_index, slot)
-                    .is_some_and(|sector| sector.recorded_in_mfm() == mfm)
-            })
-            .collect()
-    }
-
-    /// Returns the slots of the sectors on a track that are recorded in MFM or in
-    /// FM, in the order of the image file.
-    pub fn slots_in_mode(&self, track_index: usize, mfm: bool) -> Vec<usize> {
-        let sectors = self
-            .tracks
-            .get(track_index)
-            .and_then(Option::as_ref)
-            .map_or(&[][..], |track| track.sectors.as_slice());
-        (0..sectors.len())
-            .filter(|&slot| sectors[slot].recorded_in_mfm() == mfm)
-            .collect()
     }
 
     fn find_track_end(offsets: &[u32; TRACK_MAX], current: u32, disk_size: u32) -> usize {
@@ -1648,12 +1606,12 @@ mod tests {
     }
 
     #[test]
-    fn find_sector_mut_modifies_data() {
+    fn sector_at_index_mut_modifies_data() {
         let sector_data = vec![0xAA; 1024];
         let image = build_test_d88(0x20, &[(0, 0, 1, 3, &sector_data)]);
         let mut disk = D88Disk::from_bytes(&image).unwrap();
 
-        let sector = disk.find_sector_on_track_index_mut(0, 0, 0, 1, 3).unwrap();
+        let sector = disk.sector_at_index_mut(0, 0).unwrap();
         sector.data[0] = 0xBB;
 
         let sector = disk.find_sector(0, 0, 1, 3).unwrap();
@@ -1929,33 +1887,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn slots_in_mode_hide_the_sectors_of_the_other_mode() {
-        let mixed = build_mode_track(&[(false, 1, 0, 0), (true, 1, 3, 0), (true, 2, 3, 0)]);
-        assert_eq!(mixed.slots_in_mode(0, false), [0]);
-        assert_eq!(mixed.slots_in_mode(0, true), [1, 2]);
-        let single = build_mode_track(&[(true, 1, 0, 0), (true, 2, 0, 0)]);
-        assert_eq!(single.slots_in_mode(0, true), [0, 1]);
-        assert!(single.slots_in_mode(0, false).is_empty());
-        assert!(single.slots_in_mode(1, true).is_empty());
-        for (disk, track_index, mfm) in [(&mixed, 0, false), (&mixed, 0, true), (&single, 1, true)]
-        {
-            assert_eq!(
-                disk.slots_in_mode_from_index(track_index, mfm),
-                disk.slots_in_mode(track_index, mfm)
-            );
-        }
-    }
-
-    #[test]
-    fn slots_in_mode_of_a_rotated_track_begin_at_the_index_or_in_the_file() {
-        let sectors = [2, 3, 1].map(|record| (true, record, 0, 0));
-        let rotated = build_mode_track(&sectors);
-        assert_eq!(rotated.slots_in_mode(0, true), [0, 1, 2]);
-        assert_eq!(rotated.slots_in_mode_from_index(0, true), [2, 0, 1]);
-        assert!(rotated.slots_in_mode_from_index(0, false).is_empty());
     }
 
     /// Returns the record numbers of a track in the order from the index.

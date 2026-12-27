@@ -7,8 +7,7 @@
 //! to that window.
 //!
 //! Transfers are exposed as address/byte lists so the owning bus performs the
-//! actual memory accesses; a block-transfer helper (`address` / `transfer_length`
-//! / `advance`) supports consumers that stream a whole device operation at once.
+//! actual memory accesses.
 
 /// Register offsets within the 16-byte port window (`port & REGISTER_OFFSET_MASK`).
 const REGISTER_OFFSET_MASK: u16 = 0x0F;
@@ -299,19 +298,6 @@ impl Upd71071Dma {
         self.state.channels[channel].terminal_count = true;
     }
 
-    /// Records a block transfer of `bytes` on a channel, at most
-    /// [`Upd71071Dma::transfer_length`]: advances the current address, lowers the
-    /// count by one for each byte, and latches terminal count when the count ran
-    /// out. Consumers that stream a whole device operation in one go
-    /// (rather than driving [`transfer_write_to_memory`]) use this to resync the
-    /// register state.
-    pub fn advance(&mut self, channel: usize, bytes: usize) {
-        let channel = &mut self.state.channels[channel];
-        channel.current_address = channel.current_address.wrapping_add(bytes as u32);
-        channel.terminal_count |= bytes > usize::from(channel.current_count);
-        channel.current_count = channel.current_count.wrapping_sub(bytes as u16);
-    }
-
     /// Performs a device-to-memory transfer: consumes `data` and returns the
     /// (address, byte) writes the bus must apply, plus whether terminal count was
     /// reached. Word transfers advance the address by two per count decrement. A
@@ -537,30 +523,6 @@ mod tests {
         let address = dma.address(2);
         assert_eq!(dma.transfer_byte(2), None);
         assert_eq!(dma.address(2), address);
-    }
-
-    /// `advance` adds the transferred bytes to the address (32-bit wrap), lowers
-    /// the count by them, and latches terminal count when the count runs out.
-    #[test]
-    fn advance_updates_address_and_count() {
-        let mut dma = Upd71071Dma::new();
-        dma.write(0x01, 0x02);
-        dma.write(0x04, 0xFE);
-        dma.write(0x05, 0xFF);
-        dma.write(0x06, 0xFF);
-        dma.write(0x07, 0xFF); // address 0xFFFFFFFE
-        dma.write(0x02, 0xFF);
-        dma.write(0x03, 0x03); // count 0x03FF
-
-        dma.advance(2, 4);
-        assert_eq!(dma.address(2), 0x0000_0002); // wrapped within 32 bits
-        assert_eq!(dma.state.channels[2].current_count, 0x03FB);
-        assert!(!dma.terminal_count(2));
-
-        dma.advance(2, 0x03FC);
-        assert_eq!(dma.address(2), 0x0000_03FE);
-        assert_eq!(dma.state.channels[2].current_count, 0xFFFF);
-        assert!(dma.terminal_count(2));
     }
 
     /// The mask register round-trips its full byte; the initialize reset bit

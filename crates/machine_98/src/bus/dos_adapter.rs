@@ -540,11 +540,12 @@ impl CdromIo for DosDiskIo<'_> {
 
 #[cfg(test)]
 mod tests {
+    use common::MediaBacking;
     use device::{
         disk::{HddSizeType, blank_hdd_image},
         floppy::{
             D88MediaType, FddType, FloppyContainer, FloppyImage, blank_floppy_image_bytes,
-            d88::D88Disk,
+            d88::D88Disk, mounted_from_backing,
         },
     };
     use step_synthesis::{Clock, Rate};
@@ -610,7 +611,7 @@ mod tests {
         check: impl FnOnce(&mut DosDiskIo),
     ) {
         let mut floppy = FloppyController::new();
-        floppy.insert_drive(1, image, None, 0, 0);
+        floppy.insert_mounted(1, mounted_from_backing(image, MediaBacking::Ram), 0, 0);
         let mut sasi = SasiController::new();
         let mut ide = IdeController::new(CYCLE_CLOCK);
         check(&mut DosDiskIo {

@@ -1,10 +1,7 @@
 //! Result status of a READ, WRITE or SCAN whose sector the track does not have.
 
 use super::{ST1_MISSING_ADDRESS_MARK, ST1_NO_DATA, ST2_BAD_CYLINDER, ST2_WRONG_CYLINDER};
-use crate::floppy::{
-    FloppyImage,
-    d88::{D88Sector, SectorDefect},
-};
+use crate::floppy::d88::{D88Sector, SectorDefect};
 
 /// C, H, R and N of an ID field.
 pub type SectorIdentifier = (u8, u8, u8, u8);
@@ -59,109 +56,41 @@ pub(super) fn search_status(
     }
 }
 
-/// Returns ST1 and ST2 of a search for `target` on a track that does not have
-/// it. The controller reads only the IDs in the recording mode of the command.
-pub fn missing_sector_status(
-    image: &FloppyImage,
-    track_index: usize,
-    mfm: bool,
-    target: SectorIdentifier,
-) -> (u8, u8) {
-    let identifiers = (0..image.sector_count(track_index))
-        .filter_map(|slot| image.sector_at_index(track_index, slot))
-        .filter(|sector| sector.recorded_in_mfm() == mfm)
-        .map(|sector| (sector_identifier(sector), identifier_readable(sector)));
-    search_status(identifiers, target)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::floppy::d88::{
-        D88_SINGLE_DENSITY_FLAG, D88_STATUS_NO_ID_ADDRESS_MARK, D88Disk, D88MediaType,
-    };
 
     /// Wanted sector of the searches.
     const TARGET: SectorIdentifier = (2, 0, 9, 1);
 
-    /// Returns a disk with a track 4 of the given IDs, recording flags and
-    /// status bytes.
-    fn disk(sectors: &[(SectorIdentifier, u8, u8)]) -> FloppyImage {
-        let track = sectors
-            .iter()
-            .map(
-                |&((cylinder, head, record, size_code), mfm_flag, status)| D88Sector {
-                    cylinder,
-                    head,
-                    record,
-                    size_code,
-                    sector_count: sectors.len() as u16,
-                    mfm_flag,
-                    deleted: 0x00,
-                    status,
-                    reserved: [0; 5],
-                    data: vec![0; 256],
-                    source_offset: None,
-                },
-            )
-            .collect();
-        let mut tracks = vec![None; 4];
-        tracks.push(Some(track));
-        FloppyImage::from_d88(D88Disk::from_tracks(
-            String::new(),
-            false,
-            D88MediaType::Disk2D,
-            tracks,
-        ))
-    }
-
     #[test]
-    fn status_follows_the_ids_of_the_track() {
-        const FM: u8 = D88_SINGLE_DENSITY_FLAG;
-        const NO_MARK: u8 = D88_STATUS_NO_ID_ADDRESS_MARK;
+    fn status_follows_the_passed_ids() {
         const WRONG: u8 = ST2_WRONG_CYLINDER;
         const BAD: u8 = ST2_WRONG_CYLINDER | ST2_BAD_CYLINDER;
 
-        for (sectors, expected) in [
+        for (identifiers, expected) in [
             (vec![], (ST1_MISSING_ADDRESS_MARK, 0)),
-            (vec![((2, 0, 1, 1), 0, 0)], (ST1_NO_DATA, 0)),
-            (vec![((2, 1, 9, 1), 0, 0)], (ST1_NO_DATA, 0)),
-            (vec![((2, 0, 9, 2), 0, 0)], (ST1_NO_DATA, 0)),
-            (vec![((5, 0, 9, 1), 0, 0)], (ST1_NO_DATA, WRONG)),
-            (vec![((0xFF, 0, 9, 1), 0, 0)], (ST1_NO_DATA, BAD)),
+            (vec![((2, 0, 1, 1), true)], (ST1_NO_DATA, 0)),
+            (vec![((2, 1, 9, 1), true)], (ST1_NO_DATA, 0)),
+            (vec![((2, 0, 9, 2), true)], (ST1_NO_DATA, 0)),
+            (vec![((5, 0, 9, 1), true)], (ST1_NO_DATA, WRONG)),
+            (vec![((0xFF, 0, 9, 1), true)], (ST1_NO_DATA, BAD)),
             (
-                vec![((2, 0, 1, 1), 0, 0), ((5, 0, 2, 1), 0, 0)],
+                vec![((2, 0, 1, 1), true), ((5, 0, 2, 1), true)],
                 (ST1_NO_DATA, WRONG),
             ),
-            (vec![((2, 0, 1, 1), FM, 0)], (ST1_MISSING_ADDRESS_MARK, 0)),
+            (vec![((2, 0, 1, 1), false)], (ST1_MISSING_ADDRESS_MARK, 0)),
             (
-                vec![(TARGET, FM, 0), ((2, 0, 1, 1), 0, 0)],
+                vec![((2, 0, 1, 1), false), ((2, 0, 2, 1), true)],
                 (ST1_NO_DATA, 0),
             ),
             (
-                vec![((2, 0, 1, 1), 0, 0), ((5, 0, 2, 1), FM, 0)],
-                (ST1_NO_DATA, 0),
-            ),
-            (
-                vec![((2, 0, 1, 1), FM, 0), ((2, 0, 2, 1), 0, NO_MARK)],
-                (ST1_MISSING_ADDRESS_MARK, 0),
-            ),
-            (
-                vec![((2, 0, 1, 1), 0, NO_MARK)],
-                (ST1_MISSING_ADDRESS_MARK, 0),
-            ),
-            (
-                vec![((2, 0, 1, 1), 0, NO_MARK), ((2, 0, 2, 1), 0, 0)],
-                (ST1_NO_DATA, 0),
-            ),
-            (
-                vec![((2, 0, 1, 1), 0, 0), (TARGET, 0, NO_MARK)],
+                vec![((2, 0, 1, 1), true), (TARGET, false)],
                 (ST1_MISSING_ADDRESS_MARK, 0),
             ),
         ] {
-            let image = disk(&sectors);
-            let status = missing_sector_status(&image, 4, true, TARGET);
-            assert_eq!(status, expected, "{sectors:?}");
+            let status = search_status(identifiers.iter().copied(), TARGET);
+            assert_eq!(status, expected, "{identifiers:?}");
         }
     }
 }

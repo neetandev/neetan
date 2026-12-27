@@ -443,8 +443,11 @@ mod tests {
         assert_eq!(Bus::read_byte(bus, DMA_BUFFER_ADDRESS + 511), 0xAA);
         assert_eq!(
             bus.fdc
-                .read_sector_data(0, 0, 0, 0, 1, 2)
-                .expect("the sector of the new disk")[0],
+                .drive(0)
+                .unwrap()
+                .sector_at_index(0, 0)
+                .expect("the sector of the new disk")
+                .data[0],
             0xAA
         );
         assert_ne!(

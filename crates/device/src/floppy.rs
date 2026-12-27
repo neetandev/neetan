@@ -1932,7 +1932,8 @@ mod tests {
         }
     }
 
-    /// Verifies that a FORMAT TRACK that FDI cannot represent leaves the file unchanged and the mount dirty.
+    /// Verifies that a FORMAT TRACK that FDI cannot represent leaves the file
+    /// unchanged and the mount dirty.
     #[test]
     fn mounted_floppy_fdi_incompatible_format_stays_dirty_and_leaves_file_unchanged() {
         let original = build_fdi_2hd();
@@ -2518,7 +2519,8 @@ mod tests {
         assert_eq!(std::fs::read(file.path()).unwrap(), compressed);
     }
 
-    /// Verifies that the changes to a read-only host file make the flush fail and leave the file as it was.
+    /// Verifies that the changes to a read-only host file make the flush fail and
+    /// leave the file as it was.
     #[test]
     fn a_read_only_host_file_makes_the_flush_fail() {
         let original = build_minimal_d88(0x00);

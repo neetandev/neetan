@@ -1,10 +1,10 @@
 //! Integration tests for the AT FDC front-end.
 
+use common::MediaBacking;
 use device::{
-    floppy::FloppyImage,
+    floppy::{FloppyImage, mounted_from_backing},
     upd765a_fdc::{
-        AtFloppyController, AtFloppyRequest, FdcDataRate, FdcPhase, ST0_READY_LINE_CHANGED,
-        ST0_SEEK_END,
+        AtFloppyController, AtFloppyRequest, FdcPhase, ST0_READY_LINE_CHANGED, ST0_SEEK_END,
     },
 };
 
@@ -197,33 +197,20 @@ fn dir_change_latch_over_insert_step_and_motor() {
     fdc.write_dor(DOR_RUNNING, 0);
 
     // Insert latches the change bit until a step with media.
-    fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
+    fdc.insert_mounted(
+        0,
+        mounted_from_backing(image_1440k(), MediaBacking::Ram),
+        POWER_ON_CYCLE,
+        INSERT_DELAY_CYCLES,
+    );
     assert_eq!(fdc.read_dir(), 0xFF);
     fdc.clear_disk_change_on_step(0);
     assert_eq!(fdc.read_dir(), 0x7F);
 
     // Eject latches it again; a step without media does not clear it.
-    fdc.eject_drive(0);
+    fdc.take_drive(0);
     fdc.clear_disk_change_on_step(0);
     assert_eq!(fdc.read_dir(), 0xFF);
-}
-
-#[test]
-fn dsr_and_ccr_select_the_data_rate() {
-    let rates = [
-        FdcDataRate::Rate500Kbps,
-        FdcDataRate::Rate300Kbps,
-        FdcDataRate::Rate250Kbps,
-        FdcDataRate::Rate1Mbps,
-    ];
-    let mut fdc = running_fdc();
-    for (select, rate) in (0u8..).zip(rates) {
-        fdc.write_ccr(select, 0);
-        assert_eq!(fdc.data_rate(), rate);
-        fdc.write_ccr(!select, 0);
-        fdc.write_dsr(select, 0);
-        assert_eq!(fdc.data_rate(), rate);
-    }
 }
 
 #[test]
@@ -254,7 +241,12 @@ fn sense_drive_status_reports_the_selected_drive() {
     let mut fdc = running_fdc();
     let mut image = image_1440k();
     image.write_protected = true;
-    fdc.insert_drive(1, image, None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
+    fdc.insert_mounted(
+        1,
+        mounted_from_backing(image, MediaBacking::Ram),
+        POWER_ON_CYCLE,
+        INSERT_DELAY_CYCLES,
+    );
     for unit in 0..4u8 {
         for (dor, expected) in [
             (0x3C, 0x30),
