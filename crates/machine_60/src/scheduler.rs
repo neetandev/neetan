@@ -20,10 +20,8 @@ pub(crate) enum Event60 {
     KeyScan,
     /// The sub-controller answers a query of the game keys.
     GameKeyReply,
-    /// uPD765A non-DMA data-rate byte pacing tick.
-    FdcDrqByte,
-    /// uPD765A seek/recalibrate completion interrupt.
-    FdcSeekComplete,
+    /// Next step of the uPD765A sequencer: a seek or an execution phase.
+    FdcExecution,
     /// YM2203 FM timer A expiry (SR).
     FmTimerA,
     /// YM2203 FM timer B expiry (SR).
@@ -66,8 +64,7 @@ impl Event60 {
             Self::CassetteByte => pc60::CASSETTE_BYTE,
             Self::KeyScan => pc60::KEYBOARD_SCAN,
             Self::GameKeyReply => pc60::GAME_KEY_REPLY,
-            Self::FdcDrqByte => pc60::FDC_DRQ,
-            Self::FdcSeekComplete => pc60::FDC_SEEK_COMPLETE,
+            Self::FdcExecution => pc60::FDC_EXECUTION,
             Self::FmTimerA => pc60::FM_TIMER_A,
             Self::FmTimerB => pc60::FM_TIMER_B,
             Self::Scanline => pc60::VIDEO_SCANLINE,
@@ -78,7 +75,7 @@ impl Event60 {
     }
 }
 
-const EVENT_COUNT: usize = 13;
+const EVENT_COUNT: usize = 12;
 
 impl Event60 {
     const ALL: [Event60; EVENT_COUNT] = [
@@ -87,8 +84,7 @@ impl Event60 {
         Event60::CassetteByte,
         Event60::KeyScan,
         Event60::GameKeyReply,
-        Event60::FdcDrqByte,
-        Event60::FdcSeekComplete,
+        Event60::FdcExecution,
         Event60::FmTimerA,
         Event60::FmTimerB,
         Event60::Scanline,

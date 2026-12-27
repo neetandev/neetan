@@ -4386,6 +4386,34 @@ mod tests {
         assert_eq!(result_bytes(&mut fdc), [0x00, 0x00, 0x00, 1, 0, 1, 3]);
     }
 
+    /// Sector 2 is not on the track. WRITE DATA of the sectors 1 to 3 stores
+    /// sector 1 and ends at the second index pulse of the search for sector 2.
+    #[test]
+    fn write_ends_at_a_later_missing_sector() {
+        const OTHER_RECORD: u8 = 9;
+        let mut image = patterned_disk();
+        image.sector_at_index_mut(0, 1).unwrap().record = OTHER_RECORD;
+        for opcode in [0x45, 0x49] {
+            let run = run_command(&image, &[opcode, 0x00, 0, 0, 1, 3, 3, 0x35, 0xFF], None);
+            assert_eq!(run.byte_times.len(), SECTOR_BYTES);
+            assert_eq!(run.stored.len(), 1);
+            let stored = &run.stored[0];
+            assert_eq!((stored.track_index, stored.slot), (0, 0));
+            assert_eq!(stored.data, [0x5A; SECTOR_BYTES]);
+            assert_time(
+                run.interrupt,
+                2 * DRIVE.high_density_revolution_nanoseconds
+                    + LATENCIES.write_completion_nanoseconds,
+                "No Data",
+            );
+            let mut fdc = run.fdc;
+            assert_eq!(
+                result_bytes(&mut fdc),
+                [0x40, ST1_NO_DATA, 0x00, 0, 0, 2, 3]
+            );
+        }
+    }
+
     #[test]
     fn write_to_an_id_with_a_crc_error_ends_with_data_error() {
         let image = disk_with_sector(1, 0x00, D88_STATUS_ID_CRC_ERROR);
@@ -4603,6 +4631,48 @@ mod tests {
             result_bytes(&mut fdc),
             [0x40, ST1_END_OF_CYLINDER | ST1_NO_DATA, 0x00, 0, 0, 3, 2]
         );
+    }
+
+    /// A sector with an empty data field counts as a sector. READ DIAGNOSTIC takes
+    /// the CRC and the gap in place of its data. The next ID passes the head during
+    /// this field, and the read goes on with the ID after it. The rows name the
+    /// values of the sectors, EOT, the slots in reading order and ST1.
+    #[test]
+    fn read_diagnostic_passes_sectors_with_an_empty_data_field() {
+        const CRC_BYTES: usize = 2;
+        const FIELD_BYTES: usize = 256;
+        const COMPLETE: u8 = ST1_END_OF_CYLINDER;
+        const PASSED_ID: u8 = ST1_END_OF_CYLINDER | ST1_NO_DATA;
+        for (values, end_of_track, slots, expected_st1) in [
+            ([Some(0x11), None, Some(0x33)], 2, vec![0, 1], COMPLETE),
+            ([Some(0x11), Some(0x22), None], 3, vec![0, 1, 2], COMPLETE),
+            ([Some(0x11), None, Some(0x33)], 3, vec![0, 1, 0], PASSED_ID),
+            ([None, Some(0x22), Some(0x33)], 3, vec![0, 2, 0], PASSED_ID),
+        ] {
+            let sectors: Vec<(u8, u8, Vec<u8>)> = (1..)
+                .zip(values)
+                .map(|(record, value)| {
+                    let data = value.map_or_else(Vec::new, |value| vec![value; FIELD_BYTES]);
+                    (record, 1, data)
+                })
+                .collect();
+            let image = track_disk(&sectors);
+            let command = [0x42, 0x00, 0, 0, 1, 1, end_of_track, 0x1B, 0xFF];
+            let run = run_command(&image, &command, None);
+            let fields: Vec<&[u8]> = run.bytes_read.chunks(FIELD_BYTES).collect();
+            assert_eq!(fields.len(), slots.len());
+            for (field, slot) in fields.into_iter().zip(slots) {
+                match values[slot] {
+                    Some(value) => assert_eq!(field, [value; FIELD_BYTES]),
+                    None => assert!(field[CRC_BYTES..].iter().all(|&byte| byte == MFM_GAP_BYTE)),
+                }
+            }
+            let mut fdc = run.fdc;
+            assert_eq!(
+                result_bytes(&mut fdc),
+                [0x40, expected_st1, 0x00, 0, 0, end_of_track, 1]
+            );
+        }
     }
 
     #[test]
