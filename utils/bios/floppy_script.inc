@@ -9,7 +9,8 @@
 ;
 ;   SS:BP-16  script words, SP points to the next one
 ;   SS:BP+0   state: step, attempts, input byte, FDC interface and timeout
-;   SS:BP+4   AX, BX, CX, DX, BP, ES, DI, SI, DS, then the IRET frame
+;   SS:BP+4   end of the wait for a ready drive in milliseconds
+;   SS:BP+6   AX, BX, CX, DX, BP, ES, DI, SI, DS, then the IRET frame
 ;
 ; A script word holds a value in AL and an operation in AH. A script of eight
 ; words ends with an implied step operation. Operations from
@@ -25,7 +26,7 @@
 ; The Rust side holds the same values in
 ; crates/machine_98/src/bus/bios/floppy_script.rs.
 FLOPPY_SCRIPT_BYTES     equ 16      ; Script area: eight words
-FLOPPY_STATE_BYTES      equ 4       ; Call state below the saved registers
+FLOPPY_STATE_BYTES      equ 6       ; Call state below the saved registers
 FLOPPY_STATE_INPUT      equ 2       ; State byte: result or input register byte
 FLOPPY_STATE_INTERFACE  equ 3       ; State byte: MSR port, bit 0 = timeout
 FLOPPY_PORT_OPERATION   equ 0x10    ; First operation that writes a port
@@ -38,6 +39,7 @@ SLAVE_PIC_MASK_PORT     equ 0x0A    ; Slave PIC IMR
 
 floppy_call_run:
     xor  ax, ax
+    push ax                         ; State: end of the wait for a ready drive
     push ax                         ; State: input byte and interface
     push ax                         ; State: step and attempts
     mov  ds, ax

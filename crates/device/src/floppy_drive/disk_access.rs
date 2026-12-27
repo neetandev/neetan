@@ -1,5 +1,5 @@
-//! Disk access of a floppy controller: the fields that pass under the head, the
-//! wait for them and the loaded head.
+//! Disk access of a floppy controller: the fields that pass under the head and
+//! the wait for them.
 //!
 //! Time is drive time in nanoseconds. A position counts the revolutions of the
 //! spindle in fixed point, as [`Spindle::position_at`] returns it.
@@ -163,50 +163,6 @@ impl DriveWait {
             && self
                 .position
                 .is_none_or(|position| position <= MAX_STATE_TIME_OR_POSITION)
-    }
-}
-
-save_state::runtime_state! {
-/// Loaded head of one of several drives.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeadLoad {
-    /// Drive whose head is loaded.
-    pub loaded_drive: Option<usize>,
-    /// Drive time at which the head settles after it loaded, in nanoseconds.
-    pub settle_until_nanoseconds: u64,
-}}
-
-impl HeadLoad {
-    /// Creates the state with every head unloaded.
-    pub fn unloaded() -> Self {
-        Self {
-            loaded_drive: None,
-            settle_until_nanoseconds: 0,
-        }
-    }
-
-    /// Loads the head of drive number `drive` at `now`.
-    pub fn load(&mut self, drive: usize, now: u64, floppy_drive: &FloppyDrive) {
-        self.loaded_drive = Some(drive);
-        self.settle_until_nanoseconds =
-            now.saturating_add(floppy_drive.head_load_settle_nanoseconds());
-    }
-
-    /// Unloads the head.
-    pub fn unload(&mut self) {
-        self.loaded_drive = None;
-    }
-
-    /// Returns whether the head of drive number `drive` is loaded.
-    pub fn loaded_on(&self, drive: usize) -> bool {
-        self.loaded_drive == Some(drive)
-    }
-
-    /// Returns the drive time from which the head reads: it settled after its
-    /// load and after the last step.
-    pub fn readable_at(&self, floppy_drive: &FloppyDrive) -> u64 {
-        self.settle_until_nanoseconds
-            .max(floppy_drive.settle_until())
     }
 }
 

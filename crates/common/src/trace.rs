@@ -368,6 +368,7 @@ pub mod trace_id {
             AMD98_TIMER => "pc98.amd98.timer",
             KEYBOARD_RECEIVE => "pc98.keyboard.receive",
             PIT_TIMER0_INTERRUPT => "pc98.pit.timer0_interrupt",
+            FLOPPY_READY => "pc98.floppy.ready",
         ]);
         scheduled_catalog!(at, AT, [
             PIT_CHANNEL0 => "at.pit.channel0",
@@ -1437,7 +1438,7 @@ mod tests {
             ("pc60", trace_id::scheduled::PC60, 12),
             ("pc88", trace_id::scheduled::PC88, 9),
             ("pc88va", trace_id::scheduled::PC88VA, 10),
-            ("pc98", trace_id::scheduled::PC98, 30),
+            ("pc98", trace_id::scheduled::PC98, 31),
             ("at", trace_id::scheduled::AT, 18),
             ("fm7", trace_id::scheduled::FM7, 18),
             ("msx", trace_id::scheduled::MSX, 6),

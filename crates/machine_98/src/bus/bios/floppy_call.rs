@@ -183,8 +183,9 @@ const DELAY_FULL_LOOP: u16 = 0x40;
 /// Delay units after a recalibration.
 const DELAY_RECALIBRATION: u16 = 0x10;
 
-/// Ready checks of a motor start.
-const MOTOR_START_CHECKS: u8 = 16;
+/// Longest wait for a ready drive after a motor start or a speed change, in
+/// milliseconds. The slowest drive becomes ready after 505 ms.
+const READY_WAIT_MILLISECONDS: u16 = 600;
 
 /// Control value of the 1 MB interface that enables DMA and the motor.
 const CONTROL_DMA_AND_MOTOR: u8 = 0x18;
@@ -467,6 +468,10 @@ pub(super) enum FloppyStep {
     AwaitMotor,
     /// Selects the access mode, the density and the drive timing.
     SelectDensity,
+    /// Reads the ready signal of a drive that changes its speed.
+    SpeedChange,
+    /// Checks the ready signal of a drive that changes its speed.
+    AwaitSpeed,
     /// Starts a pending recalibration.
     PendingFirst,
     /// Runs the second command of a pending recalibration.
@@ -523,10 +528,12 @@ pub(super) enum FloppyStep {
 
 impl FloppyStep {
     /// All steps in the order of their codes.
-    const ALL: [Self; 29] = [
+    const ALL: [Self; 31] = [
         Self::BeginAttempt,
         Self::AwaitMotor,
         Self::SelectDensity,
+        Self::SpeedChange,
+        Self::AwaitSpeed,
         Self::PendingFirst,
         Self::PendingSecond,
         Self::PendingSettle,
@@ -786,6 +793,15 @@ impl<T: TraceSink> Pc9801Bus<T> {
             FloppyStep::BeginAttempt => self.begin_floppy_attempt(call),
             FloppyStep::AwaitMotor => self.await_floppy_motor(call),
             FloppyStep::SelectDensity => self.select_floppy_density(call),
+            FloppyStep::SpeedChange => {
+                self.start_floppy_ready_wait(call);
+                call.next(FloppyStep::AwaitSpeed);
+            }
+            FloppyStep::AwaitSpeed => {
+                if !self.await_ready_floppy_drive(call) {
+                    call.next(FloppyStep::PendingFirst);
+                }
+            }
             FloppyStep::PendingFirst => {
                 let flag = call.unit_flag();
                 let pending = &mut self.memory.state.ram[PENDING_RECALIBRATIONS];
@@ -935,7 +951,6 @@ impl<T: TraceSink> Pc9801Bus<T> {
             return;
         }
         call.next(FloppyStep::SelectDensity);
-        call.frame.counter = 0;
         if !self.floppy_motor_is_controlled(call.interface) {
             return;
         }
@@ -947,9 +962,22 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         if self.memory.state.ram[DUAL_MODE_EQUIPMENT] & call.unit_flag() == 0 {
             call.script.delay(DELAY_FULL_LOOP);
-            call.read_ready_signal();
+            self.start_floppy_ready_wait(call);
             call.next(FloppyStep::AwaitMotor);
         }
+    }
+
+    /// Returns the emulated time in milliseconds. The value wraps.
+    fn floppy_milliseconds(&self) -> u16 {
+        (self.fdc_now() / 1_000_000) as u16
+    }
+
+    /// Starts the wait for a ready drive and reads the ready signal.
+    fn start_floppy_ready_wait(&self, call: &mut FloppyCall) {
+        call.frame.ready_wait_end = self
+            .floppy_milliseconds()
+            .wrapping_add(READY_WAIT_MILLISECONDS);
+        call.read_ready_signal();
     }
 
     /// Returns whether a call waits for the speed of the motor. The PC-9801RS
@@ -973,23 +1001,33 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
     }
 
-    /// Repeats the ready check until the drive is ready. The 1 MB interface
-    /// then ends the attempt of a function that needs a ready drive. The 640 KB
-    /// interface checks the ready signal again before the function.
-    fn await_floppy_motor(&mut self, call: &mut FloppyCall) {
-        call.frame.counter += 1;
-        if !call.drive_is_ready() {
-            if call.frame.counter < MOTOR_START_CHECKS {
-                call.script.delay(DELAY_FULL_LOOP);
-                call.read_ready_signal();
-                return;
-            }
-            if call.interface == FloppyInterface::High && !call.needs_no_ready_drive() {
-                self.finish_floppy_attempt(call, FDD_RESULT_NOT_READY);
-                return;
-            }
+    /// Repeats the ready check until the drive is ready or the wait ends. Returns
+    /// whether the wait continues.
+    fn await_ready_floppy_drive(&self, call: &mut FloppyCall) -> bool {
+        let wait_end = call.frame.ready_wait_end;
+        let continues =
+            !call.drive_is_ready() && self.floppy_milliseconds().wrapping_sub(wait_end) as i16 <= 0;
+        if continues {
+            call.script.delay(DELAY_FULL_LOOP);
+            call.read_ready_signal();
         }
-        call.frame.counter = 0;
+        continues
+    }
+
+    /// Waits for a ready drive after a motor start. After the wait the 1 MB
+    /// interface ends the attempt of a function that needs a ready drive. The 640
+    /// KB interface checks the ready signal again before the function.
+    fn await_floppy_motor(&mut self, call: &mut FloppyCall) {
+        if self.await_ready_floppy_drive(call) {
+            return;
+        }
+        if !call.drive_is_ready()
+            && call.interface == FloppyInterface::High
+            && !call.needs_no_ready_drive()
+        {
+            self.finish_floppy_attempt(call, FDD_RESULT_NOT_READY);
+            return;
+        }
         call.next(FloppyStep::SelectDensity);
     }
 
@@ -1001,7 +1039,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Selects the access mode and the density of the device type. A density
     /// change resets the FDC, sets the timing of the drives and marks all units
-    /// for a recalibration.
+    /// for a recalibration. A density change can change the speed of every drive
+    /// with several access modes. The first attempt of each unit after the change
+    /// waits until its drive is ready again or the wait ends. Its recalibration
+    /// follows the wait.
     fn select_floppy_density(&mut self, call: &mut FloppyCall) {
         call.next(FloppyStep::PendingFirst);
         if !self.machine_model.has_dual_mode_floppy_drives() {
@@ -1009,10 +1050,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         let device = call.frame.device;
         let access_mode = bios_access_mode(device);
-        if self
-            .floppy_access_mode(call.unit)
-            .is_some_and(|mode| mode != access_mode)
-        {
+        let selected_mode = self.floppy_access_mode(call.unit);
+        let mode_changes = selected_mode.is_some_and(|mode| mode != access_mode);
+        if mode_changes {
             let mode = match access_mode {
                 AccessMode::HighCapacity => ACCESS_MODE_1440K,
                 AccessMode::Standard => 0x00,
@@ -1040,6 +1080,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
         }
         if let Some(timing) = self.take_floppy_timing(call.generation, device, density_changes) {
             call.script.command(CMD_SPECIFY, &timing);
+        }
+        let recalibrates = self.memory.state.ram[PENDING_RECALIBRATIONS] & call.unit_flag() != 0;
+        if mode_changes || recalibrates && selected_mode.is_some() {
+            call.next(FloppyStep::SpeedChange);
         }
     }
 

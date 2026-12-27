@@ -200,7 +200,9 @@ mod tests {
 
             bus.memory.state.ram[results] = 0x20;
             bus.memory.state.ram[flags] = unit_flag;
-            bus.signal_floppy_ready_change(0, true);
+            bus.floppy
+                .interface_fdc_mut(u8::from(!is_1mb))
+                .signal_ready_line_change(0, true);
             bus.drain_fdc_1mb_statuses();
             bus.drain_fdc_640k_statuses();
             assert_eq!(bus.memory.state.ram[results], 0x20);

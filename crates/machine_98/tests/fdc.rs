@@ -536,7 +536,10 @@ fn fdc_floppy_move_reports_not_ready_on_the_source_then_ready_on_the_target() {
     );
     assert!(!machine.bus.floppy_present(0));
 
-    let spun_up_cycle = 2000 + u64::from(machine.bus.cpu_clock_hz());
+    // The drive changes its speed for the disk that arrives.
+    let arrival_cycle = 2000 + u64::from(machine.bus.cpu_clock_hz());
+    machine.bus.set_current_cycle(arrival_cycle);
+    let spun_up_cycle = arrival_cycle + u64::from(machine.bus.cpu_clock_hz());
     machine.bus.set_current_cycle(spun_up_cycle);
     machine.bus.set_current_cycle(spun_up_cycle + 1000);
     assert!(

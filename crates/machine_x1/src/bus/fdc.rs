@@ -19,7 +19,11 @@
 //! while the machine runs arrives after
 //! `floppy_drive::INSERT_DELAY_REVOLUTIONS` revolutions of the drive. The
 //! MB8877 status reads not ready while the selected drive holds no present
-//! disk and while its motor is off and the disk does not turn.
+//! disk and while the drive gives no ready signal.
+//!
+//! The drive interface keeps the motor on for [`MOTOR_OFF_DELAY_NANOSECONDS`]
+//! after the motor bit of the control latch clears. Disk loaders clear the bit
+//! and go on with commands to the drive in this time.
 
 use common::{
     TraceContext, TraceDeviceEvent, TraceEvent, TraceEventKey, TraceField, TraceSink, TraceValue,
@@ -58,6 +62,10 @@ const FLOPPY_REVOLUTIONS_PER_MINUTE: u64 = 300;
 /// Timing of the MB8877 with 5.25-inch drives. The disk turns at 360 rpm for
 /// 2HD and at 300 rpm for 2D and 2DD.
 pub(super) const FDC_TIMING: RotationalTiming = RotationalTiming::fd179x(FD1155D_DUAL_SPEED);
+
+/// Time from the clear of the motor bit until the drive interface stops the
+/// motor, in nanoseconds. The motor signal stays active for about 1.2 s.
+const MOTOR_OFF_DELAY_NANOSECONDS: u64 = 1_200_000_000;
 
 /// Control-latch bit fields at `0x0FFC`.
 const CONTROL_DRIVE_MASK: u8 = 0x03;
@@ -165,7 +173,11 @@ impl<T: TraceSink> X1Bus<T> {
                 self.fdc
                     .select_drive((value & CONTROL_DRIVE_MASK) as usize, now);
                 self.fdc.set_side(u8::from(value & CONTROL_SIDE != 0), now);
-                self.fdc.set_motor(value & CONTROL_MOTOR != 0, now);
+                if value & CONTROL_MOTOR != 0 {
+                    self.fdc.set_motor(true, now);
+                } else if !self.fdc.motor_stop_pending() {
+                    self.fdc.stop_motor_after(MOTOR_OFF_DELAY_NANOSECONDS, now);
+                }
                 self.sync_fdc_schedule();
             }
             _ => {}
@@ -293,6 +305,10 @@ mod tests {
     /// Machine cycle of the disk swap.
     const SWAP_CYCLE: u64 = 1_000;
 
+    /// Machine cycles that cover the time from a motor start or a speed change to
+    /// the ready signal of the drive.
+    const MOTOR_START_CYCLES: u64 = 1_700_000;
+
     /// MB8877 status bit of a drive without a present disk.
     const STATUS_NOT_READY: u8 = 0x80;
 
@@ -343,6 +359,13 @@ mod tests {
         }
     }
 
+    /// Starts the motor of drive 0 and waits until the drive is ready.
+    fn start_motor(bus: &mut X1Bus) {
+        bus.fdc_write(FDC_CONTROL_FM, CONTROL_MOTOR);
+        bus.set_current_cycle(bus.current_cycle() + MOTOR_START_CYCLES);
+        bus.process_events();
+    }
+
     /// Reads sector 1 of drive 0 and returns its first byte, or `None` when
     /// the command transfers no data.
     fn read_first_byte(bus: &mut X1Bus) -> Option<u8> {
@@ -372,6 +395,61 @@ mod tests {
         assert_eq!(arrival_event_cycle(bus), None);
         assert_eq!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
         assert_eq!(read_first_byte(bus), Some(0xAA));
+    }
+
+    #[test]
+    fn the_motor_runs_on_after_its_latch_bit_clears() {
+        let mut bus = X1Bus::new(X1Model::X1, 48_000);
+        bus.insert_floppy_backed(0, single_sector_image(), common::MediaBacking::Ram);
+        start_motor(&mut bus);
+        let delay = u64::from(bus.cpu_clock_hz()) * 6 / 5;
+        let stop = bus.current_cycle();
+        bus.fdc_write(FDC_CONTROL_FM, 0);
+        bus.set_current_cycle(stop + delay / 2);
+        bus.fdc_write(FDC_CONTROL_FM, 0);
+        for (cycle, not_ready) in [(stop + delay - 1, 0), (stop + delay, STATUS_NOT_READY)] {
+            bus.set_current_cycle(cycle);
+            bus.process_events();
+            let status = bus.fdc_read(FDC_STATUS_COMMAND);
+            assert_eq!(status & STATUS_NOT_READY, not_ready, "cycle {cycle}");
+        }
+
+        start_motor(&mut bus);
+        let stop = bus.current_cycle();
+        bus.fdc_write(FDC_CONTROL_FM, 0);
+        bus.set_current_cycle(stop + delay / 2);
+        bus.fdc_write(FDC_CONTROL_FM, CONTROL_MOTOR);
+        bus.set_current_cycle(stop + 2 * delay);
+        bus.process_events();
+        assert_eq!(bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_NOT_READY, 0);
+    }
+
+    #[test]
+    fn a_state_captured_during_the_motor_stop_delay_keeps_the_stop_time() {
+        let mut bus = X1Bus::new(X1Model::X1, 48_000);
+        bus.insert_floppy_backed(0, single_sector_image(), common::MediaBacking::Ram);
+        start_motor(&mut bus);
+        let delay = u64::from(bus.cpu_clock_hz()) * 6 / 5;
+        let stop = bus.current_cycle();
+        bus.fdc_write(FDC_CONTROL_FM, 0);
+        bus.set_current_cycle(stop + delay / 2);
+        bus.process_events();
+        let state = bus
+            .capture_runtime_state()
+            .expect("capture of the bus state");
+        for _ in 0..2 {
+            assert!(bus.fdc.motor_stop_pending());
+            assert_eq!(read_first_byte(&mut bus), Some(0xA5));
+            bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_FORCE_INTERRUPT);
+            for (cycle, not_ready) in [(stop + delay - 1, 0), (stop + delay, STATUS_NOT_READY)] {
+                bus.set_current_cycle(cycle);
+                bus.process_events();
+                let status = bus.fdc_read(FDC_STATUS_COMMAND);
+                assert_eq!(status & STATUS_NOT_READY, not_ready, "cycle {cycle}");
+            }
+            bus.restore_runtime_state(state.clone())
+                .expect("restore of the bus state");
+        }
     }
 
     #[test]
@@ -449,13 +527,13 @@ mod tests {
         let mut bus = X1Bus::new(X1Model::X1Turbo, 48_000);
         let image = filled_image_of(D88MediaType::Disk2HD, 0x5A);
         bus.insert_floppy_backed(0, image, common::MediaBacking::Ram);
-        bus.fdc_write(FDC_CONTROL_FM, CONTROL_MOTOR);
-
         bus.fdc_read(FDC_CONTROL_2HD);
+        start_motor(&mut bus);
         assert_eq!(read_first_byte(&mut bus), Some(0x5A));
 
         bus.fdc_write(FDC_STATUS_COMMAND, COMMAND_FORCE_INTERRUPT);
         bus.fdc_read(FDC_CONTROL_2D);
+        start_motor(&mut bus);
         assert_eq!(read_first_byte(&mut bus), None);
         assert_ne!(
             bus.fdc_read(FDC_STATUS_COMMAND) & STATUS_RECORD_NOT_FOUND,
@@ -467,7 +545,7 @@ mod tests {
     fn guest_sector_read_records_floppy_activity_until_taken() {
         let mut bus = X1Bus::new(X1Model::X1, 48_000);
         bus.insert_floppy_backed(0, single_sector_image(), common::MediaBacking::Ram);
-        bus.fdc_write(FDC_CONTROL_FM, CONTROL_MOTOR);
+        start_motor(&mut bus);
         bus.fdc_write(FDC_SECTOR, 1);
         bus.fdc_write(FDC_STATUS_COMMAND, 0x80);
         assert!(bus.take_drive_activity().is_idle());

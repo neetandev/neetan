@@ -818,11 +818,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
             FLOPPY_REVOLUTIONS_PER_MINUTE,
         );
         self.change_floppy_drives(|bus| {
-            let edges = bus
-                .floppy
+            bus.floppy
                 .insert_mounted(drive, mounted, bus.current_cycle, delay_cycles);
             bus.sync_floppy_arrival_event();
-            bus.signal_floppy_presence_edges(edges);
         });
         self.change_floppy_medium(drive);
         self.invalidate_floppy_drive_caches(drive);
@@ -871,10 +869,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// ready line changes of an eject. A disk on its way never arrives.
     pub fn take_floppy(&mut self, drive: usize) -> Option<device::floppy::MountedFloppy> {
         let mounted = self.change_floppy_drives(|bus| {
-            let (mounted, edges) = bus.floppy.take_drive(drive);
+            let (mounted, _) = bus.floppy.take_drive(drive);
             bus.change_floppy_medium(drive);
             bus.sync_floppy_arrival_event();
-            bus.signal_floppy_presence_edges(edges);
             mounted
         });
         self.invalidate_floppy_drive_caches(drive);
@@ -2619,6 +2616,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             self.dos = restored_dos;
 
             self.sync_floppy_arrival_event();
+            self.sync_floppy_ready_event();
             self.pic.invalidate_irq_cache();
             self.memory.state.font_rom_dirty = true;
             self.mouse_ppi.set_cpu_clock(self.clocks.cpu_clock_hz);
@@ -3180,6 +3178,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     }
                 }
                 Event98::FloppyArrival => self.on_floppy_arrival(),
+                Event98::FloppyReady => self.on_floppy_ready(),
             }
         }
         self.update_next_event_cycle();

@@ -57,7 +57,7 @@ impl Upd765aFdc {
         }
     }
 
-    /// Updates which X68000 drives report ready.
+    /// Sets the drives that send the ready signal.
     pub fn set_drive_ready_mask(&mut self, mask: u8) {
         self.state.drive_has_disk = mask & 0x0F;
     }

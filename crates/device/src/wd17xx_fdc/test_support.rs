@@ -8,7 +8,7 @@ use crate::{
         FloppyImage, MountedFloppy,
         d88::{D88Disk, D88MediaType, D88Sector},
     },
-    floppy_drive::FD1155D_DUAL_SPEED,
+    floppy_drive::{DriveModel, FD1155D_DUAL_SPEED},
 };
 
 /// Controller that transfers single bytes.
@@ -20,9 +20,9 @@ pub(super) type BlockFdc = Wd17xxFdc<WD17XX_PLATFORM_FM_TOWNS>;
 pub(super) const CLOCK_HZ: u32 = 1_000_000;
 /// Machine cycles of one revolution at 300 rpm.
 pub(super) const REVOLUTION: u64 = 200_000;
-/// Cycle of an index pulse at 300 rpm after the spin-up. The spin-up of
-/// 500 ms turns the disk by 1.25 revolutions.
-pub(super) const INDEX_PULSE: u64 = 650_000;
+/// Cycle of an index pulse at 300 rpm after the signal hold. The spin-up of
+/// 10 ms turns the disk as far as 5 ms at full speed.
+pub(super) const INDEX_PULSE: u64 = 5_000 + 3 * REVOLUTION;
 /// Machine cycles of one byte at 250 kbit/s.
 pub(super) const BYTE: u64 = 32;
 
@@ -100,7 +100,15 @@ pub(super) fn two_sector_disk() -> MountedFloppy {
 /// Builds a controller with a running motor and a disk in drive 0. The media
 /// density is double density.
 pub(super) fn controller<const PLATFORM: u8>(mounted: MountedFloppy) -> Wd17xxFdc<PLATFORM> {
-    let timing = RotationalTiming::fd179x(FD1155D_DUAL_SPEED);
+    controller_with_drive(FD1155D_DUAL_SPEED, mounted)
+}
+
+/// Builds the controller of [`controller`] with drives of `model`.
+pub(super) fn controller_with_drive<const PLATFORM: u8>(
+    model: DriveModel,
+    mounted: MountedFloppy,
+) -> Wd17xxFdc<PLATFORM> {
+    let timing = RotationalTiming::fd179x(model);
     let mut fdc = Wd17xxFdc::new(CLOCK_HZ, timing);
     fdc.insert(0, mounted, 0, 0);
     fdc.set_motor(true, 0);

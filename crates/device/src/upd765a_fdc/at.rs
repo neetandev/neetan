@@ -165,11 +165,12 @@ impl AtFloppyController {
         chip.state.drive_equipped = AT_UNITS_EQUIPPED_MASK;
         chip.reset_held = true;
         let mut sequencer = FdcSequencer::new(SequencerTiming::upd765a(&AT_DRIVE_MODEL));
-        sequencer.assert_reset(&mut chip);
+        let mut floppy_drives = std::array::from_fn(|_| FloppyDrive::stopped(AT_DRIVE_MODEL));
+        sequencer.assert_reset(0, &mut chip, &mut floppy_drives);
         Self {
             chip,
             sequencer,
-            floppy_drives: std::array::from_fn(|_| FloppyDrive::stopped(AT_DRIVE_MODEL)),
+            floppy_drives,
             disks: [None, None],
             dor: 0,
             rate: FdcDataRate::Rate250Kbps,
@@ -295,7 +296,8 @@ impl AtFloppyController {
         let previous = std::mem::replace(&mut self.dor, value);
         if previous & DOR_NOT_RESET != 0 && value & DOR_NOT_RESET == 0 {
             self.reset_chip();
-            self.sequencer.assert_reset(&mut self.chip);
+            self.sequencer
+                .assert_reset(now, &mut self.chip, &mut self.floppy_drives);
             self.chip.reset_held = true;
         }
         if previous & DOR_NOT_RESET == 0 && value & DOR_NOT_RESET != 0 {
@@ -342,7 +344,7 @@ impl AtFloppyController {
             self.reset_chip();
             let data_rate = self.controller_data_rate();
             self.sequencer
-                .software_reset(now, &mut self.chip, data_rate);
+                .software_reset(now, &mut self.chip, &mut self.floppy_drives, data_rate);
         }
         self.follow_drives(now);
     }

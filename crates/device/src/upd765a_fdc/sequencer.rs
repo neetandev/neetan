@@ -131,7 +131,7 @@ use crate::{
         CRC_BYTES, FloppyDrive, MAX_STATE_TIME_OR_POSITION, MediaDensity,
         POSITION_UNITS_PER_REVOLUTION, RecordedSector, TrackEncoding, TrackLayout,
         disk_access::{
-            AccessMode, DiskTrack, DriveWait, HeadLoad, index_position, recorded_access_mode,
+            AccessMode, DiskTrack, DriveWait, index_position, recorded_access_mode,
             recorded_density,
         },
     },
@@ -310,8 +310,8 @@ pub struct FdcSequencerState {
     pub seek_slots: [SeekSlotState; DRIVE_COUNT],
     /// Second step pulse that the drive interface owes each drive.
     pub second_pulses: [Option<SecondPulse>; DRIVE_COUNT],
-    /// Loaded head and its settle time.
-    pub head: HeadLoad,
+    /// Drive whose head the controller loads.
+    pub head_loaded_drive: Option<usize>,
     /// Drive time at which the head unloads in nanoseconds.
     pub head_unload_nanoseconds: u64,
     /// Whether the ready polling after a reset release is due.
@@ -492,7 +492,7 @@ impl FdcSequencer {
                 unmatched_bits_per_second: None,
                 seek_slots: std::array::from_fn(|_| SeekSlotState::idle()),
                 second_pulses: std::array::from_fn(|_| None),
-                head: HeadLoad::unloaded(),
+                head_loaded_drive: None,
                 head_unload_nanoseconds: 0,
                 reset_poll_pending: false,
                 reset_poll_nanoseconds: 0,
@@ -555,11 +555,9 @@ impl FdcSequencer {
                 .flatten()
                 .any(|pulse| pulse.due_nanoseconds > MAX_STATE_TIME_OR_POSITION)
             || state
-                .head
-                .loaded_drive
+                .head_loaded_drive
                 .is_some_and(|drive| drive >= DRIVE_COUNT)
             || state.head_unload_nanoseconds > MAX_STATE_TIME_OR_POSITION
-            || state.head.settle_until_nanoseconds > MAX_STATE_TIME_OR_POSITION
             || state.reset_poll_nanoseconds > MAX_STATE_TIME_OR_POSITION
             || state.unmatched_bits_per_second == Some(0)
             || state.search_data_rate == Some(ControllerDataRate::Unmatched(0))
@@ -612,7 +610,7 @@ impl FdcSequencer {
         fresh.status_busy_until_nanoseconds = self.state.status_busy_until_nanoseconds;
         fresh.seek_slots = self.state.seek_slots.clone();
         fresh.second_pulses = self.state.second_pulses.clone();
-        fresh.head = self.state.head.clone();
+        fresh.head_loaded_drive = self.state.head_loaded_drive;
         fresh.head_unload_nanoseconds = self.state.head_unload_nanoseconds;
         fresh.reset_poll_pending = self.state.reset_poll_pending;
         fresh.reset_poll_nanoseconds = self.state.reset_poll_nanoseconds;
@@ -693,6 +691,9 @@ impl FdcSequencer {
             DueItem::ResetPoll => self.poll_after_reset(fdc),
             DueItem::Seek(drive) => self.advance_seek(drive, fdc, medium),
             DueItem::Data => {
+                if self.state.step == SequencerStep::Start {
+                    self.leave_other_head(due, fdc, medium);
+                }
                 let mut active = medium.active(fdc);
                 self.advance_data(fdc, &mut active)
             }
@@ -999,9 +1000,25 @@ impl FdcSequencer {
         fdc.ready_input_held() || fdc.drive_ready(drive)
     }
 
-    /// Returns whether the head is loaded on `drive` at `now`.
-    fn head_loaded_on(&self, drive: usize, now: u64) -> bool {
-        self.state.head.loaded_on(drive) && now < self.state.head_unload_nanoseconds
+    /// Ends the head load at the end of the head unload time, at `now` at the
+    /// latest. The head unload time does not run during a standby.
+    fn unload_head(&mut self, now: u64, drives: &mut [FloppyDrive; DRIVE_COUNT]) {
+        let Some(drive) = self.state.head_loaded_drive.take() else {
+            return;
+        };
+        let counted_until = self.state.standby_since_nanoseconds.unwrap_or(now);
+        let unload = self.state.head_unload_nanoseconds;
+        drives[drive].unload_head(if unload <= counted_until { unload } else { now });
+    }
+
+    /// Ends the head load at the start of a data command at `now` when the head
+    /// unload time is over or when the command selects another drive.
+    fn leave_other_head(&mut self, now: u64, fdc: &Upd765aFdc, medium: &mut SequencerMedium<'_>) {
+        let drive = medium.drive_number(fdc.current_drive());
+        if self.state.head_loaded_drive != Some(drive) || now >= self.state.head_unload_nanoseconds
+        {
+            self.unload_head(now, medium.drives);
+        }
     }
 
     /// Returns the head load time of the active command.
@@ -1171,7 +1188,7 @@ impl FdcSequencer {
     /// loaded on the drive, and starts the first step of the command. A head
     /// that loads waits the head load time of the controller, and the drive
     /// reads after its settle time from the start of the load.
-    fn begin_command(&mut self, fdc: &mut Upd765aFdc, medium: &ActiveMedium<'_>) {
+    fn begin_command(&mut self, fdc: &mut Upd765aFdc, medium: &mut ActiveMedium<'_>) {
         let now = self.state.wait.time_nanoseconds;
         if !medium.ready {
             self.schedule_completion(fdc, now, true, ST0_NOT_READY, 0, 0);
@@ -1180,11 +1197,11 @@ impl FdcSequencer {
         if self.end_protected_write(now, fdc, medium) {
             return;
         }
-        let drive = fdc.current_drive();
-        let head_load = if self.head_loaded_on(drive, now) {
+        let head_load = if self.state.head_loaded_drive.is_some() {
             0
         } else {
-            self.state.head.load(drive, now, medium.drive);
+            self.state.head_loaded_drive = Some(medium.drive_number);
+            medium.drive.load_head(now);
             self.head_load_nanoseconds(fdc)
         };
         self.state.head_unload_nanoseconds = NEVER;
@@ -1313,7 +1330,7 @@ impl FdcSequencer {
             });
 
         let start_position = medium.drive.spindle().position_at(now);
-        let settled = now.max(self.state.head.readable_at(medium.drive));
+        let settled = now.max(medium.drive.readable_at());
         let readable_position = medium.drive.spindle().position_at(settled);
         let deadline = index_position(start_position, index_pulses);
 
@@ -1795,7 +1812,7 @@ impl FdcSequencer {
             fdc.complete_success_with_status(st1, st2);
         }
         let now = self.state.wait.time_nanoseconds;
-        if self.state.head.loaded_drive.is_some() && self.state.head_unload_nanoseconds == NEVER {
+        if self.state.head_loaded_drive.is_some() && self.state.head_unload_nanoseconds == NEVER {
             self.state.head_unload_nanoseconds =
                 now.saturating_add(self.head_unload_nanoseconds(fdc));
         }
@@ -1905,8 +1922,10 @@ mod tests {
     pub(super) const DRIVE: DriveModel = DriveModel {
         spin_up_nanoseconds: 0,
         coast_down_nanoseconds: 0,
+        signal_hold_nanoseconds: 0,
         step_settle_nanoseconds: 0,
         head_load_settle_nanoseconds: 0,
+        head_lift_nanoseconds: 0,
         ..FD1155D
     };
 
@@ -2524,7 +2543,7 @@ mod tests {
         }
         assert!(sequencer.state.wait.held);
         assert_eq!(fdc.state.phase, FdcPhase::Execution);
-        sequencer.assert_reset(&mut fdc);
+        sequencer.assert_reset(0, &mut fdc, ready.drives);
         fdc.write_control(0x80);
         assert_eq!(fdc.state.phase, FdcPhase::Idle);
 
@@ -4039,6 +4058,83 @@ mod tests {
         );
     }
 
+    /// Drive of [`SETTLING_DRIVE`] whose head stays on the disk for a while after a
+    /// head load.
+    const LIFTING_DRIVE: DriveModel = DriveModel {
+        head_lift_nanoseconds: LIFT_NANOSECONDS,
+        ..SETTLING_DRIVE
+    };
+
+    /// Head lift time of [`LIFTING_DRIVE`].
+    const LIFT_NANOSECONDS: u64 = 24_000_000;
+
+    /// Runs a READ ID on a unit select at `start` and returns the drive time of its
+    /// interrupt.
+    fn read_id_at(
+        sequencer: &mut FdcSequencer,
+        fdc: &mut Upd765aFdc,
+        medium: &mut SequencerMedium<'_>,
+        unit: u8,
+        start: u64,
+    ) -> u64 {
+        for byte in [0x4A, unit] {
+            fdc.write_data(byte);
+        }
+        sequencer.start(start, HIGH_DENSITY);
+        let interrupt = run_to_interrupt(sequencer, fdc, medium);
+        result_bytes(fdc);
+        interrupt
+    }
+
+    #[test]
+    fn the_head_of_each_drive_lifts_after_its_own_head_load() {
+        /// Event between two commands on drive 0.
+        #[derive(Debug, Clone, Copy)]
+        enum Event {
+            UnloadTime,
+            OtherDrive,
+            Reset,
+        }
+        let image = patterned_disk();
+        for event in [Event::UnloadTime, Event::OtherDrive, Event::Reset] {
+            for (pause, settles) in [(LIFT_NANOSECONDS - 1, false), (LIFT_NANOSECONDS, true)] {
+                let mut drives = std::array::from_fn(|_| FloppyDrive::spinning(LIFTING_DRIVE));
+                let mut medium = medium(Some(&image), &mut drives);
+                let mut fdc = specified_controller(SPECIFY_DMA);
+                fdc.state.control = CTRL_FORCED_READY;
+                fdc.state.hut = 1;
+                let mut sequencer = FdcSequencer::new(TIMING);
+                let end = read_id_at(&mut sequencer, &mut fdc, &mut medium, 0, 0);
+                let unloaded = match event {
+                    Event::UnloadTime => sequencer.state.head_unload_nanoseconds,
+                    Event::OtherDrive => {
+                        let start = end + 1_000_000;
+                        read_id_at(&mut sequencer, &mut fdc, &mut medium, 1, start);
+                        start + LATENCIES.execution_start_nanoseconds
+                    }
+                    Event::Reset => {
+                        let reset = end + 1_000_000;
+                        sequencer.assert_reset(reset, &mut fdc, medium.drives);
+                        reset
+                    }
+                };
+                let load = unloaded + pause;
+                let settle = medium.drives[0].readable_at();
+                let start = load - LATENCIES.execution_start_nanoseconds;
+                read_id_at(&mut sequencer, &mut fdc, &mut medium, 0, start);
+                assert_eq!(
+                    medium.drives[0].readable_at(),
+                    if settles {
+                        load + SETTLE_NANOSECONDS
+                    } else {
+                        settle
+                    },
+                    "{event:?} {pause}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn corrupt_states_fail_validation() {
         let fdc = Upd765aFdc::new();
@@ -4120,10 +4216,7 @@ mod tests {
             ..idle_slot.clone()
         });
         let head_on_drive_4 = FdcSequencerState {
-            head: HeadLoad {
-                loaded_drive: Some(4),
-                settle_until_nanoseconds: 0,
-            },
+            head_loaded_drive: Some(4),
             ..valid.clone()
         };
         let far_reset_poll = FdcSequencerState {

@@ -33,26 +33,29 @@ const FRAME_INPUT: u32 = 2;
 /// timeout.
 const FRAME_INTERFACE: u32 = 3;
 
+/// Frame offset of the end of the wait for a ready drive.
+const FRAME_READY_WAIT_END: u32 = 4;
+
 /// Frame offset of the AX register of the caller.
-const FRAME_AX: u32 = 4;
+const FRAME_AX: u32 = 6;
 
 /// Frame offset of the BX register of the caller.
-const FRAME_BX: u32 = 6;
+const FRAME_BX: u32 = 8;
 
 /// Frame offset of the CX register of the caller.
-const FRAME_CX: u32 = 8;
+const FRAME_CX: u32 = 10;
 
 /// Frame offset of the DX register of the caller.
-const FRAME_DX: u32 = 10;
+const FRAME_DX: u32 = 12;
 
 /// Frame offset of the BP register of the caller.
-const FRAME_BP: u32 = 12;
+const FRAME_BP: u32 = 14;
 
 /// Frame offset of the ES register of the caller.
-const FRAME_ES: u32 = 14;
+const FRAME_ES: u32 = 16;
 
 /// Frame offset of the FLAGS image of the interrupted code.
-const FRAME_FLAGS: u32 = 26;
+const FRAME_FLAGS: u32 = 28;
 
 /// Step code bit of an initialization that follows a timeout.
 const STEP_REINITIALIZES: u8 = 0x80;
@@ -238,6 +241,8 @@ pub(super) struct FloppyCallFrame {
     pub(super) status_port: u8,
     /// Whether the last script ended with a timeout.
     pub(super) timed_out: bool,
+    /// End of the wait for a ready drive in milliseconds. The value wraps.
+    pub(super) ready_wait_end: u16,
     /// Command with its modifier bits in AH.
     pub(super) command: u8,
     /// Device type and unit number in AL.
@@ -277,6 +282,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             input: self.read_mem_byte(address + FRAME_INPUT),
             status_port: interface & !INTERFACE_TIMED_OUT,
             timed_out: interface & INTERFACE_TIMED_OUT != 0,
+            ready_wait_end: self.read_mem_word(address + FRAME_READY_WAIT_END),
             command,
             device,
             transfer_bytes: self.read_mem_word(address + FRAME_BX),
@@ -313,6 +319,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         );
         self.write_mem_byte(address + FRAME_INPUT, frame.input);
         self.write_mem_byte(address + FRAME_INTERFACE, frame.status_port);
+        self.write_mem_word(address + FRAME_READY_WAIT_END, frame.ready_wait_end);
         for (offset, bytes) in [
             (FRAME_AX, [frame.device, frame.command]),
             (FRAME_CX, [frame.cylinder, frame.size_code]),
@@ -556,6 +563,7 @@ pub(super) mod tests {
         frame.counter = 15;
         frame.input = 0x27;
         frame.status_port = 0xC8;
+        frame.ready_wait_end = 0xFEDC;
         frame.cylinder = 0x0B;
         bus.store_floppy_frame(&frame);
         bus.set_floppy_frame_carry(&frame, true);

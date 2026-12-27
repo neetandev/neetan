@@ -26,19 +26,27 @@ const HLT_BIOS_MICROSECONDS: u64 = 51_163;
 
 /// Time after the start of a head load at which a PC-9801VM2 with HLT=01h
 /// misses an ID.
-const HEAD_LOAD_MISSED_MICROSECONDS: u64 = 11_100;
+const HEAD_LOAD_MISSED_MICROSECONDS: u64 = 7_060;
 
 /// Time after the start of a head load at which a PC-9801VM2 with HLT=01h
 /// reads an ID.
-const HEAD_LOAD_READ_MICROSECONDS: u64 = 12_900;
+const HEAD_LOAD_READ_MICROSECONDS: u64 = 7_160;
+
+/// Head load time of HLT=01h.
+const HLT_SHORT_MICROSECONDS: u64 = 2_046;
 
 /// Time from the start of a head load to the READ ID result of an ID,
 /// without the time to its address mark: the decode of the command
 /// (19.5 us), the ID field with its CRC (160 us) and the completion (24 us).
 const ID_MARK_TO_RESULT_MICROSECONDS: u64 = 204;
 
-/// Head unload time of HUT=1 with a margin: 16 ms at 8 MHz.
-const HUT_1_MICROSECONDS: u64 = 17_000;
+/// Time after a command with HUT=1 until the head left the disk: the head
+/// unload time of 16 ms at 8 MHz and the lift time of 24 ms, with a margin.
+const HEAD_LIFTED_MICROSECONDS: u64 = 42_000;
+
+/// Time after a command with HUT=1 at which the head is unloaded and still on
+/// the disk.
+const HEAD_ON_DISK_MICROSECONDS: u64 = 36_400;
 
 /// Drive statuses a uPD765A holds: one per drive.
 const DRIVE_STATUSES: usize = 4;
@@ -233,7 +241,7 @@ fn rotational_head_load_waits_the_hlt_and_the_settle() {
         specify(&mut bus, SRT_BIOS, 0x01, head_load);
         let first = wait_for_id(&mut bus, 1);
         let lead = after_start + ID_MARK_TO_RESULT_MICROSECONDS;
-        let spacings = (lead + HUT_1_MICROSECONDS).div_ceil(SECTOR_SPACING_MICROSECONDS);
+        let spacings = (lead + HEAD_LIFTED_MICROSECONDS).div_ceil(SECTOR_SPACING_MICROSECONDS);
         let id = first + cycles(&bus, spacings * SECTOR_SPACING_MICROSECONDS);
         bus.set_current_cycle(id - cycles(&bus, lead));
         let (_, _, found) = read_id(&mut bus);
@@ -246,16 +254,40 @@ fn rotational_head_load_waits_the_hlt_and_the_settle() {
 }
 
 #[test]
+fn rotational_head_load_after_a_short_unload_needs_no_settle() {
+    // Measured on a PC-9801VM2: READ ID after a rest of 36.4 ms with HUT=1 and
+    // HLT=01h reads an ID that passes 2.1 ms after the command.
+    let mut bus = timing_bus();
+    specify(&mut bus, SRT_BIOS, 0x01, HLT_SHORT);
+    let first = wait_for_id(&mut bus, 1);
+    let command = first + cycles(&bus, HEAD_ON_DISK_MICROSECONDS);
+    let (_, _, found) = {
+        let id = first + cycles(&bus, 2 * SECTOR_SPACING_MICROSECONDS);
+        let lead = cycles(
+            &bus,
+            HLT_SHORT_MICROSECONDS + ID_MARK_TO_RESULT_MICROSECONDS + 50,
+        );
+        bus.set_current_cycle((id - lead).min(command));
+        read_id(&mut bus)
+    };
+    assert_eq!(found, 3);
+}
+
+#[test]
 fn rotational_seek_with_steps_waits_the_full_head_load() {
     // After SEEK 20 to 30 and at once 30 to 40, or 20 to 21 and at once back
     // to 20, READ ID finds the target. Its result comes after the head load
     // wait, counted from the interrupt of the last seek, and within two
-    // sector spacings after it.
-    for (head_load, waited) in [
-        (HLT_BIOS, HLT_BIOS_MICROSECONDS),
-        (HLT_SHORT, HEAD_LOAD_MISSED_MICROSECONDS),
+    // sector spacings after it. The single steps unload the head for a shorter
+    // time than its lift time.
+    for (head_load, waits) in [
+        (HLT_BIOS, [HLT_BIOS_MICROSECONDS, HLT_BIOS_MICROSECONDS]),
+        (
+            HLT_SHORT,
+            [HEAD_LOAD_MISSED_MICROSECONDS, HLT_SHORT_MICROSECONDS],
+        ),
     ] {
-        for (middle, target) in [(30, 40), (21, 20)] {
+        for ((middle, target), waited) in [(30, 40), (21, 20)].into_iter().zip(waits) {
             let mut bus = timing_bus();
             specify(&mut bus, SRT_BIOS, 0x0A, head_load);
             seek(&mut bus, None);
@@ -278,18 +310,16 @@ fn rotational_seek_with_steps_waits_the_full_head_load() {
 
 #[test]
 fn rotational_fast_steps_end_on_the_measured_cylinders() {
-    // Measured on a PC-9801VM2, 40 steps from rest: SRT=Fh ends on 11 inward
+    // Measured on a PC-9801VM2, 40 steps from rest: SRT=Fh ends on 15 inward
     // and on 25 outward, SRT=Eh on 29 inward and on 11 outward, SRT=Dh on
     // the target.
-    /// Known deviation of 40 steps 1 ms apart inward: the model ends on 15.
-    const INWARD_1_MS_DEVIATION_CYLINDERS: u8 = 4;
-    for (step_rate, start, target, measured, tolerance) in [
-        (0x0F, 0, 40, 11, INWARD_1_MS_DEVIATION_CYLINDERS),
-        (0x0F, 40, 0, 25, 0),
-        (0x0E, 0, 40, 29, 0),
-        (0x0E, 40, 0, 11, 0),
-        (0x0D, 0, 40, 40, 0),
-        (0x0D, 40, 0, 0, 0),
+    for (step_rate, start, target, measured) in [
+        (0x0F, 0, 40, 15),
+        (0x0F, 40, 0, 25),
+        (0x0E, 0, 40, 29),
+        (0x0E, 40, 0, 11),
+        (0x0D, 0, 40, 40),
+        (0x0D, 40, 0, 0),
     ] {
         let mut bus = timing_bus();
         specify(&mut bus, SRT_BIOS, 0x0A, HLT_BIOS);
@@ -303,9 +333,9 @@ fn rotational_fast_steps_end_on_the_measured_cylinders() {
         specify(&mut bus, SRT_BIOS, 0x0A, HLT_BIOS);
         rest(&mut bus, REST_MICROSECONDS);
         let (_, cylinder, _) = read_id(&mut bus);
-        assert!(
-            cylinder.abs_diff(measured) <= tolerance,
-            "SRT={step_rate:X}h, {start} to {target}: cylinder {cylinder}, measured {measured}"
+        assert_eq!(
+            cylinder, measured,
+            "SRT={step_rate:X}h, {start} to {target}"
         );
         seek(&mut bus, None);
         let (_, cylinder, _) = read_id(&mut bus);
