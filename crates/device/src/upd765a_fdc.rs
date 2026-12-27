@@ -20,7 +20,10 @@ use std::{
     path::PathBuf,
 };
 
-pub use at::{AtFloppyController, AtFloppyControllerState, DorEffect, FdcDataRate};
+pub use at::{
+    AtFloppyController, AtFloppyControllerState, AtFloppyRequest, FdcDataRate,
+    at_disk_revolution_nanoseconds,
+};
 use common::DriveAccessFlag;
 pub use missing_sector::missing_sector_status;
 pub use sector_outcome::{
@@ -2366,7 +2369,7 @@ mod tests {
     fn every_platform_advances_the_result_position_past_eot() {
         assert_result_position_advances_past_eot(&mut Upd765aFdc::new());
         assert_result_position_advances_past_eot(&mut Upd765aFdc::new_upd72065());
-        assert_result_position_advances_past_eot(AtFloppyController::new().chip_mut());
+        assert_result_position_advances_past_eot(&mut Upd765aFdc::with_ready_pulled_up());
     }
 
     /// The selected head decides whether a multi-track transfer goes on.

@@ -4,7 +4,7 @@ use common::SchedulerState;
 use stack_vec::StackVec;
 
 /// Number of distinct PC/AT event kinds.
-const EVENT_AT_KIND_COUNT: usize = 19;
+const EVENT_AT_KIND_COUNT: usize = 18;
 
 /// Kinds of scheduled PC/AT events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,10 +25,8 @@ pub(crate) enum EventAt {
     KeyboardTypematic,
     /// VGA frame tick at vertical sync start (renders and re-arms).
     VgaFrame,
-    /// FDC command execution (DMA transfer and result assembly).
+    /// Next due step of the floppy execution phase sequencer.
     FdcExecution,
-    /// FDC completion interrupt delivery (seek end, reset polling, results).
-    FdcInterrupt,
     /// IDE primary-channel command execution completion.
     IdeExecution,
     /// IDE primary-channel completion interrupt delivery.
@@ -80,7 +78,6 @@ impl EventAt {
         EventAt::KeyboardTypematic,
         EventAt::VgaFrame,
         EventAt::FdcExecution,
-        EventAt::FdcInterrupt,
         EventAt::IdeExecution,
         EventAt::IdeInterrupt,
         EventAt::IdeSecondaryExecution,
@@ -108,7 +105,6 @@ impl EventAt {
             Self::KeyboardTypematic => at::KEYBOARD_TYPEMATIC,
             Self::VgaFrame => at::VGA_FRAME,
             Self::FdcExecution => at::FDC_EXECUTION,
-            Self::FdcInterrupt => at::FDC_INTERRUPT,
             Self::IdeExecution => at::IDE_EXECUTION,
             Self::IdeInterrupt => at::IDE_INTERRUPT,
             Self::IdeSecondaryExecution => at::IDE_SECONDARY_EXECUTION,

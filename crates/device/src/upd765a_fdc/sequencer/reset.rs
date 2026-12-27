@@ -14,8 +14,8 @@
 //! assumes that it ends with Overrun at the end of the standby.
 
 use super::{
-    ActiveMedium, DRIVE_COUNT, FdcSequencer, NEVER, SequencerAction, SequencerMedium,
-    SequencerStep, seek::SeekStep, timing::ControllerDataRate,
+    DRIVE_COUNT, FdcSequencer, NEVER, SequencerAction, SequencerMedium, SequencerStep,
+    seek::SeekStep, timing::ControllerDataRate,
 };
 use crate::upd765a_fdc::{FdcPhase, ST0_READY_LINE_CHANGED, ST1_OVERRUN, Upd765aFdc};
 
@@ -43,6 +43,14 @@ impl FdcSequencer {
         self.state.reset_poll_pending = true;
         self.state.reset_poll_nanoseconds = now.saturating_add(latencies.reset_poll_nanoseconds);
         self.state.tick_origin_nanoseconds = self.state.reset_poll_nanoseconds;
+    }
+
+    /// Ends the ready polling after a reset release at once, as if the host had
+    /// taken each of its statuses.
+    pub fn finish_reset_polling(&mut self, fdc: &mut Upd765aFdc) {
+        self.state.reset_poll_pending = false;
+        fdc.state.ready_polling_held = false;
+        fdc.state.drive_ready_reported = fdc.state.drive_ready_line;
     }
 
     /// Follows a reset command at `now` that has no reset line: every operation
@@ -133,14 +141,7 @@ impl FdcSequencer {
                 if medium.image.is_none() && self.follow_removal(now, fdc) {
                     return true;
                 }
-                let drive = fdc.current_drive();
-                let active = ActiveMedium {
-                    image: medium.image,
-                    drive: &mut medium.drives[drive],
-                    data_rate: medium.data_rate,
-                    access_mode: medium.access_mode,
-                    ready: true,
-                };
+                let active = medium.active(fdc);
                 if !self.end_protected_write(now, fdc, &active) {
                     self.restart_search(now, fdc, &active);
                 }
@@ -409,7 +410,9 @@ mod tests {
                     let delay = now - wake.expect("the standby ended");
                     return (result_bytes(&mut fdc), bytes, formatted, delay);
                 }
-                SequencerAction::StoreSector { .. } | SequencerAction::None => {}
+                SequencerAction::StoreSector { .. }
+                | SequencerAction::None
+                | SequencerAction::StepPulse => {}
             }
             if wake.is_none() && sequencer.state.step == step {
                 sequencer.enter_standby(now);

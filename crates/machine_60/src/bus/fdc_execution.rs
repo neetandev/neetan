@@ -21,8 +21,8 @@ use device::{
     upd765a_fdc::{
         FdcCommand, SeekTarget, Upd765aFdc,
         sequencer::{
-            ControllerDataRate, FORMAT_ID_BYTES, FdcSequencer, SequencerAction, SequencerMedium,
-            StepWidth,
+            ControllerDataRate, DriveSelect, FORMAT_ID_BYTES, FdcSequencer, SequencerAction,
+            SequencerMedium, StepWidth,
         },
     },
 };
@@ -45,6 +45,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             drives: &mut self.floppy_drives,
             data_rate: DATA_RATE,
             access_mode: None,
+            drive_select: DriveSelect::UnitSelect,
         };
         (&mut self.fdc_sequencer, &mut self.fdc, medium)
     }
@@ -128,7 +129,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
     /// command.
     fn perform_fdc_sequencer_action(&mut self, drive: usize, action: SequencerAction) {
         match action {
-            SequencerAction::None | SequencerAction::Interrupt => {}
+            SequencerAction::None | SequencerAction::StepPulse | SequencerAction::Interrupt => {}
             SequencerAction::TransferByte => {
                 self.floppy.record_drive_access();
                 if !self.fdc.state.nd {

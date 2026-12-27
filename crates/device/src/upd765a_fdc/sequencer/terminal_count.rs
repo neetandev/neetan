@@ -169,7 +169,7 @@ mod tests {
                         delay: now - asserted.expect("the terminal count was asserted"),
                     };
                 }
-                SequencerAction::None => {
+                SequencerAction::None | SequencerAction::StepPulse => {
                     let current = match sequencer.state.step {
                         SequencerStep::IdFound | SequencerStep::SearchEnd => {
                             Some(Moment::Search(transferred))

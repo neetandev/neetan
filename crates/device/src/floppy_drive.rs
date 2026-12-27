@@ -47,8 +47,8 @@ use std::collections::BTreeMap;
 
 use disk_access::AccessMode;
 pub use models::{
-    F353, FD55GFR, FD55GFR_DUAL_SPEED, FD235HG, FD1155D, FD1155D_DUAL_SPEED, JU312, MFD11W, YD580,
-    YD625,
+    F353, FD55GFR, FD55GFR_DUAL_SPEED, FD235HG, FD235HG_DISK_PITCH, FD1155D, FD1155D_DUAL_SPEED,
+    JU312, MFD11W, YD580, YD625,
 };
 
 /// Spindle position units per revolution (32 fraction bits).
@@ -92,6 +92,9 @@ pub enum TrackPitch {
     Narrow,
     /// Pitch of a drive with 40 cylinders.
     Wide,
+    /// Pitch of the disk in the drive: each drive cylinder holds one cylinder of
+    /// a disk with 40 or 80 cylinders.
+    Disk,
 }
 
 /// Electrical and mechanical constants of a drive model.
@@ -130,6 +133,9 @@ pub struct DriveModel {
     pub stepper_steps_per_cylinder: u8,
     /// Time after the last step until the head reads, in nanoseconds.
     pub step_settle_nanoseconds: u64,
+    /// Whether the drive withholds the index until its head settled after the
+    /// last step.
+    pub index_waits_for_step_settle: bool,
     /// Time after the start of a head load until the head reads, in
     /// nanoseconds.
     pub head_load_settle_nanoseconds: u64,
@@ -985,6 +991,27 @@ impl FloppyDrive {
             .then_some(self.signal_start_nanoseconds)
     }
 
+    /// Returns the drive time from which the drive gives the index: the start of
+    /// its signals and, on a drive that gates the index, the end of the settle
+    /// time after the last step. A drive that gives no signals returns `None`.
+    pub fn index_start(&self) -> Option<u64> {
+        let signal_start = self.signal_start()?;
+        Some(if self.model.index_waits_for_step_settle {
+            signal_start.max(self.settle_until())
+        } else {
+            signal_start
+        })
+    }
+
+    /// Returns the spindle position from which the index pulses count at `now`.
+    /// It is the position at `now`, or the position at which the drive gives the
+    /// index again. A pulse that began before this position is assumed not to
+    /// count.
+    pub fn index_count_position(&self, now: u64) -> u64 {
+        let start = self.index_start().unwrap_or(0);
+        self.spindle.position_at(now.max(start))
+    }
+
     /// Powers the spindle motor at `now`. A stopped motor begins a signal hold.
     pub fn start_motor(&mut self, now: u64) {
         if !self.spindle.motor_on() {
@@ -1534,6 +1561,27 @@ mod tests {
         let last = pulse_inward(&mut drive, 70, 3_000_000);
         assert_eq!(drive.resting_cylinder(), 70);
         assert_eq!(drive.settle_until(), last + 14_600_000);
+    }
+
+    #[test]
+    fn fd235hg_withholds_the_index_until_the_head_settled_after_a_step() {
+        const REVOLUTION: u64 = 166_666_000;
+        const STEP: u64 = REVOLUTION - 5_000_000;
+        let gateless = DriveModel {
+            index_waits_for_step_settle: false,
+            ..FD235HG
+        };
+        for (model, start) in [(FD235HG, STEP + 14_600_000), (gateless, 0)] {
+            let mut drive = FloppyDrive::spinning(model);
+            assert_eq!(drive.index_start(), Some(0));
+            drive.step_pulse(STEP, StepDirection::Inward);
+            assert_eq!(drive.index_start(), Some(start));
+            assert_eq!(drive.signal_start(), Some(0), "the drive stays ready");
+            assert_eq!(
+                drive.index_count_position(STEP),
+                drive.spindle().position_at(start.max(STEP))
+            );
+        }
     }
 
     #[test]

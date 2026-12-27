@@ -16,10 +16,7 @@ use device::upd765a_fdc::{
 };
 
 use super::{AtBus, BIOS_CODE_SEGMENT, METADATA_DISKETTE_PARAMETER_TABLES};
-use crate::{
-    cmos::{FLOPPY_TYPE_360K, FLOPPY_TYPE_720K, FLOPPY_TYPE_1200K, FLOPPY_TYPE_1440K},
-    scheduler::EventAt,
-};
+use crate::cmos::{FLOPPY_TYPE_360K, FLOPPY_TYPE_720K, FLOPPY_TYPE_1200K, FLOPPY_TYPE_1440K};
 
 /// BIOS data area: diskette recalibrate and interrupt status.
 const BDA_FLOPPY_RECALIBRATE: u32 = 0x43E;
@@ -305,9 +302,7 @@ impl<T: TraceSink> AtBus<T> {
     pub(super) fn floppy_controller_reset(&mut self) {
         self.fdc_io_write(FDC_DOR_PORT, DOR_IRQ_DMA_ENABLE);
         self.fdc_io_write(FDC_DOR_PORT, DOR_NOT_RESET | DOR_IRQ_DMA_ENABLE);
-        self.fdc_reset_poll_pending = false;
-        self.scheduler.cancel(EventAt::FdcInterrupt);
-        self.update_next_event_cycle();
+        self.finish_fdc_reset_polling();
 
         let recalibrate = self.read_mem_byte(BDA_FLOPPY_RECALIBRATE);
         self.write_mem_byte(
