@@ -57,14 +57,14 @@ save_state::runtime_state! {
 /// X1 video memory and registers.
 #[derive(Clone)]
 pub struct X1Video {
-    text_vram: [u8; TEXT_VRAM_SIZE],
-    attr_vram: [u8; ATTR_VRAM_SIZE],
-    kvram: [u8; KVRAM_SIZE],
-    pcg: [u8; PCG_SIZE],
+    text_vram: Box<[u8; TEXT_VRAM_SIZE]>,
+    attr_vram: Box<[u8; ATTR_VRAM_SIZE]>,
+    kvram: Box<[u8; KVRAM_SIZE]>,
+    pcg: Box<[u8; PCG_SIZE]>,
     /// 16-line PCG mirror: every PCG write also lands here, with the code's
     /// even/odd half selecting the interleaved row.
-    pcg_gaiji: [u8; GAIJI_SIZE],
-    bitmap: [u8; BITMAP_SIZE],
+    pcg_gaiji: Box<[u8; GAIJI_SIZE]>,
+    bitmap: Box<[u8; BITMAP_SIZE]>,
     palette_blue: u8,
     palette_red: u8,
     palette_green: u8,
@@ -87,12 +87,21 @@ impl X1Video {
     /// Creates empty X1 display memory and reset video registers.
     pub fn new() -> Self {
         Self {
-            text_vram: [0; TEXT_VRAM_SIZE],
-            attr_vram: [0; ATTR_VRAM_SIZE],
-            kvram: [0; KVRAM_SIZE],
-            pcg: [0; PCG_SIZE],
-            pcg_gaiji: [0; GAIJI_SIZE],
-            bitmap: [0; BITMAP_SIZE],
+            text_vram: vec![0u8; TEXT_VRAM_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            attr_vram: vec![0u8; ATTR_VRAM_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            kvram: vec![0u8; KVRAM_SIZE].into_boxed_slice().try_into().unwrap(),
+            pcg: vec![0u8; PCG_SIZE].into_boxed_slice().try_into().unwrap(),
+            pcg_gaiji: vec![0u8; GAIJI_SIZE].into_boxed_slice().try_into().unwrap(),
+            bitmap: vec![0u8; BITMAP_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
             palette_blue: 0,
             palette_red: 0,
             palette_green: 0,
@@ -229,7 +238,7 @@ impl X1Video {
 
     /// Borrows kanji attribute VRAM.
     pub fn kvram(&self) -> &[u8] {
-        &self.kvram
+        self.kvram.as_slice()
     }
 
     /// Finds the character cell the hi-speed kanji read stages its code in: the
@@ -354,27 +363,27 @@ impl X1Video {
 
     /// Borrows text VRAM.
     pub fn text_vram(&self) -> &[u8] {
-        &self.text_vram
+        self.text_vram.as_slice()
     }
 
     /// Borrows text attribute VRAM.
     pub fn attr_vram(&self) -> &[u8] {
-        &self.attr_vram
+        self.attr_vram.as_slice()
     }
 
     /// Borrows programmable character generator memory.
     pub fn pcg(&self) -> &[u8] {
-        &self.pcg
+        self.pcg.as_slice()
     }
 
     /// Borrows the gaiji mirror of programmable character memory.
     pub fn pcg_gaiji(&self) -> &[u8] {
-        &self.pcg_gaiji
+        self.pcg_gaiji.as_slice()
     }
 
     /// Borrows bitmap VRAM.
     pub fn bitmap(&self) -> &[u8] {
-        &self.bitmap
+        self.bitmap.as_slice()
     }
 
     /// Returns the blue, red, and green palette registers.
