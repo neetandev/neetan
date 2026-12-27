@@ -3,8 +3,6 @@
 //! The last ending of the file name selects the compression, for example `game.d88.gz`. The name
 //! without this ending names the format of the image.
 
-mod lzip;
-
 use std::{
     error::Error,
     fmt,
@@ -12,7 +10,7 @@ use std::{
 };
 
 use deflate::{GzipError, compress_gzip, decompress_gzip_with_limit};
-pub use lzip::LzipError;
+use lzma::{LzipError, compress_lzip, decompress_lzip_with_limit};
 use zstd_oxide::{
     EncodeOptions, ErrorCode, compress_bound, compress_with_options, compress_workspace_bound,
     decompress, decompress_workspace_bound, frame_content_size,
@@ -95,7 +93,7 @@ impl Compression {
     /// Compresses `image` into the content of a file.
     pub fn compress(self, image: &[u8]) -> Result<Vec<u8>, CompressionError> {
         match self {
-            Self::Lzip => lzip::compress(image).map_err(CompressionError::Lzip),
+            Self::Lzip => compress_lzip(image).map_err(CompressionError::Lzip),
             Self::Gzip => Ok(compress_gzip(image)),
             Self::Zstandard => compress_zstandard(image).map_err(CompressionError::Zstandard),
         }
@@ -104,10 +102,12 @@ impl Compression {
     /// Decompresses the content of a file.
     pub fn decompress(self, file: &[u8]) -> Result<Vec<u8>, CompressionError> {
         match self {
-            Self::Lzip => lzip::decompress(file, MAXIMUM_IMAGE_SIZE).map_err(|error| match error {
-                LzipError::TooLarge => CompressionError::TooLarge,
-                error => CompressionError::Lzip(error),
-            }),
+            Self::Lzip => {
+                decompress_lzip_with_limit(file, MAXIMUM_IMAGE_SIZE).map_err(|error| match error {
+                    LzipError::TooLarge => CompressionError::TooLarge,
+                    error => CompressionError::Lzip(error),
+                })
+            }
             Self::Gzip => {
                 decompress_gzip_with_limit(file, MAXIMUM_IMAGE_SIZE).map_err(|error| match error {
                     GzipError::TooLarge => CompressionError::TooLarge,

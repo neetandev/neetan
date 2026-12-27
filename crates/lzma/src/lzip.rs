@@ -4,10 +4,12 @@
 //! stream with an end marker, and a trailer with the checksum, the size of the data and the size of
 //! the member.
 
-use std::{error::Error, fmt};
+use alloc::{vec, vec::Vec};
+use core::{error::Error, fmt};
 
-use deflate::crc32;
-use lzma::{DecodeStatus, EndMarker, ErrorKind, LzmaDecoder, LzmaEncoder, StreamEnd};
+use crate::{
+    DecodeStatus, EndMarker, ErrorKind, LzmaDecoder, LzmaEncoder, StreamEnd, crc32::crc32,
+};
 
 /// Magic bytes at the start of a member.
 const MAGIC: [u8; 4] = *b"LZIP";
@@ -75,8 +77,8 @@ impl fmt::Display for LzipError {
 
 impl Error for LzipError {}
 
-/// Compresses `input` into a file with one member.
-pub(super) fn compress(input: &[u8]) -> Result<Vec<u8>, LzipError> {
+/// Compresses `input` into an lzip file with one member.
+pub fn compress_lzip(input: &[u8]) -> Result<Vec<u8>, LzipError> {
     let dictionary_log = (input.len().max(1).next_power_of_two().ilog2() as u8)
         .clamp(MINIMUM_DICTIONARY_LOG, MAXIMUM_DICTIONARY_LOG);
     let mut encoder = LzmaEncoder::new(1 << dictionary_log, EndMarker::Written)
@@ -104,9 +106,11 @@ pub(super) fn compress(input: &[u8]) -> Result<Vec<u8>, LzipError> {
     Ok(file)
 }
 
-/// Decompresses all members of `input` and joins their data. Data of more than `limit` bytes and
-/// bytes after the last member are errors.
-pub(super) fn decompress(input: &[u8], limit: usize) -> Result<Vec<u8>, LzipError> {
+/// Decompresses an lzip file and checks the checksum and the sizes of each member.
+///
+/// The result joins the data of all members. Data of more than `limit` bytes and bytes after the
+/// last member are errors.
+pub fn decompress_lzip_with_limit(input: &[u8], limit: usize) -> Result<Vec<u8>, LzipError> {
     let mut output = Vec::new();
     let mut rest = input;
     loop {
@@ -125,7 +129,10 @@ fn decompress_member<'a>(
     limit: usize,
 ) -> Result<&'a [u8], LzipError> {
     // A dictionary of the size limit covers the data of every accepted member.
-    let dictionary_size = read_header(input)?.min(limit as u32);
+    let largest_dictionary = u32::try_from(limit)
+        .unwrap_or(u32::MAX)
+        .max(1 << MINIMUM_DICTIONARY_LOG);
+    let dictionary_size = read_header(input)?.min(largest_dictionary);
     let data = &input[HEADER_SIZE..];
     let mut decoder = LzmaDecoder::new(dictionary_size, StreamEnd::Marker)
         .map_err(|error| LzipError::Lzma(error.kind))?;
@@ -220,12 +227,12 @@ mod tests {
     #[test]
     fn members_of_another_encoder_are_joined() {
         assert_eq!(
-            decompress(FIRST_MEMBER, LIMIT).as_deref(),
+            decompress_lzip_with_limit(FIRST_MEMBER, LIMIT).as_deref(),
             Ok(&b"track 1 track 2 track 3"[..])
         );
         let file = [FIRST_MEMBER, SECOND_MEMBER].concat();
         assert_eq!(
-            decompress(&file, LIMIT).as_deref(),
+            decompress_lzip_with_limit(&file, LIMIT).as_deref(),
             Ok(&b"track 1 track 2 track 3 track 4"[..])
         );
     }
@@ -234,7 +241,7 @@ mod tests {
     fn every_truncated_file_is_an_error() {
         for length in 0..FIRST_MEMBER.len() {
             assert_eq!(
-                decompress(&FIRST_MEMBER[..length], LIMIT),
+                decompress_lzip_with_limit(&FIRST_MEMBER[..length], LIMIT),
                 Err(LzipError::Truncated),
                 "{length} bytes"
             );
@@ -256,23 +263,54 @@ mod tests {
         ] {
             let mut file = FIRST_MEMBER.to_vec();
             file[offset] = value;
-            assert_eq!(decompress(&file, LIMIT), Err(expected), "offset {offset}");
+            assert_eq!(
+                decompress_lzip_with_limit(&file, LIMIT),
+                Err(expected),
+                "offset {offset}"
+            );
         }
         let trailing = [FIRST_MEMBER, b"trailing"].concat();
-        assert_eq!(decompress(&trailing, LIMIT), Err(LzipError::InvalidMagic));
+        assert_eq!(
+            decompress_lzip_with_limit(&trailing, LIMIT),
+            Err(LzipError::InvalidMagic)
+        );
     }
 
     #[test]
     fn the_dictionary_covers_the_data() {
         for (size, coded) in [(0, 12), (4096, 12), (4097, 13), (1_261_568, 21)] {
-            assert_eq!(compress(&vec![0; size]).unwrap()[5], coded, "{size} bytes");
+            assert_eq!(
+                compress_lzip(&vec![0; size]).unwrap()[5],
+                coded,
+                "{size} bytes"
+            );
         }
     }
 
     #[test]
     fn data_above_the_limit_is_an_error() {
-        let file = compress(&vec![0; 5000]).unwrap();
-        assert_eq!(decompress(&file, 5000).map(|data| data.len()), Ok(5000));
-        assert_eq!(decompress(&file, 4999), Err(LzipError::TooLarge));
+        let file = compress_lzip(&vec![0; 5000]).unwrap();
+        assert_eq!(
+            decompress_lzip_with_limit(&file, 5000).map(|data| data.len()),
+            Ok(5000)
+        );
+        assert_eq!(
+            decompress_lzip_with_limit(&file, 4999),
+            Err(LzipError::TooLarge)
+        );
+
+        let file = compress_lzip(b"track").unwrap();
+        assert_eq!(
+            decompress_lzip_with_limit(&file, 5).as_deref(),
+            Ok(&b"track"[..])
+        );
+        assert_eq!(
+            decompress_lzip_with_limit(&file, 4),
+            Err(LzipError::TooLarge)
+        );
+        assert_eq!(
+            decompress_lzip_with_limit(&file, usize::MAX).as_deref(),
+            Ok(&b"track"[..])
+        );
     }
 }
