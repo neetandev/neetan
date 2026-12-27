@@ -6,6 +6,7 @@ mod harness;
 
 use common::{Bus, Machine};
 use harness::machine_mx;
+use test_support::fm::{OPN_RESTART, assert_crossfade_changes_the_sound};
 
 /// The RF5C68 wave-RAM window base in the 32-bit memory map.
 const PCM_WAVE_WINDOW: u32 = 0xC220_0000;
@@ -142,4 +143,29 @@ fn pcm_wave_ram_window_round_trips_per_bank() {
             (offset as u8) ^ 0x3C
         );
     }
+}
+
+/// Verifies that the machine passes the key-on crossfade to its FM chip.
+#[test]
+fn the_crossfade_reaches_the_fm_chip() {
+    assert_crossfade_changes_the_sound("FM", |enabled| {
+        let mut machine = machine_mx();
+        machine.bus.io_write_byte(AUDIO_CONTROL_PORT, 0x40);
+        machine.bus.io_write_byte(SOUND_MUTE_PORT, 0x03);
+        machine.set_fm_crossfade(enabled);
+        let clock_hz = machine.cpu_clock_hz();
+        OPN_RESTART.play(
+            &mut machine,
+            clock_hz,
+            |machine, cycle, (register, value)| {
+                machine.bus.set_current_cycle(cycle);
+                machine.bus.io_write_byte(0x04D8, register);
+                machine.bus.io_write_byte(0x04DA, value);
+            },
+            |machine, cycle, output| {
+                machine.bus.set_current_cycle(cycle);
+                machine.generate_audio_samples(1.0, output)
+            },
+        )
+    });
 }

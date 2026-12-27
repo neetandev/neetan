@@ -1265,6 +1265,19 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.line_doubling = line_doubling;
     }
 
+    /// Turns the crossfade at the key-on of a sounding FM note on or off.
+    pub(crate) fn set_fm_crossfade(&mut self, enabled: bool) {
+        if let Some(soundboard_26k) = self.soundboard_26k.as_mut() {
+            soundboard_26k.set_fm_crossfade(enabled);
+        }
+        if let Some(soundboard_86) = self.soundboard_86.as_mut() {
+            soundboard_86.set_fm_crossfade(enabled);
+        }
+        if let Some(sound_blaster_16) = self.sound_blaster_16.as_mut() {
+            sound_blaster_16.set_fm_crossfade(enabled);
+        }
+    }
+
     /// Returns the number of frames presented within the current epoch.
     pub(crate) fn presented_frames(&self) -> u64 {
         self.presented_frames

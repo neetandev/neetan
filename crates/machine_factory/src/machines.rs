@@ -77,7 +77,7 @@ pub fn initialize_machine(
     Ok(machine)
 }
 
-/// Applies shared host services, the line doubling and startup peripherals after construction.
+/// Applies shared host services, the picture and sound settings and startup peripherals after construction.
 fn configure_machine(
     machine: &mut dyn Machine,
     config: &EmulatorConfig,
@@ -85,6 +85,7 @@ fn configure_machine(
 ) -> Result<(), InitError> {
     machine.set_host_date_time_source(rtc);
     machine.set_line_doubling(config.line_doubling);
+    machine.set_fm_crossfade(config.fm_crossfade);
     let capabilities = machine.startup_capabilities();
 
     if let Some(cassette_path) = config.cassette.as_ref() {
@@ -232,7 +233,7 @@ pub fn initialize_automated_machine(
     Ok(machine)
 }
 
-/// Applies the host date-time source, the line doubling and the MIDI module to a machine.
+/// Applies the host date-time source, the picture and sound settings and the MIDI module to a machine.
 fn configure_common(
     machine: &mut dyn Machine,
     config: &EmulatorConfig,
@@ -240,6 +241,7 @@ fn configure_common(
 ) {
     machine.set_host_date_time_source(rtc);
     machine.set_line_doubling(config.line_doubling);
+    machine.set_fm_crossfade(config.fm_crossfade);
     let capabilities = machine.startup_capabilities();
     match config.midi {
         config::MidiDevice::None => {}
@@ -1443,12 +1445,14 @@ mod tests {
         assert!(error.to_string().contains("no font ROM"), "{error}");
     }
 
-    /// A machine that records the line doubling it receives.
-    struct LineDoublingProbe {
+    /// A machine that records the settings it receives.
+    #[derive(Default)]
+    struct SettingsProbe {
         line_doubling: Option<common::LineDoubling>,
+        fm_crossfade: Option<bool>,
     }
 
-    impl common::Machine for LineDoublingProbe {
+    impl common::Machine for SettingsProbe {
         fn cpu_clock_hz(&self) -> f64 {
             1.0
         }
@@ -1479,6 +1483,10 @@ mod tests {
             self.line_doubling = Some(line_doubling);
         }
 
+        fn set_fm_crossfade(&mut self, enabled: bool) {
+            self.fm_crossfade = Some(enabled);
+        }
+
         fn insert_floppy(
             &mut self,
             _drive: usize,
@@ -1499,38 +1507,29 @@ mod tests {
         }
     }
 
-    /// Verifies that the interactive and the headless configuration both hand the configured line
-    /// doubling to the machine.
+    /// Verifies that the interactive and the headless configuration both hand the picture and the
+    /// sound settings to the machine.
     #[test]
-    fn configuration_applies_the_line_doubling() {
-        for line_doubling in [
-            common::LineDoubling::Auto,
-            common::LineDoubling::On,
-            common::LineDoubling::Off,
+    fn configuration_applies_the_picture_and_sound_settings() {
+        for (line_doubling, fm_crossfade) in [
+            (common::LineDoubling::Auto, false),
+            (common::LineDoubling::On, true),
+            (common::LineDoubling::Off, false),
         ] {
             let mut config = crate::config::first_system_config();
             config.line_doubling = line_doubling;
+            config.fm_crossfade = fm_crossfade;
+            let rtc = common::default_host_date_time_source;
 
-            let mut interactive = LineDoublingProbe {
-                line_doubling: None,
-            };
-            super::configure_machine(
-                &mut interactive,
-                &config,
-                common::default_host_date_time_source(),
-            )
-            .expect("the probe configures");
-            assert_eq!(interactive.line_doubling, Some(line_doubling));
-
-            let mut headless = LineDoublingProbe {
-                line_doubling: None,
-            };
-            super::configure_common(
-                &mut headless,
-                &config,
-                common::default_host_date_time_source(),
-            );
-            assert_eq!(headless.line_doubling, Some(line_doubling));
+            let mut interactive = SettingsProbe::default();
+            super::configure_machine(&mut interactive, &config, rtc())
+                .expect("the probe configures");
+            let mut headless = SettingsProbe::default();
+            super::configure_common(&mut headless, &config, rtc());
+            for probe in [interactive, headless] {
+                assert_eq!(probe.line_doubling, Some(line_doubling));
+                assert_eq!(probe.fm_crossfade, Some(fm_crossfade));
+            }
         }
     }
 }

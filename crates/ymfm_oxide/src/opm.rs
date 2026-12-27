@@ -587,11 +587,12 @@ impl FmRegisters for OpmRegisters {
     }
 
     fn compute_phase_step(
-        &mut self,
+        &self,
         choffs: u32,
         opoffs: u32,
         cache: &OpdataCache,
         lfo_raw_pm: i32,
+        _substep: &mut u16,
     ) -> u32 {
         self.phase_step_impl(choffs, opoffs, cache, lfo_raw_pm)
     }

@@ -174,6 +174,8 @@ pub struct MsxBus<T: TraceSink = NoTrace> {
     kanji: Option<MsxKanjiRom>,
     opll: Option<OpnFm<Ym2413>>,
     msx_audio: Option<FsCa1>,
+    /// Whether the key-on crossfade of the FM chips is on.
+    fm_crossfade: bool,
     system_flags: u8,
     vdp: MsxVdp,
     renderer: MsxRenderer,
@@ -271,6 +273,7 @@ impl<T: TraceSink> MsxBus<T> {
                 )
             }),
             msx_audio: None,
+            fm_crossfade: false,
             system_flags: 0,
             vdp: MsxVdp::new(model.vdp_version(), model.vram_size()),
             renderer: MsxRenderer::new_for_version(model.vdp_version()),
@@ -309,6 +312,18 @@ impl<T: TraceSink> MsxBus<T> {
         if let Some(rtc) = self.rtc.as_mut() {
             rtc.seed_time(source.now(), self.current_cycle);
         }
+    }
+
+    /// Turns the crossfade at the key-on of a sounding FM note on or off.
+    pub(crate) fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.fm_crossfade = enabled;
+        if let Some(opll) = self.opll.as_mut() {
+            opll.set_crossfade(enabled);
+        }
+        if let Some(msx_audio) = self.msx_audio.as_mut() {
+            msx_audio.set_fm_crossfade(enabled);
+        }
+        self.memory.set_cartridge_fm_crossfade(enabled);
     }
 
     /// Returns the number of frames presented within the current epoch.
@@ -547,6 +562,7 @@ impl<T: TraceSink> MsxBus<T> {
         self.msx_audio = firmware
             .msx_audio()
             .and_then(|bytes| FsCa1::new(bytes, self.cpu_clock_hz()));
+        self.set_fm_crossfade(self.fm_crossfade);
         Ok(())
     }
 
@@ -557,8 +573,7 @@ impl<T: TraceSink> MsxBus<T> {
         image: &[u8],
     ) -> Result<CartridgeLoadInfo, CartridgeError> {
         let info = self.memory.insert_cartridge(slot, image)?;
-        self.memory
-            .configure_cartridge_audio(slot, self.cpu_clock_hz(), self.current_cycle);
+        self.configure_cartridge_audio(slot);
         Ok(info)
     }
 
@@ -570,9 +585,19 @@ impl<T: TraceSink> MsxBus<T> {
         path: &Path,
     ) -> Result<CartridgeLoadInfo, CartridgeError> {
         let info = self.memory.insert_cartridge_from_path(slot, image, path)?;
-        self.memory
-            .configure_cartridge_audio(slot, self.cpu_clock_hz(), self.current_cycle);
+        self.configure_cartridge_audio(slot);
         Ok(info)
+    }
+
+    /// Configures the sound devices of the cartridge in connector zero or one.
+    fn configure_cartridge_audio(&mut self, slot: usize) {
+        let cpu_clock_hz = self.cpu_clock_hz();
+        self.memory.configure_cartridge_audio(
+            slot,
+            cpu_clock_hz,
+            self.current_cycle,
+            self.fm_crossfade,
+        );
     }
 
     /// Ejects the cartridge in connector zero or one.
@@ -1576,7 +1601,10 @@ mod tests {
     use device::opn_fm::{OpnChip, Y8950, Ym2413};
     use step_synthesis::Delay;
     use test_support::{
-        fm::{OPL_HOLD, OPL_MUTE, OPL_TONE, OPL_UNMUTE},
+        fm::{
+            OPL_HOLD, OPL_MUTE, OPL_RESTART, OPL_TONE, OPL_UNMUTE, OPLL_RESTART, RestartedNote,
+            assert_crossfade_changes_the_sound,
+        },
         sound::{assert_common_delay, rise_frame, step_delay, stream_edge},
     };
 
@@ -1857,8 +1885,7 @@ mod tests {
         bus.memory
             .insert_cartridge_with_mapper(0, image, mapper, None)
             .expect("the cartridge inserts");
-        bus.memory
-            .configure_cartridge_audio(0, bus.cpu_clock_hz(), bus.current_cycle);
+        bus.configure_cartridge_audio(0);
         bus.memory.set_primary_slot_register(0x14);
     }
 
@@ -1970,8 +1997,7 @@ mod tests {
         bus.memory
             .insert_cartridge_with_mapper(0, &[0; 0x1_0000], crate::CartridgeMapper::FmPac, None)
             .expect("the FM-PAC inserts");
-        bus.memory
-            .configure_cartridge_audio(0, bus.cpu_clock_hz(), bus.current_cycle);
+        bus.configure_cartridge_audio(0);
         bus.memory.set_primary_slot_register(0x04);
         let mut view = MainBusView { bus: &mut bus };
         view.write_byte(0x7FF6, 0x01);
@@ -2096,8 +2122,7 @@ mod tests {
         bus.memory
             .insert_cartridge_with_mapper(connector, image, mapper, None)
             .expect("the cartridge inserts");
-        bus.memory
-            .configure_cartridge_audio(connector, bus.cpu_clock_hz(), 0);
+        bus.configure_cartridge_audio(connector);
     }
 
     /// Fills the waveform of SCC channel 1 with a constant level and sets its full volume.
@@ -2299,5 +2324,95 @@ mod tests {
         let expected = play(&mut bus);
         assert!(expected.iter().any(|sample| *sample > 0.1));
         assert_eq!(play(&mut restored), expected);
+    }
+
+    /// Plays a restarted note on the FM chip behind a pair of address and data ports. `prepare`
+    /// installs the chip after the machine has its crossfade setting.
+    fn play_restarted_note(
+        model: MsxModel,
+        enabled: bool,
+        note: RestartedNote,
+        (address_port, data_port): (u8, u8),
+        prepare: impl Fn(&mut MsxBus),
+    ) -> Vec<f32> {
+        let bus = MsxBus::new(model, 48_000);
+        let main_cpu = cpu_z80::Z80::new(bus.cpu_clock_hz());
+        let mut machine = crate::MsxMachine::new(main_cpu, bus);
+        common::Machine::set_fm_crossfade(&mut machine, enabled);
+        prepare(&mut machine.bus);
+        let clock_hz = f64::from(machine.bus.cpu_clock_hz());
+        note.play(
+            &mut machine.bus,
+            clock_hz,
+            |bus, cycle, (register, value)| {
+                bus.set_current_cycle(cycle);
+                let mut view = MainBusView { bus };
+                view.io_write_byte(u16::from(address_port), register);
+                view.io_write_byte(u16::from(data_port), value);
+            },
+            |bus, cycle, output| {
+                bus.set_current_cycle(cycle);
+                bus.generate_audio_samples(1.0, output)
+            },
+        )
+    }
+
+    #[test]
+    fn the_crossfade_reaches_an_msx_audio_from_the_firmware() {
+        assert_crossfade_changes_the_sound("MSX-AUDIO", |enabled| {
+            play_restarted_note(
+                MsxModel::Msx,
+                enabled,
+                OPL_RESTART,
+                MSX_AUDIO_PORTS,
+                |bus| {
+                    let firmware = LoadedFirmware::synthetic(MsxModel::Msx, Vec::new())
+                        .with_msx_audio(vec![0; 0x2_0000]);
+                    bus.load_firmware(&firmware).expect("the firmware loads");
+                    let audio = bus.msx_audio.as_mut().expect("the MSX-AUDIO is present");
+                    audio.write_memory(0x7FFF, 0x01);
+                },
+            )
+        });
+    }
+
+    #[test]
+    fn the_crossfade_reaches_the_opll_devices() {
+        assert_crossfade_changes_the_sound("MSX-MUSIC", |enabled| {
+            play_restarted_note(
+                MsxModel::Msx2Plus,
+                enabled,
+                OPLL_RESTART,
+                MSX_MUSIC_PORTS,
+                |_| {},
+            )
+        });
+        for connector in 0..2 {
+            assert_crossfade_changes_the_sound("FM-PAC", |enabled| {
+                play_restarted_note(
+                    MsxModel::Msx,
+                    enabled,
+                    OPLL_RESTART,
+                    MSX_MUSIC_PORTS,
+                    |bus| {
+                        bus.memory
+                            .insert_cartridge_with_mapper(
+                                connector,
+                                &[0; 0x1_0000],
+                                crate::CartridgeMapper::FmPac,
+                                None,
+                            )
+                            .expect("the FM-PAC inserts");
+                        bus.configure_cartridge_audio(connector);
+                        bus.memory.set_primary_slot_register(if connector == 0 {
+                            0x04
+                        } else {
+                            0x08
+                        });
+                        bus.poke_byte(0x7FF6, 0x01);
+                    },
+                )
+            });
+        }
     }
 }

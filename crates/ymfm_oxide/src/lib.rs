@@ -80,6 +80,18 @@
 //! The AY-3-8910, the YM2149 and the SSG part of the FM chips share the counting logic of `Ssg`. The
 //! type parameter selects the levels of the chip.
 //!
+//! ## Key-on crossfade
+//!
+//! The crossfade is no behavior of the real chips. It is a workaround for badly behaving software.
+//!
+//! A key-on resets the phase of the operators. Some software restarts a note while the old note is still
+//! loud. The waveform then jumps, and the attack of the new note is harsh. The real chips play this harsh
+//! attack, and the cores play it by default.
+//!
+//! `set_crossfade_samples()` turns on a short crossfade from the old to the new note. The output then
+//! differs from the output of the real chip. A note that starts from silence, the key-ons of the CSM mode
+//! and the rhythm channels have no crossfade.
+//!
 //! ## Signal updates
 //!
 //! Timer and IRQ outputs are exposed as pull-based, coalesced updates through
@@ -266,6 +278,11 @@ impl<const VARIANT: u8> OpllFamily<VARIANT> {
         OpllRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
+    }
+
     /// Latches the register address for a subsequent data write.
     pub fn write_address(&mut self, data: u8) -> u32 {
         self.address = data;
@@ -360,6 +377,11 @@ impl Ym2203 {
     /// 36 or 24 clocks.
     pub fn sample_clocks(&self) -> u32 {
         OpnRegisters::OPERATORS as u32 * self.fm.clock_prescale()
+    }
+
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
     }
 
     /// Returns the input clocks of one tick of the [`Ssg`]. The prescaler
@@ -634,6 +656,11 @@ impl Ym2608 {
     /// 72 or 48 clocks.
     pub fn sample_clocks(&self) -> u32 {
         OpnaRegisters::OPERATORS as u32 * self.fm.clock_prescale()
+    }
+
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
     }
 
     /// Returns the input clocks of one tick of the [`Ssg`]. The prescaler
@@ -988,6 +1015,11 @@ impl Ymf288 {
         OpnaRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
+    }
+
     /// Returns the input clocks of one tick of the [`Ssg`].
     pub fn ssg_tick_clocks(&self) -> u32 {
         opn::OPNA_SSG_CLOCKS * opn::ssg_prescale(self.fm.clock_prescale())
@@ -1220,9 +1252,7 @@ impl save_state::ValidateState<save_state::ResourceIdentity> for Ymf288State {
                 "YMF288 rhythm ROM identity differs",
             ));
         }
-        if self.fm.operators.len() != OpnaRegisters::OPERATORS
-            || self.fm.channels.len() != OpnaRegisters::CHANNELS
-        {
+        if !self.fm.has_valid_state() {
             return Err(save_state::StateValidationError::new(
                 "YMF288 state topology is invalid",
             ));
@@ -1402,6 +1432,11 @@ impl<const FM_CHANNEL_MASK: u32> Ym2610Family<FM_CHANNEL_MASK> {
     /// Returns the input clocks of one output sample.
     pub fn sample_clocks(&self) -> u32 {
         OpnaRegisters::OPERATORS as u32 * self.fm.clock_prescale()
+    }
+
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
     }
 
     /// Returns the input clocks of one tick of the [`Ssg`].
@@ -1621,9 +1656,7 @@ impl<const FM_CHANNEL_MASK: u32> save_state::ValidateState<Ym2610RomIdentities>
                 "YM2610 ADPCM-B ROM identity differs",
             ));
         }
-        if self.fm.operators.len() != OpnaRegisters::OPERATORS
-            || self.fm.channels.len() != OpnaRegisters::CHANNELS
-        {
+        if !self.fm.has_valid_state() {
             return Err(save_state::StateValidationError::new(
                 "YM2610 state topology is invalid",
             ));
@@ -1714,6 +1747,11 @@ impl<const VARIANT: u8> Opn2Family<VARIANT> {
     /// 144 clocks.
     pub fn sample_clocks(&self) -> u32 {
         self.fm.clock_prescale() * OpnaRegisters::OPERATORS as u32
+    }
+
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
     }
 
     /// Reads the chip status register.
@@ -1945,6 +1983,11 @@ impl Ym3526 {
         OplRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
+    }
+
     /// Reads the chip status register.
     pub fn read_status(&mut self) -> u8 {
         self.fm.status() | 0x06
@@ -2079,6 +2122,11 @@ impl Y8950 {
     /// Returns the input clocks of one output sample.
     pub fn sample_clocks(&self) -> u32 {
         OplRegisters::OPERATORS as u32 * self.fm.clock_prescale()
+    }
+
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
     }
 
     /// Reads the chip status register.
@@ -2255,6 +2303,11 @@ impl Ym3812 {
         Opl2Registers::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
+    }
+
     /// Reads the chip status register.
     pub fn read_status(&mut self) -> u8 {
         self.fm.status() | 0x06
@@ -2342,6 +2395,11 @@ impl Ymf262 {
     /// Returns the input clocks of one output sample.
     pub fn sample_clocks(&self) -> u32 {
         Opl3Registers::OPERATORS as u32 * self.fm.clock_prescale()
+    }
+
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
     }
 
     /// Reads the chip status register.
@@ -2453,6 +2511,11 @@ impl Ymf289b {
     /// Returns the input clocks of one output sample.
     pub fn sample_clocks(&self) -> u32 {
         Opl3Registers::OPERATORS as u32 * self.fm.clock_prescale()
+    }
+
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
     }
 
     /// Reads the chip status register. In YMF289B mode the busy flags are set
@@ -2680,6 +2743,11 @@ impl Ymf278b {
     /// Returns the input clocks of one output sample.
     pub fn sample_clocks(&self) -> u32 {
         YMF278B_SAMPLE_CLOCKS
+    }
+
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
     }
 
     /// Reads the chip status register. The BUSY bit is set while `busy` is true.
@@ -2969,6 +3037,11 @@ impl Ym2151 {
         OpmRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
+    }
+
     /// Reads the chip status register.
     pub fn read_status(&mut self, busy: bool) -> u8 {
         let mut result =
@@ -3097,6 +3170,11 @@ impl Ym3806 {
         OpqRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
+    }
+
     /// Reads the chip status register. Bit 2 is the timer B flag.
     pub fn read_status(&mut self, busy: bool) -> u8 {
         let mut result = self.fm.status();
@@ -3216,6 +3294,11 @@ impl Ym2414 {
         OpzRegisters::OPERATORS as u32 * self.fm.clock_prescale()
     }
 
+    /// Sets the length of the key-on crossfade in FM samples. 0 turns it off.
+    pub fn set_crossfade_samples(&mut self, samples: u16) {
+        self.fm.set_crossfade_samples(samples);
+    }
+
     /// Reads the chip status register.
     ///
     /// Bit 0 = Timer A flag, bit 1 = Timer B flag, bit 7 = busy flag.
@@ -3331,10 +3414,7 @@ impl save_state::ValidateState<save_state::ResourceIdentity> for Ym2608State {
                 "YM2608 rhythm ROM identity differs",
             ));
         }
-        if self.fm.operators.len() != OpnaRegisters::OPERATORS
-            || self.fm.channels.len() != OpnaRegisters::CHANNELS
-            || self.adpcm_b_ram.as_ref().is_some_and(Vec::is_empty)
-        {
+        if !self.fm.has_valid_state() || self.adpcm_b_ram.as_ref().is_some_and(Vec::is_empty) {
             return Err(save_state::StateValidationError::new(
                 "YM2608 state topology is invalid",
             ));
@@ -3377,9 +3457,7 @@ impl save_state::ValidateState<save_state::ResourceIdentity> for Ymf278bState {
                 "YMF278B wave ROM identity differs",
             ));
         }
-        if self.fm.operators.len() != Opl4Registers::OPERATORS
-            || self.fm.channels.len() != Opl4Registers::CHANNELS
-        {
+        if !self.fm.has_valid_state() {
             return Err(save_state::StateValidationError::new(
                 "YMF278B state topology is invalid",
             ));
@@ -3410,9 +3488,7 @@ impl save_state::RestoreTarget for Ymf278b {
 
 impl save_state::ValidateState for Ym2203 {
     fn validate_state(&self, _context: &()) -> Result<(), save_state::StateValidationError> {
-        if self.fm.operators.len() != OpnRegisters::OPERATORS
-            || self.fm.channels.len() != OpnRegisters::CHANNELS
-        {
+        if !self.fm.has_valid_state() {
             return Err(save_state::StateValidationError::new(
                 "YM2203 engine topology is invalid",
             ));
@@ -3439,9 +3515,7 @@ impl save_state::RestoreTarget for Ym2203 {
 
 impl save_state::ValidateState for Ymf262 {
     fn validate_state(&self, _context: &()) -> Result<(), save_state::StateValidationError> {
-        if self.fm.operators.len() != Opl3Registers::OPERATORS
-            || self.fm.channels.len() != Opl3Registers::CHANNELS
-        {
+        if !self.fm.has_valid_state() {
             return Err(save_state::StateValidationError::new(
                 "YMF262 engine topology is invalid",
             ));
@@ -3468,15 +3542,13 @@ impl save_state::RestoreTarget for Ymf262 {
 /// Use this for chips whose object is entirely authoritative and whose only
 /// decoded invariant is the fixed operator and channel topology.
 macro_rules! impl_direct_chip_restore {
-    (@impl [$($generics:tt)*] $chip:ty, $registers:ty, $name:literal) => {
+    (@impl [$($generics:tt)*] $chip:ty, $name:literal) => {
         impl<$($generics)*> save_state::ValidateState for $chip {
             fn validate_state(
                 &self,
                 _context: &(),
             ) -> Result<(), save_state::StateValidationError> {
-                if self.fm.operators.len() != <$registers>::OPERATORS
-                    || self.fm.channels.len() != <$registers>::CHANNELS
-                {
+                if !self.fm.has_valid_state() {
                     return Err(save_state::StateValidationError::new(concat!(
                         $name,
                         " engine topology is invalid"
@@ -3499,25 +3571,25 @@ macro_rules! impl_direct_chip_restore {
             }
         }
     };
-    ($chip:ident<const $parameter:ident: $parameter_type:ty>, $registers:ty, $name:literal) => {
+    ($chip:ident<const $parameter:ident: $parameter_type:ty>, $name:literal) => {
         impl_direct_chip_restore!(
-            @impl [const $parameter: $parameter_type] $chip<$parameter>, $registers, $name
+            @impl [const $parameter: $parameter_type] $chip<$parameter>, $name
         );
     };
-    ($chip:ty, $registers:ty, $name:literal) => {
-        impl_direct_chip_restore!(@impl [] $chip, $registers, $name);
+    ($chip:ty, $name:literal) => {
+        impl_direct_chip_restore!(@impl [] $chip, $name);
     };
 }
 
-impl_direct_chip_restore!(Opn2Family<const VARIANT: u8>, OpnaRegisters, "OPN2");
-impl_direct_chip_restore!(Ym2151, OpmRegisters, "YM2151");
-impl_direct_chip_restore!(Ym3806, OpqRegisters, "YM3806");
-impl_direct_chip_restore!(Ym2414, OpzRegisters, "YM2414");
-impl_direct_chip_restore!(OpllFamily<const VARIANT: u8>, OpllRegisters, "OPLL");
-impl_direct_chip_restore!(Ym3526, OplRegisters, "YM3526");
-impl_direct_chip_restore!(Ym3812, Opl2Registers, "YM3812");
-impl_direct_chip_restore!(Y8950, OplRegisters, "Y8950");
-impl_direct_chip_restore!(Ymf289b, Opl3Registers, "YMF289B");
+impl_direct_chip_restore!(Opn2Family<const VARIANT: u8>, "OPN2");
+impl_direct_chip_restore!(Ym2151, "YM2151");
+impl_direct_chip_restore!(Ym3806, "YM3806");
+impl_direct_chip_restore!(Ym2414, "YM2414");
+impl_direct_chip_restore!(OpllFamily<const VARIANT: u8>, "OPLL");
+impl_direct_chip_restore!(Ym3526, "YM3526");
+impl_direct_chip_restore!(Ym3812, "YM3812");
+impl_direct_chip_restore!(Y8950, "Y8950");
+impl_direct_chip_restore!(Ymf289b, "YMF289B");
 
 #[cfg(test)]
 mod state_tests {

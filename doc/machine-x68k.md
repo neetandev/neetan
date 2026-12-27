@@ -37,10 +37,11 @@ The X68000 targets have no HLE firmware and require a real ROM set (see
 
 ## Platform options
 
-| Option               | Description                                    | Default |
-| -------------------- | ---------------------------------------------- | ------- |
-| `--x68k-roms <PATH>` | Directory with the X68000 ROM set (required)   | -       |
-| `--cpu-mode <MODE>`  | XVI clock: `high` (16.7 MHz) or `low` (10 MHz) | `high`  |
+| Option                     | Description                                                         | Default |
+| -------------------------- | ------------------------------------------------------------------- | ------- |
+| `--x68k-roms <PATH>`       | Directory with the X68000 ROM set (required)                        | -       |
+| `--cpu-mode <MODE>`        | XVI clock: `high` (16.7 MHz) or `low` (10 MHz)                      | `high`  |
+| `--fm-crossfade [on\|off]` | 1 ms crossfade of restarted FM notes, for games with a harsh attack | `off`   |
 
 ## ROM set
 

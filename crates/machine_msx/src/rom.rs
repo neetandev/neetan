@@ -329,6 +329,15 @@ impl LoadedFirmware {
             msx_audio: None,
         }
     }
+
+    /// Adds the firmware of the MSX-AUDIO.
+    #[cfg(test)]
+    pub(crate) fn with_msx_audio(self, firmware: Vec<u8>) -> Self {
+        Self {
+            msx_audio: Some(Arc::from(firmware)),
+            ..self
+        }
+    }
 }
 
 /// Firmware loading or validation error.

@@ -47,6 +47,11 @@ impl SoundboardII {
         }
     }
 
+    /// Turns the crossfade at the key-on of a sounding FM note on or off.
+    pub fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.core.set_crossfade(enabled);
+    }
+
     /// Sets the SSG I/O port readback presented at registers 0x0E/0x0F, which on
     /// the PC-88 carry the joystick/mouse lines. `port_a` (register 0x0E) is the
     /// data nibble window; `port_b` (register 0x0F) is the button lines.

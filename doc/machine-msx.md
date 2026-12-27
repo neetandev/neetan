@@ -32,11 +32,12 @@ between joystick 1 and joystick 2 (see [Controls](controls.md#joystick)).
 
 ## Platform options
 
-| Option               | Description                                | Default |
-| -------------------- | ------------------------------------------ | ------- |
-| `--msx-roms <PATH>`  | Directory with the MSX ROM sets (required) | -       |
-| `--cartridge <PATH>` | One cartridge ROM image                    | -       |
-| `--cassette <PATH>`  | Cassette image (`.cas`)                    | -       |
+| Option                     | Description                                                         | Default |
+| -------------------------- | ------------------------------------------------------------------- | ------- |
+| `--msx-roms <PATH>`        | Directory with the MSX ROM sets (required)                          | -       |
+| `--cartridge <PATH>`       | One cartridge ROM image                                             | -       |
+| `--cassette <PATH>`        | Cassette image (`.cas`)                                             | -       |
+| `--fm-crossfade [on\|off]` | 1 ms crossfade of restarted FM notes, for games with a harsh attack | `off`   |
 
 The emulated MSX2 and MSX2+ machines have two floppy drives. Floppy images are
 supplied with the shared `--fdd1` / `--fdd2` options as raw `.dsk` images.

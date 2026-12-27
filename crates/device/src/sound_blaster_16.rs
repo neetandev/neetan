@@ -546,6 +546,11 @@ impl<const PLATFORM: u8> SoundBlaster16<PLATFORM> {
         board
     }
 
+    /// Turns the crossfade at the key-on of a sounding FM note on or off.
+    pub fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.opl3.set_crossfade(enabled);
+    }
+
     /// Captures complete OPL3, DSP and mixer state.
     pub fn capture_state(&self) -> SoundBlaster16RuntimeState {
         SoundBlaster16RuntimeState {

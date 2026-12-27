@@ -2,15 +2,18 @@
 
 use std::f64::consts::TAU;
 
-use common::{Bus, CpuMode, MachineModel, NoTrace};
+use common::{Bus, CpuMode, Machine, MachineModel, NoTrace};
 use device::{
     cdrom::CdImage,
     opn_fm::{OpnChip, Ym2203, Ym2608, Ymf262},
 };
-use machine_98::Pc9801Bus;
+use machine_98::{Pc98Machine, Pc9801Bus, pc9801vm_cpu};
 use step_synthesis::Delay;
 use test_support::{
-    fm::{OPL_HOLD, OPL_MUTE, OPL_TONE, OPL_UNMUTE, OPN_HOLD, OPN_MUTE, OPN_TONE, OPN_UNMUTE},
+    fm::{
+        OPL_HOLD, OPL_MUTE, OPL_RESTART, OPL_TONE, OPL_UNMUTE, OPN_HOLD, OPN_MUTE, OPN_RESTART,
+        OPN_TONE, OPN_UNMUTE, RestartedNote, assert_crossfade_changes_the_sound,
+    },
     sound::{assert_common_delay, square_wave_delay, step_delay, stream_edge, time_shift},
 };
 
@@ -414,4 +417,39 @@ fn a_machine_maps_the_sound_bios_only_with_a_board_that_holds_one() {
     let mut bus = new_bus();
     bus.install_soundboard_86(None, true);
     assert_eq!(sound_bios_header(&mut bus), SOUND_BIOS_HEADER, "PC-9801-86");
+}
+
+/// Verifies that the machine passes the key-on crossfade to the FM chips of all sound boards.
+#[test]
+fn the_crossfade_reaches_every_sound_board() {
+    let boards: [(&str, RestartedNote, [u16; 2]); 3] = [
+        ("26K", OPN_RESTART, [0x0088, 0x008A]),
+        ("86", OPN_RESTART, [0x0188, 0x018A]),
+        ("Sound Blaster 16", OPL_RESTART, [0x20D2, 0x21D2]),
+    ];
+    for (name, note, [address_port, data_port]) in boards {
+        assert_crossfade_changes_the_sound(name, |enabled| {
+            let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48_000);
+            bus.install_soundboard_86(None, false);
+            bus.install_soundboard_26k(true);
+            bus.install_sound_blaster_16();
+            let mut machine = Pc98Machine::new(pc9801vm_cpu(), bus);
+            machine.set_fm_crossfade(enabled);
+            let clock_hz = machine.cpu_clock_hz();
+            note.play(
+                &mut machine,
+                clock_hz,
+                |machine, cycle, (register, value)| {
+                    machine.bus.set_current_cycle(cycle);
+                    machine.bus.io_write_byte(address_port, register);
+                    machine.bus.io_write_byte(data_port, value);
+                    machine.bus.drain_wait_cycles();
+                },
+                |machine, cycle, output| {
+                    machine.bus.set_current_cycle(cycle);
+                    machine.generate_audio_samples(1.0, output)
+                },
+            )
+        });
+    }
 }

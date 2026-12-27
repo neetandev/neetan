@@ -33,6 +33,18 @@ programmable sound generators by General Instrument and Yamaha.
 | YMF281    | OPLLP     | YM2413 with its own instrument set                            |
 | DS1001    | VRC7      | YM2413 with the Konami VRC7 instrument set                    |
 
+## Key-on crossfade
+
+The crossfade is no behavior of the real chips. It is a workaround for badly behaving software.
+
+A key-on resets the phase of the operators. Some software restarts a note while the old note is still
+loud. The waveform then jumps, and the attack of the new note is harsh. The real chips play this harsh
+attack, and the cores play it by default.
+
+`set_crossfade_samples()` turns on a short crossfade from the old to the new note. The output then
+differs from the output of the real chip. A note that starts from silence, the key-ons of the CSM mode
+and the rhythm channels have no crossfade.
+
 ## License
 
 This project is licensed under [3-clause BSD](https://opensource.org/license/bsd-3-clause) license.

@@ -6,7 +6,9 @@ use device::opn_fm::{OpnChip, Ym2608};
 use machine_88va::Pc88VaMachine;
 use step_synthesis::Delay;
 use test_support::{
-    fm::{OPN_HOLD, OPN_MUTE, OPN_TONE, OPN_UNMUTE},
+    fm::{
+        OPN_HOLD, OPN_MUTE, OPN_RESTART, OPN_TONE, OPN_UNMUTE, assert_crossfade_changes_the_sound,
+    },
     sound::{assert_common_delay, step_delay, stream_edge},
 };
 
@@ -158,4 +160,26 @@ fn all_sources_have_the_common_delay() {
         ("SSG", step_delay(&left, ssg_edge, delay)),
     ];
     assert_common_delay(&delays, delay);
+}
+
+/// Verifies that the machine passes the key-on crossfade to its FM chip.
+#[test]
+fn the_crossfade_reaches_the_fm_chip() {
+    assert_crossfade_changes_the_sound("FM", |enabled| {
+        let mut machine = machine();
+        machine.set_fm_crossfade(enabled);
+        let clock_hz = machine.cpu_clock_hz();
+        OPN_RESTART.play(
+            &mut machine,
+            clock_hz,
+            |machine, cycle, (register, value)| {
+                machine.bus.set_current_cycle(cycle);
+                opn_write(machine, register, value);
+            },
+            |machine, cycle, output| {
+                machine.bus.set_current_cycle(cycle);
+                machine.generate_audio_samples(1.0, output)
+            },
+        )
+    });
 }

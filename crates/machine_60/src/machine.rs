@@ -319,6 +319,10 @@ impl<T: TraceSink> common::Machine for Pc6000Machine<T> {
         self.restore_machine_blob(blob)
     }
 
+    fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.bus.set_fm_crossfade(enabled);
+    }
+
     fn startup_capabilities(&self) -> common::StartupCapabilities {
         common::StartupCapabilities {
             cassette: true,

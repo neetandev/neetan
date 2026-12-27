@@ -459,6 +459,10 @@ impl<T: TraceSink> common::Machine for Pc88VaMachine<T> {
         self.bus.set_line_doubling(line_doubling);
     }
 
+    fn set_fm_crossfade(&mut self, enabled: bool) {
+        self.bus.set_fm_crossfade(enabled);
+    }
+
     fn startup_capabilities(&self) -> common::StartupCapabilities {
         common::StartupCapabilities {
             floppy_drives: 2,

@@ -5,6 +5,7 @@ use common::{JoystickState, Machine};
 use device::upd7752::Upd7752;
 use machine_60::{Pc6000Bus, Pc6000Model};
 use step_synthesis::{Clock, Rate, StereoMixer};
+use test_support::fm::{OPN_RESTART, assert_crossfade_changes_the_sound};
 
 mod harness;
 use harness::{build_machine, fire_next_event, run_bus_cycles};
@@ -357,4 +358,27 @@ fn psg_port_b_selects_the_joystick() {
             );
         }
     }
+}
+
+/// Verifies that the machine passes the key-on crossfade to its FM chip.
+#[test]
+fn the_crossfade_reaches_the_fm_chip() {
+    assert_crossfade_changes_the_sound("FM", |enabled| {
+        let mut machine = build_machine(Pc6000Model::Pc6001Mk2Sr);
+        machine.set_fm_crossfade(enabled);
+        let clock_hz = machine.cpu_clock_hz();
+        OPN_RESTART.play(
+            &mut machine,
+            clock_hz,
+            |machine, cycle, (register, value)| {
+                machine.bus.set_current_cycle(cycle);
+                machine.bus.io_write(0xA0, register);
+                machine.bus.io_write(0xA1, value);
+            },
+            |machine, cycle, output| {
+                machine.bus.set_current_cycle(cycle);
+                machine.generate_audio_samples(1.0, output)
+            },
+        )
+    });
 }

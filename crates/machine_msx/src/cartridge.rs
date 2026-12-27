@@ -1078,11 +1078,24 @@ impl Cartridge {
     }
 
     /// Configures cartridge sound devices for the machine stream. A new FM-PAC
-    /// chip starts at `current_cycle`.
-    pub(crate) fn configure_audio(&mut self, cpu_clock_hz: u32, current_cycle: u64) {
+    /// chip starts at `current_cycle` with the given setting of the key-on crossfade.
+    pub(crate) fn configure_audio(
+        &mut self,
+        cpu_clock_hz: u32,
+        current_cycle: u64,
+        fm_crossfade: bool,
+    ) {
         if matches!(self.layout, Layout::FmPac { .. }) {
-            let opll = OpnFm::starting_at(cpu_clock_hz, cpu_clock_hz, current_cycle);
+            let mut opll = OpnFm::starting_at(cpu_clock_hz, cpu_clock_hz, current_cycle);
+            opll.set_crossfade(fm_crossfade);
             self.opll = Some(opll);
+        }
+    }
+
+    /// Turns the key-on crossfade of the FM-PAC chip on or off.
+    pub(crate) fn set_fm_crossfade(&mut self, enabled: bool) {
+        if let Some(opll) = self.opll.as_mut() {
+            opll.set_crossfade(enabled);
         }
     }
 
@@ -2359,7 +2372,7 @@ mod tests {
     fn fm_pac_drives_ym2413_through_memory_and_io_registers() {
         let image = banked_image(BANK_SIZE_16K, 4);
         let mut cartridge = Cartridge::with_mapper(&image, CartridgeMapper::FmPac).unwrap();
-        cartridge.configure_audio(3_579_545, 0);
+        cartridge.configure_audio(3_579_545, 0, false);
         for (register, value) in [(0x30, 0x10), (0x10, 0x98), (0x20, 0x15)] {
             cartridge.write_at(0x7FF4, register, 0);
             cartridge.write_at(0x7FF5, value, 0);

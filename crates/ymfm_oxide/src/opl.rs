@@ -617,11 +617,12 @@ impl FmRegisters for OpllRegisters {
     }
 
     fn compute_phase_step(
-        &mut self,
+        &self,
         _choffs: u32,
         opoffs: u32,
         cache: &OpdataCache,
         lfo_raw_pm: i32,
+        _substep: &mut u16,
     ) -> u32 {
         opl_compute_phase_step(
             cache.block_freq << 1,
@@ -847,11 +848,12 @@ impl FmRegisters for OplRegisters {
     }
 
     fn compute_phase_step(
-        &mut self,
+        &self,
         _choffs: u32,
         opoffs: u32,
         cache: &OpdataCache,
         lfo_raw_pm: i32,
+        _substep: &mut u16,
     ) -> u32 {
         let pm_enable = reg_byte(&self.regdata, 0x20, 6, 1, opoffs);
         opl_compute_phase_step(
@@ -1095,11 +1097,12 @@ impl FmRegisters for Opl2Registers {
     }
 
     fn compute_phase_step(
-        &mut self,
+        &self,
         _choffs: u32,
         opoffs: u32,
         cache: &OpdataCache,
         lfo_raw_pm: i32,
+        _substep: &mut u16,
     ) -> u32 {
         let pm_enable = reg_byte(&self.regdata, 0x20, 6, 1, opoffs);
         opl_compute_phase_step(
@@ -1500,11 +1503,12 @@ impl<const REVISION: u32> FmRegisters for Opl3FamilyRegisters<REVISION> {
     }
 
     fn compute_phase_step(
-        &mut self,
+        &self,
         _choffs: u32,
         opoffs: u32,
         cache: &OpdataCache,
         lfo_raw_pm: i32,
+        _substep: &mut u16,
     ) -> u32 {
         let pm_enable = reg_byte(&self.regdata, 0x20, 6, 1, opoffs);
         opl_compute_phase_step(

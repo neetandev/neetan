@@ -15,11 +15,12 @@ Like the PC-8801MC, it has no HLE firmware and requires a real ROM set (see
 
 ## Platform options
 
-| Option                   | Description                                         | Default |
-| ------------------------ | --------------------------------------------------- | ------- |
-| `--pc88va-roms <PATH>`   | Directory with the PC-88VA2 ROM set (required)      | -       |
-| `--line-doubling <MODE>` | Gap lines of 200-line pictures: `auto`, `on`, `off` | `auto`  |
-| `--line-count <COUNT>`   | Text lines after power-on: `20`, `25`               | `20`    |
+| Option                     | Description                                                         | Default |
+| -------------------------- | ------------------------------------------------------------------- | ------- |
+| `--pc88va-roms <PATH>`     | Directory with the PC-88VA2 ROM set (required)                      | -       |
+| `--line-doubling <MODE>`   | Gap lines of 200-line pictures: `auto`, `on`, `off`                 | `auto`  |
+| `--line-count <COUNT>`     | Text lines after power-on: `20`, `25`                               | `20`    |
+| `--fm-crossfade [on\|off]` | 1 ms crossfade of restarted FM notes, for games with a harsh attack | `off`   |
 
 ## Memory switches
 

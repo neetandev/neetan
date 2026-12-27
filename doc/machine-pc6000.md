@@ -27,12 +27,13 @@ between joystick 1 and joystick 2 (see [Controls](controls.md#joystick)).
 
 ## Platform options
 
-| Option                 | Description                                   | Default |
-| ---------------------- | --------------------------------------------- | ------- |
-| `--pc6000-roms <PATH>` | Directory with the PC-6000 ROM set (required) | -       |
-| `--cartridge <PATH>`   | Cartridge ROM image to insert                 | -       |
-| `--cassette <PATH>`    | Cassette tape image (`.cas`, `.p6`, `.p6t`)   | -       |
-| `--pc6000-phase <0-3>` | Initial composite artifact-color phase        | `0`     |
+| Option                     | Description                                                                     | Default |
+| -------------------------- | ------------------------------------------------------------------------------- | ------- |
+| `--pc6000-roms <PATH>`     | Directory with the PC-6000 ROM set (required)                                   | -       |
+| `--cartridge <PATH>`       | Cartridge ROM image to insert                                                   | -       |
+| `--cassette <PATH>`        | Cassette tape image (`.cas`, `.p6`, `.p6t`)                                     | -       |
+| `--pc6000-phase <0-3>`     | Initial composite artifact-color phase                                          | `0`     |
+| `--fm-crossfade [on\|off]` | 1 ms crossfade of restarted FM notes, for games with a harsh attack (SR models) | `off`   |
 
 The `--pc6000-phase` option sets the initial composite artifact-color phase; it swaps
 the fake-color pair that Mode 4 titles rely on. The phase can also be cycled at

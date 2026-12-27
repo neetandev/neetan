@@ -26,10 +26,10 @@ use self::{
         CARTRIDGE_FILES, CASSETTE_FILES, CDROM_FILES, FLOPPY_FILES, FileTypes, HARD_DISK_FILES,
     },
     model_limits::{
-        ChoiceFact, FM7_MOUSE_MODELS, FactData, LimitReason, MSX_FDD_MODELS, ModelLimit,
-        PC60_FDD_MODELS, PC98_CDROM_MODELS, PC98_CPU_MODE_MODELS, PC98_REAL_BIOS_MODELS,
-        PC98_VX_AND_LATER_MODELS, TOWNS_CPU_MODE_MODELS, X1_TURBO_MODELS, X68K_CDROM_MODELS,
-        X68K_CPU_MODE_MODELS,
+        ChoiceFact, FM7_FM_MODELS, FM7_MOUSE_MODELS, FactData, LimitReason, MSX_FDD_MODELS,
+        ModelLimit, PC60_FDD_MODELS, PC60_FM_MODELS, PC98_CDROM_MODELS, PC98_CPU_MODE_MODELS,
+        PC98_REAL_BIOS_MODELS, PC98_VX_AND_LATER_MODELS, TOWNS_CPU_MODE_MODELS, X1_FM_MODELS,
+        X1_TURBO_MODELS, X68K_CDROM_MODELS, X68K_CPU_MODE_MODELS,
     },
     value_error::ValueError,
 };
@@ -1695,6 +1695,41 @@ pub static SETTINGS: &[Setting] = &[
         format: |config| format_on_off(config.adpcm_ram),
     },
     Setting {
+        key: "fm-crossfade",
+        scope: Scope::System,
+        kind: ValueKind::OnOff,
+        families: Families::ALL,
+        model_limits: &[
+            ModelLimit {
+                family: Families::PC60,
+                models: PC60_FM_MODELS,
+                reason: LimitReason::Phrase("no-fm"),
+            },
+            ModelLimit {
+                family: Families::X1,
+                models: X1_FM_MODELS,
+                reason: LimitReason::Phrase("no-fm"),
+            },
+            ModelLimit {
+                family: Families::FM7,
+                models: FM7_FM_MODELS,
+                reason: LimitReason::Phrase("no-fm"),
+            },
+        ],
+        section: Some(Section::Sound),
+        explicit: None,
+        file_types: &[],
+        unset_values: &[],
+        fact: ChoiceFact::None,
+        frontend_only: false,
+        clear: None,
+        apply: |config, value| {
+            config.fm_crossfade = parse_on_off(value)?;
+            Ok(())
+        },
+        format: |config| format_on_off(config.fm_crossfade),
+    },
+    Setting {
         key: "midi",
         scope: Scope::System,
         kind: ValueKind::Choice(MIDI_CHOICES),
@@ -2603,6 +2638,27 @@ mod tests {
         let setting = find_setting("fm7-mouse").expect("fm7-mouse is a table key");
         assert!(setting.is_read_by(Target::Fm7, "FM77AV"));
         assert!(!setting.is_read_by(Target::Fm7, "FM7"));
+    }
+
+    #[cfg(all(feature = "pc60", feature = "x1", feature = "fm7", feature = "msx"))]
+    /// Verifies that only the models with an FM chip read the crossfade.
+    #[test]
+    fn the_models_with_an_fm_chip_read_the_crossfade() {
+        let setting = find_setting("fm-crossfade").expect("fm-crossfade is a table key");
+        for (target, model, is_read) in [
+            (Target::Pc60, "PC6001", false),
+            (Target::Pc60, "PC6001MK2", false),
+            (Target::Pc60, "PC6601", false),
+            (Target::Pc60, "PC6001MK2SR", true),
+            (Target::Pc60, "PC6601SR", true),
+            (Target::X1, "X1", false),
+            (Target::X1, "X1TURBO", true),
+            (Target::Fm7, "FM7", false),
+            (Target::Fm7, "FM77AV", true),
+            (Target::Msx, "MSX", true),
+        ] {
+            assert_eq!(setting.is_read_by(target, model), is_read, "{model}");
+        }
     }
 
     #[cfg(feature = "msx")]

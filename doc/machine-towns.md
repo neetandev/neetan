@@ -33,13 +33,14 @@ need no ROM files (see [ROM set](#rom-set)).
 
 ## Platform options
 
-| Option                     | Description                                         | Default  |
-| -------------------------- | --------------------------------------------------- | -------- |
-| `--towns-roms <PATH>`      | Directory with the FM Towns ROM set (optional)      | -        |
-| `--bios [on\|off]`         | Boot the real system and OS ROMs of the ROM set     | HLE BIOS |
-| `--towns-pad <2\|6>`       | Game pad type: `2` (2-button) or `6` (6-button)     | `2`      |
-| `--cdrom-compat [on\|off]` | Slow/compatible CD-ROM drive timing                 | `off`    |
-| `--boot-device <DEVICE>`   | Boot device: `auto`, `fdd1`, `fdd2`, `hdd1`, `hdd2` | `auto`   |
+| Option                     | Description                                                         | Default  |
+| -------------------------- | ------------------------------------------------------------------- | -------- |
+| `--towns-roms <PATH>`      | Directory with the FM Towns ROM set (optional)                      | -        |
+| `--bios [on\|off]`         | Boot the real system and OS ROMs of the ROM set                     | HLE BIOS |
+| `--towns-pad <2\|6>`       | Game pad type: `2` (2-button) or `6` (6-button)                     | `2`      |
+| `--cdrom-compat [on\|off]` | Slow/compatible CD-ROM drive timing                                 | `off`    |
+| `--boot-device <DEVICE>`   | Boot device: `auto`, `fdd1`, `fdd2`, `hdd1`, `hdd2`                 | `auto`   |
+| `--fm-crossfade [on\|off]` | 1 ms crossfade of restarted FM notes, for games with a harsh attack | `off`    |
 
 `--boot-device fdd1` and `fdd2` boot from the floppy drive, `hdd1` and `hdd2` from
 the SCSI hard disk. `auto` boots from the CD-ROM when a disc is inserted and from

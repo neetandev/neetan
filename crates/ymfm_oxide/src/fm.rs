@@ -1,5 +1,8 @@
+mod crossfade;
+
 use alloc::vec::Vec;
 
+use self::crossfade::KeyOnCrossfade;
 use crate::{
     helpers::{bit, bitfield, clamp},
     sys::YmfmTimerUpdate,
@@ -8,6 +11,9 @@ use crate::{
 
 // "quiet" value, used to optimize when we can skip doing work
 const EG_QUIET: u32 = 0x380;
+
+// Total attenuation from which on an old note is too quiet for a crossfade, about 42 dB.
+const AUDIBLE_ATTENUATION: u32 = 0x1C0;
 
 save_state::runtime_state_enum! {
 /// Current phase of an FM operator envelope.
@@ -152,11 +158,12 @@ pub(crate) trait FmRegisters: Sized {
 
     fn cache_operator_data(&self, choffs: u32, opoffs: u32, cache: &mut OpdataCache);
     fn compute_phase_step(
-        &mut self,
+        &self,
         choffs: u32,
         opoffs: u32,
         cache: &OpdataCache,
         lfo_raw_pm: i32,
+        substep: &mut u16,
     ) -> u32;
     fn clock_noise_and_lfo(&mut self) -> i32;
     fn lfo_am_offset(&self, choffs: u32) -> u32;
@@ -179,6 +186,7 @@ pub(crate) struct FmOperator {
     choffs: u32,          // channel offset in registers
     opoffs: u32,          // operator offset in registers
     phase: u32,           // current phase value (10.10 format)
+    phase_substep: u16,   // fraction of the phase step in the fixed frequency mode (OPZ)
     env_attenuation: u16, // computed envelope attenuation (4.6 format)
     env_state: EnvelopeState,
     ssg_inverted: u8, // non-zero if the output should be inverted (bit 0)
@@ -193,6 +201,7 @@ impl FmOperator {
             choffs: 0,
             opoffs,
             phase: 0,
+            phase_substep: 0,
             env_attenuation: 0x3FF,
             env_state: EnvelopeState::Release,
             ssg_inverted: 0,
@@ -204,6 +213,7 @@ impl FmOperator {
 
     pub(crate) fn reset(&mut self) {
         self.phase = 0;
+        self.phase_substep = 0;
         self.env_attenuation = 0x3FF;
         self.env_state = EnvelopeState::Release;
         self.ssg_inverted = 0;
@@ -235,12 +245,7 @@ impl FmOperator {
         self.env_state != terminal_state || self.env_attenuation < EG_QUIET as u16
     }
 
-    pub(crate) fn clock<R: FmRegisters>(
-        &mut self,
-        env_counter: u32,
-        lfo_raw_pm: i32,
-        regs: &mut R,
-    ) {
+    pub(crate) fn clock<R: FmRegisters>(&mut self, env_counter: u32, lfo_raw_pm: i32, regs: &R) {
         // Clock the SSG-EG state (OPN/OPNA).
         if regs.op_ssg_eg_enable(self.opoffs) != 0 {
             self.clock_ssg_eg_state::<R>(regs);
@@ -370,6 +375,15 @@ impl FmOperator {
                 self.start_release::<R>();
             }
         }
+    }
+
+    // Return whether the pending key state restarts the operator with a phase reset.
+    // CSM key-ons repeat at the rate of a tone and don't count.
+    fn key_on_resets_phase<R: FmRegisters>(&self) -> bool {
+        self.keyon_live & !(1 << KeyonType::Csm as u32) != 0
+            && self.key_state == 0
+            && self.env_state != EnvelopeState::Attack
+            && !(R::EG_HAS_DEPRESS && self.env_attenuation < 0x200)
     }
 
     // Clock the SSG-EG state; should only be called if SSG-EG is enabled.
@@ -510,13 +524,25 @@ impl FmOperator {
 
     // Clock the 10.10 phase value; the OPN version of the logic has been
     // verified against the Nuked phase generator.
-    fn clock_phase<R: FmRegisters>(&mut self, lfo_raw_pm: i32, regs: &mut R) {
+    fn clock_phase<R: FmRegisters>(&mut self, lfo_raw_pm: i32, regs: &R) {
         // Read from the cache, or recalculate if PM active.
         let mut phase_step = self.cache.phase_step;
         if phase_step == OpdataCache::PHASE_STEP_DYNAMIC {
-            phase_step = regs.compute_phase_step(self.choffs, self.opoffs, &self.cache, lfo_raw_pm);
+            phase_step = regs.compute_phase_step(
+                self.choffs,
+                self.opoffs,
+                &self.cache,
+                lfo_raw_pm,
+                &mut self.phase_substep,
+            );
         }
         self.phase = self.phase.wrapping_add(phase_step);
+    }
+
+    // Return whether the operator is loud enough to hear a jump of its phase.
+    fn is_audible<R: FmRegisters>(&self, am_offset: u32, regs: &R) -> bool {
+        u32::from(self.env_attenuation) <= EG_QUIET
+            && self.envelope_attenuation::<R>(am_offset, regs) < AUDIBLE_ATTENUATION
     }
 
     // Return the effective attenuation of the envelope.
@@ -616,7 +642,7 @@ impl FmChannel {
         env_counter: u32,
         lfo_raw_pm: i32,
         operators: &mut [FmOperator],
-        regs: &mut R,
+        regs: &R,
     ) {
         self.feedback[0] = self.feedback[1];
         self.feedback[1] = self.feedback_in;
@@ -633,6 +659,47 @@ impl FmChannel {
         R::OPERATORS / R::CHANNELS == 4
     }
 
+    // Return whether the pending key state restarts a note that is still audible.
+    fn restarts_audible_note<R: FmRegisters>(&self, regs: &R, operators: &[FmOperator]) -> bool {
+        self.op
+            .iter()
+            .flatten()
+            .any(|&op_idx| operators[op_idx].key_on_resets_phase::<R>())
+            && self.is_audible::<R>(regs, operators)
+    }
+
+    // Return whether one of the operators in the final sum is audible. The noise operator has no
+    // phase and doesn't count.
+    fn is_audible<R: FmRegisters>(&self, regs: &R, operators: &[FmOperator]) -> bool {
+        let algorithm = regs.ch_algorithm(self.choffs);
+        let in_sum = if self.is4op::<R>() {
+            let last = u32::from(regs.noise_enable() == 0 || self.choffs != 7);
+            bitfield(S_ALGORITHM_OPS[algorithm as usize], 7, 3) | (last << 3)
+        } else {
+            bit(algorithm, 0) | (1 << 1)
+        };
+        let am_offset = regs.lfo_am_offset(self.choffs);
+        self.op.iter().enumerate().any(|(opnum, op)| {
+            bit(in_sum, opnum as i32) != 0
+                && op.is_some_and(|op_idx| operators[op_idx].is_audible::<R>(am_offset, regs))
+        })
+    }
+
+    // Combine the operators of the channel outside of the rhythm mode.
+    pub(crate) fn output<R: FmRegisters>(
+        &mut self,
+        rshift: u32,
+        clipmax: i32,
+        regs: &R,
+        operators: &[FmOperator],
+    ) -> i32 {
+        if self.is4op::<R>() {
+            self.output_4op::<R>(rshift, clipmax, regs, operators)
+        } else {
+            self.output_2op::<R>(rshift, clipmax, regs, operators)
+        }
+    }
+
     // Combine 2 operators according to the specified algorithm, returning a sum
     // according to the rshift and clipmax parameters.
     //
@@ -641,12 +708,11 @@ impl FmChannel {
     //    1: (O1 + O2) -> out
     pub(crate) fn output_2op<R: FmRegisters>(
         &mut self,
-        output: &mut [i32],
         rshift: u32,
         clipmax: i32,
         regs: &R,
         operators: &[FmOperator],
-    ) {
+    ) -> i32 {
         let op0_idx = self.op[0].unwrap();
         let op1_idx = self.op[1].unwrap();
 
@@ -671,10 +737,10 @@ impl FmChannel {
         // Now that the feedback has been computed, skip the rest if all volumes
         // are clear; no need to do all this work for nothing.
         if regs.ch_output_any(self.choffs) == 0 {
-            return;
+            return 0;
         }
 
-        let result = if bit(regs.ch_algorithm(self.choffs), 0) == 0 {
+        if bit(regs.ch_algorithm(self.choffs), 0) == 0 {
             // Some OPL chips use the previous sample for modulation instead of
             // the current sample.
             opmod = if R::MODULATOR_DELAY {
@@ -698,9 +764,7 @@ impl FmChannel {
                     >> rshift;
             let clipmin = -clipmax - 1;
             clamp(r, clipmin, clipmax)
-        };
-
-        self.add_to_output::<R>(self.choffs, output, result, regs);
+        }
     }
 
     // Combine 4 operators according to the specified algorithm, returning a sum
@@ -721,12 +785,11 @@ impl FmChannel {
     //    7 = O2+O3
     pub(crate) fn output_4op<R: FmRegisters>(
         &mut self,
-        output: &mut [i32],
         rshift: u32,
         clipmax: i32,
         regs: &R,
         operators: &[FmOperator],
-    ) {
+    ) -> i32 {
         let op0_idx = self.op[0].unwrap();
         let op1_idx = self.op[1].unwrap();
         let op2_idx = self.op[2].unwrap();
@@ -753,7 +816,7 @@ impl FmChannel {
         // Now that the feedback has been computed, skip the rest if all volumes
         // are clear; no need to do all this work for nothing.
         if regs.ch_output_any(self.choffs) == 0 {
-            return;
+            return 0;
         }
 
         let algorithm_ops = S_ALGORITHM_OPS[regs.ch_algorithm(self.choffs) as usize];
@@ -808,7 +871,7 @@ impl FmChannel {
             result = clamp(result + ((opout[3] as i32) >> rshift), clipmin, clipmax);
         }
 
-        self.add_to_output::<R>(self.choffs, output, result, regs);
+        result
     }
 
     // Bass Drum: this uses operators 12 and 15 (i.e., channel 6)
@@ -816,12 +879,11 @@ impl FmChannel {
     // the first operator is ignored instead of added in.
     pub(crate) fn output_rhythm_ch6<R: FmRegisters>(
         &mut self,
-        output: &mut [i32],
         rshift: u32,
         _clipmax: i32,
         regs: &R,
         operators: &[FmOperator],
-    ) {
+    ) -> i32 {
         let op0_idx = self.op[0].unwrap();
         let op1_idx = self.op[1].unwrap();
 
@@ -851,19 +913,18 @@ impl FmChannel {
             regs,
         ) >> rshift;
 
-        self.add_to_output::<R>(self.choffs, output, result * 2, regs);
+        result * 2
     }
 
     // High Hat and Snare Drum (channel 7 in rhythm mode).
     pub(crate) fn output_rhythm_ch7<R: FmRegisters>(
         &mut self,
         phase_select: u32,
-        output: &mut [i32],
         rshift: u32,
         clipmax: i32,
         regs: &R,
         operators: &[FmOperator],
-    ) {
+    ) -> i32 {
         let op0_idx = self.op[0].unwrap();
         let op1_idx = self.op[1].unwrap();
 
@@ -883,19 +944,18 @@ impl FmChannel {
         result += operators[op1_idx].compute_volume::<R>(phase, am_offset, regs) >> rshift;
         result = clamp(result, -clipmax - 1, clipmax);
 
-        self.add_to_output::<R>(self.choffs, output, result * 2, regs);
+        result * 2
     }
 
     // Tom Tom and Top Cymbal (channel 8 in rhythm mode).
     pub(crate) fn output_rhythm_ch8<R: FmRegisters>(
         &mut self,
         phase_select: u32,
-        output: &mut [i32],
         rshift: u32,
         clipmax: i32,
         regs: &R,
         operators: &[FmOperator],
-    ) {
+    ) -> i32 {
         let op0_idx = self.op[0].unwrap();
         let op1_idx = self.op[1].unwrap();
 
@@ -912,10 +972,11 @@ impl FmChannel {
         result += operators[op1_idx].compute_volume::<R>(phase, am_offset, regs) >> rshift;
         result = clamp(result, -clipmax - 1, clipmax);
 
-        self.add_to_output::<R>(self.choffs, output, result * 2, regs);
+        result * 2
     }
 
-    fn add_to_output<R: FmRegisters>(&self, choffs: u32, output: &mut [i32], value: i32, regs: &R) {
+    fn add_to_output<R: FmRegisters>(&self, output: &mut [i32], value: i32, regs: &R) {
+        let choffs = self.choffs;
         if R::OUTPUTS == 1 || regs.ch_output_0(choffs) != 0 {
             output[0] += value;
         }
@@ -988,6 +1049,8 @@ pub(crate) struct FmEngine<R> {
     prepare_count: u32,     // counter to do periodic prepare sweeps
     pub(crate) operators: Vec<FmOperator>,
     pub(crate) channels: Vec<FmChannel>,
+    crossfade_samples: u16,          // length of the key-on crossfade; 0 is off
+    crossfades: Vec<KeyOnCrossfade>, // one for each channel
 }}
 
 impl<R: FmRegisters> FmEngine<R> {
@@ -1018,6 +1081,8 @@ impl<R: FmRegisters> FmEngine<R> {
             prepare_count: 0,
             operators,
             channels,
+            crossfade_samples: 0,
+            crossfades: (0..R::CHANNELS).map(|_| KeyOnCrossfade::new()).collect(),
         };
 
         engine.assign_operators();
@@ -1037,6 +1102,43 @@ impl<R: FmRegisters> FmEngine<R> {
         for op in &mut self.operators {
             op.reset();
         }
+        for crossfade in &mut self.crossfades {
+            crossfade.clear();
+        }
+    }
+
+    // Set the length of the key-on crossfade; 0 turns it off. A running fade keeps its length.
+    pub(crate) fn set_crossfade_samples(&mut self, samples: u16) {
+        self.crossfade_samples = samples;
+    }
+
+    // Return whether the operators, channels and crossfades fit the chip.
+    pub(crate) fn has_valid_state(&self) -> bool {
+        self.operators.len() == R::OPERATORS
+            && self.channels.len() == R::CHANNELS
+            && self.crossfades.len() == R::CHANNELS
+            && self.crossfades.iter().all(KeyOnCrossfade::is_valid::<R>)
+    }
+
+    // Return whether the channel holds percussion of the rhythm mode.
+    fn is_rhythm_channel(&self, chnum: usize) -> bool {
+        (6..=8).contains(&chnum) && self.regs.rhythm_enable() != 0
+    }
+
+    // Start a crossfade in each channel whose pending key-on restarts an audible note.
+    fn start_crossfades(&mut self, chanmask: u32) {
+        for chnum in 0..R::CHANNELS {
+            if bit(chanmask, chnum as i32) != 0
+                && !self.is_rhythm_channel(chnum)
+                && self.channels[chnum].restarts_audible_note::<R>(&self.regs, &self.operators)
+            {
+                self.crossfades[chnum].start(
+                    &self.channels[chnum],
+                    &self.operators,
+                    self.crossfade_samples,
+                );
+            }
+        }
     }
 
     pub(crate) fn invalidate_caches(&mut self) {
@@ -1046,11 +1148,22 @@ impl<R: FmRegisters> FmEngine<R> {
     pub(crate) fn clock(&mut self, chanmask: u32) -> u32 {
         self.total_clocks = self.total_clocks.wrapping_add(1);
 
+        for crossfade in &mut self.crossfades {
+            if crossfade.is_active() {
+                crossfade.advance();
+            }
+        }
+
         // If something was modified, prepare.
         // Also prepare every 4k samples to catch ending notes.
         if self.modified_channels != 0 || self.prepare_count >= 4096 {
             if R::DYNAMIC_OPS {
                 self.assign_operators();
+            }
+
+            // The old notes need the register cache from before the key-on.
+            if self.crossfade_samples != 0 {
+                self.start_crossfades(chanmask);
             }
 
             self.active_channels = 0;
@@ -1087,8 +1200,11 @@ impl<R: FmRegisters> FmEngine<R> {
                     self.env_counter,
                     lfo_raw_pm,
                     &mut self.operators,
-                    &mut self.regs,
+                    &self.regs,
                 );
+                if self.crossfades[chnum].is_active() {
+                    self.crossfades[chnum].clock::<R>(self.env_counter, lfo_raw_pm, &self.regs);
+                }
             }
         }
 
@@ -1103,96 +1219,49 @@ impl<R: FmRegisters> FmEngine<R> {
         clipmax: i32,
         chanmask: u32,
     ) {
-        let chanmask = chanmask & self.active_channels;
-
         // Handle the rhythm case, where some of the operators are dedicated
         // to percussion (this is an OPL-specific feature).
-        if self.regs.rhythm_enable() != 0 {
-            // Precompute the operator 13+17 phase selection value.
-            let op13phase = if self.operators.len() > 13 {
-                self.operators[13].phase()
-            } else {
-                0
-            };
-            let op17phase = if self.operators.len() > 17 {
-                self.operators[17].phase()
-            } else {
-                0
-            };
-            let phase_select = (bit(op13phase, 2) ^ bit(op13phase, 7))
-                | bit(op13phase, 3)
-                | (bit(op17phase, 5) ^ bit(op17phase, 3));
-
-            for chnum in 0..R::CHANNELS {
-                if bit(chanmask, chnum as i32) != 0 {
-                    if chnum == 6 {
-                        self.channels[chnum].output_rhythm_ch6::<R>(
-                            output,
-                            rshift,
-                            clipmax,
-                            &self.regs,
-                            &self.operators,
-                        );
-                    } else if chnum == 7 {
-                        self.channels[chnum].output_rhythm_ch7::<R>(
-                            phase_select,
-                            output,
-                            rshift,
-                            clipmax,
-                            &self.regs,
-                            &self.operators,
-                        );
-                    } else if chnum == 8 {
-                        self.channels[chnum].output_rhythm_ch8::<R>(
-                            phase_select,
-                            output,
-                            rshift,
-                            clipmax,
-                            &self.regs,
-                            &self.operators,
-                        );
-                    } else if self.channels[chnum].is4op::<R>() {
-                        self.channels[chnum].output_4op::<R>(
-                            output,
-                            rshift,
-                            clipmax,
-                            &self.regs,
-                            &self.operators,
-                        );
-                    } else {
-                        self.channels[chnum].output_2op::<R>(
-                            output,
-                            rshift,
-                            clipmax,
-                            &self.regs,
-                            &self.operators,
-                        );
-                    }
-                }
-            }
+        let rhythm = self.regs.rhythm_enable() != 0;
+        let phase_select = if rhythm {
+            self.rhythm_phase_select()
         } else {
-            for chnum in 0..R::CHANNELS {
-                if bit(chanmask, chnum as i32) != 0 {
-                    if self.channels[chnum].is4op::<R>() {
-                        self.channels[chnum].output_4op::<R>(
-                            output,
-                            rshift,
-                            clipmax,
-                            &self.regs,
-                            &self.operators,
-                        );
-                    } else {
-                        self.channels[chnum].output_2op::<R>(
-                            output,
-                            rshift,
-                            clipmax,
-                            &self.regs,
-                            &self.operators,
-                        );
-                    }
-                }
+            0
+        };
+
+        for chnum in 0..R::CHANNELS {
+            let is_active = bit(self.active_channels, chnum as i32) != 0;
+            let is_fading = self.crossfades[chnum].is_active() && !self.is_rhythm_channel(chnum);
+            if bit(chanmask, chnum as i32) == 0 || !(is_active || is_fading) {
+                continue;
             }
+            let channel = &mut self.channels[chnum];
+            let regs = &self.regs;
+            let operators = &self.operators;
+            let mut value = match chnum {
+                _ if !is_active => 0,
+                6 if rhythm => channel.output_rhythm_ch6::<R>(rshift, clipmax, regs, operators),
+                7 if rhythm => {
+                    channel.output_rhythm_ch7::<R>(phase_select, rshift, clipmax, regs, operators)
+                }
+                8 if rhythm => {
+                    channel.output_rhythm_ch8::<R>(phase_select, rshift, clipmax, regs, operators)
+                }
+                _ => channel.output::<R>(rshift, clipmax, regs, operators),
+            };
+            if is_fading {
+                value = self.crossfades[chnum].blend::<R>(value, rshift, clipmax, regs);
+            }
+            channel.add_to_output::<R>(output, value, regs);
         }
+    }
+
+    // Compute the operator 13+17 phase selection value of the rhythm mode.
+    fn rhythm_phase_select(&self) -> u32 {
+        let op13phase = self.operators.get(13).map_or(0, FmOperator::phase);
+        let op17phase = self.operators.get(17).map_or(0, FmOperator::phase);
+        (bit(op13phase, 2) ^ bit(op13phase, 7))
+            | bit(op13phase, 3)
+            | (bit(op17phase, 5) ^ bit(op17phase, 3))
     }
 
     pub(crate) fn write(&mut self, regnum: u16, data: u8) {
