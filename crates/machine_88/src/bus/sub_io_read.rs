@@ -15,11 +15,11 @@ impl<T: TraceSink> Pc8801Bus<T> {
             0xF0 => 0x00,
             // Reading port 0xF8 pulses the FDC terminal count.
             0xF8 => {
-                self.assert_fdc_terminal_count();
+                self.on_fdc_terminal_count();
                 0x00
             }
             // uPD765A: 0xFA = main status register, 0xFB = data register.
-            0xFA => self.fdc.read_status(),
+            0xFA => self.read_fdc_status(),
             0xFB => self.read_fdc_data(),
             // PPI mailbox (disk side): 0xFC=A, 0xFD=B, 0xFE=C, 0xFF=control.
             0xFC..=0xFF => self.ppi_link.read_sub((port & 0x03) as u8),

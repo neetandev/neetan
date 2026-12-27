@@ -250,6 +250,9 @@ pub struct FdcSequencerState {
     /// Signal start of the drive at the start of the last ID search or index
     /// wait, in nanoseconds. It is `None` when the drive gave no signals.
     pub signal_start_nanoseconds: Option<u64>,
+    /// Data rate at the start of the last ID search or index wait, or `None`
+    /// before the first one of a command.
+    pub search_data_rate: Option<ControllerDataRate>,
     /// Track whose sectors the search and the transfer use.
     pub track_index: usize,
     /// Slot of the found sector on that track.
@@ -395,6 +398,7 @@ impl FdcSequencer {
                 step: SequencerStep::Idle,
                 wait: DriveWait::at_time(0),
                 signal_start_nanoseconds: None,
+                search_data_rate: None,
                 track_index: 0,
                 sector_slot: 0,
                 bytes_per_second: 0,
@@ -445,6 +449,13 @@ impl FdcSequencer {
                 | SequencerStep::FormatIdByte
         );
         let formatting = state.step == SequencerStep::FormatIdByte;
+        let searching = matches!(
+            state.step,
+            SequencerStep::IdFound
+                | SequencerStep::SearchEnd
+                | SequencerStep::FormatIndex
+                | SequencerStep::DiagnosticIndex
+        );
         if state.byte_index > state.byte_count
             || (uses_byte_cells && state.bytes_per_second == 0)
             || (formatting
@@ -480,6 +491,8 @@ impl FdcSequencer {
             || state.head.settle_until_nanoseconds > MAX_STATE_TIME_OR_POSITION
             || state.reset_poll_nanoseconds > MAX_STATE_TIME_OR_POSITION
             || state.unmatched_bits_per_second == Some(0)
+            || state.search_data_rate == Some(ControllerDataRate::Unmatched(0))
+            || (searching && state.search_data_rate.is_none())
             || state.tick_origin_nanoseconds > MAX_STATE_TIME_OR_POSITION
             || state
                 .standby_since_nanoseconds
@@ -693,16 +706,16 @@ impl FdcSequencer {
         }
     }
 
-    /// Follows a change of the spindle speed or of the disk at `now`: a motor
-    /// start or stop, or a disk insertion. A step due at a spindle position
-    /// takes the time at which the spindle now reaches it, and waits for the
-    /// rotation when the spindle stops before it. A search or a wait for the
-    /// index starts again when a signal hold began. A command that waits for a
-    /// disk starts its search. A command whose drive lost the ready signal ends
-    /// with Not Ready. The interrupt code of abnormal termination in this
-    /// status is an assumption. [`Self::follow_removal`] handles a disk that
-    /// left the drive under the forced ready signal. During a standby the
-    /// command keeps its state.
+    /// Follows a change of the spindle speed, the data rate or the disk at
+    /// `now`: a motor start or stop, or a disk insertion. A step due at a
+    /// spindle position takes the time at which the spindle now reaches it, and
+    /// waits for the rotation when the spindle stops before it. A search or a
+    /// wait for the index starts again when a signal hold began or the data rate
+    /// changed. A command that waits for a disk starts its search. A command
+    /// whose drive lost the ready signal ends with Not Ready. The interrupt code
+    /// of abnormal termination in this status is an assumption.
+    /// [`Self::follow_removal`] handles a disk that left the drive under the
+    /// forced ready signal. During a standby the command keeps its state.
     pub fn follow_spindle(
         &mut self,
         now: u64,
@@ -731,23 +744,25 @@ impl FdcSequencer {
         if self.state.step == SequencerStep::HeadLoad && self.state.wait.awaits_drive_change() {
             self.state.wait = DriveWait::at_time(now);
             self.begin_first_step(fdc, &active);
-        } else if !self.restart_after_signal_change(now, fdc, &active) {
+        } else if !self.restart_after_drive_change(now, fdc, &active) {
             self.state.wait.follow(active.drive.spindle());
         }
     }
 
     /// Starts an ID search or a wait for the index again when the drive began a
-    /// signal hold or lost its signals since the start of the step. READ
-    /// DIAGNOSTIC reads its first sector after an index pulse. Its search for
-    /// the first ID returns to the wait for the index. Returns `false` when the
-    /// step keeps its position.
-    fn restart_after_signal_change(
+    /// signal hold or lost its signals since the start of the step, or when the
+    /// data rate differs from the rate at that time. READ DIAGNOSTIC reads its
+    /// first sector after an index pulse. Its search for the first ID returns to
+    /// the wait for the index. Returns `false` when the step keeps its position.
+    fn restart_after_drive_change(
         &mut self,
         now: u64,
         fdc: &mut Upd765aFdc,
         medium: &ActiveMedium<'_>,
     ) -> bool {
-        if self.state.signal_start_nanoseconds == medium.drive.signal_start() {
+        if self.state.signal_start_nanoseconds == medium.drive.signal_start()
+            && self.state.search_data_rate == Some(medium.data_rate)
+        {
             return false;
         }
         match self.state.step {
@@ -930,12 +945,19 @@ impl FdcSequencer {
     }
 
     /// Starts `step`, an ID search or a wait for the index, at `now` or at the
-    /// end of the signal hold of the drive. Returns the drive time from which
-    /// the drive gives its signals. While the motor is off and the drive gives
-    /// none, the step waits for the motor and the function returns `None`.
-    fn await_signals(&mut self, drive: &FloppyDrive, now: u64, step: SequencerStep) -> Option<u64> {
-        let signal_start = drive.signal_start();
+    /// end of the signal hold of the drive, and keeps its data rate. Returns the
+    /// drive time from which the drive gives its signals. While the motor is off
+    /// and the drive gives none, the step waits for the motor and the function
+    /// returns `None`.
+    fn await_signals(
+        &mut self,
+        medium: &ActiveMedium<'_>,
+        now: u64,
+        step: SequencerStep,
+    ) -> Option<u64> {
+        let signal_start = medium.drive.signal_start();
         self.state.signal_start_nanoseconds = signal_start;
+        self.state.search_data_rate = Some(medium.data_rate);
         if signal_start.is_none() {
             self.state.wait = DriveWait::for_drive_change();
             self.state.step = step;
@@ -1090,7 +1112,7 @@ impl FdcSequencer {
             self.await_disk();
             return;
         }
-        let Some(now) = self.await_signals(medium.drive, now, step) else {
+        let Some(now) = self.await_signals(medium, now, step) else {
             return;
         };
         let next_index = index_position(medium.drive.spindle().position_at(now), 1);
@@ -1123,7 +1145,7 @@ impl FdcSequencer {
             self.await_disk();
             return;
         }
-        let Some(now) = self.await_signals(medium.drive, now, SequencerStep::SearchEnd) else {
+        let Some(now) = self.await_signals(medium, now, SequencerStep::SearchEnd) else {
             return;
         };
         let physical_track = Self::track_index_under_head(fdc, medium);
@@ -2141,6 +2163,67 @@ mod tests {
             let decode = UPD765A_COMMAND_DECODE_CYCLES * NANOSECONDS_PER_SECOND / clock_hz;
             assert_eq!(sequencer.filter_status(decode - 1, MSR_RQM), 0);
             assert_eq!(sequencer.filter_status(decode, MSR_RQM), MSR_RQM);
+        }
+    }
+
+    /// The data rate changes during the search of READ DATA for sector 5, while
+    /// the spindle keeps its speed. The command keeps its first latencies. The
+    /// state is captured and restored after the change.
+    #[test]
+    fn a_search_starts_again_when_the_data_rate_changes() {
+        const RATE_CHANGE: u64 = 5_000_000;
+        const UNMATCHED: ControllerDataRate = ControllerDataRate::Unmatched(300_000);
+        let revolution = DRIVE.high_density_revolution_nanoseconds;
+        let image = patterned_disk();
+        let read = [0x46, 0, 0, 0, 5, 3, 5, 0x35, 0xFF];
+        let missing = (ST1_MISSING_ADDRESS_MARK, 2 * revolution);
+        let found = (
+            ST1_END_OF_CYLINDER,
+            cell_time(id_mark_cell(4) + ID_MARK_TO_CRC_END_CELLS),
+        );
+        for (old_rate, new_rate, (st1, search_end)) in [
+            (HIGH_DENSITY, UNMATCHED, missing),
+            (UNMATCHED, HIGH_DENSITY, found),
+            (HIGH_DENSITY, DOUBLE_DENSITY, missing),
+            (DOUBLE_DENSITY, HIGH_DENSITY, found),
+        ] {
+            let mut drives = drives();
+            let mut medium = SequencerMedium {
+                data_rate: old_rate,
+                ..medium(Some(&image), &mut drives)
+            };
+            let mut fdc = controller_with_command(SPECIFY_DMA, &read);
+            let mut sequencer = FdcSequencer::new(TIMING);
+            sequencer.start(0, old_rate);
+            while let Some(due) = sequencer.next_due().filter(|&due| due <= RATE_CHANGE) {
+                sequencer.advance(due, &mut fdc, &mut medium);
+            }
+            let before = sequencer.capture_state();
+            assert!(matches!(
+                before.step,
+                SequencerStep::IdFound | SequencerStep::SearchEnd
+            ));
+            sequencer.follow_spindle(RATE_CHANGE, &mut fdc, &mut medium);
+            assert_eq!(sequencer.capture_state(), before, "the rate is the same");
+
+            medium.data_rate = new_rate;
+            sequencer.follow_spindle(RATE_CHANGE, &mut fdc, &mut medium);
+            let state = sequencer.capture_state();
+            assert_ne!(state, before);
+            FdcSequencer::validate_state(&state, &fdc).unwrap();
+            let mut sequencer = FdcSequencer::new(TIMING);
+            let encoded = save_state::encode_runtime_state(&state);
+            sequencer.restore_state(save_state::decode_runtime_state(&encoded, 0).unwrap());
+            sequencer.follow_spindle(2 * RATE_CHANGE, &mut fdc, &mut medium);
+            assert_eq!(sequencer.capture_state(), state, "the search goes on");
+
+            let (_, interrupt) = finish_read(&mut sequencer, &mut fdc, &mut medium);
+            assert_time(
+                interrupt,
+                search_end + TIMING.latencies(old_rate).read_completion_nanoseconds,
+                "interrupt",
+            );
+            assert_eq!(result_bytes(&mut fdc)[1], st1, "{new_rate:?}");
         }
     }
 
@@ -3598,6 +3681,7 @@ mod tests {
         };
         let no_rate_at_id = FdcSequencerState {
             step: SequencerStep::IdFound,
+            search_data_rate: Some(HIGH_DENSITY),
             ..valid.clone()
         };
         let no_rate_at_sector_end = FdcSequencerState {
@@ -3625,6 +3709,14 @@ mod tests {
         };
         let far_signal_start = FdcSequencerState {
             signal_start_nanoseconds: Some(MAX_STATE_TIME_OR_POSITION + 1),
+            ..valid.clone()
+        };
+        let search_at_rate_zero = FdcSequencerState {
+            search_data_rate: Some(ControllerDataRate::Unmatched(0)),
+            ..valid.clone()
+        };
+        let search_without_rate = FdcSequencerState {
+            step: SequencerStep::SearchEnd,
             ..valid.clone()
         };
         let diagnostic_sector_end_in_a_far_slot = FdcSequencerState {
@@ -3678,6 +3770,8 @@ mod tests {
             far_step,
             far_position,
             far_signal_start,
+            search_at_rate_zero,
+            search_without_rate,
             diagnostic_sector_end_in_a_far_slot,
         ] {
             assert!(

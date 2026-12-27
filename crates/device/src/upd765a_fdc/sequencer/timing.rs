@@ -78,6 +78,41 @@ pub enum ControllerDataRate {
     Unmatched(u32),
 }
 
+/// State tag of [`ControllerDataRate::Density`] with [`MediaDensity::High`].
+const HIGH_DENSITY_STATE_TAG: u8 = 0;
+
+/// State tag of [`ControllerDataRate::Density`] with [`MediaDensity::Double`].
+const DOUBLE_DENSITY_STATE_TAG: u8 = 1;
+
+/// State tag of [`ControllerDataRate::Unmatched`]. The bit rate follows it.
+const UNMATCHED_STATE_TAG: u8 = 2;
+
+impl save_state::StateEncode for ControllerDataRate {
+    fn encode_state(&self, output: &mut Vec<u8>) {
+        match self {
+            Self::Density(MediaDensity::High) => HIGH_DENSITY_STATE_TAG.encode_state(output),
+            Self::Density(MediaDensity::Double) => DOUBLE_DENSITY_STATE_TAG.encode_state(output),
+            Self::Unmatched(bits_per_second) => {
+                UNMATCHED_STATE_TAG.encode_state(output);
+                bits_per_second.encode_state(output);
+            }
+        }
+    }
+}
+
+impl save_state::StateDecode for ControllerDataRate {
+    fn decode_state(
+        decoder: &mut save_state::StateDecoder<'_>,
+    ) -> Result<Self, save_state::StateDecodeError> {
+        match u8::decode_state(decoder)? {
+            HIGH_DENSITY_STATE_TAG => Ok(Self::Density(MediaDensity::High)),
+            DOUBLE_DENSITY_STATE_TAG => Ok(Self::Density(MediaDensity::Double)),
+            UNMATCHED_STATE_TAG => Ok(Self::Unmatched(u32::decode_state(decoder)?)),
+            _ => Err(save_state::StateDecodeError::InvalidTag),
+        }
+    }
+}
+
 impl From<MediaDensity> for ControllerDataRate {
     fn from(density: MediaDensity) -> Self {
         Self::Density(density)

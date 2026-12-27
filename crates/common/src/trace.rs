@@ -323,13 +323,6 @@ pub mod trace_id {
             CRTC_DISPLAY_START => "pc88.crtc.display_start",
             FM_TIMER_A => "pc88.fm.timer_a",
             FM_TIMER_B => "pc88.fm.timer_b",
-            FDC_PHASE_COMPLETE => "pc88.fdc.phase_complete",
-            FDC_DRQ => "pc88.fdc.drq",
-            FDC_DATA_LOST => "pc88.fdc.data_lost",
-            FDC_RESULT => "pc88.fdc.result",
-            FDC_INDEX => "pc88.fdc.index",
-            FDC_SEEK_COMPLETE => "pc88.fdc.seek_complete",
-            FDC_TC_CLEAR => "pc88.fdc.tc_clear",
             BEEPER_TOGGLE => "pc88.beeper.toggle",
             FLOPPY_ARRIVAL => "pc88.floppy.arrival",
         ]);
@@ -1446,7 +1439,7 @@ mod tests {
     fn scheduled_identifiers_are_stable_and_well_formed() {
         let catalogs = [
             ("pc60", trace_id::scheduled::PC60, 13),
-            ("pc88", trace_id::scheduled::PC88, 16),
+            ("pc88", trace_id::scheduled::PC88, 9),
             ("pc88va", trace_id::scheduled::PC88VA, 12),
             ("pc98", trace_id::scheduled::PC98, 30),
             ("at", trace_id::scheduled::AT, 19),

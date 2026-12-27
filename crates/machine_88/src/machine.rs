@@ -268,7 +268,7 @@ impl<T: TraceSink> Pc8801Machine<T> {
             return 0;
         }
         if T::ENABLED {
-            self.run_sub_for_main_cycles(0);
+            self.run_sub_to_main_time();
             if self.bus.tracer().yield_requested() {
                 return 0;
             }
@@ -286,16 +286,11 @@ impl<T: TraceSink> Pc8801Machine<T> {
             let slice_end = current_cycle + slice_cycles;
 
             self.run_main_until(slice_end);
-            let elapsed_cycles = self.bus.current_cycle() - current_cycle;
             if T::ENABLED && self.bus.tracer().yield_requested() {
-                self.bus.sub_clock_credit =
-                    self.bus.sub_clock_credit.saturating_add(elapsed_cycles);
                 break;
             }
 
-            // Run the sub CPU for the same elapsed wall-clock, converted to its
-            // T-state domain by the clock ratio.
-            self.run_sub_for_main_cycles(elapsed_cycles);
+            self.run_sub_to_main_time();
             if T::ENABLED && self.bus.tracer().yield_requested() {
                 break;
             }
@@ -336,24 +331,16 @@ impl<T: TraceSink> Pc8801Machine<T> {
         }
     }
 
-    /// Runs the sub CPU for `main_cycles` of elapsed main-clock time, converting to
-    /// sub T-states and carrying the remainder for an exact long-run ratio.
-    fn run_sub_for_main_cycles(&mut self, main_cycles: u64) {
-        let shift = self.bus.sub_to_main_shift;
-        let available_cycles = main_cycles + self.bus.sub_clock_credit;
-        let sub_cycles = available_cycles >> shift;
-        self.bus.sub_clock_credit = available_cycles - (sub_cycles << shift);
-        if sub_cycles == 0 {
+    /// Runs the sub CPU up to the time of the main CPU. An instruction that ends
+    /// after it shortens the next run. A trace yield leaves the rest to the next
+    /// run.
+    fn run_sub_to_main_time(&mut self) {
+        let target_cycle = self.bus.current_cycle() >> self.bus.sub_to_main_shift;
+        let Some(sub_cycles) = target_cycle.checked_sub(self.bus.sub_cycle) else {
             return;
-        }
+        };
         let mut view = SubBusView { bus: &mut self.bus };
-        let ran_cycles = self.sub_cpu.run_for(sub_cycles, &mut view);
-        if T::ENABLED && ran_cycles < sub_cycles {
-            let remaining_cycles = (sub_cycles - ran_cycles)
-                .checked_shl(shift)
-                .unwrap_or(u64::MAX);
-            self.bus.sub_clock_credit = self.bus.sub_clock_credit.saturating_add(remaining_cycles);
-        }
+        self.sub_cpu.run_for(sub_cycles, &mut view);
     }
 
     fn capture_machine_blob(
@@ -820,16 +807,13 @@ mod tests {
 
         machine.run_for(100);
 
-        let shift = machine.bus.sub_to_main_shift;
-        let pending_tstates = machine.bus.sub_clock_credit >> shift;
-        let sub_cycle_before_resume = machine.bus.sub_cycle;
-        assert!(pending_tstates > 0);
+        let main_time = machine.bus.current_cycle >> machine.bus.sub_to_main_shift;
+        assert!(machine.bus.sub_cycle < main_time);
 
         machine.bus.tracer_mut().resume();
         assert_eq!(machine.run_for(0), 0);
 
-        assert!(machine.bus.sub_cycle >= sub_cycle_before_resume + pending_tstates);
-        assert!(machine.bus.sub_clock_credit < 1 << shift);
+        assert!(machine.bus.sub_cycle >= main_time);
     }
 
     #[test]

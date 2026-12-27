@@ -6,8 +6,11 @@
 //! [`MainBusView`] / [`SubBusView`] adapters that implement `common::Bus`.
 
 mod floppy;
+#[cfg(test)]
+mod floppy_test_support;
 mod init;
 mod sub_fdc;
+mod sub_fdc_execution;
 mod sub_io_read;
 mod sub_io_write;
 
@@ -20,6 +23,7 @@ use device::{
     beeper::Beeper,
     cdrom::CdImage,
     cdrom_pc88::Pc88Cdrom,
+    floppy_drive::FloppyDrive,
     i8214_pic::{I8214Pic, LEVEL_CLOCK, LEVEL_INT4, LEVEL_RXRDY, LEVEL_VRTC},
     i8251_serial::I8251Serial,
     i8257_dma::{I8257Dma, TEXT_CHANNEL},
@@ -27,7 +31,10 @@ use device::{
     palette_pc88::{BACKGROUND_PEN, Pc88Palette},
     pc80s31k::{Pc80s31kMemory, Pc80s31kPpiLink},
     soundboard_ii::SoundboardII,
-    upd765a_fdc::{FloppyController, Upd765aFdc},
+    upd765a_fdc::{
+        FloppyController, Upd765aFdc,
+        sequencer::{DRIVE_COUNT, FdcSequencer},
+    },
     upd3301_crtc::{STATUS_DISPLAY_ENABLE, STATUS_UNDERRUN, Upd3301},
     upd4990a_rtc::Upd4990aRtc,
 };
@@ -158,6 +165,10 @@ pub(crate) const SYNC_SLICE: u64 = 4;
 /// Default fine interleave slice (main-clock units) when the link is idle.
 pub(crate) const TIGHT_SLICE: u64 = 16;
 
+/// Largest distance of the sub CPU from the main CPU in a restored state, in
+/// sub T-states: about 1 ms. An instruction and a slice stay far below it.
+const MAX_SUB_CYCLE_DISTANCE: u64 = 4000;
+
 save_state::runtime_state! {
 /// Complete authoritative PC-8801 bus state.
 #[derive(Clone)]
@@ -208,13 +219,13 @@ pub(crate) struct Pc8801BusState {
     mixer: StereoMixerState,
     sub_memory: device::pc80s31k::Pc80s31kMemoryState,
     sub_cycle: u64,
-    sub_clock_credit: u64,
     fdc: device::upd765a_fdc::Upd765aFdcState,
+    fdc_sequencer: device::upd765a_fdc::sequencer::FdcSequencerState,
     floppy: device::upd765a_fdc::FloppyControllerState,
+    floppy_drives: [device::floppy_drive::FloppyDriveState; DRIVE_COUNT],
     ppi_link: device::pc80s31k::Pc80s31kPpiLinkState,
     drive_mode: u8,
     motor_on: u8,
-    terminal_count_active: bool,
     resynchronize_until: u64,
 }}
 
@@ -354,26 +365,26 @@ pub struct Pc8801Bus<T: TraceSink = NoTrace> {
     /// Right-shift converting sub T-states to main-clock units (0 at 4 MHz main,
     /// 1 at 8 MHz main where one sub T-state is two main units).
     pub(crate) sub_to_main_shift: u32,
-    /// Main-clock units the sub CPU has not run yet: the remainder of the
-    /// clock-ratio conversion, plus the time a trace yield leaves unpaid.
-    pub(crate) sub_clock_credit: u64,
     /// Disk sub-CPU uPD765A FDC (driven by programmed I/O, no DMA).
     pub(crate) fdc: Upd765aFdc,
-    /// Floppy drive store (reused for mounting and sector access).
+    /// Seeks and execution phases of the FDC. Its time follows `sub_cycle`.
+    fdc_sequencer: FdcSequencer,
+    /// Sub-CPU cycle at which the next step of the sequencer is due, or
+    /// `u64::MAX` while none is due.
+    fdc_due_cycle: u64,
+    /// Disks in the drives.
     pub(crate) floppy: FloppyController,
+    /// Spindles and heads of the drives on the four unit selects.
+    floppy_drives: [FloppyDrive; DRIVE_COUNT],
     /// Linked main and disk-side PPI mailbox.
     pub(crate) ppi_link: Pc80s31kPpiLink,
     /// Port 0xF4 drive-mode latch (per-drive 2D/2DD/2HD selection).
     pub(crate) drive_mode: u8,
     /// Port 0xF8 motor state (bits 0/1 per drive).
     pub(crate) motor_on: u8,
-    /// FDC terminal-count line asserted by a port 0xF8 read.
-    pub(crate) tc_active: bool,
     /// Cycle until which the interleave runs tight (a PPI strobe needs the peer
     /// CPU to make prompt progress).
     pub(crate) resync_until: u64,
-    /// Cycle interval (main-clock units) between PIO data-rate DRQ ticks.
-    pub(crate) drq_byte_cycles: u64,
     clocks: ClockConfig,
     model: Pc8801Model,
     tracer: T,
@@ -546,13 +557,16 @@ impl<T: TraceSink> Pc8801Bus<T> {
             mixer: self.mixer.capture_state(),
             sub_memory: self.sub_mem.capture_state(),
             sub_cycle: self.sub_cycle,
-            sub_clock_credit: self.sub_clock_credit,
             fdc: self.fdc.state.clone(),
+            fdc_sequencer: self.fdc_sequencer.capture_state(),
             floppy: self.floppy.capture_state()?,
+            floppy_drives: self
+                .floppy_drives
+                .each_ref()
+                .map(FloppyDrive::capture_state),
             ppi_link: self.ppi_link.capture_state(),
             drive_mode: self.drive_mode,
             motor_on: self.motor_on,
-            terminal_count_active: self.tc_active,
             resynchronize_until: self.resync_until,
         })
     }
@@ -565,7 +579,10 @@ impl<T: TraceSink> Pc8801Bus<T> {
             || state.crtc_current_row >= device::upd3301_crtc::MAX_ROWS as u32
             || !(1..=PC88_WIDTH as u32).contains(&state.display_width)
             || !(1..=PC88_MAX_HEIGHT as u32).contains(&state.display_height)
-            || state.sub_clock_credit > state.current_cycle
+            || state
+                .sub_cycle
+                .abs_diff(state.current_cycle >> self.sub_to_main_shift)
+                > MAX_SUB_CYCLE_DISTANCE
         {
             return Err(save_state::StateValidationError::new(
                 "PC-88 machine state invariant is invalid",
@@ -574,6 +591,10 @@ impl<T: TraceSink> Pc8801Bus<T> {
         }
         self.mixer.validate_state(&state.mixer)?;
         state.fdc.validate_runtime_state()?;
+        FdcSequencer::validate_state(&state.fdc_sequencer, &self.fdc)?;
+        for (drive, drive_state) in self.floppy_drives.iter().zip(&state.floppy_drives) {
+            drive.validate_state(drive_state)?;
+        }
         self.memory.restore_state(state.memory)?;
         self.scheduler.restore_state(state.scheduler)?;
         self.renderer.restore_state(state.renderer)?;
@@ -622,13 +643,16 @@ impl<T: TraceSink> Pc8801Bus<T> {
         self.presented_frames = state.presented_frames;
         self.mixer.restore_state(state.mixer)?;
         self.sub_cycle = state.sub_cycle;
-        self.sub_clock_credit = state.sub_clock_credit;
         self.fdc.state = state.fdc;
+        self.fdc_sequencer.restore_state(state.fdc_sequencer);
+        for (drive, drive_state) in self.floppy_drives.iter_mut().zip(state.floppy_drives) {
+            drive.restore_state(drive_state);
+        }
         self.ppi_link.restore_state(state.ppi_link);
         self.drive_mode = state.drive_mode;
         self.motor_on = state.motor_on;
-        self.tc_active = state.terminal_count_active;
         self.resync_until = state.resynchronize_until;
+        self.schedule_fdc_execution();
         self.sync_floppy_arrival_event();
         Ok(())
     }
@@ -985,11 +1009,6 @@ impl<T: TraceSink> Pc8801Bus<T> {
                 Event88::CrtcDisplayStart => self.on_display_start(event.fire_cycle),
                 Event88::CrtcVline => self.on_vline(event.fire_cycle),
                 Event88::CrtcVsync => self.on_vsync(event.fire_cycle),
-                Event88::FdcDrqByte => self.on_fdc_drq_byte(event.fire_cycle),
-                Event88::FdcSeekComplete => self.on_fdc_seek_complete(),
-                Event88::FdcTcClear => {
-                    self.tc_active = false;
-                }
                 Event88::FmTimerA => {
                     self.soundboard_ii.timer_expired(0, event.fire_cycle);
                     self.apply_sound_timers();
@@ -999,12 +1018,7 @@ impl<T: TraceSink> Pc8801Bus<T> {
                     self.apply_sound_timers();
                 }
                 Event88::FloppyArrival => self.on_floppy_arrival(),
-                Event88::CrtcBusRequestEnd
-                | Event88::FdcPhaseComplete
-                | Event88::FdcDataLost
-                | Event88::FdcResult
-                | Event88::FdcIndexPulse
-                | Event88::BeepToggle => {}
+                Event88::CrtcBusRequestEnd | Event88::BeepToggle => {}
             }
         }
         self.update_next_event_cycle();
@@ -1916,11 +1930,6 @@ impl<T: TraceSink> common::Bus for MainBusView<'_, T> {
 }
 
 impl<T: TraceSink> Pc8801Bus<T> {
-    /// Whether the disk sub-CPU has a pending FDC interrupt.
-    pub(crate) fn sub_irq_pending(&self) -> bool {
-        self.fdc.state.interrupt_pending || self.fdc.pio_byte_ready()
-    }
-
     /// Acknowledges the sub-CPU interrupt, returning the 0x00 ack byte and
     /// leaving the level-sensitive FDC line asserted until the FDC condition is
     /// cleared by software.
@@ -1928,10 +1937,14 @@ impl<T: TraceSink> Pc8801Bus<T> {
         0x00
     }
 
-    /// Advances the sub-CPU T-state position. The sub clock is tracked separately
-    /// from the main-unit `current_cycle`, which alone drives scheduled events.
+    /// Advances the sub-CPU T-state position and runs the steps of the FDC that
+    /// are due. The main-unit `current_cycle` alone drives scheduled events.
+    #[inline(always)]
     pub(crate) fn set_sub_cycle(&mut self, cycle: u64) {
         self.sub_cycle = cycle;
+        if cycle >= self.fdc_due_cycle {
+            self.handle_fdc_execution();
+        }
     }
 
     /// Flushes any dirty mounted floppies back to their source files.
@@ -2796,18 +2809,22 @@ mod tests {
     }
 
     #[test]
-    fn state_restore_rejects_sub_clock_debt_beyond_the_elapsed_time() {
+    fn state_restore_rejects_a_sub_cpu_far_from_the_main_cpu() {
         let mut bus = bus_8mhz();
-        bus.set_current_cycle(1_000);
+        bus.set_current_cycle(100_000);
+        let main_time = 100_000 >> bus.sub_to_main_shift;
         let mut state = bus
             .capture_runtime_state()
             .expect("capture of the bus state");
-        state.sub_clock_credit = 1_000;
-        bus.restore_runtime_state(state.clone())
-            .expect("a debt of the whole elapsed time restores");
-
-        state.sub_clock_credit = 1_001;
-        assert!(bus.restore_runtime_state(state).is_err());
+        for distance in [MAX_SUB_CYCLE_DISTANCE, MAX_SUB_CYCLE_DISTANCE + 1] {
+            for sub_cycle in [main_time - distance, main_time + distance] {
+                state.sub_cycle = sub_cycle;
+                assert_eq!(
+                    bus.restore_runtime_state(state.clone()).is_ok(),
+                    distance == MAX_SUB_CYCLE_DISTANCE
+                );
+            }
+        }
     }
 
     /// Plays 10000 uneven audio steps and checks that no output frame is lost.
@@ -2904,6 +2921,7 @@ mod tests {
         bus.set_current_cycle(100_000);
         stop_tone(&mut bus);
         start_tone(&mut bus);
+        bus.set_sub_cycle(100_000 >> bus.sub_to_main_shift);
         let state = bus.capture_runtime_state().expect("the state is captured");
         let mut restored = bus_8mhz();
         restored
@@ -2974,6 +2992,7 @@ mod tests {
         bus.set_current_cycle(100_000);
         bus.generate_audio_samples(1.0, &mut [0.0; 4_096]);
         bus.set_current_cycle(150_000);
+        bus.set_sub_cycle(150_000 >> bus.sub_to_main_shift);
         let outputs = [1, 17, 400].map(|blocks| {
             let state = bus.capture_runtime_state().expect("the state is captured");
             let mut frames = Vec::new();

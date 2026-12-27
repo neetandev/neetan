@@ -57,19 +57,8 @@ impl Upd765aFdc {
         }
     }
 
-    /// Returns whether a drive status waits for SENSE INTERRUPT STATUS. An idle
-    /// controller holds its INT output active for it.
-    pub fn drive_status_pending(&self) -> bool {
-        self.pending_interrupt_drive().is_some()
-    }
-
     /// Updates which X68000 drives report ready.
     pub fn set_drive_ready_mask(&mut self, mask: u8) {
         self.state.drive_has_disk = mask & 0x0F;
-    }
-
-    /// Updates which X68000 drives report write-protected media.
-    pub fn set_drive_write_protected_mask(&mut self, mask: u8) {
-        self.state.drive_write_protected = mask & 0x0F;
     }
 }

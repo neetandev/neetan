@@ -4,7 +4,7 @@ use common::SchedulerState;
 use stack_vec::StackVec;
 
 /// Number of distinct PC-88 event kinds.
-const EVENT88_KIND_COUNT: usize = 16;
+const EVENT88_KIND_COUNT: usize = 9;
 
 /// Kinds of scheduled PC-8801 events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,20 +25,6 @@ pub(crate) enum Event88 {
     FmTimerA,
     /// OPNA timer B overflow.
     FmTimerB,
-    /// uPD765A execution phase complete.
-    FdcPhaseComplete,
-    /// uPD765A data-transfer byte due (DRQ).
-    FdcDrqByte,
-    /// uPD765A data lost (overrun/underrun).
-    FdcDataLost,
-    /// uPD765A result phase ready.
-    FdcResult,
-    /// uPD765A index pulse.
-    FdcIndexPulse,
-    /// uPD765A seek complete.
-    FdcSeekComplete,
-    /// uPD765A terminal-count clear.
-    FdcTcClear,
     /// Fixed-tone beeper toggle.
     BeepToggle,
     /// A floppy disk inserted while the machine runs arrives in its drive.
@@ -75,13 +61,6 @@ impl Event88 {
             Self::CrtcDisplayStart => pc88::CRTC_DISPLAY_START,
             Self::FmTimerA => pc88::FM_TIMER_A,
             Self::FmTimerB => pc88::FM_TIMER_B,
-            Self::FdcPhaseComplete => pc88::FDC_PHASE_COMPLETE,
-            Self::FdcDrqByte => pc88::FDC_DRQ,
-            Self::FdcDataLost => pc88::FDC_DATA_LOST,
-            Self::FdcResult => pc88::FDC_RESULT,
-            Self::FdcIndexPulse => pc88::FDC_INDEX,
-            Self::FdcSeekComplete => pc88::FDC_SEEK_COMPLETE,
-            Self::FdcTcClear => pc88::FDC_TC_CLEAR,
             Self::BeepToggle => pc88::BEEPER_TOGGLE,
             Self::FloppyArrival => pc88::FLOPPY_ARRIVAL,
         }
@@ -97,13 +76,6 @@ impl Event88 {
         Event88::CrtcDisplayStart,
         Event88::FmTimerA,
         Event88::FmTimerB,
-        Event88::FdcPhaseComplete,
-        Event88::FdcDrqByte,
-        Event88::FdcDataLost,
-        Event88::FdcResult,
-        Event88::FdcIndexPulse,
-        Event88::FdcSeekComplete,
-        Event88::FdcTcClear,
         Event88::BeepToggle,
         Event88::FloppyArrival,
     ];
