@@ -74,3 +74,27 @@ fn game_pad_direction_reads_active_low() {
     machine.set_joystick(0, JoystickState::default());
     assert_eq!(machine.bus.io_read_byte(0x04D0) & 0x01, 0x01);
 }
+
+/// Joystick 2 takes game port 1 (0x04D2) from the mouse. The disconnect gives
+/// the port back to the mouse.
+#[test]
+fn second_joystick_replaces_the_mouse_until_the_disconnect() {
+    let mut machine = machine_mx();
+    machine.bus.io_write_byte(0x04D6, 0x0C);
+    let mouse = machine.bus.io_read_byte(0x04D2);
+
+    machine.set_joystick(1, JoystickState::default());
+    let released = machine.bus.io_read_byte(0x04D2);
+    machine.set_joystick(
+        1,
+        JoystickState {
+            up: true,
+            ..JoystickState::default()
+        },
+    );
+    assert_eq!(released & 0x01, 0x01);
+    assert_eq!(machine.bus.io_read_byte(0x04D2), released & !0x01);
+
+    machine.disconnect_joystick(1);
+    assert_eq!(machine.bus.io_read_byte(0x04D2), mouse);
+}

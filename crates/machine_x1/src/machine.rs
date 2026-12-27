@@ -81,7 +81,7 @@ impl common::AutomatedMachine for X1Machine<common::tracing::ApplicationTraceSin
             input: common::InputCapabilities {
                 keyboard: true,
                 mouse_buttons: 0,
-                joystick_ports: 1,
+                joystick_ports: 2,
             },
         }
     }
@@ -322,6 +322,7 @@ impl<T: TraceSink> common::Machine for X1Machine<T> {
         common::StartupCapabilities {
             cassette: true,
             floppy_drives: 2,
+            joystick_ports: 2,
             ..common::StartupCapabilities::default()
         }
     }
@@ -455,9 +456,7 @@ impl<T: TraceSink> common::Machine for X1Machine<T> {
     }
 
     fn set_joystick(&mut self, index: usize, state: common::JoystickState) {
-        if index == 0 {
-            self.bus.set_joystick(state);
-        }
+        self.bus.set_joystick(index, state);
     }
 
     fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {

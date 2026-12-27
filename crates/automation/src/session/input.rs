@@ -1,6 +1,6 @@
 //! Logical input: key presses, text entry, joystick, and mouse control.
 
-use common::{HostKey, JoystickState, RunOutcome, RunTarget};
+use common::{HostKey, RunOutcome, RunTarget};
 
 use super::{AutomationSession, INPUT_DRAIN_INTERVAL_TICKS, OpError, TrackedControls};
 use crate::input::{
@@ -124,18 +124,24 @@ impl AutomationSession {
             )));
         }
         let active = self.active.as_mut().expect("machine present");
-        let state = active.tracked.joysticks.entry(index).or_default();
-        if !apply_joystick_control(state, control, pressed) {
+        let mut state = active
+            .tracked
+            .joysticks
+            .get(&index)
+            .copied()
+            .unwrap_or_default();
+        if !apply_joystick_control(&mut state, control, pressed) {
             return Err(OpError::Unsupported(format!(
                 "unknown joystick control {control:?}"
             )));
         }
-        let state = *state;
+        active.tracked.joysticks.insert(index, state);
         active.machine.set_joystick(index, state);
         Ok(())
     }
 
-    /// Clears every control on the joystick port at `index`.
+    /// Releases every control on the joystick port at `index` and disconnects
+    /// the joystick.
     pub fn joystick_clear(&mut self, index: usize) -> Result<(), OpError> {
         if self.active.is_none() {
             return Err(OpError::NoMachine);
@@ -149,11 +155,8 @@ impl AutomationSession {
             )));
         }
         let active = self.active.as_mut().expect("machine present");
-        active
-            .tracked
-            .joysticks
-            .insert(index, JoystickState::default());
-        active.machine.set_joystick(index, JoystickState::default());
+        active.tracked.joysticks.remove(&index);
+        active.machine.disconnect_joystick(index);
         Ok(())
     }
 
@@ -218,20 +221,112 @@ impl AutomationSession {
         }
     }
 
-    /// Releases every tracked key, joystick, and mouse button.
+    /// Releases every tracked key, every joystick of the machine, and the mouse
+    /// buttons. A restored machine state can hold a joystick that is not
+    /// tracked.
     pub fn release_all_controls(&mut self) {
+        let ports = self
+            .input_capabilities()
+            .map_or(0, |input| input.joystick_ports);
         if let Some(active) = self.active.as_mut() {
             for key in active.tracked.keys_down.iter().rev() {
                 let machine = &mut active.machine;
                 machine.push_host_key(*key, false);
             }
-            for index in active.tracked.joysticks.keys() {
-                active
-                    .machine
-                    .set_joystick(*index, JoystickState::default());
+            for index in 0..usize::from(ports) {
+                active.machine.disconnect_joystick(index);
             }
             active.machine.set_mouse_buttons(false, false, false);
             active.tracked = TrackedControls::default();
         }
+    }
+}
+
+#[cfg(all(test, feature = "towns"))]
+mod tests {
+    use std::{path::PathBuf, sync::mpsc};
+
+    use common::{
+        CpuMode,
+        tracing::{ApplicationTraceSink, TraceLimits},
+    };
+
+    use super::*;
+    use crate::{config::CommonConfig, watchdog::CancelHandle};
+
+    const SAMPLE_RATE: u32 = 48_000;
+
+    /// Creates a session with an FM Towns on the built-in ROMs. The mouse and
+    /// joystick 2 share a port on this machine.
+    fn towns_session() -> AutomationSession {
+        let (events, _receiver) = mpsc::channel();
+        let common = CommonConfig::with_defaults();
+        let guest_clock = common.guest_clock();
+        let mut session = AutomationSession::new(
+            events,
+            CancelHandle::new(),
+            common,
+            guest_clock,
+            SAMPLE_RATE,
+            PathBuf::new(),
+            PathBuf::new(),
+        );
+        let model = machine_towns::TownsModel::FmTowns;
+        let (trace_sink, _) = ApplicationTraceSink::new(TraceLimits::default());
+        let bus = machine_towns::TownsBus::new_with_trace_sink(
+            model,
+            CpuMode::High,
+            machine_towns::LoadedRoms::builtin_hle_set(model),
+            SAMPLE_RATE,
+            trace_sink,
+        );
+        session.install_machine(machine_towns::build_automated_machine(
+            model,
+            bus,
+            machine_towns::TownsBootDevice::Auto,
+            machine_towns::TownsPadType::default(),
+            false,
+        ));
+        session
+    }
+
+    /// Returns the encoded state of the machine of `session`.
+    fn machine_state(session: &mut AutomationSession) -> Vec<u8> {
+        let active = session.active.as_mut().expect("machine present");
+        let blob = active.machine.capture_state().expect("machine state");
+        blob.payload().to_vec()
+    }
+
+    /// Verifies that a restore releases the joysticks that the state holds.
+    #[test]
+    fn a_restore_releases_the_joysticks_of_the_state() {
+        let mut session = towns_session();
+        let machine_id = session.active.as_ref().expect("machine present").id.token();
+        let released = machine_state(&mut session);
+
+        for index in 0..2 {
+            session.joystick_set(index, "left", true).expect("control");
+        }
+        assert_ne!(machine_state(&mut session), released);
+        let state_id = session.save_state(machine_id).expect("saved state");
+        for index in 0..2 {
+            session.joystick_clear(index).expect("cleared joystick");
+        }
+        assert_eq!(machine_state(&mut session), released);
+
+        session
+            .restore_state(machine_id, state_id)
+            .expect("restored state");
+        assert_eq!(machine_state(&mut session), released);
+    }
+
+    /// Verifies that an unknown control leaves the joystick disconnected.
+    #[test]
+    fn an_unknown_joystick_control_connects_no_joystick() {
+        let mut session = towns_session();
+        let released = machine_state(&mut session);
+        assert!(session.joystick_set(1, "no-such-control", true).is_err());
+        session.press_tracked_controls();
+        assert_eq!(machine_state(&mut session), released);
     }
 }

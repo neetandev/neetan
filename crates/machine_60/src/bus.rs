@@ -64,6 +64,12 @@ const OPN_INPUT_CLOCK_HZ: u32 = 3_993_600;
 /// Mixing level for the uPD7752 voice relative to the PSG/FM output.
 const VOICE_MIX_LEVEL: f32 = 0.4;
 
+/// Index of the parallel port B of the PSG.
+const PSG_PORT_B: u8 = 1;
+/// Port B bit selecting the joystick read through port A: high for joystick 1
+/// and low for joystick 2.
+const PORT_B_JOYSTICK_SELECT: u8 = 0x40;
+
 /// The PSG/FM device: the discrete AY-3-8910 on the earlier machines, or the
 /// YM2203 (OPN) on the SR generation, whose SSG answers the same PSG ports.
 enum SoundChip {
@@ -100,7 +106,7 @@ pub(crate) struct Pc6000BusState {
     timer_enabled: bool,
     timer_irq_masked: bool,
     timer_hz_divider: u64,
-    joystick_directions: u8,
+    joystick_inputs: [u8; 2],
     system_latch: u8,
     background_color_bank: u8,
     extended_vram_bank: u8,
@@ -236,7 +242,8 @@ pub struct Pc6000Bus<T: TraceSink = NoTrace> {
     timer_enabled: bool,
     timer_irq_masked: bool,
     timer_hz_div: u64,
-    joystick_directions: u8,
+    /// Active-low direction and button bits of joystick 1 and 2.
+    joystick_inputs: [u8; 2],
     system_latch: u8,
     bgcol_bank: u8,
     ex_vram_bank: u8,
@@ -315,7 +322,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             } else {
                 TIMER_DEFAULT_HZ_DIV
             },
-            joystick_directions: 0x3F,
+            joystick_inputs: [0x3F; 2],
             system_latch: 0,
             bgcol_bank: 0,
             ex_vram_bank: 0,
@@ -523,7 +530,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
             timer_enabled: self.timer_enabled,
             timer_irq_masked: self.timer_irq_masked,
             timer_hz_divider: self.timer_hz_div,
-            joystick_directions: self.joystick_directions,
+            joystick_inputs: self.joystick_inputs,
             system_latch: self.system_latch,
             background_color_bank: self.bgcol_bank,
             extended_vram_bank: self.ex_vram_bank,
@@ -598,7 +605,7 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.timer_enabled = state.timer_enabled;
         self.timer_irq_masked = state.timer_irq_masked;
         self.timer_hz_div = state.timer_hz_divider;
-        self.joystick_directions = state.joystick_directions;
+        self.joystick_inputs = state.joystick_inputs;
         self.system_latch = state.system_latch;
         self.bgcol_bank = state.background_color_bank;
         self.ex_vram_bank = state.extended_vram_bank;
@@ -709,8 +716,8 @@ impl<T: TraceSink> Pc6000Bus<T> {
         self.sub.push_scancode(code, !self.cassette_active);
     }
 
-    /// Updates the joystick state read through the PSG port A.
-    pub fn set_joystick(&mut self, state: JoystickState) {
+    /// Updates the joystick at `index`, 0 or 1, read through the PSG port A.
+    pub fn set_joystick(&mut self, index: usize, state: JoystickState) {
         // Active-low: a pressed direction or button clears its bit.
         let mut value = 0x3Fu8;
         let mut clear = |pressed: bool, bit: u8| {
@@ -724,7 +731,9 @@ impl<T: TraceSink> Pc6000Bus<T> {
         clear(state.right, 3);
         clear(state.trigger1, 4);
         clear(state.trigger2, 5);
-        self.joystick_directions = value;
+        if let Some(input) = self.joystick_inputs.get_mut(index) {
+            *input = value;
+        }
     }
 
     /// Generates the audio up to the current cycle, returning the number of
@@ -1244,12 +1253,27 @@ impl<T: TraceSink> Pc6000Bus<T> {
         }
     }
 
-    /// Joystick byte read through PSG port A: direction/button bits plus the
-    /// horizontal and vertical sync flags (active-low).
+    /// Whether PSG port B selects joystick 2. An input port B is pulled high
+    /// and selects joystick 1.
+    fn second_joystick_selected(&self) -> bool {
+        let (is_output, output) = match &self.sound {
+            SoundChip::Ay(ay) => (ay.port_b_is_output(), ay.port_b_output()),
+            SoundChip::Opn(opn) => (
+                opn.chip().io_port_is_output(PSG_PORT_B),
+                opn.chip().io_output(PSG_PORT_B),
+            ),
+        };
+        is_output && output & PORT_B_JOYSTICK_SELECT == 0
+    }
+
+    /// Joystick byte read through PSG port A: direction/button bits of the
+    /// selected joystick plus the horizontal and vertical sync flags
+    /// (active-low).
     fn joystick_port_a(&self) -> u8 {
         let phase = self.current_cycle % self.frame_period();
         let vblank = phase * 100 >= self.frame_period() * 73;
-        let mut value = self.joystick_directions | 0x40;
+        let input = self.joystick_inputs[usize::from(self.second_joystick_selected())];
+        let mut value = input | 0x40;
         if vblank {
             value &= 0x7F;
         } else {

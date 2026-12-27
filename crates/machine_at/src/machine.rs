@@ -517,6 +517,12 @@ impl<T: TraceSink> Machine for AtMachine<T> {
         self.bus.set_joystick(index, state);
     }
 
+    fn disconnect_joystick(&mut self, index: usize) {
+        self.bus
+            .set_joystick(index, common::JoystickState::default());
+        self.bus.set_joystick_axes(index, None);
+    }
+
     fn set_joystick_axes(&mut self, index: usize, axes: Option<(i16, i16)>) {
         self.bus.set_joystick_axes(index, axes);
     }
@@ -578,6 +584,7 @@ impl<T: TraceSink> Machine for AtMachine<T> {
             floppy_drives: 2,
             cdrom: true,
             mouse: true,
+            joystick_ports: 2,
             ..StartupCapabilities::default()
         }
     }

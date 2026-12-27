@@ -64,10 +64,13 @@ fn ay_joystick_reads_through_port_a() {
     let mut machine = build_machine(Pc6000Model::Pc6001Mk2);
     let bus = &mut machine.bus;
 
-    bus.set_joystick(JoystickState {
-        left: true,
-        ..Default::default()
-    });
+    bus.set_joystick(
+        0,
+        JoystickState {
+            left: true,
+            ..Default::default()
+        },
+    );
 
     // Address SSG register 0x0E (port A), then read it back at the data port.
     bus.io_write(0xA0, 0x0E);
@@ -266,10 +269,13 @@ fn sr_ym2203_joystick_reads_through_the_ssg_port() {
     let mut machine = build_machine(Pc6000Model::Pc6001Mk2Sr);
     let bus = &mut machine.bus;
 
-    bus.set_joystick(JoystickState {
-        trigger1: true,
-        ..Default::default()
-    });
+    bus.set_joystick(
+        0,
+        JoystickState {
+            trigger1: true,
+            ..Default::default()
+        },
+    );
 
     bus.io_write(0xA0, 0x0E);
     let value = bus.io_read(0xA2).0;
@@ -308,4 +314,47 @@ fn sr_ym2203_timer_a_overflow_is_status_only_not_an_interrupt() {
         0,
         "the YM2203 timer A overflow flag was not set in the status register"
     );
+}
+
+#[test]
+fn psg_port_b_selects_the_joystick() {
+    const DIRECTIONS_AND_BUTTONS: u8 = 0x3F;
+    const PORT_B_AS_INPUT: u8 = 0x3F;
+    const PORT_B_AS_OUTPUT: u8 = 0xBF;
+
+    for model in [Pc6000Model::Pc6001Mk2, Pc6000Model::Pc6001Mk2Sr] {
+        let mut machine = build_machine(model);
+        let bus = &mut machine.bus;
+        bus.set_joystick(
+            0,
+            JoystickState {
+                left: true,
+                ..Default::default()
+            },
+        );
+        bus.set_joystick(
+            1,
+            JoystickState {
+                up: true,
+                ..Default::default()
+            },
+        );
+
+        for (mixer, port_b, expected) in [
+            (PORT_B_AS_OUTPUT, 0x40, 0x3B),
+            (PORT_B_AS_OUTPUT, 0x00, 0x3E),
+            (PORT_B_AS_INPUT, 0x00, 0x3B),
+        ] {
+            for (register, value) in [(0x07, mixer), (0x0F, port_b)] {
+                bus.io_write(0xA0, register);
+                bus.io_write(0xA1, value);
+            }
+            bus.io_write(0xA0, 0x0E);
+            assert_eq!(
+                bus.io_read(0xA2).0 & DIRECTIONS_AND_BUTTONS,
+                expected,
+                "{model:?} mixer {mixer:#04X} port B {port_b:#04X}"
+            );
+        }
+    }
 }

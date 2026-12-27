@@ -180,7 +180,7 @@ impl<const CPU_MODEL: u8> common::AutomatedMachine
             input: common::InputCapabilities {
                 keyboard: true,
                 mouse_buttons: 2,
-                joystick_ports: 1,
+                joystick_ports: 2,
             },
         }
     }
@@ -580,6 +580,8 @@ impl<const CPU_MODEL: u8, T: TraceSink> Machine for TownsMachine<CPU_MODEL, T> {
             floppy_drives: 2,
             cdrom: true,
             mouse: true,
+            joystick_ports: 2,
+            mouse_shares_joystick_2: true,
             ..Default::default()
         }
     }
@@ -722,10 +724,11 @@ impl<const CPU_MODEL: u8, T: TraceSink> Machine for TownsMachine<CPU_MODEL, T> {
     }
 
     fn set_joystick(&mut self, index: usize, state: JoystickState) {
-        // The FM Towns has one game pad on port 0.
-        if index == 0 {
-            self.bus.set_pad(state);
-        }
+        self.bus.set_pad(index, state);
+    }
+
+    fn disconnect_joystick(&mut self, index: usize) {
+        self.bus.disconnect_pad(index);
     }
 
     fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {

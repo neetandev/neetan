@@ -20,7 +20,7 @@ fn read_port_a(bus: &mut Fm7Bus) -> u8 {
 #[test]
 fn idle_pad_reads_all_high() {
     let mut bus = build_bus_with_synthetic_roms(BootMode::Basic, |_| {});
-    bus.set_joystick(JoystickState::default());
+    bus.set_joystick(0, JoystickState::default());
     assert_eq!(read_port_a(&mut bus), 0xFF);
 }
 
@@ -73,7 +73,7 @@ fn each_input_pulls_its_bit_low() {
 
     for (state, bit) in cases {
         let mut bus = build_bus_with_synthetic_roms(BootMode::Basic, |_| {});
-        bus.set_joystick(state);
+        bus.set_joystick(0, state);
         assert_eq!(read_port_a(&mut bus), !bit);
     }
 }
@@ -81,11 +81,14 @@ fn each_input_pulls_its_bit_low() {
 #[test]
 fn combined_inputs_clear_multiple_bits() {
     let mut bus = build_bus_with_synthetic_roms(BootMode::Basic, |_| {});
-    bus.set_joystick(JoystickState {
-        up: true,
-        trigger1: true,
-        ..Default::default()
-    });
+    bus.set_joystick(
+        0,
+        JoystickState {
+            up: true,
+            trigger1: true,
+            ..Default::default()
+        },
+    );
     // 0xFF & !0x01 & !0x10 = 0xEE.
     assert_eq!(read_port_a(&mut bus), 0xEE);
 }

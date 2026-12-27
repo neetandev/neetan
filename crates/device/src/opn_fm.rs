@@ -285,6 +285,11 @@ impl<C: OpnChip> OpnFm<C> {
         Ok(())
     }
 
+    /// Returns the chip.
+    pub fn chip(&self) -> &C {
+        &self.chip
+    }
+
     /// Borrows the chip for board-specific configuration (e.g. ADPCM setup).
     pub fn chip_mut(&mut self) -> &mut C {
         &mut self.chip

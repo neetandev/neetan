@@ -392,6 +392,7 @@ impl<T: TraceSink> Machine for X68kMachine<T> {
             floppy_drives: 2,
             cdrom: self.bus.model().has_internal_scsi(),
             mouse: true,
+            joystick_ports: 2,
             ..Default::default()
         }
     }

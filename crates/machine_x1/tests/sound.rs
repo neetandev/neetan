@@ -127,3 +127,20 @@ fn base_x1_has_no_fm_board() {
         "base X1 has no FM board, so OPM writes must not produce audio"
     );
 }
+
+#[test]
+fn psg_ports_read_their_own_joystick() {
+    let left = common::JoystickState {
+        left: true,
+        ..Default::default()
+    };
+    for (index, expected) in [(0, [0xFB, 0xFF]), (1, [0xFF, 0xFB])] {
+        let mut machine = build_machine(X1Model::X1Turbo);
+        machine.set_joystick(index, left);
+        let ports = [0x0E, 0x0F].map(|register| {
+            machine.bus.io_write(0x1C00, register);
+            machine.bus.io_read(0x1B00).0
+        });
+        assert_eq!(ports, expected, "joystick index {index}");
+    }
+}

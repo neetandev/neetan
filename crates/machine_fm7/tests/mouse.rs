@@ -142,11 +142,14 @@ fn default_port_reads_the_joystick_after_mouse_input() {
     let mut bus = build_av_bus_with_synthetic_roms(BootMode::Basic, |_| {});
     write_port_b(&mut bus, PORT_B_PRESENCE_POLL);
 
-    bus.set_joystick(JoystickState {
-        left: true,
-        trigger1: true,
-        ..JoystickState::default()
-    });
+    bus.set_joystick(
+        0,
+        JoystickState {
+            left: true,
+            trigger1: true,
+            ..JoystickState::default()
+        },
+    );
     bus.push_mouse_delta(1, 0);
 
     assert_eq!(read_joystick(&mut bus), 0xEB);
@@ -155,12 +158,15 @@ fn default_port_reads_the_joystick_after_mouse_input() {
 #[test]
 fn mouse_port_ignores_joystick_input() {
     let mut bus = build_bus_with_mouse(Fm7Model::Fm77Av, BootMode::Basic);
-    bus.set_joystick(JoystickState {
-        up: true,
-        left: true,
-        trigger1: true,
-        ..JoystickState::default()
-    });
+    bus.set_joystick(
+        0,
+        JoystickState {
+            up: true,
+            left: true,
+            trigger1: true,
+            ..JoystickState::default()
+        },
+    );
 
     write_port_b(&mut bus, PORT_B_PRESENCE_POLL);
     assert_eq!(read_joystick(&mut bus), 0xF0);
@@ -174,12 +180,46 @@ fn mouse_port_ignores_joystick_input() {
 }
 
 #[test]
+fn port_b_selects_the_second_joystick() {
+    for (mut bus, first_port) in [
+        (
+            build_av_bus_with_synthetic_roms(BootMode::Basic, |_| {}),
+            0xFF,
+        ),
+        (
+            build_bus_with_mouse(Fm7Model::Fm77Av, BootMode::Basic),
+            0xF0,
+        ),
+    ] {
+        bus.set_joystick(
+            1,
+            JoystickState {
+                right: true,
+                ..JoystickState::default()
+            },
+        );
+
+        write_port_b(&mut bus, PORT_B_SECOND_PORT);
+        assert_eq!(read_joystick(&mut bus), 0xF7);
+        write_opn_register(&mut bus, SSG_PORT_A, 0x00);
+        bus.write_byte(OPN_COMMAND_PORT, OPN_READ_DATA);
+        assert_eq!(bus.read_byte(OPN_DATA_PORT).0, 0xF7);
+
+        write_port_b(&mut bus, PORT_B_PRESENCE_POLL);
+        assert_eq!(read_joystick(&mut bus), first_port);
+    }
+}
+
+#[test]
 fn base_fm7_reads_the_joystick_with_the_mouse_device() {
     let mut bus = build_bus_with_mouse(Fm7Model::Fm7, BootMode::Basic);
-    bus.set_joystick(JoystickState {
-        left: true,
-        ..JoystickState::default()
-    });
+    bus.set_joystick(
+        0,
+        JoystickState {
+            left: true,
+            ..JoystickState::default()
+        },
+    );
 
     bus.write_byte(PSG_COMMAND_PORT, PSG_LATCH_ADDRESS);
     bus.write_byte(PSG_DATA_PORT, SSG_PORT_A);

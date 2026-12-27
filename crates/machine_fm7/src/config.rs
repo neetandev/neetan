@@ -97,6 +97,14 @@ impl Fm7Model {
         }
     }
 
+    /// The number of joystick ports.
+    pub const fn joystick_ports(self) -> u8 {
+        match self {
+            Fm7Model::Fm7 => 1,
+            Fm7Model::Fm77Av => 2,
+        }
+    }
+
     /// Whether the analog palette (4096-color) hardware is present.
     pub const fn has_analog_palette(self) -> bool {
         match self {

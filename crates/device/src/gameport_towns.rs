@@ -1,8 +1,8 @@
 //! FM Towns game port (I/O 0x04D0/0x04D2/0x04D6).
 //!
 //! Port 0 (0x04D0) carries a 2/6-button pad; port 1 (0x04D2) carries the
-//! MSX-style relative mouse. The output port (0x04D6) drives each port's COM
-//! strobe and trigger lines.
+//! MSX-style relative mouse or a second pad. The output port (0x04D6) drives
+//! each port's COM strobe and trigger lines.
 //!
 //! The mouse reports a signed 8-bit X/Y delta as four nibbles clocked out by
 //! toggling the COM line: X-high, X-low, Y-high, Y-low. The rising COM edge that
@@ -13,7 +13,7 @@
 
 use common::JoystickState;
 
-/// Digital pad type plugged into game port 0.
+/// Type of the digital pads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TownsPadType {
     /// Two-button pad.
@@ -117,12 +117,14 @@ save_state::runtime_state! {
 #[derive(Clone)]
 pub struct TownsGamePortState {
     pad: TownsPadPortState,
+    second_pad: TownsPadPortState,
+    second_pad_connected: bool,
     mouse: TownsMousePortState,
     output_latch: u8,
     reset_timeout_cycles: u64,
 }}
 
-/// A digital pad on game port 0.
+/// A digital pad on a game port.
 struct PadPort {
     kind: TownsPadType,
     state: JoystickState,
@@ -138,6 +140,71 @@ impl PadPort {
             com: false,
             trigger: 0,
         }
+    }
+
+    /// Captures the pad type, the pressed controls and the driven lines.
+    fn capture_state(&self) -> TownsPadPortState {
+        let input = self.state;
+        TownsPadPortState {
+            kind: match self.kind {
+                TownsPadType::TwoButton => 0,
+                TownsPadType::SixButton => 1,
+            },
+            buttons: [
+                input.up,
+                input.down,
+                input.left,
+                input.right,
+                input.trigger1,
+                input.trigger2,
+                input.button_c,
+                input.button_x,
+                input.button_y,
+                input.button_z,
+                input.run,
+                input.select,
+            ],
+            com: self.com,
+            trigger: self.trigger,
+        }
+    }
+
+    /// Creates the pad of a captured state.
+    fn from_state(state: &TownsPadPortState) -> Result<Self, save_state::StateValidationError> {
+        let kind = match state.kind {
+            0 => TownsPadType::TwoButton,
+            1 => TownsPadType::SixButton,
+            _ => {
+                return Err(save_state::StateValidationError::new(
+                    "FM Towns pad type is invalid",
+                ));
+            }
+        };
+        if state.trigger > OUTPUT_TRIG_MASK {
+            return Err(save_state::StateValidationError::new(
+                "FM Towns game port state is invalid",
+            ));
+        }
+        let buttons = state.buttons;
+        Ok(Self {
+            kind,
+            state: JoystickState {
+                up: buttons[0],
+                down: buttons[1],
+                left: buttons[2],
+                right: buttons[3],
+                trigger1: buttons[4],
+                trigger2: buttons[5],
+                button_c: buttons[6],
+                button_x: buttons[7],
+                button_y: buttons[8],
+                button_z: buttons[9],
+                run: buttons[10],
+                select: buttons[11],
+            },
+            com: state.com,
+            trigger: state.trigger,
+        })
     }
 
     /// Latches the COM strobe and trigger lines driven by the output port.
@@ -336,7 +403,13 @@ impl MousePort {
 
 /// FM Towns game port.
 pub struct TownsGamePort {
+    /// The pad on game port 0.
     pad: PadPort,
+    /// The pad for game port 1.
+    second_pad: PadPort,
+    /// Whether game port 1 carries the second pad. It carries the mouse
+    /// otherwise.
+    second_pad_connected: bool,
     mouse: MousePort,
     output_latch: u8,
     reset_timeout_cycles: u64,
@@ -349,6 +422,8 @@ impl TownsGamePort {
             (u64::from(cpu_clock_hz) * MOUSE_RESET_TIMEOUT_NANOS / NANOS_PER_SECOND).max(1);
         Self {
             pad: PadPort::new(),
+            second_pad: PadPort::new(),
+            second_pad_connected: false,
             mouse: MousePort::new(),
             output_latch: 0,
             reset_timeout_cycles,
@@ -357,30 +432,10 @@ impl TownsGamePort {
 
     /// Captures the pad multiplexer and relative mouse nibble phase.
     pub fn capture_state(&self) -> TownsGamePortState {
-        let input = self.pad.state;
         TownsGamePortState {
-            pad: TownsPadPortState {
-                kind: match self.pad.kind {
-                    TownsPadType::TwoButton => 0,
-                    TownsPadType::SixButton => 1,
-                },
-                buttons: [
-                    input.up,
-                    input.down,
-                    input.left,
-                    input.right,
-                    input.trigger1,
-                    input.trigger2,
-                    input.button_c,
-                    input.button_x,
-                    input.button_y,
-                    input.button_z,
-                    input.run,
-                    input.select,
-                ],
-                com: self.pad.com,
-                trigger: self.pad.trigger,
-            },
+            pad: self.pad.capture_state(),
+            second_pad: self.second_pad.capture_state(),
+            second_pad_connected: self.second_pad_connected,
             mouse: TownsMousePortState {
                 com: self.mouse.com,
                 trigger: self.mouse.trigger,
@@ -403,17 +458,9 @@ impl TownsGamePort {
         &mut self,
         state: TownsGamePortState,
     ) -> Result<(), save_state::StateValidationError> {
-        let kind = match state.pad.kind {
-            0 => TownsPadType::TwoButton,
-            1 => TownsPadType::SixButton,
-            _ => {
-                return Err(save_state::StateValidationError::new(
-                    "FM Towns pad type is invalid",
-                ));
-            }
-        };
-        if state.pad.trigger > 3
-            || state.mouse.trigger > 3
+        let pad = PadPort::from_state(&state.pad)?;
+        let second_pad = PadPort::from_state(&state.second_pad)?;
+        if state.mouse.trigger > 3
             || state.mouse.state > MOUSE_STATE_Y_LOW
             || state.reset_timeout_cycles != self.reset_timeout_cycles
         {
@@ -421,26 +468,9 @@ impl TownsGamePort {
                 "FM Towns game port state is invalid",
             ));
         }
-        let buttons = state.pad.buttons;
-        self.pad = PadPort {
-            kind,
-            state: JoystickState {
-                up: buttons[0],
-                down: buttons[1],
-                left: buttons[2],
-                right: buttons[3],
-                trigger1: buttons[4],
-                trigger2: buttons[5],
-                button_c: buttons[6],
-                button_x: buttons[7],
-                button_y: buttons[8],
-                button_z: buttons[9],
-                run: buttons[10],
-                select: buttons[11],
-            },
-            com: state.pad.com,
-            trigger: state.pad.trigger,
-        };
+        self.pad = pad;
+        self.second_pad = second_pad;
+        self.second_pad_connected = state.second_pad_connected;
         self.mouse = MousePort {
             com: state.mouse.com,
             trigger: state.mouse.trigger,
@@ -462,19 +492,45 @@ impl TownsGamePort {
         self.pad.read()
     }
 
-    /// Updates the pad direction and button state from the host.
-    pub fn set_pad(&mut self, state: JoystickState) {
-        self.pad.state = state;
+    /// Updates the direction and button state of the pad on game port `index`
+    /// from the host. On game port 1 the pad takes the place of the mouse.
+    pub fn set_pad(&mut self, index: usize, state: JoystickState) {
+        match index {
+            0 => self.pad.state = state,
+            1 => {
+                self.second_pad.state = state;
+                self.second_pad_connected = true;
+            }
+            _ => {}
+        }
     }
 
-    /// Selects the pad type on game port 0.
+    /// Releases the controls of the pad on game port `index`. Game port 1
+    /// carries the mouse again.
+    pub fn disconnect_pad(&mut self, index: usize) {
+        match index {
+            0 => self.pad.state = JoystickState::default(),
+            1 => {
+                self.second_pad.state = JoystickState::default();
+                self.second_pad_connected = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Selects the type of both pads.
     pub fn set_pad_type(&mut self, kind: TownsPadType) {
         self.pad.kind = kind;
+        self.second_pad.kind = kind;
     }
 
-    /// Reads game port 1 (0x04D2): the mouse.
+    /// Reads game port 1 (0x04D2): the mouse or the second pad.
     pub fn read_port_b(&mut self, now: u64) -> u8 {
-        self.mouse.read(now, self.reset_timeout_cycles)
+        if self.second_pad_connected {
+            self.second_pad.read()
+        } else {
+            self.mouse.read(now, self.reset_timeout_cycles)
+        }
     }
 
     /// Reads the output-port latch (0x04D6).
@@ -488,14 +544,19 @@ impl TownsGamePort {
         let pad_com = value & OUTPUT_PORT0_COM != 0;
         let pad_trigger = (value >> OUTPUT_PORT0_TRIG_SHIFT) & OUTPUT_TRIG_MASK;
         self.pad.write(pad_com, pad_trigger);
-        let mouse_com = value & OUTPUT_PORT1_COM != 0;
-        let mouse_trigger = (value >> OUTPUT_PORT1_TRIG_SHIFT) & OUTPUT_TRIG_MASK;
+        let second_com = value & OUTPUT_PORT1_COM != 0;
+        let second_trigger = (value >> OUTPUT_PORT1_TRIG_SHIFT) & OUTPUT_TRIG_MASK;
+        self.second_pad.write(second_com, second_trigger);
         self.mouse
-            .write(now, mouse_com, mouse_trigger, self.reset_timeout_cycles);
+            .write(now, second_com, second_trigger, self.reset_timeout_cycles);
     }
 
-    /// Accumulates a relative mouse movement from the host.
+    /// Accumulates a relative mouse movement from the host. A disconnected
+    /// mouse drops the movement.
     pub fn push_mouse_delta(&mut self, dx: i16, dy: i16) {
+        if self.second_pad_connected {
+            return;
+        }
         self.mouse.accumulator_x -= i32::from(dx);
         self.mouse.accumulator_y -= i32::from(dy);
     }
@@ -612,6 +673,58 @@ mod tests {
         assert_eq!(read_mouse_cycle(&mut port, 9), [0x4, 0x9, 0x0, 0x0]);
     }
 
+    /// Port 1 COM and trigger lines high.
+    const PORT1_LINES_HIGH: u8 = OUTPUT_PORT1_COM | OUTPUT_TRIG_MASK << OUTPUT_PORT1_TRIG_SHIFT;
+
+    fn pad_left() -> JoystickState {
+        JoystickState {
+            left: true,
+            ..JoystickState::default()
+        }
+    }
+
+    #[test]
+    fn second_pad_follows_the_lines_of_port_1() {
+        let mut port = TownsGamePort::new(CPU_HZ);
+        port.write_output(0, OUTPUT_PORT0_COM | OUTPUT_TRIG_MASK);
+        port.set_pad(0, pad_left());
+        let first_pad = port.read_port_a();
+        port.disconnect_pad(0);
+        let released = port.read_port_a();
+        assert_ne!(first_pad, released);
+
+        port.set_pad(1, pad_left());
+        port.write_output(0, PORT1_LINES_HIGH);
+        assert_eq!(port.read_port_b(1), first_pad);
+        port.write_output(0, OUTPUT_PORT0_COM | OUTPUT_TRIG_MASK);
+        assert_eq!(port.read_port_a(), released);
+    }
+
+    #[test]
+    fn disconnected_second_pad_returns_port_1_to_the_mouse() {
+        let mut port = TownsGamePort::new(CPU_HZ);
+        port.set_pad(1, pad_left());
+        port.push_mouse_delta(-0x55, 0);
+        port.disconnect_pad(1);
+        assert_eq!(read_mouse_cycle(&mut port, 1), [0x0; 4]);
+        port.push_mouse_delta(-0x12, 0x34);
+        assert_eq!(read_mouse_cycle(&mut port, 9), [0x1, 0x2, 0xC, 0xC]);
+    }
+
+    #[test]
+    fn captured_state_keeps_the_second_pad() {
+        let mut port = TownsGamePort::new(CPU_HZ);
+        port.set_pad(1, pad_left());
+        port.write_output(0, PORT1_LINES_HIGH);
+        let expected = port.read_port_b(1);
+
+        let mut restored = TownsGamePort::new(CPU_HZ);
+        restored
+            .restore_state(port.capture_state())
+            .expect("the captured state is valid");
+        assert_eq!(restored.read_port_b(1), expected);
+    }
+
     #[test]
     fn two_button_pad_direction_bits_are_swapped() {
         let mut port = TownsGamePort::new(CPU_HZ);
@@ -620,7 +733,7 @@ mod tests {
             up: true,
             ..JoystickState::default()
         };
-        port.set_pad(state);
+        port.set_pad(0, state);
         // Drive port 0 COM and both trigger lines high.
         port.write_output(0, OUTPUT_PORT0_COM | OUTPUT_TRIG_MASK);
         let data = port.read_port_a();
@@ -635,18 +748,24 @@ mod tests {
         port.set_pad_type(TownsPadType::TwoButton);
         port.write_output(0, OUTPUT_PORT0_COM | OUTPUT_TRIG_MASK);
 
-        port.set_pad(JoystickState {
-            run: true,
-            ..JoystickState::default()
-        });
+        port.set_pad(
+            0,
+            JoystickState {
+                run: true,
+                ..JoystickState::default()
+            },
+        );
         let data = port.read_port_a();
         assert_eq!(data & PAD_RUN_CHORD, 0);
         assert_eq!(data & PAD_SELECT_CHORD, PAD_SELECT_CHORD);
 
-        port.set_pad(JoystickState {
-            select: true,
-            ..JoystickState::default()
-        });
+        port.set_pad(
+            0,
+            JoystickState {
+                select: true,
+                ..JoystickState::default()
+            },
+        );
         let data = port.read_port_a();
         assert_eq!(data & PAD_SELECT_CHORD, 0);
         assert_eq!(data & PAD_RUN_CHORD, PAD_RUN_CHORD);
@@ -660,7 +779,7 @@ mod tests {
             trigger1: true,
             ..JoystickState::default()
         };
-        port.set_pad(state);
+        port.set_pad(0, state);
 
         // Trigger lines high: button A is visible (pressed -> 0).
         port.write_output(0, OUTPUT_PORT0_COM | OUTPUT_TRIG_MASK);
@@ -671,7 +790,7 @@ mod tests {
         assert_eq!(port.read_port_a() & PAD_BUTTON_A, 0);
         // A released with triggers low still reads 0 (masked), confirming gating.
         let released = JoystickState::default();
-        port.set_pad(released);
+        port.set_pad(0, released);
         assert_eq!(port.read_port_a() & PAD_BUTTON_A, 0);
         // With triggers high and released, the bit reads 1.
         port.write_output(0, OUTPUT_PORT0_COM | OUTPUT_TRIG_MASK);
@@ -687,7 +806,7 @@ mod tests {
             up: true,
             ..JoystickState::default()
         };
-        port.set_pad(state);
+        port.set_pad(0, state);
 
         // COM high: the extra buttons are reported; Z is pressed (bit 0 -> 0).
         port.write_output(0, OUTPUT_PORT0_COM);
