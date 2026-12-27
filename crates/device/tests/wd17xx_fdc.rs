@@ -367,7 +367,7 @@ fn drive_status_reports_ready_and_no_change() {
         "FREADY set with motor on and disk present"
     );
 
-    fdc.eject(0);
+    fdc.take(0);
     let status = fdc.read_drive_status(COMMAND_CYCLE);
     assert_ne!(status & 0x01, 0, "DSKCHG latches after ejecting the disk");
 }
@@ -496,7 +496,7 @@ fn msx_unserviced_drq_sets_lost_data() {
 #[test]
 fn msx_propagates_sector_crc_errors() {
     let mut disk = make_disk();
-    disk.find_sector_on_track_index_mut(0, 0, 0, 1, SIZE_CODE)
+    disk.sector_at_index_mut(0, 0)
         .expect("fixture sector exists")
         .status = 0xB0;
     let mut controller = make_msx_controller(disk);

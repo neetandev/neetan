@@ -320,7 +320,12 @@ mod tests {
                 let result = send_to_end(&mut bus, mode, &command, &host);
                 assert_eq!(result, [ABNORMAL, END_OF_CYLINDER, 0, 0, 0, 3, 1]);
                 for (slot, value) in [1, 0x21, 0x22, 4].into_iter().enumerate() {
-                    let sector = bus.floppy.sector_at_index(0, 0, slot).unwrap();
+                    let sector = bus
+                        .floppy
+                        .drive(0)
+                        .unwrap()
+                        .sector_at_index(0, slot)
+                        .unwrap();
                     assert_eq!(sector.data, [value; SECTOR_BYTES]);
                 }
             }
@@ -380,7 +385,12 @@ mod tests {
                 let result = run_buffer_command(&mut bus, &bytes, 2);
                 assert_eq!(result, [0, 0, 0, 0, 0, 4, SECTOR_SIZE_CODE]);
                 for (slot, value) in [1, 0xA0, 0xC0, 4].into_iter().enumerate() {
-                    let sector = bus.floppy.sector_at_index(0, 0, slot).unwrap();
+                    let sector = bus
+                        .floppy
+                        .drive(0)
+                        .unwrap()
+                        .sector_at_index(0, slot)
+                        .unwrap();
                     assert_eq!(sector.data, [value; SECTOR_BYTES]);
                     assert_eq!(
                         sector.has_deleted_mark(),
@@ -413,7 +423,7 @@ mod tests {
                 sectors_of(&[0x40, 0x33])
             );
         }
-        let sector = bus.floppy.sector_at_index(0, 0, 0).unwrap();
+        let sector = bus.floppy.drive(0).unwrap().sector_at_index(0, 0).unwrap();
         assert_eq!(sector.data, sectors_of(&[0x40, 0x00]));
     }
 
@@ -464,14 +474,19 @@ mod tests {
             let result = run_buffer_command(&mut bus, &data_command(0x45, 2, 16, 0xFF), 0);
             assert_eq!(result[..6], [0, 0, 0, 0, 0, 3]);
             for (slot, value) in [(1, 0), (2, 3)] {
-                let sector = bus.floppy.sector_at_index(0, 0, slot).unwrap();
+                let sector = bus
+                    .floppy
+                    .drive(0)
+                    .unwrap()
+                    .sector_at_index(0, slot)
+                    .unwrap();
                 assert_eq!(sector.data, [value; SECTOR_BYTES]);
             }
 
             let result = run_buffer_command(&mut bus, &[0x4D, 0, 1, 2, 0x33, 0xE5], 0);
             assert_eq!(result[..3], [0, 0, 0]);
-            assert_eq!(bus.floppy.sector_count(0, 0), 2);
-            let formatted = bus.floppy.sector_at_index(0, 0, 0).unwrap();
+            assert_eq!(bus.floppy.drive(0).unwrap().sector_count(0), 2);
+            let formatted = bus.floppy.drive(0).unwrap().sector_at_index(0, 0).unwrap();
             assert_eq!(
                 (formatted.cylinder, formatted.head, formatted.record),
                 (0, 0, 0)
@@ -681,9 +696,14 @@ mod tests {
                 assert_eq!(result[..3], [0, 0, 0], "{model:?} {mode:?}");
                 assert!(bus.current_cycle - start >= milliseconds(&bus, 200));
 
-                assert_eq!(bus.floppy.sector_count(0, 6), 16);
+                assert_eq!(bus.floppy.drive(0).unwrap().sector_count(6), 16);
                 for slot in 0..16 {
-                    let sector = bus.floppy.sector_at_index(0, 6, slot).unwrap();
+                    let sector = bus
+                        .floppy
+                        .drive(0)
+                        .unwrap()
+                        .sector_at_index(6, slot)
+                        .unwrap();
                     assert_eq!((sector.cylinder, sector.head, sector.size_code), (3, 0, 1));
                     assert_eq!(usize::from(sector.record), slot + 1);
                     assert_eq!(sector.data, [0xE5; SECTOR_BYTES]);
@@ -747,7 +767,12 @@ mod tests {
         fill_buffer(&mut bus, &[0x11; SECTOR_BYTES]);
         run_buffer_command(&mut bus, &data_command(0x45, 1, 1, 0xFF), 1);
         for (slot, value) in [(0, 0x40), (1, 0x11)] {
-            let sector = bus.floppy.sector_at_index(0, 0, slot).unwrap();
+            let sector = bus
+                .floppy
+                .drive(0)
+                .unwrap()
+                .sector_at_index(0, slot)
+                .unwrap();
             assert_eq!(sector.data, [value; SECTOR_BYTES]);
         }
     }

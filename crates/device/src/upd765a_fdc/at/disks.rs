@@ -1,21 +1,14 @@
 //! Disks in the drives of the PC/AT floppy controller: inserts, ejects, the
-//! arrival of a disk, the disk-change latches and the direct access to the
-//! sectors.
-
-use std::path::PathBuf;
+//! arrival of a disk, the disk-change latches and the writes to the sectors.
 
 use super::{AT_DRIVE_COUNT, AT_DRIVE_MODEL, AtFloppyController};
 use crate::{
-    floppy::{
-        FloppyImage, MountedFloppy,
-        d88::{D88MediaType, D88Sector},
-    },
+    floppy::{FloppyImage, MountedFloppy, d88::D88MediaType},
     floppy_drive::{
         MediaDensity,
         disk_access::{AccessMode, recorded_density},
     },
     floppy_presence::PresenceEdges,
-    upd765a_fdc::sector_outcome::find_sector_slot,
 };
 
 /// Sector count and size code of a track of the formats that turn at 360 rpm:
@@ -75,11 +68,6 @@ impl AtFloppyController {
     /// and clears the record.
     pub fn take_drive_access(&self) -> bool {
         self.access.take()
-    }
-
-    /// Records a sector data transfer.
-    pub fn record_drive_access(&self) {
-        self.access.record();
     }
 
     /// Returns whether the AT disk-change latch is set for the drive. Also
@@ -144,39 +132,6 @@ impl AtFloppyController {
         self.follow_drives(now);
     }
 
-    /// Inserts an AT floppy disk image at machine cycle `now`. Returns the
-    /// presence changes, see [`Self::insert_drive_backed`].
-    pub fn insert_drive(
-        &mut self,
-        drive: usize,
-        image: FloppyImage,
-        path: Option<PathBuf>,
-        now: u64,
-        delay_cycles: u64,
-    ) -> PresenceEdges {
-        self.insert_drive_backed(drive, image, path.into(), now, delay_cycles)
-    }
-
-    /// Inserts an AT floppy disk image with the requested backing at machine
-    /// cycle `now`. The disk in the drive leaves first. The new disk is
-    /// present at once at power-on or with a zero `delay_cycles`, and arrives
-    /// after `delay_cycles` otherwise. Returns the presence changes.
-    pub fn insert_drive_backed(
-        &mut self,
-        drive: usize,
-        image: FloppyImage,
-        backing: common::MediaBacking,
-        now: u64,
-        delay_cycles: u64,
-    ) -> PresenceEdges {
-        self.insert_mounted(
-            drive,
-            crate::floppy::mounted_from_backing(image, backing),
-            now,
-            delay_cycles,
-        )
-    }
-
     /// Inserts a mounted AT floppy at machine cycle `now`. The disk in the
     /// drive leaves first. The new disk is present at once at power-on or
     /// with a zero `delay_cycles`, and arrives after `delay_cycles` otherwise.
@@ -221,16 +176,6 @@ impl AtFloppyController {
             .map(MountedFloppy::image_bytes)
     }
 
-    /// Ejects an AT floppy disk image. A disk on its way never arrives.
-    /// Returns the presence changes.
-    pub fn eject_drive(&mut self, drive: usize) -> PresenceEdges {
-        let (mounted, edges) = self.take_drive(drive);
-        if let Some(mounted) = mounted {
-            mounted.eject();
-        }
-        edges
-    }
-
     /// Takes the mounted AT floppy out of a drive without a flush. The drive
     /// becomes empty and a disk on its way never arrives. Returns the mount
     /// and the presence changes.
@@ -265,52 +210,11 @@ impl AtFloppyController {
         self.reachable(drive).is_some()
     }
 
-    /// Returns whether the present AT floppy of a drive is write-protected.
-    pub fn is_write_protected(&self, drive: usize) -> bool {
-        self.reachable(drive)
-            .is_some_and(|mounted| mounted.image().write_protected)
-    }
-
     /// Returns whether a drive gives its write protect signal: the present disk is
     /// write-protected, or its mount takes no writes.
     pub(super) fn gives_write_protect_signal(&self, drive: usize) -> bool {
         self.reachable(drive)
             .is_some_and(|mounted| mounted.image().write_protected || mounted.is_read_only())
-    }
-
-    /// Reads the data of the MFM sector C/H/R/N on a track. A found sector records
-    /// a drive access.
-    pub fn read_sector_data(
-        &self,
-        drive: usize,
-        track_index: usize,
-        cylinder: u8,
-        head: u8,
-        record: u8,
-        size_code: u8,
-    ) -> Option<&[u8]> {
-        let data = self
-            .reachable(drive)
-            .and_then(|mounted| {
-                let image = mounted.image();
-                let target = (cylinder, head, record, size_code);
-                let slot = find_sector_slot(image, track_index, target, true)?;
-                image.sector_at_index(track_index, slot)
-            })
-            .map(|sector| sector.data.as_slice())?;
-        self.access.record();
-        Some(data)
-    }
-
-    /// Returns an AT sector at a rotational track index.
-    pub fn sector_at_index(
-        &self,
-        drive: usize,
-        track_index: usize,
-        sector_index: usize,
-    ) -> Option<&D88Sector> {
-        self.reachable(drive)
-            .and_then(|mounted| mounted.image().sector_at_index(track_index, sector_index))
     }
 
     /// Writes AT sector data and its data address mark, deleted or normal, to
@@ -332,38 +236,14 @@ impl AtFloppyController {
         }
         written
     }
-
-    /// Formats an AT floppy track in the recording mode `mfm` names. Formatting
-    /// a mounted disk records a drive access.
-    pub fn format_track(
-        &mut self,
-        drive: usize,
-        track_index: usize,
-        identifiers: &[(u8, u8, u8, u8)],
-        data_size_code: u8,
-        fill_byte: u8,
-        mfm: bool,
-    ) {
-        if let Some(mounted) = self.reachable_mut(drive) {
-            mounted.format_track(
-                track_index,
-                identifiers,
-                data_size_code,
-                fill_byte,
-                mfm,
-                &[],
-            );
-            self.access.record();
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use common::temporary::TemporaryFile;
+    use common::{MediaBacking, temporary::TemporaryFile};
 
     use super::*;
-    use crate::floppy::test_support::build_mode_track;
+    use crate::floppy::mounted_from_backing;
 
     /// Machine cycle of the power-on.
     const POWER_ON_CYCLE: u64 = 0;
@@ -400,10 +280,9 @@ mod tests {
     /// the drive 0 motor on and its disk-change latch cleared by a step.
     fn controller_with_settled_disk() -> AtFloppyController {
         let mut fdc = AtFloppyController::new();
-        fdc.insert_drive(
+        fdc.insert_mounted(
             0,
-            filled_1440k(0x11),
-            None,
+            mounted_from_backing(filled_1440k(0x11), MediaBacking::Ram),
             POWER_ON_CYCLE,
             INSERT_DELAY_CYCLES,
         );
@@ -417,7 +296,6 @@ mod tests {
     fn assert_drive_hidden(fdc: &AtFloppyController) {
         assert!(!fdc.has_drive(0));
         assert!(fdc.drive(0).is_none());
-        assert!(fdc.read_sector_data(0, 0, 0, 0, 1, 2).is_none());
         assert!(fdc.disk_changed(0));
         assert_ne!(fdc.read_dir() & DIR_DISK_CHANGE, 0);
     }
@@ -425,7 +303,12 @@ mod tests {
     #[test]
     fn power_on_insert_is_present_and_latches_disk_change() {
         let mut fdc = AtFloppyController::new();
-        let edges = fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
+        let edges = fdc.insert_mounted(
+            0,
+            mounted_from_backing(image_1440k(), MediaBacking::Ram),
+            POWER_ON_CYCLE,
+            INSERT_DELAY_CYCLES,
+        );
         assert!(edges.arrived(0));
         assert!(fdc.has_drive(0));
         assert!(fdc.disk_changed(0));
@@ -435,10 +318,9 @@ mod tests {
     #[test]
     fn swap_hides_the_new_disk_until_it_arrives() {
         let mut fdc = controller_with_settled_disk();
-        let edges = fdc.insert_drive(
+        let edges = fdc.insert_mounted(
             0,
-            filled_1440k(0x22),
-            None,
+            mounted_from_backing(filled_1440k(0x22), MediaBacking::Ram),
             RUNTIME_CYCLE,
             INSERT_DELAY_CYCLES,
         );
@@ -455,7 +337,10 @@ mod tests {
         let edges = fdc.complete_arrivals(ARRIVAL_CYCLE);
         assert!(edges.arrived(0));
         assert_eq!(fdc.arrival_cycle(), None);
-        assert_eq!(fdc.read_sector_data(0, 0, 0, 0, 1, 2).unwrap()[0], 0x22);
+        assert_eq!(
+            fdc.drive(0).unwrap().sector_at_index(0, 0).unwrap().data[0],
+            0x22
+        );
         assert_ne!(fdc.read_dir() & DIR_DISK_CHANGE, 0);
         fdc.clear_disk_change_on_step(0);
         assert_eq!(fdc.read_dir() & DIR_DISK_CHANGE, 0);
@@ -464,10 +349,9 @@ mod tests {
     #[test]
     fn step_during_the_arrival_keeps_the_disk_change_latch() {
         let mut fdc = controller_with_settled_disk();
-        fdc.insert_drive(
+        fdc.insert_mounted(
             0,
-            filled_1440k(0x22),
-            None,
+            mounted_from_backing(filled_1440k(0x22), MediaBacking::Ram),
             RUNTIME_CYCLE,
             INSERT_DELAY_CYCLES,
         );
@@ -480,10 +364,9 @@ mod tests {
     fn arrival_into_an_empty_drive_latches_disk_change() {
         let mut fdc = AtFloppyController::new();
         fdc.write_dor(DOR_DRIVE_0_MOTOR_ON, 0);
-        fdc.insert_drive(
+        fdc.insert_mounted(
             0,
-            filled_1440k(0x22),
-            None,
+            mounted_from_backing(filled_1440k(0x22), MediaBacking::Ram),
             RUNTIME_CYCLE,
             INSERT_DELAY_CYCLES,
         );
@@ -501,14 +384,13 @@ mod tests {
     #[test]
     fn eject_during_the_arrival_cancels_it() {
         let mut fdc = controller_with_settled_disk();
-        fdc.insert_drive(
+        fdc.insert_mounted(
             0,
-            filled_1440k(0x22),
-            None,
+            mounted_from_backing(filled_1440k(0x22), MediaBacking::Ram),
             RUNTIME_CYCLE,
             INSERT_DELAY_CYCLES,
         );
-        let edges = fdc.eject_drive(0);
+        let (_, edges) = fdc.take_drive(0);
         assert!(edges.is_empty());
         assert_eq!(fdc.arrival_cycle(), None);
         assert!(fdc.complete_arrivals(ARRIVAL_CYCLE).is_empty());
@@ -521,21 +403,25 @@ mod tests {
         let mut fdc = AtFloppyController::new();
         let mut image = image_1440k();
         image.write_protected = true;
-        fdc.insert_drive(0, image, None, RUNTIME_CYCLE, INSERT_DELAY_CYCLES);
-        assert!(!fdc.is_write_protected(0));
+        fdc.insert_mounted(
+            0,
+            mounted_from_backing(image, MediaBacking::Ram),
+            RUNTIME_CYCLE,
+            INSERT_DELAY_CYCLES,
+        );
+        assert!(!fdc.gives_write_protect_signal(0));
         fdc.complete_arrivals(ARRIVAL_CYCLE);
-        assert!(fdc.is_write_protected(0));
-        fdc.eject_drive(0);
-        assert!(!fdc.is_write_protected(0));
+        assert!(fdc.gives_write_protect_signal(0));
+        fdc.take_drive(0);
+        assert!(!fdc.gives_write_protect_signal(0));
     }
 
     #[test]
     fn state_restore_keeps_the_disk_on_its_way() {
         let mut fdc = controller_with_settled_disk();
-        fdc.insert_drive(
+        fdc.insert_mounted(
             0,
-            filled_1440k(0x22),
-            None,
+            mounted_from_backing(filled_1440k(0x22), MediaBacking::Ram),
             RUNTIME_CYCLE,
             INSERT_DELAY_CYCLES,
         );
@@ -552,41 +438,22 @@ mod tests {
     fn state_restore_rejects_presence_without_mounted_media() {
         let mut fdc = controller_with_settled_disk();
         let mut state = fdc.capture_mounted_state().unwrap();
-        fdc.eject_drive(0);
+        fdc.take_drive(0);
         state.media = fdc.mounted_media_manifest().unwrap();
         assert!(fdc.restore_mounted_state(state).is_err());
     }
 
     #[test]
-    fn sector_read_records_drive_access_until_taken() {
+    fn sector_write_records_drive_access() {
         let mut fdc = AtFloppyController::new();
-        fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
-        assert!(!fdc.take_drive_access());
-
-        assert!(fdc.read_sector_data(0, 0, 0, 0, 1, 2).is_some());
-        assert!(fdc.take_drive_access());
-        assert!(!fdc.take_drive_access());
-    }
-
-    #[test]
-    fn sector_read_finds_only_mfm_sectors() {
-        for (mfm, expected) in [(false, None), (true, Some(0x31))] {
-            let image = build_mode_track(&[(mfm, 1, 2, 0x31)]);
-            let mut fdc = AtFloppyController::new();
-            fdc.insert_drive(0, image, None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
-            let data = fdc.read_sector_data(0, 0, 0, 0, 1, 2);
-            assert_eq!(data.map(|data| data[0]), expected);
-        }
-    }
-
-    #[test]
-    fn sector_write_and_format_record_drive_access() {
-        let mut fdc = AtFloppyController::new();
-        fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
+        fdc.insert_mounted(
+            0,
+            mounted_from_backing(image_1440k(), MediaBacking::Ram),
+            POWER_ON_CYCLE,
+            INSERT_DELAY_CYCLES,
+        );
 
         assert!(fdc.write_sector_at(0, 0, 0, &[0x22; 512], false));
-        assert!(fdc.take_drive_access());
-        fdc.format_track(0, 0, &[(0, 0, 1, 2)], 2, 0xF6, true);
         assert!(fdc.take_drive_access());
     }
 
@@ -608,7 +475,12 @@ mod tests {
         ] {
             let image = FloppyImage::from_img_bytes(&vec![0u8; size]).unwrap();
             assert_eq!(at_disk_revolution_nanoseconds(&image), revolution, "{size}");
-            let edges = fdc.insert_drive(1, image, None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
+            let edges = fdc.insert_mounted(
+                1,
+                mounted_from_backing(image, MediaBacking::Ram),
+                POWER_ON_CYCLE,
+                INSERT_DELAY_CYCLES,
+            );
             fdc.follow_presence_edges(edges, 0);
             assert_eq!(
                 fdc.floppy_drives()[1].spindle().revolution_nanoseconds(),
@@ -619,28 +491,20 @@ mod tests {
     }
 
     #[test]
-    fn metadata_queries_and_missing_sectors_record_no_drive_access() {
+    fn metadata_queries_and_failed_writes_record_no_drive_access() {
         let mut fdc = AtFloppyController::new();
-        fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
+        fdc.insert_mounted(
+            0,
+            mounted_from_backing(image_1440k(), MediaBacking::Ram),
+            POWER_ON_CYCLE,
+            INSERT_DELAY_CYCLES,
+        );
 
         assert!(fdc.drive(0).is_some());
         assert!(fdc.has_drive(0));
-        assert!(!fdc.is_write_protected(0));
-        assert!(fdc.sector_at_index(0, 0, 0).is_some());
-        assert!(fdc.read_sector_data(0, 0, 0, 0, 30, 2).is_none());
+        assert!(!fdc.gives_write_protect_signal(0));
         assert!(!fdc.write_sector_at(1, 0, 0, &[0; 512], false));
-        fdc.format_track(1, 0, &[(0, 0, 1, 2)], 2, 0xF6, true);
         assert!(!fdc.take_drive_access());
-    }
-
-    #[test]
-    fn sector_reads_use_only_the_given_track() {
-        let mut fdc = AtFloppyController::new();
-        fdc.insert_drive(0, image_1440k(), None, POWER_ON_CYCLE, INSERT_DELAY_CYCLES);
-        for (track_index, found) in [(0, false), (1, false), (2, true), (3, false)] {
-            let data = fdc.read_sector_data(0, track_index, 1, 0, 1, 2);
-            assert_eq!(data.is_some(), found, "track {track_index}");
-        }
     }
 
     #[test]
@@ -648,10 +512,9 @@ mod tests {
         let image = image_1440k();
         let file = TemporaryFile::new("at_fdc_access", "image.img", &vec![0u8; 1_474_560]);
         let mut fdc = AtFloppyController::new();
-        fdc.insert_drive(
+        fdc.insert_mounted(
             0,
-            image,
-            Some(file.path().to_path_buf()),
+            mounted_from_backing(image, MediaBacking::WriteThrough(file.path().to_path_buf())),
             POWER_ON_CYCLE,
             INSERT_DELAY_CYCLES,
         );
@@ -661,7 +524,7 @@ mod tests {
         let state = fdc.capture_mounted_state().unwrap();
         fdc.restore_mounted_state(state).unwrap();
         assert!(fdc.drive_image_bytes(0).is_some());
-        fdc.eject_drive(0);
+        fdc.take_drive(0);
 
         assert!(!fdc.take_drive_access());
     }

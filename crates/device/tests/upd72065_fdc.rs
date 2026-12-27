@@ -1,6 +1,6 @@
 //! Integration tests for the uPD72065 FDC specialization.
 
-use device::upd765a_fdc::{FdcAction, FdcCommand, FdcPhase, ST0_SEEK_END, SeekTarget, Upd765aFdc};
+use device::upd765a_fdc::{FdcAction, FdcCommand, FdcPhase, Upd765aFdc};
 
 /// Issues a READ DATA command up to the start of the execution phase.
 fn issue_read_data(fdc: &mut Upd765aFdc) -> FdcAction {
@@ -115,7 +115,7 @@ fn scan_low_or_equal_and_high_or_equal_verdicts() {
     assert!(fdc.scan_sector_satisfied(), "disk <= host holds");
 
     // Read the result away so a new command can start.
-    fdc.complete_success();
+    fdc.complete_success_with_status(0, 0);
     while fdc.state.phase == FdcPhase::Result {
         fdc.read_data();
     }
@@ -135,44 +135,6 @@ fn scan_step_two_reports_alternate_stepping() {
     let mut fdc = Upd765aFdc::new_upd72065();
     issue_scan(&mut fdc, 0x11, 7, 2);
     assert_eq!(fdc.scan_step(), 2);
-}
-
-#[test]
-fn recalibrate_reaches_track_zero_within_255_steps() {
-    let mut fdc = Upd765aFdc::new_upd72065();
-    fdc.state.drive_cylinder[0] = 200;
-
-    fdc.write_data(0x07);
-    let action = fdc.write_data(0x00);
-    assert_eq!(
-        action,
-        FdcAction::StartSeek {
-            drive: 0,
-            target: SeekTarget::TrackZero
-        }
-    );
-    fdc.complete_seek_at_once(0, SeekTarget::TrackZero);
-    assert_eq!(fdc.state.drive_cylinder[0], 0);
-    assert_eq!(fdc.state.drive_st0[0], ST0_SEEK_END);
-}
-
-#[test]
-fn recalibrate_at_255_steps_reaches_track_zero() {
-    let mut fdc = Upd765aFdc::new_upd72065();
-    fdc.state.drive_cylinder[0] = 255;
-
-    fdc.write_data(0x07);
-    let action = fdc.write_data(0x00);
-    assert_eq!(
-        action,
-        FdcAction::StartSeek {
-            drive: 0,
-            target: SeekTarget::TrackZero
-        }
-    );
-    fdc.complete_seek_at_once(0, SeekTarget::TrackZero);
-    assert_eq!(fdc.state.drive_cylinder[0], 0);
-    assert_eq!(fdc.state.drive_st0[0], ST0_SEEK_END);
 }
 
 #[test]

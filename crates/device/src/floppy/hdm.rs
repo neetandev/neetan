@@ -260,9 +260,7 @@ mod tests {
         let original = build_pattern_image();
         let mut disk = from_bytes(&original).unwrap();
 
-        let sector = disk
-            .find_sector_on_track_index_mut(2, 1, 0, 4, SIZE_CODE)
-            .unwrap();
+        let sector = disk.sector_at_index_mut(2, 3).unwrap();
         sector.data.fill(0xCC);
 
         let serialized = to_bytes(&disk);

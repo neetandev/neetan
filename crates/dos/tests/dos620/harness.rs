@@ -677,7 +677,7 @@ pub fn create_test_floppy() -> device::floppy::FloppyImage {
 pub fn create_test_floppy_without_bpb() -> device::floppy::FloppyImage {
     let mut floppy = create_test_floppy();
     let boot_sector = floppy
-        .find_sector_on_track_index_mut(0, 0, 0, 1, 3)
+        .sector_at_index_mut(0, 0)
         .expect("test floppy has boot sector");
     let boot_code = [
         0x33, 0xC0, 0x8E, 0xC0, 0x8E, 0xD8, 0x8E, 0xD0, 0xBC, 0x8E, 0x02, 0x26, 0xA0, 0x84, 0x05,

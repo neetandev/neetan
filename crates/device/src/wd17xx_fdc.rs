@@ -552,23 +552,6 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         save_state::MediaManifest::new(bindings)
     }
 
-    /// Resets the controller at machine cycle `now` to its power-on register state.
-    pub fn reset(&mut self, now: u64) {
-        self.command = 0;
-        self.track_reg = 0;
-        self.sector_reg = 1;
-        self.data_reg = 0;
-        self.status = 0;
-        self.busy = false;
-        self.pending = PendingTransfer::None;
-        self.irq_pending = false;
-        self.interrupt_time = None;
-        self.motor_off_time = None;
-        self.clear_pio();
-        self.transfer_result_status = 0;
-        self.engine.reset(self.clock.time_at(now));
-    }
-
     /// Inserts a mounted floppy into a drive at machine cycle `now`. The disk
     /// in the drive leaves first. The new disk is present at once at power-on
     /// or with a zero `delay_cycles`, and arrives after `delay_cycles`
@@ -598,24 +581,6 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         edges
     }
 
-    /// Inserts a floppy disk image with the requested backing at machine cycle
-    /// `now`. Returns the presence changes, see [`Self::insert`].
-    pub fn insert_backed(
-        &mut self,
-        drive: usize,
-        image: crate::floppy::FloppyImage,
-        backing: common::MediaBacking,
-        now: u64,
-        delay_cycles: u64,
-    ) -> PresenceEdges {
-        self.insert(
-            drive,
-            crate::floppy::mounted_from_backing(image, backing),
-            now,
-            delay_cycles,
-        )
-    }
-
     /// Returns the floppy image mounted in `drive`, present or on its way.
     pub fn mounted_image(&self, drive: usize) -> Option<&crate::floppy::FloppyImage> {
         self.drives.get(drive)?.as_ref().map(MountedFloppy::image)
@@ -628,16 +593,6 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             .get(drive)?
             .as_ref()
             .map(MountedFloppy::image_bytes)
-    }
-
-    /// Ejects a drive's floppy and flushes it. A disk on its way never
-    /// arrives. Returns the presence changes.
-    pub fn eject(&mut self, drive: usize) -> PresenceEdges {
-        let (mounted, edges) = self.take(drive);
-        if let Some(mounted) = mounted {
-            mounted.eject();
-        }
-        edges
     }
 
     /// Takes the mounted floppy out of a drive without a flush. The drive
@@ -719,11 +674,6 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// of the failed writes.
     pub fn flush_all(&mut self) -> Result<(), common::FlushError> {
         common::FlushError::combine(self.drives.iter_mut().flatten().map(|drive| drive.flush()))
-    }
-
-    /// Whether any drive holds a floppy, present or on its way.
-    pub fn has_floppy(&self) -> bool {
-        self.drives.iter().any(Option::is_some)
     }
 
     /// Whether `drive` holds a present floppy.
@@ -1019,19 +969,6 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     /// Returns the mode of the selected drive.
     const fn drive_mode(&self) -> DriveMode {
         self.drive_modes[self.drive_select]
-    }
-
-    /// Selects the access mode of all drives at machine cycle `now`. A 1.44 MB
-    /// disk needs [`AccessMode::HighCapacity`]. Physical drives turn at the speed
-    /// of the mode.
-    pub fn set_access_mode(&mut self, access_mode: AccessMode, now: u64) {
-        self.select_drive_modes(
-            self.drive_modes.map(|mode| DriveMode {
-                access_mode,
-                ..mode
-            }),
-            now,
-        );
     }
 
     /// Enables or disables the completion interrupt.
@@ -1883,7 +1820,7 @@ mod tests {
         let state = fdc.capture_state().expect("capture of the state");
         fdc.restore_state(state, now).expect("restore of the state");
         fdc.flush_all().expect("flush succeeds");
-        fdc.eject(0);
+        fdc.take(0);
         fdc.insert(0, two_sector_disk(), now, DELAY_CYCLES);
 
         assert!(!fdc.take_drive_access());
@@ -2015,7 +1952,7 @@ mod tests {
     fn eject_during_the_arrival_cancels_it() {
         let mut fdc = block_controller();
         fdc.insert(0, two_sector_disk(), SWAP_CYCLE, DELAY_CYCLES);
-        let edges = fdc.eject(0);
+        let (_, edges) = fdc.take(0);
         assert!(edges.is_empty());
         assert_eq!(fdc.arrival_cycle(), None);
         assert!(fdc.complete_arrivals(ARRIVAL_CYCLE).is_empty());
@@ -2067,7 +2004,7 @@ mod tests {
     }
 
     #[test]
-    fn the_next_command_or_a_reset_ends_the_index_condition() {
+    fn the_next_command_ends_the_index_condition() {
         for command in [COMMAND_FORCE_INTERRUPT, CMD_UNKNOWN_FE] {
             let mut fdc = index_interrupt_controller();
             fdc.write_command(COMMAND_INDEX_INTERRUPT, INDEX_PULSE);
@@ -2082,16 +2019,12 @@ mod tests {
         let end = INDEX_PULSE + 2 * REVOLUTION;
         assert_eq!(interrupt_cycles(&mut fdc, end).len(), 1);
         assert_eq!(fdc.next_task_cycle(), None);
-
-        fdc.write_command(COMMAND_INDEX_INTERRUPT, end);
-        fdc.reset(end);
-        assert_eq!(fdc.next_task_cycle(), None);
     }
 
     #[test]
     fn the_index_condition_needs_a_present_disk() {
         let mut fdc = index_interrupt_controller();
-        fdc.eject(0);
+        fdc.take(0);
         fdc.write_command(COMMAND_INDEX_INTERRUPT, INDEX_PULSE);
         let inserted = INDEX_PULSE + 2 * REVOLUTION;
         assert!(interrupt_cycles(&mut fdc, inserted).is_empty());

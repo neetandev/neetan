@@ -1852,7 +1852,15 @@ mod tests {
         let result = run_floppy_command(&mut bus, 0x4A, &[0x45, 0x00, 0, 0, 1, 2, 1, 0x1B, 0xFF]);
         assert_eq!(result[..3], [0x00, 0x00, 0x00]);
         assert!(bus.take_drive_activity().floppy);
-        assert_eq!(bus.fdc.read_sector_data(0, 0, 0, 0, 1, 2).unwrap()[0], 0x6B);
+        assert_eq!(
+            bus.fdc
+                .drive(0)
+                .unwrap()
+                .sector_at_index(0, 0)
+                .unwrap()
+                .data[0],
+            0x6B
+        );
     }
 
     #[test]
@@ -1875,7 +1883,15 @@ mod tests {
         let result = run_floppy_command(&mut bus, 0x4A, &[0x4D, 0x00, 2, 1, 0x54, 0xF6]);
         assert_eq!(result[..2], [0x00, 0x00]);
         assert!(bus.take_drive_activity().floppy);
-        assert_eq!(bus.fdc.read_sector_data(0, 0, 0, 0, 1, 2).unwrap()[0], 0xF6);
+        assert_eq!(
+            bus.fdc
+                .drive(0)
+                .unwrap()
+                .sector_at_index(0, 0)
+                .unwrap()
+                .data[0],
+            0xF6
+        );
     }
 
     #[test]

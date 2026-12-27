@@ -349,11 +349,6 @@ impl AtFloppyController {
         self.follow_drives(now);
     }
 
-    /// Returns the AT data rate.
-    pub fn data_rate(&self) -> FdcDataRate {
-        self.rate
-    }
-
     /// Ends the ready polling after a reset at once, as if the host had taken
     /// each of its statuses.
     pub fn finish_reset_polling(&mut self) {

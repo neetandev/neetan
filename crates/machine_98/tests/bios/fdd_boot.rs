@@ -716,7 +716,7 @@ fn the_first_read_of_the_ipl_starts_without_a_motor_wait() {
                     let milliseconds = cycles as f64 * 1_000.0 / clock;
                     let state = machine.inspection_state();
                     let is_reading = [&state.fdc_1mb, &state.fdc_640k].iter().any(|fdc| {
-                        fdc.command_byte & 0x1F == READ_DATA
+                        fdc.command == READ_DATA
                             && fdc.params_received == 8
                             && fdc.params[1..3] == [0, 1]
                     });

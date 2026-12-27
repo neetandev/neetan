@@ -1260,7 +1260,7 @@ mod tests {
         let original = build_minimal_r0(0xAB);
         let (mut disk, extra) = from_bytes(&original).unwrap();
 
-        let sector = disk.find_sector_on_track_index_mut(0, 0, 0, 1, 1).unwrap();
+        let sector = disk.sector_at_index_mut(0, 0).unwrap();
         sector.data.fill(0x77);
 
         let serialized = to_bytes_r0(&disk, Some(&extra));
@@ -1492,7 +1492,7 @@ mod tests {
         let original = build_minimal_r1(0xAA, 0xBB);
         let (mut disk, extra) = from_bytes(&original).unwrap();
 
-        let sector = disk.find_sector_on_track_index_mut(0, 0, 0, 2, 1).unwrap();
+        let sector = disk.sector_at_index_mut(0, 1).unwrap();
         sector.data.fill(0x55);
 
         let serialized = to_bytes_r1(&disk, Some(&extra));

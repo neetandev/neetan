@@ -343,15 +343,6 @@ impl RotationalEngine {
         self.access.follows_record = true;
     }
 
-    /// Ends the running command and the head load at `now`. The Restore after a
-    /// reset has a clear h flag (page 1-61).
-    pub(super) fn reset(&mut self, now: u64) {
-        self.cancel_command();
-        self.unload_head(now);
-        self.access.idle_position = None;
-        self.access.idle_index_pulses = 0;
-    }
-
     /// Ends the wait and the data transfer of the running command.
     pub(super) fn cancel_command(&mut self) {
         self.access.step = CommandStep::Idle;
@@ -1206,7 +1197,7 @@ mod tests {
             STATUS_BUSY, STATUS_INDEX,
             test_support::{
                 self, BYTE, BlockFdc, ByteFdc, CLOCK_HZ, INDEX_PULSE, REVOLUTION, disk,
-                interrupt_cycles, run_to_end, run_to_transfer, sector,
+                interrupt_cycles, run_to_end, run_to_transfer, sector, set_access_mode,
             },
         },
         *,
@@ -1635,24 +1626,18 @@ mod tests {
         const UNLOAD: u64 = LOAD + 100_000_000;
         let settled = LOAD + FD1155D.head_load_settle_nanoseconds;
         let lift = FD1155D.head_lift_nanoseconds;
-        for reset in [false, true] {
-            for (load, readable) in [
-                (UNLOAD + lift - 1, settled),
-                (
-                    UNLOAD + lift,
-                    UNLOAD + lift + FD1155D.head_load_settle_nanoseconds,
-                ),
-            ] {
-                let mut engine = RotationalEngine::new(RotationalTiming::fd179x(FD1155D));
-                engine.load_head(0, LOAD);
-                if reset {
-                    engine.reset(UNLOAD);
-                } else {
-                    engine.load_head(1, UNLOAD);
-                }
-                engine.load_head(0, load);
-                assert_eq!(engine.drives[0].readable_at(), readable, "reset: {reset}");
-            }
+        for (load, readable) in [
+            (UNLOAD + lift - 1, settled),
+            (
+                UNLOAD + lift,
+                UNLOAD + lift + FD1155D.head_load_settle_nanoseconds,
+            ),
+        ] {
+            let mut engine = RotationalEngine::new(RotationalTiming::fd179x(FD1155D));
+            engine.load_head(0, LOAD);
+            engine.load_head(1, UNLOAD);
+            engine.load_head(0, load);
+            assert_eq!(engine.drives[0].readable_at(), readable);
         }
     }
 
@@ -1963,7 +1948,7 @@ mod tests {
         /// Selects the density and the access mode.
         fn select(fdc: &mut ByteFdc, (density, mode): (MediaDensity, AccessMode), now: u64) {
             fdc.set_media_density(density, now);
-            fdc.set_access_mode(mode, now);
+            set_access_mode(fdc, mode, now);
         }
         let slow_selections = [
             (MediaDensity::High, AccessMode::HighCapacity),
@@ -2039,7 +2024,7 @@ mod tests {
         while let Some(cycle) = fdc.next_task_cycle().filter(|&cycle| cycle <= change) {
             assert_eq!(fdc.run_task(cycle).dma_write_len, None);
         }
-        fdc.set_access_mode(AccessMode::HighCapacity, change);
+        set_access_mode(&mut fdc, AccessMode::HighCapacity, change);
         let request = fdc.next_task_cycle().expect("the block is scheduled");
         assert_cycle(request / 10, start / 10, "block request");
         assert_eq!(fdc.run_task(request).dma_write_len, Some(12_500));
@@ -2050,7 +2035,7 @@ mod tests {
         let mut fdc = holding_controller(vec![sector(0, 1, 256)]);
         fdc.write_command(0xF0, READY);
         run_to_disk_access(&mut fdc);
-        fdc.set_access_mode(AccessMode::HighCapacity, change);
+        set_access_mode(&mut fdc, AccessMode::HighCapacity, change);
         let first_byte = fdc.next_drq_cycle().expect("the track starts");
         assert_cycle(first_byte / 10, start / 10, "first byte");
         assert_eq!(fdc.pio_write_expected, 12_500);
@@ -2114,7 +2099,7 @@ mod tests {
                 } else {
                     change
                 };
-                fdc.set_access_mode(AccessMode::HighCapacity, selected);
+                set_access_mode(&mut fdc, AccessMode::HighCapacity, selected);
 
                 let state = fdc.capture_state().expect("capture of the state");
                 fdc.restore_state(state, selected)
@@ -2177,7 +2162,7 @@ mod tests {
             let mounted = disk(D88MediaType::Disk2HD, vec![vec![sector(0, 1, 256)]]);
             fdc.insert(0, mounted, 0, 0);
             fdc.set_media_density(MediaDensity::High, 0);
-            fdc.set_access_mode(AccessMode::HighCapacity, 0);
+            set_access_mode(fdc, AccessMode::HighCapacity, 0);
             fdc.set_motor(true, MOTOR_START);
             fdc.set_clock_density(MediaDensity::Double, command_cycle);
             fdc.write_command(command, command_cycle);
@@ -2251,8 +2236,8 @@ mod tests {
         let mut fdc = holding_controller(vec![sector(0, 1, 256), sector(0, 2, 256)]);
         fdc.write_command(0x90, READY);
         let change = run_to_transfer(&mut fdc) + 10 * HIGH_DENSITY_BYTE;
-        fdc.set_access_mode(AccessMode::HighCapacity, change);
-        fdc.set_access_mode(AccessMode::Standard, change + 1);
+        set_access_mode(&mut fdc, AccessMode::HighCapacity, change);
+        set_access_mode(&mut fdc, AccessMode::Standard, change + 1);
         let mut field_end = change;
         while let Some(request) = fdc.next_drq_cycle() {
             fdc.read_data_pio(request);
@@ -2397,7 +2382,7 @@ mod tests {
         assert_ne!(fdc.read_status(second_pulse) & STATUS_INDEX, 0);
 
         let change = second_pulse + HIGH_DENSITY_REVOLUTION / 2;
-        fdc.set_access_mode(AccessMode::HighCapacity, change);
+        set_access_mode(&mut fdc, AccessMode::HighCapacity, change);
         let pulses = interrupt_cycles(&mut fdc, change + REVOLUTION * 5 / 2);
         assert_eq!(pulses.len(), 1);
         assert_cycle(pulses[0], change + REVOLUTION * 5 / 2, "after the change");
@@ -2487,7 +2472,7 @@ mod tests {
         for (model, sectors, access_mode, found) in cases {
             let mounted = disk(D88MediaType::Disk2HD, vec![sectors.clone()]);
             let mut fdc = stopped_controller(model, mounted);
-            fdc.set_access_mode(access_mode, 0);
+            set_access_mode(&mut fdc, access_mode, 0);
             fdc.set_motor(true, MOTOR_START);
             fdc.write_command(0x80, MOTOR_START + HOLD);
             run_to_transfer(&mut fdc);
@@ -2668,9 +2653,9 @@ mod tests {
     #[test]
     fn the_access_mode_is_part_of_the_state() {
         let mut fdc = holding_controller(Vec::new());
-        fdc.set_access_mode(AccessMode::HighCapacity, MOTOR_START);
+        set_access_mode(&mut fdc, AccessMode::HighCapacity, MOTOR_START);
         let state = fdc.capture_state().expect("capture of the state");
-        fdc.set_access_mode(AccessMode::Standard, MOTOR_START);
+        set_access_mode(&mut fdc, AccessMode::Standard, MOTOR_START);
         fdc.restore_state(state, MOTOR_START)
             .expect("the state is valid");
         assert_eq!(fdc.drive_mode().access_mode, AccessMode::HighCapacity);

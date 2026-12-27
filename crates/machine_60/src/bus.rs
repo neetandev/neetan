@@ -2007,8 +2007,8 @@ mod tests {
 
     /// Voiced parameter frame with the amplitude 0 and doubled filter steps. The frequencies of
     /// the five filter stages start at 126, 64, 121, 111 and 96 and change by -10, -8, 0, 0 and 24
-    /// over the frame. The first impulse comes after [`VOICE_PITCH_PERIOD`] silent samples. From the
-    /// sample after it on, every stage selects feedback taps below the full scale. A tap of a
+    /// over the frame. The first impulse comes after [`VOICE_PITCH_PERIOD`] silent samples. From
+    /// the sample after it on, every stage selects feedback taps below the full scale. A tap of a
     /// history of -1 then truncates to 0, and the voice plays its excitation unchanged: an impulse
     /// of -1 at every [`VOICE_PITCH_PERIOD`] samples.
     const VOICE_FRAME: [u8; 7] = [0x0D, 0xD8, 0xE0, 0x00, 0x00, 0x60, 0x00];

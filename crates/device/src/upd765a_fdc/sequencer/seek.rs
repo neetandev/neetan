@@ -806,7 +806,6 @@ mod tests {
                 let cylinder = target.unwrap_or(0);
                 assert_eq!(sense_interrupt(&mut fdc), (ST0_SEEK_END, cylinder));
                 assert_eq!(drives[0].resting_cylinder(), 2 * cylinder);
-                assert_eq!(drives[0].cylinder_at(now), 2 * cylinder);
             }
         }
     }
