@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-use crate::{Error, allocate};
+use crate::{Error, allocate, crc32};
 
 /// The size of the two-byte hash table.
 const HASH_TWO_SIZE: usize = 1 << 10;
@@ -45,7 +45,6 @@ pub(crate) struct Match {
 pub(crate) struct MatchFinder {
     hash: Vec<u32>,
     children: Vec<u32>,
-    checksum: [u32; 256],
     hash_mask: u32,
     dictionary_size: u32,
     cyclic_position: usize,
@@ -74,21 +73,12 @@ impl MatchFinder {
         let children_length = (dictionary_length + 1)
             .checked_mul(2)
             .ok_or_else(|| Error::new(crate::ErrorKind::AllocationFailed))?;
-        let mut checksum = [0; 256];
-        for (index, value) in checksum.iter_mut().enumerate() {
-            let mut remainder = index as u32;
-            for _ in 0..8 {
-                remainder = (remainder >> 1) ^ (0xEDB8_8320 & 0_u32.wrapping_sub(remainder & 1));
-            }
-            *value = remainder;
-        }
         Ok(Self {
             hash: allocate(
                 hash_mask(dictionary_size) as usize + 1 + HASH_FOUR_OFFSET,
                 0,
             )?,
             children: allocate(children_length, 0)?,
-            checksum,
             hash_mask: hash_mask(dictionary_size),
             dictionary_size,
             cyclic_position: 1,
@@ -142,12 +132,12 @@ impl MatchFinder {
             self.advance();
             return 0;
         }
-        let temporary = self.checksum[usize::from(input[current])] ^ u32::from(input[current + 1]);
+        let temporary = crc32::TABLE[usize::from(input[current])] ^ u32::from(input[current + 1]);
         let hash_two = (temporary & 1023) as usize;
         let temporary = temporary ^ (u32::from(input[current + 2]) << 8);
         let hash_three = HASH_TWO_SIZE + (temporary & 65535) as usize;
         let hash_four = HASH_FOUR_OFFSET
-            + ((temporary ^ (self.checksum[usize::from(input[current + 3])] << 5)) & self.hash_mask)
+            + ((temporary ^ (crc32::TABLE[usize::from(input[current + 3])] << 5)) & self.hash_mask)
                 as usize;
         let mut distance_two = self.position - self.hash[hash_two];
         let distance_three = self.position - self.hash[hash_three];
@@ -350,12 +340,12 @@ impl MatchFinder {
             let limit = (input.len() - current).min(32);
             if limit >= 4 {
                 let bytes = &input[current..current + limit];
-                let temporary = self.checksum[usize::from(bytes[0])] ^ u32::from(bytes[1]);
+                let temporary = crc32::TABLE[usize::from(bytes[0])] ^ u32::from(bytes[1]);
                 let hash_two = (temporary & 1023) as usize;
                 let temporary = temporary ^ (u32::from(bytes[2]) << 8);
                 let hash_three = HASH_TWO_SIZE + (temporary & 65535) as usize;
                 let hash_four = HASH_FOUR_OFFSET
-                    + ((temporary ^ (self.checksum[usize::from(bytes[3])] << 5)) & self.hash_mask)
+                    + ((temporary ^ (crc32::TABLE[usize::from(bytes[3])] << 5)) & self.hash_mask)
                         as usize;
                 let candidate = self.hash[hash_four];
                 self.hash[hash_two] = self.position;

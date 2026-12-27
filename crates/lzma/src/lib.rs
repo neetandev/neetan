@@ -1,11 +1,14 @@
-//! A safe, portable encoder and decoder for raw LZMA streams.
+//! A safe, portable encoder and decoder for raw LZMA streams and the lzip file format.
 //!
-//! The streams have no header and use the fixed properties `lc=3`, `lp=0`, and `pb=2`.
+//! The raw streams have no header and use the fixed properties `lc=3`, `lp=0`, and `pb=2`.
 //! A stream ends in one of two ways:
 //!
 //! - With an end marker. This is the LZMA-302eos format of the
 //!   [LZIP specification](https://datatracker.ietf.org/doc/draft-diaz-lzip/).
 //! - After the last symbol. The decoder must know the size of the output.
+//!
+//! [`compress_lzip`] writes a whole lzip file. [`decompress_lzip_with_limit`] reads one and verifies
+//! its checksums.
 //!
 //! # Example
 //!
@@ -52,11 +55,14 @@ extern crate std;
 #[path = "../tests/common.rs"]
 mod test_data;
 
+mod crc32;
 mod decoder;
 mod encoder;
+mod lzip;
 mod match_finder;
 pub use decoder::LzmaDecoder;
 pub use encoder::LzmaEncoder;
+pub use lzip::{LzipError, compress_lzip, decompress_lzip_with_limit};
 
 /// The end marker of an encoded stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
