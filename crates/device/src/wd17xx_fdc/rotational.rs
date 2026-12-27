@@ -238,13 +238,6 @@ pub struct RotationalState {
     access: CommandAccessState,
 }}
 
-/// Returns the spindle position at `now`, or at the end of the signal hold while
-/// the drive withholds its signals.
-fn signal_position(drive: &FloppyDrive, now: u64) -> u64 {
-    let start = drive.signal_start().unwrap_or(0);
-    drive.spindle().position_at(now.max(start))
-}
-
 /// Physical drives of the controller and the command step that waits for them.
 pub(super) struct RotationalEngine {
     timing: RotationalTiming,
@@ -299,7 +292,7 @@ impl RotationalEngine {
         let head = &access.head;
         let mut drive = self.drives[selected_drive].clone();
         drive.restore_state(state.drives[selected_drive].clone());
-        let position = signal_position(&drive, now.min(MAX_STATE_TIME_OR_POSITION));
+        let position = drive.index_count_position(now.min(MAX_STATE_TIME_OR_POSITION));
         let last_search_end = if access.counts_search_pulses() {
             index_position(position, READ_ADDRESS_INDEX_PULSES)
         } else {
@@ -397,7 +390,7 @@ impl RotationalEngine {
         let floppy_drive = &self.drives[drive];
         let spindle = floppy_drive.spindle();
         let position = spindle.position_at(now);
-        let pulses = match floppy_drive.signal_start() {
+        let pulses = match floppy_drive.index_start() {
             Some(start) if start <= now => {
                 pulses_between(counted.max(spindle.position_at(start)), position)
             }
@@ -435,10 +428,11 @@ impl RotationalEngine {
         self.access.wait.follow(self.drives[to].spindle());
         if self.access.counts_search_pulses() {
             let pulses = pulses_between(
-                signal_position(&self.drives[from], now),
+                self.drives[from].index_count_position(now),
                 self.access.search_end,
             );
-            self.access.search_end = index_position(signal_position(&self.drives[to], now), pulses);
+            self.access.search_end =
+                index_position(self.drives[to].index_count_position(now), pulses);
         }
     }
 
@@ -539,10 +533,14 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     }
 
     /// Returns whether the index sensor of the selected drive sees the open
-    /// index hole. It sees none while the drive withholds its signals.
+    /// index hole. It sees none while the drive withholds the index.
     pub(super) fn index_sensor(&self, now: u64) -> bool {
         let angle = u128::from(self.spindle_position(now) % POSITION_UNITS_PER_REVOLUTION);
-        self.gives_signals(now)
+        let gives_index = self
+            .selected_drive()
+            .index_start()
+            .is_some_and(|start| start <= self.drive_time(now));
+        gives_index
             && angle * u128::from(self.spindle().revolution_nanoseconds())
                 < INDEX_HOLE_NS * u128::from(POSITION_UNITS_PER_REVOLUTION)
     }
@@ -553,7 +551,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     pub(super) fn next_spindle_index_cycle(&self, now: u64) -> Option<u64> {
         let drive = self.selected_drive();
         drive.signal_start()?;
-        let position = index_position(signal_position(drive, self.drive_time(now)), 1);
+        let position = index_position(drive.index_count_position(self.drive_time(now)), 1);
         self.spindle()
             .time_at_position(position)
             .map(|time| self.clock.cycle_at(time))
@@ -565,6 +563,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
         let drive = self.drive_select;
         if self.engine.switch_motor(on, drive, time) {
             self.restart_waiting_access(now);
+            self.fail_lost_read(now);
         }
         self.follow_index_pulses(now);
     }
@@ -610,6 +609,34 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
     fn restart_waiting_access(&mut self, now: u64) {
         if self.engine.access.step.searches() || self.awaits_track_start(now) {
             self.begin_access(now);
+        }
+    }
+
+    /// Ends a read whose field is under transfer at cycle `now` when the selected
+    /// drive gives no more read data. The model assumes that the CRC of a data or
+    /// ID field then fails. READ TRACK checks no CRC and ends with LOST DATA, the
+    /// only transfer error in its status.
+    fn fail_lost_read(&mut self, now: u64) {
+        let transfers_field = matches!(
+            self.engine.access.step,
+            CommandStep::Idle | CommandStep::TransferStart | CommandStep::FieldEnd
+        );
+        if !self.busy || !transfers_field || self.selected_drive().signal_start().is_some() {
+            return;
+        }
+        match self.command_type {
+            CommandType::ReadSector | CommandType::ReadAddress => {
+                self.fail_command(STATUS_CRC_ERROR, now);
+            }
+            CommandType::ReadTrack => self.fail_command(STATUS_LOST_DATA, now),
+            CommandType::Restore
+            | CommandType::Seek
+            | CommandType::Step
+            | CommandType::StepIn
+            | CommandType::StepOut
+            | CommandType::WriteSector
+            | CommandType::WriteTrack
+            | CommandType::ForceInterrupt => {}
         }
     }
 
@@ -860,7 +887,9 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.await_drive_change();
             return;
         }
-        let position = signal_position(self.selected_drive(), self.drive_time(now));
+        let position = self
+            .selected_drive()
+            .index_count_position(self.drive_time(now));
         match self.command_type {
             CommandType::ReadTrack | CommandType::WriteTrack => self.begin_track(position),
             CommandType::Restore
@@ -1007,7 +1036,7 @@ impl<const PLATFORM: u8> Wd17xxFdc<PLATFORM> {
             self.begin_access(now);
         } else if step.searches() {
             let time = self.drive_time(now);
-            self.search_track(signal_position(self.selected_drive(), time));
+            self.search_track(self.selected_drive().index_count_position(time));
         }
     }
 
@@ -2164,6 +2193,126 @@ mod tests {
         assert_eq!(fdc.sector_reg, 2);
     }
 
+    /// Read commands with the status of a field that loses the drive signals.
+    const LOST_READS: [(u8, u8); 4] = [
+        (0x80, STATUS_CRC_ERROR),
+        (0x90, STATUS_CRC_ERROR),
+        (0xC0, STATUS_CRC_ERROR),
+        (0xE0, STATUS_LOST_DATA),
+    ];
+
+    /// Reads `count` bytes at their data requests and returns the cycle of the
+    /// last one.
+    fn read_bytes(fdc: &mut ByteFdc, count: usize) -> u64 {
+        let mut cycle = 0;
+        for _ in 0..count {
+            cycle = fdc.next_drq_cycle().expect("the read requests data");
+            fdc.read_data_pio(cycle);
+        }
+        cycle
+    }
+
+    #[test]
+    fn a_motor_stop_during_a_read_ends_the_command_on_a_drive_with_a_signal_hold() {
+        for model in [HOLDING_DRIVE, FD235HG] {
+            for (command, status) in LOST_READS {
+                let mounted = disk(D88MediaType::Disk2HD, vec![vec![sector(0, 1, 256)]]);
+                let mut fdc = stopped_controller(model, mounted);
+                fdc.set_motor(true, MOTOR_START);
+                fdc.write_command(command, MOTOR_START + 1);
+                run_to_transfer(&mut fdc);
+                let stop = read_bytes(&mut fdc, 2) + 1;
+                fdc.set_motor(false, stop);
+                assert!(!fdc.busy, "{command:02X}");
+                assert!(fdc.irq_line(), "{command:02X}");
+                assert_eq!(fdc.status, status, "{command:02X}");
+                assert_eq!(fdc.next_drq_cycle(), None, "{command:02X}");
+                assert_eq!(fdc.next_task_cycle(), None, "{command:02X}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_motor_stop_before_the_crc_of_a_read_ends_the_command_with_a_crc_error() {
+        let mut fdc = holding_controller(vec![sector(0, 1, 256)]);
+        fdc.write_command(0x80, MOTOR_START + 1);
+        run_to_transfer(&mut fdc);
+        let stop = read_bytes(&mut fdc, 256) + 1;
+        assert!(fdc.busy);
+        fdc.set_motor(false, stop);
+        assert!(!fdc.busy);
+        assert_eq!(fdc.status, STATUS_CRC_ERROR);
+    }
+
+    #[test]
+    fn a_motor_stop_during_a_block_read_ends_the_command_without_a_block() {
+        for (command, status) in LOST_READS {
+            let mounted = disk(D88MediaType::Disk2HD, vec![vec![sector(0, 1, 256)]]);
+            let mut fdc = BlockFdc::new(CLOCK_HZ, RotationalTiming::fd179x(FD235HG));
+            fdc.insert(0, mounted, 0, 0);
+            fdc.set_media_density(MediaDensity::High, 0);
+            fdc.set_irq_enable(true);
+            fdc.set_motor(true, 0);
+            let ready = 1_000_000;
+            fdc.write_command(command, ready);
+            let in_field = |fdc: &BlockFdc, now: u64| {
+                let access = &fdc.engine.access;
+                access.step == CommandStep::TransferStart && !fdc.awaits_track_start(now)
+            };
+            let mut now = ready;
+            while !in_field(&fdc, now) {
+                now += HIGH_DENSITY_BYTE;
+                if fdc.next_task_cycle().is_some_and(|cycle| cycle <= now) {
+                    assert_eq!(fdc.run_task(now).dma_read, None, "{command:02X}");
+                }
+            }
+            fdc.set_motor(false, now);
+            assert!(!fdc.busy, "{command:02X}");
+            assert!(fdc.irq_line(), "{command:02X}");
+            assert_eq!(fdc.status, status, "{command:02X}");
+            assert_eq!(fdc.next_task_cycle(), None, "{command:02X}");
+        }
+    }
+
+    #[test]
+    fn a_motor_stop_during_a_write_records_the_sector_on_the_coasting_disk() {
+        let mounted = disk(D88MediaType::Disk2HD, vec![vec![sector(0, 1, 256)]]);
+        let mut fdc = stopped_controller(FD235HG, mounted);
+        fdc.set_motor(true, MOTOR_START);
+        fdc.write_command(0xA0, MOTOR_START + 1);
+        run_to_transfer(&mut fdc);
+        for byte in 0..256 {
+            let request = fdc.next_drq_cycle().expect("the write requests data");
+            fdc.write_data_pio(0xAA, request);
+            if byte == 1 {
+                fdc.set_motor(false, request + 1);
+                assert!(fdc.busy);
+            }
+        }
+        run_to_end(&mut fdc);
+        assert_eq!(fdc.status, 0);
+        let image = fdc.mounted_image(0).expect("drive 0 holds the disk");
+        let written = image.sector_at_index(0, 0).expect("the sector exists");
+        assert_eq!(written.data, [0xAA; 256]);
+    }
+
+    #[test]
+    fn a_motor_stop_during_a_read_keeps_the_transfer_on_a_drive_without_a_signal_hold() {
+        for (command, length) in [(0x80, 256), (0xC0, 6), (0xE0, 256)] {
+            let mounted = disk(D88MediaType::Disk2HD, vec![vec![sector(0, 1, 256)]]);
+            let mut fdc = stopped_controller(FD1155D, mounted);
+            fdc.set_motor(true, MOTOR_START);
+            fdc.write_command(command, MOTOR_START + 1);
+            run_to_transfer(&mut fdc);
+            let stop = read_bytes(&mut fdc, 2) + 1;
+            fdc.set_motor(false, stop);
+            assert!(fdc.busy, "{command:02X}");
+            read_bytes(&mut fdc, length - 2);
+            assert_eq!(fdc.next_drq_cycle(), None, "{command:02X}");
+            assert!(fdc.busy, "{command:02X}");
+        }
+    }
+
     #[test]
     fn the_index_sensor_and_the_index_condition_wait_for_the_end_of_the_hold() {
         let mut fdc = holding_controller(vec![sector(0, 1, 256)]);
@@ -2191,6 +2340,34 @@ mod tests {
         fdc.set_motor(true, restart);
         let pulse = fdc.next_task_cycle().expect("the condition is armed");
         assert_cycle(pulse, restart + 3 * REVOLUTION - 1, "after the restart");
+    }
+
+    #[test]
+    fn the_index_sensor_and_the_index_condition_wait_for_the_settled_head_after_a_step() {
+        /// Cycle of the index pulse that passes while the head settles.
+        const PULSE: u64 = 4 * HIGH_DENSITY_REVOLUTION;
+        let gateless = DriveModel {
+            index_waits_for_step_settle: false,
+            ..HOLDING_DRIVE
+        };
+        let next_pulse = PULSE + HIGH_DENSITY_REVOLUTION;
+        for (model, pulses) in [
+            (HOLDING_DRIVE, vec![next_pulse]),
+            (gateless, vec![PULSE, next_pulse]),
+        ] {
+            let mounted = disk(D88MediaType::Disk2HD, vec![vec![sector(0, 1, 256)]]);
+            let mut fdc = stopped_controller(model, mounted);
+            fdc.set_motor(true, 0);
+            fdc.write_command(0x40, PULSE - 5_000);
+            let idle = run_to_end(&mut fdc);
+            assert!(idle < PULSE);
+            assert_eq!(fdc.read_status(idle) & STATUS_NOT_READY, 0);
+            fdc.write_command(0xD4, idle);
+            let withheld = pulses[0] != PULSE;
+            assert_eq!(fdc.read_status(PULSE + 1) & STATUS_INDEX == 0, withheld);
+            assert_eq!(interrupt_cycles(&mut fdc, next_pulse + 1), pulses);
+            assert_ne!(fdc.read_status(next_pulse + 1) & STATUS_INDEX, 0);
+        }
     }
 
     #[test]

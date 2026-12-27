@@ -107,7 +107,7 @@ pub(crate) struct AtBusState {
     pit: device::i8253_pit::I8253PitState,
     dma: device::at_dma::AtDmaState,
     fdc: device::upd765a_fdc::AtFloppyControllerState,
-    fdc_reset_poll_pending: bool,
+    fdc_irq_active: bool,
     ide: device::ide::AtIdeControllerState,
     ide_secondary: device::ide::AtAtapiControllerState,
     rtc: device::mc146818_rtc::Mc146818RtcState,
@@ -162,8 +162,8 @@ pub struct AtBus<T: TraceSink = NoTrace> {
     pub(crate) dma: AtDma,
     /// AT floppy disk controller with its two drives.
     pub(crate) fdc: AtFloppyController,
-    /// Whether the next FDC interrupt event delivers the reset polling drain.
-    pub(crate) fdc_reset_poll_pending: bool,
+    /// Level of the FDC interrupt request on IRQ 6.
+    fdc_irq_active: bool,
     /// IDE primary channel with up to two hard drives.
     pub(crate) ide: AtIdeController,
     /// IDE secondary channel with the ATAPI CD-ROM drive.
@@ -268,7 +268,7 @@ impl<T: TraceSink> AtBus<T> {
             pit: I8253Pit::new_zeroed(),
             dma: AtDma::new(),
             fdc: AtFloppyController::new(),
-            fdc_reset_poll_pending: false,
+            fdc_irq_active: false,
             ide: AtIdeController::new(),
             ide_secondary: AtAtapiController::new(cycle_clock),
             rtc: Mc146818Rtc::new(seed, &cmos_seed),
@@ -350,7 +350,7 @@ impl<T: TraceSink> AtBus<T> {
             pit: self.pit.state.clone(),
             dma: self.dma.capture_state(),
             fdc: self.fdc.capture_mounted_state()?,
-            fdc_reset_poll_pending: self.fdc_reset_poll_pending,
+            fdc_irq_active: self.fdc_irq_active,
             ide: self.ide.capture_state()?,
             ide_secondary: self.ide_secondary.capture_state()?,
             rtc: self.rtc.capture_state(),
@@ -465,7 +465,7 @@ impl<T: TraceSink> AtBus<T> {
 
             self.current_cycle = state.current_cycle;
             self.pit.state = state.pit;
-            self.fdc_reset_poll_pending = state.fdc_reset_poll_pending;
+            self.fdc_irq_active = state.fdc_irq_active;
             self.display_width = state.display_width;
             self.display_height = state.display_height;
             self.presented_frames = state.presented_frames;
@@ -484,6 +484,7 @@ impl<T: TraceSink> AtBus<T> {
             self.bel_ticks_remaining = state.bel_ticks_remaining;
             self.needs_full_reinit = state.needs_full_reinit;
             self.memory.refresh_uma(&self.chipset);
+            self.schedule_fdc_execution();
             self.sync_floppy_arrival_event();
             Ok(())
         })();
@@ -1022,7 +1023,6 @@ impl<T: TraceSink> AtBus<T> {
                     self.schedule_next_vga_frame();
                 }
                 EventAt::FdcExecution => self.handle_fdc_execution(),
-                EventAt::FdcInterrupt => self.handle_fdc_interrupt(),
                 EventAt::IdeExecution => self.handle_ide_execution(),
                 EventAt::IdeInterrupt => self.handle_ide_interrupt(),
                 EventAt::IdeSecondaryExecution => self.handle_ide_secondary_execution(),
@@ -1748,15 +1748,23 @@ mod tests {
         CdImage::from_cue(cue, vec![0x11; 2352 * 100]).expect("valid audio disc")
     }
 
-    /// Releases the FDC reset with drive 0 selected at 500 kbps.
+    /// Runs the bus until its next event.
+    fn run_to_next_event(bus: &mut AtBus<NoTrace>) {
+        let next = bus.next_event_cycle().expect("an event is scheduled");
+        Bus::set_current_cycle(bus, next.max(bus.current_cycle + 1));
+    }
+
+    /// Releases the FDC reset with drive 0 selected at 500 kbps and ends the
+    /// reset polling.
     fn start_floppy_controller(bus: &mut AtBus<NoTrace>) {
         Bus::io_write_byte(bus, 0x3F2, 0x1C);
         Bus::io_write_byte(bus, 0x3F7, 0x00);
+        bus.finish_fdc_reset_polling();
     }
 
     /// Programs DMA channel 2 with `dma_mode` for one 512-byte sector at
-    /// 0x9000, writes the FDC `command` bytes, runs the execution and returns
-    /// the result bytes.
+    /// 0x9000, writes the FDC `command` bytes, runs the bus until the result phase
+    /// and returns the result bytes.
     fn run_floppy_command(bus: &mut AtBus<NoTrace>, dma_mode: u8, command: &[u8]) -> Vec<u8> {
         for (port, value) in [
             (0x0B, dma_mode),
@@ -1767,13 +1775,16 @@ mod tests {
             (0x05, 0xFF),
             (0x05, 0x01),
             (0x81, 0x00),
+            (0xD4, 0x00),
         ] {
             Bus::io_write_byte(bus, port, value);
         }
         for &byte in command {
             Bus::io_write_byte(bus, 0x3F5, byte);
         }
-        bus.handle_fdc_execution();
+        while Bus::io_read_byte(bus, 0x3F4) & 0xC0 != 0xC0 {
+            run_to_next_event(bus);
+        }
         let mut result = Vec::new();
         while Bus::io_read_byte(bus, 0x3F4) & 0xC0 == 0xC0 {
             result.push(Bus::io_read_byte(bus, 0x3F5));
@@ -1875,9 +1886,12 @@ mod tests {
         start_floppy_controller(&mut bus);
 
         let result = run_floppy_command(&mut bus, 0x46, &[0x4A, 0x00]);
-        assert_eq!(result[5], 1);
+        assert_eq!(result[..3], [0x00, 0x00, 0x00]);
         for byte in [0x0F, 0x00, 5] {
             Bus::io_write_byte(&mut bus, 0x3F5, byte);
+        }
+        while !bus.fdc.interrupt_requested() {
+            run_to_next_event(&mut bus);
         }
         assert_eq!(bus.fdc.chip().state.drive_cylinder[0], 5);
         assert!(bus.take_drive_activity().is_idle());

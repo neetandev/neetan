@@ -12,6 +12,7 @@ use common::TraceSink;
 use device::{
     floppy::{self, FloppyImage, MountedFloppy},
     floppy_drive,
+    upd765a_fdc::at_disk_revolution_nanoseconds,
 };
 
 use crate::{
@@ -26,13 +27,8 @@ use crate::{
 /// Number of drive slots on the AT controller.
 const FDC_DRIVE_COUNT: usize = 2;
 
-/// Spindle speed of the 5.25 inch 1.2 MB drive in revolutions per minute,
-/// from the drive specifications of the high density 5.25 inch drives.
-const HIGH_DENSITY_525_DRIVE_REVOLUTIONS_PER_MINUTE: u64 = 360;
-
-/// Spindle speed of the 5.25 inch 360 KB drive and the 3.5 inch drives in
-/// revolutions per minute, from the drive specifications of these drives.
-const STANDARD_DRIVE_REVOLUTIONS_PER_MINUTE: u64 = 300;
+/// Nanoseconds of one minute.
+const NANOSECONDS_PER_MINUTE: u64 = 60_000_000_000;
 
 impl<T: TraceSink> AtBus<T> {
     /// Mounts a floppy image into `drive` and refreshes the CMOS drive types.
@@ -49,7 +45,7 @@ impl<T: TraceSink> AtBus<T> {
     /// that replaces another one empties the drive first. A disk inserted
     /// while the machine runs arrives after
     /// `floppy_drive::INSERT_DELAY_REVOLUTIONS` revolutions at the spindle
-    /// speed of the drive type the image selects. A disk mounted at power-on
+    /// speed of the disk. A disk mounted at power-on
     /// is present at once.
     pub fn insert_floppy_backed(
         &mut self,
@@ -74,14 +70,15 @@ impl<T: TraceSink> AtBus<T> {
     /// drive types of [`Self::insert_floppy_backed`]. The drive passed
     /// [`Self::check_floppy_drive`].
     pub fn insert_mounted_floppy(&mut self, drive: usize, mounted: MountedFloppy) {
-        let revolutions_per_minute =
-            Self::drive_revolutions_per_minute(Self::image_cmos_type(mounted.image()));
         let delay_cycles = floppy_drive::insert_delay_cycles(
             u64::from(self.clocks.cpu_clock_hz),
-            revolutions_per_minute,
+            Self::disk_revolutions_per_minute(mounted.image()),
         );
-        self.fdc
-            .insert_mounted(drive, mounted, self.current_cycle, delay_cycles);
+        let cycle = self.current_cycle;
+        self.change_fdc(|fdc, now| {
+            let edges = fdc.insert_mounted(drive, mounted, cycle, delay_cycles);
+            fdc.follow_presence_edges(edges, now);
+        });
         self.update_cmos_floppy_types();
         self.sync_floppy_arrival_event();
     }
@@ -113,7 +110,11 @@ impl<T: TraceSink> AtBus<T> {
     /// Takes the floppy out of `drive` without a flush and refreshes the CMOS
     /// drive types. A disk on its way never arrives.
     pub fn take_floppy(&mut self, drive: usize) -> Option<MountedFloppy> {
-        let (mounted, _) = self.fdc.take_drive(drive);
+        let mounted = self.change_fdc(|fdc, now| {
+            let (mounted, edges) = fdc.take_drive(drive);
+            fdc.follow_presence_edges(edges, now);
+            mounted
+        });
         self.update_cmos_floppy_types();
         self.sync_floppy_arrival_event();
         mounted
@@ -126,7 +127,11 @@ impl<T: TraceSink> AtBus<T> {
 
     /// Makes the floppy disks on their way present.
     pub(super) fn on_floppy_arrival(&mut self) {
-        self.fdc.complete_arrivals(self.current_cycle);
+        let cycle = self.current_cycle;
+        self.change_fdc(|fdc, now| {
+            let edges = fdc.complete_arrivals(cycle);
+            fdc.follow_presence_edges(edges, now);
+        });
         self.sync_floppy_arrival_event();
     }
 
@@ -172,14 +177,9 @@ impl<T: TraceSink> AtBus<T> {
         }
     }
 
-    /// Returns the spindle speed of a drive of the CMOS drive type
-    /// `cmos_type` in revolutions per minute.
-    fn drive_revolutions_per_minute(cmos_type: u8) -> u64 {
-        if cmos_type == FLOPPY_TYPE_1200K {
-            HIGH_DENSITY_525_DRIVE_REVOLUTIONS_PER_MINUTE
-        } else {
-            STANDARD_DRIVE_REVOLUTIONS_PER_MINUTE
-        }
+    /// Returns the spindle speed of a disk in revolutions per minute.
+    fn disk_revolutions_per_minute(image: &FloppyImage) -> u64 {
+        NANOSECONDS_PER_MINUTE / at_disk_revolution_nanoseconds(image)
     }
 }
 
@@ -188,9 +188,6 @@ mod tests {
     use common::{Bus, NoTrace};
     use device::floppy::FloppyImage;
 
-    use super::{
-        HIGH_DENSITY_525_DRIVE_REVOLUTIONS_PER_MINUTE, STANDARD_DRIVE_REVOLUTIONS_PER_MINUTE,
-    };
     use crate::{AtBus, rom::LoadedRoms, scheduler::EventAt};
 
     /// CPU clock of the test bus in Hz.
@@ -202,14 +199,26 @@ mod tests {
     /// Audio sample rate of the test bus in Hz.
     const SAMPLE_RATE: u32 = 48_000;
 
+    /// Spindle speed of a 1.44 MB disk.
+    const SLOW_REVOLUTIONS_PER_MINUTE: u64 = 300;
+
+    /// Spindle speed of a 1.2 MB and of a 1.23 MB disk.
+    const FAST_REVOLUTIONS_PER_MINUTE: u64 = 360;
+
     /// Machine cycle of the disk swap.
     const SWAP_CYCLE: u64 = 1_000;
 
     /// Size of a 1.44 MB image in bytes.
     const IMAGE_1440K_SIZE: usize = 1_474_560;
 
-    /// Size of a 1.2 MB image in bytes.
-    const IMAGE_1200K_SIZE: usize = 1_228_800;
+    /// Image size and spindle speed of each format.
+    const FORMATS: [(usize, u64); 5] = [
+        (368_640, SLOW_REVOLUTIONS_PER_MINUTE),
+        (737_280, SLOW_REVOLUTIONS_PER_MINUTE),
+        (1_228_800, FAST_REVOLUTIONS_PER_MINUTE),
+        (1_261_568, FAST_REVOLUTIONS_PER_MINUTE),
+        (IMAGE_1440K_SIZE, SLOW_REVOLUTIONS_PER_MINUTE),
+    ];
 
     /// FDC Digital Output Register port.
     const FDC_DOR_PORT: u16 = 0x3F2;
@@ -272,9 +281,6 @@ mod tests {
     /// Value written to the DMA flip-flop clear port.
     const DMA_CLEAR_FLIP_FLOP_VALUE: u8 = 0x00;
 
-    /// ST0 bit 3: not ready.
-    const ST0_NOT_READY: u8 = 0x08;
-
     /// DMA mode register port of DMA controller 1.
     const DMA_MODE_PORT: u16 = 0x0B;
 
@@ -298,6 +304,12 @@ mod tests {
 
     /// DMA channel 2 page register port.
     const DMA_CHANNEL_2_PAGE_PORT: u16 = 0x81;
+
+    /// Single mask register port of DMA controller 2.
+    const DMA_CASCADE_MASK_PORT: u16 = 0xD4;
+
+    /// Single mask register value that unmasks the cascade of DMA controller 1.
+    const DMA_UNMASK_CASCADE: u8 = 0x00;
 
     /// Port of the CS4031 fast reset and Gate A20 control register.
     const FAST_RESET_PORT: u16 = 0x92;
@@ -353,7 +365,7 @@ mod tests {
         bus.set_current_cycle(SWAP_CYCLE);
         bus.insert_floppy(0, disk(0xAA), None)
             .expect("runtime insert");
-        (bus, arrival_cycle(STANDARD_DRIVE_REVOLUTIONS_PER_MINUTE))
+        (bus, arrival_cycle(SLOW_REVOLUTIONS_PER_MINUTE))
     }
 
     /// Returns the armed cycle of the floppy arrival event.
@@ -361,9 +373,9 @@ mod tests {
         bus.scheduler.capture_state().fire_cycles[EventAt::FloppyArrival as usize]
     }
 
-    /// Runs READ DATA for C/H/R/N 0/0/1/2 of drive 0 into one 512-byte DMA
-    /// buffer at [`DMA_BUFFER_ADDRESS`] and returns the result bytes.
-    fn read_first_sector(bus: &mut AtBus<NoTrace>) -> Vec<u8> {
+    /// Starts READ DATA for C/H/R/N 0/0/1/2 of drive 0 into one 512-byte DMA
+    /// buffer at [`DMA_BUFFER_ADDRESS`].
+    fn start_read(bus: &mut AtBus<NoTrace>) {
         let [address_low, address_high, page, _] = DMA_BUFFER_ADDRESS.to_le_bytes();
         let [count_low, count_high] = DMA_TRANSFER_COUNT.to_le_bytes();
         for (port, value) in [
@@ -375,6 +387,7 @@ mod tests {
             (DMA_CHANNEL_2_COUNT_PORT, count_low),
             (DMA_CHANNEL_2_COUNT_PORT, count_high),
             (DMA_CHANNEL_2_PAGE_PORT, page),
+            (DMA_CASCADE_MASK_PORT, DMA_UNMASK_CASCADE),
         ] {
             Bus::io_write_byte(bus, port, value);
         }
@@ -391,7 +404,14 @@ mod tests {
         ] {
             Bus::io_write_byte(bus, FDC_DATA_PORT, byte);
         }
-        bus.handle_fdc_execution();
+    }
+
+    /// Runs the bus until the started command has a result and returns it.
+    fn finish_read(bus: &mut AtBus<NoTrace>) -> Vec<u8> {
+        while Bus::io_read_byte(bus, FDC_MAIN_STATUS_PORT) & MSR_RESULT_READY != MSR_RESULT_READY {
+            let next = bus.next_event_cycle().expect("the command runs");
+            bus.set_current_cycle(next.max(bus.current_cycle + 1));
+        }
         let mut result = Vec::new();
         while Bus::io_read_byte(bus, FDC_MAIN_STATUS_PORT) & MSR_RESULT_READY == MSR_RESULT_READY {
             result.push(Bus::io_read_byte(bus, FDC_DATA_PORT));
@@ -407,20 +427,20 @@ mod tests {
             0,
             "DSKCHG reports the empty drive"
         );
-        let result = read_first_sector(bus);
-        assert_ne!(result[0] & ST0_NOT_READY, 0, "READ DATA ends not ready");
     }
 
-    /// Advances to the arrival cycle and asserts the readable new disk.
+    /// Starts a read shortly before the arrival. Asserts that it waits for the new
+    /// disk and reads it.
     fn assert_new_disk_arrives(bus: &mut AtBus<NoTrace>, arrival: u64) {
         bus.set_current_cycle(arrival - 1);
         assert_drive_empty(bus);
+        start_read(bus);
 
         bus.set_current_cycle(arrival);
         assert_eq!(arrival_event_cycle(bus), None);
         assert!(bus.floppy_present(0));
-        let result = read_first_sector(bus);
-        assert_eq!(result[0] & ST0_NOT_READY, 0);
+        assert_eq!(finish_read(bus)[..3], [0, 0, 0]);
+        assert_eq!(Bus::read_byte(bus, DMA_BUFFER_ADDRESS + 511), 0xAA);
         assert_eq!(
             bus.fdc
                 .read_sector_data(0, 0, 0, 0, 1, 2)
@@ -450,16 +470,18 @@ mod tests {
     }
 
     #[test]
-    fn high_density_525_disk_arrives_at_360_rpm() {
-        let mut bus = test_bus();
-        bus.set_current_cycle(SWAP_CYCLE);
-        let image =
-            FloppyImage::from_img_bytes(&vec![0u8; IMAGE_1200K_SIZE]).expect("valid 1.2 MB image");
-        bus.insert_floppy(1, image, None).expect("runtime insert");
-        assert_eq!(
-            arrival_event_cycle(&bus),
-            Some(arrival_cycle(HIGH_DENSITY_525_DRIVE_REVOLUTIONS_PER_MINUTE))
-        );
+    fn arrival_follows_the_speed_of_each_format() {
+        for (size, revolutions_per_minute) in FORMATS {
+            let mut bus = test_bus();
+            bus.set_current_cycle(SWAP_CYCLE);
+            let image = FloppyImage::from_img_bytes(&vec![0u8; size]).expect("valid image");
+            bus.insert_floppy(1, image, None).expect("runtime insert");
+            assert_eq!(
+                arrival_event_cycle(&bus),
+                Some(arrival_cycle(revolutions_per_minute)),
+                "{size}"
+            );
+        }
     }
 
     #[test]

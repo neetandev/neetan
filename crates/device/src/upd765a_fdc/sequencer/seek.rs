@@ -12,11 +12,11 @@
 //! ignores the second pulse.
 
 use super::{
-    DRIVE_COUNT, FdcSequencer, SequencerAction,
+    DRIVE_COUNT, FdcSequencer, SequencerAction, SequencerMedium,
     timing::{ControllerDataRate, SequencerLatencies},
 };
 use crate::{
-    floppy_drive::{FloppyDrive, MAX_STATE_TIME_OR_POSITION, StepDirection},
+    floppy_drive::{MAX_STATE_TIME_OR_POSITION, StepDirection},
     upd765a_fdc::{
         FdcPhase, ST0_ABNORMAL_TERMINATION, ST0_EQUIPMENT_CHECK, ST0_NOT_READY, ST0_SEEK_END,
         SeekTarget, Upd765aFdc,
@@ -213,16 +213,13 @@ impl FdcSequencer {
         &mut self,
         drive: usize,
         fdc: &mut Upd765aFdc,
-        drives: &mut [FloppyDrive; DRIVE_COUNT],
+        medium: &mut SequencerMedium<'_>,
     ) -> SequencerAction {
         let slot = self.state.seek_slots[drive].clone();
         let now = slot.due_nanoseconds;
         match slot.step {
             SeekStep::Idle => SequencerAction::None,
-            SeekStep::Tick => {
-                self.seek_tick(drive, now, fdc, drives);
-                SequencerAction::None
-            }
+            SeekStep::Tick => self.seek_tick(drive, now, fdc, medium),
             SeekStep::End => {
                 self.state.seek_slots[drive] = SeekSlotState::idle();
                 let status = slot.end_st0 | drive as u8;
@@ -246,11 +243,13 @@ impl FdcSequencer {
         drive: usize,
         now: u64,
         fdc: &mut Upd765aFdc,
-        drives: &mut [FloppyDrive; DRIVE_COUNT],
-    ) {
+        medium: &mut SequencerMedium<'_>,
+    ) -> SequencerAction {
         let slot = &mut self.state.seek_slots[drive];
-        let track_zero =
-            fdc.state.drive_equipped & (1u8 << drive) != 0 && drives[drive].at_track_zero(now);
+        let track_zero = fdc.state.drive_equipped & (1u8 << medium.drive_number(drive)) != 0
+            && medium
+                .stepped_drive(drive)
+                .is_some_and(|floppy_drive| floppy_drive.at_track_zero(now));
         let direction = if slot.recalibrate {
             if track_zero {
                 None
@@ -282,16 +281,18 @@ impl FdcSequencer {
                     due_nanoseconds: now.saturating_add(slot.second_pulse_delay()),
                     inward: direction == StepDirection::Inward,
                 });
-                self.send_second_pulse(drive, now, drives);
-                drives[drive].step_pulse(now, direction);
+                self.send_second_pulse(drive, now, fdc, medium);
+                self.send_step_pulse(drive, now, direction, fdc, medium);
                 self.state.second_pulses[drive] = second_pulse;
                 if STEP_PULSE_UNLOADS_HEAD && self.state.head.loaded_on(drive) {
                     self.state.head.unload();
                 }
+                SequencerAction::StepPulse
             }
             None => {
                 slot.step = SeekStep::End;
                 slot.due_nanoseconds = now.saturating_add(slot.end_delay_nanoseconds);
+                SequencerAction::None
             }
         }
     }
@@ -302,7 +303,8 @@ impl FdcSequencer {
         &mut self,
         drive: usize,
         now: u64,
-        drives: &mut [FloppyDrive; DRIVE_COUNT],
+        fdc: &mut Upd765aFdc,
+        medium: &mut SequencerMedium<'_>,
     ) {
         let Some(pulse) = self.state.second_pulses[drive].take() else {
             return;
@@ -312,7 +314,23 @@ impl FdcSequencer {
         } else {
             StepDirection::Outward
         };
-        drives[drive].step_pulse(now, direction);
+        self.send_step_pulse(drive, now, direction, fdc, medium);
+    }
+
+    /// Sends a step pulse of a unit select to its drive at `now`. A data command
+    /// that waits on this drive follows the pulse.
+    fn send_step_pulse(
+        &mut self,
+        unit: usize,
+        now: u64,
+        direction: StepDirection,
+        fdc: &mut Upd765aFdc,
+        medium: &mut SequencerMedium<'_>,
+    ) {
+        if let Some(floppy_drive) = medium.stepped_drive(unit) {
+            floppy_drive.step_pulse(now, direction);
+            self.follow_step_pulse(now, fdc, medium);
+        }
     }
 }
 
@@ -320,11 +338,11 @@ impl FdcSequencer {
 mod tests {
     use super::*;
     use crate::{
-        floppy_drive::{FD55GFR, FD55GFR_DUAL_SPEED},
+        floppy_drive::{FD55GFR, FD55GFR_DUAL_SPEED, FloppyDrive},
         upd765a_fdc::{
             CTRL_FORCED_READY, CTRL_RESET, ST0_READY_LINE_CHANGED,
             sequencer::{
-                SequencerTiming,
+                DriveSelect, SequencerTiming,
                 tests::{
                     DOUBLE_DENSITY, DRIVE, HIGH_DENSITY, TIMING, controller_with_step_rate, drives,
                     medium, patterned_disk, result_bytes, round_trip, run_dma, run_to_interrupt,
@@ -426,6 +444,68 @@ mod tests {
             )
         );
         assert_eq!(drives[0].resting_cylinder(), DRIVE.last_cylinder - 77);
+    }
+
+    /// Returns the drives of a machine whose register selects the drive.
+    fn register_medium(
+        drives: &mut [FloppyDrive; DRIVE_COUNT],
+        drive: usize,
+        selected: bool,
+    ) -> SequencerMedium<'_> {
+        SequencerMedium {
+            drive_select: DriveSelect::Register { drive, selected },
+            ..medium(None, drives)
+        }
+    }
+
+    #[test]
+    fn a_register_sends_the_steps_of_every_unit_to_the_selected_drive() {
+        for unit in 0..4u8 {
+            for (cylinder, end) in [(Some(5), 5), (None, 0)] {
+                let mut drives = drives();
+                drives[1].place_head(2);
+                let mut fdc = controller_with_step_rate(0x0B);
+                fdc.state.control = CTRL_FORCED_READY;
+                fdc.state.drive_cylinder[usize::from(unit)] = 2;
+                let mut sequencer = FdcSequencer::new(TIMING);
+                write_seek(&mut fdc, &mut sequencer, 0, unit, cylinder, HIGH_DENSITY);
+                let mut medium = register_medium(&mut drives, 1, true);
+                let mut pulses = 0;
+                loop {
+                    let now = sequencer.next_due().expect("the seek runs");
+                    match sequencer.advance(now, &mut fdc, &mut medium) {
+                        SequencerAction::StepPulse => pulses += 1,
+                        SequencerAction::Interrupt => break,
+                        action => assert_eq!(action, SequencerAction::None),
+                    }
+                }
+                assert_eq!(pulses, 2u8.abs_diff(end));
+                assert_eq!(sense_interrupt(&mut fdc), (ST0_SEEK_END | unit, end));
+                assert_eq!(
+                    drives.each_ref().map(FloppyDrive::resting_cylinder),
+                    [0, end, 0, 0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unselected_drive_takes_no_step_and_gives_no_track_0() {
+        let mut drives = drives();
+        let mut fdc = controller_with_step_rate(0x0B);
+        let mut sequencer = FdcSequencer::new(TIMING);
+        write_seek(&mut fdc, &mut sequencer, 0, 0, Some(5), HIGH_DENSITY);
+        let mut medium = register_medium(&mut drives, 0, false);
+        run_to_interrupt(&mut sequencer, &mut fdc, &mut medium);
+        assert_eq!(sense_interrupt(&mut fdc), (ST0_SEEK_END, 5));
+
+        write_seek(&mut fdc, &mut sequencer, 0, 0, None, HIGH_DENSITY);
+        run_to_interrupt(&mut sequencer, &mut fdc, &mut medium);
+        assert_eq!(
+            sense_interrupt(&mut fdc).0,
+            ST0_ABNORMAL_TERMINATION | ST0_SEEK_END | ST0_EQUIPMENT_CHECK
+        );
+        assert_eq!(drives[0].resting_cylinder(), 0);
     }
 
     #[test]

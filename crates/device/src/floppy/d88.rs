@@ -1024,7 +1024,9 @@ impl D88Disk {
     ) -> usize {
         let drive_cylinder = usize::from(drive_cylinder);
         let cylinder = match (drive_pitch, self.wide_pitch) {
-            (TrackPitch::Narrow, false) | (TrackPitch::Wide, true) => drive_cylinder,
+            (TrackPitch::Narrow, false)
+            | (TrackPitch::Wide, true)
+            | (TrackPitch::Disk, false | true) => drive_cylinder,
             (TrackPitch::Narrow, true) => drive_cylinder / 2,
             (TrackPitch::Wide, false) => drive_cylinder * 2,
         };
@@ -1043,7 +1045,9 @@ impl D88Disk {
             (TrackPitch::Wide, false) => {
                 Some((usize::from(drive_cylinder) * 2 + 1) * 2 + usize::from(head))
             }
-            (TrackPitch::Narrow, false | true) | (TrackPitch::Wide, true) => None,
+            (TrackPitch::Narrow | TrackPitch::Disk, false | true) | (TrackPitch::Wide, true) => {
+                None
+            }
         }
     }
 
@@ -1074,6 +1078,7 @@ impl D88Disk {
                     *track = None;
                 }
             }
+            TrackPitch::Disk => {}
         }
         self.track_index_under_head(drive_cylinder, head, drive_pitch)
     }
@@ -1811,6 +1816,30 @@ mod tests {
                 let expected = Some((cylinder * 2, 0));
                 assert_eq!(id_under_head(&disk, cylinder * 2, 0), expected);
                 assert_eq!(id_under_head(&disk, cylinder * 2 + 1, 0), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_drive_with_the_pitch_of_the_disk_finds_one_track_on_each_cylinder() {
+        for media_type in [
+            D88MediaType::Disk2D,
+            D88MediaType::Disk2DD,
+            D88MediaType::Disk2HD,
+        ] {
+            let mut disk = D88Disk::from_tracks(String::new(), false, media_type, Vec::new());
+            for cylinder in 0..40 {
+                for head in 0..2 {
+                    format_under_head(&mut disk, cylinder, head, TrackPitch::Disk);
+                }
+            }
+            assert_eq!(disk.media_type, media_type);
+            for cylinder in 0..40 {
+                for head in 0..2 {
+                    let track_index = disk.track_index_under_head(cylinder, head, TrackPitch::Disk);
+                    let sector = disk.sector_at_index(track_index, 0).unwrap();
+                    assert_eq!((sector.cylinder, sector.head), (cylinder, head));
+                }
             }
         }
     }

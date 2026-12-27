@@ -12,7 +12,9 @@ use device::{
     floppy_drive::disk_access::{clock_cycles_to_nanoseconds, nanoseconds_to_clock_cycle},
     upd765a_fdc::{
         SeekTarget, Upd765aFdc,
-        sequencer::{FORMAT_ID_BYTES, FdcSequencer, SequencerAction, SequencerMedium, StepWidth},
+        sequencer::{
+            DriveSelect, FORMAT_ID_BYTES, FdcSequencer, SequencerAction, SequencerMedium, StepWidth,
+        },
     },
 };
 
@@ -36,6 +38,7 @@ impl<T: TraceSink> X68kBus<T> {
             drives: &mut self.floppy_drives,
             data_rate: self.fdd.media_density().into(),
             access_mode: None,
+            drive_select: DriveSelect::UnitSelect,
         };
         (&mut self.fdc_sequencer, &mut self.fdc, medium)
     }
@@ -123,7 +126,7 @@ impl<T: TraceSink> X68kBus<T> {
     /// command.
     fn perform_fdc_sequencer_action(&mut self, drive: usize, action: SequencerAction) {
         match action {
-            SequencerAction::None => {}
+            SequencerAction::None | SequencerAction::StepPulse => {}
             SequencerAction::TransferByte => {
                 self.floppy_access.record();
                 if self.fdc.state.nd {

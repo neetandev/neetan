@@ -40,6 +40,7 @@ pub const FD1155D: DriveModel = DriveModel {
     stepper_phase_count: 4,
     stepper_steps_per_cylinder: 1,
     step_settle_nanoseconds: 15_000_000,
+    index_waits_for_step_settle: false,
     head_load_settle_nanoseconds: 12_000_000,
     last_cylinder: 83,
     track_pitch: TrackPitch::Narrow,
@@ -82,6 +83,9 @@ pub const FD1155D_DUAL_SPEED: DriveModel = DriveModel {
 /// - Step settle 14.6 ms: measured. The read data returns 14.3 to 14.8 ms after
 ///   the last step and is free of errors from then on. The data sheet gives
 ///   15 ms.
+/// - Index gate after a step: sections 8.3.9 and 8.3.10 of the hardware
+///   specification. The index and the read data share the seek-complete gate.
+///   The index therefore returns with the measured read data.
 /// - Head load settle 0: the inserted disk keeps the heads loaded.
 /// - Last cylinder 81: measured.
 pub const FD235HG: DriveModel = DriveModel {
@@ -98,9 +102,17 @@ pub const FD235HG: DriveModel = DriveModel {
     stepper_phase_count: 2,
     stepper_steps_per_cylinder: 1,
     step_settle_nanoseconds: 14_600_000,
+    index_waits_for_step_settle: true,
     head_load_settle_nanoseconds: 0,
     last_cylinder: 81,
     track_pitch: TrackPitch::Narrow,
+};
+
+/// [`FD235HG`] for disks that all have its track pitch. A disk with 40 cylinders
+/// uses the first 40 cylinders of the drive.
+pub const FD235HG_DISK_PITCH: DriveModel = DriveModel {
+    track_pitch: TrackPitch::Disk,
+    ..FD235HG
 };
 
 /// Y-E Data YD-580 5.25-inch drive with 40 cylinders.
@@ -128,6 +140,7 @@ pub const YD580: DriveModel = DriveModel {
     stepper_phase_count: 4,
     stepper_steps_per_cylinder: 2,
     step_settle_nanoseconds: 15_000_000,
+    index_waits_for_step_settle: false,
     head_load_settle_nanoseconds: 12_000_000,
     last_cylinder: 41,
     track_pitch: TrackPitch::Wide,
@@ -156,6 +169,7 @@ pub const YD625: DriveModel = DriveModel {
     stepper_phase_count: 4,
     stepper_steps_per_cylinder: 2,
     step_settle_nanoseconds: 30_000_000,
+    index_waits_for_step_settle: false,
     head_load_settle_nanoseconds: 0,
     last_cylinder: 41,
     track_pitch: TrackPitch::Wide,
@@ -184,6 +198,7 @@ pub const JU312: DriveModel = DriveModel {
     stepper_phase_count: 4,
     stepper_steps_per_cylinder: 2,
     step_settle_nanoseconds: 15_000_000,
+    index_waits_for_step_settle: false,
     head_load_settle_nanoseconds: 0,
     last_cylinder: 41,
     track_pitch: TrackPitch::Wide,
@@ -211,6 +226,7 @@ pub const F353: DriveModel = DriveModel {
     stepper_phase_count: 4,
     stepper_steps_per_cylinder: 1,
     step_settle_nanoseconds: 15_000_000,
+    index_waits_for_step_settle: false,
     head_load_settle_nanoseconds: 0,
     last_cylinder: 81,
     track_pitch: TrackPitch::Narrow,
@@ -238,6 +254,7 @@ pub const MFD11W: DriveModel = DriveModel {
     stepper_phase_count: 4,
     stepper_steps_per_cylinder: 1,
     step_settle_nanoseconds: 15_000_000,
+    index_waits_for_step_settle: false,
     head_load_settle_nanoseconds: 0,
     last_cylinder: 81,
     track_pitch: TrackPitch::Narrow,
@@ -270,6 +287,7 @@ pub const FD55GFR: DriveModel = DriveModel {
     stepper_phase_count: 4,
     stepper_steps_per_cylinder: 1,
     step_settle_nanoseconds: 15_000_000,
+    index_waits_for_step_settle: false,
     head_load_settle_nanoseconds: 0,
     last_cylinder: 83,
     track_pitch: TrackPitch::Narrow,

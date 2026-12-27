@@ -15,7 +15,7 @@ use super::{
     AtBus,
     bios::{BIOS_CODE_SEGMENT, METADATA_VECTOR_TABLE},
 };
-use crate::{config::PIT_CLOCK_HZ, scheduler::EventAt};
+use crate::config::PIT_CLOCK_HZ;
 
 /// BIOS data area: COM1 base I/O address (word).
 const BDA_COM1_BASE: u32 = 0x400;
@@ -336,9 +336,7 @@ impl<T: TraceSink> AtBus<T> {
         // so no polling interrupt is left pending afterwards.
         self.fdc_io_write(0x3F2, 0x08);
         self.fdc_io_write(0x3F2, FDC_DOR_POST);
-        self.fdc_reset_poll_pending = false;
-        self.scheduler.cancel(EventAt::FdcInterrupt);
-        self.update_next_event_cycle();
+        self.finish_fdc_reset_polling();
 
         // KBC and keyboard: self test (sets the system flag), command byte,
         // typematic rate and LEDs, keyboard re-enabled last. Every response

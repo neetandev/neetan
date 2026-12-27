@@ -35,8 +35,8 @@ use device::{
     upd765a_fdc::{
         FdcCommand, FdcPhase, FloppyController, SeekTarget,
         sequencer::{
-            DRIVE_COUNT, FORMAT_ID_BYTES, FdcSequencer, SequencerAction, SequencerMedium,
-            SequencerTiming, StepWidth,
+            DRIVE_COUNT, DriveSelect, FORMAT_ID_BYTES, FdcSequencer, SequencerAction,
+            SequencerMedium, SequencerTiming, StepWidth,
         },
     },
 };
@@ -171,6 +171,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     drives: &mut self.floppy_drives[drive_set],
                     data_rate: density.into(),
                     access_mode,
+                    drive_select: DriveSelect::UnitSelect,
                 };
                 let action = self.fdc_sequencers[index].advance(now, fdc, &mut medium);
                 self.perform_fdc_sequencer_action(interface, drive, action);
@@ -360,6 +361,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 drives: &mut self.floppy_drives[drive_set],
                 data_rate: density.into(),
                 access_mode,
+                drive_select: DriveSelect::UnitSelect,
             };
             self.fdc_sequencers[usize::from(interface)].follow_spindle(now, fdc, &mut medium);
         }
@@ -439,7 +441,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         action: SequencerAction,
     ) {
         match action {
-            SequencerAction::None => {}
+            SequencerAction::None | SequencerAction::StepPulse => {}
             SequencerAction::TransferByte => {
                 self.floppy.record_drive_access();
                 if self.floppy.interface_fdc_mut(interface).state.nd {
