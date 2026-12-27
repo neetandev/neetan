@@ -13,7 +13,7 @@ const STATUS_X_NEGATIVE_OVERFLOW: u8 = 0x20;
 const STATUS_Y_POSITIVE_OVERFLOW: u8 = 0x40;
 const STATUS_Y_NEGATIVE_OVERFLOW: u8 = 0x80;
 
-/// Button bits in the status byte and the host button mask.
+/// Button bits in the status byte.
 const BUTTON_LEFT: u8 = 0x01;
 const BUTTON_RIGHT: u8 = 0x02;
 
@@ -43,9 +43,15 @@ impl MouseX1 {
         self.delta_y = self.delta_y.saturating_add(delta_y);
     }
 
-    /// Sets the button state (bit 0 = left, bit 1 = right).
-    pub fn set_buttons(&mut self, buttons: u8) {
-        self.buttons = buttons & (BUTTON_LEFT | BUTTON_RIGHT);
+    /// Sets the held buttons.
+    pub fn set_buttons(&mut self, left: bool, right: bool) {
+        self.buttons = 0;
+        if left {
+            self.buttons |= BUTTON_LEFT;
+        }
+        if right {
+            self.buttons |= BUTTON_RIGHT;
+        }
     }
 
     /// Produces the three-byte report (status, X delta, Y delta) and resets the
@@ -79,9 +85,23 @@ mod tests {
     fn report_carries_signed_deltas_and_buttons() {
         let mut mouse = MouseX1::new();
         mouse.add_movement(5, -3);
-        mouse.set_buttons(BUTTON_LEFT);
+        mouse.set_buttons(true, false);
         let report = mouse.report();
         assert_eq!(report, [BUTTON_LEFT, 5, (-3i8) as u8]);
+    }
+
+    #[test]
+    fn each_button_has_its_own_status_bit() {
+        let mut mouse = MouseX1::new();
+        for (left, right, status) in [
+            (true, false, BUTTON_LEFT),
+            (false, true, BUTTON_RIGHT),
+            (true, true, BUTTON_LEFT | BUTTON_RIGHT),
+            (false, false, 0),
+        ] {
+            mouse.set_buttons(left, right);
+            assert_eq!(mouse.report()[0], status);
+        }
     }
 
     #[test]

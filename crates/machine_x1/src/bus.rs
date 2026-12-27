@@ -661,12 +661,15 @@ impl<T: TraceSink> X1Bus<T> {
         }
     }
 
-    /// Feeds host mouse movement and button state to the turbo mouse. Movement is
-    /// accumulated until the next report; buttons are a live bitmask (bit 0 =
-    /// left, bit 1 = right).
-    pub fn set_mouse_input(&mut self, delta_x: i32, delta_y: i32, buttons: u8) {
-        self.mouse.add_movement(delta_x, delta_y);
-        self.mouse.set_buttons(buttons);
+    /// Accumulates relative movement of the turbo mouse until the next report.
+    pub fn push_mouse_delta(&mut self, delta_x: i16, delta_y: i16) {
+        self.mouse
+            .add_movement(i32::from(delta_x), i32::from(delta_y));
+    }
+
+    /// Updates the held buttons of the turbo mouse.
+    pub fn set_mouse_buttons(&mut self, left: bool, right: bool) {
+        self.mouse.set_buttons(left, right);
     }
 
     /// Injects a byte into the RS-232C receiver (SIO channel 0) as if it arrived

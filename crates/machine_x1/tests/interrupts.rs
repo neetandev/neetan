@@ -41,7 +41,7 @@ fn turbo_daisy_chain_prioritises_sio_over_ctc() {
     bus.io_write(0x1F93, 0x30);
     bus.io_write(0x1F93, 0x01);
     bus.io_write(0x1F93, 0x1C);
-    bus.set_mouse_input(1, 1, 0x00);
+    bus.push_mouse_delta(1, 1);
     bus.io_write(0x1F93, 0x05);
     bus.io_write(0x1F93, 0x02);
     assert!(bus.has_irq());

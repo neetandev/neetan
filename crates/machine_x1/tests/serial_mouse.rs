@@ -3,6 +3,7 @@
 
 mod harness;
 
+use common::Machine;
 use harness::build_machine;
 use machine_x1::X1Model;
 
@@ -39,10 +40,11 @@ fn pulse_mouse_rts(bus: &mut machine_x1::X1Bus) {
 #[test]
 fn mouse_report_is_delivered_through_sio_channel_1() {
     let mut machine = build_machine(X1Model::X1Turbo);
+    machine.push_mouse_delta(5, -3);
+    machine.set_mouse_buttons(true, false, false);
     let bus = &mut machine.bus;
 
     arm_mouse_interrupt(bus, 0x30);
-    bus.set_mouse_input(5, -3, 0x01); // move, left button down
 
     assert!(!bus.has_irq());
     pulse_mouse_rts(bus);
@@ -65,7 +67,7 @@ fn reading_the_report_clears_the_receive_interrupt() {
     let bus = &mut machine.bus;
 
     arm_mouse_interrupt(bus, 0x00);
-    bus.set_mouse_input(1, 1, 0x00);
+    bus.push_mouse_delta(1, 1);
     pulse_mouse_rts(bus);
     assert!(bus.has_irq());
 
@@ -83,12 +85,12 @@ fn each_rts_edge_refreshes_the_report() {
 
     arm_mouse_interrupt(bus, 0x00);
 
-    bus.set_mouse_input(10, 0, 0x00);
+    bus.push_mouse_delta(10, 0);
     pulse_mouse_rts(bus);
     // Release RTS then pulse again after fresh movement; the buffer is flushed
     // and reloaded, so the second report reflects only the new delta.
     sio_ch1_write(bus, 0x05, 0x00); // clear RTS
-    bus.set_mouse_input(20, 0, 0x00);
+    bus.push_mouse_delta(20, 0);
     pulse_mouse_rts(bus);
 
     let _status = bus.io_read(SIO_CH1_DATA).0;
@@ -141,6 +143,14 @@ fn rs232c_receive_interrupt_vectors_through_channel_a() {
     // Reading the byte clears the receive interrupt.
     assert_eq!(bus.io_read(SIO_CH0_DATA).0, 0x55);
     assert!(!bus.has_irq());
+}
+
+#[test]
+fn only_the_turbo_reports_a_mouse() {
+    for (model, has_mouse) in [(X1Model::X1, false), (X1Model::X1Turbo, true)] {
+        let machine = build_machine(model);
+        assert_eq!(machine.startup_capabilities().mouse, has_mouse, "{model:?}");
+    }
 }
 
 #[test]

@@ -80,7 +80,7 @@ impl common::AutomatedMachine for X1Machine<common::tracing::ApplicationTraceSin
             audio_sample_rate: self.bus.audio_sample_rate(),
             input: common::InputCapabilities {
                 keyboard: true,
-                mouse_buttons: 0,
+                mouse_buttons: if self.bus.model().has_sio() { 2 } else { 0 },
                 joystick_ports: 2,
             },
         }
@@ -322,6 +322,7 @@ impl<T: TraceSink> common::Machine for X1Machine<T> {
         common::StartupCapabilities {
             cassette: true,
             floppy_drives: 2,
+            mouse: self.bus.model().has_sio(),
             joystick_ports: 2,
             ..common::StartupCapabilities::default()
         }
@@ -453,6 +454,14 @@ impl<T: TraceSink> common::Machine for X1Machine<T> {
             HostKey::CapsLock => 0x14,
             _ => return None,
         })
+    }
+
+    fn push_mouse_delta(&mut self, delta_x: i16, delta_y: i16) {
+        self.bus.push_mouse_delta(delta_x, delta_y);
+    }
+
+    fn set_mouse_buttons(&mut self, left: bool, right: bool, _middle: bool) {
+        self.bus.set_mouse_buttons(left, right);
     }
 
     fn set_joystick(&mut self, index: usize, state: common::JoystickState) {
