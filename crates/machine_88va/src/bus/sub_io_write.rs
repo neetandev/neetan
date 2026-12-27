@@ -2,25 +2,21 @@
 
 use super::Pc88VaBus;
 
-/// Forced-ready control bit on the uPD765A control register (the PC-88 disk unit
-/// always asserts drive ready when the motor is driven).
-const FDC_FORCED_READY: u8 = 0x40;
-
 impl<T: common::TraceSink> Pc88VaBus<T> {
-    /// Writes a sub-CPU I/O byte and reports whether the port was decoded.
+    /// Writes a sub-CPU I/O byte and reports whether the port was decoded. The
+    /// uPD765A and the drives take writes in the intelligent mode of the floppy
+    /// interface only.
     pub(crate) fn sub_io_write(&mut self, port: u16, value: u8) -> bool {
         match port & 0xFF {
             // Interrupt acknowledge latch: no-op (no vector latch).
             0xF0 => {}
-            // Drive mode select (per-drive 2D/2DD/2HD).
-            0xF4 => self.drive_mode = value,
+            0xF4 | 0xF8 | 0xFB if self.fdc_dma_mode => {}
+            // Modes of the drives and clock of the uPD765A.
+            0xF4 => self.write_drive_control(value),
             // Write precompensation: no-op.
             0xF7 => {}
-            // Motor control: the disk unit always forces drive ready.
-            0xF8 => {
-                self.motor_on = value;
-                self.fdc.state.control |= FDC_FORCED_READY;
-            }
+            // Motors of the drives.
+            0xF8 => self.write_motor_control(value),
             // uPD765A data register: command/parameter bytes or PIO data bytes.
             0xFB => self.write_fdc_data(value),
             // PPI mailbox (disk side): A->peer B, B->peer A, C/control -> resync.

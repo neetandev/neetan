@@ -11,7 +11,10 @@ use device::{
     soundboard_ii::SoundboardII,
     system_port_pc88va::SysPortVa,
     tsp_pc88va::{FramePhase, Sysp4Phase, TspState},
-    upd765a_fdc::{FloppyController, Upd765aFdc},
+    upd765a_fdc::{
+        FloppyController, Upd765aFdc,
+        sequencer::{FdcSequencer, SequencerTiming},
+    },
     upd4990a_rtc::Upd4990aRtc,
     upd71071_dma::Upd71071Dma,
     video_pc88va::VideoVa,
@@ -19,7 +22,11 @@ use device::{
 use software_renderer::va::VaRenderer;
 use step_synthesis::{Clock, Rate, StereoMixer};
 
-use super::{Pc88VaBus, sgp::SgpState};
+use super::{
+    Pc88VaBus,
+    floppy::{FLOPPY_DRIVE_MODEL, stopped_floppy_drives},
+    sgp::SgpState,
+};
 use crate::{
     config::ClockConfig,
     memory::Pc88VaMemory,
@@ -40,8 +47,6 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
         tracer: T,
     ) -> Self {
         let renderer = VaRenderer::new(memory.font_rom());
-        // PIO data-rate pacing: 250 kbps MFM is 31250 bytes/s.
-        let drq_byte_cycles = (u64::from(clocks.main_clock_hz) / 31_250).max(1);
         // The sub CPU runs at sub_clock_hz; convert elapsed main-clock units to
         // sub T-states by this power-of-two shift (main/sub is 2 on the VA).
         let sub_to_main_shift = (clocks.main_clock_hz / clocks.sub_clock_hz).trailing_zeros();
@@ -78,20 +83,26 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             sub_mem: Pc80s31kMemory::new(),
             sub_cycle: 0,
             sub_to_main_shift,
-            sub_clock_credit: 0,
             fdc: Upd765aFdc::new(),
+            fdc_sequencer: FdcSequencer::new(SequencerTiming::upd765a(&FLOPPY_DRIVE_MODEL)),
+            fdc_due_sub_cycle: u64::MAX,
+            fdc_mode_change_nanoseconds: 0,
             floppy: FloppyController::new(),
+            floppy_drives: stopped_floppy_drives(),
             ppi_link: Pc80s31kPpiLink::new(),
             drive_mode: 0,
             motor_on: 0,
-            tc_active: false,
             resync_until: 0,
-            drq_byte_cycles,
             fdc_dma_mode: false,
+            fdc_dma_enabled: false,
+            fdc_forced_ready: false,
+            fdc_irq_active: false,
             dmac: Upd71071Dma::new(),
             timer3_ctrl: 0,
             rom_bindings: Vec::new(),
         };
+
+        bus.update_forced_ready_signal();
 
         // Compute the reset-default frame timing and arm the frame loop. The
         // first frame event is the VSYNC phase.

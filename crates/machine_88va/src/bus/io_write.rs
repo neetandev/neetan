@@ -34,13 +34,9 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             // uPD71071 DMA controller (channel 2 serves the main-CPU FDC).
             0x160..=0x16F => self.dmac.write(port, value),
 
-            // uPD765A FDC, direct main-CPU access. Control ports 0x1B0-0x1B6
-            // select mode/density/motor/reset; 0x1BA is the data register.
-            0x1B0 => self.write_fdc_main_mode(value),
-            0x1B2 => self.write_fdc_main_control0(value),
-            0x1B4 => self.write_fdc_main_control1(value),
-            0x1B6 => self.write_fdc_main_control2(value),
-            0x1BA => self.write_fdc_data(value),
+            // Floppy interface: mode, drives, motors, control and the data
+            // register of the uPD765A.
+            0x1B0 | 0x1B2 | 0x1B4 | 0x1B6 | 0x1BA => self.write_main_fdc_port(port, value),
 
             // Kanji / CGROM access window.
             0x14C => self.cgrom.write_addr_low(value),

@@ -352,6 +352,22 @@ impl Upd71071Dma {
         }
     }
 
+    /// Runs the DMA cycle of one byte on a channel with byte transfers. Returns
+    /// `None` for a channel with word transfers, which cannot serve a byte.
+    pub fn transfer_byte(&mut self, channel: usize) -> Option<Upd71071ByteCycle> {
+        let verify = self.state.channels[channel].verifies();
+        let mut byte_address = None;
+        let terminal_count = self.step_transfer(channel, 1, |channel, _index| {
+            byte_address = Some(channel.current_address);
+            channel.current_address = channel.current_address.wrapping_add(1);
+        });
+        byte_address.map(|address| Upd71071ByteCycle {
+            address,
+            verify,
+            terminal_count,
+        })
+    }
+
     /// Drives `byte_count` bytes through a channel, invoking `handle_byte` for
     /// each, decrementing the count once per transfer unit and reloading from the
     /// base registers on terminal count when auto-initialize is enabled. Returns
@@ -405,6 +421,17 @@ pub struct Upd71071WriteResult {
     /// Bytes the channel took from the device.
     pub transferred: usize,
     /// Whether the transfer reached terminal count.
+    pub terminal_count: bool,
+}
+
+/// DMA cycle of one byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Upd71071ByteCycle {
+    /// Memory address of the byte.
+    pub address: u32,
+    /// Whether the cycle accesses no memory.
+    pub verify: bool,
+    /// Whether the cycle reached the terminal count.
     pub terminal_count: bool,
 }
 
@@ -479,6 +506,37 @@ mod tests {
         assert_eq!(dma.transfer_length(0), 0x11);
         assert_eq!(dma.address(2), 0x88);
         assert_eq!(dma.transfer_length(2), 0x9A);
+    }
+
+    /// Each byte cycle advances the channel by one byte. The last one of the count
+    /// latches the terminal count. A channel with word transfers has no byte cycle.
+    #[test]
+    fn transfer_byte_runs_one_cycle_at_a_time() {
+        let mut dma = Upd71071Dma::new();
+        dma.write(0x01, 0x02);
+        dma.write(0x02, 0x01); // two bytes
+        dma.write(0x04, 0x10);
+        dma.write(0x0A, 0x04); // to memory
+        for (address, terminal_count) in [(0x10, false), (0x11, true)] {
+            assert_eq!(
+                dma.transfer_byte(2),
+                Some(Upd71071ByteCycle {
+                    address,
+                    verify: false,
+                    terminal_count,
+                })
+            );
+            assert_eq!(dma.terminal_count(2), terminal_count);
+        }
+
+        dma.write(0x02, 0x01);
+        dma.write(0x0A, 0x00); // verify
+        assert!(dma.transfer_byte(2).is_some_and(|cycle| cycle.verify));
+
+        dma.write(0x0A, 0x05); // words to memory
+        let address = dma.address(2);
+        assert_eq!(dma.transfer_byte(2), None);
+        assert_eq!(dma.address(2), address);
     }
 
     /// `advance` adds the transferred bytes to the address (32-bit wrap), lowers

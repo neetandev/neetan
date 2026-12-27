@@ -33,11 +33,9 @@ impl<T: common::TraceSink> Pc88VaBus<T> {
             // uPD71071 DMA controller (channel 2 serves the main-CPU FDC).
             0x160..=0x16F => self.dmac.read(port),
 
-            // uPD765A FDC, direct main-CPU access. Control ports 0x1B0-0x1B6 read
-            // back 0; 0x1B8 is the main status register, 0x1BA the data register.
-            0x1B0 | 0x1B2 | 0x1B4 | 0x1B6 => 0x00,
-            0x1B8 => self.fdc.read_status(),
-            0x1BA => self.read_fdc_data(),
+            // Floppy interface: 0x1B8 is the main status register of the uPD765A
+            // and 0x1BA its data register.
+            0x1B0 | 0x1B2 | 0x1B4 | 0x1B6 | 0x1B8 | 0x1BA => self.read_main_fdc_port(port),
 
             // VA91 ROM bank status: the optional version-up board is absent.
             0x156 => 0xFF,

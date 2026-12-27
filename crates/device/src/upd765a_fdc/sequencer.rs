@@ -39,6 +39,10 @@
 //! searches its first ID waits for the index again. While the motor of such a
 //! drive is off, the search and the wait last until the motor starts.
 //!
+//! A changed data rate starts a search or a wait for the index again in the same
+//! way, at the time of the change. The count of the index pulses begins again
+//! with each restart.
+//!
 //! The model assumes that a data field or a format track in progress continues
 //! during a hold. After a speed change its bytes follow the data rate at the
 //! new speed. The end of the field keeps its spindle position. A transfer
