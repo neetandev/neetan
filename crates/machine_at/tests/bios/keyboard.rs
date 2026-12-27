@@ -39,6 +39,8 @@ const LED_UPDATE_IN_PROGRESS: u8 = 0x40;
 const BREAK_FLAG_PRESSED: u8 = 0x80;
 /// Cycle budget for servicing a queued key stream.
 const KEY_BUDGET: u64 = 5_000_000;
+/// Cycle budget of a reboot from a floppy.
+const REBOOT_BUDGET: u64 = 200_000_000;
 
 #[test]
 fn keyboard_vectors_use_dedicated_handlers_dx50() {
@@ -328,7 +330,7 @@ fn ctrl_alt_del_reboots_through_post() {
     machine.push_keyboard_scancode(0x1D);
     machine.push_keyboard_scancode(0x38);
     machine.push_keyboard_scancode(AT_KEY_DELETE);
-    inject_and_run(&mut machine, IDLE_LOOP_CODE, &[], 20_000_000);
+    inject_and_run(&mut machine, IDLE_LOOP_CODE, &[], REBOOT_BUDGET);
 
     assert_eq!(
         read_ram_u16(&machine, 0x413),

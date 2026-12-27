@@ -342,6 +342,8 @@ mod int10h_text;
 mod int11h_12h;
 #[path = "bios/int13h_floppy.rs"]
 mod int13h_floppy;
+#[path = "bios/int13h_floppy_steps.rs"]
+mod int13h_floppy_steps;
 #[path = "bios/int13h_hdd.rs"]
 mod int13h_hdd;
 #[path = "bios/int14h.rs"]
@@ -364,5 +366,7 @@ mod keyboard;
 mod post_bios_state;
 #[path = "bios/timer_tick.rs"]
 mod timer_tick;
+#[path = "bios/v86_monitor.rs"]
+mod v86_monitor;
 #[path = "bios/warm_boot.rs"]
 mod warm_boot;

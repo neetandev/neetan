@@ -149,7 +149,8 @@ fn hle_bios_fields_replay_exactly() {
         .bus
         .insert_floppy(0, FloppyImage::from_img_bytes(&boot).unwrap(), None)
         .unwrap();
-    run_millis(&mut machine, 100);
+    // The boot sector starts after the motor start.
+    run_millis(&mut machine, 2000);
 
     // The scancode latch behind port 0x07F1 and the BDA buffer are live.
     machine.push_keyboard_scancode(0x1E);

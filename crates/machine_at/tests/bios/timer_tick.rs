@@ -130,13 +130,15 @@ fn motor_countdown_stops_the_motor() {
     machine.bus.io_write_byte(FDC_DOR_PORT, 0x1C);
     write_bytes(&mut machine, BDA_FLOPPY_MOTOR, &[0x01]);
     write_bytes(&mut machine, BDA_FLOPPY_MOTOR_COUNT, &[0x02]);
-    inject_and_run(&mut machine, TICK_LOOP_CODE, &[], 10_000_000);
-
-    assert_eq!(
-        read_ram_u8(&machine, BDA_FLOPPY_MOTOR_COUNT),
-        0,
-        "shutoff counter must reach zero"
-    );
+    // Two ticks take between 55 ms and 110 ms. The next tick wraps the counter.
+    inject_and_run(&mut machine, TICK_LOOP_CODE, &[], 0);
+    let mut slices = 0;
+    while read_ram_u8(&machine, BDA_FLOPPY_MOTOR_COUNT) != 0 {
+        machine.run_for(100_000);
+        slices += 1;
+        assert!(slices < 100, "shutoff counter must reach zero");
+    }
+    // The handler stops the motor in the same trap.
     assert_eq!(
         read_ram_u8(&machine, BDA_FLOPPY_MOTOR) & 0x0F,
         0,

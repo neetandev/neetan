@@ -7,7 +7,9 @@
 
 mod bootstrap;
 mod floppy;
+mod floppy_call;
 mod floppy_interrupt;
+mod floppy_script;
 mod hdd;
 mod keyboard;
 mod printer;
@@ -53,6 +55,18 @@ pub(super) const METADATA_HARD_DISK_PARAMETER_TABLE_DRIVE_0: usize = 16;
 pub(super) const METADATA_HARD_DISK_PARAMETER_TABLE_DRIVE_1: usize = 18;
 /// Stub ROM metadata word: INT 70h alarm int 4Ah helper offset.
 pub(super) const METADATA_RTC_ALARM_HELPER: usize = 20;
+
+/// Trap value of the POST entry of the stub ROM.
+const POST_VECTOR: u8 = 0xF0;
+/// Trap value of the bootstrap entry of the stub ROM.
+const BOOTSTRAP_VECTOR: u8 = 0xF2;
+/// Trap value after the diskette boot read of the stub ROM.
+const BOOT_SECTOR_VECTOR: u8 = 0xF3;
+/// Trap value of a step of an INT 13h diskette call.
+const FLOPPY_STEP_VECTOR: u8 = 0xF4;
+
+/// Carry flag in the FLAGS register.
+const FLAGS_CARRY: u16 = 0x0001;
 
 /// Page table entry present bit.
 const PAGE_PRESENT: u32 = 0x01;
@@ -159,13 +173,18 @@ impl<T: TraceSink> AtBus<T> {
         // values and adjust SP so the IRET frame sits at SS:SP+0.
         device::bios::restore_trap_registers(cpu, |address| self.read_mem_word(address));
 
+        if vector == FLOPPY_STEP_VECTOR {
+            self.hle_floppy_step(cpu);
+            return;
+        }
+        cpu.set_flags(cpu.flags() & !FLAGS_CARRY);
+
         let function = cpu.ah();
         let subfunction = cpu.al();
 
         // Capture the guest registers at dispatch entry so the boundary call
-        // events carry an atomic snapshot. The handler runs to completion as
-        // one CPU step, so a post-return snapshot would show clobbered
-        // registers.
+        // events carry an atomic snapshot. The handler runs as one CPU step, so a
+        // post-return snapshot would show clobbered registers.
         if T::ENABLED
             && let Some(processor) = self.tracer.snapshot_request()
         {
@@ -200,6 +219,7 @@ impl<T: TraceSink> AtBus<T> {
                 }
             }
             0x40 => self.hle_int13h_floppy(cpu),
+            BOOT_SECTOR_VECTOR => self.hle_boot_sector(cpu),
             0x14 => self.hle_int14h(cpu),
             0x15 => self.hle_int15h(cpu),
             0x16 => self.hle_int16h(cpu),
@@ -208,18 +228,26 @@ impl<T: TraceSink> AtBus<T> {
             0x1A => self.hle_int1ah(cpu),
             0x70 => self.hle_int70h(cpu),
             0x76 => self.hle_int76h(),
-            0xF0 => {
+            POST_VECTOR => {
                 if std::mem::take(&mut self.needs_full_reinit) {
                     self.initialize_post_boot_state();
                 }
                 self.hle_bootstrap(cpu);
             }
-            0xF2 => self.hle_bootstrap(cpu),
+            BOOTSTRAP_VECTOR => self.hle_bootstrap(cpu),
             _ => {}
         }
 
-        // The exit call event still carries the entry snapshot, so the call
-        // arguments stay visible on either boundary.
+        if matches!(vector, 0x13 | 0x40) && cpu.flags() & FLAGS_CARRY != 0 {
+            if T::ENABLED {
+                self.tracer.clear_pending_snapshot();
+            }
+            return;
+        }
+
+        // The exit event of a call that ends within one trap carries the entry
+        // snapshot. A diskette call that runs in steps traces its exit in its
+        // last step without the entry snapshot.
         self.trace_call(
             trace_id::provider::AT_BIOS,
             TraceCallInterface::Interrupt(u32::from(vector)),
@@ -231,6 +259,12 @@ impl<T: TraceSink> AtBus<T> {
         if T::ENABLED {
             self.tracer.clear_pending_snapshot();
         }
+    }
+
+    /// Asks the stub ROM through the carry flag to go on with guest code: the
+    /// steps of a diskette call or the read of the diskette boot sector.
+    fn request_guest_steps(cpu: &mut impl Cpu) {
+        cpu.set_flags(cpu.flags() | FLAGS_CARRY);
     }
 
     /// Emits a high-level call trace event for a BIOS HLE dispatch boundary.
@@ -375,17 +409,19 @@ impl<T: TraceSink> AtBus<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use common::{Bus, Cpu, CpuType, DriveActivity, NoTrace, SegmentRegister};
 
     use super::{
-        PAGE_ACCESSED, PAGE_DIRTY, hle_page_translate_read, hle_page_translate_write,
+        BOOT_SECTOR_VECTOR, FLAGS_CARRY, PAGE_ACCESSED, PAGE_DIRTY,
+        floppy_script::tests::run_floppy_call, hle_page_translate_read, hle_page_translate_write,
         hle_read_dword, hle_write_dword,
     };
     use crate::{AtBootDevice, AtBus, memory::AtMemory, rom::LoadedRoms};
 
+    /// CPU register file for handler tests.
     #[derive(Default)]
-    struct TestCpu {
+    pub(super) struct TestCpu {
         ax: u16,
         bx: u16,
         cx: u16,
@@ -567,7 +603,8 @@ mod tests {
         }
     }
 
-    fn test_bus() -> AtBus<NoTrace> {
+    /// Builds a bus over the HLE stub ROM set.
+    pub(super) fn test_bus() -> AtBus<NoTrace> {
         AtBus::new(
             50_000_000,
             8 * 1024 * 1024,
@@ -1064,7 +1101,9 @@ mod tests {
         cpu.set_sp(0x7BF6);
         cpu.set_ss(0x0000);
 
-        bus.bios.write_trap_port(0xF2);
+        // The boot read of an empty drive ended with a time-out.
+        write_bus_word(&mut bus, 0x7BF8, 0x8000);
+        bus.bios.write_trap_port(BOOT_SECTOR_VECTOR);
         bus.execute_bios_hle(&mut cpu);
 
         // No bootable media: the fabricated IRET frame must land in the
@@ -1077,7 +1116,8 @@ mod tests {
     }
 
     /// Runs one trapped INT 13h with the saved `ax` and `dx`, CX = `cx` and
-    /// the buffer at 0000:8000. Returns the status in AH.
+    /// the buffer at 0000:8000. A call that the handler asks for runs its steps.
+    /// Returns the status in AH.
     fn run_int13h(bus: &mut AtBus<NoTrace>, ax: u16, cx: u16, dx: u16) -> u8 {
         let mut cpu = TestCpu::default();
         cpu.set_sp(0x7BF6);
@@ -1090,6 +1130,9 @@ mod tests {
         write_bus_word(bus, 0x7BFE, 0x0202);
         bus.bios.write_trap_port(0x13);
         bus.execute_bios_hle(&mut cpu);
+        if cpu.flags() & FLAGS_CARRY != 0 {
+            run_floppy_call(bus, &mut cpu, 0x13);
+        }
         cpu.ah()
     }
 
@@ -1102,15 +1145,29 @@ mod tests {
     ) {
         write_bus_word(bus, 0x78, 0x7000);
         write_bus_word(bus, 0x7A, 0x0000);
-        bus.write_byte(0x7003, sector_size_code);
-        bus.write_byte(0x7004, last_sector);
-        bus.write_byte(0x7008, 0xE5);
+        let table = [
+            0xDF,
+            0x02,
+            0x25,
+            sector_size_code,
+            last_sector,
+            0x1B,
+            0xFF,
+            0x54,
+            0xE5,
+            0x0F,
+            0x08,
+        ];
+        for (offset, byte) in table.into_iter().enumerate() {
+            bus.write_byte(0x7000 + offset as u32, byte);
+        }
     }
 
     /// Formats cylinder 1 of a disk of `size` bytes, then writes, verifies and
     /// reads its last sector.
     fn check_floppy_track(size: usize, sector_size_code: u8, last_sector: u8) {
         let mut bus = test_bus();
+        bus.initialize_post_boot_state();
         let image = device::floppy::FloppyImage::from_img_bytes(&vec![0u8; size])
             .expect("valid floppy image");
         bus.insert_floppy(0, image, None).expect("insert succeeds");
@@ -1170,6 +1227,7 @@ mod tests {
     #[test]
     fn int13h_floppy_transfers_report_floppy_activity() {
         let mut bus = test_bus();
+        bus.initialize_post_boot_state();
         let image = device::floppy::FloppyImage::from_img_bytes(&vec![0u8; 1_474_560])
             .expect("valid 1.44 MB image");
         bus.insert_floppy(0, image, None).expect("insert succeeds");
@@ -1220,33 +1278,6 @@ mod tests {
         assert!(bus.take_drive_activity().is_idle());
     }
 
-    /// Runs the HLE bootstrap with the trap frame at 0000:7BF6.
-    fn run_bootstrap(bus: &mut AtBus<NoTrace>) {
-        let mut cpu = TestCpu::default();
-        cpu.set_sp(0x7BF6);
-        cpu.set_ss(0x0000);
-        bus.hle_bootstrap(&mut cpu);
-    }
-
-    #[test]
-    fn bootstrap_floppy_read_reports_floppy_activity() {
-        let mut bus = test_bus();
-        let image = device::floppy::FloppyImage::from_img_bytes(&vec![0x5A; 1_474_560])
-            .expect("valid 1.44 MB image");
-        bus.insert_floppy(0, image, None).expect("insert succeeds");
-        bus.set_boot_device(AtBootDevice::FloppyFirst);
-
-        run_bootstrap(&mut bus);
-        assert_eq!(bus.read_byte(0x7C00), 0x5A);
-        assert_eq!(
-            bus.take_drive_activity(),
-            DriveActivity {
-                floppy: true,
-                ..DriveActivity::default()
-            }
-        );
-    }
-
     #[test]
     fn bootstrap_hard_disk_read_reports_hard_disk_activity() {
         let mut bus = test_bus();
@@ -1257,7 +1288,11 @@ mod tests {
         bus.insert_hdd(0, image, None).expect("insert succeeds");
         bus.set_boot_device(AtBootDevice::HddFirst);
 
-        run_bootstrap(&mut bus);
+        let mut cpu = TestCpu::default();
+        cpu.set_sp(0x7BFA);
+        cpu.set_ss(0x0000);
+        bus.hle_bootstrap(&mut cpu);
+        assert_eq!(cpu.flags() & FLAGS_CARRY, 0, "no diskette read follows");
         assert_eq!(bus.read_byte(0x7DFE), 0x55);
         assert_eq!(
             bus.take_drive_activity(),

@@ -26,19 +26,44 @@ BIOS_CODE_SEG   equ 0xF000      ; BIOS code segment (0xF000:0000 = physical 0xF0
 ; Pseudo-vector IDs for non-interrupt HLE entry points (>= 0xF0).
 VEC_POST        equ 0xF0        ; POST: full post-boot state initialization
 VEC_BOOTSTRAP   equ 0xF2        ; Bootstrap: load and execute boot sector
+VEC_BOOT_SECTOR equ 0xF3        ; Bootstrap: result of the diskette boot read
+VEC_FLOPPY_STEP equ 0xF4        ; Next step of an INT 13h diskette call
+
+DISKETTE_PARAMETER_VECTOR equ 0x1E * 4 ; IVT address of INT 1Eh
+
+BOOT_SECTOR_OFFSET    equ 0x7C00 ; Offset of the boot sector in segment 0
+FLOPPY_BOOT_ATTEMPTS  equ 4      ; Attempts to read the diskette boot sector
+FLOPPY_STATUS_TIMEOUT equ 0x80   ; INT 13h status of a drive without an answer
 
 ; --- HLE interrupt stub macro ---
 ;
 ; Each stub saves AX/DX (clobbered by the trap OUT), writes the vector number
 ; to the trap port, and IRETs. The Rust HLE handler restores the original AX/DX
 ; from the stack before processing, then reads/writes CPU registers directly.
+; hle_trap holds the part before the IRET.
 
-%macro hle_stub 1               ; %1 = vector number
+%macro hle_trap 1               ; %1 = vector number
     push ax
     push dx
     mov  dx, TRAP_PORT
     mov  al, %1
     out  dx, al
+%endmacro
+
+%macro hle_stub 1               ; %1 = vector number
+    hle_trap %1
+    iret
+%endmacro
+
+; --- Bootstrap stub macro ---
+;
+; The INT 1Eh vector points to the ROM table during the bootstrap. CF set after
+; the trap asks for the boot sector of the first diskette drive.
+
+%macro bootstrap_stub 1         ; %1 = vector number
+    call select_rom_parameter_table
+    hle_trap %1
+    jc   read_floppy_boot_sector
     iret
 %endmacro
 
@@ -167,13 +192,32 @@ int_05h_handler:    hle_stub 0x05   ; Print screen
 int_10h_handler:    hle_stub 0x10   ; Video services
 int_11h_handler:    hle_stub 0x11   ; Equipment list
 int_12h_handler:    hle_stub 0x12   ; Memory size
-int_13h_handler:    hle_stub 0x13   ; Disk services
 int_14h_handler:    hle_stub 0x14   ; Serial services
 int_16h_handler:    hle_stub 0x16   ; Keyboard services
 int_17h_handler:    hle_stub 0x17   ; Printer services
-int_19h_handler:    hle_stub 0x19   ; Bootstrap loader re-entry
+int_19h_handler:    bootstrap_stub 0x19 ; Bootstrap loader re-entry
 int_1ah_handler:    hle_stub 0x1A   ; Time services
-int_40h_handler:    hle_stub 0x40   ; Diskette services alias
+
+; INT 13h (disk services) and INT 40h (diskette services): the trap returns with
+; CF clear when the call is complete. CF set starts a diskette call that runs in
+; steps. The stub pushes the interrupt number and the interpreter of the include
+; file runs the call.
+int_13h_handler:
+    hle_trap 0x13
+    jc   .steps
+    iret
+.steps:
+    push word 0x13
+    jmp  floppy_call_run
+
+int_40h_handler:
+    hle_trap 0x40
+    jc   .steps
+    iret
+.steps:
+    push word 0x40
+
+%include "floppy_script.inc"
 
 ; INT 15h: AH=86h (wait) busy-waits in asm on the port 0x61 bit-4 refresh
 ; toggle because Rust cannot pass guest time inside one trap. Everything else
@@ -290,9 +334,46 @@ cold_entry:
     xor  ax, ax
     mov  ss, ax
     mov  sp, 0x7BFA
-    hle_stub VEC_POST
+    bootstrap_stub VEC_POST
 
-bootstrap_entry:    hle_stub VEC_BOOTSTRAP
+bootstrap_entry:    bootstrap_stub VEC_BOOTSTRAP
+
+; Points INT 1Eh to the diskette parameter table of the ROM. Keeps the registers.
+select_rom_parameter_table:
+    push ax
+    push ds
+    xor  ax, ax
+    mov  ds, ax
+    mov  word [DISKETTE_PARAMETER_VECTOR], int1eh_parameter_table
+    mov  word [DISKETTE_PARAMETER_VECTOR + 2], BIOS_CODE_SEG
+    pop  ds
+    pop  ax
+    ret
+
+; --- Diskette boot sector read ---
+; Reads the boot sector of drive 0 through INT 13h. A reset comes before each
+; attempt. A time-out ends the attempts at once. The last trap gets the result in
+; AH and rewrites the IRET frame.
+
+read_floppy_boot_sector:
+    mov  si, FLOPPY_BOOT_ATTEMPTS
+.attempt:
+    xor  ax, ax                     ; AH=00h: reset
+    mov  es, ax
+    mov  dx, ax
+    int  0x13
+    jc   .end
+    mov  ax, 0x0201                 ; AH=02h: read one sector
+    mov  bx, BOOT_SECTOR_OFFSET
+    mov  cx, 0x0001
+    int  0x13
+    jnc  .end
+    cmp  ah, FLOPPY_STATUS_TIMEOUT
+    je   .end
+    dec  si
+    jnz  .attempt
+.end:
+    hle_stub VEC_BOOT_SECTOR
 
 ; --- Boot failure halt loop ---
 ; The Rust bootstrap retargets the IRET frame here when no bootable media is
