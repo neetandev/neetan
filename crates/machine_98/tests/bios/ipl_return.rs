@@ -525,30 +525,36 @@ fn ipl_retf_does_not_boot_the_next_device() {
 }
 
 #[test]
-fn no_ipl_boots_hle_dos() {
+fn no_ipl_boots_hle_dos_with_the_text_display_on() {
     let mut machine = create_machine_ra();
     assert_hle_dos_prompt(&mut machine, "RA auto");
+    assert_text_display_on(&machine.inspection_state(), "RA auto");
 
     let mut machine = create_machine_vm();
     machine.bus.set_boot_device(BootDevice::Fdd1);
     assert_hle_dos_prompt(&mut machine, "VM fdd1");
+    assert_text_display_on(&machine.inspection_state(), "VM fdd1");
 
     let mut machine = create_machine_pc9821as();
     machine.bus.set_boot_device(BootDevice::Hdd1);
     assert_hle_dos_prompt(&mut machine, "9821AS hdd1");
+    assert_text_display_on(&machine.inspection_state(), "9821AS hdd1");
 
     let mut machine = create_machine_vx();
     machine.bus.insert_floppy(0, make_halt_boot_disk(), None);
     machine.bus.set_boot_device(BootDevice::Dos);
     assert_hle_dos_prompt(&mut machine, "VX dos");
+    assert_text_display_on(&machine.inspection_state(), "VX dos");
 
     let mut machine = create_machine_f();
     machine.bus.insert_floppy(0, make_halt_boot_disk(), None);
     machine.bus.set_boot_device(BootDevice::Fdd2);
     assert_hle_dos_prompt(&mut machine, "F fdd2");
+    assert_text_display_on(&machine.inspection_state(), "F fdd2");
 
     let mut machine = create_machine_pc9821as();
     machine.bus.insert_hdd(0, make_halt_boot_ide_hdd(), None);
     machine.bus.set_boot_device(BootDevice::Hdd2);
     assert_hle_dos_prompt(&mut machine, "9821AS hdd2");
+    assert_text_display_on(&machine.inspection_state(), "9821AS hdd2");
 }
