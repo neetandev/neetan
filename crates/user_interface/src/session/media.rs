@@ -150,7 +150,7 @@ impl Session {
 
     /// Opens the media dialog on the tab of `drive`, switches to that tab or
     /// closes the dialog when it shows that tab already. An open help overlay
-    /// gives way to the media dialog.
+    /// gives way to the media dialog. A message reports a missing drive.
     pub(super) fn media_hotkey(&mut self, drive: Drive, host: &mut Host) {
         if !host.gui_available() {
             return;
@@ -172,6 +172,7 @@ impl Session {
             HotkeyAction::Close => self.close_overlay(host),
             HotkeyAction::Unavailable => {
                 info!("This machine has no {} drive", drive.log_name());
+                self.show_unavailable_shortcut();
             }
         }
     }

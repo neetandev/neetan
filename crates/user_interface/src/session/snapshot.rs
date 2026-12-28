@@ -9,6 +9,7 @@ use save_state::{MachineStateBlob, MediaKind, MediaMismatch, MediaSlot, SaveStat
 use super::{
     Session,
     disk_change::DiskChange,
+    hotkey_message::HotkeyMessage,
     removable_media::{
         RemovableMediaAction, RemovableMediaRollback, RemovableMediaSelection,
         RemovableMediaTransaction, apply_media_and_state_transactionally,
@@ -24,8 +25,12 @@ impl Session {
             Ok(snapshot) => {
                 self.runtime_snapshot = Some(snapshot);
                 info!("Quick save captured");
+                self.show_message(HotkeyMessage::QuickSaveCreated);
             }
-            Err(error) => warn!("Quick save failed: {error}"),
+            Err(error) => {
+                warn!("Quick save failed: {error}");
+                self.show_message(HotkeyMessage::QuickSaveFailed);
+            }
         }
     }
 
@@ -176,11 +181,29 @@ impl Session {
         })
     }
 
-    /// Restores the runtime snapshot and resumes the audio.
+    /// Restores the runtime snapshot and resumes the audio. A pending write of
+    /// a floppy disk cancels the quick load and opens the error dialog.
     pub(super) fn quick_load(&mut self, host: &mut Host) {
+        if self.load_runtime_snapshot() {
+            self.update_joystick(host);
+            self.last_emulation_tick = Instant::now();
+            self.set_fast_forward(false, host);
+            host.audio_engine.reset_buffer();
+            host.audio_engine.resume();
+        } else {
+            self.show_cancelled_change(DiskChange::QuickLoad, host);
+        }
+    }
+
+    /// Restores the runtime snapshot and passes the held mouse buttons to the
+    /// machine. Returns whether the machine has the state of the snapshot. A
+    /// message reports the result, except for a quick load that a pending write
+    /// of a floppy disk cancels.
+    fn load_runtime_snapshot(&mut self) -> bool {
         let Some(snapshot) = self.runtime_snapshot.take() else {
             warn!("Quick load ignored because no runtime snapshot exists");
-            return;
+            self.show_message(HotkeyMessage::QuickSaveMissing);
+            return false;
         };
         let restore_result = self.restore_runtime_snapshot(&snapshot);
         self.runtime_snapshot = Some(snapshot);
@@ -197,16 +220,16 @@ impl Session {
                     self.mouse_right,
                     self.mouse_middle,
                 );
-                self.update_joystick(host);
-                self.last_emulation_tick = Instant::now();
-                self.set_fast_forward(false, host);
-                host.audio_engine.reset_buffer();
-                host.audio_engine.resume();
                 info!("Quick load restored");
+                self.show_message(HotkeyMessage::QuickSaveLoaded);
+                true
             }
             Err(error) => {
                 warn!("Quick load failed: {error}");
-                self.show_cancelled_change(DiskChange::QuickLoad, host);
+                if self.cancelled_flush.is_none() {
+                    self.show_message(HotkeyMessage::QuickLoadFailed);
+                }
+                false
             }
         }
     }
@@ -220,8 +243,11 @@ mod tests {
         ResourceIdentity,
     };
 
-    use super::super::test_support::{
-        CallLog, FakeMachine, empty_state, fake_machine, floppy_entries, session_with,
+    use crate::session::{
+        hotkey_message::HotkeyMessage,
+        test_support::{
+            CallLog, FakeMachine, empty_state, fake_machine, floppy_entries, session_with,
+        },
     };
 
     /// The difference of a snapshot without a disk to a machine with a disk in drive 1.
@@ -243,8 +269,42 @@ mod tests {
             .unwrap()
     }
 
+    /// Verifies that the quick save and the quick load show their result.
+    #[test]
+    fn the_quick_save_and_the_quick_load_show_their_result() {
+        let mut session = session_with(fake_machine(&CallLog::default()));
+        assert!(!session.load_runtime_snapshot());
+        assert_eq!(
+            session.last_message(),
+            Some(HotkeyMessage::QuickSaveMissing)
+        );
+        session.quick_save();
+        assert_eq!(
+            session.last_message(),
+            Some(HotkeyMessage::QuickSaveCreated)
+        );
+        assert!(session.load_runtime_snapshot());
+        assert_eq!(session.last_message(), Some(HotkeyMessage::QuickSaveLoaded));
+    }
+
+    /// Verifies that a failed quick save and a failed quick load show their failure.
+    #[test]
+    fn a_failed_quick_save_and_a_failed_quick_load_show_their_failure() {
+        let mut session = session_with(FakeMachine {
+            fails_states: true,
+            ..fake_machine(&CallLog::default())
+        });
+        session.quick_save();
+        assert_eq!(session.last_message(), Some(HotkeyMessage::QuickSaveFailed));
+        session.runtime_snapshot = Some(empty_state());
+        assert!(!session.load_runtime_snapshot());
+        assert_eq!(session.last_message(), Some(HotkeyMessage::QuickLoadFailed));
+        assert!(session.runtime_snapshot.is_some());
+    }
+
     /// Verifies that a pending write cancels a quick load that changes a floppy disk before any
-    /// medium changes, and that the quick load ejects the disk after a successful write.
+    /// medium changes and shows no message, and that the quick load ejects the disk after a
+    /// successful write.
     #[test]
     fn a_pending_write_cancels_a_quick_load_with_a_floppy_change() {
         const MESSAGE: &str = "floppy image /games/a.d88 could not be written";
@@ -257,12 +317,17 @@ mod tests {
             };
             machine.pending_floppies.set([pending_write, None]);
             let mut session = session_with(machine);
+            session.runtime_snapshot = Some(empty_state());
             session.fdd1_entries = floppy_entries(&folder, ["a.d88", "b.d88"]);
             session.fdd1_index = Some(0);
 
-            let result = session.restore_runtime_snapshot(&empty_state());
+            let is_loaded = session.load_runtime_snapshot();
             let is_cancelled = pending_write.is_some();
-            assert_eq!(result.is_err(), is_cancelled);
+            assert_eq!(is_loaded, !is_cancelled);
+            assert_eq!(
+                session.last_message(),
+                is_loaded.then_some(HotkeyMessage::QuickSaveLoaded)
+            );
             assert_eq!(session.cancelled_flush.is_some(), is_cancelled);
             assert_eq!(session.fdd1_index.is_some(), is_cancelled);
             assert_eq!(log.borrow().contains(&"eject floppy 0"), !is_cancelled);

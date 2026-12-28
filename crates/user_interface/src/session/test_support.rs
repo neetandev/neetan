@@ -47,6 +47,8 @@ pub(super) struct FakeMachine {
     /// The pending write of the disk in each floppy drive. An insert and an
     /// eject lose it.
     pub(super) pending_floppies: Rc<Cell<[Option<&'static str>; 2]>>,
+    /// Whether the capture and the restore of a state fail.
+    pub(super) fails_states: bool,
     /// The media difference that the next restore of a state finds.
     pub(super) media_mismatch: Option<MediaMismatch>,
     /// The drive activity since the last take.
@@ -92,10 +94,16 @@ impl FakeMachine {
 
 impl Machine for FakeMachine {
     fn capture_state(&mut self) -> Result<MachineStateBlob, SaveStateError> {
+        if self.fails_states {
+            return Err(SaveStateError::Unsupported);
+        }
         Ok(empty_state())
     }
 
     fn restore_state(&mut self, _blob: &MachineStateBlob) -> Result<(), SaveStateError> {
+        if self.fails_states {
+            return Err(SaveStateError::Unsupported);
+        }
         match self.media_mismatch.take() {
             Some(mismatch) => Err(SaveStateError::MediaMismatch(mismatch)),
             None => Ok(()),
@@ -324,6 +332,7 @@ pub(super) fn fake_machine(log: &CallLog) -> FakeMachine {
         hard_disk_flush_error: None,
         floppy_flush_error: None,
         pending_floppies: Rc::default(),
+        fails_states: false,
         media_mismatch: None,
         drive_activity: DriveActivity::default(),
         floppies_inserted: [false; 2],

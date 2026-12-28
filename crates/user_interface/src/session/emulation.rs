@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use common::{Machine, info, warn};
 use device::floppy::file::insert_floppy_from_path;
 
-use super::{Session, SessionExit, disk_change::DiskChange};
+use super::{Session, SessionExit, disk_change::DiskChange, hotkey_message::HotkeyMessage};
 use crate::{
     host::Host,
     machines::{initialize_machine, sdl_host_date_time_source},
@@ -36,17 +36,28 @@ impl Session {
         self.machine.tick_text_extractor();
     }
 
+    /// Replaces the machine with a new one. The keys, mouse buttons and
+    /// joystick controls the host holds stay held on the new machine. A pending
+    /// write of a floppy disk cancels the reset and opens the error dialog.
+    pub(super) fn hard_reset(&mut self, host: &mut Host) {
+        if self.replace_machine() {
+            self.update_joystick(host);
+            host.audio_engine.reset_buffer();
+        } else {
+            self.show_cancelled_change(DiskChange::HardReset, host);
+        }
+    }
+
     /// Flushes the media of the machine, creates the machine again and
     /// inserts the current image of every drive. An empty drive stays empty.
-    /// The new machine takes over the battery-backed memory.
-    /// The keys, mouse buttons and joystick controls the host holds stay held
-    /// on the new machine. A pending write of a floppy disk cancels the reset and
-    /// opens the error dialog.
-    pub(super) fn hard_reset(&mut self, host: &mut Host) {
+    /// The new machine takes over the battery-backed memory, the held keys and
+    /// the held mouse buttons. Returns whether the new machine is in place. A
+    /// message reports the result, except for a reset that a pending write of a
+    /// floppy disk cancels.
+    fn replace_machine(&mut self) -> bool {
         if let Err(error) = self.flush_media_before_reset() {
             warn!("Hard reset cancelled: {error}");
-            self.show_cancelled_change(DiskChange::HardReset, host);
-            return;
+            return false;
         }
 
         let mut machine = match initialize_machine(
@@ -57,7 +68,8 @@ impl Session {
             Ok(machine) => machine,
             Err(error) => {
                 warn!("Hard reset failed to re-create the machine: {error:#}");
-                return;
+                self.show_message(HotkeyMessage::HardResetFailed);
+                return false;
             }
         };
 
@@ -76,9 +88,9 @@ impl Session {
             .press_held_keys(self.machine.as_mut());
         self.machine
             .set_mouse_buttons(self.mouse_left, self.mouse_right, self.mouse_middle);
-        self.update_joystick(host);
-        host.audio_engine.reset_buffer();
         info!("Hard reset complete");
+        self.show_message(HotkeyMessage::HardResetComplete);
+        true
     }
 
     /// Gives `machine` the battery-backed memory of the current machine.
@@ -246,7 +258,7 @@ mod tests {
     use common::temporary::TemporaryFolder;
 
     use super::super::test_support::{CallLog, fake_machine, floppy_entries, session_with};
-    use crate::media_dialog::ImageEntry;
+    use crate::{media_dialog::ImageEntry, session::hotkey_message::HotkeyMessage};
 
     /// A session with two images for each drive and the second image of each
     /// drive as the current one. The folder holds the floppy images.
@@ -308,6 +320,41 @@ mod tests {
         let expected = CPU_CLOCK_HZ * 3_600;
         assert!(stepped_cycles.abs_diff(expected) <= 1, "{stepped_cycles}");
         assert_eq!(ran_cycles.get(), stepped_cycles);
+    }
+
+    /// Verifies that a completed hard reset shows its message.
+    #[cfg(feature = "pc98")]
+    #[test]
+    fn a_new_machine_shows_the_completed_hard_reset() {
+        let mut session = session_with(fake_machine(&CallLog::default()));
+        assert!(session.replace_machine());
+        assert_eq!(
+            session.last_message(),
+            Some(HotkeyMessage::HardResetComplete)
+        );
+    }
+
+    /// Verifies that a hard reset without a new machine shows its failure.
+    #[test]
+    fn a_machine_that_cannot_be_created_shows_the_failed_hard_reset() {
+        let folder = TemporaryFolder::new("session_hard_reset");
+        let mut session = session_with(fake_machine(&CallLog::default()));
+        session.config.hdd1 = Some(folder.path().join("missing.hdi"));
+        assert!(!session.replace_machine());
+        assert_eq!(session.last_message(), Some(HotkeyMessage::HardResetFailed));
+    }
+
+    /// Verifies that the error dialog alone reports a hard reset that a pending write cancels.
+    #[test]
+    fn a_cancelled_hard_reset_shows_no_message() {
+        let machine = fake_machine(&CallLog::default());
+        machine
+            .pending_floppies
+            .set([Some("floppy image /games/a.d88 could not be written"), None]);
+        let mut session = session_with(machine);
+        assert!(!session.replace_machine());
+        assert!(session.cancelled_flush.is_some());
+        assert_eq!(session.last_message(), None);
     }
 
     /// Verifies that the new machine takes over the battery-backed memory.

@@ -1,4 +1,4 @@
-//! The message of a hotkey over the running game: the new state in the language of the user.
+//! The message of a hotkey over the running game: its result in the language of the user.
 
 mod scene;
 
@@ -10,7 +10,7 @@ use std::{
 use common::LineDoubling;
 use i18n::Catalog;
 
-use super::{Session, game_scene::fading_intensity};
+use super::{SelectedJoystick, Session, game_scene::fading_intensity};
 use crate::{
     config::ScalingMode,
     texts::{CatalogText, hotkey_message},
@@ -22,7 +22,7 @@ const HOLD: Duration = Duration::from_millis(1500);
 /// The time a message fades out after the hold.
 const FADE: Duration = Duration::from_millis(300);
 
-/// The state that a hotkey selected.
+/// The result of a hotkey.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HotkeyMessage {
     /// Whether the CRT effect is on.
@@ -33,6 +33,28 @@ pub(super) enum HotkeyMessage {
     CompositePhase(u32),
     /// The line doubling mode.
     LineDoubling(LineDoubling),
+    /// Whether the window captures the mouse.
+    MouseCapture(bool),
+    /// Joystick 2 uses the port of the mouse and blocks the mouse capture.
+    MouseBlocked,
+    /// The selected joystick.
+    Joystick(SelectedJoystick),
+    /// The hard reset created the machine again.
+    HardResetComplete,
+    /// The hard reset could not create the machine.
+    HardResetFailed,
+    /// The quick save holds the state of the machine.
+    QuickSaveCreated,
+    /// The machine did not give its state to the quick save.
+    QuickSaveFailed,
+    /// The machine has the state of the quick save.
+    QuickSaveLoaded,
+    /// The machine did not take the state of the quick save.
+    QuickLoadFailed,
+    /// No quick save exists for the quick load.
+    QuickSaveMissing,
+    /// The hotkey has no function on the machine or the backend.
+    ShortcutUnavailable,
 }
 
 impl CatalogText for HotkeyMessage {
@@ -48,6 +70,20 @@ impl CatalogText for HotkeyMessage {
             Self::LineDoubling(LineDoubling::Auto) => hotkey_message::LINE_DOUBLING_AUTO,
             Self::LineDoubling(LineDoubling::On) => hotkey_message::LINE_DOUBLING_ON,
             Self::LineDoubling(LineDoubling::Off) => hotkey_message::LINE_DOUBLING_OFF,
+            Self::MouseCapture(true) => hotkey_message::MOUSE_CAPTURED,
+            Self::MouseCapture(false) => hotkey_message::MOUSE_RELEASED,
+            Self::MouseBlocked => hotkey_message::MOUSE_BLOCKED,
+            Self::Joystick(joystick) => {
+                return catalog.write(out, hotkey_message::joystick(&joystick.number()));
+            }
+            Self::HardResetComplete => hotkey_message::HARD_RESET_COMPLETE,
+            Self::HardResetFailed => hotkey_message::HARD_RESET_FAILED,
+            Self::QuickSaveCreated => hotkey_message::QUICK_SAVE_CREATED,
+            Self::QuickSaveFailed => hotkey_message::QUICK_SAVE_FAILED,
+            Self::QuickSaveLoaded => hotkey_message::QUICK_SAVE_LOADED,
+            Self::QuickLoadFailed => hotkey_message::QUICK_LOAD_FAILED,
+            Self::QuickSaveMissing => hotkey_message::QUICK_SAVE_MISSING,
+            Self::ShortcutUnavailable => hotkey_message::SHORTCUT_UNAVAILABLE,
         };
         out.write_str(catalog.text(key))
     }
@@ -89,6 +125,14 @@ impl Session {
         self.message_latch.record(message, Instant::now());
     }
 
+    /// Shows that the hotkey has no function. An open overlay suppresses the message, which would
+    /// otherwise appear after a quick close of the overlay.
+    pub(super) fn show_unavailable_shortcut(&mut self) {
+        if self.overlay.is_none() {
+            self.show_message(HotkeyMessage::ShortcutUnavailable);
+        }
+    }
+
     /// The message of the last hotkey at `now`. An open overlay hides it.
     pub(crate) fn hotkey_message(&self, now: Instant) -> Option<VisibleMessage> {
         if self.overlay.is_some() {
@@ -117,7 +161,7 @@ impl Session {
 
 /// Every message of the hotkeys.
 #[cfg(test)]
-const ALL_MESSAGES: [HotkeyMessage; 12] = [
+const ALL_MESSAGES: [HotkeyMessage; 25] = [
     HotkeyMessage::CrtEffect(true),
     HotkeyMessage::CrtEffect(false),
     HotkeyMessage::Scaling(ScalingMode::Nearest),
@@ -130,6 +174,19 @@ const ALL_MESSAGES: [HotkeyMessage; 12] = [
     HotkeyMessage::LineDoubling(LineDoubling::Auto),
     HotkeyMessage::LineDoubling(LineDoubling::On),
     HotkeyMessage::LineDoubling(LineDoubling::Off),
+    HotkeyMessage::MouseCapture(true),
+    HotkeyMessage::MouseCapture(false),
+    HotkeyMessage::MouseBlocked,
+    HotkeyMessage::Joystick(SelectedJoystick::First),
+    HotkeyMessage::Joystick(SelectedJoystick::Second),
+    HotkeyMessage::HardResetComplete,
+    HotkeyMessage::HardResetFailed,
+    HotkeyMessage::QuickSaveCreated,
+    HotkeyMessage::QuickSaveFailed,
+    HotkeyMessage::QuickSaveLoaded,
+    HotkeyMessage::QuickLoadFailed,
+    HotkeyMessage::QuickSaveMissing,
+    HotkeyMessage::ShortcutUnavailable,
 ];
 
 #[cfg(test)]
@@ -203,7 +260,24 @@ mod tests {
     }
 
     #[test]
-    fn every_message_names_the_new_state() {
+    fn an_open_overlay_suppresses_the_unavailable_shortcut() {
+        let log = CallLog::default();
+        let mut session = session_with(fake_machine(&log));
+        session.overlay = Some(SessionOverlay::Help(Box::new(HelpOverlay::new(
+            HotkeyList::new(),
+        ))));
+        session.show_unavailable_shortcut();
+        assert_eq!(session.last_message(), None);
+        session.overlay = None;
+        session.show_unavailable_shortcut();
+        assert_eq!(
+            session.last_message(),
+            Some(HotkeyMessage::ShortcutUnavailable)
+        );
+    }
+
+    #[test]
+    fn every_message_names_the_result_of_the_hotkey() {
         let texts = |catalog| ALL_MESSAGES.map(|message| in_catalog(catalog, &message).to_string());
         assert_eq!(
             texts(english()),
@@ -220,6 +294,19 @@ mod tests {
                 "Line doubling: auto",
                 "Line doubling: on",
                 "Line doubling: off",
+                "Mouse: captured",
+                "Mouse: released",
+                "Mouse: blocked by joystick 2",
+                "Joystick: 1",
+                "Joystick: 2",
+                "Hard reset complete",
+                "Hard reset failed",
+                "Quick save created",
+                "Quick save failed",
+                "Quick save loaded",
+                "Quick load failed",
+                "No quick save exists",
+                "Shortcut not available",
             ]
         );
         assert_eq!(texts(german())[9], "Zeilenverdopplung: automatisch");
