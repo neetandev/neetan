@@ -263,7 +263,7 @@ pub const IDTR_CACHE: usize = 6;
 pub const TR_CACHE: usize = 7;
 
 /// Limit of a real mode segment and of the interrupt table in the reset state. Reset word 00E
-/// and [HRM87] Table 3-6 p.3-66 give this value, and [HAR] p.16 gives 03FF for the interrupt
+/// and [HRM87] Table 3-6 p.3-67 give this value, and [HAR] p.16 gives 03FF for the interrupt
 /// table.
 const REAL_MODE_LIMIT: u16 = 0xFFFF;
 

@@ -89,7 +89,7 @@ fn stack_word(bus: &SystemBus, offset: u16) -> u16 {
     bus.word(linear(STACK_SEGMENT, offset))
 }
 
-/// [HRM87] p.3-67 and Table 3-6 p.3-66: after RESET the CPU runs in real mode and fetches its
+/// [HRM87] p.3-67 and Table 3-6 p.3-67: after RESET the CPU runs in real mode and fetches its
 /// first instruction at FFFFF0 with CS F000 and IP FFF0. `reset` runs the RESET pulse and the
 /// reset routine without bus cycles. The first bus access is that fetch, with its Ts in the
 /// first clock of the run and the access in its Tc.
@@ -114,7 +114,7 @@ fn reset_through_the_trait_fetches_the_first_instruction_at_ffff0() {
     );
 }
 
-/// RESET clears PE, and MSW reads FFF0, [HRM87] Table 3-6 p.3-66. The GP registers keep their
+/// RESET clears PE, and MSW reads FFF0, [HRM87] Table 3-6 p.3-67. The GP registers keep their
 /// values.
 #[test]
 fn reset_clears_protection_enable_and_keeps_the_general_registers() {

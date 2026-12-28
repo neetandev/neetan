@@ -51,11 +51,11 @@ const FIELD_VALUE_COUNT: usize = 128;
 
 /// Microcode address of the RESET routine.
 const RESET_ENTRY: u16 = 0x000;
-/// Machine status word after RESET, [HRM87] Table 3-6 p.3-66.
+/// Machine status word after RESET, [HRM87] Table 3-6 p.3-67.
 const RESET_MACHINE_STATUS: u16 = 0xFFF0;
-/// Flags after RESET, [HRM87] Table 3-6 p.3-66.
+/// Flags after RESET, [HRM87] Table 3-6 p.3-67.
 const RESET_FLAGS: u16 = 0x0002;
-/// CS base after RESET, [HRM87] Table 3-6 p.3-66.
+/// CS base after RESET, [HRM87] Table 3-6 p.3-67.
 const RESET_CODE_BASE: u32 = 0xFF_0000;
 /// Idle clocks between the release of RESET and word 000 of the RESET routine. The value fills
 /// the minimum of [HRM87] p.3-67: the first code fetch starts after 19 processor clocks. The
@@ -276,7 +276,7 @@ impl Intel286 {
     /// The registers keep their values except MSW, FLAGS, CPL, the CS base and the access rights
     /// of ES, SS and DS. The bus, the queues, the event latches and the instruction state clear.
     /// The pins take the levels of [HRM87] Table 3-7 p.3-68. MSW FFF0, FLAGS 0002 and the CS
-    /// base FF0000 follow [HRM87] Table 3-6 p.3-66. CPL 0 and the valid segments follow its
+    /// base FF0000 follow [HRM87] Table 3-6 p.3-67. CPL 0 and the valid segments follow its
     /// p.3-65. The microcode writes FLAGS, the selectors and the other cache fields of Table 3-6
     /// itself. These hardware effects are assumed: the real mode FLAGS write of word 001 keeps
     /// IOPL and NT, and the real mode UPPER write of word 007 keeps the CS base. The prefetch

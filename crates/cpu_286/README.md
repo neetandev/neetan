@@ -64,11 +64,6 @@ page is the number of its footer "Page N of 65", which equals the PDF page count
 - EXT bit: the fault tail adds EXT to the error code of every exception, since 53C sets latch 2
   for all of them. [PRM] p.9-5 gives EXT only for external events and the exception 7. A gate of
   exception 6 that is not present gives the error code 33 in the core and 32 in [PRM].
-- Reset state: no word of 000 to 014 writes MSW or CPL, and RESET presets them from
-  [HRM87] Table 3-6 p.3-66 (`assumed`). The CS base bits 23 to 16 keep the preset FF, since the
-  real mode UPPER write of word 007 leaves the base byte (`assumed`). Word 007 leaves the CS access
-  rights F0 (DPL 3), where [HRM87] p.3-65 gives privilege level 0. Word 00E and [HRM87] give the
-  IDT limit FFFF, where [HAR] p.16 gives 03FF.
 - Delivery checks: the gate offset beyond the code limit faults at the code fetch of the handler,
   after the pushes. A stack without room faults at the first push beyond the limit. [PRM] INT
   checks both before the pushes. The IDT limit check covers only the words that the delivery reads
