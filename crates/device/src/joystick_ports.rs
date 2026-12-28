@@ -24,8 +24,6 @@ const LINE_TRIGGER_2: u8 = 0x20;
 
 /// Port B bit that selects joystick 1 (0) or joystick 2 (1).
 const SELECT_JOYSTICK_2: u8 = 0x40;
-/// Pin levels of port B while it is an input.
-const PORT_B_PULL_UP: u8 = 0xFF;
 /// Position of the IRQ setting in port A.
 const IRQ_SETTING_SHIFT: u8 = 6;
 
@@ -47,10 +45,10 @@ pub(crate) fn joystick_lines(state: JoystickState) -> u8 {
 /// Returns the pin levels of port A: the lines of the selected joystick and the IRQ setting.
 ///
 /// `connectors` holds the lines of each joystick connector of the board. A joystick without a
-/// connector is idle. `port_b_output` is the port B latch, or `None` while port B is an input.
-pub(crate) fn port_a_pins(irq_line: u8, connectors: &[u8], port_b_output: Option<u8>) -> u8 {
-    let port_b_pins = port_b_output.unwrap_or(PORT_B_PULL_UP);
-    let selected = usize::from(port_b_pins & SELECT_JOYSTICK_2 != 0);
+/// connector is idle. `port_b_latch` is the last value written to port B. It selects the joystick
+/// in both directions of port B, since sound drivers also write the direction bits of the mixer.
+pub(crate) fn port_a_pins(irq_line: u8, connectors: &[u8], port_b_latch: u8) -> u8 {
+    let selected = usize::from(port_b_latch & SELECT_JOYSTICK_2 != 0);
     let lines = connectors
         .get(selected)
         .copied()
@@ -90,7 +88,7 @@ mod tests {
     #[test]
     fn port_a_shows_the_irq_setting_in_the_upper_bits() {
         for (irq_line, value) in [(3, 0x3F), (13, 0x7F), (10, 0xBF), (12, 0xFF)] {
-            let pins = port_a_pins(irq_line, &[JOYSTICK_LINES_IDLE; 2], None);
+            let pins = port_a_pins(irq_line, &[JOYSTICK_LINES_IDLE; 2], 0x00);
             assert_eq!(pins, value, "IRQ {irq_line}");
         }
     }
@@ -99,22 +97,21 @@ mod tests {
     fn port_b_selects_the_connector() {
         const FIRST: u8 = 0x3E;
         const SECOND: u8 = 0x1F;
-        for (port_b_output, two_connectors, one_connector) in [
-            (Some(0x8F), FIRST, FIRST),
-            (Some(0x00), FIRST, FIRST),
-            (Some(0xBF), FIRST, FIRST),
-            (Some(0xCF), SECOND, JOYSTICK_LINES_IDLE),
-            (Some(0x40), SECOND, JOYSTICK_LINES_IDLE),
-            (None, SECOND, JOYSTICK_LINES_IDLE),
+        for (port_b_latch, two_connectors, one_connector) in [
+            (0x8F, FIRST, FIRST),
+            (0x00, FIRST, FIRST),
+            (0xBF, FIRST, FIRST),
+            (0xCF, SECOND, JOYSTICK_LINES_IDLE),
+            (0x40, SECOND, JOYSTICK_LINES_IDLE),
         ] {
             for (connectors, lines) in [
                 ([FIRST, SECOND].as_slice(), two_connectors),
                 ([FIRST].as_slice(), one_connector),
             ] {
                 assert_eq!(
-                    port_a_pins(3, connectors, port_b_output),
+                    port_a_pins(3, connectors, port_b_latch),
                     lines,
-                    "{port_b_output:?} {connectors:?}"
+                    "{port_b_latch:#04X} {connectors:?}"
                 );
             }
         }

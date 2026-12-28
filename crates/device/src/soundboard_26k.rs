@@ -171,14 +171,10 @@ impl Soundboard26k {
 
     /// Returns the pin levels of SSG port A.
     fn read_port_a(&self) -> u8 {
-        let chip = self.core.chip();
-        let port_b_output = chip
-            .io_port_is_output(SELECT_PORT)
-            .then(|| chip.io_output(SELECT_PORT));
         port_a_pins(
             self.state.irq_line,
             &self.state.joystick_lines,
-            port_b_output,
+            self.core.chip().io_output(SELECT_PORT),
         )
     }
 
