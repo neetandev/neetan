@@ -11,7 +11,7 @@
 
 use alloc::vec::Vec;
 
-use super::RenderInputsX68k;
+use super::{RenderInputsX68k, ScanModeX68k};
 
 /// Number of sprites evaluated per raster before the hardware stops drawing.
 const SPRITES_PER_RASTER_LIMIT: u32 = 32;
@@ -64,9 +64,25 @@ struct LineBuffers {
     blocks: [u32; LINE_BUFFER_SIZE],
 }
 
+/// Returns the vertical offset of the sprite screen in content lines.
+///
+/// The sprite controller counts its first line from its own back-porch end. A
+/// later back-porch end lowers the sprite screen. The registers count rasters.
+/// The scan mode sets the number of rasters in one content line.
+fn vertical_start(inputs: &RenderInputsX68k, scan_mode: ScanModeX68k) -> i32 {
+    let rasters =
+        i32::from(inputs.sprite_vertical_back_end) - i32::from(inputs.crtc_vertical_back_end);
+    match scan_mode {
+        ScanModeX68k::Progressive => rasters,
+        ScanModeX68k::DoubleRead => rasters / 2,
+        ScanModeX68k::Interlace => rasters * 2,
+    }
+}
+
 /// Rasterizes the sprite and background screens into 8-bit codes for one line.
 pub(super) fn rasterize_sprite_line(
     inputs: &RenderInputsX68k,
+    scan_mode: ScanModeX68k,
     screen_y: usize,
     line: &mut Vec<u8>,
 ) {
@@ -75,8 +91,7 @@ pub(super) fn rasterize_sprite_line(
     if !inputs.sprite_area_accessible || inputs.background_control & CONTROL_DISPLAY_ENABLE == 0 {
         return;
     }
-    let raster = screen_y as i32 + i32::from(inputs.sprite_vertical_back_end)
-        - i32::from(inputs.crtc_vertical_back_end);
+    let raster = screen_y as i32 - vertical_start(inputs, scan_mode);
     if !(0..=1023).contains(&raster) {
         return;
     }
@@ -350,8 +365,12 @@ mod tests {
     use crate::x68k::FixtureX68k;
 
     fn line_codes(fixture: &FixtureX68k, screen_y: usize) -> Vec<u8> {
+        scan_line_codes(fixture, ScanModeX68k::Progressive, screen_y)
+    }
+
+    fn scan_line_codes(fixture: &FixtureX68k, scan_mode: ScanModeX68k, screen_y: usize) -> Vec<u8> {
         let mut line = Vec::new();
-        rasterize_sprite_line(&fixture.inputs(), screen_y, &mut line);
+        rasterize_sprite_line(&fixture.inputs(), scan_mode, screen_y, &mut line);
         line
     }
 
@@ -522,11 +541,43 @@ mod tests {
         fixture.fill_sprite_pattern(1, 5);
         fixture.set_sprite(0, 16, 16, 0x0001, 3);
         fixture.sprite_back_ends = (5, 2);
-        let line = line_codes(&fixture, 0);
+        assert!(line_codes(&fixture, 1).iter().all(|&code| code == 0));
+        let line = line_codes(&fixture, 2);
         assert_eq!(line[7], 0);
         assert_eq!(line[8], 0x05);
-        assert_eq!(line_codes(&fixture, 13)[8], 0x05);
-        assert!(line_codes(&fixture, 14).iter().all(|&code| code == 0));
+        assert_eq!(line_codes(&fixture, 17)[8], 0x05);
+        assert!(line_codes(&fixture, 18).iter().all(|&code| code == 0));
+    }
+
+    #[test]
+    fn vertical_porch_offset_counts_rasters_in_every_scan_mode() {
+        let mut fixture = sprite_fixture(32, 32);
+        fixture.fill_sprite_pattern(1, 5);
+        fixture.set_sprite(0, 16, 20, 0x0001, 3);
+        let first_line = |fixture: &FixtureX68k, scan_mode| {
+            (0..32).find(|&line| scan_line_codes(fixture, scan_mode, line)[0] == 0x05)
+        };
+        let cases = [
+            ((40, 40), 4, 4, 4),
+            ((41, 40), 5, 4, 6),
+            ((42, 40), 6, 5, 8),
+            ((38, 40), 2, 3, 0),
+        ];
+        for ((sprite, crtc), progressive, double_read, interlace) in cases {
+            fixture.sprite_back_ends = (4, sprite);
+            fixture.crtc_back_ends = (0, crtc);
+            for (scan_mode, expected) in [
+                (ScanModeX68k::Progressive, progressive),
+                (ScanModeX68k::DoubleRead, double_read),
+                (ScanModeX68k::Interlace, interlace),
+            ] {
+                assert_eq!(
+                    first_line(&fixture, scan_mode),
+                    Some(expected),
+                    "back-porch end {sprite} in {scan_mode:?}"
+                );
+            }
+        }
     }
 
     #[test]
