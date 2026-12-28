@@ -43,6 +43,31 @@ We support the following sound cards via `--soundboard`:
 The MT-32 and SC-55 modules are configured separately via `--midi`; see
 [MIDI sound modules](#midi-sound-modules).
 
+## Joystick ports
+
+The joystick ports belong to the sound board:
+
+| Sound board                    | `--soundboard` | Joystick ports       |
+| ------------------------------ | -------------- | -------------------- |
+| PC-9801-26k                    | `26k`          | 2                    |
+| PC-9801-86                     | `86`           | 1                    |
+| PC-9801-86 + PC-9801-26k       | `86+26k`       | 2                    |
+| System Sacom AMD-98            | `amd98`        | 2                    |
+| Sound Blaster 16               | `sb16`         | 2 (analog game port) |
+| Sound Blaster 16 + PC-9801-26k | `sb16+26k`     | 2                    |
+| PC-9801-14 Music Generator     | `14`           | 0                    |
+| No sound board                 | `none`         | 0                    |
+
+Joystick 1 is connected to the first port of every installed board. Joystick 2 is
+connected to the second port of every board with two ports. `Right Ctrl + J` selects
+joystick 1 or joystick 2 (see [Controls](controls.md#joystick)).
+
+With `86+26k`, a game that reads only the PC-9801-86 detects joystick 1 only. Select
+`26k` to use joystick 2 in such a game.
+
+The game port of the Sound Blaster 16 needs a gamepad with an analog stick. The keyboard
+does not control a joystick on this port.
+
 ## Platform options
 
 | Option                       | Description                                                                   | Default  |
