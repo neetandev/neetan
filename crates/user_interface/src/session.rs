@@ -23,7 +23,11 @@ use device::floppy::file::insert_floppy_from_path;
 use save_state::MachineStateBlob;
 use sdl3_backend::DisplayAspectMode;
 
-use self::{access_lights::DriveLights, hotkey_message::MessageLatch, overlay::SessionOverlay};
+use self::{
+    access_lights::DriveLights,
+    hotkey_message::{HotkeyMessage, MessageLatch},
+    overlay::SessionOverlay,
+};
 pub(crate) use self::{game_scene::GameScene, panic_guard::catch_panic};
 use crate::{
     Result,
@@ -68,6 +72,11 @@ impl SelectedJoystick {
             SelectedJoystick::First => 0,
             SelectedJoystick::Second => 1,
         }
+    }
+
+    /// The number of the joystick for the user.
+    const fn number(self) -> usize {
+        self.index() + 1
     }
 
     /// The other joystick.
@@ -464,12 +473,18 @@ impl Session {
     /// Switches between joystick 1 and joystick 2. A captured mouse is released
     /// when joystick 2 takes its port.
     fn toggle_joystick(&mut self, host: &Host) {
-        self.selected_joystick = self.selected_joystick.other();
-        self.update_joystick(host);
-        info!("Joystick {} selected", self.selected_joystick.index() + 1);
+        self.select_other_joystick(host.gamepad.is_some());
         if self.mouse_captured && self.joystick_occupies_mouse_port() {
             self.set_mouse_capture(false, host);
         }
+    }
+
+    /// Selects the other joystick and pushes the joystick state to it.
+    fn select_other_joystick(&mut self, gamepad_connected: bool) {
+        self.selected_joystick = self.selected_joystick.other();
+        self.drive_joystick(gamepad_connected);
+        info!("Joystick {} selected", self.selected_joystick.number());
+        self.show_message(HotkeyMessage::Joystick(self.selected_joystick));
     }
 
     /// Whether joystick 2 is selected and uses the port of the mouse.
@@ -481,18 +496,30 @@ impl Session {
     /// Toggles mouse capture. The mouse stays released while joystick 2
     /// occupies its port.
     fn toggle_mouse_capture(&mut self, host: &Host) {
-        if self.joystick_occupies_mouse_port() {
-            info!("The mouse is disabled while joystick 2 uses its port");
-            return;
+        if let Some(captured) = self.next_mouse_capture()
+            && self.set_mouse_capture(captured, host)
+        {
+            self.show_message(HotkeyMessage::MouseCapture(captured));
         }
-        self.set_mouse_capture(!self.mouse_captured, host);
     }
 
-    /// Switches mouse capture (relative mouse mode) on the window on or off.
-    fn set_mouse_capture(&mut self, desired: bool, host: &Host) {
+    /// Whether the next toggle captures the mouse. While joystick 2 occupies the port of the
+    /// mouse, the result is `None` and a message reports the blocked mouse.
+    fn next_mouse_capture(&mut self) -> Option<bool> {
+        if self.joystick_occupies_mouse_port() {
+            info!("The mouse is disabled while joystick 2 uses its port");
+            self.show_message(HotkeyMessage::MouseBlocked);
+            return None;
+        }
+        Some(!self.mouse_captured)
+    }
+
+    /// Switches mouse capture (relative mouse mode) on the window on or off. Returns whether the
+    /// window took the change.
+    fn set_mouse_capture(&mut self, desired: bool, host: &Host) -> bool {
         if let Err(error) = host.window.set_relative_mouse_mode(desired) {
             warn!("Failed to set relative mouse mode: {error}");
-            return;
+            return false;
         }
 
         self.mouse_captured = desired;
@@ -509,6 +536,7 @@ impl Session {
                 "released"
             }
         );
+        true
     }
 
     /// Releases the held mouse buttons of the machine and drops the pending
@@ -531,6 +559,7 @@ mod tests {
 
     use super::{
         SelectedJoystick, SessionExit,
+        hotkey_message::HotkeyMessage,
         test_support::{CallLog, FakeMachine, fake_machine, session_with},
     };
 
@@ -549,9 +578,12 @@ mod tests {
         session.drive_joystick(false);
         assert_eq!(joysticks.get(), [Some((left, None)), None]);
 
-        session.selected_joystick = session.selected_joystick.other();
-        session.drive_joystick(false);
+        session.select_other_joystick(false);
         assert_eq!(joysticks.get(), [None, Some((left, None))]);
+        assert_eq!(
+            session.last_message(),
+            Some(HotkeyMessage::Joystick(SelectedJoystick::Second))
+        );
 
         let right = JoystickState {
             right: true,
@@ -560,13 +592,16 @@ mod tests {
         session.drive_joystick(true);
         assert_eq!(joysticks.get(), [None, Some((right, Some((i16::MAX, 0))))]);
 
-        session.selected_joystick = session.selected_joystick.other();
-        session.drive_joystick(true);
+        session.select_other_joystick(true);
         assert_eq!(joysticks.get(), [Some((right, Some((i16::MAX, 0)))), None]);
+        assert_eq!(
+            session.last_message(),
+            Some(HotkeyMessage::Joystick(SelectedJoystick::First))
+        );
     }
 
     #[test]
-    fn joystick_2_occupies_the_mouse_port_only_when_they_share_it() {
+    fn joystick_2_blocks_the_mouse_only_when_they_share_a_port() {
         for shared in [false, true] {
             let mut session = session_with(FakeMachine {
                 capabilities: StartupCapabilities {
@@ -577,9 +612,13 @@ mod tests {
                 },
                 ..fake_machine(&CallLog::default())
             });
-            assert!(!session.joystick_occupies_mouse_port());
+            assert_eq!(session.next_mouse_capture(), Some(true));
             session.selected_joystick = SelectedJoystick::Second;
-            assert_eq!(session.joystick_occupies_mouse_port(), shared);
+            assert_eq!(session.next_mouse_capture(), (!shared).then_some(true));
+            assert_eq!(
+                session.last_message(),
+                shared.then_some(HotkeyMessage::MouseBlocked)
+            );
         }
     }
 

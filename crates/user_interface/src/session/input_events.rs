@@ -112,9 +112,10 @@ impl Session {
         }
     }
 
-    /// Runs `hotkey` when it works on the machine. While an overlay is open,
-    /// only the hotkeys that work over an overlay run. A media hotkey always
-    /// reaches the media dialog, which reports a missing drive itself.
+    /// Runs `hotkey` when it works on the machine, otherwise a message reports
+    /// it as not available. While an overlay is open, only the hotkeys that work
+    /// over an overlay run. A media hotkey always reaches the media dialog, which
+    /// reports a missing drive itself.
     fn run_hotkey(&mut self, hotkey: Hotkey, host: &mut Host) {
         if self.overlay.is_some() && !hotkey.works_over_overlay() {
             return;
@@ -122,6 +123,7 @@ impl Session {
         let media = matches!(hotkey, Hotkey::Media(_));
         if !media && !hotkey.available(&self.hotkey_features(host)) {
             info!("The hotkey {hotkey:?} does nothing on this machine");
+            self.show_unavailable_shortcut();
             return;
         }
         match hotkey {
