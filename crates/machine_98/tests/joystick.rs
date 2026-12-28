@@ -14,6 +14,8 @@ type InstallBoards = fn(&mut TracedBus);
 const PRIMARY_ADDRESS: u16 = 0x0188;
 /// Address port of the PC-9801-26K beside a PC-9801-86.
 const SECONDARY_ADDRESS: u16 = 0x0088;
+/// Address ports of PSG 1 and PSG 2 of the AMD-98.
+const AMD98_ADDRESSES: [u16; 2] = [0x00D8, 0x00D9];
 /// Distance from the address port to the data port.
 const DATA_PORT_OFFSET: u16 = 2;
 
@@ -156,6 +158,23 @@ fn each_board_shows_its_joysticks_and_its_irq_setting() {
 }
 
 #[test]
+fn amd98_shows_each_joystick_on_its_own_psg() {
+    let mut machine = machine_with(|bus| bus.install_soundboard_amd98());
+    for (joysticks, ports) in [
+        ([RELEASED, RELEASED], [0xFF, 0xFF]),
+        ([LEFT, TRIGGER_2], [0xFB, 0xDF]),
+    ] {
+        for (index, state) in joysticks.into_iter().enumerate() {
+            machine.set_joystick(index, state);
+        }
+        assert_eq!(
+            AMD98_ADDRESSES.map(|address_port| read_port_a(&mut machine, address_port)),
+            ports
+        );
+    }
+}
+
+#[test]
 fn joystick_port_count_follows_the_installed_boards() {
     let cases: [(&str, InstallBoards, u8); 8] = [
         ("none", |_| {}, 0),
@@ -179,7 +198,7 @@ fn joystick_port_count_follows_the_installed_boards() {
             },
             2,
         ),
-        ("AMD-98", |bus| bus.install_soundboard_amd98(), 0),
+        ("AMD-98", |bus| bus.install_soundboard_amd98(), 2),
     ];
     for (name, install, joystick_ports) in cases {
         let machine = machine_with(install);
@@ -196,6 +215,7 @@ fn save_state_keeps_the_held_joysticks() {
     let mut machine = machine_with(|bus| {
         bus.install_soundboard_26k(true);
         bus.install_soundboard_86(None, true);
+        bus.install_soundboard_amd98();
     });
     machine.set_joystick(0, LEFT);
     machine.set_joystick(1, TRIGGER_2);
@@ -210,5 +230,9 @@ fn save_state_keeps_the_held_joysticks() {
     assert_eq!(
         read_both_joysticks(&mut machine, SECONDARY_ADDRESS),
         [0xBB, 0x9F]
+    );
+    assert_eq!(
+        AMD98_ADDRESSES.map(|address_port| read_port_a(&mut machine, address_port)),
+        [0xFB, 0xDF]
     );
 }

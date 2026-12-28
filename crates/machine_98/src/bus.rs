@@ -1115,6 +1115,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if let Some(soundboard_86) = &mut self.soundboard_86 {
             soundboard_86.set_joystick(index, state);
         }
+        if let Some(soundboard_amd98) = &mut self.soundboard_amd98 {
+            soundboard_amd98.set_joystick(index, state);
+        }
     }
 
     /// Returns the highest joystick port count of the installed sound boards.
@@ -1127,7 +1130,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .soundboard_86
             .as_ref()
             .map_or(0, |_| Soundboard86::JOYSTICK_PORTS);
-        soundboard_26k.max(soundboard_86)
+        let soundboard_amd98 = self
+            .soundboard_amd98
+            .as_ref()
+            .map_or(0, |_| SoundboardAmd98::JOYSTICK_PORTS);
+        soundboard_26k.max(soundboard_86).max(soundboard_amd98)
     }
 
     /// Returns whether the user-defined character codes address the setup memory of the SDIP.
