@@ -761,7 +761,7 @@ mod tests {
         assert!(
             field
                 .error()
-                .is_some_and(|error| error.english().starts_with("Color phase: "))
+                .is_some_and(|error| error.english().starts_with("Composite phase: "))
         );
         field.value = FieldValue::Text(String::new());
         assert!(field.error().is_none());

@@ -457,7 +457,7 @@ mod tests {
     /// The area of the field.
     const FIELD: Rect = Rect::new(10.0, 10.0, NUMBER_FIELD_WIDTH, 32.0);
 
-    /// The field of the PC-6000 color phase from 0 to 3.
+    /// The field of the PC-6000 composite phase from 0 to 3.
     fn phase() -> NumberField<'static> {
         NumberField::new("phase", "Not set").range(0.0, 3.0)
     }
