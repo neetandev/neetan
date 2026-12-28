@@ -937,6 +937,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 }
             }
 
+            // Sound Blaster 16 game port (base+0x0400 to base+0x0700).
+            0x04D2 | 0x05D2 | 0x06D2 | 0x07D2 if let Some(ref mut gameport) = self.gameport => {
+                gameport.write(self.current_cycle);
+            }
+
             // MPU-PC98II MIDI interface (C-Bus, default base 0xE0D0).
             0xE0D0 => {
                 self.mpu401.write_data(value);
