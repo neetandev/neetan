@@ -269,7 +269,7 @@ const REAL_MODE_LIMIT: u16 = 0xFFFF;
 
 /// Access rights of a real mode segment: present, privilege level 0, writable data, accessed.
 /// [HRM87] p.3-65 gives valid segments with privilege level 0 after reset, the type is assumed.
-const REAL_MODE_ACCESS_RIGHTS: u8 = 0x93;
+pub(crate) const REAL_MODE_ACCESS_RIGHTS: u8 = 0x93;
 
 save_state::runtime_state! {
     /// Descriptor cache of a segment register or a table register.

@@ -43,7 +43,7 @@ pub use state::Intel286State;
 
 use crate::{
     BusStatus, CpuState, Field, Host, StopReason, TState, UnimplementedPath, UnknownWord,
-    bus_bridge::BusBridge,
+    bus_bridge::BusBridge, types::REAL_MODE_ACCESS_RIGHTS,
 };
 
 /// Number of values of the widest microword field.
@@ -273,13 +273,14 @@ impl Intel286 {
     /// Holds the core in RESET for one clock. After the release the RESET routine starts at
     /// microcode word 000.
     ///
-    /// The registers keep their values except MSW, FLAGS, CPL and the CS base, and the bus,
-    /// the queues, the event latches and the instruction state clear. The pins take the levels
-    /// of [HRM87] Table 3-7 p.3-68. MSW FFF0, FLAGS 0002 and the CS base FF0000 follow [HRM87]
-    /// Table 3-6 p.3-66, and CPL 0 follows its p.3-65. The microcode writes FLAGS, the
-    /// selectors and the other cache fields of Table 3-6 itself. These hardware effects are
-    /// assumed: the real mode FLAGS write of word 001 keeps IOPL and NT, and the real mode
-    /// UPPER write of word 007 keeps the CS base. The prefetch waits for the FETCH of word 011.
+    /// The registers keep their values except MSW, FLAGS, CPL, the CS base and the access rights
+    /// of ES, SS and DS. The bus, the queues, the event latches and the instruction state clear.
+    /// The pins take the levels of [HRM87] Table 3-7 p.3-68. MSW FFF0, FLAGS 0002 and the CS
+    /// base FF0000 follow [HRM87] Table 3-6 p.3-66. CPL 0 and the valid segments follow its
+    /// p.3-65. The microcode writes FLAGS, the selectors and the other cache fields of Table 3-6
+    /// itself. These hardware effects are assumed: the real mode FLAGS write of word 001 keeps
+    /// IOPL and NT, and the real mode UPPER write of word 007 keeps the CS base. The prefetch
+    /// waits for the FETCH of word 011.
     fn hold_in_reset(&mut self) {
         let registers = core::mem::take(&mut self.registers);
         let clock_count = self.clock_count;
@@ -295,6 +296,9 @@ impl Intel286 {
         self.registers.flags = RESET_FLAGS;
         self.registers.current_privilege_level = 0;
         self.registers.caches[DescriptorBank::Cs.index()].base = RESET_CODE_BASE;
+        for bank in [DescriptorBank::Es, DescriptorBank::Ss, DescriptorBank::Ds] {
+            self.registers.caches[bank.index()].access_rights = REAL_MODE_ACCESS_RIGHTS;
+        }
         self.clock_count = clock_count;
         self.assumed_values = assumed_values;
         self.instruction_finished = false;
@@ -1141,8 +1145,12 @@ mod tests {
         );
         for cache in [ES_CACHE, SS_CACHE, DS_CACHE] {
             assert_eq!(
-                (state.caches[cache].base, state.caches[cache].limit),
-                (0, 0xFFFF)
+                state.caches[cache],
+                DescriptorCache {
+                    base: 0,
+                    limit: 0xFFFF,
+                    access_rights: 0x93,
+                }
             );
         }
         assert_eq!(
@@ -1152,6 +1160,28 @@ mod tests {
             ),
             (0, 0xFFFF)
         );
+    }
+
+    #[test]
+    fn stack_segment_of_real_mode_stays_valid_in_protected_mode_after_reset() {
+        let code = program(&[
+            &[0xB8, 0x01, 0x00],       // MOV AX,0001
+            &[0x0F, 0x01, 0xF0],       // LMSW AX
+            &[0x8B, 0x86, 0x00, 0x20], // MOV AX,[BP+2000]
+            &[HALT],
+        ]);
+        let mut host = RamHost::new(&code);
+        host.memory[0x3000..0x3002].copy_from_slice(&0x1234u16.to_le_bytes());
+        let mut cpu = Intel286::new();
+        common::Cpu::warm_reset(&mut cpu, 0x0100, 0x7000, 0x0000, PROGRAM_OFFSET);
+        for _ in 0..CLOCK_LIMIT {
+            if cpu.halted() {
+                break;
+            }
+            cpu.clock(&mut host);
+        }
+        assert!(cpu.halted());
+        assert_eq!(cpu.registers.read(Register::Ax), 0x1234);
     }
 
     /// Runs code at offset `ip` of CS 0 from SP 8000 until it halts and asserts interrupt 13
