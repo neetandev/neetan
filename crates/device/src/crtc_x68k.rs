@@ -107,6 +107,7 @@ pub struct CrtcX68k {
     high_speed_clear_armed: bool,
     high_resolution_clock: bool,
     raster: u16,
+    raster_counter: u16,
     column: u16,
     phase_ticks: u64,
     frame_count: u64,
@@ -143,6 +144,7 @@ impl CrtcX68k {
             high_speed_clear_armed: false,
             high_resolution_clock: false,
             raster: 0,
+            raster_counter: 0,
             column: 0,
             phase_ticks: 0,
             frame_count: 0,
@@ -246,8 +248,15 @@ impl CrtcX68k {
                 self.advance_raster(&mut result);
             } else {
                 self.column = self.next_boundary();
-                if self.column == self.registers[3] + 5 && self.operation & 0x0008 != 0 {
-                    result.raster_copies += 1;
+                if self.column == self.registers[3] + 5 {
+                    self.raster_counter = if self.raster >= self.registers[4] {
+                        0
+                    } else {
+                        self.raster + 1
+                    };
+                    if self.operation & 0x0008 != 0 {
+                        result.raster_copies += 1;
+                    }
                 }
             }
             self.refresh_signals();
@@ -413,13 +422,17 @@ impl CrtcX68k {
             self.odd_field = !self.odd_field;
             result.frame_started = true;
         }
+        self.raster_counter = self.raster;
     }
 
+    /// Derives the output signals from the beam column and the raster counter.
+    ///
+    /// The raster counter advances at the start of the horizontal front porch.
     fn refresh_signals(&mut self) {
+        let raster = self.raster_counter;
         self.signals.horizontal_sync = self.column <= self.registers[1];
-        self.signals.vertical_display =
-            self.raster > self.registers[6] && self.raster <= self.registers[7];
-        self.signals.raster_interrupt = self.raster != self.registers[9];
+        self.signals.vertical_display = raster > self.registers[6] && raster <= self.registers[7];
+        self.signals.raster_interrupt = raster != self.registers[9];
     }
 }
 
@@ -526,6 +539,69 @@ mod tests {
         let transitions = crtc.advance_oscillator_ticks(line_ticks * 468);
         assert!(transitions.frame_started);
         assert_eq!(crtc.frame_count(), 1);
+    }
+
+    #[test]
+    fn raster_signals_change_at_the_front_porch() {
+        let mut crtc = standard_crtc();
+        let column_ticks = u64::from(crtc.clock_divisor()) * 8;
+        let columns = u64::from(crtc.read_register(0) + 1);
+        let front_porch = u64::from(crtc.read_register(3) + 5);
+        let line_ticks = columns * column_ticks;
+        let vertical_back_end = crtc.read_register(6);
+        let vertical_total = crtc.read_register(4);
+
+        crtc.write_register(9, vertical_back_end + 1);
+        crtc.advance_oscillator_ticks(
+            line_ticks * u64::from(vertical_back_end) + front_porch * column_ticks - 1,
+        );
+        assert!(crtc.signals().raster_interrupt);
+        assert!(!crtc.signals().vertical_display);
+        crtc.advance_oscillator_ticks(1);
+        assert!(!crtc.signals().raster_interrupt);
+        assert!(crtc.signals().vertical_display);
+        assert_eq!(crtc.beam_position().raster, vertical_back_end);
+        crtc.advance_oscillator_ticks(line_ticks - 1);
+        assert!(!crtc.signals().raster_interrupt);
+        crtc.advance_oscillator_ticks(1);
+        assert!(crtc.signals().raster_interrupt);
+
+        crtc.write_register(9, 0);
+        crtc.advance_oscillator_ticks(
+            line_ticks * u64::from(vertical_total - vertical_back_end - 1) - 1,
+        );
+        assert!(crtc.signals().raster_interrupt);
+        crtc.advance_oscillator_ticks(1);
+        assert!(!crtc.signals().raster_interrupt);
+        assert_eq!(crtc.beam_position().raster, vertical_total);
+    }
+
+    #[test]
+    fn horizontal_display_end_writes_keep_the_raster_counter() {
+        let mut crtc = standard_crtc();
+        let column_ticks = u64::from(crtc.clock_divisor()) * 8;
+        let line_ticks = u64::from(crtc.read_register(0) + 1) * column_ticks;
+        let display_end = crtc.read_register(3);
+        let front_porch = u64::from(display_end + 5);
+
+        crtc.write_register(9, 101);
+        crtc.advance_oscillator_ticks(line_ticks * 100 + front_porch * column_ticks);
+        assert!(!crtc.signals().raster_interrupt);
+        crtc.write_register(3, display_end + 1);
+        assert!(!crtc.signals().raster_interrupt);
+        crtc.advance_oscillator_ticks(column_ticks);
+        assert!(!crtc.signals().raster_interrupt);
+
+        let mut crtc = standard_crtc();
+        crtc.write_register(6, 100);
+        crtc.write_register(9, 101);
+        crtc.advance_oscillator_ticks(line_ticks * 100 + (front_porch - 1) * column_ticks);
+        crtc.write_register(3, display_end - 20);
+        assert!(crtc.signals().raster_interrupt);
+        assert!(!crtc.signals().vertical_display);
+        let transitions = crtc.advance_oscillator_ticks(1);
+        assert!(transitions.vertical_display_started);
+        assert!(!crtc.signals().raster_interrupt);
     }
 
     #[test]
