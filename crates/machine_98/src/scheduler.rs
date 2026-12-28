@@ -80,38 +80,6 @@ pub enum Event98 {
     FloppyReady,
 }
 
-#[cfg(test)]
-mod trace_identifier_tests {
-    use super::*;
-
-    #[test]
-    fn trace_identifiers_match_every_event_variant() {
-        assert_eq!(
-            Event98::ALL.len(),
-            common::trace_id::scheduled::pc98::ALL.len()
-        );
-        for (event, identifier) in Event98::ALL
-            .iter()
-            .zip(common::trace_id::scheduled::pc98::ALL)
-        {
-            assert_eq!(event.trace_name(), *identifier);
-        }
-    }
-
-    #[test]
-    fn equal_deadline_events_use_frozen_priority_order() {
-        let mut scheduler = Pc98Scheduler::new();
-        for event in Event98::ALL.into_iter().rev() {
-            scheduler.schedule(event, 42);
-        }
-
-        let due = scheduler.pop_due_events(42);
-        let actual: Vec<_> = due.iter().map(|event| event.kind).collect();
-
-        assert_eq!(actual, Event98::ALL);
-    }
-}
-
 impl Event98 {
     const ALL: [Self; EVENT98_KIND_COUNT] = [
         Self::PitTimer0,
@@ -298,5 +266,37 @@ impl Pc98Scheduler {
             });
         }
         due
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_identifiers_match_every_event_variant() {
+        assert_eq!(
+            Event98::ALL.len(),
+            common::trace_id::scheduled::pc98::ALL.len()
+        );
+        for (event, identifier) in Event98::ALL
+            .iter()
+            .zip(common::trace_id::scheduled::pc98::ALL)
+        {
+            assert_eq!(event.trace_name(), *identifier);
+        }
+    }
+
+    #[test]
+    fn equal_deadline_events_use_frozen_priority_order() {
+        let mut scheduler = Pc98Scheduler::new();
+        for event in Event98::ALL.into_iter().rev() {
+            scheduler.schedule(event, 42);
+        }
+
+        let due = scheduler.pop_due_events(42);
+        let actual: Vec<_> = due.iter().map(|event| event.kind).collect();
+
+        assert_eq!(actual, Event98::ALL);
     }
 }
