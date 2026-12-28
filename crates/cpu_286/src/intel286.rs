@@ -346,6 +346,11 @@ impl Intel286 {
         self.stop
     }
 
+    /// Returns true in the shutdown state. Only NMI and RESET end it, [HAR] p.36.
+    pub fn in_shutdown(&self) -> bool {
+        self.events.halt == events::HaltState::ShutDown
+    }
+
     /// Returns the assumed field values executed since the last state load.
     pub fn assumed_field_values(&self) -> impl Iterator<Item = (Field, u8)> + '_ {
         Field::ALL.into_iter().flat_map(move |field| {

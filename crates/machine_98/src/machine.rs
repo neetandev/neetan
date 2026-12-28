@@ -20,6 +20,11 @@ pub trait Pc98RuntimeCpu: Cpu {
     /// True when `run_for` stops exactly at its budget, also inside an instruction.
     const STOPS_AT_BUDGET: bool;
 
+    /// Returns true in the shutdown state that follows an exception during a double fault.
+    fn in_shutdown(&self) -> bool {
+        false
+    }
+
     /// Captures complete CPU state.
     fn capture_runtime_state(&self) -> Self::RuntimeState;
     /// Validates and restores complete CPU state.
@@ -65,6 +70,10 @@ impl Pc98RuntimeCpu for cpu_286::Intel286 {
     type RuntimeState = cpu_286::Intel286State;
     const STOPS_AT_BUDGET: bool = true;
 
+    fn in_shutdown(&self) -> bool {
+        self.in_shutdown()
+    }
+
     fn capture_runtime_state(&self) -> Self::RuntimeState {
         self.capture_state()
     }
@@ -80,6 +89,10 @@ impl Pc98RuntimeCpu for cpu_286::Intel286 {
 impl<const CPU_MODEL: u8> Pc98RuntimeCpu for cpu::I386<CPU_MODEL> {
     type RuntimeState = cpu::I386State;
     const STOPS_AT_BUDGET: bool = false;
+
+    fn in_shutdown(&self) -> bool {
+        self.shutdown()
+    }
 
     fn capture_runtime_state(&self) -> Self::RuntimeState {
         self.capture_state()
@@ -799,6 +812,11 @@ impl<C: Pc98RuntimeCpu, T: TraceSink> Pc98Machine<C, T> {
             };
 
             let ran_cycles = self.cpu.run_for(slice_end - current_cycle, &mut self.bus);
+
+            // The machine answers the shutdown cycle of the CPU with a CPU reset.
+            if unlikely(self.cpu.in_shutdown()) {
+                self.bus.request_cpu_reset();
+            }
 
             if let Some(warm_ctx) = self.bus.take_reset_pending() {
                 std::hint::cold_path();

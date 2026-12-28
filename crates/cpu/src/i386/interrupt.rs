@@ -215,6 +215,7 @@ impl<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8> I386<CPU_MODEL, ADDRESS_WIDTH
                 let df_addr = 8u32 * 4;
                 if df_addr + 3 > idt_limit {
                     self.shutdown = true;
+                    self.halted = true;
                     return Err(Fault);
                 }
                 return self.interrupt_with_return_eip(
