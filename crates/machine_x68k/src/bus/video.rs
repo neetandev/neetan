@@ -1157,6 +1157,30 @@ mod tests {
     }
 
     #[test]
+    fn contrast_change_starts_at_the_dot_of_the_write() {
+        let mut bus = split_bus();
+        let supervisor = M68000FunctionCode::SupervisorData;
+        enable_text(&mut bus);
+        advance_to_raster(&mut bus, 2);
+        let geometry = bus.crtc.frame_geometry().unwrap();
+        let width = geometry.width as usize;
+        while beam_pixel(geometry, bus.crtc.beam_position()).is_multiple_of(width) {
+            let cycle = bus.current_cycle() + 1;
+            bus.set_current_cycle(cycle);
+            bus.synchronize_devices();
+        }
+        let synchronized_dot = beam_pixel(geometry, bus.crtc.beam_position());
+        let (row, column) = (synchronized_dot / width, synchronized_dot % width);
+        let write_cycle = bus.current_cycle() + 4;
+        bus.set_current_cycle(write_cycle);
+        bus.m68000_write(access(0xE8E001, M68000AccessSize::Byte, supervisor), 0x07)
+            .unwrap();
+        complete_frame(&mut bus);
+        assert_eq!(pixel(&bus, column, row), WHITE);
+        assert_eq!(pixel(&bus, width - 1, row), [119, 119, 119, 255]);
+    }
+
+    #[test]
     fn frames_publish_only_at_frame_completion() {
         let mut bus = split_bus();
         enable_text(&mut bus);

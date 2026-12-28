@@ -102,6 +102,39 @@ pub struct RenderInputsX68k<'a> {
     pub odd_field: bool,
 }
 
+save_state::runtime_state! {
+/// Text and graphic scroll of the raster in scanout.
+#[derive(Clone, Copy, Default)]
+struct LineScrollX68k {
+    text_x: u16,
+    text_y: u16,
+    graphic_x: [u16; 4],
+    graphic_y: [u16; 4],
+}}
+
+impl LineScrollX68k {
+    /// Reads the scroll registers.
+    fn latch(inputs: &RenderInputsX68k<'_>) -> Self {
+        Self {
+            text_x: inputs.text_scroll_x,
+            text_y: inputs.text_scroll_y,
+            graphic_x: inputs.graphic_scroll_x,
+            graphic_y: inputs.graphic_scroll_y,
+        }
+    }
+
+    /// Returns the inputs with the latched scroll.
+    fn apply<'a>(&self, inputs: &RenderInputsX68k<'a>) -> RenderInputsX68k<'a> {
+        RenderInputsX68k {
+            text_scroll_x: self.text_x,
+            text_scroll_y: self.text_y,
+            graphic_scroll_x: self.graphic_x,
+            graphic_scroll_y: self.graphic_y,
+            ..*inputs
+        }
+    }
+}
+
 /// X68000 scanout renderer with a work and a published framebuffer.
 ///
 /// The work buffer always covers the CRTC raster span; in interlace the
@@ -113,6 +146,7 @@ pub struct X68kRenderer {
     framed: Vec<u8>,
     sprite_line: Vec<u8>,
     sprite_line_raster: Option<usize>,
+    line_scroll: LineScrollX68k,
     width: u32,
     height: u32,
     published_height: u32,
@@ -135,6 +169,7 @@ pub struct X68kRendererState {
     framed: Vec<u8>,
     sprite_line: Vec<u8>,
     sprite_line_raster: Option<usize>,
+    line_scroll: LineScrollX68k,
     width: u32,
     height: u32,
     published_height: u32,
@@ -164,6 +199,7 @@ impl X68kRenderer {
             framed: Vec::new(),
             sprite_line: vec![0; X68K_INITIAL_WIDTH as usize],
             sprite_line_raster: None,
+            line_scroll: LineScrollX68k::default(),
             width: X68K_INITIAL_WIDTH,
             height: X68K_INITIAL_HEIGHT,
             published_height: X68K_INITIAL_HEIGHT,
@@ -186,6 +222,7 @@ impl X68kRenderer {
             framed: self.framed.clone(),
             sprite_line: self.sprite_line.clone(),
             sprite_line_raster: self.sprite_line_raster,
+            line_scroll: self.line_scroll,
             width: self.width,
             height: self.height,
             published_height: self.published_height,
@@ -232,6 +269,7 @@ impl X68kRenderer {
         self.framed = state.framed;
         self.sprite_line = state.sprite_line;
         self.sprite_line_raster = state.sprite_line_raster;
+        self.line_scroll = state.line_scroll;
         self.width = state.width;
         self.height = state.height;
         self.published_height = state.published_height;
@@ -353,11 +391,19 @@ impl X68kRenderer {
     }
 
     /// Renders all pixels up to the target using the current inputs.
+    ///
+    /// The CRTC latches the scroll registers at the start of each displayed
+    /// raster. A later write takes effect on the next raster.
     pub fn catch_up(&mut self, inputs: &RenderInputsX68k<'_>, target_pixel: usize) {
         let total = self.width as usize * self.height as usize;
         let target = target_pixel.min(total);
+        let mut line_inputs = self.line_scroll.apply(inputs);
         for pixel in self.rendered_pixels..target {
             let screen_x = pixel % self.width as usize;
+            if screen_x == 0 {
+                self.line_scroll = LineScrollX68k::latch(inputs);
+                line_inputs = self.line_scroll.apply(inputs);
+            }
             let screen_y = pixel / self.width as usize;
             let content_y = match self.scan_mode {
                 ScanModeX68k::Progressive => screen_y,
@@ -369,8 +415,8 @@ impl X68kRenderer {
                 self.sprite_line_raster = Some(content_y);
             }
             let sprite_code = self.sprite_line[screen_x];
-            let text_code = text_color_code(inputs, screen_x, content_y) as u8;
-            let graphic = graphic_codes(inputs, screen_x, content_y);
+            let text_code = text_color_code(&line_inputs, screen_x, content_y) as u8;
+            let graphic = graphic_codes(&line_inputs, screen_x, content_y);
             let color = compose_pixel(inputs, sprite_code, text_code, &graphic);
             let rgba = grbi_to_rgba(color, inputs.contrast);
             let offset = pixel * X68K_PIXEL_BYTES;
@@ -580,6 +626,54 @@ mod tests {
         assert_eq!(&renderer.framebuffer()[..4], &[255, 255, 255, 255]);
         assert_eq!(&renderer.framebuffer()[12..16], &[255, 255, 255, 255]);
         assert_eq!(&renderer.framebuffer()[16..20], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn scroll_latches_at_the_first_pixel_of_each_raster() {
+        let mut fixture = FixtureX68k::new(16, 2);
+        fixture.video_registers[1] = 0x00E4;
+        fixture.video_registers[2] = 0x0021;
+        fixture.text_palette[1] = 0xFFFF;
+        fixture.graphics_palette[1] = 0xFFFF;
+        fixture.text_vram[4 * 128] = 0xFF;
+        fixture.graphic_vram[5 * 512 + 12] = 1;
+        let mut renderer = X68kRenderer::new();
+        renderer.ensure_geometry(16, 2, ScanModeX68k::Progressive);
+        renderer.catch_up(&fixture.inputs(), 4);
+        fixture.text_scroll = (0, 4);
+        fixture.graphic_scroll[0] = (0, 5);
+        renderer.catch_up(&fixture.inputs(), 8);
+        renderer.publish_frame(&fixture.inputs());
+        for x in 0..16 {
+            assert_eq!(published_pixel(&renderer, x, 0), BLACK, "dot {x}");
+        }
+
+        fixture.text_scroll = (0, 3);
+        fixture.graphic_scroll[0] = (0, 4);
+        renderer.publish_frame(&fixture.inputs());
+        assert_eq!(published_pixel(&renderer, 0, 0), BLACK);
+        assert_eq!(published_pixel(&renderer, 0, 1), WHITE);
+        assert_eq!(published_pixel(&renderer, 12, 1), WHITE);
+    }
+
+    #[test]
+    fn a_restored_raster_keeps_its_latched_scroll() {
+        let mut fixture = FixtureX68k::new(16, 1);
+        fixture.video_registers[2] = 0x0020;
+        fixture.text_palette[1] = 0xFFFF;
+        fixture.text_vram[128] = 0xFF;
+        fixture.text_vram[129] = 0xFF;
+        fixture.text_scroll = (0, 1);
+        let mut renderer = X68kRenderer::new();
+        renderer.ensure_geometry(16, 1, ScanModeX68k::Progressive);
+        renderer.catch_up(&fixture.inputs(), 4);
+        fixture.text_scroll = (0, 0);
+        let mut restored = X68kRenderer::new();
+        restored.restore_state(renderer.capture_state()).unwrap();
+        restored.publish_frame(&fixture.inputs());
+        for x in 0..16 {
+            assert_eq!(published_pixel(&restored, x, 0), WHITE, "dot {x}");
+        }
     }
 
     #[test]

@@ -23,16 +23,16 @@ impl<T: TraceSink> X68kBus<T> {
     pub(super) fn write_system_port(&mut self, address: u32, value: u8) {
         match address & 0x0F {
             0x01 => {
-                self.catch_up_video();
+                self.synchronize_devices();
                 self.contrast = value & 0x0F;
             }
             0x03 => {
-                self.catch_up_video();
+                self.synchronize_devices();
                 self.monitor_control = value;
             }
             0x05 => self.color_latch = value,
             0x07 => {
-                self.catch_up_video();
+                self.synchronize_devices();
                 let change = self.crtc.set_hrl(value & 0x02 != 0);
                 if change.clock {
                     self.crtc_remainder = 0;

@@ -281,11 +281,11 @@ impl CrtcX68k {
 
     /// Returns the current beam position.
     pub fn beam_position(&self) -> CrtcBeamPositionX68k {
-        let divisor = u64::from(self.clock_divisor());
+        let dots = self.phase_ticks / u64::from(self.clock_divisor());
         CrtcBeamPositionX68k {
             raster: self.raster,
-            column: self.column,
-            dot: (self.phase_ticks / divisor).min(7) as u8,
+            column: self.column + (dots / 8) as u16,
+            dot: (dots % 8) as u8,
             odd_field: self.odd_field,
         }
     }
@@ -539,6 +539,23 @@ mod tests {
         let transitions = crtc.advance_oscillator_ticks(line_ticks * 468);
         assert!(transitions.frame_started);
         assert_eq!(crtc.frame_count(), 1);
+    }
+
+    #[test]
+    fn beam_position_follows_every_dot_of_a_raster() {
+        let mut crtc = standard_crtc();
+        let divisor = u64::from(crtc.clock_divisor());
+        let dots = (crtc.read_register(0) + 1) * 8;
+        for dot in 0..dots {
+            let beam = crtc.beam_position();
+            assert_eq!(
+                (beam.raster, beam.column, u16::from(beam.dot)),
+                (0, dot / 8, dot % 8)
+            );
+            crtc.advance_oscillator_ticks(divisor);
+        }
+        let beam = crtc.beam_position();
+        assert_eq!((beam.raster, beam.column, beam.dot), (1, 0, 0));
     }
 
     #[test]
