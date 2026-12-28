@@ -334,6 +334,9 @@ pub struct SelfBootLayout {
     pub windows_dosmgr: Option<WindowsDosmgrLayout>,
     /// Stubs and the mirror header of the CD-ROM device.
     pub cdrom_stubs: CdromStubLayout,
+    /// Size in paragraphs of the DOS-owned memory block that takes the place of
+    /// the resident kernel code. `None` for a kernel without one.
+    pub resident_code_paragraphs: Option<u16>,
 }
 
 /// Places of the tables of the Windows enhanced mode DOSMGR. DOSMGR scans
@@ -527,6 +530,7 @@ pub const PC98_DOS620_DATA_AREA: DataAreaLayout = DataAreaLayout {
             strategy_stub: 0x16E4,
             interrupt_stub: 0x16F7,
         },
+        resident_code_paragraphs: None,
     }),
 };
 
@@ -584,6 +588,10 @@ pub const PC98_DOS310_DATA_AREA: DataAreaLayout = DataAreaLayout {
             strategy_stub: 0x0B62,
             interrupt_stub: 0x0B75,
         },
+        // The first free MCB lies at `119Ah` with the default CONFIG.SYS, like
+        // in NEC MS-DOS 3.10. Some programs rely on a load address behind the
+        // kernel, for example to copy themselves to low memory.
+        resident_code_paragraphs: Some(0x0C59),
     }),
 };
 
