@@ -19,6 +19,8 @@ jobs:
   build-windows:
     name: Build (Windows x86_64)
     runs-on: windows-2025
+    outputs:
+      archive_name: ${{ steps.archive.outputs.name }}
     steps:
       - uses: actions/checkout@v4
 
@@ -48,6 +50,7 @@ jobs:
           echo "Found SDL3 library: $SDL3_LIB"
 
       - name: Prepare archive
+        id: archive
         shell: bash
         run: |
           VERSION="${RELEASE_VERSION#v}"
@@ -66,6 +69,107 @@ jobs:
           mkdir -p "${STAGE}/roms/mt32" "${STAGE}/roms/sc55"
           cp -r licenses/ "${STAGE}/"
           echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> "$GITHUB_ENV"
+          echo "name=${ARCHIVE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Create archive
+        shell: bash
+        run: |
+          cd staging
+          7z a -tzip "${ARCHIVE_NAME}.zip" "${ARCHIVE_NAME}"
+          echo "ARCHIVE_FILE=staging/${ARCHIVE_NAME}.zip" >> "$GITHUB_ENV"
+
+      # The release job only downloads artifacts with the prefix "neetan-".
+      - name: Upload unsigned artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows
+          path: ${{ env.ARCHIVE_FILE }}
+
+  # The variable WINDOWS_SIGNING turns the signing on. The job passes the archive on in both cases.
+  sign-windows:
+    name: Sign (Windows x86_64)
+    needs: build-windows
+    runs-on: windows-2025
+    environment: signing
+    permissions: {}
+    env:
+      ARCHIVE_NAME: ${{ needs.build-windows.outputs.archive_name }}
+    steps:
+      - name: Download unsigned artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-windows
+          path: unsigned
+
+      - name: Extract archive
+        shell: bash
+        run: 7z x "unsigned/${ARCHIVE_NAME}.zip" -ostaging
+
+      - name: Report unsigned archive
+        if: vars.WINDOWS_SIGNING != 'true'
+        shell: bash
+        run: echo "::warning::The Windows archive is unsigned. The variable WINDOWS_SIGNING does not have the value true."
+
+      - name: List executables
+        if: vars.WINDOWS_SIGNING == 'true'
+        shell: bash
+        run: |
+          find staging -type f \( -iname "*.exe" -o -iname "*.dll" \) > executables.txt
+          if [ ! -s executables.txt ]; then
+            echo "::error::The Windows archive contains no executables"
+            exit 1
+          fi
+          cat executables.txt
+
+      - name: Install ssign
+        if: vars.WINDOWS_SIGNING == 'true'
+        run: cargo install ssign --locked --version 0.1.13
+
+      # Certum accepts a one-time code for one login only. One call of ssign signs all files with one login.
+      - name: Sign executables
+        if: vars.WINDOWS_SIGNING == 'true'
+        shell: bash
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+        run: |
+          for SECRET in CERTUM_EMAIL CERTUM_OTP; do
+            if [ -z "${!SECRET}" ]; then
+              echo "::error::The secret ${SECRET} is missing in the environment signing"
+              exit 1
+            fi
+          done
+          mapfile -t EXECUTABLES < executables.txt
+          ssign --name "Neetan" --url "https://github.com/neetandev/neetan" "${EXECUTABLES[@]}"
+
+      - name: Verify signatures
+        if: vars.WINDOWS_SIGNING == 'true'
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem -Path staging -Recurse -File -Force | Where-Object { $_.Extension -in '.exe', '.dll' })
+          if ($files.Count -eq 0) {
+            Write-Output '::error::The Windows archive contains no executables'
+            exit 1
+          }
+          $failed = $false
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            Write-Output "File: $($file.FullName)"
+            Write-Output "  Status: $($signature.Status)"
+            Write-Output "  Signer: $($signature.SignerCertificate.Subject)"
+            Write-Output "  Timestamp signer: $($signature.TimeStamperCertificate.Subject)"
+            if ($signature.Status -ne 'Valid') {
+              Write-Output "::error::The signature of $($file.Name) has the status $($signature.Status)"
+              $failed = $true
+            }
+            if ($null -eq $signature.TimeStamperCertificate) {
+              Write-Output "::error::The signature of $($file.Name) has no timestamp"
+              $failed = $true
+            }
+          }
+          if ($failed) {
+            exit 1
+          }
 
       - name: Create archive
         shell: bash
@@ -215,12 +319,13 @@ jobs:
 
   release:
     name: Publish Release
-    needs: [ build-windows, build-linux ]
+    needs: [ sign-windows, build-linux ]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: neetan-*
           path: artifacts
           merge-multiple: true
 
