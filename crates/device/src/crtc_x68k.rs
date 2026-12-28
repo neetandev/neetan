@@ -282,13 +282,15 @@ impl CrtcX68k {
     }
 
     /// Returns visible geometry when the timing registers are valid.
+    ///
+    /// The frame ends at the vertical total. A later vertical display end shows
+    /// every raster up to the vertical total.
     pub fn frame_geometry(&self) -> Option<CrtcGeometryX68k> {
         let start_column = self.registers[2] + 5;
         let end_column = self.registers[3] + 5;
         let start_raster = self.registers[6] + 1;
-        let end_raster = self.registers[7] + 1;
+        let end_raster = self.registers[7].min(self.registers[4]) + 1;
         if self.registers[0] < end_column
-            || self.registers[4] < end_raster
             || end_column <= start_column
             || end_raster <= start_raster
         {
@@ -450,6 +452,26 @@ mod tests {
         assert_eq!(crtc.frame_geometry().unwrap().height, 512);
         assert_eq!(crtc.oscillator_hz(), 69_551_900);
         assert_eq!(crtc.clock_divisor(), 2);
+    }
+
+    #[test]
+    fn vertical_total_ends_the_display_period() {
+        let mut crtc = CrtcX68k::new();
+        for (index, value) in [67, 5, 10, 58, 259, 2, 8, 275, 44].into_iter().enumerate() {
+            crtc.write_register(index, value);
+        }
+        crtc.write_register(20, 0x0114);
+        let geometry = crtc.frame_geometry().unwrap();
+        assert_eq!(geometry.first_raster, 9);
+        assert_eq!(geometry.height, 251);
+        let line_ticks = u64::from(crtc.read_register(0) + 1) * u64::from(crtc.clock_divisor()) * 8;
+        crtc.advance_oscillator_ticks(line_ticks * 259);
+        assert!(crtc.signals().vertical_display);
+        let transitions = crtc.advance_oscillator_ticks(line_ticks);
+        assert!(transitions.frame_started);
+        assert!(!crtc.signals().vertical_display);
+        let transitions = crtc.advance_oscillator_ticks(line_ticks * 9);
+        assert!(transitions.vertical_display_started);
     }
 
     #[test]
