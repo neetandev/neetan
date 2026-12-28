@@ -10,7 +10,8 @@
 //!
 //! The BIOS is assembled per model from its individual mask-ROM chips following
 //! MAME's ROM layout, producing the 192 KB dual-bank image the memory layer
-//! expects. The font and sound ROMs are used directly (the MAME `font_*.rom`
+//! expects. The PC-9821 models hold the ITF, the BIOS and the setup menu in one
+//! 512 KB flash dump, which is used directly. The font and sound ROMs are used directly (the MAME `font_*.rom`
 //! and `sound.rom` files are already in the format we need).
 //!
 //! Every slot is optional. The loader returns the ROMs it finds and requires
@@ -23,6 +24,8 @@ use rom_loader::{RomError, RomIndex, ScanOptions};
 
 /// Dual-bank BIOS image size (ITF bank + BIOS bank), 192 KB.
 const BIOS_ROM_SIZE: usize = 0x30000;
+/// Flash ROM size of the PC-9821 models, 512 KB.
+const FLASH_ROM_SIZE: usize = 0x80000;
 /// V98-format font ROM size (288768 bytes).
 const FONT_ROM_SIZE: usize = 0x46800;
 /// PC-9801-26K sound BIOS ROM size (16 KB).
@@ -119,6 +122,22 @@ const RS_BIOS: Chip = Chip {
     size: 0x18000,
 };
 
+// PC-9821As flash ROM (MAME set `pc9821as`).
+const AS_MVS0100: Chip = Chip {
+    digest: "ea2e04827a23ccf4b8263464650b4b934dc6a1c80408f77c64503d0910a3b9d3",
+    size: FLASH_ROM_SIZE,
+};
+
+// PC-9821Ap2 flash ROM revisions (MAME set `pc9821ap2`).
+const AP2_PHD0104: Chip = Chip {
+    digest: "f33da6dcb79e9e7e1ef30160070a6249041864485b16ce238aee9e3c216c60e4",
+    size: FLASH_ROM_SIZE,
+};
+const AP2_PHD0102: Chip = Chip {
+    digest: "48e7851ebbba7a8fa99673eb5a5cbee5a306e3f3edaf652f01f1c3d2cdd2faef",
+    size: FLASH_ROM_SIZE,
+};
+
 // Expected BLAKE3 of the assembled dual-bank BIOS image, per model. Used as a
 // post-assembly integrity check: assembling the matched chips is deterministic,
 // so a mismatch here means a corrupted dump or an assembly bug.
@@ -148,9 +167,8 @@ const SOUND_DIGEST: &str = "93816a6e42ed9a10135af634ed500e10b1d266e0b4158d3f8471
 
 /// Raw bytes of the ROMs found in a PC-98 ROM directory. Every entry is optional.
 pub struct LoadedRoms {
-    /// Assembled dual-bank BIOS ROM for the selected model, if its chips were
-    /// present. `None` for the PC-9821 models, which have no supported
-    /// real-BIOS boot path.
+    /// Assembled dual-bank BIOS ROM or flash ROM of the selected model, if its
+    /// chips were present.
     pub bios: Option<Vec<u8>>,
     /// V98-format font ROM for the selected model, if present.
     pub font: Option<Vec<u8>>,
@@ -158,38 +176,57 @@ pub struct LoadedRoms {
     pub sound: Option<Vec<u8>>,
 }
 
-/// Returns the MAME ROM set that supplies the BIOS chips for a model, or `None`
-/// for models without a supported real-BIOS boot path (PC-9821).
-pub fn required_mame_set(model: MachineModel) -> Option<&'static str> {
+/// Returns the MAME ROM set that supplies the BIOS chips for a model.
+pub fn required_mame_set(model: MachineModel) -> &'static str {
     match model {
-        MachineModel::PC9801F => Some("pc9801f"),
-        MachineModel::PC9801VM => Some("pc9801vm"),
-        MachineModel::PC9801VX => Some("pc9801vx"),
-        MachineModel::PC9801RS | MachineModel::PC9801RA => Some("pc9801rs"),
-        MachineModel::PC9821AS | MachineModel::PC9821AP => None,
+        MachineModel::PC9801F => "pc9801f",
+        MachineModel::PC9801VM => "pc9801vm",
+        MachineModel::PC9801VX => "pc9801vx",
+        MachineModel::PC9801RS | MachineModel::PC9801RA => "pc9801rs",
+        MachineModel::PC9821AS => "pc9821as",
+        MachineModel::PC9821AP => "pc9821ap2",
     }
 }
 
-/// The BIOS chips a model needs, together with the expected digest of the
-/// assembled image. `None` for the PC-9821 family (no real-BIOS path).
-fn bios_chips(model: MachineModel) -> Option<(&'static [&'static Chip], &'static str)> {
+/// A BIOS revision: its chips and the expected digest of the assembled image.
+struct BiosRevision {
+    chips: &'static [&'static Chip],
+    assembled_digest: &'static str,
+}
+
+/// Returns the BIOS revisions a model accepts, in the order of preference.
+fn bios_revisions(model: MachineModel) -> &'static [BiosRevision] {
     match model {
-        MachineModel::PC9801F => Some((
-            &[&F_URM01, &F_URM02, &F_URM03, &F_URM04, &F_URM05, &F_URM06],
-            ASSEMBLED_BIOS_F,
-        )),
-        MachineModel::PC9801VM => Some((
-            &[&VM_CPU_1A, &VM_CPU_2A, &VM_CPU_3A, &VM_CPU_4A],
-            ASSEMBLED_BIOS_VM,
-        )),
-        MachineModel::PC9801VX => Some((
-            &[&VX_YLL01, &VX_YLL02, &VX_YLL03, &VX_YLL04],
-            ASSEMBLED_BIOS_VX,
-        )),
-        MachineModel::PC9801RS | MachineModel::PC9801RA => {
-            Some((&[&RS_ITF, &RS_BIOS], ASSEMBLED_BIOS_RA))
-        }
-        MachineModel::PC9821AS | MachineModel::PC9821AP => None,
+        MachineModel::PC9801F => &[BiosRevision {
+            chips: &[&F_URM01, &F_URM02, &F_URM03, &F_URM04, &F_URM05, &F_URM06],
+            assembled_digest: ASSEMBLED_BIOS_F,
+        }],
+        MachineModel::PC9801VM => &[BiosRevision {
+            chips: &[&VM_CPU_1A, &VM_CPU_2A, &VM_CPU_3A, &VM_CPU_4A],
+            assembled_digest: ASSEMBLED_BIOS_VM,
+        }],
+        MachineModel::PC9801VX => &[BiosRevision {
+            chips: &[&VX_YLL01, &VX_YLL02, &VX_YLL03, &VX_YLL04],
+            assembled_digest: ASSEMBLED_BIOS_VX,
+        }],
+        MachineModel::PC9801RS | MachineModel::PC9801RA => &[BiosRevision {
+            chips: &[&RS_ITF, &RS_BIOS],
+            assembled_digest: ASSEMBLED_BIOS_RA,
+        }],
+        MachineModel::PC9821AS => &[BiosRevision {
+            chips: &[&AS_MVS0100],
+            assembled_digest: AS_MVS0100.digest,
+        }],
+        MachineModel::PC9821AP => &[
+            BiosRevision {
+                chips: &[&AP2_PHD0104],
+                assembled_digest: AP2_PHD0104.digest,
+            },
+            BiosRevision {
+                chips: &[&AP2_PHD0102],
+                assembled_digest: AP2_PHD0102.digest,
+            },
+        ],
     }
 }
 
@@ -208,12 +245,16 @@ pub fn accepted_font_digests(model: MachineModel) -> &'static [&'static str] {
     }
 }
 
-/// Human-readable list of the BIOS chip digests required for a model, used in
-/// caller error messages when the BIOS cannot be assembled.
+/// Returns the chip digests of every BIOS revision a model accepts. Each entry
+/// lists the chips of one revision.
 pub fn accepted_bios_digests(model: MachineModel) -> Vec<String> {
-    bios_chips(model)
-        .map(|(chips, _)| chips.iter().map(|chip| chip.digest.to_string()).collect())
-        .unwrap_or_default()
+    bios_revisions(model)
+        .iter()
+        .map(|revision| {
+            let digests: Vec<&str> = revision.chips.iter().map(|chip| chip.digest).collect();
+            digests.join(", ")
+        })
+        .collect()
 }
 
 /// Loads the PC-98 ROMs found in `rom_dir`.
@@ -235,9 +276,9 @@ pub fn load_rom_set_from_index(
     model: MachineModel,
     index: &RomIndex,
 ) -> Result<LoadedRoms, RomError> {
-    let bios = bios_chips(model).and_then(|(_chips, expected)| {
-        let image = assemble_bios(model, index)?;
-        (rom_loader::blake3_hex(&image) == expected).then_some(image)
+    let bios = bios_revisions(model).iter().find_map(|revision| {
+        let image = assemble_bios(model, revision, index)?;
+        (rom_loader::blake3_hex(&image) == revision.assembled_digest).then_some(image)
     });
 
     let font = accepted_font_digests(model).iter().find_map(|digest| {
@@ -280,9 +321,13 @@ fn canonical_dual_bank(page: &[u8]) -> Vec<u8> {
     image
 }
 
-/// Assembles the model's dual-bank BIOS image from its chips, or `None` if any
-/// chip is missing.
-fn assemble_bios(model: MachineModel, index: &RomIndex) -> Option<Vec<u8>> {
+/// Assembles the BIOS image of a model from the chips of a revision, or `None`
+/// if any chip is missing.
+fn assemble_bios(
+    model: MachineModel,
+    revision: &BiosRevision,
+    index: &RomIndex,
+) -> Option<Vec<u8>> {
     match model {
         MachineModel::PC9801F => {
             let mut page = vec![0xFFu8; BIOS_PAGE_SIZE];
@@ -329,7 +374,9 @@ fn assemble_bios(model: MachineModel, index: &RomIndex) -> Option<Vec<u8>> {
             image[BIOS_WINDOW_OFFSET..BIOS_WINDOW_OFFSET + BIOS_PAGE_SIZE].copy_from_slice(bios);
             Some(image)
         }
-        MachineModel::PC9821AS | MachineModel::PC9821AP => None,
+        MachineModel::PC9821AS | MachineModel::PC9821AP => {
+            chip(index, revision.chips.first()?).map(<[u8]>::to_vec)
+        }
     }
 }
 
@@ -341,23 +388,30 @@ mod tests {
 
     #[test]
     fn required_mame_set_is_model_specific() {
-        assert_eq!(required_mame_set(MachineModel::PC9801F), Some("pc9801f"));
-        assert_eq!(required_mame_set(MachineModel::PC9801VM), Some("pc9801vm"));
-        assert_eq!(required_mame_set(MachineModel::PC9801VX), Some("pc9801vx"));
-        assert_eq!(required_mame_set(MachineModel::PC9801RS), Some("pc9801rs"));
-        assert_eq!(required_mame_set(MachineModel::PC9801RA), Some("pc9801rs"));
-        assert_eq!(required_mame_set(MachineModel::PC9821AS), None);
-        assert_eq!(required_mame_set(MachineModel::PC9821AP), None);
+        assert_eq!(required_mame_set(MachineModel::PC9801F), "pc9801f");
+        assert_eq!(required_mame_set(MachineModel::PC9801VM), "pc9801vm");
+        assert_eq!(required_mame_set(MachineModel::PC9801VX), "pc9801vx");
+        assert_eq!(required_mame_set(MachineModel::PC9801RS), "pc9801rs");
+        assert_eq!(required_mame_set(MachineModel::PC9801RA), "pc9801rs");
+        assert_eq!(required_mame_set(MachineModel::PC9821AS), "pc9821as");
+        assert_eq!(required_mame_set(MachineModel::PC9821AP), "pc9821ap2");
     }
 
     #[test]
-    fn accepted_bios_digests_lists_chips() {
-        assert_eq!(accepted_bios_digests(MachineModel::PC9801F).len(), 6);
-        assert_eq!(accepted_bios_digests(MachineModel::PC9801VM).len(), 4);
-        assert_eq!(accepted_bios_digests(MachineModel::PC9801VX).len(), 4);
-        assert_eq!(accepted_bios_digests(MachineModel::PC9801RS).len(), 2);
-        assert_eq!(accepted_bios_digests(MachineModel::PC9801RA).len(), 2);
-        assert!(accepted_bios_digests(MachineModel::PC9821AS).is_empty());
+    fn accepted_bios_digests_lists_the_chips_of_each_revision() {
+        let chip_counts = |model| -> Vec<usize> {
+            accepted_bios_digests(model)
+                .iter()
+                .map(|revision| revision.split(", ").count())
+                .collect()
+        };
+        assert_eq!(chip_counts(MachineModel::PC9801F), [6]);
+        assert_eq!(chip_counts(MachineModel::PC9801VM), [4]);
+        assert_eq!(chip_counts(MachineModel::PC9801VX), [4]);
+        assert_eq!(chip_counts(MachineModel::PC9801RS), [2]);
+        assert_eq!(chip_counts(MachineModel::PC9801RA), [2]);
+        assert_eq!(chip_counts(MachineModel::PC9821AS), [1]);
+        assert_eq!(chip_counts(MachineModel::PC9821AP), [1, 1]);
     }
 
     #[test]
@@ -408,7 +462,12 @@ mod tests {
             (RS_ITF.digest, vec![0xAA; RS_ITF.size]),
             (RS_BIOS.digest, vec![0xBB; RS_BIOS.size]),
         ]);
-        let image = assemble_bios(MachineModel::PC9801RA, &index).expect("assembled");
+        let image = assemble_bios(
+            MachineModel::PC9801RA,
+            &bios_revisions(MachineModel::PC9801RA)[0],
+            &index,
+        )
+        .expect("assembled");
         assert_eq!(image.len(), BIOS_ROM_SIZE);
         assert!(image[0x00000..0x10000].iter().all(|&b| b == 0xFF));
         assert!(image[0x10000..0x18000].iter().all(|&b| b == 0xAA));
@@ -425,7 +484,12 @@ mod tests {
             (VX_YLL03.digest, vec![0x03; VX_YLL03.size]),
             (VX_YLL04.digest, vec![0x04; VX_YLL04.size]),
         ]);
-        let image = assemble_bios(MachineModel::PC9801VX, &index).expect("assembled");
+        let image = assemble_bios(
+            MachineModel::PC9801VX,
+            &bios_revisions(MachineModel::PC9801VX)[0],
+            &index,
+        )
+        .expect("assembled");
         // biosrom[0x18000..0x20000] is the yll02/yll04 interleave -> ITF window.
         assert_eq!(image[0x10000], 0x02);
         assert_eq!(image[0x10001], 0x04);
@@ -437,12 +501,19 @@ mod tests {
     #[test]
     fn assemble_returns_none_when_chip_missing() {
         let index = map(&[(RS_ITF.digest, vec![0xAA; RS_ITF.size])]);
-        assert!(assemble_bios(MachineModel::PC9801RA, &index).is_none());
+        assert!(
+            assemble_bios(
+                MachineModel::PC9801RA,
+                &bios_revisions(MachineModel::PC9801RA)[0],
+                &index
+            )
+            .is_none()
+        );
     }
 
     /// Assembles every model's BIOS from a real MAME ROM directory and checks
     /// it against the known-good digest. Set `NEETAN_PC98_ROMS` to a directory
-    /// holding the pc9801f/vm/vx/rs MAME sets to run it; otherwise it is a no-op.
+    /// holding the pc9801f/vm/vx/rs and pc9821as/ap2 MAME sets to run it; otherwise it is a no-op.
     #[test]
     fn assembles_real_mame_sets() {
         let Ok(dir) = std::env::var("NEETAN_PC98_ROMS") else {
@@ -454,12 +525,14 @@ mod tests {
             (MachineModel::PC9801VM, ASSEMBLED_BIOS_VM),
             (MachineModel::PC9801VX, ASSEMBLED_BIOS_VX),
             (MachineModel::PC9801RA, ASSEMBLED_BIOS_RA),
+            (MachineModel::PC9821AS, AS_MVS0100.digest),
+            (MachineModel::PC9821AP, AP2_PHD0104.digest),
         ] {
             let roms = load_rom_set(model, &dir).expect("scan succeeds");
             let bios = roms
                 .bios
                 .unwrap_or_else(|| panic!("no BIOS assembled for {model}"));
-            assert_eq!(bios.len(), BIOS_ROM_SIZE);
+            assert!(model.is_valid_bios_rom_size(bios.len()));
             assert_eq!(
                 rom_loader::blake3_hex(&bios),
                 expected,

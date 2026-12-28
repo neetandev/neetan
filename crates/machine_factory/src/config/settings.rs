@@ -27,9 +27,8 @@ use self::{
     },
     model_limits::{
         ChoiceFact, FM7_MOUSE_MODELS, FactData, LimitReason, MSX_FDD_MODELS, ModelLimit,
-        PC60_FDD_MODELS, PC98_CDROM_MODELS, PC98_CPU_MODE_MODELS, PC98_REAL_BIOS_MODELS,
-        PC98_VX_AND_LATER_MODELS, TOWNS_CPU_MODE_MODELS, X1_TURBO_MODELS, X68K_CDROM_MODELS,
-        X68K_CPU_MODE_MODELS,
+        PC60_FDD_MODELS, PC98_CDROM_MODELS, PC98_CPU_MODE_MODELS, PC98_VX_AND_LATER_MODELS,
+        TOWNS_CPU_MODE_MODELS, X1_TURBO_MODELS, X68K_CDROM_MODELS, X68K_CPU_MODE_MODELS,
     },
     value_error::ValueError,
 };
@@ -1276,11 +1275,7 @@ pub static SETTINGS: &[Setting] = &[
         scope: Scope::System,
         kind: ValueKind::OnOff,
         families: Families::PC98.with(Families::TOWNS).with(Families::AT),
-        model_limits: &[ModelLimit {
-            family: Families::PC98,
-            models: PC98_REAL_BIOS_MODELS,
-            reason: LimitReason::Phrase("builtin-bios"),
-        }],
+        model_limits: &[],
         section: Some(Section::Machine),
         explicit: None,
         file_types: &[],

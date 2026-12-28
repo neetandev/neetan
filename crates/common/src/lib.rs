@@ -272,6 +272,8 @@ pub const BIOS_ROM_SIZE_SINGLE_BANK: usize = 0x18000;
 /// BIOS window (lower 64 KB always visible at E8000-F7FFF, full 96 KB
 /// visible at E8000-FFFFF when BIOS is selected).
 pub const BIOS_ROM_SIZE_DUAL_BANK: usize = 0x30000;
+/// Size of the flash ROM of the PC-9821 (512 KB).
+pub const BIOS_ROM_SIZE_FLASH: usize = 0x80000;
 
 /// CPU operating mode.
 ///
@@ -882,8 +884,9 @@ impl MachineModel {
             Self::PC9801F | Self::PC9801VM => {
                 size == BIOS_ROM_SIZE_SINGLE_BANK || size == BIOS_ROM_SIZE_DUAL_BANK
             }
-            Self::PC9801VX | Self::PC9801RS | Self::PC9801RA | Self::PC9821AS | Self::PC9821AP => {
-                size == BIOS_ROM_SIZE_DUAL_BANK
+            Self::PC9801VX | Self::PC9801RS | Self::PC9801RA => size == BIOS_ROM_SIZE_DUAL_BANK,
+            Self::PC9821AS | Self::PC9821AP => {
+                size == BIOS_ROM_SIZE_DUAL_BANK || size == BIOS_ROM_SIZE_FLASH
             }
         }
     }
@@ -926,6 +929,16 @@ impl MachineModel {
             Self::PC9801VX | Self::PC9801RS | Self::PC9801RA | Self::PC9821AS | Self::PC9821AP => {
                 true
             }
+        }
+    }
+
+    /// Returns whether port 043Dh returns the cache hit status of the 486.
+    pub const fn has_cache_status_port(self) -> bool {
+        match self {
+            Self::PC9801F | Self::PC9801VM | Self::PC9801VX | Self::PC9801RS | Self::PC9801RA => {
+                false
+            }
+            Self::PC9821AS | Self::PC9821AP => true,
         }
     }
 
@@ -972,13 +985,29 @@ impl MachineModel {
     ///
     /// PC-9821 and late PC-9801 models (BA, BX, US, FA, FX, FS) replace
     /// physical DIP switches with battery-backed SDIP accessed via
-    /// I/O ports 0x841E–0x8F1E.
+    /// I/O ports 841Eh-8F1Eh. The PC-9821As holds its settings in the extended SDIP.
     pub const fn has_sdip(self) -> bool {
         match self {
-            Self::PC9801F | Self::PC9801VM | Self::PC9801VX | Self::PC9801RS | Self::PC9801RA => {
-                false
-            }
-            Self::PC9821AS | Self::PC9821AP => true,
+            Self::PC9801F
+            | Self::PC9801VM
+            | Self::PC9801VX
+            | Self::PC9801RS
+            | Self::PC9801RA
+            | Self::PC9821AS => false,
+            Self::PC9821AP => true,
+        }
+    }
+
+    /// Returns whether this machine has the extended SDIP at I/O ports 0468h-046Ch.
+    pub const fn has_extended_sdip(self) -> bool {
+        match self {
+            Self::PC9801F
+            | Self::PC9801VM
+            | Self::PC9801VX
+            | Self::PC9801RS
+            | Self::PC9801RA
+            | Self::PC9821AP => false,
+            Self::PC9821AS => true,
         }
     }
 

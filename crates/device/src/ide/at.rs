@@ -119,12 +119,10 @@ impl AtIdeController {
         if drive >= DRIVE_COUNT {
             return;
         }
-        let sector_size = image.geometry.sector_size as usize;
         if let Some(mounted) = self.drives[drive].take() {
             mounted.eject();
         }
         self.drives[drive] = Some(crate::disk::mounted_hdd_from_backing(image, backing));
-        self.controller.set_drive_sector_size(0, drive, sector_size);
     }
 
     /// Returns the current in-memory bytes of the disk in `drive`, if mounted.

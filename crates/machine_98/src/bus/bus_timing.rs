@@ -80,8 +80,8 @@ const IO_PORT_CLASS_COUNT: usize = 2;
 const KANJI_ACCESS_MODE_COUNT: usize = 2;
 
 /// Refresh marks of a cycle to each memory class: main memory and open bus cycles wait for a
-/// DRAM refresh. A display memory cycle clears the refresh marks of its bus cycle. The last
-/// entry is unreachable padding for the class mask and holds the open bus mark.
+/// DRAM refresh, and uncached ROM cycles follow them. A display memory cycle clears the refresh
+/// marks of its bus cycle.
 const MEMORY_CLASS_WAITS_FOR_REFRESH: [bool; MEMORY_CLASS_TABLE_SIZE] = [true, true, false, true];
 
 /// Display memory region of a bus cycle outside the GRCG: a const parameter of the bus
@@ -250,6 +250,9 @@ pub(super) struct BusTiming {
     pub(super) main_memory_nanoseconds: u64,
     /// Duration of a cycle to a page without memory, a ROM or a device.
     pub(super) open_bus_nanoseconds: u64,
+    /// Duration of a cycle to the ITF ROM of a 486 machine. The other machines have no uncached
+    /// ROM and hold the open bus duration.
+    pub(super) uncached_rom_nanoseconds: u64,
     /// Timing of the display memory cycles.
     pub(super) display_memory: DisplayMemoryTiming,
     /// Duration of an I/O cycle. A word I/O access is one cycle.
@@ -448,12 +451,17 @@ const PC9801VM_VSYNC_INTERRUPT_DELAY_NANOSECONDS: u64 = 750;
 /// wake-up time of a PC-9801VM2 in both CPU modes.
 const PC9801VM_TIMER_INTERRUPT_DELAY_NANOSECONDS: u64 = 350;
 
+/// Duration of a cycle to the ITF ROM of a 486 machine: the access time of a flash ROM, an
+/// estimate.
+const UNCACHED_ROM_NANOSECONDS: u64 = 150;
+
 /// Timing of the PC-9801VM at 9.8304 MHz, measured on a PC-9801VM2: a refresh every 160 clocks
 /// that keeps the memory busy for 16 clocks. A refresh that waited for a bus cycle starts in the
 /// T4 clock.
 const PC9801VM_HIGH_SPEED_TIMING: BusTiming = BusTiming {
     main_memory_nanoseconds: PC9801VM_MAIN_MEMORY_NANOSECONDS,
     open_bus_nanoseconds: PC9801VM_OPEN_BUS_NANOSECONDS,
+    uncached_rom_nanoseconds: PC9801VM_OPEN_BUS_NANOSECONDS,
     display_memory: PC9801VM_DISPLAY_MEMORY_TIMING,
     io_nanoseconds: PC9801VM_IO_NANOSECONDS,
     io_port_writes: IoPortWriteTimings {
@@ -576,6 +584,7 @@ const PC9801RS_RA_TIMING: BusTiming = BusTiming {
 /// level cache: the PC-9821Ap2 is the first PC-98 486 desktop with one. Main memory without
 /// wait states and the hidden cycles are an estimate.
 const PC9821AS_TIMING: BusTiming = BusTiming {
+    uncached_rom_nanoseconds: UNCACHED_ROM_NANOSECONDS,
     display_memory: PC9821_DISPLAY_MEMORY_TIMING,
     io_port_writes: IoPortWriteTimings {
         standard: NO_EXTRA_IO_WRITE_TIMING,
@@ -624,17 +633,15 @@ pub(super) struct BusTimingTable {
     /// CPU clocks of a bus cycle without wait states.
     bus_cycle_clocks: u64,
     /// Wait states of a cycle by memory class. A display memory cycle takes its wait states
-    /// from the display memory tables. The last entry is unreachable padding for the class mask
-    /// and holds the open bus wait states.
+    /// from the display memory tables.
     memory_wait_cycles: [i64; MEMORY_CLASS_TABLE_SIZE],
     /// A cycle defers a DRAM refresh request during the cycle until its end, by direction and
-    /// memory class. The last entry is unreachable padding for the class mask.
+    /// memory class.
     memory_defers_refresh: [[bool; MEMORY_CLASS_TABLE_SIZE]; BUS_DIRECTION_COUNT],
-    /// A cycle waits for a DRAM refresh in progress, by direction and memory class. The last
-    /// entry is unreachable padding for the class mask.
+    /// A cycle waits for a DRAM refresh in progress, by direction and memory class.
     memory_waits_for_refresh: [[bool; MEMORY_CLASS_TABLE_SIZE]; BUS_DIRECTION_COUNT],
     /// A cycle takes no wait states and neither defers nor waits for a DRAM refresh, by
-    /// direction and memory class. The last entry is unreachable padding for the class mask.
+    /// direction and memory class.
     memory_cycle_is_empty: [[bool; MEMORY_CLASS_TABLE_SIZE]; BUS_DIRECTION_COUNT],
     /// Wait states of a display memory cycle outside the GRCG, by direction and region.
     display_cycle_wait_cycles: [[i64; DISPLAY_MEMORY_COUNT]; BUS_DIRECTION_COUNT],
@@ -735,7 +742,7 @@ impl BusTimingTable {
             access_wait(bus_timing.main_memory_nanoseconds),
             access_wait(bus_timing.open_bus_nanoseconds),
             0,
-            access_wait(bus_timing.open_bus_nanoseconds),
+            access_wait(bus_timing.uncached_rom_nanoseconds),
         ];
         let mut memory_cycle_is_empty = [[false; MEMORY_CLASS_TABLE_SIZE]; BUS_DIRECTION_COUNT];
         for (direction, empty_classes) in memory_cycle_is_empty.iter_mut().enumerate() {
@@ -1472,6 +1479,7 @@ mod tests {
             let expected = BusTiming {
                 main_memory_nanoseconds: 300,
                 open_bus_nanoseconds: 375,
+                uncached_rom_nanoseconds: 375,
                 display_memory: DisplayMemoryTiming {
                     reads: DisplayMemoryDurations {
                         text_ram_nanoseconds: 1_400,
@@ -1556,6 +1564,7 @@ mod tests {
             ..vx_low
         };
         let pc9821as = BusTiming {
+            uncached_rom_nanoseconds: 150,
             display_memory: EXPECTED_PC9821_DISPLAY_MEMORY_TIMING,
             io_port_writes: IoPortWriteTimings {
                 standard: rs_ra.io_port_writes.standard,
@@ -1702,7 +1711,7 @@ mod tests {
             (
                 MachineModel::PC9821AS,
                 CpuMode::High,
-                [0, 12, 0, 12],
+                [0, 12, 0, 4],
                 14,
                 [46, 13, 46],
                 [37, 13, 37],
@@ -1711,7 +1720,7 @@ mod tests {
             (
                 MachineModel::PC9821AP,
                 CpuMode::High,
-                [0, 23, 0, 23],
+                [0, 23, 0, 8],
                 28,
                 [91, 25, 91],
                 [74, 25, 74],
@@ -2052,6 +2061,7 @@ mod tests {
     const DISTINCT_TIMING: BusTiming = BusTiming {
         main_memory_nanoseconds: 500,
         open_bus_nanoseconds: 0,
+        uncached_rom_nanoseconds: 0,
         display_memory: DisplayMemoryTiming {
             reads: DisplayMemoryDurations {
                 text_ram_nanoseconds: 1_000,

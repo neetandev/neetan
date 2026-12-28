@@ -56,6 +56,13 @@ const SASI_HDD_TYPES: [(u8, u8, u16); 7] = [
     (33, 8, 615), // 40 MB
 ];
 
+/// Size of an ATA sector in bytes.
+pub const ATA_SECTOR_SIZE: usize = 512;
+/// Heads an ATA drive reports for a disk with another sector size.
+const ATA_HEADS: u8 = 8;
+/// Sectors per track an ATA drive reports for a disk with another sector size.
+const ATA_SECTORS_PER_TRACK: u8 = 17;
+
 /// Disk geometry describing CHS layout and sector size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HddGeometry {
@@ -78,6 +85,25 @@ impl HddGeometry {
     /// Total data size in bytes (excluding any image header).
     pub fn total_bytes(&self) -> u64 {
         self.total_sectors() as u64 * self.sector_size as u64
+    }
+
+    /// Returns the geometry an ATA drive with this capacity reports.
+    ///
+    /// An ATA drive transfers sectors of 512 bytes. A disk with another sector size takes 8 heads
+    /// and 17 sectors per track.
+    pub fn ata_geometry(&self) -> HddGeometry {
+        if usize::from(self.sector_size) == ATA_SECTOR_SIZE {
+            return *self;
+        }
+        let bytes_per_cylinder =
+            u64::from(ATA_HEADS) * u64::from(ATA_SECTORS_PER_TRACK) * ATA_SECTOR_SIZE as u64;
+        let cylinders = (self.total_bytes() / bytes_per_cylinder).min(u64::from(u16::MAX));
+        HddGeometry {
+            cylinders: cylinders as u16,
+            heads: ATA_HEADS,
+            sectors_per_track: ATA_SECTORS_PER_TRACK,
+            sector_size: ATA_SECTOR_SIZE as u16,
+        }
     }
 
     /// Returns the SASI media type index (0-6) if this geometry matches a
@@ -174,6 +200,34 @@ impl HddImage {
             return None;
         }
         Some(&self.data[offset..end])
+    }
+
+    /// Reads the 512 bytes of the given ATA sector.
+    pub fn read_ata_sector(&self, lba: u32) -> Option<&[u8]> {
+        self.data.get(self.ata_sector_range(lba)?)
+    }
+
+    /// Writes the 512 bytes of the given ATA sector. Returns `false` if the sector is out of range
+    /// or `sector_data` has another length.
+    pub fn write_ata_sector(&mut self, lba: u32, sector_data: &[u8]) -> bool {
+        let Some(target) = self
+            .ata_sector_range(lba)
+            .and_then(|range| self.data.get_mut(range))
+        else {
+            return false;
+        };
+        if target.len() != sector_data.len() {
+            return false;
+        }
+        target.copy_from_slice(sector_data);
+        true
+    }
+
+    /// Returns the byte range of an ATA sector that lies within the disk.
+    fn ata_sector_range(&self, lba: u32) -> Option<std::ops::Range<usize>> {
+        let start = lba as usize * ATA_SECTOR_SIZE;
+        let end = start + ATA_SECTOR_SIZE;
+        (end as u64 <= self.geometry.total_bytes()).then_some(start..end)
     }
 
     /// Writes sector data at the given LBA. Returns `false` if LBA is out of range
@@ -778,17 +832,45 @@ impl MountedHdd {
         if !self.image.write_sector(lba, data) {
             return false;
         }
-        if let Some(backend) = self.backend.as_mut() {
-            let offset = self.image.header_bytes.len() as u64
-                + lba as u64 * self.image.geometry.sector_size as u64;
-            if let Err(err) = backend.write_at(offset, data) {
-                self.dirty = true;
-                error!("HDD write-through failed at LBA {lba}: {err}");
-            }
-        } else {
-            self.dirty = true;
-        }
+        let offset = u64::from(lba) * u64::from(self.image.geometry.sector_size);
+        self.write_through(offset, data);
         true
+    }
+
+    /// Returns the geometry an ATA drive reports for the disk.
+    pub fn ata_geometry(&self) -> HddGeometry {
+        self.image.geometry.ata_geometry()
+    }
+
+    /// Reads the 512 bytes of the given ATA sector.
+    pub fn read_ata_sector(&self, lba: u32) -> Option<&[u8]> {
+        self.image.read_ata_sector(lba)
+    }
+
+    /// Writes the 512 bytes of the given ATA sector.
+    pub fn write_ata_sector(&mut self, lba: u32, data: &[u8]) -> bool {
+        if self.read_only {
+            return true;
+        }
+        if !self.image.write_ata_sector(lba, data) {
+            return false;
+        }
+        self.write_through(u64::from(lba) * ATA_SECTOR_SIZE as u64, data);
+        true
+    }
+
+    /// Writes changed image data at a byte offset of the disk to the host file. The image becomes
+    /// dirty when it has no host file or the write fails.
+    fn write_through(&mut self, offset: u64, data: &[u8]) {
+        let Some(backend) = self.backend.as_mut() else {
+            self.dirty = true;
+            return;
+        };
+        let file_offset = self.image.header_bytes.len() as u64 + offset;
+        if let Err(err) = backend.write_at(file_offset, data) {
+            self.dirty = true;
+            error!("HDD write-through failed at byte offset {offset}: {err}");
+        }
     }
 
     /// Formats the track of `sectors_per_track` sectors starting at

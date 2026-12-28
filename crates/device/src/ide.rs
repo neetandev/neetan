@@ -63,6 +63,8 @@ pub struct IdeControllerState {
 pub struct IdeController {
     lle_controller: lle::Controller,
     rom: Option<Box<[u8; ROM_SIZE]>>,
+    /// The machine maps its own IDE BIOS ROM. The controller installs no expansion ROM.
+    has_machine_rom: bool,
     // Channel 0: HDD drives (master/slave).
     drives: [Option<MountedHdd>; 2],
     // Channel 1: ATAPI CD-ROM. The optical target owns the disc image and
@@ -80,6 +82,7 @@ impl IdeController {
         Self {
             lle_controller: lle::Controller::new(),
             rom: None,
+            has_machine_rom: false,
             drives: [None, None],
             optical: ScsiCdrom::new(cycle_clock),
             atapi_state: atapi::AtapiState::new(),
@@ -206,7 +209,6 @@ impl IdeController {
         image: HddImage,
         backing: common::MediaBacking,
     ) {
-        let sector_size = image.geometry.sector_size as usize;
         if let Some(mounted) = self.drives[drive].take() {
             mounted.eject();
         }
@@ -218,8 +220,6 @@ impl IdeController {
                     || pc98_sasi::relocate_volume_to_cylinder_1(image)
             },
         ));
-        self.lle_controller
-            .set_drive_sector_size(0, drive, sector_size);
         self.set_bios_translation(drive);
         self.install_rom();
     }
@@ -323,7 +323,7 @@ impl IdeController {
     }
 
     fn install_rom(&mut self) {
-        if self.rom.is_none() {
+        if self.rom.is_none() && !self.has_machine_rom {
             self.rom = Some(Box::new(*ROM_IMAGE));
         }
     }
@@ -506,6 +506,12 @@ impl IdeController {
         flags
     }
 
+    /// Removes the expansion ROM for good. The machine maps its own IDE BIOS ROM.
+    pub fn use_machine_rom(&mut self) {
+        self.has_machine_rom = true;
+        self.rom = None;
+    }
+
     /// Returns true if the expansion ROM is installed.
     pub fn rom_installed(&self) -> bool {
         self.rom.is_some()
@@ -531,9 +537,12 @@ impl IdeController {
         }
     }
 
-    /// Sets the CHS translation of a mounted drive to the BIOS geometry.
+    /// Sets the CHS translation of a mounted drive to the ATA form of the BIOS geometry.
     fn set_bios_translation(&mut self, drive: usize) {
-        if let Some(geometry) = self.bios_geometry(drive) {
+        if let Some(geometry) = self
+            .bios_geometry(drive)
+            .map(|geometry| geometry.ata_geometry())
+        {
             self.lle_controller.set_drive_translation(
                 0,
                 drive,
@@ -774,6 +783,11 @@ impl IdeController {
     /// Returns 0x81 if DA000-DBFFF is mapped, 0x80 otherwise.
     pub fn read_work_area_port(&self) -> u8 {
         if self.work_area_mapped { 0x81 } else { 0x80 }
+    }
+
+    /// Returns whether the work area RAM is mapped at DA000-DBFFF.
+    pub fn work_area_mapped(&self) -> bool {
+        self.work_area_mapped
     }
 
     /// Writes the work area mapping port (0x1E8E).
@@ -1027,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn inserted_256_byte_sector_drive_maps_chs_commands_through_its_own_geometry() {
+    fn inserted_256_byte_sector_drive_transfers_sectors_of_512_bytes() {
         let geometry = HddGeometry {
             cylinders: 153,
             heads: 4,
@@ -1049,7 +1063,8 @@ mod tests {
         ide.write_cylinder_high(0);
         ide.write_command(0x20);
         let (first_word, _) = ide.read_data_word();
-        assert_eq!(first_word, (4 + 2) * 33);
+        let ata_sector = (8 + 2) * 17;
+        assert_eq!(first_word, ata_sector * 2);
     }
 
     #[test]
@@ -1143,7 +1158,7 @@ mod tests {
 
         // Word 0: 0x8580 (ATAPI CD-ROM).
         assert_eq!(data[0], 0x8580);
-        assert_eq!(final_action, IdeAction::ScheduleCompletion);
+        assert_eq!(final_action, IdeAction::None);
         assert_eq!(ide.read_alt_status() & 0x18, 0x10);
     }
 

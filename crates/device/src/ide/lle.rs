@@ -15,7 +15,7 @@
 use common::DriveAccessFlag;
 
 use super::atapi::{self, AtapiState};
-use crate::disk::{HddGeometry, MountedHdd};
+use crate::disk::{ATA_SECTOR_SIZE, HddGeometry, MountedHdd};
 
 save_state::runtime_state_enum! {
 /// IDE controller phase.
@@ -63,9 +63,6 @@ const DEVHEAD_LBA: u8 = 0x40;
 const DEVHEAD_DEV: u8 = 0x10;
 const DEVHEAD_HEAD_MASK: u8 = 0x0F;
 
-/// Sector size for IDE drives.
-const IDE_SECTOR_SIZE: usize = 512;
-
 save_state::runtime_state! {
 /// Authoritative per-drive ATA electronics state.
 #[derive(Debug, Clone)]
@@ -83,7 +80,6 @@ struct IdeDrive {
     buffer: Vec<u8>,
     buffer_position: usize,
     buffer_size: usize,
-    sector_size: usize,
     sectors_pending: u16,
     data_in_updates_sector_registers: bool,
     interrupt_pending: bool,
@@ -106,10 +102,9 @@ impl IdeDrive {
             device_head: 0xA0,
             control: 0,
             multiple_count: 0,
-            buffer: vec![0u8; IDE_SECTOR_SIZE],
+            buffer: vec![0u8; ATA_SECTOR_SIZE],
             buffer_position: 0,
             buffer_size: 0,
-            sector_size: IDE_SECTOR_SIZE,
             sectors_pending: 0,
             data_in_updates_sector_registers: false,
             interrupt_pending: false,
@@ -199,7 +194,6 @@ impl Controller {
                     || channel.drives.iter().any(|drive| {
                         drive.buffer_position > drive.buffer_size
                             || drive.buffer_size > drive.buffer.len()
-                            || drive.sector_size == 0
                     })
             })
         {
@@ -270,17 +264,6 @@ impl Controller {
             &mut drive.cylinder_high,
         );
         self.channels[1].phase = IdePhase::Idle;
-    }
-
-    /// Sets the sector size for a specific drive on a channel.
-    /// Called when inserting a drive image with a non-standard sector size.
-    pub(super) fn set_drive_sector_size(
-        &mut self,
-        channel: usize,
-        drive: usize,
-        sector_size: usize,
-    ) {
-        self.channels[channel].drives[drive].sector_size = sector_size;
     }
 
     /// Sets the CHS translation of a drive, the state INITIALIZE DEVICE
@@ -662,7 +645,7 @@ impl Controller {
                     return self.abort_command();
                 }
                 let sel = self.channels[self.active_channel].selected_drive;
-                let geometry = drives[sel].as_ref().unwrap().geometry();
+                let geometry = drives[sel].as_ref().unwrap().ata_geometry();
                 self.build_identify_data(geometry);
                 let ch = self.channel_mut();
                 ch.phase = IdePhase::DataIn;
@@ -907,7 +890,7 @@ impl Controller {
         access: &DriveAccessFlag,
     ) -> IdeAction {
         let sel = self.channels[self.active_channel].selected_drive;
-        let geometry = drives[sel].as_ref().unwrap().geometry();
+        let geometry = drives[sel].as_ref().unwrap().ata_geometry();
         let lba = self.get_current_sector(&geometry);
         let sector_count = self.channel().drive().sector_count;
         let count = if sector_count == 0 {
@@ -916,7 +899,7 @@ impl Controller {
             sector_count as u16
         };
 
-        let Some(sector_data) = drives[sel].as_ref().unwrap().read_sector(lba) else {
+        let Some(sector_data) = drives[sel].as_ref().unwrap().read_ata_sector(lba) else {
             return self.abort_command();
         };
         access.record();
@@ -924,10 +907,9 @@ impl Controller {
         {
             let ch = self.channel_mut();
             let drive = ch.drive_mut();
-            let sector_size = drive.sector_size;
-            drive.buffer[..sector_size].copy_from_slice(sector_data);
+            drive.buffer[..ATA_SECTOR_SIZE].copy_from_slice(sector_data);
             drive.buffer_position = 0;
-            drive.buffer_size = sector_size;
+            drive.buffer_size = ATA_SECTOR_SIZE;
             drive.sectors_pending = count - 1;
             drive.data_in_updates_sector_registers = true;
             drive.block_size = if multiple {
@@ -959,7 +941,7 @@ impl Controller {
         if drive.sectors_pending == 0 {
             let data_in_updates_sector_registers = drive.data_in_updates_sector_registers;
             if data_in_updates_sector_registers && let Some(drive) = drives[sel].as_ref() {
-                let geometry = drive.geometry();
+                let geometry = drive.ata_geometry();
                 self.advance_sector_address(&geometry);
             }
             let ch = &mut self.channels[ch_idx];
@@ -969,15 +951,15 @@ impl Controller {
             }
             drive.data_in_updates_sector_registers = false;
             drive.status = STATUS_DRDY | STATUS_DSC;
-            drive.interrupt_pending = true;
             ch.phase = IdePhase::Idle;
-            return IdeAction::ScheduleCompletion;
+            // The interrupt of a data-in command announces a block that is ready to read.
+            return IdeAction::None;
         }
 
-        let geometry = drives[sel].as_ref().unwrap().geometry();
+        let geometry = drives[sel].as_ref().unwrap().ata_geometry();
         self.advance_sector_address(&geometry);
         let lba = self.get_current_sector(&geometry);
-        let Some(sector_data) = drives[sel].as_ref().unwrap().read_sector(lba) else {
+        let Some(sector_data) = drives[sel].as_ref().unwrap().read_ata_sector(lba) else {
             let ch = &mut self.channels[ch_idx];
             let drive = &mut ch.drives[sel];
             drive.status = STATUS_DRDY | STATUS_DSC | STATUS_ERR;
@@ -990,8 +972,7 @@ impl Controller {
 
         let ch = &mut self.channels[ch_idx];
         let drive = &mut ch.drives[sel];
-        let sector_size = drive.sector_size;
-        drive.buffer[..sector_size].copy_from_slice(sector_data);
+        drive.buffer[..ATA_SECTOR_SIZE].copy_from_slice(sector_data);
         drive.buffer_position = 0;
         drive.sectors_pending -= 1;
         drive.decrement_sector_count_register();
@@ -1019,7 +1000,7 @@ impl Controller {
 
         let drive = ch.drive_mut();
         drive.buffer_position = 0;
-        drive.buffer_size = drive.sector_size;
+        drive.buffer_size = ATA_SECTOR_SIZE;
         drive.sectors_pending = count - 1;
         drive.block_size = if multiple {
             drive.multiple_count as u16
@@ -1041,7 +1022,7 @@ impl Controller {
     ) -> IdeAction {
         let ch_idx = self.active_channel;
         let sel = self.channels[ch_idx].selected_drive;
-        let geometry = drives[sel].as_ref().unwrap().geometry();
+        let geometry = drives[sel].as_ref().unwrap().ata_geometry();
         let lba = self.get_current_sector(&geometry);
 
         let drive = &self.channels[ch_idx].drives[sel];
@@ -1051,7 +1032,7 @@ impl Controller {
             return self.abort_command();
         };
 
-        if !disk.write_sector(lba, data) {
+        if !disk.write_ata_sector(lba, data) {
             return self.abort_command();
         }
         access.record();
@@ -1088,7 +1069,7 @@ impl Controller {
         let drive = ch.drive_mut();
         drive.buffer.fill(0);
         drive.buffer_position = 0;
-        drive.buffer_size = IDE_SECTOR_SIZE;
+        drive.buffer_size = ATA_SECTOR_SIZE;
 
         let total_sectors = geometry.total_sectors();
 
@@ -1208,10 +1189,10 @@ impl Controller {
     pub(super) fn atapi_identify_packet_device(&mut self, _atapi_state: &AtapiState) {
         let ch = &mut self.channels[1];
         let drive = &mut ch.drives[0];
-        drive.buffer.resize(IDE_SECTOR_SIZE, 0);
+        drive.buffer.resize(ATA_SECTOR_SIZE, 0);
         atapi::build_identify_packet_device(&mut drive.buffer);
         drive.buffer_position = 0;
-        drive.buffer_size = IDE_SECTOR_SIZE;
+        drive.buffer_size = ATA_SECTOR_SIZE;
         drive.data_in_updates_sector_registers = false;
         drive.status = STATUS_DRDY | STATUS_DSC | STATUS_DRQ;
         drive.interrupt_pending = true;
@@ -1954,11 +1935,11 @@ mod tests {
         }
         assert!(!controller.channels[0].drives[0].interrupt_pending);
 
-        // Read sector 8 (end of second block, also last sector): interrupt should fire.
+        // Read sector 8 (last sector): no further block is ready, the interrupt stays clear.
         for _ in 0..256 {
             controller.read_data_word(&drives, &DriveAccessFlag::new());
         }
-        assert!(controller.channels[0].drives[0].interrupt_pending);
+        assert!(!controller.channels[0].drives[0].interrupt_pending);
         assert_eq!(controller.phase(), IdePhase::Idle);
     }
 

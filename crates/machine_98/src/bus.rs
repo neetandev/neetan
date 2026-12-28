@@ -5,6 +5,7 @@
 
 mod bios;
 mod bus_timing;
+mod cache_status;
 mod dos_adapter;
 mod fdc;
 mod fdc_execution;
@@ -33,6 +34,7 @@ use device::{
     disk::HddImage,
     display_control::DisplayControl,
     egc::Egc,
+    extended_sdip::ExtendedSdip,
     fdd320_ppi::Fdd320Ppi,
     fdd640k_hle::Fdd640kHle,
     floppy::FloppyImage,
@@ -51,6 +53,7 @@ use device::{
     printer::Printer,
     sasi::SasiController,
     sdip::Sdip,
+    setup_settings,
     sound_blaster_16::{SB16_PLATFORM_PC98, SoundBlaster16, SoundboardSb16Action},
     soundboard_14::{Soundboard14, Soundboard14Action},
     soundboard_26k::{Soundboard26k, Soundboard26kAction},
@@ -72,6 +75,7 @@ use three_mode_port::ThreeModePort;
 
 use crate::{
     NoTrace, TraceSink,
+    bus::cache_status::CacheStatus,
     config::ClockConfig,
     memory::{EXTENDED_RAM_START, MemoryPageSet, Pc9801Memory, add_memory_pages},
     scheduler::{Event98, Pc98Scheduler},
@@ -149,6 +153,10 @@ const DMA_ACCESS_CTRL_20BIT: u8 = 0x04;
 /// All bits clear = built-in hard disk present, fast refresh, 80286/80386 CPU mode.
 /// Ref: undoc98 `io_cpu.txt` (port 0xF0)
 const SYSTEM_STATUS_DEFAULT: u8 = 0x00;
+/// System status bit 6: the machine holds no built-in SCSI hard disk.
+const SYSTEM_STATUS_NO_BUILT_IN_SCSI_DISK: u8 = 0x40;
+/// System status bit 7 of the PC-9821Ap, As, Ae and Af: the CPU mode switch selects High or Low.
+const SYSTEM_STATUS_CPU_MODE_HIGH_OR_LOW: u8 = 0x80;
 
 /// Normal/hi-res mode detection register (port 0x0431 read).
 /// Bit 2 = 1 means normal mode (640x400/640x200).
@@ -322,6 +330,9 @@ const IDE_ROM_END: u32 = 0xD9FFF;
 /// GA-1280A and the upper VRAM window of the PEGC.
 const UPPER_DEVICE_WINDOWS_START: u32 = 0xF0_0000;
 
+/// Smallest end of the inlined path: the size of the widest access.
+const MINIMUM_INLINED_MAIN_MEMORY_END: u32 = 4;
+
 /// First byte of the main memory area 80000h-9FFFFh that the RAM window remaps.
 const RAM_WINDOW_AREA_START: u32 = 0x8_0000;
 
@@ -397,6 +408,8 @@ pub(crate) struct Pc9801BusState {
     sasi: device::sasi::SasiControllerState,
     ide: device::ide::IdeControllerState,
     sdip: device::sdip::SdipState,
+    extended_sdip: device::extended_sdip::ExtendedSdipState,
+    cache_status: cache_status::CacheStatusState,
     bios: device::bios::BiosControllerState,
     bios_interval_timer_active: bool,
     a20_enabled: bool,
@@ -523,6 +536,10 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
     ide: device::ide::IdeController,
     /// Software DIP Switch (SDIP) - NVRAM configuration on PC-9821.
     sdip: Sdip,
+    /// Extended software DIP switch: battery-backed configuration of the PC-9821As.
+    extended_sdip: ExtendedSdip,
+    /// Cache hit status of the 486 machines.
+    cache_status: CacheStatus,
     /// BIOS HLE trap controller.
     bios: device::bios::BiosController,
     /// Whether the BIOS interval timer single-shot service is currently armed.
@@ -748,7 +765,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .and_then(dos::NeetanDos::active_command_name)
     }
 
-    /// Loads BIOS ROM data (mapped at E8000-FFFFF, up to 96 KB).
+    /// Loads BIOS ROM data mapped at E8000-FFFFF: an image of one or two 96 KB banks or the
+    /// 512 KB flash ROM of the PC-9821.
     ///
     /// Clears the IVT and BDA entries that were populated for the embedded
     /// stub BIOS during construction. A real BIOS ROM sets these up during
@@ -756,6 +774,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// offsets and cause crashes on interrupt.
     pub fn load_bios_rom(&mut self, data: &[u8]) {
         self.memory.load_rom(data);
+        if self.memory.has_flash_rom() {
+            self.ide.use_machine_rom();
+        }
+        self.update_device_pages();
         self.memory.state.ram[0x0000..0x0400].fill(0);
         self.memory.state.ram[0x0400] = 0;
         self.memory.state.ram[0x0480] = 0;
@@ -905,12 +927,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
             MachineModel::PC9821AS | MachineModel::PC9821AP => {
                 self.ide.insert_drive_backed(drive, image, backing);
-                if self
-                    .ide
-                    .drive_geometry(drive)
-                    .is_some_and(|g| g.sector_size == 256)
-                {
-                    self.sdip.set_front_bank_bit(0, 6, false);
+                let sector_size_512 = (0..2).all(|index| {
+                    self.ide
+                        .drive_geometry(index)
+                        .is_none_or(|geometry| geometry.sector_size != 256)
+                });
+                self.sdip.set_front_bank_bit(0, 6, sector_size_512);
+                for settings in [self.sdip.settings_mut(), self.extended_sdip.settings_mut()] {
+                    setup_settings::set_hard_disk_sector_size_512(settings, sector_size_512);
                 }
             }
         }
@@ -1083,12 +1107,20 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.mouse_ppi.set_buttons(left, right, middle);
     }
 
+    /// Returns whether the user-defined character codes address the setup memory of the SDIP.
+    fn setup_memory_selected(&self) -> bool {
+        self.machine_model.has_sdip() && self.sdip.setup_memory_selected()
+    }
+
     /// Sets or clears a single bit in DIP switch 2.
     pub fn set_dip_switch_2_bit(&mut self, bit: u8, value: bool) {
         if value {
             self.system_ppi.state.dip_switch_2 |= 1 << bit;
         } else {
             self.system_ppi.state.dip_switch_2 &= !(1 << bit);
+        }
+        for settings in [self.sdip.settings_mut(), self.extended_sdip.settings_mut()] {
+            setup_settings::set_dip_switch_2(settings, self.system_ppi.state.dip_switch_2);
         }
     }
 
@@ -1097,7 +1129,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// The GDC keeps the 2.5 MHz boot clock (undoc98 `memsys.txt` 0000:054Dh bits 2 and 5). A
     /// model without the 5 MHz switch keeps its 2.5 MHz setup.
     pub fn set_gdc_clock_5mhz(&mut self) {
-        self.system_ppi.state.dip_switch_2 &= !0x80;
+        self.set_dip_switch_2_bit(7, false);
         if self.machine_model.has_sdip() {
             // SDIP register 1 (0x851E) bit 7 = GDC clock.
             // Clearing it selects 5 MHz; parity at bit 4 is recomputed.
@@ -1233,7 +1265,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
     /// Selects the ITF ROM bank for the F8000-FFFFF window.
     pub fn select_rom_bank_itf(&mut self) {
-        self.memory.select_banked_rom_window(false);
+        self.select_banked_rom_window(false);
     }
 
     /// Returns the CPU type configured for this bus.
@@ -1349,9 +1381,34 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.update_inlined_main_memory_end();
     }
 
+    /// Returns whether the cache status follows the reads of the CPU: on a 486 machine while the
+    /// ITF ROM is selected.
+    fn tracks_cache_status(&self) -> bool {
+        self.machine_model.has_cache_status_port() && self.memory.itf_rom_selected()
+    }
+
+    /// Records a CPU read of main memory for the cache status.
+    #[inline(always)]
+    fn record_cache_status_read(&mut self, address: u32, bytes: u32) {
+        if address <= RAM_WINDOW_AREA_END && self.tracks_cache_status() {
+            self.cache_status.record_read(address, bytes);
+        }
+    }
+
+    /// Selects the BIOS ROM or the ITF ROM for F8000h-FFFFFh.
+    pub(crate) fn select_banked_rom_window(&mut self, bios_rom: bool) {
+        self.memory.select_banked_rom_window(bios_rom);
+        self.update_inlined_main_memory_end();
+    }
+
     /// Recomputes the end of the main memory that the CPU accesses reach on the inlined path
-    /// from the RAM window and the device windows.
+    /// from the RAM window, the device windows and the cache status. While the cache status
+    /// follows the reads, only the first bytes stay on the inlined path.
     fn update_inlined_main_memory_end(&mut self) {
+        if self.tracks_cache_status() {
+            self.inlined_main_memory_end = MINIMUM_INLINED_MAIN_MEMORY_END;
+            return;
+        }
         let identity_mapped = self.ram_window == RAM_WINDOW_IDENTITY
             && !self
                 .memory
@@ -1631,7 +1688,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             {
                 return 0xFF;
             }
-            return self.memory.read_byte(physical);
+            return self.memory.read_ram_window_byte(physical);
         }
         if let Some(ga) = self.ga1280a.as_ref()
             && let Some(value) = ga.window_read_byte(address)
@@ -1645,6 +1702,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     .compute_window(self.display_control.is_font_8x16_mode());
                 let line = ((address >> 1) & 0x0F) as usize;
                 if address & 1 != 0 {
+                    if let Some(index) = self
+                        .cgrom
+                        .user_character_line_index(line as u8)
+                        .filter(|_| self.setup_memory_selected())
+                    {
+                        return self.sdip.read_setup_memory(index);
+                    }
                     self.memory.font_read(window.high + line)
                 } else {
                     self.memory.font_read(window.low + line)
@@ -1765,6 +1829,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     .compute_window(self.display_control.is_font_8x16_mode());
                 if (address & 1 != 0) && window.writable {
                     let line = ((address >> 1) & 0x0F) as usize;
+                    if let Some(index) = self
+                        .cgrom
+                        .user_character_line_index(line as u8)
+                        .filter(|_| self.setup_memory_selected())
+                    {
+                        self.sdip.write_setup_memory(index, value);
+                        return;
+                    }
                     self.memory.font_write(window.high + line, value);
                 }
             }
@@ -2286,6 +2358,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
             sasi: self.sasi.capture_state()?,
             ide: self.ide.capture_state()?,
             sdip: self.sdip.state.clone(),
+            extended_sdip: self.extended_sdip.capture_state(),
+            cache_status: self.cache_status.state.clone(),
             bios: self.bios.capture_state(),
             bios_interval_timer_active: self.bios_interval_timer_active,
             a20_enabled: self.a20_enabled,
@@ -2542,6 +2616,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 port.state = port_state;
             }
             self.sdip.state = state.sdip;
+            self.extended_sdip.restore_state(state.extended_sdip);
+            self.cache_status.state = state.cache_status;
             self.bios.restore_state(state.bios);
             self.bios_interval_timer_active = state.bios_interval_timer_active;
             self.a20_enabled = state.a20_enabled;
@@ -3242,6 +3318,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         };
         let address = self.a20_mask(address);
         self.latch_main_memory_wait::<BUS_READ>(address);
+        self.record_cache_status_read(address, 1);
         if let Some(ga) = self.ga1280a.as_mut()
             && let Some(value) = ga.flat_aperture_read_byte(address)
         {
@@ -3965,6 +4042,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         };
         let address = self.a20_mask(address);
         self.latch_main_memory_wait::<BUS_READ>(address);
+        self.record_cache_status_read(address, 2);
         if let Some(ga) = self.ga1280a.as_mut()
             && let Some(value) = ga.flat_aperture_read_word(address)
         {
@@ -4115,6 +4193,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         };
         let address_masked = self.a20_mask(address);
         self.latch_main_memory_wait::<BUS_READ>(address_masked);
+        self.record_cache_status_read(address_masked, 4);
         if let Some(ga) = self.ga1280a.as_mut()
             && let Some(value) = ga.flat_aperture_read_dword(address_masked)
         {

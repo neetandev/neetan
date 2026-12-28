@@ -232,6 +232,25 @@ impl Cgrom {
         }
     }
 
+    /// Returns the index of the addressed byte within the 8 KB of user-defined characters.
+    ///
+    /// Bits 12-6 hold the code high byte, bit 5 the character of the pair 56h/57h, bit 4 the left
+    /// half and bits 3-0 the line. Any other character code gives `None`.
+    pub fn user_character_index(&self) -> Option<usize> {
+        self.user_character_line_index(self.state.line)
+    }
+
+    /// Returns the index of `line` of the addressed glyph half within the user-defined characters.
+    pub fn user_character_line_index(&self, line: u8) -> Option<usize> {
+        if self.state.code & USER_CHAR_MASK != USER_CHAR_VALUE {
+            return None;
+        }
+        let code_high = usize::from((self.state.code & CODE_7BIT_MASK) >> 8);
+        let character = usize::from(self.state.code & 1);
+        let left_half = usize::from(self.state.lr == 0);
+        Some(code_high << 6 | character << 5 | left_half << 4 | usize::from(line & LINE_LOW_MASK))
+    }
+
     /// Computes the font ROM write address for port 0xA9 writes.
     ///
     /// On VM (CG ROM): returns `Some(address)` only for user-definable
@@ -320,6 +339,21 @@ mod tests {
             "halfwidth mapping should stay in ANK bank",
         );
         assert_eq!(code_access_address, dot_access_address);
+    }
+
+    #[test]
+    fn user_character_index_covers_the_character_pair() {
+        let mut cgrom = Cgrom::new();
+        cgrom.write_code_high(0x20);
+        cgrom.write_code_low(0x56);
+        cgrom.write_line_selector(0x08);
+        assert_eq!(cgrom.user_character_index(), Some(0x0808));
+        cgrom.write_code_high(0x7F);
+        cgrom.write_code_low(0x57);
+        cgrom.write_line_selector(0x2F);
+        assert_eq!(cgrom.user_character_index(), Some(0x1FFF));
+        cgrom.write_code_low(0x58);
+        assert_eq!(cgrom.user_character_index(), None);
     }
 
     #[test]
