@@ -72,13 +72,17 @@
       "publisher": "System Sacom",
       "year": 1985,
       "genre": "Action",
+      "notes": {
+        "en": "HLE DOS needs the setting dos-version = 3.10",
+        "ja": "HLE DOSではdos-version = 3.10の設定が必要です"
+      },
       "machine": "PC9801VM",
-      "status": "issues",
-      "version": "2026.12.6",
+      "status": "working",
+      "version": "2026.12.15",
       "environments": {
         "rom-bios": "working",
         "hle-bios": "working",
-        "hle-os": "broken"
+        "hle-os": "working"
       },
       "features": [
         "amd-98"
@@ -274,8 +278,8 @@
       "year": 1992,
       "genre": "RPG",
       "notes": {
-        "en": "Runs on HLE DOS 3.1. Choose analog colors in the settings of the start menu",
-        "ja": "HLE DOS 3.1で動作します。起動メニューの設定でアナログカラーを選んでください"
+        "en": "HLE DOS needs the setting dos-version = 3.10. Choose analog colors in the settings of the start menu",
+        "ja": "HLE DOSではdos-version = 3.10の設定が必要です。起動メニューの設定でアナログカラーを選んでください"
       },
       "machine": "PC9801RS",
       "status": "working",
@@ -903,8 +907,8 @@
       "year": 1994,
       "genre": "RPG",
       "notes": {
-        "en": "Runs on HLE DOS 3.1. Choose analog colors in the settings of the start menu",
-        "ja": "HLE DOS 3.1で動作します。起動メニューの設定でアナログカラーを選んでください"
+        "en": "HLE DOS needs the setting dos-version = 3.10. Choose analog colors in the settings of the start menu",
+        "ja": "HLE DOSではdos-version = 3.10の設定が必要です。起動メニューの設定でアナログカラーを選んでください"
       },
       "machine": "PC9801RS",
       "status": "working",
