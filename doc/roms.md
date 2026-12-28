@@ -73,7 +73,8 @@ for that machine.
 | PC-9801VM             | `pc9801vm`                                | BIOS assembled from the `cpu_board_*` chips                                         |
 | PC-9801VX             | `pc9801vx`                                | BIOS assembled from the four `..._yll0x` chips; ships the font ROM                  |
 | PC-9801RS / PC-9801RA | `pc9801rs`                                | The `pc9801rs` set supplies the BIOS for both models; ships the font ROM            |
-| PC-9821AS / PC-9821AP | -                                         | HLE BIOS only                                                                       |
+| PC-9821AS             | `pc9821as`                                | BIOS from the flash ROM `mvs0100-1.bin`; ships the font ROM                         |
+| PC-9821AP             | `pc9821ap2`                               | BIOS from the flash ROM of the PC-9821Ap2; ships the font ROM                       |
 | PC-8801MC             | `pc8801mc` (+ `pc8001mk2`, `pc8001mk2sr`) | The two `pc8001*` sets only add the optional N80 boot-mode ROMs                     |
 | PC-88VA2              | `pc88va2` + `pc88va2_fd_if`               | The `pc88va2_fd_if` device set holds the floppy sub-CPU ROM `vasubsys.rom`          |
 | PC-6001               | `pc6001`                                  |                                                                                     |
@@ -97,9 +98,9 @@ for that machine.
 | Roland SC-55          | `sc55`                                    | SC-55 v1.21 recommended. Files need fixed names, see the SC-55 section              |
 
 The PC-98 models all use the single `--pc98-roms` directory. Because matching is by
-content hash, you can extract the `pc9801f`, `pc9801vm`, `pc9801vx`, and `pc9801rs`
-sets into that one directory and neetan will pick the right chips for whichever model
-you boot.
+content hash, you can extract the `pc9801f`, `pc9801vm`, `pc9801vx`, `pc9801rs`,
+`pc9821as` and `pc9821ap2` sets into that one directory and neetan will pick the right
+files for whichever model you boot.
 
 ## Example directory layout
 
@@ -108,12 +109,15 @@ PC-98 folder holds every PC-98 set together. The others hold their single set.
 
 ```
 roms/
-|-- pc98/          --pc98-roms                     pc9801f + pc9801vm + pc9801vx + pc9801rs sets
+|-- pc98/          --pc98-roms                     pc9801f, pc9801vm, pc9801vx, pc9801rs, pc9821as, pc9821ap2 sets
 |   |-- urm01-02.bin ... urm06-02.bin              (PC-9801F BIOS chips)
 |   |-- cpu_board_1a_23128e.bin ...                (PC-9801VM BIOS chips)
 |   |-- nec_d27c256d-15_cpu_extboard_yll01.bin ... (PC-9801VX BIOS chips)
 |   |-- itf_rs.rom, bios_rs.rom                    (PC-9801RS / PC-9801RA BIOS, from the RS set)
+|   |-- mvs0100-1.bin                              (PC-9821AS BIOS)
+|   |-- phd0104.rom, phd0102.rom                   (PC-9821AP BIOS, from the Ap2 set)
 |   |-- font_ux.rom, font_rs.rom                   (shared V98 fonts)
+|   |-- font_as.rom, font.rom                      (shared V98 fonts, from the PC-9821 sets)
 |   `-- sound.rom                                  (PC-9801-26K sound BIOS)
 |-- pc88/          --pc88-roms                     pc8801mc [+ pc8001mk2, pc8001mk2sr]
 |   |-- mc_n88.rom, mc_n88_0.rom ... cdbios.rom, kanji1.rom, mc_kanji2.rom, ...
@@ -272,8 +276,13 @@ f8b7cda3cf40c9feca6899cc1045cdd65cd85a90511560eace8028253e1ce1f3  pc98/cpu_board
 a0f6e1e87afa336c21648f972c96e20ea88dda792a1fc3d0acf26d8c50546158  pc98/nec_d27c256d-15_cpu_extboard_yll04.bin
 c1881b44dc07a7f20ceff00a24fe4467a933fd2c94e64213c9a8526d60e4d3d1  pc98/itf_rs.rom
 ac5b46fbec4a5ac6b3185066d86af8e3d76cd1b66955301dad3cae8736b31f2d  pc98/bios_rs.rom
+ea2e04827a23ccf4b8263464650b4b934dc6a1c80408f77c64503d0910a3b9d3  pc98/mvs0100-1.bin
+f33da6dcb79e9e7e1ef30160070a6249041864485b16ce238aee9e3c216c60e4  pc98/phd0104.rom
+48e7851ebbba7a8fa99673eb5a5cbee5a306e3f3edaf652f01f1c3d2cdd2faef  pc98/phd0102.rom
 3c1efa858b80fc11bb7482bdc5e15004dd9a015d7d22d48159cd43ed63f540dc  pc98/font_ux.rom
 4b6f751f34e633e072ded2a109c25ddb90ac70350792dc55914a4cefa4dbe005  pc98/font_rs.rom
+a567134a3d5c2a215b9573ee07b5204fff243631052e7a40be340e863aff8eef  pc98/font_as.rom
+7fb96af345c33f9bd7be5c22f75c650ac41da9b543ca5f9ca7b3d3906f2abb40  pc98/font.rom
 93816a6e42ed9a10135af634ed500e10b1d266e0b4158d3f8471910609255e24  pc98/sound.rom
 # --- PC-8801MC (roms/pc88) ---
 40457b507b82dd57cce0fcecf6bc65543a60bd46558ca947b0f69dd3658cdad8  pc88/mc_n88.rom
@@ -381,14 +390,15 @@ exit $status
 
 The PC-98 targets run on a built-in HLE BIOS and a built-in font by default, so a ROM
 set is optional. Point `--pc98-roms` at a directory of MAME dumps and pass `--bios`
-to boot the model's real BIOS instead of the HLE BIOS. neetan assembles the model's
-BIOS from its individual mask-ROM chips (following MAME's ROM layout) into the
-192 KiB dual-bank image the emulator uses.
+to boot the model's real BIOS instead of the HLE BIOS. neetan assembles the BIOS of a
+PC-9801 model from its individual mask-ROM chips (following MAME's ROM layout) into the
+192 KiB dual-bank image the emulator uses. The PC-9821 models use their 512 KiB flash
+ROM dump directly.
 
 With `--bios` the model's BIOS and a font ROM are required. Without `--bios` the
 machines read no ROM file. The built-in font reproduces the original NEC typeface.
 
-BIOS chips (assembled per model). Extract the model's MAME set into `--pc98-roms`:
+BIOS files of each model. Extract the model's MAME set into `--pc98-roms`:
 
 PC-9801F (MAME set `pc9801f`):
 
@@ -426,21 +436,34 @@ PC-9801RS / PC-9801RA (MAME set `pc9801rs`, shared by both models):
 | `itf_rs.rom`  | 32 KiB | `c1881b44dc07a7f20ceff00a24fe4467a933fd2c94e64213c9a8526d60e4d3d1` |
 | `bios_rs.rom` | 96 KiB | `ac5b46fbec4a5ac6b3185066d86af8e3d76cd1b66955301dad3cae8736b31f2d` |
 
-The PC-9821AS and PC-9821AP have no real-BIOS boot path and always run the
-HLE BIOS.
+PC-9821AS (MAME set `pc9821as`):
+
+| File            | Size    | BLAKE3                                                             |
+| --------------- | ------- | ------------------------------------------------------------------ |
+| `mvs0100-1.bin` | 512 KiB | `ea2e04827a23ccf4b8263464650b4b934dc6a1c80408f77c64503d0910a3b9d3` |
+
+PC-9821AP (MAME set `pc9821ap2`):
+
+| File          | Size    | BLAKE3                                                             |
+| ------------- | ------- | ------------------------------------------------------------------ |
+| `phd0104.rom` | 512 KiB | `f33da6dcb79e9e7e1ef30160070a6249041864485b16ce238aee9e3c216c60e4` |
+| `phd0102.rom` | 512 KiB | `48e7851ebbba7a8fa99673eb5a5cbee5a306e3f3edaf652f01f1c3d2cdd2faef` |
+
+The PC-9821AP uses the BIOS of the PC-9821Ap2. The two files are two revisions of this
+BIOS, and one of them is enough. neetan prefers `phd0104.rom` when both are present.
 
 Font ROM (V98 format, 282 KiB). Every model accepts any of these dumps. The `pc9801f`
 and `pc9801vm` sets ship no font.
 
-| Dump          | Source     | BLAKE3                                                             |
-| ------------- | ---------- | ------------------------------------------------------------------ |
-| `font_rs.rom` | `pc9801rs` | `4b6f751f34e633e072ded2a109c25ddb90ac70350792dc55914a4cefa4dbe005` |
-| `font_ux.rom` | `pc9801vx` | `3c1efa858b80fc11bb7482bdc5e15004dd9a015d7d22d48159cd43ed63f540dc` |
-| PC-9821As     | -          | `a567134a3d5c2a215b9573ee07b5204fff243631052e7a40be340e863aff8eef` |
-| PC-9821Ap2    | -          | `7fb96af345c33f9bd7be5c22f75c650ac41da9b543ca5f9ca7b3d3906f2abb40` |
-| PC-9821Ce2    | -          | `b38096265c76cf9f54cb47df905cfb6c8b4d4f27019a04835bbc3dc8782d33e1` |
+| Dump          | Source      | BLAKE3                                                             |
+| ------------- | ----------- | ------------------------------------------------------------------ |
+| `font_rs.rom` | `pc9801rs`  | `4b6f751f34e633e072ded2a109c25ddb90ac70350792dc55914a4cefa4dbe005` |
+| `font_ux.rom` | `pc9801vx`  | `3c1efa858b80fc11bb7482bdc5e15004dd9a015d7d22d48159cd43ed63f540dc` |
+| `font_as.rom` | `pc9821as`  | `a567134a3d5c2a215b9573ee07b5204fff243631052e7a40be340e863aff8eef` |
+| `font.rom`    | `pc9821ap2` | `7fb96af345c33f9bd7be5c22f75c650ac41da9b543ca5f9ca7b3d3906f2abb40` |
+| PC-9821Ce2    | -           | `b38096265c76cf9f54cb47df905cfb6c8b4d4f27019a04835bbc3dc8782d33e1` |
 
-Sound ROM of the PC-9801-26K board (present in every PC-98 set):
+Sound ROM of the PC-9801-26K board (present in every PC-9801 set):
 
 | File        | Size   | BLAKE3                                                             |
 | ----------- | ------ | ------------------------------------------------------------------ |

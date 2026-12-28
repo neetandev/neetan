@@ -17,7 +17,7 @@
       "status": "working",
       "version": "2026.12.3",
       "environments": {
-        "rom-bios": "n/a",
+        "rom-bios": "working",
         "hle-bios": "working",
         "hle-os": "working"
       },
@@ -57,7 +57,7 @@
       "status": "working",
       "version": "2026.12.7",
       "environments": {
-        "rom-bios": "n/a",
+        "rom-bios": "working",
         "hle-bios": "working",
         "hle-os": "working"
       },
@@ -205,7 +205,7 @@
       "status": "working",
       "version": "2026.12.3",
       "environments": {
-        "rom-bios": "n/a",
+        "rom-bios": "working",
         "hle-bios": "working",
         "hle-os": "working"
       },
@@ -297,7 +297,7 @@
       "status": "working",
       "version": "2026.12.3",
       "environments": {
-        "rom-bios": "n/a",
+        "rom-bios": "working",
         "hle-bios": "working",
         "hle-os": "working"
       },
@@ -441,7 +441,7 @@
       "status": "working",
       "version": "2026.12.3",
       "environments": {
-        "rom-bios": "n/a",
+        "rom-bios": "working",
         "hle-bios": "working",
         "hle-os": "working"
       }
@@ -581,7 +581,7 @@
       "status": "working",
       "version": "2026.12.3",
       "environments": {
-        "rom-bios": "n/a",
+        "rom-bios": "working",
         "hle-os": "working"
       }
     },
@@ -696,7 +696,7 @@
       "status": "working",
       "version": "2026.12.3",
       "environments": {
-        "rom-bios": "n/a",
+        "rom-bios": "working",
         "hle-bios": "working",
         "hle-os": "working"
       },
@@ -751,7 +751,7 @@
       "status": "working",
       "version": "2026.12.3",
       "environments": {
-        "rom-bios": "n/a",
+        "rom-bios": "working",
         "hle-bios": "working",
         "hle-os": "working"
       },
@@ -891,7 +891,7 @@
       "status": "working",
       "version": "2026.12.3",
       "environments": {
-        "rom-bios": "n/a",
+        "rom-bios": "working",
         "hle-bios": "working",
         "hle-os": "working"
       }
@@ -925,7 +925,7 @@
       "status": "working",
       "version": "2026.12.3",
       "environments": {
-        "rom-bios": "n/a",
+        "rom-bios": "working",
         "hle-bios": "working",
         "hle-os": "working"
       },
@@ -998,7 +998,7 @@
       "status": "working",
       "version": "2026.12.10",
       "environments": {
-        "rom-bios": "n/a",
+        "rom-bios": "working",
         "hle-bios": "working",
         "hle-os": "working"
       },

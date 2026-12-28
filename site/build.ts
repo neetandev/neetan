@@ -22,14 +22,8 @@ interface SystemDefinition {
   /** The environments an entry rates separately. */
   environments: readonly string[];
   /**
-   * The models that can run an environment, for the environments that not
-   * every model can run. An entry of another model rates that environment
-   * "n/a".
-   */
-  environmentModels: Readonly<Record<string, readonly string[]>>;
-  /**
    * Pairs of environments `[source, target]`. A game that works in the source
-   * environment also works in the target on every model that runs the target.
+   * environment also works in the target.
    */
   workingImplications: readonly (readonly [string, string])[];
   /** The models that accept the `cpu-mode` config key. */
@@ -56,9 +50,6 @@ const SYSTEMS: readonly SystemDefinition[] = [
       "PC9821AP",
     ],
     environments: ["rom-bios", "hle-bios", "hle-os"],
-    environmentModels: {
-      "rom-bios": ["PC9801F", "PC9801VM", "PC9801VX", "PC9801RS", "PC9801RA"],
-    },
     workingImplications: [["hle-bios", "rom-bios"]],
     cpuModeModels: ["PC9801F", "PC9801VM", "PC9801VX"],
     bootModes: [],
@@ -78,7 +69,6 @@ const SYSTEMS: readonly SystemDefinition[] = [
     shortName: "PC-88VA",
     models: ["PC88VA2"],
     environments: [],
-    environmentModels: {},
     workingImplications: [],
     cpuModeModels: [],
     bootModes: [],
@@ -90,7 +80,6 @@ const SYSTEMS: readonly SystemDefinition[] = [
     shortName: "PC-88",
     models: ["PC8801MC"],
     environments: [],
-    environmentModels: {},
     workingImplications: [],
     cpuModeModels: ["PC8801MC"],
     bootModes: ["v1s", "v1h", "v2", "n", "n80", "n80sr"],
@@ -102,7 +91,6 @@ const SYSTEMS: readonly SystemDefinition[] = [
     shortName: "PC-6000",
     models: ["PC6001", "PC6001MK2", "PC6601", "PC6001MK2SR", "PC6601SR"],
     environments: [],
-    environmentModels: {},
     workingImplications: [],
     cpuModeModels: [],
     bootModes: [],
@@ -114,7 +102,6 @@ const SYSTEMS: readonly SystemDefinition[] = [
     shortName: "MSX",
     models: ["MSX", "MSX2", "MSX2PLUS"],
     environments: [],
-    environmentModels: {},
     workingImplications: [],
     cpuModeModels: [],
     bootModes: [],
@@ -126,7 +113,6 @@ const SYSTEMS: readonly SystemDefinition[] = [
     shortName: "FM Towns",
     models: ["FMTowns", "FMTownsIICX", "FMTownsIIMX"],
     environments: ["rom-bios", "hle-bios"],
-    environmentModels: {},
     workingImplications: [],
     cpuModeModels: ["FMTownsIICX", "FMTownsIIMX"],
     bootModes: [],
@@ -138,7 +124,6 @@ const SYSTEMS: readonly SystemDefinition[] = [
     shortName: "FM-7",
     models: ["FM7", "FM77AV"],
     environments: [],
-    environmentModels: {},
     workingImplications: [],
     cpuModeModels: [],
     bootModes: ["basic", "dos"],
@@ -150,7 +135,6 @@ const SYSTEMS: readonly SystemDefinition[] = [
     shortName: "X68000",
     models: ["X68000", "X68000SUPER", "X68000XVI"],
     environments: [],
-    environmentModels: {},
     workingImplications: [],
     cpuModeModels: ["X68000XVI"],
     bootModes: [],
@@ -162,7 +146,6 @@ const SYSTEMS: readonly SystemDefinition[] = [
     shortName: "X1",
     models: ["X1", "X1TURBO"],
     environments: [],
-    environmentModels: {},
     workingImplications: [],
     cpuModeModels: [],
     bootModes: [],
@@ -174,7 +157,6 @@ const SYSTEMS: readonly SystemDefinition[] = [
     shortName: "PC/AT",
     models: ["AT486DX50", "AT486DX66"],
     environments: [],
-    environmentModels: {},
     workingImplications: [],
     cpuModeModels: ["AT486DX50", "AT486DX66"],
     bootModes: [],
@@ -510,9 +492,6 @@ function validateGame(
   if ("environments" in game) {
     errors.push(...validateGameEnvironments(system, game.environments, label));
   }
-  if (system.models.includes(game.machine as string)) {
-    errors.push(...validateEnvironmentModels(system, game, label));
-  }
   errors.push(...validateWorkingImplications(system, game, label));
   if ("features" in game) {
     errors.push(...validateFeatures(system, game.features, label));
@@ -616,9 +595,7 @@ function validateGameEnvironments(
 
 /**
  * Checks the working implications of the system: an entry that works in the
- * source environment also works in the target when its machine runs the
- * target. An entry without a known machine is checked only for a target that
- * every model runs.
+ * source environment also works in the target.
  */
 function validateWorkingImplications(
   system: SystemDefinition,
@@ -633,39 +610,12 @@ function validateWorkingImplications(
   const model = typeof game.machine === "string" ? ` of model ${machine}` : "";
   const errors: string[] = [];
   for (const [source, target] of system.workingImplications) {
-    const models = system.environmentModels[target];
-    const runsTarget = models === undefined || models.includes(machine);
     if (
-      runsTarget && environments[source] === "working" &&
+      environments[source] === "working" &&
       environments[target] !== "working"
     ) {
       errors.push(
         `${label}: environment "${target}"${model} must be "working", a game that works in "${source}" also works in "${target}"`,
-      );
-    }
-  }
-  return errors;
-}
-
-/**
- * Checks that an entry rates "n/a" every environment its machine cannot run.
- */
-function validateEnvironmentModels(
-  system: SystemDefinition,
-  game: Game,
-  label: string,
-): string[] {
-  const machine = game.machine as string;
-  const environments = isObject(game.environments) ? game.environments : {};
-  const errors: string[] = [];
-  for (
-    const [environment, models] of Object.entries(system.environmentModels)
-  ) {
-    if (!models.includes(machine) && environments[environment] !== "n/a") {
-      errors.push(
-        `${label}: environment "${environment}" must be "n/a" for model ${machine}, only ${
-          models.join(", ")
-        } run it`,
       );
     }
   }
