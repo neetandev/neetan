@@ -19,7 +19,7 @@
           (k #f))))))
 
 (test-suite "Input errors"
-  (with-machine (machine '((model . pc9801vm)))
+  (with-machine (machine '((model . pc9801vm) (soundboard . none)))
     (test-case "reports unsupported controls and characters"
     ;; A hiragana character is outside the Version-1 text set.
     (expect-symbol "type-text non-ascii"
@@ -29,7 +29,7 @@
     (expect-symbol "soft reset"
       (lambda () (reset! machine 'soft))
       'neetan/unsupported)
-    ;; PC-98 exposes no joystick port.
+    ;; A PC-98 without a sound board has no joystick port.
     (expect-symbol "joystick port"
       (lambda () (joystick-set! machine 0 'up #t))
       'neetan/unsupported)

@@ -1,9 +1,15 @@
 //! PC-9801-26K sound board: YM2203 (OPN) FM + SSG synthesis.
 
+use common::JoystickState;
 use step_synthesis::StereoMixer;
 use ymfm_oxide::Ym2203;
 
-use crate::opn_fm::{FmTimerAction, OpnFm, Ym2203RuntimeState};
+use crate::{
+    joystick_ports::{
+        JOYSTICK_LINES_IDLE, REGISTER_PORT_A, SELECT_PORT, joystick_lines, port_a_pins,
+    },
+    opn_fm::{FmTimerAction, OpnFm, Ym2203RuntimeState},
+};
 
 /// Timer outputs exposed by the PC-9801-26K board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +42,8 @@ pub struct Soundboard26kState {
     pub busy_end_cycle: u64,
     /// Whether this board uses alternate timer event kinds (dual-board config).
     pub alternate_timers: bool,
+    /// Active low lines of each joystick connector.
+    pub joystick_lines: [u8; Soundboard26k::JOYSTICK_PORTS as usize],
 }}
 
 save_state::runtime_state! {
@@ -54,6 +62,7 @@ impl Default for Soundboard26kState {
             irq_asserted: false,
             busy_end_cycle: 0,
             alternate_timers: false,
+            joystick_lines: [JOYSTICK_LINES_IDLE; Soundboard26k::JOYSTICK_PORTS as usize],
         }
     }
 }
@@ -94,6 +103,9 @@ pub struct Soundboard26k {
 }
 
 impl Soundboard26k {
+    /// Number of joystick connectors of the board.
+    pub const JOYSTICK_PORTS: u8 = 2;
+
     /// Creates a new PC-9801-26K sound board instance.
     ///
     /// When `alternate_timers` is `true`, uses `FmTimer2A`/`FmTimer2B` event
@@ -139,16 +151,6 @@ impl Soundboard26k {
         }
     }
 
-    /// Returns the currently latched register address.
-    pub fn address(&self) -> u8 {
-        self.state.address
-    }
-
-    /// Returns the configured IRQ line number.
-    pub fn irq_line(&self) -> u8 {
-        self.state.irq_line
-    }
-
     /// Sets the address latch to a specific value (used by ITF initialization).
     pub fn set_address(&mut self, address: u8) {
         self.state.address = address;
@@ -159,11 +161,37 @@ impl Soundboard26k {
         self.core.read_status(current_cycle)
     }
 
-    /// Reads data from the currently addressed register (port 0x018A read).
+    /// Sets the held controls of the joystick on the connector `index`. An index without a
+    /// connector is ignored.
+    pub fn set_joystick(&mut self, index: usize, state: JoystickState) {
+        if let Some(lines) = self.state.joystick_lines.get_mut(index) {
+            *lines = joystick_lines(state);
+        }
+    }
+
+    /// Returns the pin levels of SSG port A.
+    fn read_port_a(&self) -> u8 {
+        let chip = self.core.chip();
+        let port_b_output = chip
+            .io_port_is_output(SELECT_PORT)
+            .then(|| chip.io_output(SELECT_PORT));
+        port_a_pins(
+            self.state.irq_line,
+            &self.state.joystick_lines,
+            port_b_output,
+        )
+    }
+
+    /// Reads data from the currently addressed register (port 0x018A read). SSG port A
+    /// returns its pin levels in both directions.
     ///
     /// Caller must call `drain_actions()` afterward.
     pub fn read_data(&mut self, current_cycle: u64) -> u8 {
-        self.core.read_data(current_cycle)
+        if self.state.address == REGISTER_PORT_A {
+            self.read_port_a()
+        } else {
+            self.core.read_data(current_cycle)
+        }
     }
 
     /// Writes the register address latch (port 0x0188 write).

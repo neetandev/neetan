@@ -11,11 +11,17 @@
 //! The running converter has the level 0 for a frame without enough data. A stopped converter has no
 //! frames.
 
+use common::JoystickState;
 use save_state::ValidateState;
 use step_synthesis::{Clock, OutputTime, Rate, SampleStream, StereoMixer};
 use ymfm_oxide::Ym2608;
 
-use crate::opn_fm::{EVOLVED_RHYTHM_ROM, FmTimerAction, OpnFm, Ym2608RuntimeState};
+use crate::{
+    joystick_ports::{
+        JOYSTICK_LINES_IDLE, REGISTER_PORT_A, SELECT_PORT, joystick_lines, port_a_pins,
+    },
+    opn_fm::{EVOLVED_RHYTHM_ROM, FmTimerAction, OpnFm, Ym2608RuntimeState},
+};
 
 /// Timer outputs exposed by the PC-9801-86 board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +221,8 @@ pub struct Soundboard86State {
     pub adpcm_ram: bool,
     /// Last data written to a register (returned for reads of addr >= 0x10).
     pub last_written_data: u8,
+    /// Active low lines of each joystick connector.
+    pub joystick_lines: [u8; Soundboard86::JOYSTICK_PORTS as usize],
     /// PCM86 state.
     pub pcm86: Pcm86State,
 }}
@@ -231,6 +239,7 @@ impl Default for Soundboard86State {
             extend_enabled: false,
             adpcm_ram: true,
             last_written_data: 0,
+            joystick_lines: [JOYSTICK_LINES_IDLE; Soundboard86::JOYSTICK_PORTS as usize],
             pcm86: Pcm86State::default(),
         }
     }
@@ -997,6 +1006,9 @@ pub struct Soundboard86 {
 }
 
 impl Soundboard86 {
+    /// Number of joystick connectors of the board.
+    pub const JOYSTICK_PORTS: u8 = 1;
+
     #[inline]
     fn opna_masked(&self) -> bool {
         self.pcm86.state.sound_flags & SOUND_ID_OPNA_MASK != 0
@@ -1106,7 +1118,29 @@ impl Soundboard86 {
         self.core.read_status(current_cycle)
     }
 
-    /// Reads data from the currently addressed register (port 0x018A read).
+    /// Sets the held controls of the joystick on the connector `index`. An index without a
+    /// connector is ignored.
+    pub fn set_joystick(&mut self, index: usize, state: JoystickState) {
+        if let Some(lines) = self.state.joystick_lines.get_mut(index) {
+            *lines = joystick_lines(state);
+        }
+    }
+
+    /// Returns the pin levels of SSG port A.
+    fn read_port_a(&self) -> u8 {
+        let chip = self.core.chip();
+        let port_b_output = chip
+            .io_port_is_output(SELECT_PORT)
+            .then(|| chip.io_output(SELECT_PORT));
+        port_a_pins(
+            self.state.irq_line,
+            &self.state.joystick_lines,
+            port_b_output,
+        )
+    }
+
+    /// Reads data from the currently addressed register (port 0x018A read). SSG port A
+    /// returns its pin levels in both directions.
     pub fn read_data(&mut self, current_cycle: u64) -> u8 {
         if self.opna_masked() {
             return 0xFF;
@@ -1115,15 +1149,8 @@ impl Soundboard86 {
         self.core.sync(current_cycle);
         self.core.set_action_cycle(current_cycle);
         let addr = self.state.address_lo;
-        if addr == 0x0E {
-            let irq_bits = match self.state.irq_line {
-                3 => 0x00u8,
-                13 => 0x01,
-                10 => 0x02,
-                12 => 0x03,
-                _ => 0x03,
-            };
-            (irq_bits << 6) | 0x3F
+        if addr == REGISTER_PORT_A {
+            self.read_port_a()
         } else if addr == 0xFF {
             1
         } else if addr < 0x10 {

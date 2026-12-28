@@ -22,10 +22,10 @@ use std::path::PathBuf;
 use bios::{PRXDUPD_5MHZ_ALLOWED, PRXDUPD_ADDRESS};
 use bus_timing::{BUS_READ, BUS_WRITE, DISPLAY_CG_WINDOW, DISPLAY_TEXT_RAM, DISPLAY_VRAM};
 use common::{
-    BootDevice, CpuType, HleDosVersion, LineDoubling, MachineModel, SharedHostDateTimeSource,
-    TraceAccessKind, TraceAccessWidth, TraceAddressSpace, TraceCall, TraceCallInterface,
-    TraceCallPhase, TraceContext, TraceEvent, TraceEventKey, TraceField, TraceInterruptAction,
-    TraceInterruptKind, TracePresentation, TraceValue, trace_id,
+    BootDevice, CpuType, HleDosVersion, JoystickState, LineDoubling, MachineModel,
+    SharedHostDateTimeSource, TraceAccessKind, TraceAccessWidth, TraceAddressSpace, TraceCall,
+    TraceCallInterface, TraceCallPhase, TraceContext, TraceEvent, TraceEventKey, TraceField,
+    TraceInterruptAction, TraceInterruptKind, TracePresentation, TraceValue, trace_id,
 };
 use device::{
     beeper::Beeper,
@@ -1105,6 +1105,29 @@ impl<T: TraceSink> Pc9801Bus<T> {
     /// Updates mouse button state.
     pub fn set_mouse_buttons(&mut self, left: bool, right: bool, middle: bool) {
         self.mouse_ppi.set_buttons(left, right, middle);
+    }
+
+    /// Sets the held controls of the joystick `index` on every installed sound board.
+    pub fn set_joystick(&mut self, index: usize, state: JoystickState) {
+        if let Some(soundboard_26k) = &mut self.soundboard_26k {
+            soundboard_26k.set_joystick(index, state);
+        }
+        if let Some(soundboard_86) = &mut self.soundboard_86 {
+            soundboard_86.set_joystick(index, state);
+        }
+    }
+
+    /// Returns the highest joystick port count of the installed sound boards.
+    pub fn joystick_ports(&self) -> u8 {
+        let soundboard_26k = self
+            .soundboard_26k
+            .as_ref()
+            .map_or(0, |_| Soundboard26k::JOYSTICK_PORTS);
+        let soundboard_86 = self
+            .soundboard_86
+            .as_ref()
+            .map_or(0, |_| Soundboard86::JOYSTICK_PORTS);
+        soundboard_26k.max(soundboard_86)
     }
 
     /// Returns whether the user-defined character codes address the setup memory of the SDIP.
