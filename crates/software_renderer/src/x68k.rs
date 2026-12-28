@@ -365,7 +365,7 @@ impl X68kRenderer {
                 ScanModeX68k::Interlace => screen_y * 2 + usize::from(self.work_field_odd),
             };
             if self.sprite_line_raster != Some(content_y) {
-                rasterize_sprite_line(inputs, content_y, &mut self.sprite_line);
+                rasterize_sprite_line(inputs, self.scan_mode, content_y, &mut self.sprite_line);
                 self.sprite_line_raster = Some(content_y);
             }
             let sprite_code = self.sprite_line[screen_x];
