@@ -48,6 +48,12 @@ disconnected.
 These machines have two joystick ports: the PC-6000 series, the MSX family, the FM
 Towns family, the X68000 family, the X1 family, the FM-77AV and the PC/AT.
 
+The joystick ports of the PC-98 belong to the sound board. The number of ports depends
+on the installed board. See [Joystick ports](machine-pc98.md#joystick-ports).
+
+The Sound Blaster 16 of the PC-98 and the PC/AT have an analog game port. It needs a
+gamepad with an analog stick. The keyboard does not control a joystick on this port.
+
 On the FM Towns, joystick 2 and the mouse share one port. The selection of joystick 2
 releases the mouse and disables it. Select joystick 1 to capture the mouse again.
 
