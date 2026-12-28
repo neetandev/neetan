@@ -574,12 +574,14 @@ fn render_session_frame(session: &mut Session, host: &mut Host) {
                 let aspect_ratio = session
                     .display_aspect_mode()
                     .display_aspect_ratio(instructions.width, instructions.height);
+                let now = Instant::now();
                 host.game_scene.draw(
-                    session.access_lights(Instant::now()),
+                    session.access_lights(now),
+                    session.hotkey_message(now),
                     host.window.size_in_pixels(),
                     aspect_ratio,
                     host.scale_factor,
-                    host.gui.as_mut().map(GuiHost::text_fonts),
+                    host.gui.as_mut().map(GuiHost::text_source),
                 )
             };
             host.graphics_engine

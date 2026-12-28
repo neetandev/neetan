@@ -16,7 +16,7 @@ use save_state::{
     capture_machine_state,
 };
 
-use super::{DriveLights, SelectedJoystick, Session};
+use super::{DriveLights, MessageLatch, SelectedJoystick, Session};
 use crate::{
     config::{ScalingMode, test_support::first_model_config},
     input::{KeyOverrides, KeyboardForwardingState},
@@ -299,6 +299,7 @@ pub(super) fn session_with(machine: FakeMachine) -> Session {
         cdrom_index: None,
         overlay: None,
         drive_lights: DriveLights::default(),
+        message_latch: MessageLatch::default(),
         crt_enabled: false,
         composite_phase: 0,
         scaling: ScalingMode::Nearest,

@@ -4,6 +4,7 @@ use gui::{Color, FontId, Fonts, Rect, RectStyle, Scene};
 use sdl3_backend::PixelRect;
 
 use super::{AccessLights, LIGHT_COUNT, LightSize};
+use crate::session::game_scene::{EDGE_MARGIN, physical_pixels};
 
 /// The colors of the lights in slot order: floppy disk, hard disk, CD-ROM.
 const LIGHT_COLORS: [Color; LIGHT_COUNT] = [
@@ -66,9 +67,6 @@ impl LightSize {
     }
 }
 
-/// The distance of the lights from the corner in logical units.
-const LIGHT_MARGIN: f32 = 8.0;
-
 /// The width of the outline of a light over the picture in logical units.
 const OUTLINE_WIDTH: f32 = 1.5;
 
@@ -88,21 +86,16 @@ pub(crate) struct LightLayout {
 impl LightLayout {
     /// Places the lights of `design` in the bottom right corner of an output of `output_size`
     /// pixels that shows the picture at `picture`. The sizes are logical units times `scale`
-    /// physical pixels. A scale that is not positive counts as 1.
+    /// physical pixels.
     ///
     /// The lights sit in the black border when the right or the bottom border holds them with a
     /// margin on both sides. Otherwise they sit over the picture with a dark outline around
     /// them, inset from its bottom right corner by the margin plus the outline.
     fn new(design: &LightDesign, output_size: (u32, u32), picture: PixelRect, scale: f32) -> Self {
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
         let height = physical_pixels(design.height, scale);
         let width = physical_pixels(design.width, scale);
         let gap = physical_pixels(design.gap, scale);
-        let margin = physical_pixels(LIGHT_MARGIN, scale);
+        let margin = physical_pixels(EDGE_MARGIN, scale);
         let group_width = width * LIGHT_COUNT as u32 + gap * (LIGHT_COUNT as u32 - 1);
 
         let (output_width, output_height) = output_size;
@@ -138,11 +131,12 @@ impl LightLayout {
             label_size: design.label_size.map(|size| size * scale),
         }
     }
-}
 
-/// Returns `logical` logical units in whole physical pixels at `scale`, at least one pixel.
-fn physical_pixels(logical: f32, scale: f32) -> u32 {
-    (logical * scale).round().max(1.0) as u32
+    /// The left edge of the lights with their outline when they sit over the picture. Lights in
+    /// the black border give `None`.
+    pub(crate) fn left_over_picture(&self) -> Option<u32> {
+        (self.outline_width > 0).then(|| self.slots[0].x.saturating_sub(self.outline_width))
+    }
 }
 
 impl AccessLights {
@@ -393,10 +387,13 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_scale_counts_as_one() {
-        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-            assert_eq!(layout((1920, 1080), scale), layout((1920, 1080), 1.0));
-        }
+    fn only_lights_over_the_picture_have_a_left_edge_in_the_picture() {
+        assert_eq!(layout((1920, 1080), 1.0).left_over_picture(), None);
+        assert_eq!(layout((1280, 1024), 1.0).left_over_picture(), None);
+        assert_eq!(
+            layout((1600, 1200), 1.0).left_over_picture(),
+            Some(1600 - 10 - 56 - 2)
+        );
     }
 
     #[test]
