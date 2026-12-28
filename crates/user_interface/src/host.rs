@@ -16,7 +16,7 @@ use crate::{
     config::{AspectMode, Backend, EmulatorConfig, GraphicboardType, GuiLanguage, ScalingMode},
     gui_host::GuiHost,
     language::catalog_of,
-    session::AccessLightsScene,
+    session::GameScene,
     state::{WindowGeometry, WindowPlacement},
 };
 
@@ -64,8 +64,9 @@ pub(crate) struct Host {
     pub(crate) gui: Option<GuiHost>,
     /// The reason the font did not load.
     pub(crate) gui_error: Option<String>,
-    /// The scene of the access lights. It draws without the GUI font.
-    pub(crate) access_lights: AccessLightsScene,
+    /// The scene of the elements over the running game. It draws without the
+    /// GUI font.
+    pub(crate) game_scene: GameScene,
     /// The opened gamepad, if one is connected.
     pub(crate) gamepad: Option<Gamepad>,
     /// The SDL3 gamepad subsystem, if it initialized.
@@ -270,7 +271,7 @@ impl Host {
             audio_engine,
             gui,
             gui_error,
-            access_lights: AccessLightsScene::new(),
+            game_scene: GameScene::new(),
             gamepad: None,
             gamepad_subsystem,
             window,

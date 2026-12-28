@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use common::DriveActivity;
 
-pub(crate) use self::scene::AccessLightsScene;
 use super::Session;
 use crate::config::AccessLightsMode;
 
@@ -45,7 +44,7 @@ pub(crate) struct AccessLights {
 
 impl AccessLights {
     /// Whether no light shines.
-    fn is_dark(self) -> bool {
+    pub(crate) fn is_dark(self) -> bool {
         !self.intensities().iter().any(|intensity| *intensity > 0.0)
     }
 
@@ -53,6 +52,23 @@ impl AccessLights {
     fn intensities(self) -> [f32; LIGHT_COUNT] {
         [self.floppy, self.hard_disk, self.cdrom]
     }
+}
+
+#[cfg(test)]
+impl AccessLights {
+    /// All small lights fully lit.
+    pub(crate) const ALL_SMALL: Self = Self {
+        floppy: 1.0,
+        hard_disk: 1.0,
+        cdrom: 1.0,
+        size: LightSize::Small,
+    };
+
+    /// All large lights fully lit.
+    pub(crate) const ALL_LARGE: Self = Self {
+        size: LightSize::Large,
+        ..Self::ALL_SMALL
+    };
 }
 
 /// The host time of the last access of one drive type.

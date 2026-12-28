@@ -563,9 +563,8 @@ fn restore_position(
 }
 
 /// Renders the frame of `session`. While an overlay of the session is open,
-/// the GUI scene draws over the frame. Otherwise the lit access lights draw
-/// over it or in its border. A panic while reading the frame ends the
-/// session.
+/// the GUI scene draws over the frame. Otherwise the game scene draws over it
+/// or in its border. A panic while reading the frame ends the session.
 fn render_session_frame(session: &mut Session, host: &mut Host) {
     let result = match session.render_instructions() {
         Ok(instructions) => {
@@ -575,7 +574,7 @@ fn render_session_frame(session: &mut Session, host: &mut Host) {
                 let aspect_ratio = session
                     .display_aspect_mode()
                     .display_aspect_ratio(instructions.width, instructions.height);
-                host.access_lights.draw(
+                host.game_scene.draw(
                     session.access_lights(Instant::now()),
                     host.window.size_in_pixels(),
                     aspect_ratio,

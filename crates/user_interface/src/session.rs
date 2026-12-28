@@ -5,6 +5,7 @@ mod access_lights;
 mod disk_change;
 mod display;
 mod emulation;
+mod game_scene;
 mod input_events;
 mod media;
 mod overlay;
@@ -21,8 +22,8 @@ use device::floppy::file::insert_floppy_from_path;
 use save_state::MachineStateBlob;
 use sdl3_backend::DisplayAspectMode;
 
-pub(crate) use self::{access_lights::AccessLightsScene, panic_guard::catch_panic};
 use self::{access_lights::DriveLights, overlay::SessionOverlay};
+pub(crate) use self::{game_scene::GameScene, panic_guard::catch_panic};
 use crate::{
     Result,
     config::{AspectMode, Backend, EmulatorConfig, ScalingMode, WindowMode},
