@@ -3,6 +3,7 @@
 //! The board combines:
 //! - Three AY-3-8910 PSGs. The CPU reaches the first two through ports. The
 //!   third one hangs on the parallel ports of the other two.
+//! - Two joystick connectors on port A of the first two PSGs.
 //! - A volume stage for the whole board, driven by port A of the third PSG.
 //! - Four drum resonators, triggered by port B of the third PSG.
 //! - An 8253 timer whose counter 2 raises the interrupt of the board.
@@ -14,11 +15,13 @@
 
 mod drums;
 
+use common::JoystickState;
 use drums::{Drums, DrumsState};
 use step_synthesis::{Clock, Rate, StereoMixer};
 
 use crate::{
     i8253_pit::{I8253Pit, I8253PitState, PIT_CTRL_RL, WriteResult},
+    joystick_ports::joystick_lines,
     psg::{Ay38910, Ay38910State, FULL_VOLUME},
 };
 
@@ -44,6 +47,8 @@ const BOARD_ID: u8 = 0x18;
 
 /// Value of a joystick port without a joystick.
 const JOYSTICK_IDLE: u8 = 0xFF;
+/// Pins of a joystick port without a joystick line. The chip pulls them up.
+const JOYSTICK_UNUSED_PINS: u8 = 0xC0;
 
 /// Level of parallel port pins in input mode. The chip pulls them up.
 const PORT_PULL_UP: u8 = 0xFF;
@@ -263,6 +268,9 @@ pub struct SoundboardAmd98 {
 }
 
 impl SoundboardAmd98 {
+    /// Number of joystick connectors of the board.
+    pub const JOYSTICK_PORTS: u8 = 2;
+
     /// Creates a board in the power-on state for the given CPU clock.
     pub fn new(cpu_clock_hz: u32) -> Self {
         let cycle_clock = Clock::new(Rate::from_hertz(cpu_clock_hz));
@@ -361,6 +369,14 @@ impl SoundboardAmd98 {
     /// Returns the board ID (port F0h).
     pub const fn board_id(&self) -> u8 {
         BOARD_ID
+    }
+
+    /// Sets the held controls of the joystick on the connector `index`. An index without a
+    /// connector is ignored.
+    pub fn set_joystick(&mut self, index: usize, state: JoystickState) {
+        if index < usize::from(Self::JOYSTICK_PORTS) {
+            self.psgs[index].set_port_a_input(JOYSTICK_UNUSED_PINS | joystick_lines(state));
+        }
     }
 
     /// Latches the register address of PSG 1 or PSG 2 (ports D8h and D9h).
@@ -779,15 +795,45 @@ mod tests {
     }
 
     #[test]
-    fn joystick_ports_and_board_id_read_their_idle_values() {
-        let mut board = new_board();
-        for psg in [SoundboardAmd98Psg::First, SoundboardAmd98Psg::Second] {
-            write_register(&mut board, psg, REGISTER_MIXER, 0xB8, 0);
-            board.write_address(psg, REGISTER_PORT_A);
-            assert_eq!(board.read_data(psg), 0xFF);
-        }
+    fn board_id_and_irq_line_have_the_factory_setting() {
+        let board = new_board();
         assert_eq!(board.board_id(), 0x18);
         assert_eq!(board.irq_line(), 13);
+    }
+
+    #[test]
+    fn each_joystick_reaches_port_a_of_its_own_psg() {
+        let released = JoystickState::default();
+        let held = JoystickState {
+            up: true,
+            down: true,
+            left: true,
+            right: true,
+            trigger1: true,
+            trigger2: true,
+            ..released
+        };
+        let mut board = new_board();
+        for psg in [SoundboardAmd98Psg::First, SoundboardAmd98Psg::Second] {
+            board.write_address(psg, REGISTER_PORT_A);
+        }
+        for (index, state, ports) in [
+            (0, released, [0xFF, 0xFF]),
+            (0, held, [0xC0, 0xFF]),
+            (0, released, [0xFF, 0xFF]),
+            (1, held, [0xFF, 0xC0]),
+            (2, held, [0xFF, 0xC0]),
+            (1, released, [0xFF, 0xFF]),
+        ] {
+            board.set_joystick(index, state);
+            let reads = [SoundboardAmd98Psg::First, SoundboardAmd98Psg::Second]
+                .map(|psg| board.read_data(psg));
+            assert_eq!(reads, ports, "joystick {index}: {state:?}");
+        }
+
+        enable_third_psg(&mut board);
+        strobe(&mut board, REGISTER_PORT_A, &[0x40, 0x43, 0x40], 0);
+        assert_eq!(board.psgs[THIRD_PSG].data_r(), JOYSTICK_IDLE);
     }
 
     #[test]
