@@ -1100,6 +1100,15 @@ impl<C: Pc98RuntimeCpu, T: TraceSink> common::Machine for Pc98Machine<C, T> {
         self.bus.set_joystick(index, state);
     }
 
+    fn disconnect_joystick(&mut self, index: usize) {
+        self.bus.set_joystick(index, JoystickState::default());
+        self.bus.set_joystick_axes(index, None);
+    }
+
+    fn set_joystick_axes(&mut self, index: usize, axes: Option<(i16, i16)>) {
+        self.bus.set_joystick_axes(index, axes);
+    }
+
     fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
         self.bus.generate_audio_samples(volume, output)
     }

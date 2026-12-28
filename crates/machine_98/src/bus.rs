@@ -40,6 +40,7 @@ use device::{
     floppy::FloppyImage,
     floppy_drive::FloppyDrive,
     ga1280a::{Ga1280a, Ga1280aRenderSnapshot, is_ga1280a_port},
+    gameport::GamePort,
     grcg::Grcg,
     i8237_dma::I8237Dma,
     i8251_keyboard::I8251Keyboard,
@@ -141,6 +142,9 @@ macro_rules! trace_access {
 }
 
 const DIGITAL_GRAPHICS_PALETTE_BASE: usize = 8;
+
+/// Joystick port count of the analog game port.
+const GAME_PORT_JOYSTICK_PORTS: u8 = 2;
 
 /// DMA access control register (port 0x0439) default: 20-bit DMA mask.
 ///
@@ -394,6 +398,7 @@ pub(crate) struct Pc9801BusState {
     soundboard_26k: Option<device::soundboard_26k::Soundboard26kRuntimeState>,
     soundboard_86: Option<device::soundboard_86::Soundboard86RuntimeState>,
     sound_blaster_16: Option<device::sound_blaster_16::SoundBlaster16RuntimeState>,
+    gameport: Option<GamePort>,
     soundboard_amd98: Option<device::soundboard_amd98::SoundboardAmd98RuntimeState>,
     ga1280a: Option<device::ga1280a::Ga1280aState>,
     beeper: device::beeper::BeeperState,
@@ -509,6 +514,8 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
     soundboard_26k: Option<Soundboard26k>,
     soundboard_86: Option<Soundboard86>,
     sound_blaster_16: Option<SoundBlaster16<SB16_PLATFORM_PC98>>,
+    /// Analog game port of the Sound Blaster 16.
+    gameport: Option<GamePort>,
     soundboard_amd98: Option<SoundboardAmd98>,
     ga1280a: Option<Ga1280a>,
     beeper: Beeper,
@@ -1118,6 +1125,21 @@ impl<T: TraceSink> Pc9801Bus<T> {
         if let Some(soundboard_amd98) = &mut self.soundboard_amd98 {
             soundboard_amd98.set_joystick(index, state);
         }
+        if let Some(gameport) = &mut self.gameport {
+            gameport.set_buttons(index, state.trigger1, state.trigger2);
+        }
+    }
+
+    /// Sets the analog axes of the joystick `index` on the game port and marks the stick present.
+    ///
+    /// `None` marks the stick absent.
+    pub fn set_joystick_axes(&mut self, index: usize, axes: Option<(i16, i16)>) {
+        if let Some(gameport) = &mut self.gameport {
+            gameport.set_present(index, axes.is_some());
+            if let Some((x, y)) = axes {
+                gameport.set_axes(index, x, y);
+            }
+        }
     }
 
     /// Returns the highest joystick port count of the installed sound boards.
@@ -1134,7 +1156,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
             .soundboard_amd98
             .as_ref()
             .map_or(0, |_| SoundboardAmd98::JOYSTICK_PORTS);
-        soundboard_26k.max(soundboard_86).max(soundboard_amd98)
+        let gameport = self
+            .gameport
+            .as_ref()
+            .map_or(0, |_| GAME_PORT_JOYSTICK_PORTS);
+        soundboard_26k
+            .max(soundboard_86)
+            .max(soundboard_amd98)
+            .max(gameport)
     }
 
     /// Returns whether the user-defined character codes address the setup memory of the SDIP.
@@ -1553,12 +1582,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.declare_expansion_roms_in_memory_switch();
     }
 
-    /// Installs a Creative Sound Blaster 16 (CT2720) sound board.
+    /// Installs a Creative Sound Blaster 16 (CT2720) sound board with its game port.
     ///
-    /// The SB16 uses completely different I/O ports (base + 0x2000 range)
-    /// and can coexist with the NEC 26K/86 boards.
+    /// The sound ports use the base + 0x2000 range. The game port uses base + 0x0400 to
+    /// base + 0x0700. The board can coexist with the NEC 26K and 86 boards.
     pub fn install_sound_blaster_16(&mut self) {
         self.sound_blaster_16 = Some(SoundBlaster16::new(self.clocks.cpu_clock_hz));
+        self.gameport = Some(GamePort::new(self.clocks.cpu_clock_hz));
     }
 
     /// Installs the System Sacom AMD-98 sound board (three AY-3-8910).
@@ -2361,6 +2391,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 .sound_blaster_16
                 .as_ref()
                 .map(SoundBlaster16::capture_state),
+            gameport: self.gameport.as_ref().map(GamePort::capture_state),
             soundboard_amd98: self
                 .soundboard_amd98
                 .as_ref()
@@ -2481,6 +2512,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             || state.soundboard_26k.is_some() != self.soundboard_26k.is_some()
             || state.soundboard_86.is_some() != self.soundboard_86.is_some()
             || state.sound_blaster_16.is_some() != self.sound_blaster_16.is_some()
+            || state.gameport.is_some() != self.gameport.is_some()
             || state.soundboard_amd98.is_some() != self.soundboard_amd98.is_some()
             || state.ga1280a.is_some() != self.ga1280a.is_some()
             || mt32_configuration_differs
@@ -2539,6 +2571,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 state.xms_32_enabled,
                 state.xms_hmamin_kb,
             )?;
+        }
+
+        let mut restored_gameport = self.gameport.clone();
+        if let (Some(gameport), Some(saved)) = (&mut restored_gameport, state.gameport) {
+            gameport.restore_state(saved)?;
         }
 
         let mut restored_dos = state.dos;
@@ -2603,6 +2640,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 runtime.restore_state(saved)?;
             }
 
+            self.gameport = restored_gameport;
             self.current_cycle = state.current_cycle;
             self.presented_frames = state.presented_frames;
             self.mixer.restore_state(state.mixer)?;
