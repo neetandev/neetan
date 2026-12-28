@@ -264,8 +264,8 @@ fn ide_sasi_compat_read_single_sector_via_pio() {
     // Select drive 0, LBA mode.
     bus.io_write_byte(0x064C, 0xE0);
     bus.io_write_byte(0x0644, 0x01);
-    // LBA 0.
-    bus.io_write_byte(0x0646, 0x00);
+    // LBA 3.
+    bus.io_write_byte(0x0646, 0x03);
     bus.io_write_byte(0x0648, 0x00);
     bus.io_write_byte(0x064A, 0x00);
 
@@ -273,14 +273,15 @@ fn ide_sasi_compat_read_single_sector_via_pio() {
     bus.io_write_byte(0x064E, 0x20);
     bus.set_current_cycle(4096);
 
-    // Read 128 words (256 bytes) from data register.
-    let mut data = vec![0u16; 128];
+    // Read 256 words (512 bytes) from data register.
+    let mut data = vec![0u16; 256];
     for word in data.iter_mut() {
         *word = bus.io_read_word(0x0640);
     }
 
-    // First word should be LBA 0 marker: high=0x00, low=0x00.
-    assert_eq!(data[0], 0x0000, "sector 0 first word (LBA marker)");
+    // An ATA sector holds two disk sectors. Each one starts with its number.
+    assert_eq!(data[0], 0x0600, "first half holds disk sector 6");
+    assert_eq!(data[128], 0x0700, "second half holds disk sector 7");
 
     // Status should indicate success (DRDY set, no ERR).
     let status = bus.io_read_byte(0x064E);
@@ -303,8 +304,8 @@ fn ide_sasi_compat_write_single_sector_via_pio() {
     // Issue Write Sector command (0x30).
     bus.io_write_byte(0x064E, 0x30);
 
-    // Write 128 words of 0xBBBB to data register.
-    for _ in 0..128 {
+    // Write 256 words of 0xBBBB to data register.
+    for _ in 0..256 {
         bus.io_write_word(0x0640, 0xBBBB);
     }
 
@@ -323,7 +324,7 @@ fn ide_sasi_compat_write_single_sector_via_pio() {
 
     bus.set_current_cycle(8192);
 
-    let mut data = vec![0u16; 128];
+    let mut data = vec![0u16; 256];
     for word in data.iter_mut() {
         *word = bus.io_read_word(0x0640);
     }
@@ -334,7 +335,7 @@ fn ide_sasi_compat_write_single_sector_via_pio() {
 }
 
 #[test]
-fn ide_sasi_compat_identify_reports_256_byte_sectors() {
+fn ide_sasi_compat_identify_reports_512_byte_sectors() {
     let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AS, CpuMode::Low, 48000);
     bus.insert_hdd(0, make_sasi_compat_test_drive(), None);
 
@@ -349,15 +350,16 @@ fn ide_sasi_compat_identify_reports_256_byte_sectors() {
     }
 
     assert_eq!(data[0], 0x0040, "word 0: general configuration");
-    assert_eq!(data[1], 153, "word 1: cylinders");
-    assert_eq!(data[3], 4, "word 3: heads");
-    assert_eq!(data[4], 33 * 256, "word 4: bytes per track (33 * 256)");
-    assert_eq!(data[6], 33, "word 6: sectors per track");
+    let ata_sectors = 153 * 4 * 33 / 2;
+    assert_eq!(data[1], ata_sectors / (8 * 17), "word 1: cylinders");
+    assert_eq!(data[3], 8, "word 3: heads");
+    assert_eq!(data[4], 17 * 512, "word 4: bytes per track");
+    assert_eq!(data[6], 17, "word 6: sectors per track");
 }
 
 #[test]
 fn ide_sasi_compat_sdip_updated_on_insertion() {
-    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AS, CpuMode::Low, 48000);
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::Low, 48000);
 
     // Default SDIP register 0 (0x841E) = 0xF8, bit 6 = 1 (512-byte sectors).
     let default_sdip = bus.io_read_byte(0x841E);

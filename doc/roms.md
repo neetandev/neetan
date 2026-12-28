@@ -385,9 +385,8 @@ to boot the model's real BIOS instead of the HLE BIOS. neetan assembles the mode
 BIOS from its individual mask-ROM chips (following MAME's ROM layout) into the
 192 KiB dual-bank image the emulator uses.
 
-With `--bios` the model's BIOS and a font ROM are required. The PC-9821 targets have no
-real-BIOS boot path and fall back to the HLE BIOS. Without `--bios` the machines read no
-ROM file. The built-in font reproduces the original NEC typeface.
+With `--bios` the model's BIOS and a font ROM are required. Without `--bios` the
+machines read no ROM file. The built-in font reproduces the original NEC typeface.
 
 BIOS chips (assembled per model). Extract the model's MAME set into `--pc98-roms`:
 

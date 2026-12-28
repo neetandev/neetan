@@ -26,6 +26,13 @@ const SASI_TRAP_PORT: u16 = 0x07EF;
 /// I/O port of the BIOS HLE trap.
 const BIOS_TRAP_PORT: u16 = 0x07F0;
 
+/// Port 043Fh: mask of the bits that select the command.
+const BANK_COMMAND_MASK: u8 = 0xF0;
+/// Port 043Fh: command that selects the VRAM or the EMS page frame at B0000h. Bit 1 selects EMS.
+const BANK_COMMAND_VRAM_EMS: u8 = 0x20;
+/// Port 043Fh: command that shows a flash ROM bank at F8000h-FFFFFh. Bits 3-1 hold the bank.
+const BANK_COMMAND_FLASH_WINDOW: u8 = 0xE0;
+
 /// Sets or clears the drawing flag in a GDC `status`.
 fn set_drawing_flag(status: &mut u8, drawing: bool) {
     if drawing {
@@ -34,6 +41,9 @@ fn set_drawing_flag(status: &mut u8, drawing: bool) {
         *status &= !STATUS_DRAWING;
     }
 }
+
+/// Port 0534h bit that selects the middle or low CPU speed. A change of the speed resets the CPU.
+const CPU_MODE_MIDDLE_OR_LOW: u8 = 0x01;
 
 impl<T: TraceSink> Pc9801Bus<T> {
     /// Returns true when `port` is an HLE trap port of this machine. A write to such a port can
@@ -123,6 +133,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
 
             // System port C
+            // DIP switch 2 latch. The BIOS copies the setting from the extended SDIP.
+            0x31 if self.machine_model.has_extended_sdip() => {
+                self.system_ppi.state.dip_switch_2 = value;
+            }
             0x35 => {
                 self.system_ppi.write_port_c(value);
                 self.beeper
@@ -332,7 +346,13 @@ impl<T: TraceSink> Pc9801Bus<T> {
             0xA5 => self.cgrom.write_line_selector(value),
             // CGROM glyph data write (user-definable range only)
             0xA9 => {
-                if let Some(addr) = self
+                if let Some(index) = self
+                    .cgrom
+                    .user_character_index()
+                    .filter(|_| self.setup_memory_selected())
+                {
+                    self.sdip.write_setup_memory(index, value);
+                } else if let Some(addr) = self
                     .cgrom
                     .write_address(self.display_control.is_kac_dot_access_mode())
                 {
@@ -364,36 +384,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             }
 
             // A20 gate disable + V30 CPU mode switch + CPU reset/shutdown.
-            0xF0 => {
-                self.a20_enabled = false;
-                if self.machine_model == MachineModel::PC9801VM {
-                    self.system_ppi.set_cpu_mode_bit(false);
-                }
-
-                let port_c = self.system_ppi.state.port_c;
-                let shut0 = port_c & 0x80 != 0;
-                let shut1 = port_c & 0x20 != 0;
-
-                match (shut0, shut1) {
-                    (true, false) => {
-                        debug!("System shutdown (SHUT0=1, SHUT1=0)");
-                        self.shutdown_requested = true;
-                        self.reset_pending = true;
-                    }
-                    (false, _) => {
-                        debug!("Warm reset (SHUT0=0)");
-                        self.warm_reset_context = Some(self.read_warm_reset_context());
-                        self.needs_full_reinit = true;
-                        self.reset_pending = true;
-                    }
-                    (true, true) => {
-                        debug!("Cold reset (SHUT0=1, SHUT1=1)");
-                        self.warm_reset_context = None;
-                        self.needs_full_reinit = true;
-                        self.reset_pending = true;
-                    }
-                }
-            }
+            0xF0 => self.request_cpu_reset(),
             // Interface control of the dual mode drives.
             0xBE if self.machine_model.has_dual_mode_floppy_drives() => {
                 self.write_floppy_interface_mode(value);
@@ -525,24 +516,34 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 self.hole_15m_control = value;
             }
             // ROM bank select (port 0x043D).
-            // 0x10/0x00/0x18 = ITF bank, 0x12 = BIOS bank.
+            // 0x10/0x00/0x18 = ITF bank, 0x12/0x02 = BIOS bank. A write flushes the 486 cache.
             0x043D => {
+                self.cache_status.flush();
                 if self.machine_model.is_dual_bank_bios() {
                     match value {
-                        0x00 | 0x10 | 0x18 => self.memory.select_banked_rom_window(false),
-                        0x12 => self.memory.select_banked_rom_window(true),
+                        0x00 | 0x10 | 0x18 => self.select_banked_rom_window(false),
+                        0x02 | 0x12 => self.select_banked_rom_window(true),
                         _ => {}
                     }
                 }
             }
             // Port 0x043E: not a documented I/O port. Ignore writes silently.
             0x043E => {}
-            // VRAM/EMS banking.
+            // Bank commands. A write flushes the 486 cache.
+            // Ref: undoc98 `io_mem.txt` (port 043Fh)
             0x043F => {
-                self.vram_ems_bank = value;
+                self.cache_status.flush();
+                match value & BANK_COMMAND_MASK {
+                    BANK_COMMAND_VRAM_EMS => self.vram_ems_bank = value,
+                    BANK_COMMAND_FLASH_WINDOW => {
+                        self.memory.select_flash_window_bank((value & 0x0F) >> 1);
+                    }
+                    _ => debug!("Port 0x043F: ignored bank command {value:#04X}"),
+                }
             }
             // RAM window.
             0x0461 => {
+                self.cache_status.flush();
                 self.set_ram_window(value);
             }
             // Shadow RAM control.
@@ -700,7 +701,20 @@ impl<T: TraceSink> Pc9801Bus<T> {
             0x074E if self.machine_model.has_ide() => {} // Digital input - write is a no-op
 
             // IDE BIOS work area mapping (DA000-DBFFF).
-            0x1E8E if self.machine_model.has_ide() => self.ide.write_work_area_port(value),
+            0x1E8E if self.machine_model.has_ide() => {
+                self.ide.write_work_area_port(value);
+                self.memory
+                    .set_ide_work_ram_mapped(self.ide.work_area_mapped());
+            }
+
+            // Extended SDIP. Port 046Ah receives an access key.
+            0x0468 if self.machine_model.has_extended_sdip() => {
+                self.extended_sdip.write_data(value);
+            }
+            0x046A if self.machine_model.has_extended_sdip() => {}
+            0x046C if self.machine_model.has_extended_sdip() => {
+                self.extended_sdip.write_page(value);
+            }
 
             // SIMM memory controller.
             // Ref: undoc98 `io_mem.txt` (ports 0x0530/0x0531)
@@ -754,7 +768,11 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // CPU mode / wait control register.
             // Ref: undoc98 `io_cpu.txt` (port 0x0534)
             0x0534 if self.machine_model.is_pc9821() => {
+                let changes_speed = (self.cpu_mode_534 ^ value) & CPU_MODE_MIDDLE_OR_LOW != 0;
                 self.cpu_mode_534 = value;
+                if changes_speed {
+                    self.request_cpu_reset();
+                }
             }
 
             // Text control register (PC-H98).
@@ -1087,6 +1105,38 @@ impl<T: TraceSink> Pc9801Bus<T> {
             | FdcAction::StartWriteData
             | FdcAction::StartFormatTrack
             | FdcAction::StartScan => self.start_fdc_execution(interface),
+        }
+    }
+
+    /// Resets the CPU in the way that the SHUT0 and SHUT1 bits of the system port select.
+    fn request_cpu_reset(&mut self) {
+        self.a20_enabled = false;
+        if self.machine_model == MachineModel::PC9801VM {
+            self.system_ppi.set_cpu_mode_bit(false);
+        }
+
+        let port_c = self.system_ppi.state.port_c;
+        let shut0 = port_c & 0x80 != 0;
+        let shut1 = port_c & 0x20 != 0;
+
+        match (shut0, shut1) {
+            (true, false) => {
+                debug!("System shutdown (SHUT0=1, SHUT1=0)");
+                self.shutdown_requested = true;
+                self.reset_pending = true;
+            }
+            (false, _) => {
+                debug!("Warm reset (SHUT0=0)");
+                self.warm_reset_context = Some(self.read_warm_reset_context());
+                self.needs_full_reinit = true;
+                self.reset_pending = true;
+            }
+            (true, true) => {
+                debug!("Cold reset (SHUT0=1, SHUT1=1)");
+                self.warm_reset_context = None;
+                self.needs_full_reinit = true;
+                self.reset_pending = true;
+            }
         }
     }
 

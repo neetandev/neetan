@@ -1,5 +1,6 @@
 use common::{
-    TraceAccessKind, TraceAccessWidth, TraceAddressSpace, TraceContext, TraceEvent, debug, warn,
+    MachineModel, TraceAccessKind, TraceAccessWidth, TraceAddressSpace, TraceContext, TraceEvent,
+    debug, warn,
 };
 use device::{ga1280a::is_ga1280a_port, soundboard_amd98::SoundboardAmd98Psg};
 
@@ -7,7 +8,8 @@ use crate::{
     Pc9801Bus, TraceSink,
     bus::{
         FDC_1MB_INPUT_REGISTER, FDC_MEDIA_READ_FIXED_BITS, MODE_DETECT_NORMAL,
-        SYSTEM_STATUS_DEFAULT,
+        SYSTEM_STATUS_CPU_MODE_HIGH_OR_LOW, SYSTEM_STATUS_DEFAULT,
+        SYSTEM_STATUS_NO_BUILT_IN_SCSI_DISK,
     },
     scheduler::Event98,
 };
@@ -217,16 +219,19 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // CGROM glyph data read
             0xA9 => {
                 self.add_kanji_read_wait();
-                if let Some(extractor) = self.text_extractor.as_deref_mut() {
-                    self.cgrom.notify_read(extractor);
-                }
-                if let Some(addr) = self
+                if let Some(index) = self
                     .cgrom
-                    .read_address(self.display_control.is_kac_dot_access_mode())
+                    .user_character_index()
+                    .filter(|_| self.setup_memory_selected())
                 {
-                    self.memory.font_read(addr)
+                    self.sdip.read_setup_memory(index)
                 } else {
-                    0
+                    if let Some(extractor) = self.text_extractor.as_deref_mut() {
+                        self.cgrom.notify_read(extractor);
+                    }
+                    self.cgrom
+                        .read_address(self.display_control.is_kac_dot_access_mode())
+                        .map_or(0, |address| self.memory.font_read(address))
                 }
             }
             0xAA => {
@@ -425,7 +430,18 @@ impl<T: TraceSink> Pc9801Bus<T> {
             // System status register.
             // Bit 5: 1 = no built-in IDE HDD (PC-9821 only).
             0xF0 if self.machine_model.has_system_status_port() => {
-                let mut status = SYSTEM_STATUS_DEFAULT;
+                let mut status = match self.machine_model {
+                    MachineModel::PC9801F
+                    | MachineModel::PC9801VM
+                    | MachineModel::PC9801VX
+                    | MachineModel::PC9801RS
+                    | MachineModel::PC9801RA => SYSTEM_STATUS_DEFAULT,
+                    MachineModel::PC9821AS | MachineModel::PC9821AP => {
+                        SYSTEM_STATUS_DEFAULT
+                            | SYSTEM_STATUS_NO_BUILT_IN_SCSI_DISK
+                            | SYSTEM_STATUS_CPU_MODE_HIGH_OR_LOW
+                    }
+                };
                 if self.machine_model.has_ide() && !self.ide.has_any_hdd() {
                     status |= 0x20;
                 }
@@ -470,13 +486,8 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 self.hole_15m_control
             }
 
-            // ROM bank select / cache hit status readback.
-            // On 486+ machines bit 2 = cache hit status (1=hit, 0=miss).
-            // The ITF tests cache by reading memory then checking this bit.
-            // Returning 0x00 (no cache hits) is correct for 386 (no on-chip
-            // cache) and satisfies the ITF XOR-based cache test, which expects
-            // bit 2 = 0 on non-first reads and inverts bit 2 on the first.
-            // Ref: undoc98 `io_mem.txt` lines 240-260.
+            // Cache hit status of the 486 machines.
+            0x043D if self.machine_model.has_cache_status_port() => self.cache_status.read_status(),
             0x043D => 0x00,
 
             // Port 0x043E: not a documented I/O port.
@@ -599,6 +610,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
 
             // IDE BIOS work area mapping (DA000-DBFFF).
             0x1E8E if self.machine_model.has_ide() => self.ide.read_work_area_port(),
+
+            // Extended SDIP data.
+            0x0468 if self.machine_model.has_extended_sdip() => self.extended_sdip.read_data(),
 
             // SIMM memory controller.
             // Ref: undoc98 `io_mem.txt` (ports 0x0530/0x0531)
@@ -913,9 +927,9 @@ mod tests {
             (MachineModel::PC9801VX, 0x00),
             (MachineModel::PC9801RS, 0x00),
             (MachineModel::PC9801RA, 0x00),
-            // Bit 5 reports the missing built-in hard disk.
-            (MachineModel::PC9821AS, 0x20),
-            (MachineModel::PC9821AP, 0x20),
+            // Bits 5 and 6 report the missing built-in hard disks, bit 7 the CPU mode switch.
+            (MachineModel::PC9821AS, 0xE0),
+            (MachineModel::PC9821AP, 0xE0),
         ] {
             let mut bus = Pc9801Bus::<NoTrace>::new(machine_model, CpuMode::Low, 48000);
             assert_eq!(bus.io_read_byte(0xF0), expected, "{machine_model}");

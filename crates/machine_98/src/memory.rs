@@ -95,6 +95,37 @@ const ITF_BANK_SWITCH_START: u32 = 0xF8000;
 ///   then copy BIOS ROM to bank1 offset `0x18000`.
 const BIOS_ROM_DUAL_BANK_IMAGE_SIZE: usize = BIOS_ROM_SIZE * 2;
 
+/// Size of the flash ROM of the PC-9821 (512 KB).
+const FLASH_ROM_SIZE: usize = common::BIOS_ROM_SIZE_FLASH;
+/// Size of a flash ROM bank in the F8000-FFFFF window (32 KB).
+const FLASH_BANK_SIZE: usize = 0x8000;
+/// Flash ROM offset of the ITF bank.
+const FLASH_ITF_OFFSET: usize = 0x20000;
+/// Flash ROM offset of the BIOS mapped at E8000-FFFFF (96 KB).
+const FLASH_BIOS_OFFSET: usize = 0x28000;
+/// Flash ROM offset of the sound BIOS mapped at CC000-CFFFF (16 KB).
+const FLASH_SOUND_BIOS_OFFSET: usize = 0x0C000;
+/// Flash ROM offset of the IDE BIOS mapped at D8000-D9FFF (8 KB).
+const FLASH_IDE_BIOS_OFFSET: usize = 0x18000;
+
+/// IDE BIOS ROM start address (D8000h).
+const IDE_BIOS_START: u32 = 0xD8000;
+/// IDE BIOS ROM end address, inclusive (D9FFFh).
+const IDE_BIOS_END: u32 = 0xD9FFF;
+/// IDE BIOS work RAM start address (DA000h).
+const IDE_WORK_RAM_START: u32 = 0xDA000;
+/// IDE BIOS work RAM end address, inclusive (DBFFFh).
+const IDE_WORK_RAM_END: u32 = 0xDBFFF;
+/// Size of the IDE BIOS work RAM (8 KB).
+const IDE_WORK_RAM_SIZE: usize = 0x2000;
+
+/// Port 053Dh: BIOS RAM selected for E8000-FFFFF.
+const SHADOW_CONTROL_BIOS_RAM: u8 = 0x02;
+/// Port 053Dh: IDE BIOS ROM enabled.
+const SHADOW_CONTROL_IDE_BIOS: u8 = 0x10;
+/// Port 053Dh: sound BIOS ROM of the main board enabled.
+const SHADOW_CONTROL_SOUND_BIOS: u8 = 0x80;
+
 /// PEGC extended VRAM size (512 KB). Only allocated for PC-9821 machines.
 const PEGC_VRAM_SIZE: usize = 0x80000;
 
@@ -179,6 +210,12 @@ pub struct Pc9801MemoryState {
     pub umb_region_backing_linear_addr: Option<u32>,
     /// Active ROM bank selector for the banked BIOS window.
     pub bios_bank_is_bank1: bool,
+    /// Flash ROM bank shown at F8000-FFFFF in place of the ITF and the BIOS.
+    pub flash_window_bank: Option<u8>,
+    /// IDE BIOS work RAM (8 KB at DA000-DBFFF).
+    pub ide_work_ram: Box<[u8; IDE_WORK_RAM_SIZE]>,
+    /// Whether the IDE BIOS work RAM is mapped.
+    pub ide_work_ram_mapped: bool,
     /// Character generator ROM and writable gaiji data (528 KB).
     ///
     /// Layout:
@@ -286,6 +323,10 @@ pub(crate) const MEMORY_CLASS_OPEN_BUS: MemoryClass = 1;
 /// Text RAM, the CG window or graphics VRAM.
 pub(crate) const MEMORY_CLASS_DISPLAY_MEMORY: MemoryClass = 2;
 
+/// The ITF ROM or a flash ROM bank at F8000h-FFFFFh of a 486 machine. The CPU cache holds no
+/// line of it.
+pub(crate) const MEMORY_CLASS_UNCACHED_ROM: MemoryClass = 3;
+
 /// Number of entries of a table indexed by memory class: a power of two above the largest
 /// class value.
 pub(crate) const MEMORY_CLASS_TABLE_SIZE: usize = 4;
@@ -386,12 +427,17 @@ pub(crate) struct Pc9801Memory {
     rom: Box<[u8; BIOS_ROM_SIZE]>,
     /// Optional alternate 96 KB ROM bank selected via port 0x43D.
     bios_bank1: Option<Box<[u8; BIOS_ROM_SIZE]>>,
+    /// Flash ROM of the PC-9821 (512 KB).
+    flash_rom: Option<Box<[u8]>>,
     /// Optional 16 KB sound ROM (CC000-CFFFF).
     sound_rom: Option<Box<[u8; SOUND_ROM_SIZE]>>,
     /// True when the BIOS ROM window also answers at FE8000-FFFFFF and EE8000-EFFFFF.
     high_bios_rom_image: bool,
     /// True when the graphics board decodes E0000h-E7FFFh while the E plane is disabled.
     decodes_e_plane_area_while_the_plane_is_disabled: bool,
+    /// The CPU cache holds no line of the ITF ROM: the chipset of a 486 machine disables the
+    /// cache for it.
+    itf_rom_is_uncached: bool,
     /// Pages that a ROM or a window of a bus device answers.
     device_pages: MemoryPageSet,
     /// Memory class of each page of the first megabyte, rebuilt at every mapping change.
@@ -424,6 +470,12 @@ impl Pc9801Memory {
             bindings.push(save_state::ResourceBinding {
                 identifier: save_state::ResourceBindingId::new("pc98-bios-bank-1")?,
                 identity: save_state::ResourceIdentity::from_bytes(bios_bank.as_slice()),
+            });
+        }
+        if let Some(flash_rom) = self.flash_rom.as_ref() {
+            bindings.push(save_state::ResourceBinding {
+                identifier: save_state::ResourceBindingId::new("pc98-flash-rom")?,
+                identity: save_state::ResourceIdentity::from_bytes(flash_rom),
             });
         }
         if let Some(sound_rom) = self.sound_rom.as_ref() {
@@ -488,6 +540,9 @@ impl Pc9801Memory {
                 umb_region: None,
                 umb_region_backing_linear_addr: None,
                 bios_bank_is_bank1: false,
+                flash_window_bank: None,
+                ide_work_ram: Box::new([0u8; IDE_WORK_RAM_SIZE]),
+                ide_work_ram_mapped: false,
                 font_rom: vec![0u8; FONT_ROM_SIZE]
                     .into_boxed_slice()
                     .try_into()
@@ -499,10 +554,12 @@ impl Pc9801Memory {
                 .try_into()
                 .unwrap(),
             bios_bank1: None,
+            flash_rom: None,
             sound_rom: None,
             high_bios_rom_image: machine_model.has_high_bios_rom_image(),
             decodes_e_plane_area_while_the_plane_is_disabled:
                 decodes_e_plane_area_while_the_plane_is_disabled(machine_model),
+            itf_rom_is_uncached: machine_model.has_cache_status_port(),
             device_pages: MemoryPageSet::default(),
             page_classes: [MEMORY_CLASS_MAIN_MEMORY; MEMORY_PAGE_COUNT],
         };
@@ -551,8 +608,11 @@ impl Pc9801Memory {
     /// board: the 8-color mode frees the area for an expansion board. A page of C0000h-DFFFFh is
     /// main memory when EMS memory, UMB memory or the sound ROM answers it, and open bus
     /// otherwise. E0000h-E7FFFh without a device is display memory while the graphics board
-    /// decodes it and open bus otherwise.
+    /// decodes it and open bus otherwise. F8000h-FFFFFh of a 486 machine is uncached ROM while
+    /// it shows the ITF ROM or a flash ROM bank.
     fn rebuild_page_classes(&mut self) {
+        let shows_uncached_rom = self.itf_rom_is_uncached
+            && (self.itf_rom_selected() || self.state.flash_window_bank.is_some());
         let decodes_e_plane_area =
             self.decodes_e_plane_area_while_the_plane_is_disabled || self.state.e_plane_enabled;
         for page in 0..MEMORY_PAGE_COUNT {
@@ -574,6 +634,9 @@ impl Pc9801Memory {
                     }
                 }
                 E_PLANE_VRAM_START..=E_PLANE_VRAM_END => MEMORY_CLASS_OPEN_BUS,
+                ITF_BANK_SWITCH_START..=BIOS_ROM_END if shows_uncached_rom => {
+                    MEMORY_CLASS_UNCACHED_ROM
+                }
                 _ => MEMORY_CLASS_MAIN_MEMORY,
             };
         }
@@ -725,7 +788,22 @@ impl Pc9801Memory {
     /// - 96 KB (`0x18000`): single-bank image (VM-style BIOS)
     /// - 192 KB (`0x30000`): dual-bank image (ITF bank + BIOS bank), used by
     ///   VX-class and newer machines that switch banks via port `0x43D`
+    /// - 512 KB (`0x80000`): flash ROM of the PC-9821 with the ITF, the BIOS, the IDE BIOS, the
+    ///   sound BIOS and the setup menu
     pub(crate) fn load_rom(&mut self, data: &[u8]) {
+        if data.len() == FLASH_ROM_SIZE {
+            let mut image = vec![0xFFu8; BIOS_ROM_DUAL_BANK_IMAGE_SIZE];
+            image[BIOS_ROM_SIZE - FLASH_BANK_SIZE..BIOS_ROM_SIZE]
+                .copy_from_slice(&data[FLASH_ITF_OFFSET..FLASH_ITF_OFFSET + FLASH_BANK_SIZE]);
+            image[BIOS_ROM_SIZE..]
+                .copy_from_slice(&data[FLASH_BIOS_OFFSET..FLASH_BIOS_OFFSET + BIOS_ROM_SIZE]);
+            self.load_rom(&image);
+            self.flash_rom = Some(data.into());
+            self.rebuild_page_classes();
+            return;
+        }
+        self.flash_rom = None;
+        self.state.flash_window_bank = None;
         self.bios_bank1 = None;
         self.bios_bank_is_bank1 = false;
         self.rom.fill(0xFF);
@@ -743,13 +821,69 @@ impl Pc9801Memory {
         }
     }
 
+    /// Returns whether F8000h-FFFFFh shows the ITF ROM of a dual-bank image.
+    pub(crate) fn itf_rom_selected(&self) -> bool {
+        self.bios_bank1.is_some() && !self.state.bios_bank_is_bank1
+    }
+
+    /// Reads a byte through the RAM window (port 0461h). The window shows the BIOS RAM at
+    /// E8000h-FFFFFh independent of the ROM selection.
+    pub(crate) fn read_ram_window_byte(&self, address: u32) -> u8 {
+        match self.state.shadow_ram.as_ref() {
+            Some(shadow) if (BIOS_ROM_START..=BIOS_ROM_END).contains(&address) => {
+                shadow[(address - BIOS_ROM_START) as usize]
+            }
+            _ => self.read_byte(address),
+        }
+    }
+
+    /// Returns whether the machine runs from the flash ROM of the PC-9821.
+    pub(crate) fn has_flash_rom(&self) -> bool {
+        self.flash_rom.is_some()
+    }
+
+    /// Shows a 32 KB bank of the flash ROM at F8000-FFFFF.
+    pub(crate) fn select_flash_window_bank(&mut self, bank: u8) {
+        if self.flash_rom.is_some() {
+            self.state.flash_window_bank = Some(bank);
+            self.rebuild_page_classes();
+        }
+    }
+
+    /// Maps or unmaps the IDE BIOS work RAM at DA000-DBFFF.
+    pub(crate) fn set_ide_work_ram_mapped(&mut self, mapped: bool) {
+        self.state.ide_work_ram_mapped = mapped && self.flash_rom.is_some();
+        self.rebuild_page_classes();
+    }
+
+    /// Returns the byte that a ROM of the flash or the IDE BIOS work RAM holds at `address` in
+    /// C0000h-DFFFFh, or `None` when neither answers.
+    fn read_on_board_expansion_byte(&self, address: u32) -> Option<u8> {
+        let flash_rom = self.flash_rom.as_ref()?;
+        let control = self.state.shadow_control;
+        match address {
+            SOUND_ROM_START..=SOUND_ROM_END if control & SHADOW_CONTROL_SOUND_BIOS != 0 => {
+                Some(flash_rom[FLASH_SOUND_BIOS_OFFSET + (address - SOUND_ROM_START) as usize])
+            }
+            IDE_BIOS_START..=IDE_BIOS_END if control & SHADOW_CONTROL_IDE_BIOS != 0 => {
+                Some(flash_rom[FLASH_IDE_BIOS_OFFSET + (address - IDE_BIOS_START) as usize])
+            }
+            IDE_WORK_RAM_START..=IDE_WORK_RAM_END if self.state.ide_work_ram_mapped => {
+                Some(self.state.ide_work_ram[(address - IDE_WORK_RAM_START) as usize])
+            }
+            _ => None,
+        }
+    }
+
     /// Selects the active BIOS/ITF bank for the F8000-FFFFF window.
     pub(crate) fn select_banked_rom_window(&mut self, bank1: bool) {
+        self.state.flash_window_bank = None;
         if self.bios_bank1.is_some() {
             self.bios_bank_is_bank1 = bank1;
         } else {
             self.bios_bank_is_bank1 = false;
         }
+        self.rebuild_page_classes();
     }
 
     /// Enables or disables E-plane VRAM mapping at E0000-E7FFF.
@@ -778,7 +912,8 @@ impl Pc9801Memory {
 
     /// Returns true when shadow RAM is selected for E8000-FFFFF reads/writes (bit 1 set).
     pub(crate) fn shadow_ram_selected(&self) -> bool {
-        self.state.shadow_ram.is_some() && (self.state.shadow_control & 0x02) != 0
+        self.state.shadow_ram.is_some()
+            && (self.state.shadow_control & SHADOW_CONTROL_BIOS_RAM) != 0
     }
 
     /// Loads the PC-9801-26K sound ROM (mapped at CC000-CFFFF, 16 KB).
@@ -853,7 +988,10 @@ impl Pc9801Memory {
                 || self.state.ems_page_frame.is_some());
         let sound_rom_mapped =
             self.sound_rom.is_some() && (SOUND_ROM_START..=SOUND_ROM_END).contains(&address);
-        ems_mapped || self.umb_region_enabled() || sound_rom_mapped
+        ems_mapped
+            || self.umb_region_enabled()
+            || sound_rom_mapped
+            || self.read_on_board_expansion_byte(address).is_some()
     }
 
     pub(crate) fn umb_region_enabled(&self) -> bool {
@@ -934,7 +1072,7 @@ impl Pc9801Memory {
                 {
                     rom[(address - SOUND_ROM_START) as usize]
                 } else {
-                    0xFF
+                    self.read_on_board_expansion_byte(address).unwrap_or(0xFF)
                 }
             }
             E_PLANE_VRAM_START..=E_PLANE_VRAM_END if self.e_plane_enabled => {
@@ -944,6 +1082,13 @@ impl Pc9801Memory {
             E_PLANE_VRAM_START..=E_PLANE_VRAM_END => 0xFF,
             BIOS_ROM_START..=BIOS_ROM_END => {
                 let offset = (address - BIOS_ROM_START) as usize;
+                if address >= ITF_BANK_SWITCH_START
+                    && let Some(bank) = self.state.flash_window_bank
+                    && let Some(flash_rom) = self.flash_rom.as_ref()
+                {
+                    let window_offset = (address - ITF_BANK_SWITCH_START) as usize;
+                    return flash_rom[usize::from(bank) * FLASH_BANK_SIZE + window_offset];
+                }
                 if let Some(ref shadow) = self.state.shadow_ram
                     && self.shadow_ram_selected()
                 {
@@ -1006,7 +1151,13 @@ impl Pc9801Memory {
                     }
                     if let Some(ref mut umb) = self.state.umb_region {
                         umb[offset as usize] = value;
+                        return;
                     }
+                }
+                if self.state.ide_work_ram_mapped
+                    && (IDE_WORK_RAM_START..=IDE_WORK_RAM_END).contains(&address)
+                {
+                    self.state.ide_work_ram[(address - IDE_WORK_RAM_START) as usize] = value;
                 }
             }
             E_PLANE_VRAM_START..=E_PLANE_VRAM_END if self.e_plane_enabled => {

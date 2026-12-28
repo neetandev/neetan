@@ -777,7 +777,7 @@ fn mouse_timer_fires_regardless_of_ppi_mode_bit3() {
 
 #[test]
 fn sdip_ports_return_parity_correct_defaults_on_pc9821() {
-    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AS, CpuMode::Low, 48000);
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::Low, 48000);
 
     // Most SDIP bytes have per-byte odd parity. The BIOS checks this during
     // POST and shows "SET THE SOFTWARE DIP SWITCH" if any check fails.
@@ -817,7 +817,7 @@ fn sdip_ports_return_parity_correct_defaults_on_pc9821() {
 
 #[test]
 fn sdip_read_write_roundtrip() {
-    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AS, CpuMode::Low, 48000);
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::Low, 48000);
 
     // Write a test value to SDIP port 0x841E and read it back.
     bus.io_write_byte(0x841E, 0x42);
@@ -831,7 +831,7 @@ fn sdip_read_write_roundtrip() {
 
 #[test]
 fn sdip_bank_selection_via_port_f6() {
-    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AS, CpuMode::Low, 48000);
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::Low, 48000);
 
     // Read front bank default at offset 0.
     let _front_default = bus.io_read_byte(0x841E);
@@ -880,7 +880,7 @@ fn sdip_bank_selection_via_port_f6() {
 
 #[test]
 fn sdip_bank_selection_via_port_8f1f() {
-    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AS, CpuMode::Low, 48000);
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::Low, 48000);
 
     // Write to front bank.
     bus.io_write_byte(0x841E, 0xCC);
@@ -919,7 +919,7 @@ fn wab_relay_default_matches_np21w() {
 
 #[test]
 fn port_31_synthesizes_dip_switch_2_from_sdip_on_pc9821() {
-    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AS, CpuMode::Low, 48000);
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::Low, 48000);
 
     // Port 0x31 synthesizes DIP switch 2 from SDIP front bank registers:
     //   bits {7,6,5,3,2,1,0} from register 1 (0x851E)
@@ -1021,4 +1021,128 @@ fn keyboard_reset_sends_held_key_with_irq1() {
     assert_eq!(bus.io_read_byte(0x41), 0x34);
     bus.io_write_byte(0x00, 0x20);
     assert!(!bus.has_irq());
+}
+
+/// Offsets of the images in the PC-9821 flash ROM.
+const FLASH_SOUND_BIOS_OFFSET: usize = 0x0C000;
+const FLASH_IDE_BIOS_OFFSET: usize = 0x18000;
+const FLASH_ITF_OFFSET: usize = 0x20000;
+const FLASH_BIOS_OFFSET: usize = 0x28000;
+
+/// Builds a flash ROM in which every 32 KB bank holds its bank number and the expansion images
+/// hold their own marker.
+fn marked_flash_rom() -> Vec<u8> {
+    let mut rom: Vec<u8> = (0..0x80000).map(|offset| (offset / 0x8000) as u8).collect();
+    rom[FLASH_SOUND_BIOS_OFFSET..FLASH_SOUND_BIOS_OFFSET + 0x4000].fill(0xA1);
+    rom[FLASH_IDE_BIOS_OFFSET..FLASH_IDE_BIOS_OFFSET + 0x2000].fill(0xA2);
+    rom
+}
+
+#[test]
+fn flash_rom_starts_in_the_itf_and_port_43d_selects_the_bios() {
+    for model in [MachineModel::PC9821AS, MachineModel::PC9821AP] {
+        let mut bus = Pc9801Bus::<NoTrace>::new(model, CpuMode::High, 48000);
+        bus.load_bios_rom(&marked_flash_rom());
+        assert_eq!(
+            bus.read_byte(0xF8000),
+            (FLASH_ITF_OFFSET / 0x8000) as u8,
+            "{model}"
+        );
+        bus.io_write_byte(0x043D, 0x02);
+        assert_eq!(
+            bus.read_byte(0xE8000),
+            (FLASH_BIOS_OFFSET / 0x8000) as u8,
+            "{model}"
+        );
+        assert_eq!(bus.read_byte(0xF8000), 0x07, "{model}");
+        bus.io_write_byte(0x043D, 0x00);
+        assert_eq!(
+            bus.read_byte(0xF8000),
+            (FLASH_ITF_OFFSET / 0x8000) as u8,
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn port_43f_selects_a_flash_bank_in_the_top_window() {
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::High, 48000);
+    bus.load_bios_rom(&marked_flash_rom());
+    for bank in 0..8u8 {
+        bus.io_write_byte(0x043F, 0xE0 | (bank << 1));
+        assert_eq!(bus.read_byte(0xFF000), read_flash_bank_marker(bank));
+    }
+}
+
+/// Returns the byte that `marked_flash_rom` holds at offset 7000h of a 32 KB bank.
+fn read_flash_bank_marker(bank: u8) -> u8 {
+    marked_flash_rom()[usize::from(bank) * 0x8000 + 0x7000]
+}
+
+#[test]
+fn port_53d_maps_the_expansion_images_of_the_flash_rom() {
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AS, CpuMode::High, 48000);
+    bus.load_bios_rom(&marked_flash_rom());
+    bus.io_write_byte(0x053D, 0x00);
+    assert_ne!(bus.read_byte(0xCC000), 0xA1);
+    assert_ne!(bus.read_byte(0xD8000), 0xA2);
+    bus.io_write_byte(0x053D, 0x90);
+    assert_eq!(bus.read_byte(0xCC000), 0xA1);
+    assert_eq!(bus.read_byte(0xD8000), 0xA2);
+}
+
+#[test]
+fn port_1e8e_maps_the_ide_work_ram_of_the_flash_models() {
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AS, CpuMode::High, 48000);
+    bus.load_bios_rom(&marked_flash_rom());
+    bus.io_write_byte(0x053D, 0x90);
+    bus.io_write_byte(0x1E8E, 0x81);
+    bus.write_byte(0xDA000, 0x5A);
+    assert_eq!(bus.read_byte(0xDA000), 0x5A);
+    bus.io_write_byte(0x1E8E, 0x80);
+    assert_ne!(bus.read_byte(0xDA000), 0x5A);
+}
+
+/// Addresses a byte of the glyph behind ports A1h, A3h and A5h.
+fn select_glyph_line(bus: &mut Pc9801Bus<NoTrace>, code_high: u8, code_low: u8, line_selector: u8) {
+    bus.io_write_byte(0xA1, code_high);
+    bus.io_write_byte(0xA3, code_low);
+    bus.io_write_byte(0xA5, line_selector);
+}
+
+#[test]
+fn port_8e1e_bit_2_separates_the_setup_memory_from_the_user_characters() {
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::High, 48000);
+    // Dot access mode: port A9h and the CG window address the same glyph byte.
+    bus.io_write_byte(0x68, 0x0B);
+    select_glyph_line(&mut bus, 0x20, 0x56, 0x08);
+    bus.io_write_byte(0x8E1E, 0x04);
+    assert_eq!(bus.io_read_byte(0xA9), 0xAA, "signature of the settings");
+
+    bus.io_write_byte(0x8E1E, 0x80);
+    bus.io_write_byte(0xA9, 0x12);
+    assert_eq!(bus.io_read_byte(0xA9), 0x12);
+    assert_eq!(bus.read_byte(0xA4011), 0x12);
+
+    bus.io_write_byte(0x8E1E, 0x04);
+    assert_eq!(bus.io_read_byte(0xA9), 0xAA);
+    assert_eq!(bus.read_byte(0xA4011), 0xAA);
+}
+
+#[test]
+fn extended_sdip_pages_through_ports_468_and_46c() {
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AS, CpuMode::High, 48000);
+    bus.io_write_byte(0x046C, 0x02);
+    let page: Vec<u8> = (0..10).map(|_| bus.io_read_byte(0x0468)).collect();
+    assert_eq!(page[8..], [0xAA, 0x55]);
+}
+
+#[test]
+fn a_change_of_the_cpu_speed_resets_the_cpu() {
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::High, 48000);
+    bus.io_write_byte(0x0534, 0x02);
+    assert!(!bus.reset_pending());
+    bus.io_write_byte(0x0534, 0x03);
+    assert!(bus.reset_pending());
+    assert_eq!(bus.io_read_byte(0x0534), 0x03);
 }

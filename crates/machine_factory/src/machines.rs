@@ -419,20 +419,17 @@ where
         );
         bus.load_bios_rom(&bios_rom);
     } else if let Some((rom_dir, roms)) = &real_bios_roms {
-        if model.is_pc9821() {
-            warn!("No real BIOS ROM available for PC-9821; using HLE BIOS");
-        } else if let Some(bios_rom) = roms.bios.as_ref() {
+        if let Some(bios_rom) = roms.bios.as_ref() {
             info!("Loaded BIOS ROM ({} bytes) for {}", bios_rom.len(), model);
             bus.load_bios_rom(bios_rom);
         } else {
-            let set = machine_98::required_mame_set(model).unwrap_or("(none)");
             bail!(
                 "could not assemble the BIOS for {} from {}: install the MAME `{}` ROM set \
                  (required chip digests: {})",
                 model,
                 rom_dir.display(),
-                set,
-                machine_98::accepted_bios_digests(model).join(", "),
+                machine_98::required_mame_set(model),
+                machine_98::accepted_bios_digests(model).join(" or "),
             );
         }
     } else {
@@ -1428,7 +1425,7 @@ mod tests {
 
     #[cfg(feature = "pc98")]
     #[test]
-    fn pc98_real_bios_on_a_pc9821_requires_a_font_rom_in_the_folder() {
+    fn pc98_real_bios_on_a_pc9821_requires_the_flash_rom_in_the_folder() {
         let folder = common::temporary::TemporaryFolder::new("machines_test_pc98_font");
         folder.write_file("stray.bin", &[0u8; 16]);
         let config = EmulatorConfig {
@@ -1438,9 +1435,13 @@ mod tests {
         };
         let error = initialize_machine(&config, 48_000, common::default_host_date_time_source())
             .err()
-            .expect("a real-BIOS PC-9821 without a font ROM must fail");
+            .expect("a real-BIOS PC-9821 without a flash ROM must fail");
 
-        assert!(error.to_string().contains("no font ROM"), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("MAME `pc9821as` ROM set"), "{message}");
+        for digest in machine_98::accepted_bios_digests(common::MachineModel::PC9821AS) {
+            assert!(message.contains(&digest), "{message}");
+        }
     }
 
     /// A machine that records the line doubling it receives.

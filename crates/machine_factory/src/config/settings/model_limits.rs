@@ -73,9 +73,6 @@ pub(super) const PC98_CPU_MODE_MODELS: &[&str] = &["PC9801F", "PC9801VM", "PC980
 /// PC-98 models with EMS, XMS and the 5 MHz GDC clock.
 pub(super) const PC98_VX_AND_LATER_MODELS: &[&str] =
     &["PC9801VX", "PC9801RS", "PC9801RA", "PC9821AS", "PC9821AP"];
-/// PC-98 models that boot a real BIOS.
-pub(super) const PC98_REAL_BIOS_MODELS: &[&str] =
-    &["PC9801F", "PC9801VM", "PC9801VX", "PC9801RS", "PC9801RA"];
 /// PC-98 models with a CD-ROM drive.
 pub(super) const PC98_CDROM_MODELS: &[&str] = &["PC9821AS", "PC9821AP"];
 /// PC-6000 models with built-in floppy drives.
@@ -98,10 +95,9 @@ mod tests {
     use super::{super::MODEL_CHOICES, *};
 
     /// The model lists of the limits with the family of their models.
-    const MODEL_LISTS: [(&[&str], Families); 11] = [
+    const MODEL_LISTS: [(&[&str], Families); 10] = [
         (PC98_CPU_MODE_MODELS, Families::PC98),
         (PC98_VX_AND_LATER_MODELS, Families::PC98),
-        (PC98_REAL_BIOS_MODELS, Families::PC98),
         (PC98_CDROM_MODELS, Families::PC98),
         (PC60_FDD_MODELS, Families::PC60),
         (MSX_FDD_MODELS, Families::MSX),

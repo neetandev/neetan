@@ -131,8 +131,7 @@ fn system_status(lacking: usize, models: usize, required: bool) -> RomStatus {
 /// Returns the models of the family `target` that lack their ROM set in `path`.
 ///
 /// A family whose models share one ROM set loads it once. A PC-98 model needs
-/// the ROM set of its `bios = on` mode: its font ROM and the BIOS chips of a
-/// model with a real BIOS. An FM Towns model needs the real ROM set of its
+/// the ROM set of its `bios = on` mode: its font ROM and its BIOS chips. An FM Towns model needs the real ROM set of its
 /// `bios = on` mode. The HLE BIOS of both runs with the built-in images.
 fn models_without_set(target: Target, models: &[ResolvedModel], path: &Path) -> Vec<&'static str> {
     match target {
@@ -141,11 +140,8 @@ fn models_without_set(target: Target, models: &[ResolvedModel], path: &Path) -> 
             models,
             machine_98::scan_rom_directory(path),
             |config, index| {
-                machine_98::load_rom_set_from_index(config.machine, index).is_ok_and(|roms| {
-                    roms.font.is_some()
-                        && (roms.bios.is_some()
-                            || machine_98::required_mame_set(config.machine).is_none())
-                })
+                machine_98::load_rom_set_from_index(config.machine, index)
+                    .is_ok_and(|roms| roms.font.is_some() && roms.bios.is_some())
             },
         ),
         #[cfg(feature = "pc88")]

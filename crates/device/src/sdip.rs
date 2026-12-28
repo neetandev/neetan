@@ -11,7 +11,13 @@
 //! Each byte carries an odd-parity bit. If the BIOS detects bad parity on
 //! any SDIP byte, it shows "SET THE SOFTWARE DIP SWITCH" and refuses to boot.
 //!
+//! Bit 2 of port 0x8E1E replaces the user-defined characters of the CG RAM with a battery-backed
+//! setup memory of 8 KB. The ITF ROM keeps the settings of the setup menu, the results of the
+//! power-on test and a copy of the switches there.
+//!
 //! Ref: undoc98 `io_sdip.txt`
+
+use crate::setup_settings::SETTINGS_SIZE;
 
 /// Number of registers per bank.
 pub const BANK_SIZE: usize = 12;
@@ -55,11 +61,9 @@ const FRONT_BANK_DEFAULTS: [u8; BANK_SIZE] = [
     // 0x8D1E - no RAM drive, FDD boot, FDD first drive
     //   bits 6-0 = 101_1111 -> 6 ones (even) -> parity bit 7 = 1
     0xDF,
-    // 0x8E1E - High CPU mode, SDIP active (bit 2 = 1)
-    //   On PC-9821 (no hardware DIP switches), bit 2 must be 1 to indicate
-    //   software DIP switches are in use. If 0, the BIOS enters setup mode.
-    //   bits 6-0 = 000_0100 -> 1 one (odd) -> parity bit 7 = 0
-    0x04,
+    // 0x8E1E - High CPU mode, user-defined characters selected (bit 2 = 0)
+    //   bits 6-0 = 000_0000 -> 0 ones (even) -> parity bit 7 = 1
+    0x80,
     // 0x8F1E - FDD drives 1/2, High CPU mode
     //   bits 6-0 = 000_1000 -> 1 one (odd) -> parity bit 7 = 0
     0x08,
@@ -78,29 +82,27 @@ const BACK_BANK_DEFAULTS: [u8; BANK_SIZE] = [
     0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
 ];
 
-/// Returns the front bank values as they should appear in the CGROM.
-///
-/// The PC-9821 BIOS reads SDIP defaults from CGROM character 0x0156. For
-/// most registers the CGROM value is written directly to the SDIP. Registers
-/// 7 (0x8B1E) and 10 (0x8E1E) receive special processing by the BIOS:
-/// - Register 10: BIOS ORs with 0x04 and saves separately.
-/// - Register 7: BIOS conditionally ORs with 0x40 and fixes parity.
-///
-/// This function returns values that produce valid SDIP state after the
-/// BIOS applies its transformations.
-pub fn front_bank_cgrom_defaults() -> [u8; BANK_SIZE] {
-    let mut values = FRONT_BANK_DEFAULTS;
-    // Register 10: BIOS will OR with 0x04, so store 0x00.
-    values[10] = 0x00;
-    values
-}
+/// Size of the setup memory in bytes.
+pub const SETUP_MEMORY_SIZE: usize = 0x2000;
 
-/// Returns the back bank values as they should appear in the CGROM.
-///
-/// The BIOS writes back bank values directly without transformation.
-pub fn back_bank_cgrom_defaults() -> [u8; BANK_SIZE] {
-    BACK_BANK_DEFAULTS
-}
+/// Register 10 (0x8E1E) bit that replaces the user-defined characters with the setup memory.
+const SETUP_MEMORY_SELECT: u8 = 0x04;
+
+/// Settings block of the setup menu at character code 5620h.
+const SETTINGS_OFFSET: usize = 0x20 << 6;
+/// Settings that the ITF ROM writes into an empty setup memory, with the signature AAh, 55h, the
+/// checksum and the two CPU mode bytes.
+const DEFAULT_SETTINGS: [u8; SETTINGS_SIZE] = [
+    0x04, 0xC1, 0x8C, 0x80, 0xCC, 0xFF, 0x00, 0x00, 0xAA, 0x55, 0x69, 0x86, 0x82, 0x00, 0x00, 0x00,
+];
+/// CPU mode at character code 5621h, line 4.
+const CPU_MODE_OFFSET: usize = (0x21 << 6) | 0x04;
+/// CPU mode value of the high speed mode.
+const CPU_MODE_HIGH: u8 = 0x80;
+/// Second settings byte at character code 5630h.
+const SECOND_SETTINGS_OFFSET: usize = 0x30 << 6;
+/// Default of the second settings byte.
+const DEFAULT_SECOND_SETTINGS: u8 = 0x20;
 
 save_state::runtime_state! {
 /// Authoritative SDIP state.
@@ -110,6 +112,8 @@ pub struct SdipState {
     pub ram: [u8; TOTAL_SIZE],
     /// Currently selected bank (`false` = front, `true` = back).
     pub bank: bool,
+    /// Battery-backed setup memory behind the user-defined character codes.
+    pub setup_memory: Box<[u8; SETUP_MEMORY_SIZE]>,
 }}
 
 /// Software DIP Switch controller.
@@ -132,8 +136,17 @@ impl Sdip {
         let mut ram = [0u8; TOTAL_SIZE];
         ram[..BANK_SIZE].copy_from_slice(&FRONT_BANK_DEFAULTS);
         ram[BANK_SIZE..].copy_from_slice(&BACK_BANK_DEFAULTS);
+        let mut setup_memory = Box::new([0; SETUP_MEMORY_SIZE]);
+        setup_memory[SETTINGS_OFFSET..SETTINGS_OFFSET + SETTINGS_SIZE]
+            .copy_from_slice(&DEFAULT_SETTINGS);
+        setup_memory[CPU_MODE_OFFSET] = CPU_MODE_HIGH;
+        setup_memory[SECOND_SETTINGS_OFFSET] = DEFAULT_SECOND_SETTINGS;
         Self {
-            state: SdipState { ram, bank: false },
+            state: SdipState {
+                ram,
+                bank: false,
+                setup_memory,
+            },
         }
     }
 
@@ -185,6 +198,26 @@ impl Sdip {
         }
     }
 
+    /// Returns whether the user-defined character codes address the setup memory.
+    pub fn setup_memory_selected(&self) -> bool {
+        self.state.ram[10] & SETUP_MEMORY_SELECT != 0
+    }
+
+    /// Reads a byte of the setup memory.
+    pub fn read_setup_memory(&self, index: usize) -> u8 {
+        self.state.setup_memory[index]
+    }
+
+    /// Writes a byte of the setup memory.
+    pub fn write_setup_memory(&mut self, index: usize, value: u8) {
+        self.state.setup_memory[index] = value;
+    }
+
+    /// Returns the settings block of the setup menu.
+    pub fn settings_mut(&mut self) -> &mut [u8] {
+        &mut self.state.setup_memory[SETTINGS_OFFSET..SETTINGS_OFFSET + SETTINGS_SIZE]
+    }
+
     /// Selects the SDIP bank from bit 6 of the written value.
     ///
     /// Bit 6 = 0 -> front bank, bit 6 = 1 -> back bank.
@@ -202,5 +235,26 @@ fn parity_bit_position(register: usize) -> u8 {
         2..=4 | 7..=11 => 7,
         5 | 6 => panic!("registers 5-6 use combined parity across both bytes"),
         _ => panic!("invalid SDIP register index"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::setup_settings;
+
+    #[test]
+    fn default_settings_carry_the_signature_and_a_zero_checksum() {
+        let mut sdip = Sdip::new();
+        assert_eq!(sdip.settings_mut()[8..10], [0xAA, 0x55]);
+        assert_eq!(setup_settings::checksum(sdip.settings_mut()), 0);
+    }
+
+    #[test]
+    fn port_8e1e_bit_2_selects_the_setup_memory() {
+        let mut sdip = Sdip::new();
+        assert!(!sdip.setup_memory_selected());
+        sdip.write(10, 0x04);
+        assert!(sdip.setup_memory_selected());
     }
 }
