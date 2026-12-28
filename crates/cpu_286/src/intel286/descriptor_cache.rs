@@ -188,7 +188,7 @@ impl Intel286 {
     /// sets the base to the value times 16. Every other LOWER write replaces the base bits 15
     /// to 0. PE gates the base byte of an UPPER write of a segment register bank, and the access
     /// rights are written in both modes (assumed). The CS base of RESET then keeps FF0000 of
-    /// [HRM87] Table 3-6 p.3-66. INDEXED_CACHE writes take the raw value in both modes.
+    /// [HRM87] Table 3-6 p.3-67. INDEXED_CACHE writes take the raw value in both modes.
     pub(super) fn write_descriptor(&mut self, field: DescriptorField, value: u16) {
         let (bank, part, raw) = match field {
             DescriptorField::Bank(bank, part) => (bank, part, false),
