@@ -945,12 +945,12 @@
       "year": 1986,
       "genre": "Action",
       "machine": "PC9801VM",
-      "status": "issues",
-      "version": "2026.12.6",
+      "status": "working",
+      "version": "2026.12.15",
       "environments": {
         "rom-bios": "working",
-        "hle-bios": "broken",
-        "hle-os": "broken"
+        "hle-bios": "working",
+        "hle-os": "working"
       },
       "features": [
         "amd-98"
