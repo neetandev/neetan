@@ -123,6 +123,10 @@ macro_rules! impl_cpu_run_for {
 
             while self.cycles_remaining > 0 {
                 if self.halted {
+                    // An interrupt request leaves the shutdown state unchanged.
+                    if self.shutdown {
+                        break;
+                    }
                     // Poll the bus for interrupts that may wake the CPU from HLT.
                     // NMI always wakes; IRQ only wakes when IF is set.
                     if bus.has_nmi() {

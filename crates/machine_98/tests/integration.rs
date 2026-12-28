@@ -472,6 +472,123 @@ fn hle_warm_reset_resumes_execution() {
     );
 }
 
+/// LMSW with PE set, which enters protected mode.
+const ENTER_PROTECTED_MODE: [u8; 8] = [
+    0x0F, 0x01, 0xE0, // SMSW AX
+    0x0C, 0x01, // OR AL, 0x01
+    0x0F, 0x01, 0xF0, // LMSW AX
+];
+
+/// Runs `mode_switch`, enters the CPU shutdown state with SHUT0 clear and checks that the CPU
+/// resumes at the far address on the saved stack.
+fn cpu_shutdown_warm_reset_test<C: Pc98RuntimeCpu>(
+    mut machine: machine_98::Pc98Machine<C>,
+    mode_switch: &[u8],
+    init_cpu: impl FnOnce(&mut C),
+) {
+    #[rustfmt::skip]
+    place_code(&mut machine.bus, 0x2000, &[
+        0xFE, 0x06, 0x00, 0x05,   // INC byte [0x0500]
+        0xF4,                      // HLT
+    ]);
+    machine.bus.write_byte(0x0500, 0x00);
+
+    // Far return address 0000:2000 on the saved stack.
+    machine.bus.write_word(0x0600, 0x2000); // IP
+    machine.bus.write_word(0x0602, 0x0000); // CS
+    machine.bus.write_word(0x0404, 0x0600); // SP
+    machine.bus.write_word(0x0406, 0x0000); // SS
+
+    // IDT register value with base 0 and limit 0. INT 3 and the double fault find no gate.
+    place_code(&mut machine.bus, 0x0700, &[0x00; 6]);
+
+    #[rustfmt::skip]
+    let mut code = vec![
+        0xFA,                         // CLI
+        0xB0, 0x0E,                   // MOV AL, 0x0E
+        0xE6, 0x37,                   // OUT 0x37, AL (clear SHUT0)
+        0x0F, 0x01, 0x1E, 0x00, 0x07, // LIDT [0x0700]
+    ];
+    code.extend_from_slice(mode_switch);
+    #[rustfmt::skip]
+    code.extend_from_slice(&[
+        0xCC,                         // INT 3
+        0xFE, 0x06, 0x01, 0x05,       // INC byte [0x0501]
+        0xF4,                         // HLT
+    ]);
+    place_code(&mut machine.bus, 0x0100, &code);
+    machine.bus.write_byte(0x0501, 0x00);
+
+    init_cpu(&mut machine.cpu);
+    machine.run_for(5_000);
+
+    assert_eq!(
+        machine.bus.read_byte(0x0500),
+        1,
+        "The CPU shutdown should have resumed execution at 0000:2000"
+    );
+    assert_eq!(
+        machine.bus.read_byte(0x0501),
+        0,
+        "The CPU should not execute the code after INT 3"
+    );
+    assert!(
+        !machine.shutdown_requested(),
+        "A warm reset must not set the shutdown flag"
+    );
+}
+
+/// Builds a PC-9801VX and runs the shutdown test in it.
+fn cpu_shutdown_warm_reset_test_i286(mode_switch: &[u8]) {
+    cpu_shutdown_warm_reset_test(
+        Pc9801Vx::new(
+            machine_98::pc9801vx_cpu(),
+            Pc9801Bus::new(MachineModel::PC9801VX, CpuMode::High, 48000),
+        ),
+        mode_switch,
+        |cpu| cpu.load_state(&real_mode_state(0x0100, 0x1000)),
+    );
+}
+
+/// Builds a PC-9801RA and runs the shutdown test in it.
+fn cpu_shutdown_warm_reset_test_i386(mode_switch: &[u8]) {
+    cpu_shutdown_warm_reset_test(
+        Pc9801Ra::new(
+            cpu::I386::new(),
+            Pc9801Bus::new(MachineModel::PC9801RA, CpuMode::High, 48000),
+        ),
+        mode_switch,
+        |cpu| {
+            cpu.load_state(&{
+                let mut state = cpu::I386State::default();
+                state.set_esp(0x1000);
+                state.set_eip(0x0100);
+                state
+            })
+        },
+    );
+}
+
+#[test]
+fn protected_mode_shutdown_resets_the_i286() {
+    cpu_shutdown_warm_reset_test_i286(&ENTER_PROTECTED_MODE);
+}
+
+#[test]
+fn real_mode_shutdown_resets_the_i286() {
+    cpu_shutdown_warm_reset_test_i286(&[]);
+}
+
+#[test]
+fn protected_mode_shutdown_resets_the_i386() {
+    cpu_shutdown_warm_reset_test_i386(&ENTER_PROTECTED_MODE);
+}
+
+#[test]
+fn real_mode_shutdown_resets_the_i386() {
+    cpu_shutdown_warm_reset_test_i386(&[]);
+}
+
 #[test]
 fn hle_shutdown_stops_machine() {
     let mut machine = Pc9801Vx::new(

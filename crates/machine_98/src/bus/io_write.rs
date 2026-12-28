@@ -1109,7 +1109,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Resets the CPU in the way that the SHUT0 and SHUT1 bits of the system port select.
-    fn request_cpu_reset(&mut self) {
+    pub(crate) fn request_cpu_reset(&mut self) {
         self.a20_enabled = false;
         if self.machine_model == MachineModel::PC9801VM {
             self.system_ppi.set_cpu_mode_bit(false);
