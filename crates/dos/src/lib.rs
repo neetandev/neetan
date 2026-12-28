@@ -2636,7 +2636,8 @@ impl NeetanDos {
         }
     }
 
-    /// Creates the MCB chain with SFT2 block, environment block, PSP, and COMMAND.COM.
+    /// Creates the MCB chain with environment block, SFT2 block, resident code block,
+    /// PSP, and COMMAND.COM.
     fn write_initial_mcb_and_process(
         &mut self,
         mem: &mut dyn MemoryAccess,
@@ -2653,7 +2654,7 @@ impl NeetanDos {
             layout.env_paragraphs,
             &root_shell_boot.command_path,
         );
-        // Write temporary PSP/COMMAND.COM (will be relocated by write_sft2_block)
+        // Write temporary PSP/COMMAND.COM (will be relocated by write_sft2_and_resident_code_blocks)
         process::write_psp(
             mem,
             layout.psp_segment,
@@ -2664,8 +2665,8 @@ impl NeetanDos {
         process::write_command_com_stub(mem, layout.psp_segment);
         self.state.current_psp = layout.psp_segment;
 
-        // Allocate SFT2 block (this relocates COMMAND.COM MCB and PSP)
-        self.write_sft2_block(
+        // Allocate the SFT2 and resident code blocks (this relocates COMMAND.COM MCB and PSP)
+        self.write_sft2_and_resident_code_blocks(
             mem,
             layout.env_segment,
             layout.env_paragraphs,
@@ -2707,9 +2708,10 @@ impl NeetanDos {
         });
     }
 
-    /// Allocates a second SFT block (chained from the first) for additional handles.
+    /// Allocates a second SFT block (chained from the first) for additional handles
+    /// and the block of the resident kernel code behind it.
     /// The number of entries is determined by `self.state.sft2_count` (from FILES=).
-    fn write_sft2_block(
+    fn write_sft2_and_resident_code_blocks(
         &mut self,
         mem: &mut dyn MemoryAccess,
         env_segment: u16,
@@ -2725,12 +2727,15 @@ impl NeetanDos {
         let sft2_bytes = SFT_HEADER_SIZE as u16 + sft2_entry_count * entry_size as u16;
         let sft2_paragraphs: u16 = sft2_bytes.div_ceil(16);
 
-        // Rewrite MCB chain to include SFT2 block.
+        // Rewrite MCB chain to include the SFT2 block and the block of the resident code.
         // Current chain: ENV_MCB -> COMMAND_MCB -> FREE_MCB
-        // New chain: ENV_MCB -> SFT2_MCB -> COMMAND_MCB -> FREE_MCB
+        // New chain: ENV_MCB -> SFT2_MCB -> [CODE_MCB] -> COMMAND_MCB -> FREE_MCB
         let sft2_mcb_segment = env_segment + env_paragraphs;
         let sft2_data_segment = sft2_mcb_segment + 1;
-        let new_command_mcb_segment = sft2_data_segment + sft2_paragraphs;
+        let sft2_end_segment = sft2_data_segment + sft2_paragraphs;
+        let resident_code_paragraphs = self.state.self_boot_layout().resident_code_paragraphs;
+        let new_command_mcb_segment =
+            sft2_end_segment + resident_code_paragraphs.map_or(0, |paragraphs| paragraphs + 1);
         let new_psp_segment = new_command_mcb_segment + 1;
         let new_free_mcb_segment = new_psp_segment + COMMAND_BLOCK_PARAGRAPHS;
 
@@ -2765,6 +2770,17 @@ impl NeetanDos {
             sft2_data_segment,
             0x0000,
         );
+
+        if let Some(paragraphs) = resident_code_paragraphs {
+            memory::write_mcb(
+                mem,
+                sft2_end_segment,
+                0x4D, // 'M'
+                MCB_OWNER_DOS,
+                paragraphs,
+                b"SC\0\0\0\0\0\0",
+            );
+        }
 
         // Rewrite COMMAND.COM MCB at new location
         let cmd_mcb_addr = (new_command_mcb_segment as u32) << 4;

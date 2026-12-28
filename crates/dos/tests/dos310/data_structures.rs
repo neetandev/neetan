@@ -27,6 +27,12 @@ const LIST_OF_LISTS_NUL_HEADER_END: u32 = 0x34;
 const FIRST_MCB_DISTANCE: u32 = 2;
 /// MCB type byte of a block in the middle of the chain.
 const MCB_TYPE_MIDDLE: u8 = b'M';
+/// MCB offset of the owner.
+const MCB_OWNER: u32 = 0x01;
+/// MCB offset of the block size in paragraphs.
+const MCB_SIZE: u32 = 0x03;
+/// Owner of a free block.
+const MCB_OWNER_FREE: u16 = 0x0000;
 
 /// Device header offset of the name.
 const DEVICE_HEADER_NAME: u32 = 0x0A;
@@ -348,6 +354,23 @@ fn first_mcb_lies_at_or_behind_the_system_data() {
     let first_mcb = read_word(&machine.bus, list_of_lists - FIRST_MCB_DISTANCE);
     let system_data_paragraphs = data_area().private_area.system_data / PARAGRAPH_BYTES;
     assert!(first_mcb >= DOS_DATA_SEGMENT + system_data_paragraphs);
+}
+
+#[test]
+fn first_free_block_lies_where_nec_ms_dos_310_has_it() {
+    let (machine, list_of_lists) = boot_and_find_list_of_lists();
+    let mut segment = read_word(&machine.bus, list_of_lists - FIRST_MCB_DISTANCE);
+    loop {
+        let address = far_to_linear((segment, 0));
+        let owner = read_word(&machine.bus, address + MCB_OWNER);
+        let size = read_word(&machine.bus, address + MCB_SIZE);
+        if owner == MCB_OWNER_FREE {
+            assert_eq!((segment, size), (0x119A, 0x8E65));
+            break;
+        }
+        assert_eq!(read_byte(&machine.bus, address), MCB_TYPE_MIDDLE);
+        segment += size + 1;
+    }
 }
 
 /// Returns the path of `drive` with `levels` directory levels and a
