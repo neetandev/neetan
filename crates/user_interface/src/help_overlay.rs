@@ -225,13 +225,13 @@ mod tests {
         },
     };
 
-    /// The hotkeys of a PC-98 with two floppy drives, a CD-ROM drive, the CRT effect and line
-    /// doubling.
+    /// The hotkeys of a PC-98 with two floppy drives, a CD-ROM drive, two joystick ports, the CRT
+    /// effect and line doubling.
     fn pc98_hotkeys() -> HotkeyList {
         HotkeyFeatures {
             drives: available_drives(2, true),
             mouse: true,
-            second_joystick: false,
+            second_joystick: true,
             crt_effect: true,
             composite_video: false,
             line_doubling: true,

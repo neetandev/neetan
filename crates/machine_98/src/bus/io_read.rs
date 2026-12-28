@@ -309,20 +309,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
                 } else if let Some(sb26k) = self.soundboard_26k.as_mut()
                     && self.soundboard_86.is_some()
                 {
-                    if sb26k.address() == 0x0E {
-                        let irq_bits = match sb26k.irq_line() {
-                            3 => 0x00,
-                            13 => 0x01,
-                            10 => 0x02,
-                            12 => 0x03,
-                            _ => 0x03,
-                        };
-                        (irq_bits << 6) | 0x3F
-                    } else {
-                        let value = sb26k.read_data(self.current_cycle);
-                        self.process_soundboard_actions();
-                        value
-                    }
+                    let value = sb26k.read_data(self.current_cycle);
+                    self.process_soundboard_actions();
+                    value
                 } else {
                     0xFF
                 }
@@ -371,20 +360,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
                     self.process_soundboard_86_actions();
                     value
                 } else if let Some(ref mut sb26k) = self.soundboard_26k {
-                    if sb26k.address() == 0x0E {
-                        let irq_bits = match sb26k.irq_line() {
-                            3 => 0x00,
-                            13 => 0x01,
-                            10 => 0x02,
-                            12 => 0x03,
-                            _ => 0x03,
-                        };
-                        (irq_bits << 6) | 0x3F
-                    } else {
-                        let value = sb26k.read_data(self.current_cycle);
-                        self.process_soundboard_actions();
-                        value
-                    }
+                    let value = sb26k.read_data(self.current_cycle);
+                    self.process_soundboard_actions();
+                    value
                 } else {
                     0xFF
                 }

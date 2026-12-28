@@ -1,4 +1,4 @@
-use common::{Bus, Cpu, HostKey, unlikely};
+use common::{Bus, Cpu, HostKey, JoystickState, unlikely};
 
 use crate::{
     NoTrace, Pc98InspectionCpuState, Pc98InspectionState, Pc9801Bus, TraceSink, bus::Pc9801BusState,
@@ -247,7 +247,7 @@ impl<C: Pc98RuntimeCpu> common::AutomatedMachine
             input: common::InputCapabilities {
                 keyboard: true,
                 mouse_buttons: 2,
-                joystick_ports: 0,
+                joystick_ports: self.bus.joystick_ports(),
             },
         }
     }
@@ -943,6 +943,7 @@ impl<C: Pc98RuntimeCpu, T: TraceSink> common::Machine for Pc98Machine<C, T> {
             floppy_drives: 2,
             cdrom: self.bus.machine_model().has_ide(),
             mouse: true,
+            joystick_ports: self.bus.joystick_ports(),
             ..Default::default()
         }
     }
@@ -1093,6 +1094,10 @@ impl<C: Pc98RuntimeCpu, T: TraceSink> common::Machine for Pc98Machine<C, T> {
 
     fn set_mouse_buttons(&mut self, left: bool, right: bool, middle: bool) {
         self.bus.set_mouse_buttons(left, right, middle);
+    }
+
+    fn set_joystick(&mut self, index: usize, state: JoystickState) {
+        self.bus.set_joystick(index, state);
     }
 
     fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {

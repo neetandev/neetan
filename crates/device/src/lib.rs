@@ -83,6 +83,7 @@ pub mod i8257_dma;
 pub mod i8259a_pic;
 pub mod ide;
 pub mod ins8250_uart;
+mod joystick_ports;
 pub mod kanji_rom_fm7;
 pub mod keyboard_fm7;
 pub mod keyboard_pc88va;

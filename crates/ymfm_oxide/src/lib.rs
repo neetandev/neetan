@@ -565,6 +565,18 @@ impl Ym2608 {
         save_state::restore_root(self, state, &identity)
     }
 
+    /// Whether an SSG parallel I/O port is configured as an output. Port 0 is
+    /// A, port 1 is B.
+    pub fn io_port_is_output(&self, port: u8) -> bool {
+        self.ssg.port_is_output(port)
+    }
+
+    /// Returns the output latch of an SSG parallel I/O port. Port 0 is A,
+    /// port 1 is B.
+    pub fn io_output(&self, port: u8) -> u8 {
+        self.ssg.port_output(port)
+    }
+
     /// Resets the chip to its initial power-on state.
     pub fn reset(&mut self) {
         self.fm.reset();
