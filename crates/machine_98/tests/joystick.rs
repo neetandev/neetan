@@ -141,8 +141,8 @@ fn each_board_shows_its_joysticks_and_its_irq_setting() {
         );
         assert_eq!(
             read_port_a(&mut machine, address_port),
-            held[1],
-            "{name} selects joystick 2 at power-on"
+            held[0],
+            "{name} selects joystick 1 at power-on"
         );
         assert_eq!(
             read_both_joysticks(&mut machine, address_port),
@@ -150,13 +150,15 @@ fn each_board_shows_its_joysticks_and_its_irq_setting() {
             "{name}"
         );
 
-        write_register(&mut machine, address_port, 0x0F, SELECT_JOYSTICK_1);
-        write_register(&mut machine, address_port, 0x07, PORTS_INPUT);
-        assert_eq!(
-            read_port_a(&mut machine, address_port),
-            held[1],
-            "{name} pulls port B up while it is an input"
-        );
+        for (select, lines) in [(SELECT_JOYSTICK_2, held[1]), (SELECT_JOYSTICK_1, held[0])] {
+            write_register(&mut machine, address_port, 0x07, PORTS_INPUT);
+            write_register(&mut machine, address_port, 0x0F, select);
+            assert_eq!(
+                read_port_a(&mut machine, address_port),
+                lines,
+                "{name} selects with port B while it is an input"
+            );
+        }
 
         write_register(&mut machine, address_port, 0x07, 0xFF);
         write_register(&mut machine, address_port, 0x0E, 0x00);
