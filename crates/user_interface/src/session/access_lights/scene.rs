@@ -1,7 +1,7 @@
-//! The placement of the access lights in the window and their scene.
+//! The placement of the access lights in the window and their draw items.
 
-use gui::{Color, FontId, Fonts, Rect, RectStyle, Scene, SlugData};
-use sdl3_backend::{Overlay, PixelRect, fitted_destination};
+use gui::{Color, FontId, Fonts, Rect, RectStyle, Scene};
+use sdl3_backend::PixelRect;
 
 use super::{AccessLights, LIGHT_COUNT, LightSize};
 
@@ -74,7 +74,7 @@ const OUTLINE_WIDTH: f32 = 1.5;
 
 /// The rectangles of the light slots and the measures of the lights in output pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct LightLayout {
+pub(crate) struct LightLayout {
     /// The colored rectangle of each slot, from left to right in slot order.
     slots: [PixelRect; LIGHT_COUNT],
     /// The width of the dark outline around each slot. Zero in the black border.
@@ -145,54 +145,37 @@ fn physical_pixels(logical: f32, scale: f32) -> u32 {
     (logical * scale).round().max(1.0) as u32
 }
 
-/// The scene of the access lights. It keeps its memory between frames.
-///
-/// The placement rounds every size to whole physical pixels. The scene takes these pixels at
-/// scale 1.
-pub(crate) struct AccessLightsScene {
-    /// The draw items of the lit lights.
-    scene: Scene,
-    /// The empty glyph and path data of a scene without labels.
-    slug: SlugData,
-}
-
-impl AccessLightsScene {
-    /// An empty scene.
-    pub(crate) fn new() -> Self {
-        Self {
-            scene: Scene::new(),
-            slug: SlugData::default(),
-        }
+impl AccessLights {
+    /// The placement of the lights in an output of `output_size` pixels that shows the picture
+    /// at `picture`. `display_scale` is the count of physical pixels per logical unit. The
+    /// placement is independent of the intensities.
+    pub(crate) fn layout(
+        self,
+        output_size: (u32, u32),
+        picture: PixelRect,
+        display_scale: f32,
+    ) -> LightLayout {
+        LightLayout::new(self.size.design(), output_size, picture, display_scale)
     }
 
-    /// Draws `lights` for an output of `output_size` pixels that shows a picture with
-    /// `aspect_ratio`. `display_scale` is the count of physical pixels per logical unit.
-    /// The labels take their glyphs from the font family of `fonts`. Without fonts the lights
-    /// have no labels. Returns `None` when all lights are dark.
-    pub(crate) fn draw<'a>(
-        &'a mut self,
-        lights: AccessLights,
-        output_size: (u32, u32),
-        aspect_ratio: f64,
-        display_scale: f32,
-        fonts: Option<(&'a mut Fonts, FontId)>,
-    ) -> Option<Overlay<'a>> {
-        if lights.is_dark() {
-            return None;
-        }
-        let (output_width, output_height) = output_size;
-        let picture = fitted_destination(output_width, output_height, aspect_ratio);
-        let layout = LightLayout::new(lights.size.design(), output_size, picture, display_scale);
+    /// Draws the lit lights at `layout` into `scene`, which takes physical pixels. The labels
+    /// take their glyphs from the font family of `fonts`. Without fonts the lights have no
+    /// labels.
+    pub(crate) fn draw(
+        self,
+        scene: &mut Scene,
+        layout: &LightLayout,
+        fonts: Option<(&mut Fonts, FontId)>,
+    ) {
         let mut labels = layout.label_size.zip(fonts);
-        self.scene.begin(1.0, Color::TRANSPARENT);
-        for (index, intensity) in lights.intensities().into_iter().enumerate() {
+        for (index, intensity) in self.intensities().into_iter().enumerate() {
             if intensity <= 0.0 {
                 continue;
             }
-            draw_light(&mut self.scene, &layout, index, intensity);
+            draw_light(scene, layout, index, intensity);
             if let Some((size, (fonts, font))) = &mut labels {
                 draw_label(
-                    &mut self.scene,
+                    scene,
                     fonts,
                     *font,
                     *size,
@@ -202,14 +185,6 @@ impl AccessLightsScene {
                 );
             }
         }
-        self.scene.finish();
-        Some(Overlay {
-            scene: &self.scene,
-            slug: match labels {
-                Some((_, (fonts, _))) => fonts.slug(),
-                None => &self.slug,
-            },
-        })
     }
 }
 
@@ -268,28 +243,14 @@ fn draw_label(
 
 #[cfg(test)]
 mod tests {
-    use gui::{Instance, Rasterizer};
-    use test_support::allocation::count_allocations;
+    use gui::{Instance, Rasterizer, SlugData};
+    use sdl3_backend::fitted_destination;
 
     use super::*;
     use crate::gui_test_support::repository_font;
 
     /// The aspect ratio of the picture in the tests.
     const ASPECT_RATIO: f64 = 4.0 / 3.0;
-
-    /// All lights fully lit.
-    const ALL_LIT: AccessLights = AccessLights {
-        floppy: 1.0,
-        hard_disk: 1.0,
-        cdrom: 1.0,
-        size: LightSize::Small,
-    };
-
-    /// All large lights fully lit.
-    const ALL_LARGE: AccessLights = AccessLights {
-        size: LightSize::Large,
-        ..ALL_LIT
-    };
 
     /// The layout of the lights of `design` at `scale` of an output of `output_size` pixels
     /// with a 4:3 picture.
@@ -336,28 +297,30 @@ mod tests {
         assert_eq!(third.x + third.width, right - margin);
     }
 
-    /// The RGBA8 pixels of `lights` without a font in an output of `width` x `height` pixels at
-    /// `scale`.
-    fn render(lights: AccessLights, output_size: (u32, u32), scale: f32) -> Vec<[u8; 4]> {
-        render_with(lights, output_size, scale, None)
-    }
-
-    /// The RGBA8 pixels of `lights` with the labels of `fonts` in an output of `width` x
-    /// `height` pixels at `scale`.
-    fn render_with(
+    /// The scene of `lights` in an output of `output_size` pixels with a 4:3 picture at `scale`.
+    fn scene_of(
         lights: AccessLights,
-        (width, height): (u32, u32),
+        output_size: (u32, u32),
         scale: f32,
         fonts: Option<(&mut Fonts, FontId)>,
-    ) -> Vec<[u8; 4]> {
-        let mut lights_scene = AccessLightsScene::new();
-        let overlay = lights_scene
-            .draw(lights, (width, height), ASPECT_RATIO, scale, fonts)
-            .expect("a light is lit");
+    ) -> Scene {
+        let picture = fitted_destination(output_size.0, output_size.1, ASPECT_RATIO);
+        let layout = lights.layout(output_size, picture, scale);
+        let mut scene = Scene::new();
+        scene.begin(1.0, Color::TRANSPARENT);
+        lights.draw(&mut scene, &layout, fonts);
+        scene.finish();
+        scene
+    }
+
+    /// The RGBA8 pixels of `lights` without a font in an output of `width` x `height` pixels at
+    /// `scale`.
+    fn render(lights: AccessLights, (width, height): (u32, u32), scale: f32) -> Vec<[u8; 4]> {
+        let scene = scene_of(lights, (width, height), scale, None);
         let mut output = vec![0; width as usize * height as usize * 4];
         Rasterizer::with_thread_count(1).rasterize(
-            overlay.scene,
-            overlay.slug,
+            &scene,
+            &SlugData::default(),
             width,
             height,
             &mut output,
@@ -437,19 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn dark_lights_draw_no_overlay() {
-        let mut lights_scene = AccessLightsScene::new();
-        let overlay = lights_scene.draw(
-            AccessLights::default(),
-            (1920, 1080),
-            ASPECT_RATIO,
-            1.0,
-            None,
-        );
-        assert!(overlay.is_none());
-    }
-
-    #[test]
     fn a_lit_light_keeps_its_slot_and_its_color_when_the_others_are_dark() {
         let size = (1920, 1080);
         let slots = layout(size, 1.25).slots;
@@ -507,19 +457,6 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_after_the_first_does_not_allocate() {
-        let mut lights_scene = AccessLightsScene::new();
-        lights_scene.draw(ALL_LIT, (1280, 960), ASPECT_RATIO, 1.0, None);
-        let (allocations, items) = count_allocations(|| {
-            lights_scene
-                .draw(ALL_LIT, (1280, 960), ASPECT_RATIO, 1.0, None)
-                .map(|overlay| overlay.scene.len())
-        });
-        assert_eq!(items, Some(LIGHT_COUNT));
-        assert_eq!(allocations, 0);
-    }
-
-    #[test]
     fn a_border_holds_the_large_lights_at_the_window_corner() {
         for (output_size, scale, light, margin) in [
             ((1920, 1080), 1.0, (44, 20, 6), 8),
@@ -562,18 +499,13 @@ mod tests {
         for output_size in [(1920, 1080), (1280, 960)] {
             for scale in [1.0, 1.25, 1.5, 2.0] {
                 let slots = large_layout(output_size, scale).slots;
-                let mut lights_scene = AccessLightsScene::new();
-                let overlay = lights_scene
-                    .draw(
-                        ALL_LARGE,
-                        output_size,
-                        ASPECT_RATIO,
-                        scale,
-                        Some((&mut fonts, font)),
-                    )
-                    .expect("the lights are lit");
-                let glyphs: Vec<[f32; 4]> = overlay
-                    .scene
+                let scene = scene_of(
+                    AccessLights::ALL_LARGE,
+                    output_size,
+                    scale,
+                    Some((&mut fonts, font)),
+                );
+                let glyphs: Vec<[f32; 4]> = scene
                     .instances()
                     .iter()
                     .filter(|instance| instance.kind[0] == Instance::KIND_GLYPH)
@@ -616,17 +548,8 @@ mod tests {
                 size: LightSize::Large,
                 ..AccessLights::default()
             };
-            let mut lights_scene = AccessLightsScene::new();
-            let overlay = lights_scene
-                .draw(
-                    lights,
-                    (1920, 1080),
-                    ASPECT_RATIO,
-                    1.0,
-                    Some((&mut fonts, font)),
-                )
-                .expect("the light is lit");
-            let instances = overlay.scene.instances();
+            let scene = scene_of(lights, (1920, 1080), 1.0, Some((&mut fonts, font)));
+            let instances = scene.instances();
             assert_eq!(instances.len(), 1 + LIGHT_LABELS[1].len());
             let [red, green, blue, alpha] = instances[1].color;
             assert_eq!([red, green, blue], [0.0; 3]);
@@ -642,7 +565,7 @@ mod tests {
     fn the_large_lights_draw_without_a_font() {
         let size = (1920, 1080);
         let slots = large_layout(size, 1.0).slots;
-        let pixels = render(ALL_LARGE, size, 1.0);
+        let pixels = render(AccessLights::ALL_LARGE, size, 1.0);
         let colors = [[255, 40, 40, 255], [255, 200, 0, 255], [40, 220, 60, 255]];
         for (slot, color) in slots.into_iter().zip(colors) {
             for y in slot.y + 4..slot.y + slot.height - 4 {
@@ -651,29 +574,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_frame_with_labels_after_the_first_does_not_allocate_or_shape() {
-        let (mut fonts, font) = repository_fonts();
-        let mut lights_scene = AccessLightsScene::new();
-        let mut draw = |fonts: &mut Fonts| {
-            lights_scene
-                .draw(
-                    ALL_LARGE,
-                    (1280, 960),
-                    ASPECT_RATIO,
-                    1.0,
-                    Some((fonts, font)),
-                )
-                .map(|overlay| overlay.scene.len())
-        };
-        draw(&mut fonts);
-        let shaped = fonts.shaped();
-        let (allocations, items) = count_allocations(|| draw(&mut fonts));
-        let letters: usize = LIGHT_LABELS.iter().map(|label| label.len()).sum();
-        assert_eq!(items, Some(LIGHT_COUNT + letters));
-        assert_eq!(allocations, 0);
-        assert_eq!(fonts.shaped(), shaped);
     }
 }
