@@ -6,6 +6,7 @@ mod disk_change;
 mod display;
 mod emulation;
 mod game_scene;
+mod hotkey_message;
 mod input_events;
 mod media;
 mod overlay;
@@ -22,7 +23,7 @@ use device::floppy::file::insert_floppy_from_path;
 use save_state::MachineStateBlob;
 use sdl3_backend::DisplayAspectMode;
 
-use self::{access_lights::DriveLights, overlay::SessionOverlay};
+use self::{access_lights::DriveLights, hotkey_message::MessageLatch, overlay::SessionOverlay};
 pub(crate) use self::{game_scene::GameScene, panic_guard::catch_panic};
 use crate::{
     Result,
@@ -135,6 +136,8 @@ pub(crate) struct Session {
     overlay: Option<SessionOverlay>,
     /// The host time latches of the access lights.
     drive_lights: DriveLights,
+    /// The last message of a hotkey.
+    message_latch: MessageLatch,
     /// Whether the CRT effect is enabled.
     crt_enabled: bool,
     /// Composite subcarrier phase select (0..3), cycled with Right Ctrl + P. It
@@ -285,6 +288,7 @@ impl Session {
             cdrom_index,
             overlay: None,
             drive_lights: DriveLights::default(),
+            message_latch: MessageLatch::default(),
             crt_enabled: config.crt && backend == Backend::Modern,
             composite_phase: config.pc60_composite_phase,
             scaling: config.scaling,

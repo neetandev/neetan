@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use common::DriveActivity;
 
-use super::Session;
+use super::{Session, game_scene::fading_intensity};
 use crate::config::AccessLightsMode;
 
 /// The number of lights.
@@ -90,12 +90,7 @@ impl AccessLatch {
         let Some(last_access) = self.last_access else {
             return 0.0;
         };
-        let elapsed = now.saturating_duration_since(last_access);
-        if elapsed <= HOLD {
-            return 1.0;
-        }
-        let fading = (elapsed - HOLD).as_secs_f32() / FADE.as_secs_f32();
-        (1.0 - fading).max(0.0)
+        fading_intensity(now.saturating_duration_since(last_access), HOLD, FADE)
     }
 }
 

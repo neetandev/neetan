@@ -17,7 +17,6 @@ use gui::{
         Theme, ThemeKind, UiContext, UiId, UiState, Viewport,
     },
 };
-#[cfg(test)]
 use i18n::Catalog;
 use keys::key_event;
 use sdl3::{
@@ -120,6 +119,16 @@ pub(crate) fn theme_kind(theme: GuiTheme) -> ThemeKind {
         GuiTheme::Dark => ThemeKind::Dark,
         GuiTheme::Light => ThemeKind::Light,
     }
+}
+
+/// The fonts and the catalog for text outside a pass.
+pub(crate) struct TextSource<'a> {
+    /// The loaded fonts.
+    pub(crate) fonts: &'a mut Fonts,
+    /// The font family of the theme.
+    pub(crate) font: FontId,
+    /// The catalog of the language.
+    pub(crate) catalog: &'a Catalog,
 }
 
 /// The host of the graphical user interface.
@@ -516,9 +525,13 @@ impl GuiHost {
         self.input.composition.clear();
     }
 
-    /// The fonts and the font family of the theme, for text outside a pass.
-    pub(crate) fn text_fonts(&mut self) -> (&mut Fonts, FontId) {
-        (&mut self.fonts, self.theme.font)
+    /// The fonts and the catalog for text outside a pass.
+    pub(crate) fn text_source(&mut self) -> TextSource<'_> {
+        TextSource {
+            fonts: &mut self.fonts,
+            font: self.theme.font,
+            catalog: self.catalog.catalog(),
+        }
     }
 
     /// The scene of the last pass as the overlay of a frame.
