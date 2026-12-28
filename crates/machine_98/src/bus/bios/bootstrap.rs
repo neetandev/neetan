@@ -735,7 +735,9 @@ impl<T: TraceSink> Pc9801Bus<T> {
             None,
         );
 
-        // Enable GDC hardware cursor for HLE DOS.
+        // The DOS start shows the text screen and the hardware cursor. The BIOS of the
+        // PC-9801F and PC-9801VM leaves the text display off.
+        self.gdc_master.state.display_enabled = true;
         self.gdc_master.state.cursor_display = true;
 
         // Redirect IRET to the DOS boot entry. This is normally COMMAND.COM at
