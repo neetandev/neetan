@@ -160,6 +160,11 @@ impl RowAreas {
     }
 }
 
+/// The space for the dot before the text of a label.
+fn label_inset(theme: &Theme) -> f32 {
+    theme.gap * 1.5
+}
+
 /// Draws the label `name` with the key `key` below it into `area`, a dot
 /// before it when `set`, and the name dimmed unless `enabled`. A row
 /// without a key centers the name.
@@ -183,8 +188,9 @@ pub(crate) fn draw_label(
             .scene
             .fill(context.snap_rect(dot), DOT_SIZE * 0.5, theme.colors.accent);
     }
-    let x = area.x + theme.gap * 1.5;
-    let width = (area.width - theme.gap * 1.5).max(0.0);
+    let inset = label_inset(theme);
+    let x = area.x + inset;
+    let width = (area.width - inset).max(0.0);
     let name_color = if enabled {
         theme.colors.text
     } else {
@@ -373,7 +379,7 @@ mod tests {
             page::form_area,
         },
         gui_test_support::{GuiHarness, MINIMUM_SCREEN},
-        texts::{note, repository::repository_catalogs},
+        texts::{note, repository::repository_catalogs, setting_label},
     };
 
     /// The width of the note column of a window of the minimum size.
@@ -409,6 +415,28 @@ mod tests {
         });
         for (note, count) in lines {
             assert!(count <= NOTE_MAXIMUM_LINES, "{note} takes {count} lines");
+        }
+    }
+
+    /// Verifies that the label of every setting fits the label column in every language of the
+    /// repository.
+    #[test]
+    fn every_setting_label_fits_the_label_column() {
+        let mut harness = GuiHarness::minimum();
+        let width = FORM_LABEL_WIDTH - label_inset(&harness.theme);
+        for catalog in repository_catalogs() {
+            harness.frame(|context| {
+                let style = context.theme.body();
+                for setting in SETTINGS {
+                    let label = setting_label(catalog, setting);
+                    let label_width = context.measure(&style, label);
+                    assert!(
+                        label_width <= width,
+                        "{label} in {} takes {label_width} of {width}",
+                        catalog.tag()
+                    );
+                }
+            });
         }
     }
 
