@@ -82,6 +82,38 @@ const SERIAL_FRAME_BITS: u64 = 11;
 /// Bit of a scan code that marks a break code.
 const BREAK_CODE_BIT: u8 = 0x80;
 
+/// Keyboard answer: the command or its parameter is accepted.
+/// Ref: undoc98 `io_kb.txt` port 0x41
+const RESPONSE_ACKNOWLEDGE: u8 = 0xFA;
+
+/// Keyboard answer: the command is unknown.
+/// Ref: undoc98 `io_kb.txt` port 0x41
+const RESPONSE_REJECT: u8 = 0xFC;
+
+/// Keyboard command: sets the key repeat rate with one parameter byte.
+/// Ref: undoc98 `io_kb.txt` port 0x41
+const COMMAND_REPEAT_RATE: u8 = 0x9C;
+
+/// Keyboard command: reads or sets the lock LEDs with one parameter byte.
+/// Ref: undoc98 `io_kb.txt` port 0x41
+const COMMAND_LOCK_LEDS: u8 = 0x9D;
+
+/// Keyboard command: identifies the keyboard type.
+/// Ref: undoc98 `io_kb.txt` port 0x41
+const COMMAND_IDENTIFY: u8 = 0x9F;
+
+/// Keyboard type that follows the acknowledge of `COMMAND_IDENTIFY`.
+const KEYBOARD_TYPE: [u8; 2] = [0xA0, 0x80];
+
+/// Parameter of `COMMAND_LOCK_LEDS` that reads the LEDs.
+const LOCK_LEDS_READ: u8 = 0x60;
+
+/// High nibble of a `COMMAND_LOCK_LEDS` parameter that sets the LEDs.
+const LOCK_LEDS_SET: u8 = 0x70;
+
+/// Lock key codes with their LED bits: CAPS and KANA.
+const LOCK_KEY_LEDS: [(u8, u8); 2] = [(0x71, 1 << 2), (0x72, 1 << 3)];
+
 /// Number of bytes of the held key bitmap, one bit for each of the 128 key codes.
 const HELD_KEYS_BYTES: usize = 16;
 
@@ -102,16 +134,24 @@ pub struct I8251KeyboardState {
     pub rx_ready: bool,
     /// Scan codes the keyboard still has to send (oldest first).
     pub send_queue: VecDeque<u8>,
+    /// Answers to commands the keyboard still has to send (oldest first). They precede the
+    /// queued scan codes.
+    pub answer_queue: VecDeque<u8>,
     /// Next write to port 0x43 is a mode word (true after reset).
     pub expect_mode: bool,
-    /// Keys the keyboard holds down, one bit for each key code.
+    /// Keys the keyboard holds down, one bit for each key code. The bit of a lock key is the
+    /// state of its lock.
     pub held_keys: [u8; HELD_KEYS_BYTES],
+    /// Keyboard command that waits for its parameter byte.
+    pub pending_command: Option<u8>,
 }}
 
 /// i8251A keyboard controller.
 pub struct I8251Keyboard {
     /// Embedded state for save/restore.
     pub state: I8251KeyboardState,
+    /// Whether the keyboard takes commands from the system.
+    accepts_commands: bool,
 }
 
 impl_simple_state_accessors!(I8251Keyboard, I8251KeyboardState);
@@ -129,15 +169,10 @@ impl DerefMut for I8251Keyboard {
     }
 }
 
-impl Default for I8251Keyboard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl I8251Keyboard {
-    /// Creates a new keyboard controller in reset state.
-    pub fn new() -> Self {
+    /// Creates a new keyboard controller in reset state. `accepts_commands` selects the
+    /// keyboard type that answers the commands of the system.
+    pub fn new(accepts_commands: bool) -> Self {
         Self {
             state: I8251KeyboardState {
                 mode: DEFAULT_MODE,
@@ -146,9 +181,12 @@ impl I8251Keyboard {
                 data: DEFAULT_DATA,
                 rx_ready: false,
                 send_queue: VecDeque::new(),
+                answer_queue: VecDeque::new(),
                 expect_mode: true,
                 held_keys: [0; HELD_KEYS_BYTES],
+                pending_command: None,
             },
+            accepts_commands,
         }
     }
 
@@ -180,9 +218,65 @@ impl I8251Keyboard {
     pub fn write_data(&mut self, value: u8) {
         if self.command & CMD_TXEN != 0 {
             common::trace!("Keyboard command sent: {value:#04X}");
+            if self.accepts_commands {
+                self.execute_command_byte(value);
+            }
         } else {
             self.mode = value;
         }
+    }
+
+    /// Queues the answer to a command byte or to the parameter byte of the pending command.
+    fn execute_command_byte(&mut self, value: u8) {
+        match self.pending_command.take() {
+            None => match value {
+                COMMAND_REPEAT_RATE | COMMAND_LOCK_LEDS => {
+                    self.pending_command = Some(value);
+                    self.queue_answer(RESPONSE_ACKNOWLEDGE);
+                }
+                COMMAND_IDENTIFY => {
+                    self.queue_answer(RESPONSE_ACKNOWLEDGE);
+                    for code in KEYBOARD_TYPE {
+                        self.queue_answer(code);
+                    }
+                }
+                _ => self.queue_answer(RESPONSE_REJECT),
+            },
+            Some(COMMAND_LOCK_LEDS) if value == LOCK_LEDS_READ => {
+                self.queue_answer(RESPONSE_ACKNOWLEDGE);
+                self.queue_answer(self.lock_leds());
+            }
+            Some(COMMAND_LOCK_LEDS) if value & 0xF0 == LOCK_LEDS_SET => {
+                for (code, led) in LOCK_KEY_LEDS {
+                    self.set_key_held(code, value & led != 0);
+                }
+                self.queue_answer(RESPONSE_ACKNOWLEDGE);
+            }
+            Some(_) => self.queue_answer(RESPONSE_ACKNOWLEDGE),
+        }
+    }
+
+    /// Appends a byte to the answer queue.
+    fn queue_answer(&mut self, value: u8) {
+        if self.answer_queue.len() >= SEND_QUEUE_CAPACITY {
+            common::warn!("Keyboard answer queue overflow, dropping answer {value:#04X}");
+            return;
+        }
+        self.answer_queue.push_back(value);
+    }
+
+    /// Drops the pending command and the queued answers.
+    pub fn clear_commands(&mut self) {
+        self.pending_command = None;
+        self.answer_queue.clear();
+    }
+
+    /// Returns the LED bits of the lock keys.
+    fn lock_leds(&self) -> u8 {
+        LOCK_KEY_LEDS
+            .iter()
+            .filter(|(code, _)| self.is_key_held(*code))
+            .fold(0, |leds, (_, led)| leds | led)
     }
 
     /// Writes to the control register (port 0x43).
@@ -212,10 +306,10 @@ impl I8251Keyboard {
         // SBRK falling edge (1->0) triggers keyboard reset.
         if prev_command & CMD_SBRK != 0 && value & CMD_SBRK == 0 {
             common::trace!("Keyboard reset signal (SBRK 1->0)");
-            self.command = 0x00;
             self.status = 0x00;
             self.rx_ready = false;
             self.send_queue.clear();
+            self.clear_commands();
             self.queue_held_keys();
             return true;
         }
@@ -238,16 +332,20 @@ impl I8251Keyboard {
         self.held_keys[usize::from(code >> 3)] & (1 << (code & 0x07)) != 0
     }
 
+    /// Records whether the key with the make code `code` is held.
+    fn set_key_held(&mut self, code: u8, held: bool) {
+        let byte = &mut self.held_keys[usize::from(code >> 3)];
+        let bit = 1 << (code & 0x07);
+        if held {
+            *byte |= bit;
+        } else {
+            *byte &= !bit;
+        }
+    }
+
     /// Queues a scan code in the keyboard and records whether its key is held.
     pub fn push_scancode(&mut self, code: u8) {
-        let key_code = code & !BREAK_CODE_BIT;
-        let byte = &mut self.held_keys[usize::from(key_code >> 3)];
-        let bit = 1 << (key_code & 0x07);
-        if code & BREAK_CODE_BIT != 0 {
-            *byte &= !bit;
-        } else {
-            *byte |= bit;
-        }
+        self.set_key_held(code & !BREAK_CODE_BIT, code & BREAK_CODE_BIT == 0);
         self.queue_scancode(code);
     }
 
@@ -260,10 +358,10 @@ impl I8251Keyboard {
         self.send_queue.push_back(code);
     }
 
-    /// Returns whether the keyboard has a scan code to send and the receive
-    /// register is free.
+    /// Returns whether the keyboard has an answer or a scan code to send and the
+    /// receive register is free.
     pub fn can_send_scancode(&self) -> bool {
-        !self.rx_ready && !self.send_queue.is_empty()
+        !self.rx_ready && !(self.answer_queue.is_empty() && self.send_queue.is_empty())
     }
 
     /// Returns the CPU cycles that one scan code takes on the serial line.
@@ -271,10 +369,14 @@ impl I8251Keyboard {
         (u64::from(cpu_clock_hz) * SERIAL_FRAME_BITS).div_ceil(SERIAL_BITS_PER_SECOND)
     }
 
-    /// Ends the transmission of the oldest queued scan code: loads it into the
-    /// receive register and sets RxRDY. Returns whether a scan code arrived.
+    /// Ends the transmission of the oldest queued answer or scan code: loads it into
+    /// the receive register and sets RxRDY. Returns whether a byte arrived.
     pub fn receive_scancode(&mut self) -> bool {
-        let Some(code) = self.send_queue.pop_front() else {
+        let next_byte = self
+            .answer_queue
+            .pop_front()
+            .or_else(|| self.send_queue.pop_front());
+        let Some(code) = next_byte else {
             return false;
         };
         self.data = code;

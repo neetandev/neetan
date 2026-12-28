@@ -327,7 +327,7 @@ fn system_config_ra() {
     assert_eq!(machine.bus.read_word(BDA_USER_SP), 0x00F8, "USER_SP");
     assert_eq!(machine.bus.read_word(BDA_USER_SS), 0x0030, "USER_SS");
     assert_eq!(machine.bus.read_byte(BDA_SYS_TYPE), 0x4B, "SYS_TYPE");
-    assert_eq!(machine.bus.read_byte(BDA_BIOS_FLAG3), 0x20, "BIOS_FLAG3");
+    assert_eq!(machine.bus.read_byte(BDA_BIOS_FLAG3), 0x60, "BIOS_FLAG3");
     assert_eq!(machine.bus.read_byte(BDA_DISK_EQUIPS), 0x00, "DISK_EQUIPS");
     assert_eq!(machine.bus.read_byte(BDA_BIOS_FLAG0), 0x03, "BIOS_FLAG0");
     assert_eq!(machine.bus.read_byte(BDA_BIOS_FLAG1), 0xA4, "BIOS_FLAG1");

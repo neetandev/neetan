@@ -221,7 +221,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
             scheduler: Pc98Scheduler::new(),
             pit: I8253Pit::new(is_8mhz_lineage),
             dma: I8237Dma::new(),
-            keyboard: I8251Keyboard::new(),
+            keyboard: I8251Keyboard::new(machine_model.has_command_keyboard()),
             serial: I8251Serial::new(),
             gdc_master: Gdc::new_master(clocks.cpu_clock_hz),
             gdc_slave: Gdc::new_slave(clocks.cpu_clock_hz),
@@ -611,10 +611,14 @@ impl<T: TraceSink> Pc9801Bus<T> {
         };
 
         // BIOS_FLAG3 (0x0481): 386 machines have bit 5 set.
+        //   bits 6,3: keyboard type (10 = answers commands and has no NUM key)
         self.memory.state.ram[0x0481] = match cpu_type {
             CpuType::I8086 | CpuType::I286 | CpuType::V30 => 0x00,
             CpuType::I386 | CpuType::I486DX => 0x20,
         };
+        if self.machine_model.has_command_keyboard() {
+            self.memory.state.ram[0x0481] |= 0x40;
+        }
 
         self.initialize_floppy_work_area();
 
@@ -811,6 +815,7 @@ impl<T: TraceSink> Pc9801Bus<T> {
         self.keyboard.state.mode = 0x5E;
         self.keyboard.state.command = 0x16;
         self.keyboard.state.expect_mode = false;
+        self.keyboard.clear_commands();
 
         // Serial 8251: mode set, then internal reset command, leaving expect_mode.
         self.serial.state.mode = 0x02;

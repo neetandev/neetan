@@ -1023,6 +1023,26 @@ fn keyboard_reset_sends_held_key_with_irq1() {
     assert!(!bus.has_irq());
 }
 
+#[test]
+fn keyboard_identify_command_answers_with_irq1() {
+    let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801RA, CpuMode::High, 48000);
+    init_pic(&mut bus);
+    bus.io_write_byte(0x02, 0xFD);
+    for value in [0x00, 0x00, 0x00, 0x40, 0x5E, 0x17] {
+        bus.io_write_byte(0x43, value);
+    }
+
+    bus.io_write_byte(0x41, 0x9F);
+    for expected in [0xFA, 0xA0, 0x80] {
+        run_scancode_transmission(&mut bus);
+        assert_eq!(bus.acknowledge_irq(), 0x09);
+        assert_eq!(bus.io_read_byte(0x41), expected);
+        bus.io_write_byte(0x00, 0x20);
+    }
+    run_scancode_transmission(&mut bus);
+    assert!(!bus.has_irq());
+}
+
 /// Offsets of the images in the PC-9821 flash ROM.
 const FLASH_SOUND_BIOS_OFFSET: usize = 0x0C000;
 const FLASH_IDE_BIOS_OFFSET: usize = 0x18000;

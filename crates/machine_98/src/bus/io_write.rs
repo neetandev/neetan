@@ -158,7 +158,10 @@ impl<T: TraceSink> Pc9801Bus<T> {
             0x40 => self.printer.write_data(value),
 
             // Keyboard µPD8251A data register (port 0x41 write).
-            0x41 => self.keyboard.write_data(value),
+            0x41 => {
+                self.keyboard.write_data(value);
+                self.start_keyboard_transmission();
+            }
             // Keyboard µPD8251A control register (port 0x43 write).
             0x43 => {
                 if self.keyboard.write_command(value) {
