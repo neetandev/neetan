@@ -51,6 +51,24 @@ fn is_busy_propagates_to_status() {
 }
 
 #[test]
+fn data_write_reports_busy_duration() {
+    const SSG_NOISE_PERIOD: u8 = 0x06;
+    const FM_KEY_ON: u8 = 0x28;
+
+    for (prescaler_selects, prescale) in [(&[0x2D][..], 6), (&[0x2D, 0x2E], 3), (&[0x2F], 2)] {
+        let mut chip = Ym2203::new();
+        chip.reset();
+        for &select in prescaler_selects {
+            assert_eq!(chip.write_address(select), 0);
+        }
+        for register in [SSG_NOISE_PERIOD, FM_KEY_ON] {
+            assert_eq!(chip.write_address(register), 0);
+            assert_eq!(chip.write_data(0x00), 18 * prescale);
+        }
+    }
+}
+
+#[test]
 fn multiple_register_writes_each_trigger_busy() {
     let mut chip = Ym2203::new();
     chip.reset();
