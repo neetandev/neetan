@@ -126,6 +126,22 @@
       "version": "2026.12.7"
     },
     {
+      "title": "The Scheme",
+      "title-original": "ザ・スキーム",
+      "developer": "Onion Soft",
+      "publisher": "Bothtec",
+      "year": 1988,
+      "genre": "Action",
+      "notes": {
+        "en": "The NORMAL music mode needs the emulator setting \"CD-ROM BIOS\" set to off (pc88-cdrom-bios = off). SPECIAL works with both values.",
+        "ja": "ミュージックモードのNORMALでは、エミュレーターの設定「CD-ROM BIOS」をオフ(pc88-cdrom-bios = off)にしてください。SPECIALはどちらの設定でも動作します"
+      },
+      "machine": "PC8801MC",
+      "cpu-mode": "low",
+      "status": "working",
+      "version": "2026.12.15"
+    },
+    {
       "title": "Xanadu",
       "title-original": "ザナドゥ",
       "developer": "Nihon Falcom",
