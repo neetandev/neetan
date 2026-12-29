@@ -28,6 +28,12 @@ pub enum Soundboard26kTimer {
 /// divided by 4.
 const YM2203_CLOCK_HZ: u32 = 3_993_600;
 
+/// First register address outside the readable SSG registers of the YM2203.
+const FIRST_UNREADABLE_REGISTER: u8 = 0x10;
+
+/// Level of the data bus when the YM2203 does not drive it.
+const OPEN_BUS: u8 = 0xFF;
+
 save_state::runtime_state! {
 /// Register and timing state of the PC-9801-26K sound board.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,12 +185,15 @@ impl Soundboard26k {
     }
 
     /// Reads data from the currently addressed register (port 0x018A read). SSG port A
-    /// returns its pin levels in both directions.
+    /// returns its pin levels in both directions. The YM2203 drives the data bus for the SSG
+    /// registers only. All other addresses return the open bus.
     ///
     /// Caller must call `drain_actions()` afterward.
     pub fn read_data(&mut self, current_cycle: u64) -> u8 {
         if self.state.address == REGISTER_PORT_A {
             self.read_port_a()
+        } else if self.state.address >= FIRST_UNREADABLE_REGISTER {
+            OPEN_BUS
         } else {
             self.core.read_data(current_cycle)
         }
@@ -320,6 +329,19 @@ mod tests {
             )
         });
         assert!(scheduled, "alternate timers map timer A to FmTimer2A");
+    }
+
+    #[test]
+    fn registers_outside_the_ssg_read_the_open_bus() {
+        let mut board = Soundboard26k::new(4_000_000, false);
+        for register in [0x10, 0x90, 0xFF] {
+            board.write_address(register, 0);
+            board.write_data(0x00, 0);
+            assert_eq!(board.read_data(0), OPEN_BUS);
+        }
+        board.write_address(0x08, 0);
+        board.write_data(0x0A, 0);
+        assert_eq!(board.read_data(0), 0x0A);
     }
 
     #[test]
