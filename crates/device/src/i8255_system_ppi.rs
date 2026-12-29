@@ -14,8 +14,10 @@ const PORT_B_SELECT: u8 = 0x80;
 const PORT_B_CLOCK_8MHZ: u8 = 0x20;
 
 /// Port B bit 4: LCD - mirrors DIP SW 1-3 (plasma display).
+/// 1 = DIP SW 1-3 OFF = no plasma display in use.
+/// 0 = DIP SW 1-3 ON  = plasma display in use.
 /// Ref: undoc98 `io_prn.txt` (I/O 0042h bit 4)
-const _PORT_B_LCD: u8 = 0x10;
+const PORT_B_NO_PLASMA_DISPLAY: u8 = 0x10;
 
 /// Port B bit 3: HGC - mirrors DIP SW 1-8 (graphics extension).
 /// 1 = DIP SW 1-8 OFF = basic mode (no analog 16-color extension).
@@ -28,16 +30,18 @@ const PORT_B_GRAPHICS_EXT: u8 = 0x08;
 /// Ref: undoc98 `io_prn.txt` (I/O 0042h bit 1)
 const PORT_B_CPU_V30: u8 = 0x02;
 
-/// Port B base value for 5/10 MHz machines: SELECT# = 0x80.
+/// Port B base value for 5/10 MHz machines: SELECT# | NO_PLASMA_DISPLAY = 0x90.
 /// No printer attached, so SELECT# (bit 7) is inactive-high.
+/// All emulated models drive a CRT.
 /// BUSY# (bit 2) is composed dynamically from the printer device.
 /// Ref: undoc98 `io_prn.txt` (I/O 0042h)
-const PORT_B_BASE_10MHZ: u8 = PORT_B_SELECT;
+const PORT_B_BASE_10MHZ: u8 = PORT_B_SELECT | PORT_B_NO_PLASMA_DISPLAY;
 
-/// Port B base value for 8 MHz machines: SELECT# | CLOCK_8MHZ = 0xA0.
+/// Port B base value for 8 MHz machines: SELECT# | CLOCK_8MHZ | NO_PLASMA_DISPLAY = 0xB0.
+/// All emulated models drive a CRT.
 /// BUSY# (bit 2) is composed dynamically from the printer device.
 /// Ref: undoc98 `io_prn.txt` (I/O 0042h)
-const PORT_B_BASE_8MHZ: u8 = PORT_B_SELECT | PORT_B_CLOCK_8MHZ;
+const PORT_B_BASE_8MHZ: u8 = PORT_B_SELECT | PORT_B_CLOCK_8MHZ | PORT_B_NO_PLASMA_DISPLAY;
 
 /// Port C bit 7: SHUT0 - shutdown flag 0 (286+ machines).
 /// Ref: undoc98 `io_syste.txt` (I/O 0035h bit 7)
@@ -148,7 +152,7 @@ pub struct I8255SystemPpiState {
     ///   bit 7: SELECT# - printer select signal, active low (1 = no printer selected)
     ///   bit 6: unused (0)
     ///   bit 5: CPU clock lineage - 1 = 8MHz series, 0 = 5/10MHz series
-    ///   bit 4: LCD mode - mirrors DIP SW 1-3
+    ///   bit 4: LCD mode - mirrors DIP SW 1-3, 1 = no plasma display in use
     ///   bit 3: GFX extension - mirrors DIP SW 1-8
     ///   bit 2: BUSY# - printer busy signal, active low (1 = printer not busy)
     ///   bit 1: CPU type - 1 = V30/V33, 0 = 8086/80286/80386 or later
@@ -320,6 +324,23 @@ impl I8255SystemPpi {
             self.state.port_b &= !PORT_B_GRAPHICS_EXT;
         } else {
             self.state.port_b |= PORT_B_GRAPHICS_EXT;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_b_reports_no_plasma_display() {
+        for is_8mhz_lineage in [false, true] {
+            let mut ppi = I8255SystemPpi::new(is_8mhz_lineage);
+            assert_ne!(ppi.read_port_b() & PORT_B_NO_PLASMA_DISPLAY, 0);
+
+            ppi.set_cpu_mode_bit(true);
+            ppi.set_graphics_extension_bit(true);
+            assert_ne!(ppi.read_port_b() & PORT_B_NO_PLASMA_DISPLAY, 0);
         }
     }
 }
