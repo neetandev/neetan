@@ -1005,6 +1005,22 @@
       ]
     },
     {
+      "title": "Toushin Toshi II",
+      "title-original": "闘神都市II",
+      "developer": "AliceSoft",
+      "publisher": "AliceSoft",
+      "year": 1994,
+      "genre": "RPG",
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.16",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
       "title": "Travel Junction",
       "title-original": "トラベル☆ジャンクション",
       "developer": "COCKTAIL SOFT",
