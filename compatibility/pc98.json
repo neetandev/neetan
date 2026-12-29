@@ -258,13 +258,9 @@
       "developer": "Nihon Falcom",
       "year": 1990,
       "genre": "RPG",
-      "notes": {
-        "en": "Choose analog colors in the settings of the start menu",
-        "ja": "起動メニューの設定でアナログカラーを選んでください"
-      },
       "machine": "PC9801RS",
       "status": "working",
-      "version": "2026.12.3",
+      "version": "2026.12.15",
       "environments": {
         "rom-bios": "working",
         "hle-bios": "working",
@@ -278,12 +274,12 @@
       "year": 1992,
       "genre": "RPG",
       "notes": {
-        "en": "HLE DOS needs the setting dos-version = 3.10. Choose analog colors in the settings of the start menu",
-        "ja": "HLE DOSではdos-version = 3.10の設定が必要です。起動メニューの設定でアナログカラーを選んでください"
+        "en": "HLE DOS needs the setting dos-version = 3.10",
+        "ja": "HLE DOSではdos-version = 3.10の設定が必要です"
       },
       "machine": "PC9801RS",
       "status": "working",
-      "version": "2026.12.3",
+      "version": "2026.12.15",
       "environments": {
         "rom-bios": "working",
         "hle-bios": "working",
@@ -959,12 +955,12 @@
       "year": 1994,
       "genre": "RPG",
       "notes": {
-        "en": "HLE DOS needs the setting dos-version = 3.10. Choose analog colors in the settings of the start menu",
-        "ja": "HLE DOSではdos-version = 3.10の設定が必要です。起動メニューの設定でアナログカラーを選んでください"
+        "en": "HLE DOS needs the setting dos-version = 3.10",
+        "ja": "HLE DOSではdos-version = 3.10の設定が必要です"
       },
       "machine": "PC9801RS",
       "status": "working",
-      "version": "2026.12.3",
+      "version": "2026.12.15",
       "environments": {
         "rom-bios": "working",
         "hle-bios": "working",
