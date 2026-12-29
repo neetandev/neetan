@@ -500,8 +500,8 @@ mod tests {
             )
             | None => {}
         }
-        let position = editor.rows.iter().position(|row| row.field == field)?;
-        editor.rows[position + 1..]
+        let (_, following) = editor.rows.split_once(|row| row.field == field)?;
+        following
             .iter()
             .find(|row| {
                 editor

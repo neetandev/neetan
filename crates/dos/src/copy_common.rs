@@ -20,12 +20,7 @@ pub fn validate_dos_basename(name: &[u8]) -> Result<Vec<u8>, String> {
     if name.iter().any(|b| FORBIDDEN.contains(b)) {
         return Err("character is reserved in DOS names".to_string());
     }
-    let dot = name.iter().rposition(|b| *b == b'.');
-    let (base, ext) = match dot {
-        Some(idx) if idx == name.len() - 1 => (&name[..idx], &[][..]),
-        Some(idx) => (&name[..idx], &name[idx + 1..]),
-        None => (name, &[][..]),
-    };
+    let (base, ext) = name.rsplit_once(|b| *b == b'.').unwrap_or((name, &[]));
     if base.is_empty() {
         return Err("name has no base".to_string());
     }
@@ -107,10 +102,10 @@ pub fn split_dos_parent(path: &[u8]) -> Option<Vec<u8>> {
         pos = 2;
     }
     let body = &stripped[pos..];
-    let body_pos = body.iter().rposition(|b| *b == b'\\' || *b == b'/')?;
-    let mut out = Vec::with_capacity(pos + body_pos);
+    let (parent, _) = body.rsplit_once(|b| *b == b'\\' || *b == b'/')?;
+    let mut out = Vec::with_capacity(pos + parent.len());
     out.extend_from_slice(&stripped[..pos]);
-    out.extend_from_slice(&body[..body_pos]);
+    out.extend_from_slice(parent);
     if out.is_empty() {
         return None;
     }
@@ -131,15 +126,13 @@ pub fn dos_display(path: &[u8]) -> String {
 
 pub fn dos_leaf_basename(path: &[u8]) -> Option<Vec<u8>> {
     let stripped = trim_trailing_separator(path);
-    let pos = stripped
-        .iter()
-        .rposition(|b| *b == b'\\' || *b == b'/' || *b == b':')
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    if pos >= stripped.len() {
+    let name = stripped
+        .rsplit_once(|b| *b == b'\\' || *b == b'/' || *b == b':')
+        .map_or(stripped, |(_, name)| name);
+    if name.is_empty() {
         return None;
     }
-    Some(stripped[pos..].to_vec())
+    Some(name.to_vec())
 }
 
 /// Returns the current host time encoded as `(dos_time, dos_date)` using

@@ -76,9 +76,8 @@ fn print_help(io: &mut IoAccess) {
 
 fn split_two_args(args: &[u8]) -> Option<(&[u8], &[u8])> {
     let args = args.trim_ascii();
-    let pos = args.iter().position(|&b| b == b' ' || b == b'\t')?;
-    let first = &args[..pos];
-    let rest = args[pos + 1..].trim_ascii();
+    let (first, rest) = args.split_once(|&b| b == b' ' || b == b'\t')?;
+    let rest = rest.trim_ascii();
     if rest.is_empty() {
         return None;
     }

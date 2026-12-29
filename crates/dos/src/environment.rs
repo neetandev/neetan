@@ -23,11 +23,11 @@ pub(crate) fn read_var(
     let upper_name = uppercase(var_name);
 
     for entry in block.entries {
-        let Some(eq_pos) = entry.iter().position(|&byte| byte == b'=') else {
+        let Some((name, value)) = entry.split_once(|&byte| byte == b'=') else {
             continue;
         };
-        if eq_ignore_ascii_case(&entry[..eq_pos], &upper_name) {
-            return Some(entry[eq_pos + 1..].to_vec());
+        if eq_ignore_ascii_case(name, &upper_name) {
+            return Some(value.to_vec());
         }
     }
 
@@ -56,9 +56,8 @@ pub(crate) fn set_var(
 
     for entry in &block.entries {
         let matches = entry
-            .iter()
-            .position(|&byte| byte == b'=')
-            .is_some_and(|eq_pos| eq_ignore_ascii_case(&entry[..eq_pos], &upper_name));
+            .split_once(|&byte| byte == b'=')
+            .is_some_and(|(name, _)| eq_ignore_ascii_case(name, &upper_name));
 
         if matches {
             found = true;

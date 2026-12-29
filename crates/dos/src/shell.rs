@@ -1183,11 +1183,8 @@ fn replace_line(editor: &mut LineEditor, new_buffer: Vec<u8>, io: &mut IoAccess)
 }
 
 fn split_command(line: &[u8]) -> (&[u8], &[u8]) {
-    if let Some(pos) = line.iter().position(|&b| b == b' ' || b == b'\t') {
-        (&line[..pos], &line[pos + 1..])
-    } else {
-        (line, &[])
-    }
+    line.split_once(|&b| b == b' ' || b == b'\t')
+        .unwrap_or((line, &[]))
 }
 
 /// Origin of a command line.

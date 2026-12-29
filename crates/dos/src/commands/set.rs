@@ -48,9 +48,7 @@ impl RunningCommand for RunningSet {
         }
 
         // SET VAR=VALUE
-        if let Some(eq_pos) = args.iter().position(|&b| b == b'=') {
-            let var_name = &args[..eq_pos];
-            let value = &args[eq_pos + 1..];
+        if let Some((var_name, value)) = args.split_once(|&b| b == b'=') {
             if environment::set_var(state, io.memory, var_name, value, false).is_err() {
                 io.println(b"Out of environment space");
                 return StepResult::Done(1);

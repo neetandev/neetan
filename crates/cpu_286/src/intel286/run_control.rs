@@ -609,12 +609,11 @@ mod tests {
 
         /// Returns the accesses behind the last I/O write.
         fn accesses_behind_the_last_port_write(&self) -> &[Access] {
-            let last = self
+            let (_, behind) = self
                 .accesses
-                .iter()
-                .rposition(|access| access.kind == AccessKind::IoWrite)
+                .rsplit_once(|access| access.kind == AccessKind::IoWrite)
                 .expect("an I/O write");
-            &self.accesses[last + 1..]
+            behind
         }
 
         /// Returns the I/O writes.

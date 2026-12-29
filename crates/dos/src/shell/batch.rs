@@ -190,12 +190,9 @@ impl BatchState {
                     .map(|b| b.to_ascii_uppercase())
                     .collect();
                 // Compare only the first word of the label line
-                let line_label_word =
-                    if let Some(pos) = line_label.iter().position(|&b| b == b' ' || b == b'\t') {
-                        &line_label[..pos]
-                    } else {
-                        &line_label
-                    };
+                let line_label_word = line_label
+                    .split_once(|&b| b == b' ' || b == b'\t')
+                    .map_or(line_label.as_slice(), |(word, _)| word);
                 if line_label_word == upper_label.as_slice() {
                     return Some(idx);
                 }
@@ -515,9 +512,9 @@ impl BatchState {
         if rest_upper.starts_with(b"EXIST ") {
             let after_exist = rest[6..].trim_ascii();
             // Split into filename and command
-            if let Some(pos) = after_exist.iter().position(|&b| b == b' ' || b == b'\t') {
-                let filename = &after_exist[..pos];
-                let command = after_exist[pos + 1..].trim_ascii();
+            if let Some((filename, command)) = after_exist.split_once(|&b| b == b' ' || b == b'\t')
+            {
+                let command = command.trim_ascii();
 
                 let exists = check_file_exists(state, io, disk, filename);
                 let condition = if negated { !exists } else { exists };
@@ -625,10 +622,9 @@ fn first_label_word(label_args: &[u8]) -> &[u8] {
     } else {
         label
     };
-    match label.iter().position(|&byte| byte == b' ' || byte == b'\t') {
-        Some(position) => &label[..position],
-        None => label,
-    }
+    label
+        .split_once(|&byte| byte == b' ' || byte == b'\t')
+        .map_or(label, |(word, _)| word)
 }
 
 #[derive(Clone, Copy)]
@@ -716,13 +712,9 @@ fn parse_right_compare_operand(operand_and_command: &[u8]) -> Option<(Vec<u8>, &
         return None;
     }
 
-    if operand_and_command[0] == b'"' {
-        let end = operand_and_command[1..]
-            .iter()
-            .position(|&byte| byte == b'"')?;
-        let value_end = 1 + end;
-        let value = operand_and_command[1..value_end].to_vec();
-        return Some((value, &operand_and_command[value_end + 1..]));
+    if let Some(quoted) = operand_and_command.strip_prefix(b"\"") {
+        let (value, command) = quoted.split_once(|&byte| byte == b'"')?;
+        return Some((value.to_vec(), command));
     }
 
     let end = operand_and_command

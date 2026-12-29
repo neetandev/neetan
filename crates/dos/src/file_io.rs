@@ -101,14 +101,11 @@ fn path_device_name(path: &[u8]) -> Option<[u8; 8]> {
     if component.len() >= 2 && component[1] == b':' {
         component = &component[2..];
     }
-    if let Some(last_separator) = component
-        .iter()
-        .rposition(|byte| *byte == b'\\' || *byte == b'/')
-    {
-        component = &component[last_separator + 1..];
+    if let Some((_, name)) = component.rsplit_once(|byte| *byte == b'\\' || *byte == b'/') {
+        component = name;
     }
-    if let Some(extension) = component.iter().position(|byte| *byte == b'.') {
-        component = &component[..extension];
+    if let Some((base, _)) = component.split_once(|byte| *byte == b'.') {
+        component = base;
     }
     if component.last() == Some(&b':') {
         component = &component[..component.len() - 1];
@@ -159,10 +156,8 @@ fn path_directory(path: &[u8]) -> Option<&[u8]> {
         [_, b':', rest @ ..] => rest,
         _ => path,
     };
-    let end = path
-        .iter()
-        .rposition(|&byte| byte == b'\\' || byte == b'/')?;
-    Some(&path[..end]).filter(|directory| !directory.is_empty())
+    let (directory, _) = path.rsplit_once(|&byte| byte == b'\\' || byte == b'/')?;
+    Some(directory).filter(|directory| !directory.is_empty())
 }
 
 impl DosState {

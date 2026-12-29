@@ -149,10 +149,8 @@ impl RunningDel {
 
         // Check if all-wildcard pattern -> confirm
         let filename_part = path
-            .iter()
-            .rposition(|&b| b == b'\\')
-            .map(|p| &path[p + 1..])
-            .unwrap_or(&path);
+            .rsplit_once(|&b| b == b'\\')
+            .map_or(path.as_slice(), |(_, name)| name);
         let is_all_wildcard = filename_part == b"*.*" || filename_part == b"*";
 
         if is_all_wildcard && !has_prompt {

@@ -74,11 +74,10 @@ impl MscdexArguments {
         let mut arguments = Self::default();
         let separators = |byte: &u8| byte.is_ascii_whitespace() || *byte == b'/';
         for word in tail.split(separators).filter(|word| !word.is_empty()) {
-            let Some(colon) = word.iter().position(|&byte| byte == b':') else {
+            let Some((name, value)) = word.split_once(|&byte| byte == b':') else {
                 continue;
             };
-            let value = &word[colon + 1..];
-            match word[..colon].to_ascii_uppercase().as_slice() {
+            match name.to_ascii_uppercase().as_slice() {
                 b"L" => {
                     arguments.first_drive = value
                         .first()

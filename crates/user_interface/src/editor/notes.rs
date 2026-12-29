@@ -323,9 +323,8 @@ pub(crate) fn decimals_of(range: NumberRange) -> usize {
     }
     let digits = &step.bytes[..step.length];
     digits
-        .iter()
-        .position(|&byte| byte == b'.')
-        .map_or(0, |point| digits.len() - point - 1)
+        .split_once(|&byte| byte == b'.')
+        .map_or(0, |(_, decimals)| decimals.len())
 }
 
 /// Writes the note of a number field: the reason that the model ignores it, or else

@@ -351,10 +351,10 @@ pub(crate) fn parse_config_sys(data: &[u8], dialect: ConfigDialect) -> ConfigSys
             continue;
         };
 
-        let Some(eq_pos) = trimmed.iter().position(|&b| b == b'=') else {
+        let Some((_, value)) = trimmed.split_once(|&b| b == b'=') else {
             continue;
         };
-        let value_trimmed = trimmed[eq_pos + 1..].trim_ascii();
+        let value_trimmed = value.trim_ascii();
 
         match directive {
             Directive::Files => {
@@ -506,8 +506,8 @@ fn parse_device_line(directive: DeviceDirective, value: &[u8], config: &mut Conf
 /// Splits the first whitespace-delimited token from the rest.
 fn split_first_token(data: &[u8]) -> (&[u8], &[u8]) {
     let trimmed = data.trim_ascii_start();
-    if let Some(pos) = trimmed.iter().position(|&b| b == b' ' || b == b'\t') {
-        (&trimmed[..pos], trimmed[pos + 1..].trim_ascii_start())
+    if let Some((token, rest)) = trimmed.split_once(|&b| b == b' ' || b == b'\t') {
+        (token, rest.trim_ascii_start())
     } else {
         (trimmed, &[])
     }
