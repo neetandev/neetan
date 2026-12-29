@@ -297,6 +297,12 @@ impl<const VARIANT: u8> Default for OpllFamily<VARIANT> {
     }
 }
 
+/// Internal cycles of the YM2203 busy flag after a data write. A real chip at the
+/// default prescaler clears the flag 103 to 107 input clocks after a write to an
+/// FM or SSG register. The exact clock depends on the phase of the prescaler.
+/// The constant covers the longest case.
+const YM2203_BUSY_CYCLES: u32 = 18;
+
 save_state::runtime_state! {
 /// Yamaha YM2203 authoritative state and emulator.
 #[derive(Clone)]
@@ -430,7 +436,7 @@ impl Ym2203 {
             self.fm.write(self.address as u16, data);
         }
 
-        32 * self.fm.clock_prescale()
+        YM2203_BUSY_CYCLES * self.fm.clock_prescale()
     }
 
     /// Generates audio samples of the FM part into `output`.
