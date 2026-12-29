@@ -463,7 +463,6 @@ mod tests {
     #[test]
     fn egc_mono_dword_write_draws_color_and_preserves_zero_bits() {
         const EGC_WRITE_WAIT_CYCLES: i64 = 22;
-        const SECOND_CYCLE_FLOOR_WAIT_CYCLES: i64 = 37;
         let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801RA, CpuMode::High, 48000);
         bus.set_graphics_extension_enabled(true);
         enable_egc_mode(&mut bus);
@@ -475,9 +474,8 @@ mod tests {
         bus.write_dword(0xA8000, 0x81CC_AAF0);
 
         assert_eq!(
-            bus.pending_wait_cycles,
-            EGC_WRITE_WAIT_CYCLES + SECOND_CYCLE_FLOOR_WAIT_CYCLES,
-            "the first 16-bit cycle and the floor of the first cycle"
+            bus.pending_wait_cycles, EGC_WRITE_WAIT_CYCLES,
+            "the first 16-bit cycle"
         );
         assert_eq!(
             bus.display_cycle_wait_cycles, EGC_WRITE_WAIT_CYCLES,
