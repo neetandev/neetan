@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@1.100
+      - uses: dtolnay/rust-toolchain@1.101
         with:
           components: clippy
           targets: ${{ matrix.target }}
@@ -112,7 +112,7 @@ jobs:
       - name: Check out test suites
         run: git submodule update --init --depth 1 ${{ matrix.submodules }}
 
-      - uses: dtolnay/rust-toolchain@1.100
+      - uses: dtolnay/rust-toolchain@1.101
 
       - uses: taiki-e/install-action@nextest
 

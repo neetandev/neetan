@@ -6,7 +6,7 @@ members = ["crates/*", "utils/create_font", "utils/dos_towns"]
 authors = ["Nils Hasenbanck <nils@hasenbanck.de>"]
 edition = "2024"
 license = "BSD-3-Clause"
-rust-version = "1.100"
+rust-version = "1.101"
 version = "2026.12.14"
 
 [workspace.dependencies]
@@ -116,6 +116,7 @@ opt-level = 3
 codegen-units = 4
 lto = "thin"
 strip = true
+trim-paths = "object"
 
 [profile.dev]
 opt-level = 0
