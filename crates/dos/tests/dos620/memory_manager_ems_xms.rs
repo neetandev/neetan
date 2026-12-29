@@ -1745,9 +1745,9 @@ fn test_emmxxxx0_device_in_chain_when_enabled() {
 
 #[test]
 fn test_int67h_vector_points_at_emmxxxx0_header() {
-    // Per EMS 4.0 Installation Check: reading the INT 67h vector with
-    // MOV AX, 3567h; INT 21h returns ES:BX, and [ES:BX+000Ah] must
-    // contain "EMMXXXX0" for applications to detect the EMS driver.
+    // The "get interrupt vector" technique of EMS 4.0: MOV AX, 3567h; INT 21h
+    // returns the vector in ES:BX, and the device name of the driver is at the
+    // fixed offset 000Ah of the segment ES.
     let mut machine = harness::boot_hle();
     #[rustfmt::skip]
     let code: &[u8] = &[
@@ -1755,8 +1755,7 @@ fn test_int67h_vector_points_at_emmxxxx0_header() {
         0xCD, 0x21,                         // INT 21h -> ES:BX = INT 67h vector
         0x06,                               // PUSH ES
         0x1F,                               // POP DS          (DS = ES)
-        0x89, 0xDE,                         // MOV SI, BX
-        0x81, 0xC6, 0x0A, 0x00,             // ADD SI, 000Ah   (DS:SI = name field)
+        0xBE, 0x0A, 0x00,                   // MOV SI, 000Ah   (DS:SI = name field)
         0x0E,                               // PUSH CS
         0x07,                               // POP ES          (ES = CS)
         0xBF, 0x00, 0x01,                   // MOV DI, 0100h   (ES:DI = result slot)
@@ -1774,7 +1773,7 @@ fn test_int67h_vector_points_at_emmxxxx0_header() {
     assert_eq!(
         &name,
         b"EMMXXXX0",
-        "INT 67h vector +0Ah should contain EMMXXXX0, got {:?}",
+        "offset 000Ah of the INT 67h segment should contain EMMXXXX0, got {:?}",
         String::from_utf8_lossy(&name)
     );
 }

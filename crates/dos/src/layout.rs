@@ -19,7 +19,7 @@
 //! kernel under the FM Towns `IO.SYS` with the FM Towns data area and the
 //! MS-DOS 3.10 self boot on the PC-98 with the PC-98 3.10 data area.
 
-use crate::{MemoryAccess, filesystem::fat_bpb::Bpb};
+use crate::{MemoryAccess, filesystem::fat_bpb::Bpb, guest_call::FarPointer};
 
 /// Size of one paragraph in bytes.
 const PARAGRAPH_BYTES: u16 = 16;
@@ -311,7 +311,9 @@ pub struct SelfBootLayout {
     pub cdrom_device: u16,
     /// `XMSXXXX0` device header.
     pub xms_device: u16,
-    /// `EMMXXXX0` device header.
+    /// `EMMXXXX0` device header. It is paragraph aligned. The segment of the
+    /// `INT 67h` vector points at it, and programs detect the EMS driver by
+    /// the device name at offset `0Ah` of that segment.
     pub ems_device: u16,
     /// CDS array with one entry per drive letter.
     pub current_directory_array: u16,
@@ -322,7 +324,7 @@ pub struct SelfBootLayout {
     /// Strategy and interrupt routine of the `XMSXXXX0` and `EMMXXXX0`
     /// device headers.
     pub xms_device_stub: u16,
-    /// `INT 67h` trap stub followed by the device name `EMMXXXX0`.
+    /// `INT 67h` trap stub. It lies behind the `EMMXXXX0` device header.
     pub ems_interrupt_stub: u16,
     /// Trap stub that the target of the EMS alter page map and call
     /// function returns through.
@@ -337,6 +339,17 @@ pub struct SelfBootLayout {
     /// Size in paragraphs of the DOS-owned memory block that takes the place of
     /// the resident kernel code. `None` for a kernel without one.
     pub resident_code_paragraphs: Option<u16>,
+}
+
+impl SelfBootLayout {
+    /// Returns the `INT 67h` vector for a DOS data segment. Its segment is
+    /// the paragraph of the `EMMXXXX0` device header.
+    pub const fn ems_interrupt_vector(&self, dos_data_segment: u16) -> FarPointer {
+        FarPointer::new(
+            dos_data_segment + self.ems_device / PARAGRAPH_BYTES,
+            self.ems_interrupt_stub - self.ems_device,
+        )
+    }
 }
 
 /// Places of the tables of the Windows enhanced mode DOSMGR. DOSMGR scans
@@ -505,13 +518,13 @@ pub const PC98_DOS620_DATA_AREA: DataAreaLayout = DataAreaLayout {
         aid_nec_device: 0x006C,
         cdrom_device: 0x007E,
         xms_device: 0x0D52,
-        ems_device: 0x0D64,
+        ems_device: 0x0D70,
         current_directory_array: 0x01C0,
         fcb_system_file_table: 0x0D38,
         xms_entry_stub: 0x0D44,
         xms_device_stub: 0x0D9F,
-        ems_interrupt_stub: 0x0D76,
-        ems_page_map_return_stub: 0x0D88,
+        ems_interrupt_stub: 0x0D82,
+        ems_page_map_return_stub: 0x0D64,
         netbios_stub: 0x0D95,
         windows_dosmgr: Some(WindowsDosmgrLayout {
             signature_bank: DataRange {
@@ -537,10 +550,10 @@ pub const PC98_DOS620_DATA_AREA: DataAreaLayout = DataAreaLayout {
 /// Data area of the MS-DOS 3.10 self boot of NeetanDos on the PC-98.
 ///
 /// The list of lists, the NUL header at `0048h`, the first SFT block and the
-/// SDA lie where NEC MS-DOS 3.30D keeps them. The device headers, the FCB
-/// SFT, the private stubs, the CD-ROM stubs, the DPB window and the CDS
-/// array lie between the SDA and the system data. The CDS array follows the
-/// DPB window. The kernel offers no DOSMGR interface.
+/// SDA lie where NEC MS-DOS 3.30D keeps them. The device headers with the FCB
+/// SFT in front of the EMS header, the private stubs, the CD-ROM stubs, the DPB
+/// window and the CDS array lie between the SDA and the system data. The CDS
+/// array follows the DPB window. The kernel offers no DOSMGR interface.
 pub const PC98_DOS310_DATA_AREA: DataAreaLayout = DataAreaLayout {
     list_of_lists: ListOfListsLayout {
         data_offset: 0x0026,
@@ -573,9 +586,9 @@ pub const PC98_DOS310_DATA_AREA: DataAreaLayout = DataAreaLayout {
         aid_nec_device: 0x0A34,
         cdrom_device: 0x0A46,
         xms_device: 0x0A58,
-        ems_device: 0x0A6A,
+        ems_device: 0x0A70,
         current_directory_array: 0x0E20,
-        fcb_system_file_table: 0x0A7C,
+        fcb_system_file_table: 0x0A6A,
         xms_entry_stub: 0x0A88,
         xms_device_stub: 0x0ABF,
         ems_interrupt_stub: 0x0A96,
@@ -1543,6 +1556,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ems_vector_segment_points_at_the_device_header() {
+        let mut checked_layouts = 0;
+        for data_area in DataArea::ALL {
+            let Some(self_boot) = &data_area.layout().self_boot else {
+                continue;
+            };
+            let vector = self_boot.ems_interrupt_vector(0x0330);
+            let header = FarPointer::new(vector.segment, 0);
+            assert_eq!(
+                header.linear(),
+                0x3300 + u32::from(self_boot.ems_device),
+                "{data_area:?}"
+            );
+            assert_eq!(
+                vector.linear(),
+                0x3300 + u32::from(self_boot.ems_interrupt_stub),
+                "{data_area:?}"
+            );
+            checked_layouts += 1;
+        }
+        assert_eq!(checked_layouts, 2);
     }
 
     #[test]

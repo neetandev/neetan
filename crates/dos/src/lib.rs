@@ -168,12 +168,8 @@ const XMS_ENTRY_PROLOGUE: [u8; 5] = [0xEB, 0x03, 0x90, 0x90, 0x90];
 const XMS_DEVICE_STUB: [u8; 6] = [0x26, 0x80, 0x4F, 0x04, 0x01, 0xCB];
 
 /// EMS `INT 67h` trap stub: `PUSH AX`, `PUSH DX`, `MOV AL, 67h`,
-/// `MOV DX, 07F0h`, `OUT DX, AL`, `IRET`, `NOP` and the device name
-/// `EMMXXXX0` at `0Ah`.
-const EMS_INTERRUPT_STUB: [u8; 18] = [
-    0x50, 0x52, 0xB0, EMS_VECTOR, 0xBA, 0xF0, 0x07, 0xEE, 0xCF, 0x90, b'E', b'M', b'M', b'X', b'X',
-    b'X', b'X', b'0',
-];
+/// `MOV DX, 07F0h`, `OUT DX, AL`, `IRET`.
+const EMS_INTERRUPT_STUB: [u8; 9] = [0x50, 0x52, 0xB0, EMS_VECTOR, 0xBA, 0xF0, 0x07, 0xEE, 0xCF];
 
 /// Trap stub that the target of the EMS alter page map and call function
 /// returns through: `PUSH AX`, `PUSH DX`, `MOV AL, code`, `MOV DX, 07F0h`,
@@ -1223,12 +1219,22 @@ impl NeetanDos {
     /// Points `vector` at `offset` in the DOS data segment unless the vector
     /// belongs to the guest on this platform.
     fn install_vector(&self, memory: &mut dyn MemoryAccess, vector: u8, offset: u16) {
+        self.install_far_vector(
+            memory,
+            vector,
+            FarPointer::new(self.state.dos_data_segment(), offset),
+        );
+    }
+
+    /// Points `vector` at `handler` unless the vector belongs to the guest on
+    /// this platform.
+    fn install_far_vector(&self, memory: &mut dyn MemoryAccess, vector: u8, handler: FarPointer) {
         if !self.state.platform.installs_vector(vector) {
             return;
         }
         let ivt_address = u32::from(vector) * IVT_ENTRY_SIZE;
-        memory.write_word(ivt_address, offset);
-        memory.write_word(ivt_address + 2, self.state.dos_data_segment());
+        memory.write_word(ivt_address, handler.offset);
+        memory.write_word(ivt_address + 2, handler.segment);
     }
 
     /// Installs the INT 2Fh AX=122Eh error message retriever callback.
@@ -1277,19 +1283,11 @@ impl NeetanDos {
         );
     }
 
-    /// EMS INT 67h trap stub + device name. When an app does
-    /// "MOV AX, 3567h; INT 21h" and reads [ES:BX+000Ah], it must
-    /// find "EMMXXXX0" (EMS 4.0 "get interrupt vector" technique).
-    /// Bytes 0x00..0x09 are code that fires the BIOS HLE trap; a
-    /// NOP pads to offset 0x0A where the 8-byte name begins.
-    ///   50              push ax
-    ///   52              push dx
-    ///   B0 67           mov  al, 67h
-    ///   BA F0 07        mov  dx, 07F0h
-    ///   EE              out  dx, al           ; HLE handler runs
-    ///   CF              iret                  ; return to caller
-    ///   90              nop                   ; pad to +0Ah
-    ///   "EMMXXXX0"      at offset 0x0A
+    /// Installs the EMS trap stubs and the `INT 67h` vector.
+    ///
+    /// The vector segment is the paragraph of the `EMMXXXX0` device header.
+    /// The "get interrupt vector" technique of EMS 4.0 compares the device
+    /// name at offset `0Ah` of that segment.
     fn install_ems_stub(&self, memory: &mut dyn MemoryAccess) {
         let self_boot = self.state.self_boot_layout();
         memory.write_block(
@@ -1302,7 +1300,11 @@ impl NeetanDos {
             &EMS_PAGE_MAP_RETURN_STUB,
         );
 
-        self.install_vector(memory, EMS_VECTOR, self_boot.ems_interrupt_stub);
+        self.install_far_vector(
+            memory,
+            EMS_VECTOR,
+            self_boot.ems_interrupt_vector(self.state.dos_data_segment()),
+        );
     }
 
     /// Installs the two extended-memory plumbing stubs in the DOS data segment.
@@ -3875,12 +3877,12 @@ mod tests {
         memory.write_word(ems_vector_address, 0x1234);
         memory.write_word(ems_vector_address + 2, 0x5678);
         let towns = NeetanDos::new(DosPlatform::fm_towns(TOWNS_PLACEMENT));
-        let pc98_ems_stub = DataArea::Pc98Dos620
+        let pc98_ems_vector = DataArea::Pc98Dos620
             .layout()
             .self_boot
             .expect("the PC-98 6.20 data area has self boot regions")
-            .ems_interrupt_stub;
-        towns.install_vector(&mut memory, EMS_VECTOR, pc98_ems_stub);
+            .ems_interrupt_vector(towns.state.dos_data_segment());
+        towns.install_far_vector(&mut memory, EMS_VECTOR, pc98_ems_vector);
         assert_eq!(memory.read_word(ems_vector_address), 0x1234);
         assert_eq!(memory.read_word(ems_vector_address + 2), 0x5678);
 

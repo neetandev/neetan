@@ -56,3 +56,29 @@ fn ems_driver_reports_its_status() {
     let [_, status] = result_word(&machine.bus, 0).to_le_bytes();
     assert_eq!(status, EMS_STATUS_OK);
 }
+
+#[test]
+fn ems_vector_segment_holds_the_device_name() {
+    let mut machine = boot();
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0xB8, 0x67, 0x35, // MOV AX, 3567h
+        0xCD, 0x21,       // INT 21h -> ES:BX = INT 67h vector
+        0x06,             // PUSH ES
+        0x1F,             // POP DS
+        0xBE, 0x0A, 0x00, // MOV SI, 000Ah
+        0x0E,             // PUSH CS
+        0x07,             // POP ES
+        0xBF, 0x00, 0x01, // MOV DI, 0100h
+        0xB9, 0x04, 0x00, // MOV CX, 4
+        0xFC,             // CLD
+        0xF3, 0xA5,       // REP MOVSW
+        0xFA,             // CLI
+        0xF4,             // HLT
+    ];
+    inject_and_run(&mut machine, code);
+    let name: Vec<u8> = (0..4)
+        .flat_map(|word| result_word(&machine.bus, word * 2).to_le_bytes())
+        .collect();
+    assert_eq!(name, b"EMMXXXX0");
+}
