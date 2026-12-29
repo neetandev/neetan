@@ -604,14 +604,10 @@ where
     };
 
     let mut bus = build_bus(model, clock_select, sample_rate, tracer);
-    bus.set_boot_mode(boot_mode);
-    bus.set_monitor_timing(config.monitor);
-    bus.set_memory_wait(config.pc88_memory_wait);
-    bus.set_eight_mhz_wait(config.pc88_8mhz_wait);
-    bus.load_roms(&roms);
+    configure_pc88_bus(&mut bus, config, boot_mode, &roms);
 
     info!(
-        "PC-8801MC configured: {} clock, boot mode {}, monitor {}, memory wait {}, 8 MHz wait {}",
+        "PC-8801MC configured: {} clock, boot mode {}, monitor {}, memory wait {}, 8 MHz wait {}, CD-ROM BIOS {}",
         match config.cpu_mode {
             CpuMode::Low => "4 MHz",
             CpuMode::High => "8 MHz",
@@ -619,10 +615,27 @@ where
         boot_mode,
         config.monitor,
         config.pc88_memory_wait,
-        config.pc88_8mhz_wait
+        config.pc88_8mhz_wait,
+        if config.pc88_cdrom_bios { "on" } else { "off" }
     );
 
     Ok(build_machine(bus))
+}
+
+/// Applies the PC-88 settings of `config` to a new bus and loads its ROM set.
+#[cfg(feature = "pc88")]
+fn configure_pc88_bus<T: TraceSink>(
+    bus: &mut Pc8801Bus<T>,
+    config: &EmulatorConfig,
+    boot_mode: machine_88::BootMode,
+    roms: &machine_88::LoadedRoms,
+) {
+    bus.set_boot_mode(boot_mode);
+    bus.set_monitor_timing(config.monitor);
+    bus.set_memory_wait(config.pc88_memory_wait);
+    bus.set_eight_mhz_wait(config.pc88_8mhz_wait);
+    bus.set_cdrom_bios_bank(config.pc88_cdrom_bios);
+    bus.load_roms(roms);
 }
 
 /// Builds the concrete untraced PC-88VA machine inside `machine_88va`.
@@ -1219,11 +1232,79 @@ mod tests {
     use super::select_pc98_font_rom;
     #[cfg(any(
         feature = "msx",
+        feature = "pc88",
         feature = "pc88va",
         feature = "pc98",
         feature = "towns"
     ))]
     use crate::config::{EmulatorConfig, MachineSelection};
+
+    /// Verifies that the PC-8801MC starts in its CD-ROM BIOS by default and in the BASIC ROM of
+    /// the boot mode with the CD-ROM BIOS off. Port 0x99 switches the bank with both values.
+    #[cfg(feature = "pc88")]
+    #[test]
+    fn the_pc88_cdrom_bios_setting_selects_the_start_rom_of_every_boot_mode() {
+        use common::NoTrace;
+        use machine_88::{BootMode, ClockSelect, LoadedRoms, Pc8801Bus, Pc8801Model};
+
+        const N88_BYTE: u8 = 0x11;
+        const N_BASIC_BYTE: u8 = 0x22;
+        const N80_MKII_BYTE: u8 = 0x33;
+        const N80SR_BYTE: u8 = 0x44;
+        const CDROM_BIOS_BYTE: u8 = 0x55;
+        const ROM_BANK_PORT: u16 = 0x99;
+        const CDROM_BIOS_ENABLE: u8 = 0x10;
+
+        let roms = LoadedRoms {
+            n88: vec![N88_BYTE; 0x8000],
+            n88_ext: std::array::from_fn(|_| vec![0; 0x2000]),
+            n_basic: vec![N_BASIC_BYTE; 0x8000],
+            n80_mkii: Some(vec![N80_MKII_BYTE; 0x8000]),
+            n80_mkiisr: Some(vec![0; 0x8000]),
+            n80sr: Some(vec![N80SR_BYTE; 0xA000]),
+            dictionary: vec![0; 0x8_0000],
+            kanji1: vec![0; 0x2_0000],
+            kanji2: vec![0; 0x2_0000],
+            disk: vec![0; 0x2000],
+            cdrom_bios: vec![CDROM_BIOS_BYTE; 0x1_0000],
+        };
+        let default_config =
+            EmulatorConfig::for_model(MachineSelection::Pc88(Pc8801Model::PC8801MC));
+        let config_without_bios = EmulatorConfig {
+            pc88_cdrom_bios: false,
+            ..default_config.clone()
+        };
+
+        for (boot_mode, basic_byte) in [
+            (BootMode::V1S, N88_BYTE),
+            (BootMode::V1H, N88_BYTE),
+            (BootMode::V2, N88_BYTE),
+            (BootMode::N, N_BASIC_BYTE),
+            (BootMode::N80, N80_MKII_BYTE),
+            (BootMode::N80SR, N80SR_BYTE),
+        ] {
+            for (config, start_byte, guest_bank, guest_byte) in [
+                (&default_config, CDROM_BIOS_BYTE, 0, basic_byte),
+                (
+                    &config_without_bios,
+                    basic_byte,
+                    CDROM_BIOS_ENABLE,
+                    CDROM_BIOS_BYTE,
+                ),
+            ] {
+                let mut bus = Pc8801Bus::new_with_trace_sink(
+                    Pc8801Model::PC8801MC,
+                    ClockSelect::EightMhz,
+                    48_000,
+                    NoTrace,
+                );
+                super::configure_pc88_bus(&mut bus, config, boot_mode, &roms);
+                assert_eq!(bus.peek_byte(0x0000), start_byte, "{boot_mode}");
+                bus.io_write(ROM_BANK_PORT, guest_bank);
+                assert_eq!(bus.peek_byte(0x0000), guest_byte, "{boot_mode}");
+            }
+        }
+    }
 
     /// Verifies that the configured line count reaches the memory switches of the PC-88VA.
     #[cfg(feature = "pc88va")]

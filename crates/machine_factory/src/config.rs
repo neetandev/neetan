@@ -320,6 +320,9 @@ pub struct EmulatorConfig {
     pub pc88_memory_wait: MemoryWaitSwitch,
     #[cfg(feature = "pc88")]
     pub pc88_8mhz_wait: EightMhzWaitMode,
+    /// Whether the PC-8801MC starts in its CD-ROM BIOS.
+    #[cfg(feature = "pc88")]
+    pub pc88_cdrom_bios: bool,
     pub pc88_roms: Option<PathBuf>,
     #[cfg(feature = "pc88va")]
     pub pc88va_model: Pc88VaModel,
@@ -409,6 +412,8 @@ impl EmulatorConfig {
             pc88_memory_wait: MemoryWaitSwitch::Fast,
             #[cfg(feature = "pc88")]
             pc88_8mhz_wait: EightMhzWaitMode::Fast,
+            #[cfg(feature = "pc88")]
+            pc88_cdrom_bios: true,
             pc88_roms: None,
             #[cfg(feature = "pc88va")]
             pc88va_model: Pc88VaModel::PC88VA2,

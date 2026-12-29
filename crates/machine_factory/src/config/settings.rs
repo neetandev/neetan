@@ -1398,6 +1398,26 @@ pub static SETTINGS: &[Setting] = &[
         },
         format: |config| format_value(config.pc88_8mhz_wait),
     },
+    #[cfg(feature = "pc88")]
+    Setting {
+        key: "pc88-cdrom-bios",
+        scope: Scope::System,
+        kind: ValueKind::OnOff,
+        families: Families::PC88,
+        model_limits: &[],
+        section: Some(Section::Machine),
+        explicit: None,
+        file_types: &[],
+        unset_values: &[],
+        fact: ChoiceFact::None,
+        frontend_only: false,
+        clear: None,
+        apply: |config, value| {
+            config.pc88_cdrom_bios = parse_on_off(value)?;
+            Ok(())
+        },
+        format: |config| format_on_off(config.pc88_cdrom_bios),
+    },
     Setting {
         key: "x1-keyboard",
         scope: Scope::System,
@@ -2589,6 +2609,27 @@ mod tests {
         (setting.apply)(&mut config, "off").expect("off applies");
         assert!(!config.fm7_mouse);
         assert!((setting.apply)(&mut config, "joystick").is_err());
+    }
+
+    #[cfg(feature = "pc88")]
+    /// Verifies that the CD-ROM BIOS is a machine setting of the PC-88 that defaults to on.
+    #[test]
+    fn the_pc88_cdrom_bios_defaults_to_on_and_takes_on_and_off() {
+        let setting = find_setting("pc88-cdrom-bios").expect("pc88-cdrom-bios is a table key");
+        assert_eq!(setting.kind, ValueKind::OnOff);
+        assert_eq!(setting.scope, Scope::System);
+        assert_eq!(setting.section, Some(Section::Machine));
+        assert_eq!(setting.families, Families::PC88);
+        assert!(!setting.frontend_only);
+        let mut config = first_system_config();
+        assert!(config.pc88_cdrom_bios);
+        assert_eq!((setting.format)(&config), ["on"]);
+        (setting.apply)(&mut config, "off").expect("off applies");
+        assert!(!config.pc88_cdrom_bios);
+        assert_eq!((setting.format)(&config), ["off"]);
+        (setting.apply)(&mut config, "on").expect("on applies");
+        assert!(config.pc88_cdrom_bios);
+        assert!((setting.apply)(&mut config, "auto").is_err());
     }
 
     #[cfg(feature = "fm7")]
