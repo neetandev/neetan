@@ -312,14 +312,30 @@ const PC9801VM_DISPLAY_MEMORY_TIMING: DisplayMemoryTiming = DisplayMemoryTiming 
     write_floor_nanoseconds: 1_600,
 };
 
-/// Display memory timing of the PC-9801VX, RS and RA: the timing of the PC-9801VM with a write
-/// floor of 1100 ns. The floor is an estimate after blitting benchmarks on the 80386SX model
-/// PC-9801DS/U2: about 1.0 to 1.2 us per 16-bit GRCG write. A display write cycle of these
-/// models takes longer than the floor. A sequence of writes runs at the write cycle, about
-/// 1.25 us at 16 MHz.
-const PC9801VX_RS_RA_DISPLAY_MEMORY_TIMING: DisplayMemoryTiming = DisplayMemoryTiming {
+/// Display memory timing of the PC-9801VX: the timing of the PC-9801VM with a write floor of
+/// 1100 ns. The floor is an estimate after blitting benchmarks on the 80386SX model
+/// PC-9801DS/U2. The plane floors of the PC-9801VM apply.
+const PC9801VX_DISPLAY_MEMORY_TIMING: DisplayMemoryTiming = DisplayMemoryTiming {
     write_floor_nanoseconds: 1_100,
     ..PC9801VM_DISPLAY_MEMORY_TIMING
+};
+
+/// Plane floors of a graphics chip that writes the four planes at the same time: the number of
+/// enabled planes adds no time to a GRCG or EGC write.
+const PARALLEL_PLANE_FLOOR_NANOSECONDS: [u64; GRCG_PLANE_COUNTS] = [0; GRCG_PLANE_COUNTS];
+
+/// Display memory timing of the PC-9801RS and RA: the timing of the PC-9801VX with parallel
+/// plane writes. The parallel writes are an estimate after benchmarks on the 80386SX model
+/// PC-9801DS/U2: a 16-bit GRCG write takes about 1.0 to 1.2 us, and four VRAM writes, an EGC
+/// read and a 4-plane EGC write take about 8.1 us. A display write cycle takes longer than the
+/// write floor. A sequence of writes runs at the write cycle, about 1.25 us at 16 MHz.
+const PC9801RS_RA_DISPLAY_MEMORY_TIMING: DisplayMemoryTiming = DisplayMemoryTiming {
+    grcg: GrcgDurations {
+        tdw_write_floor_nanoseconds: PARALLEL_PLANE_FLOOR_NANOSECONDS,
+        rmw_write_floor_nanoseconds: PARALLEL_PLANE_FLOOR_NANOSECONDS,
+        ..PC9801VX_DISPLAY_MEMORY_TIMING.grcg
+    },
+    ..PC9801VX_DISPLAY_MEMORY_TIMING
 };
 
 /// Duration of a graphics VRAM read or write of the PC-9821AS and AP, an estimate after blitting
@@ -349,19 +365,16 @@ const fn scaled_plane_durations_to_pc9821(
     scaled
 }
 
-/// Durations of the GRCG and EGC accesses of the PC-9821AS and AP: the durations of the
-/// PC-9801VM scaled with [`scaled_to_pc9821`], an estimate.
+/// Durations of the GRCG and EGC accesses of the PC-9821AS and AP, an estimate: the TCR read and
+/// write durations of the PC-9801VM scaled with [`scaled_to_pc9821`], and parallel plane writes.
+/// A 4-plane GRCG write takes at most about 0.55 us on average on a PC-9821Ap3.
 const PC9821_GRCG_DURATIONS: GrcgDurations = GrcgDurations {
     tcr_read_nanoseconds: scaled_plane_durations_to_pc9821(
         PC9801VM_GRCG_DURATIONS.tcr_read_nanoseconds,
     ),
     write_nanoseconds: scaled_to_pc9821(PC9801VM_GRCG_DURATIONS.write_nanoseconds),
-    tdw_write_floor_nanoseconds: scaled_plane_durations_to_pc9821(
-        PC9801VM_GRCG_DURATIONS.tdw_write_floor_nanoseconds,
-    ),
-    rmw_write_floor_nanoseconds: scaled_plane_durations_to_pc9821(
-        PC9801VM_GRCG_DURATIONS.rmw_write_floor_nanoseconds,
-    ),
+    tdw_write_floor_nanoseconds: PARALLEL_PLANE_FLOOR_NANOSECONDS,
+    rmw_write_floor_nanoseconds: PARALLEL_PLANE_FLOOR_NANOSECONDS,
 };
 
 /// Display memory timing of the PC-9821AS and AP, an estimate. Graphics VRAM and the PEGC
@@ -543,7 +556,7 @@ const STROBE_REFRESH: DramRefresh = DramRefresh {
 /// PC-9801VM2 is an estimate on this model. The EGC takes the GRCG timing, also an estimate.
 const PC9801VX_HIGH_SPEED_TIMING: BusTiming = BusTiming {
     main_memory_nanoseconds: NO_WAIT_MAIN_MEMORY_NANOSECONDS,
-    display_memory: PC9801VX_RS_RA_DISPLAY_MEMORY_TIMING,
+    display_memory: PC9801VX_DISPLAY_MEMORY_TIMING,
     refresh: STROBE_REFRESH,
     ..PC9801VM_HIGH_SPEED_TIMING
 };
@@ -555,7 +568,7 @@ const PC9801VX_HIGH_SPEED_TIMING: BusTiming = BusTiming {
 /// PC-9801VM2 is an estimate on this model. The EGC takes the GRCG timing, also an estimate.
 const PC9801VX_LOW_SPEED_TIMING: BusTiming = BusTiming {
     main_memory_nanoseconds: NO_WAIT_MAIN_MEMORY_NANOSECONDS,
-    display_memory: PC9801VX_RS_RA_DISPLAY_MEMORY_TIMING,
+    display_memory: PC9801VX_DISPLAY_MEMORY_TIMING,
     refresh: STROBE_REFRESH,
     ..PC9801VM_LOW_SPEED_TIMING
 };
@@ -565,14 +578,14 @@ const PC9801VX_LOW_SPEED_TIMING: BusTiming = BusTiming {
 const WAIT_PORT_WRITE_NANOSECONDS: u64 = 600;
 
 /// Timing of the PC-9801RS and RA in the 8 MHz clock lineage: the timing of the PC-9801VM at
-/// 7.991992 MHz with main memory without wait states, the refresh strobe, the wait port 5Fh and
-/// the display memory write floor of the PC-9801VX, RS and RA. The I/O, display memory, open
-/// bus, kanji dot read, interrupt acknowledge and interrupt request timing measured on or fitted
-/// to a PC-9801VM2 is an estimate on these models. The EGC takes the GRCG timing, also an
-/// estimate.
+/// 7.991992 MHz with main memory without wait states, the refresh strobe, the wait port 5Fh, the
+/// display memory write floor of the PC-9801VX, RS and RA, and parallel plane writes. The I/O,
+/// display memory, open bus, kanji dot read, interrupt acknowledge and interrupt request timing
+/// measured on or fitted to a PC-9801VM2 is an estimate on these models. The EGC takes the GRCG
+/// timing, also an estimate.
 const PC9801RS_RA_TIMING: BusTiming = BusTiming {
     main_memory_nanoseconds: NO_WAIT_MAIN_MEMORY_NANOSECONDS,
-    display_memory: PC9801VX_RS_RA_DISPLAY_MEMORY_TIMING,
+    display_memory: PC9801RS_RA_DISPLAY_MEMORY_TIMING,
     wait_port_write_nanoseconds: WAIT_PORT_WRITE_NANOSECONDS,
     refresh: STROBE_REFRESH,
     ..PC9801VM_LOW_SPEED_TIMING
@@ -1543,23 +1556,31 @@ mod tests {
             busy_nanoseconds: 600,
             deferred_start_clocks: 1,
         };
-        let vx_rs_ra_display_memory = DisplayMemoryTiming {
+        let vx_display_memory = DisplayMemoryTiming {
             write_floor_nanoseconds: PC9801VX_RS_RA_WRITE_FLOOR_NANOSECONDS,
             ..vm_high.display_memory
         };
         let vx_high = BusTiming {
             main_memory_nanoseconds: 0,
-            display_memory: vx_rs_ra_display_memory,
+            display_memory: vx_display_memory,
             refresh: strobe_refresh,
             ..vm_high
         };
         let vx_low = BusTiming {
             main_memory_nanoseconds: 0,
-            display_memory: vx_rs_ra_display_memory,
+            display_memory: vx_display_memory,
             refresh: strobe_refresh,
             ..vm_low
         };
         let rs_ra = BusTiming {
+            display_memory: DisplayMemoryTiming {
+                grcg: GrcgDurations {
+                    tdw_write_floor_nanoseconds: [0; GRCG_PLANE_COUNTS],
+                    rmw_write_floor_nanoseconds: [0; GRCG_PLANE_COUNTS],
+                    ..vx_display_memory.grcg
+                },
+                ..vx_display_memory
+            },
             wait_port_write_nanoseconds: 600,
             ..vx_low
         };
@@ -1601,8 +1622,9 @@ mod tests {
     /// Expected duration of a graphics VRAM access of the PC-9821AS and AP.
     const EXPECTED_PC9821_VRAM_NANOSECONDS: u64 = 400;
 
-    /// Expected display memory timing of the PC-9821AS and AP: the GRCG durations of the
-    /// PC-9801VM scaled by 400/1150 and rounded to the nearest nanosecond.
+    /// Expected display memory timing of the PC-9821AS and AP: the TCR read and GRCG write
+    /// durations of the PC-9801VM scaled by 400/1150 and rounded to the nearest nanosecond, and
+    /// no plane floors.
     const EXPECTED_PC9821_DISPLAY_MEMORY_TIMING: DisplayMemoryTiming = DisplayMemoryTiming {
         reads: DisplayMemoryDurations {
             text_ram_nanoseconds: 1_400,
@@ -1617,8 +1639,8 @@ mod tests {
         grcg: GrcgDurations {
             tcr_read_nanoseconds: [781, 781, 1_096, 1_365, 1_663],
             write_nanoseconds: EXPECTED_PC9821_VRAM_NANOSECONDS,
-            tdw_write_floor_nanoseconds: [400, 400, 400, 835, 1_061],
-            rmw_write_floor_nanoseconds: [835, 835, 1_322, 1_843, 2_365],
+            tdw_write_floor_nanoseconds: [0; GRCG_PLANE_COUNTS],
+            rmw_write_floor_nanoseconds: [0; GRCG_PLANE_COUNTS],
         },
         write_floor_nanoseconds: EXPECTED_PC9821_VRAM_NANOSECONDS,
     };
@@ -1952,9 +1974,41 @@ mod tests {
     }
 
     #[test]
+    fn the_plane_count_adds_no_write_floor_from_the_pc9801rs_on() {
+        for machine_model in [
+            MachineModel::PC9801RS,
+            MachineModel::PC9801RA,
+            MachineModel::PC9821AS,
+            MachineModel::PC9821AP,
+        ] {
+            let bus = bus(machine_model, CpuMode::High);
+            let write = BUS_WRITE as usize;
+            let vram_floor = bus.timing_table.display_floor_clocks[write][DISPLAY_VRAM as usize];
+            assert_eq!(
+                bus.timing_table.grcg_floor_clocks[write], [vram_floor; GRCG_TIMING_INDEXES],
+                "{machine_model:?}"
+            );
+        }
+    }
+
+    /// Display memory write floor that outlasts the write cycle of every model.
+    const LONG_WRITE_FLOOR_NANOSECONDS: u64 = 3_000;
+
+    #[test]
     fn each_display_cycle_of_an_instruction_waits_for_the_floor_before_it() {
         for machine_model in [MachineModel::PC9801RA, MachineModel::PC9821AP] {
             let mut bus = bus(machine_model, CpuMode::High);
+            let timing = BusTiming::of_model(machine_model, CpuMode::High);
+            set_bus_timing(
+                &mut bus,
+                BusTiming {
+                    display_memory: DisplayMemoryTiming {
+                        write_floor_nanoseconds: LONG_WRITE_FLOOR_NANOSECONDS,
+                        ..timing.display_memory
+                    },
+                    ..timing
+                },
+            );
             write_grcg_mode(
                 &mut bus,
                 grcg_mode_with_planes(GRCG_MODE_RMW, GRCG_FOUR_PLANES),
@@ -1978,7 +2032,7 @@ mod tests {
             assert_eq!(
                 waits,
                 2 * write_wait + floor_wait as i64,
-                "STOSD {machine_model:?}"
+                "doubleword write {machine_model:?}"
             );
             for _ in 0..3 {
                 start += iteration_clocks + waits as u64;
@@ -1988,7 +2042,7 @@ mod tests {
             }
             assert!(
                 iteration_clocks + waits as u64 >= 2 * floor,
-                "an iteration of REP STOSD takes two floors {machine_model:?}"
+                "a repeated doubleword write takes two floors {machine_model:?}"
             );
         }
     }
