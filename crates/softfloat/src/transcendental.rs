@@ -1598,7 +1598,7 @@ mod tests {
     /// in a u128.
     fn wide_shifted_down(value: Wide, shift: u32) -> u128 {
         assert_eq!(value.0 >> shift, 0);
-        (value.1 >> shift) | (value.0 << (128 - shift))
+        value.0.funnel_shr(value.1, shift)
     }
 
     /// The shift of a significand with the leading exponent `exponent` to units of 2^-67.

@@ -574,7 +574,7 @@ impl<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8> I386<CPU_MODEL, ADDRESS_WIDTH
             let count = self.fetch(bus)? & 0x1F;
             let dst = self.read_rm_dword(modrm, bus)?;
             if count != 0 {
-                let result = (dst << count) | (src >> (32 - count));
+                let result = dst.funnel_shl(src, u32::from(count));
                 self.flags.carry_val = (dst >> (32 - count)) & 1;
                 self.flags.overflow_val = ((result >> 31) & 1) ^ self.flags.carry_val;
                 self.flags.aux_val = 0x10;
@@ -583,27 +583,26 @@ impl<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8> I386<CPU_MODEL, ADDRESS_WIDTH
             }
             self.clk_modrm_word(modrm, Self::timing(3, 2), Self::timing(7, 3), 4);
         } else {
-            let src = self.regs.word(self.reg_word(modrm)) as u32;
+            let src = self.regs.word(self.reg_word(modrm));
             self.decode_rm(modrm, bus)?;
             let count = self.fetch(bus)? & 0x1F;
-            let dst = self.read_rm_word(modrm, bus)? as u32;
+            let dst = self.read_rm_word(modrm, bus)?;
             if count != 0 {
                 let result = if count < 16 {
-                    (((dst << 16) | src) << count) >> 16
+                    dst.funnel_shl(src, u32::from(count))
                 } else {
-                    (src << (count - 16)) | (src >> (32 - count))
-                } & 0xFFFF;
-                self.flags.carry_val = if count < 16 {
-                    (dst >> (16 - count)) & 1
-                } else if count == 16 {
-                    dst & 1
-                } else {
-                    (src >> (32 - count)) & 1
+                    src.rotate_left(u32::from(count) - 16)
                 };
-                self.flags.overflow_val = ((result >> 15) & 1) ^ self.flags.carry_val;
+                let carry = if count <= 16 {
+                    dst >> (16 - count)
+                } else {
+                    src >> (32 - count)
+                };
+                self.flags.carry_val = u32::from(carry & 1);
+                self.flags.overflow_val = u32::from(result >> 15) ^ self.flags.carry_val;
                 self.flags.aux_val = 0x10;
-                self.flags.set_szpf_word(result);
-                self.putback_rm_word(modrm, result as u16, bus)?;
+                self.flags.set_szpf_word(u32::from(result));
+                self.putback_rm_word(modrm, result, bus)?;
             }
             self.clk_modrm_word(modrm, Self::timing(3, 2), Self::timing(7, 3), 2);
         }
@@ -617,7 +616,7 @@ impl<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8> I386<CPU_MODEL, ADDRESS_WIDTH
             let dst = self.get_rm_dword(modrm, bus)?;
             let count = self.regs.byte(ByteReg::CL) & 0x1F;
             if count != 0 {
-                let result = (dst << count) | (src >> (32 - count));
+                let result = dst.funnel_shl(src, u32::from(count));
                 self.flags.carry_val = (dst >> (32 - count)) & 1;
                 self.flags.overflow_val = ((result >> 31) & 1) ^ self.flags.carry_val;
                 self.flags.aux_val = 0x10;
@@ -626,27 +625,25 @@ impl<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8> I386<CPU_MODEL, ADDRESS_WIDTH
             }
             self.clk_modrm_word(modrm, Self::timing(3, 3), Self::timing(7, 4), 4);
         } else {
-            let src = self.regs.word(self.reg_word(modrm)) as u32;
+            let src = self.regs.word(self.reg_word(modrm));
             let dst = self.get_rm_word(modrm, bus)?;
-            let dst = dst as u32;
             let count = self.regs.byte(ByteReg::CL) & 0x1F;
             if count != 0 {
                 let result = if count < 16 {
-                    (((dst << 16) | src) << count) >> 16
+                    dst.funnel_shl(src, u32::from(count))
                 } else {
-                    (src << (count - 16)) | (src >> (32 - count))
-                } & 0xFFFF;
-                self.flags.carry_val = if count < 16 {
-                    (dst >> (16 - count)) & 1
-                } else if count == 16 {
-                    dst & 1
-                } else {
-                    (src >> (32 - count)) & 1
+                    src.rotate_left(u32::from(count) - 16)
                 };
-                self.flags.overflow_val = ((result >> 15) & 1) ^ self.flags.carry_val;
+                let carry = if count <= 16 {
+                    dst >> (16 - count)
+                } else {
+                    src >> (32 - count)
+                };
+                self.flags.carry_val = u32::from(carry & 1);
+                self.flags.overflow_val = u32::from(result >> 15) ^ self.flags.carry_val;
                 self.flags.aux_val = 0x10;
-                self.flags.set_szpf_word(result);
-                self.putback_rm_word(modrm, result as u16, bus)?;
+                self.flags.set_szpf_word(u32::from(result));
+                self.putback_rm_word(modrm, result, bus)?;
             }
             self.clk_modrm_word(modrm, Self::timing(3, 3), Self::timing(7, 4), 2);
         }
@@ -661,7 +658,7 @@ impl<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8> I386<CPU_MODEL, ADDRESS_WIDTH
             let count = self.fetch(bus)? & 0x1F;
             let dst = self.read_rm_dword(modrm, bus)?;
             if count != 0 {
-                let result = (dst >> count) | (src << (32 - count));
+                let result = src.funnel_shr(dst, u32::from(count));
                 self.flags.carry_val = (dst >> (count - 1)) & 1;
                 self.flags.overflow_val = ((result >> 31) ^ (result >> 30)) & 1;
                 self.flags.aux_val = 0x10;
@@ -670,29 +667,26 @@ impl<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8> I386<CPU_MODEL, ADDRESS_WIDTH
             }
             self.clk_modrm_word(modrm, Self::timing(3, 2), Self::timing(7, 3), 4);
         } else {
-            let src = self.regs.word(self.reg_word(modrm)) as u32;
+            let src = self.regs.word(self.reg_word(modrm));
             self.decode_rm(modrm, bus)?;
             let count = self.fetch(bus)? & 0x1F;
-            let dst = self.read_rm_word(modrm, bus)? as u32;
+            let dst = self.read_rm_word(modrm, bus)?;
             if count != 0 {
                 let result = if count < 16 {
-                    (dst >> count) | (src << (16 - count))
+                    src.funnel_shr(dst, u32::from(count))
                 } else {
-                    (src >> (count - 16)) | (src << (32 - count))
-                } & 0xFFFF;
-                self.flags.carry_val = if count <= 16 {
-                    if count == 16 {
-                        (dst >> 15) & 1
-                    } else {
-                        (dst >> (count - 1)) & 1
-                    }
-                } else {
-                    (src >> (count - 17)) & 1
+                    src.rotate_right(u32::from(count) - 16)
                 };
-                self.flags.overflow_val = ((result >> 15) ^ (result >> 14)) & 1;
+                let carry = if count <= 16 {
+                    dst >> (count - 1)
+                } else {
+                    src >> (count - 17)
+                };
+                self.flags.carry_val = u32::from(carry & 1);
+                self.flags.overflow_val = u32::from((result >> 15) ^ (result >> 14)) & 1;
                 self.flags.aux_val = 0x10;
-                self.flags.set_szpf_word(result);
-                self.putback_rm_word(modrm, result as u16, bus)?;
+                self.flags.set_szpf_word(u32::from(result));
+                self.putback_rm_word(modrm, result, bus)?;
             }
             self.clk_modrm_word(modrm, Self::timing(3, 2), Self::timing(7, 3), 2);
         }
@@ -706,7 +700,7 @@ impl<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8> I386<CPU_MODEL, ADDRESS_WIDTH
             let dst = self.get_rm_dword(modrm, bus)?;
             let count = self.regs.byte(ByteReg::CL) & 0x1F;
             if count != 0 {
-                let result = (dst >> count) | (src << (32 - count));
+                let result = src.funnel_shr(dst, u32::from(count));
                 self.flags.carry_val = (dst >> (count - 1)) & 1;
                 self.flags.overflow_val = ((result >> 31) ^ (result >> 30)) & 1;
                 self.flags.aux_val = 0x10;
@@ -715,29 +709,25 @@ impl<const CPU_MODEL: u8, const ADDRESS_WIDTH: u8> I386<CPU_MODEL, ADDRESS_WIDTH
             }
             self.clk_modrm_word(modrm, Self::timing(3, 3), Self::timing(7, 4), 4);
         } else {
-            let src = self.regs.word(self.reg_word(modrm)) as u32;
+            let src = self.regs.word(self.reg_word(modrm));
             let dst = self.get_rm_word(modrm, bus)?;
-            let dst = dst as u32;
             let count = self.regs.byte(ByteReg::CL) & 0x1F;
             if count != 0 {
                 let result = if count < 16 {
-                    (dst >> count) | (src << (16 - count))
+                    src.funnel_shr(dst, u32::from(count))
                 } else {
-                    (src >> (count - 16)) | (src << (32 - count))
-                } & 0xFFFF;
-                self.flags.carry_val = if count <= 16 {
-                    if count == 16 {
-                        (dst >> 15) & 1
-                    } else {
-                        (dst >> (count - 1)) & 1
-                    }
-                } else {
-                    (src >> (count - 17)) & 1
+                    src.rotate_right(u32::from(count) - 16)
                 };
-                self.flags.overflow_val = ((result >> 15) ^ (result >> 14)) & 1;
+                let carry = if count <= 16 {
+                    dst >> (count - 1)
+                } else {
+                    src >> (count - 17)
+                };
+                self.flags.carry_val = u32::from(carry & 1);
+                self.flags.overflow_val = u32::from((result >> 15) ^ (result >> 14)) & 1;
                 self.flags.aux_val = 0x10;
-                self.flags.set_szpf_word(result);
-                self.putback_rm_word(modrm, result as u16, bus)?;
+                self.flags.set_szpf_word(u32::from(result));
+                self.putback_rm_word(modrm, result, bus)?;
             }
             self.clk_modrm_word(modrm, Self::timing(3, 3), Self::timing(7, 4), 2);
         }
