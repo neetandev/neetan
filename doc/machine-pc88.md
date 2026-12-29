@@ -41,19 +41,35 @@ compatible with the N-family modes. The vast majority of PC-88 games will target
 
 ## Platform options
 
-| Option                      | Description                                                | Default           |
-| --------------------------- | ---------------------------------------------------------- | ----------------- |
-| `--boot-mode <MODE>`        | Boot mode: `v1s`, `v1h`, `v2`, `n`, `n80`, `n80sr`         | `v2`              |
-| `--pc88-roms <PATH>`        | Directory with the PC-8801MC ROM set (required)            | -                 |
-| `--monitor <MODE>`          | Monitor timing: `auto`, `15k` (200-line), `24k` (400-line) | `auto`            |
-| `--pc88-memory-wait <MODE>` | Memory wait states: `fast` or `compatible`                 | derives from mode |
-| `--pc88-8mhz-wait <MODE>`   | 8 MHz wait mode: `fast` or `compatible`                    | `fast`            |
-| `--cpu-mode <MODE>`         | CPU speed: `low` or `high`                                 | derives from mode |
+| Option                        | Description                                                | Default           |
+| ----------------------------- | ---------------------------------------------------------- | ----------------- |
+| `--boot-mode <MODE>`          | Boot mode: `v1s`, `v1h`, `v2`, `n`, `n80`, `n80sr`         | `v2`              |
+| `--pc88-roms <PATH>`          | Directory with the PC-8801MC ROM set (required)            | -                 |
+| `--monitor <MODE>`            | Monitor timing: `auto`, `15k` (200-line), `24k` (400-line) | `auto`            |
+| `--pc88-memory-wait <MODE>`   | Memory wait states: `fast` or `compatible`                 | derives from mode |
+| `--pc88-8mhz-wait <MODE>`     | 8 MHz wait mode: `fast` or `compatible`                    | `fast`            |
+| `--pc88-cdrom-bios [on\|off]` | Start in the CD-ROM BIOS                                   | `on`              |
+| `--cpu-mode <MODE>`           | CPU speed: `low` or `high`                                 | derives from mode |
 
 The defaults of `--cpu-mode` and `--pc88-memory-wait` derive from the boot mode: the
 `v1s` and N-family modes (`n`, `n80`, `n80sr`) default to the slower, compatible
 behavior of the machines they emulate, while `v1h` and `v2` keep the fast defaults.
 Pass the flags explicitly to override.
+
+## CD-ROM BIOS
+
+The PC-8801MC starts in its CD-ROM BIOS. The CD-ROM BIOS boots a CD or hands over to
+the N88 ROM. In the N-family modes it hands over to the BASIC ROM of the mode.
+
+Some floppy games from before the PC-8801MC fail after the CD-ROM BIOS ran.
+`--pc88-cdrom-bios off` starts the machine directly in the N88 ROM, or in the BASIC
+ROM of an N-family mode. The CD-ROM drive works with both values. A game that boots
+from its CD needs `on`.
+
+In the modes `v1s`, `v1h`, `v2` and `n80sr`, the STOP key held during a reset skips the
+CD-ROM BIOS once. The mode `n80sr` starts after the release of the key. The modes `n`
+and `n80` do not start while STOP is held and need another reset without the key. The
+`Pause` key of the host is the STOP key. See [Hard reset](controls.md#hard-reset).
 
 ## ROM set
 

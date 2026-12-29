@@ -906,7 +906,7 @@ mod tests {
     use crate::copy::HDD_EXTENSIONS;
 
     /// Keys that exist only in builds with the PC-88 family.
-    const PC88_FEATURE_KEYS: &[&str] = &["pc88-memory-wait", "pc88-8mhz-wait"];
+    const PC88_FEATURE_KEYS: &[&str] = &["pc88-memory-wait", "pc88-8mhz-wait", "pc88-cdrom-bios"];
 
     /// Returns sample values of a number range: both ends and the middle.
     fn number_samples(range: NumberRange) -> Vec<String> {
