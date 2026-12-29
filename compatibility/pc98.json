@@ -325,6 +325,22 @@
       }
     },
     {
+      "title": "Flame Zapper Kotsujin",
+      "title-original": "骨塵",
+      "developer": "CO2-PRO",
+      "publisher": "CO2-PRO",
+      "year": 1996,
+      "genre": "Shooter",
+      "machine": "PC9821AP",
+      "status": "working",
+      "version": "2026.12.15",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
       "title": "Flappy",
       "title-original": "フラッピー",
       "developer": "dB-Soft",
