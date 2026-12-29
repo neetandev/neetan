@@ -25,6 +25,11 @@ const COM_FULL_SEGMENT_STACK_POINTER: u16 = 0xFFFE;
 /// Bytes of the IRET frame that starts a child program.
 const IRET_FRAME_BYTES: u16 = 6;
 
+/// Bytes of the command tail block that EXEC copies into the child PSP. The
+/// copy is independent of the length byte. Some programs pass data behind the
+/// carriage return.
+const COMMAND_TAIL_BLOCK_BYTES: u32 = 128;
+
 /// Offset of the command tail in the shell scratch area.
 pub(crate) const SHELL_SCRATCH_TAIL_OFFSET: u16 = 0x0080;
 
@@ -663,12 +668,10 @@ pub(crate) fn write_child_psp(
 
     let child_base = (child_psp as u32) << 4;
 
-    // Copy command tail: length byte at +0x80, text at +0x81.
-    let tail_len = mem.read_byte(params.cmd_tail_addr);
-    mem.write_byte(child_base + PSP_OFF_CMD_TAIL_LEN, tail_len);
-    for i in 0..128u32.min(tail_len as u32 + 1) {
-        let b = mem.read_byte(params.cmd_tail_addr + 1 + i);
-        mem.write_byte(child_base + PSP_OFF_CMD_TAIL + i, b);
+    // Copy the whole command tail block (128 bytes) to PSP+0x80.
+    for i in 0..COMMAND_TAIL_BLOCK_BYTES {
+        let b = mem.read_byte(params.cmd_tail_addr + i);
+        mem.write_byte(child_base + PSP_OFF_CMD_TAIL_LEN + i, b);
     }
 
     // Copy FCB1 (16 bytes) to PSP+0x5C.
@@ -1796,6 +1799,46 @@ mod tests {
             saved_dta_seg: parent_psp,
             saved_dta_off: 0x0080,
             saved_dta_addr: (u32::from(parent_psp) << 4) | 0x0080,
+        }
+    }
+
+    #[test]
+    fn exec_copies_the_whole_command_tail_block() {
+        const TAIL_ADDRESS: u32 = 0x20000;
+        const CHILD_PSP: u16 = 0x1101;
+        const PSP_END: u32 = 0x100;
+        const PROGRAM_BYTE: u8 = 0x90;
+
+        for tail_length in [0x00, 0x7F, 0xFF] {
+            let dos = NeetanDos::new(crate::DosPlatform::pc98(HleDosVersion::Dos620));
+            let mut mem = MockMemory::with_extended_memory(0x100000, 0);
+            let mut block: [u8; COMMAND_TAIL_BLOCK_BYTES as usize] =
+                core::array::from_fn(|index| index as u8);
+            block[0] = tail_length;
+            block[1] = 0x0D;
+            mem.write_block(TAIL_ADDRESS, &block);
+            let child_base = u32::from(CHILD_PSP) << 4;
+            mem.write_byte(child_base + PSP_END, PROGRAM_BYTE);
+
+            write_child_psp(
+                &mut mem,
+                CHILD_PSP,
+                0x1001,
+                0,
+                0xA000,
+                &ExecParams {
+                    env_seg: 0,
+                    cmd_tail_addr: TAIL_ADDRESS,
+                    fcb1_addr: 0,
+                    fcb2_addr: 0,
+                },
+                &dos.state,
+            );
+
+            let mut child_block = [0u8; COMMAND_TAIL_BLOCK_BYTES as usize];
+            mem.read_block(child_base + PSP_OFF_CMD_TAIL_LEN, &mut child_block);
+            assert_eq!(child_block, block);
+            assert_eq!(mem.read_byte(child_base + PSP_END), PROGRAM_BYTE);
         }
     }
 
