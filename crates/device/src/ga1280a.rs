@@ -1366,6 +1366,10 @@ impl Ga1280a {
                 masked
             };
         }
+        if index == CRTC_INDEX_DISPLAY_START_LOW {
+            let middle = self.state.crtc_registers[CRTC_INDEX_DISPLAY_START_MID];
+            return (middle << 8) | (stored & 0x00FF);
+        }
         stored
     }
 
@@ -1376,8 +1380,13 @@ impl Ga1280a {
         self.state.crtc_write_count += 1;
     }
 
+    /// Writes a CRTC data word. Index 0x30 takes the low 16 bits of the display start. Index 0x31
+    /// holds the high byte of that word.
     fn write_crtc_data_word(&mut self, index: usize, value: u16) {
         self.state.crtc_registers[index] = value;
+        if index == CRTC_INDEX_DISPLAY_START_LOW {
+            self.state.crtc_registers[CRTC_INDEX_DISPLAY_START_MID] = value >> 8;
+        }
         self.update_after_crtc_write();
         self.state.crtc_write_count += 1;
     }
@@ -2010,6 +2019,26 @@ mod tests {
         // HGA64K.DRV uses y * 0200h + x / 2 in 65536-color mode.
         ga.state.plane_mode = Ga1280aPlaneMode::DirectColor16;
         assert_eq!(ga.render_snapshot().display_offset_pixels, 0x020000 * 2);
+    }
+
+    #[test]
+    fn crtc30_word_write_sets_the_low_and_middle_display_start() {
+        let mut ga = Ga1280a::new();
+        assert!(ga.try_write_byte(SELECTOR_CRTC_POP1, 0, 0x30));
+        assert!(ga.try_write_word(SELECTOR_CRTC_POP2, 0, 0xE200));
+        assert!(ga.try_write_byte(SELECTOR_CRTC_POP1, 0, 0x32));
+        assert!(ga.try_write_word(SELECTOR_CRTC_POP2, 0, 0x00FF));
+        assert_eq!(ga.render_snapshot().display_offset_pixels, 0xFF_E200 * 4);
+
+        assert!(ga.try_write_byte(SELECTOR_CRTC_POP1, 0, 0x31));
+        assert!(ga.try_write_byte(SELECTOR_CRTC_POP2, 0, 0x12));
+        assert!(ga.try_write_byte(SELECTOR_CRTC_POP1, 0, 0x30));
+        assert_eq!(ga.try_read_word(SELECTOR_CRTC_POP2, 0), Some(0x1200));
+        assert_eq!(ga.render_snapshot().display_offset_pixels, 0xFF_1200 * 4);
+
+        assert!(ga.try_write_byte(SELECTOR_CRTC_POP2, 1, 0x34));
+        assert_eq!(ga.try_read_byte(SELECTOR_CRTC_POP2, 1), Some(0x34));
+        assert_eq!(ga.render_snapshot().display_offset_pixels, 0xFF_3400 * 4);
     }
 
     #[test]
