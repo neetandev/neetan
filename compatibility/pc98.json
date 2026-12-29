@@ -394,6 +394,22 @@
       }
     },
     {
+      "title": "Guardian Recall: Shugojuu Shoukan",
+      "title-original": "ガーディアンリコール 守護獣召喚",
+      "developer": "Agumix",
+      "publisher": "Agumix",
+      "year": 1996,
+      "genre": "Strategy",
+      "machine": "PC9821AP",
+      "status": "working",
+      "version": "2026.12.15",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
       "title": "Highway Star",
       "title-original": "ハイウェイスター",
       "developer": "Mark Flint",
