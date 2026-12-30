@@ -109,6 +109,22 @@
       }
     },
     {
+      "title": "Cal Gaiden: Tiny Steps Behind the Cal",
+      "title-original": "CAL外伝 タイニィステップ",
+      "developer": "Birdy Soft",
+      "publisher": "Birdy Soft",
+      "year": 1993,
+      "genre": "Adventure",
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.16",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
       "title": "Chaos Angels",
       "title-original": "カオスエンジェルズ",
       "developer": "ASCII",
