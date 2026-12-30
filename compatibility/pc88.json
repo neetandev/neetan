@@ -40,6 +40,21 @@
       "version": "2026.12.7"
     },
     {
+      "title": "Fire Hawk: Thexder - The Second Contact",
+      "title-original": "ファイアーホーク テグザー2",
+      "developer": "Game Arts",
+      "publisher": "Game Arts",
+      "year": 1989,
+      "genre": "Shooter",
+      "notes": {
+        "en": "Saving needs a user disk. FORMAT in the SYSTEM menu makes one on a blank disk in drive 2.",
+        "ja": "セーブにはユーザーディスクが必要です。SYSTEMメニューの「FORMAT」で、ドライブ2のブランクディスクに作成できます"
+      },
+      "machine": "PC8801MC",
+      "status": "working",
+      "version": "2026.12.16"
+    },
+    {
       "title": "Genghis Khan",
       "title-original": "蒼き狼と白き牝鹿・ジンギスカン",
       "developer": "Koei",
