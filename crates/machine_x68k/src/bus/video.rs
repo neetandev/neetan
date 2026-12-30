@@ -31,6 +31,9 @@ const CRTC_HORIZONTAL_TOTAL_REGISTER: usize = 0;
 /// Index of the CRTC vertical total register R4.
 const CRTC_VERTICAL_TOTAL_REGISTER: usize = 4;
 
+/// Offset of the operation port in the CRTC address window.
+const CRTC_OPERATION_PORT_OFFSET: u32 = 0x0480;
+
 /// Standard CRTMOD horizontal display for a horizontal total (R00 + 1).
 ///
 /// Games shrink and shift their display window by moving the back-porch end
@@ -80,7 +83,7 @@ impl<T: TraceSink> X68kBus<T> {
                 let offset = (address - 0xE80000) & 0x07FF;
                 if offset < 0x30 {
                     Ok(self.crtc.read_register((offset >> 1) as usize))
-                } else if offset >= 0x480 {
+                } else if offset >= CRTC_OPERATION_PORT_OFFSET {
                     Ok(self.crtc.read_operation())
                 } else {
                     // CRTC hole
@@ -127,7 +130,7 @@ impl<T: TraceSink> X68kBus<T> {
                     if change.clock {
                         self.crtc_remainder = 0;
                     }
-                } else if offset >= 0x480 {
+                } else if offset >= CRTC_OPERATION_PORT_OFFSET {
                     self.crtc.write_operation(value);
                 }
             }
@@ -427,6 +430,12 @@ impl<T: TraceSink> X68kBus<T> {
             }),
         );
     }
+}
+
+/// Returns whether a CRTC address selects the upper byte of the operation
+/// port, which holds no control bits.
+pub(super) const fn is_operation_port_upper_byte(address: u32) -> bool {
+    address & 0x07FF >= CRTC_OPERATION_PORT_OFFSET && address & 1 == 0
 }
 
 /// Converts a CRTC beam position to the number of completed visible pixels.
@@ -845,6 +854,31 @@ mod tests {
             0
         );
         assert_eq!(bus.graphic_vram[0], 0x1234);
+    }
+
+    /// The word and byte writes happen in the vertical blanking period.
+    #[test]
+    fn a_withdrawn_high_speed_clear_keeps_the_graphic_vram() {
+        let mut bus = bus(X68kModel::X68000);
+        let supervisor = M68000FunctionCode::SupervisorData;
+        program_copy_display(&mut bus);
+        bus.crtc.write_register(21, 0x010F);
+        bus.graphic_vram[0] = 0xFFFF;
+        advance_to_raster(&mut bus, 2);
+        bus.m68000_write(access(0xE80480, M68000AccessSize::Word, supervisor), 0x010F)
+            .unwrap();
+        bus.m68000_write(access(0xE80480, M68000AccessSize::Word, supervisor), 0x0000)
+            .unwrap();
+        advance_to_raster(&mut bus, 1);
+        assert_eq!(bus.graphic_vram[0], 0xFFFF);
+
+        advance_to_raster(&mut bus, 2);
+        bus.m68000_write(access(0xE80481, M68000AccessSize::Byte, supervisor), 0x0002)
+            .unwrap();
+        bus.m68000_write(access(0xE80480, M68000AccessSize::Byte, supervisor), 0x0000)
+            .unwrap();
+        advance_to_raster(&mut bus, 1);
+        assert_eq!(bus.graphic_vram[0], 0);
     }
 
     #[test]

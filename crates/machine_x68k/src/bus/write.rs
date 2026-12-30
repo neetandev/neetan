@@ -5,7 +5,7 @@ use device::{mc68901_mfp::MC68901_CLOCK_HZ, rp5c15_rtc::RP5C15_CLOCK_HZ};
 
 use super::{
     X68kBus, X68kRegion, enhanced_register_index, is_lower_lane_register_region,
-    is_word_device_region,
+    is_word_device_region, video::is_operation_port_upper_byte,
 };
 use crate::clock::cycle_to_tick;
 
@@ -56,6 +56,7 @@ impl<T: TraceSink> X68kBus<T> {
                 self.catch_up_video();
                 self.write_text_vram_byte(address, value);
             }
+            X68kRegion::Crtc if is_operation_port_upper_byte(address) => {}
             X68kRegion::Crtc | X68kRegion::Palette | X68kRegion::VideoController => {
                 let aligned = address & !1;
                 let old = self.read_device_word(aligned, region)?;
