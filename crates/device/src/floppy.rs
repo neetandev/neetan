@@ -44,9 +44,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use backend::FloppyBackend;
+use backend::{FloppyBackend, is_permission_error};
 pub use blank::{FloppyContainer, blank_floppy_image_bytes};
-use common::error;
+use common::{error, info};
 pub use d88::{D88Disk, D88Error, D88MediaType, D88Sector};
 pub use geometry::FloppyGeometry;
 pub use msx_dsk::{MsxDskError, MsxDskGeometry};
@@ -757,8 +757,9 @@ impl MountedFloppy {
     }
 
     /// Constructs a new mount. If `path` is `None` or the file cannot be
-    /// opened for write, writes only land in memory.
-    pub fn new(image: FloppyImage, path: Option<PathBuf>) -> Self {
+    /// opened for write, writes only land in memory. A file without write
+    /// permission gives a write-protected disk.
+    pub fn new(mut image: FloppyImage, path: Option<PathBuf>) -> Self {
         let structure = [floppy_format_tag(image.format)];
         let source_path = path.as_deref().map(save_state::MediaSourcePath::from_path);
         let identity = match source_path.as_ref() {
@@ -776,10 +777,18 @@ impl MountedFloppy {
         let backend = path.and_then(|p| match FloppyBackend::open(p.clone()) {
             Ok(b) => Some(b),
             Err(err) => {
-                error!(
-                    "Failed to open floppy {} for write-through: {err}",
-                    p.display()
-                );
+                if is_permission_error(&err) {
+                    info!(
+                        "Floppy image {} is read-only. The disk is write-protected",
+                        p.display()
+                    );
+                    image.write_protected = true;
+                } else {
+                    error!(
+                        "Failed to open floppy {} for write-through: {err}",
+                        p.display()
+                    );
+                }
                 unwritable_path = Some((p, err.to_string()));
                 None
             }
@@ -2268,6 +2277,7 @@ mod tests {
         let mut mounted =
             mounted_from_backing(image, common::MediaBacking::WriteThrough(path.clone()));
         assert!(!mounted.is_read_only());
+        assert!(!mounted.image().write_protected);
 
         let pattern = [0x42u8; 256];
         assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &pattern, false));
@@ -2506,6 +2516,7 @@ mod tests {
         let file = TemporaryFile::new("floppy_test", "image.d88.gz", &compressed);
         with_locked_folder(&file, || {
             let mut mounted = mount_file(&file);
+            assert!(mounted.image().write_protected);
             assert_eq!(mounted.flush(), Ok(()));
             assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &[0x42; 256], false));
             let error = mounted.flush().expect_err("the folder is locked");
@@ -2519,31 +2530,68 @@ mod tests {
         assert_eq!(std::fs::read(file.path()).unwrap(), compressed);
     }
 
+    /// Verifies that a read-only host file gives a write-protected disk, and that the disk takes
+    /// writes again after a new mount of the writable file.
+    #[test]
+    fn a_read_only_host_file_gives_a_write_protected_disk() {
+        for (name, bytes) in read_only_test_files() {
+            let file = TemporaryFile::new("floppy_test", name, &bytes);
+            let mount = || {
+                let image = FloppyImage::from_d88_bytes(&build_minimal_d88(0x00)).unwrap();
+                MountedFloppy::new(image, Some(file.path().to_path_buf()))
+            };
+            with_read_only_file(&file, || {
+                let mounted = mount();
+                assert!(mounted.image().write_protected, "{name}");
+                assert_eq!(mounted.close(), Ok(()), "{name}");
+            });
+            assert!(!mount().image().write_protected, "{name}");
+            assert_eq!(std::fs::read(file.path()).unwrap(), bytes, "{name}");
+        }
+    }
+
     /// Verifies that the changes to a read-only host file make the flush fail and
     /// leave the file as it was.
     #[test]
     fn a_read_only_host_file_makes_the_flush_fail() {
-        let original = build_minimal_d88(0x00);
-        let compressed = Compression::Gzip.compress(&original).unwrap();
-        for (name, bytes) in [("image.d88", &original), ("image.d88.gz", &compressed)] {
-            check_flush_to_a_read_only_file(name, bytes, &original);
+        for (name, bytes) in read_only_test_files() {
+            let file = TemporaryFile::new("floppy_test", name, &bytes);
+            with_read_only_file(&file, || check_flush_to_a_read_only_file(file.path()));
+            assert_eq!(std::fs::read(file.path()).unwrap(), bytes, "{name}");
         }
     }
 
-    /// Checks the flush to the read-only file `name` with the content `bytes` and the image
-    /// `original`.
-    fn check_flush_to_a_read_only_file(name: &str, bytes: &[u8], original: &[u8]) {
-        let file = TemporaryFile::new("floppy_test", name, bytes);
-        let path = file.path().to_path_buf();
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    /// Returns the names and the contents of a plain and a compressed image file.
+    fn read_only_test_files() -> [(&'static str, Vec<u8>); 2] {
+        let plain = build_minimal_d88(0x00);
+        let compressed = Compression::Gzip.compress(&plain).unwrap();
+        [("image.d88", plain), ("image.d88.gz", compressed)]
+    }
+
+    /// Runs `action` while `file` is read-only. A system that does not enforce this skips the
+    /// action.
+    fn with_read_only_file(file: &TemporaryFile, action: impl FnOnce()) {
+        let original = std::fs::metadata(file.path()).unwrap().permissions();
+        let mut permissions = original.clone();
         permissions.set_readonly(true);
-        std::fs::set_permissions(&path, permissions.clone()).unwrap();
-        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
-            return;
+        std::fs::set_permissions(file.path(), permissions).unwrap();
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(file.path())
+            .is_err()
+        {
+            action();
         }
-        let image = FloppyImage::from_d88_bytes(original).unwrap();
-        let mut mounted =
-            mounted_from_backing(image, common::MediaBacking::WriteThrough(path.clone()));
+        std::fs::set_permissions(file.path(), original).unwrap();
+    }
+
+    /// Checks the flush of a changed disk to the read-only file at `path`.
+    fn check_flush_to_a_read_only_file(path: &Path) {
+        let image = FloppyImage::from_d88_bytes(&build_minimal_d88(0x00)).unwrap();
+        let mut mounted = mounted_from_backing(
+            image,
+            common::MediaBacking::WriteThrough(path.to_path_buf()),
+        );
         assert!(mounted.flush().is_ok());
 
         assert!(mounted.write_sector_data(0, 0, 0, 1, 1, &[0x42u8; 256], false));
@@ -2559,10 +2607,5 @@ mod tests {
         assert!(message.ends_with(". Its changes are lost"), "{message}");
         #[cfg(unix)]
         assert!(message.contains("Permission denied"), "{message}");
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-
-        #[allow(clippy::permissions_set_readonly_false)]
-        permissions.set_readonly(false);
-        std::fs::set_permissions(&path, permissions).unwrap();
     }
 }

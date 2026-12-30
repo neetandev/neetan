@@ -34,7 +34,19 @@ selects the compression. The ending before it selects the image format, for exam
 
 The emulator decompresses the image when it inserts the disk and keeps all writes in memory.
 It compresses the image and replaces the file when a disk is swapped or ejected, at a hard
-reset and at the end of the game. An unchanged image keeps its file.
+reset and at the end of the game.
+
+### Write protection
+
+The emulator inserts a read-only floppy image file as a write-protected disk. This works for
+every format and for compressed images. These commands make an image file read-only:
+
+```bash
+chmod a-w game.hdm     # Linux and macOS
+attrib +r game.hdm     # Windows
+```
+
+The D88 and NFD formats also store a write protection of their own in the image.
 
 ## CD-ROM disc image formats
 

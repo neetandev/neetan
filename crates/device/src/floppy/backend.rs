@@ -102,7 +102,7 @@ impl FloppyBackend {
 }
 
 /// Returns whether `error` comes from missing permissions or a read-only file system.
-fn is_permission_error(error: &io::Error) -> bool {
+pub(super) fn is_permission_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
