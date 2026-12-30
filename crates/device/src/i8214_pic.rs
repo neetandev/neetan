@@ -7,9 +7,10 @@
 //!
 //! Two I/O ports drive it: port 0xE4 sets the priority threshold (only requests
 //! at levels below the written value are eligible), and port 0xE6 sets the
-//! low-three-source enable mask. Accepting an interrupt sets an internal
-//! interrupt-disable latch that blocks further requests until port 0xE4 is
-//! written again, matching the device's interrupt-disable flip-flop.
+//! low-three-source enable mask. Unmasking a source discards the request that it
+//! latched before. Accepting an interrupt sets an internal interrupt-disable
+//! latch that blocks further requests until port 0xE4 is written again, matching
+//! the device's interrupt-disable flip-flop.
 
 use std::ops::{Deref, DerefMut};
 
@@ -133,7 +134,8 @@ impl I8214Pic {
     }
 
     /// Writes the source enable mask (port 0xE6): bit 0 unmasks CLOCK, bit 1
-    /// VRTC, bit 2 RXRDY. Levels 3-7 stay enabled.
+    /// VRTC, bit 2 RXRDY. Levels 3-7 stay enabled. A source that changes from
+    /// masked to unmasked loses its pending request.
     pub fn write_mask(&mut self, value: u8) {
         let mut mask = ALWAYS_ENABLED_LEVELS;
         if value & MASK_BIT_CLOCK != 0 {
@@ -145,6 +147,8 @@ impl I8214Pic {
         if value & MASK_BIT_RXRDY != 0 {
             mask |= 1 << LEVEL_RXRDY;
         }
+        let newly_enabled = mask & !self.state.enable_mask;
+        self.state.request &= !newly_enabled;
         self.state.enable_mask = mask;
     }
 
@@ -222,10 +226,37 @@ mod tests {
         pic.set_request(LEVEL_CLOCK);
         assert!(!pic.has_pending_irq());
 
-        // Request stays latched; unmasking reveals it.
         pic.write_mask(MASK_BIT_CLOCK);
+        pic.set_request(LEVEL_CLOCK);
         assert!(pic.has_pending_irq());
         assert_eq!(pic.acknowledge().vector, LEVEL_CLOCK * 2);
+    }
+
+    #[test]
+    fn unmasking_discards_the_pending_request() {
+        let mut pic = enabled_all();
+        pic.set_request(LEVEL_CLOCK);
+        pic.write_mask(0);
+        pic.set_request(LEVEL_VRTC);
+
+        pic.write_mask(MASK_BIT_CLOCK | MASK_BIT_VRTC);
+        assert!(!pic.has_pending_irq());
+
+        pic.set_request(LEVEL_VRTC);
+        assert_eq!(pic.acknowledge().vector, LEVEL_VRTC * 2);
+    }
+
+    #[test]
+    fn mask_rewrite_keeps_requests_of_unmasked_sources() {
+        let mut pic = enabled_all();
+        pic.write_mask(MASK_BIT_CLOCK);
+        pic.set_request(LEVEL_CLOCK);
+        pic.set_request(LEVEL_INT4);
+
+        pic.write_mask(MASK_BIT_CLOCK | MASK_BIT_VRTC);
+        assert_eq!(pic.acknowledge().vector, LEVEL_CLOCK * 2);
+        pic.write_priority(PRIORITY_ALL);
+        assert_eq!(pic.acknowledge().vector, LEVEL_INT4 * 2);
     }
 
     #[test]
