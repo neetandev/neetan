@@ -495,7 +495,7 @@ pub struct Pc9801Bus<T: TraceSink = NoTrace> {
     floppy_drives: [[FloppyDrive; 4]; 2],
     /// Execution phase sequencers of the 1MB and the 640KB FDC interface.
     fdc_sequencers: [FdcSequencer; 2],
-    /// Interfaces whose interrupt the scheduled FDC interrupt event delivers.
+    /// Interfaces with a due or scheduled interrupt of the ready polling.
     /// Bit 0 is the 1 MB and bit 1 the 640 KB interface.
     fdc_interrupt_interfaces: u8,
     /// PC-9801-09-style 640KB FDD BIOS HLE extension.

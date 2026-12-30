@@ -248,15 +248,17 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Delivers the Seek End statuses that waited for the controller to turn
-    /// idle and raises the interrupt for them.
+    /// idle and raises the interrupt for them. An interrupt that became due
+    /// during the last command follows.
     pub(super) fn deliver_waiting_fdc_statuses(&mut self, interface: u8) {
         let fdc = self.floppy.interface_fdc_mut(interface);
-        if fdc.state.phase == FdcPhase::Idle
-            && fdc.has_waiting_drive_status()
-            && fdc.release_waiting_drive_statuses()
-        {
+        if fdc.state.phase != FdcPhase::Idle {
+            return;
+        }
+        if fdc.has_waiting_drive_status() && fdc.release_waiting_drive_statuses() {
             self.raise_fdc_ready_change_interrupt(interface);
         }
+        self.deliver_due_fdc_interrupt(interface);
     }
 
     /// Writes the control port of an interface. The reset signal goes to the

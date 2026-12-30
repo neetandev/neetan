@@ -1,7 +1,7 @@
 use device::{
     floppy_drive::{FloppyDrive, disk_access::nanoseconds_to_clock_cycle},
     floppy_presence::FloppyPresence,
-    upd765a_fdc::FloppyController,
+    upd765a_fdc::{FdcPhase, FloppyController},
 };
 
 use crate::{
@@ -157,18 +157,33 @@ impl<T: TraceSink> Pc9801Bus<T> {
     }
 
     /// Delivers the interrupts of the interfaces whose ready polling reported a
-    /// change.
+    /// change. The INT output is inactive during a command. An interrupt that
+    /// falls into a command stays due until the controller is idle.
     pub(super) fn handle_fdc_interrupt(&mut self) {
         let interfaces = std::mem::take(&mut self.fdc_interrupt_interfaces);
         for interface in 0..FDC_INTERFACES {
-            if interfaces & (1 << interface) != 0
-                && self
-                    .floppy
-                    .interface_fdc_mut(interface)
-                    .take_interrupt_pending()
-            {
-                self.raise_pic_irq(FloppyController::interface_irq_line(interface));
+            if interfaces & (1 << interface) == 0 {
+                continue;
             }
+            let fdc = self.floppy.interface_fdc_mut(interface);
+            if !fdc.drive_status_pending() {
+                continue;
+            }
+            if fdc.state.phase == FdcPhase::Idle {
+                self.raise_pic_irq(FloppyController::interface_irq_line(interface));
+            } else {
+                self.fdc_interrupt_interfaces |= 1 << interface;
+            }
+        }
+    }
+
+    /// Delivers an interrupt that became due during a command. The controller is
+    /// idle again.
+    pub(super) fn deliver_due_fdc_interrupt(&mut self, interface: u8) {
+        if self.fdc_interrupt_interfaces & (1 << interface) != 0
+            && !self.scheduler.is_scheduled(Event98::FdcInterrupt)
+        {
+            self.handle_fdc_interrupt();
         }
     }
 }
@@ -367,6 +382,69 @@ mod tests {
 
         bus.set_current_cycle(arrival + 2000);
         assert!(!bus.has_irq());
+    }
+
+    #[test]
+    fn a_ready_change_interrupt_waits_for_the_end_of_a_command() {
+        for is_1mb in [true, false] {
+            let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9801VM, CpuMode::High, 48000);
+            initialize_pics(&mut bus);
+            let (media, control_port, data_port, slave_mask, vector) = if is_1mb {
+                (0x03, 0x94, 0x92, 0xF7, FDC_1MB_VECTOR)
+            } else {
+                (0x00, 0xCC, 0xCA, 0xFB, FDC_640K_VECTOR)
+            };
+            bus.io_write_byte(0x0A, slave_mask);
+            bus.io_write_byte(0xBE, media);
+            bus.insert_floppy(0, disk(0x55), None);
+            bus.io_write_byte(control_port, FDC_CONTROL_WITHOUT_FORCED_READY);
+            bus.set_current_cycle(SWAP_CYCLE);
+            drain_fdc_interrupt_statuses(&mut bus, data_port);
+
+            bus.io_write_byte(data_port, 0x04);
+            bus.eject_floppy(0);
+            bus.io_write_byte(data_port, 0x00);
+            assert_eq!(bus.io_read_byte(data_port) & ST3_READY, 0);
+
+            bus.io_write_byte(data_port, 0x04);
+            bus.set_current_cycle(SWAP_CYCLE + 1000);
+            assert!(!bus.has_irq(), "INT is inactive during the command");
+            bus.io_write_byte(data_port, 0x00);
+            assert!(!bus.has_irq(), "INT is inactive before the result is read");
+            assert_eq!(bus.io_read_byte(data_port) & ST3_READY, 0);
+            assert!(bus.has_irq(), "the idle controller raises INT");
+            let service = if is_1mb {
+                service_fdc_interrupt
+            } else {
+                service_fdc_640k_interrupt
+            };
+            assert_eq!(service(&mut bus), (vector, ST0_NOT_READY_CHANGE));
+            bus.set_current_cycle(SWAP_CYCLE + 2000);
+            assert!(!bus.has_irq(), "the change interrupts once");
+        }
+    }
+
+    #[test]
+    fn a_ready_change_interrupt_waits_for_the_result_of_a_sense() {
+        let mut bus = Pc9801Bus::<NoTrace>::new(MachineModel::PC9821AP, CpuMode::High, 48000);
+        initialize_pics(&mut bus);
+        bus.insert_floppy(0, disk(0x55), None);
+        bus.insert_floppy(1, disk(0x55), None);
+        bus.set_current_cycle(SWAP_CYCLE);
+        drain_fdc_interrupt_statuses(&mut bus, 0x92);
+
+        bus.eject_floppy(0);
+        bus.eject_floppy(1);
+        bus.io_write_byte(0x92, 0x08);
+        bus.set_current_cycle(SWAP_CYCLE + 1000);
+        assert_eq!(bus.io_read_byte(0x92), ST0_NOT_READY_CHANGE);
+        assert!(!bus.has_irq(), "INT is inactive before the result is read");
+        bus.io_read_byte(0x92);
+        assert!(bus.has_irq(), "the idle controller raises INT");
+        assert_eq!(
+            service_fdc_interrupt(&mut bus),
+            (FDC_1MB_VECTOR, ST0_NOT_READY_CHANGE | 0x01)
+        );
     }
 
     /// Asserts that a swap of `old` for `new` in drive 0 reports the removal and
