@@ -168,6 +168,21 @@
       "version": "2026.12.16"
     },
     {
+      "title": "Veigues: Tactical Gladiator",
+      "title-original": "ヴェイグス",
+      "developer": "Game Arts",
+      "publisher": "Game Arts",
+      "year": 1988,
+      "genre": "Shooter",
+      "notes": {
+        "en": "Disk 1 plays the opening. The game starts with Disk 2 in drive 1 and Disk 3 in drive 2.",
+        "ja": "Disk 1でオープニングが流れます。ゲームはドライブ1にDisk 2、ドライブ2にDisk 3を入れて起動します"
+      },
+      "machine": "PC8801MC",
+      "status": "working",
+      "version": "2026.12.16"
+    },
+    {
       "title": "Xanadu",
       "title-original": "ザナドゥ",
       "developer": "Nihon Falcom",
