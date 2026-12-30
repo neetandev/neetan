@@ -898,6 +898,21 @@
       }
     },
     {
+      "title": "Super Depth",
+      "title-original": "スーパーデプス",
+      "developer": "Bio_100%",
+      "year": 1991,
+      "genre": "Shooter",
+      "machine": "PC9801VX",
+      "status": "working",
+      "version": "2026.12.16",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      }
+    },
+    {
       "title": "Tamashii no Mon - Dante Shinkyoku yori",
       "title-original": "魂の門 ダンテ「神曲」より",
       "developer": "Koei",
