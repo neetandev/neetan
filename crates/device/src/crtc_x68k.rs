@@ -189,13 +189,13 @@ impl CrtcX68k {
         self.operation
     }
 
-    /// Writes the operation port, holding the raster-copy switch and arming
-    /// the high-speed clear. The unimplemented image input never latches.
+    /// Writes the operation port, holding the raster-copy switch and the
+    /// high-speed clear request. A cleared request bit withdraws a request
+    /// that still waits for display start. A clear in progress runs to its
+    /// end. The unimplemented image input never latches.
     pub fn write_operation(&mut self, value: u16) {
         self.operation = value & 0x0008 | self.operation & 0x0002;
-        if value & 0x0002 != 0 {
-            self.high_speed_clear_armed = true;
-        }
+        self.high_speed_clear_armed = value & 0x0002 != 0;
     }
 
     /// Returns whether a high-speed clear is armed and waits for display start.
@@ -670,6 +670,21 @@ mod tests {
         crtc.complete_high_speed_clear();
         assert!(!crtc.high_speed_clear_active());
         assert_eq!(crtc.read_operation(), 0);
+    }
+
+    #[test]
+    fn a_cleared_request_bit_withdraws_only_a_pending_high_speed_clear() {
+        let mut crtc = CrtcX68k::new();
+        crtc.write_operation(0x010F);
+        assert!(crtc.high_speed_clear_requested());
+        crtc.write_operation(0x0008);
+        assert!(!crtc.high_speed_clear_requested());
+        assert_eq!(crtc.read_operation(), 0x0008);
+        crtc.write_operation(0x0002);
+        crtc.begin_high_speed_clear();
+        crtc.write_operation(0x0000);
+        assert!(crtc.high_speed_clear_active());
+        assert_eq!(crtc.read_operation(), 0x0002);
     }
 
     #[test]
