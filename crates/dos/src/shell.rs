@@ -391,6 +391,7 @@ impl Shell {
             Box::new(commands::cd::Cd),
             Box::new(commands::set::Set),
             Box::new(commands::path::PathCommand),
+            Box::new(commands::pause::Pause),
             Box::new(commands::prompt::Prompt),
             Box::new(commands::copy::Copy),
             Box::new(commands::date::Date),
@@ -715,7 +716,7 @@ impl Shell {
                 }
             }
             ShellPhase::ExecutingCommand(mut cmd) => {
-                if !guest_resources_ready(state, self.step_drives) {
+                if !cmd.waits_for_key() && !guest_resources_ready(state, self.step_drives) {
                     self.phase = ShellPhase::ExecutingCommand(cmd);
                     return;
                 }
@@ -736,6 +737,12 @@ impl Shell {
                             d.drain(..ri.position);
                             d
                         });
+                        if cmd.waits_for_key()
+                            && let Some(spec) = self.current_redirect.take()
+                            && let Some(data) = self.redirect_buffer.take()
+                        {
+                            write_redirect_to_file(state, io, disk, &data, &spec);
+                        }
                         ShellPhase::ExecutingCommand(cmd)
                     }
                     StepResult::Done(code) => {

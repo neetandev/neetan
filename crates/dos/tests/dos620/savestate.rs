@@ -73,6 +73,7 @@ fn every_builtin_command_restores_from_an_active_save_point() {
         (b"CD /?", "CD"),
         (b"SET /?", "SET"),
         (b"PATH /?", "PATH"),
+        (b"PAUSE /?", "PAUSE"),
         (b"COPY /?", "COPY"),
         (b"DATE /?", "DATE"),
         (b"DEL /?", "DEL"),
@@ -114,6 +115,27 @@ fn every_builtin_command_restores_from_an_active_save_point() {
             "{expected_name} did not replay exactly"
         );
     }
+}
+
+#[test]
+fn pause_restores_while_it_waits_for_a_key() {
+    let mut machine = boot_hle();
+    start_command_at_save_point(&mut machine, b"PAUSE", "PAUSE");
+    machine.run_for(COMMAND_COMPLETION_CYCLES);
+    let save_point = machine.capture_state().unwrap();
+    assert_eq!(machine.bus.hle_active_command_name(), Some("PAUSE"));
+
+    type_string(&mut machine.bus, b" ");
+    machine.run_for(COMMAND_COMPLETION_CYCLES);
+    assert_eq!(machine.bus.hle_active_command_name(), None);
+    let expected = machine.capture_state().unwrap();
+
+    machine.restore_state(&save_point).unwrap();
+    assert_eq!(machine.bus.hle_active_command_name(), Some("PAUSE"));
+    type_string(&mut machine.bus, b" ");
+    machine.run_for(COMMAND_COMPLETION_CYCLES);
+    let replayed = machine.capture_state().unwrap();
+    assert_eq!(replayed.payload(), expected.payload());
 }
 
 #[test]

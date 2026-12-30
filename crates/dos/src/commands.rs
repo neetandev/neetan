@@ -23,6 +23,7 @@ pub mod md;
 pub mod mem;
 pub mod more;
 pub mod path;
+pub mod pause;
 pub mod prompt;
 pub mod rd;
 pub mod rem;
@@ -107,6 +108,12 @@ pub(crate) trait RunningCommand: RunningCommandObject + Send {
         io: &mut IoAccess,
         disk: &mut dyn DriveIo,
     ) -> StepResult;
+
+    /// Returns true while the command does nothing but wait for a key. Its
+    /// next steps access no drive and its output so far is complete.
+    fn waits_for_key(&self) -> bool {
+        false
+    }
 }
 
 impl Clone for Box<dyn RunningCommand> {
@@ -150,6 +157,8 @@ pub(crate) fn running_command_name(command: &dyn RunningCommand) -> &'static str
         "MORE"
     } else if command.is::<path::RunningPath>() {
         "PATH"
+    } else if command.is::<pause::RunningPause>() {
+        "PAUSE"
     } else if command.is::<prompt::RunningPrompt>() {
         "PROMPT"
     } else if command.is::<rd::RunningRd>() {
@@ -204,6 +213,7 @@ impl save_state::StateEncode for Box<dyn RunningCommand> {
             || encode_command::<xcopy::RunningXcopy>(command, 23, output)
             || encode_command::<crate::shell::batch::WaitingForChildCommand>(command, 24, output)
             || encode_command::<prompt::RunningPrompt>(command, 25, output)
+            || encode_command::<pause::RunningPause>(command, 26, output)
         {
             return;
         }
@@ -264,6 +274,7 @@ impl save_state::StateDecode for Box<dyn RunningCommand> {
             23 => decode_command!(xcopy::RunningXcopy),
             24 => decode_command!(crate::shell::batch::WaitingForChildCommand),
             25 => decode_command!(prompt::RunningPrompt),
+            26 => decode_command!(pause::RunningPause),
             _ => Err(save_state::StateDecodeError::InvalidTag),
         }
     }

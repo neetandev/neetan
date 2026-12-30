@@ -871,6 +871,59 @@ fn batch_pause_redirected_to_nul_hides_message() {
 }
 
 #[test]
+fn batch_pause_redirected_to_the_console_shows_message_before_the_key() {
+    let mut machine = boot_with_batch_file(b"@ECHO OFF\r\nPAUSE > CON\r\nECHO AFTER\r\n");
+    prepare_test_batch(&mut machine);
+    type_string(&mut machine.bus, b"TEST\r");
+
+    run_until_screen_contains(
+        &mut machine,
+        "Press",
+        "PAUSE > CON should display its message while it waits",
+    );
+    assert_screen_lacks(&machine, "AFTER", "PAUSE > CON should wait for a key");
+    submit_command(&mut machine, b" ");
+
+    assert_screen_contains(&machine, "AFTER", "batch should continue after PAUSE > CON");
+}
+
+#[test]
+fn batch_pause_discards_waiting_keys() {
+    let mut machine = boot_with_batch_file(b"@ECHO OFF\r\nPAUSE\r\nECHO AFTER\r\n");
+    prepare_test_batch(&mut machine);
+    type_string(&mut machine.bus, b"TEST\r  ");
+
+    run_until_screen_contains(&mut machine, "Press", "PAUSE should display its message");
+    machine.run_for(20_000_000);
+    assert_screen_lacks(&machine, "AFTER", "PAUSE should wait for a new key");
+    submit_command(&mut machine, b" ");
+
+    assert_screen_contains(&machine, "AFTER", "batch should continue after a new key");
+}
+
+#[test]
+fn batch_pause_behind_a_condition_waits_for_a_key() {
+    let mut machine = boot_with_batch_file(b"@ECHO OFF\r\nIF \"A\"==\"A\" PAUSE\r\nECHO AFTER\r\n");
+    prepare_test_batch(&mut machine);
+    type_string(&mut machine.bus, b"TEST\r");
+
+    run_until_screen_contains(
+        &mut machine,
+        "Press",
+        "PAUSE behind IF should display 'Press any key'",
+    );
+    machine.run_for(20_000_000);
+    assert_screen_lacks(&machine, "AFTER", "PAUSE behind IF should wait for a key");
+    submit_command(&mut machine, b" ");
+
+    assert_screen_contains(
+        &machine,
+        "AFTER",
+        "batch should continue after PAUSE behind IF",
+    );
+}
+
+#[test]
 fn batch_internal_command_name_ends_at_backslash_and_dot() {
     let machine = run_test_batch(
         b"@ECHO OFF\r\nMD SUB\r\nCD SUB\r\nCD\\\r\nIF EXIST TESTFILE.TXT ECHO ROOT1\r\nCD SUB\r\nCD..\r\nIF EXIST TESTFILE.TXT ECHO ROOT2\r\n",
