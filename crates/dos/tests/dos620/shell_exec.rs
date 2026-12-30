@@ -173,6 +173,36 @@ fn shell_exec_command_com_c_echo_returns_to_parent_shell() {
     );
 }
 
+#[test]
+fn shell_exec_command_com_c_pause_waits_for_a_key() {
+    let mut machine = boot_hle_with_floppy();
+
+    type_string(&mut machine.bus, b"A:\r");
+    run_until_prompt(&mut machine);
+
+    type_string_long(&mut machine, b"A:\\COMMAND.COM /C PAUSE\r");
+    machine.run_for(20_000_000);
+
+    let message = ascii_to_vram_chars(b"Press any key to continue . . .");
+    assert!(
+        find_string_in_text_vram(&machine.bus, &message),
+        "COMMAND.COM /C PAUSE should display its message"
+    );
+    assert_eq!(
+        machine.bus.hle_active_command_name(),
+        Some("PAUSE"),
+        "COMMAND.COM /C PAUSE should wait for a key"
+    );
+
+    type_string(&mut machine.bus, b" ");
+    run_until_prompt(&mut machine);
+    assert_eq!(
+        machine.bus.hle_active_command_name(),
+        None,
+        "a key should end COMMAND.COM /C PAUSE"
+    );
+}
+
 /// The command tail of a program started from the shell holds everything
 /// behind the program name, the separators in front of the first argument
 /// included, like COMMAND.COM passes it.

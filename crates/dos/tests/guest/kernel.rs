@@ -381,6 +381,34 @@ fn batch_line_on_a_guest_drive_shows_its_echo_and_output_once() {
 }
 
 #[test]
+fn batch_pause_on_a_guest_drive_leaves_the_drive_alone() {
+    let ramdisk = ramdisk_image(&[(b"AUTOEXECBAT", b"@ECHO OFF\r\nPAUSE\r\nECHO AFTER\r\n")]);
+    let mut machine = booted_kernel(None, &iso_image(b"MENU", &[]), &ramdisk);
+    write_exec_arguments(&mut machine, b" C:\\ /P");
+    // MOV DL,3; MOV AH,0Eh; INT 21h (current drive D:)
+    let mut code = vec![0xB2, 0x03, 0xB4, 0x0E, 0xCD, 0x21];
+    code.extend(exec_command_com());
+    machine.start_program_at(SYSINIT_SEGMENT, &code);
+    machine.run_cycles(60_000_000);
+    let output = String::from_utf8_lossy(&console_output(&mut machine)).into_owned();
+    assert!(output.contains("Press any key"), "{output:?}");
+    assert!(!output.contains("AFTER"), "{output:?}");
+
+    clear_request_log(&mut machine);
+    machine.run_cycles(100_000);
+    let drive_requests = request_log(&mut machine)
+        .iter()
+        .filter(|(tag, _)| *tag == TAG_RAMDISK)
+        .count();
+    assert_eq!(drive_requests, 0, "PAUSE polls the keyboard alone");
+
+    type_input(&mut machine, b" ");
+    machine.run_cycles(60_000_000);
+    let output = String::from_utf8_lossy(&console_output(&mut machine)).into_owned();
+    assert!(output.contains("AFTER\r\n"), "{output:?}");
+}
+
+#[test]
 fn permanent_shell_with_the_nul_device_shows_nothing_on_the_console() {
     let ramdisk = ramdisk_image(&[(b"AUTOEXECBAT", b"ECHO OFF\r\nECHO AUTOSTART\r\n")]);
     let mut machine = booted_kernel(None, &iso_image(b"MENU", &[]), &ramdisk);

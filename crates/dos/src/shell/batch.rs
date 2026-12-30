@@ -35,7 +35,6 @@ pub(crate) struct BatchState {
     pub(crate) current_redirect: Option<RedirectSpec>,
     pub(crate) redirect_buffer: Option<Vec<u8>>,
     call_stack: Vec<CallFrame>,
-    paused: bool,
 }
 
 state_struct_codec!(BatchState {
@@ -48,7 +47,6 @@ state_struct_codec!(BatchState {
     current_redirect,
     redirect_buffer,
     call_stack,
-    paused,
 });
 
 save_state::impl_boxed_state_decode!(BatchState);
@@ -119,7 +117,6 @@ impl BatchState {
             current_redirect: None,
             redirect_buffer: None,
             call_stack: Vec::new(),
-            paused: false,
         }
     }
 
@@ -269,17 +266,10 @@ impl BatchState {
         io: &mut IoAccess,
         disk: &mut dyn DriveIo,
     ) -> BatchStepResult {
-        // Handle paused state (PAUSE command)
-        if self.paused {
-            if io.read_key().is_some() {
-                self.paused = false;
-                self.current_line += 1;
-            }
-            return BatchStepResult::Continue;
-        }
-
         // Handle running sub-command
-        if self.running_command.is_some() && !super::guest_resources_ready(state, shell.step_drives)
+        if let Some(command) = &self.running_command
+            && !command.waits_for_key()
+            && !super::guest_resources_ready(state, shell.step_drives)
         {
             return BatchStepResult::Continue;
         }
@@ -291,6 +281,12 @@ impl BatchState {
             match cmd.step(state, io, disk) {
                 StepResult::Continue => {
                     self.redirect_buffer = io.redirect_output.take();
+                    if cmd.waits_for_key()
+                        && let Some(spec) = self.current_redirect.take()
+                        && let Some(data) = self.redirect_buffer.take()
+                    {
+                        super::write_redirect_to_file(state, io, disk, &data, &spec);
+                    }
                     return BatchStepResult::Continue;
                 }
                 StepResult::Done(code) => {
@@ -388,19 +384,6 @@ impl BatchState {
             self.echo_on = false;
             shell.echo_on = false;
             self.current_line += 1;
-            return BatchStepResult::Continue;
-        }
-
-        // PAUSE
-        let parsed = super::parse_redirections(&effective_line);
-        let pause_upper = parsed.command.trim_ascii().to_ascii_uppercase();
-        if pause_upper == b"PAUSE" || pause_upper.starts_with(b"PAUSE ") {
-            const PAUSE_MESSAGE: &[u8] = b"Press any key to continue . . .\r\n";
-            match parsed.output_redirect {
-                Some(spec) => super::write_redirect_to_file(state, io, disk, PAUSE_MESSAGE, &spec),
-                None => io.print(PAUSE_MESSAGE),
-            }
-            self.paused = true;
             return BatchStepResult::Continue;
         }
 

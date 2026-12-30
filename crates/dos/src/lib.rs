@@ -751,6 +751,15 @@ impl IoAccess<'_> {
         self.console_device.keyboard().read_key(self.memory)
     }
 
+    /// Discards every key that waits at the keyboard backend.
+    pub(crate) fn discard_waiting_keys(&mut self, state: &mut DosState) {
+        if self.console_nul {
+            return;
+        }
+        state.pending_key_bytes.clear();
+        self.console_device.keyboard().flush(self.memory);
+    }
+
     /// Returns the cell console of the text VRAM. `None` for a console
     /// without cells.
     pub(crate) fn console_io(&mut self) -> Option<console_adapter::ConsoleAdapter<'_>> {
