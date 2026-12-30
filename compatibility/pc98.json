@@ -89,6 +89,26 @@
       ]
     },
     {
+      "title": "Cal",
+      "title-original": "CAL 〜永遠の美少女達〜",
+      "developer": "Birdy Soft",
+      "publisher": "Birdy Soft",
+      "year": 1990,
+      "genre": "Adventure",
+      "notes": {
+        "en": "Select the PC-9801-26K sound board alone. The original release hangs at the start of a new game with a PC-9801-86, also in the default combination with the 26K",
+        "ja": "サウンドボードはPC-9801-26K単体を選んでください。オリジナル版は、PC-9801-86や初期設定の86+26K構成で「最初からはじめる」を選ぶとハングアップします"
+      },
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.16",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      }
+    },
+    {
       "title": "Chaos Angels",
       "title-original": "カオスエンジェルズ",
       "developer": "ASCII",
