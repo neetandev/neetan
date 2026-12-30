@@ -150,11 +150,13 @@ impl NeetanDos {
                 self.console.process_byte(memory, dl);
             }
             0x01 => {
-                // String display. DS:DX = string, BX = length.
-                let addr = cpu.linear_address(SegmentRegister::DS, cpu.dx());
-                let length = cpu.bx() as u32;
-                for i in 0..length {
-                    let byte = memory.read_byte(addr + i);
+                // String display. DS:DX = string with a '$' terminator.
+                for index in 0..=u16::MAX {
+                    let offset = cpu.dx().wrapping_add(index);
+                    let byte = memory.read_byte(cpu.linear_address(SegmentRegister::DS, offset));
+                    if byte == b'$' {
+                        break;
+                    }
                     self.console.process_byte(memory, byte);
                 }
             }
@@ -681,6 +683,35 @@ mod tests {
         cpu.set_dx(GATE_PRESETS[2]);
         dos.intdch(&mut cpu, &mut memory, &mut crate::test_support::NoDrives);
         [cpu.ax(), cpu.bx(), cpu.cx(), cpu.dx()]
+    }
+
+    #[test]
+    fn cl_10h_ah_01h_displays_the_string_up_to_the_dollar_sign() {
+        const STRING_OFFSET: u16 = 0x5678;
+        for version in [HleDosVersion::Dos310, HleDosVersion::Dos620] {
+            for bx in [0x0000, 0x0002, 0x1234] {
+                let (mut dos, mut memory) = pc98_dos_of_version(version);
+                let mut cpu = MockCpu::default();
+                cpu.set_ax(0x0100);
+                cpu.set_bx(bx);
+                cpu.set_cx(0x0010);
+                cpu.set_dx(STRING_OFFSET);
+                let address = cpu.linear_address(SegmentRegister::DS, STRING_OFFSET);
+                memory.write_block(address, b"\x1B[>5hAB$CD");
+                dos.intdch(&mut cpu, &mut memory, &mut crate::test_support::NoDrives);
+
+                let work_area = tables::IOSYS_BASE;
+                assert_eq!(
+                    memory.read_byte(work_area + tables::IOSYS_OFF_CURSOR_VISIBLE),
+                    0x00
+                );
+                assert_eq!(memory.read_byte(work_area + tables::IOSYS_OFF_CURSOR_X), 2);
+                assert_eq!(
+                    [cpu.ax(), cpu.bx(), cpu.cx(), cpu.dx()],
+                    [0x0100, bx, 0x0010, STRING_OFFSET]
+                );
+            }
+        }
     }
 
     #[test]
