@@ -137,3 +137,47 @@ fn port_c_write_detects_hc_rising_edge() {
     let rising = ppi.write_port_c(0x80, 0);
     assert!(!rising);
 }
+
+/// Reports `delta` as the movement of one frame, reads port A every
+/// `poll_cycles` CPU cycles for `duration` cycles and returns the live
+/// counters.
+fn counters_after_polling(
+    cpu_clock_hz: u32,
+    delta: (i16, i16),
+    poll_cycles: usize,
+    duration: u64,
+) -> (i16, i16) {
+    let mut ppi = I8255MousePpi::new();
+    ppi.set_cpu_clock(cpu_clock_hz);
+    ppi.sync_frame(delta.0, delta.1, 0);
+    for cycle in (0..=duration).step_by(poll_cycles) {
+        ppi.read_port_a(cycle);
+    }
+    (ppi.state.counter_x, ppi.state.counter_y)
+}
+
+#[test]
+fn frequent_polls_feed_the_whole_movement_of_a_frame() {
+    for cpu_clock_hz in [8_000_000, 20_000_000, 66_000_000] {
+        let frame_cycles = u64::from(cpu_clock_hz) / 50;
+        for poll_cycles in [100, 2_100, 50_000] {
+            assert_eq!(
+                counters_after_polling(cpu_clock_hz, (40, -1), poll_cycles, frame_cycles),
+                (40, -1),
+                "{cpu_clock_hz} Hz with a poll every {poll_cycles} cycles"
+            );
+        }
+    }
+}
+
+#[test]
+fn movement_enters_the_counters_evenly_over_the_feed() {
+    // The feed divisor of 56.4 MHz is 1000 steps of 1000 cycles.
+    for poll_cycles in [100, 2_500, 500_000] {
+        assert_eq!(
+            counters_after_polling(56_400_000, (40, -20), poll_cycles, 500_000),
+            (20, -10),
+            "poll every {poll_cycles} cycles"
+        );
+    }
+}
