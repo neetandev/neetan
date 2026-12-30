@@ -464,6 +464,26 @@
       ]
     },
     {
+      "title": "Kakyūsei",
+      "title-original": "下級生",
+      "developer": "elf",
+      "publisher": "elf",
+      "year": 1996,
+      "genre": "Adventure",
+      "machine": "PC9801VX",
+      "status": "working",
+      "version": "2026.12.16",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "working"
+      },
+      "notes": {
+        "en": "The installer only accepts write-protected floppies. Make the image files read-only before the installation",
+        "ja": "インストーラーはライトプロテクト状態のフロッピーだけを受け付けます。インストールの前にイメージファイルを読み取り専用にしてください"
+      }
+    },
+    {
       "title": "Kizuato",
       "title-original": "痕",
       "developer": "Leaf",
