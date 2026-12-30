@@ -8,9 +8,9 @@
 //!
 //! The rotary encoders of a real mouse step the counters continuously. The
 //! host reports one movement total per frame. This model feeds the counts of
-//! a frame into the counters at a fixed rate: every 1000 CPU cycles add the
-//! frame total times 1000 divided by the feed divisor. The feed divisor is the
-//! CPU clock divided by 56400.
+//! a frame evenly into the counters. The feed takes one step every 1000 CPU
+//! cycles and completes after as many steps as the feed divisor. The feed
+//! divisor is the CPU clock divided by 56400.
 //!
 //! Reference: `undoc98/io_mouse.txt` (I/O 7FD9h-7FDFh).
 
@@ -93,9 +93,6 @@ const FEED_RATE_HZ: u32 = 56_400;
 /// CPU cycles of one feed step.
 const FEED_STEP_CYCLES: u64 = 1000;
 
-/// Smallest distance in CPU cycles between two feed updates.
-const FEED_MINIMUM_CYCLES: u64 = 2000;
-
 /// Feed divisor of an 8 MHz CPU clock.
 const FEED_DIVISOR_DEFAULT: u32 = 8_000_000 / FEED_RATE_HZ;
 
@@ -133,8 +130,8 @@ pub struct I8255MousePpiState {
     pub pending_x: i16,
     /// Y movement of the current frame not yet fed into the counter.
     pub pending_y: i16,
-    /// CPU cycle up to which the feed has added movement to the counters.
-    pub feed_cycle: u64,
+    /// CPU cycle of the movement report of the current frame.
+    pub frame_cycle: u64,
     /// Button lines in port A layout (active low).
     pub buttons: u8,
     /// Whether a mouse is attached to the interface.
@@ -145,7 +142,7 @@ pub struct I8255MousePpiState {
 pub struct I8255MousePpi {
     /// Embedded state for save/restore.
     pub state: I8255MousePpiState,
-    /// CPU cycles per feed unit, derived from the CPU clock.
+    /// Feed steps that feed one whole frame total, derived from the CPU clock.
     feed_divisor: u32,
 }
 
@@ -157,13 +154,12 @@ impl Default for I8255MousePpi {
     }
 }
 
-/// Returns the movement that `steps` feed steps add for a frame total of
-/// `total`. The movement never exceeds the `pending` movement and never runs
-/// against it.
-fn feed_amount(total: i16, pending: i16, steps: u64, feed_divisor: u32) -> i16 {
-    let due = i64::from(total) * steps as i64 / i64::from(feed_divisor.max(1));
-    let pending = i64::from(pending);
-    due.clamp(pending.min(0), pending.max(0)) as i16
+/// Returns the movement of a frame total of `total` that is still to feed
+/// `steps` feed steps after its report.
+fn remaining_movement(total: i16, steps: u64, feed_divisor: u32) -> i16 {
+    let divisor = u64::from(feed_divisor.max(1));
+    let fed = i64::from(total) * steps.min(divisor) as i64 / divisor as i64;
+    total - fed as i16
 }
 
 /// One axis of the movement feed: the live counter, the movement of the frame
@@ -183,12 +179,12 @@ impl AxisFeed<'_> {
         *self.pending = delta;
     }
 
-    /// Moves the movement of `steps` feed steps from the pending movement
-    /// into the counter.
+    /// Adds the movement due `steps` feed steps after the report of the frame
+    /// to the counter.
     fn feed(&mut self, steps: u64, feed_divisor: u32) {
-        let amount = feed_amount(*self.frame_total, *self.pending, steps, feed_divisor);
-        *self.counter = self.counter.saturating_add(amount);
-        *self.pending -= amount;
+        let remaining = remaining_movement(*self.frame_total, steps, feed_divisor);
+        *self.counter = self.counter.saturating_add(*self.pending - remaining);
+        *self.pending = remaining;
     }
 }
 
@@ -230,7 +226,7 @@ impl I8255MousePpi {
             frame_delta_y: 0,
             pending_x: 0,
             pending_y: 0,
-            feed_cycle: 0,
+            frame_cycle: 0,
             buttons: BUTTONS_RELEASED,
             mouse_connected: true,
         }
@@ -276,26 +272,16 @@ impl I8255MousePpi {
         for (mut axis, delta) in self.axes().into_iter().zip([delta_x, delta_y]) {
             axis.start_frame(delta);
         }
-        self.state.feed_cycle = current_cycle;
-    }
-
-    /// Returns the whole feed steps due at `current_cycle`, or `None` while
-    /// less than the minimum feed distance has elapsed.
-    fn due_feed_steps(&self, current_cycle: u64) -> Option<u64> {
-        let elapsed = current_cycle.wrapping_sub(self.state.feed_cycle);
-        (elapsed >= FEED_MINIMUM_CYCLES).then_some(elapsed / FEED_STEP_CYCLES)
+        self.state.frame_cycle = current_cycle;
     }
 
     /// Feeds the movement due at `current_cycle` into the counters.
     fn advance_counters(&mut self, current_cycle: u64) {
-        let Some(steps) = self.due_feed_steps(current_cycle) else {
-            return;
-        };
+        let steps = current_cycle.wrapping_sub(self.state.frame_cycle) / FEED_STEP_CYCLES;
         let feed_divisor = self.feed_divisor;
         for mut axis in self.axes() {
             axis.feed(steps, feed_divisor);
         }
-        self.state.feed_cycle += steps * FEED_STEP_CYCLES;
     }
 
     /// Latches both counters limited to 8 bits and clears them.
