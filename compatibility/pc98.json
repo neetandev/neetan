@@ -209,6 +209,26 @@
       }
     },
     {
+      "title": "Daisenryaku II",
+      "title-original": "大戦略II",
+      "developer": "SystemSoft",
+      "publisher": "SystemSoft",
+      "year": 1987,
+      "genre": "Strategy",
+      "notes": {
+        "en": "Needs N88-BASIC of an original ROM",
+        "ja": "実機ROMのN88-BASICが必要です"
+      },
+      "machine": "PC9801F",
+      "status": "working",
+      "version": "2026.12.16",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "broken",
+        "hle-os": "n/a"
+      }
+    },
+    {
       "title": "Daiva Story 7: Light of Kali Yuga",
       "title-original": "ディーヴァ カリ・ユガの光輝",
       "developer": "T&E Soft",
