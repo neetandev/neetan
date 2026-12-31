@@ -571,6 +571,26 @@
       ]
     },
     {
+      "title": "Lord Monarch",
+      "title-original": "ロードモナーク",
+      "developer": "Nihon Falcom",
+      "publisher": "Nihon Falcom",
+      "year": 1991,
+      "genre": "Strategy",
+      "notes": {
+        "en": "Saving needs a user disk in drive 2. The FORMAT icon of the game creates it from a blank 2HD disk",
+        "ja": "セーブにはドライブ2のユーザーディスクが必要です。ゲームのFORMATアイコンで空の2HDディスクから作成できます"
+      },
+      "machine": "PC9801VM",
+      "status": "working",
+      "version": "2026.12.16",
+      "environments": {
+        "rom-bios": "working",
+        "hle-bios": "working",
+        "hle-os": "n/a"
+      }
+    },
+    {
       "title": "Love Escalator",
       "title-original": "ラブ・エスカレーター",
       "developer": "Kaigetsu Seisakusho",
