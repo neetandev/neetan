@@ -94,6 +94,9 @@ roms/<system>/   ROM set of each system
 3. Start `neetan`. The game manager opens. Add games to the library of a system and
    launch them.
 
+Windows can show the SmartScreen warning "Windows protected your PC" at the first start.
+Select "More info" and then "Run anyway" to start a file from the releases page.
+
 Right Ctrl is the shortcut key of the emulator. Inside a game, `Right Ctrl + H` shows
 the shortcuts of the machine, `Right Ctrl + Esc` returns to the manager and
 `Right Ctrl + M` captures the mouse. [Controls](doc/controls.md) lists all shortcuts.
@@ -128,6 +131,7 @@ by the emulator.
 - [Disk images](doc/disk-images.md): image formats and disk image tools
 - [Automation](doc/api.md): `neetan-auto` and its Scheme API
 - [Building](doc/building.md): requirements, build features and binary license
+- [Code signing](doc/code-signing.md): setup and renewal of the Windows signing
 
 ## Building
 
