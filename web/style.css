@@ -1,0 +1,232 @@
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  margin: 0;
+  background: #000;
+  color: #fff;
+  font: 16px/1.5 system-ui, sans-serif;
+}
+
+button {
+  font: inherit;
+}
+
+main {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+#launch,
+#progress,
+#message {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  max-width: 80%;
+  transform: translate(-50%, -50%);
+}
+
+#launch {
+  width: max-content;
+  text-align: center;
+}
+
+#launch:has(~ dialog[open]) {
+  visibility: hidden;
+}
+
+.demo {
+  max-width: 34em;
+  margin-bottom: 1.5em;
+}
+
+.demo h1 {
+  font-size: 1.5em;
+}
+
+.demo a {
+  color: #8cf;
+}
+
+#message {
+  padding: 1em;
+  background: #222;
+  overflow-wrap: anywhere;
+}
+
+#message-text {
+  margin-top: 0;
+  white-space: pre-wrap;
+}
+
+#notification {
+  position: absolute;
+  bottom: 8px;
+  left: 10px;
+  margin: 0;
+  font-size: 20px;
+  text-shadow: 0 0 2px #000, 0 0 2px #000, 0 0 2px #000, 0 0 2px #000;
+  pointer-events: none;
+}
+
+#notification,
+#lights span {
+  opacity: 0;
+}
+
+#lights {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  gap: 4px;
+  pointer-events: none;
+}
+
+#lights span {
+  width: 16px;
+  height: 8px;
+  outline: 1.5px solid #000c;
+  background: #ff2828;
+  color: #000;
+  font: 0/0 system-ui, sans-serif;
+  text-align: center;
+}
+
+#lights :nth-child(2) {
+  background: #ffc800;
+}
+
+#lights :nth-child(3) {
+  background: #28dc3c;
+}
+
+#lights[data-size="large"] {
+  gap: 6px;
+}
+
+#lights[data-size="large"] span {
+  width: 44px;
+  height: 20px;
+  border-radius: 3px;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+#lights[data-size="off"],
+dialog[open] ~ #lights,
+dialog[open] ~ #notification {
+  visibility: hidden;
+}
+
+dialog {
+  box-sizing: border-box;
+  width: min(36em, 94vw);
+  max-height: 94%;
+  padding: 1em;
+  border: 1px solid #666;
+  background: #222;
+  color: #fff;
+  overflow-wrap: anywhere;
+}
+
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75em;
+}
+
+dialog[aria-busy="true"] {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+dialog h1,
+dialog p {
+  margin: 0;
+  font-size: inherit;
+}
+
+dialog p:empty {
+  display: none;
+}
+
+.list {
+  min-height: 5em;
+  overflow: auto;
+}
+
+.row {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0.25em 0.5em;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: start;
+}
+
+kbd {
+  display: inline-block;
+  min-width: 12em;
+}
+
+button.row:hover:not(:disabled, :focus-visible) {
+  background: #444;
+}
+
+.row:focus-visible {
+  outline: none;
+  background: #046;
+}
+
+.image {
+  display: flex;
+}
+
+.image > :last-child {
+  flex: none;
+}
+
+.row:disabled {
+  color: #999;
+}
+
+[aria-current="true"] {
+  font-weight: bold;
+}
+
+.row[aria-current="true"]::after {
+  content: " \2713";
+}
+
+nav,
+.actions {
+  display: flex;
+  gap: 0.5em;
+}
+
+.actions {
+  justify-content: flex-end;
+}
+
+footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.25em;
+  padding: 0.25em;
+}
+
+fieldset {
+  display: contents;
+}

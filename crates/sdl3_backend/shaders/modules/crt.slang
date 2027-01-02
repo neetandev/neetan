@@ -88,7 +88,7 @@ func fetch(
 [ForceInline]
 func distance_to_nearest_texel(pos: float2, source_size: float2) -> float2 {
     let scaled_pos = pos * source_size;
-    return -((scaled_pos - floor(scaled_pos)) - float2(0.5));
+    return float2(0.5) - (scaled_pos - floor(scaled_pos));
 }
 
 // Half-circle S-curve applied to fractional texel position. Controls how

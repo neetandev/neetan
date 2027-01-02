@@ -8,6 +8,7 @@ of the box experience. Our prime emulator for the PC-98 does not need any
 BIOS or OS files to run the vast majority of the games for that system.
 
 [Website](https://neetandev.github.io/neetan/) |
+[Demo](https://neetandev.github.io/neetan/demo/) |
 [Discord](https://discord.gg/zgDrJXT6p) |
 [Download](https://github.com/neetandev/neetan/releases) |
 [Documentation](#documentation) |
@@ -188,10 +189,10 @@ are in the [`artwork/`](artwork/) folder.
 The optional SC-55 and MT-32 emulations are licensed under the
 [GPL 2.0 or later](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html) and the
 [LGPL 2.1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). Both are part of
-the default build and of the release binaries. These binaries are licensed under the
-GPL 2.0 or later. [Building](doc/building.md#midi-features-and-binary-license) shows
-the license of each build configuration. The source code of the BSD 3-Clause licensed
-components remains available under BSD 3-Clause in every build configuration.
+the default build and of the desktop release binaries. These binaries are licensed
+under the GPL 2.0 or later. [Building](doc/building.md#midi-features-and-binary-license)
+shows the license of each build configuration. The source code of the BSD 3-Clause
+licensed components remains available under BSD 3-Clause in every build configuration.
 
 The license notices of the embedded third-party components are collected in the
 [`licenses/`](licenses/) folder, which is included in every release.

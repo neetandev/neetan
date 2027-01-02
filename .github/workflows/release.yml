@@ -217,9 +217,48 @@ jobs:
           name: ${{ env.ARCHIVE_NAME }}
           path: ${{ env.ARCHIVE_FILE }}
 
+  build-web:
+    name: Build (Browser wasm32)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.101
+        with:
+          targets: wasm32-unknown-emscripten
+
+      - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: 7.0.5
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang zip
+
+      - name: Build release
+        run: web/build.sh
+
+      - name: Create archive
+        run: |
+          ARCHIVE_NAME="neetan-${RELEASE_VERSION#v}-web"
+          mv target/web "target/${ARCHIVE_NAME}"
+          cp -r licenses/ "target/${ARCHIVE_NAME}/"
+          cp "$EMSDK/upstream/emscripten/LICENSE" "target/${ARCHIVE_NAME}/licenses/LICENSE_emscripten"
+          cp "$EMSDK/upstream/emscripten/system/lib/libc/musl/COPYRIGHT" "target/${ARCHIVE_NAME}/licenses/LICENSE_musl"
+          (cd target && zip -r "$GITHUB_WORKSPACE/${ARCHIVE_NAME}.zip" "${ARCHIVE_NAME}")
+          echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> "$GITHUB_ENV"
+          echo "ARCHIVE_FILE=${ARCHIVE_NAME}.zip" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE_NAME }}
+          path: ${{ env.ARCHIVE_FILE }}
+
   release:
     name: Publish Release
-    needs: [ build-windows, build-linux ]
+    needs: [ build-windows, build-linux, build-web ]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:
@@ -264,3 +303,17 @@ jobs:
             echo "Uploading ${FILE}..."
             gh release upload "${TAG}" "${FILE}" --clobber
           done
+
+  # A release that the workflow token publishes starts no other workflow. The website takes its demo from the release.
+  update-website:
+    name: Update Website
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Start Pages workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run pages.yml --ref master

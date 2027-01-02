@@ -47,6 +47,8 @@
           <li><a class="cds--header__menu-item" href="https://github.com/neetandev/neetan#documentation" data-text="header.documentation">Documentation</a></li>
           <li><a class="cds--header__menu-item" href="https://github.com/neetandev/neetan">GitHub</a></li>
           <li><a class="cds--header__menu-item" href="https://discord.gg/zgDrJXT6p">Discord</a></li>
+          <li
+            data-demo><a class="cds--header__menu-item" href="demo/" data-text="header.demo">Demo</a></li>
         </ul>
       </nav>
       <div class="cds--header__global" role="group" aria-label="Language"
@@ -121,7 +123,19 @@
                   <path d="M20 2v2h6.59L18 12.59 19.41 14 28 5.41V12h2V2H20z" />
                 </svg>
               </a>
+              <a class="cds--btn cds--btn--secondary" href="demo/" data-demo>
+                <span class="cds--btn__label"
+                  data-text="landing.hero.demo">Try in the browser</span>
+                <svg class="cds--btn__icon" viewBox="0 0 32 32"
+                  aria-hidden="true" focusable="false">
+                  <path
+                    d="M7 28a1 1 0 01-1-1V5a1 1 0 011.482-.876l20 11a1 1 0 010 1.752l-20 11A1 1 0 017 28zM8 6.69v18.62L24.925 16z" />
+                </svg>
+              </a>
             </div>
+            <p class="hero__lead" data-demo data-text="landing.hero.demoNote">
+              The demo runs the PC-98 and needs WebGPU.
+            </p>
           </div>
           <div
             class="hero__media cds--sm:col-span-4 cds--md:col-span-8 cds--lg:col-span-8">
