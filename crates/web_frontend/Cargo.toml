@@ -1,0 +1,27 @@
+[package]
+name = "web_frontend"
+version.workspace = true
+publish = false
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common = { workspace = true, features = ["std"] }
+device = { workspace = true }
+machine_factory = { workspace = true }
+
+[features]
+default = ["all-machines"]
+pc98 = ["machine_factory/pc98"]
+pc88 = ["machine_factory/pc88"]
+pc88va = ["machine_factory/pc88va"]
+pc60 = ["machine_factory/pc60"]
+msx = ["machine_factory/msx"]
+towns = ["machine_factory/towns"]
+x1 = ["machine_factory/x1"]
+fm7 = ["machine_factory/fm7"]
+x68k = ["machine_factory/x68k"]
+at = ["machine_factory/at"]
+all-machines = ["pc98", "pc88", "pc88va", "pc60", "msx", "towns", "x1", "fm7", "x68k", "at"]

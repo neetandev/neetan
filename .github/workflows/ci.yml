@@ -80,6 +80,33 @@ jobs:
           cargo check -p neetan --no-default-features --features "auto,all-machines"
           echo "::endgroup::"
 
+  browser:
+    name: Build (Browser wasm32)
+    needs: fmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.101
+        with:
+          components: clippy
+          targets: wasm32-unknown-emscripten
+
+      - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: 7.0.5
+
+      - name: Install linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Clippy with all machines
+        run: cargo clippy --target wasm32-unknown-emscripten -p web_frontend --features all-machines --no-deps -- -D warnings
+
+      - name: Build
+        run: web/build.sh
+
   verification:
     name: Verification (${{ matrix.crate }})
     needs: fmt

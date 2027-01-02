@@ -120,6 +120,7 @@ const TEXTS = {
   ja: {
     "header.skip": "メインコンテンツへ移動",
     "header.navigation": "メイン",
+    "header.demo": "デモ",
     "header.compatibility": "互換性",
     "header.documentation": "ドキュメント",
     "header.language": "言語",
@@ -141,6 +142,9 @@ const TEXTS = {
     "landing.hero.systems":
       '<strong>対応システム：</strong><span class="hero__system">NEC PC-9801 / PC-9821</span>、<span class="hero__system">NEC PC-88VA2</span>、<span class="hero__system">NEC PC-8001 / PC-8801</span>、<span class="hero__system">NEC PC-6001 / PC-6601</span>、<span class="hero__system">MSX / MSX2 / MSX2+</span>、<span class="hero__system">Fujitsu FM Towns</span>、<span class="hero__system">Fujitsu FM-7 / FM-77AV</span>、<span class="hero__system">Sharp X68000</span>、<span class="hero__system">Sharp X1</span>、<span class="hero__system">IBM PC/AT (DOS/V)</span>',
     "landing.hero.download": "ダウンロード",
+    "landing.hero.demo": "ブラウザーで試す",
+    "landing.hero.demoNote":
+      "デモではPC-98が動作します。WebGPU対応のブラウザーが必要です。",
     "landing.hero.logo":
       "Neetanのロゴ：ベージュのパソコンの横で、長い茶色の髪の女の子が手を振っています。その下にピンク色の文字で「neetan」とあります。",
 

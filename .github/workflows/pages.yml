@@ -53,6 +53,24 @@ jobs:
       - name: Build site
         run: deno run --allow-read --allow-write site/build.ts _site
 
+      # The demo comes from the newest release with a complete web archive. A failed request fails the workflow, since a
+      # site without the demo would remove the published one.
+      - name: Add demo
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG=$(gh api "repos/$GH_REPO/releases?per_page=100" --jq '
+            [.[] | select((.draft or .prerelease) | not)
+              | select(any(.assets[]; .state == "uploaded" and (.name | endswith("-web.zip")))).tag_name][0] // empty')
+          if [ -n "$TAG" ]; then
+            gh release download "$TAG" --pattern "*-web.zip" --dir "$RUNNER_TEMP"
+            unzip -q "$RUNNER_TEMP"/*-web.zip -d "$RUNNER_TEMP/demo"
+            mv "$RUNNER_TEMP"/demo/* _site/demo
+          else
+            echo "[data-demo] { display: none !important; }" >> _site/assets/site.css
+          fi
+
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site

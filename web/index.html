@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Neetan</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="@BUILD@/style.css">
+  </head>
+  <body>
+    <main id="screen">
+      <canvas id="canvas"></canvas>
+      <div id="launch">
+        <section class="demo" lang="en" hidden>
+          <h1>Neetan Demo</h1>
+          <p>
+            This demo of the emulator runs only the PC-9801RS with 16-color EGC
+            graphics and the PC-9801-86 sound board. It has two floppy drives
+            and one SASI hard disk.
+          </p>
+          <p>
+            <a
+              href="https://github.com/neetandev/neetan/releases/latest"
+              target="_blank"
+            >Install Neetan</a> on your computer for the full experience.
+          </p>
+        </section>
+        <section class="demo" lang="ja" hidden>
+          <h1>Neetanデモ</h1>
+          <p>
+            このエミュレーターのデモで動作するのは、16色EGCグラフィックスとPC-9801-86サウンドボードを搭載したPC-9801RSだけです。フロッピーディスクドライブ2台とSASIハードディスク1台を使えます。
+          </p>
+          <p>
+            すべての機能を使うには、<a
+              href="https://github.com/neetandev/neetan/releases/latest"
+              target="_blank"
+            >Neetanをインストール</a>してください。
+          </p>
+        </section>
+        <button id="start" data-text="common.launch" disabled>Launch</button>
+      </div>
+      <p id="progress" hidden></p>
+      <div id="message" role="alert" hidden>
+        <p id="message-text">The page did not load. Please reload it.</p>
+        <button
+          id="reload"
+          data-text="common.refresh"
+          onclick="location.reload()"
+        >
+          Refresh
+        </button>
+      </div>
+      <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+      <dialog id="discard-dialog" aria-labelledby="discard-title">
+        <h1 id="discard-title" data-text="discard.title">Discard changes</h1>
+        <p id="discard-game"></p>
+        <form method="dialog" class="actions">
+          <button value="discard" data-text="discard.action">Discard</button>
+          <button value="" data-text="common.cancel" autofocus>Cancel</button>
+        </form>
+      </dialog>
+      <p id="notification" role="status"></p>
+      <div id="lights" aria-hidden="true">
+        <span>FDD</span>
+        <span>HDD</span>
+        <span>CD</span>
+      </div>
+    </main>
+    <footer>
+      <fieldset id="controls" disabled>
+        <button data-hotkey="floppy-1" data-text="section.media">Media</button>
+        <button data-hotkey="help" data-text="hotkeys.title">
+          Keyboard shortcuts
+        </button>
+        <button data-hotkey="mouse-capture" data-text="hotkeys.mouse-capture">
+          Capture or release the mouse
+        </button>
+      </fieldset>
+      <button id="discard" data-text="discard.title" hidden>
+        Discard changes
+      </button>
+      <button id="fullscreen" data-text="hotkeys.fullscreen">
+        Toggle fullscreen
+      </button>
+    </footer>
+    <script
+      type="module"
+      src="@BUILD@/main.js"
+      onerror="document.getElementById('message').hidden = false"
+    ></script>
+  </body>
+</html>
